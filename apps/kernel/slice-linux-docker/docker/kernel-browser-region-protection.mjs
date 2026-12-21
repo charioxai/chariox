@@ -47,26 +47,30 @@ export const hasProtectedTarget=(policy,browser)=>Boolean(policy?.display_masked
 
 export class NativeRegionProtection {
   constructor(connection,sessionId,options={}) {Object.assign(this,{connection,sessionId,options});this.revision=0;}
-  retire() {this.revision++;this.guard=null;}
+  retire() {this.revision++;this.guard=null;this.fencedAt=-Infinity;}
   tracker() {return {targets:hasProtectedTarget(this.options.policy,this.options.browser)};}
   get beforeAt() {return this.fencedAt??-Infinity;}
   async measure() {
     const {policy={targets:[],values:[]},browser,tab,scale=1}=this.options;
+    if(policy?.display_masked!==false&&policy?.unknown)throw retry();
     if(!hasProtectedTarget(policy,browser))return [];
     return locateBrowserRegions(policy.targets,browser,policy.values,{contentTarget:tab.target_id,contentScale:scale});
   }
   async refresh() {
-    const revision=this.revision,before=await this.measure();
+    const revision=++this.revision;
+    this.guard=null;
+    this.fencedAt=-Infinity;
+    const before=await this.measure();
     if(revision!==this.revision)throw Error('MP-11: native region fence retired');
     this.guard={before};this.fencedAt=performance.timeOrigin+performance.now();
   }
   async regions(raw) {
-    const guard=this.guard;
+    const guard=this.guard,revision=this.revision;
     if(!guard||!Number.isFinite(raw.captured_ms)||raw.captured_ms<this.beforeAt){this.options.record?.('fill_unbound');throw retry();}
     const after=await this.measure();
-    if(this.guard!==guard)throw Error('MP-11: native region fence retired');
+    if(this.revision!==revision||this.guard!==guard)throw Error('MP-11: native region fence retired');
     if(JSON.stringify(guard.before)!==JSON.stringify(after)) {
-      this.guard=null;this.options.record?.('fill_changed');throw retry();
+      this.guard=null;this.fencedAt=-Infinity;this.options.record?.('fill_changed');throw retry();
     }
     return after.map(([x,y,width,height])=>({x,y,width,height}));
   }

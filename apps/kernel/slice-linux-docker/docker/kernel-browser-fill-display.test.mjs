@@ -58,3 +58,33 @@ test('MP-08/MP-11 unbound or stale native captures retry instead of broad maskin
  await assert.rejects(source.regions({width:1280,height:800,captured_ms:source.beforeAt-1}),e=>e.code==='fill_capture_retry');
  assert.deepEqual(await source.regions({width:1280,height:800,captured_ms:source.beforeAt+1}),[]);
 });
+
+test('Row 1449: NativeRegionProtection fences concurrent refresh() monotonically, clears fencedAt on retire, and fails closed on unknown policy', async () => {
+  // Case 1: unknown policy with display_masked !== false must fail closed with fill_capture_retry instead of returning [].
+  const unknownSource = new NativeRegionProtection(null, 'S', { policy: { unknown: true, targets: [], values: [] } });
+  await assert.rejects(unknownSource.measure(), e => e.code === 'fill_capture_retry');
+
+  // Case 2: overlapping refresh() calls must not let an older slower measurement overwrite a newer fence.
+  const source = new NativeRegionProtection(null, 'S', { policy });
+  let releaseFirst;
+  let calls = 0;
+  source.measure = async () => {
+    calls++;
+    if (calls === 1) {
+      await new Promise(resolve => { releaseFirst = resolve; });
+      return [[1, 1, 10, 10]];
+    }
+    return [[50, 50, 20, 20]];
+  };
+  const firstRefresh = source.refresh();
+  await new Promise(r => setImmediate(r));
+  await source.refresh();
+  const newerGuard = source.guard;
+  releaseFirst();
+  await assert.rejects(firstRefresh, /retired/, 'superseded concurrent refresh() must reject as retired');
+  assert.equal(source.guard, newerGuard, 'older refresh() must not overwrite newer guard');
+
+  // Case 3: retire() must reset beforeAt to -Infinity.
+  source.retire();
+  assert.equal(source.beforeAt, -Infinity, 'retire() must reset fencedAt to -Infinity');
+});
