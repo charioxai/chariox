@@ -37,3 +37,26 @@ test('MP-08 installed public entry resolves fixed argv and omits callerless file
   assert.throws(()=>read({op:'resolve',application_id:'probe.desktop'}));
  }finally{await rm(root,{recursive:true,force:true});}
 });
+
+test('Row 1449: desktopApplication handles pre-aborted signal, real list/resolve, and mid-flight abort cleanly',async()=>{
+ const preAborted=new AbortController();
+ preAborted.abort();
+ await assert.rejects(desktopApplication({op:'list'},environment,preAborted.signal),/application request cancelled/);
+
+ const root=await mkdtemp(path.join(os.tmpdir(),'desktop-app-live-'));
+ const applications=path.join(root,'applications');await mkdir(applications);
+ const env={...environment,XDG_DATA_HOME:root,XDG_DATA_DIRS:root};
+ try {
+  await writeFile(path.join(applications,'editor.desktop'),'[Desktop Entry]\nType=Application\nName=Test Editor\nExec=/usr/bin/true\nTerminal=false\n');
+  const listed=await desktopApplication({op:'list'},env);
+  assert.deepEqual(listed,{applications:[{application_id:'editor.desktop',name:'Test Editor'}],truncated:false});
+  const resolved=await desktopApplication({op:'resolve',application_id:'editor.desktop'},env);
+  assert.equal(resolved.application_id,'editor.desktop');
+  assert.deepEqual(resolved.argv,['/usr/bin/true']);
+
+  const ac=new AbortController();
+  const pending=desktopApplication({op:'list'},env,ac.signal);
+  ac.abort();
+  await assert.rejects(pending,/installed application refused|application request cancelled/);
+ }finally{await rm(root,{recursive:true,force:true});}
+});
