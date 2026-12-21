@@ -4359,3 +4359,29 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: sizes="auto" resolves DPR 2 candidates and chariox-density per HTML spec (eager fallback, case-insensitive AUTO, media-conditioned auto, border-box & transformed content-box)', () => mirrored(
+  '<img id="eAuto" width="100" height="50" style="width:100px" sizes="auto, (max-width: 800px) 100vw, 400px" srcset="/e-100.svg 100w, /e-1280.svg 1280w, /e-2560.svg 2560w">' +
+  '<img id="eBefore" width="100" height="50" style="width:100px" sizes="(min-width: 1px) 300px, auto" srcset="/p-100.svg 100w, /p-300.svg 300w, /p-600.svg 600w">' +
+  '<img id="lUpper" loading="lazy" style="width:200px" sizes="AUTO, 600px" srcset="/u-200.svg 200w, /u-400.svg 400w, /u-1200.svg 1200w">' +
+  '<img id="lSecond" loading="lazy" style="width:200px" sizes="(max-width: 1px) 100px, auto" srcset="/s-200.svg 200w, /s-400.svg 400w, /s-2560.svg 2560w">' +
+  '<img id="lMedia" loading="lazy" style="width:200px" sizes="(min-width: 1px) auto, 500px" srcset="/m-200.svg 200w, /m-400.svg 400w, /m-500.svg 500w, /m-1000.svg 1000w">' +
+  '<img id="lBbox" loading="lazy" style="width:200px;padding:40px;border:20px solid black;box-sizing:border-box" sizes="auto" srcset="/b-80.svg 80w, /b-160.svg 160w, /b-400.svg 400w">' +
+  '<img id="lScale" loading="lazy" style="width:200px;transform:scale(0.5);padding:20px;border:10px solid black;box-sizing:content-box" sizes="auto" srcset="/t-200.svg 200w, /t-260.svg 260w, /t-400.svg 400w">',
+  async ({ next, evaluate }) => {
+    const innerWidth = await evaluate('window.innerWidth');
+    const ids = ['eAuto', 'eBefore', 'lUpper', 'lSecond', 'lMedia', 'lBbox', 'lScale'];
+    const expected = ids.map(id => [id, '0000ff', id === 'eAuto' ? String(2560 / innerWidth) : '2']);
+    assert.deepEqual(await settleImages(next, imageViews(await next(), ids), expected), expected);
+  },
+  {
+    '/e-100.svg': SVG('111111'), '/e-1280.svg': SVG('ff0000'), '/e-2560.svg': SVG('0000ff'),
+    '/p-100.svg': SVG('111111'), '/p-300.svg': SVG('ff0000'), '/p-600.svg': SVG('0000ff'),
+    '/u-200.svg': SVG('ff0000'), '/u-400.svg': SVG('0000ff'), '/u-1200.svg': SVG('222222'),
+    '/s-200.svg': SVG('ff0000'), '/s-400.svg': SVG('0000ff'), '/s-2560.svg': SVG('222222'),
+    '/m-200.svg': SVG('111111'), '/m-400.svg': SVG('222222'), '/m-500.svg': SVG('ff0000'), '/m-1000.svg': SVG('0000ff'),
+    '/b-80.svg': SVG('ff0000'), '/b-160.svg': SVG('0000ff'), '/b-400.svg': SVG('222222'),
+    '/t-200.svg': SVG('ff0000'), '/t-260.svg': SVG('222222'), '/t-400.svg': SVG('0000ff'),
+  },
+  { device_scale_factor: 2 },
+));

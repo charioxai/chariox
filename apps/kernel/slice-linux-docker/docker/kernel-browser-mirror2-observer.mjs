@@ -662,8 +662,16 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       for (let middle = high / 2; middle > low && middle < high; middle = (low + high) / 2) { if (view.matchMedia(`(${feature}: calc(${text} - ${middle}px + 100vw))`).matches === (feature === 'min-width')) high = middle; else low = middle; }
       return high;
     };
+    const autoSizeWidth = node => {
+      if (!node.getClientRects().length) return null;
+      const cs = node.ownerDocument?.defaultView?.getComputedStyle?.(node);
+      const w = cs ? parseFloat(cs.width) : NaN;
+      if (!Number.isFinite(w)) return node.getBoundingClientRect().width || null;
+      const inset = cs.boxSizing === 'border-box' ? ['paddingLeft', 'paddingRight', 'borderLeftWidth', 'borderRightWidth'].reduce((sum, prop) => sum + (parseFloat(cs[prop]) || 0), 0) : 0;
+      const content = w - inset;
+      return content > 0 ? content : null;
+    };
     const lengthPx = (text, node) => {
-      if (text === 'auto') return node.getBoundingClientRect().width || null;
       let length; try { length = CSSNumericValue.parse(text); } catch { return null; }
       const type = length.type(), literal = length instanceof CSSUnitValue;
       if (literal && length.unit === 'number') return length.value === 0 ? 0 : null;
@@ -675,10 +683,16 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       return known.get(key);
     };
     // The source size: the first sizes entry whose media matches and whose length parses; else 100vw (all in the image's document).
+    // An unconditioned `auto` (case-insensitive) uses the image's pre-transform content-box width only when `loading="lazy"`,
+    // and otherwise terminates with the default 100vw (matching Blink's SizesAttributeParser).
     const sourceSize = (sizes, node) => {
       const view = node.ownerDocument.defaultView;
       for (const entry of topLevel(sizes ?? '')) {
         const text = entry.trim(); if (!text) continue;
+        if (text.toLowerCase() === 'auto') {
+          if (node.loading === 'lazy') { const width = autoSizeWidth(node); if (width !== null) return width; }
+          return view.innerWidth;
+        }
         let at = text.length;
         if (text.endsWith(')')) { let depth = 0; do { at--; if (text[at] === ')') depth++; else if (text[at] === '(') depth--; } while (at > 0 && depth); while (at > 0 && /[\w-]/.test(text[at - 1])) at--; }
         else at = text.search(/\S+$/);
