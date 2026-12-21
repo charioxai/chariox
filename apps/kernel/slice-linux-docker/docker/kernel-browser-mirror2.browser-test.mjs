@@ -4359,3 +4359,33 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('Row 1449: observer nearImages separates visibility:hidden and opacity:0 images so visible hero photos stream first', () => mirrored(
+  `<style>
+    body { margin: 0; }
+    .hidden-menu { visibility: hidden; position: fixed; top: 10px; left: 10px; }
+    .zero-opacity { opacity: 0; }
+    img { display: block; width: 300px; height: 200px; }
+  </style>
+  <div class="hidden-menu"><img id="rollover" src="/rollover.svg"></div>
+  <div class="zero-opacity"><img id="fade" src="/fade.svg"></div>
+  <main><img id="hero" src="/hero.svg"></main>`,
+  async ({ next, host, subscription_id }) => {
+    const first = await next();
+    const byId = new Map(rows(first.nodes).filter(r => r.tag === 'img').map(r => [r.attrs?.id, r]));
+    const stream = host.mirror.streams.get(subscription_id);
+    const view = await host.mirror.v2.evaluate(stream.world, `${stream.world.ref}.nearImages(800)`);
+    const nearKeys = new Set(view.near.map(([k]) => k));
+    const hiddenKeys = new Set((view.hidden ?? []).map(([k]) => k));
+    assert.equal(nearKeys.has(byId.get('hero').res), true, 'visible hero image must be in view.near');
+    assert.equal(nearKeys.has(byId.get('rollover').res), false, 'visibility:hidden image must not be in visible view.near');
+    assert.equal(nearKeys.has(byId.get('fade').res), false, 'opacity:0 ancestor image must not be in visible view.near');
+    assert.equal(hiddenKeys.has(byId.get('rollover').res), true, 'visibility:hidden image must be tracked in view.hidden');
+    assert.equal(hiddenKeys.has(byId.get('fade').res), true, 'opacity:0 image must be tracked in view.hidden');
+  },
+  {
+    '/rollover.svg': { type: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><rect width="300" height="200" fill="#111"/></svg>' },
+    '/fade.svg': { type: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><rect width="300" height="200" fill="#222"/></svg>' },
+    '/hero.svg': { type: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><rect width="300" height="200" fill="#09f"/></svg>' },
+  },
+));

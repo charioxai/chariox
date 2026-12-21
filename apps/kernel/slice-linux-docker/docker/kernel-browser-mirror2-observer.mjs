@@ -2735,15 +2735,19 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const loadedCount = () => { let complete = 0; for (const img of resourceImages()) if (img.complete) complete++; return timed.size + resourceEntries().length + complete; };
     // MP-10 wheel bytes: images (by element) near the viewport, with their CSS
     // size; element images elsewhere wait until the view comes near them.
+    // Invisible near images (visibility:hidden / opacity:0, e.g. rollover menus) are returned separately
+    // so they never consume packet budget ahead of visible hero photos.
     const nearImages = margin => {
-      const near = [], all = [];
+      const near = [], hidden = [], all = [];
       for (const [id, key] of resOf) {
         const node = nodes.get(id); if (!node?.isConnected) continue;
         if (!cssKeys.has(key)) all.push(key);
         const r = node.getBoundingClientRect(), view = node.ownerDocument.defaultView ?? window;
-        if (r.width > 0 && r.height > 0 && r.bottom > -margin && r.top < view.innerHeight + margin && r.right > -margin && r.left < view.innerWidth + margin) near.push([key, Math.ceil(r.width), Math.ceil(r.height)]);
+        if (r.width > 0 && r.height > 0 && r.bottom > -margin && r.top < view.innerHeight + margin && r.right > -margin && r.left < view.innerWidth + margin) {
+          (invisible(node) ? hidden : near).push([key, Math.ceil(r.width), Math.ceil(r.height)]);
+        }
       }
-      return { near, all };
+      return { near, hidden, all };
     };
     // Protocol 501: an external sprite file as the viewer may use it: its SVG shapes, paint servers and styles
     // rebuilt element by element (no scripts, foreign content, images, links or animation; url() only to

@@ -5075,3 +5075,61 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     clearInterval(service.expiry);
   }
 });
+
+test('Row 1449: materializeWorld streams visible near images and CSS images ahead of hidden near images while still delivering hidden ones afterward', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  const fakePng = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(6000, 0x42)]);
+  const fakeFont = Buffer.concat([Buffer.from('wOF2'), Buffer.alloc(4000, 0x33)]);
+  const bodies = new Map([
+    ['https://example.test/hidden-rollover.png', fakePng],
+    ['https://example.test/shared.png', fakePng],
+    ['https://example.test/css-bg.png', fakePng],
+    ['https://example.test/hero.png', fakePng],
+    ['https://example.test/font.woff2', fakeFont],
+  ]);
+  const host = {
+    generation: 1,
+    tabs: new Map(),
+    browser: { responseBodies: { read: (_w, url) => bodies.get(url) ?? null } },
+  };
+  const service = new MirrorService(host);
+  try {
+    service.v2.evaluate = async (_world, expr) => {
+      if (expr.includes('.nearImages(')) {
+        return {
+          near: [['r2', 200, 200], ['r4', 600, 400]],
+          hidden: [['r1', 300, 200], ['r2', 100, 100]],
+          all: ['r1', 'r2', 'r4', 'r5'],
+        };
+      }
+      return [];
+    };
+    const mk = (key, url, kind = 'image') => ({ key, url, kind, state: 'waiting', sent: false, tries: 0 });
+    const stream = {
+      tab_id: 't1', document_id: 'd1', pageScroll: '0,0', scrollEpoch: 0, issued: 1, loadedCount: 1, movedAt: 0,
+      resources: new Map([
+        ['r1', mk('r1', 'https://example.test/hidden-rollover.png')],
+        ['r2', mk('r2', 'https://example.test/shared.png')],
+        ['r3', mk('r3', 'https://example.test/css-bg.png')],
+        ['r4', mk('r4', 'https://example.test/hero.png')],
+        ['r5', mk('r5', 'https://example.test/far.png')],
+        ['r6', mk('r6', 'https://example.test/font.woff2', 'font')],
+      ]),
+    };
+    const world = { ref: 'obs', frame: { loaderId: 'd1' }, sessionId: 's1' };
+    // Tight budget (26 KB base64) fits font (~5.4 KB) + 2 visible images (~16 KB) + partial/full css-bg, excluding hidden r1.
+    const first = await service.v2.materializeWorld(world, [...stream.resources.values()], 0, 26000, stream);
+    const firstKeys = first.map(r => r.key);
+    assert.deepEqual(firstKeys.slice(0, 3), ['r6', 'r2', 'r4'], 'font then visible/shared near images must stream ahead of hidden rollover image');
+    assert.equal(firstKeys.includes('r1'), false, 'hidden near image must not consume budget ahead of visible images');
+
+    // Second pass with remaining unsent resources delivers hidden r1 once visible & CSS resources finish.
+    stream.issued = 2;
+    const second = await service.v2.materializeWorld(world, [...stream.resources.values()].filter(e => !e.sent), 0, 64000, stream);
+    assert.equal(second.some(r => r.key === 'r1'), true, 'hidden near image still delivers once visible images complete');
+    assert.equal(second.some(r => r.key === 'r5'), false, 'far off-screen image remains deferred');
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});

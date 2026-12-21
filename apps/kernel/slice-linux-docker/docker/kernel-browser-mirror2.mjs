@@ -1358,8 +1358,13 @@ export class Mirror2 {
       stamp = `${stream.pageScroll}|${stream.scrollEpoch ?? 0}|${stream.issued}|${stream.loadedCount}|${stream.resources.size}|${Date.now() - stream.movedAt < SETTLE_MS}`;
       if (stamp === stream.nearStamp) return [];
       const view = await this.evaluate(world, `${world.ref}.nearImages(${NEAR_PX})`);
-      near = new Map(view.near.map(([key, width, height]) => [key, [width, height]])); const elements = new Set(view.all);
-      due = due.filter(entry => !elements.has(entry.key) || near.has(entry.key)).sort((a, b) => fontsFirst(a, b) || near.has(b.key) - near.has(a.key));
+      near = new Map(view.near.map(([key, width, height]) => [key, [width, height]]));
+      const hiddenNear = new Map((view.hidden ?? []).filter(([key]) => !near.has(key)).map(([key, width, height]) => [key, [width, height]]));
+      const elements = new Set(view.all);
+      // Rank visible near images and CSS images ahead of hidden near images (e.g. visibility:hidden rollover GIFs).
+      const rank = entry => entry.kind === 'font' ? 3 : near.has(entry.key) ? 2 : !elements.has(entry.key) ? 1 : hiddenNear.has(entry.key) ? 0 : -1;
+      due = due.filter(entry => rank(entry) >= 0).sort((a, b) => rank(b) - rank(a));
+      for (const [key, size] of hiddenNear) near.set(key, size);
       moving = Date.now() - stream.movedAt < SETTLE_MS;
     }
     if (!due.length) { if (stamp) stream.nearStamp = stamp; return []; }
