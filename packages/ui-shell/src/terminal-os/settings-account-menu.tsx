@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The options of one account, opened from its ⋮ and placed beside it: Use by default, Sign in, Usage alert, Copy to another machine, Rename and Remove.
 // Renaming, Usage alert and Copy to another machine turn the menu in place, as the Room's "Edit name" does.
-import { useEffect, useRef, useState } from "react"
+import { memo, useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import type { UsageAlertRule, UsageAlertUnit } from "@chariox/terminal-domain"
 
@@ -9,6 +9,8 @@ import { cancelPhoneField, PhoneSheet } from "./phone-sheet.js"
 import { ensureSettingsAccountsStyles } from "./settings-accounts-styles.js"
 import { reportUiError } from "./ui-error.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
+import { useCompact } from "./use-compact.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { Icon } from "./icon.js"
 
 export type AccountMenuChoice = "default" | "sign-in" | "remove"
@@ -17,7 +19,7 @@ export type AccountCopyTarget = { readonly id: string; readonly name: string }
 const MAX_WINDOW_PERCENT = 100
 const MAX_SPEND_USD = 1_000_000
 
-export function AccountMenu({ trigger, name, chosen, usable, alert, alertUnit = "window_percent", copyTargets = [], onChoose, onCopyTo, onRename, onSetAlert, onClose }: {
+export const AccountMenu = memo(function AccountMenu({ trigger, name, chosen, usable, alert, alertUnit = "window_percent", copyTargets = [], onChoose, onCopyTo, onRename, onSetAlert, onClose }: {
   readonly trigger: HTMLElement
   readonly name: string
   readonly chosen: boolean
@@ -32,6 +34,7 @@ export function AccountMenu({ trigger, name, chosen, usable, alert, alertUnit = 
   readonly onClose: () => void
 }) {
   const menu = useRef<HTMLDivElement | null>(null)
+  const compact = useCompact()
   const [subview, setSubview] = useState<"main" | "rename" | "alert" | "copy">("main")
   const canCopy = usable && copyTargets.length > 0 && Boolean(onCopyTo)
   // The target picker goes back to the menu when its last target disconnects.
@@ -57,13 +60,14 @@ export function AccountMenu({ trigger, name, chosen, usable, alert, alertUnit = 
     return () => doc.removeEventListener("keydown", onKeyDown, true)
   }, [trigger, alert])
   useChoiceMenu(trigger, menu, onClose, shown)
+  useFastTouchTap(menu, compact, ".nav-row, .account-alert-btn", ".room-window-settings-menu")
   useEffect(() => { ensureSettingsAccountsStyles() }, [])
   const unit: UsageAlertUnit = alert?.unit ?? alertUnit
   const unitSuffix = unit === "spend_usd" ? "$" : "%"
   const host = trigger.closest<HTMLElement>(".shell") ?? trigger.ownerDocument.body
   return createPortal(
     <div ref={menu} className="session-flyout-panel room-window-settings-menu" role="menu" aria-label={`${name} options`} data-account-menu>
-      <PhoneSheet back={shown !== "main" ? () => setSubview("main") : onClose} opener={trigger} />
+      <PhoneSheet back={shown !== "main" ? () => setSubview("main") : onClose} opener={trigger} deferFocus={compact} />
       {shown === "rename" ? (
         <form className="room-name-form" onSubmit={event => { event.preventDefault(); const label = (event.currentTarget.elements.namedItem("label") as HTMLInputElement).value.trim(); if (label) onRename(label) }}>
           <input onKeyDown={event => cancelPhoneField(event, () => setSubview("main"))} name="label" defaultValue={name} aria-label="Account name" data-cancel-field-on-escape maxLength={80} autoComplete="off" autoFocus />
@@ -159,4 +163,4 @@ export function AccountMenu({ trigger, name, chosen, usable, alert, alertUnit = 
     </div>,
     host,
   )
-}
+})

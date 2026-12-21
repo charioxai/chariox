@@ -2,7 +2,7 @@
 // The Room panel's Hidden row: how many of the Room's agents are out of the panes, and a list of them that opens on a click.
 // A hidden agent's work goes on, so its row shows the working spinner or the done mark; the list is the Room snapshot the
 // window already holds, so it opens filled and follows the kernel in place.
-import { useCallback, useRef, useState, useSyncExternalStore } from "react"
+import { memo, useCallback, useRef, useState, useSyncExternalStore } from "react"
 import { reportUiError } from "./ui-error.js"
 import { createPortal } from "react-dom"
 import type { KernelId, Navigator, RoomAgent } from "@chariox/terminal-domain"
@@ -10,12 +10,16 @@ import type { KernelId, Navigator, RoomAgent } from "@chariox/terminal-domain"
 import { AgentDot } from "./agent-pane.js"
 import { Icon } from "./icon.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
+import { useCompact } from "./use-compact.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 
-export function RoomHidden({ navigator, kernelId, roomId, title, agents, unseen }: { readonly title: string; readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly agents: readonly RoomAgent[]; readonly unseen: ReadonlySet<string> }) {
+export const RoomHidden = memo(function RoomHidden({ navigator, kernelId, roomId, title, agents, unseen }: { readonly title: string; readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly agents: readonly RoomAgent[]; readonly unseen: ReadonlySet<string> }) {
   const trigger = useRef<HTMLButtonElement | null>(null)
   const menu = useRef<HTMLDivElement | null>(null)
+  const compact = useCompact()
   const [open, setOpen] = useState(false)
   useChoiceMenu(open ? trigger.current : null, menu, () => setOpen(false), agents, "above")
+  useFastTouchTap(menu, compact && open, ".nav-row-trailing-action", ".room-hidden-menu")
   // Unhide shows at once (the agent leaves this list and its stripe returns); a refusal brings it back here and says so below the row.
   const unhide = async (agent: RoomAgent) => {
     try { await navigator.prompts.hideAgent({ kernelId, sessionId: roomId, agentId: agent.id }, false) }
@@ -45,4 +49,4 @@ export function RoomHidden({ navigator, kernelId, roomId, title, agents, unseen 
       ) : null}
     </nav>
   )
-}
+})

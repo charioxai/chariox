@@ -5888,3 +5888,173 @@ test("1394 Wave 66: DeviceSettingsPage and device panels are memoized and fast-t
   assert.equal(prevented, true, "DeviceSettingsPage button must fast-tap on clean touchend")
   assert.equal(refreshes, 1)
 })
+
+test("1394 Wave 67: NotificationSourceMenu skips render getBoundingClientRect on phone, and AccountMenu/RoomSettingsMenuBody/RoomHidden are memoized with fast touch tap", async t => {
+  const { NotificationSourceMenu } = await import("./notification-source-menu.js")
+  const { AccountMenu } = await import("./settings-account-menu.js")
+  const { RoomSettingsMenuBody } = await import("./room-settings-menu.js")
+  const { RoomHidden } = await import("./room-hidden.js")
+  for (const [label, comp] of [
+    ["NotificationSourceMenu", NotificationSourceMenu],
+    ["AccountMenu", AccountMenu],
+    ["RoomSettingsMenuBody", RoomSettingsMenuBody],
+    ["RoomHidden", RoomHidden],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${label} must be memoized`)
+  }
+
+  const prevMatchMedia = window.matchMedia
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  const shellHost = document.createElement("div")
+  shellHost.className = "terminal-os"
+  shellHost.innerHTML = `<div class="shell"><button type="button" class="anchor-btn">Open</button></div>`
+  document.body.appendChild(shellHost)
+  const anchor = shellHost.querySelector<HTMLButtonElement>(".anchor-btn")!
+  let anchorRectCalls = 0
+  anchor.getBoundingClientRect = () => {
+    anchorRectCalls += 1
+    return { top: 0, left: 0, right: 200, bottom: 40, width: 200, height: 40, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+  }
+  const mountNode = document.createElement("div")
+  document.body.appendChild(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    mountNode.remove()
+    shellHost.remove()
+    window.matchMedia = prevMatchMedia
+  })
+
+  const fireTouch = (target: EventTarget, type: string, x: number, y: number, id = 1) => {
+    const touch = { identifier: id, clientX: x, clientY: y, target }
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    Object.defineProperty(ev, "touches", { value: type === "touchend" ? [] : [touch] })
+    Object.defineProperty(ev, "changedTouches", { value: [touch] })
+    return !target.dispatchEvent(ev)
+  }
+
+  // 1) NotificationSourceMenu on phone: skips render getBoundingClientRect, skips synchronous search autoFocus, and fast-taps source rows.
+  const pickedSources: string[] = []
+  const sourceItem = { id: "src-1", name: "Mail", group: "Apps", kernelId: "k1", available: true } as unknown as Parameters<typeof NotificationSourceMenu>[0]["choose"] extends (s: infer S) => Promise<void> ? S : never
+  await act(async () => root.render(
+    <NotificationSourceMenu
+      anchor={anchor}
+      load={async () => [sourceItem]}
+      choose={async s => { pickedSources.push(s.id) }}
+      close={() => {}}
+    />,
+  ))
+  assert.equal(anchorRectCalls, 0, "NotificationSourceMenu must not call getBoundingClientRect during phone render")
+  const notifMenu = shellHost.querySelector<HTMLElement>(".notification-source-menu")!
+  const searchInput = notifMenu.querySelector<HTMLInputElement>(".notification-source-search")!
+  const srcRow = notifMenu.querySelector<HTMLButtonElement>(".notification-source-row")!
+  assert.ok(notifMenu && searchInput && srcRow)
+  assert.notEqual(document.activeElement, searchInput, "NotificationSourceMenu must not autoFocus search input synchronously on phone")
+  let prevented = false
+  await act(async () => {
+    fireTouch(srcRow, "touchstart", 120, 200, 211)
+    prevented = fireTouch(srcRow, "touchend", 120, 200, 211)
+  })
+  assert.equal(prevented, true, "NotificationSourceMenu row must fast-tap on clean touchend")
+  assert.deepEqual(pickedSources, ["src-1"])
+
+  // 2) AccountMenu on phone: scrolling cancels fast tap; clean tap picks action synchronously.
+  const accountChoices: string[] = []
+  await act(async () => root.render(
+    <AccountMenu
+      trigger={anchor}
+      name="Work"
+      chosen={false}
+      usable
+      onChoose={c => accountChoices.push(c)}
+      onRename={() => {}}
+      onClose={() => {}}
+    />,
+  ))
+  const acctMenu = shellHost.querySelector<HTMLElement>("[data-account-menu]")!
+  const signInRow = acctMenu.querySelector<HTMLButtonElement>('[data-account-action="sign-in"]')!
+  assert.ok(acctMenu && signInRow)
+  let acctTop = 0
+  Object.defineProperty(acctMenu, "scrollTop", { configurable: true, get: () => acctTop, set: v => { acctTop = v } })
+  await act(async () => {
+    fireTouch(signInRow, "touchstart", 120, 200, 212)
+    acctTop = 25
+    prevented = fireTouch(signInRow, "touchend", 120, 200, 212)
+  })
+  assert.equal(prevented, false, "scrolling AccountMenu must cancel fast touch tap")
+  assert.deepEqual(accountChoices, [])
+  await act(async () => {
+    fireTouch(signInRow, "touchstart", 120, 200, 213)
+    prevented = fireTouch(signInRow, "touchend", 120, 200, 213)
+  })
+  assert.equal(prevented, true, "AccountMenu row must fast-tap on clean touchend")
+  assert.deepEqual(accountChoices, ["sign-in"])
+
+  // 3) RoomSettingsMenuBody on phone: Edit name row fast-taps synchronously.
+  await act(async () => root.render(
+    <RoomSettingsMenuBody
+      title="Room 1"
+      trigger={anchor}
+      change={async () => true}
+      onClose={() => {}}
+    />,
+  ))
+  const settingsMenu = shellHost.querySelector<HTMLElement>('[aria-label="Room 1 settings"]')!
+  const editRow = settingsMenu.querySelector<HTMLButtonElement>('[data-room-settings-action="edit"]')!
+  assert.ok(settingsMenu && editRow)
+  await act(async () => {
+    fireTouch(editRow, "touchstart", 120, 200, 214)
+    prevented = fireTouch(editRow, "touchend", 120, 200, 214)
+  })
+  assert.equal(prevented, true, "RoomSettingsMenuBody row must fast-tap on clean touchend")
+  assert.ok(settingsMenu.querySelector("form.room-name-form"), "RoomSettingsMenuBody must enter rename mode synchronously")
+
+  // 4) RoomHidden on phone: Unhide action inside opened menu fast-taps synchronously.
+  const unhidden: string[] = []
+  const emptyRefusals: readonly never[] = []
+  const hiddenNav = {
+    prompts: {
+      settingRefusals: { get: () => emptyRefusals, subscribe: () => () => {} },
+      hideAgent: async (target: { readonly agentId: string }, hidden: boolean) => { if (!hidden) unhidden.push(target.agentId) },
+    },
+  } as unknown as Parameters<typeof RoomHidden>[0]["navigator"]
+  // Mount RoomHidden inside .shell so createPortal finds .shell.
+  const shellEl = shellHost.querySelector<HTMLElement>(".shell")!
+  const hiddenMount = document.createElement("div")
+  shellEl.appendChild(hiddenMount)
+  const hiddenRoot = createRoot(hiddenMount)
+  t.after(async () => {
+    await act(async () => hiddenRoot.unmount())
+    hiddenMount.remove()
+  })
+  await act(async () => hiddenRoot.render(
+    <RoomHidden
+      navigator={hiddenNav}
+      kernelId={"k1" as never}
+      roomId="r1"
+      title="Room 1"
+      agents={[{ id: "a9", name: "Ghost", status: "idle" } as never]}
+      unseen={new Set()}
+    />,
+  ))
+  const triggerBtn = hiddenMount.querySelector<HTMLButtonElement>('[data-action="view-hidden"]')!
+  await act(async () => { triggerBtn.click() })
+  const unhideBtn = shellEl.querySelector<HTMLButtonElement>('[data-action="unhide-agent"]')!
+  assert.ok(unhideBtn)
+  await act(async () => {
+    fireTouch(unhideBtn, "touchstart", 120, 200, 215)
+    prevented = fireTouch(unhideBtn, "touchend", 120, 200, 215)
+  })
+  assert.equal(prevented, true, "RoomHidden unhide button must fast-tap on clean touchend")
+  assert.deepEqual(unhidden, ["a9"])
+})
