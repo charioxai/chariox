@@ -1,4 +1,6 @@
-import { allowedOriginsOf, base64 } from './bundle.mjs';
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import { allowedOriginsOf, base64, verifiedSourcePayload } from './bundle.mjs';
 import { bootstrap, assemble } from './bootstrap.mjs';
 import { readThemePayload, themeStylesheetHref } from './call-bridge.mjs';
 
@@ -36,15 +38,25 @@ function getStaticScriptHashes() {
   return staticScriptHashes;
 }
 
-export async function renderAppDocument(source, allowedOrigins = [], theme = null) {
+export async function renderAppDocument(source, allowedOrigins = [], theme = null, options = null) {
+  const deliverScriptViaPort = options?.deliverScriptViaPort === true;
   const [[bootstrapHash, assemblyHash], appHash] = await Promise.all([getStaticScriptHashes(), scriptHash(source.script)]);
-  const csp = resourcesFor(allowedOriginsOf(allowedOrigins)) + '; script-src ' + bootstrapHash + ' ' + assemblyHash + ' ' + appHash + " 'wasm-unsafe-eval'";
-  const payload = base64(encoder.encode(JSON.stringify(source)));
   const cleanTheme = theme ? readThemePayload(theme) : null;
   const htmlAttr = cleanTheme
     ? ' data-chariox-theme="' + cleanTheme.base + '"' + (cleanTheme.look ? ' data-chariox-look="' + cleanTheme.look + '"' : '')
     : '';
   const themeLink = cleanTheme ? '<link id="chariox-theme-sheet" rel="stylesheet" href="' + themeStylesheetHref(cleanTheme) + '">' : '';
+  if (deliverScriptViaPort) {
+    if (!/^[a-z][a-z0-9_-]{0,63}$/.test(source.rootId)) throw new Error('Invalid self-contained App view source');
+    const csp = resourcesFor(allowedOriginsOf(allowedOrigins)) + '; script-src ' + bootstrapHash + ' ' + appHash + " 'wasm-unsafe-eval'";
+    const css = 'html,body{margin:0;width:100%;height:100%;overflow:hidden}#' + source.rootId + '{width:100%;height:100%}' + source.style;
+    const styleLink = '<link rel="stylesheet" href="data:text/css;base64,' + base64(encoder.encode(css)) + '">';
+    return '<!doctype html><html' + htmlAttr + '><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + csp
+      + '"><meta name="referrer" content="no-referrer"><meta name="x-dns-prefetch-control" content="off">' + themeLink + styleLink + '<script>' + bootstrapScript
+      + '</script></head><body><div id="' + source.rootId + '"></div></body></html>';
+  }
+  const csp = resourcesFor(allowedOriginsOf(allowedOrigins)) + '; script-src ' + bootstrapHash + ' ' + assemblyHash + ' ' + appHash + " 'wasm-unsafe-eval'";
+  const payload = verifiedSourcePayload(source) ?? base64(encoder.encode(JSON.stringify(source)));
   return '<!doctype html><html' + htmlAttr + '><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + csp
     + '"><meta name="referrer" content="no-referrer"><meta http-equiv="x-dns-prefetch-control" content="off">' + themeLink + '<script>' + bootstrapScript
     + '</script></head><body><script type="application/octet-stream" id="app-source">' + payload + '</script><script>' + assemblyScript + '</script></body></html>';

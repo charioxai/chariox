@@ -1,9 +1,12 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 [package]
 name = "chariox-event-protocol"
 version = "0.1.0"
 edition = "2021"
 description = "Public Chariox event protocol types and validation"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 repository = "https://github.com/charioxai/chariox"
 
 [dependencies]

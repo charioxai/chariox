@@ -1,0 +1,345 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// How the windows of the active Desk are arranged: tiled in the split tree or
+// floating above it, minimized, focused, and their tabs. Every function returns
+// a new state. Window tabs are client concepts: a tab may move to any window
+// of the Desk whatever kernel it shows.
+
+import { placeDetachedTile, reconcileDesktopTiles, resizeDesktopSplit, swapDesktopTiles, tileLeaves, tileSplits, type TileRect, type TileSplit } from "./desktop-tiling.js"
+import { excludedFromTiles, visibleDeskWindows } from "./machine-windows.js"
+import { activeDesk, closeWindow, focusDeskWindow, openWindow, selectWindowTab, switchDesk, updatedActiveDesk, type Desk, type ShellState } from "./shell-state.js"
+import { adjacentOrderedId } from "./spatial-navigation.js"
+import { showRoomAgent } from "./room-view-state.js"
+import { activeTabForFrame, detachTab, moveTab, tabsForFrame, type UnitRect, type WindowFrame, type WindowTab } from "./window-tabs.js"
+
+/** The smallest a floating window can be, as a fraction of the Desktop. */
+export const minimumFloatSize = 0.2
+
+export function clampFloatRect(rect: UnitRect): UnitRect {
+  const w = Math.min(1, Math.max(minimumFloatSize, rect.w))
+  const h = Math.min(1, Math.max(minimumFloatSize, rect.h))
+  return { w, h, x: Math.min(1 - w, Math.max(0, rect.x)), y: Math.min(1 - h, Math.max(0, rect.y)) }
+}
+
+const cascadeStep = 0.04
+
+/** Each new floating window sits a step below and right of the last, so none hides another. */
+function cascadedFloatRect(floatingCount: number): UnitRect {
+  const offset = (floatingCount % 6) * cascadeStep
+  return clampFloatRect({ x: 0.1 + offset, y: 0.08 + offset, w: 0.55, h: 0.6 })
+}
+
+function reconcile(desk: Desk): void {
+  reconcileDesktopTiles(desk, excludedFromTiles(desk))
+}
+
+// At tile capacity reconciliation bundles a frame into another one. Follow
+// its selected tab so focus still names the window the person can see.
+function reconcileAndFocus(desk: Desk, windowId: string, tabId: string): void {
+  reconcile(desk)
+  const survivor = desk.windows.find(frame => frame.id === windowId) ?? desk.windows.find(frame => tabsForFrame(frame).some(tab => tab.id === tabId))
+  if (survivor) focusDeskWindow(desk, survivor.id)
+}
+
+/** The windows that show, in the order keyboard focus walks them: tiles first, then floating windows. */
+export function visibleWindowOrder(desk: Desk): string[] {
+  const visible = visibleDeskWindows(desk)
+  const shown = new Set<string>()
+  for (const frame of visible) if (!frame.minimized) shown.add(frame.id)
+  const tiled: string[] = []
+  const tiledSet = new Set<string>()
+  for (const leaf of tileLeaves(desk.tiling)) {
+    if (shown.has(leaf.id)) {
+      tiled.push(leaf.id)
+      tiledSet.add(leaf.id)
+    }
+  }
+  for (const frame of visible) {
+    if (!frame.minimized && frame.float !== undefined && !tiledSet.has(frame.id)) tiled.push(frame.id)
+  }
+  return tiled
+}
+
+export function floatWindow(state: ShellState, windowId: string): ShellState {
+  const existing = activeDeskFrame(state, windowId)
+  if (!existing || existing.float) return state
+  return updatedActiveDesk(state, desk => {
+    const frame = desk.windows.find(candidate => candidate.id === windowId)!
+    frame.float = cascadedFloatRect(visibleDeskWindows(desk).filter(other => other.float).length)
+    reconcile(desk)
+    focusDeskWindow(desk, frame.id)
+  })
+}
+
+export function tileWindow(state: ShellState, windowId: string): ShellState {
+  if (!activeDeskFrame(state, windowId)?.float) return state
+  return updatedActiveDesk(state, desk => {
+    const frame = desk.windows.find(candidate => candidate.id === windowId)!
+    const tabId = activeTabForFrame(frame).id
+    delete frame.float
+    reconcileAndFocus(desk, frame.id, tabId)
+  })
+}
+
+function findWindowFrame(state: ShellState, windowId: string): WindowFrame | undefined {
+  for (const desk of state.desks) {
+    const found = desk.windows.find(candidate => candidate.id === windowId)
+    if (found) return found
+  }
+  return undefined
+}
+
+export function toggleWindowFloat(state: ShellState, windowId: string): ShellState {
+  const frame = findWindowFrame(state, windowId)
+  return frame?.float ? tileWindow(state, windowId) : floatWindow(state, windowId)
+}
+
+/** Expand one frame without changing the tile tree restored by the same control. */
+export function toggleWindowMaximized(state: ShellState, windowId: string): ShellState {
+  const existing = activeDeskFrame(state, windowId)
+  if (!existing || existing.minimized) return state
+  return updatedActiveDesk(state, desk => {
+    const visible = visibleDeskWindows(desk)
+    const frame = visible.find(candidate => candidate.id === windowId)
+    if (!frame || frame.minimized) return
+    const maximized = !frame.maximized
+    for (const candidate of visible) candidate.maximized = candidate.id === windowId && maximized
+    desk.focusedWindowId = windowId
+  })
+}
+
+/** Moves or resizes a floating window; a tiled window keeps its tile. */
+export function setFloatRect(state: ShellState, windowId: string, rect: UnitRect): ShellState {
+  if (!activeDeskFrame(state, windowId)?.float) return state
+  return updatedActiveDesk(state, desk => {
+    const frame = desk.windows.find(candidate => candidate.id === windowId)
+    if (frame?.float) frame.float = clampFloatRect(rect)
+  })
+}
+
+export function nudgeFloatingWindow(state: ShellState, windowId: string, change: Partial<UnitRect>): ShellState {
+  const rect = findWindowFrame(state, windowId)?.float
+  if (!rect) return state
+  return setFloatRect(state, windowId, { x: rect.x + (change.x ?? 0), y: rect.y + (change.y ?? 0), w: rect.w + (change.w ?? 0), h: rect.h + (change.h ?? 0) })
+}
+
+export function minimizeWindow(state: ShellState, windowId: string): ShellState {
+  const existing = activeDeskFrame(state, windowId)
+  if (!existing || existing.minimized) return state
+  return updatedActiveDesk(state, desk => {
+    const frame = desk.windows.find(candidate => candidate.id === windowId)!
+    frame.minimized = true
+    reconcile(desk)
+    if (desk.focusedWindowId === frame.id) {
+      const next = mostRecentlyFocused(visibleDeskWindows(desk).filter(other => !other.minimized))
+      desk.focusedWindowId = null
+      if (next) focusDeskWindow(desk, next.id)
+    }
+  })
+}
+
+/** Brings a window back from minimized, if it was, and focuses it. */
+export function revealWindow(state: ShellState, windowId: string): ShellState {
+  if (!activeDeskFrame(state, windowId)) return state
+  return updatedActiveDesk(state, desk => {
+    const frame = desk.windows.find(candidate => candidate.id === windowId)!
+    const tabId = activeTabForFrame(frame).id
+    delete frame.minimized
+    reconcileAndFocus(desk, frame.id, tabId)
+  })
+}
+
+/** Of the windows, the one the Desk focused last: the window model's focus order is each frame's z. */
+export function mostRecentlyFocused<T extends WindowFrame>(frames: readonly T[]): T | undefined {
+  return frames.reduce<T | undefined>((latest, frame) => !latest || (frame.z ?? 0) > (latest.z ?? 0) ? frame : latest, undefined)
+}
+
+/** The active Desk's most recently focused window that has a tab matching, with that tab; a Room open twice answers with the window the person used last. */
+export function latestWindowTab(state: ShellState, matches: (tab: WindowTab) => boolean): { readonly frame: WindowFrame; readonly tab: WindowTab } | null {
+  const frame = mostRecentlyFocused(visibleDeskWindows(activeDesk(state)).filter(candidate => tabsForFrame(candidate).some(matches)))
+  const tab = frame && tabsForFrame(frame).find(matches)
+  return frame && tab ? { frame, tab } : null
+}
+
+/** Shows a tab: its window comes out of minimized, forward and focused, with the tab selected. */
+export function bringTabForward(state: ShellState, windowId: string, tabId: string): ShellState {
+  return revealWindow(selectWindowTab(state, windowId, tabId), windowId)
+}
+
+/** Opens a Room's window, or brings forward the one the active Desk used last for that Room, on the tab's agent when it names one. */
+export function openOrRevealRoomWindow(state: ShellState, tab: WindowTab): ShellState {
+  const shown = shownRoomTab(state, tab)
+  if (!shown) return openWindow(state, tab)
+  const revealed = bringTabForward(state, shown.frame.id, shown.tab.id)
+  const onAgent = typeof tab.agentId === "string" ? showRoomAgent(revealed, shown.frame.id, shown.tab.id, tab.agentId) : revealed
+  // A conversation line to reveal (a search hit) rides on the Room tab until its window has shown it.
+  return tab.revealHit === undefined ? onAgent : updatedActiveDesk(onAgent, desk => {
+    tabsForFrame(desk.windows.find(frame => frame.id === shown.frame.id)!).find(candidate => candidate.id === shown.tab.id)!.revealHit = structuredClone(tab.revealHit)
+  })
+}
+
+/** The window tab of the active Desk that shows the same Room as `tab`, the one focused last. */
+export function shownRoomTab(state: ShellState, tab: WindowTab): { readonly frame: WindowFrame; readonly tab: WindowTab } | null {
+  return latestWindowTab(state, candidate => candidate.kind === "room" && candidate.kernel === tab.kernel && candidate.roomId === tab.roomId)
+}
+
+export function focusAdjacentWindow(state: ShellState, direction: -1 | 1): ShellState {
+  return updatedActiveDesk(state, desk => {
+    const order = visibleWindowOrder(desk).map(id => ({ id }))
+    const next = adjacentOrderedId(order, desk.focusedWindowId, direction)
+    if (next) focusDeskWindow(desk, next)
+  })
+}
+
+export function selectAdjacentWindowTab(state: ShellState, direction: -1 | 1): ShellState {
+  const desk = activeDesk(state)
+  const existing = desk.windows.find(candidate => candidate.id === desk.focusedWindowId)
+  if (!existing?.tabs || existing.tabs.length < 2) return state
+  return updatedActiveDesk(state, active => {
+    const frame = active.windows.find(candidate => candidate.id === active.focusedWindowId)!
+    const next = adjacentOrderedId(frame.tabs!, frame.activeTabId, direction)
+    if (next) frame.activeTabId = next
+  })
+}
+
+/** Closing the only tab closes the window. */
+export function closeWindowTab(state: ShellState, windowId: string, tabId: string): ShellState {
+  const frame = activeDeskFrame(state, windowId)
+  if (!frame || !tabsForFrame(frame).some(tab => tab.id === tabId)) return state
+  if (!frame.tabs || frame.tabs.length === 1) return closeWindow(state, windowId)
+  return updatedActiveDesk(state, desk => {
+    const target = desk.windows.find(candidate => candidate.id === windowId)!
+    const tabs = target.tabs!
+    const index = tabs.findIndex(tab => tab.id === tabId)
+    tabs.splice(index, 1)
+    if (target.activeTabId === tabId) target.activeTabId = tabs[Math.min(index, tabs.length - 1)]!.id
+  })
+}
+
+/** Closes every tab that shows the Room (or one of its workflows) on every Desk, for a Room the kernel no longer has. */
+export function closeRoomWindows(state: ShellState, kernelId: string, roomId: string): ShellState {
+  let next = state
+  for (const desk of state.desks) {
+    const shown = desk.windows.flatMap(frame => tabsForFrame(frame).filter(tab => (tab.kind === "room" || tab.kind === "workflow") && tab.kernel === kernelId && tab.roomId === roomId).map(tab => [frame.id, tab.id] as const))
+    if (shown.length === 0) continue
+    let onDesk = switchDesk(next, desk.id)
+    for (const [windowId, tabId] of shown) onDesk = closeWindowTab(onDesk, windowId, tabId)
+    next = { ...onDesk, activeDeskId: next.activeDeskId }
+  }
+  return next
+}
+
+/**
+ * Moves a window tab into another window of the Desk, before `beforeTabId` or last. The source window closes when it
+ * was its last tab. Within one window it only reorders the strip.
+ */
+export function moveWindowTab(state: ShellState, sourceWindowId: string, tabId: string, targetWindowId: string, beforeTabId: string | null = null): ShellState {
+  if (sourceWindowId === targetWindowId) {
+    const frame = activeDeskFrame(state, sourceWindowId)
+    const order = frame ? tabsForFrame(frame).map(tab => tab.id) : []
+    const rest = order.filter(id => id !== tabId)
+    const at = beforeTabId === null ? -1 : rest.indexOf(beforeTabId)
+    const place = at < 0 ? rest.length : at
+    if (!order.includes(tabId) || [...rest.slice(0, place), tabId, ...rest.slice(place)].join() === order.join()) return state
+  }
+  return updatedActiveDesk(state, desk => {
+    const moved = moveTab(desk.windows, sourceWindowId, tabId, targetWindowId, beforeTabId)
+    if (!moved) return
+    desk.windows = moved.windows
+    delete moved.target.minimized
+    reconcileAndFocus(desk, targetWindowId, tabId)
+  })
+}
+
+/** The keyboard way to move the focused window's active tab: into the next or previous window. */
+export function moveActiveTabToAdjacentWindow(state: ShellState, direction: -1 | 1): ShellState {
+  const desk = state.desks.find(candidate => candidate.id === state.activeDeskId)
+  const source = desk?.windows.find(frame => frame.id === desk.focusedWindowId)
+  if (!desk || !source) return state
+  const targetId = adjacentOrderedId(visibleWindowOrder(desk).map(id => ({ id })), source.id, direction)
+  if (!targetId || targetId === source.id) return state
+  const tabId = tabsForFrame(source).find(tab => tab.id === source.activeTabId)?.id ?? tabsForFrame(source)[0]!.id
+  return moveWindowTab(state, source.id, tabId, targetId)
+}
+
+/**
+ * Splits a tab out of a window into a window of its own, tiled; `besideWindowId` puts that tile next to another
+ * window's (a window's only tab then moves its tile there). A window's only tab stays where it is otherwise.
+ */
+export function detachWindowTab(state: ShellState, windowId: string, tabId: string, besideWindowId: string | null = null): ShellState {
+  const frame = activeDeskFrame(state, windowId)
+  if (!frame || !tabsForFrame(frame).some(tab => tab.id === tabId)) return state
+  if (besideWindowId === windowId || (besideWindowId !== null && !activeDeskFrame(state, besideWindowId))) return state
+  if (!frame.tabs || frame.tabs.length < 2) {
+    if (besideWindowId === null) return state
+    return updatedActiveDesk(state, desk => {
+      reconcile(desk)
+      placeDetachedTile(desk, windowId, besideWindowId)
+      reconcileAndFocus(desk, windowId, tabId)
+    })
+  }
+  return updatedActiveDesk(state, desk => {
+    const detached = detachTab(desk.windows, windowId, tabId, {})
+    if (!detached) return
+    desk.windows = detached.windows
+    if (besideWindowId !== null) placeDetachedTile(desk, detached.detached.id, besideWindowId)
+    reconcileAndFocus(desk, detached.detached.id, tabId)
+  })
+}
+
+export function resizeSplit(state: ShellState, splitPath: string, ratio: number): ShellState {
+  return updatedActiveDesk(state, desk => {
+    resizeDesktopSplit(desk, splitPath, ratio)
+  })
+}
+
+export function swapWindows(state: ShellState, firstId: string, secondId: string): ShellState {
+  const tiled = new Set(tileLeaves(activeDesk(state).tiling).map(leaf => leaf.id))
+  if (!tiled.has(firstId) || !tiled.has(secondId)) return state
+  return updatedActiveDesk(state, desk => {
+    swapDesktopTiles(desk, firstId, secondId)
+  })
+}
+
+/** The keyboard way to move a tiled window: it trades places with the next or previous tile. */
+export function moveWindowInTiling(state: ShellState, direction: -1 | 1): ShellState {
+  const desk = state.desks.find(candidate => candidate.id === state.activeDeskId)
+  if (!desk?.focusedWindowId) return state
+  const order = tileLeaves(desk.tiling).map(leaf => ({ id: leaf.id }))
+  const other = adjacentOrderedId(order, desk.focusedWindowId, direction)
+  return other && other !== desk.focusedWindowId ? swapWindows(state, desk.focusedWindowId, other) : state
+}
+
+function activeDeskFrame(state: ShellState, windowId: string): WindowFrame | undefined {
+  return state.desks.find(desk => desk.id === state.activeDeskId)?.windows.find(frame => frame.id === windowId)
+}
+
+export interface PlacedWindow {
+  readonly id: string
+  readonly rect: TileRect
+  readonly z: number
+}
+
+export interface DesktopLayout {
+  readonly tiles: readonly PlacedWindow[]
+  readonly floats: readonly PlacedWindow[]
+  readonly splits: readonly TileSplit[]
+}
+
+/**
+ * Where the windows of a Desk go. A compact screen shows one window at a time,
+ * the focused one, whole; the others stay on the Desk and one switch away.
+ */
+export function desktopLayout(desk: Desk, { compact }: { readonly compact: boolean }): DesktopLayout {
+  const visible = visibleDeskWindows(desk)
+  const maximized = visible.find(frame => frame.id === desk.focusedWindowId && frame.maximized && !frame.minimized)
+  if (compact || maximized) {
+    const shown = visible.filter(frame => !frame.minimized)
+    const frame = maximized ?? shown.find(candidate => candidate.id === desk.focusedWindowId) ?? mostRecentlyFocused(shown)
+    return { tiles: frame ? [{ id: frame.id, rect: { x: 0, y: 0, w: 1, h: 1 }, z: 0 }] : [], floats: [], splits: [] }
+  }
+  const frames = new Map(visible.map(frame => [frame.id, frame]))
+  const tiles = tileLeaves(desk.tiling).flatMap(leaf => (frames.has(leaf.id) ? [{ id: leaf.id, rect: { x: leaf.x, y: leaf.y, w: leaf.w, h: leaf.h }, z: 0 }] : []))
+  const floats = visible.flatMap(frame => (frame.float && !frame.minimized ? [{ id: frame.id, rect: frame.float, z: frame.z ?? 0 }] : []))
+  return { tiles, floats: floats.sort((a, b) => a.z - b.z), splits: tileSplits(desk.tiling) }
+}

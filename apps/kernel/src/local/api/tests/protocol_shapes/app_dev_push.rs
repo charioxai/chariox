@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-10 / MP-11: D2 has one typed development entry point.
 use crate::local::*;
 use serde_json::json;

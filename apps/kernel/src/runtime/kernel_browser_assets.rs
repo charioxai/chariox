@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MD-2: ship the shared controller assets with every native kernel, outside source checkouts.
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -517,6 +519,14 @@ const ASSETS: &[(&str, &[u8])] = &[
     (
         "browser-page-permission-shim.mjs",
         include_bytes!("../../slice-linux-docker/docker/browser-page-permission-shim.mjs"),
+    ),
+    (
+        "browser-password-capture.mjs",
+        include_bytes!("../../slice-linux-docker/docker/browser-password-capture.mjs"),
+    ),
+    (
+        "browser-password-capture-shim.mjs",
+        include_bytes!("../../slice-linux-docker/docker/browser-password-capture-shim.mjs"),
     ),
     (
         "browser-page-fonts.mjs",

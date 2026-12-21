@@ -1,0 +1,104 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Where the agents panel sits: below the top bar, against the dock (or the screen edge while the dock is hidden). A pinned
+// panel moves the Desktop over by the compact width; expanded, it lies over the content and the Desktop stays put. An
+// unpinned panel closes on Esc and on a click outside it. Start opens and closes it. The panel's content is the agents panel's own.
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+
+import { agentsPanelOf, type AgentsPanelPreferences, type AgentsPanelWidth } from "@chariox/terminal-os-model"
+
+import type { PhoneStartState } from "./agents-panel/phone-start-state.js"
+import type { PersonLayout } from "./person-layout.js"
+import { usePhoneScreenBack } from "./use-phone-screen-back.js"
+
+/** What the panel's content can do to its place. */
+export type AgentsPanelControls = {
+  readonly phone?: PhoneStartState
+  readonly width: AgentsPanelWidth
+  readonly pinned: boolean
+  readonly setWidth: (width: AgentsPanelWidth) => void
+  readonly setPinned: (pinned: boolean) => void
+  readonly close: () => void
+}
+
+export type AgentsPanelState = {
+  readonly open: boolean
+  readonly preferences: AgentsPanelPreferences
+  /** The panel is pinned beside the Desktop, which then moves over by the compact width (and stays there while it is expanded). */
+  readonly beside: boolean
+  readonly toggle: () => void
+  /** Opens or closes the panel, as the dock's menu button does; an agent's `panel.open` calls it. */
+  readonly setOpen: (open: boolean) => void
+  readonly controls: AgentsPanelControls
+}
+
+/** The panel's open state, and its pin and width from the person document's layout section of this device kind. */
+export function useAgentsPanel({ device, section, change }: PersonLayout, compact = false, principal: string | null = null, overlay = false): AgentsPanelState {
+  const preferences = useMemo(() => agentsPanelOf(section), [section])
+  // At tablet widths (<=960px) the panel overlays the workspace instead of pushing it, so keep it closed by default and dismissible.
+  const canPin = !compact && !overlay
+  const [open, setOpen] = useState(canPin && preferences.pinned)
+  const pinned = useRef(preferences.pinned)
+  useEffect(() => {
+    if (pinned.current === preferences.pinned) return
+    pinned.current = preferences.pinned
+    setOpen(canPin && preferences.pinned)
+  }, [preferences.pinned, canPin])
+  const wasOverlay = useRef(overlay)
+  useEffect(() => {
+    if (wasOverlay.current === overlay) return
+    wasOverlay.current = overlay
+    setOpen(!overlay && preferences.pinned)
+  }, [overlay, preferences.pinned])
+  const choose = useCallback((field: "panelPinned" | "panelWidth", value: boolean | AgentsPanelWidth) => {
+    // The person's own pin leaves the panel open; only a pin that comes from elsewhere opens or closes it.
+    if (typeof value === "boolean") pinned.current = value
+    change({ kind: "field", device, field, value })
+  }, [change, device])
+  const phone = useMemo<PhoneStartState>(() => ({}), [principal])
+  const [phoneOpen, setPhoneOpen] = useState(false)
+  const setVisible = compact ? setPhoneOpen : setOpen
+  const close = useCallback(() => setVisible(false), [setVisible])
+  const toggle = useCallback(() => setVisible(value => !value), [setVisible])
+  const controls = useMemo<AgentsPanelControls>(() => ({ phone: compact ? phone : undefined, width: compact ? "compact" : preferences.width, pinned: canPin && preferences.pinned, setWidth: width => choose("panelWidth", width), setPinned: pinned => { if (canPin) choose("panelPinned", pinned) }, close }), [preferences, choose, close, compact, canPin, phone])
+  return { open: compact ? phoneOpen : open, preferences, beside: canPin && open && preferences.pinned, toggle, setOpen: setVisible, controls }
+}
+
+export function AgentsPanelSlot({ panel, start, compact, children }: {
+  readonly compact?: boolean
+  readonly panel: AgentsPanelState
+  /** Start toggles the panel itself, so a click on it is not a click outside. */
+  readonly start: () => HTMLElement | null
+  readonly children: (controls: AgentsPanelControls) => ReactNode
+}) {
+  const slot = useRef<HTMLElement>(null)
+  const { open, controls } = panel
+  useEffect(() => {
+    const element = slot.current, doc = element?.ownerDocument
+    if (!open || controls.pinned || !element || !doc) return
+    const outside = (event: PointerEvent) => {
+      const target = event.target as Element | null
+      // A menu or popup the panel opened lives in the shell's portal layer, outside the panel.
+      if (element.contains(target) || start()?.contains(target) || target?.closest?.("[role='menu'], .provider-menu, .app-popup-layer")) return
+      controls.close()
+    }
+    const escape = (event: KeyboardEvent) => { if (event.key === "Escape" && !event.defaultPrevented) { event.preventDefault(); controls.close() } }
+    doc.addEventListener("pointerdown", outside, true); doc.addEventListener("keydown", escape)
+    return () => { doc.removeEventListener("pointerdown", outside, true); doc.removeEventListener("keydown", escape) }
+  }, [open, controls, start])
+  if (!open) return null
+  return (
+    <>
+      {compact ? <div className="phone-agents-backdrop" aria-hidden="true" onClick={() => { controls.close(); start()?.focus() }} /> : null}
+      <aside ref={slot} className={`agents-panel${controls.pinned ? " pinned" : ""}`} role={controls.phone ? "dialog" : undefined} aria-modal={controls.phone ? true : undefined} aria-label="Agents" data-agents-panel data-phone-start-panel={controls.phone ? true : undefined} data-width={controls.width} data-pinned={controls.pinned}>
+        {compact ? <PhoneAgentsBack onBack={controls.close} /> : null}
+        {children(controls)}
+      </aside>
+    </>
+  )
+}
+
+function PhoneAgentsBack({ onBack }: { readonly onBack: () => void }) {
+  usePhoneScreenBack(onBack)
+  return null
+}

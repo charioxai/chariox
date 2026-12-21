@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local 1041: managed machine rental billed cost on `ControlPlaneResponse::Machine` and
 //! `ControlPlaneMachineRow` (row 570).
 use super::*;

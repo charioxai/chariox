@@ -1,0 +1,117 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import { useEffect, useMemo, useState } from "react"
+import {
+  deviceAirplaneResource, deviceCameraResource, deviceDisplayResource, deviceNotificationsResource, kernelConnectivity, phoneStatusResource, deviceAreasResource, deviceBluetoothResource, deviceMobileResource, devicePowerResource, deviceSoundResource, deviceWifiResource, type KernelId, type Navigator, type Resource,
+} from "@chariox/terminal-domain"
+import { startKernelDevice } from "@chariox/terminal-domain/device"
+import type { DeviceArea, MobileState } from "@chariox/kernel-client/device"
+import { useStore } from "../use-store.js"
+import { useDataStore, useOptionalDataStore } from "./data-context.js"
+import { useDeviceFeed } from "./use-device-feed.js"
+import { useOptionalResource } from "./use-resource.js"
+
+export function registeredMobile(mobile: MobileState) {
+  return mobile.sim.state === "ready" && (mobile.registration === "home" || mobile.registration === "roaming")
+}
+
+// Forget only on explicit modem loss. A new watch must request a fresh
+// registration even if the modem comes back with an identical revision.
+function useModemAvailability(kernel: KernelId | null) {
+  const store = useOptionalDataStore()
+  const areas = useOptionalResource(deviceAreasResource, kernel, undefined)
+  const voice = useOptionalResource(phoneStatusResource, kernel, undefined)
+  const voiceAvailable = voice.state === "data" ? voice.data.voice_capable : undefined
+  const modem = areas.state === "data" ? areas.data.find(row => row.area === "modem")?.availability.state : undefined
+  useEffect(() => {
+    if (!kernel || !store) return
+    const saved = store.view(deviceMobileResource, kernel, undefined)
+    // The hardware can leave while the service stays up. PIN and empty-tray
+    // readings remain meaningful even if the modem cannot yet make calls.
+    if (modem === "absent" || (voiceAvailable === false && saved.state === "data" && registeredMobile(saved.data))) {
+      store.forget(deviceMobileResource, kernel, undefined)
+    }
+  }, [store, kernel, modem, voiceAvailable])
+  return { modem, voiceAvailable }
+}
+
+export function usePhoneStatus(navigator: Navigator, kernel: KernelId | null) {
+  const kernels = useStore(navigator.kernels)
+  const kernelItem = kernel ? kernels.byId[kernel] : undefined
+  const linkDown = kernelItem ? ["reconnecting", "offline", "unreachable"].includes(kernelConnectivity(kernelItem).state) : false
+  const areas = useDeviceFeed(navigator, kernel, deviceAreasResource)
+  const source = (area: DeviceArea) => areas?.some(row => row.area === area && row.availability.state === "available") ? kernel : null
+  const power = useDeviceFeed(navigator, source("power"), devicePowerResource, "power")
+  const { modem, voiceAvailable } = useModemAvailability(kernel)
+  const mobile = useDeviceFeed(navigator, modem === "available" ? kernel : null, deviceMobileResource, "modem", voiceAvailable)
+  const wifi = useDeviceFeed(navigator, source("network"), deviceWifiResource, "network")
+  const bluetooth = useDeviceFeed(navigator, source("bluetooth"), deviceBluetoothResource, "bluetooth")
+  const sound = useDeviceFeed(navigator, source("sound"), deviceSoundResource, "sound")
+  const display = useDeviceFeed(navigator, source("display"), deviceDisplayResource, "display")
+  const airplane = useDeviceFeed(navigator, source("airplane"), deviceAirplaneResource, "airplane")
+  const notifications = useDeviceFeed(navigator, source("notifications"), deviceNotificationsResource, "notifications")
+  const camera = useDeviceFeed(navigator, source("camera"), deviceCameraResource, "camera")
+  const output = sound?.outputs.find(item => item.default)
+  return { areas, power, mobile, wifi, bluetooth, output, display, airplane, notifications, camera, linkDown }
+}
+
+// A returning modem can report voice support before it has looked in the SIM tray.
+// The status bar owns both feeds. Do not reuse registration from before a modem loss.
+export function useHandsetService(kernel: KernelId | null) {
+  const { modem, voiceAvailable } = useModemAvailability(kernel)
+  const mobile = useOptionalResource(deviceMobileResource, kernel, undefined)
+  const [changing, setChanging] = useState<KernelId | null>(null)
+  const current = modem === "available" && mobile.state === "data" ? mobile.data : null
+  const sim = current?.sim.state
+  useEffect(() => {
+    if (modem === "absent" || (voiceAvailable === false && !sim)) setChanging(kernel)
+    else if (!kernel || (sim && sim !== "missing")) setChanging(null)
+    // An empty tray can be a temporary reading between modem restarts. Only
+    // settle on No SIM after an uninterrupted detection interval (row 1104).
+    if (kernel && changing === kernel && sim === "missing") {
+      const timer = setTimeout(() => setChanging(null), 60_000)
+      return () => clearTimeout(timer)
+    }
+  }, [kernel, changing, modem, sim, voiceAvailable])
+  if (!kernel) return null
+  if (!current || (voiceAvailable === false && registeredMobile(current))) return "SIM changing"
+  if (sim === "missing") return changing === kernel ? "SIM changing" : "No SIM card"
+  if (sim === "pin_required") return "SIM PIN required"
+  if (sim === "puk_required") return "SIM PUK required"
+  if (sim === "carrier_locked") return "SIM locked to another carrier"
+  if (!voiceAvailable || !registeredMobile(current)) return "No mobile service right now"
+  return null
+}
+
+// The status bar owns these watches. Settings only reads its phone's shared snapshots.
+export function usePhoneModes(kernel: KernelId | null) {
+  const areas = useOptionalResource(deviceAreasResource, kernel, undefined)
+  const available = (area: DeviceArea) => kernel && areas.state === "data" &&
+    areas.data.some(row => row.area === area && row.availability.state === "available")
+  const airplane = useOptionalResource(deviceAirplaneResource, kernel, undefined)
+  const notifications = useOptionalResource(deviceNotificationsResource, kernel, undefined)
+  return {
+    airplane: available("airplane") && airplane.state === "data" ? airplane.data.enabled : null,
+    notifications: available("notifications") && notifications.state === "data" ? notifications.data.do_not_disturb : null,
+  }
+}
+
+// An action reply can arrive behind a newer feed revision. In that case keep the feed.
+export function usePhoneControls(navigator: Navigator, kernel: KernelId) {
+  const store = useDataStore()
+  const device = useMemo(() => startKernelDevice((id, request) => navigator.requestKernel(id, request)), [navigator])
+  async function write<T>(resource: Resource<T, undefined>, send: () => Promise<T>) {
+    const before = store.view(resource, kernel, undefined)
+    const result = await send()
+    if (store.view(resource, kernel, undefined) === before) store.put(resource, kernel, undefined, result)
+  }
+  return {
+    wifi: (on: boolean) => write(deviceWifiResource, () => device.wifi.setEnabled(kernel, on)),
+    bluetooth: (on: boolean) => write(deviceBluetoothResource, () => device.bluetooth.setEnabled(kernel, on)),
+    mobile: (on: boolean) => write(deviceMobileResource, () => device.mobile.setDataEnabled(kernel, on)),
+    airplane: (on: boolean) => write(deviceAirplaneResource, () => device.airplane.setEnabled(kernel, on)),
+    notifications: (on: boolean) => write(deviceNotificationsResource, () => device.notifications.setDoNotDisturb(kernel, on)),
+    volume: (percent: number) => write(deviceSoundResource, () => device.sound.setVolume(kernel, "output", percent)),
+    brightness: (percent: number) => write(deviceDisplayResource, () => device.display.setBrightness(kernel, percent)),
+  }
+}

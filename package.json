@@ -1,4 +1,5 @@
 {
+  "license": "AGPL-3.0-only",
   "name": "chariox",
   "private": true,
   "version": "0.1.0",
@@ -39,7 +40,8 @@
   },
   "pnpm": {
     "patchedDependencies": {
-      "@opentui/core@0.1.87": "patches/@opentui__core@0.1.87.patch"
+      "@opentui/core@0.1.87": "patches/@opentui__core@0.1.87.patch",
+      "mermaid@12.2.0": "patches/mermaid-dagre.patch"
     },
     "overrides": {
       "@opentui/core-darwin-x64": "0.1.88",
@@ -47,7 +49,8 @@
       "@opentui/core-linux-x64": "0.1.88",
       "@opentui/core-linux-arm64": "0.1.88",
       "@opentui/core-win32-x64": "0.1.88",
-      "@opentui/core-win32-arm64": "0.1.88"
+      "@opentui/core-win32-arm64": "0.1.88",
+      "mermaid@12.2.0>elkjs": "-"
     }
   }
 }

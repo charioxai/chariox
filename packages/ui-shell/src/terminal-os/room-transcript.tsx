@@ -1,0 +1,692 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// The classic headless renderer supplies markdown, tool-display and diffs.
+// React owns the turns and paging; no classic pane controller or DOM is reused.
+import { memo, startTransition, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { flushSync } from "react-dom"
+import { reportUiError } from "./ui-error.js"
+import { useStore } from "./use-store.js"
+import { type RoomLiveness, noteOnlyPrompt, parseContextCompaction, turnOutcomeExplanation, turnOutcomeFailed, type TurnOutcome, longMessages, mergeTerminalToolCallAndOutputSnapshots, parseToolSnapshotRecord, readNonEmptyString, turnRows, type LongMessage, parseToolDisplay, type RoomAgent, type RoomSession, type RoomTranscript as Transcript, type SessionHistoryOutlineTurn, type SessionHistoryPageEntry, type KernelId } from "@chariox/terminal-domain"
+import { agentMessageDisplay, renderFreeformTranscriptEntry, steeredTag } from "../terminal/freeform-transcript-renderer.js"
+import { projectTerminalHistoryEntry } from "../terminal/history-output-records.js"
+import { entryHistorySequences, mergeTerminalOutputEntry } from "../terminal/output-entry-state.js"
+import type { TerminalOutputEntry } from "../terminal/runtime-state.js"
+import { Markup } from "./markup.js"
+import { Icon } from "./icon.js"
+import { OpenAccountsContext, PaneTurnInfo, TurnClock } from "./pane-turn-info.js"
+import { PaneCode, PaneMarkdown, PaneMentionContext, PaneStreamingContext } from "./pane-content.js"
+import { useMarkdownLibrary } from "./markdown-library-chunk.js"
+import { PaneOpenFileContext } from "./pane-references.js"
+import { PaneTool, toolRow, toolHasContent, toolHasDetails, ToolBody, type BackgroundCall, type ToolTiming } from "./pane-tool.js"
+import { ActivityRow, CallRow, CallRun, PaneOpenRowsContext, PaneWaitContext, WaitLine } from "./pane-activity.js"
+import { observeRunTime, type RunTime } from "./pane-tick.js"
+import { stepTense } from "./step-tense.js"
+import { exitPlanModePlan, PanePlanContext, PlanCard, proposedPlan } from "./pane-plan.js"
+import { recallPrompt } from "./prompt-recall.js"
+import { activityRunLabel, partitionActivity, thoughtMember, type ActivityMember } from "./activity-run.js"
+import { PaneImage } from "./pane-images.js"
+import { HtmlVisual, isVisualShow, shownVisual } from "./pane-visual.js"
+import { completePane, PANE_COMPLETE, PANE_NAVIGATE } from "./use-pane-scroll.js"
+
+/** A newly opened pane's first commit draws this many parts from the end (a turn's prompt counts as one): its newest turn's tail. */
+const FIRST_PARTS = 12
+/** Each later frame draws as many more parts as fit in about this long, measured from the frame before. */
+const CHUNK_MS = 8
+
+export function RoomTranscript({ agentId, transcript, roomNotices, session, mentions, onMention, onContinue, status, statusSinceMs, liveness, hideClock = false, readOnly = false, progressive = false, initialParts = FIRST_PARTS }: { /** The agent's liveness, passed only to the newest turn's clock so settled turns stay memoized. */ readonly liveness?: RoomLiveness | undefined; /** Draw the newest turn's tail first and the rest in later frames (a pane that opens); off for a pane restoring a saved place. */ readonly progressive?: boolean; readonly initialParts?: number | undefined; readonly readOnly?: boolean; readonly statusSinceMs?: number | undefined; /** Suppress the bottom TurnClock while an inline confirmation card sits right below the transcript. */ readonly hideClock?: boolean; readonly onContinue?: () => Promise<void>; /** What the running turn says instead of its step: a Stop in progress, or what a stripe of this agent waits on the person for. */ readonly status?: string; readonly agentId: string; readonly transcript: Transcript; readonly roomNotices?: readonly SessionHistoryPageEntry[] | undefined; readonly session: RoomSession; readonly mentions?: readonly RoomAgent[]; readonly onMention?: (id: string) => void }) {
+  // Stable per agent, so a re-render does not read the same image again.
+  const readImage = useCallback((path: string) => session.readImage(agentId, path), [session, agentId])
+  const readVisual = useCallback((path: string) => session.readVisual(agentId, path), [session, agentId])
+  useEffect(() => { if (transcript.error) reportUiError("transcript", transcript.error) }, [transcript.error])
+  useEffect(() => { for (const [blobId, error] of Object.entries(transcript.blobErrors)) reportUiError(`transcript.blob ${blobId}`, error) }, [transcript.blobErrors])
+  // Every Room update renders the transcript; the context keeps its identity so its many readers are not rendered again with it.
+  // Without a Room to show the Files view in, paths stay plain text.
+  const openInRoom = useContext(PaneOpenFileContext)
+  const latest = useRef({ openInRoom, onMention }); latest.current = { openInRoom, onMention }
+  const locateFile = openInRoom?.locate
+  const context = useMemo(() => ({
+    kernelId: session.kernelId, roomId: session.roomId,
+    agents: mentions ?? [], go: (id: string) => latest.current.onMention?.(id), readImage, readVisual,
+    ...(locateFile ? { openFile: (path: string) => latest.current.openInRoom?.open(agentId, path), locateFile: (path: string) => locateFile(agentId, path) } : {}),
+  }), [session.kernelId, session.roomId, mentions, agentId, locateFile, readImage, readVisual])
+  // B' PROGRESSIVE DRAW: a pane that opens draws `budget` parts from the end, its newest turn's tail, and more each frame, above the
+  // viewport, until the whole transcript is drawn; it never draws less again. Find, keys and copy ask for the whole of it at once.
+  const [budget, setBudget] = useState(initialParts)
+  // Once drawn whole (a pane that restored a place, then settled), it stays whole: nothing drawn is ever taken away.
+  const wasWhole = useRef(false)
+  if (!progressive || budget === Infinity) wasWhole.current = true
+  const whole = wasWhole.current
+  const counts = useRef(new Map<string, number>())
+  const chunk = useRef(initialParts)
+  const renderedAt = useRef(0)
+  const mark = useRef<HTMLSpanElement | null>(null)
+  renderedAt.current = performance.now()
+  // The turns drawn now, newest first; a turn the budget covers whole gets no limit, so its props are those of a whole transcript and a
+  // later chunk does not draw it again (RoomTurn is memoized).
+  const limits = new Map<string, number | undefined>()
+  if (!whole) {
+    let left = budget
+    for (const turn of [...transcript.turns].reverse()) {
+      if (left <= 0) break
+      const parts = counts.current.get(turn.turn_id)
+      limits.set(turn.turn_id, parts !== undefined && left >= parts ? undefined : left)
+      if (parts === undefined) break
+      left -= parts
+    }
+  }
+  // What is drawn stays drawn (review c#754): a turn drawn once keeps rendering when the budget moves to a newer turn (limit 0 draws what it
+  // already showed; RoomTurn keeps its own boundary as output grows).
+  const drawnTurns = useRef(new Set<string>())
+  if (!whole) {
+    for (const turnId of drawnTurns.current) if (!limits.has(turnId)) limits.set(turnId, 0)
+    for (const turnId of limits.keys()) drawnTurns.current.add(turnId)
+  }
+  const onParts = useCallback((turnId: string, parts: number) => { counts.current.set(turnId, parts) }, [])
+  useLayoutEffect(() => {
+    if (whole || transcript.turns.length === 0) return
+    const total = transcript.turns.reduce((sum, turn) => sum + (counts.current.get(turn.turn_id) ?? Infinity), 0)
+    // Everything is drawn: the transcript is whole from now on, without drawing it again for that (a short one is whole in its first commit).
+    if (total <= budget) { wasWhole.current = true; return }
+    chunk.current = Math.max(2, Math.min(64, Math.round(chunk.current * CHUNK_MS / Math.max(performance.now() - renderedAt.current, 0.5))))
+    const view = mark.current?.ownerDocument.defaultView
+    if (!view) return
+    const frame = view.requestAnimationFrame(() => setBudget(drawn => drawn === Infinity ? drawn : drawn + chunk.current))
+    return () => view.cancelAnimationFrame(frame)
+  })
+  useLayoutEffect(() => {
+    if (whole) return
+    const own = mark.current, host = own?.closest<HTMLElement>(".agent-terminal") ?? own?.parentElement
+    if (!host) return
+    const all = (event: Event) => { if ((event as CustomEvent<{ sync?: boolean }>).detail?.sync === false) setBudget(Infinity); else flushSync(() => setBudget(Infinity)) }
+    host.addEventListener(PANE_COMPLETE, all)
+    host.addEventListener("copy", all, true)
+    return () => { host.removeEventListener(PANE_COMPLETE, all); host.removeEventListener("copy", all, true) }
+  }, [whole])
+  const showStart = !transcript.cursor && !transcript.partial
+  const leadingNotices = useMemo(() => {
+    const byIndex = new Map<number, SessionHistoryPageEntry>()
+    for (const notice of roomNotices ?? []) byIndex.set(notice.entry_index, notice)
+    if (showStart) {
+      for (const notice of transcript.notices ?? []) byIndex.set(notice.entry_index, notice)
+    }
+    if (byIndex.size === 0) return []
+    const ordered = [...byIndex.values()].sort((a, b) => a.entry_index - b.entry_index)
+    return historyEntries(ordered, agentId, "room-notices")
+  }, [agentId, roomNotices, showStart, transcript.notices])
+  return <PaneMentionContext.Provider value={context}><PaneOpenRowsContext.Provider value={session}>
+    {transcript.paging ? <div className="ap-skeleton" role="status" aria-label="Loading earlier turns"><i /><b /><b /></div> : showStart ? <p className="ap-start">Start of conversation{transcript.turns.length > 0 ? ` · ${startFormat().format(transcript.turns[0]!.started_at_ms)}` : ""}</p> : null}
+    {leadingNotices.length > 0 ? <div className="ap-notices" data-room-notices>{leadingNotices.map(entry => entry.role === "error" ? <p key={entry.key} data-entry-key={entry.key} className="pane-transcript-progress" role="alert">{entry.text}</p> : <TranscriptEntry key={entry.key} entry={entry} />)}</div> : null}
+    {whole ? null : <span hidden ref={mark} data-transcript-progress />}
+    {transcript.turns.map(turn => {
+      if (!whole && !limits.has(turn.turn_id)) return null
+      const isLatest = transcript.turns.at(-1)?.turn_id === turn.turn_id
+      return <RoomTurn key={turn.turn_id} {...whole ? {} : { limit: limits.get(turn.turn_id), onParts }} latest={isLatest} onContinue={isLatest ? onContinue : undefined} status={isLatest ? status : undefined} statusSinceMs={isLatest ? statusSinceMs : undefined} liveness={isLatest ? liveness : undefined} hideClock={isLatest && hideClock} turn={turn} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly} />
+    })}
+  </PaneOpenRowsContext.Provider></PaneMentionContext.Provider>
+}
+
+// Building a formatter costs far more than using one; the conversation's start is formatted on every render.
+let start: Intl.DateTimeFormat | undefined
+const startFormat = () => start ??= new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
+
+const record = (value: unknown): Record<string, unknown> | undefined => value && typeof value === "object" ? value as Record<string, unknown> : undefined
+
+type Blob = NonNullable<SessionHistoryOutlineTurn["blobs"]>[number]
+type FlowItem = ReturnType<typeof turnContent>["content"][number]
+
+type RoomTurnProps = {
+  /** Parts to draw from the end (the prompt counts as one); all when absent. */
+  readonly limit?: number | undefined
+  readonly onParts?: (turnId: string, parts: number) => void
+  readonly readOnly: boolean
+  readonly statusSinceMs?: number | undefined
+  readonly liveness?: RoomLiveness | undefined
+  readonly hideClock?: boolean
+  readonly latest: boolean
+  readonly onContinue?: () => Promise<void>
+  readonly status?: string
+  readonly turn: SessionHistoryOutlineTurn
+  readonly agentId: string
+  readonly transcript: Transcript
+  readonly session: RoomSession
+  readonly waitingSince?: number
+}
+
+// A transcript gets a new object reference on every streamed chunk or unrelated blob load;
+// a historical turn only depends on its own turn object and its own blobs/blobErrors.
+function roomTurnPropsEqual(previous: RoomTurnProps, next: RoomTurnProps): boolean {
+  if (
+    previous.turn !== next.turn ||
+    previous.latest !== next.latest ||
+    previous.agentId !== next.agentId ||
+    previous.session !== next.session ||
+    previous.onContinue !== next.onContinue ||
+    previous.status !== next.status ||
+    previous.statusSinceMs !== next.statusSinceMs ||
+    previous.liveness !== next.liveness ||
+    previous.hideClock !== next.hideClock ||
+    previous.readOnly !== next.readOnly ||
+    previous.limit !== next.limit ||
+    previous.onParts !== next.onParts ||
+    previous.waitingSince !== next.waitingSince
+  ) return false
+  if (previous.transcript === next.transcript) return true
+  const blobs = next.turn.blobs
+  if (!blobs || blobs.length === 0) return true
+  for (const blob of blobs) {
+    if (previous.transcript.blobs[blob.blob_id] !== next.transcript.blobs[blob.blob_id]) return false
+    if (previous.transcript.blobErrors[blob.blob_id] !== next.transcript.blobErrors[blob.blob_id]) return false
+  }
+  return true
+}
+
+// Memoized: a progressive chunk or streamed token changes only the affected turn.
+const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, session, onContinue, status, statusSinceMs, liveness, hideClock = false, readOnly, limit, onParts }: RoomTurnProps) {
+  const article = useRef<HTMLElement | null>(null)
+  const continuePending = useRef(false)
+  const [continuing, setContinuing] = useState(false)
+  const outcome = turn.lifecycle !== "open" ? turn.outcome : undefined
+  const failed = outcome ? turnOutcomeFailed(outcome) : false
+  useEffect(() => { if (outcome && failed) reportUiError("turn.failed", `${outcome.kind}${outcome.reason ? ` · ${outcome.reason}` : ""}`) }, [turn.turn_id, outcome?.kind, failed])
+  // Every Room update renders every turn; a turn whose rows and loaded blobs are unchanged keeps its projection.
+  const { absorbed, entries, content } = useUnchanged([turn, agentId, ...(turn.blobs ?? []).map(blob => transcript.blobs[blob.blob_id])], () => turnContent(turn, transcript, agentId))
+  const prompt = entries.find(entry => entry.role === "user")
+  const hideSystemPrompt = prompt !== undefined && isHiddenKernelWakePrompt(turn, prompt.sourceText ?? prompt.text)
+  // Until the kernel opens the next turn, the outline can list that turn's prompt after this reply; the reply is still the answer.
+  const candidate = content.filter(item => item.kind !== "rest" && !(item.kind === "blob" && item.blob.kind === "user_prompt") && !(item.kind === "entry" && item.entry.role === "user")).at(-1)
+  const finalKey = candidate?.kind === "entry" && (candidate.entry.role === "assistant" || candidate.entry.role === "error") ? candidate.entry.key : undefined
+  // In a settled turn that prompt is the next turn's, not a step of this one; a prompt steered in before the answer stays where it was sent.
+  const answerAt = candidate ? content.indexOf(candidate) : -1
+  // In plan mode the agent's latest settled answer is the plan it proposes.
+  const proposing = useContext(PanePlanContext)?.planning === true && latest && turn.lifecycle === "completed"
+  const nextPrompt = (item: typeof content[number], index: number) => turn.lifecycle !== "open" && answerAt >= 0 && index > answerAt && (item.kind === "blob" && item.blob.kind === "user_prompt" || item.kind === "entry" && item.entry.role === "user")
+  const hiddenWakeRest = (item: typeof content[number]) => hideSystemPrompt && (item.kind === "rest" && item.message.sequence === prompt?.sequence || item.kind === "blob" && item.blob.kind === "user_prompt" && item.blob.sequence_start === prompt?.sequence)
+  const flow = content.filter((item, index) => !nextPrompt(item, index) && !hiddenWakeRest(item) && (item.kind !== "entry" || item.entry.key !== prompt?.key && !(outcome?.reason && item.entry.role === "error" && item.entry.key === finalKey)))
+  // A settled turn runs nothing: a call it left running was stopped with it, except one the agent left running in the background
+  // and a job, whose row the kernel ends when the job ends.
+  const ended = (source: ActivitySource | null) => source && turn.lifecycle !== "open" && source.member.status === "running" && source.background === undefined && source.job === undefined ? { ...source, member: { ...source.member, status: "stopped" as const } } : source
+  // Paint the newest output first. Add older rows across frames while retaining their keys from the complete turn.
+  const rowsPerFrame = 32
+  const [visibleRows, showVisibleRows] = useState(4)
+  const largeReadOnlyTurn = readOnly && flow.length > rowsPerFrame
+  useEffect(() => {
+    const view = article.current?.ownerDocument.defaultView
+    if (!largeReadOnlyTurn || !view || visibleRows >= flow.length) return
+    const frame = view.requestAnimationFrame(() => startTransition(() => showVisibleRows(visibleRows + rowsPerFrame)))
+    return () => view.cancelAnimationFrame(frame)
+  }, [largeReadOnlyTurn, visibleRows, flow.length])
+  const firstVisible = largeReadOnlyTurn ? Math.max(0, flow.length - visibleRows) : 0
+  const parts = partitionActivity(flow.slice(firstVisible).map((item, index) => ({ item, index: firstVisible + index, source: ended(activitySource(item, transcript, agentId, turn.turn_id)) })), ({ source }) => source !== null)
+  const partIndex = (part: (typeof parts)[number]) => part.kind === "single" ? part.item.index : part.items[0]!.index
+  // What the running turn does now: its running call, its reply being written, or the work between them.
+  const running = turn.lifecycle === "open" ? parts.flatMap(part => part.kind === "run" ? part.items.map(({ source }) => source!) : []).filter(source => source.member.status === "running") : []
+  const runningCall = running.at(-1)
+  const compacting = running.some(source => source.compactionStartedAt !== undefined)
+  const lastPart = parts.at(-1)
+  onParts?.(turn.turn_id, parts.length + 1)
+  // The first unit drawn (0 is the prompt, i is parts[i - 1]). While the transcript draws progressively it never moves down: output that
+  // arrives mid-draw adds parts below without taking any drawn part away (review c#754).
+  const shownFrom = useRef<number | null>(null)
+  let from = limit === undefined ? 0 : Math.max(0, parts.length + 1 - limit)
+  if (shownFrom.current !== null) from = Math.min(from, shownFrom.current)
+  shownFrom.current = from
+  const head = from === 0
+  const drawnParts = head ? parts : parts.slice(from - 1)
+  // The work shows the running call's own row, so the clock does not name it again.
+  const step = status ?? (!runningCall && lastPart?.kind === "single" && lastPart.item.item.kind === "entry" && lastPart.item.item.entry.key === finalKey ? "Writing" : "Working")
+  const scrollPaneTo = (pane: HTMLElement, top: number) => {
+    const view = pane.ownerDocument.defaultView
+    pane.dispatchEvent(new view!.CustomEvent(PANE_NAVIGATE, { detail: top }))
+    pane.scrollTo?.({ top, behavior: view?.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" })
+  }
+  const navigate = (direction: number) => {
+    completePane(article.current)
+    const pane = article.current?.closest<HTMLElement>(".agent-terminal")
+    const prompts = [...(pane?.querySelectorAll<HTMLElement>("[data-turn-prompt]") ?? [])]
+    const index = prompts.findIndex(item => item.closest("[data-turn-id]") === article.current)
+    const target = prompts[index + direction]
+    if (target && pane) {
+      scrollPaneTo(pane, pane.scrollTop + target.getBoundingClientRect().top - pane.getBoundingClientRect().top)
+      target.focus({ preventScroll: true })
+    }
+  }
+  return <article ref={article} className={`terminal-os-turn ap-turn${latest ? " latest" : ""}${turn.lifecycle === "open" ? " live" : ""}`} data-turn-id={turn.turn_id} data-turn-outcome={outcome?.kind} aria-busy={turn.lifecycle === "open"} onKeyDown={event => { if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) { event.preventDefault(); event.stopPropagation(); navigate(event.key === "ArrowUp" ? -1 : 1) } }}>
+    {head && prompt && !hideSystemPrompt ? <UserPrompt turnStart system={turn.system_prompt === true} entry={{ ...prompt, attachments: prompt.attachments?.filter(attachment => attachment.kind !== "image") }} /> : null}
+    {/* The person's pictures sit under their own prompt, each in its final box from the first frame: loading, then the picture. */}
+    {head && !hideSystemPrompt && prompt?.attachments?.some(attachment => attachment.kind === "image") ? <div className="ap-prompt-images">{prompt.attachments.filter(attachment => attachment.kind === "image").map(attachment => <PaneImage key={attachment.id} src={attachment.previewUrl ?? undefined} caption={attachment.filename} showCaption={false} />)}</div> : null}
+    {head && !hideSystemPrompt ? <PaneTurnInfo turn={turn} onEdit={prompt && turn.system_prompt !== true && turn.lifecycle !== "open" ? () => recallPrompt({ kernelId: session.kernelId, sessionId: session.roomId, agentId }, prompt.text, prompt.attachments?.filter(attachment => attachment.kind === "image") ?? []) : undefined} /> : null}
+    <PaneStreamingContext.Provider value={turn.lifecycle === "open"}>{drawnParts.map(part => {
+      const first = partIndex(part)
+      const final = part.kind === "single" && part.item.item.kind === "entry" && part.item.item.entry.key === finalKey
+      // The open turn's latest work is still going between its calls: its mark stays the spinner until something follows it.
+      const working = turn.lifecycle === "open" && !compacting && part === parts.at(-1)
+      let body: ReactNode
+      if (part.kind === "single") {
+        const { item } = part.item
+        body = final && proposing && item.kind === "entry" && item.entry.role === "assistant" && !proposedPlan(item.entry.sourceText ?? item.entry.text) ? <div data-entry-key={item.entry.key} className="pane-transcript-reply"><PlanCard plan={(item.entry.sourceText ?? item.entry.text).trim()} /></div> : item.kind === "entry" ? <TranscriptEntry entry={item.entry} /> : item.kind === "rest" ? <RestOfMessage message={item.message} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly} /> : <HistoryBlob blob={item.blob} turnId={turn.turn_id} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly} />
+      } else {
+        // The open turn's last call keeps its spinner between calls. Consecutive calls and thoughts fold under one line that says what
+        // they did; a plan or a picture is never folded and splits them.
+        const sources = part.items.map(({ item, index, source }) => ({ item, at: index, source: source! }))
+        const segments = partitionActivity(sources, ({ source }) => source.folds === true)
+        body = <div className="ap-steps">{segments.map(segment => segment.kind === "single"
+          ? <ActivityItem key={segment.item.at} id={`${agentId}:${turn.turn_id}:${segment.item.at}`} item={segment.item.item} source={segment.item.source} working={working && segment === segments.at(-1)} agentId={agentId} session={session} transcript={transcript} />
+          : <ToolRun key={segment.items[0]!.at} id={`${agentId}:${turn.turn_id}:${segment.items[0]!.at}`} calls={segment.items} working={working && segment === segments.at(-1)} agentId={agentId} session={session} transcript={transcript} />)}</div>
+      }
+      // Keyed by place: a live entry that the history later stores as a blob stays the same element.
+      return <div key={first} className={`ap-entry${final ? " ap-final" : " ap-work"}`}>
+        <div>{body}</div>
+      </div>
+    })}</PaneStreamingContext.Provider>
+    {/* A running line shows its own time; the turn's clock stands in only while no line runs, or to say what it waits on. */}
+    {turn.lifecycle === "open" && !compacting && !hideClock && (status !== undefined || !lastPart || lastPart.kind === "single" && lastPart.item.source === null) ? <TurnClock turn={turn} step={step} sinceMs={status !== undefined ? statusSinceMs : undefined} liveness={liveness} /> : null}
+    {outcome && failed ? <TurnFailure outcome={outcome} kernelId={session.kernelId} /> : null}
+    {outcome && failed && outcome.retryable && onContinue ? <button type="button" className="ap-btn" disabled={continuing} onClick={() => { if (continuePending.current) return; continuePending.current = true; setContinuing(true); void onContinue().catch(error => reportUiError("turn.continue", error)).finally(() => { continuePending.current = false; setContinuing(false) }) }}>Continue</button> : null}
+  </article>
+}, roomTurnPropsEqual)
+
+/** A failed turn ends with why, in plain words; the pane never leaves only "failed after 2s". */
+function TurnFailure({ outcome, kernelId }: { readonly outcome: TurnOutcome; readonly kernelId: KernelId }) {
+  const { headline, reason } = turnOutcomeExplanation(outcome)
+  const openAccounts = useContext(OpenAccountsContext)
+  return <div className="ap-error-final" role="alert"><p>{headline}</p>{reason ? <p className="ap-why">{reason}</p> : null}
+    {outcome.kind === "sign_in_required" && openAccounts ? <div className="ap-actions"><button type="button" className="ap-btn primary" onClick={() => openAccounts(kernelId)}>Sign in</button></div> : null}
+  </div>
+}
+
+/** `folds`: a tool call whose result can wait behind its title (not a plan, not a picture). */
+/** `words`: the step in the agent's own words (a call's description, a thought's heading), which its group's line is made of. */
+type ActivitySource = { readonly member: ActivityMember; readonly title: string; readonly summary: string; readonly hint?: string | undefined; readonly toolText?: string; readonly thought?: string; readonly thoughtBody?: string; readonly visual?: { readonly path: string; readonly wide: boolean }; readonly pictured?: boolean; readonly housekeeping?: true; readonly folds?: boolean; readonly timing?: ToolTiming; readonly background?: BackgroundCall; readonly words?: string; readonly job?: true; readonly compactionStartedAt?: number }
+
+// A preview describes the same work until its blob arrives, across pane mounts and partial blob reads.
+const blobActivityPreviews = new WeakMap<Blob, ActivitySource>()
+const activityBlob = (blob: Blob) => blob.kind === "provider_tool" || blob.kind === "provider_reasoning"
+
+/** The tool call or thought an item stands for, or null when the item is neither. A loaded blob shows its output; until then its preview names the call. */
+function activitySource(item: FlowItem, transcript: Transcript, agentId: string, turnId: string): ActivitySource | null {
+  if (item.kind === "entry") {
+    if (item.entry.role === "tool") return toolSource(item.entry.sourceText ?? item.entry.text)
+    if (item.entry.role === "reasoning") return thoughtSource(item.entry.sourceText ?? item.entry.text)
+    if (item.entry.role === "compaction") {
+      const compaction = parseContextCompaction(item.entry.sourceText ?? item.entry.text)
+      if (compaction.state === "running") return {
+        member: { kind: "compaction", files: 0, status: "running" },
+        title: "Compacting context…",
+        summary: "Compaction",
+        compactionStartedAt: compaction.started_at_ms,
+      }
+    }
+    return null
+  }
+  if (item.kind !== "blob" || !activityBlob(item.blob)) return null
+  const loaded = transcript.blobs[item.blob.blob_id]
+  if (!loaded) {
+    const prior = blobActivityPreviews.get(item.blob)
+    if (prior) return prior
+    const preview = item.blob.preview ?? ""
+    const source = item.blob.kind === "provider_tool" ? toolSource(preview) : thoughtSource(preview)
+    blobActivityPreviews.set(item.blob, source)
+    return source
+  }
+  const loadedEntries = historyEntries(loaded.entries ?? [], agentId, turnId)
+  if (item.blob.kind === "provider_tool") {
+    const latest = joinCallRecords(loadedEntries.filter(entry => entry.role === "tool")).at(-1)
+    return toolSource(latest ? latest.sourceText ?? latest.text : item.blob.preview ?? "")
+  }
+  return thoughtSource(loadedEntries.filter(entry => entry.role === "reasoning").map(entry => entry.sourceText ?? entry.text).join("") || item.blob.preview || "")
+}
+
+function toolSource(text: string): ActivitySource {
+  const row = toolRow(text)
+  // The page a show call kept is drawn where the call was made, above the reply, and splits the calls around it like a picture.
+  // The call is known by its tool name, so a stored one whose outline preview has no output yet is not folded and loads on its own.
+  const visual = shownVisual(text)
+  const folds = exitPlanModePlan(text) === null && !row.pictured && !isVisualShow(text)
+  return { member: row.member, title: row.title, summary: row.summary, hint: row.hint, toolText: text, folds, ...row.pictured ? { pictured: true } : {}, ...row.housekeeping ? { housekeeping: true as const } : {}, ...visual ? { visual } : {}, ...row.timing ? { timing: row.timing } : {}, ...row.background ? { background: row.background } : {}, ...row.job ? { job: true } : {}, ...row.words ? { words: row.words } : {} }
+}
+
+// A thought folds with the calls around it. Only a Markdown heading ("## Checking the docs", or the model's bold line "**Checking the docs**")
+// titles its row; what is written under it is the thought's content, and a thought that is only its heading has nothing to open to.
+// Prose has no title: all of it is the content, behind the chevron.
+const HEADING_LINE = /^(?:#{1,6}\s+(.+?)|(\*\*|__)((?:(?!\2).)+)\2)\s*$/
+function thoughtSource(text: string): ActivitySource {
+  const lines = text.split("\n")
+  const at = lines.findIndex(line => line.trim() !== "")
+  const match = at < 0 ? null : lines[at]!.trim().match(HEADING_LINE)
+  const heading = match ? (match[1] ?? match[3]!).trim() : ""
+  const thoughtBody = at < 0 ? "" : (match ? lines.slice(at + 1) : lines.slice(at)).join("\n").trim()
+  return { member: thoughtMember("done"), title: heading, summary: "Thought", hint: heading, thought: text, thoughtBody, folds: true, ...heading ? { words: heading } : {} }
+}
+
+type Call = { readonly item: FlowItem; readonly at: number; readonly source: ActivitySource }
+
+/** Consecutive tool calls: one call is its own title row; several are one row that says what they did and opens to their titles. */
+function ToolRun({ id, calls, working, agentId, session, transcript }: { readonly id: string; readonly calls: readonly Call[]; readonly working: boolean; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript }) {
+  const members = calls.map(({ source }) => source.member)
+  const running = [...calls].reverse().find(({ source }) => source.member.status === "running")
+  const status = running || working ? "running" : members.some(member => member.status === "failed") ? "failed" : "done"
+  // Every call's run time is noted here, where the run is drawn whether or not it is open.
+  const times = calls.map(({ at, source }) => observeRunTime(session, `${id}:${at}`, source.member.status === "running", source.timing))
+  // The active line still names the last step between calls, but only a running step has a live clock.
+  const now = running ?? (working ? calls.at(-1) : undefined)
+  const since = running && times[calls.indexOf(running)]?.since
+  const grouped = calls.length > 1 || calls.some(({ source }) => source.housekeeping === true)
+  return <CallRun id={`${id}:run`} label={grouped ? runLine(calls, now) : null} status={status} since={since} calls={calls.map(({ at }) => `${id}:${at}`)}>
+    {calls.map(({ item, at, source }, index) => <ToolCall key={at} id={`${id}:${at}`} item={item} source={source} time={times[index]!} working={working && index === calls.length - 1} agentId={agentId} session={session} transcript={transcript} />)}
+  </CallRun>
+}
+
+// A group's line in its steps' own words: the running step's, present tense ("Checking the waiters"); once all are done the first
+// step's, past tense ("Checked the waiters and 3 more"). Steps with no words of their own are counted ("Ran 3 commands").
+function runLine(calls: readonly Call[], now: Call | undefined): string {
+  if (now) return stepTense(now.source.words ?? (now.source.thought !== undefined ? "Thinking" : now.source.housekeeping ? "Working" : now.source.summary), "present")
+  const lead = calls.length > 1 ? calls.find(({ source }) => source.words && !source.housekeeping) : undefined
+  return lead ? `${stepTense(lead.source.words!, "past")} and ${calls.length - 1} more` : activityRunLabel(calls.map(({ source }) => source.member))
+}
+
+// The open turn's latest call keeps running between calls.
+const callStatus = (source: ActivitySource, working: boolean) => working && source.member.status === "done" ? "running" : source.member.status
+
+/** A wait in the transcript. One the person stopped (or a timer of it) ends at once (UI-OPTIMISTIC-01); the session brings it back on a refusal. */
+function StoppableWait({ title, hint, status, background, session }: { readonly title: string; readonly hint: ActivitySource["hint"]; readonly status: ReturnType<typeof callStatus>; readonly background: NonNullable<ActivitySource["background"]>; readonly session: RoomSession }) {
+  const { waitEvents = [], goalTaskIds } = useContext(PaneWaitContext)
+  const stops = useStore(session.stops)
+  const wait = background.wait
+  if (!wait || (background.taskId !== undefined && background.startedAt !== undefined && stops.waits.includes(`${background.taskId}@${background.startedAt}`))) return <ActivityRow title={title} hint={hint} status={status} />
+  const goalOwned = background.taskId !== undefined && goalTaskIds?.includes(background.taskId) === true
+  const stop = background.taskId !== undefined && background.startedAt !== undefined ? () => { void session.cancelWait(background.taskId!, background.startedAt!).then(result => { if (!result.done) reportUiError("wait-row", new Error(result.reason)) }) } : undefined
+  return <WaitLine title={title} hint={hint} status={status} goalOwned={goalOwned} events={waitEvents.filter(event => event.taskId === background.taskId && !(event.cancelWakeId !== undefined && stops.wakes.includes(event.cancelWakeId)))} {...stop ? { onRemoveAll: stop } : {}} onRemoveEvent={event => { void session.cancelWake(event.cancelWakeId!).then(result => { if (!result.done) reportUiError("wait-row", new Error(result.reason)) }) }} />
+}
+
+function ToolCall({ id, item, source, time, working, agentId, session, transcript }: { readonly id: string; readonly item: FlowItem; readonly source: ActivitySource; readonly time: RunTime; readonly working: boolean; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript }) {
+  const blob = item.kind === "blob" ? item.blob : undefined
+  const loaded = blob ? transcript.blobs[blob.blob_id] : undefined
+  const load = blob && !loaded ? () => { void session.loadBlob(agentId, blob.blob_id) } : undefined
+  const status = callStatus(source, working)
+  // A thought still being written reads "Thinking …", and "Thought …" once the model has moved on.
+  const finished = source.background?.finishedAt !== undefined && !source.background.wait
+  const title = source.thought !== undefined ? `${status === "running" ? "Thinking" : "Thought"}${source.title ? ` ${source.title}` : ""}` : finished ? `Background command completed ${source.title}` : source.title
+  // A loaded thought with nothing under its heading is that title alone: no chevron, nothing that opens to the same words.
+  if (source.thought !== undefined && source.thoughtBody === "" && (!blob || loaded)) return <ActivityRow title={title} hint={source.hint} status={status} />
+  // A loaded call that holds nothing to show is its title alone: no chevron that opens to nothing.
+  if (source.thought === undefined && source.toolText !== undefined && (!blob || loaded) && !toolHasContent(source.toolText)) return <ActivityRow title={title} hint={source.hint} status={status} />
+  if (source.background?.wait) return <StoppableWait title={title} hint={source.hint} status={status} background={source.background} session={session} />
+  return <CallRow id={id} title={title} note={source.background && !finished ? "View live output" : undefined} hint={source.hint} status={status} time={time} onOpen={load}>
+    {blob && !loaded ? <BlobPending blob={blob} transcript={transcript} agentId={agentId} session={session} /> : source.thought !== undefined ? <PaneMarkdown text={source.thoughtBody ?? source.thought} /> : <ToolBody text={source.toolText ?? ""} />}
+  </CallRow>
+}
+
+function ActivityItem({ id, item, source, working, agentId, session, transcript }: { readonly id: string; readonly item: FlowItem; readonly source: ActivitySource; readonly working: boolean; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript }) {
+  const blob = item.kind === "blob" ? item.blob : undefined
+  const loaded = blob ? transcript.blobs[blob.blob_id] : undefined
+  const load = blob && !loaded ? () => { void session.loadBlob(agentId, blob.blob_id) } : undefined
+  const plan = source.toolText === undefined ? null : exitPlanModePlan(source.toolText)
+  // A show call whose record is not loaded yet is loaded without a click: its result names the page to draw.
+  const pending = load !== undefined && source.toolText !== undefined && isVisualShow(source.toolText)
+  useEffect(() => { if (pending) load() }, [pending])
+  if (item.kind === "entry" && source.compactionStartedAt !== undefined) {
+    const key = item.entry.key
+    const running = source.member.status === "running"
+    const time = observeRunTime(session, key, running, { startedAt: source.compactionStartedAt })
+    return <div data-entry-key={key}>{running
+      ? <CallRow id={key} title={source.title} status="running" time={time}><p className="ap-compaction-summary">Claude is summarising the conversation to free context.</p></CallRow>
+      : <ActivityRow title="Context compaction stopped" status="stopped" />}
+    </div>
+  }
+  if (plan) return <PlanCard plan={plan} />
+  if (source.visual) return <div className="ap-visual-call"><HtmlVisual path={source.visual.path} caption="Page" wide={source.visual.wide} /></div>
+  const status = working && source.member.status === "done" ? "running" : source.member.status
+  // A pictured call always renders its image in place while keeping raw Input/Output details folded until expanded.
+  if (source.pictured && source.toolText !== undefined) {
+    if (blob && !loaded) {
+      return <ActivityRow title={source.title} hint={source.hint} status={status} onShow={load}>
+        <BlobPending blob={blob} transcript={transcript} agentId={agentId} session={session} />
+      </ActivityRow>
+    }
+    const images = <ToolBody text={source.toolText} part="images" />
+    if (toolHasDetails(source.toolText)) {
+      return <CallRow id={id} title={source.title} hint={source.hint} status={status} always={images}>
+        <ToolBody text={source.toolText} part="details" />
+      </CallRow>
+    }
+    return <ActivityRow title={source.title} hint={source.hint} status={status}>{images}</ActivityRow>
+  }
+  return <ActivityRow title={source.title} hint={source.hint} status={status} onShow={load}>
+    {blob && !loaded ? <BlobPending blob={blob} transcript={transcript} agentId={agentId} session={session} /> : source.toolText !== undefined ? <ToolBody text={source.toolText} /> : <PaneMarkdown text={source.thought ?? ""} />}
+  </ActivityRow>
+}
+
+function BlobPending({ blob, transcript, agentId, session }: { readonly blob: Blob; readonly transcript: Transcript; readonly agentId: string; readonly session: RoomSession }) {
+  // The row is open while this is drawn. A failed read is asked again quietly, a little later each time; the attempt count re-arms the timer when the same blob fails again.
+  const failed = transcript.blobErrors[blob.blob_id] !== undefined
+  const [attempt, setAttempt] = useState(0)
+  useEffect(() => {
+    if (!failed) return
+    const timer = setTimeout(() => { void session.loadBlob(agentId, blob.blob_id); setAttempt(count => count + 1) }, Math.min(2000 * 2 ** attempt, 30000))
+    return () => clearTimeout(timer)
+  }, [session, agentId, blob.blob_id, failed, attempt])
+  return <p role="status">Loading output…</p>
+}
+
+/** Read-only stripes fetch the contents of stored rows as they approach the person’s viewport. */
+function useVisibleOutput(readOnly: boolean) {
+  const row = useRef<HTMLElement>(null)
+  const [visible, setVisible] = useState(false)
+  useEffect(() => {
+    if (!readOnly || visible) return
+    const element = row.current
+    const view = element?.ownerDocument.defaultView
+    if (!element || !view || typeof view.IntersectionObserver !== "function") { setVisible(true); return }
+    const observer = new view.IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) setVisible(true)
+    }, { root: element.closest(".agent-terminal"), rootMargin: "240px 0px" })
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [readOnly, visible])
+  return { row, visible: !readOnly || visible }
+}
+
+function RestOfMessage({ message, agentId, transcript, session, readOnly }: { readonly message: LongMessage; readonly agentId: string; readonly transcript: Transcript; readonly session: RoomSession; readonly readOnly: boolean }) {
+  const { row, visible } = useVisibleOutput(readOnly)
+  const missing = message.blobs.filter(blob => !transcript.blobs[blob.blob_id])
+  const key = missing.map(blob => blob.blob_id).join()
+  useEffect(() => { if (visible) for (const blob of missing) void session.loadBlob(agentId, blob.blob_id) }, [session, agentId, key, visible])
+  const failed = missing.filter(blob => transcript.blobErrors[blob.blob_id])
+  // A failed load is asked again quietly, every few seconds until the rest arrives; the attempt count re-arms the timer when the same blobs fail again.
+  const [attempt, setAttempt] = useState(0)
+  useEffect(() => {
+    if (!visible || failed.length === 0) return
+    const timer = setTimeout(() => { for (const blob of failed) void session.loadBlob(agentId, blob.blob_id); setAttempt(count => count + 1) }, 5000)
+    return () => clearTimeout(timer)
+  }, [session, agentId, failed.map(blob => blob.blob_id).join(), attempt, visible])
+  return readOnly ? <span ref={row} aria-hidden="true" /> : null
+}
+
+function HistoryBlob({ blob, turnId, agentId, transcript, session, readOnly }: { readonly blob: NonNullable<SessionHistoryOutlineTurn["blobs"]>[number]; readonly turnId: string; readonly agentId: string; readonly transcript: Transcript; readonly session: RoomSession; readonly readOnly: boolean }) {
+  const { row, visible } = useVisibleOutput(readOnly)
+  const loaded = transcript.blobs[blob.blob_id]
+  useEffect(() => { if (!loaded && visible) void session.loadBlob(agentId, blob.blob_id) }, [session, agentId, blob.blob_id, Boolean(loaded), visible])
+  return <section ref={row} className="terminal-os-history-blob" data-blob-id={blob.blob_id}>
+    {loaded ? historyEntries(loaded.entries ?? [], agentId, turnId).map(entry => <TranscriptEntry key={entry.key} entry={entry} />) : <div className="ap-skeleton" role="status" aria-label="Loading output"><b /><b /></div>}
+  </section>
+}
+
+const INLINE_KERNEL_WAKE = /^Inbox:\s+\d+\s+new\s+events?;\s+lines starting with > are quoted from (?:it|them)\./
+const KERNEL_POINTER_WAKE = /^Inbox:\s+at least \d+\s+new\s+events?\s*\(([^)]+)\)\.\s*Read\s+(?:it|them)\s+with\s+chariox\.events\.inbox\b/
+const PEER_MESSAGE_EVENT = /^Event\s+\d+\s+\(message\b/m
+const NON_MESSAGE_EVENT = /^Event\s+\d+\s+\((?!message\b)[^)]+\)/m
+
+/**
+ * Internal kernel event wakes (e.g. popup/interaction resolution JSON or chariox.events.inbox pointers)
+ * resume the agent after a wait; never display them as a user bubble with raw JSON or "sent at".
+ * Person-sent prompts, scheduled/workflow prompts, and peer agent messages stay visible.
+ */
+function isHiddenKernelWakePrompt(turn: SessionHistoryOutlineTurn, rawText: string): boolean {
+  const isEventWake = turn.prompt_id?.startsWith("agent-event-") === true
+  if (turn.system_prompt !== true && !isEventWake) return false
+  const text = rawText.trim()
+  if (!text) return false
+  if (INLINE_KERNEL_WAKE.test(text)) {
+    return !PEER_MESSAGE_EVENT.test(text) && (NON_MESSAGE_EVENT.test(text) || /^>\s*\{/m.test(text))
+  }
+  const pointer = text.match(KERNEL_POINTER_WAKE)
+  if (pointer) return !/\bmessages?\b/i.test(pointer[1] ?? "")
+  return isEventWake && text.startsWith("{") && text.endsWith("}")
+}
+
+/** A person's prompt, the same bubble wherever it sits: a turn's first prompt, or one sent into the running turn, which only adds the "Steered" tag. */
+function UserPrompt({ entry, system = false, turnStart = false }: { readonly entry: TerminalOutputEntry; readonly system?: boolean; readonly turnStart?: boolean }) {
+  const [expanded, setExpanded] = useState(false)
+  const library = useMarkdownLibrary()
+  const steered = !turnStart && entry.promptRole === "steering"
+  const note = (entry.sourceText ?? entry.text).trim() === noteOnlyPrompt && entry.attachments?.some(attachment => attachment.kind === "note")
+  const shown = note ? { ...entry, text: "", sourceText: "" } : entry
+  const plain = !system && !entry.attachments?.length && promptHasCode(entry.text)
+  const html = plain ? "" : renderFreeformTranscriptEntry(shown, { renderTranscriptHtml: typeof library === "string" ? markdownSourceHtml(library) : library.renderTranscriptHtml, expandedEntryKeys: expanded ? new Set([entry.key]) : new Set(), ...system ? { systemPrompt: true } : {}, ...steered ? { steered: true } : {} })
+  return <div className="pane-transcript-prompt" data-seq={entryHistorySequences(entry)} {...turnStart ? { "data-turn-prompt": true, tabIndex: -1 } : {}}>
+    {plain
+      ? <div data-entry-key={entry.key}><section className="freeform-message freeform-user-prompt">{entry.promptAuthor ? <header className="freeform-agent-message-header">Prompt from <strong>{entry.promptAuthor}</strong></header> : steered ? <header className="freeform-agent-message-header">{steeredTag}</header> : null}<PromptWithCode text={entry.text.trim()} /></section></div>
+      : <Markup html={html} data-entry-key={entry.key} onClick={event => { if ((event.target as Element).closest("[data-freeform-blob-toggle]")) setExpanded(value => !value) }} />}
+  </div>
+}
+
+
+const TranscriptEntry = memo(function TranscriptEntry({ entry, system = false }: { readonly entry: TerminalOutputEntry; readonly system?: boolean }) {
+  const [expanded, setExpanded] = useState(false)
+  const library = useMarkdownLibrary()
+  if (entry.role === "user") return <UserPrompt entry={entry} system={system} />
+  if (entry.role === "assistant") {
+    const text = entry.sourceText ?? entry.text, proposed = proposedPlan(text)
+    // A plan the reply proposes is a card with what to do with it; the words around it read as the reply.
+    return <div data-entry-key={entry.key} data-seq={entryHistorySequences(entry)} className="pane-transcript-reply">{proposed ? <>{proposed.before ? <PaneMarkdown text={proposed.before} /> : null}<PlanCard plan={proposed.plan} live={!proposed.closed} />{proposed.after ? <PaneMarkdown text={proposed.after} /> : null}</> : <PaneMarkdown text={text} />}</div>
+  }
+  if (entry.role === "tool") return <div data-entry-key={entry.key}><PaneTool text={entry.sourceText ?? entry.text} /></div>
+  if (entry.role === "error") return null
+  if (entry.role === "reasoning") return <div data-entry-key={entry.key} className="ap-thought"><PaneMarkdown text={entry.sourceText ?? entry.text} /></div>
+  if (entry.role === "compaction") return <CompactionRow entry={entry} />
+  const html = renderFreeformTranscriptEntry(entry, { renderTranscriptHtml: typeof library === "string" ? markdownSourceHtml(library) : library.renderTranscriptHtml, expandedEntryKeys: expanded ? new Set([entry.key]) : new Set(), ...system ? { systemPrompt: true } : {} })
+  return <Markup html={html} data-entry-key={entry.key} onClick={event => {
+    const target = event.target as Element
+    if (target.closest("[data-freeform-blob-toggle]")) setExpanded(value => !value)
+  }} />
+})
+
+// The text as paragraphs while the markdown library loads; a cached view of the pane stays over it until then (PaneMarkdown).
+const markdownSourceHtml = (state: "loading" | "failed") => (text: string) => `<div class="ap-md"${state === "loading" ? " data-markdown-pending" : ""}>${text.split(/\n{2,}/).map(paragraph => `<p>${escapeHtml(paragraph)}</p>`).join("")}</div>`
+const escapeHtml = (value: string) => value.replace(/[&<>"']/g, character => `&#${character.charCodeAt(0)};`)
+
+const clockFormat = () => clock ??= new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
+let clock: Intl.DateTimeFormat | undefined
+
+/**
+ * Claude summarising the conversation to free context. Running it is a live call row, so the agent never looks stuck;
+ * done it is one collapsed row, never a person's message, and opening it reads the summary; failed it says why.
+ */
+function CompactionRow({ entry }: { readonly entry: TerminalOutputEntry }) {
+  const compaction = parseContextCompaction(entry.sourceText ?? entry.text)
+  if (compaction.state === "running") return <div data-entry-key={entry.key}><ActivityRow title="Context compaction stopped" status="stopped" /></div>
+  if (compaction.state === "failed") {
+    return <div data-entry-key={entry.key}><ActivityRow title="Context compaction failed" status="failed"><p className="ap-compaction-summary">{compaction.reason || "Claude gave no reason."}</p></ActivityRow></div>
+  }
+  const summary = compaction.summary.trim()
+  return <details data-entry-key={entry.key} className="ap-compaction">
+    <summary>Context compacted{entry.createdAtMs ? <time dateTime={new Date(entry.createdAtMs).toISOString()}> · {clockFormat().format(entry.createdAtMs)}</time> : null}</summary>
+    {summary ? <pre className="ap-compaction-summary">{summary}</pre> : <p className="ap-compaction-summary missing">Summary unavailable</p>}
+  </details>
+}
+
+const PROMPT_CODE = /```|`[^`\n]+`/
+/** Whether a person's prompt is drawn with its code as code; the pending prompt asks the same, so the hand-off changes nothing. */
+export const promptHasCode = (text: string) => PROMPT_CODE.test(text) && !agentMessageDisplay(text)
+const PROMPT_FENCE = /^```([^\n`]*)\n([\s\S]*?)\n?```[ \t]*$/gm
+
+/** The person's prompt with its code as code: a fenced block as the replies draw it, `inline` spans in code type; the rest as typed. */
+export function PromptWithCode({ text }: { readonly text: string }) {
+  const parts: ReactNode[] = []
+  const words = (value: string, key: number) => value.trim() ? <p key={key}>{value.replace(/^\n+|\n+$/g, "").split(/(`[^`\n]+`)/).map((part, index) => /^`[^`\n]+`$/.test(part) ? <code key={index} className="inline">{part.slice(1, -1)}</code> : part)}</p> : null
+  let from = 0
+  for (const match of text.matchAll(PROMPT_FENCE)) {
+    parts.push(words(text.slice(from, match.index), from))
+    const [language = "", ...name] = match[1]!.trim().split(/\s+/)
+    parts.push(<PaneCode key={`code-${match.index}`} text={match[2]!} language={language} filename={name.join(" ")} highlight />)
+    from = match.index! + match[0].length
+  }
+  parts.push(words(text.slice(from), from))
+  return <>{parts}</>
+}
+
+/** A turn's entries in kernel order, with long messages joined from their blobs and the blobs they leave. */
+function turnContent(turn: SessionHistoryOutlineTurn, transcript: Transcript, agentId: string) {
+  const messages = longMessages(turn, transcript)
+  const absorbed = new Set(messages.flatMap(message => message.blobs))
+  // A message replaces its truncated row only once all of its blobs are here; a part of it would show less than the row does.
+  const complete = messages.filter(message => message.complete)
+  const replaced = new Set(complete.map(message => message.sequence))
+  const rows = turnRows(turn).filter(row => !replaced.has(record(row)?.entry_index as number))
+  // What a loaded blob holds beyond the messages' own text is another message; hiding it with the blob would lose it.
+  const taken = new Set(messages.flatMap(message => message.rows))
+  const inline = new Set(turnRows(turn).map(row => record(row)?.entry_index))
+  const others = [...absorbed].flatMap(blob => (transcript.blobs[blob.blob_id]?.entries ?? []).filter(entry => !taken.has(entry) && !inline.has(record(entry)?.entry_index)))
+  const entries = joinCallRecords(historyEntries([...rows, ...complete.flatMap(message => message.rows), ...others], agentId, turn.turn_id))
+  const waiting = messages.filter(message => !message.complete)
+  const content = [
+    ...entries.map(entry => ({ kind: "entry" as const, sequence: entry.sequence, entry })),
+    ...waiting.map(message => ({ kind: "rest" as const, sequence: message.sequence + 0.5, message })),
+    ...(turn.blobs ?? []).filter(blob => !absorbed.has(blob)).map(blob => ({ kind: "blob" as const, sequence: blob.sequence_start, blob })),
+  ].sort((a, b) => a.sequence - b.sequence)
+  return { absorbed, entries, content }
+}
+
+/** `useMemo` over inputs whose number varies: the value is derived again only when one of them is a different object. */
+function useUnchanged<T>(inputs: readonly unknown[], derive: () => T): T {
+  const memo = useRef<{ readonly inputs: readonly unknown[]; readonly value: T } | null>(null)
+  const last = memo.current
+  if (last && last.inputs.length === inputs.length && last.inputs.every((input, index) => Object.is(input, inputs[index]))) return last.value
+  memo.current = { inputs, value: derive() }
+  return memo.current.value
+}
+
+/** An imported Codex history keeps a call and its result as two records with their own merge keys, tied by `call_id`; the call holds the tool and its arguments, so the pair is one entry. */
+function joinCallRecords<T extends TerminalOutputEntry>(entries: readonly T[]): T[] {
+  const joined: T[] = []
+  const byCall = new Map<string, number[]>()
+  for (const entry of entries) {
+    const next = entry.sourceText ?? entry.text
+    const callId = entry.role === "tool" ? readNonEmptyString(parseToolSnapshotRecord(next)?.call_id) : null
+    if (!callId) { joined.push(entry); continue }
+    const earlier = byCall.get(callId) ?? []
+    let matched = false
+    for (const index of earlier) {
+      const before = joined[index]!
+      const merged = mergeTerminalToolCallAndOutputSnapshots(before.sourceText ?? before.text, next)
+      if (merged === null) continue
+      joined[index] = { ...before, text: merged, sourceText: merged }
+      matched = true
+      break
+    }
+    if (!matched) {
+      earlier.push(joined.length)
+      byCall.set(callId, earlier)
+      joined.push(entry)
+    }
+  }
+  return joined
+}
+
+/** The kernel's canonical projection: fragments of one thought or message, and the running and completed snapshots of one tool, are one entry. */
+export function historyEntries(rows: readonly unknown[], agentId: string, turnId: string): (TerminalOutputEntry & { readonly sequence: number })[] {
+  const entries = new Map<string, TerminalOutputEntry & { readonly sequence: number }>()
+  const projected = rows.map(row => projectTerminalHistoryEntry(row, { fallbackAgentId: agentId, mergeScope: turnId }))
+    .filter(projection => projection.state === "projected")
+    .sort((a, b) => a.entryIndex - b.entryIndex || a.fragmentStart - b.fragmentStart)
+  projected.forEach((projection, index) => {
+    if (projection.agentId !== agentId) return
+    const existing = entries.get(projection.key)
+    if (existing) {
+      mergeTerminalOutputEntry(existing, projection.entry, { text: projection.append && !projection.replace ? "append" : "replace" })
+      return
+    }
+    entries.set(projection.key, { ...projection.entry, key: projection.key, turnId, sequence: Number.isSafeInteger(projection.entryIndex) ? projection.entryIndex : index })
+  })
+  return [...entries.values()].sort((a, b) => a.sequence - b.sequence)
+}

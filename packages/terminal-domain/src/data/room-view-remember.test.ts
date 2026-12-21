@@ -1,0 +1,50 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import assert from "node:assert/strict"
+import test from "node:test"
+
+import { roomViewResource } from "./resources.js"
+
+// MP-08 dataplane: a reopened Room drew its agent's work without the queued prompts, which arrived with the kernel's first answer and
+// pushed the pane's work stack from one row to twelve (CLS 0.012 under F1/F3). The queue is the person's own words; questions,
+// grants and trigger controls stay live authority and are never remembered.
+test("MP-08 the remembered Room keeps its queued prompts and nothing that grants or decides", () => {
+  const banners = [
+    { id: "queue:q1", label: "Queued", text: "ship it", queuedPromptId: "q1", canSteer: true, canCancel: true },
+    { id: "sudo:1", label: "Kernel access", text: "until 5 PM", revokeId: "grant-1", expiresAtMs: 1 },
+    { id: "trigger:t1", label: "Schedule", text: "every hour", triggerId: "t1", triggerEnabled: true },
+  ]
+  const agent = { id: "a1", name: "agent-1", provider: "codex", model: "gpt-0-demo", unread: false, status: "working", banners, interactions: [{ id: "i1" }], decisions: [{ id: "d1" }] }
+  const kept = roomViewResource.sanitize({ title: "Room", agents: [agent], transcripts: {} })!
+  assert.deepEqual(kept.agents[0]!.banners.map(banner => banner.id), ["queue:q1"])
+  assert.deepEqual(kept.agents[0]!.interactions, [])
+})
+
+// A stop can be resumed or decided in another client while this one is away, so a reopened Room shows none until the kernel answers.
+test("the remembered Room keeps no usage-limit decision", () => {
+  const agent = { id: "a1", name: "agent-1", provider: "codex", model: "gpt-0-demo", unread: false, status: "idle", banners: [], interactions: [], decisions: [], usageLimit: { provider: "codex", accountProfile: "default", accountLabel: "codex-1", resumesAtMs: 1, decision: { state: "asking" } } }
+  const kept = roomViewResource.sanitize({ title: "Room", agents: [agent], transcripts: {} })!
+  assert.equal("usageLimit" in kept.agents[0]!, false)
+})
+
+test("an oversized loaded stripe remembers its outline for reload", () => {
+  const blob = { blob_id: "blob", kind: "provider_output", title: "Reply", summary: "", sequence_start: 2, sequence_end: 2, entry_count: 1, total_chars: 270_000, timestamp_ms: 1 }
+  const turn = { turn_id: "turn", started_at_ms: 1, lifecycle: "completed", blobs: [blob] }
+  const transcript = { turns: [turn], blobs: { blob: { entries: [{ entry_index: 2, entry: { kind: "provider_output", text: "x".repeat(blob.total_chars) } }] } }, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null }
+  const kept = roomViewResource.sanitize({ title: "Room", agents: [], transcripts: { child: transcript } })
+  assert.deepEqual(kept?.transcripts.child?.turns, [turn])
+  assert.deepEqual(kept?.transcripts.child?.blobs, {})
+})
+
+test("a Room with a very long stripe still remembers its other stripes", () => {
+  const prompt = { entry_index: 1, entry: { kind: "user_prompt", text: "Prompt" } }
+  const summary = { entry_index: 3, entry: { kind: "provider_output", text: "Answer" } }
+  const turn = { turn_id: "turn", started_at_ms: 1, lifecycle: "completed", user_prompt: prompt, summary }
+  const fields = { blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null }
+  const long = { ...fields, turns: [{ ...turn, entries: [{ entry_index: 2, entry: { kind: "provider_output", text: "x".repeat(270_000) } }] }] }
+  const other = { ...fields, turns: [turn] }
+  const kept = roomViewResource.sanitize({ title: "Room", agents: [], transcripts: { long, other } })
+  assert.deepEqual(kept?.transcripts.long?.turns, [turn])
+  assert.equal(kept?.transcripts.long?.partial, true)
+  assert.deepEqual(kept?.transcripts.other, other)
+})

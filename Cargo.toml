@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
 [workspace]
 resolver = "2"
 members = [
@@ -10,6 +13,7 @@ members = [
     "packages/app-wit",
     "packages/app-sdk-rust",
     "packages/app-sdk-tools",
+    "packages/device-interface",
     "packages/event-protocol",
     "packages/kernel-release-tests",
     "packages/app-runtime",

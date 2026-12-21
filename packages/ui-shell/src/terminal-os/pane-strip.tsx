@@ -1,0 +1,75 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// The Room's agent panes laid out as a strip of columns. Each pane is drawn by `renderPane`; this places it, takes the
+// pointer for moving the view and the panes, and zooms the whole strip out for the Overview.
+import { useMemo, useState, type ReactNode } from "react"
+
+import { overviewMetrics } from "@chariox/terminal-os-model"
+import { PaneOverview, type OverviewAgent } from "./pane-overview.js"
+import { StripHandles } from "./strip-handles.js"
+import { useStripDrag } from "./use-strip-drag.js"
+import { useStripWheel } from "./use-strip-wheel.js"
+import type { RoomStrip } from "./use-room-strip.js"
+
+function hasSinglePane(layout: RoomStrip["layout"]): boolean {
+  let count = 0
+  for (const column of layout.columns) {
+    count += column.panes.length
+    if (count > 1) return false
+  }
+  return count === 1
+}
+
+export function PaneStrip({ strip, agents, renderPane, label, overviewAgents }: {
+  readonly strip: RoomStrip
+  /** The agents whose panes the strip draws, in the Room's order. */
+  readonly agents: readonly string[]
+  readonly renderPane: (agentId: string) => ReactNode
+  readonly label: string
+  readonly overviewAgents: ReadonlyMap<string, OverviewAgent>
+}) {
+  const { geometry, layout, overview, size, settled } = strip
+  const [scroll, setScroll] = useState(0)
+  const metrics = useMemo(
+    () => (overview ? overviewMetrics(size, geometry.plan.flatWidth, scroll) : null),
+    [overview, size, geometry.plan.flatWidth, scroll],
+  )
+  useStripWheel(strip, delta => {
+    const maxScroll = metrics?.maxScroll ?? 0
+    setScroll(previous => Math.max(0, Math.min(maxScroll, previous + delta)))
+  })
+  const startDrag = useStripDrag(strip)
+  const measured = size.width > 0
+  const classes = ["room-strip", layout.fullScreen && !overview ? "strip-full" : "", overview ? "strip-over" : "", hasSinglePane(layout) ? "strip-single" : "", settled ? "" : "strip-still"].filter(Boolean).join(" ")
+  // In full screen one pane is in view; otherwise the panes of the columns in view.
+  const shown = useMemo(() => {
+    const visible = new Set<string | null>()
+    if (layout.fullScreen && !overview) {
+      visible.add(strip.selected)
+      return visible
+    }
+    for (const column of geometry.columns) {
+      if (!column.visible) continue
+      const panes = layout.columns[column.index]?.panes
+      if (panes) for (const pane of panes) visible.add(pane)
+    }
+    return visible
+  }, [layout, geometry, overview, strip.selected])
+  return (
+    <div ref={strip.view} className={classes} data-panes={agents.length} role="group" aria-label={label} onPointerDown={startDrag}>
+      <div className="strip-inner" style={overview && metrics ? { transform: `translate(${metrics.x}px, ${metrics.y}px) scale(${metrics.scale})` } : undefined}>
+        {agents.map(id => {
+          const box = geometry.boxes[id]
+          const off = measured && !overview && !shown.has(id)
+          return (
+            <div key={id} className="strip-pane" data-strip-pane={id} style={box ? { left: box.x, top: box.y, width: box.w, height: box.h } : { display: "none" }} inert={off || undefined} aria-hidden={off || undefined}>
+              {renderPane(id)}
+            </div>
+          )
+        })}
+        {overview || layout.fullScreen ? null : <StripHandles strip={strip} />}
+      </div>
+      {overview && metrics ? <PaneOverview strip={strip} metrics={metrics} agents={overviewAgents} /> : null}
+    </div>
+  )
+}

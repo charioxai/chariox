@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -346,6 +348,8 @@ pub enum LocalDaemonRequest {
     SyncPersonDoc(SyncPersonDocRequest),
     ReadPersonAsset(ReadPersonAssetRequest),
     WritePersonAsset(WritePersonAssetRequest),
+    ReadLocalUiState(ReadLocalUiStateRequest),
+    SaveLocalUiState(SaveLocalUiStateRequest),
     SetInboxCardState(SetInboxCardStateRequest),
     SetInboxMute(SetInboxMuteRequest),
     SetAppNotificationRule(SetAppNotificationRuleRequest),

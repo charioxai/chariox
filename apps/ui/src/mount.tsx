@@ -1,0 +1,77 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import { createSelfHostedControlPlane, storedKernelsKey, type StoredKernel } from "@chariox/control-plane-none"
+import { DEFAULT_CONTROL_PLANE_URL } from "@chariox/kernel-client/default-control-plane"
+import { browserRelayKeyStore } from "@chariox/kernel-transport/browser-relay-identity"
+import { createDataStore, personDocResource, startNavigator, type ClientStorage } from "@chariox/terminal-domain"
+import type { KernelId } from "@chariox/terminal-domain"
+import { lookKit } from "@chariox/terminal-os-model"
+import { startTerminalOs } from "@chariox/ui-shell"
+import { promptCaptureHost } from "@chariox/ui-shell/platform/prompt-capture"
+import { promptNotesHost } from "@chariox/ui-shell/platform/prompt-notes"
+import { createKernelSetup } from "@chariox/ui-shell/terminal-os/kernel-setup"
+import { ownerViewTabIdentity } from "@chariox/ui-shell/terminal-os/owner-view-tab"
+import { browserClientStorage } from "@chariox/ui-web-platform/browser-client-storage"
+import { browserDictationRecorder } from "@chariox/ui-web-platform/browser-dictation"
+import { browserKernelLinks } from "@chariox/ui-web-platform/browser-kernel-links"
+import { browserLook } from "@chariox/ui-web-platform/browser-look"
+import { browserClipboard } from "@chariox/ui-web-platform/clipboard"
+import { indexedDbResourcePersistence, personDocDatabase } from "@chariox/ui-web-platform/indexeddb-resource-persistence"
+import type { connectLocalUi } from "@chariox/ui-web-platform/local-ui-session"
+import { readRememberedRecords } from "@chariox/ui-web-platform/remembered-records"
+import { roomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
+
+function pairedMachines(storage: ClientStorage) {
+  const host = (globalThis as {
+    __charioxDesktopHost?: { kind: string; controlPlane: string; localKernel?: Omit<StoredKernel, "admission"> }
+  }).__charioxDesktopHost
+  const seed = host?.kind === "chariox-desktop" && host.controlPlane === "local" ? host.localKernel : undefined
+  if (seed) {
+    const other = (storage.read(storedKernelsKey) ?? []).filter(entry => entry.kernelId !== seed.kernelId)
+    const result = storage.write(storedKernelsKey, [...other, { ...seed, displayName: seed.displayName || seed.kernelId, admission: { state: "paired" } }])
+    if (!result.saved) throw new Error(result.reason)
+  }
+  const controlPlane = createSelfHostedControlPlane(storage)
+  const links = browserKernelLinks(controlPlane.relayAccess, browserRelayKeyStore(globalThis.indexedDB))
+  const setup = createKernelSetup({ controlPlane, openKernelLink: links.open, publicKeyThumbprint: links.publicKeyThumbprint })
+  return {
+    identity: controlPlane.identity, directory: controlPlane.kernelDirectory, openKernelLink: links.open,
+    localKernelId: seed?.kernelId as KernelId | undefined,
+    display: links.display, linkCarriers: links.linkCarriers, machineEnrollment: { kind: "pairing" as const, setup },
+  }
+}
+
+export async function mount(document: Document, local: Awaited<ReturnType<typeof connectLocalUi>> | null) {
+  const view = document.defaultView!
+  const storage = browserClientStorage()
+  const connection = local ?? pairedMachines(storage)
+  const { identity, directory, openKernelLink, linkCarriers, display } = connection
+  const principal = await identity.principal()
+  const remembered = await readRememberedRecords(principal)
+  const data = createDataStore({ principal, persistence: indexedDbResourcePersistence(), remembered })
+  view.addEventListener("pagehide", () => { void data.flush() })
+  const navigator = startNavigator({ directory, openKernelLink, data })
+  const look = browserLook(view, async (show, preview) => {
+    const { startPersonDoc, navigatorPersonDocKernels } = await import("@chariox/ui-web-platform/person-doc-start")
+    return startPersonDoc({ kernels: navigatorPersonDocKernels(navigator), data, resource: personDocResource, lookKit, show, preview,
+      store: globalThis.indexedDB ? { database: personDocDatabase() } : null })
+  })
+  const accountUrl = new URL("/terminal", local?.accountOrigin ?? DEFAULT_CONTROL_PLANE_URL)
+  startTerminalOs(document, {
+    identity, storage, navigator, data, look, linkCarriers,
+    localKernelId: connection.localKernelId,
+    ownerViewTab: () => ownerViewTabIdentity(view),
+    roomBrowser: roomBrowserHost({ open: openKernelLink, display }),
+    clipboard: browserClipboard(view.navigator),
+    dictation: browserDictationRecorder(),
+    promptCapture: promptCaptureHost,
+    promptNotes: promptNotesHost,
+    machineEnrollment: "machineEnrollment" in connection ? connection.machineEnrollment : undefined,
+    extensions: {
+      settings: { subsections: [{
+        id: "connect-account", targetSection: "machines", placement: "after-list",
+        render: () => <a className="nav-row nav-row-primary" href={accountUrl.href} target="_blank" rel="noopener noreferrer">Connect an account</a>,
+      }] },
+    },
+  })
+}

@@ -1,0 +1,559 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Built-in Phone window (rows 1038, 1145): iOS-style floating bottom pill (Calls / Contacts / Keypad
+// + Search), shared iOS Contacts view on the kernel Contacts service (`Device.Contacts`), keypad
+// dialing, call log with missed badge, and live in-call screen (mute, speaker, DTMF, hang up, take over).
+import { useContext, useEffect, useMemo, useState } from "react"
+import {
+  type CallSnapshot,
+  type ContactSummary,
+  type KernelContactsClient,
+  type KernelId,
+  type KernelPhoneClient,
+  type Navigator,
+  type OutlineKernel,
+  type PhoneActionOutcome,
+} from "@chariox/terminal-domain"
+import {
+  isCallMovedOn,
+  isVoiceCapableKernel,
+  matchContactForNumber,
+  missedCallsCount,
+} from "@chariox/terminal-domain/phone"
+import { readDefaultInputMuted, unmuteDefaultInput } from "@chariox/terminal-domain/device"
+import { useAction } from "../../data/use-action.js"
+import { useRecentCallDetail } from "../../data/use-call-transcript.js"
+import { useContactsData, type ContactsDataState } from "../../data/use-contacts-client.js"
+import { useHandsetService } from "../../data/use-phone-status.js"
+import { usePhoneData } from "../../data/use-phone-client.js"
+import { SelectedMachineContext } from "../../selected-machine.js"
+import { Icon } from "../../icon.js"
+import { OpenMessagesContext } from "../../pane-turn-info.js"
+import { ContactsView } from "../contacts/contacts-view.js"
+import { PlaceholderView } from "../program-window.js"
+import { PhoneDialpad } from "./phone-dialpad.js"
+import { PhoneInCall } from "./phone-in-call.js"
+import { PhoneRecents, RecentNumberInfo, type RecentsFilter } from "./phone-recents.js"
+import { phoneProgramStyles } from "./phone-styles.js"
+
+export type PhoneTab = "keypad" | "recents" | "contacts"
+
+export interface PhoneTabRequest {
+  readonly tab: PhoneTab
+  readonly nonce: number
+}
+
+export interface RemoteCallClaim {
+  readonly kernelId: KernelId
+  readonly callId: string
+  readonly streamId?: string
+}
+
+export interface PhoneWindowProps {
+  readonly navigator?: Pick<Navigator, "openViewLink"> & Partial<Pick<Navigator, "watchKernelResource" | "requestKernel">>
+  readonly client?: KernelPhoneClient
+  readonly contactsClient?: KernelContactsClient
+  readonly initial: KernelId | null
+  readonly initialDialNumber?: string | null
+  readonly kernels: readonly OutlineKernel[]
+  readonly liveCallId?: string
+  readonly initialTab?: PhoneTab
+  readonly tabRequest?: PhoneTabRequest | null
+  readonly onClaimRemoteCall?: (claim: RemoteCallClaim) => void
+  readonly onReleaseRemoteCall?: (kernelId: KernelId, callId: string) => void
+  readonly now?: () => number
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function connectionFailure(call: CallSnapshot | undefined): string | null {
+  if (call?.state !== "ended" || call.direction !== "outbound" || call.answered_at_ms !== undefined) return null
+  switch (call.end_reason) {
+    case "dropped": return "The call couldn’t connect. Check your SIM and mobile service, then try again."
+    case "remote_ended": return "The call ended before it connected. Check the number and try again."
+    default: return null
+  }
+}
+
+export function PhoneWindow({
+  navigator,
+  client: injectedClient,
+  contactsClient: injectedContactsClient,
+  initial,
+  initialDialNumber,
+  kernels,
+  liveCallId,
+  initialTab = "keypad",
+  tabRequest = null,
+  onClaimRemoteCall,
+  onReleaseRemoteCall,
+  now = Date.now,
+}: PhoneWindowProps) {
+  const {
+    client,
+    status,
+    statusLoaded,
+    activeCall,
+    transcript,
+    history,
+    contacts: phoneContacts,
+    contactsLoading: phoneContactsLoading,
+    contactsUnavailable: phoneContactsUnavailable,
+    readError,
+    applyOutcome,
+    resync,
+    clearReadError,
+    syncCount,
+  } = usePhoneData(navigator, initial, kernels, injectedClient, liveCallId)
+
+  const sharedContacts = useContactsData(navigator, initial, kernels, injectedContactsClient)
+  const machine = useContext(SelectedMachineContext)
+  const handset = machine?.handset
+  const here = handset && handset === client?.kernelId ? handset : null
+  const serviceNotice = useHandsetService(here)
+  const openMessages = useContext(OpenMessagesContext)
+
+  const effectiveContactsData = useMemo<ContactsDataState>(() => {
+    if (sharedContacts.client || sharedContacts.contacts.length > 0) return sharedContacts
+    const adapted: readonly ContactSummary[] = phoneContacts.map(contact => ({
+      id: contact.id,
+      name: contact.name,
+      phones: contact.phones,
+      emails: [],
+      favorite: false,
+      is_me: false,
+    }))
+    return {
+      ...sharedContacts,
+      contacts: adapted,
+      total: adapted.length,
+      loading: phoneContactsLoading,
+      unavailable: phoneContactsUnavailable,
+    }
+  }, [sharedContacts, phoneContacts, phoneContactsLoading, phoneContactsUnavailable])
+
+  const lookupContacts = effectiveContactsData.contacts.length > 0 ? effectiveContactsData.contacts : phoneContacts
+
+  const [tab, setTab] = useState<PhoneTab>(tabRequest?.tab ?? initialTab)
+  const [recent, setRecent] = useState<CallSnapshot | null>(null)
+  const [viewingRecentContact, setViewingRecentContact] = useState(false)
+  useEffect(() => {
+    setTab(initialTab)
+  }, [initialTab])
+  useEffect(() => {
+    if (!tabRequest) return
+    setRecent(null)
+    setViewingRecentContact(false)
+    setTab(tabRequest.tab)
+    if (tabRequest.tab === "recents" && client?.markMissedSeen) {
+      void client.markMissedSeen().catch(() => {})
+    }
+  }, [tabRequest?.tab, tabRequest?.nonce, client])
+  useEffect(() => {
+    if (tab === "recents" && client?.markMissedSeen) {
+      void client.markMissedSeen().catch(() => {})
+    }
+  }, [tab, client])
+  const [recentsFilter, setRecentsFilter] = useState<RecentsFilter>("all")
+  const [dial, setDial] = useState({ digits: initialDialNumber ?? "" })
+  const [attempt, setAttempt] = useState<{ client: KernelPhoneClient; id: string; draft?: typeof dial } | null>(null)
+  const [contactSearchOpen, setContactSearchOpen] = useState(false)
+  const [seenMissedAfterMs, setSeenMissedAfterMs] = useState(0)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [sourceMicMuted, setSourceMicMuted] = useState(false)
+  const [unmutingMic, setUnmutingMic] = useState(false)
+  const [clockMs, setClockMs] = useState(now)
+
+  useEffect(() => {
+    if (!initialDialNumber) return
+    setDial({ digits: initialDialNumber })
+    setAttempt(null)
+    setTab("keypad")
+  }, [initialDialNumber])
+
+  useEffect(() => {
+    if (!activeCall || activeCall.state !== "active") return
+    setClockMs(now())
+    const timer = setInterval(() => setClockMs(now()), 1000)
+    return () => clearInterval(timer)
+  }, [activeCall?.call_id, activeCall?.state, now])
+
+  // A failure belongs to the call it was about and to the status it was read against: it goes when the call ends or
+  // another call shows, and when a fresh status replaces what the person acted on.
+  const activeCallId = activeCall?.call_id ?? null
+  useEffect(() => {
+    setActionError(null)
+  }, [activeCallId, syncCount])
+
+  const personCallOpen = Boolean(
+    activeCall
+    && (activeCall.state === "active" || activeCall.state === "dialing" || activeCall.state === "ringing_out")
+    && activeCall.handler.kind === "person"
+    && !activeCall.muted,
+  )
+  const activeKernelId = client?.kernelId ?? initial
+  useEffect(() => {
+    if (!personCallOpen || !activeKernelId || !navigator?.requestKernel) {
+      setSourceMicMuted(false)
+      return
+    }
+    let cancelled = false
+    void readDefaultInputMuted((id, req) => navigator.requestKernel!(id, req), activeKernelId)
+      .then(muted => { if (!cancelled) setSourceMicMuted(muted) })
+    return () => { cancelled = true }
+  }, [personCallOpen, activeKernelId, activeCallId, activeCall?.state, activeCall?.muted, syncCount, navigator])
+
+  const unmuteSystemMic = async () => {
+    if (unmutingMic || !activeKernelId || !navigator?.requestKernel) return
+    setUnmutingMic(true)
+    setActionError(null)
+    try {
+      const ok = await unmuteDefaultInput((id, req) => navigator.requestKernel!(id, req), activeKernelId)
+      if (ok) setSourceMicMuted(false)
+      else setActionError("Could not unmute microphone. Check Sound settings and try again.")
+    } catch {
+      setActionError("Could not unmute microphone. Check Sound settings and try again.")
+    } finally {
+      setUnmutingMic(false)
+    }
+  }
+
+  const callAction = useAction("phone.action", async (action: () => Promise<PhoneActionOutcome>) => {
+    setActionError(null)
+    try {
+      const outcome = await action()
+      const notice = applyOutcome(outcome)
+      if (notice) setActionError(notice)
+    } catch (err) {
+      // The call was answered elsewhere, ended, or is no longer active: the window was behind, so it reads the call again.
+      if (isCallMovedOn(err)) {
+        await resync()
+        return
+      }
+      if (/code=calls_mic_muted\b/.test(errorMessage(err))) {
+        setSourceMicMuted(true)
+        return
+      }
+      setActionError(errorMessage(err))
+      throw err
+    }
+  })
+  const busy = callAction.busy
+  const runAction = (action: () => Promise<PhoneActionOutcome>) => callAction.run(action)
+  // A modem can accept the request and fail later. Only explain the attempt made from this window.
+  const ended = attempt && client === attempt.client && !activeCall
+    ? history.find(item => item.call_id === attempt.id)
+    : undefined
+  const error = actionError ?? connectionFailure(ended) ?? readError
+
+  const unseenMissed = useMemo(() => {
+    const computed = missedCallsCount(history, seenMissedAfterMs)
+    if (history.length > 0) return computed
+    return seenMissedAfterMs > 0 ? 0 : (status?.missed_count ?? 0)
+  }, [history, seenMissedAfterMs, status?.missed_count])
+
+  const selectTab = (next: PhoneTab) => {
+    setRecent(null)
+    setViewingRecentContact(false)
+    setTab(next)
+    if (next !== "contacts") setContactSearchOpen(false)
+    if (next === "recents") {
+      const newest = history.reduce((max, call) => Math.max(max, call.ended_at_ms ?? call.started_at_ms), now())
+      setSeenMissedAfterMs(newest)
+      if (client?.markMissedSeen) {
+        void client.markMissedSeen().catch(() => {})
+      }
+    }
+  }
+
+  const handleSearchButton = () => {
+    setRecent(null)
+    setViewingRecentContact(false)
+    if (tab !== "contacts") {
+      setTab("contacts")
+      setContactSearchOpen(true)
+    } else {
+      setContactSearchOpen(open => !open)
+    }
+  }
+
+  // Consume only the draft that connected. A short conversation may appear only in Recents.
+  useEffect(() => {
+    if (!attempt) return
+    if (client !== attempt.client || (activeCallId && activeCallId !== attempt.id)) {
+      setAttempt(null)
+      return
+    }
+    if (activeCall?.state === "active" || ended?.answered_at_ms !== undefined) {
+      setDial(current => current === attempt.draft ? { digits: "" } : current)
+      setAttempt(null)
+    }
+  }, [attempt, client, activeCallId, activeCall?.state, ended])
+
+  const handleCall = (number: string) => {
+    if (!client || busy) return
+    const kernelId = client.kernelId
+    void runAction(async () => {
+      setAttempt(null)
+      const outcome = await client.place(number, { kind: "person" })
+      const call = outcome.detail.call
+      setAttempt({ client, id: call.call_id, ...(tab === "keypad" ? { draft: dial } : {}) })
+      if (call.audio_owner?.kind === "remote") {
+        onClaimRemoteCall?.({ kernelId, callId: call.call_id, streamId: call.audio_owner.stream_id })
+      } else if (call.state !== "ended" && call.audio_owner?.kind !== "phone" && call.audio_owner?.kind !== "agent") {
+        onClaimRemoteCall?.({ kernelId, callId: call.call_id })
+      }
+      return outcome
+    })
+  }
+
+  const runClaimedAction = (callId: string, action: () => Promise<PhoneActionOutcome>) => {
+    if (!client || busy) return
+    const kernelId = client.kernelId
+    onClaimRemoteCall?.({ kernelId, callId })
+    void runAction(async () => {
+      try {
+        const outcome = await action()
+        const call = outcome.detail.call
+        if (call.audio_owner?.kind === "remote") {
+          onClaimRemoteCall?.({ kernelId, callId: call.call_id, streamId: call.audio_owner.stream_id })
+        } else if (call.audio_owner?.kind === "phone" || call.audio_owner?.kind === "agent" || call.state === "ended") {
+          onReleaseRemoteCall?.(kernelId, callId)
+        }
+        return outcome
+      } catch (err) {
+        onReleaseRemoteCall?.(kernelId, callId)
+        throw err
+      }
+    })
+  }
+
+  useEffect(() => {
+    if (ended && attempt) onReleaseRemoteCall?.(attempt.client.kernelId, attempt.id)
+  }, [ended, attempt, onReleaseRemoteCall])
+
+  const activeContact = activeCall ? matchContactForNumber(activeCall.number, lookupContacts) : null
+  const recentEntry = tab === "recents" ? recent : null
+  const recentDetail = useRecentCallDetail(client, recentEntry)
+  const recentContact = recentEntry ? matchContactForNumber(recentEntry.number, effectiveContactsData.contacts) : null
+  const showRecentContact = recentEntry !== null && recentContact !== null && viewingRecentContact
+
+  if (liveCallId && (!activeCall || !client)) return null
+  if (!client) {
+    return (
+      <div className="phone-window" data-phone-window>
+        <style>{phoneProgramStyles}</style>
+        <PlaceholderView icon="phone" title="Phone" line="Connect a machine with a cellular modem to make calls." data-phone-disconnected />
+      </div>
+    )
+  }
+
+  if (!activeCall && (serviceNotice || (statusLoaded && !isVoiceCapableKernel(status)))) {
+    const canReturn = !here && handset && kernels.some(kernel => kernel.id === handset && kernel.availability.listed)
+    const line = serviceNotice ?? error ?? (canReturn ? "Calls go through your phone" : "This machine has no voice-capable modem.")
+    return (
+      <div className="phone-window" data-phone-window>
+        <style>{phoneProgramStyles}</style>
+        <PlaceholderView icon="phone" title="Phone" line={line} data-phone-unavailable>
+          {canReturn && <button type="button" className="button-inverted" onClick={() => machine.select(handset)}>Use Mobile</button>}
+        </PlaceholderView>
+      </div>
+    )
+  }
+
+  const isContactsTab = !activeCall && (tab === "contacts" || showRecentContact)
+
+  return (
+    <div className="phone-window" data-phone-window>
+      <style>{phoneProgramStyles}</style>
+
+      {sourceMicMuted && personCallOpen ? (
+        <div className="phone-error" role="alert" data-phone-mic-muted>
+          <span className="phone-error-text">Microphone is muted</span>
+          <button
+            type="button"
+            className="phone-error-action"
+            data-action="unmute-microphone"
+            disabled={unmutingMic}
+            aria-busy={unmutingMic || undefined}
+            onClick={() => { void unmuteSystemMic() }}
+          >
+            {unmutingMic ? "Unmuting…" : "Unmute"}
+          </button>
+        </div>
+      ) : null}
+
+      {error ? (
+        <div className="phone-error" role="alert" data-phone-error>
+          <span className="phone-error-text">{error}</span>
+          <button
+            type="button"
+            className="phone-error-dismiss"
+            data-action="dismiss-phone-error"
+            aria-label="Dismiss"
+            onClick={() => { setActionError(null); if (ended) setAttempt(null); clearReadError() }}
+          >
+            <Icon name="close" />
+          </button>
+        </div>
+      ) : null}
+
+      <div className={`phone-body${isContactsTab ? " phone-body-contacts" : ""}`}>
+        {activeCall ? (
+          <PhoneInCall
+            call={activeCall}
+            contactName={activeContact?.name ?? null}
+            photo={activeContact && effectiveContactsData.contacts.find(c => c.id === activeContact.id)?.photo_data_url}
+            lines={transcript}
+            nowMs={clockMs}
+            busy={busy}
+            onToggleMute={() => void runAction(() => client.setAudioRoute(activeCall.call_id, !activeCall.muted, activeCall.speaker))}
+            onToggleSpeaker={() => void runAction(() => client.setAudioRoute(activeCall.call_id, activeCall.muted, !activeCall.speaker))}
+            onSendDtmf={tone => void runAction(() => client.sendDtmf(activeCall.call_id, tone))}
+            onAnswer={() => runClaimedAction(activeCall.call_id, () => client.answer(activeCall.call_id, { kind: "person" }))}
+            onDecline={() => {
+              const callId = activeCall.call_id
+              const kernelId = client.kernelId
+              void runAction(async () => {
+                try {
+                  const outcome = await client.decline(callId)
+                  if (outcome.detail.call.state === "ended") onReleaseRemoteCall?.(kernelId, callId)
+                  return outcome
+                } catch (err) {
+                  if (isCallMovedOn(err)) onReleaseRemoteCall?.(kernelId, callId)
+                  throw err
+                }
+              })
+            }}
+            onHangup={() => {
+              const callId = activeCall.call_id
+              const kernelId = client.kernelId
+              void runAction(async () => {
+                try {
+                  const outcome = await client.hangup(callId)
+                  if (outcome.detail.call.state === "ended") onReleaseRemoteCall?.(kernelId, callId)
+                  return outcome
+                } catch (err) {
+                  if (isCallMovedOn(err)) onReleaseRemoteCall?.(kernelId, callId)
+                  throw err
+                }
+              })
+            }}
+            onTakeOver={() => runClaimedAction(activeCall.call_id, () => client.takeOver(activeCall.call_id))}
+            canHandToAgent={Boolean(status?.policy?.call_agent || status?.call_agent)}
+            onHandToAgent={() => {
+              const callId = activeCall.call_id
+              const kernelId = client.kernelId
+              void runAction(async () => {
+                const outcome = await client.handToAgent(callId)
+                if (outcome.detail.call.handler.kind === "agent") onReleaseRemoteCall?.(kernelId, callId)
+                return outcome
+              })
+            }}
+          />
+        ) : tab === "keypad" ? (
+          <PhoneDialpad
+            value={dial.digits}
+            contacts={lookupContacts}
+            busy={busy}
+            onChange={digits => { setDial({ digits }); setAttempt(null) }}
+            onCall={handleCall}
+          />
+        ) : recentEntry && !showRecentContact ? (
+          <RecentNumberInfo
+            entry={recentDetail.call ?? recentEntry}
+            contactName={recentContact?.name ?? null}
+            lines={recentDetail.lines}
+            loaded={recentDetail.loaded}
+            nowMs={now()}
+            onBack={() => { setRecent(null); setViewingRecentContact(false) }}
+            onViewContact={recentContact ? () => setViewingRecentContact(true) : undefined}
+          />
+        ) : tab === "recents" && !showRecentContact ? (
+          <PhoneRecents
+            history={history}
+            contacts={lookupContacts}
+            filter={recentsFilter}
+            busy={busy}
+            onInfo={entry => { setRecent(entry); setViewingRecentContact(false) }}
+            nowMs={now()}
+            onFilterChange={setRecentsFilter}
+            onCall={handleCall}
+          />
+        ) : (
+          <ContactsView
+            key={showRecentContact ? recentContact.id : "contacts"}
+            {...showRecentContact && { initialDetailId: recentContact.id, onBack: () => setViewingRecentContact(false) }}
+            data={effectiveContactsData}
+            mode="phone-tab"
+            searchOpen={contactSearchOpen}
+            onSearchOpenChange={setContactSearchOpen}
+            onCall={handleCall}
+            onMessage={openMessages && client ? number => openMessages(client.kernelId, undefined, number) : undefined}
+            externalBusy={busy}
+          />
+        )}
+      </div>
+
+      {!activeCall ? (
+        <nav className="phone-bottom-dock" aria-label="Phone views" data-phone-bottom-dock>
+          <div className="phone-bottom-pill" role="tablist" aria-label="Phone views">
+            <button
+              type="button"
+              role="tab"
+              className="phone-pill-tab"
+              aria-selected={tab === "recents"}
+              data-phone-tab="recents"
+              onClick={() => selectTab("recents")}
+            >
+              <span className="phone-pill-tab-icon">
+                <Icon name="history" />
+                {unseenMissed > 0 ? <span className="phone-tab-badge" data-missed-badge>{unseenMissed}</span> : null}
+              </span>
+              <span className="phone-pill-tab-label">Calls</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="phone-pill-tab"
+              aria-selected={tab === "contacts"}
+              data-phone-tab="contacts"
+              onClick={() => selectTab("contacts")}
+            >
+              <span className="phone-pill-tab-icon">
+                <Icon name="agent" />
+              </span>
+              <span className="phone-pill-tab-label">Contacts</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className="phone-pill-tab"
+              aria-selected={tab === "keypad"}
+              data-phone-tab="keypad"
+              onClick={() => selectTab("keypad")}
+            >
+              <span className="phone-pill-tab-icon">
+                <Icon name="keypad" />
+              </span>
+              <span className="phone-pill-tab-label">Keypad</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            className="phone-bottom-search"
+            data-action="phone-search-contacts"
+            aria-label="Search contacts"
+            aria-pressed={tab === "contacts" && contactSearchOpen}
+            onClick={handleSearchButton}
+          >
+            <Icon name="search" />
+          </button>
+        </nav>
+      ) : null}
+    </div>
+  )
+}

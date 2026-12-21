@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A Room terminal's output pushed to one viewer as the program writes it.
 //!
 //! A viewer that polled with `ReadOutput` paid one request and one reply, each with its

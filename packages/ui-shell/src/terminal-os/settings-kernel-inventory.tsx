@@ -1,0 +1,105 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import { useEffect, useState } from "react"
+import { kernelManagementGroups, kernelManagementStatus, kernelRemovalActivity, needsUpdate, pendingKernelRemovalsResource, updateThenRestartHint, type KernelId, type OutlineKernel, type PendingKernelRemoval } from "@chariox/terminal-domain"
+import { kernelLastSeenText, kernelRemovalIdentityText, kernelRemovalWarning, kernelUndoUntilText } from "../ui/kernel-removal-copy.js"
+import { useKeyedAction } from "./data/use-action.js"
+import { useResource } from "./data/use-resource.js"
+import { KernelRestartButton } from "./kernel-restart-button.js"
+import { KernelStatus } from "./kernel-status.js"
+import { Overlay } from "./overlay.js"
+
+export function SettingsKernelLastSeen({ kernel, now }: { readonly kernel: OutlineKernel; readonly now: number }) {
+  const { label, connected } = kernelManagementStatus(kernel)
+  const heartbeat = kernel.heartbeatAt ?? null
+  if (heartbeat === null && connected) return <small>{label}</small>
+  const moment = heartbeat === null ? undefined : new Date(heartbeat).toLocaleString()
+  return <small title={moment}>{label} · {kernelLastSeenText(heartbeat, now)}</small>
+}
+
+export function SettingsKernelInventory({ kernels, localKernelId, remove, watchRemovals, undo, restart }: {
+  readonly kernels: readonly OutlineKernel[]
+  /** This client's own same-machine kernel, which cannot be unlinked from itself. */
+  readonly localKernelId?: KernelId | null | undefined
+  readonly remove: ((id: KernelId) => Promise<void>) | undefined
+  readonly watchRemovals?: (() => () => void) | undefined
+  readonly undo?: ((removal: PendingKernelRemoval) => Promise<void>) | undefined
+  /** Row 551: restart a kernel (a hot reload of it); absent where the page cannot reach kernels. */
+  readonly restart?: ((id: KernelId) => Promise<void>) | undefined
+}) {
+  const [showOffline, setShowOffline] = useState(false)
+  // The line says what did not happen; Try again is the action itself, and the cause goes to the log.
+  const [failure, setFailure] = useState<{ readonly text: string; readonly again: { readonly kind: "remove"; readonly kernel: OutlineKernel } | { readonly kind: "undo"; readonly entry: PendingKernelRemoval } } | null>(null)
+  const [confirmation, setConfirmation] = useState<{ kernel: OutlineKernel; warning: string } | null>(null)
+  useEffect(() => watchRemovals?.(), [watchRemovals])
+  const removed = useResource(pendingKernelRemovalsResource, null, undefined)
+  const undoRemoval = useKeyedAction("kernel.undo-remove", (entry: PendingKernelRemoval) => entry.targetId, async entry => {
+    setFailure(null)
+    try { await undo?.(entry) }
+    catch (error) {
+      setFailure({ text: `Could not undo removal of ${entry.kernelName}.`, again: { kind: "undo", entry } })
+      throw error
+    }
+  })
+  const removal = useKeyedAction("kernel.remove", (kernel: OutlineKernel) => kernel.id, async kernel => {
+    setFailure(null)
+    try { await remove?.(kernel.id) }
+    catch (error) {
+      setFailure({ text: `Could not remove ${kernel.name}.`, again: { kind: "remove", kernel } })
+      throw error
+    }
+  })
+  const { active, offline } = kernelManagementGroups(kernels)
+  const now = Date.now()
+  const requestRemove = (kernel: OutlineKernel) => {
+    const warning = kernelRemovalWarning(kernel.name, kernelRemovalActivity(kernel, Date.now()), kernel.roomList.state === "ready")
+    // A kernel that is connected is always asked about: removing a live kernel is the case that must not happen by mistake.
+    if (warning || kernelManagementStatus(kernel).connected) setConfirmation({ kernel, warning: warning ?? `Remove ${kernel.name}?` })
+    else void removal.run(kernel)
+  }
+  const row = (kernel: OutlineKernel) => {
+    const status = kernelManagementStatus(kernel)
+    return <div key={kernel.id} className="settings-kernel settings-kernel-management-row" data-settings-kernel={kernel.id}>
+      <KernelStatus name={kernel.name} connectivity={status.indicator} />
+      <span className="kernel-choice-name">
+        <span>{kernel.name}</span>
+        <SettingsKernelLastSeen kernel={kernel} now={now} />
+        {/* A kernel older than this page cannot take the request: say what to do, in the relay's own words. */}
+        {needsUpdate(kernel) ? <small data-update-hint>{updateThenRestartHint}</small> : null}
+      </span>
+      {restart ? <KernelRestartButton kernel={kernel} restart={restart} /> : null}
+      {remove && kernel.id !== localKernelId ? <button type="button" className="button-danger" aria-label={`Remove ${kernel.name}`} onClick={() => requestRemove(kernel)}>Remove</button> : null}
+    </div>
+  }
+  return <div className="settings-kernel-inventory">
+    {active.map(row)}
+    {offline.length > 0 ? <details className="settings-kernel-offline" open={showOffline} onToggle={event => setShowOffline(event.currentTarget.open)}>
+      <summary className="settings-window-section">Offline and stale ({offline.length})</summary>
+      {showOffline ? <div>{offline.map(row)}</div> : null}
+    </details> : null}
+    {undo && removed.state === "data" && removed.data.length ? <>
+      <div className="settings-window-section">Removed machines</div>
+      {removed.data.map(entry => <div key={entry.targetId} className="settings-kernel settings-kernel-management-row">
+        <span className="kernel-choice-name"><span>{entry.kernelName}</span><small>{kernelUndoUntilText(entry.undoUntil)}</small></span>
+        <button type="button" className="button-secondary" aria-label={`Undo Remove ${entry.kernelName}`}
+          onClick={() => { void undoRemoval.run(entry) }}>Undo Remove</button>
+      </div>)}
+    </> : null}
+    {confirmation ? <Overlay label="Confirm remove" className="app-popup" layer="app-popup-layer" onClose={() => setConfirmation(null)}>
+      <div className="app-popup-body">
+        <p>{confirmation.warning}</p>
+        <p>{kernelRemovalIdentityText(confirmation.kernel.id, kernelManagementStatus(confirmation.kernel).connected, confirmation.kernel.heartbeatAt ?? null, Date.now())}</p>
+        <div className="dialog-actions">
+          <button type="button" className="button-secondary" data-action="cancel-remove-kernel" onClick={() => setConfirmation(null)}>Cancel</button>
+          <button type="button" className="button-danger" data-solid="true" data-action="confirm-remove-kernel" onClick={() => {
+            const kernel = confirmation.kernel
+            setConfirmation(null)
+            void removal.run(kernel)
+          }}>Remove</button>
+        </div>
+      </div>
+    </Overlay> : null}
+    {failure ? <p role="status">{failure.text} <button type="button" className="button-secondary" data-action="retry-kernel-action"
+      onClick={() => { if (failure.again.kind === "remove") void removal.run(failure.again.kernel); else void undoRemoval.run(failure.again.entry) }}>Try again</button></p> : null}
+  </div>
+}

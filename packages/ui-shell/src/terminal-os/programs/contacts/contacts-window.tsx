@@ -1,0 +1,60 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Standalone Contacts app window (row 1145): opens the shared iOS Contacts view on the kernel
+// Contacts service (`Device.Contacts`) — works on any machine with Contacts, even without a modem.
+import { useContext } from "react"
+import type { KernelContactsClient, KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
+import { useContactsData } from "../../data/use-contacts-client.js"
+import { OpenMessagesContext, OpenPhoneContext } from "../../pane-turn-info.js"
+import { PlaceholderView } from "../program-window.js"
+import { contactsProgramStyles } from "./contacts-styles.js"
+import { ContactsView } from "./contacts-view.js"
+
+export interface ContactsWindowProps {
+  readonly navigator?: Pick<Navigator, "openViewLink"> & Partial<Pick<Navigator, "watchKernelResource">>
+  readonly client?: KernelContactsClient
+  readonly initial: KernelId | null
+  readonly kernels: readonly OutlineKernel[]
+  readonly initialImportPath?: string | null
+  readonly onInitialImportHandled?: () => void
+}
+
+export function ContactsWindow({
+  navigator,
+  client: injectedClient,
+  initial,
+  kernels,
+  initialImportPath,
+  onInitialImportHandled,
+}: ContactsWindowProps) {
+  const data = useContactsData(navigator, initial, kernels, injectedClient)
+  const openPhone = useContext(OpenPhoneContext)
+  const openMessages = useContext(OpenMessagesContext)
+
+  if (!data.client && data.contacts.length === 0) {
+    return (
+      <div className="contacts-window" data-contacts-window>
+        <style>{contactsProgramStyles}</style>
+        <PlaceholderView
+          icon="people"
+          title="Contacts"
+          line="Connect a machine to view and manage your contacts."
+          data-contacts-disconnected
+        />
+      </div>
+    )
+  }
+
+  return (
+    <div className="contacts-window" data-contacts-window>
+      <ContactsView
+        data={data}
+        mode="standalone"
+        initialImportPath={initialImportPath}
+        onInitialImportHandled={onInitialImportHandled}
+        onCall={openPhone && data.kernelId ? number => openPhone(data.kernelId!, number) : undefined}
+        onMessage={openMessages && data.kernelId ? number => openMessages(data.kernelId!, undefined, number) : undefined}
+      />
+    </div>
+  )
+}

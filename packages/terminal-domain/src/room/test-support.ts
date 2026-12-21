@@ -1,0 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// The interaction the pinned kernel (186c31ef, runtime/state/sudo/entry.rs) creates for `/sudo`.
+export const sudoDecision = { surface: "card", card_type: "sudo_task_approval", id: "sudo-entry-1", kernel_operation_id: "sudo:entry-1", kind: "choice", level: "critical", title: "Run one sudo task", message: "Agent: Builder\nSession: Ship\nTask: deploy staging\n\nSudo allows critical approvals across this kernel until this task yields or is revoked.", requested_at_ms: 5, timeout_sec: 300, choices: [{ id: "refuse", label: "Refuse", reply: "refuse", style: null }, { id: "approve", label: "Approve", reply: "approve", style: null, requires_passkey: true }], sudo_request: { requester_name: "Owner", agent_name: "Builder", session_name: "Ship", task_summary: "deploy staging", task: "deploy staging", grant_id: null, terminal_id: "t1" } }

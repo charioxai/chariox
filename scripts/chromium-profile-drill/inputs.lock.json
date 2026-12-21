@@ -6,10 +6,10 @@
   "docker/browser-controller-actions.mjs": "837afa075715b29c59e2f095ef831fb189f9833dbbe3953883fddc14517bf831",
   "docker/browser-controller-artifacts.mjs": "853268138578172581608d21de6472d4132e44204ce21e1160682918e2c06157",
   "docker/browser-controller-bar.mjs": "d13e2aaa90662ad9feaf900cf680e7b09a8edf9300190d67d0079764e1c291e2",
-  "docker/browser-controller-cdp.mjs": "ebd614239940a7c1dc101ad83865bd64d91639d886fe47166d0b8d3d79321949",
+  "docker/browser-controller-cdp.mjs": "0e23404d1a0157133d1788ed0ca7c5d9fc280826595083a5f9b39493ef0b3ea4",
   "docker/browser-controller-compatibility.mjs": "6a874ca330a831287d3f5f0b85e2b707aac03ad3fad73a173f2d5eecffa6049e",
   "docker/browser-controller-cookie-fence.mjs": "4d4fa4f47c8468626713ac559dab96f207d42eaebd1ade47cc4c82558e50f006",
-  "docker/browser-controller-dialogs.mjs": "4b523ccbebe97afb74aa97bbce8632724daa216df7133f2178e11597bb8c860f",
+  "docker/browser-controller-dialogs.mjs": "83a3dac86cc59f421f8c2afd8d8d5c3e1352226c0b5ada6c85302592db1f819b",
   "docker/browser-controller-events.mjs": "9d973443965ec80d3e7f05fbb8cd48c468e17ed7d1a6bf0ebe38658b9f048044",
   "docker/browser-controller-files.mjs": "3670b49598c0dda3b36bd25a35413fe28c2adec94c81b160e9e9ec6ae1229d20",
   "docker/browser-controller-frames.mjs": "464858a95b5776c29106386b0f777e536c6004ca44da75e0feffbd8c09750f57",
@@ -51,5 +51,7 @@
   "docker/browser-submit-outcome.mjs": "9711eaddb9eb27c55d7977dcb373fd84fe867fcc7d489bbfc0449b0303f387da",
   "docker/kernel-browser-node-ref.mjs": "ee5c0f20c61044131fbbb7f228aca1a467cb47eec147e416f7f00494cca0e44a",
   "docker/kernel-browser-payment.mjs": "0e0a9603e89af208c19109c16b44668c5e04f8c6a8de1e3e88c130d113737c5a",
-  "docker/kernel-browser-refusal.mjs": "fcdeb4ed6e2abdbaa462ead51fed75825bd0f6cc436101c5fc074bf274aad5c4"
+  "docker/kernel-browser-refusal.mjs": "fcdeb4ed6e2abdbaa462ead51fed75825bd0f6cc436101c5fc074bf274aad5c4",
+  "docker/browser-password-capture-shim.mjs": "2d8735da261af31b485c864cf83d4e912f85744bfbc6714e220f8e2d3d11638f",
+  "docker/browser-password-capture.mjs": "11c2de6a9a4777f2042c5dd3a180a4055367a3d3310e7f3f8ff1ad1f6b851831"
 }

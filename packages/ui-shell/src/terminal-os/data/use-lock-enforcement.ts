@@ -1,0 +1,136 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Lock enforcement stays active even before a lock screen or its controls load.
+import { useEffect, useMemo, useRef } from "react"
+import {
+  deviceLockResource,
+  kernelRefusesDeviceLock,
+  kernelSupportsDeviceLock,
+  startKernelDeviceLock,
+  type DeviceLockState,
+  type KernelId,
+  type Navigator,
+  type OutlineKernel,
+} from "@chariox/terminal-domain"
+import { useDataStore } from "./data-context.js"
+import { useHolders } from "./use-resource.js"
+
+export const lockFeedParams = Object.freeze({ area: "lock" })
+
+/** Watches `device_area { area: "lock" }` for every known >= 1040 kernel and returns the locked device screen, keeping the overlay closed-fail across temporary reconnects. */
+export function useEnforcedDeviceLock(
+  navigator: Navigator,
+  outline: readonly OutlineKernel[],
+): { readonly kernel: OutlineKernel; readonly state: DeviceLockState } | null {
+  const holders = useHolders(deviceLockResource)
+  const knownCapableRef = useRef<Set<string>>(new Set())
+
+  const capable = useMemo(() => {
+    const known = knownCapableRef.current
+    const heldIds = new Set(holders.map(entry => entry.kernel).filter((id): id is KernelId => Boolean(id)))
+    for (const kernel of outline) {
+      if (kernelSupportsDeviceLock(kernel) || heldIds.has(kernel.id)) known.add(kernel.id)
+      else if (kernelRefusesDeviceLock(kernel)) known.delete(kernel.id)
+    }
+    return outline.filter(kernel => !kernelRefusesDeviceLock(kernel) && (kernelSupportsDeviceLock(kernel) || known.has(kernel.id) || heldIds.has(kernel.id)))
+  }, [outline, holders])
+  const capableKey = capable.map(kernel => kernel.id).join("\n")
+
+  useEffect(() => {
+    if (capable.length === 0) return
+    const stops = capable.map(kernel => navigator.watchKernelResource(
+      kernel.id,
+      deviceLockResource,
+      undefined,
+      lockFeedParams,
+      () => {},
+    ))
+    return () => { for (const stop of stops) stop() }
+  }, [navigator, capableKey])
+
+  return useMemo(() => {
+    for (const kernel of capable) {
+      const holder = holders.find(entry => entry.kernel === kernel.id)
+      const lock = holder?.data
+      if (lock && lock.locked && lock.enforced_for_client) {
+        return { kernel, state: lock }
+      }
+    }
+    return null
+  }, [capable, holders])
+}
+
+/**
+ * Engages the kernel-owned device lock (row 1156) when either:
+ * 1. The hardware Power key reaches the shell (`KeyboardEvent.key === "Power"`), or
+ * 2. The user is idle on this device screen for `auto_lock_secs` (with or without a PIN configured).
+ * Zero polling: uses one resettable timer driven by passive user activity events.
+ */
+export function useDeviceAutoLock(
+  navigator: Navigator,
+  outline: readonly OutlineKernel[],
+): void {
+  const store = useDataStore()
+  const holders = useHolders(deviceLockResource)
+
+  const target = useMemo(() => {
+    for (const kernel of outline) {
+      if (!kernelSupportsDeviceLock(kernel)) continue
+      const lock = holders.find(entry => entry.kernel === kernel.id)?.data
+      if (lock && lock.enforced_for_client && !lock.locked) {
+        return { kernelId: kernel.id, autoLockSecs: lock.auto_lock_secs ?? null }
+      }
+    }
+    return null
+  }, [outline, holders])
+
+  const targetKernelId = target?.kernelId ?? null
+  const autoLockSecs = target?.autoLockSecs ?? null
+
+  useEffect(() => {
+    if (!targetKernelId) return
+    let locking = false
+    const engageLock = () => {
+      if (locking) return
+      locking = true
+      const api = startKernelDeviceLock(request => navigator.requestKernel(targetKernelId, request as unknown as Record<string, unknown>))
+      void api.lock()
+        .then(next => { store.put(deviceLockResource, targetKernelId, undefined, next) })
+        .catch(() => {})
+        .finally(() => { locking = false })
+    }
+
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const armIdleTimer = () => {
+      if (timer !== null) clearTimeout(timer)
+      timer = null
+      if (autoLockSecs && autoLockSecs > 0) {
+        timer = setTimeout(engageLock, autoLockSecs * 1000)
+      }
+    }
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Power") {
+        event.preventDefault()
+        engageLock()
+        return
+      }
+      armIdleTimer()
+    }
+    const onActivity = () => { armIdleTimer() }
+
+    armIdleTimer()
+    document.addEventListener("keydown", onKeyDown)
+    document.addEventListener("pointerdown", onActivity, { passive: true })
+    document.addEventListener("touchstart", onActivity, { passive: true })
+    document.addEventListener("wheel", onActivity, { passive: true })
+
+    return () => {
+      if (timer !== null) clearTimeout(timer)
+      document.removeEventListener("keydown", onKeyDown)
+      document.removeEventListener("pointerdown", onActivity)
+      document.removeEventListener("touchstart", onActivity)
+      document.removeEventListener("wheel", onActivity)
+    }
+  }, [navigator, store, targetKernelId, autoLockSecs])
+}

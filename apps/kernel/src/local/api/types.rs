@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 use crate::session::{
@@ -43,6 +45,7 @@ mod kernel_computer;
 mod kernel_files;
 mod kernel_gateway;
 mod kernel_resources;
+mod local_ui_state;
 mod machine_acquire;
 mod managed_context;
 mod messages;
@@ -119,6 +122,7 @@ pub use kernel_computer::*;
 pub use kernel_files::*;
 pub use kernel_gateway::*;
 pub use kernel_resources::*;
+pub use local_ui_state::*;
 pub use machine_acquire::*;
 pub use managed_context::*;
 pub use messages::*;
@@ -902,4 +906,6 @@ pub use workspace::*;
 /// agents, a person-only `app_agent_prompt` card (Allow once / Always / Deny); `agents.prompt` answers
 /// `{promptId: null, awaiting: "person"}` while it is open. `ListAppAgentPermissions` and
 /// `RevokeAppAgentPermission` -> `AppAgentPermissions` list and end the kept answers (`AppAgentPermissionSummary`).
+/// Local 1042 (row 1439): machine-local owner UI continuity state (`ReadLocalUiState` -> `LocalUiStateSnapshot`,
+/// `SaveLocalUiState` -> `LocalUiStateSaved`) carrying Desk order/selection and unsent composer drafts across origins.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1042;

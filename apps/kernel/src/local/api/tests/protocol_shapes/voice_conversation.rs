@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 /// Row 1248 (`docs/VOICE.md`, Live voice conversations): the `VoiceConversation` request, its results and the

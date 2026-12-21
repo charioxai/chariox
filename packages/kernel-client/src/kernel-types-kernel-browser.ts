@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
 import type { KernelBrowserMirrorAction } from "./browser-mirror-types.js"
 // MD-2: protocol 417; user identity comes from transport admission, never this payload.
 export type KernelBrowserInput =
@@ -112,7 +114,7 @@ export type KernelBrowserAgentActivity = { sequence: number; tab_id: string; act
 export type KernelBrowserTab = { can_go_back?: boolean | null; can_go_forward?: boolean | null; back_url?: string | null; forward_url?: string | null; favicon_hash?: string | null; favicon_png_base64?: string; tab_id: string; document_id: string; url: string; title: string; muted?: boolean; opened_by?: KernelBrowserTabActor | null; owner_room_id?: string | null; opener_tab_id?: string; taken_over?: boolean }
 export type KernelBrowserDialog = {
   dialog_id: string; tab_id: string; generation: number; document_id: string;
-  kind: "alert" | "confirm" | "prompt" | "beforeunload" | "permission"; message: string; origin: string; default_prompt?: string
+  kind: "alert" | "confirm" | "prompt" | "beforeunload" | "permission" | "save_password"; message: string; origin: string; default_prompt?: string
 }
 export type KernelBrowserDownload = {
   download_id: string; tab_id: string; name: string;

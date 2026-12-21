@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A Room-wide terminal list names the machines it could not ask; a list every machine answered has no such field.
 use super::*;
 use crate::local::RoomTerminalResult;

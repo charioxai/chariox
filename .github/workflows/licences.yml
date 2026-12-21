@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+name: Licences
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  licences:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - run: pipx run --spec reuse==6.3.0 reuse lint
+      - run: python3 scripts/licensing/headers.py "${{ github.event.pull_request.base.sha }}"
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: python3 scripts/licensing/test_policy.py
+      # Include optional binaries for every platform without executing package scripts.
+      - run: pnpm install --frozen-lockfile --force --ignore-scripts
+      - run: pnpm -r list --depth Infinity --json | node scripts/licensing/npm.mjs
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3
+      - run: cargo deny --locked --all-features check licenses
+      - name: Keep the shipped SDK dependency graphs permissive
+        run: |
+          for dir in adapters/rust packages/{aegs-sdk,app-package,app-sdk-rust,app-sdk-tools,app-wit,event-protocol}; do
+            cargo deny --locked --manifest-path "$dir/Cargo.toml" --exclude-dev list > "$RUNNER_TEMP/sdk-licences"
+            if grep '^AGPL-' "$RUNNER_TEMP/sdk-licences"; then
+              echo "Remove the platform dependency from $dir"
+              exit 1
+            fi
+          done

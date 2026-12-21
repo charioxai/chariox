@@ -1,0 +1,24 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import { PhoneSheet } from "./phone-sheet.js"
+// The prototype's anchored choice list; it stays outside the pane's layout.
+import { useRef, type ReactNode } from "react"
+import { createPortal } from "react-dom"
+import type { ProfileChoice } from "@chariox/terminal-domain"
+
+import { Icon } from "./icon.js"
+import { submenuParents, useChoiceMenu } from "./use-choice-menu.js"
+
+export function OptionChooser({ anchor, label, choices, selected, busy = false, renderLabel, onClose, onChoose, onPointerEnter, onPointerLeave, takeFocus = true }: { readonly anchor: HTMLElement; readonly label: string; readonly choices: readonly (ProfileChoice & { readonly unavailable?: string })[] | null; readonly selected: string; readonly busy?: boolean; readonly renderLabel?: (choice: ProfileChoice) => ReactNode; readonly onClose: () => void; readonly onChoose: (value: string) => void; readonly onPointerEnter?: () => void; readonly onPointerLeave?: (to: EventTarget | null) => void; readonly takeFocus?: boolean }) {
+  const current = choices?.find(choice => choice.value === selected) ?? choices?.find(choice => choice.label === selected)
+  const panel = useRef<HTMLDivElement>(null)
+  useChoiceMenu(anchor, panel, onClose, choices, anchor.closest(".room-window-settings-menu") ? "beside-bottom" : anchor.closest(submenuParents) ? "beside" : "auto", takeFocus)
+  const host = anchor.closest<HTMLElement>(".provider-menu, .session-flyout-panel") ?? anchor.closest<HTMLElement>(".shell") ?? anchor.ownerDocument.body
+  const carried = Boolean(anchor.closest(".carry-panel, [data-carried-options]"))
+  return createPortal(<div ref={panel} data-carried-options={carried ? true : undefined} className="provider-menu agent-option-submenu" role="menu" tabIndex={-1} aria-label={label} onPointerEnter={onPointerEnter} onPointerLeave={onPointerLeave && (event => onPointerLeave(event.relatedTarget))}>
+    <PhoneSheet back={onClose} opener={anchor} />
+    <div className="agent-option-choices">
+      {choices?.length === 0 ? <span>No options available</span> : choices === null ? <span role="status">Loading…</span> : choices.map(choice => <button key={choice.value} data-value={choice.value} type="button" role="menuitemradio" aria-checked={choice === current} data-tooltip={choice.unavailable ?? choice.label} data-tooltip-overflow="span" className={`agent-option-choice${choice === current ? " selected" : ""}`} disabled={busy || choice.unavailable !== undefined} onClick={() => { onChoose(choice.value); anchor.focus() }}>{choice.value === "yolo" && choice.label === "Full access" ? <Icon name="unlock" /> : null}<span>{renderLabel ? renderLabel(choice) : choice.label}</span></button>)}
+    </div>
+  </div>, host)
+}

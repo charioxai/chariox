@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! What an agent waits on and the agents the health report flags are part of the client wire.
 use crate::runtime::projection::{AgentRuntimeActivity, AgentRuntimeProjectionHealthSnapshot};
 use sha2::{Digest, Sha256};

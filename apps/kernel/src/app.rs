@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
@@ -489,10 +491,11 @@ impl DaemonApp {
                 config.private_runtime_state_root().join("calls"),
             ),
             #[cfg(not(test))]
-            calls: crate::calls::CallService::new_with_mmcli(
+            calls: crate::calls::CallService::for_machine(
                 config.private_runtime_state_root().join("calls"),
                 config.user_config.credential_vault.clone(),
                 dictation.clone(),
+                &crate::device_interface::DeviceRegistry::of_this_machine(),
             ),
             dictation,
             device: Arc::new(crate::device::DeviceServices::new(

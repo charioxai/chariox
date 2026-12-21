@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local 1026: the person document's sync (docs/PROTOCOL.md, "The person document"): one
 //! request carries entries both ways; the `person_doc` kernel resource carries the kernel's
 //! sequence and the appearance preview an agent shows; the agents' appearance tools.

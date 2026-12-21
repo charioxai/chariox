@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local 1015: the pane feed (docs/PROTOCOL.md section 3.3.2.1): what one agent pane shows,
 //! read by the web pane and the provider terminals alike, and the settings a provider
 //! terminal reports back.

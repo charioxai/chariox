@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # provision-phone.sh — turn a Mobian (Debian trixie arm64) phone into a Chariox machine that keeps its phone shell.
 # Run as root on the phone, from the unpacked phone image (pack-bundle.sh):
 #
@@ -119,7 +121,7 @@ ok "kernel owner $U uid $UID_ home $HOME_"
 for f in bin/chariox-kernel bin/chariox-app-wasm-worker bin/chariox-app-node-worker bin/chariox \
          lib/chariox/display-codecs/libavcodec.so.61 local-linux/install-user.sh local-linux/start-kernel.sh \
          local-linux/chariox-kernel.service lockdown.sh lockdown/chariox-kiosk.service lockdown/kiosk-session lockdown/kiosk-start lockdown/kiosk-osk-gate lockdown/kiosk_wifi.py lockdown/cx-monogram.png autologin.sh \
-         app/chariox.desktop app/chariox-app.service polkit/50-chariox-device.rules \
+         app/chariox.desktop app/chariox-app.service polkit/50-chariox-device.rules devices/oneplus6.json \
          ucm2/OnePlus/enchilada/VoiceCall.conf audio/chariox-ringd audio/chariox-volume-osd audio/chariox-ringd.service \
          lockdown/kiosk_proximity.py lockdown/kiosk_screen.py lockdown/kiosk_toplevel.py lockdown/squeekboard/us.yaml lockdown/squeekboard/email/us.yaml udev/70-chariox-volume-keys.rules \
          call-audio/call-audio-modules.sh lib/chariox/call-audio/MANIFEST lib/chariox/call-audio/SHA256SUMS \
@@ -184,6 +186,12 @@ rules=/etc/polkit-1/rules.d/50-chariox-device.rules
 want_rules=$(sed -e "s#@KERNEL_USER@#$U#g" "$here/polkit/50-chariox-device.rules")
 if [[ -f $rules && "$(cat "$rules")" == "$want_rules" ]]; then ok "polkit rule for the kernel's device services present"
 else act "install $rules (device services for $U)" bash -c 'printf "%s\n" "$1" > "$2" && chmod 0644 "$2"' _ "$want_rules" "$rules"; fi
+
+# The device pack manifest: the kernel reads which parts of this phone its own code serves (device service v1,
+# docs/DEVICE_SERVICE_V1.md) and the phone's values (call audio names, camera quirks, panel) from it.
+pack_manifest=/usr/lib/chariox/devices/oneplus6.json
+if [[ -f $pack_manifest ]] && cmp -s "$here/devices/oneplus6.json" "$pack_manifest"; then ok "device pack manifest $pack_manifest up to date"
+else act "install $pack_manifest" install -D -m 0644 "$here/devices/oneplus6.json" "$pack_manifest"; fi
 
 # --- 3c. No suspend: a suspended phone is an offline kernel. The screen may still blank and lock. -------------
 masked=1

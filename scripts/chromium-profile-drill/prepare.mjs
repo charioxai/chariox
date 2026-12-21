@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
@@ -43,6 +45,8 @@ const browserCloseModules = [
   "browser-page-fonts.mjs",
   "browser-page-permission-shim.mjs",
   "browser-page-permissions.mjs",
+  "browser-password-capture-shim.mjs",
+  "browser-password-capture.mjs",
   "browser-protection-regions.mjs",
   "browser-renderer-recovery.mjs",
   "kernel-browser-geometry.mjs",

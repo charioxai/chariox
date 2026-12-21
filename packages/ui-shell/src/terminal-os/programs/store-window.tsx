@@ -1,0 +1,387 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Chariox Store window: browse, search, inspect details, install/update on a chosen machine, and open.
+// Uninstall intentionally lives OUTSIDE the Store.
+import { useEffect, useMemo, useState } from "react"
+import type { KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
+import { useAppStore, type StoreInstallTracker } from "../data/use-app-store.js"
+import { Icon } from "../icon.js"
+import { KernelStatusOf } from "../kernel-status.js"
+import { OptionChooser } from "../lazy-surfaces.js"
+import { useStore } from "../use-store.js"
+import { ensureStoreStyles } from "./store-styles.js"
+
+type FilterTab = "all" | "installed"
+
+const RING_RADIUS = 13
+const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
+const INDETERMINATE_OFFSET = RING_CIRCUMFERENCE * 0.72
+
+/**
+ * The install ring in place of Get/Install: always indeterminate (spinning) while the kernel works. The kernel's Store
+ * install contract reports a lifecycle phase but no measured progress, so the ring shows no fraction or percentage; the
+ * phase wording is its accessible label.
+ */
+function StoreInstallRing({ busy }: { readonly busy: StoreInstallTracker }) {
+  return (
+    <span
+      className="store-install-progress"
+      role="progressbar"
+      aria-label={busy.label}
+      data-store-install-progress="indeterminate"
+      onClick={event => event.stopPropagation()}
+    >
+      <svg className="store-progress-ring" viewBox="0 0 36 36" aria-hidden="true" data-indeterminate="true">
+        <circle className="store-progress-track" cx="18" cy="18" r={RING_RADIUS} />
+        <circle
+          className="store-progress-fill"
+          cx="18"
+          cy="18"
+          r={RING_RADIUS}
+          strokeDasharray={RING_CIRCUMFERENCE}
+          strokeDashoffset={INDETERMINATE_OFFSET}
+        />
+      </svg>
+    </span>
+  )
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return ""
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+export function StoreWindow({
+  navigator,
+  kernels,
+  initialKernelId,
+  compact,
+  openApp,
+}: {
+  readonly navigator: Navigator
+  readonly kernels: readonly OutlineKernel[]
+  readonly initialKernelId: KernelId | null
+  readonly compact: boolean
+  readonly openApp: (kernelId: KernelId, installationId: string, name: string) => void
+}) {
+  ensureStoreStyles()
+  const ownKernels = useMemo(() => kernels.filter(k => !k.shared), [kernels])
+  const [selectedKernelId, setSelectedKernelId] = useState<KernelId | null>(() => {
+    if (initialKernelId && ownKernels.some(k => k.id === initialKernelId)) return initialKernelId
+    return ownKernels[0]?.id ?? null
+  })
+
+  useEffect(() => {
+    if (selectedKernelId && ownKernels.some(k => k.id === selectedKernelId)) return
+    setSelectedKernelId(ownKernels[0]?.id ?? null)
+  }, [ownKernels, selectedKernelId])
+
+  const kernelStore = useStore(navigator.kernels)
+  const targetKernel = ownKernels.find(k => k.id === selectedKernelId) ?? null
+  const [machineMenu, setMachineMenu] = useState<HTMLElement | null>(null)
+  const [query, setQuery] = useState("")
+  const [filter, setFilter] = useState<FilterTab>("all")
+  const [selectedAppId, setSelectedAppId] = useState<string | null>(null)
+  const { apps, notConfigured, loading, error, actionError, detail, detailLoading, installing, startInstall, retry } = useAppStore(
+    navigator,
+    selectedKernelId,
+    selectedAppId,
+  )
+
+  const machineChoices = useMemo(
+    () => ownKernels.map(kernel => ({ value: kernel.id, label: kernel.name })),
+    [ownKernels],
+  )
+
+  const visibleApps = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    return apps.filter(app => {
+      if (filter === "installed" && app.status === "not_installed") return false
+      if (!q) return true
+      const hay = `${app.displayName} ${app.appId} ${app.summary} ${app.category}`.toLowerCase()
+      return q.split(/\s+/).every(word => hay.includes(word))
+    })
+  }, [apps, query, filter])
+
+  const activeBusyFor = (appId: string): StoreInstallTracker | null =>
+    installing && installing.appId === appId && installing.kernelId === selectedKernelId ? installing : null
+
+  return (
+    <div className="store-window" data-store-window data-compact={compact ? "true" : "false"}>
+      <header className="store-header">
+        {!compact || selectedAppId ? (
+          <div className="store-header-left">
+            {selectedAppId ? (
+              <button type="button" className="button-secondary" data-store-back onClick={() => setSelectedAppId(null)}>
+                Back
+              </button>
+            ) : null}
+            {!compact ? (
+              <>
+                <Icon name="store" />
+                <h2 className="store-title">Store</h2>
+              </>
+            ) : null}
+          </div>
+        ) : null}
+        <div className="store-controls">
+          {!selectedAppId ? (
+            <label className="store-search">
+              <Icon name="search" />
+              <input
+                type="search"
+                aria-label="Search Store"
+                placeholder="Search Store…"
+                data-store-search
+                value={query}
+                onInput={event => setQuery(event.currentTarget.value)}
+              />
+            </label>
+          ) : null}
+          {targetKernel ? (
+            <button
+              type="button"
+              className="prompt-setting store-machine-trigger"
+              data-store-machine-picker
+              aria-label={`Target machine: ${targetKernel.name}`}
+              aria-haspopup="menu"
+              aria-expanded={machineMenu !== null}
+              onClick={event => setMachineMenu(machineMenu ? null : event.currentTarget)}
+            >
+              <KernelStatusOf kernels={kernelStore} id={targetKernel.id} name={targetKernel.name} />
+              <span>{targetKernel.name}</span>
+              <Icon name="chevron" className="store-machine-chevron" />
+            </button>
+          ) : null}
+        </div>
+        {machineMenu && targetKernel ? (
+          <OptionChooser
+            anchor={machineMenu}
+            label="Choose machine"
+            selected={targetKernel.id}
+            choices={machineChoices}
+            renderLabel={choice => (
+              <>
+                <KernelStatusOf kernels={kernelStore} id={choice.value} name={choice.label} />
+                {choice.label}
+              </>
+            )}
+            onClose={() => setMachineMenu(null)}
+            onChoose={value => {
+              setSelectedKernelId(value as KernelId)
+              setMachineMenu(null)
+            }}
+          />
+        ) : null}
+      </header>
+
+      <div className="store-body">
+        {!targetKernel ? (
+          <div className="store-empty" data-store-no-machine>
+            <p>Connect a machine to browse and install Apps from the Store.</p>
+          </div>
+        ) : selectedAppId ? (
+          detailLoading && !detail ? (
+            <div className="store-empty"><p>Loading App details…</p></div>
+          ) : detail ? (
+            <div className="store-detail" data-store-detail={detail.appId}>
+              <div className="store-detail-top">
+                <div className="store-detail-hero">
+                  <span className="store-detail-icon">
+                    {detail.iconDataUrl ? (
+                      <img src={detail.iconDataUrl} alt="" draggable={false} />
+                    ) : (
+                      <span className="store-card-monogram">
+                        {[...detail.displayName][0]?.toUpperCase()}
+                      </span>
+                    )}
+                  </span>
+                  <div className="store-detail-heading">
+                    <h2>{detail.displayName}</h2>
+                    <small className="store-detail-publisher">
+                      <span>{detail.publisher.name}</span>
+                      {detail.publisher.verified ? <span className="store-verified-badge" data-store-verified>Verified</span> : null}
+                      <span>· v{detail.version}</span>
+                      {detail.packageBytes > 0 ? <span>· {formatBytes(detail.packageBytes)}</span> : null}
+                    </small>
+                  </div>
+                </div>
+
+                <div>
+                  {detail.status === "installed" && detail.installationId ? (
+                    <button
+                      type="button"
+                      className="button-inverted"
+                      data-store-action="open"
+                      onClick={() => openApp(targetKernel.id, detail.installationId!, detail.displayName)}
+                    >
+                      Open
+                    </button>
+                  ) : activeBusyFor(detail.appId) ? (
+                    <StoreInstallRing busy={activeBusyFor(detail.appId)!} />
+                  ) : detail.status === "update_available" ? (
+                    <button
+                      type="button"
+                      className="button-inverted"
+                      data-store-action="update"
+                      disabled={Boolean(installing)}
+                      onClick={() => void startInstall(detail)}
+                    >
+                      {`Update on ${targetKernel.name}`}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="button-inverted"
+                      data-store-action="install"
+                      disabled={Boolean(installing)}
+                      onClick={() => void startInstall(detail)}
+                    >
+                      {`Install on ${targetKernel.name}`}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {actionError && actionError.appId === detail.appId ? (
+                <small className="store-action-error" role="alert" data-store-action-error>{actionError.message}</small>
+              ) : null}
+
+              <section className="store-detail-section">
+                <h3>About</h3>
+                <p>{detail.description}</p>
+              </section>
+
+              <section className="store-detail-section" data-store-access-section>
+                <h3>What it can access</h3>
+                <ul className="store-access-list">
+                  {detail.accessSummary.map(line => <li key={line}>{line}</li>)}
+                </ul>
+              </section>
+            </div>
+          ) : (
+            <div className="store-empty">
+              {error ? <p role="alert" data-store-error>{error}</p> : <p>App not found.</p>}
+            </div>
+          )
+        ) : (
+          <>
+            <div className="store-filters" role="group" aria-label="Filter Store Apps">
+              <button type="button" className="store-filter-chip" aria-pressed={filter === "all"} data-store-filter="all" onClick={() => setFilter("all")}>All</button>
+              <button type="button" className="store-filter-chip" aria-pressed={filter === "installed"} data-store-filter="installed" onClick={() => setFilter("installed")}>Installed</button>
+            </div>
+
+            {error && apps.length === 0 && !notConfigured ? (
+              <div className="store-empty">
+                <p role="alert" data-store-error>{error}</p>
+                <button type="button" className="button-secondary" onClick={retry}>Retry</button>
+              </div>
+            ) : notConfigured ? (
+              <div className="store-empty" data-store-not-configured>
+                <p>{notConfigured}</p>
+              </div>
+            ) : loading && apps.length === 0 ? (
+              <div className="store-empty"><p>Loading Store…</p></div>
+            ) : visibleApps.length === 0 ? (
+              <div className="store-empty" data-store-empty>
+                <p>{filter === "installed" ? `No Store Apps installed on ${targetKernel.name} yet.` : "No matching Apps found."}</p>
+              </div>
+            ) : (
+              <div className="store-grid" data-store-grid>
+                {visibleApps.map(app => {
+                  const busy = activeBusyFor(app.appId)
+                  return (
+                    <div
+                      key={app.appId}
+                      className="store-card"
+                      data-store-card={app.appId}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setSelectedAppId(app.appId)}
+                      onKeyDown={event => {
+                        if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
+                          event.preventDefault()
+                          setSelectedAppId(app.appId)
+                        }
+                      }}
+                    >
+                      <span className="store-card-icon">
+                        {app.iconDataUrl ? (
+                          <img src={app.iconDataUrl} alt="" draggable={false} />
+                        ) : (
+                          <span className="store-card-monogram">
+                            {[...app.displayName][0]?.toUpperCase()}
+                          </span>
+                        )}
+                      </span>
+                      <div className="store-card-meta">
+                        <div className="store-card-title-row">
+                          <span className="store-card-name">{app.displayName}</span>
+                          {app.publisher.verified ? (
+                            <span className="store-verified-check" title="Verified publisher" aria-label="Verified publisher" data-store-card-verified>
+                              <Icon name="check" />
+                            </span>
+                          ) : null}
+                        </div>
+                        <small className="store-card-summary">{app.summary}</small>
+                        <small className="store-card-sub">{app.category} · v{app.version}</small>
+                      </div>
+                      <div>
+                        {app.status === "installed" && app.installationId ? (
+                          <button
+                            type="button"
+                            className="button-secondary store-status-pill"
+                            data-store-card-action="open"
+                            onClick={event => {
+                              event.stopPropagation()
+                              openApp(targetKernel.id, app.installationId!, app.displayName)
+                            }}
+                          >
+                            Open
+                          </button>
+                        ) : busy ? (
+                          <StoreInstallRing busy={busy} />
+                        ) : app.status === "update_available" ? (
+                          <button
+                            type="button"
+                            className="button-inverted store-status-pill"
+                            data-store-card-action="update"
+                            disabled={Boolean(installing)}
+                            onClick={event => {
+                              event.stopPropagation()
+                              void startInstall(app)
+                            }}
+                          >
+                            Update
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="button-inverted store-status-pill"
+                            data-store-card-action="install"
+                            disabled={Boolean(installing)}
+                            onClick={event => {
+                              event.stopPropagation()
+                              void startInstall(app)
+                            }}
+                          >
+                            Get
+                          </button>
+                        )}
+                      </div>
+                      {actionError && actionError.appId === app.appId ? (
+                        <small className="store-card-error" role="alert" data-store-action-error>{actionError.message}</small>
+                      ) : null}
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  )
+}

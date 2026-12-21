@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::sync::RwLock;
@@ -34,6 +36,7 @@ mod dispatch;
 pub(crate) mod event_connection_lifecycle;
 mod kernel_access;
 pub(crate) use kernel_access::is_human_frontend_request;
+pub(crate) mod local_ui_state;
 mod managed_context_bridge;
 mod pane_feed;
 pub(crate) mod person_doc;
@@ -68,6 +71,7 @@ mod provider_updates;
 mod status_projection_bridge;
 mod transport_bridge;
 mod voice_conversation;
+mod voice_slices;
 
 pub(crate) const INTERACTIVE_COMMAND_QUEUE_LIMIT: usize = 128;
 
@@ -132,6 +136,7 @@ mod tests {
     mod app_notification_access;
     mod attachment_detach_owner;
     mod history_trace_owner;
+    mod local_ui_state;
     mod metaagent_task_owner;
     mod native_interaction_owner;
     mod person_assets;
@@ -329,6 +334,7 @@ mod tests {
     mod terminal_tools;
     mod voice;
     mod voice_conversation;
+    mod voice_slices;
     mod workflow_revision;
 
     fn attach_request(session_id: &str, client_id: &str) -> LocalDaemonRequest {

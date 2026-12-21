@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Catalog entry + version provenance on workflow copies, runs, and room run summaries.
 use crate::runtime::projection::RoomWorkflowRunSummary;
 use crate::session::{WorkflowRegistrySource, WorkflowRun};

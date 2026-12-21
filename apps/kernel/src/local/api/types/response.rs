@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 #[rustfmt::skip]
@@ -412,6 +414,15 @@ pub enum LocalDaemonResponse {
         entries: Vec<serde_json::Value>,
         sequence: u64,
         missing: Vec<String>,
+    },
+    /// Local 1042 (row 1439): machine-local owner UI continuity state snapshot.
+    LocalUiStateSnapshot {
+        revision: u64,
+        state: Option<LocalUiStatePayload>,
+    },
+    /// Local 1042 (row 1439): new revision stored by `SaveLocalUiState`.
+    LocalUiStateSaved {
+        revision: u64,
     },
     /// Local 1031: `ReadPersonAsset`'s chunk; `size` is the whole file's and `eof` is set on its last chunk.
     PersonAssetChunk {

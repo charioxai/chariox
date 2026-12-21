@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 // MP-08 / MP-10: local 1000 adds `imageCount` to a tool blob's outline preview, so a client

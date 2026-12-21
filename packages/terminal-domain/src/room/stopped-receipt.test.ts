@@ -1,0 +1,22 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import assert from "node:assert/strict"
+import test from "node:test"
+import { readRoomSnapshot } from "./room-state.js"
+
+const snapshot = (tasks: readonly unknown[]) => ({ SessionState: { session: { id: 'r', agents: [{ id: 'a', provider: 'codex' }], agent_work: tasks }, agent_activity: { a: {} } } })
+const stopped = { work_id: 'old', agent_id: 'a', prompt_id: 'p1', state: 'cancelled', reason: 'Stopped by the user', last_progress_at_ms: 10, revision: 3 }
+const banners = (tasks: readonly unknown[]) => readRoomSnapshot(snapshot(tasks), 'r').agents[0]!.banners
+
+test("the latest kernel cancellation stays as a Stopped receipt until the next task starts", () => {
+  assert.deepEqual(banners([stopped]), [{ id: 'task:old', label: 'Agent', text: 'Stopped by the user', outcome: 'Stopped' }])
+  assert.deepEqual(banners([stopped]), banners([stopped]), 'a refreshed snapshot retains the kernel receipt')
+  const next = { ...stopped, work_id: 'next', prompt_id: 'p2', state: 'working', last_progress_at_ms: 20, revision: 1 }
+  assert.deepEqual(banners([stopped, next]), [])
+  assert.deepEqual(banners([stopped, { ...next, state: 'completed', reason: 'Completed' }]), [])
+})
+
+test("the latest cancelled goal with no successor reads /goal · CANCELLED in one work row with the kernel's outcome", () => {
+  assert.deepEqual(banners([{ ...stopped, goal: { id: 'g', objective: 'Old objective', paused: false } }]), [{ id: 'task:old', label: '/goal · CANCELLED', text: 'Stopped by the user', outcome: 'Stopped' }])
+  assert.deepEqual(banners([{ ...stopped, state: 'working', reason: 'Provider said it stopped' }]), [], 'provider words never manufacture a terminal kernel outcome')
+})

@@ -1,0 +1,189 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// The prototype's full setting line, folding into its provider menu when it no longer fits.
+import { KernelStatus } from "./kernel-status.js"
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { accessModeLabel, accessModeOf, agentMoveChoices, backendExecutionModeLabel, cancelMoveChoice, formatBackendProviderLabel, formatServiceTierLabel, retryMoveChoice, executionRouteView, launchOf, type KernelId, type AgentUsageSnapshot, type AgentRef, type Navigator, type PromptAgentConfiguration } from "@chariox/terminal-domain"
+import { accessModeIcon, AgentChoices, applicablePromptFields, hasNamedProvider, substitutesApplicable, useAgentSettings } from "./agent-settings.js"
+import { Icon } from "./icon.js"
+import { OptionChooser, PromptOptionsMenu, SubstitutesDialog } from "./lazy-surfaces.js"
+import { PhoneModelSheet } from "./phone-model-sheet-lazy.js"
+import { useStore } from "./use-store.js"
+import { useProviderRegistry } from "./use-provider-registry.js"
+import { ProviderIcon } from "./provider-icon.js"
+import { reportUiError } from "./ui-error.js"
+import { PromptWorkspace } from "./prompt-workspace.js"
+
+/** `reported`: the configuration of an agent the person only reads (a sub-agent's, from the kernel's tree): the same line, with nothing to change. */
+export const PromptSettings = memo(function PromptSettings({ navigator, agent, kernelName, route, workspaceLocation, working, reported, machineNote, phone = false, assistantMode = false, onPhoneSheetChange }: { /** Machine status, beside its name. */ readonly machineNote?: string | null; readonly reported?: PromptAgentConfiguration; readonly navigator: Navigator; readonly agent: AgentRef; readonly route?: AgentUsageSnapshot["route"]; readonly kernelName: string; readonly workspaceLocation?: { readonly kind: "branch" | "directory"; readonly label: string }; readonly working: boolean; readonly phone?: boolean; readonly assistantMode?: boolean; readonly onPhoneSheetChange?: (open: boolean) => void }) {
+  useProviderRegistry()
+  const kernels = useStore(navigator.kernels)
+  const readOnly = reported !== undefined
+  const settings = useAgentSettings(navigator, agent, !readOnly, reported)
+  const executesOn = settings.config?.workerKernelId ?? null
+  const executionRoute = route ?? (executesOn ? { target: kernels.byId[executesOn]?.name ?? executesOn, target_kernel_id: executesOn, via: kernelName, via_kernel_id: agent.kernelId } : undefined)
+  const routeView = executionRouteView(kernels, executionRoute, kernelName, agent.kernelId)
+  const move = settings.config?.move ?? null
+  const kernelChoices = agentMoveChoices({ kernels, homeKernelId: agent.kernelId, homeName: kernelName, executesOn, provider: settings.config?.provider ?? null, move })
+  const chooseKernel = (value: string) => {
+    setKernelMenu(null)
+    if (value === cancelMoveChoice) { void navigator.prompts.cancelMove(agent).catch(error => reportUiError("agent-move.cancel", error)); return }
+    if (value === kernelChoices.selected) return
+    const destination = value === retryMoveChoice ? move?.destination ?? null : value === agent.kernelId ? null : value as KernelId
+    void navigator.prompts.moveAgent(agent, destination).catch(error => reportUiError("agent-move", error))
+  }
+
+  const [kernelMenu, setKernelMenu] = useState<HTMLElement | null>(null)
+  const [menu, setMenu] = useState(false)
+  const [substitutesOpen, setSubstitutesOpen] = useState(false)
+  // Substitutes only rerun on home-executed agents (kernel skips remote execution).
+  const canConfigureSubstitutes = !readOnly && !assistantMode && Boolean(settings.config) && settings.config!.provider !== "default" && !executesOn
+  useEffect(() => {
+    if (!canConfigureSubstitutes && substitutesOpen) setSubstitutesOpen(false)
+  }, [canConfigureSubstitutes, substitutesOpen])
+  const [phoneSheetOpen, setPhoneSheetOpen] = useState(false)
+  const phoneTrigger = useRef<HTMLButtonElement>(null)
+  const onPhoneSheetChangeRef = useRef(onPhoneSheetChange)
+  onPhoneSheetChangeRef.current = onPhoneSheetChange
+  const setSheetOpen = (next: boolean) => { setPhoneSheetOpen(next); onPhoneSheetChangeRef.current?.(next) }
+  useEffect(() => () => onPhoneSheetChangeRef.current?.(false), [])
+  useEffect(() => {
+    if ((!phone || readOnly || !settings.config) && phoneSheetOpen) setSheetOpen(false)
+  }, [phone, readOnly, settings.config, phoneSheetOpen])
+  const compactTrigger = useRef<HTMLButtonElement>(null)
+  const closeMenu = () => setMenu(false)
+  const [collapsed, setCollapsed] = useState(false)
+  const compact = !readOnly && (collapsed || settings.readFailed || menu)
+  const root = useRef<HTMLSpanElement>(null)
+  const full = useRef<HTMLSpanElement>(null)
+  useLayoutEffect(() => {
+    if (phone && !readOnly) return
+    const row = root.current, content = full.current, view = row?.ownerDocument.defaultView
+    if (!row || !content || !view) return
+    const sync = () => { const narrow = Math.ceil(content.offsetWidth) > Math.floor(row.clientWidth); setCollapsed(narrow) }
+    if (typeof view.ResizeObserver !== "function") { sync(); return }
+    const resize = new view.ResizeObserver(sync)
+    resize.observe(row); resize.observe(content)
+    return () => resize.disconnect()
+  }, [settings.config, phone, readOnly])
+  const kernel = <button type="button" className="prompt-setting prompt-setting-kernel" data-prompt-config-field="kernel" data-tooltip={`Machine: ${kernelName}`} aria-label={routeView.label} aria-haspopup={assistantMode ? undefined : "menu"} aria-expanded={assistantMode ? undefined : kernelMenu !== null} disabled={readOnly || assistantMode} onClick={event => { if (assistantMode) return; settings.close(); setKernelMenu(kernelMenu ? null : event.currentTarget) }}><>{routeView.targetReachable !== null ? <KernelStatus connectivity={kernels.byId[executionRoute?.target_kernel_id ?? agent.kernelId]?.connectivity ?? null} /> : null}<span>{routeView.target}</span>{machineNote ? <><Icon name="history" /><span className="prompt-machine-note">{machineNote}</span></> : null}{routeView.via ? <><span className="prompt-route-via">via</span><KernelStatus connectivity={executionRoute?.via_kernel_id ? kernels.byId[executionRoute.via_kernel_id]?.connectivity ?? null : null} /><span>{routeView.via}</span></> : null}</></button>
+  // The workspace, and in a git repository the worktree too; the kernel moves an agent only between its turns.
+  const launch = launchOf(useStore(navigator.launch), agent.kernelId)
+  const workspace = settings.config?.workspaceId ?? (workspaceLocation?.kind === "directory" ? workspaceLocation.label : null)
+  const trees = workspace ? launch.workspaceWorktrees?.[workspace] : undefined
+  const current = trees?.list.find(tree => tree.path === settings.config?.worktree)
+  const repository = trees ? trees.list.length > 0 : workspaceLocation?.kind === "branch"
+  const branch = !repository ? null : workspaceLocation?.kind === "branch" ? workspaceLocation.label : current?.branch || current?.label || null
+  const place = <>
+    {workspace ? <PromptWorkspace navigator={navigator} agent={agent} workspace={workspace} disabled={working || !settings.config || readOnly} opened={() => { setKernelMenu(null); settings.close() }} /> : null}
+    {branch ? <button type="button" className="prompt-setting prompt-setting-worktree" data-prompt-config-field="worktree" data-tooltip={`Worktree: ${branch}`} aria-label={`Worktree: ${branch}`} aria-haspopup="menu" aria-expanded={settings.open?.field === "worktree"} disabled={working || readOnly || !settings.config?.worktree} onClick={event => { setKernelMenu(null); settings.toggle("worktree", event.currentTarget) }}><Icon name="branch" /><span>{branch}</span></button> : null}
+  </>
+
+  if (phone && !readOnly) {
+    const config = settings.config
+    const modelLabel = settings.label("model") ?? "Loading…"
+    const modeLabel = config && hasNamedProvider(config.provider) ? backendExecutionModeLabel(config.provider) : null
+    const accessLabel = config ? accessModeLabel(accessModeOf(config.mode, config.permission)) : null
+    const effortSummary = config && hasNamedProvider(config.provider)
+      ? (config.effort || (config.serviceTier && config.serviceTier !== "standard" ? formatServiceTierLabel([], config.serviceTier) : null))
+      : null
+    const summary = assistantMode ? "" : [accessLabel, effortSummary].filter(Boolean).join(" / ")
+    const ariaDetails = [modeLabel, summary].filter(Boolean).join(" · ")
+
+    return <span ref={root} className="prompt-settings prompt-settings-phone" aria-label="Prompt configuration">
+      <button
+        type="button"
+        ref={phoneTrigger}
+        className="prompt-setting prompt-setting-model phone-model-trigger"
+        data-phone-model-trigger="true"
+        aria-haspopup="dialog"
+        aria-expanded={phoneSheetOpen && Boolean(config)}
+        aria-label={`Select model: ${modelLabel}${ariaDetails ? ` (${ariaDetails})` : ""}`}
+        disabled={!config}
+        onClick={() => { if (config) setSheetOpen(true) }}
+      >
+        {config && hasNamedProvider(config.provider) ? <ProviderIcon provider={config.provider} /> : null}
+        <span className="phone-model-trigger-name">{modelLabel}</span>
+        {modeLabel ? <small className="prompt-model-mode" data-execution-mode-badge>{modeLabel}</small> : null}
+        {summary ? <small className="phone-model-summary">{summary}</small> : null}
+      </button>
+      {phoneSheetOpen && config ? (
+        <PhoneModelSheet
+          mode="room"
+          host={phoneTrigger.current?.closest<HTMLElement>(".shell") ?? null}
+          navigator={navigator}
+          agent={agent}
+          settings={settings}
+          kernelName={kernelName}
+          route={route}
+          workspaceLocation={workspaceLocation}
+          working={working}
+          assistantMode={assistantMode}
+          onClose={() => setSheetOpen(false)}
+        />
+      ) : null}
+    </span>
+  }
+
+  return <span ref={root} className={`prompt-settings${compact ? " collapsed" : ""}`} aria-label="Prompt configuration">
+    <span ref={full} className="prompt-settings-full">
+      {kernel}{assistantMode ? null : place}
+      {settings.config ? applicablePromptFields(settings.config, settings.launch, settings.supportsServiceTier).filter(field => !assistantMode || field === "model" || field === "account").map(field => {
+        const config = settings.config!
+        const access = accessModeOf(config.mode, config.permission)
+        const text = field === "access" ? accessModeLabel(access) : settings.label(field)
+        const modeLabel = field === "model" && hasNamedProvider(config.provider) ? backendExecutionModeLabel(config.provider) : null
+        const tipName = field === "effort" ? "Variant" : field === "account" ? "Account" : field === "access" ? "Mode" : "Model"
+        const tipValue = modeLabel && text ? `${text} (${modeLabel})` : (text ?? "Loading…")
+        const effortTier = field === "effort" && config.serviceTier && config.serviceTier !== "standard" ? formatServiceTierLabel([], config.serviceTier) : null
+        return (
+          <button
+            type="button"
+            key={field}
+            className={`prompt-setting prompt-setting-${field}`}
+            data-prompt-config-field={field}
+            aria-label={`${tipName}: ${tipValue}`}
+            aria-haspopup="menu"
+            aria-expanded={settings.open?.field === field}
+            disabled={readOnly}
+            data-tooltip={`${tipName}: ${tipValue}`}
+            onClick={event => { setKernelMenu(null); settings.toggle(field, event.currentTarget, field === "model") }}
+          >
+            {field === "model" ? (hasNamedProvider(config.provider) ? <ProviderIcon provider={config.provider} /> : null) : <Icon name={field === "account" ? "agent" : field === "effort" ? "sliders" : accessModeIcon(access)} />}
+            {field === "effort" && effortTier ? (
+              <>
+                {config.effort ? <span>{config.effort}</span> : null}
+                <Icon name="bolt" className="prompt-speed-bolt" />
+                <span>{effortTier}</span>
+              </>
+            ) : (
+              <>
+                <span>{text ?? <span className="agent-inline-pending" aria-hidden="true" />}</span>
+                {modeLabel ? <small className="prompt-model-mode" data-execution-mode-badge>{modeLabel}</small> : null}
+              </>
+            )}
+          </button>
+        )
+      }) : null}
+      {canConfigureSubstitutes && substitutesApplicable(settings.config!, settings.launch) ? <button type="button" className="prompt-setting prompt-setting-substitutes" data-action="open-substitutes" aria-haspopup="dialog" aria-expanded={substitutesOpen} data-tooltip="Fallback substitutes" onClick={() => { setKernelMenu(null); settings.close(); setSubstitutesOpen(true) }}><Icon name="return" /><span>{settings.config!.substitutes?.length ? `Substitutes (${settings.config!.substitutes.length})` : "Substitutes"}</span></button> : null}
+    </span>
+    {compact ? <span className="prompt-settings-collapsed">{kernel}{assistantMode ? null : place}{settings.config || settings.readFailed ? <span className="prompt-setting-slot">
+      {(() => {
+        const compactMode = settings.config && hasNamedProvider(settings.config.provider) ? backendExecutionModeLabel(settings.config.provider) : null
+        const compactTip = settings.config && hasNamedProvider(settings.config.provider)
+          ? `${formatBackendProviderLabel(settings.config.provider)}${compactMode ? ` (${compactMode})` : ""} prompt configuration`
+          : "Prompt configuration"
+        return (
+          <button type="button" ref={compactTrigger} className="prompt-settings-compact" data-prompt-configuration-menu data-tooltip={compactTip} aria-label={compactTip} aria-haspopup="menu" aria-expanded={menu} onClick={() => { settings.close(); setMenu(value => !value) }}>
+            <ProviderIcon provider={settings.config?.provider ?? ""} />
+            {compactMode ? <small className="prompt-model-mode" data-execution-mode-badge>{compactMode}</small> : null}
+          </button>
+        )
+      })()}
+      {menu ? <PromptOptionsMenu settings={settings} assistantMode={assistantMode} trigger={compactTrigger.current!} substitutes={canConfigureSubstitutes && substitutesApplicable(settings.config!, settings.launch) ? settings.config!.substitutes?.length ?? 0 : null} close={closeMenu} openSubstitutes={() => { setMenu(false); setSubstitutesOpen(true) }} /> : null}
+    </span> : null}</span> : null}
+    {kernelMenu ? <OptionChooser anchor={kernelMenu} label="Choose machine" selected={kernelChoices.selected} choices={kernelChoices.choices} renderLabel={choice => <>{kernels.byId[choice.value] ? <KernelStatus connectivity={kernels.byId[choice.value]!.connectivity} /> : null}{choice.label}</>} onClose={() => setKernelMenu(null)} onChoose={chooseKernel} /> : null}
+    {substitutesOpen && canConfigureSubstitutes && settings.config ? <SubstitutesDialog navigator={navigator} agent={agent} config={settings.config} onClose={() => setSubstitutesOpen(false)} /> : null}
+    <AgentChoices settings={settings} />
+  </span>
+})

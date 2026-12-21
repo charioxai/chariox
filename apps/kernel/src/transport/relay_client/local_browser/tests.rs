@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08/MP-11: direct loopback admission over real sockets and real dispatch.
 
 use super::super::daemon_requests::{handle_daemon_request, RelayRequestOutcome};

@@ -1,4 +1,6 @@
 # syntax=docker/dockerfile:1
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 
 FROM node:22-bookworm-slim AS cli-builder
 WORKDIR /opt/chariox
@@ -15,6 +17,7 @@ FROM rust:1.99.1-bookworm AS rust-builder
 WORKDIR /opt/chariox
 COPY apps/relay apps/relay
 COPY apps/kernel apps/kernel
+COPY packages/kernel-client/src/default-control-plane.ts packages/kernel-client/src/default-control-plane.ts
 RUN cargo build --manifest-path apps/kernel/Cargo.toml --release --bin chariox-kernel --bin chariox-cli \
   && cargo build --manifest-path apps/relay/Cargo.toml --release --bin chariox-relay
 

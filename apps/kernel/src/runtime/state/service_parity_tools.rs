@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Service parity room commands (Rows 1139–1141): `files`, `notifications` and `machines`, found through
 //! chariox.commands.docs/search and run with chariox.room.run_command, never listed as tools. Each runs the
 //! same kernel request the person's UI button uses.
@@ -17,6 +19,8 @@ pub(crate) fn service_family(first: &str) -> Option<&'static str> {
         "files" => FILES,
         "notifications" => NOTIFICATIONS,
         "machines" => MACHINES,
+        "voice" => super::voice_slices_tools::VOICE,
+        "slices" => super::voice_slices_tools::SLICES,
         _ => return None,
     })
 }

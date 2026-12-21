@@ -1,0 +1,29 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Confirmations use the shell's notice. Failed background actions are logged elsewhere.
+import { useLayoutEffect, useRef, useState } from "react"
+import type { DownloadAnnouncement } from "./download-announcement.js"
+import { Icon } from "./icon.js"
+
+export function Toast({ message, onDismiss, download }: { readonly message: string | null; readonly onDismiss?: () => void; readonly download?: DownloadAnnouncement | undefined }) {
+  const [dismissed, setDismissed] = useState<string | null>(null)
+  const toastRef = useRef<HTMLDivElement>(null)
+  const visible = Boolean(message && dismissed !== message)
+  useLayoutEffect(() => {
+    const el = toastRef.current
+    const shell = el?.parentElement
+    if (!visible || !shell || !shell.classList.contains("shell")) return
+    shell.dataset.hasToast = "true"
+    return () => {
+      const hasOther = [...shell.children].some(child => child !== el && child.classList.contains("toast"))
+      if (!hasOther) delete shell.dataset.hasToast
+    }
+  }, [visible])
+  if (!visible) return null
+  return <div ref={toastRef} className={download ? "toast toast-download" : "toast"} role="status">
+    <span>{message}</span>
+    {download ? <button type="button" className="window-tab-action" aria-label="Show in folder" title="Show in folder" onClick={download.reveal}><Icon name="folder" /></button> : null}
+    {download?.open ? <button type="button" className="window-tab-action toast-open" onClick={download.open}>Open</button> : null}
+    <button type="button" className="window-tab-action" aria-label="Dismiss notification" onClick={() => { setDismissed(message); onDismiss?.() }}><Icon name="close" /></button>
+  </div>
+}

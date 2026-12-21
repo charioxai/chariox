@@ -1,4 +1,8 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 [package]
+license = "MIT OR Apache-2.0"
 name = "advisory-entry-gate"
 version = "0.1.0"
 edition = "2021"

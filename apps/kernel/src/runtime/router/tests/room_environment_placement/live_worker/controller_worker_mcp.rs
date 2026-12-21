@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use crate::transport::relay_client::send_peer_request_via_temporary_connection;
 use crate::transport::relay_peer::{RelayPeerRequest, RelayPeerResponse};
@@ -11,6 +13,7 @@ mod capability_response_ordering;
 #[path = "controller_artifacts.rs"]
 mod controller_artifacts;
 mod leased_archived_rooms;
+mod leased_voice_slices;
 mod meta_forwarding_lock;
 
 fn install_room_pointer_screen_tool(

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import { readdir, readFile } from "node:fs/promises"
 import { join, relative, resolve } from "node:path"
@@ -40,9 +42,11 @@ test("slice images copy and fingerprint every workspace member", async () => {
   assert.ok(members.length > 0, "fixture should discover workspace members")
   // Cargo resolves the whole workspace, so a member missing from the build stage fails `cargo build --locked`.
   for (const member of members) {
-    assert.ok(dockerfile.split("\n").includes(`COPY ${member} ${member}`),
+    // A nested crate travels with its parent directory.
+    const root = roots.find(path => path === member || member.startsWith(path + "/"))
+    assert.ok(root, `runtime source roots omit workspace member ${member}`)
+    assert.ok(dockerfile.split("\n").includes(`COPY ${root} ${root}`),
       `Rust build stage omits workspace member ${member}`)
-    assert.ok(roots.includes(member), `runtime source roots omit workspace member ${member}`)
   }
 })
 
@@ -124,8 +128,11 @@ test("slice images copy and fingerprint every repository path the kernel embeds 
       if (["test_support", "test_support.rs"].includes(relative(kernelSource, path))) continue
       if (entry.isDirectory()) await walk(path)
       else if (entry.name.endsWith(".rs") && !/(^|[\\/])tests?(\.rs|[\\/])/.test(relative(kernelSource, path))) {
-        // Inline `#[cfg(test)] mod` code is not part of the runtime image build.
-        const runtime = (await readFile(path, "utf8")).split(/^#\[cfg\(test\)\]\s*\nmod \w+ \{/m)[0]
+        // A test function may embed documentation or test budgets. Keep looking
+        // for production imports after the function, up to the inline test module.
+        const runtime = (await readFile(path, "utf8"))
+          .split(/^#\[cfg\(test\)\]\s*\nmod \w+ \{/m)[0]
+          .replace(/^#\[cfg\(test\)\]\s*\n(?:#\[[^\n]+\]\n)*(?:pub(?:\(crate\))? )?(?:async )?fn \w+[\s\S]*?^\}/gm, "")
         for (const match of runtime.matchAll(/include_(?:str|bytes)!\(\s*"([^"]+)"/g)) {
           embedded.add(relative(repository, resolve(path, "..", match[1])))
         }
@@ -139,4 +146,15 @@ test("slice images copy and fingerprint every repository path the kernel embeds 
     assert.ok(root, `runtime source roots omit ${file}`)
     assert.match(dockerfile, new RegExp(`COPY ${root.replaceAll("/", "\\/")}\\s+${root.replaceAll("/", "\\/")}`), `Dockerfile does not copy ${root} into the Rust build stage`)
   }
+})
+
+test("every Rust image receives the Store origin from the same client source", async () => {
+  const origin = "packages/kernel-client/src/default-control-plane.ts"
+  const root = new URL("../../../", import.meta.url)
+  for (const file of ["apps/kernel/slice-linux-docker/docker/Dockerfile", "docker/publication/Dockerfile", "docker/lab/Dockerfile"]) {
+    const body = await readFile(new URL(file, root), "utf8")
+    const stage = body.split(/ AS rust-builder\n/)[1]?.split(/\nFROM /)[0]
+    assert.ok(stage?.includes(`COPY ${origin} ${origin}\n`), file)
+  }
+  assert.ok((await readFile(runtimeSourceRootsPath, "utf8")).split("\n").includes(origin))
 })

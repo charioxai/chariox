@@ -10,6 +10,7 @@
     "./relay-auth-renewal": "./dist/relay-auth-renewal.js",
     "./relay-authorization": "./dist/relay-authorization.js",
     ".": "./dist/index.js",
+    "./store-catalog": "./dist/store-catalog.js",
     "./ipc": "./dist/ipc.js",
     "./ipc-requests": "./dist/ipc-requests.js",
     "./default-control-plane": "./dist/default-control-plane.js",
@@ -116,7 +117,16 @@
     "./ipc-runtime-identity-requests": "./dist/ipc-runtime-identity-requests.js",
     "./context-transfer-types": "./dist/context-transfer-types.js",
     "./ipc-control-plane-requests": "./dist/ipc-control-plane-requests.js",
-    "./runtime-card-types": "./dist/runtime-card-types.js"
+    "./runtime-card-types": "./dist/runtime-card-types.js",
+    "./notes": "./dist/notes.js",
+    "./kernel-browser": "./dist/kernel-types-kernel-browser.js",
+    "./run-command": "./dist/ipc-run-command-requests.js",
+    "./room-terminal": "./dist/ipc-room-terminal-requests.js",
+    "./room-terminal-types": "./dist/kernel-types-room-terminal.js",
+    "./notifications": "./dist/notifications.js",
+    "./device": "./dist/kernel-types-device.js",
+    "./lock": "./dist/kernel-types-lock.js",
+    "./local-ui-state": "./dist/local-ui-state.js"
   },
   "types": "./dist/index.d.ts",
   "scripts": {
@@ -131,5 +141,6 @@
   },
   "devDependencies": {
     "@types/ws": "^8.18.1"
-  }
+  },
+  "license": "MIT OR Apache-2.0"
 }

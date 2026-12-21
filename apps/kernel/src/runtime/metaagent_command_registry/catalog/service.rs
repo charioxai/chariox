@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::super::{MetaCommandDoc, MetaCommandPolicy};
 
 /// Rows 1139–1141: the person's Files, Notifications and Machines buttons as room commands. The
@@ -31,5 +33,20 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         tags: &["machines", "processes", "context", "forget"], intents: &["list or stop machine processes", "copy context to a machine", "forget an offline machine"],
         scope: "kernel", mutates: true, policy: MetaCommandPolicy::Allow, authority: "owner's agents", routed: true,
         description: "list_processes {session_id?, provider?}; stop_processes {session_id, process_id or agent_id}; start_process_now {session_id, process_id}; run_process_remotely {session_id, process_id, destination_machine?}; teardown_providers {provider?, force?} (every provider process, or one provider's); copy_context {ticket or owner_managed, launch_id?}; copy_context_status {context_id}; copy_context_target {context_id, plan_digest}; list_remote; forget {machine_ref}; undo_forget {machine_ref} (forgotten here, by id or a unique name); forget_gateway {name}. All but undo_forget take machine?.",
+    },
+    // Rows 1142–1143: the person's Voice/Dictation settings and Slices page.
+    MetaCommandDoc {
+        name: "voice", aliases: &[], usage: "voice <action> ['<json>']",
+        examples: &["voice get", r#"voice set_language '{"target":"dictation","language":"fr"}'"#],
+        tags: &["voice", "dictation", "speech", "language", "settings"], intents: &["change the dictation or speech language", "choose the voice service", "read voice settings"],
+        scope: "kernel", mutates: true, policy: MetaCommandPolicy::Allow, authority: "owner's agents", routed: true,
+        description: "get|clear_service|download_model {target?}; set_service {service: local|openai|elevenlabs, target?}; set_language {language: code, or null to detect any language and keep the list, target?}; set_languages {languages: [codes, main first], auto_detect?} (dictation only); set_voice {voice} (speech only). target: dictation|voice|both (default both). Each takes machine?. API keys stay with the person.",
+    },
+    MetaCommandDoc {
+        name: "slices", aliases: &[], usage: "slices <action> ['<json>']",
+        examples: &["slices list", r#"slices stop '{"slice_ref":"dev"}'"#],
+        tags: &["slices", "slice", "start", "stop", "delete"], intents: &["list saved slices", "start or stop a slice", "delete a slice"],
+        scope: "kernel", mutates: true, policy: MetaCommandPolicy::Allow, authority: "owner's agents", routed: true,
+        description: "The person's Slices page on any of the owner's machines: list (every saved Slice; `slice list` shows only the Slices this Room may use); inspect|start|stop|delete {slice_ref}. Each takes machine?.",
     },
 ];

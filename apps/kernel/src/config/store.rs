@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use base64::Engine;
 use chariox_app_package::TrustedPublisher;
 use ed25519_dalek::VerifyingKey;
@@ -6,11 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::DaemonError;
 
 /// Optional self-hosted or custom Chariox Store configuration (`[store]` in `config.toml`).
-/// Resolution order: `CHARIOX_STORE_URL` > `[store] url` > linked Cloud Store URL
-/// (advertised by Cloud or derived from `{cloud.api_url}/store`).
-/// When none applies, Store requests return a plain `StoreResponse::NotConfigured` state.
-/// Trusts the Chariox publisher pins shipped beside the kernel (`builtin_apps::chariox_publisher_keys()`)
-/// plus any explicitly configured custom publisher pin.
+/// A release with its Chariox publisher pins uses the public Store by default.
+/// An explicit URL can also use an owner-configured custom publisher.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UserStoreConfig {
@@ -136,6 +135,25 @@ impl UserStoreConfig {
             let _ = parse_store_public_key(public_key_base64)?;
         }
         Ok(())
+    }
+
+    /// Share the release origin with Setup and the kernel client. Account preferences
+    /// and sign-in state do not select a registry.
+    pub(crate) fn public_url() -> Result<String, DaemonError> {
+        let origin =
+            include_str!("../../../../packages/kernel-client/src/default-control-plane.ts")
+                .lines()
+                .find_map(|line| {
+                    line.trim()
+                        .strip_prefix("export const DEFAULT_CONTROL_PLANE_URL = \"")?
+                        .strip_suffix('"')
+                })
+                .ok_or(DaemonError::InvalidConfig {
+                    field: "store.url",
+                    message: "the release is missing the public Store origin",
+                })?;
+        let url = is_allowed_store_url(origin)?;
+        Ok(format!("{}/store", url.as_str().trim_end_matches('/')))
     }
 
     pub(crate) fn configured_url(&self) -> Result<Option<String>, DaemonError> {

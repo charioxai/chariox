@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Target side of at-most-once: a state-changing request forwarded by a gateway
 //! is reserved durably BEFORE it runs and settled after. A retry of an
 //! interrupted reservation is answered "outcome unknown" and never run again.
@@ -350,6 +352,7 @@ pub(crate) fn is_repeatable(request: &crate::local::LocalDaemonRequest) -> bool 
         // A chunk the kernel already holds changes nothing, so a retried upload chunk is harmless.
         "ReadPersonAsset",
         "WritePersonAsset",
+        "ReadLocalUiState",
     ]
     .iter()
     .any(|prefix| variant.starts_with(prefix))
@@ -368,7 +371,10 @@ pub(crate) fn is_audited(request: &crate::local::LocalDaemonRequest) -> bool {
             | SkillsV2Request::NativeDetails { .. }
             | SkillsV2Request::NativeDetailsBatch { .. },
         ) => true,
-        LocalDaemonRequest::RelayStatus(_) | LocalDaemonRequest::CloudRelayStatus(_) => false,
+        LocalDaemonRequest::RelayStatus(_)
+        | LocalDaemonRequest::CloudRelayStatus(_)
+        | LocalDaemonRequest::ReadLocalUiState(_)
+        | LocalDaemonRequest::SaveLocalUiState(_) => false,
         request => !is_repeatable(request),
     }
 }

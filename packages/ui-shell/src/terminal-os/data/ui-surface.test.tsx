@@ -1,0 +1,140 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import assert from "node:assert/strict"
+import test from "node:test"
+import { act } from "react"
+import { createRoot } from "react-dom/client"
+import { JSDOM } from "jsdom"
+import { createStore, type KernelId, type KernelLink, type OutlineKernel } from "@chariox/terminal-domain"
+
+import { UiSurface } from "./ui-surface.js"
+import { noPresence, type UiPresence } from "../ui-actions/ui-presence.js"
+
+const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
+
+function makeOutlineKernel(id: string, state: "connected" | "reconnecting", protocol: number): OutlineKernel {
+  return {
+    id: id as KernelId,
+    name: id,
+    shared: false,
+    connectivity: { state, protocol },
+    availability: { listed: true },
+    projects: [],
+    roomList: { state: "ready" },
+  } as unknown as OutlineKernel
+}
+
+test("Row 1466: UiSurface diffs retain/release per kernel so outline churn never tears down or re-registers unchanged or refused kernels", async t => {
+  const dom = new JSDOM(`<!doctype html><html><body><div id="host"></div><div id="root"></div></body></html>`, { url: "https://chariox.test/" })
+  ;(dom.window as unknown as { matchMedia?: unknown }).matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} })
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Element: globalThis.Element,
+    Node: globalThis.Node,
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+  Object.assign(globalThis, {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    Element: dom.window.Element,
+    Node: dom.window.Node,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  const root = createRoot(dom.window.document.getElementById("root")!)
+  const errorSpy = t.mock.method(console, "error", () => {})
+  const debugSpy = t.mock.method(console, "debug", () => {})
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    dom.window.close()
+    Object.assign(globalThis, prev)
+  })
+
+  const registers = new Map<string, number>()
+  const unregisters = new Map<string, number>()
+  const navigator = {
+    openViewLink(kernelId: KernelId): KernelLink {
+      return {
+        openUiSurface: async () => "sub-1",
+        onEvent: () => () => {},
+        send: async (req: Record<string, unknown>) => {
+          if ("RegisterUiSurface" in req) {
+            registers.set(kernelId, (registers.get(kernelId) ?? 0) + 1)
+            if (kernelId === "l20-old") {
+              const err = Object.assign(new Error("ui_action_mismatch on app.open"), { code: "ui_action_mismatch" })
+              throw err
+            }
+            return { UiSurfaceRegistered: { surface_id: `uis-${kernelId}` } }
+          }
+          if ("UnregisterUiSurface" in req) {
+            unregisters.set(kernelId, (unregisters.get(kernelId) ?? 0) + 1)
+            return {}
+          }
+          return {}
+        },
+        close: async () => {},
+      } as unknown as KernelLink
+    },
+  }
+
+  const host = dom.window.document.getElementById("host")!
+  const presence = createStore<UiPresence>(noPresence)
+  const renderWith = async (outline: OutlineKernel[]) => {
+    await act(async () => {
+      root.render(
+        <UiSurface
+          host={host}
+          navigator={navigator}
+          outline={outline}
+          enabled={true}
+          context={null}
+          snapshot={null}
+          presence={presence}
+        />,
+      )
+    })
+    await settle()
+  }
+
+  // Initial outline: old L20 kernel (refuses RegisterUiSurface) + healthy L22 kernel A
+  await renderWith([
+    makeOutlineKernel("l20-old", "connected", 1024),
+    makeOutlineKernel("l22-a", "connected", 1042),
+  ])
+  assert.equal(registers.get("l20-old"), 1)
+  assert.equal(registers.get("l22-a"), 1)
+  assert.equal(unregisters.get("l22-a") ?? 0, 0)
+
+  // Outline churn: kernel B connects, then disconnects, then outline reorders.
+  await renderWith([
+    makeOutlineKernel("l22-a", "connected", 1042),
+    makeOutlineKernel("l20-old", "connected", 1024),
+    makeOutlineKernel("l22-b", "connected", 1042),
+  ])
+  await renderWith([
+    makeOutlineKernel("l20-old", "connected", 1024),
+    makeOutlineKernel("l22-a", "connected", 1042),
+  ])
+  // Even if l20-old briefly drops and reconnects at the same protocol 1024, it must not re-register or re-log!
+  await renderWith([
+    makeOutlineKernel("l20-old", "reconnecting", 1024),
+    makeOutlineKernel("l22-a", "connected", 1042),
+  ])
+  await renderWith([
+    makeOutlineKernel("l20-old", "connected", 1024),
+    makeOutlineKernel("l22-a", "connected", 1042),
+  ])
+
+  assert.equal(registers.get("l20-old"), 1, "refused L20 kernel must register only once across outline churn and reconnect at same protocol")
+  assert.equal(registers.get("l22-a"), 1, "unchanged healthy kernel A must never be torn down or re-registered when other kernels change")
+  assert.equal(unregisters.get("l22-a") ?? 0, 0, "unchanged healthy kernel A must never be unregistered")
+  assert.equal(registers.get("l22-b"), 1, "newly added kernel B registered once")
+  assert.equal(unregisters.get("l22-b"), 1, "removed kernel B unregistered once")
+
+  const registerFailLogs = [...errorSpy.mock.calls, ...debugSpy.mock.calls]
+    .map(c => c.arguments.map(String).join(" "))
+    .filter(line => line.includes("ui_surface_register_failed"))
+  assert.equal(registerFailLogs.length, 1, `expected exactly 1 ui_surface_register_failed log, got ${registerFailLogs.length}`)
+})

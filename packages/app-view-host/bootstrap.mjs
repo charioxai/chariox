@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Serialized before any publisher code, so it cannot import anything. CSP supplies the resource
 // restrictions; these constructors need an additional pre-script fence (notably WebRTC), and
 // window.chariox is the page's only service surface.
@@ -528,6 +530,79 @@ export function bootstrap() {
     return Object.keys(clean).length > 0 ? clean : undefined;
   };
 
+  let scriptMounted = false;
+  let contentReadyPosted = false;
+  let bootCallsInFlight = 0;
+  const bootCallWaiters = new Set();
+  const notifyBootCallIdle = () => {
+    if (bootCallsInFlight > 0) return;
+    for (const wake of [...bootCallWaiters]) wake();
+  };
+  const postContentReady = () => {
+    if (contentReadyPosted) return;
+    contentReadyPosted = true;
+    bootCallWaiters.clear();
+    try { parent.postMessage({ type: 'chariox.app-view.content-ready' }, '*'); } catch {}
+  };
+  const nextFrame = () => new Promise(resolve => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (typeof clearTimeout === 'function') clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, 32);
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(finish);
+  });
+  const isVisualSettled = () => {
+    if (typeof document === 'undefined' || !document.body) return true;
+    if (typeof document.elementFromPoint === 'function' && typeof innerWidth === 'number' && typeof innerHeight === 'number'
+        && innerWidth > 0 && innerHeight > 0) {
+      const center = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+      if (center?.closest?.('[class*="animate-pulse"], [class*="skeleton"], [aria-busy="true"]')) return false;
+    }
+    const canvases = typeof document.querySelectorAll === 'function' ? document.querySelectorAll('canvas') : [];
+    for (let i = 0; i < canvases.length; i += 1) {
+      const c = canvases[i];
+      const rect = c.getBoundingClientRect?.();
+      if (rect && rect.width >= 100 && rect.height >= 100 && c.width >= 100 && c.height >= 100) return true;
+    }
+    const text = (document.body.innerText ?? document.body.textContent ?? '').trim();
+    if (text.length > 0) return true;
+    if (typeof document.querySelector === 'function' && document.querySelector('img,svg,video,input,textarea,button')) return true;
+    return false;
+  };
+  const scheduleContentReady = () => {
+    if (contentReadyPosted || typeof parent?.postMessage !== 'function') return;
+    void (async () => {
+      await nextFrame();
+      await nextFrame();
+      if (bootCallsInFlight > 0) {
+        await new Promise(resolve => {
+          const done = () => {
+            if (typeof clearTimeout === 'function') clearTimeout(timer);
+            bootCallWaiters.delete(done);
+            resolve();
+          };
+          const timer = setTimeout(done, 4000);
+          bootCallWaiters.add(done);
+          if (bootCallsInFlight === 0) done();
+        });
+      }
+      await nextFrame();
+      await nextFrame();
+      const visualDeadline = Date.now() + 1200;
+      while (!contentReadyPosted && !isVisualSettled() && Date.now() < visualDeadline) {
+        await nextFrame();
+      }
+      if (!contentReadyPosted) {
+        await nextFrame();
+        postContentReady();
+      }
+    })();
+  };
+
   const call = (method, input = {}, options) => new Promise((resolve, reject) => {
     let wireOptions;
     try {
@@ -537,8 +612,10 @@ export function bootstrap() {
       return;
     }
     if (method !== 'view_changes') quietPollMs = CHANGE_POLL_MIN_MS;
+    const isBootCall = !contentReadyPosted && method !== 'view_changes' && method !== 'chariox.lease';
+    if (isBootCall) bootCallsInFlight += 1;
     const id = next++;
-    calls.set(id, { resolve, reject });
+    calls.set(id, { resolve, reject, isBootCall });
     const send = () => {
       try {
         port.postMessage(
@@ -547,7 +624,11 @@ export function bootstrap() {
             : { type: 'chariox.app-view.call', id, method, input },
         );
       }
-      catch (error) { calls.delete(id); reject(error); }
+      catch (error) {
+        calls.delete(id);
+        if (isBootCall) { bootCallsInFlight = Math.max(0, bootCallsInFlight - 1); notifyBootCallIdle(); }
+        reject(error);
+      }
     };
     if (port) send(); else waiting.push(send);
   });
@@ -836,6 +917,10 @@ export function bootstrap() {
         const pending = calls.get(data.id);
         if (!pending) return;
         calls.delete(data.id);
+        if (pending.isBootCall) {
+          bootCallsInFlight = Math.max(0, bootCallsInFlight - 1);
+          notifyBootCallIdle();
+        }
         if (data.ok === true) pending.resolve(data.result);
         else pending.reject(Object.assign(new Error(String(data.error?.message ?? 'The call did not complete')), { code: String(data.error?.code ?? 'CALL_FAILED') }));
         return;
@@ -1073,6 +1158,14 @@ export function bootstrap() {
       }
     };
     for (const send of waiting.splice(0)) send();
+    if (typeof event.data.script === 'string' && !scriptMounted && typeof document !== 'undefined' && document.body) {
+      scriptMounted = true;
+      const script = document.createElement('script');
+      script.type = 'module';
+      script.textContent = event.data.script;
+      document.body.append(script);
+    }
+    scheduleContentReady();
   });
 
   const waitWithVisibilityWake = delayMs => new Promise(resolve => {
@@ -1340,12 +1433,30 @@ export function bootstrap() {
 }
 
 export function assemble() {
-  const bytes = Uint8Array.from(atob(document.getElementById('app-source').textContent), c => c.charCodeAt(0));
+  const sourceEl = document.getElementById('app-source');
+  const raw = sourceEl.textContent;
+  sourceEl.remove();
+  let bytes;
+  if (typeof Uint8Array.fromBase64 === 'function') {
+    bytes = Uint8Array.fromBase64(raw);
+  } else {
+    const binary = atob(raw);
+    bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  }
   const source = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
-  document.getElementById('app-source').remove();
   const style = document.createElement('link'); style.rel = 'stylesheet';
   const css = 'html,body{margin:0;width:100%;height:100%;overflow:hidden}#' + source.rootId + '{width:100%;height:100%}' + source.style;
-  style.href = 'data:text/css;base64,' + btoa(Array.from(new TextEncoder().encode(css), byte => String.fromCharCode(byte)).join(''));
+  const cssBytes = new TextEncoder().encode(css);
+  let cssBase64;
+  if (typeof cssBytes.toBase64 === 'function') {
+    cssBase64 = cssBytes.toBase64();
+  } else {
+    let cssBinary = '';
+    for (let i = 0; i < cssBytes.length; i += 8192) cssBinary += String.fromCharCode(...cssBytes.subarray(i, i + 8192));
+    cssBase64 = btoa(cssBinary);
+  }
+  style.href = 'data:text/css;base64,' + cssBase64;
   document.head.append(style);
   const root = document.createElement('div'); root.id = source.rootId; document.body.append(root);
   const script = document.createElement('script'); script.type = 'module'; script.textContent = source.script; document.body.append(script);

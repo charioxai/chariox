@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { verifyView } from './bundle.mjs';
 import { THEME, filterThemePayload, relayCalls } from './call-bridge.mjs';
 import { PERMISSIONS, SANDBOX, renderAppDocument } from './document.mjs';
@@ -13,6 +15,18 @@ let page = null;
 let port = null;
 let stopRelay = () => {};
 let stopTheme = () => {};
+let contentReadySent = false;
+let contentReadyFallbackTimer = null;
+
+function notifyContentReady() {
+  if (tornDown || contentReadySent) return;
+  contentReadySent = true;
+  if (contentReadyFallbackTimer !== null) {
+    clearTimeout(contentReadyFallbackTimer);
+    contentReadyFallbackTimer = null;
+  }
+  try { port?.postMessage({ type: 'chariox.app-host.content-ready' }); } catch {}
+}
 
 // Serves the page's calls over `nextPort` and, for a built-in App, mirrors theme pushes onto the frame.
 // A reattached port gets the same wiring as the first one.
@@ -31,6 +45,10 @@ function bindPort(nextPort) {
 }
 
 addEventListener('message', async event => {
+  if (frame && event.source === frame.contentWindow && event.data?.type === 'chariox.app-view.content-ready') {
+    notifyContentReady();
+    return;
+  }
   if (event.source !== parent || event.source === window || event.origin !== location.origin) return;
   if (event.data?.type === 'chariox.app-host.reattach-port' && event.ports.length === 1) {
     if (!attached || tornDown || !frame || !page) return;
@@ -63,7 +81,7 @@ addEventListener('message', async event => {
       document.documentElement.style.colorScheme = initialTheme.base;
       nextFrame.style.colorScheme = initialTheme.base;
     }
-    nextFrame.srcdoc = await renderAppDocument(source, event.data.allowedOrigins, initialTheme);
+    nextFrame.srcdoc = await renderAppDocument(source, event.data.allowedOrigins, initialTheme, { deliverScriptViaPort: true });
     frame = nextFrame;
     page = new MessageChannel();
     bindPort(port);
@@ -71,13 +89,21 @@ addEventListener('message', async event => {
       // Keep the relay and ports intact when entering bfcache so Back restores a live view.
       if (ev.persisted || tornDown) return;
       tornDown = true;
+      if (contentReadyFallbackTimer !== null) {
+        clearTimeout(contentReadyFallbackTimer);
+        contentReadyFallbackTimer = null;
+      }
       stopTheme();
       stopRelay();
       page.port1.close();
       try { port?.close(); } catch {}
     });
     // The page's bootstrap listens before any App script runs, so the load event cannot outrun it.
-    frame.addEventListener('load', () => frame.contentWindow.postMessage({ type: 'chariox.app-view.port' }, '*', [page.port2]), { once: true });
+    frame.addEventListener('load', () => {
+      if (tornDown) return;
+      frame.contentWindow.postMessage({ type: 'chariox.app-view.port', script: source.script }, '*', [page.port2]);
+      contentReadyFallbackTimer = setTimeout(notifyContentReady, 3000);
+    }, { once: true });
     document.body.append(frame);
     port.postMessage({ type: 'chariox.app-host.mounted' });
   } catch (error) {

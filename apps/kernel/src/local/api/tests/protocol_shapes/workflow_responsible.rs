@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Who answers for a workflow, how a run stands and the requests that change them are part of the client wire.
 use crate::local::LocalDaemonRequest;
 use crate::session::{WorkflowResponsible, WorkflowRunOutcome};

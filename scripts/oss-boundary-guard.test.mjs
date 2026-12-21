@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // OF-18+: OSS product code stays free of compute-provider and Cloud-only business logic.
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
@@ -44,6 +46,16 @@ test('Rust production code after a test-only item is still scanned', () => {
   assert.deepEqual(kinds('a.rs', '#[cfg(test)]\nmod tests { const A: &str = "}hetzner{"; fn f() { /* } */ } }\nfn run() { let s = "ovh"; }'), ['provider name'])
   assert.deepEqual(kinds('a.rs', '#[cfg(test)]\n#[allow(dead_code)]\nfn helper() { let c = \'{\'; let r = r#"{ hetzner"#; }\nfn tail() {}'), [])
   assert.deepEqual(providerNameFindings('a.rs', 'mod tests {}\n#[cfg(test)]\nmod t { fn x() { "ovh" } }\nfn run() {}\n#[cfg(test)]\nmod u {}\nfn late() { "vultr" }').map(f => f.line), [7])
+})
+
+test('only unchanged verbatim FSF licence texts can contain the licence pricing clauses', () => {
+  for (const rel of ['LICENSE', 'LICENSES/AGPL-3.0-only.txt', 'LICENSES/GPL-2.0-only.txt', 'LICENSES/GPL-3.0-or-later.txt']) {
+    const text = readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8')
+    assert.deepEqual(vocabularyFindings(rel, text), [], rel)
+    assert.ok(vocabularyFindings(rel, text + '\nconst billing = true').some(hit => hit.kind === 'billing word'), rel)
+  }
+  const agpl = readFileSync(new URL('../LICENSE', import.meta.url), 'utf8')
+  assert.ok(vocabularyFindings('apps/ui/src/main.ts', agpl).some(hit => hit.kind === 'pricing word'))
 })
 
 test('flags Cloud business vocabulary, and not neutral words that contain it', () => {

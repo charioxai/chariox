@@ -1,0 +1,118 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import { Fragment, createContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { createPortal } from "react-dom"
+import type { OutlineKernel, VaultEntry } from "@chariox/terminal-domain"
+import { DataTable, type DataTableColumn } from "../data-table.js"
+import { PhoneSheet } from "../phone-sheet.js"
+import { Overlay } from "../overlay.js"
+import { useCompact } from "../use-compact.js"
+import { Icon } from "../icon.js"
+import { useChoiceMenu } from "../use-choice-menu.js"
+
+export type VaultEntryAction = "details" | "activity" | "replace" | "delete"
+const date = (value: number | null) => value === null ? "—" : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(value)
+
+function RowActions({ entry, choose }: { readonly entry: VaultEntry; readonly choose: (action: VaultEntryAction) => void }) {
+  const trigger = useRef<HTMLButtonElement>(null), panel = useRef<HTMLDivElement>(null)
+  const [open, setOpen] = useState(false)
+  useChoiceMenu(open ? trigger.current : null, panel, () => setOpen(false))
+  return <>
+    <button ref={trigger} type="button" className="window-action" data-vault-menu={entry.id} aria-label={`Actions for ${entry.name}`} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(value => !value)}><Icon name="more-vertical" /></button>
+    {open && trigger.current ? createPortal(<div ref={panel} className="provider-menu vault-row-actions" role="menu" aria-label={`Actions for ${entry.name}`}><PhoneSheet back={() => setOpen(false)} opener={trigger.current} /><div className="agent-option-choices">{(entry.paymentCard || entry.wifiSsid ? ["activity", "delete"] as const : ["activity", "replace", "delete"] as const).map(action => <button type="button" key={action} role="menuitem" className={`agent-option-choice${action === "delete" ? " vault-danger" : ""}`} data-vault-entry-action={action} disabled={action === "replace" && !entry.vaultKey && !entry.ownerCreated} onClick={() => { setOpen(false); choose(action) }}>{action === "activity" ? "Activity" : action === "replace" ? "Replace" : "Delete"}</button>)}</div></div>, trigger.current.closest(".shell") ?? trigger.current.ownerDocument.body) : null}
+  </>
+}
+
+const reducedMotion = () => typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+
+/** The nearest ancestor that scrolls up and down, which is what keeps a row in place when the rows around it change height. */
+function scrollParent(element: HTMLElement): HTMLElement | null {
+  for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+    if (/auto|scroll/.test(window.getComputedStyle(parent).overflowY) && parent.scrollHeight > parent.clientHeight) return parent
+  }
+  return null
+}
+
+/** Whether the detail's row is still open: a closing row stays drawn while it shrinks, but nothing in it may keep a saved value showing. */
+export const DetailOpen = createContext(true)
+
+/** The row under an entry: it grows from nothing when it opens and shrinks back when another entry takes its place, then leaves. */
+function DetailRow({ open, onGone, children }: { readonly open: boolean; readonly onGone: () => void; readonly children: ReactNode }) {
+  const [grown, setGrown] = useState(false)
+  useEffect(() => {
+    if (open) { const frame = window.requestAnimationFrame(() => setGrown(true)); return () => window.cancelAnimationFrame(frame) }
+    setGrown(false)
+  }, [open])
+  return <tr className="vault-detail-row" data-vault-detail-row data-state={open ? "open" : "closing"}><td colSpan={7}><div className={`vault-expand${grown ? " grown" : ""}`} onTransitionEnd={event => { if (event.target === event.currentTarget && !open) onGone() }}><div className="vault-expand-clip"><DetailOpen.Provider value={open}>{children}</DetailOpen.Provider></div></div></td></tr>
+}
+
+export function VaultSecretTable({ entries, kernel, expanded, choose, newRow, detail, close }: { readonly close: () => void; readonly newRow?: ReactNode; readonly entries: readonly VaultEntry[]; readonly kernel: OutlineKernel; /** The entry whose detail is open under its row; choosing it again closes it. */ readonly expanded: string | null; readonly choose: (id: string, action: VaultEntryAction) => void; readonly detail: (entry: VaultEntry) => ReactNode }) {
+  const phone = useCompact()
+  const selected = entries.find(entry => entry.id === expanded)
+  // The entry that was open until the last click keeps its row until it has shrunk away.
+  const [closing, setClosing] = useState<string | null>(null)
+  const [seen, setSeen] = useState(expanded)
+  if (seen !== expanded) { setSeen(expanded); if (seen && !reducedMotion()) setClosing(seen) }
+  const scroller = useRef<HTMLDivElement>(null)
+  const anchor = useRef<{ readonly id: string; readonly top: number } | null>(null)
+  const nameButton = (id: string) => [...(scroller.current?.querySelectorAll<HTMLElement>("[data-vault-entry]") ?? [])].find(button => button.dataset.vaultEntry === id)
+  // The chosen row keeps its place on screen while the row above it shrinks or the one under it grows: whatever scrolls the list follows it.
+  // A size observer runs after each frame's layout and before its paint, so no frame shows the row displaced.
+  useLayoutEffect(() => {
+    const held = anchor.current
+    if (!held) return
+    const follow = () => {
+      const row = nameButton(held.id)
+      const parent = row && scrollParent(row)
+      if (row && parent) parent.scrollTop += row.getBoundingClientRect().top - held.top
+    }
+    follow()
+    const moving = [...(scroller.current?.querySelectorAll(".vault-expand") ?? [])]
+    if (reducedMotion() || typeof window.ResizeObserver !== "function" || moving.length === 0) { anchor.current = null; return }
+    const observer = new window.ResizeObserver(follow)
+    for (const element of moving) observer.observe(element)
+    // The animation has already moved by the time a frame's callbacks run, so holding the row there also keeps it out of that frame's paint.
+    let frame = window.requestAnimationFrame(function again() { follow(); frame = window.requestAnimationFrame(again) })
+    const done = window.setTimeout(() => { observer.disconnect(); window.cancelAnimationFrame(frame); if (anchor.current === held) anchor.current = null }, 320)
+    return () => { observer.disconnect(); window.cancelAnimationFrame(frame); window.clearTimeout(done) }
+  }, [expanded])
+  const pick = (id: string, action: VaultEntryAction) => { const row = nameButton(id); anchor.current = row ? { id, top: row.getBoundingClientRect().top } : null; choose(id, action) }
+  const creatorOf = (entry: VaultEntry) => {
+    const creator = kernel.projects?.flatMap(project => project.rooms).flatMap(room => room.agents).find(agent => agent.id === entry.creator)?.name ?? entry.creator ?? "Owner"
+    return [creator, entry.provider].filter(Boolean).join(" · ")
+  }
+  const kindOf = (entry: VaultEntry) => entry.kind === "Generated password" ? "Password" : entry.kind
+  const useOf = (entry: VaultEntry) => entry.usage ?? (entry.hosts.join(", ") || "—")
+  const columns = useMemo<readonly DataTableColumn<VaultEntry>[]>(() => [
+    { key: "name", label: "Name", width: "21%", sort: { value: entry => entry.name } },
+    { key: "kind", label: "Kind", width: "12%", sort: { value: kindOf } },
+    { key: "use", label: "Use", width: "18%", sort: { value: entry => entry.usage ?? (entry.hosts.join(", ") || null) } },
+    { key: "creator", label: "Created by", width: "14%", sort: { value: creatorOf } },
+    { key: "created", label: "Created", width: "19%", numeric: true, sort: { value: entry => entry.createdAt, defaultDirection: "descending" } },
+    { key: "lastUsed", label: "Last used", width: "11%", numeric: true, sort: { value: () => null, defaultDirection: "descending" } },
+    { key: "actions", label: "Actions", srOnly: true, width: "calc(var(--density-row) + var(--density-pad-block))" },
+  ], [kernel])
+  return <DataTable
+    columns={columns}
+    rows={entries}
+    hasActions
+    tableProps={{ "data-vault-table": true }}
+    beforeRows={!phone && newRow ? <tr className="vault-new-row"><td colSpan={7}>{newRow}</td></tr> : null}
+    scroll={{
+      ref: scroller,
+      tabIndex: 0,
+      role: "region",
+      ariaLabel: "Secrets",
+      afterTable: phone && (newRow || selected) ? <Overlay label={newRow ? "New secret" : selected!.name} className="vault-phone-detail workflow-settings" onClose={close}>
+        {newRow ?? detail(selected!)}
+      </Overlay> : null,
+    }}
+    renderRow={entry => {
+      const open = expanded === entry.id
+      return <Fragment key={entry.id}>
+        <tr aria-selected={open}><th scope="row"><button type="button" className="vault-entry" data-vault-entry={entry.id} aria-expanded={open} onClick={() => pick(entry.id, "details")}><span>{entry.name}</span><span className="vault-phone-meta">{kindOf(entry)}{entry.usage || entry.hosts.length ? ` · ${entry.usage ?? entry.hosts.join(", ")}` : ""}</span></button></th><td>{kindOf(entry)}</td><td>{useOf(entry)}</td><td>{creatorOf(entry)}</td><td data-numeric="true">{date(entry.createdAt)}</td><td data-numeric="true">—</td><td><RowActions entry={entry} choose={action => pick(entry.id, action)} /></td></tr>
+        {!phone && (open || closing === entry.id) ? <DetailRow open={open} onGone={() => setClosing(current => current === entry.id ? null : current)}>{detail(entry)}</DetailRow> : null}
+      </Fragment>
+    }}
+  />
+}

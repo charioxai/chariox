@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Direct PipeWire/PulseAudio card-profile switching for loudspeaker vs. earpiece during a call.
 //!
 //! On phones whose ALSA UCM2 Voice Call verb splits `Earpiece` and `Speaker` into separate card
@@ -31,9 +33,20 @@ pub struct VoiceCallCard {
     pub active_profile: Option<String>,
 }
 
+/// The card profile names of a device's earpiece and loudspeaker call routes, from its pack's `audio` data
+/// (`"voice_call_profiles": {"earpiece": "...", "speaker": "..."}`). Without them the switcher looks for "Voice Call"
+/// profiles naming a microphone and the earpiece or the speaker, which is how ALSA UCM2 names them.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceCallProfiles {
+    pub earpiece: String,
+    pub speaker: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct SpeakerProfileSwitcher {
     pactl: String,
+    names: Option<VoiceCallProfiles>,
 }
 
 impl VoiceCallCard {
@@ -50,11 +63,23 @@ impl SpeakerProfileSwitcher {
     pub fn new(pactl: impl Into<String>) -> Self {
         Self {
             pactl: pactl.into(),
+            names: None,
         }
     }
 
+    /// Uses the device's own profile names instead of looking for them.
+    pub fn with_profiles(mut self, names: VoiceCallProfiles) -> Self {
+        self.names = Some(names);
+        self
+    }
+
     pub fn set_speaker(&self, speaker: bool) -> Result<VoiceCallCard, DaemonError> {
-        let route = select_voice_call_card(&self.list_cards()?).ok_or_else(|| {
+        let cards = self.list_cards()?;
+        let found = match &self.names {
+            Some(names) => select_named_voice_call_card(&cards, names),
+            None => select_voice_call_card(&cards),
+        };
+        let route = found.ok_or_else(|| {
             super::refuse(
                 "calls_audio_speaker_refused",
                 "No sound card with both Voice Call earpiece and speaker profiles was found.",
@@ -343,6 +368,24 @@ pub fn select_voice_call_card(cards: &[AudioCard]) -> Option<VoiceCallCard> {
     None
 }
 
+/// The first card that has both of the device's named call profiles.
+pub fn select_named_voice_call_card(
+    cards: &[AudioCard],
+    names: &VoiceCallProfiles,
+) -> Option<VoiceCallCard> {
+    cards
+        .iter()
+        .find(|card| {
+            card.profiles.contains(&names.earpiece) && card.profiles.contains(&names.speaker)
+        })
+        .map(|card| VoiceCallCard {
+            card_name: card.name.clone(),
+            earpiece_profile: names.earpiece.clone(),
+            speaker_profile: names.speaker.clone(),
+            active_profile: card.active_profile.clone(),
+        })
+}
+
 fn pick_profile<'a>(profiles: &[&'a str], include: &str, exclude: &str) -> Option<&'a str> {
     profiles.iter().copied().find(|name| {
         let lower = name.to_ascii_lowercase();
@@ -448,6 +491,22 @@ Card #42
         sinks.remove(0);
         assert!(endpoints_match(&route.card_name, &sinks, &sources, true));
         assert!(!endpoints_match(&route.card_name, &sinks, &sources, false));
+    }
+
+    #[test]
+    fn named_profiles_from_a_device_pack_win_over_the_name_search() {
+        let cards = parse_cards(SAMPLE_CARDS);
+        let names = VoiceCallProfiles {
+            earpiece: "Voice Call (Earpiece, Mic)".into(),
+            speaker: "HiFi (Mic, Speaker)".into(),
+        };
+        let route = select_named_voice_call_card(&cards, &names).expect("named card");
+        assert_eq!(route.speaker_profile, "HiFi (Mic, Speaker)");
+        let missing = VoiceCallProfiles {
+            earpiece: "Handset".into(),
+            speaker: "Speaker".into(),
+        };
+        assert_eq!(select_named_voice_call_card(&cards, &missing), None);
     }
 
     #[test]

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::permission_prompt::{insert_run_for_request, rpc};
 use super::*;
 
@@ -280,6 +282,29 @@ async fn vault_uses_room_command_adds_no_tool_to_any_provider_catalog() {
         "codex_tools_list_json_bytes {} exceeds budget",
         bytes(&codex_tools)
     );
+}
+
+/// Rows 1142–1143: Voice/Dictation settings and Slices are the `voice` and `slices` room commands,
+/// so no provider's catalog lists a tool for them.
+#[tokio::test]
+async fn voice_and_slices_commands_add_no_tool_to_any_provider_catalog() {
+    for (provider, model) in [
+        ("claude", "sonnet"),
+        ("codex", "gpt-6.2-sol"),
+        ("opencode", OPENCODE),
+        ("antigravity", ANTIGRAVITY),
+    ] {
+        let (_, tools) = provider_catalog(provider, model, false).await;
+        let listed: Vec<String> = listed_names(&tools)
+            .into_iter()
+            .filter(|name| {
+                ["chariox.voice.settings", "chariox.slices"]
+                    .iter()
+                    .any(|tool| name == tool || *name == tool.replace('.', "_"))
+            })
+            .collect();
+        assert!(listed.is_empty(), "{provider}: {listed:?}");
+    }
 }
 
 /// Budget for what a Claude agent's context pays for the runtime catalog. A

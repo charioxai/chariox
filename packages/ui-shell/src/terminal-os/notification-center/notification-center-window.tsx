@@ -1,0 +1,456 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// The Notification center (OSS docs/NOTIFICATION_CENTER_PLAN.md sections 4, 9 and 17): the one Inbox merging every listed machine,
+// independent of which machine is currently selected, with per-card origin icon + name, origin & machine filters, Seen tracking on
+// open (24h seen / 7d unseen), Clear per dismissible group + individual Dismiss, and per-App delivery settings.
+import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import type { RoomBrowserPage } from "@chariox/terminal-os-model"
+import { personInboxResource, type ClientStorage, type KernelId, type Navigator, type NotificationTraceTurn, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
+import { useNotificationPreferences } from "../data/use-notification-preferences.js"
+
+import { useInboxAnswer, useInboxMute } from "../data/use-inbox-answer.js"
+import {
+  inboxEntries,
+  isAppNotification,
+  isPersonAction,
+  useInboxCardState,
+  waitingCount,
+  type InboxEntry,
+} from "../data/use-person-inbox.js"
+import { usePersonInboxAppRules, useUnconfirmedInboxes } from "../data/use-notification-center-inbox.js"
+import { subscriptionLink, usePersonSubscriptions, type SubscriptionEntry } from "../data/use-person-subscriptions.js"
+import { useCompact } from "../use-compact.js"
+import { DictationMenu } from "../dictation-menu.js"
+import { Icon } from "../icon.js"
+import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
+import { resolveAccessCardCopy } from "../access-card-copy.js"
+import { InteractionCards } from "../interaction-cards.js"
+import type { InteractionActions } from "../interaction-stripes.js"
+import { machinesStyles } from "../machines/machines-styles.js"
+import { MachineRowMenu } from "../machines/row-menu.js"
+import { usePasskeyHub } from "../passkey-context.js"
+import { OpenAccountsContext, OpenAppContext, OpenAssistantContext, OpenMessagesContext, OpenPhoneContext } from "../pane-turn-info.js"
+import { PlaceholderView } from "../programs/program-window.js"
+import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
+import type { MachineContributions } from "../machine-contributions.js"
+import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
+import { notificationCenterStyles } from "./notification-center-styles.js"
+import { renderCenterInteractionCard } from "./center-interaction-card.js"
+import { NoticeRow } from "./notice-row.js"
+import { openInboxTarget } from "./open-inbox-target.js"
+import { OriginBadge, originIconName } from "./origin-badge.js"
+import { SourcesPane, type SourcesView } from "./sources-pane.js"
+import { sourcesStyles } from "./sources-styles.js"
+import { SubscriptionsView } from "./subscriptions-view.js"
+
+/** "Snooze until tomorrow" ends at 8:00 the next morning, the person's own time. */
+export function tomorrowMorning(now: number): number {
+  const next = new Date(now)
+  next.setDate(next.getDate() + 1)
+  next.setHours(8, 0, 0, 0)
+  return next.getTime()
+}
+
+/** What the center says while some machines have not confirmed their Inbox: it waits for them, it never says nothing needs the person. */
+function waitingFor(kernels: readonly OutlineKernel[]): string {
+  const names = kernels.map(kernel => kernel.name)
+  const named = names.length === 1 ? names[0] : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`
+  return names.length === 1 ? `Waiting for ${named} to answer. Its cards show here when it does.` : `Waiting for ${named} to answer. Their cards show here when they do.`
+}
+
+type OriginFilter = "all" | "room_agent" | "assistant" | "chariox" | `app:${string}`
+
+function matchesOriginFilter(entry: InboxEntry, filter: OriginFilter): boolean {
+  if (filter === "all") return true
+  if (filter.startsWith("app:")) {
+    const appId = filter.slice(4)
+    return entry.card.origin.kind === "app" && entry.card.origin.appId === appId
+  }
+  return entry.card.origin.kind === filter
+}
+
+function machineDisplayName(machine: OutlineKernel): string {
+  const name = machine.name.trim()
+  if (name.length > 0 && !name.startsWith("kernel-")) return name
+  const machineName = machine.machineName?.trim()
+  if (machineName && !machineName.startsWith("kernel-")) return machineName
+  return "Machine"
+}
+
+export function NotificationCenterWindow({ navigator, kernels, machines, entries, openRoom, openPage, openTurn, roomBrowser, notify, storage, principal = null }: {
+  readonly navigator: Navigator
+  readonly kernels: readonly OutlineKernel[]
+  readonly machines: MachineContributions | undefined
+  readonly entries: readonly InboxEntry[]
+  readonly openRoom: (entry: InboxEntry) => void
+  readonly openPage: (entry: InboxEntry, page: RoomBrowserPage) => void
+  readonly openTurn: (entry: SubscriptionEntry, turn: NotificationTraceTurn) => void
+  readonly roomBrowser: RoomBrowserHost | undefined
+  readonly notify: (message: string) => void
+  readonly storage?: ClientStorage
+  readonly principal?: string | null
+}) {
+  const phone = useCompact()
+  const [folded, setFolded] = useState<ReadonlySet<string>>(new Set())
+  const [grouped, setGrouped] = useState(false)
+  const [tab, setTab] = useState<"inbox" | "subscriptions" | "sources">("inbox")
+  const [machineFilter, setMachineFilter] = useState<KernelId | "all">("all")
+  const [originFilter, setOriginFilter] = useState<OriginFilter>("all")
+  const [openFilter, setOpenFilter] = useState<"machine" | "origin" | null>(null)
+  const machineTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const originTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const [sources, setSources] = useState<SourcesView>({ kind: "list" })
+  const [selected, setSelected] = useState<string | null>(null)
+  const [, bump] = useState(0)
+  useEffect(() => navigator.data?.subscribe(() => bump(v => v + 1)), [navigator.data])
+  const { entries: subscriptions, ...subscriptionActions } = usePersonSubscriptions(navigator, kernels, tab === "subscriptions")
+  // A subscription made again for the same source and subscriber has a new id; the inspector that was open on it follows.
+  const inspected = useRef<{ readonly link: string | null; readonly keys: ReadonlySet<string> }>({ link: null, keys: new Set() })
+  useEffect(() => {
+    const current = subscriptions.find(entry => entry.key === selected)
+    if (current) { inspected.current = { link: subscriptionLink(current), keys: new Set(subscriptions.map(entry => entry.key)) }; return }
+    const { link, keys } = inspected.current
+    const successor = selected && link ? subscriptions.find(entry => !keys.has(entry.key) && subscriptionLink(entry) === link) : undefined
+    if (successor) setSelected(successor.key)
+  }, [subscriptions, selected])
+
+  const answer = useInboxAnswer(navigator)
+  const Inbox = machines?.Inbox
+  const [extraCards, setExtraCards] = useState<import("react").ReactNode>(null)
+  const unconfirmed = useUnconfirmedInboxes(kernels)
+  const { change } = useInboxCardState(navigator)
+  const mute = useInboxMute(navigator)
+  const appRules = usePersonInboxAppRules(kernels, machineFilter)
+  const [notificationPrefs] = useNotificationPreferences(storage, principal)
+  const openAccounts = useContext(OpenAccountsContext)
+  const openMessages = useContext(OpenMessagesContext)
+  const openPhone = useContext(OpenPhoneContext)
+  const openApp = useContext(OpenAppContext)
+  const openAssistant = useContext(OpenAssistantContext)
+
+  const listedMachines = useMemo(() => kernels.filter(kernel => kernel.availability.listed), [kernels])
+  const kernelsById = useMemo(() => Object.fromEntries(kernels.map(kernel => [kernel.id, kernel])) as Readonly<Record<string, OutlineKernel | undefined>>, [kernels])
+  const effectiveMachineFilter: KernelId | "all" =
+    machineFilter === "all" || listedMachines.some(k => k.id === machineFilter) ? machineFilter : "all"
+
+  const originOptions = useMemo(() => {
+    const appEntries = new Map<string, string>()
+    for (const rule of appRules) appEntries.set(rule.appId, rule.displayName)
+    for (const entry of entries) {
+      if (entry.card.origin.kind === "app" && entry.card.origin.appId) {
+        appEntries.set(entry.card.origin.appId, entry.card.origin.appName ?? entry.card.origin.label)
+      }
+    }
+    const list: { readonly value: OriginFilter; readonly label: string; readonly icon: string | null }[] = [
+      { value: "all", label: "Everything", icon: "bell" },
+      { value: "room_agent", label: "Room agents", icon: "agent" },
+      { value: "assistant", label: "Assistant", icon: "star" },
+      ...[...appEntries.entries()].map(([appId, label]) => ({
+        value: `app:${appId}` as OriginFilter,
+        label,
+        icon: originIconName({ kind: "app", label, appId, appName: label, agentId: null, agentName: null, roomTitle: null, itemTarget: null }),
+      })),
+      { value: "chariox", label: "Chariox", icon: "bolt" },
+    ]
+    return list
+  }, [appRules, entries])
+  const selectedMachine = effectiveMachineFilter === "all"
+    ? null
+    : listedMachines.find(machine => machine.id === effectiveMachineFilter) ?? null
+  const selectedMachineLabel = selectedMachine ? machineDisplayName(selectedMachine) : "All machines"
+  const selectedOriginOption = originOptions.find(option => option.value === originFilter) ?? originOptions[0]!
+
+  const visibleEntries = useMemo(
+    () => entries.filter(entry => {
+      if (entry.card.kind !== "notice") return true
+      const kind = entry.card.origin.kind
+      if (kind === "room_agent" || kind === "assistant" || kind === "chariox") {
+        return notificationPrefs.kinds[kind].enabled
+      }
+      return true
+    }),
+    [entries, notificationPrefs],
+  )
+
+  const filtered = useMemo(
+    () => visibleEntries.filter(entry =>
+      (effectiveMachineFilter === "all" || entry.kernel.id === effectiveMachineFilter)
+      && matchesOriginFilter(entry, originFilter)),
+    [visibleEntries, effectiveMachineFilter, originFilter],
+  )
+
+  const live = filtered.filter(entry => !entry.reconnecting)
+  const reconnecting = filtered.filter(entry => entry.reconnecting)
+  const needsYou = live.filter(entry => entry.card.kind === "needs_you" || isPersonAction(entry))
+  const appCards = live.filter(entry => isAppNotification(entry))
+  const information = live.filter(entry => !needsYou.includes(entry) && !appCards.includes(entry))
+  const unread = information.filter(entry => entry.card.kind === "notice" && !entry.card.notice.read)
+
+  // Opening the Notification Center records `seen_at_ms` once on visible unseen non-App notices (starting 24h retention without dismissing).
+  const markedSeenRef = useRef<Set<string>>(new Set())
+  useEffect(() => {
+    if (tab !== "inbox") return
+    const unseen = filtered.filter(entry =>
+      !entry.reconnecting
+      && entry.answerable
+      && entry.card.kind === "notice"
+      && !isAppNotification(entry)
+      && entry.card.notice.seenAtMs === null
+      && !markedSeenRef.current.has(entry.key))
+    if (unseen.length === 0) return
+    for (const entry of unseen) markedSeenRef.current.add(entry.key)
+    void change.run(unseen, { seen: true })
+  }, [tab, filtered, change])
+
+  // A critical approval answers with the kernel's passkey prompt, so the center follows the prompts of every kernel that waits for the person.
+  const passkeys = usePasskeyHub()
+  const askingKernels = [...new Set(needsYou.map(entry => entry.kernel.id))].join("\n")
+  useEffect(() => {
+    const releases = passkeys ? askingKernels.split("\n").filter(Boolean).map(kernelId => passkeys.retain(kernelId as KernelId)) : []
+    return () => releases.forEach(release => release())
+  }, [passkeys, askingKernels])
+
+  const targetHandlers = { openRoom, openAssistant, openPhone, openMessages, openApp, openAccounts }
+  const openTargetAndMarkRead = (entry: InboxEntry) => {
+    const opened = openInboxTarget(entry, targetHandlers)
+    if (opened && entry.card.kind === "notice" && !entry.card.notice.read && entry.answerable) {
+      void change.run([entry], { read: true })
+    }
+  }
+
+  const card = (entry: InboxEntry) => {
+    const item = (action: string, label: string, run: () => void) => (close: () => void) => <button key={action} type="button" role="menuitem" className="agent-option-choice" data-action={action} disabled={!entry.answerable} onClick={() => { close(); run() }}>{label}</button>
+    const snooze = [
+      item("snooze-hour", "Snooze for 1 hour", () => void change.run([entry], { snoozeUntilMs: Date.now() + 3_600_000 })),
+      item("snooze-tomorrow", "Snooze until tomorrow", () => void change.run([entry], { snoozeUntilMs: tomorrowMorning(Date.now()) })),
+    ]
+    const isAssistantCard = entry.card.origin.kind === "assistant" || entry.card.origin.itemTarget?.kind === "open_assistant"
+    const openOrigin = (close: () => void) => isAssistantCard && openAssistant
+      ? <button key="open-assistant" type="button" role="menuitem" className="agent-option-choice" data-action="open-assistant" onClick={() => { close(); openTargetAndMarkRead(entry) }}>Open Assistant</button>
+      : <button key="open-in-room" type="button" role="menuitem" className="agent-option-choice" data-action="open-in-room" onClick={() => { close(); openRoom(entry) }}>Open in Room</button>
+    const rowMenu = (items: readonly ((close: () => void) => ReactNode)[]) => <MachineRowMenu label="More for this card">{close => items.map(render => render(close))}</MachineRowMenu>
+    const originBadge = <OriginBadge origin={entry.card.origin} machineName={machineDisplayName(entry.kernel)} kernelId={entry.kernel.id} kernelsById={kernelsById} roomTitle={entry.roomTitle} appIcon={entry.appIcon} showMachine={!grouped} />
+    if (entry.card.kind === "notice") {
+      const { notice } = entry.card
+      const agent = notice.agentName ?? "this agent"
+      const isAppCard = entry.card.origin.kind === "app"
+        || entry.card.origin.itemTarget?.kind === "open_app"
+        || entry.card.origin.itemTarget?.kind === "open_phone"
+        || entry.card.origin.itemTarget?.kind === "open_messages"
+        || notice.agentId.startsWith("app-notify:")
+      const hasDirectTarget = isAppCard || isAssistantCard
+      const appLabel = entry.card.origin.appName ?? entry.card.origin.label
+      const openAppMenu = (close: () => void) => (
+        <button key="open-app" type="button" role="menuitem" className="agent-option-choice" data-action="open-app" onClick={() => { close(); openTargetAndMarkRead(entry) }}>
+          {`Open ${appLabel}`}
+        </button>
+      )
+      const items = [
+        item("dismiss", "Dismiss", () => void change.run([entry], { dismiss: true })),
+        item("read", notice.read ? "Mark unread" : "Mark read", () => void change.run([entry], { read: !notice.read })),
+        ...snooze,
+        ...(notice.origin === "agent" && entry.card.roomId !== "" ? [item("mute", entry.muted ? `Unmute ${agent}` : `Mute ${agent}`, () => void mute.run(entry, !entry.muted))] : []),
+        ...(entry.card.roomId === "" ? (isAppCard ? [openAppMenu] : []) : [openOrigin]),
+      ]
+      const origin = (grouped ? [] : [entry.roomTitle, machineDisplayName(entry.kernel)]).filter(Boolean).join(" · ")
+      return <NoticeRow
+        key={entry.key}
+        cardId={entry.card.cardId}
+        notice={notice}
+        origin={origin}
+        originBadge={originBadge}
+        kindLabel={entry.card.origin.kind === "app" ? (entry.card.origin.appName ?? entry.card.origin.label) : undefined}
+        held={!entry.answerable}
+        onOpenLink={() => { if (!notice.read) void change.run([entry], { read: true }) }}
+        onMarkRead={() => void change.run([entry], { read: true })}
+        onDismiss={() => void change.run([entry], { dismiss: true })}
+        onAction={notice.action ? () => { openTargetAndMarkRead(entry) } : undefined}
+        onOpenTarget={hasDirectTarget ? () => { openTargetAndMarkRead(entry) } : undefined}
+        menu={rowMenu(items)}
+      />
+    }
+    const actions: InteractionActions = {
+      answer: async (_interaction, choiceId, reply) => { if (!(await answer.run(entry, choiceId, reply))) throw new Error("The machine did not take your answer. Try again.") },
+      sudo: async () => undefined,
+      passkey: (sessionId, interactionId) => passkeys?.show(sessionId, interactionId, entry.kernel.id) ?? false,
+      // Every Inbox card is the person's own, so the live page it asks about is theirs to see; the full tab is in its Room.
+      browser: roomBrowser ? { host: roomBrowser, kernelId: entry.kernel.id, openFullTab: (tabId, generation, interactionId) => openPage(entry, { tabId, generation, ...(interactionId ? { interactionId } : {}) }) } : undefined,
+    }
+    const rawInteraction = entry.card.interaction
+    const resolvedCopy = rawInteraction.cardType === "kernel_access_grant"
+      ? resolveAccessCardCopy(rawInteraction.title ?? undefined, rawInteraction.message, entry.kernel.name)
+      : null
+    const interaction = resolvedCopy
+      ? { ...rawInteraction, title: "", message: resolvedCopy.message }
+      : rawInteraction
+    const menu = (_interaction: unknown, overflowActions: readonly ((close: () => void) => ReactNode)[] = []) => rowMenu([
+      ...overflowActions,
+      ...(overflowActions.length ? [() => <hr key="overflow-sep" className="center-menu-divider" />] : []),
+      ...snooze,
+      ...(entry.card.roomId === "kernel-access" ? [] : [openOrigin]),
+    ])
+    const roomName = grouped ? undefined : (entry.roomTitle ?? undefined)
+    const machineName = grouped ? undefined : entry.kernel.name
+    return <InteractionCards key={entry.key} roomId={entry.card.roomId} interactions={[interaction]} actions={actions} roomTitle={entry.roomTitle ?? undefined} machineName={entry.kernel.name} held={!entry.answerable} renderCard={ctx => renderCenterInteractionCard(ctx, { origin: originBadge, roomName, machineName, held: !entry.answerable, actions, menu })} />
+  }
+
+  const clearableEntries = (items: readonly InboxEntry[]) => items.filter(entry => entry.card.kind === "notice" && entry.answerable)
+
+  const list = (shown: readonly InboxEntry[], allowGroupClear: boolean) => {
+    if (!grouped) return <div className="center-card-grid">{shown.map(card)}</div>
+    const groups = new Map<string, InboxEntry[]>()
+    for (const entry of shown) {
+      const machineLabel = machineDisplayName(entry.kernel)
+      const key = entry.card.origin.kind === "app"
+        ? `${machineLabel} › ${entry.card.origin.appName ?? entry.card.origin.label}`
+        : entry.card.origin.kind === "assistant"
+          ? `${machineLabel} › ${entry.card.origin.agentName ?? entry.card.origin.label}`
+          : entry.card.roomId === "kernel-access"
+            ? `${machineLabel} › ${runtimeCardCopy.kernel_access_grant.group_label}`
+          : entry.card.roomId === ""
+            ? machineLabel
+            : `${machineLabel} › ${entry.roomTitle ?? "Room"}`
+      groups.set(key, [...(groups.get(key) ?? []), entry])
+    }
+    return [...groups].map(([key, group]) => {
+      const clearable = allowGroupClear ? clearableEntries(group) : []
+      return <div key={key} role="group" aria-label={key} className="center-group-section">
+        <div className="center-group-header">
+          {phone
+            ? <button className="nav-row" aria-expanded={!folded.has(key)} onClick={() => setFolded(before => {
+                const after = new Set(before); if (after.has(key)) after.delete(key); else after.add(key); return after
+              })}>{key}</button>
+            : <p className="center-group">{key}</p>}
+          {clearable.length > 0 ? <button type="button" className="button-secondary" data-action="clear-group" onClick={() => void change.run(clearable, { dismiss: true })}>Clear</button> : null}
+        </div>
+        {(!phone || !folded.has(key)) && <div className="center-card-grid">{group.map(card)}</div>}
+      </div>
+    })
+  }
+  const rememberedByKernel = new Map<KernelId, PersonInbox>()
+  for (const kernel of listedMachines) {
+    const view = navigator.data?.view(personInboxResource, kernel.id, undefined)
+    if (view?.state === "data") rememberedByKernel.set(kernel.id, view.data)
+  }
+  const hasVisibleRemembered = inboxEntries(listedMachines, rememberedByKernel, Date.now()).length > 0
+  const inboxReady = navigator.data === undefined
+    || entries.length > 0
+    || Boolean(extraCards)
+    || listedMachines.length === 0
+    || (!hasVisibleRemembered && rememberedByKernel.size > 0)
+
+  const hasActiveFilter = effectiveMachineFilter !== "all" || originFilter !== "all"
+
+  return <div className="machines-view workflow-settings center-view" data-notification-center {...cachedViewMarks("notifications", inboxReady)}>
+    {Inbox ? <Inbox kernels={kernels} onChange={setExtraCards} /> : null}
+    <style>{machinesStyles + notificationCenterStyles + sourcesStyles}</style>
+    <div className="view-tabs machines-tabs"><div className="machines-tablist" role="tablist" aria-label="Notification center">
+      <button type="button" className="view-tab" role="tab" data-center-tab="inbox" aria-selected={tab === "inbox"} onClick={() => { setOpenFilter(null); setTab("inbox") }}><span>Inbox</span>{waitingCount(visibleEntries) ? <small className="nav-row-count">{waitingCount(visibleEntries)}</small> : null}</button>
+      <button type="button" className="view-tab" role="tab" data-center-tab="subscriptions" aria-selected={tab === "subscriptions"} onClick={() => { setOpenFilter(null); setTab("subscriptions") }}><span>Subscriptions</span></button>
+      <button type="button" className="view-tab" role="tab" data-center-tab="sources" aria-selected={tab === "sources"} onClick={() => { setOpenFilter(null); setTab("sources"); setSources({ kind: "list" }) }}><span>Sources</span></button></div>
+      {tab === "sources" ? <button type="button" className="window-action machines-action" aria-label="New source" data-tooltip="New source" data-phone-section="new-source" data-action="new-source" aria-pressed={sources.kind !== "list"} onClick={() => setSources(sources.kind === "list" ? { kind: "prompt" } : { kind: "list" })}><Icon name="plus" /></button> : null}
+      {tab === "inbox" && !phone ? <button type="button" className="window-action machines-action" data-phone-section="group-inbox" data-action="group" aria-pressed={grouped} aria-label="Group by machine and Room" data-tooltip={grouped ? "Newest first" : "Group by machine and Room"} onClick={() => setGrouped(value => !value)}><Icon name="overview" /></button> : null}
+    </div>
+    {tab === "sources" ? <SourcesPane navigator={navigator} outline={kernels} notify={notify} view={sources} show={setSources} />
+      : tab === "subscriptions" ? <SubscriptionsView navigator={navigator} entries={subscriptions} kernels={kernels} actions={subscriptionActions} selected={selected} select={setSelected} openTurn={openTurn} />
+      : visibleEntries.length === 0 && !extraCards && !unconfirmed.length ? <PlaceholderView icon="bell" title="Nothing needs you" line="Cards from every Room, App, and machine show up here." role="tabpanel" />
+      : <div className="center-list" role="tabpanel">
+        <div className="center-filters" role="group" aria-label="Filter notifications">
+          <button
+            ref={machineTriggerRef}
+            type="button"
+            className={`prompt-setting center-filter-menu-button${effectiveMachineFilter !== "all" ? " is-filtered" : ""}`}
+            data-filter-menu="machine"
+            data-value={effectiveMachineFilter}
+            aria-label="Filter by machine"
+            aria-haspopup="menu"
+            aria-expanded={openFilter === "machine"}
+            onClick={() => setOpenFilter(current => current === "machine" ? null : "machine")}
+          >
+            <span className="center-filter-menu-label">{selectedMachineLabel}</span>
+            <Icon name="chevron" className="center-filter-chevron" />
+          </button>
+          <button
+            ref={originTriggerRef}
+            type="button"
+            className={`prompt-setting center-filter-menu-button${originFilter !== "all" ? " is-filtered" : ""}`}
+            data-filter-menu="origin"
+            data-value={originFilter}
+            aria-label="Filter by source"
+            aria-haspopup="menu"
+            aria-expanded={openFilter === "origin"}
+            onClick={() => setOpenFilter(current => current === "origin" ? null : "origin")}
+          >
+            {selectedOriginOption.value !== "all" && selectedOriginOption.icon ? <Icon name={selectedOriginOption.icon} className="center-origin-icon" /> : null}
+            <span className="center-filter-menu-label">{selectedOriginOption.label}</span>
+            <Icon name="chevron" className="center-filter-chevron" />
+          </button>
+          {phone ? <button type="button" className="window-action center-group-toggle" data-action="group" aria-pressed={grouped} aria-label="Group by machine and Room" data-tooltip={grouped ? "Newest first" : "Group by machine and Room"} onClick={() => setGrouped(value => !value)}><Icon name="overview" /></button> : null}
+          {openFilter === "machine" && machineTriggerRef.current ? (
+            <DictationMenu trigger={machineTriggerRef.current} label="Filter by machine" below align="left" className="center-filter-menu" close={() => setOpenFilter(null)}>
+              <button
+                type="button"
+                role="menuitemradio"
+                className={`nav-row nav-row-primary center-filter-option${effectiveMachineFilter === "all" ? " active" : ""}`}
+                aria-checked={effectiveMachineFilter === "all"}
+                data-machine-filter="all"
+                onClick={() => { setMachineFilter("all"); setOpenFilter(null); machineTriggerRef.current?.focus() }}
+              >
+                <span>All machines</span>
+                {effectiveMachineFilter === "all" ? <Icon name="check" className="center-filter-check" /> : null}
+              </button>
+              {listedMachines.map(machine => {
+                const active = effectiveMachineFilter === machine.id
+                return (
+                  <button
+                    key={machine.id}
+                    type="button"
+                    role="menuitemradio"
+                    className={`nav-row nav-row-primary center-filter-option${active ? " active" : ""}`}
+                    aria-checked={active}
+                    data-machine-filter={machine.id}
+                    onClick={() => { setMachineFilter(machine.id); setOpenFilter(null); machineTriggerRef.current?.focus() }}
+                  >
+                    <span>{machineDisplayName(machine)}</span>
+                    {active ? <Icon name="check" className="center-filter-check" /> : null}
+                  </button>
+                )
+              })}
+            </DictationMenu>
+          ) : null}
+          {openFilter === "origin" && originTriggerRef.current ? (
+            <DictationMenu trigger={originTriggerRef.current} label="Filter by source" below align="left" className="center-filter-menu" close={() => setOpenFilter(null)}>
+              {originOptions.map(option => {
+                const active = originFilter === option.value
+                return (
+                  <button
+                    key={option.value}
+                    type="button"
+                    role="menuitemradio"
+                    className={`nav-row nav-row-primary center-filter-option${active ? " active" : ""}`}
+                    aria-checked={active}
+                    data-origin-filter={option.value}
+                    onClick={() => { setOriginFilter(option.value); setOpenFilter(null); originTriggerRef.current?.focus() }}
+                  >
+                    {option.icon ? <Icon name={option.icon} className="center-origin-icon" /> : null}
+                    <span>{option.label}</span>
+                    {active ? <Icon name="check" className="center-filter-check" /> : null}
+                  </button>
+                )
+              })}
+            </DictationMenu>
+          ) : null}
+        </div>
+        {hasActiveFilter && filtered.length === 0
+          ? <p className="workflow-settings-muted" data-empty-filter>No notifications match these filters.</p>
+          : <>
+            {needsYou.length ? <section className="workflow-settings-section" aria-label="Needs you"><header><span>Needs you</span></header>{list(needsYou, false)}</section>
+              : unconfirmed.length ? <p className="workflow-settings-muted" data-inbox-unconfirmed>{waitingFor(unconfirmed)}</p> : <p className="workflow-settings-muted">Nothing needs you.</p>}
+            {appCards.length ? <section className="workflow-settings-section" aria-label="Apps"><header><span>Apps</span><div className="center-section-actions"><button type="button" className="button-secondary" data-action="clear-apps" disabled={clearableEntries(appCards).length === 0} onClick={() => void change.run(clearableEntries(appCards), { dismiss: true })}>Clear</button></div></header>{list(appCards, true)}</section> : null}
+            {information.length ? <section className="workflow-settings-section" aria-label="For your information"><header><span>For your information</span><div className="center-section-actions"><button type="button" className="button-secondary" data-action="read-all" disabled={unread.length === 0} onClick={() => void change.run(unread, { read: true })}>Mark all read</button><button type="button" className="button-secondary" data-action="clear-notices" disabled={clearableEntries(information).length === 0} onClick={() => void change.run(clearableEntries(information), { dismiss: true })}>Clear</button></div></header>{list(information, true)}</section> : null}
+            {reconnecting.length ? <section className="workflow-settings-section" aria-label="Reconnecting"><header><span>Reconnecting</span></header>{list(reconnecting, false)}</section> : null}
+            {!hasActiveFilter ? extraCards : null}
+          </>}
+      </div>}
+  </div>
+}

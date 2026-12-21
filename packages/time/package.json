@@ -1,0 +1,14 @@
+{
+  "name": "@chariox/time",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "lint": "tsc -p tsconfig.json --noEmit",
+    "test": "pnpm run build && node --test dist/*.test.js"
+  },
+  "license": "MIT OR Apache-2.0"
+}

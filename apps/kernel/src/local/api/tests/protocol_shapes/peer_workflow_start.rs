@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 845: cross-kernel workflow start peer request, response, and refusal wire shapes.
 use crate::transport::relay_peer::{RelayPeerRequest, RelayPeerResponse};
 use sha2::{Digest, Sha256};

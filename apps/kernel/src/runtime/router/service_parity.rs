@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! CommandRouter dispatch for the service parity room commands (Rows 1139–1141).
 //! Each command executes the same `LocalDaemonRequest` the person's UI button uses, locally or on
 //! another kernel of the owner via `kernel_gateway::forward_audited`.
@@ -24,6 +26,7 @@ use crate::runtime::state::service_parity_tools::{
     CardsArgs, FilesCommand, FolderSyncArgs, MachinesCommand, NotificationsCommand, ProcessArgs,
     SubscriptionArgs, TrashSelection, FILES, MACHINES, NOTIFICATIONS,
 };
+use crate::runtime::state::voice_slices_tools::{SLICES, VOICE};
 use crate::transport::runtime_tools::RuntimeToolResult;
 
 pub(super) fn bad_args(tool: &'static str, detail: impl std::fmt::Display) -> DaemonError {
@@ -128,6 +131,14 @@ impl CommandRouter {
                 .map(|payload| RuntimeToolResult { ok: true, payload }),
             MACHINES => self
                 .parity_machines_manage(&reach, arguments)
+                .await
+                .map(|payload| RuntimeToolResult { ok: true, payload }),
+            VOICE => self
+                .voice_command(&reach, arguments)
+                .await
+                .map(|payload| RuntimeToolResult { ok: true, payload }),
+            SLICES => self
+                .slices_command(&reach, arguments)
                 .await
                 .map(|payload| RuntimeToolResult { ok: true, payload }),
             _ => Err(bad_args(canonical_tool, "unknown service command")),

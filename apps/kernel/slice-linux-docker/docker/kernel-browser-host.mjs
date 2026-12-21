@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { PaymentActions } from "./kernel-browser-payment.mjs";
 import { captureBackgroundRenderer } from './kernel-browser-background.mjs';
 import { HostDownloads } from "./kernel-browser-downloads.mjs";
@@ -75,6 +77,7 @@ export function scheduleHostRequest(request, browser, viewport = hostViewport(),
   // it only observes, so input does not queue behind it.
   // Ending a person's parked input never waits behind a browser operation: its authority is already gone.
   return ['host.browser.retire_input','host.browser.retire_observer','host.downloads.wait'].includes(request.method) || request.method === 'host.browser' && request.params?.op === 'dialog' ||
+    request.method === 'host.secret' && ['peek_password_save', 'discard_password_save'].includes(request.params?.op) ||
     ['host.browser','host.computer'].includes(request.method) && (request.params?.op === 'screenshot' &&
     typeof request.params.display_subscription_id === 'string' || request.params?.op === 'mirror_next' && typeof request.params.subscription_id === 'string' ||
     (request.params?.op === 'state' || request.params?.op === 'mirror_subscribe' && request.params.wire === 2 || request.params?.op === 'display_subscribe' && (request.params.target || nativeDesktop && request.method === 'host.browser')) && browser?.canReconcileConcurrently?.(viewport) === true ||
@@ -150,7 +153,7 @@ export function navigationUrl(raw) {
 }
 
 export class KernelBrowserHost {
-  constructor(root, { appStorageRoot, chromiumFactory = null, chromium = new HostChromium(root, { appStorageRoot }), browserFactory = connection => new BrowserCdpClient({ connectionFactory: () => connection, permissionRequests: true, focusWorldSource: mirror2ObserverExpression() }), personIdleMs = PERSON_IDLE_MS, backgroundIdleMs = BACKGROUND_IDLE_MS, shownIdleMs = SHOWN_IDLE_MS, unwatchedMediaPauseMs = UNWATCHED_MEDIA_PAUSE_MS } = {}) {
+  constructor(root, { appStorageRoot, chromiumFactory = null, chromium = new HostChromium(root, { appStorageRoot }), browserFactory = connection => new BrowserCdpClient({ connectionFactory: () => connection, permissionRequests: true, passwordCapture: true, focusWorldSource: mirror2ObserverExpression() }), personIdleMs = PERSON_IDLE_MS, backgroundIdleMs = BACKGROUND_IDLE_MS, shownIdleMs = SHOWN_IDLE_MS, unwatchedMediaPauseMs = UNWATCHED_MEDIA_PAUSE_MS } = {}) {
     this.root = root;
     this.personIdleMs = personIdleMs; this.backgroundIdleMs = backgroundIdleMs;
     this.shownIdleMs = shownIdleMs; this.unwatchedMediaPauseMs = unwatchedMediaPauseMs;
@@ -444,6 +447,7 @@ export class KernelBrowserHost {
     this.browser = this.browserFactory(connection);
     this.browser.pageTiming = this.timing;
     this.browser.onPermissionChanged = () => this.stateSignal.notify();
+    this.browser.onPasswordSaveChanged = () => this.stateSignal.notify();
     this.browser.visitedLinks = this.visitedLinks;
     connection.presentationFence?.bindOwner?.(this.browser, this.timing);
     this.browser.protectedValues = new Set(this.protection.values);
@@ -1189,24 +1193,28 @@ export class KernelBrowserHost {
   }
   pendingDialogs() {
     const byTarget = new Map([...this.tabs.values()].map(tab => [tab.target_id, tab]));
-    return (this.browser?.dialogDefaults?.pending() ?? []).flatMap(({ target_id, ...dialog }) => {
+    const currentDoc = targetId => this.browser?.documentIdsByTarget?.get(targetId);
+    return (this.browser?.dialogDefaults?.pending(currentDoc) ?? []).flatMap(({ target_id, ...dialog }) => {
       const tab = byTarget.get(target_id);
       if (!tab || typeof dialog.document_id !== "string" || !dialog.document_id) return [];
       // A navigation can open a dialog before its first renderer observation.
       // The controller bound this opening to CDP's committed document.
-      tab.document_id = dialog.document_id;
+      if (dialog.kind !== "save_password") tab.document_id = dialog.document_id;
       return [{ ...dialog, tab_id: tab.tab_id, generation: this.generation }];
     });
   }
+  hasBlockingDialog() {
+    return this.pendingDialogs().some(dialog => dialog.kind !== "save_password");
+  }
   async readState({ signal } = {}) {
-    if (this.pendingDialogs().length) return this.tabState();
+    if (this.hasBlockingDialog()) return this.tabState();
     const waiting = new AbortController();
     const cancel = () => waiting.abort();
     signal?.addEventListener('abort', cancel, { once: true });
     const dialog = async () => {
       let after = this.stateSignal.count;
       while (!waiting.signal.aborted) {
-        if (this.pendingDialogs().length) return this.tabState();
+        if (this.hasBlockingDialog()) return this.tabState();
         after = await this.stateSignal.wait(after, 2000, waiting.signal);
       }
       // The observation won, or the request was cancelled.
@@ -2727,6 +2735,35 @@ export class KernelBrowserHost {
       }
       if (request.method === "host.secret" && request.params.op === "capture") {
         return { id: request.id, ok: true, result: { value: await this.captureSecret(request.params, { signal }) } };
+      }
+      if (request.method === "host.secret" && request.params.op === "peek_password_save") {
+        const tab = this.tabs.get(request.params.tab_id);
+        if (!this.browser || request.params.generation !== this.generation || !tab) {
+          return { id: request.id, ok: true, result: { found: false } };
+        }
+        const entry = this.browser.passwordCapture?.peek(request.params.dialog_id, tab.target_id);
+        if (!entry) return { id: request.id, ok: true, result: { found: false } };
+        return {
+          id: request.id,
+          ok: true,
+          result: {
+            found: true,
+            dialog_id: entry.dialog_id,
+            target_id: entry.target_id,
+            origin: entry.origin,
+            username: entry.username,
+            password: entry.password,
+            default_prompt: entry.default_prompt,
+          },
+        };
+      }
+      if (request.method === "host.secret" && request.params.op === "discard_password_save") {
+        const tab = this.tabs.get(request.params.tab_id);
+        if (this.browser && request.params.generation === this.generation && tab) {
+          this.browser.passwordCapture?.discard(request.params.dialog_id);
+        }
+        this.stateSignal.notify();
+        return { id: request.id, ok: true, result: this.tabState() };
       }
       if (request.method === "host.secret") {
         const { _web_bot_auth: webBotAuth, ...params } = request.params ?? {};

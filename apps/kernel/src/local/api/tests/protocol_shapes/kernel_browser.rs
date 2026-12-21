@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MD-2: protocol 461 sessionless host-browser snapshots.
 use super::*;
 use crate::local::{

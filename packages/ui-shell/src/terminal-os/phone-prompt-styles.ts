@@ -1,0 +1,35 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Where the phone prompt sits: above the Dock on the Desk, at the bottom while a window is open, above the keyboard while typing.
+// The card itself (+, settings pill, speaker, microphone, Send) is laid out by the shared prompt styles; this sheet adds only what a
+// phone needs on top of them: the folded "Show prompt" pill and touch-sized attachment removal.
+export const phonePromptStyles = `
+@media (max-width: 700px) {
+  .terminal-os .shell {
+    --phone-prompt-bottom: calc(var(--phone-dock-height, 4rem) + env(safe-area-inset-bottom) + var(--density-radius));
+    --phone-prompt-reserve: calc(var(--phone-prompt-bottom) + var(--phone-prompt-height, 3.375rem) + var(--density-radius));
+  }
+  .terminal-os .shell[data-phone-window="true"] { --phone-prompt-bottom: calc(env(safe-area-inset-bottom) + var(--density-radius)); }
+  .terminal-os .shell[data-phone-typing="true"] {
+    --phone-prompt-bottom: calc(max(env(safe-area-inset-bottom), var(--phone-keyboard-inset, 0px)) + var(--density-radius));
+  }
+  .terminal-os .shell[data-phone-typing="true"] .dock { transform: translateY(110%); visibility: hidden; transition: none; }
+  .terminal-os .shell .prompt-bar {
+    position: fixed; grid-area: auto; top: auto; bottom: 0;
+    left: max(var(--density-gap), env(safe-area-inset-left)); right: max(var(--density-gap), env(safe-area-inset-right)); width: auto; height: auto;
+    padding: 0; transform: translate3d(0, calc(-1 * var(--phone-prompt-bottom)), 0);
+    transition: transform calc(var(--desk-slide-duration) * 0.75) cubic-bezier(.22, 1, .36, 1);
+  }
+  .terminal-os .shell .prompt-bar[data-phone-typing="true"] { transition: none; }
+  /* Row 1070: typing above the keyboard, row 2 is + and the provider icon with the model name on the left, the three
+     action buttons on the right; the model's access and effort summary stays in its sheet so the name fits. */
+  .terminal-os .shell .prompt-bar[data-phone-typing="true"] .phone-model-summary { display: none; }
+  .terminal-os .shell .prompt-bar[data-phone-folded="true"] { left: auto; }
+  .terminal-os .shell .prompt-bar[data-phone-folded="true"] > :not(.phone-show-prompt, style) { display: none; }
+  .terminal-os .phone-show-prompt { min-height: var(--touch-target); padding-inline: 0.875rem; border: var(--rule); border-radius: 1rem; background: var(--panel); color: var(--ink); box-shadow: var(--window-shadow); }
+  .terminal-os .prompt-bar .prompt-file-tile { width: 6.375rem; grid-template-columns: 3.5rem var(--touch-target); }
+  .terminal-os .prompt-bar .prompt-file-name { right: var(--touch-target); pointer-events: none; }
+  .terminal-os .prompt-bar .prompt-file-remove { position: static; grid-column: 2; width: var(--touch-target); height: var(--touch-target); opacity: 1; }
+  .terminal-os .dictation-dismiss { min-height: var(--touch-target); min-width: var(--touch-target); }
+}
+`

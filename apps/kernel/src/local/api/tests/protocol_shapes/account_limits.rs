@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Account machine limits: ControlPlane and MachineAcquisition limit requests, responses,
 //! approval shapes and capability counters.
 use super::*;

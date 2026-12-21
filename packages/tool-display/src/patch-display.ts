@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
 import { formatToolStatusBadge } from "./status.js"
 import {
   isObjectValue,
@@ -44,32 +46,46 @@ export function buildApplyPatchNewPreview(file: ApplyPatchFile): ToolDisplayPatc
     return [{ kind: "meta", text: file.note ?? (file.kind === "delete" ? "File deleted" : "No diff available") }]
   }
   const lines: ToolDisplayPatchLine[] = []
+  let nextLineNumber: number | null = null
   for (const line of file.diff.split(/\r?\n/)) {
     if (!line || line.startsWith("diff --git") || line.startsWith("index ") || line.startsWith("--- ") || line.startsWith("+++ ")) {
       continue
     }
     if (line.startsWith("@@")) {
+      nextLineNumber = readNewHunkStart(line)
       lines.push({ kind: "meta", text: line })
       continue
     }
     if (line.startsWith("+")) {
-      lines.push({ kind: "added", text: line.slice(1) })
+      lines.push({ kind: "added", text: line.slice(1), ...(nextLineNumber !== null ? { lineNumber: nextLineNumber } : {}) })
+      nextLineNumber = nextLineNumber !== null ? nextLineNumber + 1 : null
       continue
     }
     if (line.startsWith("-")) {
       continue
     }
     if (line.startsWith(" ")) {
-      lines.push({ kind: "context", text: line.slice(1) })
+      lines.push({ kind: "context", text: line.slice(1), ...(nextLineNumber !== null ? { lineNumber: nextLineNumber } : {}) })
+      nextLineNumber = nextLineNumber !== null ? nextLineNumber + 1 : null
       continue
     }
     if (line.startsWith("rename from ") || line.startsWith("rename to ") || line.startsWith("new file mode ") || line.startsWith("deleted file mode ")) {
       lines.push({ kind: "meta", text: line })
       continue
     }
-    lines.push({ kind: "context", text: line })
+    lines.push({ kind: "context", text: line, ...(nextLineNumber !== null ? { lineNumber: nextLineNumber } : {}) })
+    nextLineNumber = nextLineNumber !== null ? nextLineNumber + 1 : null
   }
   return lines.length > 0 ? lines : [{ kind: "meta", text: "No visible new changes" }]
+}
+
+function readNewHunkStart(line: string): number | null {
+  const match = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line)
+  if (!match) {
+    return null
+  }
+  const value = Number.parseInt(match[1]!, 10)
+  return Number.isFinite(value) ? value : null
 }
 
 export function readApplyPatchFiles(update: ToolTranscriptUpdate) {
@@ -126,7 +142,7 @@ export function formatApplyPatchTranscriptUpdate(update: ToolTranscriptUpdate) {
   ].filter(Boolean)
 
   return [
-    `**patch**${formatToolStatusBadge(nonEmpty(update.status))}`,
+    `**edit**${formatToolStatusBadge(nonEmpty(update.status))}`,
     `${files.length} ${files.length === 1 ? "file" : "files"}${parts.length ? ` · ${parts.join(", ")}` : ""}`,
     ...files.slice(0, 6).map((file: ApplyPatchFile) => `- ${file.title}`),
   ].join("\n")
@@ -229,8 +245,10 @@ function readCodexFileChange(change: CodexFileChange): ApplyPatchFile | null {
   if (!filePath) {
     return null
   }
-  const movePath = readString(change.move_path) ?? readString(change.movePath)
-  const kind = normalizeFileChangeKind(readString(change.kind) ?? readString(change.type), movePath)
+  // Codex reports `kind` as {type, move_path}; older shapes use flat strings.
+  const typedKind = isObjectValue(change.kind) ? change.kind : null
+  const movePath = readString(typedKind?.move_path) ?? readString(change.move_path) ?? readString(change.movePath)
+  const kind = normalizeFileChangeKind(readString(typedKind?.type) ?? readString(change.kind) ?? readString(change.type), movePath)
   const diffText =
     readString(change.diff)
     ?? readString(change.unified_diff)
@@ -245,6 +263,7 @@ function readCodexFileChange(change: CodexFileChange): ApplyPatchFile | null {
       : buildCodexFileChangeDiff(filePath, movePath, kind, diffText ?? ""),
   }
 }
+
 
 function normalizeFileChangeKind(value: string | null, movePath: string | null): ApplyPatchFile["kind"] {
   if (movePath) {
@@ -291,9 +310,14 @@ function buildCodexFileChangeDiff(
   diffText: string,
 ) {
   const trimmed = diffText.trimEnd()
-  if (trimmed.includes("diff --git")) {
+  if (trimmed.startsWith("diff --git ")) {
     return trimmed
   }
+  // A created file arrives as its raw content, not as a diff: only a leading
+  // hunk header marks a diff, never a content line that starts with + or @@.
+  const body = kind === "add" && trimmed && !/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(trimmed)
+    ? trimmed.split(/\r?\n/).map((line) => `+${line}`).join("\n")
+    : trimmed
 
   const previous = normalizeDiffPath(filePath)
   const next = normalizeDiffPath(movePath ?? filePath)
@@ -313,7 +337,7 @@ function buildCodexFileChangeDiff(
     header.push(`--- a/${previous}`)
     header.push(`+++ b/${next}`)
   }
-  return trimmed ? [...header, trimmed].join("\n") : header.join("\n")
+  return body ? [...header, body].join("\n") : header.join("\n")
 }
 
 function parseApplyPatchText(text: string) {

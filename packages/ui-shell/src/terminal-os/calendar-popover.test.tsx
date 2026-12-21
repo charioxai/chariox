@@ -1,0 +1,96 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import "./test-dom.js"
+import assert from "node:assert/strict"
+import test from "node:test"
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react"
+import { type ComponentProps } from "react"
+import { CalendarPopover } from "./calendar-popover.js"
+
+const now = new Date(2028, 1, 29, 13)
+const day = (date: number, hour = 0) => new Date(2028, 1, date, hour).getTime()
+const entry = (title: string, date: number, hour: number) => ({
+  id: title, title, startMs: day(date, hour), endMs: day(date, hour + 1),
+})
+
+function show(loadEvents: ComponentProps<typeof CalendarPopover>["loadEvents"]) {
+  const actions: string[] = []
+  render(<div className="terminal-os"><div className="shell">
+    <button>Clock</button>
+    <CalendarPopover now={now} loadEvents={loadEvents} onDismiss={() => actions.push("dismiss")} openCalendar={() => actions.push("open")} />
+  </div></div>)
+  return actions
+}
+
+test.afterEach(cleanup)
+test("leap day, local and whole-date bounds, sorted agenda, next week and opening Calendar", async () => {
+  const actions = show(async (start, end) => {
+    assert.ok(start <= Math.min(day(1), Date.UTC(2028, 1, 1)))
+    assert.ok(end >= Math.max(day(37), Date.UTC(2028, 1, 37)))
+    return [
+      entry("Tomorrow", 30, 9), entry("Later", 29, 17), entry("Earlier", 29, 9),
+      entry("Last night", 28, 20), entry("Next month", 39, 12),
+      { id: "date", title: "Day off", startMs: Date.UTC(2028, 1, 29), endMs: Date.UTC(2028, 2, 1), allDay: true },
+    ]
+  })
+  const panel = screen.getByRole("dialog")
+  await screen.findByText("Day off")
+  assert.equal(panel.querySelector('[aria-current="date"]')?.textContent, "29")
+  assert.match(panel.textContent!, /Day off.*Earlier.*Later.*Upcoming.*Tomorrow/)
+  assert.doesNotMatch(panel.textContent!, /Last night|Next month/)
+  fireEvent.click(screen.getByRole("button", { name: "Open Calendar" }))
+  assert.deepEqual(actions, ["dismiss", "open"])
+})
+
+test("select a date, change month without stale results, return to today and dismiss", async () => {
+  let finish!: (items: ReturnType<typeof entry>[]) => void
+  const actions = show(async start => start <= day(1) ? [entry("Yesterday", 28, 14)] : new Promise(resolve => { finish = resolve }))
+  await screen.findByText("No events")
+  const panel = screen.getByRole("dialog")
+  fireEvent.click(within(panel).getByText("28"))
+  assert.ok(screen.getByText("Yesterday"))
+  fireEvent.click(screen.getByRole("button", { name: "Next month" }))
+  assert.ok(panel.textContent!.includes("March 2028"))
+  assert.ok(!screen.queryByText("Yesterday"))
+  fireEvent.click(screen.getByRole("button", { name: "Today" }))
+  await act(async () => finish([entry("Stale", 29, 10)]))
+  assert.ok(!screen.queryByText("Stale"))
+  assert.equal(panel.querySelector('[aria-pressed="true"]')?.textContent, "29")
+  fireEvent.keyDown(document, { key: "Escape" })
+  assert.deepEqual(actions, ["dismiss"])
+  assert.equal(document.activeElement?.textContent, "Clock")
+})
+
+test("a failed request can be retried and an outside press dismisses the flyout", async () => {
+  let tries = 0
+  const actions = show(async () => {
+    if (!tries++) throw Error("offline")
+    return [entry("Ready", 29, 11)]
+  })
+  fireEvent.click(await screen.findByText("Try again"))
+  await screen.findByText("Ready")
+  fireEvent.pointerDown(document.body)
+  assert.deepEqual(actions, ["dismiss"])
+})
+
+test("the phone clock anchors the panel in its shell and tracks midnight until a day is chosen", async () => {
+  const events = async () => [entry("Tomorrow", 30, 10)]
+  const clock = (at: Date) => <div className="terminal-os">
+    <header className="phone-status-bar">
+      <button>Clock</button>
+      <CalendarPopover now={at} loadEvents={events} onDismiss={() => {}} openCalendar={() => {}} />
+    </header>
+    <div className="shell" />
+  </div>
+  const view = render(clock(now))
+  const panel = screen.getByRole("dialog")
+  assert.ok(panel.parentElement?.matches(".shell"))
+  await screen.findByText("Upcoming")
+  view.rerender(clock(new Date(2028, 2, 1)))
+  await screen.findByText("Tomorrow")
+  assert.equal(panel.querySelector('[aria-current="date"]')?.textContent, "1")
+  assert.equal(screen.queryByText("Upcoming"), null)
+  fireEvent.click(screen.getByRole("button", { name: "Previous month" }))
+  assert.ok(panel.textContent!.includes("February 2028"))
+  await screen.findByText("No events")
+})

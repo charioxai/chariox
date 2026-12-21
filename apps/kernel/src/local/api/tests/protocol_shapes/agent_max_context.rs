@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local 1009: an agent may carry a max context, set at spawn or through its config.
 use super::*;
 use sha2::{Digest, Sha256};

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A workflow node run names the provider run that ended its turn on the client wire.
 use crate::session::WorkflowNodeRun;
 use sha2::{Digest, Sha256};

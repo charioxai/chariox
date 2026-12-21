@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A program opened in a terminal reads `stdin`: its bytes inline or a file on the kernel.
 use super::*;
 use sha2::{Digest, Sha256};

@@ -1,0 +1,134 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Trusted Chariox App window footer: renders validated declarative JSON items from the App
+// alongside the Chariox-owned Agent Pane toggle, strictly outside the opaque srcdoc iframe.
+import { useRef, useState } from "react"
+import { DictationMenu } from "../dictation-menu.js"
+import { Icon } from "../icon.js"
+import type { AppAgentPaneState } from "./app-view-agent-pane.js"
+import { isAgentPaneVisible } from "./app-view-agent-pane.js"
+import type { AppFooterActionEvent, AppFooterState } from "./app-view-footer.js"
+
+export function AppViewFooter({
+  footer,
+  agentPane,
+  onAction,
+  onToggleAgentPane,
+  devModeOpen = false,
+  onToggleDevMode,
+  foldersOpen = false,
+  onToggleFolders,
+  onOpenFiles,
+  fileHandoffBusy = false,
+}: {
+  readonly footer: AppFooterState
+  readonly agentPane: AppAgentPaneState
+  readonly onAction: (event: AppFooterActionEvent) => void
+  readonly onToggleAgentPane: () => void
+  readonly devModeOpen?: boolean
+  readonly onToggleDevMode?: () => void
+  readonly foldersOpen?: boolean
+  readonly onToggleFolders?: () => void
+  readonly onOpenFiles?: (files: readonly File[]) => void
+  readonly fileHandoffBusy?: boolean
+}) {
+  const more = useRef<HTMLButtonElement>(null)
+  const [menu, setMenu] = useState(false)
+  const paneVisible = isAgentPaneVisible(agentPane)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  return (
+    <footer className="app-kernel-footer app-view-footer" data-app-view-footer aria-label="App footer">
+      <div className="app-view-footer-items" data-app-view-footer-items>
+        {footer.items.map((item, index) => {
+          const key = item.id ?? `${item.kind}-${index}`
+          if (item.kind === "separator") {
+            return <span key={key} className="app-view-footer-sep" role="separator" aria-orientation="vertical" />
+          }
+          if (item.kind === "status") {
+            return (
+              <span key={key} className={`app-view-footer-status tone-${item.tone ?? "muted"}`} data-footer-status={item.id ?? String(index)}>
+                {item.icon ? <Icon name={item.icon} /> : null}
+                <small>{item.text}</small>
+              </span>
+            )
+          }
+          if (item.kind === "toggle") {
+            return (
+              <button
+                key={key}
+                type="button"
+                className={`app-view-footer-btn${item.pressed ? " pressed" : ""}`}
+                data-footer-action={item.id}
+                aria-pressed={item.pressed}
+                disabled={item.disabled}
+                onClick={() => onAction({ id: item.id, pressed: !item.pressed })}
+              >
+                {item.icon ? <Icon name={item.icon} /> : null}
+                <span>{item.label}</span>
+              </button>
+            )
+          }
+          return (
+            <button
+              key={key}
+              type="button"
+              className={`app-view-footer-btn variant-${item.variant ?? "default"}`}
+              data-footer-action={item.id}
+              disabled={item.disabled}
+              onClick={() => onAction({ id: item.id })}
+            >
+              {item.icon ? <Icon name={item.icon} /> : null}
+              <span>{item.label}</span>
+            </button>
+          )
+        })}
+      </div>
+      <div className="app-view-footer-chrome" data-app-view-footer-chrome>
+        {onOpenFiles && <input ref={fileInputRef} type="file" multiple hidden data-app-open-files-input aria-label="Open file in App"
+          onChange={event => {
+            const chosen = Array.from(event.target.files ?? [])
+            event.target.value = ""
+            if (chosen.length > 0) onOpenFiles(chosen)
+          }} />}
+        {(onOpenFiles || onToggleFolders) && <button type="button" className="app-view-footer-btn" data-action="app-more" ref={more}
+          aria-label="More App actions" aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu(open => !open)}>
+          <Icon name="more-vertical" />
+        </button>}
+        {menu && more.current && <DictationMenu trigger={more.current} label="App actions" close={() => setMenu(false)}>
+          {onOpenFiles && <button type="button" role="menuitem" className="nav-row nav-row-primary" data-action="app-open-files"
+            disabled={fileHandoffBusy} onClick={() => { setMenu(false); fileInputRef.current?.click() }}>
+            <Icon name="file" />{fileHandoffBusy ? "Opening…" : "Open file"}
+          </button>}
+          {onToggleFolders && <button type="button" role="menuitem" className="nav-row nav-row-primary" data-action="toggle-app-folder-grants"
+            aria-expanded={foldersOpen} onClick={() => { setMenu(false); onToggleFolders() }}>
+            <Icon name="folder" />Folders
+          </button>}
+        </DictationMenu>}
+        {onToggleDevMode ? (
+          <button
+            type="button"
+            className={`app-view-footer-btn${devModeOpen ? " pressed" : ""}`}
+            data-action="toggle-app-dev-mode"
+            aria-pressed={devModeOpen}
+            aria-label={devModeOpen ? "Hide Developer Mode" : "Show Developer Mode"}
+            onClick={onToggleDevMode}
+          >
+            <Icon name="code" />
+            <span>Dev</span>
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className={`app-view-footer-btn app-view-agent-toggle${paneVisible ? " pressed" : ""}`}
+          data-action="toggle-app-agent-pane"
+          aria-pressed={paneVisible}
+          aria-label={paneVisible ? "Hide Agent Pane" : "Show Agent Pane"}
+          onClick={onToggleAgentPane}
+        >
+          <Icon name="agent" />
+          <span>Agent</span>
+        </button>
+      </div>
+    </footer>
+  )
+}

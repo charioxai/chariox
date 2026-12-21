@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local 1011 / relay peer 448: the Room list has its own names on the wire.
 use super::*;
 use crate::transport::kernel_protocol::{

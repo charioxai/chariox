@@ -1,0 +1,73 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import { useEffect, useRef, type ReactNode } from "react"
+import type { DataStore, FilesRegistryApi, Navigator } from "@chariox/terminal-domain"
+import { ChunkLoadFailed } from "../chunk-load-failed.js"
+import { deferredChunk, useDeferredChunk } from "../deferred-chunk.js"
+import { LoadingMark } from "../loading-mark.js"
+import { withWindowDecoders } from "../data/window-decoders.js"
+import { cachedViewMarks, type CachedWindowKind } from "../../platform/os-view-cache-window.js"
+import { filesBrowserChunk } from "./files/files-browser-chunk.js"
+
+type Windows = typeof import("./program-windows.js")
+type SettingsEntry = typeof import("./settings-window-entry.js")
+const windows = deferredChunk("windows", () => withWindowDecoders(import("./program-windows.js")))
+const settings = deferredChunk("settings", () => withWindowDecoders(import("./settings-window-entry.js")))
+export const loadWindows = windows.load
+export const loadSettingsWindow = settings.load
+
+/** Returns the shell's FilesRegistry once the deferred windows chunk has loaded, keeping Files out of the cold Room bundle. */
+export function useShellFilesRegistry(navigator: Navigator, data: DataStore): FilesRegistryApi | undefined {
+  const state = useDeferredChunk(windows)
+  return state === "loading" || state === "failed" ? undefined : state.filesRegistryFor(navigator, data)
+}
+
+/** Closes any deferred shell registries opened for this navigator when TerminalOs unmounts. */
+export function useCloseShellRegistries(navigator: Navigator): void {
+  useEffect(() => () => {
+    const winState = windows.state()
+    if (winState !== "loading" && winState !== "failed") winState.closeShellRegistries(navigator)
+    const setState = settings.state()
+    if (setState !== "loading" && setState !== "failed") setState.closeAccountRegistry(navigator)
+  }, [navigator])
+}
+
+function renderChunk<M>(state: M | "loading" | "failed", cached: CachedWindowKind | undefined, render: (module: M) => ReactNode): ReactNode {
+  if (state === "loading") return <LoadingMark {...(cached ? cachedViewMarks(cached, false) : {})} />
+  if (state === "failed") return <div className="workflow-settings" {...(cached ? cachedViewMarks(cached, true) : {})}><ChunkLoadFailed message="This window did not load." /></div>
+  return render(state)
+}
+
+/** Settings loads in its own lightweight chunk so opening Settings on phone never waits on the full windows bundle. */
+export function SettingsChunkedWindow({ cached, render }: { readonly cached?: CachedWindowKind; readonly render: (entry: SettingsEntry) => ReactNode }) {
+  return renderChunk(useDeferredChunk(settings), cached, render)
+}
+/**
+ * A window whose code is in the windows chunk: the loading mark until the chunk is in, and a reload to offer if the load failed.
+ * A window the first-paint cache keeps (`cached`) marks its loading body as that view, not yet holding its content, so a reload keeps the cached copy over it;
+ * the failure is what the window holds, so the cached copy gives way to it.
+ */
+export function ChunkedWindow({ cached, preload, render }: { readonly cached?: CachedWindowKind; readonly preload?: () => void; readonly render: (windows: Windows) => ReactNode }) {
+  // Files loads its browser in a second chunk: start it alongside the windows chunk so reload does not pay a serial waterfall.
+  if (cached === "files" && filesBrowserChunk.state() === "loading") void filesBrowserChunk.load().catch(() => {})
+  const preloaded = useRef(false)
+  const state = useDeferredChunk(windows)
+  if (state === "loading") {
+    if (preload && !preloaded.current) { preloaded.current = true; preload() }
+    return <LoadingMark {...(cached ? cachedViewMarks(cached, false) : {})} />
+  }
+  return renderChunk(state, cached, render)
+}
+
+/** Loads the windows chunk (and hot phone surfaces on compact viewports) once the shell is idle after first paint. */
+export function useIdleWindowsLoad(host: HTMLElement, warm?: readonly (() => Promise<unknown>)[]) {
+  useEffect(() => {
+    const view = host.ownerDocument.defaultView, ric = view?.requestIdleCallback
+    const load = () => {
+      if (warm) warm.forEach(fn => void fn().catch(() => {}))
+      void windows.load().catch(() => {})
+    }
+    const idle = ric ? ric.call(view, load) : view?.setTimeout(load, 200)
+    return () => { if (idle !== undefined) (ric ? view.cancelIdleCallback : view!.clearTimeout).call(view, idle) }
+  }, [host, Boolean(warm)])
+}

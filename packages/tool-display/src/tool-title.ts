@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+import { normalizeJsonLike } from "./strings.js"
 import { compactToolName } from "./tool-names.js"
 import type { ApplyPatchFile, ToolDisplayIcon, ToolTranscriptUpdate } from "./types.js"
 
@@ -20,6 +23,9 @@ export function toolDisplayTitle(update: ToolTranscriptUpdate, patchFiles: reado
   const command = toolTitleCommand(input)
   if (command !== null || TOOL_TITLE_SHELL.has(name)) {
     return command ? toolTitleShellCommand(command, verb) : verb("Ran a command", "Running a command")
+  }
+  if (name.endsWith("requestpopup")) {
+    return toolTitlePopup(update, input, verb)
   }
   const path = toolTitleString(input, "file_path", "filePath", "path", "notebook_path", "notebookPath", "file")
   const pattern = toolTitleString(input, "pattern", "query", "q", "regex")
@@ -74,6 +80,15 @@ export function toolDisplayTitle(update: ToolTranscriptUpdate, patchFiles: reado
     case "mcpcharioxvisualpreview":
     case "mcpcharioxcharioxvisualpreview":
       return verb("Previewed a page", "Previewing a page")
+    case "charioxkernelbrowser":
+    case "kernelbrowser":
+      return kernelBrowserTitle(input, verb)
+    case "charioxloadkernelbrowser":
+    case "loadkernelbrowser":
+      return verb("Loaded the browser", "Loading the browser")
+    case "charioxkernelbrowserpastesecret":
+    case "kernelbrowserpastesecret":
+      return verb("Filled a secret in the browser", "Filling a secret in the browser")
     case "grep":
     case "search":
     case "rg":
@@ -107,6 +122,10 @@ export function toolDisplayTitle(update: ToolTranscriptUpdate, patchFiles: reado
     case "agent":
     case "spawnagent":
       return `${verb("Delegated", "Delegating")} ${toolTitleShort(toolTitleString(input, "description", "prompt")) ?? "work"}`
+    case "skill": {
+      const skill = toolTitleShort(toolTitleString(input, "skill", "name"))
+      return `${verb("Used", "Using")} ${skill ? `the ${skill} skill` : "a skill"}`
+    }
   }
   return `${verb("Called", "Calling")} ${toolTitleCalledName(update)}`
 }
@@ -304,6 +323,16 @@ function toolTitlePatchObject(files: readonly ApplyPatchFile[], active = false) 
   return files.length === 1 ? `${toolTitleShort(files[0]!.filePath)}${counts}` : `${files.length} files${counts}`
 }
 
+// The Room's own question to the person: its row keeps what was asked and, once answered, the choice.
+function toolTitlePopup(update: ToolTranscriptUpdate, input: Record<string, unknown> | null, verb: (done: string, running: string) => string) {
+  const question = toolTitleShort(toolTitleString(input, "title", "message"), 60)
+  const output = typeof update.output === "string" ? update.output : JSON.stringify(update.output ?? "")
+  const chosen = output.match(/\\?"choice_id\\?"\s*:\s*\\?"([^"\\]+)/)?.[1]
+  const choice = (Array.isArray(input?.choices) ? input.choices : []).map(toolTitleRecord).find(item => item?.id === chosen)
+  const label = typeof choice?.label === "string" ? choice.label.trim() : ""
+  return `${verb("Asked", "Asking")} ${question ? `“${question}”` : "a question"}${label ? ` · ${label}` : ""}`
+}
+
 // A web search is a query, or a page it opened, or a look inside that page for some text.
 function webSearchTitle(input: Record<string, unknown> | null, pattern: string | null, verb: (done: string, running: string) => string) {
   const url = toolTitleString(input, "url")
@@ -311,6 +340,61 @@ function webSearchTitle(input: Record<string, unknown> | null, pattern: string |
     return input?.pattern && typeof input.pattern === "string" ? `${verb("Looked", "Looking")} for ${toolTitleShort(input.pattern)} in ${toolTitleShort(url)}` : `${verb("Opened", "Opening")} ${toolTitleShort(url)}`
   }
   return pattern ? `${verb("Searched", "Searching")} the web for ${toolTitleShort(pattern)}` : verb("Searched the web", "Searching the web")
+}
+
+// Kernel browser tool operations rendered in plain English from input.command.op.
+function kernelBrowserTitle(input: Record<string, unknown> | null, verb: (done: string, running: string) => string) {
+  const command = toolTitleRecord(normalizeJsonLike(input?.command))
+  const op = toolTitleString(command, "op")?.toLowerCase()
+  switch (op) {
+    case "screenshot":
+      return verb("Took a browser screenshot", "Taking a browser screenshot")
+    case "open":
+      return `${verb("Opened", "Opening")} ${toolTitleShort(toolTitleString(command, "url")) ?? "a browser tab"}`
+    case "navigate": {
+      const url = toolTitleShort(toolTitleString(command, "url"))
+      return url ? `${verb("Navigated", "Navigating")} to ${url}` : verb("Navigated the browser", "Navigating the browser")
+    }
+    case "close":
+      return verb("Closed a browser tab", "Closing a browser tab")
+    case "snapshot":
+      return verb("Inspected the browser page", "Inspecting the browser page")
+    case "state":
+      return verb("Checked browser tabs", "Checking browser tabs")
+    case "find": {
+      const query = toolTitleShort(toolTitleString(command, "query"))
+      return query ? `${verb("Searched", "Searching")} the browser page for ${query}` : verb("Searched the browser page", "Searching the browser page")
+    }
+    case "save":
+      return `${verb("Saved", "Saving")} ${toolTitleShort(toolTitleString(command, "path")) ?? "from the browser"}`
+    case "wait":
+      return verb("Waited for the browser", "Waiting for the browser")
+    case "input": {
+      const kind = toolTitleString(toolTitleRecord(command?.input), "kind")?.toLowerCase()
+      switch (kind) {
+        case "click":
+          return verb("Clicked in the browser", "Clicking in the browser")
+        case "text":
+          return verb("Typed in the browser", "Typing in the browser")
+        case "key":
+          return verb("Pressed a key in the browser", "Pressing a key in the browser")
+        case "scroll":
+          return verb("Scrolled the browser", "Scrolling the browser")
+        case "upload":
+          return verb("Uploaded files in the browser", "Uploading files in the browser")
+        default:
+          return verb("Interacted with the browser", "Interacting with the browser")
+      }
+    }
+    case "start":
+      return verb("Started the browser", "Starting the browser")
+    case "stop":
+      return verb("Stopped the browser", "Stopping the browser")
+    case "restart":
+      return verb("Restarted the browser", "Restarting the browser")
+    default:
+      return verb("Controlled the browser", "Controlling the browser")
+  }
 }
 
 function toolTitleCalledName(update: ToolTranscriptUpdate) {
@@ -324,7 +408,7 @@ function toolTitleCalledName(update: ToolTranscriptUpdate) {
   // Codex MCP calls carry the server in `title`.
   const server = typeof update.title === "string" && /^[\w.-]+$/.test(update.title.trim()) ? update.title.trim() : null
   const tool = toolTitleWords(raw) || "a tool"
-  return server && raw ? `${server}.${tool}` : tool
+  return server && raw && !tool.startsWith(`${server}.`) ? `${server}.${tool}` : tool
 }
 
 function toolTitleWords(value: string) {

@@ -1,0 +1,192 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// TEMPORARY (Landing 18, docs plan A.3/A.4): the person's agents over every machine, put together in the client from each kernel's
+// Room list and Inbox. Landing 19 replaces it with the kernel's own query (`ListPersonAgents`), which answers this same shape per
+// machine; the client then only adds the answers together, and this module goes.
+import type { AgentSummary } from "../navigator/agents-store.js"
+import { kernelPresenceValue, type KernelsState } from "../navigator/kernels-store.js"
+import type { OutlineKernel } from "../navigator/outline.js"
+import type { PersonInbox } from "../notification-center/person-inbox.js"
+import type { KernelId } from "../platform/kernel-link.js"
+import { formatWaitAge, type RoomWaitingOn } from "../room/wait-reason.js"
+
+/** Where an agent stands for the person. Working: a turn is active, whatever the agent does in it. Waiting: it ended its turn and is
+ * registered for an event the kernel controls (a timer, a wake, a subscription, the person's answer on a card). Blocked: it ended in an
+ * error. Done: finished and not yet seen. */
+export type PersonAgentStatus = "working" | "waiting" | "blocked" | "done" | "idle"
+
+export interface PersonAgentRow {
+  readonly kernel_id: KernelId
+  readonly room_id: string
+  readonly agent_id: string
+  readonly name: string
+  readonly status: PersonAgentStatus
+  readonly provider: string
+  readonly worktree: AgentSummary["location"]
+  /** The machine's name. */
+  readonly machine: string
+  readonly project: { readonly id: string; readonly name: string } | null
+  readonly room_name: string
+  /** What the agent does now, in one line: the question it waits on, or nothing to add to its status. */
+  readonly activity_line: string | null
+  /** What the agent waits on when `status === "waiting"`, with start time for elapsed display. */
+  readonly waiting_on?: RoomWaitingOn | null
+  /** The last thing it said, when this client holds it. */
+  readonly last_said: string | null
+  readonly last_active_ms: number | null
+  /** Out of its Room's panes by the person; its work goes on. */
+  readonly hidden: boolean
+  /** Its machine cannot be reached (the one connection-status source says so): the row stays, with what was last known. */
+  readonly unreachable: boolean
+}
+
+/** Start's totals. Hidden agents and agents on an unreachable machine are not counted: nothing known of them now is true. */
+export interface PersonAgentTotals {
+  readonly working: number
+  /** Between turns and registered for a kernel event: timers, processes, sub-agents, the person's answer on a card. */
+  readonly waiting: number
+  /** Ended in an error. */
+  readonly blocked: number
+  /** Finished and not yet seen. */
+  readonly done: number
+  readonly idle: number
+}
+
+/** Every place the person has, in the outline's stable order, with agents or not: what the filters offer and the group headers name, so a
+ * Room nobody works in yet (a shared Room before its first agent) and a Project with no Room are still reachable from the panel. */
+export interface PersonAgentGroups {
+  readonly machines: readonly { readonly id: KernelId; readonly name: string }[]
+  readonly projects: readonly { readonly kernel_id: KernelId; readonly id: string; readonly name: string }[]
+  readonly rooms: readonly { readonly kernel_id: KernelId; readonly room_id: string; readonly name: string; readonly project_id: string | null }[]
+}
+
+export interface PersonAgents {
+  readonly rows: readonly PersonAgentRow[]
+  readonly totals: PersonAgentTotals
+  readonly groups: PersonAgentGroups
+}
+
+export interface PersonAgentsInput {
+  readonly outline: readonly OutlineKernel[]
+  readonly kernels: KernelsState
+  /** Each machine's Inbox: its open needs-you cards say which agents wait on the person. */
+  readonly inboxes: ReadonlyMap<KernelId, PersonInbox>
+  /** The last thing each agent said, by `kernel/room/agent`, where this client holds the Room's view. */
+  readonly said?: ReadonlyMap<string, { readonly text: string; readonly atMs: number }>
+}
+
+const WAIT_LABEL_WIDTH = 36
+
+const trimWaitLabel = (text: string): string => {
+  const one = text.replace(/\s+/g, " ").trim()
+  return one.length > WAIT_LABEL_WIDTH ? `${one.slice(0, WAIT_LABEL_WIDTH - 1)}…` : one
+}
+
+const stripWaitPrefix = (text: string, prefixes: readonly string[]): string => {
+  for (const prefix of prefixes) if (text.startsWith(`${prefix} `)) return text.slice(prefix.length + 1)
+  return text
+}
+
+/** Plain-words wait status with elapsed time for the agents list: "Waiting for <what> · <age>", or "Waiting" when no detail is known. */
+export function waitingForText(waitingOn: RoomWaitingOn | null | undefined, now: number): string {
+  if (!waitingOn || waitingOn.kind === "provider") return "Waiting"
+  const age = formatWaitAge(now - waitingOn.sinceMs)
+  const raw = waitingOn.detail?.trim() ?? ""
+  let what: string
+  switch (waitingOn.kind) {
+    case "background_command":
+      what = trimWaitLabel(stripWaitPrefix(raw, ["command", "terminal"])) || "command"
+      break
+    case "command_held":
+      what = `${trimWaitLabel(raw) || "command"} (held for ${waitingOn.resource ?? "room"})`
+      break
+    case "command_paused":
+      what = `${trimWaitLabel(raw) || "command"} (paused for ${waitingOn.resource ?? "room"})`
+      break
+    case "timer":
+      what = trimWaitLabel(stripWaitPrefix(raw, ["timer"])) || "timer"
+      break
+    case "declared":
+      what = trimWaitLabel(stripWaitPrefix(raw, ["wait"])) || "event"
+      break
+    case "card":
+      what = trimWaitLabel(raw) || "approval"
+      break
+    case "tool":
+      what = trimWaitLabel(raw) || "tool"
+      break
+    case "source":
+      what = raw.startsWith("agent ") ? `reply from ${trimWaitLabel(raw.slice("agent ".length))}` : (trimWaitLabel(raw) || "event")
+      break
+  }
+  return `Waiting for ${what} · ${age}`
+}
+
+export const personAgentKey = (row: Pick<PersonAgentRow, "kernel_id" | "room_id" | "agent_id">): string => `${row.kernel_id}/${row.room_id}/${row.agent_id}`
+
+export const noPersonAgents: PersonAgents = { rows: [], totals: { working: 0, waiting: 0, blocked: 0, done: 0, idle: 0 }, groups: { machines: [], projects: [], rooms: [] } }
+
+function statusOf(agent: AgentSummary, card: boolean): PersonAgentStatus {
+  // The Room list's status is already `agentStatusState` of what the kernel reports; only the names differ. A card the person has not
+  // answered is a kernel event the agent waits on once its turn ended; a turn that is still active is working whatever it asks.
+  switch (agent.status) {
+    case "error": return "blocked"
+    case "working": return "working"
+    case "unread": return card ? "waiting" : "done"
+    case "waiting": return "waiting"
+    default: return card ? "waiting" : "idle"
+  }
+}
+
+export function personAgents({ outline, kernels, inboxes, said = new Map() }: PersonAgentsInput): PersonAgents {
+  const rows: PersonAgentRow[] = []
+  const machines: { id: KernelId; name: string }[] = []
+  const projects: { kernel_id: KernelId; id: string; name: string }[] = []
+  const rooms: { kernel_id: KernelId; room_id: string; name: string; project_id: string | null }[] = []
+  for (const kernel of outline) {
+    const item = kernels.byId[kernel.id]
+    const unreachable = item ? kernelPresenceValue(item).state === "offline" : false
+    // A card the person has not answered keeps the agent that asks waiting; a snoozed one still does, as the agent still waits.
+    const asking = new Map<string, string>()
+    for (const card of inboxes.get(kernel.id)?.cards ?? []) {
+      if (card.kind !== "needs_you") continue
+      // Blocked-work question cards (`work-blocked-...`) carry the waiting agent in `related_agent_id`,
+      // which `readRoomInteraction` maps to `shownInAgentId` while `agentId` stays null.
+      const askingAgentId = card.interaction.agentId ?? card.interaction.shownInAgentId
+      if (askingAgentId && !asking.has(`${card.roomId}/${askingAgentId}`)) asking.set(`${card.roomId}/${askingAgentId}`, card.interaction.title)
+    }
+    let listed = false
+    for (const project of kernel.projects) {
+      if (project.id !== null) { listed = true; projects.push({ kernel_id: kernel.id, id: project.id, name: project.name }) }
+      for (const { room, agents } of project.rooms) {
+        listed = true
+        rooms.push({ kernel_id: kernel.id, room_id: room.id, name: room.title, project_id: project.id })
+        for (const agent of agents) {
+          const question = asking.get(`${room.id}/${agent.id}`) ?? null
+          const status = statusOf(agent, question !== null)
+          const last = said.get(`${kernel.id}/${room.id}/${agent.id}`) ?? null
+          rows.push({
+            kernel_id: kernel.id, room_id: room.id, agent_id: agent.id, name: agent.name, status, provider: agent.provider ?? "",
+            worktree: agent.location, machine: kernel.name, project: project.id === null ? null : { id: project.id, name: project.name }, room_name: room.title,
+            activity_line: question, waiting_on: status === "waiting" ? (agent.waitingOn ?? null) : null, last_said: last?.text ?? null,
+            last_active_ms: Math.max(last?.atMs ?? 0, agent.lastPromptAtMs ?? 0, agent.createdAtMs ?? 0) || null,
+            hidden: agent.hidden, unreachable,
+          })
+        }
+      }
+    }
+    if (listed) machines.push({ id: kernel.id, name: kernel.name })
+  }
+  const counted = rows.filter(row => !row.hidden && !row.unreachable)
+  return {
+    rows,
+    totals: {
+      working: counted.filter(row => row.status === "working").length,
+      waiting: counted.filter(row => row.status === "waiting").length,
+      blocked: counted.filter(row => row.status === "blocked").length,
+      done: counted.filter(row => row.status === "done").length,
+      idle: counted.filter(row => row.status === "idle").length,
+    },
+    groups: { machines, projects, rooms },
+  }
+}

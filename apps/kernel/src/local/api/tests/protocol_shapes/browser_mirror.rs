@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08/MP-10/MP-11: protocol 447/492/501/503/517 mirroring shape and rejection contract.
 use super::*;
 use crate::local::{

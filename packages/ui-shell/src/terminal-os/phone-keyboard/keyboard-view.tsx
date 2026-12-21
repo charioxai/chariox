@@ -1,0 +1,1046 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Lazy-loaded in-app keyboard host for Chariox fields on phone kiosk.
+// Renders as a fixed GPU-composited bottom overlay, updates --phone-keyboard-inset directly on .shell
+// (zero Wayland/phoc compositor resize), and commits key -> glyph synchronously in the same frame.
+
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react"
+import { createPortal } from "react-dom"
+import { ensureHeadStyle, warmHeadStyle } from "../head-style.js"
+import { Icon } from "../icon.js"
+import {
+  getBrowserKeyboardTarget,
+  getCurrentMirrorKeyboardTarget,
+  setPhoneKeyboardActive,
+  subscribeBrowserHardwareKey,
+  subscribeBrowserKeyboardFocus,
+  subscribeBrowserKeyboardTap,
+  type BrowserKeyboardContext,
+  type BrowserKeyboardTarget,
+} from "../../kernel-browser/phone-keyboard-sink.js"
+import {
+  applyAutocorrectUndo,
+  extractWordBeforeCaret,
+  resolveAutocorrect,
+  suggestWords,
+  type AutocorrectUndoState,
+} from "./autocorrect.js"
+import {
+  closestModalDialog,
+  deleteBeforeCaret,
+  enterLabelForField,
+  getCaretRange,
+  insertTextAtCaret,
+  isEligibleCharioxField,
+  moveCaretBy,
+  preferredModeForField,
+  restoreSystemKeyboard,
+  setFieldValueSync,
+  shouldDisableSmartText,
+  suppressSystemKeyboard,
+  triggerEnterKey,
+  type EditableField,
+} from "./field-bridge.js"
+import { resolveKeyHit, type KeyboardGridRect } from "./hit-resolver.js"
+import { phoneKeyboardStyles } from "./keyboard-styles.js"
+import { getLayoutRows, type KeyboardLang, type KeyboardMode, type KeySpec, type ShiftState } from "./layouts.js"
+
+warmHeadStyle("phone-inapp-keyboard", phoneKeyboardStyles)
+
+const LANG_STORAGE_KEY = "chariox.phone.keyboard.lang"
+const KIOSK_SESSION_KEY = "chariox.kiosk"
+const START_TALK_EVENT = "chariox:start-talk"
+// Invisible U+2060 WORD JOINER marker observed by OnePlus 6 kiosk-osk-gate via Wayland toplevel title
+// so squeekboard stops only on Chariox pages where the in-app keyboard owns input (never on external sign-in hosts).
+export const INAPP_KEYBOARD_TITLE_SENTINEL = "\u2060"
+const LONG_PRESS_MS = 360
+const BACKSPACE_REPEAT_DELAY_MS = 360
+const BACKSPACE_REPEAT_INTERVAL_MS = 65
+const DOUBLE_TAP_SHIFT_MS = 340
+const SPACE_DRAG_STEP_PX = 14
+const keyIconLabels = { shift: "Shift", "caps-lock": "Caps Lock", backspace: "Backspace" }
+
+const WORD_BOUNDARY_RE = /^[\s.,?!:;]$/
+
+interface AccentPopupState {
+  readonly baseKey: KeySpec
+  readonly options: readonly string[]
+  readonly selectedIndex: number
+  readonly anchorX: number
+  readonly anchorY: number
+}
+
+function readInitialLang(view: Window | null): KeyboardLang {
+  try {
+    const saved = view?.localStorage.getItem(LANG_STORAGE_KEY)
+    if (saved === "es" || saved === "en") return saved
+  } catch { /* storage unavailable */ }
+  const nav = view?.navigator.language?.toLowerCase() ?? ""
+  return nav.startsWith("es") ? "es" : "en"
+}
+
+function shouldAutoCapitalizeContext(ctx: BrowserKeyboardContext): boolean {
+  if (ctx.smartTextDisabled || ctx.autocapitalizeOff) return false
+  const before = ctx.value.slice(0, ctx.caret)
+  if (!before.trim()) return true
+  return /[.!?]\s+$/.test(before)
+}
+
+type ActiveTarget =
+  | { readonly kind: "field"; readonly field: EditableField }
+  | { readonly kind: "browser"; readonly target: BrowserKeyboardTarget }
+
+function isTargetConnected(target: ActiveTarget | null): boolean {
+  if (!target) return false
+  if (target.kind === "field") return target.field.isConnected
+  return target.target.isConnected ? target.target.isConnected() : target.target.element.isConnected
+}
+
+function readTargetContext(target: ActiveTarget | null): BrowserKeyboardContext | null {
+  if (!target) return null
+  if (target.kind === "field") {
+    const field = target.field
+    const { start, end } = getCaretRange(field)
+    const smartTextDisabled = shouldDisableSmartText(field)
+    const autoCap = (field.getAttribute("autocapitalize") ?? "").toLowerCase()
+    return {
+      value: field.value,
+      caret: start,
+      selectionEnd: end,
+      smartTextDisabled,
+      mode: preferredModeForField(field),
+      enterLabel: enterLabelForField(field),
+      autocapitalizeOff: smartTextDisabled || autoCap === "off" || autoCap === "none",
+    }
+  }
+  return target.target.readContext?.() ?? {
+    value: "",
+    caret: 0,
+    selectionEnd: 0,
+    smartTextDisabled: true,
+    mode: "alpha",
+    enterLabel: "↵",
+    autocapitalizeOff: true,
+  }
+}
+
+function sendBrowserReplace(target: BrowserKeyboardTarget, deleteCount: number, text: string): void {
+  for (let i = 0; i < deleteCount; i++) target.sendKey("Backspace")
+  for (const ch of text) target.sendText(ch)
+}
+
+/** True when the in-app keyboard should be active for Chariox fields on this window. */
+export function isInAppKeyboardEnabled(view: Window | null): boolean {
+  if (!view) return false
+  try {
+    const params = new URL(view.location.href).searchParams
+    const param = params.get("inapp_kbd")
+    if (param === "0") return false
+    if (param === "1") return true
+    if (params.get("kiosk") === "1") return true
+  } catch { /* ignore */ }
+  try {
+    return view.sessionStorage.getItem(KIOSK_SESSION_KEY) === "1"
+  } catch {
+    return false
+  }
+}
+
+export interface PhoneKeyboardHostProps {
+  /** Force enable/disable (primarily for tests); defaults to kioskPhone / ?inapp_kbd=1 detection. */
+  readonly enabled?: boolean
+  /** Optional initial language override (tests). */
+  readonly initialLang?: KeyboardLang
+  /** Standalone mount (e.g. /auth/login sign-in page outside .shell). */
+  readonly standalone?: boolean
+}
+
+export default function PhoneKeyboardHost({ enabled, initialLang, standalone = false }: PhoneKeyboardHostProps = {}) {
+  const rootRef = useRef<HTMLDivElement>(null)
+  const gridRef = useRef<HTMLDivElement>(null)
+  const activeTargetRef = useRef<ActiveTarget | null>(null)
+  const suppressedFieldsRef = useRef<Set<EditableField>>(new Set())
+  const rejectedWordsRef = useRef<Set<string>>(new Set())
+  const pressedKeyElRef = useRef<HTMLElement | null>(null)
+  const activePointerRef = useRef<{
+    readonly pointerId: number
+    readonly key: KeySpec
+    readonly startX: number
+    readonly startY: number
+    spaceDragOriginX: number | null
+    didSpaceDrag: boolean
+    didRepeatBackspace: boolean
+    accentShown: boolean
+    longPressTimer: number | null
+    repeatTimer: number | null
+    repeatCount: number
+  } | null>(null)
+  const lastShiftTapRef = useRef<number>(0)
+  const hardwareHiddenRef = useRef<boolean>(false)
+  const visibleRef = useRef<boolean>(false)
+  const accentPopupRef = useRef<AccentPopupState | null>(null)
+  const langRef = useRef<KeyboardLang>(initialLang ?? readInitialLang(typeof window !== "undefined" ? window : null))
+
+  const [activeTarget, setActiveTarget] = useState<ActiveTarget | null>(null)
+  const [visible, setVisible] = useState(false)
+  const [lang, setLang] = useState<KeyboardLang>(() => langRef.current)
+  const [mode, setMode] = useState<KeyboardMode>("alpha")
+  const [shift, setShift] = useState<ShiftState>("once")
+  const [suggestions, setSuggestions] = useState<readonly string[]>([])
+  const [undoState, setUndoState] = useState<AutocorrectUndoState | null>(null)
+  const [accentPopup, setAccentPopup] = useState<AccentPopupState | null>(null)
+  const [enterLabel, setEnterLabel] = useState("↵")
+  const [modalHost, setModalHost] = useState<HTMLDialogElement | null>(null)
+
+  visibleRef.current = visible
+  accentPopupRef.current = accentPopup
+  langRef.current = lang
+
+  const applyShellInset = useCallback((container: HTMLElement | null, scope: "prompt" | "window" | "browser" | "terminal" | null) => {
+    if (!container) return
+    if (scope) {
+      container.dataset.inappKeyboard = "true"
+      container.dataset.inappKeyboardScope = scope
+    } else {
+      delete container.dataset.inappKeyboard
+      delete container.dataset.inappKeyboardScope
+    }
+  }, [])
+
+  const insetContainer = useCallback((): HTMLElement | null => {
+    const root = rootRef.current
+    if (!root) return null
+    return root.closest<HTMLElement>(".shell")
+      ?? root.ownerDocument.querySelector<HTMLElement>(".shell")
+      ?? (standalone ? root.ownerDocument.body : null)
+  }, [standalone])
+
+  const refreshSuggestions = useCallback((target: ActiveTarget | null, activeLang: KeyboardLang) => {
+    const ctx = readTargetContext(target)
+    if (!ctx || ctx.smartTextDisabled || ctx.caret !== ctx.selectionEnd) {
+      setSuggestions([])
+      return
+    }
+    const { word } = extractWordBeforeCaret(ctx.value, ctx.caret)
+    setSuggestions(suggestWords(word, activeLang, 3))
+  }, [])
+
+  const openForTarget = useCallback((target: ActiveTarget) => {
+    if (target.kind === "field") {
+      suppressSystemKeyboard(target.field)
+      suppressedFieldsRef.current.add(target.field)
+    }
+    activeTargetRef.current = target
+    hardwareHiddenRef.current = false
+    setActiveTarget(target)
+    setModalHost(closestModalDialog(target.kind === "field" ? target.field : target.target.element))
+    const ctx = readTargetContext(target)
+    setMode(ctx?.mode ?? "alpha")
+    setShift(ctx && shouldAutoCapitalizeContext(ctx) ? "once" : "off")
+    setEnterLabel(ctx?.enterLabel ?? "↵")
+    setUndoState(null)
+    setAccentPopup(null)
+    setVisible(true)
+    refreshSuggestions(target, langRef.current)
+    if (target.kind === "field" && !target.field.closest(".prompt-bar")) {
+      const view = target.field.ownerDocument.defaultView
+      view?.requestAnimationFrame?.(() => {
+        if (target.field.isConnected) {
+          try { target.field.scrollIntoView?.({ block: "nearest", behavior: "instant" as ScrollBehavior }) } catch { /* jsdom */ }
+        }
+      })
+    }
+  }, [refreshSuggestions])
+
+  const closeKeyboard = useCallback((blurTarget = false) => {
+    const target = activeTargetRef.current
+    setVisible(false)
+    setModalHost(null)
+    setAccentPopup(null)
+    setUndoState(null)
+    setSuggestions([])
+    applyShellInset(insetContainer(), null)
+    if (blurTarget && target && isTargetConnected(target)) {
+      if (target.kind === "field") target.field.blur()
+      else target.target.dismiss?.()
+    }
+  }, [applyShellInset, insetContainer])
+
+  // Promote keyboard into the Top Layer above an open modal <dialog> while portaled inside it so it stays non-inert.
+  useLayoutEffect(() => {
+    const el = rootRef.current as (HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void }) | null
+    if (!el || !modalHost) return
+    if (visible && activeTarget) {
+      try { el.showPopover?.() } catch { /* already open or unsupported */ }
+    } else {
+      try { el.hidePopover?.() } catch { /* already closed or unsupported */ }
+    }
+    return () => {
+      try { el.hidePopover?.() } catch { /* ignore */ }
+    }
+  }, [visible, activeTarget, modalHost])
+
+  useEffect(() => {
+    if (!modalHost) return
+    const onModalClose = () => {
+      activeTargetRef.current = null
+      setActiveTarget(null)
+      closeKeyboard(false)
+    }
+    modalHost.addEventListener("close", onModalClose)
+    return () => modalHost.removeEventListener("close", onModalClose)
+  }, [modalHost, closeKeyboard])
+
+  // Install stylesheet once in document.head.
+  useLayoutEffect(() => {
+    ensureHeadStyle(rootRef.current?.ownerDocument, "phone-inapp-keyboard", phoneKeyboardStyles)
+  }, [])
+
+  // Keep .shell (or body in standalone sign-in mode) --phone-keyboard-inset synchronized (zero Wayland resize).
+  useLayoutEffect(() => {
+    const container = insetContainer()
+    if (!container) return
+    if (visible && activeTarget) {
+      const scope = activeTarget.kind === "browser"
+        ? activeTarget.target.element.closest("[data-room-terminal-screen]") ? "terminal" : "browser"
+        : activeTarget.field.closest(".prompt-bar") ? "prompt" : "window"
+      applyShellInset(container, scope)
+    } else {
+      applyShellInset(container, null)
+    }
+    return () => applyShellInset(container, null)
+  }, [visible, activeTarget, applyShellInset, insetContainer])
+
+  // If the focused target is removed from the DOM without firing focusout, close cleanly.
+  useEffect(() => {
+    if (!visible || !activeTarget) return
+    const doc = activeTarget.kind === "field"
+      ? activeTarget.field.ownerDocument
+      : activeTarget.target.element.ownerDocument
+    const Observer = doc.defaultView?.MutationObserver
+    if (!Observer || !doc.body) return
+    const observer = new Observer(() => {
+      if (!isTargetConnected(activeTarget)) {
+        activeTargetRef.current = null
+        setActiveTarget(null)
+        closeKeyboard(false)
+      }
+    })
+    observer.observe(doc.body, { childList: true, subtree: true })
+    return () => observer.disconnect()
+  }, [visible, activeTarget, closeKeyboard])
+
+  // Global Chariox + Kernel Browser focus & pointerdown capture:
+  // - Applies inputmode="none" on pointerdown BEFORE Chromium focuses the element so squeekboard
+  //   never fires zwp_text_input_v3.show_input_panel.
+  // - Bridges Kernel Browser canvas sinks (Step A) and Mirror2 DOM iframe inputs (Step A + safe Step B).
+  // - Hides automatically when a physical hardware keyboard types.
+  useEffect(() => {
+    const root = rootRef.current
+    const doc = root?.ownerDocument
+    const view = doc?.defaultView ?? null
+    const active = enabled ?? isInAppKeyboardEnabled(view)
+    if (!root || !doc || !view || !active) return
+
+    setPhoneKeyboardActive(true)
+
+    const ensureTitleSentinel = () => {
+      if (!doc.title.includes(INAPP_KEYBOARD_TITLE_SENTINEL)) {
+        doc.title = `${doc.title}${INAPP_KEYBOARD_TITLE_SENTINEL}`
+      }
+    }
+    ensureTitleSentinel()
+    const TitleObserver = view.MutationObserver
+    let titleObserver: MutationObserver | null = null
+    if (TitleObserver && doc.head) {
+      titleObserver = new TitleObserver(() => ensureTitleSentinel())
+      titleObserver.observe(doc.head, { childList: true, subtree: true, characterData: true })
+    }
+
+    const ownsMirrorFrame = (node: Node | null): boolean => {
+      const mirrorTarget = getCurrentMirrorKeyboardTarget()
+      if (!mirrorTarget || !node) return false
+      let frame: Element | null | undefined = mirrorTarget.element.ownerDocument.defaultView?.frameElement
+      for (let depth = 0; frame && depth < 512; depth++) {
+        if (frame === node) return true
+        frame = frame.ownerDocument.defaultView?.frameElement
+      }
+      return false
+    }
+
+    const onPointerDownCapture = (event: PointerEvent) => {
+      if (rootRef.current?.contains(event.target as Node | null)) return
+      const browserTarget = getBrowserKeyboardTarget(event.target)
+      if (browserTarget) {
+        hardwareHiddenRef.current = false
+        if (!visibleRef.current && (doc.activeElement === browserTarget.element || doc.activeElement === event.target)) {
+          openForTarget({ kind: "browser", target: browserTarget })
+        }
+        return
+      }
+      if (isEligibleCharioxField(event.target)) {
+        hardwareHiddenRef.current = false
+        suppressSystemKeyboard(event.target)
+        suppressedFieldsRef.current.add(event.target)
+        if (!visibleRef.current && doc.activeElement === event.target) {
+          openForTarget({ kind: "field", field: event.target })
+        }
+      }
+    }
+
+    const onFocusIn = (event: FocusEvent) => {
+      if (rootRef.current?.contains(event.target as Node | null)) return
+      const browserTarget = getBrowserKeyboardTarget(event.target)
+      if (browserTarget) {
+        const next: ActiveTarget = { kind: "browser", target: browserTarget }
+        if (!hardwareHiddenRef.current) openForTarget(next)
+        else {
+          activeTargetRef.current = next
+          setActiveTarget(next)
+        }
+        return
+      }
+      if (isEligibleCharioxField(event.target)) {
+        const next: ActiveTarget = { kind: "field", field: event.target }
+        if (!hardwareHiddenRef.current) openForTarget(next)
+        else {
+          suppressSystemKeyboard(event.target)
+          suppressedFieldsRef.current.add(event.target)
+          activeTargetRef.current = next
+          setActiveTarget(next)
+        }
+        return
+      }
+      if (ownsMirrorFrame(event.target as Node | null)) return
+      activeTargetRef.current = null
+      setActiveTarget(null)
+      closeKeyboard(false)
+    }
+
+    const onFocusOut = (event: FocusEvent) => {
+      const next = event.relatedTarget as Node | null
+      if (next && rootRef.current?.contains(next)) return
+      if (next && (isEligibleCharioxField(next) || getBrowserKeyboardTarget(next) || ownsMirrorFrame(next))) return
+      // Defer 1 microtask so focus transfers stay seamless without flicker.
+      view.queueMicrotask(() => {
+        const cur = doc.activeElement
+        if (cur && (rootRef.current?.contains(cur) || isEligibleCharioxField(cur) || getBrowserKeyboardTarget(cur) || ownsMirrorFrame(cur))) return
+        if (getCurrentMirrorKeyboardTarget()) return
+        activeTargetRef.current = null
+        setActiveTarget(null)
+        closeKeyboard(false)
+      })
+    }
+
+    const handleHardwareKey = (key: string) => {
+      if (key === "Escape" && visibleRef.current) {
+        closeKeyboard(false)
+        return
+      }
+      if (key.length === 1 || key === "Backspace") {
+        hardwareHiddenRef.current = true
+        if (visibleRef.current) closeKeyboard(false)
+      }
+    }
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && visibleRef.current) {
+        closeKeyboard(false)
+        return
+      }
+      if (!event.isTrusted) return
+      if (event.ctrlKey || event.metaKey || event.altKey) return
+      handleHardwareKey(event.key)
+    }
+
+    const unsubscribeMirrorFocus = subscribeBrowserKeyboardFocus(mirrorTarget => {
+      if (mirrorTarget) {
+        const next: ActiveTarget = { kind: "browser", target: mirrorTarget }
+        if (!hardwareHiddenRef.current) openForTarget(next)
+        else {
+          activeTargetRef.current = next
+          setActiveTarget(next)
+        }
+      } else if (activeTargetRef.current?.kind === "browser") {
+        const cur = doc.activeElement
+        if (cur && (isEligibleCharioxField(cur) || getBrowserKeyboardTarget(cur))) return
+        activeTargetRef.current = null
+        setActiveTarget(null)
+        closeKeyboard(false)
+      }
+    })
+    const unsubscribeMirrorTap = subscribeBrowserKeyboardTap(tapTarget => {
+      hardwareHiddenRef.current = false
+      if (tapTarget && !visibleRef.current) {
+        openForTarget({ kind: "browser", target: tapTarget })
+      }
+    })
+    const unsubscribeMirrorHardwareKey = subscribeBrowserHardwareKey(handleHardwareKey)
+
+    const initialBrowser = getBrowserKeyboardTarget(doc.activeElement) ?? getCurrentMirrorKeyboardTarget()
+    if (initialBrowser && !hardwareHiddenRef.current) {
+      openForTarget({ kind: "browser", target: initialBrowser })
+    } else if (isEligibleCharioxField(doc.activeElement) && !hardwareHiddenRef.current) {
+      openForTarget({ kind: "field", field: doc.activeElement })
+    }
+
+    doc.addEventListener("pointerdown", onPointerDownCapture, true)
+    doc.addEventListener("focusin", onFocusIn, true)
+    doc.addEventListener("focusout", onFocusOut, true)
+    doc.addEventListener("keydown", onKeyDown, true)
+    return () => {
+      titleObserver?.disconnect()
+      if (doc.title.includes(INAPP_KEYBOARD_TITLE_SENTINEL)) {
+        doc.title = doc.title.split(INAPP_KEYBOARD_TITLE_SENTINEL).join("")
+      }
+      unsubscribeMirrorFocus()
+      unsubscribeMirrorTap()
+      unsubscribeMirrorHardwareKey()
+      setPhoneKeyboardActive(false)
+      doc.removeEventListener("pointerdown", onPointerDownCapture, true)
+      doc.removeEventListener("focusin", onFocusIn, true)
+      doc.removeEventListener("focusout", onFocusOut, true)
+      doc.removeEventListener("keydown", onKeyDown, true)
+      for (const field of suppressedFieldsRef.current) restoreSystemKeyboard(field)
+      suppressedFieldsRef.current.clear()
+    }
+  }, [enabled, openForTarget, closeKeyboard])
+
+  const clearPressedVisual = useCallback(() => {
+    if (pressedKeyElRef.current) {
+      delete pressedKeyElRef.current.dataset.pressed
+      pressedKeyElRef.current = null
+    }
+  }, [])
+
+  const setPressedVisual = useCallback((keyId: string | null) => {
+    clearPressedVisual()
+    if (!keyId || !gridRef.current) return
+    const el = gridRef.current.querySelector<HTMLElement>(`[data-key-id="${keyId}"]`)
+    if (el) {
+      el.dataset.pressed = "true"
+      pressedKeyElRef.current = el
+    }
+  }, [clearPressedVisual])
+
+  const commitCharacter = useCallback((rawChar: string, fromDirectAccent = false) => {
+    const target = activeTargetRef.current
+    if (!target || !isTargetConnected(target)) return
+    const ctx = readTargetContext(target)
+    const smartDisabled = !ctx || ctx.smartTextDisabled
+    const isUpper = !fromDirectAccent && mode === "alpha" && shift !== "off" && /^[a-zñáéíóúü]$/.test(rawChar)
+    const ch = isUpper ? rawChar.toUpperCase() : rawChar
+
+    // Easy-undo last-word autocorrect on word boundary (Space or punctuation).
+    if (!smartDisabled && ctx && WORD_BOUNDARY_RE.test(ch) && ctx.caret === ctx.selectionEnd) {
+      const { word, start, end } = extractWordBeforeCaret(ctx.value, ctx.caret)
+      const replacement = resolveAutocorrect(word, lang, rejectedWordsRef.current)
+      if (replacement && replacement !== word) {
+        const nextCaret = start + replacement.length + ch.length
+        if (target.kind === "field") {
+          const nextValue = target.field.value.slice(0, start) + replacement + ch + target.field.value.slice(end)
+          setFieldValueSync(target.field, nextValue, nextCaret, "insertReplacementText", replacement + ch)
+        } else {
+          sendBrowserReplace(target.target, word.length, replacement + ch)
+        }
+        setUndoState({
+          original: word,
+          replacement,
+          start,
+          endAfterDelimiter: nextCaret,
+          delimiter: ch,
+        })
+        setSuggestions([])
+        if (shift === "once") setShift("off")
+        const afterCtx = readTargetContext(target)
+        if (afterCtx && shouldAutoCapitalizeContext(afterCtx)) setShift("once")
+        return
+      }
+    }
+
+    if (target.kind === "field") {
+      const { value, caret } = insertTextAtCaret(target.field, ch)
+      setUndoState(null)
+      if (shift === "once" && mode === "alpha") setShift("off")
+      if (ch === " " || ch === "." || ch === "?" || ch === "!") {
+        const afterCtx = readTargetContext(target)
+        if (afterCtx && shouldAutoCapitalizeContext(afterCtx)) setShift("once")
+        setSuggestions([])
+      } else if (!smartDisabled) {
+        const { word } = extractWordBeforeCaret(value, caret)
+        setSuggestions(suggestWords(word, lang, 3))
+      }
+      return
+    }
+
+    target.target.sendText(ch)
+    setUndoState(null)
+    if (shift === "once" && mode === "alpha") setShift("off")
+    if (ch === " " || ch === "." || ch === "?" || ch === "!") {
+      const afterCtx = readTargetContext(target)
+      if (afterCtx && shouldAutoCapitalizeContext(afterCtx)) setShift("once")
+      setSuggestions([])
+    } else if (!smartDisabled) {
+      const afterCtx = readTargetContext(target)
+      if (afterCtx && !afterCtx.smartTextDisabled) {
+        const { word } = extractWordBeforeCaret(afterCtx.value, afterCtx.caret)
+        setSuggestions(suggestWords(word, lang, 3))
+      }
+    }
+  }, [lang, mode, shift])
+
+  const performBackspace = useCallback((byWord = false) => {
+    const target = activeTargetRef.current
+    if (!target || !isTargetConnected(target)) return
+
+    // One-tap easy undo: pressing Backspace right after an autocorrect restores the original word!
+    if (!byWord && undoState) {
+      const ctx = readTargetContext(target)
+      if (ctx && !ctx.smartTextDisabled && ctx.caret === ctx.selectionEnd) {
+        const reverted = applyAutocorrectUndo(ctx.value, ctx.caret, undoState, false)
+        if (reverted) {
+          rejectedWordsRef.current.add(undoState.original.toLowerCase())
+          if (target.kind === "field") {
+            setFieldValueSync(target.field, reverted.nextText, reverted.nextCaret, "historyUndo", undoState.original)
+          } else {
+            sendBrowserReplace(target.target, undoState.replacement.length + undoState.delimiter.length, undoState.original)
+          }
+          setUndoState(null)
+          refreshSuggestions(target, lang)
+          return
+        }
+      }
+    }
+
+    setUndoState(null)
+    if (target.kind === "field") {
+      deleteBeforeCaret(target.field, byWord)
+    } else {
+      target.target.sendKey("Backspace")
+    }
+    const afterCtx = readTargetContext(target)
+    if (afterCtx && shouldAutoCapitalizeContext(afterCtx) && mode === "alpha" && shift === "off") setShift("once")
+    refreshSuggestions(target, lang)
+  }, [undoState, lang, mode, shift, refreshSuggestions])
+
+  const applyUndoChip = useCallback(() => {
+    const target = activeTargetRef.current
+    if (!target || !isTargetConnected(target) || !undoState) return
+    const ctx = readTargetContext(target)
+    if (!ctx || ctx.smartTextDisabled || ctx.caret !== ctx.selectionEnd) return
+    const reverted = applyAutocorrectUndo(ctx.value, ctx.caret, undoState, true)
+    if (!reverted) {
+      setUndoState(null)
+      return
+    }
+    rejectedWordsRef.current.add(undoState.original.toLowerCase())
+    if (target.kind === "field") {
+      setFieldValueSync(target.field, reverted.nextText, reverted.nextCaret, "historyUndo", undoState.original)
+    } else {
+      sendBrowserReplace(target.target, undoState.replacement.length + undoState.delimiter.length, undoState.original + undoState.delimiter)
+    }
+    setUndoState(null)
+    refreshSuggestions(target, lang)
+  }, [undoState, lang, refreshSuggestions])
+
+  const applySuggestionChip = useCallback((word: string) => {
+    const target = activeTargetRef.current
+    if (!target || !isTargetConnected(target)) return
+    const ctx = readTargetContext(target)
+    if (!ctx || ctx.smartTextDisabled) return
+    const { word: currentWord, start, end } = extractWordBeforeCaret(ctx.value, ctx.caret)
+    if (target.kind === "field") {
+      const nextValue = target.field.value.slice(0, start) + word + " " + target.field.value.slice(end)
+      const nextCaret = start + word.length + 1
+      setFieldValueSync(target.field, nextValue, nextCaret, "insertReplacementText", word + " ")
+    } else {
+      sendBrowserReplace(target.target, currentWord.length, word + " ")
+    }
+    setUndoState(null)
+    setSuggestions([])
+    if (shift === "once") setShift("off")
+  }, [shift])
+
+  const executeKeyAction = useCallback((key: KeySpec) => {
+    const target = activeTargetRef.current
+    switch (key.action) {
+      case "char":
+        if (key.value) commitCharacter(key.value)
+        break
+      case "space":
+        commitCharacter(" ")
+        break
+      case "backspace":
+        performBackspace(false)
+        break
+      case "shift": {
+        const now = Date.now()
+        if (shift === "once" && now - lastShiftTapRef.current <= DOUBLE_TAP_SHIFT_MS) {
+          setShift("caps")
+        } else if (shift === "off") {
+          setShift("once")
+        } else {
+          setShift("off")
+        }
+        lastShiftTapRef.current = now
+        break
+      }
+      case "mode-symbols":
+        setMode("symbols")
+        break
+      case "mode-symbols2":
+        setMode("symbols2")
+        break
+      case "mode-alpha":
+        setMode("alpha")
+        break
+      case "lang": {
+        const nextLang: KeyboardLang = lang === "en" ? "es" : "en"
+        setLang(nextLang)
+        try {
+          rootRef.current?.ownerDocument.defaultView?.localStorage.setItem(LANG_STORAGE_KEY, nextLang)
+        } catch { /* ignore */ }
+        refreshSuggestions(target, nextLang)
+        break
+      }
+      case "enter": {
+        if (!target || !isTargetConnected(target)) break
+        const ctx = readTargetContext(target)
+        const submitsOnEnter = target.kind === "browser"
+          ? enterLabel !== "↵" || target.target.element.tagName.toLowerCase() !== "textarea"
+          : target.field.tagName.toLowerCase() !== "textarea" || enterLabel !== "↵"
+        // Run last-word autocorrect before Enter submit; keep multiline newline insertion non-destructive.
+        if (submitsOnEnter && ctx && !ctx.smartTextDisabled && ctx.caret === ctx.selectionEnd) {
+          const { word, start, end } = extractWordBeforeCaret(ctx.value, ctx.caret)
+          const fix = resolveAutocorrect(word, lang, rejectedWordsRef.current)
+          if (fix && fix !== word) {
+            if (target.kind === "field") {
+              setFieldValueSync(target.field, target.field.value.slice(0, start) + fix + target.field.value.slice(end), start + fix.length, "insertReplacementText", fix)
+            } else {
+              sendBrowserReplace(target.target, word.length, fix)
+            }
+          }
+        }
+        setUndoState(null)
+        setSuggestions([])
+        if (target.kind === "field") triggerEnterKey(target.field)
+        else target.target.sendKey("Enter")
+        break
+      }
+      case "dictate": {
+        if (standalone || target?.kind === "browser") {
+          commitCharacter("@", true)
+          break
+        }
+        const doc = rootRef.current?.ownerDocument
+        const field = target?.kind === "field" ? target.field : null
+        const micSelector = '[data-action="toggle-microphone"], [data-action="dictate"], [aria-label*="microphone"], [aria-label*="Dictate"]'
+        const activeBtn = field?.closest(".prompt-bar, .messages-compose, .mail-compose")?.querySelector<HTMLButtonElement>(micSelector)
+          ?? doc?.querySelector<HTMLButtonElement>(`.prompt-bar ${micSelector}`)
+        if (activeBtn) {
+          activeBtn.click()
+        } else {
+          const promptBar = doc?.querySelector<HTMLElement>(".prompt-bar")
+          if (promptBar && doc) {
+            promptBar.dispatchEvent(new (doc.defaultView?.CustomEvent ?? CustomEvent)(START_TALK_EVENT))
+          }
+        }
+        break
+      }
+      case "dismiss":
+        closeKeyboard(true)
+        break
+    }
+  }, [commitCharacter, performBackspace, shift, lang, enterLabel, refreshSuggestions, closeKeyboard, standalone])
+
+  const cancelPointerTimers = useCallback(() => {
+    const p = activePointerRef.current
+    if (!p) return
+    const view = rootRef.current?.ownerDocument.defaultView
+    if (p.longPressTimer !== null) view?.clearTimeout(p.longPressTimer)
+    if (p.repeatTimer !== null) view?.clearInterval(p.repeatTimer)
+    p.longPressTimer = null
+    p.repeatTimer = null
+  }, [])
+
+  const readGridRect = useCallback((): KeyboardGridRect | null => {
+    const grid = gridRef.current
+    if (!grid) return null
+    const rect = grid.getBoundingClientRect()
+    return { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+  }, [])
+
+  const resolveCurrentTap = useCallback((clientX: number, clientY: number): KeySpec | null => {
+    const gridRect = readGridRect()
+    if (!gridRect) return null
+    const ctx = readTargetContext(activeTargetRef.current)
+    const prefix = ctx && !ctx.smartTextDisabled ? extractWordBeforeCaret(ctx.value, ctx.caret).word : ""
+    const hit = resolveKeyHit(clientX, clientY, gridRect, {
+      mode,
+      lang,
+      prefix,
+      disableLanguageModel: !ctx || ctx.smartTextDisabled,
+    })
+    return hit?.key ?? null
+  }, [readGridRect, mode, lang])
+
+  const onGridPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    // Two-thumb key rollover: if another finger is still down on a normal key, commit it immediately instead of dropping the new tap.
+    if (activePointerRef.current) {
+      const prev = activePointerRef.current
+      cancelPointerTimers()
+      activePointerRef.current = null
+      clearPressedVisual()
+      if (!prev.accentShown && !prev.didSpaceDrag && !prev.didRepeatBackspace) {
+        executeKeyAction(prev.key)
+      } else {
+        setAccentPopup(null)
+      }
+    }
+    const key = resolveCurrentTap(event.clientX, event.clientY)
+    if (!key) return
+
+    try { event.currentTarget.setPointerCapture(event.pointerId) } catch { /* jsdom */ }
+    setPressedVisual(key.id)
+
+    const view = event.currentTarget.ownerDocument.defaultView
+    const state = {
+      pointerId: event.pointerId,
+      key,
+      startX: event.clientX,
+      startY: event.clientY,
+      spaceDragOriginX: key.action === "space" ? event.clientX : null,
+      didSpaceDrag: false,
+      didRepeatBackspace: false,
+      accentShown: false,
+      longPressTimer: null as number | null,
+      repeatTimer: null as number | null,
+      repeatCount: 0,
+    }
+    activePointerRef.current = state
+
+    if (key.action === "backspace" && view) {
+      state.longPressTimer = view.setTimeout(() => {
+        if (activePointerRef.current !== state) return
+        state.didRepeatBackspace = true
+        performBackspace(false)
+        state.repeatTimer = view.setInterval(() => {
+          if (activePointerRef.current !== state) return
+          state.repeatCount += 1
+          performBackspace(state.repeatCount >= 10)
+        }, BACKSPACE_REPEAT_INTERVAL_MS)
+      }, BACKSPACE_REPEAT_DELAY_MS)
+    } else if (key.accents && key.accents.length > 0 && view) {
+      const gridRect = readGridRect()
+      state.longPressTimer = view.setTimeout(() => {
+        if (activePointerRef.current !== state || !gridRect) return
+        state.accentShown = true
+        const upper = mode === "alpha" && shift !== "off"
+        const opts = [key.value!, ...key.accents!].map(ch => (upper && ch.length === 1 ? ch.toUpperCase() : ch))
+        setAccentPopup({
+          baseKey: key,
+          options: opts,
+          selectedIndex: 1,
+          anchorX: Math.max(80, Math.min(gridRect.width - 80, state.startX - gridRect.left)),
+          anchorY: Math.max(8, state.startY - gridRect.top - 12),
+        })
+      }, LONG_PRESS_MS)
+    }
+  }
+
+  const onGridPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const p = activePointerRef.current
+    if (!p || p.pointerId !== event.pointerId) return
+    event.preventDefault()
+
+    // Horizontal Spacebar drag moves caret smoothly.
+    if (p.key.action === "space" && p.spaceDragOriginX !== null && activeTargetRef.current) {
+      const dx = event.clientX - p.spaceDragOriginX
+      if (Math.abs(dx) >= SPACE_DRAG_STEP_PX) {
+        const steps = Math.trunc(dx / SPACE_DRAG_STEP_PX)
+        const target = activeTargetRef.current
+        if (target.kind === "field") {
+          moveCaretBy(target.field, steps)
+        } else {
+          const arrow = steps < 0 ? "ArrowLeft" : "ArrowRight"
+          for (let i = 0; i < Math.abs(steps); i++) target.target.sendKey(arrow)
+        }
+        p.spaceDragOriginX += steps * SPACE_DRAG_STEP_PX
+        p.didSpaceDrag = true
+      }
+      return
+    }
+
+    // Accent popup drag selection.
+    if (p.accentShown) {
+      setAccentPopup(prev => {
+        if (!prev) return prev
+        const delta = Math.round((event.clientX - p.startX) / 38)
+        const nextIdx = Math.max(0, Math.min(prev.options.length - 1, 1 + delta))
+        return nextIdx === prev.selectedIndex ? prev : { ...prev, selectedIndex: nextIdx }
+      })
+    }
+  }
+
+  const onGridPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const p = activePointerRef.current
+    if (!p || p.pointerId !== event.pointerId) return
+    event.preventDefault()
+    cancelPointerTimers()
+    activePointerRef.current = null
+    clearPressedVisual()
+
+    if (p.accentShown) {
+      const popup = accentPopupRef.current
+      const chosen = popup?.options[popup.selectedIndex] ?? p.key.value
+      setAccentPopup(null)
+      if (chosen) commitCharacter(chosen, true)
+      return
+    }
+
+    if (p.didSpaceDrag || p.didRepeatBackspace) return
+
+    // Resolve at release coordinates (matches where the thumb settled, with offset + probability hit zones).
+    const resolved = resolveCurrentTap(event.clientX, event.clientY) ?? p.key
+    executeKeyAction(resolved)
+  }
+
+  const onGridPointerCancel = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const p = activePointerRef.current
+    if (!p || p.pointerId !== event.pointerId) return
+    cancelPointerTimers()
+    activePointerRef.current = null
+    clearPressedVisual()
+    setAccentPopup(null)
+  }
+
+  const rows = getLayoutRows(mode, lang)
+  const upperAlpha = mode === "alpha" && shift !== "off"
+
+  const keyboardEl = (
+    <div
+      ref={rootRef}
+      className="phone-inapp-kbd"
+      data-phone-keyboard
+      data-kbd-lang={lang}
+      data-kbd-mode={mode}
+      data-kbd-shift={shift}
+      data-kbd-target={activeTarget?.kind ?? "none"}
+      popover={modalHost ? "manual" : undefined}
+      hidden={!visible || !activeTarget}
+      role="group"
+      aria-label="On-screen keyboard"
+      onPointerDown={event => event.preventDefault()}
+    >
+      <div className="phone-inapp-kbd-strip">
+        <div className="phone-inapp-kbd-suggestions" role="list" aria-label="Suggestions">
+          {undoState ? (
+            <button
+              type="button"
+              className="phone-inapp-kbd-chip"
+              data-action="kbd-undo-autocorrect"
+              data-undo="true"
+              onPointerDown={event => event.preventDefault()}
+              onClick={applyUndoChip}
+            >
+              {`↩ "${undoState.original}"`}
+            </button>
+          ) : null}
+          {suggestions.map(word => (
+            <button
+              key={word}
+              type="button"
+              className="phone-inapp-kbd-chip"
+              data-kbd-suggestion={word}
+              onPointerDown={event => event.preventDefault()}
+              onClick={() => applySuggestionChip(word)}
+            >
+              {word}
+            </button>
+          ))}
+        </div>
+        <button
+          type="button"
+          className="phone-inapp-kbd-dismiss"
+          data-action="kbd-dismiss"
+          aria-label="Hide keyboard"
+          onPointerDown={event => event.preventDefault()}
+          onClick={() => closeKeyboard(true)}
+        >
+          <Icon name="down" />
+        </button>
+      </div>
+
+      <div
+        ref={gridRef}
+        className="phone-inapp-kbd-grid"
+        data-kbd-grid
+        onPointerDown={onGridPointerDown}
+        onPointerMove={onGridPointerMove}
+        onPointerUp={onGridPointerUp}
+        onPointerCancel={onGridPointerCancel}
+      >
+        {accentPopup ? (
+          <div
+            className="phone-inapp-kbd-accents"
+            data-kbd-accents
+            style={{ left: `${accentPopup.anchorX}px`, top: `${accentPopup.anchorY}px` }}
+          >
+            {accentPopup.options.map((opt, idx) => (
+              <span
+                key={opt}
+                className="phone-inapp-kbd-accent"
+                data-selected={idx === accentPopup.selectedIndex ? "true" : undefined}
+              >
+                {opt}
+              </span>
+            ))}
+          </div>
+        ) : null}
+
+        {rows.map((row, rowIdx) => (
+          <div key={rowIdx} className="phone-inapp-kbd-row" data-kbd-row={rowIdx}>
+            {row.map(key => {
+              const leftPct = (key.col / key.rowUnits) * 100
+              const widthPct = (key.span / key.rowUnits) * 100
+              const isFn = key.action !== "char" && key.action !== "space" && key.action !== "enter"
+              const isEnter = key.action === "enter"
+              const isActive = key.action === "shift" && shift !== "off"
+              // The Shift and Backspace glyphs can each load a fallback font on the first tap.
+              const icon = key.action === "shift" ? (shift === "caps" ? "caps-lock" : "shift")
+                : key.action === "backspace" ? "backspace" : null
+              const label = isEnter ? enterLabel : upperAlpha && key.letter ? key.label.toUpperCase() : key.label
+              return (
+                <div
+                  key={key.id}
+                  className="phone-inapp-kbd-key"
+                  role={icon ? "img" : undefined}
+                  aria-label={icon ? keyIconLabels[icon] : undefined}
+                  data-key-id={key.id}
+                  data-key-action={key.action}
+                  data-key-value={key.value}
+                  data-kind={isEnter ? "enter" : isFn ? "fn" : "char"}
+                  data-active={isActive ? "true" : undefined}
+                  style={{
+                    left: `calc(${leftPct}% + 2px)`,
+                    width: `calc(${widthPct}% - 4px)`,
+                  }}
+                >
+                  {icon ? <Icon name={icon} /> : key.action === "dictate" ? (
+                    standalone || activeTarget?.kind === "browser" ? "@" : <Icon name="mic" />
+                  ) : key.action === "space" || key.action === "lang" || key.action === "mode-symbols" || key.action === "mode-symbols2" || key.action === "mode-alpha" ? (
+                    <small>{label}</small>
+                  ) : (
+                    label
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+  return modalHost && modalHost.isConnected ? createPortal(keyboardEl, modalHost) : keyboardEl
+}

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local 1031: the person's files (docs/PROTOCOL.md, "Person assets"): asset references in the
 //! person document, `ReadPersonAsset` / `WritePersonAsset` with their answers and error codes, the
 //! limits, and `PersonDocSynced.missing`.

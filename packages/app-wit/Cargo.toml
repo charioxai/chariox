@@ -1,9 +1,12 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 [package]
 name = "chariox-app-wit"
 version = "0.1.0"
 edition = "2021"
 description = "Async App WIT contracts and offline component admission"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 repository = "https://github.com/charioxai/chariox"
 
 [dependencies]

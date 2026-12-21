@@ -1,0 +1,88 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import assert from "node:assert/strict"
+import test from "node:test"
+import { promptFailureCause, promptFailureEndsWithConnection, type PromptFailure } from "./prompt-failure.js"
+import { promptFailureText } from "./prompt-failure-text.js"
+import type { KernelId } from "../platform/kernel-link.js"
+import { registerRecordedKernelProviders } from "../kernel-wire/recorded-kernel-wire.fixture.js"
+
+registerRecordedKernelProviders()
+
+const agent = { kernelId: "k1" as KernelId, sessionId: "room-1", agentId: "agent-1" }
+const failure = (action: PromptFailure["action"], cause: PromptFailure["cause"]): PromptFailure => ({ agent, action, cause, kernelName: "studio" })
+
+test("the cause follows the connection the kernel has now: a connected kernel that failed a request refused it", () => {
+  const error = new Error("local transport `submit prompt` failed: The Room is closed (code=session_closed retryable=false)")
+  assert.deepEqual(promptFailureCause({ state: "connected", protocol: 572 }, error), { kind: "refused", reason: error.message })
+  for (const state of ["offline", "connecting"] as const) assert.deepEqual(promptFailureCause({ state }, error), { kind: "offline" })
+  assert.deepEqual(promptFailureCause({ state: "reconnecting", reason: "x" }, error), { kind: "offline" })
+  assert.deepEqual(promptFailureCause({ state: "unreachable", reason: "x" }, error), { kind: "offline" })
+  assert.deepEqual(promptFailureCause({ state: "access-expired", issuer: "cloud" }, error), { kind: "signed-out", issuer: "cloud" })
+})
+
+test("only a refusal outlives the connection coming back", () => {
+  assert.equal(promptFailureEndsWithConnection(failure("send", { kind: "refused", reason: "no" })), false)
+  assert.equal(promptFailureEndsWithConnection(failure("send", { kind: "offline" })), true)
+  assert.equal(promptFailureEndsWithConnection(failure("stop", { kind: "signed-out", issuer: "kernel" })), true)
+})
+
+test("each failure says what happened and what the person can do, in plain words", () => {
+  const refused = promptFailureText(failure("send", { kind: "refused", reason: "local transport `submit prompt` failed: The Room is closed (code=session_closed retryable=false)" }))
+  assert.deepEqual(refused, { what: "studio did not take this prompt: The Room is closed.", todo: "Your draft is still in the Prompt bar. Change it or send it again." })
+  assert.deepEqual(promptFailureText(failure("send", { kind: "offline" })), { what: "studio cannot be reached, so this prompt was not sent.", todo: "Your draft is still in the Prompt bar. It can be sent when the machine is back." })
+  assert.deepEqual(promptFailureText(failure("send", { kind: "signed-out", issuer: "cloud" })), { what: "This prompt was not sent.", todo: "Your sign-in has ended. Reload the page to sign in again. Your draft is still in the Prompt bar." })
+  assert.deepEqual(promptFailureText(failure("stop", { kind: "refused", reason: "the provider is not answering" })), { what: "studio did not stop this turn: the provider is not answering.", todo: "Press Stop to try again." })
+  assert.deepEqual(promptFailureText(failure("settings", { kind: "signed-out", issuer: "pasted" })), { what: "This agent’s settings could not be read or changed.", todo: "The relay token has expired. Paste a new one." })
+})
+
+test("dp-S1 a kernel that needs an update is its own cause, with the way to fix it", () => {
+  const error = new Error("Update this machine.")
+  assert.deepEqual(promptFailureCause({ state: "needs-update", protocol: 400 }, error), { kind: "needs-update" })
+  assert.deepEqual(promptFailureText(failure("send", { kind: "needs-update" })), { what: "studio needs an update, so this prompt was not sent.", todo: "Update this machine. Your draft is still in the Prompt bar." })
+  assert.equal(promptFailureEndsWithConnection(failure("send", { kind: "needs-update" })), false, "it holds until the person updates the kernel")
+})
+
+test("unauthenticated provider refusals strip transport wrappers and say one plain sentence", () => {
+  const cases = [
+    [
+      "kernel transport `handle kernel response` failed: claude account `x`: not authenticated; choose Sign in for this account in Provider Accounts, then retry",
+      "Claude is signed out, so this prompt was not sent.",
+    ],
+    [
+      "claude account `work:prod`: not authenticated; choose Sign in for this account in Provider Accounts, then retry",
+      "Claude is signed out, so this prompt was not sent.",
+    ],
+    [
+      "kernel transport `handle kernel response` failed: claude account `work:prod`: not authenticated",
+      "Claude is signed out, so this prompt was not sent.",
+    ],
+    [
+      "local transport `submit prompt` failed: codex account `codex-1`: not authenticated; authenticate or reconnect it in Provider Accounts, then retry (code=provider_profile_unauthenticated retryable=false)",
+      "Codex is signed out, so this prompt was not sent.",
+    ],
+    [
+      "kernel transport `handle kernel response` failed: opencode account `work`: not authenticated; choose Sign in for this account in Provider Accounts, then retry (code=provider_profile_unauthenticated retryable=false)",
+      "OpenCode is signed out, so this prompt was not sent.",
+    ],
+    [
+      "kernel transport `handle kernel response` failed: provider profile is not authenticated; choose Sign in for this account in Provider Accounts, then retry (code=provider_profile_unauthenticated retryable=false)",
+      "This provider is signed out, so this prompt was not sent.",
+    ],
+  ] as const
+  for (const [reason, expected] of cases) {
+    const text = promptFailureText(failure("send", { kind: "refused", reason }))
+    assert.equal(text.what, expected)
+    assert.doesNotMatch(text.what, /kernel transport|handle kernel response|local transport|not authenticated|account `|code=/i)
+  }
+})
+
+test("a kernel refusal that names who needs the account (the kernel's own wording) still names the provider", () => {
+  const cases = [
+    ["agent `agent-1` needs codex account `codex-1`: not authenticated; choose Sign in for this account in Provider Accounts, then retry (code=provider_profile_unauthenticated retryable=false)", "Codex is signed out, so this prompt was not sent."],
+    ["kernel transport `handle kernel response` failed: agent `agent-1` (using the default claude account) needs claude account `default`: not authenticated; choose Sign in for this account in Provider Accounts, then retry (code=provider_profile_unauthenticated retryable=false)", "Claude is signed out, so this prompt was not sent."],
+    ["substitute for agent `x` needs opencode account `zen`: not authenticated; choose Sign in for this account in Provider Accounts, then retry", "OpenCode is signed out, so this prompt was not sent."],
+    ["the room's default agent needs codex account `work: prod`: not authenticated; choose Sign in for this account in Provider Accounts, then retry", "Codex is signed out, so this prompt was not sent."],
+  ] as const
+  for (const [reason, expected] of cases) assert.equal(promptFailureText(failure("send", { kind: "refused", reason })).what, expected, reason)
+})

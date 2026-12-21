@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1029: the person's phone calls. The call watcher follows ModemManager; a ringing call is one card on the
 //! kernel-wide board (every client of the owner and the Inbox) until it is answered, declined or ends. Every change
 //! is stored in the call history and moves the `calls` kernel resource.
@@ -1650,21 +1652,39 @@ impl KernelRuntimeState {
     }
 
     /// Follows ModemManager for the kernel's lifetime, on machines that have it.
+    /// Device detection: a device pack that declares telephony says this machine has calls. Without any pack the
+    /// old rule stands: ModemManager's tools being installed.
     pub(crate) async fn run_call_watcher(&self) {
-        if !self.owned.calls.follows_modem_manager() {
-            return;
-        }
-        if !(installed("mmcli") && installed("gdbus")) {
-            crate::logging::info_with_fields(
-                "calls.watcher",
-                "no ModemManager tools on this machine; it has no phone calls",
-                serde_json::json!({}),
-            );
-            return;
-        }
-        tokio::select! {
-            () = follow_modem_manager("gdbus", |signal| self.reconcile_calls(signal)) => {},
-            () = self.keep_call_agent_ready() => {},
+        match self.owned.calls.telephony().clone() {
+            crate::calls::CallTelephony::None => {}
+            crate::calls::CallTelephony::ModemManager { guess } => {
+                if !(installed("mmcli") && installed("gdbus")) {
+                    crate::logging::info_with_fields(
+                        "calls.watcher",
+                        if guess {
+                            "no ModemManager tools on this machine; it has no phone calls"
+                        } else {
+                            "the device pack declares telephony through ModemManager, but its tools are missing"
+                        },
+                        serde_json::json!({}),
+                    );
+                    return;
+                }
+                tokio::select! {
+                    () = follow_modem_manager("gdbus", |signal| self.reconcile_calls(signal)) => {},
+                    () = self.keep_call_agent_ready() => {},
+                }
+            }
+            #[cfg(unix)]
+            crate::calls::CallTelephony::Pack(client) => {
+                tokio::select! {
+                    () = crate::calls::watcher::follow_pack_telephony(
+                        client,
+                        |signal| self.reconcile_calls(signal),
+                    ) => {},
+                    () = self.keep_call_agent_ready() => {},
+                }
+            }
         }
     }
 

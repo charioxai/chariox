@@ -1,0 +1,77 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+export const phoneWorkSheetStyles = `
+@media (max-width: 700px) {
+  dialog.ds-modal:has(.ds-modal-inner[data-phone-sheet]) {
+    inset: 0; box-sizing: border-box; margin: 0; padding: 0; width: 100%; max-width: none; max-height: none; height: 100dvh;
+  }
+  dialog.ds-modal > .ds-modal-inner[data-phone-sheet] {
+    box-sizing: border-box; width: 100%; max-width: none; height: var(--phone-sheet-height,100dvh); max-height: none;
+    overflow: auto; overscroll-behavior: contain; border-radius: 0;
+    padding: env(safe-area-inset-top) max(0.75rem,env(safe-area-inset-right)) env(safe-area-inset-bottom) max(0.75rem,env(safe-area-inset-left));
+  }
+  .ds-modal .phone-sheet-controls button { display: flex; align-items: center; min-height: var(--touch-target); gap: 0.375rem; background: transparent; color: inherit; border: 0; }
+  .ds-modal .phone-sheet-controls .icon { width: 1.125rem; transform: rotate(180deg); }
+  .hosted-phone-links { display: grid; }
+  .hosted-phone-links a { display: flex; align-items: center; min-height: var(--touch-target); }
+  .terminal-os .shell-overlay:has(> [data-phone-sheet]) {
+    inset: 0; padding: 0; display: block; backdrop-filter: none; animation: none;
+    z-index: calc(var(--z-toast) * 7 + var(--z-sidebar) + var(--phone-sheet-level, 1));
+  }
+  .terminal-os .shell .shell-overlay > [data-phone-sheet], .terminal-os .shell :is(.provider-menu,.session-flyout-panel)[data-phone-sheet] {
+    position: fixed; inset: var(--phone-sheet-top, 0px) 0 auto !important; z-index: calc(var(--z-toast) * 7 + var(--z-sidebar) + var(--phone-sheet-level, 1));
+    box-sizing: border-box; display: block; width: 100% !important; height: var(--phone-sheet-height, calc(100dvh - var(--phone-status-height, 0px)));
+    max-width: none; max-height: var(--phone-sheet-height, calc(100dvh - var(--phone-status-height, 0px))) !important; margin: 0; border: 0; border-top: var(--rule); border-radius: calc(var(--density-gap) * 2) calc(var(--density-gap) * 2) 0 0;
+    background: var(--panel); color: var(--ink); overflow: auto; overscroll-behavior: contain; box-shadow: var(--window-shadow) !important;
+    padding: env(safe-area-inset-top) max(0.625rem,env(safe-area-inset-right)) env(safe-area-inset-bottom) max(0.625rem,env(safe-area-inset-left));
+    transform: translateZ(0); contain: layout style paint;
+  }
+  /* Align short lists to the visible bottom, including above a raised keyboard. */
+  .terminal-os .shell :is(.shell-overlay > :is(.short-sheet,.phone-machine-detail),.provider-menu[role=menu])[data-phone-sheet] {
+    bottom: calc(100% - var(--phone-sheet-height, 100%) - var(--phone-sheet-top, 0px)) !important;
+    height: fit-content; margin-top: auto; transform: translateZ(0); padding-block: 0 max(var(--density-pad-inline), env(safe-area-inset-bottom));
+    border-bottom-left-radius: 0; border-bottom-right-radius: 0;
+  }
+  /* Even a one-action sheet covers a window's reply row above the floating prompt. */
+  .terminal-os .shell[data-phone-window="true"] :is(.short-sheet,.provider-menu[role=menu])[data-phone-sheet] {
+    min-height: min(var(--phone-sheet-height, 100dvh), calc(var(--phone-prompt-reserve) + var(--touch-target) + 3 * var(--density-gap)));
+  }
+  .terminal-os .shell .provider-menu[role=menu][data-phone-sheet] { box-shadow: var(--lift) !important; }
+  .terminal-os .shell .provider-menu[role=menu][data-phone-sheet][data-sheet-dragging], .terminal-os[data-look] .shell .shell-overlay > [data-phone-sheet][data-sheet-dragging], .terminal-os[data-look] .shell :is(.provider-menu,.session-flyout-panel)[data-phone-sheet][data-sheet-dragging], .terminal-os .shell [data-phone-sheet][data-sheet-dragging] { box-shadow: none !important; }
+  .terminal-os .shell .phone-menu-scrim { position: fixed; inset: 0; pointer-events: auto; background: var(--sheet-shade); transform: translateZ(0); contain: strict; }
+  .terminal-os .shell-overlay:has(> :is(.short-sheet,.phone-machine-detail)[data-phone-sheet]) { background: var(--sheet-shade); }
+  .terminal-os .short-sheet[data-phone-sheet] .dialog-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .terminal-os .phone-sheet-controls { position: sticky; top: 0; display: flex; align-items: center; min-height: var(--touch-target); padding-top: var(--density-pad-inline); z-index: calc(var(--z-raised) + 1); background: var(--panel); touch-action: none; }
+  .terminal-os .phone-sheet-controls:has(button)::before { content: ""; position: absolute; top: var(--density-radius); left: calc(50% - 1.125rem); width: 2.25rem; height: var(--density-pad-block); background: color-mix(in srgb, var(--muted) 42%, transparent); border-radius: var(--density-pad-block); }
+  .terminal-os .phone-sheet-controls:not(:has(button)) { display: none; }
+  .terminal-os [data-wait-detail] .ap-step-row { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); }
+  .terminal-os [data-wait-detail] .ap-wait-stop { min-width: var(--touch-target); min-height: var(--touch-target); }
+  .terminal-os [data-sub-agents-card] .project-tree-row { height: auto; min-height: var(--touch-target); }
+  .terminal-os [data-sub-agents-card] .project-tree-open .tree-name { white-space: normal; overflow-wrap: anywhere; }
+  .terminal-os [data-sub-agents-card] .project-disclosure, .terminal-os [data-sub-agents-card] .nav-row { min-height: var(--touch-target); }
+  .terminal-os [data-sub-agents-card] .project-session-list .project-session-list { padding-inline-start: 0; }
+  .terminal-os .phone-sheet-controls .icon { transform: rotate(180deg); }
+  .terminal-os [data-work-detail] { overflow-wrap: anywhere; }
+  .terminal-os [data-work-detail] .work-actions { display: flex; flex-wrap: wrap; gap: var(--density-radius); }
+  .terminal-os [data-phone-sheet] .dialog-actions > button { min-height: var(--touch-target); }
+  .terminal-os .phone-sheet-controls button { display: flex; align-items: center; gap: var(--density-pad-inline); min-height: var(--touch-target); padding: 0 var(--density-pad-inline) 0 var(--density-pad-block); border: 0; color: var(--muted); background: transparent; font-weight: 500; }
+  .terminal-os .phone-sheet-controls .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); }
+  .terminal-os [data-phone-sheet] :is(.agent-option-choices,.app-popup-body) { max-height: none; overflow: visible; }
+  .terminal-os [data-phone-sheet] :is(.nav-row,.agent-option-choice,.work-icon-action,.work-editor-actions button,.work-editor-delete,.work-editor-save) { min-height: var(--touch-target); height: auto; white-space: normal; overflow-wrap: anywhere; }
+  .terminal-os [data-phone-sheet] .agent-option-choice span { white-space: normal; }
+  @media (prefers-reduced-motion: no-preference) {
+    .terminal-os .shell :is(.shell-overlay > :is(.short-sheet,.phone-machine-detail),.provider-menu[role=menu])[data-phone-sheet] {
+      will-change: transform;
+    }
+    .terminal-os .shell :is(.shell-overlay > :is(.short-sheet,.phone-machine-detail),.provider-menu[role=menu])[data-phone-sheet]:not([data-sheet-dragging]) {
+      transition: transform var(--desk-slide-duration) cubic-bezier(0.22, 1, 0.36, 1);
+      @starting-style { transform: translate3d(0, 100%, 0); }
+    }
+    .terminal-os .shell .phone-menu-scrim { will-change: opacity; }
+    .terminal-os .shell .phone-menu-scrim:not([data-sheet-dragging]) {
+      transition: opacity var(--desk-slide-duration) ease-out;
+      @starting-style { opacity: 0; }
+    }
+  }
+}
+`

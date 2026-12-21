@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local 1012 / relay peer 449: Move to Trash and Undo for the files of a machine.
 use super::*;
 use crate::local::{KernelFileFailure, TrashedKernelFile};

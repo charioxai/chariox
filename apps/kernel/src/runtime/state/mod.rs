@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Shared runtime-state facade and async orchestration wiring.
 //!
 //! Domain modules own the concrete session/provider/prompt/workflow and workspace live sync mutations.
@@ -158,6 +160,7 @@ mod vault_generate;
 mod vault_use;
 mod visual;
 mod visual_preview;
+pub(crate) mod voice_slices_tools;
 pub(crate) use agent_process_watch::{WatchedHandover, WatchedProcessTransfer};
 pub(crate) use card_action_state::APPROVE_CHOICE_ID;
 #[cfg(test)]
@@ -903,6 +906,7 @@ mod kernel_browser_downloads;
 mod kernel_browser_favicons;
 mod kernel_browser_find;
 mod kernel_browser_mirror;
+mod kernel_browser_password_save;
 mod kernel_browser_qr;
 mod kernel_browser_receipts;
 mod kernel_browser_reply;

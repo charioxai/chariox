@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { makeRepo } from '../lib/check-fixture.mjs'
@@ -34,5 +36,11 @@ test('a screenshot over 200 KB is red', () => {
   const r = makeRepo({ 'apps/x/a.ts': 'x\n' })
   r.write('docs/shot.png', 'x'.repeat(210 * 1024))
   assert.match(planted(r, 'png'), /docs\/shot\.png:0: tracked image over 200 KB \(210 KB\)/)
+  r.dispose()
+})
+
+test('built-in UI theme landscape wallpapers pass', () => {
+  const r = makeRepo({ 'packages/ui-shell/src/assets/landscapes/neutral-desktop.webp': 'x'.repeat(250 * 1024) })
+  assert.equal(r.run(check.name).status, 0)
   r.dispose()
 })

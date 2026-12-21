@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use crate::durable_state::{
     app_installation_staging::AppVerifiedInstallationMutation as Install,
@@ -1939,6 +1941,81 @@ fn manifest_cannot_declare_its_own_tier() {
             "{forged} must be refused"
         );
     }
+}
+
+#[tokio::test]
+async fn multi_chunk_read_caches_verified_entry_per_delivery_and_releases_on_close() {
+    let (_scratch, store) = setup();
+    let views = ClientAppViews::default();
+    let opened = open(&views, &store);
+
+    // Before the first Read, the delivery holds no cached entry bytes (cache-hit Open->Check->Close allocates 0 bytes).
+    {
+        let map = views.deliveries.lock().unwrap();
+        let delivery = map.get(&opened.view_id).unwrap();
+        assert!(delivery.cached_entry.lock().unwrap().is_none());
+    }
+
+    // Read in small chunks and reconstruct the full UI asset byte-for-byte.
+    let mut assembled = Vec::new();
+    let mut offset = 0_u32;
+    let mut chunks = 0_usize;
+    loop {
+        let Response::Chunk {
+            view_id,
+            offset: got_offset,
+            body_base64,
+            eof,
+        } = views
+            .handle(
+                &store,
+                &test_vault_config(),
+                "alice",
+                read(&opened.view_id, offset, 32),
+            )
+            .unwrap()
+        else {
+            panic!("expected Chunk response");
+        };
+        assert_eq!(view_id, opened.view_id);
+        assert_eq!(got_offset, offset);
+        let decoded = BASE64.decode(body_base64).unwrap();
+        assert!(!decoded.is_empty());
+        assembled.extend_from_slice(&decoded);
+        offset += decoded.len() as u32;
+        chunks += 1;
+        if eof {
+            break;
+        }
+    }
+    assert!(chunks > 1, "expected multi-chunk read");
+
+    // Verify the delivery cached the verified entry once and serves exact length.
+    {
+        let map = views.deliveries.lock().unwrap();
+        let delivery = map.get(&opened.view_id).unwrap();
+        let cached = delivery.cached_entry.lock().unwrap();
+        assert_eq!(cached.as_ref().map(|b| b.len()), Some(assembled.len()));
+    }
+
+    // Closing the delivery drops the entry and its cached bytes.
+    let closed = views
+        .handle(
+            &store,
+            &test_vault_config(),
+            "alice",
+            Request::Close {
+                view_id: opened.view_id.clone(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(closed, Response::Closed { .. }));
+    assert!(views
+        .deliveries
+        .lock()
+        .unwrap()
+        .get(&opened.view_id)
+        .is_none());
 }
 
 fn json_patch(target: &mut serde_json::Value, patch: serde_json::Value) {
