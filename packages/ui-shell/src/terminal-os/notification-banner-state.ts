@@ -154,7 +154,8 @@ export function bannerContent(entry: InboxEntry, options?: { readonly locked?: b
   if (entry.card.kind === "needs_you") {
     const { interaction } = entry.card
     const isSmsReply = interaction.id.startsWith("sms-reply-")
-    const isExternalAccess = interaction.cardType === "kernel_access_grant" || entry.card.roomId === "kernel-access"
+    // Only an access request comes from an external agent; the kernel-wide board also holds this machine's own cards.
+    const isExternalAccess = interaction.cardType === "kernel_access_grant"
     if (locked && isSmsReply) {
       return {
         icon: "messages",
