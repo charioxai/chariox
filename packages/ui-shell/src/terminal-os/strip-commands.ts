@@ -6,6 +6,7 @@ import { useEffect, type RefObject } from "react"
 
 export const roomPaneCommands = [
   "focusLeft", "focusRight", "focusAbove", "focusBelow", "cycleWidth", "moveLeft", "moveRight", "stackLeft", "stackRight", "hide", "newPane", "overview", "fullScreen",
+  "togglePanel", "collapsePanel", "expandPanel", "carrySelected", "retrySetup", "dismissSetup",
 ] as const
 
 export type RoomPaneCommand = (typeof roomPaneCommands)[number]

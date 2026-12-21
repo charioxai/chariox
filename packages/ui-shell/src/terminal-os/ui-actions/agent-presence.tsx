@@ -24,9 +24,12 @@ export function AgentPresenceLayer({ presence }: { readonly presence: Store<UiPr
   }, [presence])
   const { pointer, ring } = useSyncExternalStore(presence.subscribe, getOverlay)
   if (!pointer && !ring) return null
+  const belowHeader = pointer ? pointer.y < 72 : false
   return <div className="ui-agent-layer" aria-hidden="true">
     {ring ? <div className="ui-agent-ring" data-color={ring.agent.colour} style={{ left: ring.rect.left - 3, top: ring.rect.top - 3, width: ring.rect.width + 6, height: ring.rect.height + 6 }} /> : null}
-    {pointer ? <AgentPointerMark name={pointer.agent.name} color={pointer.agent.colour} left={pointer.x} top={pointer.y} /> : null}
+    {pointer ? <div className="ui-agent-pointer-wrap" data-below-header={belowHeader ? "true" : undefined}>
+      <AgentPointerMark name={pointer.agent.name} color={pointer.agent.colour} left={pointer.x} top={pointer.y} />
+    </div> : null}
   </div>
 }
 
