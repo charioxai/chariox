@@ -7,7 +7,7 @@ fn machine_acquire_snapshot_and_hash() {
     let bytes = include_bytes!("machine-acquire-1015.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "fde2b63e8e6aaeacdedb558b83c5abb2bc8ccbf822dbd26bb91e603edd563ba2"
+        "ada729f1266a68a962d025a3cb7bfc86de8019e522cb3412d300715d7b5ec430"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["protocol_version"], LOCAL_DAEMON_PROTOCOL_VERSION);
@@ -25,6 +25,10 @@ fn machine_acquire_snapshot_and_hash() {
     }
     assert!(serde_json::from_value::<LocalDaemonRequest>(
         serde_json::json!({"MachineAcquisition":{"action":"options","token":"must-not-travel"}})
+    )
+    .is_err());
+    assert!(serde_json::from_value::<LocalDaemonResponse>(
+        serde_json::json!({"MachineAcquisition":{"result":{"request_id":"try-1","status":"allocated","message":"ok","unexpected":true}}})
     )
     .is_err());
 }

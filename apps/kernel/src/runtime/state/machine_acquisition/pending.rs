@@ -84,6 +84,8 @@ struct PendingAcquiresState {
     anonymous: BTreeMap<AnonymousAcquireKey, Vec<AnonymousAcquireEntry>>,
     card_tags: BTreeMap<String, (String, usize)>,
     purposes: BTreeMap<String, (String, usize)>,
+    /// Latest open owner card id for each `service_request_id`, cleared once settled.
+    cards: BTreeMap<String, String>,
 }
 
 #[derive(Default)]
@@ -148,13 +150,16 @@ impl PendingAcquires {
         )
     }
 
-    /// Associates the opened owner card id with its anonymous acquire entry so repeated calls
-    /// continue to deduplicate even after the initial call returns `waiting_for_owner`.
+    /// Associates the opened owner card id with its request so repeated anonymous calls
+    /// deduplicate and `machines.status { request_id }` locates the active card directly.
     pub(super) fn record_card(&self, service_request_id: &str, card_id: &str) {
         let mut state = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .cards
+            .insert(service_request_id.to_owned(), card_id.to_owned());
         for entries in state.anonymous.values_mut() {
             if let Some(entry) = entries
                 .iter_mut()
@@ -163,6 +168,29 @@ impl PendingAcquires {
                 entry.card_id = Some(card_id.to_owned());
                 return;
             }
+        }
+    }
+
+    pub(super) fn card_id(&self, service_request_id: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cards
+            .get(service_request_id)
+            .cloned()
+    }
+
+    pub(super) fn clear_card(&self, service_request_id: &str, card_id: &str) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state
+            .cards
+            .get(service_request_id)
+            .is_some_and(|recorded| recorded == card_id)
+        {
+            state.cards.remove(service_request_id);
         }
     }
 

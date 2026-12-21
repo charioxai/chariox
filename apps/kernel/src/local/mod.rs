@@ -480,8 +480,8 @@ pub use api::{
 pub use api::{
     ControlPlaneMachineTarget, ControlPlaneRequest, ControlPlaneResponse, MachineAcquisitionChoice,
     MachineAcquisitionEstimate, MachineAcquisitionOffer, MachineAcquisitionPeriod,
-    MachineAcquisitionRequest, MachineAcquisitionResult, MachineAcquisitionTerms,
-    MachineAllocationCapability, MachineOption,
+    MachineAcquisitionRequest, MachineAcquisitionRequestState, MachineAcquisitionRequestStatus,
+    MachineAcquisitionResult, MachineAcquisitionTerms, MachineAllocationCapability, MachineOption,
 };
 
 pub use api::{

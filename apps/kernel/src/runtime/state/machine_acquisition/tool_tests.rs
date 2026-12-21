@@ -2355,3 +2355,314 @@ async fn status_and_release_preserve_billed_cost_for_running_and_released_alloca
     assert_eq!(released_status["state"], "deleted");
     assert_eq!(released_status["billed_cost"], final_cost);
 }
+
+#[tokio::test]
+async fn status_by_request_id_tracks_unknown_allocated_closed_and_skips_service() {
+    let service = service(
+        vec![
+            option("small", "north", true),
+            option("sold-out", "north", true),
+        ],
+        &["sold-out"],
+    )
+    .await;
+    let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
+
+    // Unknown lookup resolves locally even when the connected service fails capabilities.
+    service
+        .capability_failures
+        .lock()
+        .unwrap()
+        .push_back(CapabilityAnswer::Fail(
+            "503 Service Unavailable",
+            "unavailable",
+        ));
+    let unknown = state
+        .machine_tool(
+            &token,
+            "chariox.machines.status",
+            serde_json::json!({"request_id": "missing-req-1"}),
+        )
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(unknown["status"], "unknown", "{unknown}");
+    assert_eq!(unknown["request_id"], "missing-req-1");
+    assert!(unknown.get("allocation_ref").is_none());
+    // The queued capability failure was untouched because status { request_id } did not call Cloud.
+    assert_eq!(service.capability_failures.lock().unwrap().len(), 1);
+    service.capability_failures.lock().unwrap().clear();
+
+    // Passing both allocation_ref and request_id, or blank request_id, is refused locally.
+    let both_err = state
+        .machine_tool(
+            &token,
+            "chariox.machines.status",
+            serde_json::json!({"allocation_ref": "alloc-1", "request_id": "missing-req-1"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(both_err.contains("not both"), "{both_err}");
+    let blank_err = state
+        .machine_tool(
+            &token,
+            "chariox.machines.status",
+            serde_json::json!({"request_id": "   "}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(blank_err.contains("cannot be empty"), "{blank_err}");
+
+    // Accepted request reports allocated with allocation_ref, class_id, region without calling Cloud.
+    let acquired = state
+        .machine_tool(
+            &token,
+            "chariox.machines.acquire",
+            serde_json::json!({"request_id": "req-alloc-1", "class_id": "small", "region": "north"}),
+        )
+        .await
+        .unwrap()
+        .payload;
+    let alloc_ref = acquired["allocation"]["allocation_ref"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    service
+        .capability_failures
+        .lock()
+        .unwrap()
+        .push_back(CapabilityAnswer::Fail(
+            "503 Service Unavailable",
+            "unavailable",
+        ));
+    let allocated = state
+        .machine_tool(
+            &token,
+            "chariox.machines.status",
+            serde_json::json!({"request_id": "req-alloc-1"}),
+        )
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(allocated["status"], "allocated", "{allocated}");
+    assert_eq!(allocated["request_id"], "req-alloc-1");
+    assert_eq!(allocated["allocation_ref"], alloc_ref);
+    assert_eq!(allocated["class_id"], "small");
+    assert_eq!(allocated["region"], "north");
+    assert_eq!(service.capability_failures.lock().unwrap().len(), 1);
+    service.capability_failures.lock().unwrap().clear();
+
+    // Caller isolation: a different caller key never sees this agent's request_id.
+    let other_status = state
+        .machine_acquire(
+            "other-agent",
+            MachineAcquisitionRequest::Status {
+                allocation_ref: None,
+                request_id: Some("req-alloc-1".into()),
+            },
+            None,
+            |_, _| async { panic!("status by request_id must not call plane") },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        other_status,
+        MachineAcquisitionResult::RequestStatus(status)
+            if status.status == crate::local::MachineAcquisitionRequestState::Unknown
+                && status.allocation_ref.is_none()
+    ));
+
+    // A request closed by the service reports closed locally with its chosen option.
+    assert!(state
+        .machine_tool(
+            &token,
+            "chariox.machines.acquire",
+            serde_json::json!({"request_id": "req-closed-1", "class_id": "sold-out", "region": "north"}),
+        )
+        .await
+        .is_err());
+    let closed = state
+        .machine_tool(
+            &token,
+            "chariox.machines.status",
+            serde_json::json!({"request_id": "req-closed-1"}),
+        )
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(closed["status"], "closed", "{closed}");
+    assert_eq!(closed["request_id"], "req-closed-1");
+    assert_eq!(closed["class_id"], "sold-out");
+    assert_eq!(closed["region"], "north");
+    assert!(closed.get("allocation_ref").is_none());
+}
+
+#[tokio::test]
+async fn status_by_request_id_reports_waiting_approved_denied_and_timed_out() {
+    let service = service(vec![option("small", "north", true)], &[]).await;
+    let (state, token, _workspace) = agent_kernel(service.api_url.clone()).await;
+    let mut config = state.owned.config_projection.snapshot();
+    config.user_config.agents.offload_without_asking = None;
+    state.owned.config_projection.update(config);
+    let session = state
+        .owned
+        .session_store
+        .list_sessions()
+        .into_iter()
+        .next()
+        .unwrap();
+    let (room, owner) = (session.id().to_owned(), session.owner_user_id().to_owned());
+
+    // 1) Open card -> waiting_for_owner -> owner approves -> approved -> retry -> allocated.
+    let waiting_acquire = state
+        .machine_tool(
+            &token,
+            "chariox.machines.acquire",
+            serde_json::json!({"request_id": "card-approve", "class_id": "small", "region": "north"}),
+        )
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(
+        waiting_acquire["status"], "waiting_for_owner",
+        "{waiting_acquire}"
+    );
+    let card_approve = state
+        .list_owner_interactions(&owner)
+        .into_iter()
+        .find(|card| card.interaction_id.starts_with("machine-acquisition-"))
+        .expect("approval card open")
+        .interaction_id;
+    let waiting_status = state
+        .machine_tool(
+            &token,
+            "chariox.machines.status",
+            serde_json::json!({"request_id": "card-approve"}),
+        )
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(
+        waiting_status["status"], "waiting_for_owner",
+        "{waiting_status}"
+    );
+    assert_eq!(waiting_status["interaction_id"], card_approve);
+    assert_eq!(waiting_status["class_id"], "small");
+    assert_eq!(waiting_status["region"], "north");
+
+    state
+        .resolve_terminal_runtime_interaction(&room, &card_approve, "approve", None, Some(&owner))
+        .await
+        .unwrap();
+    let mut approved_status = None;
+    for _ in 0..100 {
+        let payload = state
+            .machine_tool(
+                &token,
+                "chariox.machines.status",
+                serde_json::json!({"request_id": "card-approve"}),
+            )
+            .await
+            .unwrap()
+            .payload;
+        if payload["status"] == "approved" {
+            approved_status = Some(payload);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let approved_status = approved_status.expect("status transitions to approved");
+    assert_eq!(approved_status["request_id"], "card-approve");
+    assert_eq!(approved_status["class_id"], "small");
+
+    // 2) Owner denies card -> denied.
+    let waiting_deny = state
+        .machine_tool(
+            &token,
+            "chariox.machines.acquire",
+            serde_json::json!({"request_id": "card-deny", "class_id": "small", "region": "north"}),
+        )
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(
+        waiting_deny["status"], "waiting_for_owner",
+        "{waiting_deny}"
+    );
+    let card_deny = state
+        .list_owner_interactions(&owner)
+        .into_iter()
+        .find(|card| card.interaction_id.starts_with("machine-acquisition-"))
+        .expect("deny card open")
+        .interaction_id;
+    state
+        .resolve_terminal_runtime_interaction(&room, &card_deny, "deny", None, Some(&owner))
+        .await
+        .unwrap();
+    let mut denied_status = None;
+    for _ in 0..100 {
+        let payload = state
+            .machine_tool(
+                &token,
+                "chariox.machines.status",
+                serde_json::json!({"request_id": "card-deny"}),
+            )
+            .await
+            .unwrap()
+            .payload;
+        if payload["status"] == "denied" {
+            denied_status = Some(payload);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(denied_status.is_some(), "status transitions to denied");
+
+    // 3) Owner card times out -> timed_out.
+    let waiting_timeout = state
+        .machine_tool(
+            &token,
+            "chariox.machines.acquire",
+            serde_json::json!({"request_id": "card-timeout", "class_id": "small", "region": "north"}),
+        )
+        .await
+        .unwrap()
+        .payload;
+    assert_eq!(
+        waiting_timeout["status"], "waiting_for_owner",
+        "{waiting_timeout}"
+    );
+    let card_timeout = state
+        .list_owner_interactions(&owner)
+        .into_iter()
+        .find(|card| card.interaction_id.starts_with("machine-acquisition-"))
+        .expect("timeout card open")
+        .interaction_id;
+    state
+        .timeout_runtime_interaction(&room, &card_timeout)
+        .await
+        .unwrap();
+    let mut timed_out_status = None;
+    for _ in 0..100 {
+        let payload = state
+            .machine_tool(
+                &token,
+                "chariox.machines.status",
+                serde_json::json!({"request_id": "card-timeout"}),
+            )
+            .await
+            .unwrap()
+            .payload;
+        if payload["status"] == "timed_out" {
+            timed_out_status = Some(payload);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        timed_out_status.is_some(),
+        "status transitions to timed_out"
+    );
+}

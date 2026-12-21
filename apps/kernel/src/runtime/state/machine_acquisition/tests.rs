@@ -846,4 +846,5 @@ fn the_status_tool_lists_the_owners_allocations_within_its_byte_cap() {
     );
     assert_eq!(status.input_schema["required"], serde_json::json!([]));
     assert!(status.input_schema["properties"]["allocation_ref"].is_object());
+    assert!(status.input_schema["properties"]["request_id"].is_object());
 }

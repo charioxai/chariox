@@ -356,12 +356,13 @@ impl KernelRuntimeState {
         };
         let waited = self
             .wait_for_owner(wait, receiver, {
-                let (id, card_id, owner, agent, room) = (
+                let (id, card_id, owner, agent, room, service_request_id) = (
                     id.clone(),
                     card_id.clone(),
                     owner.clone(),
                     agent.map(str::to_owned),
                     room.clone(),
+                    request_id.clone(),
                 );
                 let receipt_message = receipt_message.clone();
                 move |state, answer| {
@@ -372,6 +373,7 @@ impl KernelRuntimeState {
                             approval_id: &id,
                             card_id: &card_id,
                             owner: &owner,
+                            service_request_id: &service_request_id,
                         },
                         agent,
                         receipt_message,
@@ -532,12 +534,7 @@ impl KernelRuntimeState {
             Some(tag) => format!("{ACQUISITION_DECISION_PREFIX}{tag}-{hash}"),
             None => format!("{ACQUISITION_DECISION_PREFIX}{hash}"),
         };
-        let identity = format!(
-            "{ACQUISITION_SENT_PREFIX}{:x}",
-            sha2::Sha256::digest(
-                format!("{room}\0{}\0{request_id}", agent.unwrap_or_default()).as_bytes()
-            )
-        );
+        let identity = request_status::acquisition_send_identity(&room, agent, request_id);
         Ok(Some(AcquisitionSubject {
             room,
             owner,
@@ -697,6 +694,7 @@ struct AcquisitionCard<'a> {
     approval_id: &'a str,
     card_id: &'a str,
     owner: &'a str,
+    service_request_id: &'a str,
 }
 
 /// Only an explicit Approve allows the acquisition, only an explicit Deny denies it, and a card
@@ -714,7 +712,12 @@ fn settle_acquisition(
         approval_id,
         card_id,
         owner,
+        service_request_id,
     } = card;
+    state
+        .owned
+        .pending_machine_acquires
+        .clear_card(service_request_id, card_id);
     use super::owner_wait::{OwnerAnswer, OwnerOutcome};
     match answer {
         OwnerAnswer::Chose(choice) if choice == "approve" => {
@@ -723,20 +726,38 @@ fn settle_acquisition(
                 Some(approval_id.to_owned()),
                 serde_json::json!({"owner":owner,"approved_at_ms":crate::session::unix_epoch_ms()}),
             ) {
-                Ok(_) => OwnerOutcome {
-                    status: "approved",
-                    message: "The owner approved this machine. Call chariox.machines.acquire again with the same request_id to acquire it".into(),
-                },
+                Ok(_) => {
+                    request_status::record_acquisition_outcome(
+                        state,
+                        service_request_id,
+                        owner,
+                        "approved",
+                        card_id,
+                    );
+                    OwnerOutcome {
+                        status: "approved",
+                        message: "The owner approved this machine. Call chariox.machines.acquire again with the same request_id to acquire it".into(),
+                    }
+                }
                 Err(error) => OwnerOutcome {
                     status: "failed",
                     message: format!("The owner approved, but the kernel could not record it, so nothing was sent: {error}. Ask again with the same request_id"),
                 },
             }
         }
-        OwnerAnswer::Chose(_) => OwnerOutcome {
-            status: "denied",
-            message: "The owner denied this request, so it was not sent to the service; nothing was allocated or charged".into(),
-        },
+        OwnerAnswer::Chose(_) => {
+            request_status::record_acquisition_outcome(
+                state,
+                service_request_id,
+                owner,
+                "denied",
+                card_id,
+            );
+            OwnerOutcome {
+                status: "denied",
+                message: "The owner denied this request, so it was not sent to the service; nothing was allocated or charged".into(),
+            }
+        }
         OwnerAnswer::Unanswered { why, expired } => {
             let already_approved = state
                 .owned
@@ -744,6 +765,15 @@ fn settle_acquisition(
                 .load_subject_events_by_kind(approval_id, "compute.acquisition_approved", 1)
                 .ok()
                 .is_some_and(|events| events.iter().any(|event| event.payload["owner"] == owner));
+            if !already_approved {
+                request_status::record_acquisition_outcome(
+                    state,
+                    service_request_id,
+                    owner,
+                    "timed_out",
+                    card_id,
+                );
+            }
             if expired
                 && !already_approved
                 && state
@@ -832,7 +862,7 @@ pub(crate) fn machine_tool_specs() -> Vec<crate::transport::runtime_tools::Runti
     [
         ("chariox.machines.options", "The machines you can acquire now: class_id, region, size, rate per minute and stock; an unavailable one cannot be acquired. Narrow a long list with query (words in class, region or note), region, min_vcpu, min_ram_gb, max_rate_per_minute_micros.", schema(serde_json::json!({"query":{"type":"string"},"region":{"type":"string"},"min_vcpu":{"type":"integer","minimum":1},"min_ram_gb":{"type":"integer","minimum":1},"max_rate_per_minute_micros":{"type":"integer","minimum":0}}),serde_json::json!([]))),
         ("chariox.machines.acquire", "Acquire a machine to run work elsewhere. Pass class_id (and region when the class is offered in several) from chariox.machines.options; nothing is picked for you. One out of stock is refused with those in stock. The kernel asks the owner first unless they let agents acquire without asking: then any size goes ahead with no card while the day's cost stays within their daily budget (the Room records class, rate and cost); otherwise the card says why. Unanswered after 60 s it returns waiting_for_owner and the answer (approved, denied, timed_out) reaches your inbox: call again with the same request_id. Returns allocation_ref; poll status until access is available, then reach the kernel with Room commands. timeout_s is the hard stop; release when done. Reuse request_id to retry after a lost response, timeout or refusal: it keeps the first try's option and returns the accepted allocation. Use a new one only when a refusal says the service closed the old one. Say in purpose, in one line, what it is for.", schema(serde_json::json!({"request_id":{"type":"string"},"class_id":{"type":"string"},"region":{"type":"string"},"timeout_s":{"type":"integer","minimum":1},"purpose":{"type":"string"}}),serde_json::json!([]))),
-        ("chariox.machines.status", "Read an allocation's state, its verified target kernel and the installed build toolchain version when the target answers. Use the allocation_ref returned by acquire. Without allocation_ref it lists every live allocation of the owner: ref, class, region, state, created, hard stop. The machine remains charged until deletion is confirmed.", schema(serde_json::json!({"allocation_ref":{"type":"string"}}),serde_json::json!([]))),
+        ("chariox.machines.status", "Read an allocation by allocation_ref (state, verified target kernel, build toolchain), read a local acquire request by request_id without calling the service, or pass neither to list the owner's live allocations (ref, class, region, state, created, hard stop). Charges continue until deletion is confirmed.", schema(serde_json::json!({"allocation_ref":{"type":"string"},"request_id":{"type":"string"}}),serde_json::json!([]))),
         ("chariox.machines.release", "Delete an acquired machine when its work is finished. Returns the allocation state; poll status until deleted to confirm the allocation has ended.", schema(serde_json::json!({"allocation_ref":{"type":"string"}}),serde_json::json!(["allocation_ref"]))),
     ].into_iter().map(|(name,description,input_schema)|RuntimeToolSpec{name:name.into(),description:description.into(),input_schema}).collect()
 }
@@ -873,7 +903,7 @@ impl KernelRuntimeState {
         let args: Args = serde_json::from_value(args).map_err(|_| {
             acquisition_error(
                 "invalid_request",
-                "Use request_id, class_id, region, timeout_s and purpose for acquire, allocation_ref for status and release, scope, machines_at_once and spend_per_day_micros for set_limits, query, region, min_vcpu, min_ram_gb and max_rate_per_minute_micros for options, and no arguments for limits",
+                "Use request_id, class_id, region, timeout_s and purpose for acquire, allocation_ref or request_id for status, allocation_ref for release, scope, machines_at_once and spend_per_day_micros for set_limits, query, region, min_vcpu, min_ram_gb and max_rate_per_minute_micros for options, and no arguments for limits",
             )
         })?;
         let runs = self
@@ -916,6 +946,7 @@ impl KernelRuntimeState {
             },
             "chariox.machines.status" => MachineAcquisitionRequest::Status {
                 allocation_ref: args.allocation_ref.clone(),
+                request_id: args.request_id.clone(),
             },
             "chariox.machines.release" => MachineAcquisitionRequest::Release {
                 allocation_ref: allocation_ref()?,
@@ -1021,6 +1052,28 @@ impl KernelRuntimeState {
         P: Fn(ControlPlaneRequest, String) -> F,
         F: std::future::Future<Output = Result<crate::local::ControlPlaneResponse, DaemonError>>,
     {
+        // Local request-id lookup and mutually exclusive status inputs resolve without calling
+        // the connected machine service.
+        match &request {
+            MachineAcquisitionRequest::Status {
+                allocation_ref: Some(_),
+                request_id: Some(_),
+            } => {
+                return Err(acquisition_error(
+                    "invalid_request",
+                    "Pass allocation_ref, request_id, or neither for machine status, not both",
+                ));
+            }
+            MachineAcquisitionRequest::Status {
+                allocation_ref: None,
+                request_id: Some(request_id),
+            } => {
+                return Ok(MachineAcquisitionResult::RequestStatus(
+                    self.machine_request_status(key, request_id, caller.as_ref())?,
+                ));
+            }
+            _ => {}
+        }
         let caps = plane(
             ControlPlaneRequest::Capabilities {},
             "machines:capabilities".into(),
@@ -1254,6 +1307,7 @@ impl KernelRuntimeState {
             }
             MachineAcquisitionRequest::Status {
                 allocation_ref: None,
+                request_id: None,
             } => {
                 let crate::local::ControlPlaneResponse::Machines { machines, .. } =
                     plane(ControlPlaneRequest::List {}, "machines:list".into()).await?
@@ -1275,6 +1329,7 @@ impl KernelRuntimeState {
             }
             MachineAcquisitionRequest::Status {
                 allocation_ref: Some(allocation_ref),
+                request_id: None,
             } => Ok(MachineAcquisitionResult::Machine(
                 plane(
                     ControlPlaneRequest::Get {
@@ -1285,6 +1340,10 @@ impl KernelRuntimeState {
                 .await
                 .map_err(|error| unknown_allocation(error, &allocation_ref))?,
             )),
+            MachineAcquisitionRequest::Status {
+                request_id: Some(_),
+                ..
+            } => unreachable!("handled before contacting the machine service"),
             MachineAcquisitionRequest::Release { allocation_ref } => {
                 let current = plane(
                     ControlPlaneRequest::Get {
@@ -1377,6 +1436,7 @@ pub(crate) mod limits;
 #[cfg(test)]
 mod limits_tests;
 pub(in crate::runtime::state) mod pending;
+mod request_status;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

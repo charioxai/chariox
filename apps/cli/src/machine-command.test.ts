@@ -86,6 +86,12 @@ test("machine acquire says it waits for the owner's card, then prints the alloca
 test("machine status and release name the allocation", async () => {
   const status = await run(["machine", "status", "alloc-1"], answer(machine))
   assert.deepEqual(status.requests, [{ MachineAcquisition: { action: "status", allocation_ref: "alloc-1" } }])
+  const byRequest = await run(["machine", "status", "--request-id", "try-1"], answer({ request_id: "try-1", status: "unknown", message: "No record" }))
+  assert.deepEqual(byRequest.requests, [{ MachineAcquisition: { action: "status", request_id: "try-1" } }])
+  assert.equal(JSON.parse(byRequest.out).status, "unknown")
+  const both = await run(["machine", "status", "alloc-1", "--request-id", "try-1"], answer({}))
+  assert.equal(both.exit, 2)
+  assert.deepEqual(both.requests, [])
   const release = await run(["machine", "release", "alloc-1"], answer({ ...machine, state: "deleting" }))
   assert.deepEqual(release.requests, [{ MachineAcquisition: { action: "release", allocation_ref: "alloc-1" } }])
   assert.equal(JSON.parse(release.out).state, "deleting")

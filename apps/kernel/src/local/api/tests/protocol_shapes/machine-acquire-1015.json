@@ -1,11 +1,12 @@
 {
-  "protocol_version": 1041,
+  "protocol_version": 1042,
   "relay_peer_protocol_version": 464,
   "requests": [
     { "MachineAcquisition": { "action": "options" } },
     { "MachineAcquisition": { "action": "acquire" } },
     { "MachineAcquisition": { "action": "acquire", "request_id": "try-1", "class_id": "small", "region": "north" } },
     { "MachineAcquisition": { "action": "status", "allocation_ref": "resource" } },
+    { "MachineAcquisition": { "action": "status", "request_id": "try-1" } },
     { "MachineAcquisition": { "action": "release", "allocation_ref": "resource" } },
     { "MachineAcquisition": { "action": "options", "query": "gpu north", "region": "north", "min_vcpu": 8, "min_ram_gb": 32, "max_rate_per_minute_micros": 50000 } },
     { "MachineAcquisition": { "action": "limits" } },
@@ -20,6 +21,9 @@
     { "MachineAcquisition": { "result": { "allocation": { "kind": "machine", "revision": 1, "available_actions": [], "allocation_ref": "resource", "state": "creating", "kernel_target": null, "access_state": "pending", "access_reason": null }, "option": null, "estimate": { "kind": "unknown", "reason": "No duration was specified; the total depends on when the machine is deleted" } } } },
     { "MachineAcquisition": { "result": { "kind": "machine", "revision": 2, "available_actions": [], "allocation_ref": "resource", "state": "deleting", "kernel_target": null, "access_state": "pending", "access_reason": null } } },
     { "MachineAcquisition": { "result": { "limits": { "account": { "machines_at_once": 4, "machines_in_use": 1, "spend_today_micros": 0, "spend_per_day_micros": 10000000, "currency": "EUR", "version": 1 }, "no_ask": { "enabled": true, "spend_per_day_micros": 15000000, "effective_spend_per_day_micros": 10000000, "clamped": true } } } } },
-    { "MachineAcquisition": { "result": { "limits": { "account": null, "no_ask": { "enabled": false, "spend_per_day_micros": null, "effective_spend_per_day_micros": null, "clamped": false } } } } }
+    { "MachineAcquisition": { "result": { "limits": { "account": null, "no_ask": { "enabled": false, "spend_per_day_micros": null, "effective_spend_per_day_micros": null, "clamped": false } } } } },
+    { "MachineAcquisition": { "result": { "request_id": "try-1", "status": "allocated", "message": "The service accepted this request. Call status with allocation_ref to read the machine's current state.", "allocation_ref": "resource", "class_id": "small", "region": "north" } } },
+    { "MachineAcquisition": { "result": { "request_id": "try-2", "status": "waiting_for_owner", "message": "Waiting for the owner to decide on card card-1.", "class_id": "small", "region": "north", "interaction_id": "card-1", "registration_id": "reg-1", "expires_at_ms": 1700000300000 } } },
+    { "MachineAcquisition": { "result": { "request_id": "try-3", "status": "unknown", "message": "No record for this request_id." } } }
   ]
 }

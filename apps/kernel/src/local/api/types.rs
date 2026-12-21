@@ -898,4 +898,8 @@ pub use workspace::*;
 /// Local 1041 (row 1246, relay peer unchanged): dictation `set_languages {languages, auto_detect}` replaces
 /// `set_language`, and status reports `languages`, `auto_detect` and `languages_chosen`.
 /// Local 1041 (row 1399): `PowerState.not_charging_reason` (`NotChargingReason`) explaining why a plugged-in battery is not charging.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1041;
+/// Local 1042 (row 869, relay peer unchanged): `MachineAcquisitionRequest::Status.request_id`
+/// and `MachineAcquisitionResult::RequestStatus` (`MachineAcquisitionRequestStatus`,
+/// `MachineAcquisitionRequestState`) let callers inspect a local acquire request by `request_id`
+/// without contacting the remote machine service.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1042;
