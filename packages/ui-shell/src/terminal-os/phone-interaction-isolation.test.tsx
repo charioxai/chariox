@@ -11760,3 +11760,81 @@ test("1394 Wave 121: windowPreview avoids probing nested content-visibility rows
     window.cancelAnimationFrame = prevCancelRaf
   }
 })
+
+test("1394 Wave 122: usePhoneNavigation avoids extra renders on Home return and warm reopen, and openProgram/clearBrowserShow preserve structural sharing with 0 structuredClone calls", async () => {
+  const { usePhoneNavigation } = await import("./use-phone-navigation.js")
+  const { openProgram, clearBrowserShow, browserShow, phoneTabRequest } = await import("./programs/open-program.js")
+  const { addDesk, initialShellState, openWindow, switchDesk } = await import("@chariox/terminal-os-model")
+
+  // 1) usePhoneNavigation: Home return and warm reopen of unchanged window trigger zero follow-up setState renders.
+  const host = document.createElement("div")
+  host.innerHTML = `<div class="desktop"><section data-window-id="w122"><button type="button" data-settings-section="appearance" aria-current="true">Appearance</button></section></div><div id="mount"></div>`
+  document.body.appendChild(host)
+  const root = createRoot(host.querySelector<HTMLElement>("#mount")!)
+  const frame122 = { id: "w122", activeTabId: "t122", tabs: [{ id: "t122", kind: "feature" as const, feature: { id: "settings" }, title: "Settings" }] }
+  let renders = 0
+  let latestChoices: readonly string[] = []
+  function Harness({ active }: { readonly active: boolean }) {
+    renders += 1
+    const nav = usePhoneNavigation(active ? frame122 as never : undefined, () => {})
+    latestChoices = nav.choices.map(c => c.label)
+    return null
+  }
+  try {
+    await act(async () => { root.render(<Harness active />) })
+    assert.deepStrictEqual(latestChoices, ["Appearance"])
+
+    const beforeHome = renders
+    await act(async () => { root.render(<Harness active={false} />) })
+    assert.deepStrictEqual(latestChoices, [], "Desk home gets empty choices immediately")
+    assert.strictEqual(renders, beforeHome + 1, "returning to Desk home must trigger exactly 1 render (0 effect setStates)")
+
+    const beforeWarmReopen = renders
+    await act(async () => { root.render(<Harness active />) })
+    assert.deepStrictEqual(latestChoices, ["Appearance"], "warm reopen has cached section choices on frame 1")
+    assert.strictEqual(renders, beforeWarmReopen + 1, "warm reopen of unchanged window must trigger exactly 1 render (0 effect setStates)")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
+
+  // 2) openProgram (with launch modifiers) + clearBrowserShow run with 0 structuredClone calls and share siblings/inactive Desks.
+  let state = initialShellState()
+  state = openWindow(state, { id: "t-phone", kind: "feature", feature: { id: "phone" }, title: "Phone" })
+  state = openWindow(state, { id: "t-browser", kind: "feature", feature: { id: "browser" }, title: "Browser" })
+  state = addDesk(state)
+  state = openWindow(state, { id: "t-d2", kind: "feature", feature: { id: "files" }, title: "Files" })
+  state = switchDesk(state, state.desks[0]!.id)
+
+  const desk2Before = state.desks[1]!
+  const browserBefore = state.desks[0]!.windows[1]!
+  const realClone = globalThis.structuredClone
+  let clones = 0
+  globalThis.structuredClone = ((...args: Parameters<typeof structuredClone>) => {
+    clones += 1
+    return realClone(...args)
+  }) as typeof structuredClone
+
+  try {
+    const withPhoneTab = openProgram(state, { programId: "phone", kernelId: null, phoneTab: "keypad" })
+    assert.strictEqual(clones, 0, `expected 0 structuredClone calls in openProgram(phoneTab), got ${clones}`)
+    assert.strictEqual(withPhoneTab.desks[1], desk2Before)
+    assert.strictEqual(withPhoneTab.desks[0]!.windows[1], browserBefore)
+    assert.strictEqual(phoneTabRequest(withPhoneTab.desks[0]!.windows[0]!)?.tab, "keypad")
+
+    const withShow = openProgram(withPhoneTab, { programId: "browser", kernelId: null, show: { url: "https://example.test", nonce: 7 } })
+    assert.strictEqual(clones, 0, `expected 0 structuredClone calls in openProgram(show), got ${clones}`)
+    assert.strictEqual(withShow.desks[1], desk2Before)
+    assert.strictEqual(withShow.desks[0]!.windows[0], withPhoneTab.desks[0]!.windows[0])
+    const browserFrame = withShow.desks[0]!.windows[1]!
+    assert.deepStrictEqual(browserShow(browserFrame), { url: "https://example.test", nonce: 7 })
+
+    const cleared = clearBrowserShow(withShow, browserFrame.id, browserFrame.id, 7)
+    assert.strictEqual(clones, 0, `expected 0 structuredClone calls in clearBrowserShow, got ${clones}`)
+    assert.strictEqual(cleared.desks[1], desk2Before)
+    assert.strictEqual(cleared.desks[0]!.windows[0], withPhoneTab.desks[0]!.windows[0])
+    assert.strictEqual(browserShow(cleared.desks[0]!.windows[1]!), null)
+  } finally {
+    globalThis.structuredClone = realClone
+  }
+})
