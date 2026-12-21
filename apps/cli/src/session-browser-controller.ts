@@ -117,6 +117,9 @@ export function createSessionBrowserController(deps: SessionBrowserControllerDep
         action.lifecycleAction,
         selectedWaitingRoomState(action.selectedIndex),
       ).then(() => {
+        if (!deps.isOpen()) {
+          return
+        }
         const nextLength = deps.visibleSessions().length
         if (nextLength === 0) {
           deps.closeDialog()
@@ -124,6 +127,8 @@ export function createSessionBrowserController(deps: SessionBrowserControllerDep
           deps.setSelectedIndex((index) => clampSessionBrowserIndex(index, nextLength))
           deps.renderOverlay()
         }
+      }, (error) => {
+        deps.flashFooter(formatError(error), "error")
       })
       return true
     }

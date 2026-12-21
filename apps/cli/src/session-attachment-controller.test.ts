@@ -164,3 +164,31 @@ test("finalizeAttachedSessionBinding runs resize, catch-up, reload, and pane ref
     "refreshAgentPanes:hydrated",
   ])
 })
+
+test("finalizeAttachedSessionBinding stops when superseded by another Room mid-attach", async () => {
+  const events: string[] = []
+  let activeSession = createSession("session-1")
+  let activeAttachment: RuntimeAttachment = { id: "att-1", session_id: "session-1" }
+
+  const controller = createSessionAttachmentController({
+    isAttached: () => true,
+    attachmentState: () => activeAttachment,
+    sessionState: () => activeSession,
+    maybeResize: async () => {
+      events.push("maybeResize")
+      activeSession = createSession("session-2")
+      activeAttachment = { id: "att-2", session_id: "session-2" }
+    },
+    catchUpAttachedSession: async () => { events.push("catchUp") },
+    getSessionState: async () => { events.push("getState"); return createSession("session-1") },
+    applySessionState: () => {},
+    refreshAgentPanes: async () => { events.push("refreshPanes") },
+  })
+
+  await controller.finalizeAttachedSessionBinding({
+    sessionId: "session-1",
+    attachmentId: "att-1",
+    session: createSession("session-1"),
+  })
+  assert.deepEqual(events, ["maybeResize"])
+})
