@@ -498,6 +498,7 @@ for line in sys.stdin:
     #[test]
     fn row1222_quota_banner_followed_by_idle_stop_hook_fails_as_usage_limit_not_success() {
         use crate::provider::{usage_limit_reset_at_ms, TurnOutcome, TurnOutcomeKind};
+        use std::io::Write;
         use std::process::{Command, Stdio};
         let script = std::env::temp_dir().join(format!(
             "chariox-mock-antigravity-r1222-idle-{}-{:08x}.py",
