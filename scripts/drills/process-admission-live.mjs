@@ -24,6 +24,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
 import { LocalIpcClient } from "../../packages/kernel-client/dist/ipc.js"
 import { runDiskCells } from "./process-admission-disk-cells.mjs"
+import { PROVIDER_IDS, providerDescriptor } from "../lib/provider-registry.mjs"
 
 const flags = new Map()
 for (let i = 2; i < process.argv.length; i++) flags.set(process.argv[i], process.argv[++i])
@@ -317,27 +318,42 @@ try {
   const claudeProfile = (await rpc({ SetProviderAccountCredential: { provider: "claude", account_profile: "default", value: readFileSync(loginFile, "utf8").trim(), overwrite: true } })).ProviderAccountCredentialStored.account_profile
   note("login-stored")
   const agentCount = Number(flags.get("--agents") ?? 1)
-  // --codex-agents 5,4: those agent numbers run Codex (a linked profile, --codex-profile-dir) instead of Claude;
-  // --opencode-agents 3 the same for OpenCode (--opencode-profile-dir, --opencode-model).
-  const codexNumbers = (flags.get("--codex-agents") ?? "").split(",").filter(Boolean).map(Number)
-  const opencodeNumbers = (flags.get("--opencode-agents") ?? "").split(",").filter(Boolean).map(Number)
-  if (codexNumbers.length) {
-    await rpc({ LinkProviderAccountProfile: { provider: "codex", label: "drill-codex", path: resolve(need("--codex-profile-dir")) } })
-    note("codex-linked")
+  // --<provider>-agents 5,4: assign specific agent numbers to any registered provider
+  // (linked via --<provider>-profile-dir, optional --<provider>-model / --<provider>-effort).
+  const defaultProvider = flags.get("--default-provider") ?? "claude"
+  const assignedProvider = new Map()
+  const linkedProfiles = new Map()
+  for (const providerId of PROVIDER_IDS) {
+    if (providerId === defaultProvider) continue
+    const numbers = (flags.get(`--${providerId}-agents`) ?? "").split(",").filter(Boolean).map(Number)
+    if (!numbers.length) continue
+    const label = `drill-${providerId}`
+    const linked = (await rpc({ LinkProviderAccountProfile: { provider: providerId, label, path: resolve(need(`--${providerId}-profile-dir`)) } })).ProviderAccountProfile.profile
+    if (providerDescriptor(providerId)?.hosts_third_party_models) {
+      await rpc({ RefreshProviderAccountProfile: { provider: providerId, account_profile: linked.profile_id } })
+      const listed = (await rpc({ ListProviderAccountProfiles: { provider: providerId } })).ProviderAccountProfilesListed.profiles.find(p => p.label === label)
+      linkedProfiles.set(providerId, listed?.profile_id ?? linked.profile_id)
+      note(`${providerId}-linked`, { profile: linked.profile_id })
+    } else {
+      linkedProfiles.set(providerId, label)
+      note(`${providerId}-linked`)
+    }
+    for (const n of numbers) assignedProvider.set(n, providerId)
   }
-  if (opencodeNumbers.length) {
-    const linked = (await rpc({ LinkProviderAccountProfile: { provider: "opencode", label: "drill-opencode", path: resolve(need("--opencode-profile-dir")) } })).ProviderAccountProfile.profile
-    await rpc({ RefreshProviderAccountProfile: { provider: "opencode", account_profile: linked.profile_id } })
-    note("opencode-linked", { profile: linked.profile_id })
-  }
-  const opencodeProfile = opencodeNumbers.length ? (await rpc({ ListProviderAccountProfiles: { provider: "opencode" } })).ProviderAccountProfilesListed.profiles.find(p => p.label === "drill-opencode").profile_id : null
-  const providerOf = n => codexNumbers.includes(n) ? "codex" : opencodeNumbers.includes(n) ? "opencode" : "claude"
   const agents = []
   for (let n = 1; n <= agentCount; n++) {
-    const provider = providerOf(n)
-    const choice = provider === "codex" ? { account_profile: "drill-codex", model: "gpt-6-luna", effort: "low" }
-      : provider === "opencode" ? { account_profile: opencodeProfile, model: flags.get("--opencode-model") ?? "opencode-go/deepseek-v4.1-flash" }
-      : { account_profile: claudeProfile, model: "claude-haiku-5-5" }
+    const provider = assignedProvider.get(n) ?? defaultProvider
+    const thirdPartyHost = Boolean(providerDescriptor(provider)?.hosts_third_party_models)
+    const defaultModel = provider === defaultProvider
+      ? (flags.get(`--${provider}-model`) ?? "claude-haiku-5-5")
+      : thirdPartyHost
+        ? (flags.get(`--${provider}-model`) ?? "opencode-go/deepseek-v4.1-flash")
+        : (flags.get(`--${provider}-model`) ?? "gpt-6-luna")
+    const choice = provider === defaultProvider
+      ? { account_profile: claudeProfile, model: defaultModel }
+      : thirdPartyHost
+        ? { account_profile: linkedProfiles.get(provider), model: defaultModel }
+        : { account_profile: linkedProfiles.get(provider), model: defaultModel, effort: flags.get(`--${provider}-effort`) ?? "low" }
     const spawned = (await rpc({ SpawnAgent: { session_id: sessionId, provider, ...choice, permission_level: "yolo", alias: `builder${n}` } })).AgentSpawned.agent
     note("agent", { n, provider, id: spawned.id, model: choice.model })
     agents.push(spawned)

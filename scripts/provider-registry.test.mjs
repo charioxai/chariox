@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
+import { providerNetwork } from './e2e-stack/context-switch/provider-proxy.mjs'
 import {
   PROVIDERS,
   PROVIDER_BACKEND_IDS,
@@ -66,4 +70,32 @@ test('partitions drill providers so a registered provider without a drill is a n
     () => partitionDrillProviders(['codex', 'not-a-provider'], ['codex'], { registryProviders: withFifth }),
     /unknown provider "not-a-provider"/,
   )
+})
+
+test('providerNetwork accepts any registered provider dynamically and rejects unknown providers', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'chariox-provider-proxy-test-'))
+  try {
+    await assert.rejects(
+      () => providerNetwork({ root, env: {}, record: async () => {}, provider: 'not-a-provider' }),
+      /Unsupported isolated official provider/,
+    )
+    const env = { CHARIOX_ANTIGRAVITY_BIN: '/usr/local/bin/antigravity' }
+    const recorded = []
+    const proxy = await providerNetwork({
+      root,
+      env,
+      record: async (name, data) => recorded.push({ name, data }),
+      provider: 'antigravity',
+    })
+    try {
+      assert.equal(env.CHARIOX_ANTIGRAVITY_BIN, join(root, 'antigravity-egress.sh'))
+      const wrapper = await readFile(env.CHARIOX_ANTIGRAVITY_BIN, 'utf8')
+      assert.match(wrapper, /exec '\/usr\/local\/bin\/antigravity' "\$@"/)
+      assert.equal(recorded[0]?.data?.provider, 'antigravity')
+    } finally {
+      await proxy.close()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 })

@@ -10,6 +10,7 @@ import { Fixture, until } from '../room-exec/fixture.mjs'
 import { startKeyService } from './service.mjs'
 import { signInValidation } from '/w/valenv/scripts/sign-in.mjs'
 import * as req from '../../../packages/kernel-client/dist/ipc-requests.js'
+import { formatBackendChoices, isRegisteredProviderOrBackend } from '../../lib/provider-registry.mjs'
 
 const options = new Map()
 for (let i = 2; i < process.argv.length; i += 2) options.set(process.argv[i], process.argv[i + 1])
@@ -23,7 +24,7 @@ const expectedRed = options.get('--expected-red') === 'yes'
 const dprs = options.has('--dprs') ? options.get('--dprs').split(',').map(Number) : expectedRed ? [1] : [1,2]
 if (!dprs.length || dprs.some(dpr => ![1,2].includes(dpr))) throw new Error('--dprs accepts 1,2')
 const providers = (options.get('--providers') ?? 'codex,claude-p').split(',')
-if (providers.some(provider => !['codex','claude-p'].includes(provider))) throw new Error('validation providers are codex and claude-p')
+if (providers.some(provider => !isRegisteredProviderOrBackend(provider))) throw new Error(`validation providers must be registered backends (${formatBackendChoices()})`)
 if (providers.includes('codex') && !codexScope) throw new Error('set --codex-scope for Codex')
 const { chromium } = await import(pathToFileURL(path.join(cloud, 'node_modules/playwright-core/index.mjs')))
 const fixture = new Fixture({ home, evidence, kernelBinary, relayBinary })

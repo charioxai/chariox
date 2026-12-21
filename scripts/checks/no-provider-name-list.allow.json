@@ -41,16 +41,6 @@
  {"path":"packages/kernel-client/src/prompt-provider-selection.ts","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
  {"path":"packages/kernel-client/src/provider-account-capacity.ts","count":3,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
  {"path":"packages/kernel-client/src/shell-core.ts","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
- {"path":"scripts/drills/catalog-continuation-restart.mjs","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
- {"path":"scripts/drills/inbox-peer-acceptance.mjs","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
  {"path":"scripts/drills/message-task-continuity.mjs","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
- {"path":"scripts/drills/notif-external-agent.mjs","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
- {"path":"scripts/drills/placed-agent-jobs.mjs","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
- {"path":"scripts/drills/process-admission-live.mjs","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
- {"path":"scripts/drills/recurring-timer-after-turn.mjs","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
- {"path":"scripts/e2e-stack/context-switch/common.mjs","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
- {"path":"scripts/e2e-stack/context-switch/provider-proxy.mjs","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
- {"path":"scripts/e2e-stack/context-switch/runtime.mjs","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
- {"path":"scripts/e2e-stack/resource-register/live.mjs","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"},
- {"path":"scripts/e2e-stack/vault-autonomy/login-submit-live.mjs","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"}
+ {"path":"scripts/drills/notif-external-agent.mjs","count":1,"why":"hand-written provider list or gate from before the provider registry; read the provider registry instead"}
 ]

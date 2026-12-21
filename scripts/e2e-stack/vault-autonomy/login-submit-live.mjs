@@ -12,10 +12,11 @@ import {spawn} from 'node:child_process'
 import {pathToFileURL} from 'node:url'
 import {startGitea} from './gitea-service.mjs'
 import {signInIfRequired} from '/w/valenv/scripts/sign-in.mjs'
+import {formatProviderChoices,isRegisteredProvider} from '../../lib/provider-registry.mjs'
 
 const cloudRepo=process.env.LSUB_CLOUD_REPO, profileHome=process.env.LSUB_PROFILE_HOME, giteaBinary=process.env.LSUB_GITEA
 const site=process.env.LSUB_SITE??'gitea', providerName=process.env.LSUB_PROVIDER??'codex'
-assert.ok(['gitea','public'].includes(site)&&['codex','claude'].includes(providerName))
+assert.ok(['gitea','public'].includes(site)&&isRegisteredProvider(providerName),`LSUB_PROVIDER must be one of ${formatProviderChoices()}`)
 assert.ok([cloudRepo,process.env.LSUB_BUILD_MANIFEST,...(site==='gitea'?[giteaBinary]:[]),...(providerName==='codex'?[profileHome]:[])].every(value=>value&&path.isAbsolute(value)), 'Set absolute Cloud (playwright), Gitea binary, codex profile and build-manifest paths')
 const {chromium}=await import(pathToFileURL(path.join(cloudRepo,'node_modules/playwright-core/index.mjs')).href)
 const {startKernelFixture,waitFor}=await import(pathToFileURL(path.join(cloudRepo,'apps/web/scripts/lib/external-access-kernel-fixture.mjs')).href)
