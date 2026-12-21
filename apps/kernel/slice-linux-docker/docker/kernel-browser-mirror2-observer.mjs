@@ -599,6 +599,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         // handlers that focus a control and mutate the DOM (e.g. theme toggles) ship in one packet.
         const soon = () => { if (performance.now() - pressedAt < 100) setTimeout(moved, 12); else later(); };
         listen('focusin', soon);
+        listen('focusout', soon);
         // A key (or a press) can turn the focused element's ring on (off) without moving the focus.
         listen('keydown', later);
         listen('pointerup', () => { pressedAt = -Infinity; later(); });

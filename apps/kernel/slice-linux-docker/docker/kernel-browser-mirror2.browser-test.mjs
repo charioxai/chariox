@@ -4359,3 +4359,47 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('MP-08/MP-10 Row 1449: programmatic blur in light DOM, Shadow DOM, and same-origin iframe wakes observer and clears focused', () => mirrored(
+  `<button id="lightBtn" type="button">Light</button>
+   <div id="host"></div>
+   <iframe id="sub" src="/sub" style="width:240px;height:80px;border:0"></iframe>
+   <script>
+     const sr = document.getElementById('host').attachShadow({ mode: 'open' });
+     sr.innerHTML = '<button id="shadowBtn" type="button">Shadow</button>';
+   </script>`,
+  async ({ next, evaluate }) => {
+    await new Promise(resolve => setTimeout(resolve, 400));
+    const snap = await next(3000);
+    assert.equal(snap.reset, true);
+    // Wait for any initial post-snapshot settle packet so waitDrain(500) is genuinely idle.
+    await new Promise(resolve => setTimeout(resolve, 600));
+    const waitFocused = async (wantNonNull, label, trigger) => {
+      const pending = next(1500);
+      await new Promise(resolve => setTimeout(resolve, 40));
+      const t0 = performance.now();
+      await trigger();
+      const pkt = await pending;
+      const elapsedMs = Math.round(performance.now() - t0);
+      assert.equal(wantNonNull ? pkt.focused !== null : pkt.focused === null, true, `${label}: expected focused ${wantNonNull ? '!== null' : '=== null'}, got ${pkt.focused} (${elapsedMs} ms)`);
+      assert.ok(elapsedMs < 300, `${label}: must wake immediately via focusin/focusout instead of waiting out 500 ms poll (took ${elapsedMs} ms)`);
+      return pkt.focused;
+    };
+
+    // 1. Light DOM button focus -> programmatic blur (must wake immediately via focusout, not wait for 500ms poll).
+    const lightId = await waitFocused(true, 'light focus', () => evaluate(`document.getElementById('lightBtn').focus(); true`));
+    assert.ok(lightId);
+    assert.equal(await waitFocused(false, 'light blur', () => evaluate(`document.getElementById('lightBtn').blur(); true`)), null);
+
+    // 2. Shadow DOM button focus -> programmatic blur.
+    const shadowId = await waitFocused(true, 'shadow focus', () => evaluate(`document.getElementById('host').shadowRoot.getElementById('shadowBtn').focus(); true`));
+    assert.ok(shadowId && shadowId !== lightId);
+    assert.equal(await waitFocused(false, 'shadow blur', () => evaluate(`document.getElementById('host').shadowRoot.getElementById('shadowBtn').blur(); true`)), null);
+
+    // 3. Same-origin iframe button focus -> programmatic blur.
+    const frameBtnId = await waitFocused(true, 'iframe focus', () => evaluate(`document.getElementById('sub').contentDocument.getElementById('frameBtn').focus(); true`));
+    assert.ok(frameBtnId && frameBtnId !== lightId && frameBtnId !== shadowId);
+    assert.equal(await waitFocused(false, 'iframe blur', () => evaluate(`document.getElementById('sub').contentDocument.getElementById('frameBtn').blur(); true`)), null);
+  },
+  { '/sub': { type: 'text/html', body: '<!doctype html><button id="frameBtn" type="button">Frame</button>' } },
+));
