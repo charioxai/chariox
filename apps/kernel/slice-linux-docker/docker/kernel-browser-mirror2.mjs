@@ -145,16 +145,65 @@ const NEAR_PX = 800, SETTLE_MS = 150, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 
 // Trusted admission error: never constructed from page/CDP error strings.
 export class MirrorInputEpochRefusal extends Error { constructor() { super('MP-11: stale mirror input epoch'); } }
 
+const isSvgProlog = bytes => {
+  const limit = Math.min(bytes.length, 8192);
+  let pos = bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
+  while (pos < limit && (bytes[pos] === 0x20 || bytes[pos] === 0x09 || bytes[pos] === 0x0a || bytes[pos] === 0x0d)) pos++;
+  if (pos >= limit || bytes[pos] !== 0x3c) return false;
+  const text = bytes.subarray(pos, limit).toString('utf8');
+  let i = 0, seenDoctype = false;
+  const doctypeRe = /<!DOCTYPE\s+svg(?=[\s\[>])/iy;
+  while (i < text.length) {
+    while (i < text.length && /\s/.test(text[i])) i++;
+    if (text.startsWith('<!--', i)) {
+      const end = text.indexOf('-->', i + 4);
+      if (end < 0) return false;
+      i = end + 3;
+      continue;
+    }
+    if (text.startsWith('<?', i)) {
+      const end = text.indexOf('?>', i + 2);
+      if (end < 0) return false;
+      i = end + 2;
+      continue;
+    }
+    doctypeRe.lastIndex = i;
+    if (!seenDoctype && doctypeRe.test(text)) {
+      seenDoctype = true;
+      let j = i + 9, bracket = 0, quote = '';
+      while (j < text.length) {
+        const c = text[j];
+        if (quote) { if (c === quote) quote = ''; j++; continue; }
+        if (c === '"' || c === "'") { quote = c; j++; continue; }
+        if (bracket > 0 && text.startsWith('<!--', j)) {
+          const end = text.indexOf('-->', j + 4);
+          if (end < 0) return false;
+          j = end + 3;
+          continue;
+        }
+        if (c === '[') bracket++;
+        else if (c === ']' && bracket > 0) bracket--;
+        else if (c === '>' && bracket === 0) { j++; break; }
+        j++;
+      }
+      if (bracket !== 0 || quote || text[j - 1] !== '>') return false;
+      i = j;
+      continue;
+    }
+    break;
+  }
+  return /^<svg(?=[\s/>])/i.test(text.slice(i, i + 6));
+};
+
 // Bounded media type sniffing; decoded size is bounded before any client decoder.
 export function mirrorResourceType(bytes, kind) {
-  const text = bytes.subarray(0, 512).toString('utf8').replace(/^﻿/, '').trimStart();
   if (kind === 'image') {
     if (bytes.length >= 24 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return 'image/png';
     if (bytes.length >= 10 && ['GIF87a', 'GIF89a'].includes(bytes.toString('ascii', 0, 6))) return 'image/gif';
     if (bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return 'image/jpeg';
     if (bytes.length >= 16 && bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
     if (bytes.length >= 12 && bytes.toString('ascii', 4, 12) === 'ftypavif') return 'image/avif';
-    if (/^(<\?xml[^>]*>\s*)?(<!--[\s\S]*?-->\s*)*(<!DOCTYPE[^>]*>\s*)?<svg[\s>]/i.test(text)) return 'image/svg+xml';
+    if (isSvgProlog(bytes)) return 'image/svg+xml';
     return null;
   }
   if (bytes.length >= 48 && ['wOF2', 'wOFF'].includes(bytes.toString('ascii', 0, 4))) return bytes.toString('ascii', 0, 4) === 'wOF2' ? 'font/woff2' : 'font/woff';

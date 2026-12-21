@@ -161,6 +161,17 @@ test('MP-11: resource bytes are typed by content, not by URL or header', () => {
   assert.equal(mirrorResourceType(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, ...Array(16).fill(0)]), 'font'), null);
 });
 
+test('MP-10/MP-11: mirrorResourceType sniffs SVG prologs with >512B comments, post-DOCTYPE comments/PIs, and DTD subsets while rejecting non-SVG XML/HTML', () => {
+  assert.equal(mirrorResourceType(Buffer.from(`<!-- ${'x'.repeat(1200)} --><svg/>`), 'image'), 'image/svg+xml');
+  assert.equal(mirrorResourceType(Buffer.from('<?xml version="1.0"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><!-- note --><?xml-stylesheet href="a.css"?><svg></svg>'), 'image'), 'image/svg+xml');
+  assert.equal(mirrorResourceType(Buffer.from('<!DOCTYPE svg [ <!ENTITY a "1"> <!-- ]> --> ]><svg/>'), 'image'), 'image/svg+xml');
+  assert.equal(mirrorResourceType(Buffer.from('<!DOCTYPE html><svg></svg>'), 'image'), null);
+  assert.equal(mirrorResourceType(Buffer.from('<!DOCTYPE svg><!DOCTYPE svg><svg/>'), 'image'), null);
+  assert.equal(mirrorResourceType(Buffer.from('<!-- unclosed <svg/>'), 'image'), null);
+  assert.equal(mirrorResourceType(Buffer.from('<!DOCTYPE svg [ <!ENTITY a "1"><svg/>'), 'image'), null);
+  assert.equal(mirrorResourceType(Buffer.from('<svgscript></svgscript>'), 'image'), null);
+});
+
 test('MP-10: compact wire records keep ids, parents, kinds and fields (fixture shared with the client decoder)', () => {
   const records = [
     { id: 'n1', parent: null, kind: 'document' },

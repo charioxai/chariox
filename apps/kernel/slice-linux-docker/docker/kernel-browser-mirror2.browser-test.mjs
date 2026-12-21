@@ -4359,3 +4359,28 @@ test('row 1218 fix 7: already-admitted canvas lease retires when opaque player o
   },
   {},
 ));
+
+test('MP-10/MP-11: mirrorResourceType delivers SVGs with >512-byte license comments, post-DOCTYPE comments, and Illustrator DTD subsets', () => mirrored(
+  `<img id="lic" src="/license.svg" width="30" height="40">
+   <img id="post" src="/post-doctype.svg" width="30" height="40">
+   <img id="dtd" src="/illustrator-dtd.svg" width="30" height="40">`,
+  async ({ next }) => {
+    const view = imageViews(await next(), ['lic', 'post', 'dtd']);
+    const expected = [['lic', '114477', null], ['post', '225588', null], ['dtd', '336699', null]];
+    assert.deepEqual(await settleImages(next, view, expected), expected);
+  },
+  {
+    '/license.svg': {
+      type: 'image/svg+xml',
+      body: `<?xml version="1.0" encoding="UTF-8"?>\n<!-- ${'Apache License 2.0 header padding '.repeat(30)}-->\n<svg xmlns="http://www.w3.org/2000/svg" width="30" height="40"><path fill="#114477" d="M0 0h30v40H0z"/></svg>`,
+    },
+    '/post-doctype.svg': {
+      type: 'image/svg+xml',
+      body: `<?xml version="1.0"?>\n<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">\n<!-- Generator: Inkscape -->\n<?xml-stylesheet type="text/css" href="x.css"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="30" height="40"><path fill="#225588" d="M0 0h30v40H0z"/></svg>`,
+    },
+    '/illustrator-dtd.svg': {
+      type: 'image/svg+xml',
+      body: `<?xml version="1.0" encoding="utf-8"?>\n<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd" [\n  <!ENTITY ns_svg "http://www.w3.org/2000/svg">\n]>\n<svg xmlns="http://www.w3.org/2000/svg" width="30" height="40"><path fill="#336699" d="M0 0h30v40H0z"/></svg>`,
+    },
+  },
+));
