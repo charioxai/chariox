@@ -149,6 +149,14 @@ export interface AppAccountSummary {
   bound_at_ms: number
 }
 
+/** Row 1473: one kept answer on an App's first-use card. `agent_name` is empty when the agent is gone. */
+export interface AppAgentPermissionSummary {
+  agent_id: string
+  agent_name: string
+  decision: "always" | "deny"
+  decided_at_ms: number
+}
+
 /** A standing permission the owner gave: the action class runs without its card in this repository. */
 export interface AppStandingSummary {
   standing_id: string

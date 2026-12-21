@@ -261,6 +261,7 @@ export { SYSTEM_APP_IDS, isSystemAppId, uninstallInstalledApp, type UninstallApp
 export type { KernelRequester, StoreAppDetail, StoreAppInstallStatus, StoreAppSummary, StoreCatalogListing, StoreInstallOperation, StorePublisherSummary } from "./app-store.js"
 export type { AppDevActionDeclaration, AppDevInspectorProjection, AppDevInspectorWarning, AppDevModeState, AppDevPendingOperation, AppDevPushStatus, AppDevRecentEvent, AppDevRegistration, AppDevSourceRevision, AppDevToolDeclaration, AppInstallationRecord } from "./data/app-dev-mode-resource.js"
 export type { AppFolderAccessMode, AppFolderGrant, AppFolderGrantRequest, AppFolderGrantsState, AppFolderGrantStatus } from "./data/app-folder-grants-resource.js"
+export type { AppAgentPermission } from "./data/app-agent-permissions-resource.js"
 export { feedKey, startKernelResourceFeed, type FeedParams, type FeedWatcher, type KernelResourceFeed } from "./data/kernel-feed.js"
 export { machineNameSet, setMachineNameRequest } from "./machine-name/machine-name.js"
 export { applyToMachines, type MachineApplyOutcome } from "./launch/apply-to-machines.js"
