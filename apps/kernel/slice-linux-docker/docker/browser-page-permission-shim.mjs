@@ -49,8 +49,10 @@ export function installPagePermissionShim(bindingName, responseSlot) {
   const covered = blockedOnly ? blocked : new Set(['geolocation', 'notifications', 'clipboard-read', ...blocked]);
   const state = name => blocked.has(name) ? 'denied' : states.get(name) ?? 'prompt';
   const update = (name, value) => {
-    const old = state(name); states.set(name, value);
-    if (old !== value) for (const ref of statuses.get(name) ?? []) {
+    const old = state(name);
+    const next = blocked.has(name) ? 'denied' : value;
+    states.set(name, next);
+    if (old !== next) for (const ref of statuses.get(name) ?? []) {
       const status = ref.deref();
       if (status) status.dispatchEvent(new Event('change'));
       else statuses.get(name).delete(ref);
@@ -82,6 +84,7 @@ export function installPagePermissionShim(bindingName, responseSlot) {
   const rejected = error => Promise.reject(error);
   const requestPasskey = signal => new Promise((_resolve, reject) => {
     if (signal?.aborted) { reject(passkeyAborted(signal)); return; }
+    if (blockedOnly || typeof binding !== 'function') { reject(passkeyCancelled()); return; }
     const id = String(++serial);
     const onAbort = () => {
       const item = pending.get(id); if (!item) return;
@@ -95,7 +98,7 @@ export function installPagePermissionShim(bindingName, responseSlot) {
     if (cleanup) signal.addEventListener('abort', onAbort, {once:true});
     pending.set(id, {permission:'passkey', timer:null, cleanup, resolve:() => reject(passkeyCancelled())});
     try { binding(JSON.stringify({id, permission:'passkey', op:'request'})); }
-    catch { globalThis[slot](id, 'denied'); }
+    catch { pending.delete(id); cleanup?.(); reject(passkeyCancelled()); }
   });
 
   if (globalThis.Permissions) {
@@ -159,7 +162,7 @@ export function installPagePermissionShim(bindingName, responseSlot) {
       return requestPasskey(options.signal);
     });
   }
-  for (const name of ['getUserMedia', 'webkitGetUserMedia']) {
+  if (globalThis.Navigator) for (const name of ['getUserMedia', 'webkitGetUserMedia']) {
     wrapMethod(Navigator.prototype, name, () => function (_constraints, _success, error) { queueMicrotask(() => error?.(unavailable())); });
   }
 }

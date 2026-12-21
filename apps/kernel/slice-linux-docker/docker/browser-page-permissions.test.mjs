@@ -237,3 +237,55 @@ test('row 1346: microphone and camera getUserMedia stay denied at CDP init and p
     assert.equal(bindingCalls, 0, 'blocked microphone/camera must never raise a permission dialog');
   } finally { f.permissions.clear(); }
 });
+
+test('row 1449: blocked-only permission shim rejects passkey requests promptly and blocked permissions emit no bogus change events', async () => {
+  const vm = await import('node:vm');
+  const { installPagePermissionShim } = await import('./browser-page-permission-shim.mjs');
+
+  class CredentialsContainer {
+    get() { return Promise.resolve('native-passkey'); }
+    create() { return Promise.resolve('native-passkey'); }
+  }
+  class Navigator {}
+  class PermissionStatus extends EventTarget {
+    get state() { return 'granted'; }
+  }
+  class Permissions {
+    query() { return Promise.resolve(new PermissionStatus()); }
+  }
+  const makeContext = (bindingName, slotName) => {
+    const sandbox = {
+      DOMException, Event, Promise, WeakMap, WeakRef, Map, Set, Symbol, Proxy, Reflect, Object, Function, JSON, String,
+      setTimeout, clearTimeout, queueMicrotask,
+      CredentialsContainer, Navigator, Permissions, PermissionStatus,
+      credentials: new CredentialsContainer(),
+      permissions: new Permissions(),
+      ...(bindingName ? { [bindingName]: () => {} } : {}),
+    };
+    sandbox.globalThis = sandbox;
+    const context = vm.createContext(sandbox);
+    vm.runInContext(`(${installPagePermissionShim})(${JSON.stringify(bindingName)}, ${JSON.stringify(slotName)})`, context);
+    return context;
+  };
+
+  // In blockedOnly mode (bindingName === null, used on OOPIFs), publicKey requests must reject promptly instead of hanging forever.
+  const blockedCtx = makeContext(null, 'test.blockedOnlySlot');
+  const passkeyOutcome = await Promise.race([
+    vm.runInContext('credentials.get({ publicKey: { challenge: new Uint8Array(4) } })', blockedCtx)
+      .then(() => 'resolved', err => err?.name ?? 'rejected'),
+    new Promise(resolve => setTimeout(() => resolve('hung'), 100)),
+  ]);
+  assert.equal(passkeyOutcome, 'NotAllowedError', 'blocked-only shim must reject passkey requests promptly');
+
+  // Blocked permissions stay denied and must not emit spurious change events when an external update attempts to set granted.
+  const fullCtx = makeContext('__permBind', 'test.fullPermSlot');
+  const changes = await vm.runInContext(`(async () => {
+    let count = 0;
+    const status = await permissions.query({ name: 'camera' });
+    status.addEventListener('change', () => { count++; });
+    globalThis[Symbol.for('test.fullPermSlot')](null, 'granted', 'camera');
+    return { count, state: status.state };
+  })()`, fullCtx);
+  assert.equal(changes.count, 0);
+  assert.equal(changes.state, 'denied');
+});
