@@ -94,9 +94,15 @@ function schema(question: EventQuestion, version: string | undefined): Json {
 // Whether the client declared form mode, as the negotiated version defines it. 2025-06-18: the capability is an empty
 // object and means forms. 2025-11-25: `{ form }` means forms, `{}` is the older spelling of `{ form: {} }`, and `{ url }`
 // alone does not (a server MUST NOT send a mode the client did not declare).
+function isJsonObject(value: unknown): value is Json {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
 function supportsForms(capability: unknown, version: string): boolean {
-  if (typeof capability !== "object" || capability === null || Array.isArray(capability)) return false
-  return version < TITLED_OPTIONS_SINCE || "form" in capability || !("url" in capability)
+  if (!isJsonObject(capability)) return false
+  return version < TITLED_OPTIONS_SINCE
+    || Object.prototype.hasOwnProperty.call(capability, "form")
+    || !Object.prototype.hasOwnProperty.call(capability, "url")
 }
 
 function text(value: unknown, isError = false): Json {
@@ -208,19 +214,32 @@ export async function runEventsMcp(send: SendRequest, input: Readable, output: W
         const body = { ...(seen === null ? {} : { since: seen }), limit: PAGE, ...(timeoutMs === undefined ? {} : { timeout_ms: timeoutMs }) }
         const response = await send({ [kind]: body }) as { EventsListed?: EventsBatch; EventsCursorExpired?: { oldest_cursor: number } }
         if (response.EventsListed) {
-          seen = Math.max(seen ?? 0, response.EventsListed.next_cursor)
-          ingest(response.EventsListed.events)
-          return response.EventsListed
+          const batch = response.EventsListed
+          const events = Array.isArray(batch.events) ? batch.events : []
+          if (typeof batch.next_cursor === "number" && Number.isSafeInteger(batch.next_cursor) && batch.next_cursor >= 0) {
+            seen = Math.max(seen ?? 0, batch.next_cursor)
+          }
+          ingest(events)
+          return { ...batch, events }
         }
         if (!response.EventsCursorExpired || attempt > 0) throw new CommandFailure("cursor_expired", "event cursor expired; subscribe again")
-        seen = Math.max(seen ?? 0, response.EventsCursorExpired.oldest_cursor - 1)
+        const oldest = response.EventsCursorExpired.oldest_cursor
+        if (typeof oldest !== "number" || !Number.isSafeInteger(oldest) || oldest < 0) {
+          throw new CommandFailure("cursor_expired", "event cursor expired; subscribe again")
+        }
+        seen = Math.max(seen ?? 0, Math.max(0, oldest - 1))
       }
     })
   }
 
   // Every record already in the inbox, page after page, so a decision answered elsewhere is closed before it is asked.
   async function drain(): Promise<void> {
-    for (;;) if ((await read("ListEvents")).events.length < PAGE) return
+    for (let pages = 0; pages < 1000; pages++) {
+      const before = ingested
+      const beforeSeen = seen
+      const batch = await read("ListEvents")
+      if (batch.events.length < PAGE || (ingested === before && seen === beforeSeen)) return
+    }
   }
 
   async function nextChoice(seconds: number, call: Call): Promise<Json> {
@@ -303,7 +322,7 @@ export async function runEventsMcp(send: SendRequest, input: Readable, output: W
       return asText(decision, local, id)
     }
     const answer = elicited.result
-    const content = (answer.content ?? {}) as Json
+    const content = isJsonObject(answer.content) ? answer.content : {}
     // A dialog the person dismissed is not asked again by this process; the decision stays open in the inbox.
     if (answer.action !== "accept") { open.delete(key); return text({ interaction_id: id, action: answer.action ?? "cancel" }) }
     if (!validAnswer(question, content)) return text({ interaction_id: id, action: "accept", answered: false, code: "invalid_answer" }, true)
@@ -328,8 +347,13 @@ export async function runEventsMcp(send: SendRequest, input: Readable, output: W
     const { id, method, params } = message as { id?: unknown; method?: unknown; params?: unknown }
     // A message without a method is a response: ours to read only if it answers a dialog, never answered itself.
     if (method === undefined) {
-      if (typeof id === "string" && ("result" in message || "error" in message)) {
-        const answer = "error" in message ? { error: (message.error ?? {}) as { code?: number; message?: string } } : { result: (message.result ?? {}) as Json }
+      const hasResult = Object.prototype.hasOwnProperty.call(message, "result")
+      const hasError = Object.prototype.hasOwnProperty.call(message, "error")
+      if (typeof id === "string" && (hasResult || hasError)) {
+        const record = message as Record<string, unknown>
+        const answer = hasError
+          ? { error: (isJsonObject(record.error) ? record.error : {}) as { code?: number; message?: string } }
+          : { result: isJsonObject(record.result) ? record.result : {} }
         const done = waiting.get(id)
         waiting.delete(id)
         done?.(answer)
@@ -422,7 +446,10 @@ export async function runEventsMcp(send: SendRequest, input: Readable, output: W
       let message: unknown
       try { message = JSON.parse(line) } catch { return fail(null, PARSE_ERROR, "the line is not JSON") }
       void handle(message)
-    }).on("close", done)
+    }).on("close", () => {
+      for (const call of calls.values()) cancel(call)
+      done()
+    })
   })
   return 0
 }

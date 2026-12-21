@@ -546,3 +546,42 @@ test("a grant that follows nothing is told why a tool call failed, and the defau
   assert.match(JSON.stringify(listed.result.tools), /default 540, at most 540/)
   await h.close()
 })
+
+test("events-mcp handles primitive elicitation results, non-advancing drain pages, and stream close cleanup", async () => {
+  const h = await harness([pending(1)], { form: {} }, () => undefined)
+  const pendingCall = next(h, 5)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(h.lines.length, 1)
+  // Primitive JSON-RPC result payload must not throw TypeError; treated as cancelled/non-accept
+  h.raw(JSON.stringify({ jsonrpc: "2.0", id: h.lines[0]!.id, result: "not-an-object" }))
+  const reply = await pendingCall
+  assert.deepEqual(told(reply), { interaction_id: "int-1", action: "cancel" })
+  await h.close()
+
+  // Non-advancing full page from a misbehaving kernel must terminate drain() instead of looping forever
+  let listCalls = 0
+  const input = new PassThrough(), output = new PassThrough()
+  const outLines: Json[] = []
+  output.on("data", chunk => {
+    for (const line of String(chunk).split("\n").filter(Boolean)) outLines.push(JSON.parse(line) as Json)
+  })
+  const repeatedPage = Array.from({ length: 100 }, (_, i) => resolved(i + 1))
+  const server = runEventsMcp((async (req: Json) => {
+    if ("ListEvents" in req) {
+      listCalls += 1
+      return { EventsListed: { events: repeatedPage, next_cursor: 100, oldest_cursor: 1, timed_out: false } }
+    }
+    if ("WaitEvents" in req) {
+      return { EventsListed: { events: [{ cursor: 101, type: "subscription_ended", kernel: "k", machine: "m", session_id: "room", at_ms: 1, summary: "ended", refs: {}, value: {} }], next_cursor: 101, oldest_cursor: 1, timed_out: false } }
+    }
+    return { ack: true }
+  }) as never, input, output, { isLocal: async () => true, sendTo: async () => ({ ack: true }) })
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {} } }) + "\n")
+  input.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "chariox_next_choice", arguments: { timeout_s: 1 } } }) + "\n")
+  await new Promise(resolve => setTimeout(resolve, 50))
+  input.end()
+  await server
+  assert.ok(listCalls <= 3, `drain should stop when cursor stops advancing, got ${listCalls} calls`)
+  const callReply = outLines.find(m => m.id === 2)
+  assert.deepEqual(told(callReply!), { ended: true })
+})
