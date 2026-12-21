@@ -6,9 +6,11 @@ import { DisplayStream, exactPatchLimit } from './kernel-browser-display.mjs';
 import { NativeRefiner } from './kernel-browser-refiner.mjs';
 import { MotionEncoder } from './kernel-browser-motion.mjs';
 import { UserDomainRefusal } from './kernel-browser-refusal.mjs';
+const settle=promise=>promise?promise.then(()=>{},()=>{}):Promise.resolve();
 export class DesktopDisplay {
   constructor(host,{createSource=async(binding,policy)=>new DesktopSource(binding,policy,{timing:host.timing}).start(),createProducer=(...args)=>new MotionEncoder(...args)}={}) {
-    this.host=host;this.createSource=createSource;this.createProducer=createProducer;this.source=null;this.sourcePending=null;this.sourceEpoch=0;
+    this.host=host;this.createSource=createSource;this.createProducer=createProducer;
+    this.source=null;this.sourceVersion=-1;this.sourcePending=null;this.sourcePendingEpoch=-1;this.sourceEpoch=0;this.retiring=null;this.pendingSubscribes=0;
   }
   streams(){return [...this.host.displays.values()].filter(stream=>stream.source_kind==='desktop');}
   binding(command) {
@@ -17,15 +19,22 @@ export class DesktopDisplay {
     return binding;
   }
   async ensureSource() {
-    if(this.source&&!this.source.closed)return this.source;
-    if(!this.sourcePending){
-      const epoch=this.sourceEpoch,binding=this.host.chromium.desktop.binding(),policy=this.host.protection;
-      this.sourcePending=(async()=>{
-        await this.source?.close();
+    if(this.source&&!this.source.closed&&this.sourceVersion===this.sourceEpoch)return this.source;
+    const epoch=this.sourceEpoch;
+    if(!this.sourcePending||this.sourcePendingEpoch!==epoch){
+      const previous=this.sourcePending,retiring=this.retiring;
+      const binding=this.host.chromium.desktop?.binding(),policy=this.host.protection;
+      if(!binding)throw new UserDomainRefusal('stale_reference');
+      const pending=(async()=>{
+        await settle(previous);
+        await settle(retiring);
+        if(epoch!==this.sourceEpoch||this.host.protection!==policy||this.host.chromium.desktop?.binding()!==binding)throw new UserDomainRefusal('stale_reference');
+        const stale=this.source;if(stale){this.source=null;if(!stale.closed)await stale.close();}
         const source=await this.createSource(binding,policy);
         if(epoch!==this.sourceEpoch||this.host.protection!==policy||this.host.chromium.desktop?.binding()!==binding){await source.close();throw new UserDomainRefusal('stale_reference');}
-        this.source=source;return source;
-      })().finally(()=>{this.sourcePending=null;});
+        this.source=source;this.sourceVersion=epoch;return source;
+      })().finally(()=>{if(this.sourcePending===pending){this.sourcePending=null;this.sourcePendingEpoch=-1;}});
+      this.sourcePending=pending;this.sourcePendingEpoch=epoch;
     }
     return this.sourcePending;
   }
@@ -34,18 +43,27 @@ export class DesktopDisplay {
     // MP-08/MP-10: the kernel's native x264 encoder serves H.264 offers first.
     const codec=nativeDesktopWorker()&&command.codecs?.includes('avc1.420033')?'avc1.420033':command.codecs?.find(value=>['avc1.420033','vp8','vp09.00.10.08'].includes(value));
     // MP-08/MP-11: only the kernel names the owner (typed client commands cannot carry it); every other audience reads the masked source.
-    if(command._agent_input||![undefined,'owner'].includes(command.audience)||!codec||![1,2].includes(command.device_scale_factor)||!Number.isSafeInteger(command.bitrate)||command.bitrate<500000||command.bitrate>20000000||this.host.displays.size>=8)throw new UserDomainRefusal('not_granted');
-    await this.ensureSource();
-    if(this.host.chromium.desktop?.binding()!==binding)throw new UserDomainRefusal('stale_reference');
-    const id='host-display-'+randomUUID();
-    const stream=new DisplayStream({subscription_id:id,tab_id:binding.surface_id,desktop_generation:binding.generation,
-      source_kind:'desktop',observed_by:scope,codec,bitrate:command.bitrate,device_scale_factor:command.device_scale_factor,
-      css_width:binding.width/command.device_scale_factor,css_height:binding.height/command.device_scale_factor,
-      dependencies:command.codecs.includes('chariox-video-dependencies-v1'),
-      pngBootstrap:command.codecs.includes('png'),stripes:command.codecs.includes('chariox-stripes-v1')&&['avc1.420033','vp8'].includes(codec),relay_binary:command.codecs.includes('chariox-relay-binary-v96')},{timing:this.host.timing});
-    stream.audience=command.audience??'masked';
-    this.host.displays.set(id,stream);this.host.armDisplayExpiry(stream);
-    return {generation:this.host.generation,subscription_id:id,codec,bitrate:command.bitrate,device_scale_factor:command.device_scale_factor,source:{kind:'desktop',surface_id:binding.surface_id,generation:binding.generation,width:binding.width,height:binding.height}};
+    if(command._agent_input||![undefined,'owner'].includes(command.audience)||!codec||![1,2].includes(command.device_scale_factor)||!Number.isSafeInteger(command.bitrate)||command.bitrate<500000||command.bitrate>20000000||this.host.displays.size+this.pendingSubscribes>=8)throw new UserDomainRefusal('not_granted');
+    this.pendingSubscribes++;
+    let added=false;
+    try{
+      await this.ensureSource();
+      if(this.host.chromium.desktop?.binding()!==binding)throw new UserDomainRefusal('stale_reference');
+      if(this.host.displays.size>=8)throw new UserDomainRefusal('not_granted');
+      const id='host-display-'+randomUUID();
+      const stream=new DisplayStream({subscription_id:id,tab_id:binding.surface_id,desktop_generation:binding.generation,
+        source_kind:'desktop',observed_by:scope,codec,bitrate:command.bitrate,device_scale_factor:command.device_scale_factor,
+        css_width:binding.width/command.device_scale_factor,css_height:binding.height/command.device_scale_factor,
+        dependencies:command.codecs.includes('chariox-video-dependencies-v1'),
+        pngBootstrap:command.codecs.includes('png'),stripes:command.codecs.includes('chariox-stripes-v1')&&['avc1.420033','vp8'].includes(codec),relay_binary:command.codecs.includes('chariox-relay-binary-v96')},{timing:this.host.timing});
+      stream.audience=command.audience??'masked';
+      this.host.displays.set(id,stream);this.host.armDisplayExpiry(stream);
+      added=true;
+      return {generation:this.host.generation,subscription_id:id,codec,bitrate:command.bitrate,device_scale_factor:command.device_scale_factor,source:{kind:'desktop',surface_id:binding.surface_id,generation:binding.generation,width:binding.width,height:binding.height}};
+    }finally{
+      this.pendingSubscribes--;
+      if(!added&&!this.pendingSubscribes&&this.streams().every(other=>other.parked))await this.retireSource();
+    }
   }
   async request(command,scope,{signal}={}) {
     const id=command.display_subscription_id??command.subscription_id,stream=this.host.displays.get(id),binding=this.host.chromium.desktop?.binding();
@@ -107,17 +125,26 @@ export class DesktopDisplay {
   // next capture starts it again.
   async park(stream,parked) {
     stream.park(parked,true);
-    if(parked&&this.streams().every(other=>other.parked))await this.retireSource();
+    if(parked&&!this.pendingSubscribes&&this.streams().every(other=>other.parked))await this.retireSource();
   }
   async remove(stream) {
     this.host.displays.delete(stream.subscription_id);await stream.close();
-    if(!this.streams().length){const source=this.source;this.source=null;await source?.close();}
+    if(!this.pendingSubscribes&&this.streams().every(other=>other.parked))await this.retireSource();
   }
   async retireSource() {
-    this.sourceEpoch++;
-    await this.sourcePending?.catch(()=>{});
-    for(const stream of this.streams()){await stream.producer?.close();stream.producer=null;stream.invalidate();}
-    const source=this.source;this.source=null;await source?.close();
+    const epoch=++this.sourceEpoch;
+    const oldSource=this.source&&this.sourceVersion<epoch?this.source:null;
+    if(oldSource)this.source=null;
+    const prevRetire=this.retiring;
+    const pending=this.sourcePending&&this.sourcePendingEpoch<epoch?this.sourcePending:null;
+    const run=(async()=>{
+      await settle(prevRetire);
+      await settle(pending);
+      for(const stream of this.streams()){await stream.producer?.close();stream.producer=null;stream.invalidate();}
+      await oldSource?.close();
+    })().finally(()=>{if(this.retiring===run)this.retiring=null;});
+    this.retiring=run;
+    await run;
   }
   async retire(observer){for(const stream of this.streams())if(stream.observed_by===observer)await this.remove(stream);}
   async close(){for(const stream of this.streams())await this.remove(stream);await this.retireSource();}
