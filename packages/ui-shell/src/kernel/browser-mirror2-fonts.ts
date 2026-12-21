@@ -81,11 +81,46 @@ function bytesToHex(buffer: ArrayBuffer): string {
   return out
 }
 
+function fontShorthand(font: CSSStyleDeclaration): string {
+  if (font.font) return font.font
+  const family = font.fontFamily?.trim()
+  if (!family) return ''
+  return `${font.fontStyle?.trim() || 'normal'} ${font.fontWeight?.trim() || '400'} ${font.fontSize?.trim() || '16px'} ${family}`
+}
+
+function generatedContentText(raw: string): string {
+  if (!raw || raw === 'none' || raw === 'normal') return ''
+  let out = '', depth = 0, beforeAltEnd = raw.length
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i]!
+    if (c === '(') { depth++; continue }
+    if (c === ')') { if (depth > 0) depth--; continue }
+    if (depth === 0 && c === '/') { beforeAltEnd = i; break }
+    if (c === '"' || c === "'") {
+      let s = ''
+      for (i++; i < raw.length && raw[i] !== c; i++) {
+        if (raw[i] === '\\' && i + 1 < raw.length) {
+          const rest = raw.slice(i + 1)
+          const hex = /^([0-9a-fA-F]{1,6})\s?/.exec(rest)
+          if (hex) { s += String.fromCodePoint(Math.min(parseInt(hex[1]!, 16), 0x10ffff) || 0xfffd); i += hex[0].length }
+          else { s += raw[++i]! }
+        } else {
+          s += raw[i]!
+        }
+      }
+      if (depth === 0) out += s
+    }
+  }
+  if (out) return out
+  return /\b(?:counters?|open-quote|close-quote)\b/i.test(raw.slice(0, beforeAltEnd)) ? '0' : ''
+}
+
 export function mirror2RenderedFontReady(element: Element, style: CSSStyleDeclaration): boolean {
   const doc = element.ownerDocument
   const ready = (font: CSSStyleDeclaration, text: string): boolean => {
     if (!text.trim() || font.visibility !== 'visible' || Number(font.opacity) === 0) return true
-    try { return !!font.font && doc.fonts.check(font.font, text) } catch { return false }
+    const spec = fontShorthand(font)
+    try { return !!spec && doc.fonts.check(spec, text) } catch { return false }
   }
   let text = ''
   const children = element.childNodes
@@ -101,8 +136,9 @@ export function mirror2RenderedFontReady(element: Element, style: CSSStyleDeclar
   const view = doc.defaultView
   if (view) {
     for (let i = 0; i < pseudoElements.length; i += 1) {
-      const generated = view.getComputedStyle(element, pseudoElements[i]!), content = generated?.content
-      if (generated && content && content !== 'none' && content !== 'normal' && content !== '""' && content !== "''" && !content.startsWith('url(') && !ready(generated, content)) return false
+      const generated = view.getComputedStyle(element, pseudoElements[i]!)
+      const generatedText = generated?.content ? generatedContentText(generated.content) : ''
+      if (generated && generatedText && !ready(generated, generatedText)) return false
     }
   }
   return true
