@@ -142,14 +142,24 @@ export function extractPromptInputHistoryEntries(
   historyEntries: readonly PromptInputHistoryEntry[],
 ): string[] {
   let prompts: string[] = []
-  for (const entry of [...historyEntries].sort((left, right) => left.sequence - right.sequence)) {
+  const ordered = [...historyEntries].sort((left, right) => {
+    const lf = Number.isFinite(left.sequence)
+    const rf = Number.isFinite(right.sequence)
+    if (lf && rf) return left.sequence - right.sequence
+    if (lf) return -1
+    if (rf) return 1
+    return 0
+  })
+  for (const entry of ordered) {
     prompts = pushPromptHistoryEntry(prompts, entry.text)
   }
   return prompts
 }
 
 export function maxPromptInputHistorySequence(entries: readonly PromptInputHistoryEntry[]) {
-  return entries.reduce((max, entry) => Math.max(max, entry.sequence), 0)
+  return entries.reduce((max, entry) => (
+    Number.isFinite(entry.sequence) ? Math.max(max, entry.sequence) : max
+  ), 0)
 }
 
 export function promptHistoryEntryListsEqual(left: readonly string[], right: readonly string[]) {
@@ -168,22 +178,27 @@ export function navigatePromptHistory(
     }
   }
 
+  const normalizedIndex = navigationIndex === null || !Number.isFinite(navigationIndex)
+    ? null
+    : Math.trunc(navigationIndex)
+
   if (direction === "previous") {
-    if (navigationIndex === null) {
+    if (normalizedIndex === null) {
       return {
         text: entries[entries.length - 1] ?? "",
         navigationIndex: entries.length - 1,
-        navigationDraft: currentText,
+        navigationDraft: navigationIndex === null ? currentText : navigationDraft,
       }
     }
+    const nextIndex = Math.max(0, Math.min(entries.length - 1, normalizedIndex - 1))
     return {
-      text: entries[Math.max(0, navigationIndex - 1)] ?? "",
-      navigationIndex: Math.max(0, navigationIndex - 1),
+      text: entries[nextIndex] ?? "",
+      navigationIndex: nextIndex,
       navigationDraft,
     }
   }
 
-  if (navigationIndex === null) {
+  if (normalizedIndex === null) {
     if (navigationDraft !== null) {
       return {
         text: navigationDraft,
@@ -193,12 +208,12 @@ export function navigatePromptHistory(
     }
     return {
       text: currentText,
-      navigationIndex,
+      navigationIndex: null,
       navigationDraft,
     }
   }
 
-  if (navigationIndex >= entries.length - 1) {
+  if (normalizedIndex >= entries.length - 1) {
     return {
       text: navigationDraft ?? "",
       navigationIndex: null,
@@ -206,9 +221,10 @@ export function navigatePromptHistory(
     }
   }
 
+  const nextIndex = Math.max(0, normalizedIndex + 1)
   return {
-    text: entries[navigationIndex + 1] ?? "",
-    navigationIndex: navigationIndex + 1,
+    text: entries[nextIndex] ?? "",
+    navigationIndex: nextIndex,
     navigationDraft,
   }
 }
