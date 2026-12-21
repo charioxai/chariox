@@ -24,12 +24,19 @@ export async function attachShellSession(sessionId: string, deps: ShellSessionAt
     return undefined
   }
   const response = await deps.client.send(attachToSessionRequest(sessionId, deps.clientId))
-  const payload = expectVariant<{ attachment: { id: string } }>(response, "SessionAttached")
-  return payload.attachment.id
+  const payload = expectVariant<Record<string, unknown>>(response, "SessionAttached")
+  const attachment = Object.hasOwn(payload, "attachment") ? payload.attachment : undefined
+  const id = isPlainRecord(attachment) && Object.hasOwn(attachment, "id") && typeof attachment.id === "string" && attachment.id.length > 0
+    ? attachment.id
+    : undefined
+  if (!id) {
+    throw new Error("unexpected response payload: malformed SessionAttached")
+  }
+  return id
 }
 
 export function expectSessionState(response: Record<string, unknown>): RuntimeSession {
-  if ("SessionState" in response) {
+  if (isPlainRecord(response) && Object.hasOwn(response, "SessionState") && isPlainRecord(response.SessionState)) {
     const payload = response.SessionState as {
       session: RuntimeSession
       agent_activity?: RuntimeSession["agent_activity"] | null
@@ -45,8 +52,12 @@ export function expectSessionState(response: Record<string, unknown>): RuntimeSe
   return normalizeRuntimeSessionWithAgentActivity(payload)
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
 function expectVariant<T>(response: Record<string, unknown>, variant: string): T {
-  if (!(variant in response)) {
+  if (!isPlainRecord(response) || !Object.hasOwn(response, variant) || !isPlainRecord(response[variant])) {
     throw new Error(`unexpected response variant: expected ${variant}`)
   }
   return response[variant] as T
