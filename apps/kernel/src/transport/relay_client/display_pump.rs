@@ -9,10 +9,10 @@ use crate::runtime::browser_controller_process::{DirectFrame, DirectFrames};
 use crate::runtime::state::{KernelBrowserDisplayRequest, KernelBrowserPushCredit};
 use std::collections::VecDeque;
 
-/// Selkies BACKPRESSURE_ALLOWED_DESYNC_MS: absorb single-packet TCP loss retransmits
-/// (~200-500 ms) without slamming the gate shut or collapsing bitrate, while still
-/// bounding genuine multi-second queue growth.
-const ALLOWED_DESYNC: Duration = Duration::from_millis(2_000);
+/// After Selkies BACKPRESSURE_ALLOWED_DESYNC_MS, tightened from its 2 s: absorb a
+/// single-packet TCP loss retransmit (~200-450 ms) without closing the gate, while a
+/// shaped link cannot queue seconds of frames behind a navigation's first frame.
+const ALLOWED_DESYNC: Duration = Duration::from_millis(500);
 /// Selkies BACKPRESSURE_LATENCY_FORGIVENESS_MAX_MS: cap RTT forgiveness so a growing
 /// queue cannot inflate the RTT floor and loosen its own trigger.
 const RTT_FORGIVENESS_MAX: Duration = Duration::from_millis(1_000);
@@ -1208,31 +1208,31 @@ mod tests {
     fn selkies_backpressure_survives_tcp_loss_retransmits_and_caps_rtt_forgiveness() {
         let start = Instant::now();
         let ms = Duration::from_millis;
-        // 50 ms and 100 ms RTT links with 250-600 ms TCP retransmit excursions stay open and uncongested.
+        // 50 ms and 100 ms RTT links with 250-450 ms TCP retransmit excursions stay open and uncongested.
         for rtt_ms in [50u64, 100u64] {
             let mut state = PumpState::default();
             state.sent_frame(1, start);
             state.acknowledge(1, false, start + ms(rtt_ms), Some(0));
             state.sent_frame(2, start + ms(100));
-            let Gate::Open(credit) = state.admit(start + ms(100 + rtt_ms + 600)) else {
-                panic!("a 600ms TCP loss retransmit at {rtt_ms}ms RTT must not close the gate");
+            let Gate::Open(credit) = state.admit(start + ms(100 + rtt_ms + 450)) else {
+                panic!("a 450ms TCP loss retransmit at {rtt_ms}ms RTT must not close the gate");
             };
             assert!(!credit.congested);
             assert!(state.closes.is_empty());
             // Exceeding rtt_floor + ALLOWED_DESYNC closes the gate cleanly.
-            assert_eq!(state.admit(start + ms(100 + rtt_ms + 2_001)), Gate::Closed);
+            assert_eq!(state.admit(start + ms(100 + rtt_ms + 501)), Gate::Closed);
         }
         // Capped RTT forgiveness: a 1500 ms queue-bloated RTT floor caps at 1000 ms, so the gate
-        // still closes at 3001 ms rather than loosening to 3500 ms.
+        // still closes at 1501 ms rather than loosening to 2001 ms.
         let mut bloated = PumpState::default();
         bloated.sent_frame(1, start);
         bloated.acknowledge(1, false, start + ms(1_500), Some(0));
         assert_eq!(bloated.rtt_forgiveness(), RTT_FORGIVENESS_MAX);
         bloated.sent_frame(2, start + ms(2_000));
         assert!(matches!(
-            bloated.admit(start + ms(2_000 + 3_000)),
+            bloated.admit(start + ms(2_000 + 1_500)),
             Gate::Open(_)
         ));
-        assert_eq!(bloated.admit(start + ms(2_000 + 3_001)), Gate::Closed);
+        assert_eq!(bloated.admit(start + ms(2_000 + 1_501)), Gate::Closed);
     }
 }

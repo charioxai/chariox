@@ -738,6 +738,18 @@ export class Mirror2 {
       }
     }
   }
+  // A size refusal sends the viewer to its parked Tab display: unpark it now, so its first frame captures,
+  // encodes and crosses the relay alongside the fallback packet, not a viewer display_park round trip later.
+  unparkForFallback(tabId, scope) {
+    for (const display of this.host.displays?.values?.() ?? []) {
+      if (!display.tabDisplay || display.tab_id !== tabId || display.observed_by !== scope || !display.viewParked) continue;
+      display.park(false);
+      this.host.cpuGovernor?.setParked?.(display.subscription_id, Boolean(display.parked));
+      display.lastCreditAt = Date.now(); display.expires = Date.now() + 60_000;
+      this.host.armDisplayExpiry?.(display);
+      this.host.timing?.('mirror2_fallback_unpark', timestamp());
+    }
+  }
   /** BROWSER-UX-05: the first (reset) packet is built at registration, overlapping the viewer's round trip
    * for its first credit; that credit takes the packet in flight instead of starting one. */
   begin(stream, scope, generation, { known_sheets, known_fonts, await_navigation = false } = {}) {
@@ -1190,6 +1202,7 @@ export class Mirror2 {
       // Over-budget/unavailable DOM: the client shows the protected video path.
       fallback = error.mirrorReason ?? 'observer_unavailable';
       this.host.timing?.(`mirror2_fallback_${fallback}${error.mirrorDetail ? ' ' + error.mirrorDetail : ''}`, timestamp());
+      if (fallback === 'byte_budget' || fallback === 'node_budget') this.unparkForFallback(tab.tab_id, scope);
       source = null; reset = true;
     } finally { moveWatch?.cancel(); }
     if (yielded && !fallback) throw MIRROR_YIELD;
