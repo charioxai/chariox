@@ -70,3 +70,148 @@ for(const [disposition,value,accepted] of [
   request('form',{headers:{'content-type':'multipart/form-data; boundary="card-boundary"'},postData});await response('form');
   assert.equal(watch.receipt?.result==='accepted',accepted);
 }));
+
+test('Row 1449: close before or during bindInput cleans up binding, listeners, and remote object without leaking', async () => {
+  const frame = { id: 'frame', loaderId: 'document' };
+
+  // 1. close() before bindInput() sends no addBinding or callFunctionOn.
+  {
+    const calls = [];
+    const connection = {
+      subscribe() { return () => {}; },
+      async send(method, params) { calls.push({ method, params }); return {}; },
+    };
+    const watch = await BrowserCardVerification.create(connection, 'session', frame, config);
+    watch.close();
+    await delay(0);
+    calls.length = 0;
+    await watch.bindInput('anchor', 7);
+    assert.deepEqual(calls, []);
+  }
+
+  // 2. close() while Runtime.addBinding is in flight removes the binding and skips Runtime.callFunctionOn.
+  {
+    const calls = [];
+    let resolveAdd;
+    const connection = {
+      subscribe() { return () => {}; },
+      send(method, params) {
+        calls.push({ method, params });
+        if (method === 'Runtime.addBinding') return new Promise(r => { resolveAdd = () => r({}); });
+        return Promise.resolve({});
+      },
+    };
+    const watch = await BrowserCardVerification.create(connection, 'session', frame, config);
+    const binding = watch.bindInput('anchor', 7);
+    watch.close();
+    calls.length = 0;
+    resolveAdd();
+    await binding;
+    await delay(0);
+    assert.ok(!calls.some(c => c.method === 'Runtime.callFunctionOn'), 'must not install listeners after close');
+    assert.ok(calls.some(c => c.method === 'Runtime.removeBinding' && c.params.name === watch.bindingName), 'must remove late binding');
+  }
+
+  // 3. close() while Runtime.callFunctionOn is in flight runs returned cleanup, releases object, and removes binding.
+  {
+    const calls = [];
+    let resolveCall;
+    const connection = {
+      subscribe() { return () => {}; },
+      send(method, params) {
+        calls.push({ method, params });
+        if (method === 'Runtime.callFunctionOn' && params.objectId === 'anchor') {
+          return new Promise(r => { resolveCall = () => r({ result: { objectId: 'late-cleanup' } }); });
+        }
+        return Promise.resolve({});
+      },
+    };
+    const watch = await BrowserCardVerification.create(connection, 'session', frame, config);
+    const binding = watch.bindInput('anchor', 7);
+    await delay(0);
+    watch.close();
+    calls.length = 0;
+    resolveCall();
+    await binding;
+    await delay(0);
+    assert.ok(calls.some(c => c.method === 'Runtime.callFunctionOn' && c.params.objectId === 'late-cleanup'), 'must invoke late cleanup');
+    assert.ok(calls.some(c => c.method === 'Runtime.releaseObject' && c.params.objectId === 'late-cleanup'), 'must release late cleanup object');
+    assert.ok(calls.some(c => c.method === 'Runtime.removeBinding' && c.params.name === watch.bindingName), 'must remove binding after late cleanup');
+  }
+
+  // 4. Concurrent bindInput() calls share one bind without installing duplicate listeners.
+  {
+    const calls = [];
+    let resolveAdd;
+    const connection = {
+      subscribe() { return () => {}; },
+      send(method, params) {
+        calls.push({ method, params });
+        if (method === 'Runtime.addBinding') return new Promise(r => { resolveAdd = () => r({}); });
+        if (method === 'Runtime.callFunctionOn') return Promise.resolve({ result: { objectId: 'cleanup-1' } });
+        return Promise.resolve({});
+      },
+    };
+    const watch = await BrowserCardVerification.create(connection, 'session', frame, config);
+    try {
+      const p1 = watch.bindInput('anchor', 7);
+      const p2 = watch.bindInput('anchor', 7);
+      resolveAdd();
+      await Promise.all([p1, p2]);
+      assert.equal(calls.filter(c => c.method === 'Runtime.addBinding').length, 1);
+      assert.equal(calls.filter(c => c.method === 'Runtime.callFunctionOn').length, 1);
+    } finally {
+      watch.close();
+    }
+  }
+
+  // 5. Failed Runtime.callFunctionOn cleans up added binding and any returned exception object.
+  {
+    const calls = [];
+    const connection = {
+      subscribe() { return () => {}; },
+      async send(method, params) {
+        calls.push({ method, params });
+        if (method === 'Runtime.callFunctionOn') return { exceptionDetails: { text: 'boom' }, result: { objectId: 'err-obj' } };
+        return {};
+      },
+    };
+    const watch = await BrowserCardVerification.create(connection, 'session', frame, config);
+    try {
+      await assert.rejects(() => watch.bindInput('anchor', 7), /could not start/);
+      assert.ok(calls.some(c => c.method === 'Runtime.releaseObject' && c.params.objectId === 'err-obj'));
+      assert.ok(calls.some(c => c.method === 'Runtime.removeBinding' && c.params.name === watch.bindingName));
+    } finally {
+      watch.close();
+    }
+  }
+});
+
+test('Row 1449: close during Network.getResponseBody skips Page.getFrameTree', async () => {
+  const listeners = new Set();
+  const calls = [];
+  let resolveBody;
+  const frame = { id: 'frame', loaderId: 'document' };
+  const connection = {
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    send(method, params) {
+      calls.push({ method, params });
+      if (method === 'Runtime.callFunctionOn') return Promise.resolve({ result: { objectId: 'cleanup' } });
+      if (method === 'Network.getResponseBody') return new Promise(r => { resolveBody = () => r({ body: '{"sudo":true}' }); });
+      return Promise.resolve({});
+    },
+  };
+  const watch = await BrowserCardVerification.create(connection, 'session', frame, config);
+  await watch.bindInput('anchor', 7);
+  const emit = (method, params) => { for (const fn of listeners) fn({ sessionId: 'session', method, params }); };
+  emit('Runtime.bindingCalled', { name: watch.bindingName, executionContextId: 7, payload: JSON.stringify({ sequence: 1, value: 'code-secret' }) });
+  emit('Network.requestWillBeSent', { requestId: 'r1', frameId: 'frame', loaderId: 'document', hasUserGesture: true, request: { method: 'POST', url: config.url, postData: '{"code":"code-secret"}' } });
+  emit('Network.responseReceived', { requestId: 'r1', response: { url: config.url, status: 200 } });
+  emit('Network.loadingFinished', { requestId: 'r1', encodedDataLength: 16 });
+  watch.close();
+  calls.length = 0;
+  resolveBody();
+  await delay(0);
+  assert.ok(!calls.some(c => c.method === 'Page.getFrameTree'), 'must not query frame tree after close');
+  assert.equal(watch.receipt.result, 'delivered');
+});
