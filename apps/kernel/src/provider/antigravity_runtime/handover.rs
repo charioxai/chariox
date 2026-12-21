@@ -18,7 +18,7 @@ use crate::runtime::process_resources::{PreparedDomain, ProcessDomain};
 use crate::usage_accounting::Usage as AccountingUsage;
 
 use super::process::{AntigravityChild, AntigravityOutput, AntigravityRuntimeMessage};
-use super::state::{AntigravityRuntimeState, AntigravityToolCallMeta};
+use super::state::{AntigravityRuntimeState, AntigravityToolCallMeta, AntigravityTurnSegments};
 use super::steer_hooks::{
     cleanup_antigravity_steer_hook_dir, AntigravitySteerChannel, ANTIGRAVITY_STEER_HOOK_DIR_ENV,
 };
@@ -59,6 +59,8 @@ struct AntigravityTurn {
     active_tool_ids: BTreeSet<String>,
     tool_calls: BTreeMap<String, AntigravityToolCallMeta>,
     turn_emitted_assistant_output: bool,
+    #[serde(default)]
+    turn_segments: AntigravityTurnSegments,
     last_context_window: Option<u64>,
     active_prompt_accounting: Option<AccountingUsage>,
     active_prompt_model_usage: BTreeMap<String, ModelTokenCounts>,
@@ -201,6 +203,7 @@ pub(crate) fn hand_over_antigravity_runtime(
             active_tool_ids: std::mem::take(&mut state.active_tool_ids),
             tool_calls: std::mem::take(&mut state.tool_calls),
             turn_emitted_assistant_output: state.turn_emitted_assistant_output,
+            turn_segments: state.turn_segments,
             last_context_window: state.last_context_window,
             active_prompt_accounting: state.active_prompt_accounting,
             active_prompt_model_usage: std::mem::take(&mut state.active_prompt_model_usage),
@@ -316,6 +319,7 @@ pub(super) unsafe fn adopt(
         active_prompt_retry: None,
         active_tool_ids: handover.turn.active_tool_ids,
         turn_emitted_assistant_output: handover.turn.turn_emitted_assistant_output,
+        turn_segments: handover.turn.turn_segments,
         turn_error_banner: None,
         turn_watchdog,
         steer_rejected_while_paused_at: None,

@@ -53,6 +53,7 @@ pub(super) fn apply_antigravity_message(
             state.active_prompt_request_id = None;
             state.active_tool_ids.clear();
             state.turn_emitted_assistant_output = false;
+            state.turn_segments.reset();
             state.turn_watchdog.settle();
             if let Some(channel) = state.steer_channel.as_ref() {
                 channel.clear_continuation_paused();
@@ -157,9 +158,12 @@ fn apply_session_update(
                                 .flatten()
                         });
                     }
+                    let merge_key = state
+                        .turn_segments
+                        .next_output_merge_key(provider_run_id, turn_key);
                     batch.chunks.push(ProviderPromptChunk {
                         kind: TerminalOutputKind::ProviderOutput,
-                        merge_key: Some(format!("antigravity-output:{provider_run_id}:{turn_key}")),
+                        merge_key: Some(merge_key),
                         bytes: text.into_bytes(),
                     });
                 }
@@ -170,11 +174,12 @@ fn apply_session_update(
                 if !text.is_empty() {
                     state.turn_error_banner = None;
                     reconcile_superseded_active_tools(state, batch);
+                    let merge_key = state
+                        .turn_segments
+                        .next_reasoning_merge_key(provider_run_id, turn_key);
                     batch.chunks.push(ProviderPromptChunk {
                         kind: TerminalOutputKind::ProviderReasoning,
-                        merge_key: Some(format!(
-                            "antigravity-reasoning:{provider_run_id}:{turn_key}"
-                        )),
+                        merge_key: Some(merge_key),
                         bytes: text.into_bytes(),
                     });
                 }
@@ -182,6 +187,7 @@ fn apply_session_update(
         }
         "tool_call" | "tool_call_update" => {
             state.turn_error_banner = None;
+            state.turn_segments.mark_interleaved_event();
             track_active_tool(state, kind, update);
             emit_tool_update(&mut state.tool_calls, update, batch);
         }
@@ -312,6 +318,7 @@ fn apply_prompt_response(
                                 });
                                 state.active_tool_ids.clear();
                                 state.turn_emitted_assistant_output = false;
+                                state.turn_segments.reset();
                                 state.turn_watchdog.begin(Instant::now());
                                 return;
                             }
