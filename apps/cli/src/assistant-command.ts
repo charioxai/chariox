@@ -16,14 +16,27 @@ function verbUsage(verb: AssistantVerb): string {
   return verb === "prompt" ? `${usageOf("assistant prompt")} -- TEXT...` : usageOf(`assistant ${verb}`)
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function ownRecord(value: unknown, key: string): Record<string, unknown> | undefined {
+  if (!isPlainRecord(value) || !Object.hasOwn(value, key)) return undefined
+  const child = value[key]
+  return isPlainRecord(child) ? child : undefined
+}
+
 async function assistants(send: SendRequest, action: AssistantsRequest): Promise<AssistantsResult> {
   try {
     const response = await withProtocolMinimum(() => send(assistantsRequest(action)), {
       capability: "Assistants", requestVariant: "Assistants", minimumProtocolVersion: assistantsMinimumProtocolVersion,
-    }) as { Assistants?: { result?: AssistantsResult } }
-    const result = response.Assistants?.result
-    if (!result) throw new CommandFailure("kernel_error", "the machine returned an unexpected assistants answer")
-    return result
+    })
+    const envelope = ownRecord(response, "Assistants")
+    const result = ownRecord(envelope, "result")
+    if (!result || !Object.hasOwn(result, "kind") || typeof result.kind !== "string") {
+      throw new CommandFailure("kernel_error", "the machine returned an unexpected assistants answer")
+    }
+    return result as unknown as AssistantsResult
   } catch (error) {
     if (error instanceof KernelProtocolMinimumError) throw new CommandFailure("kernel_incompatible", error.message)
     throw error
@@ -32,16 +45,23 @@ async function assistants(send: SendRequest, action: AssistantsRequest): Promise
 
 function changed(result: AssistantsResult): AssistantView {
   if (result.kind !== "created" && result.kind !== "updated") throw new CommandFailure("kernel_error", `the machine answered ${result.kind} instead of the assistant`)
+  if (!ownRecord(result, "assistant")) throw new CommandFailure("kernel_error", "the machine returned an unexpected assistant payload")
   return result.assistant
 }
 
 async function listed(send: SendRequest): Promise<readonly AssistantView[]> {
   const result = await assistants(send, { action: "list" })
   if (result.kind !== "listed") throw new CommandFailure("kernel_error", `the machine answered ${result.kind} instead of its assistants`)
+  if (!Object.hasOwn(result, "assistants") || !Array.isArray(result.assistants)) {
+    throw new CommandFailure("kernel_error", "the machine returned an unexpected assistants list")
+  }
   return result.assistants
 }
 
 async function promptAssistant(assistantId: string | undefined, text: string, send: SendRequest) {
+  if (assistantId !== undefined && !assistantId.trim()) {
+    throw new CommandFailure("usage", verbUsage("prompt"))
+  }
   const all = await listed(send)
   const assistant = assistantId === undefined ? all.find(entry => entry.is_default) : all.find(entry => entry.assistant_id === assistantId)
   if (!assistant) {
@@ -49,12 +69,19 @@ async function promptAssistant(assistantId: string | undefined, text: string, se
       ? "this machine has no default assistant; make one with chariox assistant new --provider PROVIDER --default"
       : `no assistant ${assistantId} on this machine; chariox assistant list shows them`)
   }
-  const { session_id, agent_id } = assistant.thread
-  const attached = await send(attachToSessionRequest(session_id, CLIENT_ID)) as { SessionAttached?: { attachment?: { id?: string } } }
-  const attachmentId = attached.SessionAttached?.attachment?.id
-  if (!attachmentId) throw new CommandFailure("kernel_error", "the machine did not attach to the assistant's thread")
-  const submitted = await send(submitPromptRequest(session_id, attachmentId, agent_id, text, [])) as Record<string, unknown>
-  if (!promptSubmittedPayloadFromResponse(submitted)) throw new CommandFailure("kernel_error", "the machine did not confirm the prompt")
+  const thread = ownRecord(assistant, "thread")
+  const session_id = thread && Object.hasOwn(thread, "session_id") && typeof thread.session_id === "string" ? thread.session_id : ""
+  const agent_id = thread && Object.hasOwn(thread, "agent_id") && typeof thread.agent_id === "string" ? thread.agent_id : ""
+  if (!session_id.trim() || !agent_id.trim()) {
+    throw new CommandFailure("kernel_error", "the machine returned an assistant without a valid thread")
+  }
+  const attached = await send(attachToSessionRequest(session_id, CLIENT_ID))
+  const sessionAttached = ownRecord(attached, "SessionAttached")
+  const attachment = ownRecord(sessionAttached, "attachment")
+  const attachmentId = attachment && Object.hasOwn(attachment, "id") && typeof attachment.id === "string" ? attachment.id : ""
+  if (!attachmentId.trim()) throw new CommandFailure("kernel_error", "the machine did not attach to the assistant's thread")
+  const submitted = await send(submitPromptRequest(session_id, attachmentId, agent_id, text, []))
+  if (!isPlainRecord(submitted) || !promptSubmittedPayloadFromResponse(submitted)) throw new CommandFailure("kernel_error", "the machine did not confirm the prompt")
   // The prompt is queued on the thread; the attachment was only needed to submit it. A failed detach
   // must not report the queued prompt as failed: a retry would send it twice.
   await send(detachFromSessionRequest(attachmentId)).catch(() => undefined)
@@ -92,12 +119,18 @@ export async function runAssistantVerb(
       }))
     }
     case "default":
-      return changed(await assistants(send, { action: "set_default", assistant_id: id! }))
+      if (!id?.trim()) throw new CommandFailure("usage", verbUsage("default"))
+      return changed(await assistants(send, { action: "set_default", assistant_id: id }))
     case "rename":
-      return changed(await assistants(send, { action: "rename", assistant_id: id!, name: name! }))
+      if (!id?.trim() || !name?.trim()) throw new CommandFailure("usage", verbUsage("rename"))
+      return changed(await assistants(send, { action: "rename", assistant_id: id, name }))
     case "delete": {
-      const result = await assistants(send, { action: "delete", assistant_id: id! })
+      if (!id?.trim()) throw new CommandFailure("usage", verbUsage("delete"))
+      const result = await assistants(send, { action: "delete", assistant_id: id })
       if (result.kind !== "deleted") throw new CommandFailure("kernel_error", `the machine answered ${result.kind} instead of deleting the assistant`)
+      if (!Object.hasOwn(result, "assistant_id") || typeof result.assistant_id !== "string" || !result.assistant_id.trim()) {
+        throw new CommandFailure("kernel_error", "the machine returned an unexpected deleted assistant payload")
+      }
       return { assistant_id: result.assistant_id, deleted: true }
     }
     case "prompt": {
@@ -123,8 +156,8 @@ export async function runAssistantCommand(argv: readonly string[]): Promise<bool
     if (!verb) throw new CommandFailure("usage", familyUsageOf("assistant", ASSISTANT_VERBS))
     if (verb !== "prompt" && split >= 0) throw new CommandFailure("usage", verbUsage(verb))
     const parsed = parseArguments(`assistant ${verb}`, options)
-    kernel = parsed.flags.get("--kernel") as string | undefined
-    const socket = parsed.flags.get("--socket") as string | undefined
+    kernel = text(parsed.flags, "--kernel")
+    const socket = text(parsed.flags, "--socket")
     const result = await withAgentKernel({ socket, kernel }, send => runAssistantVerb(verb, parsed, prompt, send))
     console.log(JSON.stringify(result))
   } catch (error) {

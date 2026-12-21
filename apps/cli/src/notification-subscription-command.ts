@@ -7,8 +7,24 @@ import { reportFailure, withKernel } from "./kernels-command.js"
 const VERBS = ["list", "pause", "resume"] as const
 type Verb = typeof VERBS[number]
 type Send = (body: Record<string, unknown>) => Promise<unknown>
-type Subscription = { subscription: { subscription_id: string }; paused: boolean }
-type SubscriptionReply = { NotificationSubscriptions: { subscriptions: Subscription[] } }
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function ownRecord(value: unknown, key: string): Record<string, unknown> | undefined {
+  if (!isPlainRecord(value) || !Object.hasOwn(value, key)) return undefined
+  const child = value[key]
+  return isPlainRecord(child) ? child : undefined
+}
+
+function optionalNonBlankFlag(flags: Map<string, string | true>, name: string): string | undefined {
+  const value = flags.get(name) as string | undefined
+  if (value !== undefined && !value.trim()) {
+    throw new CommandFailure("usage", `${name} must not be empty`)
+  }
+  return value
+}
 
 function isVerb(value: string | undefined): value is Verb {
   return VERBS.some(verb => verb === value)
@@ -22,10 +38,18 @@ async function subscriptions(send: Send, verb: Verb, id?: string): Promise<unkno
       change: { paused: { paused } },
     },
   } : { ListNotificationSubscriptions: null }
-  const { NotificationSubscriptions: reply } = await send(request) as SubscriptionReply
+  const raw = await send(request)
+  const reply = ownRecord(raw, "NotificationSubscriptions")
+  if (!reply || !Object.hasOwn(reply, "subscriptions") || !Array.isArray(reply.subscriptions)) {
+    throw new CommandFailure("kernel_error", "the machine returned an unexpected notification subscriptions response")
+  }
   if (!id) return reply.subscriptions
-  const updated = reply.subscriptions.find(row => row.subscription.subscription_id === id)
-  if (updated?.paused !== paused) throw new CommandFailure("notification_state_changed", `Subscription ${id} changed while it was being updated. Run chariox notifications list to read its current state.`)
+  const updated = reply.subscriptions.find(row => {
+    const subscription = ownRecord(row, "subscription")
+    return subscription !== undefined && Object.hasOwn(subscription, "subscription_id") && subscription.subscription_id === id
+  })
+  const updatedPaused = isPlainRecord(updated) && Object.hasOwn(updated, "paused") ? updated.paused : undefined
+  if (updatedPaused !== paused) throw new CommandFailure("notification_state_changed", `Subscription ${id} changed while it was being updated. Run chariox notifications list to read its current state.`)
   return { subscription_id: id, paused }
 }
 
@@ -47,10 +71,10 @@ export async function runNotificationSubscriptionCommand(argv: string[]): Promis
       throw new CommandFailure("usage", usageOf(name))
     }
     const [id] = positionals
-    const socket = flags.get("--socket") as string | undefined
-    kernel = flags.get("--kernel") as string | undefined
-    const kernelUrl = flags.get("--kernel-url") as string | undefined
-    const commandId = (flags.get("--command-id") as string | undefined) ?? (id ? randomUUID() : undefined)
+    const socket = optionalNonBlankFlag(flags, "--socket")
+    kernel = optionalNonBlankFlag(flags, "--kernel")
+    const kernelUrl = optionalNonBlankFlag(flags, "--kernel-url")
+    const commandId = optionalNonBlankFlag(flags, "--command-id") ?? (id ? randomUUID() : undefined)
     if (kernelUrl && (socket || kernel)) {
       throw new CommandFailure("usage", "Use --kernel-url for a direct terminal connection, or --socket and --kernel for your kernel access grant")
     }

@@ -21,11 +21,22 @@ export function parseVoiceArguments(argv: readonly string[]): VoiceArguments {
     if (!arg.startsWith("--")) { positionals.push(arg); continue }
     const value = VALUE_FLAGS.has(arg) ? argv[++i] : undefined
     if (value === undefined || flags.has(arg)) throw new CommandFailure("usage", VOICE_USAGE)
+    if (!value.trim()) throw new CommandFailure("usage", `${arg} must not be empty`)
     flags.set(arg, value)
   }
   const [action, ...rest] = positionals
   if (!action) throw new CommandFailure("usage", VOICE_USAGE)
   return { action, positionals: rest, flags }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function ownRecord(value: unknown, key: string): Record<string, unknown> | undefined {
+  if (!isPlainRecord(value) || !Object.hasOwn(value, key)) return undefined
+  const child = value[key]
+  return isPlainRecord(child) ? child : undefined
 }
 
 /** The kernel's `VoiceConversation` command for `chariox voice ACTION`. */
@@ -35,11 +46,11 @@ export function voiceCommandOf({ action, positionals }: VoiceArguments): Record<
       if (positionals.length) throw new CommandFailure("usage", VOICE_USAGE)
       return { op: "list" }
     case "end":
-      if (positionals.length !== 1) throw new CommandFailure("usage", "voice end needs the CONVERSATION_ID from voice conversations")
+      if (positionals.length !== 1 || !positionals[0]?.trim()) throw new CommandFailure("usage", "voice end needs the CONVERSATION_ID from voice conversations")
       return { op: "end", conversation_id: positionals[0] }
     case "speaker": {
       const [conversationId, state] = positionals
-      if (positionals.length !== 2 || (state !== "on" && state !== "off")) throw new CommandFailure("usage", "voice speaker CONVERSATION_ID on|off")
+      if (positionals.length !== 2 || !conversationId?.trim() || (state !== "on" && state !== "off")) throw new CommandFailure("usage", "voice speaker CONVERSATION_ID on|off")
       return { op: "set_speaker", conversation_id: conversationId, speaker: state === "on" }
     }
     default:
@@ -48,8 +59,12 @@ export function voiceCommandOf({ action, positionals }: VoiceArguments): Record<
 }
 
 export async function runVoice(parsed: VoiceArguments, send: SendRequest): Promise<unknown> {
-  const reply = await send({ VoiceConversation: { command: voiceCommandOf(parsed) } }) as { VoiceConversation: { result: unknown } }
-  return reply.VoiceConversation.result
+  const reply = await send({ VoiceConversation: { command: voiceCommandOf(parsed) } })
+  const conversation = ownRecord(reply, "VoiceConversation")
+  if (!conversation || !Object.hasOwn(conversation, "result")) {
+    throw new CommandFailure("kernel_error", "the machine returned an unexpected voice conversation response")
+  }
+  return conversation.result
 }
 
 export async function runVoiceCommand(argv: readonly string[]): Promise<boolean> {
