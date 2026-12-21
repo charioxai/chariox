@@ -182,18 +182,26 @@ impl CameraController {
         runtime_dir: Option<PathBuf>,
         tool_path: Option<OsString>,
         capture_timeout: Duration,
+        devices: &crate::device_interface::DeviceRegistry,
     ) -> Self {
         let use_mock = std::env::var("CHARIOX_CAMERA_MOCK")
             .ok()
             .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
         let backend: Arc<dyn CameraBackend> = if use_mock {
             Arc::new(VirtualCameraBackend::new())
-        } else {
-            Arc::new(LinuxCameraBackend::new(
-                runtime_dir,
-                tool_path.clone(),
-                capture_timeout,
+        } else if let Some(socket) = devices.socket(crate::device_interface::Service::Camera) {
+            // A device pack's program serves the cameras.
+            Arc::new(super::camera_pack::SocketCameraBackend::new(
+                crate::device_interface::PackClient::new(
+                    crate::device_interface::Service::Camera,
+                    socket,
+                ),
             ))
+        } else {
+            Arc::new(
+                LinuxCameraBackend::new(runtime_dir, tool_path.clone(), capture_timeout)
+                    .with_quirks(super::camera_linux::CameraQuirks::from_devices(devices)),
+            )
         };
         let save_dir = resolve_save_dir(settings_dir);
         let mut controller =

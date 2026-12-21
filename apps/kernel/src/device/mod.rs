@@ -26,6 +26,7 @@ mod camera_colour;
 mod camera_linux;
 mod camera_media;
 mod camera_mock;
+mod camera_pack;
 #[cfg(test)]
 mod camera_tests;
 mod camera_viewfinder;
@@ -105,6 +106,8 @@ pub struct DeviceEnvironment {
     pub rfkill_dir: PathBuf,
     /// Durable state file for Chariox's screen-lock PIN, lock state, and known screen identities.
     pub lock_state_path: PathBuf,
+    /// The device packs of the machine (device service v1): which parts a pack serves, and its device values.
+    pub devices: std::sync::Arc<crate::device_interface::DeviceRegistry>,
     pub waits: DeviceWaits,
 }
 
@@ -168,8 +171,14 @@ impl DeviceEnvironment {
             rfkill: PathBuf::from("/dev/rfkill"),
             rfkill_dir: PathBuf::from("/sys/class/rfkill"),
             lock_state_path: crate::config::default_state_dir().join("device-lock.json"),
+            devices: crate::device_interface::DeviceRegistry::of_this_machine(),
             waits: DeviceWaits::default(),
         }
+    }
+
+    /// Where the screen state comes from: the device pack's lock program, else the kiosk session's state file.
+    pub(crate) fn screen_state(&self) -> std::sync::Arc<dyn crate::device_interface::Lock> {
+        self.devices.lock(self.runtime_dir.clone())
     }
 
     /// A machine whose buses and device files would be in `dir` and are not there: every area
@@ -189,6 +198,7 @@ impl DeviceEnvironment {
             rfkill: dir.join("no-rfkill"),
             rfkill_dir: dir.join("no-rfkill-state"),
             lock_state_path: dir.join("device-lock.json"),
+            devices: Default::default(),
             waits: DeviceWaits::default(),
         }
     }
@@ -232,6 +242,7 @@ impl DeviceServices {
             environment.runtime_dir.clone(),
             environment.tool_path.clone(),
             environment.waits.call,
+            &environment.devices,
         ));
         Self {
             bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
@@ -570,7 +581,7 @@ impl DeviceServices {
                     system.as_ref(),
                     session.as_ref(),
                     &self.environment.backlight_dir,
-                    self.environment.runtime_dir.as_deref(),
+                    self.environment.screen_state(),
                 )
                 .await;
                 let lock = self

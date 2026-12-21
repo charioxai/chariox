@@ -1,5 +1,6 @@
 //! Sensor colour calibration for Linux `libcamerasrc` pipelines (shared by viewfinder preview, still photos, and
-//! video recording). On uncalibrated sensors (OnePlus 6 `sdm845` `imx376` and `imx371` under `libcamera 0.4.0`,
+//! video recording), scoped by the device pack ([`ColourScope`]). On uncalibrated sensors (for example the OnePlus 6
+//! `sdm845` `imx376` and `imx371` under `libcamera 0.4.0`,
 //! where `/usr/share/libcamera/ipa/simple/` only ships `uncalibrated.yaml` without `Ccm:` or sensor helpers), this
 //! module allows pointing `LIBCAMERA_IPA_CONFIG_PATH` at calibrated tuning YAML files and/or applying validated
 //! GStreamer colour properties without touching calibrated desktop or Raspberry Pi cameras.
@@ -10,9 +11,18 @@ use std::process::Command;
 /// `imx371.yaml`) when `CHARIOX_CAMERA_IPA_CONFIG_DIR` is not explicitly set.
 const DEFAULT_CHARIOX_IPA_CONFIG_DIR: &str = "/usr/share/chariox/libcamera/ipa";
 
-/// OnePlus 6 (`sdm845`) CSI/CCI libcamera path prefix. Colour overrides are scoped strictly to this hardware so
-/// calibrated USB/RPi cameras remain untouched.
-const ONEPLUS6_SDM845_PATH_PREFIX: &str = "/base/soc@0/cci@ac4a000/";
+/// Which cameras get colour calibration, from the device pack's `camera.colour` data: the libcamera paths of the
+/// device's own uncalibrated sensors. Calibrated USB or Raspberry Pi cameras stay untouched, and a machine without a
+/// pack calibrates nothing.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ColourScope {
+    /// The libcamera path prefix of the sensors to calibrate (a CSI/CCI bus of the device).
+    pub(crate) path_prefix: String,
+    /// Where the pack installs its libcamera tuning files; the Chariox default directory when absent.
+    #[serde(default)]
+    pub(crate) ipa_config_dir: Option<PathBuf>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SensorColourProfile {
@@ -26,18 +36,26 @@ pub(crate) struct SensorColourProfile {
 }
 
 impl SensorColourProfile {
-    /// Resolve the colour calibration profile for a Linux camera node. Returns an empty profile for calibrated
-    /// (non-OnePlus 6) cameras so their GStreamer pipelines stay completely unchanged.
-    pub(crate) fn for_sensor(nick: &str, libcamera_path: Option<&str>) -> Self {
-        let Some(path) = libcamera_path else {
+    /// Resolve the colour calibration profile for a Linux camera node. Returns an empty profile for cameras outside
+    /// the device pack's scope so their GStreamer pipelines stay completely unchanged.
+    pub(crate) fn for_sensor(
+        nick: &str,
+        libcamera_path: Option<&str>,
+        scope: Option<&ColourScope>,
+    ) -> Self {
+        let (Some(path), Some(scope)) = (libcamera_path, scope) else {
             return Self::default();
         };
-        if !path.starts_with(ONEPLUS6_SDM845_PATH_PREFIX) {
+        if scope.path_prefix.is_empty() || !path.starts_with(&scope.path_prefix) {
             return Self::default();
         }
+        let default_dir = scope
+            .ipa_config_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_CHARIOX_IPA_CONFIG_DIR));
         let ipa_config_dir = resolve_ipa_config_dir(
             std::env::var_os("CHARIOX_CAMERA_IPA_CONFIG_DIR").map(PathBuf::from),
-            Path::new(DEFAULT_CHARIOX_IPA_CONFIG_DIR),
+            &default_dir,
         );
         let suffix = sensor_env_suffix(nick);
         let libcamerasrc_props = suffix
@@ -134,11 +152,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn non_sdm845_sensors_get_empty_colour_profile() {
-        let profile =
-            SensorColourProfile::for_sensor("imx371", Some("/base/soc/i2c0mux/i2c@1/imx371@10"));
+    fn sensors_outside_the_pack_scope_get_empty_colour_profile() {
+        let scope = ColourScope {
+            path_prefix: "/base/soc@0/cci@ac4a000/".into(),
+            ipa_config_dir: None,
+        };
+        let profile = SensorColourProfile::for_sensor(
+            "imx371",
+            Some("/base/soc/i2c0mux/i2c@1/imx371@10"),
+            Some(&scope),
+        );
         assert_eq!(profile, SensorColourProfile::default());
         assert!(profile.transform_elements().is_empty());
+        // Without a device pack nothing is calibrated, even on the pack's own path.
+        let generic = SensorColourProfile::for_sensor(
+            "imx371",
+            Some("/base/soc@0/cci@ac4a000/i2c-bus@0/camera@10"),
+            None,
+        );
+        assert_eq!(generic, SensorColourProfile::default());
     }
 
     #[test]

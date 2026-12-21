@@ -137,6 +137,8 @@ pub(crate) struct Shell {
     present: bool,
     /// Whether the running service reads the body as markup; asked once per service start.
     body_markup: Option<bool>,
+    /// The device pack's `audio` program, which may play alert sound and vibration instead of feedbackd.
+    pack_audio: Option<crate::device_interface::PackClient>,
 }
 
 impl DeviceServices {
@@ -170,6 +172,16 @@ impl DeviceServices {
                 owner_changes,
                 present,
                 body_markup: None,
+                pack_audio: self
+                    .environment
+                    .devices
+                    .socket(crate::device_interface::Service::Audio)
+                    .map(|socket| {
+                        crate::device_interface::PackClient::new(
+                            crate::device_interface::Service::Audio,
+                            socket,
+                        )
+                    }),
             }),
             Err(error) => {
                 log_debug(
@@ -278,7 +290,32 @@ impl Shell {
                 .simulate_user_activity()
                 .await
         };
+        // Sound and vibration: the device pack's audio program when it plays alerts, else feedbackd (the
+        // generic implementation of the audio service's feedback).
+        let pack_played = match self.pack_audio.clone() {
+            Some(client) => {
+                let event = alert.feedback_event;
+                let urgency = match alert.urgency {
+                    ShellAlertUrgency::Normal => {
+                        crate::device_interface::wire::services::audio::Urgency::Normal
+                    }
+                    ShellAlertUrgency::Critical => {
+                        crate::device_interface::wire::services::audio::Urgency::Critical
+                    }
+                };
+                tokio::task::spawn_blocking(move || {
+                    crate::device_interface::SocketCallAudioBridge::new(client)
+                        .feedback(event, urgency)
+                })
+                .await
+                .is_ok_and(|played| played.is_ok())
+            }
+            None => false,
+        };
         let feedback = async {
+            if pack_played {
+                return Ok(0);
+            }
             let hints: HashMap<&str, Value<'_>> = HashMap::new();
             uncached(FeedbackProxy::builder(&self.bus))
                 .await?
