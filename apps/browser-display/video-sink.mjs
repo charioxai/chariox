@@ -39,7 +39,7 @@ export class VideoSink {
   if(video.dataset)video.dataset.displaySink=track?'track':'canvas';
   Object.assign(video.style,{position:'absolute',pointerEvents:'none'});
   if(document.defaultView?.getComputedStyle(parent).position==='static'){this.parent=parent;this.parentPosition=parent.style.position;parent.style.position='relative';}
-  this.canvasOpacity=this.canvas.style.opacity;this.canvasBackground=this.canvas.style.background;
+  this.canvasOpacity=this.canvas.style.opacity;this.canvasBackground=this.canvas.style.background;this.canvas.style.background='transparent';
   if(document.defaultView?.getComputedStyle(this.canvas).position==='static'){this.canvasPosition=this.canvas.style.position;this.canvas.style.position='relative';}
   parent.insertBefore(video,this.canvas);
   const sync=()=>{
@@ -67,7 +67,7 @@ export class VideoSink {
   // Row 487: a new media element shows nothing until it presents its first frame. The overlay keeps the picture it holds
   // (the frozen last frame of the stream this one replaces) until then, so a reconnect never shows an empty pane.
   // A new canvas sink (direct region crops: a desynchronized context) reaches the screen on its own schedule too.
-  this.awaitingFirst=true;clearTimeout(this.firstTimer);this.firstTimer=undefined;this.firstRevision=undefined;
+  this.retiredRevision=undefined;this.awaitingFirst=true;clearTimeout(this.firstTimer);this.firstTimer=undefined;this.firstRevision=undefined;
   if(track){this.observePresentation(video);video.play().catch(()=>{});}
   return Boolean(track);
  }
@@ -216,11 +216,13 @@ export class VideoSink {
  remember(image){this.last?.close();this.last=image.clone?.();}
  retireOverlay(){
   if(!this.video&&!this.track)return;
+  if(this.retiredRevision===this.overlayRevision)return;
   // A codec delta reconstructs a complete image. Earlier exact repairs and
   // scroll moves belong to the old image, even when no new key is needed.
   // Clear the bitmap too: snapshots and later patches must not revive it.
   this.canvas.getContext('2d').clearRect(0,0,this.canvas.width,this.canvas.height);
   this.canvas.style.background='transparent';this.canvas.style.opacity='0';this.overlayActive=false;
+  this.retiredRevision=this.overlayRevision;
  }
  overlay(frame,partial=false){
   if(!this.video&&!this.track){
