@@ -270,3 +270,88 @@ pub struct SetInboxMuteRequest {
     pub origin: PersonInboxOrigin,
     pub muted: bool,
 }
+
+/// Local 1041 (row 1247): the cards of this kernel's Inbox as the Notification Center lists
+/// them, for an agent or the CLI acting for the person: snoozed cards hidden, each card with its
+/// section, its group, its rank and the actions it takes. Every owned machine answers it through
+/// the gateway (`kernel: "all"`); the caller merges the answers by `rank` and sends an action's
+/// request unchanged to the card's kernel, so every rule stays here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListInboxCardsRequest {
+    #[serde(default)]
+    pub filter: InboxCardFilter,
+}
+
+/// Every field that is set narrows the list; an empty filter lists every shown card.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboxCardFilter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<PersonInboxCardOriginKind>,
+    /// One App's cards (`origin.app_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<InboxSection>,
+    /// Only what waits for the person: needs-you cards and unread notices.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
+    /// These cards only, snoozed or not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub card_ids: Vec<String>,
+    /// Only the cards snoozed now, which the center hides until their time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snoozed: bool,
+}
+
+/// The Notification Center section a card is listed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxSection {
+    /// A pending decision, or a kernel notice the person must act on (sign in to an account).
+    NeedsYou,
+    /// An App's notification (Phone, Messages, Mail, an installed App).
+    Apps,
+    Information,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboxCardEntry {
+    pub card: PersonInboxCard,
+    pub section: InboxSection,
+    /// The group the center shows it in under its machine: its Room, its App or "Machine
+    /// access"; none for the machine itself. The caller names the machine as its gateway does
+    /// (`Studio › Repo`), since only the gateway's name tells two kernels of one computer apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// The center's order over every machine: cards list by ascending rank (Needs you, then
+    /// Apps, then the rest; high priority first; newest first).
+    pub rank: [i64; 3],
+    /// What can be done with it here, each with the request to send to this kernel.
+    pub actions: Vec<InboxCardAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboxCardAction {
+    /// `read`, `unread`, `dismiss`, or the id of a choice.
+    pub id: String,
+    pub label: String,
+    pub run: InboxCardActionRun,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum InboxCardActionRun {
+    /// Send `request` to the card's kernel; with `takes_reply`, the typed answer goes in its
+    /// `custom_reply`.
+    Send {
+        request: Box<LocalDaemonRequest>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        takes_reply: bool,
+    },
+    /// Only the person does it, in Chariox: why.
+    PersonOnly { reason: String },
+}

@@ -7,10 +7,10 @@ use crate::local::{
     ApproveRemoteMachineRequest, CreateFolderSyncRequest, CreateWorkspaceDirectoryRequest,
     ForgetGatewayKernelRequest, ForgetRemoteMachineRequest, GetFolderSyncStatusRequest,
     GetKernelResourceTelemetryRequest, GetMachineRoomResourcesRequest,
-    GetManagedContextLaunchTargetRequest, GetManagedContextTransferStatusRequest,
-    GetPersonInboxRequest, InboxCardChange, ListFolderSyncsRequest,
-    ListNotificationSubscriptionsRequest, ListProviderProcessesRequest, ListRemoteMachinesRequest,
-    ListSessionsRequest, LocalDaemonRequest, NotificationSubscriptionChange, PersonInboxOrigin,
+    GetManagedContextLaunchTargetRequest, GetManagedContextTransferStatusRequest, InboxCardChange,
+    InboxCardFilter, ListFolderSyncsRequest, ListNotificationSubscriptionsRequest,
+    ListProviderProcessesRequest, ListRemoteMachinesRequest, ListSessionsRequest,
+    LocalDaemonRequest, NotificationSubscriptionChange, PersonInboxOrigin,
     ReadNotificationTraceRequest, RemoveFolderSyncRequest, RemoveNotificationSubscriptionRequest,
     RunSessionProcessRemotelyRequest, SetFolderSyncPausedRequest, SetInboxCardStateRequest,
     SetInboxMuteRequest, StartManagedContextTransferRequest, StartSessionProcessNowRequest,
@@ -53,6 +53,16 @@ fn machine_arg(value: Option<String>) -> Option<String> {
     value
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
+}
+
+fn one_card(card_ids: Vec<String>) -> Result<String, DaemonError> {
+    match require_non_empty_list(NOTIFICATIONS, "card_ids", Some(card_ids))?.as_slice() {
+        [card_id] => Ok(card_id.clone()),
+        _ => Err(bad_args(
+            NOTIFICATIONS,
+            "`card_ids` names one card for show and act",
+        )),
+    }
 }
 
 fn require_non_empty_list(
@@ -329,11 +339,91 @@ impl CommandRouter {
                 },
             ))
         };
-        let (machine, request) = match command {
-            NotificationsCommand::ListInbox { machine } => (
+        let named = |machine: &Option<String>| {
+            machine
+                .as_deref()
+                .map(str::trim)
+                .filter(|machine| !machine.is_empty())
+                .map(str::to_owned)
+        };
+        // Without a machine, a card is changed on the machine that holds it.
+        let anywhere = match &command {
+            NotificationsCommand::MarkRead(CardsArgs { card_ids, machine })
+                if named(machine).is_none() =>
+            {
+                Some((card_ids.clone(), InboxCardChange::Read { read: true }))
+            }
+            NotificationsCommand::MarkUnread(CardsArgs { card_ids, machine })
+                if named(machine).is_none() =>
+            {
+                Some((card_ids.clone(), InboxCardChange::Read { read: false }))
+            }
+            NotificationsCommand::Dismiss(CardsArgs { card_ids, machine })
+                if named(machine).is_none() =>
+            {
+                Some((card_ids.clone(), InboxCardChange::Dismiss {}))
+            }
+            NotificationsCommand::Snooze {
+                card_ids,
+                until_ms,
                 machine,
-                LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest),
-            ),
+            } if named(machine).is_none() => Some((
+                card_ids.clone(),
+                InboxCardChange::Snooze {
+                    until_ms: *until_ms,
+                },
+            )),
+            _ => None,
+        };
+        if let Some((card_ids, change)) = anywhere {
+            let card_ids = require_non_empty_list(NOTIFICATIONS, "card_ids", Some(card_ids))?;
+            return self.inbox_change(reach, card_ids, change).await;
+        }
+        let (machine, request) = match command {
+            NotificationsCommand::ListInbox {
+                machine,
+                origin,
+                app_id,
+                section,
+                unread,
+                snoozed,
+            } => {
+                let filter = InboxCardFilter {
+                    origin,
+                    app_id,
+                    section,
+                    unread,
+                    card_ids: Vec::new(),
+                    snoozed,
+                };
+                return self
+                    .inbox_list(reach, named(&machine).as_deref(), filter)
+                    .await;
+            }
+            NotificationsCommand::Show(CardsArgs { card_ids, machine }) => {
+                let card_id = one_card(card_ids)?;
+                return self
+                    .inbox_show(reach, named(&machine).as_deref(), &card_id)
+                    .await;
+            }
+            NotificationsCommand::Act {
+                card_ids,
+                choice,
+                reply,
+                machine,
+            } => {
+                let card_id = one_card(card_ids)?;
+                let choice = non_empty(NOTIFICATIONS, "choice", choice)?;
+                return self
+                    .inbox_act(reach, named(&machine).as_deref(), &card_id, &choice, reply)
+                    .await;
+            }
+            NotificationsCommand::ClearGroup { group, machine } => {
+                let group = non_empty(NOTIFICATIONS, "group", group)?;
+                return self
+                    .inbox_clear_group(reach, named(&machine).as_deref(), &group)
+                    .await;
+            }
             NotificationsCommand::MarkRead(CardsArgs { card_ids, machine }) => (
                 machine,
                 cards(card_ids, InboxCardChange::Read { read: true })?,

@@ -43,6 +43,23 @@ impl KernelRuntimeState {
         Some(name)
     }
 
+    /// Why only the person answers the open decision `interaction`, by the rule its answer
+    /// path applies; `None` when an agent acting for them may answer it.
+    pub(crate) fn decision_person_only(
+        &self,
+        interaction: &crate::session::RuntimeInteraction,
+    ) -> Option<&'static str> {
+        match self
+            .owned
+            .pending_interactions
+            .write()
+            .get(interaction.id())
+        {
+            Some(pending) => pending.person_only(interaction),
+            None => Some("it is no longer open"),
+        }
+    }
+
     /// The person's open cards, oldest first, each with why only the person answers it, if so.
     pub(crate) fn list_owner_interactions(&self, owner: &str) -> Vec<OwnerInteraction> {
         let now = std::time::Instant::now();

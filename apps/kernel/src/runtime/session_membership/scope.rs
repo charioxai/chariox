@@ -994,6 +994,7 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::GetRoomListSnapshot(_)
         | LocalDaemonRequest::OwnerView(_)
         | LocalDaemonRequest::GetPersonInbox(_)
+        | LocalDaemonRequest::ListInboxCards(_)
         | LocalDaemonRequest::SyncPersonDoc(_)
         | LocalDaemonRequest::ReadPersonAsset(_)
         | LocalDaemonRequest::WritePersonAsset(_)

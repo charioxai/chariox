@@ -454,6 +454,7 @@ response_policies! {
         RoomListSnapshot,
         PaneFeed,
         PersonInbox,
+        InboxCards,
         PersonDocSynced,
         LocalUiStateSnapshot,
         LocalUiStateSaved,

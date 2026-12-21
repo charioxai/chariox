@@ -651,3 +651,17 @@ fn row262_agent_status_is_routed_admitted_and_documented() {
         Some(false)
     );
 }
+
+/// Row 1247: an agent finds the Notification Center actions in the `notifications` command's docs;
+/// no tool lists them.
+#[test]
+fn notifications_docs_name_the_notification_center_actions() {
+    let docs = command_docs(MetaCommandDocsArgs {
+        command: "notifications".to_string(),
+    })
+    .expect("notifications docs should exist");
+    let text = docs.to_string();
+    for action in ["list_inbox", "show", "act", "clear_group"] {
+        assert!(text.contains(action), "{action}: {text}");
+    }
+}
