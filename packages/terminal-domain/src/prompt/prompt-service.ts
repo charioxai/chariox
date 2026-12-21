@@ -10,7 +10,7 @@ import { roomEnded } from "../room/room-ended.js"
 import { spawnAgentRequest } from "@chariox/kernel-transport/agent-spawn"
 import { kernelSupportsServiceTier, updateAgentConfigRequest, updateAgentProfileRequest } from "@chariox/kernel-transport/agent-configuration"
 import { cancelAgentMoveRequest, moveAgentHomeRequest, moveAgentToKernelRequest, supportsAgentMove } from "../requests/agent-move.js"
-import { hideAgentRequest } from "../requests/agent-hide.js"
+import { hideAgentRequest, hideSubAgentsRequest } from "../requests/agent-hide.js"
 import { supportsStopScope } from "../requests/stop-scope.js"
 import { setAgentParentRequest } from "../requests/agent-parent.js"
 import { type ProfileSelection } from "./profile-choices.js"
@@ -170,6 +170,7 @@ export interface PromptService {
   deleteAgent(agent: AgentRef): Promise<void>
   /** Keeps the agent out of the Room's panes (or brings it back) without touching its work. */
   hideAgent(agent: AgentRef, hidden: boolean): Promise<void>
+  hideSubAgents(agent: AgentRef, hidden: boolean): Promise<void>
   /** Moves the agent, with its sub-agents, history and context, under another agent of its Room (`null`: a Room agent of its own). The kernel refuses a cycle and an agent of another Room. */
   setAgentParent(agent: AgentRef, parent: AgentRef | null): Promise<void>
   /** Adds an agent with the Room's defaults; resolves with it once the kernel has named it. */
@@ -825,6 +826,16 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
         if (record(value?.session)?.id !== agent.sessionId || returned?.id !== agent.agentId || (returned.hidden === true) !== hidden) throw new Error("The machine did not confirm hiding this agent. Refresh the Room before retrying.")
       }), { hidden: String(!hidden) })
       // Subscribers may refresh immediately, so acknowledgement must be recorded before they hear it.
+      configurationChanges.update(() => ({ ...agent }))
+    },
+    hideSubAgents: async (agent, hidden) => {
+      await use(agent.kernelId, async link => {
+        const reply = await link.send<Record<string, unknown>>(hideSubAgentsRequest(agent.sessionId, agent.agentId, hidden))
+        const value = record(reply.SubAgentsHidden)
+        if (value?.session_id !== agent.sessionId || value?.agent_id !== agent.agentId || (value?.hidden === true) !== hidden) {
+          throw new Error("The machine did not confirm hiding these sub-agents. Refresh the Room before retrying.")
+        }
+      })
       configurationChanges.update(() => ({ ...agent }))
     },
     afterTurn,

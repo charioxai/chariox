@@ -1200,6 +1200,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       // A request that the kernel answers clears what an earlier try ran into; one that ends in an error replaces it, so a repeated failure never flickers.
       stop: (agent, scope) => settled(agent, "stop", async () => { const receipt = await prompts.stop(agent, scope); void refresh(agent.kernelId); return receipt }),
       hideAgent: async (agent, hidden) => { await prompts.hideAgent(agent, hidden); void refresh(agent.kernelId) },
+      hideSubAgents: async (agent, hidden) => { await prompts.hideSubAgents(agent, hidden); void refresh(agent.kernelId) },
       setAgentParent: async (agent, parent) => { await prompts.setAgentParent(agent, parent); void refresh(agent.kernelId) },
       updateProfile: (agent, selection) => settled(agent, "settings", () => prompts.updateProfile(agent, selection)),
       setConfiguration: (agent, mode, permission) => settled(agent, "settings", () => prompts.setConfiguration(agent, mode, permission)),

@@ -74,6 +74,8 @@ export interface SubAgentRow {
   readonly config: PromptAgentConfiguration
   /** Finished: shown dimmed until the parent's task ends and the kernel drops it. */
   readonly dimmed: boolean
+  /** Row 1256: hidden from the parent pane's sub-agents stripe; stays openable from the side panel. */
+  readonly hidden?: boolean
   readonly children: readonly SubAgentRow[]
 }
 
@@ -167,7 +169,8 @@ export function subAgentRows(tree: AgentTree, now: number = Date.now()): readonl
       settings: { provider: node.provider, model: node.model, ...(node.effort ? { effort: node.effort } : {}), ...(node.execution_mode ? { mode: node.execution_mode } : {}), ...(node.permission_level ? { permission: node.permission_level } : {}) },
       config: { provider: node.provider, model: node.model, effort: node.effort ?? "", mode: node.execution_mode ?? "build", permission: node.permission_level ?? "required", accountProfile: node.account_profile ?? "default", worktree: node.worktree_id ?? "", ...(node.workspace_id ? { workspaceId: node.workspace_id } : {}), ...(node.worker_kernel_id ? { workerKernelId: node.worker_kernel_id } : {}) },
       ...(reason ? { reason } : {}),
-      dimmed: base === "done" || base === "cancelled",
+      dimmed: base === "done" || base === "cancelled" || node.hidden === true,
+      ...(node.hidden ? { hidden: true } : {}),
       children,
     }
   }
@@ -182,13 +185,18 @@ export function subAgentRows(tree: AgentTree, now: number = Date.now()): readonl
   return top
 }
 
-/** "6 sub-agents running"; with waits, "1 sub-agent needs you · 2 running · 1 waiting · 1 done". */
+/** "6 sub-agents running"; with waits, "1 sub-agent needs you · 2 running · 1 waiting · 1 done".
+ *  Row 1256: hidden sub-agents leave the parent pane's stripe (returns `null` when all are hidden)
+ *  while staying openable from the side panel. */
 export function subAgentStripe(tree: AgentTree | null): SubAgentStripe | null {
   if (!tree || tree.nodes.length === 0) return null
+  const visible = tree.nodes.filter(node => node.hidden !== true)
+  if (visible.length === 0) return null
   const allowRunning = tree.totals.running > 0
   let runningCount = 0, waitingCount = 0, idleCount = 0, doneCount = 0, cancelledCount = 0, errorCount = 0, unreachableCount = 0
+  let explicitNeedsUser = 0
   const running: { readonly agentId: string; readonly promptId: string; readonly roomId?: string }[] = []
-  for (const node of tree.nodes) {
+  for (const node of visible) {
     const word = wordOf(node, allowRunning)
     switch (word) {
       case "running":
@@ -197,7 +205,10 @@ export function subAgentStripe(tree: AgentTree | null): SubAgentStripe | null {
           running.push({ agentId: node.agent_id, promptId: node.active_prompt_id, ...(node.room_id ? { roomId: node.room_id } : {}) })
         }
         break
-      case "waiting": waitingCount++; break
+      case "waiting":
+        waitingCount++
+        if (node.needs_user === true) explicitNeedsUser++
+        break
       case "idle": idleCount++; break
       case "done": doneCount++; break
       case "cancelled": cancelledCount++; break
@@ -205,7 +216,7 @@ export function subAgentStripe(tree: AgentTree | null): SubAgentStripe | null {
       case "unreachable": unreachableCount++; break
     }
   }
-  const needsYou = Math.min(tree.totals.needs_user, waitingCount)
+  const needsYou = Math.min(tree.totals.needs_user, explicitNeedsUser || waitingCount)
   const parts: readonly (readonly [number, string])[] = [
     [needsYou, "needs you"],
     [Math.min(tree.totals.running, runningCount), "running"],
@@ -218,6 +229,7 @@ export function subAgentStripe(tree: AgentTree | null): SubAgentStripe | null {
   ]
   const shown = parts.filter(([n]) => n > 0)
   const text = shown.map(([n, word], index) => index === 0 ? `${n} ${n === 1 ? "sub-agent" : "sub-agents"} ${word === "needs you" && n > 1 ? "need you" : word}` : `${n} ${word}`).join(" · ")
+
   return { text, needsYou: needsYou > 0, running }
 }
 

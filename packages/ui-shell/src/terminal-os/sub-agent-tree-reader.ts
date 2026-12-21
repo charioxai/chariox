@@ -54,6 +54,7 @@ function readNode(value: unknown, root: string): AgentTreeNode {
     ...(activePrompt ? { active_prompt_id: activePrompt } : {}),
     ...(usageLimit ? { usageLimit } : {}),
     ...(liveness ? { liveness } : {}),
+    ...(node.hidden === true ? { hidden: true } : {}),
   }
 }
 

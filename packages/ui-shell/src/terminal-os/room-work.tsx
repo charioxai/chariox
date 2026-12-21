@@ -6,11 +6,9 @@
 import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { reportUiError } from "./ui-error.js"
 import { MachineContributionsContext } from "./machine-contributions.js"
-import { formatSentAt, type AgentRef, type Navigator, type RoomBanner, type RoomSession, type RoomSudoWindow, type RoomWaitEvent } from "@chariox/terminal-domain"
+import { formatSentAt, type AgentRef, type Navigator, type RoomBanner, type RoomSudoWindow } from "@chariox/terminal-domain"
 import { useSessionProcessActions } from "./data/use-remote-jobs.js"
 import { useAgentTriggers } from "./data/use-agent-triggers.js"
-import { useActionFailureNotice } from "./data/data-context.js"
-import { formatRollbackReason, useAction } from "./data/use-action.js"
 
 import type { PasskeyPopupEntry } from "@chariox/terminal-domain"
 import { Icon } from "./icon.js"
@@ -20,13 +18,13 @@ import { InteractionStripes, type InteractionActions } from "./interaction-strip
 import { cancelPhoneField } from "./phone-sheet.js"
 import { useCompact } from "./use-compact.js"
 import { Overlay } from "./overlay.js"
-import { CancelAllConfirmation, SubAgentsStripe } from "./sub-agents-stripe.js"
+import { SubAgentsStripe } from "./sub-agents-stripe.js"
+import { subAgentStripe } from "./sub-agent-list.js"
 import type { AgentTree } from "./sub-agent-tree.js"
 import { useWorkRowMotion } from "./use-work-row-motion.js"
 import { useStore } from "./use-store.js"
 import { OpenMachinesRowContext } from "./pane-turn-info.js"
 import { usePaneNow } from "./pane-tick.js"
-import { useKernelUnreachable } from "./kernel-unreachable.js"
 
 /** A command waiting longer than this shows a chip that opens its row in Machines. */
 const LONG_WAIT_MS = 120_000
@@ -39,7 +37,7 @@ function kindAndDetail(label: string): { readonly kind: string; readonly detail:
   return { kind: first, detail: more.join(" ") }
 }
 
-export function RoomWork({ deskActive = true, navigator, agent, name, banners, requests = null, usageLimit = null, sudoWindows = [], passkeys = [], interactionActions, subAgents, waits, revokeSudo, readOnly = false }: { /** What the agent's waiting work yields on, as the machine lists it (its waiting events), and the Room that ends a wait. */ readonly waits?: { readonly events: readonly RoomWaitEvent[]; readonly session: RoomSession }; /** A pane the person only reads: its rows show, and none of them can be edited, sent, stopped or revoked. */ readonly readOnly?: boolean; /** The request stripes of this agent: every question or permission the pane waits on. */ readonly requests?: ReactNode; /** The stripe of a usage limit that stopped the agent. */ readonly usageLimit?: ReactNode; readonly deskActive?: boolean; readonly revokeSudo?: (id: string) => Promise<void>; readonly navigator: Navigator; readonly agent: AgentRef; readonly name: string; readonly banners: readonly RoomBanner[]; readonly sudoWindows?: readonly RoomSudoWindow[]; readonly passkeys?: readonly PasskeyPopupEntry[]; readonly interactionActions?: InteractionActions; /** The room agent's sub-agents and what a click on one does; the stripe shows only in the panel of the tree's root agent. */ readonly subAgents?: { readonly tree: AgentTree; readonly open: (agentId: string) => void } }) {
+export function RoomWork({ deskActive = true, navigator, agent, name, banners, requests = null, usageLimit = null, sudoWindows = [], passkeys = [], interactionActions, subAgents, revokeSudo, readOnly = false }: { /** A pane the person only reads: its rows show, and none of them can be edited, sent, stopped or revoked. */ readonly readOnly?: boolean; /** The request stripes of this agent: every question or permission the pane waits on. */ readonly requests?: ReactNode; /** The stripe of a usage limit that stopped the agent. */ readonly usageLimit?: ReactNode; readonly deskActive?: boolean; readonly revokeSudo?: (id: string) => Promise<void>; readonly navigator: Navigator; readonly agent: AgentRef; readonly name: string; readonly banners: readonly RoomBanner[]; readonly sudoWindows?: readonly RoomSudoWindow[]; readonly passkeys?: readonly PasskeyPopupEntry[]; readonly interactionActions?: InteractionActions; /** The room agent's sub-agents and what a click on one does; the stripe shows only in the panel of the tree's root agent. */ readonly subAgents?: { readonly tree: AgentTree; readonly open: (agentId: string) => void } }) {
   const phone = useCompact()
   const [inspecting, inspect] = useState<string | null>(null)
   const notices = useAgentNotices(agent.kernelId, agent.sessionId, agent.agentId)
@@ -119,16 +117,14 @@ export function RoomWork({ deskActive = true, navigator, agent, name, banners, r
       </div>
     )
   }
-  const subAgentTree = subAgents && subAgents.tree.root === agent.agentId && subAgents.tree.nodes.length > 0 ? subAgents : null
-  const waiting = waits && waits.events.length > 0 ? waits : null
+  const subAgentTree = subAgents && subAgents.tree.root === agent.agentId && subAgentStripe(subAgents.tree) !== null ? subAgents : null
   const hasDecisionCard = Boolean(requests) || (Boolean(interactionActions) && passkeys.length > 0)
-  if (rows.length === 0 && sudoWindows.length === 0 && passkeys.length === 0 && !subAgentTree && !waiting && !requests && !usageLimit && notices.entries.length === 0) return null
+  if (rows.length === 0 && sudoWindows.length === 0 && passkeys.length === 0 && !subAgentTree && !requests && !usageLimit && notices.entries.length === 0) return null
   return (
     <>
       <section ref={stack} className="agent-work-stack" data-agent-work-stack aria-label={name ? `Work for ${name}` : "Work"} tabIndex={0}>
         {rows.filter(row => row.banner.processId).map(renderRow)}
         {subAgentTree ? <SubAgentsStripe navigator={navigator} room={agent} tree={subAgentTree.tree} onOpenSubAgent={subAgentTree.open} readOnly={readOnly} /> : null}
-        {waiting ? <WaitsStripe navigator={navigator} agent={agent} events={waiting.events} session={waiting.session} readOnly={readOnly} /> : null}
         {requests}
         {usageLimit}
         {interactionActions ? <InteractionStripes sudoWindows={sudoWindows} passkeys={passkeys} actions={interactionActions} /> : null}
@@ -188,39 +184,3 @@ function QueuedPromptEditor({ banner, queuedId, onSave, onDelete, onClose }: { r
   )
 }
 
-/** The agent's waits in one row: what its waiting work yields on (watched processes, jobs, timers, sub-agents, followed
- * agents), in the kernel's words, and how many. Its × asks first, then ends each wait through the owner's wait cancel; the
- * kernel stops the wait's sources and does not wake the agent. A wait the person already ended leaves the row at once. */
-function WaitsStripe({ navigator, agent, events, session, readOnly }: { readonly navigator: Navigator; readonly agent: AgentRef; readonly events: readonly RoomWaitEvent[]; readonly session: RoomSession; readonly readOnly: boolean }) {
-  // The waits the × counted when it was clicked, in their Room: a wait that replaced one while the confirmation was open is not ended.
-  const [confirming, setConfirming] = useState<{ readonly session: RoomSession; readonly waits: readonly RoomWaitEvent[] } | null>(null)
-  const stops = useStore(session.stops)
-  const unreachable = useKernelUnreachable(navigator, agent.kernelId)
-  const notifyFailure = useActionFailureNotice()
-  const cancel = useAction("waits.cancel", async (counted: { readonly session: RoomSession; readonly waits: readonly RoomWaitEvent[] }) => {
-    const waitsOf = new Map(counted.waits.map(event => [`${event.taskId}@${event.waitStartedAtMs}`, event]))
-    const results = await Promise.all([...waitsOf.values()].map(event => counted.session.cancelWait(event.taskId, event.waitStartedAtMs)))
-    for (const result of results) if (!result.done) {
-      reportUiError("waits.cancel", new Error(result.reason))
-      notifyFailure?.(formatRollbackReason("Couldn’t cancel wait", result.reason))
-    }
-  })
-  const shown = events.filter(event => !stops.waits.includes(`${event.taskId}@${event.waitStartedAtMs}`))
-  if (shown.length === 0) return null
-  const text = shown.map(event => event.label).join(" · ")
-  const count = `${shown.length} waiting`
-  return (
-    <>
-      <article className="agent-work-item ap-enter" data-waits-stripe>
-        <span className="work-kind">Waiting</span>
-        <span className="work-copy" data-tooltip={text} data-tooltip-overflow="span"><span>{text}</span></span>
-        <span className="work-actions">
-          <span className="work-countdown">{count}</span>
-          {!readOnly && !unreachable ? <button type="button" className="work-icon-action work-delete" data-action="cancel-waits" aria-label={`Cancel ${count}`} data-tooltip="Cancel all" aria-haspopup="dialog" disabled={cancel.busy} onClick={() => setConfirming({ session, waits: shown })}><Icon name="close" /></button> : null}
-        </span>
-      </article>
-      {confirming ? <CancelAllConfirmation label="Cancel waits" action="waits" question="Are you sure you want to cancel everything this agent is waiting on?" keep="Keep waiting"
-        onClose={() => setConfirming(null)} onConfirm={() => { setConfirming(null); void cancel.run(confirming) }} /> : null}
-    </>
-  )
-}

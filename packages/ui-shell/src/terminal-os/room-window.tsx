@@ -430,6 +430,11 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
   })
   const subAgentStrip = useRoomStrip({ storage, principal, rememberedPrincipal, kernelId, roomId: `${roomId}:subagents`, agents: subAgentPanes.map(({ agent }) => agent.id), ready: subAgentsRead, selected: focusedSubAgentId, select: selectSubAgentOnly })
   const openSubAgent = (agentId: string) => {
+    // Row 1256: opening a hidden sub-agent from the side panel unhides it in kernel state so the parent stripe comes back across all clients.
+    const node = subAgentTrees.flatMap(tree => tree.nodes).find(candidate => candidate.agent_id === agentId)
+    if (node?.hidden) {
+      void navigator.prompts.hideAgent({ kernelId, sessionId: node.room_id ?? roomId, agentId }, false).catch(error => reportUiError("sub-agent.unhide", error))
+    }
     setSubAgentReveal(current => ({ id: agentId, nonce: (current?.nonce ?? 0) + 1 }))
     subAgentStrip.focusPane(agentId)
   }

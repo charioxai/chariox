@@ -40,6 +40,8 @@ export interface AgentTreeNode {
   readonly usageLimit?: RoomUsageLimit
   /** What the child waits on and a stall, from the kernel's report; absent when it names nothing (an idle or plainly running child). */
   readonly liveness?: RoomLiveness
+  /** Row 1256: hidden from the parent's sub-agents stripe (never stopped; still openable from the side panel). */
+  readonly hidden?: boolean
 }
 
 export interface AgentTree {

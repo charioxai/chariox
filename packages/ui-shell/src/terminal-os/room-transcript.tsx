@@ -33,7 +33,7 @@ const FIRST_PARTS = 12
 /** Each later frame draws as many more parts as fit in about this long, measured from the frame before. */
 const CHUNK_MS = 8
 
-export function RoomTranscript({ agentId, transcript, roomNotices, session, mentions, onMention, onContinue, status, statusSinceMs, liveness, hideClock = false, readOnly = false, progressive = false, initialParts = FIRST_PARTS }: { /** The agent's liveness, passed only to the newest turn's clock so settled turns stay memoized. */ readonly liveness?: RoomLiveness | undefined; /** Draw the newest turn's tail first and the rest in later frames (a pane that opens); off for a pane restoring a saved place. */ readonly progressive?: boolean; readonly initialParts?: number | undefined; readonly readOnly?: boolean; readonly statusSinceMs?: number | undefined; /** Suppress the bottom TurnClock while an inline confirmation card sits right below the transcript. */ readonly hideClock?: boolean; readonly onContinue?: () => Promise<void>; /** What the running turn says instead of its step: a Stop in progress, or what a stripe of this agent waits on the person for. */ readonly status?: string; readonly agentId: string; readonly transcript: Transcript; readonly roomNotices?: readonly SessionHistoryPageEntry[] | undefined; readonly session: RoomSession; readonly mentions?: readonly RoomAgent[]; readonly onMention?: (id: string) => void }) {
+export function RoomTranscript({ agentId, transcript, roomNotices, session, mentions, onMention, onContinue, status, statusSinceMs, liveness, hideClock = false, readOnly = false, progressive = false, initialParts = FIRST_PARTS, suppressLiveWait = false }: { /** The agent's liveness, passed only to the newest turn's clock so settled turns stay memoized. */ readonly liveness?: RoomLiveness | undefined; /** Draw the newest turn's tail first and the rest in later frames (a pane that opens); off for a pane restoring a saved place. */ readonly progressive?: boolean; readonly initialParts?: number | undefined; readonly readOnly?: boolean; /** Row 1256: true inside AgentPane where PinnedWaitRow owns the active wait at the bottom of the transcript. */ readonly suppressLiveWait?: boolean; readonly statusSinceMs?: number | undefined; /** Suppress the bottom TurnClock while an inline confirmation card sits right below the transcript. */ readonly hideClock?: boolean; readonly onContinue?: () => Promise<void>; /** What the running turn says instead of its step: a Stop in progress, or what a stripe of this agent waits on the person for. */ readonly status?: string; readonly agentId: string; readonly transcript: Transcript; readonly roomNotices?: readonly SessionHistoryPageEntry[] | undefined; readonly session: RoomSession; readonly mentions?: readonly RoomAgent[]; readonly onMention?: (id: string) => void }) {
   // Stable per agent, so a re-render does not read the same image again.
   const readImage = useCallback((path: string) => session.readImage(agentId, path), [session, agentId])
   const readVisual = useCallback((path: string) => session.readVisual(agentId, path), [session, agentId])
@@ -120,7 +120,7 @@ export function RoomTranscript({ agentId, transcript, roomNotices, session, ment
     {transcript.turns.map(turn => {
       if (!whole && !limits.has(turn.turn_id)) return null
       const isLatest = transcript.turns.at(-1)?.turn_id === turn.turn_id
-      return <RoomTurn key={turn.turn_id} {...whole ? {} : { limit: limits.get(turn.turn_id), onParts }} latest={isLatest} onContinue={isLatest ? onContinue : undefined} status={isLatest ? status : undefined} statusSinceMs={isLatest ? statusSinceMs : undefined} liveness={isLatest ? liveness : undefined} hideClock={isLatest && hideClock} turn={turn} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly} />
+      return <RoomTurn key={turn.turn_id} {...whole ? {} : { limit: limits.get(turn.turn_id), onParts }} latest={isLatest} onContinue={isLatest ? onContinue : undefined} status={isLatest ? status : undefined} statusSinceMs={isLatest ? statusSinceMs : undefined} liveness={isLatest ? liveness : undefined} hideClock={isLatest && hideClock} turn={turn} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly} suppressLiveWait={suppressLiveWait} />
     })}
   </PaneOpenRowsContext.Provider></PaneMentionContext.Provider>
 }
@@ -139,6 +139,7 @@ type RoomTurnProps = {
   readonly limit?: number | undefined
   readonly onParts?: (turnId: string, parts: number) => void
   readonly readOnly: boolean
+  readonly suppressLiveWait: boolean
   readonly statusSinceMs?: number | undefined
   readonly liveness?: RoomLiveness | undefined
   readonly hideClock?: boolean
@@ -166,6 +167,7 @@ function roomTurnPropsEqual(previous: RoomTurnProps, next: RoomTurnProps): boole
     previous.liveness !== next.liveness ||
     previous.hideClock !== next.hideClock ||
     previous.readOnly !== next.readOnly ||
+    previous.suppressLiveWait !== next.suppressLiveWait ||
     previous.limit !== next.limit ||
     previous.onParts !== next.onParts ||
     previous.waitingSince !== next.waitingSince
@@ -181,7 +183,7 @@ function roomTurnPropsEqual(previous: RoomTurnProps, next: RoomTurnProps): boole
 }
 
 // Memoized: a progressive chunk or streamed token changes only the affected turn.
-const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, session, onContinue, status, statusSinceMs, liveness, hideClock = false, readOnly, limit, onParts }: RoomTurnProps) {
+const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, session, onContinue, status, statusSinceMs, liveness, hideClock = false, readOnly, suppressLiveWait, limit, onParts }: RoomTurnProps) {
   const article = useRef<HTMLElement | null>(null)
   const continuePending = useRef(false)
   const [continuing, setContinuing] = useState(false)
@@ -271,7 +273,7 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
         const segments = partitionActivity(sources, ({ source }) => source.folds === true)
         body = <div className="ap-steps">{segments.map(segment => segment.kind === "single"
           ? <ActivityItem key={segment.item.at} id={`${agentId}:${turn.turn_id}:${segment.item.at}`} item={segment.item.item} source={segment.item.source} working={working && segment === segments.at(-1)} agentId={agentId} session={session} transcript={transcript} />
-          : <ToolRun key={segment.items[0]!.at} id={`${agentId}:${turn.turn_id}:${segment.items[0]!.at}`} calls={segment.items} working={working && segment === segments.at(-1)} agentId={agentId} session={session} transcript={transcript} />)}</div>
+          : <ToolRun key={segment.items[0]!.at} id={`${agentId}:${turn.turn_id}:${segment.items[0]!.at}`} calls={segment.items} working={working && segment === segments.at(-1)} agentId={agentId} session={session} transcript={transcript} suppressLiveWait={suppressLiveWait} />)}</div>
       }
       // Keyed by place: a live entry that the history later stores as a blob stays the same element.
       return <div key={first} className={`ap-entry${final ? " ap-final" : " ap-work"}`}>
@@ -361,7 +363,7 @@ function thoughtSource(text: string): ActivitySource {
 type Call = { readonly item: FlowItem; readonly at: number; readonly source: ActivitySource }
 
 /** Consecutive tool calls: one call is its own title row; several are one row that says what they did and opens to their titles. */
-function ToolRun({ id, calls, working, agentId, session, transcript }: { readonly id: string; readonly calls: readonly Call[]; readonly working: boolean; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript }) {
+function ToolRun({ id, calls, working, agentId, session, transcript, suppressLiveWait }: { readonly id: string; readonly calls: readonly Call[]; readonly working: boolean; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript; readonly suppressLiveWait: boolean }) {
   const members = calls.map(({ source }) => source.member)
   const running = [...calls].reverse().find(({ source }) => source.member.status === "running")
   const status = running || working ? "running" : members.some(member => member.status === "failed") ? "failed" : "done"
@@ -372,7 +374,7 @@ function ToolRun({ id, calls, working, agentId, session, transcript }: { readonl
   const since = running && times[calls.indexOf(running)]?.since
   const grouped = calls.length > 1 || calls.some(({ source }) => source.housekeeping === true)
   return <CallRun id={`${id}:run`} label={grouped ? runLine(calls, now) : null} status={status} since={since} calls={calls.map(({ at }) => `${id}:${at}`)}>
-    {calls.map(({ item, at, source }, index) => <ToolCall key={at} id={`${id}:${at}`} item={item} source={source} time={times[index]!} working={working && index === calls.length - 1} agentId={agentId} session={session} transcript={transcript} />)}
+    {calls.map(({ item, at, source }, index) => <ToolCall key={at} id={`${id}:${at}`} item={item} source={source} time={times[index]!} working={working && index === calls.length - 1} agentId={agentId} session={session} transcript={transcript} suppressLiveWait={suppressLiveWait} />)}
   </CallRun>
 }
 
@@ -398,7 +400,7 @@ function StoppableWait({ title, hint, status, background, session }: { readonly 
   return <WaitLine title={title} hint={hint} status={status} goalOwned={goalOwned} events={waitEvents.filter(event => event.taskId === background.taskId && !(event.cancelWakeId !== undefined && stops.wakes.includes(event.cancelWakeId)))} {...stop ? { onRemoveAll: stop } : {}} onRemoveEvent={event => { void session.cancelWake(event.cancelWakeId!).then(result => { if (!result.done) reportUiError("wait-row", new Error(result.reason)) }) }} />
 }
 
-function ToolCall({ id, item, source, time, working, agentId, session, transcript }: { readonly id: string; readonly item: FlowItem; readonly source: ActivitySource; readonly time: RunTime; readonly working: boolean; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript }) {
+function ToolCall({ id, item, source, time, working, agentId, session, transcript, suppressLiveWait }: { readonly id: string; readonly item: FlowItem; readonly source: ActivitySource; readonly time: RunTime; readonly working: boolean; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript; readonly suppressLiveWait: boolean }) {
   const blob = item.kind === "blob" ? item.blob : undefined
   const loaded = blob ? transcript.blobs[blob.blob_id] : undefined
   const load = blob && !loaded ? () => { void session.loadBlob(agentId, blob.blob_id) } : undefined
@@ -410,7 +412,10 @@ function ToolCall({ id, item, source, time, working, agentId, session, transcrip
   if (source.thought !== undefined && source.thoughtBody === "" && (!blob || loaded)) return <ActivityRow title={title} hint={source.hint} status={status} />
   // A loaded call that holds nothing to show is its title alone: no chevron that opens to nothing.
   if (source.thought === undefined && source.toolText !== undefined && (!blob || loaded) && !toolHasContent(source.toolText)) return <ActivityRow title={title} hint={source.hint} status={status} />
-  if (source.background?.wait) return <StoppableWait title={title} hint={source.hint} status={status} background={source.background} session={session} />
+  if (source.background?.wait) {
+    if (suppressLiveWait && status === "running") return null
+    return <StoppableWait title={title} hint={source.hint} status={status} background={source.background} session={session} />
+  }
   return <CallRow id={id} title={title} note={source.background && !finished ? "View live output" : undefined} hint={source.hint} status={status} time={time} onOpen={load}>
     {blob && !loaded ? <BlobPending blob={blob} transcript={transcript} agentId={agentId} session={session} /> : source.thought !== undefined ? <PaneMarkdown text={source.thoughtBody ?? source.thought} /> : <ToolBody text={source.toolText ?? ""} />}
   </CallRow>

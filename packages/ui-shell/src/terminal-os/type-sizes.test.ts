@@ -24,7 +24,7 @@ test("TS1 only the full-screen caller, lock screen display, phone scale and agen
   const [main, inherit, small, caller, ...exception] = shell
   assert.deepEqual([main!.size, inherit!.size, small!.size], ["var(--ui-text)", "inherit !important", "var(--ui-text-small) !important"])
   assert.deepEqual(caller, { selector: ".shell .incoming-call-screen-caller", size: "max(var(--ui-text-small) * 1.8, var(--ui-text) * var(--caller-scale)) !important" })
-  assert.deepEqual(exception.map(({ selector }) => agentPane.test(selector)), [true, true, true, true], "only the agent pane's 4 rules follow: no 0.9em clock or avatar size")
+  assert.deepEqual(exception.map(({ selector }) => agentPane.test(selector)), [true, true, true, true, true], "only the agent pane's 5 rules follow: no 0.9em clock or avatar size")
   for (const { size } of exception) assert.match(size, /^var\(--ap-(?:text|small|meta|code-size)\) !important$/)
   assert.deepEqual(all.filter(({ text }) => /fontSize\s*:\s*["'\d]/.test(text)).map(({ file }) => file), [], "no inline font size")
 })

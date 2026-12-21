@@ -4,10 +4,15 @@ import { createContext, useContext, useEffect, useState, type ReactNode } from "
 import { useCompact } from "./use-compact.js"
 import { Icon } from "./icon.js"
 import { Overlay } from "./overlay.js"
-import { formatWaitAge, runningStepWaitNote, waitReasonText, type RoomAgent, type RoomLiveness, type RoomWaitEvent } from "@chariox/terminal-domain"
+import { formatWaitAge, runningStepWaitNote, waitReasonText, type AgentRef, type Navigator, type RoomAgent, type RoomLiveness, type RoomSession, type RoomWaitEvent } from "@chariox/terminal-domain"
 import type { ActivityStatus } from "./activity-run.js"
 import { disclose } from "./use-pane-scroll.js"
 import { formatElapsed, usePaneNow, type RunTime } from "./pane-tick.js"
+import { useStore } from "./use-store.js"
+import { useKernelUnreachable } from "./kernel-unreachable.js"
+import { useActionFailureNotice } from "./data/data-context.js"
+import { formatRollbackReason, useAction } from "./data/use-action.js"
+import { reportUiError } from "./ui-error.js"
 
 // Consecutive calls leave a run idle for a moment between them; its running look stays through that gap instead of blinking off and on.
 function useSteadyStatus(status: ActivityStatus): ActivityStatus {
@@ -81,7 +86,27 @@ function useLineTime(status: ActivityStatus, time: RunTime | undefined, open: bo
 /** The events and liveness the waiting agent of this pane is reporting, as the kernel lists them. */
 export const PaneWaitContext = createContext<Pick<RoomAgent, "waitEvents" | "goalTaskIds" | "liveness">>({})
 
-/** What the agent waits on, in the kernel's words: "Waiting on sub-agent sub-agent-1 (12 min) and 10 other events". The age shows when the kernel gave the event's start. */
+const waitClock = (atMs: number, now: number): string => {
+  const awayMs = atMs - now
+  if (awayMs >= 24 * 60 * 60 * 1000) {
+    return new Intl.DateTimeFormat("en-GB", { weekday: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(atMs))
+  }
+  return new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(atMs))
+}
+
+/** Row 1256: clear, unambiguous time text for one wait item: due/expected clock when a deadline is known
+ *  (drops misleading "(1 d 15 h)" ages), or explicitly "waiting <age>" when elapsed-only. */
+export function formatWaitItemTime(event: Pick<RoomWaitEvent, "kind" | "sinceMs" | "dueAtMs">, now: number): string | null {
+  if (event.dueAtMs !== undefined) {
+    return `${event.kind === "declared" ? "expected" : "due"} ${waitClock(event.dueAtMs, now)}`
+  }
+  if (event.sinceMs !== undefined) {
+    return `waiting ${formatWaitAge(now - event.sinceMs)}`
+  }
+  return null
+}
+
+/** What the agent waits on, in the kernel's words: "Waiting on sub-agent sub-agent-1 (12 min) and 10 other events". */
 export function waitSentence(events: readonly RoomWaitEvent[], now?: number): string {
   if (events.length === 0) return "Waiting"
   const first = events[0]!
@@ -108,17 +133,169 @@ export function livenessNeedsClock(liveness: RoomLiveness | undefined): boolean 
   return (on.kind !== "timer" && on.kind !== "declared") || on.dueAtMs === undefined
 }
 
-/** Bottom of the pane: the current kernel wait summary opens every current event, including its full label. */
-export function WaitReasonLine({ liveness }: { readonly liveness: RoomLiveness | undefined }) {
-  const now = usePaneNow(livenessNeedsClock(liveness))
-  const text = waitReasonText(liveness, now)
-  if (text === undefined) return null
-  const kind = liveness!.stalled ? "stalled" : "waiting"
-  if (!liveness!.events.length) return <p className="ap-wait-reason" role="status" data-wait-reason={kind}>{text}</p>
-  return <details className="ap-wait-reason" data-wait-reason={kind}>
-    <summary><span role="status">{text}</span></summary>
-    <ul>{liveness!.events.map((event, index) => <li key={index}>{event.label} ({formatWaitAge(now - event.sinceMs)})</li>)}</ul>
-  </details>
+/** Row 1256: summary for the pinned transcript Waiting row, using due clock when known and "waiting <age>" when elapsed-only. */
+function pinnedWaitSentence(events: readonly RoomWaitEvent[], now: number): string {
+  if (events.length === 0) return "Waiting"
+  const first = events[0]!
+  const when = formatWaitItemTime(first, now)
+  const suffix = when ? ` (${when})` : ""
+  if (events.length === 1) return `Waiting on ${first.label}${suffix}`
+  return `Waiting on ${first.label}${suffix} and ${events.length - 1} more`
+}
+
+/** Row 1256: the one Waiting row IN the agent pane transcript, pinned to the bottom of `.agent-terminal`
+ *  above all stripes and styled like a tool-call row. Clicking expands to list each independent wait with
+ *  its own × to stop just that wait; the outer × confirms and stops ALL waits. */
+export function PinnedWaitRow({
+  navigator,
+  agent,
+  events,
+  liveness,
+  goalTaskIds,
+  session,
+  readOnly = false,
+}: {
+  readonly navigator: Navigator
+  readonly agent: AgentRef
+  readonly events: readonly RoomWaitEvent[]
+  readonly liveness: RoomLiveness | undefined
+  readonly goalTaskIds?: readonly string[] | undefined
+  readonly session: RoomSession
+  readonly readOnly?: boolean
+}) {
+  const [open, setOpen] = useState(false)
+  const [confirming, setConfirming] = useState<{ readonly session: RoomSession; readonly waits: readonly RoomWaitEvent[] } | null>(null)
+  const stops = useStore(session.stops)
+  const unreachable = useKernelUnreachable(navigator, agent.kernelId)
+  const notifyFailure = useActionFailureNotice()
+  const cancelAll = useAction("waits.cancel", async (counted: { readonly session: RoomSession; readonly waits: readonly RoomWaitEvent[] }) => {
+    const waitsOf = new Map(counted.waits.map(event => [`${event.taskId}@${event.waitStartedAtMs}`, event]))
+    const results = await Promise.all([...waitsOf.values()].map(event => counted.session.cancelWait(event.taskId, event.waitStartedAtMs)))
+    for (const result of results) if (!result.done) {
+      reportUiError("waits.cancel", new Error(result.reason))
+      notifyFailure?.(formatRollbackReason("Couldn’t stop wait", result.reason))
+    }
+  })
+  const cancelOne = useAction("waits.cancel-one", async (wakeId: string) => {
+    const result = await session.cancelWake(wakeId)
+    if (!result.done) {
+      reportUiError("waits.cancel-one", new Error(result.reason))
+      notifyFailure?.(formatRollbackReason("Couldn’t stop wait", result.reason))
+    }
+  })
+  const shown = events.filter(event =>
+    !stops.waits.includes(`${event.taskId}@${event.waitStartedAtMs}`)
+    && !(event.cancelWakeId !== undefined && stops.wakes.includes(event.cancelWakeId)),
+  )
+  // Optimistic removal (UI-OPTIMISTIC-01): when the person stopped every event in `events`, do not fall back to stale `liveness.events`.
+  const allStoppedOptimistically = events.length > 0 && shown.length === 0
+  const fallbackEvents: readonly RoomWaitEvent[] = events.length === 0 && liveness?.events.length
+    ? liveness.events.map((event, index) => ({ id: `liveness-${index}`, label: event.label, kind: event.kind, sinceMs: event.sinceMs, ...(event.dueAtMs !== undefined ? { dueAtMs: event.dueAtMs } : {}), taskId: "", waitStartedAtMs: 0 }))
+    : []
+  const listed = shown.length > 0 ? shown : fallbackEvents
+  const active = !allStoppedOptimistically && (listed.length > 0 || liveness?.stalled === true || waitReasonText(liveness, 0) !== undefined)
+  const needsClock = !allStoppedOptimistically && (shown.some(event => event.dueAtMs === undefined && event.sinceMs !== undefined) || livenessNeedsClock(liveness))
+  const now = usePaneNow(needsClock)
+  if (!active) return null
+  const stalledOnly = listed.length === 0 && liveness?.stalled === true
+  const summary = stalledOnly
+    ? (waitReasonText(liveness, now) ?? "stalled: no provider activity")
+    : listed.length > 0
+      ? pinnedWaitSentence(listed, now)
+      : (waitReasonText(liveness, now) ?? "Waiting")
+  const stoppable = shown.filter(event => event.taskId && !(goalTaskIds?.includes(event.taskId) === true))
+  const canStopAll = !readOnly && !unreachable && stoppable.length > 0
+  const canExpand = listed.length > 0
+  const firstWait = !stalledOnly && listed.length > 0 ? listed[0]! : null
+  const firstWaitTime = firstWait ? formatWaitItemTime(firstWait, now) : null
+  const moreCount = firstWait && listed.length > 1 ? listed.length - 1 : 0
+  return (
+    <section className={`ap-step ap-wait ap-wait-pinned${stalledOnly ? " ap-wait-stalled" : ""}`} data-wait-row data-wait-reason={stalledOnly ? "stalled" : "waiting"}>
+      <div className="ap-wait-pinned-bar">
+        {canExpand ? (
+          <button type="button" className="ap-step-row" aria-expanded={open} onClick={() => setOpen(value => !value)}>
+            {firstWait ? (
+              <span className="ap-what ap-wait-summary" title={summary}>
+                <span className="ap-wait-primary">{`Waiting on ${firstWait.label}`}</span>
+                {firstWaitTime ? <span className={`ap-wait-due${moreCount > 0 ? " ap-wait-due-optional" : ""}`}>{` (${firstWaitTime})`}</span> : null}
+                {moreCount > 0 ? <span className="ap-wait-more">{` and ${moreCount} more`}</span> : null}
+              </span>
+            ) : (
+              <span className="ap-what" title={summary}>{summary}</span>
+            )}
+            <Icon name="chevron" />
+          </button>
+        ) : (
+          <div className="ap-step-row" role="status">
+            <span className="ap-what" title={summary}>{summary}</span>
+          </div>
+        )}
+        {canStopAll ? (
+          <button type="button" className="work-icon-action work-delete ap-wait-stop" data-action="cancel-waits" aria-label="Stop all waits" data-tooltip="Stop all waits" aria-haspopup="dialog" disabled={cancelAll.busy} onClick={event => { event.stopPropagation(); setConfirming({ session, waits: stoppable }) }}>
+            <Icon name="close" />
+          </button>
+        ) : null}
+      </div>
+      {canExpand && open ? (
+        <div className="ap-steps ap-wait-events">
+          {listed.map(event => {
+            const timeText = formatWaitItemTime(event, now)
+            const goalOwned = Boolean(event.taskId && goalTaskIds?.includes(event.taskId))
+            const isSubAgentWait = event.label.startsWith("sub-agent ")
+            const canStopOne = !readOnly && !unreachable && Boolean(event.cancelWakeId)
+            const why = !canStopOne
+              ? (goalOwned ? "stop the goal to end" : isSubAgentWait ? "ends with sub-agent" : "ends when it finishes")
+              : null
+            const meta = [timeText, why].filter(Boolean).join(" · ")
+            const stopLabel = isSubAgentWait ? `Stop waiting on ${event.label}` : `Stop ${event.label}`
+            const stopTooltip = isSubAgentWait ? "Stop waiting on this sub-agent" : "Stop this wait"
+            return (
+              <div key={event.id} className="ap-wait-item" data-wait-event={event.id}>
+                <span className="ap-wait-item-main">
+                  <span className="ap-wait-item-label" title={event.label}>{event.label}</span>
+                  {meta ? <span className="ap-wait-item-time">{meta}</span> : null}
+                </span>
+                {canStopOne ? (
+                  <button type="button" className="work-icon-action work-delete ap-wait-stop" data-action="cancel-wait-event" aria-label={stopLabel} data-tooltip={stopTooltip} disabled={cancelOne.busy} onClick={() => { void cancelOne.run(event.cancelWakeId!) }}>
+                    <Icon name="close" />
+                  </button>
+                ) : (
+                  <span className="ap-wait-stop-spacer" aria-hidden="true" />
+                )}
+              </div>
+            )
+          })}
+        </div>
+      ) : null}
+      {confirming ? (
+        <CancelAllConfirmation
+          label="Stop all waits"
+          action="waits"
+          question="Stop everything this agent is waiting on?"
+          keep="Keep waiting"
+          confirmLabel="Stop all"
+          onClose={() => setConfirming(null)}
+          onConfirm={() => { setConfirming(null); void cancelAll.run(confirming) }}
+        />
+      ) : null}
+    </section>
+  )
+}
+
+/** A row's × asks first, in the shell's headerless popup (the one a window close with several tabs asks in): nothing is
+ * cancelled until the person confirms; Esc, a click outside or the first button leaves everything running. */
+function CancelAllConfirmation({ label, action, question, keep, confirmLabel = "Stop all", onClose, onConfirm }: { readonly label: string; readonly action: string; readonly question: ReactNode; readonly keep: string; readonly confirmLabel?: string; readonly onClose: () => void; readonly onConfirm: () => void }) {
+  return (
+    <Overlay label={label} className="app-popup" layer="app-popup-layer" onClose={onClose}>
+      <div className="app-popup-body">
+        <p>{question}</p>
+        <div className="dialog-actions">
+          <button type="button" className="button-secondary" data-autofocus data-action={`keep-${action}`} onClick={onClose}>{keep}</button>
+          <button type="button" className="button-danger" data-solid="true" data-action={`confirm-cancel-${action}`} onClick={onConfirm}>{confirmLabel}</button>
+        </div>
+      </div>
+    </Overlay>
+  )
 }
 
 /** An x that asks first: removing a wait, or one event of it, ends it in the kernel. */

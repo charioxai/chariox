@@ -583,6 +583,7 @@ export const prototypeStyles = `
 .shell :is(.agent-pane, .carry-panel, .center-talk) :where(:not(.agent-terminal, .agent-terminal *)) { font-size: var(--ap-small) !important; }
 .shell :is(.agent-pane, .carry-panel, .center-talk) :is(small, time, .agent-config) { font-size: var(--ap-meta) !important; }
 .terminal-os .shell :is(.agent-pane, .carry-panel, .center-talk) :is(.agent-work-stack, .agent-work-stack *) { font-size: var(--ap-small) !important; }
+.terminal-os :is(.agent-pane, .carry-panel) .agent-work-stack :is(.agent-work-item[data-sub-agents-stripe], .agent-work-item[data-sub-agents-stripe] .work-kind, .agent-work-item[data-sub-agents-stripe] .work-copy, .agent-work-item[data-sub-agents-stripe] .work-copy span) { font-size: var(--ap-small) !important; }
 .terminal-os .center-talk :is(.agent-terminal, .agent-terminal p) { font-size: var(--ap-meta) !important; }
 
 .shell .agent-pane * { font-family: "Bitstream Vera Sans", sans-serif !important; }

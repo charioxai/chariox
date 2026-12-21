@@ -4,3 +4,8 @@
 export function hideAgentRequest(sessionId: string, agentId: string, hidden: boolean) {
   return { HideAgent: { session_id: sessionId, agent_id: agentId, hidden } }
 }
+
+/** Row 1256: hide or show every sub-agent below `agentId` in kernel state without stopping or deleting any of them. */
+export function hideSubAgentsRequest(sessionId: string, agentId: string, hidden: boolean) {
+  return { HideSubAgents: { session_id: sessionId, agent_id: agentId, hidden } }
+}
