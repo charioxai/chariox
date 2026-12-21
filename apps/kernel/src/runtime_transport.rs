@@ -452,6 +452,9 @@ struct ConnectionState {
     )>,
     outside_wait_requests:
         std::collections::BTreeMap<String, crate::runtime::state::OutsideWaitGuard>,
+    /// Row 1475: one-shot request IDs admitted for a verified same-machine owner shell
+    /// completing initial unlinked Cloud enrollment over `ws+unix://`.
+    local_owner_cloud_bootstrap_requests: std::collections::BTreeSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1259,6 +1262,7 @@ where
         watch_task: None,
         resource_watch: None,
         outside_wait_requests: Default::default(),
+        local_owner_cloud_bootstrap_requests: Default::default(),
     }));
 
     let outbound = outbound::OutboundBoundary::new(
@@ -1960,6 +1964,18 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                 let connection = connection_state.lock().await;
                 command.terminal_lifetime = Some(connection.terminal_lifetime.clone());
                 command.same_computer = connection.same_computer;
+            }
+            if peer.is_some()
+                && command
+                    .caller
+                    .caller_id
+                    .starts_with("local-owner-cloud-bootstrap:")
+            {
+                connection_state
+                    .lock()
+                    .await
+                    .local_owner_cloud_bootstrap_requests
+                    .insert(request_id.clone());
             }
             if peer.is_some() && matches!(&request, crate::local::LocalDaemonRequest::WaitEvents(_))
             {
