@@ -129,7 +129,7 @@ export function createPaintPolicy(surface:(e:Element)=>boolean=()=>false,root:El
   const n=p!,fail=()=>{throw new n.Error(exactCaptureError)}
   const initial=n.createObject(null) as Record<string,string>
   const frame=n.create(document,'iframe');excludeCaptureNode(frame)
-  n.set(frame,'sandbox','allow-same-origin');n.set(frame,'style','position:fixed!important;width:1px!important;height:1px!important;border:0!important;visibility:hidden!important;pointer-events:none!important;')
+  n.set(frame,'sandbox','allow-same-origin');n.set(frame,'style','position:fixed!important;width:var(--px)!important;height:var(--px)!important;border:0!important;visibility:hidden!important;pointer-events:none!important;')
   const owner=n.root(document);n.append(owner,frame)
   try {
     const doc=n.frameDocument(frame);if(!doc)fail()

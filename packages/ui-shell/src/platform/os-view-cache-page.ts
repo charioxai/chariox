@@ -99,7 +99,7 @@ export function startOsViewFirstPaint(): void {
       overlay.dataset.osCachedView = pane.kind === "agent" ? pane.agent : pane.kind === "room" ? "room" : pane.kind === "workflow" ? "workflow" : "window" in pane ? pane.kind : pane.part === "chrome" ? "browser-chrome" : "browser"
       if (pane.kind === "workflow" && pane.windowId !== null) overlay.dataset.osCachedWindow = pane.windowId
       overlay.inert = true
-      Object.assign(overlay.style, { position: "fixed", zIndex: "30", pointerEvents: "none", overflow: "hidden", background: "var(--skin-page, #ffffeb)", left: `${pane.rect.x}px`, top: `${pane.rect.y}px`, width: `${pane.rect.width}px`, height: `${pane.rect.height}px` })
+      Object.assign(overlay.style, { position: "fixed", zIndex: "30", pointerEvents: "none", overflow: "hidden", background: "var(--skin-page, var(--page))", left: `${pane.rect.x}px`, top: `${pane.rect.y}px`, width: `${pane.rect.width}px`, height: `${pane.rect.height}px` })
       overlay.append(inertTerminalViewHtml(document, pane.html, true))
       hideCachedStatus(overlay)
       document.body.append(overlay)

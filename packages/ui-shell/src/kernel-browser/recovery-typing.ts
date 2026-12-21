@@ -35,7 +35,7 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
   sink.setAttribute("aria-label", "Browser recovery typing")
   sink.dataset.browserRecoveryTyping = ""
   sink.tabIndex = -1
-  sink.style.cssText = "position:fixed;width:1px;height:1px;opacity:0;pointer-events:none;left:0;top:0"
+  sink.style.cssText = "position:fixed;width:var(--px);height:var(--px);opacity:0;pointer-events:none;left:0;top:0"
   const onKey = (event: KeyboardEvent) => {
     if (event.isComposing || event.key === "Process") return
     let key=event.key

@@ -3,8 +3,8 @@
 export const screenshotStyles = `
 .kernel-browser-window { position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; margin: 0; padding: 0; border: 0; z-index: var(--z-modal);
   display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr); background: var(--paper); color: var(--text); font-family: var(--ui-font); font-size: var(--ui-text); line-height: 1.3; overflow: hidden; }
-.kernel-browser-window button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
-.kernel-browser-window button:disabled { opacity: .45; cursor: default; }
+.kernel-browser-window button { font: inherit; color: inherit; background: none; border: 0; cursor: var(--cursor-pointer); }
+.kernel-browser-window button:disabled { opacity: .45; cursor: var(--cursor-default); }
 .kernel-browser-window[data-embedded] { position: relative; width: 100%; height: 100%; z-index: auto; }
 .kernel-browser-window[data-phone] { grid-template-rows: minmax(0, 1fr); }
 .kernel-browser-window[data-phone]:has(> .phone-browser-inline-header) { grid-template-rows: auto minmax(0, 1fr); }
