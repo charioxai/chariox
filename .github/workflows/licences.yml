@@ -29,7 +29,8 @@ jobs:
       - run: cargo deny --locked --all-features check licenses
       - name: Keep the shipped SDK dependency graphs permissive
         run: |
-          for dir in adapters/rust packages/{aegs-sdk,app-package,app-sdk-rust,app-sdk-tools,app-wit,event-protocol}; do
+          for dir in adapters/rust packages/{aegs-sdk,app-package,app-sdk-rust,app-sdk-tools,app-wit,device-interface,event-protocol}; do
+            [ -f "$dir/Cargo.toml" ] || continue
             cargo deny --locked --manifest-path "$dir/Cargo.toml" --exclude-dev list > "$RUNNER_TEMP/sdk-licences"
             if grep '^AGPL-' "$RUNNER_TEMP/sdk-licences"; then
               echo "Remove the platform dependency from $dir"
