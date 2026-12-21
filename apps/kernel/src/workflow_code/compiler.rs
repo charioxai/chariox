@@ -257,7 +257,7 @@ fn format_compiler_exit_error(
     let stderr_trimmed = stderr.trim();
     if is_bwrap_namespace_denial(stderr_trimmed) {
         return format!(
-            "isolated workflow-code compiler requires Linux Bubblewrap user namespaces, which this sandbox or host restricts ({stderr_trimmed}); run outside a nested sandbox (for example, in an unconfined host process or systemd unit, or install the Chariox AppArmor userns profile with deploy/local-linux/install-root.sh)"
+            "isolated workflow-code compiler requires Linux Bubblewrap user namespaces, which this sandbox or host restricts ({stderr_trimmed}); run outside a nested sandbox (for example, in an unconfined host process or systemd unit) on a host where /usr/bin/bwrap may create user namespaces"
         );
     }
     format!(
@@ -478,8 +478,12 @@ fn row97_compiler_exit_error_explains_bwrap_namespace_denial_and_where_to_run() 
             "missing where-to-run guidance in: {message}"
         );
         assert!(
-            message.contains("deploy/local-linux/install-root.sh"),
-            "missing AppArmor profile hint in: {message}"
+            message.contains("on a host where /usr/bin/bwrap may create user namespaces"),
+            "missing bwrap host requirement in: {message}"
+        );
+        assert!(
+            !message.contains("install-root.sh"),
+            "must not point to unrelated browser AppArmor installer: {message}"
         );
         assert!(
             message.contains(stderr.trim()),
