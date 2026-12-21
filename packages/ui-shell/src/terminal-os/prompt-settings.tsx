@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The prototype's full setting line, folding into its provider menu when it no longer fits.
-import { KernelStatus } from "./kernel-status.js"
+import { KernelStatus, useKernelRoster } from "./kernel-status.js"
 import { memo, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react"
 import { accessModeLabel, accessModeOf, agentMoveChoices, cancelMoveChoice, formatBackendProviderLabel, formatServiceTierLabel, retryMoveChoice, executionRouteView, launchOf, type KernelId, type AgentUsageSnapshot, type AgentRef, type Navigator, type PromptAgentConfiguration } from "@chariox/terminal-domain"
 import { accessModeIcon, AgentChoices, applicablePromptFields, hasNamedProvider, substitutesApplicable, useAgentSettings } from "./agent-settings.js"
 import { Icon } from "./icon.js"
 import { OptionChooser, PromptOptionsMenu, SubstitutesDialog } from "./lazy-surfaces.js"
 import { PhoneModelSheet } from "./phone-model-sheet-lazy.js"
-import { useStore } from "./use-store.js"
 import { ProviderIcon } from "./provider-icon.js"
 import { reportUiError } from "./ui-error.js"
 import { PromptWorkspace } from "./prompt-workspace.js"
@@ -88,7 +87,7 @@ function PhonePromptSettings({ navigator, agent, kernelName, route, workspaceLoc
 }
 
 function DesktopPromptSettings({ navigator, agent, kernelName, route, workspaceLocation, working, reported, machineNote, assistantMode = false }: PromptSettingsProps) {
-  const kernels = useStore(navigator.kernels)
+  const kernels = useKernelRoster(navigator.kernels)
   const readOnly = reported !== undefined
   const settings = useAgentSettings(navigator, agent, !readOnly, reported)
   const executesOn = settings.config?.workerKernelId ?? null

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { memo, useRef, useSyncExternalStore } from "react"
-import { connectivityLabel, kernelConnectivity, type KernelConnectivity, type KernelsState, type OutlineKernel } from "@chariox/terminal-domain"
+import { memo, useMemo, useRef, useSyncExternalStore } from "react"
+import { connectivityLabel, defaultKernel, kernelConnectivity, kernelEntrySupportsServiceTier, kernelIsListed, listedKernelIds, shownKernelIds, type KernelConnectivity, type KernelId, type KernelsState, type OutlineKernel, type Store } from "@chariox/terminal-domain"
 
 /** Plain-words phone connectivity status for transient reconnect and persistent offline states. */
 export interface PhoneConnectivityDisplay {
@@ -14,6 +14,34 @@ export function phoneConnectivityState(connectivity: KernelConnectivity | null |
   if (connectivity.state === "reconnecting") return { kind: "reconnecting", label: "Reconnecting…", hint: "Reconnecting…" }
   if (connectivity.state === "offline" || connectivity.state === "unreachable") return { kind: "offline", label: "Offline", hint: "Offline. Check connection." }
   return null
+}
+
+/** Narrow signature of kernel roster, metadata, capabilities, and connectivity, ignoring heartbeat ticks. */
+export function kernelRosterSignature(kernels: KernelsState): string {
+  const parts: string[] = [
+    kernels.order.join("\x1f"),
+    listedKernelIds(kernels).join("\x1f"),
+    shownKernelIds(kernels).join("\x1f"),
+    defaultKernel(kernels) ?? "",
+  ]
+  for (const id of Object.keys(kernels.byId).sort()) {
+    const entry = kernels.byId[id as KernelId]
+    if (!entry) continue
+    const conn = kernelConnectivity(entry)
+    const connIssuer = conn.state === "access-expired" ? conn.issuer : ""
+    const rawConn = entry.connectivity
+    const rawIssuer = rawConn.state === "access-expired" ? rawConn.issuer : ""
+    parts.push(
+      `${id}\x1f${entry.name}\x1f${entry.machineId}\x1f${entry.machineName ?? ""}\x1f${kernelIsListed(entry) ? 1 : 0}\x1f${conn.state}\x1f${connIssuer}\x1f${rawConn.state}\x1f${rawIssuer}\x1f${connectivityLabel(conn)}\x1f${kernelEntrySupportsServiceTier(entry) ? 1 : 0}`,
+    )
+  }
+  return parts.join("\x1e")
+}
+
+/** Subscribes to `navigator.kernels` only when kernel roster, names, capabilities, or connectivity change (ignoring heartbeat ticks). */
+export function useKernelRoster(store: Pick<Store<KernelsState>, "get" | "subscribe">): KernelsState {
+  const sig = useSyncExternalStore(store.subscribe, () => kernelRosterSignature(store.get()))
+  return useMemo(() => { void sig; return store.get() }, [store, sig])
 }
 
 /** Resolves the selected machine's phone connectivity label (reconnecting or persistent offline) for the compact machine chip. */

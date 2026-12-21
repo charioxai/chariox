@@ -8,7 +8,7 @@ import { PhoneSheet } from "./phone-sheet.js"
 import type { PreparedProject, MachineSetupActions } from "./machine-contributions.js"
 import { useStillLoading } from "./loading-patience.js"
 import { reportUiError } from "./ui-error.js"
-import { KernelStatus } from "./kernel-status.js"
+import { KernelStatus, useKernelRoster } from "./kernel-status.js"
 import { createPortal } from "react-dom"
 import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { createWorktreeValue, defaultAgentName, defaultKernel, existingWorktreeValue, formatServiceTierLabel, kernelEntrySupportsServiceTier, providerCatalogBackendOptions, kernelConnectivity, connectivityLabel, listedKernelIds, shownKernelIds, readNewRoomPicks, type LaunchWorktrees, launchOf, resolveNewRoom, type Collaborator, type CollaborationLevel, type ClientStorage, type KernelId, type Navigator, type NewRoomOptions, type NewRoomPicks, type NewRoomSlice, type NewRoomRow, type NewRoomRowKey } from "@chariox/terminal-domain"
@@ -19,7 +19,6 @@ import { Overlay } from "./overlay.js"
 import { ProviderIcon } from "./provider-icon.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
-import { useStore } from "./use-store.js"
 import { listedRoomSelection, pickNewRoomOption } from "./new-room-selection.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { useWorkspaceDirectories } from "./use-workspace-directories.js"
@@ -42,8 +41,9 @@ export interface NewRoomRetry extends NewRoomDraft {
 
 export function NewRoom({ navigator, storage, principal, preferred, chooseMachine, initialPicks, restored, begin, close, openAccounts, setupActions, autoCreate = false, landed, initialNames }: {readonly initialNames?: { readonly alias: string; readonly agentName: string };  readonly setupActions?: MachineSetupActions; readonly autoCreate?: boolean; /** The Project a Cloud machine launch carried to its kernel, which that kernel confirmed. */ readonly landed?: PreparedProject; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string; readonly preferred: KernelId | null; /** The machine the dialog shows is the prompt bar's too: it follows every change made here. */ readonly chooseMachine?: (kernel: KernelId) => void; readonly initialPicks?: NewRoomPicks; readonly restored: NewRoomRetry | null; readonly begin: (kernel: KernelId, options: NewRoomOptions, projectName: string | null, draft: NewRoomDraft) => void; readonly close: () => void; readonly openAccounts: (kernel: KernelId) => void }) {
   const setupDescription = useContext(MachineContributionsContext)?.setupDescription
-  const kernels = useStore(navigator.kernels)
-  const directory = useStore(navigator.directoryPhase)
+  const kernels = useKernelRoster(navigator.kernels)
+  const directoryState = useSyncExternalStore(navigator.directoryPhase.subscribe, () => navigator.directoryPhase.get().state)
+  const directory = useMemo(() => ({ state: directoryState }), [directoryState])
   const providerRegistry = useProviderRegistry()
   const remembered = useMemo(() => readNewRoomPicks(storage, principal), [storage, principal])
   // The prompt bar's New Room machine is the Room's machine: the dialog opens on it, a refused draft included (row 283).

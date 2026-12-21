@@ -10793,3 +10793,87 @@ test("1394 Wave 106: PromptBarInner narrows kernels, rooms, and agents store sub
   assert.match(promptSource, /promptRoomsSignature\(navigator\.rooms\.get\(\), watchedRooms\)/)
   assert.match(promptSource, /promptAgentsSignature\(navigator\.agents\.get\(\), watchedRooms\)/)
 })
+
+test("1394 Wave 107: useKernelRoster shields PromptSettings, PhoneModelSheet RoomSheet, and NewRoom from kernel heartbeat churn", async () => {
+  const { kernelRosterSignature, useKernelRoster } = await import("./kernel-status.js")
+  const { readFileSync } = await import("node:fs")
+
+  const k1 = id("k1")
+  const baseEntry = {
+    id: k1,
+    name: "Phone",
+    machineId: "m1",
+    machineName: "oneplus6",
+    machinePresence: "online" as const,
+    connectivity: { state: "connected" as const, protocol: 1041 },
+    heartbeatAt: 1000,
+    lastSeenAt: 1000,
+    link: { state: "connected" as const, protocol: 1041 },
+    status: "online" as const,
+  }
+  let state = { order: [k1], byId: { [k1]: baseEntry } } as unknown as Parameters<typeof kernelRosterSignature>[0]
+  const listeners = new Set<() => void>()
+  const store = {
+    get: () => state,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  }
+  const emit = (next: typeof state) => {
+    state = next
+    for (const listener of listeners) listener()
+  }
+
+  assert.equal(
+    kernelRosterSignature(state),
+    kernelRosterSignature({ order: [k1], byId: { [k1]: { ...baseEntry, heartbeatAt: 5000, lastSeenAt: 5000 } } } as unknown as typeof state),
+  )
+  assert.notEqual(
+    kernelRosterSignature(state),
+    kernelRosterSignature({ order: [k1], byId: { [k1]: { ...baseEntry, name: "Phone 2" } } } as unknown as typeof state),
+  )
+  assert.notEqual(
+    kernelRosterSignature(state),
+    kernelRosterSignature({ order: [k1], byId: { [k1]: { ...baseEntry, connectivity: { state: "reconnecting" as const } } } } as unknown as typeof state),
+  )
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  let renders = 0
+  let seenName = ""
+  function Probe() {
+    renders += 1
+    const kernels = useKernelRoster(store)
+    seenName = kernels.byId[k1]?.name ?? ""
+    return <span>{seenName}</span>
+  }
+  try {
+    await act(async () => { root.render(<Probe />) })
+    assert.equal(renders, 1)
+    assert.equal(seenName, "Phone")
+
+    // Heartbeat tick must not re-render Probe.
+    await act(async () => {
+      emit({ order: [k1], byId: { [k1]: { ...baseEntry, heartbeatAt: 9000, lastSeenAt: 9000 } } } as unknown as typeof state)
+    })
+    assert.equal(renders, 1)
+
+    // Meaningful rename must re-render Probe.
+    await act(async () => {
+      emit({ order: [k1], byId: { [k1]: { ...baseEntry, name: "OnePlus 6" } } } as unknown as typeof state)
+    })
+    assert.equal(renders, 2)
+    assert.equal(seenName, "OnePlus 6")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
+
+  for (const rel of ["prompt-settings.tsx", "phone-model-sheet.tsx", "new-room.tsx"]) {
+    const src = readFileSync(new URL(`../../src/terminal-os/${rel}`, import.meta.url), "utf8")
+    assert.doesNotMatch(src, /\buseStore\(/, `${rel} should not subscribe directly to raw stores via useStore()`)
+    assert.match(src, /useKernelRoster\(navigator\.kernels\)/, `${rel} should use useKernelRoster(navigator.kernels)`)
+  }
+})

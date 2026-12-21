@@ -31,14 +31,13 @@ import {
 import { accessModeIcon, hasNamedProvider, type AgentSettings } from "./agent-settings.js"
 import { ensureHeadStyle, warmHeadStyle } from "./head-style.js"
 import { Icon } from "./icon.js"
-import { LiveKernelStatus } from "./kernel-status.js"
+import { LiveKernelStatus, useKernelRoster } from "./kernel-status.js"
 import { pickNewRoomOption } from "./new-room-selection.js"
 import { createSheetDrag } from "./phone-sheet-drag.js"
 import { ProviderIcon } from "./provider-icon.js"
 import { reportUiError } from "./ui-error.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
-import { useStore } from "./use-store.js"
 import { useWorkspaceDirectories } from "./use-workspace-directories.js"
 
 const createDirectory = "create-directory"
@@ -677,7 +676,7 @@ function SheetBody({
 
 function RoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "room" }>) {
   const { navigator, agent, settings, kernelName, route, workspaceLocation, working, host, onClose } = props
-  const kernels = useStore(navigator.kernels)
+  const kernels = useKernelRoster(navigator.kernels)
   const launch = useSyncExternalStore(
     navigator.launch.subscribe,
     () => launchOf(navigator.launch.get(), agent.kernelId),
