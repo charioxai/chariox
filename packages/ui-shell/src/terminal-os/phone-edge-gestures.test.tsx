@@ -409,3 +409,66 @@ test("Location settings actions surface a visible reason when a request fails wi
   await act(async () => switches()[0]!.click())
   assert.match(toast()!.textContent!, /Couldn’t turn on Location.*Receiver unavailable/)
 })
+
+test("Location Quick Settings tiles surface failure notices and save/retry issues", async t => {
+  const { doc, kernel } = await mount(t, kiosk)
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1047 }))
+  const publish = async (result: unknown, detail = false) => act(async () => {
+    kernel.emit({ event: "kernel_resource_changed", resource: detail ? "device_area" : "device_areas",
+      params: detail ? { area: "location" } : {}, revision: JSON.stringify(result), body: { snapshot: { data: { result } } } } as never)
+  })
+  const locationState = { enabled: true, allow_agents: true, tracking: false, in_use: false, actor: null as string | null, interval_s: null as number | null, issue: null as string | null }
+  await publish({ op: "areas", areas: [{ area: "location", availability: { state: "available", service: "ModemManager" } }] })
+  await publish({ op: "location", location: { ...locationState } }, true)
+  let failure: Error | null = null
+  const writes: unknown[] = []
+  const send = kernel.send.bind(kernel)
+  kernel.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
+    if ("Device" in request) {
+      writes.push((request.Device as { readonly command: unknown }).command)
+      if (failure) throw failure
+      return { ok: true, result: { op: "location", location: { ...locationState, issue: null } } } as T
+    }
+    return send<T>(request)
+  }
+  await act(async () => { swipe(doc.querySelector(".phone-status-bar")!, 8, 205) })
+  const dialog = () => doc.querySelector<HTMLDialogElement>("dialog.phone-quick")!
+  const tile = (label: string) => dialog().querySelector<HTMLButtonElement>(`.quick-tile[aria-label="${label}"]`)!
+  const toast = () => doc.querySelector<HTMLElement>(".toast")
+
+  failure = new Error("Request timed out")
+  await act(async () => tile("Location").click())
+  assert.ok(toast(), "Quick Settings Location tile failure must surface a visible notice")
+  assert.match(toast()!.textContent!, /Couldn’t turn off Location.*didn’t answer in time/)
+
+  failure = new Error("Permission denied")
+  await act(async () => tile("Agent location").click())
+  assert.match(toast()!.textContent!, /Couldn’t turn off agent location access.*Permission denied/)
+
+  await publish({
+    op: "location",
+    location: {
+      ...locationState,
+      enabled: true,
+      allow_agents: false,
+      issue: "Location settings were not saved. Check storage and retry before restarting.",
+    },
+  }, true)
+  const alert = dialog().querySelector<HTMLElement>('[role="alert"]')
+  assert.ok(alert, "Quick Settings must display locationState.issue")
+  assert.match(alert!.textContent!, /Location settings were not saved/)
+  const retry = () => dialog().querySelector<HTMLButtonElement>("button[data-retry-off]")
+  assert.ok(retry(), "Quick Settings must offer a retry-off button when revocation failed to save")
+  assert.equal(retry()!.textContent, "Keep agent access off")
+
+  failure = new Error("Storage read-only")
+  await act(async () => retry()!.click())
+  assert.match(toast()!.textContent!, /Couldn’t turn off agent location access.*Storage read-only/)
+
+  failure = null
+  await act(async () => retry()!.click())
+  assert.deepEqual(writes.at(-1), { op: "location", action: "set_agents", allowed: false })
+  await publish({ op: "location", location: { ...locationState, enabled: true, allow_agents: false, issue: null } }, true)
+  assert.equal(dialog().querySelector('[role="alert"]'), null)
+  assert.equal(retry(), null)
+})

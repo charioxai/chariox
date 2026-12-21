@@ -12,10 +12,11 @@ import { KioskWifiContext } from "./shell-link.js"
 import { LocalWifiButton } from "./local-wifi.js"
 import { useEdgeSwipe } from "./use-edge-swipe.js"
 
-function Tile({ name, subtitle, icon, enabled, change, open }: {
+function Tile({ name, subtitle, icon, enabled, change, open, failureMessage }: {
   name: string; subtitle?: string; icon: ReactNode; enabled: boolean; change: (on: boolean) => Promise<void>; open: () => void
+  failureMessage?: string | ((on: boolean) => string)
 }) {
-  const action = useAction("phone.quick-settings.toggle", change)
+  const action = useAction("phone.quick-settings.toggle", change, failureMessage ? { failureMessage } : undefined)
   const press = useRef<{ x: number; y: number; time: number } | null>(null)
   const cancel = () => { press.current = null }
   return <Button type="button" className="quick-tile" role="switch" aria-label={name} aria-checked={enabled} disabled={action.busy}
@@ -117,6 +118,10 @@ export function QuickSettings({ navigator, kernel, status, close, onSettings, on
     ? node
     : (seen.has(slot) || areaAvailable(areas, slot) ? <div className="quick-tile quick-tile-slot" data-quick-slot={slot} aria-hidden="true" /> : null)
   const controls = usePhoneControls(navigator, kernel)
+  const locationFailureMessage = (on: boolean) => (on ? "Couldn’t turn on Location" : "Couldn’t turn off Location")
+  const locationAgentsFailureMessage = (allowed: boolean) => (allowed ? "Couldn’t allow agents to use location" : "Couldn’t turn off agent location access")
+  const locationRetryDevice = useAction("location.enabled", controls.location, { failureMessage: locationFailureMessage })
+  const locationRetryAgents = useAction("location.allow-agents", controls.locationAgents, { failureMessage: locationAgentsFailureMessage })
   const open = (section: QuickSettingsSection) => { close(); onSettings(section, kernel) }
   useLayoutEffect(() => {
     const element = dialog.current!
@@ -171,10 +176,27 @@ export function QuickSettings({ navigator, kernel, status, close, onSettings, on
             />
           ))}
           {tileSlot("airplane", airplane && <Tile name="Airplane mode" icon={<IconPlane />} enabled={airplane.enabled} change={controls.airplane} open={() => open("airplane")} />)}
-          {locationState && <Tile name="Location" icon={<IconMapPin />} enabled={locationState.enabled} change={controls.location} open={() => open("location")} />}
-          {locationState && <Tile name="Agent location" icon={<IconUsers />} enabled={locationState.allow_agents} change={controls.locationAgents} open={() => open("location")} />}
+          {locationState && <Tile name="Location" icon={<IconMapPin />} enabled={locationState.enabled} change={controls.location} open={() => open("location")} failureMessage={locationFailureMessage} />}
+          {locationState && <Tile name="Agent location" icon={<IconUsers />} enabled={locationState.allow_agents} change={controls.locationAgents} open={() => open("location")} failureMessage={locationAgentsFailureMessage} />}
           {tileSlot("notifications", notifications && <Tile name="Do not disturb" icon={<IconMoon />} enabled={notifications.do_not_disturb} change={controls.notifications} open={() => open("notifications")} />)}
         </div>
+        {locationState?.issue && (
+          <div className="quick-location-issue">
+            <p role="alert">{locationState.issue}</p>
+            {/* Either Off command saves both switches. Never replay a grant from a stale view. */}
+            {(!locationState.enabled || !locationState.allow_agents) && (
+              <button
+                type="button"
+                className="button-secondary"
+                data-retry-off
+                disabled={locationRetryDevice.busy || locationRetryAgents.busy}
+                onClick={() => void (locationState.enabled ? locationRetryAgents : locationRetryDevice).run(false)}
+              >
+                {locationState.enabled ? "Keep agent access off" : "Keep Location off"}
+              </button>
+            )}
+          </div>
+        )}
         {output && <Level name="Volume" icon={<IconVolume aria-hidden />} value={output.volume_percent} min={0} change={controls.volume} />}
         {display && <Level name="Brightness" icon={<IconSun aria-hidden />} value={display.brightness_percent} min={1} change={controls.brightness} />}
       </div>
