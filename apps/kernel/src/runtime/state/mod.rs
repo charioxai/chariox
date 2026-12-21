@@ -159,6 +159,7 @@ mod vault_generate;
 mod vault_use;
 mod visual;
 mod visual_preview;
+pub(crate) mod voice_slices_tools;
 pub(crate) use agent_process_watch::{WatchedHandover, WatchedProcessTransfer};
 pub(crate) use card_action_state::APPROVE_CHOICE_ID;
 #[cfg(test)]

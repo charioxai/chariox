@@ -30,6 +30,10 @@ impl CommandRouter {
             && is_human_frontend_request(request)
             && !(crate::runtime::state::assistant_app_view_request(request)
                 && self.runtime_state.assistant_caller(command).is_some())
+            // Rows 1142–1143: only the owner's own agent (`dispatch_as_owner_agent`) changes the
+            // person's non-secret voice settings; every other caller stays refused, and audio,
+            // transcription, speech and App bindings stay person-only.
+            && !(voice_settings_open_to_agents(request) && self.is_owner_agent_reach(command))
         {
             return Err(DaemonError::UserDomainRefused {
                 reason: crate::error::UserDomainRefusalReason::NotGranted,
@@ -629,6 +633,14 @@ fn gateway_kernels_cover_target(
     })
 }
 
+/// Rows 1142–1143: the Voice/Dictation settings commands (`open_to_agents`) the owner's own agent
+/// runs through the `voice` room command. They stay in [`is_human_frontend_request`], so every
+/// other caller (other agents, relay peers, App views, foreign grants) keeps being refused.
+fn voice_settings_open_to_agents(request: &LocalDaemonRequest) -> bool {
+    matches!(request, LocalDaemonRequest::Dictation(dictation) if dictation.open_to_agents())
+        || matches!(request, LocalDaemonRequest::Voice(voice) if voice.open_to_agents())
+}
+
 /// The person's own frontend channels: their views, browser, notes, App views and cards outside
 /// any Room. Only a terminal (the person's client, or the person's own gateway grant forwarded
 /// from another machine) sends them; agents use the focus-admitted MCP seam.
@@ -839,6 +851,88 @@ mod user_domain_admission_tests {
                 !gateway_kernels_cover_target("k-local", Some("laptop"), &gateway, target),
                 "revoked pairing target `{target}` must not be treated as covered"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod voice_settings_admission_tests {
+    use super::*;
+    use crate::local::{DictationCommand, DictationRequest, VoiceCommand, VoiceRequest};
+
+    /// Rows 1142–1143: the owner-agent exception covers only the non-secret settings commands, and
+    /// every Dictation/Voice request stays a human frontend request, so relay peers and any caller
+    /// other than the owner's own agent keep the same refusal.
+    #[test]
+    fn only_voice_settings_are_open_to_the_owners_agent_and_all_stay_human_frontend() {
+        let dictation = |command| LocalDaemonRequest::Dictation(DictationRequest { command });
+        let voice = |command| LocalDaemonRequest::Voice(VoiceRequest { command });
+        let settings = [
+            dictation(DictationCommand::Status),
+            dictation(DictationCommand::DownloadModel),
+            dictation(DictationCommand::SetService {
+                service: crate::local::DictationProvider::Openai,
+            }),
+            dictation(DictationCommand::ClearService),
+            dictation(DictationCommand::SetLanguages {
+                languages: vec!["es".into()],
+                auto_detect: false,
+            }),
+            voice(VoiceCommand::Status),
+            voice(VoiceCommand::DownloadModel),
+            voice(VoiceCommand::SetService {
+                service: crate::voice::VoiceProvider::Openai,
+            }),
+            voice(VoiceCommand::ClearService),
+            voice(VoiceCommand::SetVoice {
+                voice: Some("alloy".into()),
+            }),
+            voice(VoiceCommand::SetLanguage {
+                language: Some("es".into()),
+            }),
+        ];
+        let person_only = [
+            dictation(DictationCommand::AppendAudio {
+                upload_id: "u".into(),
+                offset: 0,
+                pcm_base64: String::new(),
+            }),
+            dictation(DictationCommand::TranscribePartial {
+                upload_id: "u".into(),
+                context: None,
+            }),
+            dictation(DictationCommand::Transcribe {
+                upload_id: "u".into(),
+                context: None,
+            }),
+            voice(VoiceCommand::SpeakText {
+                text: "hi".into(),
+                raw: false,
+                context: None,
+            }),
+            voice(VoiceCommand::SpeakAgentAnswer {
+                session_id: "s".into(),
+                agent_id: "a".into(),
+                prompt_id: None,
+            }),
+            voice(VoiceCommand::ReadAudioChunk {
+                utterance_id: "u".into(),
+                offset: 0,
+            }),
+            voice(VoiceCommand::CancelSpeak { utterance_id: None }),
+            voice(VoiceCommand::Capabilities),
+            voice(VoiceCommand::BindAppProvider {
+                installation_id: "i".into(),
+                provider_id: "p".into(),
+            }),
+        ];
+        for request in &settings {
+            assert!(is_human_frontend_request(request), "{request:?}");
+            assert!(voice_settings_open_to_agents(request), "{request:?}");
+        }
+        for request in &person_only {
+            assert!(is_human_frontend_request(request), "{request:?}");
+            assert!(!voice_settings_open_to_agents(request), "{request:?}");
         }
     }
 }
