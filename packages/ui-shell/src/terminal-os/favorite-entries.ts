@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { navigatorProjects, type OutlineKernel, type OutlineProject, type OutlineRoom } from "@chariox/terminal-domain"
 import { favoriteRoomKey } from "@chariox/terminal-os-model"
+import { kernelPinsRooms } from "./data/room-pins.js"
 
 export interface FavoriteProjectItem {
   readonly kernel: OutlineKernel
@@ -27,11 +28,6 @@ export const emptyFavoriteEntries: FavoriteEntries = {
   projects: [],
   rooms: [],
   ordered: [],
-}
-
-function kernelSupportsRoomPins(kernel: OutlineKernel): boolean {
-  return (kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= 588)
-    || kernel.projects.some(project => project.rooms.some(entry => entry.room.pinned !== undefined))
 }
 
 /** Sidebar pins and Desktop tiles share favorites; Sidebar pins retain insertion order. */
@@ -75,7 +71,7 @@ export function sameFavoriteEntries(left: FavoriteEntries, right: FavoriteEntrie
   }
   for (let i = 0; i < left.rooms.length; i += 1) {
     const a = left.rooms[i]!, b = right.rooms[i]!
-    if (a.kernel.id !== b.kernel.id || a.entry.room.id !== b.entry.room.id || a.entry.room.title !== b.entry.room.title || a.entry.room.pinned !== b.entry.room.pinned || a.entry.room.pinnedAtMs !== b.entry.room.pinnedAtMs || kernelSupportsRoomPins(a.kernel) !== kernelSupportsRoomPins(b.kernel)) return false
+    if (a.kernel.id !== b.kernel.id || a.entry.room.id !== b.entry.room.id || a.entry.room.title !== b.entry.room.title || a.entry.room.pinned !== b.entry.room.pinned || a.entry.room.pinnedAtMs !== b.entry.room.pinnedAtMs || kernelPinsRooms(a.kernel) !== kernelPinsRooms(b.kernel)) return false
   }
   for (let i = 0; i < left.ordered.length; i += 1) {
     const a = left.ordered[i]!, b = right.ordered[i]!

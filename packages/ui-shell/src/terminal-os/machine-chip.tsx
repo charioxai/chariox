@@ -3,16 +3,16 @@
 // The machine chip: the one place that picks the machine every machine service shows. The System bar and the phone bar both draw it.
 // It shows the selected machine (central connection dot, name, chevron), opens the standard machine list menu (with per-row inline rename),
 // and shows a small amber warning icon when the focused agent runs on another machine; nothing switches by itself.
-import { useContext, useState, memo, useMemo, useRef, useSyncExternalStore } from "react"
+import { useContext, useState, memo, useMemo, useSyncExternalStore } from "react"
 
 import type { Desk } from "@chariox/terminal-os-model"
 import { activeTabForFrame } from "@chariox/terminal-os-model"
-import { agentsOfRoom, kernelConnectivity, type KernelConnectivity, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { agentsOfRoom, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 
 import { renameMachineThrough } from "./data/rename-machine-through.js"
 import { useAction } from "./data/use-action.js"
 import { Icon } from "./icon.js"
-import { kernelConnectivitySignature, KernelStatus, phoneConnectivityState } from "./kernel-status.js"
+import { KernelStatus, phoneConnectivityState, useKernelConnectivity } from "./kernel-status.js"
 import { LocalDeviceKernelContext } from "./use-dictation.js"
 import { KernelChooser } from "./lazy-surfaces.js"
 import { useSelectedMachine } from "./selected-machine.js"
@@ -43,18 +43,7 @@ export function machineChipInSettings(desk: Desk | null): boolean {
 
 export const MachineChip = memo(function MachineChip({ navigator, kernels: outline, desk, focusedRoom, inSettings = machineChipInSettings(desk ?? null), updateBadge, compact = false }: { readonly navigator: Navigator; readonly kernels: readonly OutlineKernel[]; readonly desk?: Desk | null; readonly inSettings?: boolean; /** Pre-narrowed focused Room identity; when passed, MachineChip skips raw desk churn across non-Room transitions. */ readonly focusedRoom?: MachineChipFocusedRoom | null; /** How many updates wait on a machine (row 989): shown beside it in the menu. */ readonly updateBadge?: ((id: KernelId) => number) | undefined; readonly compact?: boolean }) {
   const { kernel: selected, select, handset } = useSelectedMachine()
-  const connectivityCache = useRef<{ sig: string; value: KernelConnectivity | null }>({ sig: "", value: null })
-  const selectedConnectivity = useSyncExternalStore(
-    selected ? navigator.kernels.subscribe : noopSubscribe,
-    () => {
-      const entry = selected ? navigator.kernels.get().byId[selected.id] : undefined
-      const value = entry ? kernelConnectivity(entry) : null
-      const sig = kernelConnectivitySignature(value)
-      if (sig === connectivityCache.current.sig) return connectivityCache.current.value
-      connectivityCache.current = { sig, value }
-      return value
-    },
-  )
+  const selectedConnectivity = useKernelConnectivity(navigator.kernels, selected?.id)
   const renameMachine = useAction("machine.rename", async (id: KernelId, name: string) => renameMachineThrough(navigator)(id, name))
   const [chooser, setChooser] = useState<HTMLElement | null>(null)
   const activeRoom = focusedRoom !== undefined ? focusedRoom : machineChipFocusedRoom(desk ?? null)

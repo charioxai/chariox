@@ -59,6 +59,20 @@ export function useKernelRoster(store: Pick<Store<KernelsState>, "get" | "subscr
   return useMemo(() => { void sig; return store.get() }, [store, sig])
 }
 
+const noSubscription = () => () => {}
+
+/** One kernel's connection, or null without one; draws again only when that connection changes. */
+export function useKernelConnectivity(store: Pick<Store<KernelsState>, "get" | "subscribe">, id: KernelId | undefined): KernelConnectivity | null {
+  const last = useRef<{ readonly signature: string; readonly value: KernelConnectivity | null }>({ signature: "", value: null })
+  return useSyncExternalStore(id === undefined ? noSubscription : store.subscribe, () => {
+    const entry = id === undefined ? undefined : store.get().byId[id]
+    const value = entry ? kernelConnectivity(entry) : null
+    const signature = kernelConnectivitySignature(value)
+    if (signature !== last.current.signature) last.current = { signature, value }
+    return last.current.value
+  })
+}
+
 /** Resolves the selected machine's phone connectivity label (reconnecting or persistent offline) for the compact machine chip. */
 export function machineChipPhoneStatus(kernels: KernelsState, id: string, thisPhone: string | null = null): PhoneConnectivityDisplay | null {
   const item = kernels.byId[id]

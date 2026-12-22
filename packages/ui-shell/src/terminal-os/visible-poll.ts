@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { retryDelayAfter, withRetryJitter } from "@chariox/terminal-domain"
+import { onPageScreenBlanked, pageScreenIsBlanked } from "./page-screen-blank.js"
 
 /** Whether the person can see the page, and when that changes. */
 export interface PageVisibility {
@@ -8,24 +9,14 @@ export interface PageVisibility {
   onChange(listener: () => void): () => void
 }
 
-let pageScreenBlanked = false
-const screenBlankListeners = new Set<() => void>()
-
-/** Record whether the kiosk display is physically blanked (`DPMS=Off`) so all `pollWhileVisible` loops pause even while `document.visibilityState` stays `"visible"`. */
-export function setPageScreenBlanked(blanked: boolean): void {
-  if (pageScreenBlanked === blanked) return
-  pageScreenBlanked = blanked
-  for (const listener of screenBlankListeners) listener()
-}
-
 export const documentVisibility = (doc: Document = document): PageVisibility => ({
-  visible: () => doc.visibilityState !== "hidden" && !pageScreenBlanked,
+  visible: () => doc.visibilityState !== "hidden" && !pageScreenIsBlanked(),
   onChange: listener => {
     doc.addEventListener("visibilitychange", listener)
-    screenBlankListeners.add(listener)
+    const unsubscribe = onPageScreenBlanked(listener)
     return () => {
       doc.removeEventListener("visibilitychange", listener)
-      screenBlankListeners.delete(listener)
+      unsubscribe()
     }
   },
 })

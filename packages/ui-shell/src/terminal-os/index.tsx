@@ -148,7 +148,8 @@ import { useActiveAgentCalls } from "./data/use-active-agent-calls.js"
 import { useInboxAnswer } from "./data/use-inbox-answer.js"
 import { PersonNoticesContext, usePersonNotices } from "./data/person-notices.js"
 import { ScreenBlankedContext, ScreenLockedContext } from "./screen-lock-context.js"
-import { setPageScreenBlanked } from "./visible-poll.js"
+import { setPageScreenBlanked } from "./page-screen-blank.js"
+import { kernelPinsRooms } from "./data/room-pins.js"
 import { awaitsWorkflowRoom, openWorkflowWindow, placeNewWorkflow, selectedWorkflowRoom } from "./workflows/workflow-window-state.js"
 import { newWorkflow, workflowRoomReady, type WorkflowRoom } from "./workflows/new-workflow.js"
 import { useStartupTarget } from "./use-startup-target.js"
@@ -1847,8 +1848,3 @@ async function createWorkflowIn(navigator: Navigator, roomViews: RoomViewRegistr
 }
 
 const failureText = (error: unknown) => error instanceof Error ? error.message : String(error)
-
-function kernelPinsRooms(kernel: OutlineKernel): boolean {
-  return (kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= 588)
-    || kernel.projects.some(project => project.rooms.some(entry => entry.room.pinned !== undefined))
-}
