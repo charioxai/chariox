@@ -47,10 +47,30 @@ export async function projectEnvironmentCommand(deps: ProjectEnvironmentCommandD
       return `Check ${operation.state} (${operation.operationId})`
     }
     case "update": {
-      const from = rest[0] === "from" ? rest.slice(1).join(" ") : rest.join(" ")
+      const explicitFrom = rest[0] === "from"
+      const from = (explicitFrom ? rest.slice(1) : rest).join(" ").trim()
       const kernels = await deps.otherKernels()
-      const source = from === "" ? (kernels.length === 1 ? kernels[0] : undefined) : kernels.find((kernel) => kernel.id === from || kernel.label.toLowerCase() === from.toLowerCase())
-      if (!source) return kernels.length === 0 ? "No other machine of yours is online." : `Name the machine to update from: ${kernels.map((kernel) => kernel.label).join(", ")}`
+      if (kernels.length === 0) return "No other machine of yours is online."
+      if (explicitFrom && from === "") {
+        return `Name the machine to update from: ${kernels.map((kernel) => kernel.label).join(", ")}`
+      }
+      let source: EnvironmentSourceKernel | undefined
+      if (from === "") {
+        source = kernels.length === 1 ? kernels[0] : undefined
+      } else {
+        const normalized = from.toLowerCase()
+        const exactId = kernels.find((kernel) => kernel.id === from)
+        if (exactId) {
+          source = exactId
+        } else {
+          const labelMatches = kernels.filter((kernel) => kernel.label.toLowerCase() === normalized)
+          if (labelMatches.length > 1) {
+            return `Multiple machines match "${from}". Name the machine ID to update from: ${labelMatches.map((kernel) => `${kernel.label} (${kernel.id})`).join(", ")}`
+          }
+          source = labelMatches[0]
+        }
+      }
+      if (!source) return `Name the machine to update from: ${kernels.map((kernel) => kernel.label).join(", ")}`
       const operation = environmentOperationFromResponse(await deps.send(importProjectEnvironmentEntriesRequest({ projectId, operationId: deps.newOperationId(), sourceKernelId: source.id, checkoutPath })))
       return `Updating from ${source.label} (${operation.operationId})`
     }
