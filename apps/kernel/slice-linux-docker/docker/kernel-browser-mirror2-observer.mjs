@@ -606,7 +606,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         // Popover and dialog transitions (toggle does not bubble: capture sees it); the cursor samples the rest.
         const stateEvent = event => { const target = event.composedPath()[0] ?? event.target; if (target?.nodeType === 1) { dirty.state.add(target); wake(); } };
         listen('toggle', stateEvent); listen('close', stateEvent); listen('selectionchange', event => { selectedDoc = event.target.nodeType === 9 ? event.target : event.target.ownerDocument; soon(); });
-        listen('load', event => { const target = event.target; if (target?.localName === 'iframe') dirty.frames.add(target); else if (target?.localName === 'img') dirty.attrs.set(target, new Set(['src'])); else if (target?.localName === 'link') dirty.sheets.add(target); else return; wake(); });
+        listen('load', event => { const target = event.target; if (target?.localName === 'iframe') dirty.frames.add(target); else if (target?.localName === 'img') { if (!dirty.attrs.has(target)) dirty.attrs.set(target, new Set()); dirty.attrs.get(target).add('src'); } else if (target?.localName === 'link') dirty.sheets.add(target); else return; wake(); });
       }
     };
     let budget = { nodes: 0, bytes: 0 }, continuation = null, progressive = false, yielded = false;
@@ -1501,6 +1501,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (node.scrollLeft || node.scrollTop) ops.push({ op: 'scroll', id: oldId, scroll: [node.scrollLeft, node.scrollTop] });
       }
       ids.delete(old); ids.set(node, oldId); nodes.set(oldId, node);
+      if (node.localName === 'img') imageNodes.set(oldId, node);
       if (node.nodeType === 1) {
         // Children pair by position; the rest serialize fresh / are forgotten.
         const previous = kids.get(oldId) ?? [], list = [], out = [];
@@ -1563,14 +1564,25 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const urgent = records.length > 0 || Object.values(dirty).some(set => set.size > 0);
       if (!continuation) budget = { nodes: nodes.size, bytes: 0 };
       const batch = records; records = [];
+      const markPictureImages = (picture, extra = []) => {
+        if (picture?.namespaceURI !== HTML || picture.localName !== 'picture') return;
+        for (const child of [...(picture.children ?? []), ...extra]) {
+          if (child?.isConnected && child.namespaceURI === HTML && child.localName === 'img') {
+            if (!dirty.attrs.has(child)) dirty.attrs.set(child, new Set());
+            dirty.attrs.get(child).add('srcset');
+          }
+        }
+      };
       for (const record of batch) {
         const target = record.target;
         if (record.type === 'childList') {
           if (target.localName === 'style' || target.parentNode?.localName === 'style') { dirty.sheets.add(target.localName === 'style' ? target : target.parentNode); continue; }
+          if (target.namespaceURI === HTML && target.localName === 'picture') markPictureImages(target, record.removedNodes ?? []);
           dirty.children.add(target);
         } else if (record.type === 'attributes') {
           if (!dirty.attrs.has(target)) dirty.attrs.set(target, new Set());
           dirty.attrs.get(target).add(record.attributeName);
+          if (target.namespaceURI === HTML && target.localName === 'source' && ['srcset', 'sizes', 'media', 'type'].includes(record.attributeName?.toLowerCase())) markPictureImages(target.parentElement);
         } else if (record.type === 'characterData') {
           if (target.parentNode?.localName === 'style') dirty.sheets.add(target.parentNode); else dirty.text.add(target);
         }

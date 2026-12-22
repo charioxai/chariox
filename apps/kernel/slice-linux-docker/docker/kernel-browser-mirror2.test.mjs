@@ -5075,3 +5075,127 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     clearInterval(service.expiry);
   }
 });
+
+test('observer updates imageNodes on img morph, preserves dirty.attrs on img load, and re-evaluates sibling img on picture/source mutations', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  let moCallback = null;
+  class FakeMutationObserver {
+    constructor(cb) { moCallback = cb; }
+    observe() {}
+    disconnect() {}
+    takeRecords() { return []; }
+  }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const docListeners = new Map();
+  const mkEl = (tag, attrs = {}) => {
+    const map = new Map(Object.entries(attrs));
+    const el = {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, parentElement: null, childNodes: [],
+      get children() { return this.childNodes.filter(c => c.nodeType === 1); },
+      isConnected: true, baseURI: 'https://example.test/',
+      get attributes() { return [...map.entries()].map(([name, value]) => ({ name, value })); },
+      getAttribute: name => (map.has(name) ? map.get(name) : null),
+      setAttribute: (name, value) => { map.set(name, String(value)); },
+      hasAttribute: name => map.has(name),
+      matches: () => false,
+      addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 100, height: 100, top: 0, left: 0, right: 100, bottom: 100 }),
+      complete: true, naturalWidth: 100, naturalHeight: 100,
+      get src() { return map.get('src') ?? ''; },
+      get currentSrc() { return map.get('src') ?? ''; },
+      referrerPolicy: '', crossOrigin: null,
+    };
+    return el;
+  };
+  const html = mkEl('html'), head = mkEl('head'), body = mkEl('body');
+  html.childNodes.push(head, body); head.parentNode = head.parentElement = html; body.parentNode = body.parentElement = html;
+  const picture = mkEl('picture', { id: 'pic' });
+  const source = mkEl('source', { id: 'src1', srcset: 'https://example.test/p1.png 1x, https://example.test/p2.png 2x' });
+  const pimg = mkEl('img', { id: 'pimg', src: 'https://example.test/p1.png' });
+  picture.childNodes.push(source, pimg);
+  source.parentNode = source.parentElement = picture;
+  pimg.parentNode = pimg.parentElement = picture;
+
+  const wrap = mkEl('div', { id: 'wrap' });
+  const oldImg = mkEl('img', { id: 'mimg', src: 'https://example.test/old.png' });
+  wrap.childNodes.push(oldImg); oldImg.parentNode = oldImg.parentElement = wrap;
+  body.childNodes.push(picture, wrap);
+  picture.parentNode = picture.parentElement = body;
+  wrap.parentNode = wrap.parentElement = body;
+
+  const all = [html, head, body, picture, source, pimg, wrap, oldImg];
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    createElement: tag => mkEl(tag),
+    getSelection: () => null, getElementsByTagName: () => all,
+    addEventListener(type, fn) { if (!docListeners.has(type)) docListeners.set(type, []); docListeners.get(type).push(fn); },
+    removeEventListener() {},
+  };
+  html.parentNode = doc;
+  for (const n of all) n.ownerDocument = doc;
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    CSSStyleSheet: class { constructor() { this.cssRules = []; } replaceSync(t) { this.cssRules = [{ cssText: t }]; } },
+    CSSLayerStatementRule: class {},
+    devicePixelRatio: 1, innerWidth: 768, innerHeight: 842, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+    matchMedia: () => ({ matches: true }),
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+    addEventListener() {}, removeEventListener() {}, URL,
+    setTimeout: () => 1, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression('s1'), win);
+  const obs = win.__charioxMirror2.get('s1');
+  try {
+    const snap = obs.snapshot([], { density: 2 });
+    const pimgRec = snap.nodes.find(n => n.attrs?.id === 'pimg');
+    const mimgRec = snap.nodes.find(n => n.attrs?.id === 'mimg');
+
+    // 1. Mutating <source srcset> inside <picture> updates sibling <img> res/density even without an <img> load event.
+    source.setAttribute('srcset', 'https://example.test/p1.png 1x, https://example.test/p3.png 3x');
+    moCallback([{ type: 'attributes', target: source, attributeName: 'srcset' }]);
+    const d1 = obs.drain();
+    const res1 = d1.ops.find(o => o.op === 'res' && o.id === pimgRec.id);
+    const den1 = d1.ops.find(o => o.op === 'attr' && o.id === pimgRec.id && o.name === 'chariox-density');
+    assert.ok(res1 && res1.res !== pimgRec.res, 'mutating <source srcset> must emit updated res op for sibling <img>');
+    assert.equal(den1?.value, '3', 'mutating <source srcset> must emit updated chariox-density for sibling <img>');
+
+    // 2. Replacing <source> child inside <picture> re-evaluates sibling <img>.
+    const source2 = mkEl('source', { id: 'src2', srcset: 'https://example.test/p1.png 1x, https://example.test/p4.png 4x' });
+    source2.ownerDocument = doc; source2.parentNode = source2.parentElement = picture;
+    source.isConnected = false;
+    picture.childNodes = [source2, pimg];
+    moCallback([{ type: 'childList', target: picture, removedNodes: [source], addedNodes: [source2] }]);
+    const d2 = obs.drain();
+    const den2 = d2.ops.find(o => o.op === 'attr' && o.id === pimgRec.id && o.name === 'chariox-density');
+    assert.equal(den2?.value, '4', 'replacing <source> in <picture> must re-evaluate sibling <img>');
+
+    // 3. Morphing <img> updates imageNodes so loaded() tracks the live morphed <img> rather than detached oldImg.
+    const newImg = mkEl('img', { id: 'mimg', src: 'https://example.test/morphed.png' });
+    newImg.ownerDocument = doc; newImg.parentNode = newImg.parentElement = wrap;
+    oldImg.isConnected = false;
+    wrap.childNodes = [newImg];
+    moCallback([{ type: 'childList', target: wrap, removedNodes: [oldImg], addedNodes: [newImg] }]);
+    const d3 = obs.drain();
+    const morphedRes = d3.ops.find(o => o.op === 'res' && o.id === mimgRec.id)?.res;
+    assert.ok(morphedRes, 'morphed <img> must emit a res op');
+    assert.ok(obs.loaded().includes(morphedRes), 'obs.loaded() must include morphed <img> resource key via updated imageNodes');
+
+    // 4. Capture-phase load event on <img> must merge 'src' into dirty.attrs without clobbering queued attributes.
+    // Trigger an attribute mutation and a load event before drain.
+    newImg.setAttribute('class', 'loaded');
+    for (const fn of docListeners.get('load') ?? []) fn({ target: newImg });
+    moCallback([{ type: 'attributes', target: newImg, attributeName: 'class' }]);
+    const d4 = obs.drain();
+    assert.ok(d4.ops.some(o => o.op === 'attr' && o.id === mimgRec.id && o.name === 'class' && o.value === 'loaded'), 'load event on <img> must not clobber dirty.attrs');
+  } finally {
+    obs.dispose();
+  }
+});
