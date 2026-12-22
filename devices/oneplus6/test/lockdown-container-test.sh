@@ -26,6 +26,7 @@ docker run --rm --cap-add SYS_ADMIN --security-opt apparmor=unconfined -v "$here
 docker run --rm -v "$here:/src:ro" "$image" bash /src/test/lockdown-off-in-container.sh
 docker run --rm -v "$here:/src:ro" "$image" bash /src/test/autologin-in-container.sh
 docker run --rm --network none --cap-add SYS_ADMIN -v "$here:/src:ro" "$image" bash /src/test/kiosk-startup-in-container.sh
+docker run --rm --network none --cap-add SYS_ADMIN -v "$here:/src:ro" "$image" bash /src/test/kiosk-kernel-restart-in-container.sh slow
 docker run --rm --network none --cap-add SYS_ADMIN -v "$here:/src:ro" "$image" bash /src/test/kiosk-kernel-restart-in-container.sh late
 docker run --rm --network none --cap-add SYS_ADMIN -v "$here:/src:ro" "$image" bash /src/test/kiosk-kernel-restart-in-container.sh restart
 docker run --rm --network none --cap-add SYS_ADMIN -v "$here:/src:ro" "$image" bash /src/test/kiosk-osk-gate-in-container.sh

@@ -1,4 +1,5 @@
-"""The kiosk finds the phone's own kernel whenever it is up, without any network.
+"""The kiosk finds the phone's own kernel whenever it is up, with or without a network.
+Row 1128: while the kernel is still starting, the kiosk waits for it and never opens Cloud, even when Cloud answers.
 Row 1532: a kernel that comes up only after "No connection yet" is on screen still gets the kiosk, with no tap.
 Row 1478: after the phone's kernel restarts on a new local-UI port, the kiosk is live on it again within 10 s.
 
@@ -7,6 +8,7 @@ way chariox-kernel does (one atomic rename per run, removed at exit) and serves 
 """
 import json
 import os
+import ssl
 import subprocess
 import sys
 import threading
@@ -19,6 +21,7 @@ ENDPOINT = HOME / ".chariox/private/local-ui.json"
 LIMIT_SECS = 10
 # kiosk-session asks for 15 s before it falls back to the Cloud address; kiosk-start shows "No connection yet" 30 s later.
 OFFLINE_SHOWN_SECS = 15 + 30 + 3
+CLOUD_OPENED_SECS = 10  # enough for kiosk-start to open the Cloud address, if it wants to
 LATE_LIMIT_SECS = 15 + LIMIT_SECS  # the longest retry delay, then a normal start
 hits = []  # (monotonic, port, user agent)
 
@@ -108,6 +111,45 @@ def late():
     print("PASS kiosk follows a kernel restart after a late start", flush=True)
 
 
+def slow():
+    """Row 1128: the kernel is slow, and Cloud answers at once."""
+    cloud = []
+
+    class Cloud(BaseHTTPRequestHandler):
+        def do_GET(self):
+            cloud.append(self.headers.get("User-Agent", ""))
+            body = b"<!doctype html><title>Sign in to Chariox</title><button>Sign in</button>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 8443), Cloud)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain("server.crt", "server.key")
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    reach = ["curl", "-sSf", "-o", "/dev/null", "https://app.example.test:8443/terminal"]
+    subprocess.run(reach, check=True)
+    cloud.clear()
+    start_session()
+    fallback = ["pgrep", "-f", "kiosk-start .*--app=https://app.example.test"]
+    assert wait_for(lambda: subprocess.run(fallback, stdout=subprocess.DEVNULL).returncode == 0, 60), "kiosk-session never gave up"
+    time.sleep(CLOUD_OPENED_SECS)
+    before = list(cloud)
+    kernel = Kernel()
+    up = time.monotonic()
+    found = wait_for(lambda: browser_hit(kernel.port, up), LIMIT_SECS)
+    assert not before, f"the kiosk opened Cloud while the kernel was starting (own page afterwards: {found}): {before}"
+    assert found, f"the kiosk did not open the kernel's page within {LIMIT_SECS} s"
+    assert not cloud, "the kiosk asked Cloud although the phone serves its own page"
+    print(f"PASS kiosk waited for a slow kernel, then live {time.monotonic() - up:.1f} s after it came up", flush=True)
+
+
 def restart():
     """Row 1478: a running kiosk follows its kernel to a new port."""
     kernel = Kernel()
@@ -140,7 +182,7 @@ def restart():
     print("PASS kiosk follows a back-to-back kernel replacement", flush=True)
 
 
-scenario = {"late": late, "restart": restart}[sys.argv[1]]
+scenario = {"slow": slow, "late": late, "restart": restart}[sys.argv[1]]
 phoc = subprocess.Popen(["phoc", "-C", "/etc/chariox/phoc.ini"])
 sessions = []
 try:

@@ -104,7 +104,8 @@ def test_kiosk_start_launch_refresh_and_backoff():
     source = KIOSK_START.read_text()
     tree = ast.parse(source)
     ns = {"os": os, "subprocess": subprocess, "urlsplit": urlsplit, "parse_qs": parse_qs}
-    wanted = {"_RETRY_BACKOFF_SECS", "_is_loopback_http_url", "_retry_delay_secs", "_refresh_local_ui_url"}
+    wanted = {"_RETRY_BACKOFF_SECS", "_is_loopback_http_url", "_retry_delay_secs", "_serves_own_page", "_local_ui_ticket_bin",
+              "_refresh_local_ui_url"}
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in wanted for t in node.targets):
             exec(compile(ast.Module([node], []), str(KIOSK_START), "exec"), ns)
