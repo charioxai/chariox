@@ -770,7 +770,7 @@ async fn relay_event_writer_delivers_ready_events_without_a_frame_wait() {
         false,
         false,
         false,
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        Arc::default(),
         Arc::default(),
     ));
     let waker = futures_util::task::noop_waker();
@@ -832,7 +832,7 @@ async fn relay_event_writer_preserves_controls_bounded_events_and_fifo() {
         false,
         false,
         false,
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        Arc::default(),
         Arc::default(),
     ));
     let waker = futures_util::task::noop_waker();
@@ -1158,4 +1158,160 @@ fn stable_network_path() -> PathFollower {
     let (sender, receiver) = watch::channel(NetworkPath::default());
     std::mem::forget(sender);
     PathFollower::new(NetworkPathWatch::from_receiver(receiver))
+}
+
+/// A discovery query on the kernel's main relay connection, as relay_discovery sends it.
+fn metadata_request(n: u32) -> RelayEnvelope {
+    RelayEnvelope::ClientMetadataRequest {
+        request_id: format!("relay-meta-test-{n}"),
+        auth_token: "metadata".into(),
+        query: chariox_relay::protocol::RelayMetadataQuery::ListLiveMachines,
+    }
+}
+
+/// A socket that takes `per_frame` to write each frame, as on a loaded machine, and records the
+/// text frames the relay would read.
+#[allow(clippy::type_complexity)]
+fn slow_relay_socket(
+    per_frame: Duration,
+) -> (
+    std::pin::Pin<Box<dyn futures_util::Sink<Message, Error = std::convert::Infallible> + Send>>,
+    Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+) {
+    let read = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = futures_util::sink::unfold(read.clone(), move |read, message: Message| async move {
+        tokio::time::sleep(per_frame).await;
+        if let Message::Text(text) = message {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                read.lock().unwrap().push(value);
+            }
+        }
+        Ok::<_, std::convert::Infallible>(read)
+    });
+    (Box::pin(sink), read)
+}
+
+// A stopping kernel's Close is the last message the relay reads on the connection, also when the
+// writer takes longer than a moment per frame and discovery keeps queueing metadata queries on the
+// same connection: the relay tells browsers from that last message whether the kernel is reloading.
+#[tokio::test(start_paused = true)]
+async fn a_slow_writer_still_writes_the_stop_close_as_the_last_message() {
+    for kernel_reload in [false, true] {
+        let (outgoing_tx, priority_rx, event_rx) = RelayOutgoingSender::channel(16);
+        let (_pong_tx, pong_rx) = mpsc::channel(2);
+        let (_receipt_tx, receipt_rx) = mpsc::channel(2);
+        let (socket, read) = slow_relay_socket(Duration::from_millis(60));
+        send_outgoing_envelope(&outgoing_tx, metadata_request(0)).unwrap();
+        let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<()>();
+        let closing = Arc::clone(&outgoing_tx.closing);
+        let writer_task = tokio::spawn(async move {
+            super::writer::run_relay_writer(
+                socket,
+                priority_rx,
+                event_rx,
+                pong_rx,
+                receipt_rx,
+                None,
+                false,
+                false,
+                false,
+                closing,
+                Arc::default(),
+            )
+            .await;
+            let _ = writer_done_tx.send(());
+        });
+        // Discovery retries its metadata query on the main connection while the kernel stops.
+        let discovery_tx = outgoing_tx.clone();
+        let discovery = tokio::spawn(async move {
+            for n in 1..40 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let _ = send_outgoing_envelope(&discovery_tx, metadata_request(n));
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        write_last_close(&outgoing_tx, &mut writer_done_rx, kernel_reload).await;
+        writer_task.abort();
+        discovery.await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let read = read.lock().unwrap().clone();
+        let kinds: Vec<_> = read.iter().map(|message| message["kind"].clone()).collect();
+        let last = read.last().cloned().unwrap_or_default();
+        assert!(
+            last["kind"] == "close"
+                && last.get("kernel_reload").and_then(serde_json::Value::as_bool)
+                    == kernel_reload.then_some(true),
+            "the relay's last message is not the stop's Close (kernel_reload {kernel_reload}): {kinds:?}"
+        );
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|kind| kind.as_str() == Some("close"))
+                .count(),
+            1,
+            "{kinds:?}"
+        );
+    }
+}
+
+// Once the stopping kernel has queued its Close, nothing else is queued on the connection, and the
+// writer ends after the Close instead of going on to the event lane.
+#[tokio::test]
+async fn a_stopping_connection_queues_and_writes_nothing_after_its_last_close() {
+    let (outgoing_tx, priority_rx, event_rx) = RelayOutgoingSender::channel(16);
+    let (_pong_tx, pong_rx) = mpsc::channel(2);
+    let (_receipt_tx, receipt_rx) = mpsc::channel(2);
+    let (socket, read) = slow_relay_socket(Duration::ZERO);
+    send_outgoing_envelope(&outgoing_tx, metadata_request(0)).unwrap();
+    // A bulk reply waits on the event lane; a priority Close is written before it.
+    outgoing_tx
+        .try_send(RelayEnvelope::DaemonResponse {
+            relay_request_id: "file-chunk".into(),
+            encrypted_response: Some(chariox_relay::protocol::EncryptedRelayPayload {
+                sender_public_key: "daemon".into(),
+                nonce: "nonce".into(),
+                ciphertext: "x".repeat(100 * 1024),
+            }),
+            error: None,
+        })
+        .unwrap();
+    assert!(outgoing_tx.queue_last_close(RelayEnvelope::Close {
+        reason: "daemon shutting down".into(),
+        kernel_reload: false,
+    }));
+    assert!(matches!(
+        outgoing_tx.try_send(metadata_request(1)),
+        Err(mpsc::error::TrySendError::Closed(_))
+    ));
+    assert!(!outgoing_tx.send(metadata_request(2)).await);
+    assert!(!outgoing_tx.send_after_queued_events(RelayEnvelope::Close {
+        reason: "relay configuration changed".into(),
+        kernel_reload: false,
+    }));
+    let writing = super::writer::run_relay_writer(
+        socket,
+        priority_rx,
+        event_rx,
+        pong_rx,
+        receipt_rx,
+        None,
+        false,
+        false,
+        false,
+        Arc::clone(&outgoing_tx.closing),
+        Arc::default(),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), writing)
+            .await
+            .is_ok(),
+        "the writer goes on after the last Close"
+    );
+    let kinds: Vec<_> = read
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|message| message["kind"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(kinds, ["client_metadata_request", "close"]);
 }
