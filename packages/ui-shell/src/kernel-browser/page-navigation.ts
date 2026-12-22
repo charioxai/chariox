@@ -13,7 +13,8 @@ import { HeldClickKeeper } from './held-click.js'
 export type NavigationDisplay = {
  readonly documentId?: string; readonly viewport?: BrowserViewport | null; readonly region?: {source_kind:string}
  next(): Promise<boolean | void>; input(input: KernelBrowserInput): Promise<unknown>
- close(options?: {preserveFrame?: boolean}): Promise<void>
+ readonly generation?: number
+ close(options?: {preserveFrame?: boolean;suspend?:boolean;skipRemote?:boolean}): Promise<void>
  /** P1 (protocol 720): the Tab's one page display. Parked between navigations; the kernel unparks it at the next commit. */
  readonly tabDisplay?: boolean; park?(parked: boolean): Promise<unknown>
  /** The presented picture is a blank page (Chrome's white before the document's first paint). */
@@ -81,6 +82,10 @@ export class BrowserNavigationTransition {
  private touched = false
  private showingHistory = false
  private historyPaintPending: string | undefined
+ private parkedSince = 0
+ private sameDocPaintedAt = 0
+ private handedOff = false
+ private parkRequest: Promise<unknown> | undefined
  private pendingHistoryUrl: string | undefined
  private pendingHistoryKeptDocument: string | undefined
  private pendingHistoryTimer: ReturnType<typeof setTimeout> | undefined
@@ -140,6 +145,7 @@ export class BrowserNavigationTransition {
   if (keptDocument && this.active && this.documentId === keptDocument) {
    if (!this.displayless) {
     if (this.running) {
+     this.parkRequest = undefined
      if (this.display?.tabDisplay && this.display.park) void this.display.park(false).catch(() => {})
      this.restart = true
     } else this.start()
@@ -184,6 +190,29 @@ export class BrowserNavigationTransition {
   if (expectedEpoch !== undefined && expectedEpoch !== this.commitEpoch) return false
   return this.rollbackPendingHistory()
  }
+ /** A size refusal leaves the same page on screen. Resume its parked Tab
+  * display while the mirror releases its resources, including the read already
+  * waiting for the first native frame. */
+ takeParked(){
+  const display=this.display
+  if(this.closed||this.active||this.running||this.warming||this.showingHistory||!display?.tabDisplay||!display.park)return
+  const next=this.pending??display.next()
+  const alreadyPainted=this.sameDocPaintedAt>0&&performance.now()-this.sameDocPaintedAt<500
+  this.sameDocPaintedAt=0
+  this.parkedSince=0
+  this.handedOff=true
+  this.parkRequest=undefined
+  this.pending=undefined
+  this.display=undefined
+  // The host unparks this Tab display on byte_budget/node_budget; this idempotent call covers
+  // older hosts without blocking reveal on the display_park RPC round trip.
+  void display.park(false).catch(()=>{})
+  const frame=alreadyPainted?Promise.resolve(true):next
+  // The page may close during mirror teardown, before the video loop awaits this read.
+  void frame.catch(()=>{})
+  void next.catch(()=>{})
+  return {display,frame,next:alreadyPainted?next:undefined}
+ }
  begin(packet: Mirror2Packet): void {
   const previewUrl=typeof packet.url==='string'&&packet.url.length>0&&packet.url.length<=8192?packet.url:undefined
   if(!this.closed&&!this.touched&&this.showingHistory&&this.pendingHistoryUrl&&previewUrl===this.pendingHistoryUrl){
@@ -209,7 +238,7 @@ export class BrowserNavigationTransition {
    if(this.closed||this.display){await display.close({preserveFrame:true}).catch(()=>{});return}
    if(!display.tabDisplay||!display.park){await display.close({preserveFrame:true}).catch(()=>{});return}
    this.display=display
-   if(!this.active||this.showingHistory){await display.park(true).catch(()=>{});if(!this.closed&&this.display===display&&(!this.active||this.showingHistory)&&!this.running&&!this.pending)this.watch(display)}
+   if(!this.active||this.showingHistory){await display.park(true).catch(()=>{});if(!this.closed&&this.display===display&&(!this.active||this.showingHistory)&&!this.running&&!this.pending){this.noteParked();this.watch(display)}}
   },()=>{/* cold attach will retry on actual navigation */}).finally(()=>{this.warming=undefined})
  }
  private markSuperseded(documentId: string | undefined): void {
@@ -248,6 +277,7 @@ export class BrowserNavigationTransition {
    return
   }
   this.options.diagnostic('navigation_preview','starting')
+  if(this.parkRequest){this.parkRequest=undefined;if(this.display?.tabDisplay&&this.display.park)void this.display.park(false).catch(()=>{})}
   if(this.running)this.restart=true
   else this.start()
  }
@@ -260,7 +290,7 @@ export class BrowserNavigationTransition {
    if(this.warming)await this.warming
    if(this.closed||!this.active)return
    if(this.showingHistory){
-    if(this.display?.tabDisplay&&this.display.park){await this.display.park(true).catch(()=>{});keep=!this.closed;if(keep&&!this.pending)this.watch(this.display)}
+    if(this.display?.tabDisplay&&this.display.park){await this.display.park(true).catch(()=>{});keep=!this.closed;if(keep&&!this.pending){this.noteParked();this.watch(this.display)}}
     return
    }
    const kept=this.display
@@ -268,11 +298,12 @@ export class BrowserNavigationTransition {
    this.rebound()
    // If a BFCache hit arrived while cold attach was in flight, park and watch instead of unparking video.
    if(this.closed||!this.active||this.showingHistory){
-    if(!this.closed&&this.display.tabDisplay&&this.display.park){await this.display.park(true).catch(()=>{});keep=!this.closed;if(keep&&!this.pending)this.watch(this.display)}
+    if(!this.closed&&this.display.tabDisplay&&this.display.park){await this.display.park(true).catch(()=>{});keep=!this.closed;if(keep&&!this.pending){this.noteParked();this.watch(this.display)}}
     return
    }
    // The kernel unparks at the commit; this covers a park that reached it after the commit (idempotent there).
-   if(kept?.tabDisplay)void kept.park?.(false).catch(()=>{})
+   this.parkRequest=undefined
+   if(kept?.tabDisplay&&!this.showing)void kept.park?.(false).catch(()=>{})
    let frame:Promise<boolean|void>|undefined
    while(!this.closed&&this.active){
     frame??=this.takePending()??this.display.next()
@@ -312,7 +343,7 @@ export class BrowserNavigationTransition {
     await this.consider()
    }
    // The Tab display outlives this navigation: parked, it sends nothing until the Tab's next commit.
-   if(!this.closed&&this.display.tabDisplay&&this.display.park){await this.display.park(true);keep=!this.closed;if(keep)this.watch(this.display,frame)}
+   if(!this.closed&&this.display.tabDisplay&&this.display.park){const parking=this.parkRequest??this.display.park(true);this.parkRequest=undefined;await parking;keep=!this.closed;if(keep){this.noteParked();this.watch(this.display,frame)}}
   }catch(error){
    // The failed source takes no more input: what comes during the retry backoff waits for the rebound one.
    const failed=this.display;this.display=undefined;await failed?.close({preserveFrame:true}).catch(()=>{})
@@ -330,6 +361,7 @@ export class BrowserNavigationTransition {
   }
   finally{if(!keep){const display=this.display;this.display=undefined;await display?.close({preserveFrame:true}).catch(()=>{})}}
  }
+ private noteParked():void{this.parkedSince=performance.now();this.sameDocPaintedAt=0}
  private takePending():Promise<boolean|void>|undefined{const frame=this.pending;this.pending=undefined;return frame}
  // P1 (protocol 720): the kernel unparks the Tab display at the Tab's next commit and pushes the new document's first
  // frame. That frame starts the preview, a credit round trip ahead of the mirror's navigation report.
@@ -341,7 +373,10 @@ export class BrowserNavigationTransition {
    const doc=display.documentId
    // false: no paint for a while (the display stays parked until the next commit); keep watching, a task later.
    if(changed===false){setTimeout(()=>{if(!this.closed&&this.display===display&&(!this.active||this.showingHistory)&&!this.running&&!this.pending)this.watch(display)});return}
-   if(!doc||this.superseded.has(doc)||(this.showingHistory&&(doc===this.documentId||this.pendingHistoryUrl!==undefined))||doc===this.presented?.documentId||doc===this.options.mirror()?.renderer.documentId){this.watch(display);return}
+   if(!doc||this.superseded.has(doc)||(this.showingHistory&&(doc===this.documentId||this.pendingHistoryUrl!==undefined))||doc===this.presented?.documentId||doc===this.options.mirror()?.renderer.documentId){
+    if(doc&&doc===this.options.mirror()?.renderer.documentId&&this.parkedSince>0&&performance.now()-this.parkedSince>120)this.sameDocPaintedAt=performance.now()
+    this.watch(display);return
+   }
    this.pending=Promise.resolve(changed) // the run shows this frame at once
    this.options.committed?.(doc);this.beginDocument(doc)
   },()=>{
@@ -398,7 +433,7 @@ export class BrowserNavigationTransition {
    const revision=this.revision
    if(await this.parkedBarrier())return this.block('parked_input')
    const mirror=this.options.mirror();if(!mirror||!await mirror.renderer.readyForHandover?.(!this.showing,!this.showingHistory)){
-    // Only a preview that received user input needs a kernel synchronize() drain; untouched navigations hand over directly from `latest`.
+    // Overlap an input drain with the renderer wait.
     if(this.touched&&mirror&&mirror.renderer.documentId===doc&&!this.inputs.size&&!this.parked&&this.revision===revision&&(this.early?.serial!==serial||this.early.revision!==revision)){
      const packet=mirror.synchronize();packet.catch(()=>{});this.early={serial,revision,packet}
     }
@@ -408,9 +443,11 @@ export class BrowserNavigationTransition {
    if(await this.parkedBarrier())return this.block('parked_input')
    if(this.pointerDown||browserCanvasInputState(this.options.canvas).composing)return this.block('typing')
    const early=this.early;this.early=undefined
-   // Nothing was typed or clicked on the preview: the packets applied so far are the mirror's state, and a drain would only wait behind the
-   // resource bytes still on the socket (seconds at a slow link) for changes that reach the live copy after the handover anyway.
-   const reuse=early?.serial===serial&&early.revision===this.revision,drained=reuse?await early.packet:!this.touched&&this.latest?this.latest:await mirror.synchronize()
+   // The viewport can paint before the next credit rejects an oversized subtree.
+   // Confirm recovery before hiding video when the snapshot is still partial; a complete
+   // snapshot already passed byte/node budgets, and ordinary untouched navigations skip this round trip.
+   const needsDrain=this.touched
+   const reuse=early?.serial===serial&&early.revision===this.revision,drained=reuse?await early.packet:!needsDrain&&this.latest?this.latest:await mirror.synchronize()
    // An early drain is older than packets applied during the wait (a live resize may have changed the viewport): show the newest.
    const latest=this.latest,fresh=reuse&&latest?.document_id===drained.document_id&&latest.sequence>drained.sequence?latest:drained
    judged=fresh
@@ -433,7 +470,10 @@ export class BrowserNavigationTransition {
    // A page without a focused element of its own still takes the keys, as Chrome's loaded page does: its document.
    if(chrome&&this.options.canvas.ownerDocument.activeElement!==mirror.renderer.frame)mirror.renderer.frame?.focus()
    this.documentId=undefined;this.latest=undefined;this.showing=false;this.showingHistory=false;this.historyPaintPending=undefined;this.clearPendingHistory();this.commitEpoch++;this.rebound()
-   if(this.display?.tabDisplay&&!this.running&&!this.pending&&!this.closed)this.watch(this.display)
+   if(this.display?.tabDisplay&&!this.closed){
+    if(this.display.park){const parking=this.display.park(true);parking.catch(()=>{});if(this.running)this.parkRequest=parking}
+    if(!this.running&&!this.pending)this.watch(this.display)
+   }
    this.options.container.style.opacity='';this.options.container.inert=false;this.options.canvas.hidden=true
    this.options.mirrorPaint(fresh)
    this.options.diagnostic('navigation_handover','painted')
@@ -462,13 +502,13 @@ export class BrowserNavigationTransition {
   })
  }
  async close():Promise<void>{
-  if(this.closed)return;this.closed=true;this.rebound();this.serial++;this.documentId=undefined;this.showingHistory=false;this.historyPaintPending=undefined;this.clearPendingHistory();clearTimeout(this.retryTimer);this.retryTimer=undefined
+  if(this.closed)return;this.closed=true;this.parkRequest=undefined;this.rebound();this.serial++;this.documentId=undefined;this.showingHistory=false;this.historyPaintPending=undefined;this.clearPendingHistory();clearTimeout(this.retryTimer);this.retryTimer=undefined
   if(this.nativeRetry){clearTimeout(this.nativeRetry.timer);this.nativeRetry.resolve();this.nativeRetry=undefined}
   this.cancelBlankHold()
   const doc=this.options.canvas.ownerDocument
   this.held.close()
   doc.removeEventListener('pointerdown',this.press,true);doc.removeEventListener('pointermove',this.move,true);doc.removeEventListener('pointerup',this.release,true);doc.removeEventListener('pointercancel',this.release,true);doc.defaultView?.removeEventListener('blur',this.release)
   await this.warming;await this.display?.close({preserveFrame:true}).catch(()=>{});await this.running
-  if(!this.showing){this.options.container.style.opacity='';this.options.container.inert=false}
+  if(!this.showing&&!this.handedOff){this.options.container.style.opacity='';this.options.container.inert=false}
  }
 }
