@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Prompt bar mute/unmute control (P1 Speak + P2 Conversation Barge-In): lazy-loaded so the initial bundle stays within budget.
 // Reuses the exact mobile mute button (`data-action="toggle-mute"`, exact SVG paths) from phone-prompt-sound.tsx.
-import { useEffect, useMemo, useRef, useState, type MutableRefObject } from "react"
+import { memo, useEffect, useMemo, useRef, useState, type MutableRefObject } from "react"
 import {
   type AgentRef,
   type ClientStorage,
@@ -68,7 +68,7 @@ export interface PromptSoundProps {
   readonly onBargeIn?: ((handoff: BargeInHandoff) => void) | undefined
 }
 
-export default function PromptSound({
+const PromptSound = memo(function PromptSound({
   navigator,
   storage,
   principal,
@@ -378,4 +378,6 @@ export default function PromptSound({
       />
     ) : null}
   </>
-}
+})
+
+export default PromptSound

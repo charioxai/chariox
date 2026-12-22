@@ -217,7 +217,7 @@ export interface PhoneKeyboardHostProps {
   readonly standalone?: boolean
 }
 
-export default function PhoneKeyboardHost({ enabled, initialLang, standalone = false }: PhoneKeyboardHostProps = {}) {
+const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang, standalone = false }: PhoneKeyboardHostProps = {}) {
   const rootRef = useRef<HTMLDivElement>(null)
   const gridRef = useRef<HTMLDivElement>(null)
   const cachedGridRectRef = useRef<KeyboardGridRect | null>(null)
@@ -1171,4 +1171,6 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
     </div>
   )
   return modalHost && modalHost.isConnected ? createPortal(keyboardEl, modalHost) : keyboardEl
-}
+})
+
+export default PhoneKeyboardHost

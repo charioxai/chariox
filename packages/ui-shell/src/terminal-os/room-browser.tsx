@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { claimFocus } from "./claim-focus.js"
 import { useActionFailureNotice } from "./data/data-context.js"
 import { reportUiError } from "./ui-error.js"
@@ -27,7 +27,7 @@ const logFailure = (message: string) => reportUiError("room-browser", message)
 type Browser = { readonly controller: KernelBrowserController }
 
 /** The Room's Browser view: the kernel's own browser, the one its agents use, filling the view. */
-export default function RoomBrowser(props: Parameters<typeof KernelRoomBrowser>[0] & {readonly context?:BoundRoomBrowserContext}) {
+const RoomBrowser = memo(function RoomBrowser(props: Parameters<typeof KernelRoomBrowser>[0] & {readonly context?:BoundRoomBrowserContext}) {
   const [selection,setSelection]=useState({request:props.selectedTab,card:true})
   const selectedInteractionId=props.selectedTab?.interactionId
   const latest=useMemo(()=>selectedInteractionId ? props.interactions?.find(item=>item.id===selectedInteractionId) : undefined,[props.interactions,selectedInteractionId])
@@ -41,9 +41,11 @@ export default function RoomBrowser(props: Parameters<typeof KernelRoomBrowser>[
     <div className="room-browser">{card ? props.context ? <RoomBoundBrowser key={JSON.stringify([bound.binding,bound.region.generation,bound.region.document_id])} host={props.host} kernelId={props.kernelId} binding={bound.binding} region={bound.region} focused={props.focused} context={props.context} /> : <LoadingMark /> : <KernelRoomBrowser {...props} selectedTab={null}/>}</div>
   </div>
   return <KernelRoomBrowser {...props} />
-}
+})
 
-function KernelRoomBrowser({ chooseRoom, selectedTab, interactions = [], host, navigator, kernelId, roomId, ownerScope, agents, focused, visible = true, suspendWhenHidden, showTab, onShown }: { readonly chooseRoom?: (() => void) | undefined; readonly selectedTab?: RoomBrowserPage | null; readonly interactions?: readonly RoomInteraction[]; readonly showTab?: ShowRequest | null; readonly onShown?: (nonce: number) => void; readonly host: RoomBrowserHost; readonly navigator?: Pick<Navigator, "watchKernelFeed"> | undefined; readonly kernelId: KernelId; readonly roomId: string | null; readonly ownerScope?: "person"; readonly name: string; readonly agents: readonly Pick<RoomAgent, "id" | "name" | "status">[]; readonly focused: boolean; readonly visible?: boolean; readonly suspendWhenHidden?: boolean }) {
+export default RoomBrowser
+
+const KernelRoomBrowser = memo(function KernelRoomBrowser({ chooseRoom, selectedTab, interactions = [], host, navigator, kernelId, roomId, ownerScope, agents, focused, visible = true, suspendWhenHidden, showTab, onShown }: { readonly chooseRoom?: (() => void) | undefined; readonly selectedTab?: RoomBrowserPage | null; readonly interactions?: readonly RoomInteraction[]; readonly showTab?: ShowRequest | null; readonly onShown?: (nonce: number) => void; readonly host: RoomBrowserHost; readonly navigator?: Pick<Navigator, "watchKernelFeed"> | undefined; readonly kernelId: KernelId; readonly roomId: string | null; readonly ownerScope?: "person"; readonly name: string; readonly agents: readonly Pick<RoomAgent, "id" | "name" | "status">[]; readonly focused: boolean; readonly visible?: boolean; readonly suspendWhenHidden?: boolean }) {
   const compact = useCompact()
   const screenLocked = useScreenLocked()
   const screenBlanked = useScreenBlanked()
@@ -219,4 +221,4 @@ function KernelRoomBrowser({ chooseRoom, selectedTab, interactions = [], host, n
     {/* Until the kernel's browser link is up the window shows the loading mark, never a blank body (docs/CLIENT_DATA_PLANE.md 11.4, W9). */}
     {browser ? <KernelBrowserModal chooseRoom={chooseRoom} embedded open suspendSurfaces={suspended} controller={browser.controller} agentLine={agentLine} onFailure={logFailure} onActionFailure={notifyActionFailure} /> : <LoadingMark />}
   </section>
-}
+})
