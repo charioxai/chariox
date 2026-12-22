@@ -619,8 +619,12 @@ function useMainArea(open: boolean): Area | null {
       const rect = main?.getBoundingClientRect(), box = rect && visibleArea(rect, { width: innerWidth, height: innerHeight })
       setArea(previous => !box ? null : previous && previous.left === box.left && previous.top === box.top && previous.width === box.width && previous.height === box.height ? previous : box)
     }
-    measure(); const timer = setInterval(measure, 500); addEventListener("resize", measure)
-    return () => { clearInterval(timer); removeEventListener("resize", measure); observer.disconnect() }
+    let timer: ReturnType<typeof setInterval> | undefined
+    const stop = () => { if (timer !== undefined) { clearInterval(timer); timer = undefined } }
+    const start = () => { if (timer === undefined && !document.hidden) timer = setInterval(measure, 500) }
+    const onVisibility = () => { if (document.hidden) stop(); else { measure(); start() } }
+    measure(); start(); addEventListener("resize", measure); document.addEventListener("visibilitychange", onVisibility)
+    return () => { stop(); removeEventListener("resize", measure); document.removeEventListener("visibilitychange", onVisibility); observer.disconnect() }
   }, [open])
   return area
 }

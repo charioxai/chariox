@@ -63,6 +63,12 @@ export function watchCardPopups(client: StateReader, tab: string, generation: nu
       shown(!found ? null : { tab_id: id, document_id: found.document_id ?? "", url: found.url ?? "" })
     } catch { /* the next read tries again; the page view reports its own failure */ }
   }
-  void read(); const timer = setInterval(() => void read(), 2000)
-  return () => { stopped = true; clearInterval(timer) }
+  let timer: ReturnType<typeof setInterval> | undefined
+  const stop = () => { if (timer !== undefined) { clearInterval(timer); timer = undefined } }
+  const start = () => { if (timer === undefined && (typeof document === "undefined" || !document.hidden)) timer = setInterval(() => void read(), 2000) }
+  const onVisibility = () => { if (typeof document !== "undefined" && document.hidden) stop(); else { void read(); start() } }
+  if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility)
+  if (typeof document === "undefined" || !document.hidden) void read()
+  start()
+  return () => { stopped = true; if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility); stop() }
 }

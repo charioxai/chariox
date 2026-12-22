@@ -113,7 +113,7 @@ export function useDockDrag(list: RefObject<HTMLUListElement | null>, dock: () =
       }
       stop.current = null
     }
-    view.addEventListener("pointermove", move, true); view.addEventListener("pointerup", end, true); view.addEventListener("pointercancel", cancel, true)
+    view.addEventListener("pointermove", move, { capture: true, passive: true }); view.addEventListener("pointerup", end, { capture: true, passive: true }); view.addEventListener("pointercancel", cancel, { capture: true, passive: true })
   }, [list, dock, drop])
   return { drag, begin }
 }

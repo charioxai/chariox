@@ -200,7 +200,7 @@ export function createMirrorScrollThumbs(parent: HTMLElement): MirrorScrollThumb
         else target.el.scrollTop = to
       }
       const end = () => { dragging = null; thumb.removeEventListener("pointermove", move); thumb.removeEventListener("pointerup", end); thumb.removeEventListener("pointercancel", end); show(axis) }
-      thumb.addEventListener("pointermove", move); thumb.addEventListener("pointerup", end); thumb.addEventListener("pointercancel", end)
+      thumb.addEventListener("pointermove", move, { passive: true }); thumb.addEventListener("pointerup", end, { passive: true }); thumb.addEventListener("pointercancel", end, { passive: true })
     })
     // Visible overlay thumbs sit in the host document above the mirror iframe with pointer-events: auto.
     // Forward wheel events landing on them into the mirrored document so hovering the bar never freezes scrolling.

@@ -281,8 +281,13 @@ export function BrowserPageSurface({view,anchor="center",current=true,covered=fa
     const closePage=track?.(runtime.current)
     const unregisterHistoryPreview=registerHistoryPreview?.(view.tab.tab_id,{epoch:()=>active?runtime.current?.historyEpoch?.():undefined,preview:(url,expectedEpoch)=>Boolean(active&&runtime.current?.previewHistoryUrl?.(url,expectedEpoch)),cancel:expectedEpoch=>Boolean(active&&runtime.current?.cancelHistoryPreview?.(expectedEpoch))})
     const follow=pageFollowWatchdog({shown:()=>runtime.current?.documentId,native:()=>latest.current.tab.document_id,rebind:()=>{if(active&&displayReady?.value!==false)setFollowEpoch(epoch=>epoch+1)},grace:grace.current})
-    const followTimer=setInterval(follow,2000)
-    return ()=>{active=false;setContextMenu(null);unregisterHistoryPreview?.();clearResizeAck();thumbs.dispose();reconcileSize.current=null;deactivateSize.current=null;refreshWatch.current=null;watch.close();resizer?.close();clearInterval(followTimer);releaseInput();releaseCanvasWheel();releaseGestures();releaseCursor();releaseWheel?.();releaseActivity?.();observer.disconnect();unregister();unregisterNotes();element.remove();screen.remove();void(closePage?.()??runtime.current?.close());runtime.current=null}
+    let followTimer:ReturnType<typeof setInterval>|undefined
+    const stopFollow=()=>{if(followTimer!==undefined){clearInterval(followTimer);followTimer=undefined}}
+    const startFollow=()=>{if(followTimer===undefined&&(typeof document==="undefined"||!document.hidden))followTimer=setInterval(follow,2000)}
+    const onFollowVisibility=()=>{if(typeof document!=="undefined"&&document.hidden)stopFollow();else{follow();startFollow()}}
+    if(typeof document!=="undefined")document.addEventListener("visibilitychange",onFollowVisibility)
+    startFollow()
+    return ()=>{active=false;setContextMenu(null);unregisterHistoryPreview?.();clearResizeAck();thumbs.dispose();reconcileSize.current=null;deactivateSize.current=null;refreshWatch.current=null;watch.close();resizer?.close();if(typeof document!=="undefined")document.removeEventListener("visibilitychange",onFollowVisibility);stopFollow();releaseInput();releaseCanvasWheel();releaseGestures();releaseCursor();releaseWheel?.();releaseActivity?.();observer.disconnect();unregister();unregisterNotes();element.remove();screen.remove();void(closePage?.()??runtime.current?.close());runtime.current=null}
   },[view.client,view.tab.tab_id,view.generation,view.attachmentRevision,view.deviceScaleFactor,fixedViewport?.width,fixedViewport?.height,displayReady,retention,resizeCache,followEpoch,registerHistoryPreview,onMode,onError,onPainted,onViewport,onNavigation])
   useLayoutEffect(()=>{if(!current||covered){setContextMenu(null);if(!current)deactivateSize.current?.()}},[current,covered])
   const wasInteractive=useRef(current&&!covered)

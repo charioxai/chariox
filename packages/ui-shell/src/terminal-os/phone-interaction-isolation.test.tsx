@@ -15451,3 +15451,21 @@ test("1394 Wave 189: input-modality, browser context/tools/wheel-guard, notes se
     assert.match(src, pattern, `${rel} listener must be passive`)
   }
 })
+
+test("1394 Wave 190: kernel-browser modal/page/card-popup intervals pause while hidden, and page-cursor, scroll-thumbs, and dock-drag listeners are passive", async () => {
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+  const root = path.join(process.cwd(), "packages/ui-shell/src")
+  const checks: readonly [string, RegExp][] = [
+    ["kernel-browser/modal.tsx", /document\.hidden[\s\S]*visibilitychange/],
+    ["kernel-browser/BrowserPageSurface.tsx", /document\.hidden[\s\S]*visibilitychange/],
+    ["kernel-browser/card-popup-follow.ts", /document\.hidden[\s\S]*visibilitychange/],
+    ["kernel-browser/page-cursor.ts", /canvas\.addEventListener\("pointermove", move, \{ passive: true \}\)[\s\S]*canvas\.addEventListener\("pointerleave", leave, \{ passive: true \}\)/],
+    ["kernel-browser/mirror-scroll-thumbs.ts", /thumb\.addEventListener\("pointermove", move, \{ passive: true \}\); thumb\.addEventListener\("pointerup", end, \{ passive: true \}\); thumb\.addEventListener\("pointercancel", end, \{ passive: true \}\)/],
+    ["terminal-os/use-dock-drag.ts", /view\.addEventListener\("pointermove", move, \{ capture: true, passive: true \}\); view\.addEventListener\("pointerup", end, \{ capture: true, passive: true \}\); view\.addEventListener\("pointercancel", cancel, \{ capture: true, passive: true \}\)/],
+  ]
+  for (const [rel, pattern] of checks) {
+    const src = fs.readFileSync(path.join(root, rel), "utf8")
+    assert.match(src, pattern, `${rel} Wave 190 guard must be present`)
+  }
+})
