@@ -35,13 +35,13 @@ export async function viewerDensityStill({host,tab,compositor,stream}){
   const width=stream.css_width,height=stream.css_height;
   if(![width,height].every(v=>Number.isSafeInteger(v)&&v>0))return none('size');
   const {connection,sessionId}=compositor?.connection?compositor:await host.browser.resolvePageTarget(tab.target_id);
-  // The visible viewport in page coordinates; an unzoomed one only. One that moved during the capture is `busy`:
+  // The visible viewport; an unzoomed one only. One that moved during the capture is `busy`:
   // the refiner drops this capture and asks again when the page is quiet.
   const origin=async()=>(await connection.send('Page.getLayoutMetrics',{},sessionId))?.cssVisualViewport;
   const before=await origin();
   if(!(before?.scale===1&&Number.isFinite(before.pageX)&&Number.isFinite(before.pageY)))return none('zoomed');
   // MP-11: the protected, masked capture. Any Vault-protected field keeps the page-density path and its masking.
-  const {protected_regions=[],...shot}=await host.screenshot(tab,{x:before.pageX,y:before.pageY,width,height,scale:viewer/page},true,'png',false,true);
+  const {protected_regions=[],...shot}=await host.screenshot(tab,{x:0,y:0,width,height,scale:viewer/page,origin:before},true,'png',false,true);
   const after=await origin();
   if(after?.scale!==1||after?.pageX!==before.pageX||after?.pageY!==before.pageY)throw Object.assign(Error('MP-08: viewport moved during the viewer-density still'),{busy:true});
   if(protected_regions.length)return none('protected');

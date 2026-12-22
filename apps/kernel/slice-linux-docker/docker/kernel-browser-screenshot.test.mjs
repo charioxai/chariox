@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {KernelBrowserHost} from './kernel-browser-host.mjs';
+import { viewerDensityStill } from './kernel-browser-viewer-still.mjs';
 function setup(warm=true,replaceDuringCapture=false){
  const calls=[],tab={tab_id:'tab',target_id:'target',document_id:'doc'};let frame;
  const connection={send:async method=>{calls.push(method);if(method==='Page.getFrameTree')return {frameTree:{frame:{loaderId:'doc'}}};if(method==='Page.captureScreenshot'){if(replaceDuringCapture)frame={...frame};return {data:'cG5n'};}assert.fail('unexpected CDP');}};
@@ -134,4 +135,31 @@ test('Row 1449: cropped viewport screenshots add cssVisualViewport pageX/pageY f
  assert.deepEqual(clip, { x: 5, y: 441, width: 300, height: 120, scale: 1 }, 'caller viewport clip is not mutated');
  assert.deepEqual(cdpCalls.map(c => c.method), ['Page.getLayoutMetrics', 'Page.captureScreenshot']);
  assert.deepEqual(cdpCalls[1].params.clip, { x: 130.5, y: 1641, width: 300, height: 120, scale: 1 });
+});
+
+// o#2692 made the scroll offset part of the capture, while the exact stills of scrolled pages still added it themselves: Chrome
+// was asked for the page twice as far down. This runs the still's own code through the real capture, down to the CDP clip.
+test('Row 1449: the viewer-density still of a scrolled page asks Chrome for the visible viewport, at the origin it checked', async () => {
+ const cdpCalls = [];
+ const connection = {
+  send: async (method, params) => {
+   cdpCalls.push({ method, params });
+   if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { pageX: 0, pageY: 1200, scale: 1 } };
+   if (method === 'Page.captureScreenshot') return { data: pngHeader(600, 240) };
+   if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'top', loaderId: 'doc' } } };
+   return {};
+  },
+ };
+ const frame = { connection, sessionId: 's', frame: { id: 'top', loaderId: 'doc' } };
+ const browser = { connection, currentPageFrame: () => frame, fillTargets: new Map(), inputCapture: { run: async (_c, _s, read) => read() } };
+ const host = {
+  browser, generation: 1, scales: new Map([['tab', 1]]), layouts: new Map([['tab', { width: 300, height: 120 }]]),
+  viewport: () => ({ device_scale_factor: 1 }), protection: { unknown: false, values: [], targets: [] },
+  compositors: new Map(), sampleLane: () => ({ run: (_kind, read) => read() }), timing: () => {},
+  screenshot(tab, clip) { return KernelBrowserHost.prototype.screenshot.call(host, tab, clip, false, 'png', false, false); },
+ };
+ await viewerDensityStill({ host, tab: { tab_id: 'tab', target_id: 'target', document_id: 'doc' }, compositor: { connection, sessionId: 's' }, stream: { device_scale_factor: 1, viewer_scale: 2, css_width: 300, css_height: 120 } });
+ const shot = cdpCalls.find(call => call.method === 'Page.captureScreenshot');
+ assert.deepEqual(shot.params.clip, { x: 0, y: 1200, width: 300, height: 120, scale: 2 });
+ assert.equal(cdpCalls.filter(call => call.method === 'Page.getLayoutMetrics').length, 2, 'only the checks around the capture read the scroll position');
 });

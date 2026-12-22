@@ -59,7 +59,7 @@ export class DisplayCapture {
     geometry = this.size();
     if (this.geometry && !this.sameGeometry(geometry)) this.invalidate();
     const verify = forceFull || (this.needsVerification && tab.input_epoch === this.inputEpoch);
-    const previewSource = verify && !motionClip ? null : await capture({ x:motionClip?.x??0,y:motionClip?.y??0,width:geometry.width,height:geometry.height,scale:factor });
+    const previewSource = verify && !motionClip ? null : await capture({ x:0,y:0,width:geometry.width,height:geometry.height,scale:factor,...(motionClip?.origin?{origin:motionClip.origin}:{}) });
     let at = timestamp();
     const preview = previewSource ? decodePng(previewSource.data_base64,this.scale) : this.preview;
     // A resized viewport need not divide by 8; Chrome rounds the thumbnail to whole pixels either way.

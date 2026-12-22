@@ -36,14 +36,18 @@ export async function capturePageScreenshot(host,tab,clip=null,protectedCapture=
             if (owner) owner.assertCurrent();
             let cdpClip = clip;
             if (clip) {
-              // CDP Page.captureScreenshot clip coordinates are document-relative CSS pixels, while callers pass
-              // viewport-relative boxes (matching captureProtectedPage/maskPixels).
-              const metrics = await connection.send("Page.getLayoutMetrics", {}, sessionId);
-              if (owner) owner.assertCurrent();
-              const vp = metrics?.cssVisualViewport ?? metrics?.visualViewport;
-              const ox = Number.isFinite(vp?.pageX) ? vp.pageX : 0;
-              const oy = Number.isFinite(vp?.pageY) ? vp.pageY : 0;
-              if (ox || oy) cdpClip = { ...clip, x: clip.x + ox, y: clip.y + oy };
+              // A clip is a viewport box (as in captureProtectedPage/maskPixels); CDP takes page coordinates. A caller that
+              // measured its box at a known scroll position passes that `origin`, so a scroll since then moves neither.
+              const { origin: measured, ...box } = clip;
+              let origin = measured;
+              if (!origin) {
+                const metrics = await connection.send("Page.getLayoutMetrics", {}, sessionId);
+                if (owner) owner.assertCurrent();
+                origin = metrics?.cssVisualViewport ?? metrics?.visualViewport;
+              }
+              const ox = Number.isFinite(origin?.pageX) ? origin.pageX : 0;
+              const oy = Number.isFinite(origin?.pageY) ? origin.pageY : 0;
+              cdpClip = { ...box, x: box.x + ox, y: box.y + oy };
             }
             const shoot=()=>connection.send("Page.captureScreenshot", { format, ...(format === "jpeg" ? {quality:95} : {}), captureBeyondViewport: false, optimizeForSpeed, ...(cdpClip ? { clip: cdpClip } : {}) }, sessionId);
             const first=await shoot();
