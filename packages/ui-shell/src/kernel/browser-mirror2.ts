@@ -2779,8 +2779,7 @@ export class BrowserMirror2Renderer {
         const text = this.substitute(source), slot = matched[i]
         if (slot) {
           if (text !== slot.rendered) {
-            const patched = /@font-face\b/i.test(source) && patchMirror2FontSheet(slot.sheet, text, view)
-            if (!patched) slot.sheet.replaceSync(text)
+            if (!patchMirror2FontSheet(slot.sheet, text, view, source !== slot.raw)) slot.sheet.replaceSync(text)
           }
           return { raw: source, rendered: text, sheet: slot.sheet }
         }

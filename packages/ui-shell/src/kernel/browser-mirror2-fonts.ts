@@ -22,9 +22,12 @@ export function mirror2AbsentFont(): Blob {
 // or `-webkit-mask-position-x: ;`). Writing that lossy cssText back through CSSOM drops the
 // shorthand declaration, and identical lossy cssText hides URL updates inside it.
 const LOSSY_CSSOM = /(?:^|[;{])\s*(?!--)[a-z-][a-z0-9-]*:\s*;/i
+const FONT_FACE = /@font-face\b/i
+const MAX_PATCH_RULES = 8000
+const MAX_ANCHOR_PAIRS = 4096
 type MutableRule = CSSRule & {
   style?: CSSStyleDeclaration; selectorText?: string; keyText?: string; media?: MediaList; conditionText?: string
-  containerName?: string; containerQuery?: string; name?: string; start?: string | null; end?: string | null
+  containerName?: string; containerQuery?: string; name?: string; nameList?: readonly string[]; start?: string | null; end?: string | null
 }
 type RuleContainer = { cssRules: CSSRuleList; deleteRule?: (index: number) => void; insertRule?: (rule: string, index?: number) => number }
 type EditableContainer = Required<RuleContainer>
@@ -50,11 +53,83 @@ function syncRules(container: RuleContainer, next: CSSRuleList): boolean {
   }
   return true
 }
-export function patchMirror2FontSheet(sheet: CSSStyleSheet, text: string, view: Window & typeof globalThis): boolean {
+/** Rules that keep their place while others come and go around them; two with the same key can stand for each other. */
+function anchorKey(rule: MutableRule): string | null {
+  if (rule.type === 5 /* @font-face */) return `font:${rule.cssText}`
+  // @layer statements and blocks stay in place: a new one makes Chromium rebuild its cascade layers, which drops every
+  // CSS-connected FontFace of the sheet.
+  if (rule.nameList) return `layers:${rule.cssText}`
+  if (isEditable(rule) && (rule.constructor.name === 'CSSLayerBlockRule' || FONT_FACE.test(rule.cssText))) return `group:${ruleHeader(rule)}`
+  return null
+}
+/** Whether editing `before` into `after` keeps at least one loaded @font-face. */
+function keepsFont(before: MutableRule, after: MutableRule): boolean {
+  if (before.cssText === after.cssText) return FONT_FACE.test(before.cssText)
+  if (!isEditable(before) || !isContainer(after) || !FONT_FACE.test(before.cssText) || !FONT_FACE.test(after.cssText)) return false
+  const inner = [...before.cssRules] as MutableRule[], next = [...after.cssRules] as MutableRule[]
+  return matchAnchors(inner, next).some(([i, j]) => keepsFont(inner[i]!, next[j]!))
+}
+/** The longest run of anchors both lists hold in the same order, as index pairs; the first match of each when there are too many. */
+function matchAnchors(before: readonly MutableRule[], after: readonly MutableRule[]): Array<[number, number]> {
+  const anchorsOf = (rules: readonly MutableRule[]) => rules.flatMap((rule, index) => { const key = anchorKey(rule); return key ? [{ index, key, rule }] : [] })
+  const old = anchorsOf(before), next = anchorsOf(after), pairs: Array<[number, number]> = []
+  const same = (a: typeof old[number], b: typeof next[number]): boolean =>
+    a.key === b.key && (!a.key.startsWith('group:') || a.rule.constructor.name === 'CSSLayerBlockRule' || keepsFont(a.rule, b.rule))
+  if (old.length * next.length > MAX_ANCHOR_PAIRS) {
+    let from = 0
+    for (const a of old) {
+      const hit = next.findIndex((b, j) => j >= from && same(a, b))
+      if (hit >= 0) { pairs.push([a.index, next[hit]!.index]); from = hit + 1 }
+    }
+    return pairs
+  }
+  const width = next.length + 1, longest = new Uint16Array((old.length + 1) * width)
+  for (let i = old.length - 1; i >= 0; i--) for (let j = next.length - 1; j >= 0; j--) {
+    longest[i * width + j] = same(old[i]!, next[j]!) ? longest[(i + 1) * width + j + 1]! + 1 : Math.max(longest[(i + 1) * width + j]!, longest[i * width + j + 1]!)
+  }
+  for (let i = 0, j = 0; i < old.length && j < next.length;) {
+    if (same(old[i]!, next[j]!)) pairs.push([old[i++]!.index, next[j++]!.index])
+    else if (longest[(i + 1) * width + j]! >= longest[i * width + j + 1]!) i++
+    else j++
+  }
+  return pairs
+}
+/** Edits `container` into `next` around the anchors both hold, so rules may be added and removed without reloading a font. */
+function syncAroundAnchors(container: EditableContainer, next: readonly MutableRule[]): boolean {
+  const old = [...container.cssRules] as MutableRule[]
+  const bounds: Array<[number, number]> = [[-1, -1], ...matchAnchors(old, next), [old.length, next.length]]
+  // From the end, so the indexes before the gap being edited stay valid.
+  for (let g = bounds.length - 1; g >= 1; g--) {
+    const [oldAnchor, nextAnchor] = bounds[g]!, oldStart = bounds[g - 1]![0] + 1, nextStart = bounds[g - 1]![1] + 1
+    const before = old[oldAnchor], after = next[nextAnchor]
+    if (before && after && before.cssText !== after.cssText && !(isEditable(before) && isContainer(after) && syncAroundAnchors(before, [...after.cssRules] as MutableRule[]))) return false
+    const oldCount = oldAnchor - oldStart, nextCount = nextAnchor - nextStart
+    for (let k = oldCount - 1; k >= nextCount; k--) container.deleteRule(oldStart + k)
+    for (let k = 0; k < nextCount; k++) {
+      const rule = next[nextStart + k]!, current = k < oldCount ? old[oldStart + k]! : null
+      if (current?.cssText === rule.cssText) continue
+      if (current?.style && rule.style && !isContainer(current) && !isContainer(rule) && ruleHeader(current) === ruleHeader(rule)) { current.style.cssText = rule.style.cssText; continue }
+      if (current) container.deleteRule(oldStart + k)
+      container.insertRule(rule.cssText, oldStart + k)
+    }
+  }
+  return container.cssRules.length === next.length
+}
+/**
+ * Edits a sheet with font faces into `text` and keeps the loaded faces; false when it has to be written whole. `sourceChanged`: the
+ * page's own rules changed (a pruned sheet got its missing rules), not only the resource URLs in them.
+ */
+export function patchMirror2FontSheet(sheet: CSSStyleSheet, text: string, view: Window & typeof globalThis, sourceChanged: boolean): boolean {
+  // replaceSync() drops @import, and @namespace cannot be inserted once other rules exist.
+  if (!FONT_FACE.test(text) || /@(?:import|namespace)\b/i.test(text)) return false
   try {
+    const old = [...sheet.cssRules] as MutableRule[]
+    if (old.some(rule => rule.type === 3 /* @import */ || rule.type === 10 /* @namespace */)) return false
     const parsed = new view.CSSStyleSheet(); parsed.replaceSync(text)
-    if ([...parsed.cssRules].some(rule => LOSSY_CSSOM.test(rule.cssText))) return false
-    return syncRules(sheet, parsed.cssRules)
+    const next = [...parsed.cssRules] as MutableRule[]
+    if (next.length > MAX_PATCH_RULES || next.some(rule => LOSSY_CSSOM.test(rule.cssText))) return false
+    if (!sourceChanged && old.length === next.length) return syncRules(sheet, parsed.cssRules)
+    return matchAnchors(old, next).some(([i, j]) => keepsFont(old[i]!, next[j]!)) && syncAroundAnchors(sheet, next)
   } catch { return false }
 }
 export class Mirror2FontStyle {
@@ -67,9 +142,9 @@ export class Mirror2FontStyle {
   private current(): CSSStyleSheet | null { return (this.node as HTMLStyleElement).sheet ?? null }
   paint(resolve: (text: string) => string): void {
     const text = resolve(this.raw), sheet = this.current()
-    if (!this.dirty && text === this.rendered && sheet === this.sheet) return
+    if (text === this.rendered && sheet === this.sheet && (!this.dirty || sheet)) { this.dirty = false; return }
     const view = this.node.ownerDocument.defaultView as (Window & typeof globalThis) | null
-    const edited = !this.dirty && Boolean(sheet && sheet === this.sheet && /@font-face\b/i.test(this.raw) && view?.CSSStyleSheet && patchMirror2FontSheet(sheet, text, view))
+    const edited = Boolean(sheet && sheet === this.sheet && view?.CSSStyleSheet && patchMirror2FontSheet(sheet, text, view, this.dirty))
     if (!edited) this.node.textContent = text
     this.rendered = text; this.sheet = this.current(); this.dirty = false
   }
