@@ -106,3 +106,46 @@ test("Row 1449: PaymentActions retries load after error, rejects invalid tab URL
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("paymentInputTarget pierces Shadow DOM, slotted buttons, and same-origin iframes and rejects non-finite click coordinates", async () => {
+  const released = [];
+  let lastEval = "";
+  let lastFn = "";
+  const connection = {
+    send: async (method, params) => {
+      if (method === "Runtime.evaluate") {
+        lastEval = params.expression;
+        return { result: { objectId: "obj-1" } };
+      }
+      if (method === "Runtime.callFunctionOn") {
+        lastFn = params.functionDeclaration;
+        return { result: { value: { payment: true, origin: "https://shop.test" } } };
+      }
+      if (method === "Runtime.releaseObject") {
+        released.push(params.objectId);
+        return {};
+      }
+      throw new Error(`unexpected CDP method ${method}`);
+    },
+  };
+  const browser = { resolvePageTarget: async () => ({ connection, sessionId: "s1" }) };
+  const tab = { target_id: "t1", document_id: "doc-1" };
+
+  await assert.rejects(
+    () => paymentInputTarget(browser, tab, { kind: "click", x: Number.NaN, y: 10 }),
+    (err) => err?.reason === "payment_target_unavailable",
+  );
+
+  const clickRes = await paymentInputTarget(browser, tab, { kind: "click", x: 120, y: 80 });
+  assert.deepEqual(clickRes, { payment: true, origin: "https://shop.test", document_id: "doc-1" });
+  assert.match(lastEval, /shadowRoot/);
+  assert.match(lastEval, /contentDocument/);
+  assert.match(lastFn, /assignedSlot/);
+  assert.match(lastFn, /collectControls/);
+  assert.deepEqual(released, ["obj-1"]);
+
+  const keyRes = await paymentInputTarget(browser, tab, { kind: "key", key: "Enter" });
+  assert.equal(keyRes.payment, true);
+  assert.match(lastEval, /shadowRoot\.activeElement/);
+  assert.match(lastEval, /contentDocument/);
+});
