@@ -7473,7 +7473,7 @@ reports `connected_cli_count`. Attachments are created with `AttachToSession` or
 `AttachSessionView`, and the creating client receives its own attachment ID.
 
 `GetSessionState` and the state inside `AttachSessionView` answer `viewer_owns_room`
-(local 1051): whether the caller owns this Room, as the kernel decides it. An invited
+(local 1044): whether the caller owns this Room, as the kernel decides it. An invited
 guest gets `false`. A client offers the Room's Browser, Terminal, Files and Extensions
 only when it is `true`, never from comparing user ids, because a client without a Cloud
 sign-in knows no user id. An absent field means `false`. The kernel checks every request
