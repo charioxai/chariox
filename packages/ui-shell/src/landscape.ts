@@ -27,6 +27,10 @@ async function selectedCrop(path: string, signal: AbortSignal): Promise<string> 
   return URL.createObjectURL(blob)
 }
 
+/** The wallpaper on screen. A region capture embeds its pixels, and refuses every other image background. */
+let shown: string | undefined
+export const shownLandscape = () => shown
+
 export function mountLandscape(host: HTMLElement) {
   const view = host.ownerDocument.defaultView
   if (!view?.matchMedia || !view.Image.prototype.decode) return () => {}
@@ -37,6 +41,7 @@ export function mountLandscape(host: HTMLElement) {
   function clear() {
     pending?.abort()
     host.style.removeProperty("--landscape")
+    shown = undefined
     if (current) URL.revokeObjectURL(current)
     current = undefined
   }
@@ -56,6 +61,7 @@ export function mountLandscape(host: HTMLElement) {
         await image.decode()
         signal.throwIfAborted()
         host.style.setProperty("--landscape", 'url("' + url + '")')
+        shown = image.src
         if (current) URL.revokeObjectURL(current)
         current = url
       } catch (error) {

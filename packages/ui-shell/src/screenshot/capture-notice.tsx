@@ -2,11 +2,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {createRoot, type Root} from "react-dom/client"
 import {excludeCaptureNode} from './capture-exclusions.js'
+function Notice({message,tone,bottom,hide}:{message:string;tone:'error'|'warning';bottom:string|undefined;hide:()=>void}) {
+  return <div className="ds-toast-region" style={{bottom}} onKeyDown={(event) => event.stopPropagation()}>
+    <div aria-label={tone==='error'?'Errors':'Capture notice'} aria-live={tone==='error'?'assertive':'polite'} aria-atomic="true">
+      <div className="ds-toast" data-tone={tone}>
+        <span className="ds-toast-message">{message}</span>
+        <button type="button" className="ds-toast-close" aria-label="Dismiss" onClick={hide}>×</button>
+      </div>
+    </div>
+  </div>
+}
 // The host dialog owns the notice so it remains above an isolated App frame.
 // It renders its own message: going through the global toast store would show the same failure twice.
 export function captureNotice() {
-  let element: HTMLDivElement|null=null,root: Root|null=null,timer: ReturnType<typeof setTimeout>|undefined
-  const hide=()=>{clearTimeout(timer);root?.render(null)}
+  let element: HTMLDivElement|null=null,root: Root|null=null,timer: ReturnType<typeof setTimeout>|undefined,follow: ResizeObserver|undefined
+  const hide=()=>{clearTimeout(timer);follow?.disconnect();root?.render(null)}
   return {
     show(parent: HTMLElement,notice: { readonly origin: "user-action"; readonly message: string },tone:'error'|'warning'='error') {
       if(!element) {
@@ -15,18 +25,17 @@ export function captureNotice() {
         root=createRoot(element)
       }
       parent.append(element)
-      root!.render(
-        <div className="ds-toast-region" onKeyDown={(event) => event.stopPropagation()}>
-          <div aria-label={tone==='error'?'Errors':'Capture notice'} aria-live={tone==='error'?'assertive':'polite'} aria-atomic="true">
-            <div className="ds-toast" data-tone={tone}>
-              <span className="ds-toast-message">{notice.message}</span>
-              <button type="button" className="ds-toast-close" aria-label="Dismiss" onClick={hide}>×</button>
-            </div>
-          </div>
-        </div>,
-      )
+      const bar=document.querySelector(".prompt-bar")
+      // It sits above the prompt bar, whose speaker, microphone and send buttons share this corner.
+      const render=()=>{
+        const box=bar?.getBoundingClientRect()
+        root!.render(<Notice message={notice.message} tone={tone} bottom={box?.height ? `calc(${innerHeight-box.top}px + var(--density-gap))` : undefined} hide={hide} />)
+      }
+      follow?.disconnect()
+      if(bar) {follow=new ResizeObserver(render);follow.observe(bar)}
+      render()
       clearTimeout(timer);timer=setTimeout(hide,8000)
     },
-    dispose() {clearTimeout(timer);root?.unmount();element?.remove()},
+    dispose() {clearTimeout(timer);follow?.disconnect();root?.unmount();element?.remove()},
   }
 }

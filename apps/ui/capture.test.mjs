@@ -1,0 +1,129 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import assert from "node:assert/strict"
+import { existsSync } from "node:fs"
+import { join } from "node:path"
+import test from "node:test"
+import { build } from "esbuild"
+import { chromium } from "playwright-core"
+
+const executablePath = [process.env.CHROME_PATH, "/usr/bin/google-chrome", "/usr/bin/chromium", chromium.executablePath()].find(path => path && existsSync(path))
+const origin = "http://127.0.0.1:4173"
+
+async function openPage(t, serve) {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) { t.skip("No local browser installed"); return null }
+  assert.ok(executablePath)
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 1280, height: 760 } })
+  await page.route("**/*", route => serve(route, new URL(route.request().url())))
+  return page
+}
+
+async function openTerminal(t) {
+  const page = await openPage(t, (route, url) => {
+    const path = join(import.meta.dirname, "dist", url.pathname === "/terminal" ? "index.html" : url.pathname)
+    return url.origin === origin && existsSync(path) ? route.fulfill({ path }) : route.abort()
+  })
+  if (!page) return null
+  // The saved picture is the last canvas the capture encodes.
+  await page.addInitScript(() => {
+    const encode = HTMLCanvasElement.prototype.toBlob
+    HTMLCanvasElement.prototype.toBlob = function (done, ...rest) { encode.call(this, blob => { globalThis.savedPicture = new Blob([blob]); done(blob) }, ...rest) }
+  })
+  await page.goto(origin + "/terminal")
+  await page.locator('[data-terminal-boot="ready"]').waitFor({ state: "attached", timeout: 15_000 })
+  await page.waitForFunction(() => getComputedStyle(document.querySelector(".shell")).backgroundImage.includes("url("))
+  return page
+}
+
+async function capture(page, { x, y, width, height }) {
+  await page.keyboard.press("Control+Shift+S")
+  await page.locator(".screenshot-capture-overlay").waitFor()
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x + width, y + height, { steps: 3 })
+  await page.mouse.up()
+  await page.waitForFunction(() => document.querySelector(".ds-toast-message") || globalThis.savedPicture && document.querySelector("[data-prompt-attachments] img"), null, { timeout: 40_000 })
+  return await page.locator(".ds-toast-message").allInnerTexts()
+}
+
+/** The share of pixels, in percent, that differ visibly between a page's picture and the same area of the screen. */
+async function difference(page, screen, area) {
+  return await page.evaluate(async ({ screen, area }) => {
+    const read = async (blob, x, y) => {
+      const image = await createImageBitmap(blob), canvas = new OffscreenCanvas(area.width, area.height), context = canvas.getContext("2d")
+      context.drawImage(image, -x, -y)
+      return context.getImageData(0, 0, area.width, area.height).data
+    }
+    const bytes = Uint8Array.from(atob(screen), char => char.charCodeAt(0))
+    const saved = await read(globalThis.savedPicture, 0, 0), shown = await read(new Blob([bytes]), area.x, area.y)
+    let differing = 0
+    for (let i = 0; i < saved.length; i += 4) if (Math.max(Math.abs(saved[i] - shown[i]), Math.abs(saved[i + 1] - shown[i + 1]), Math.abs(saved[i + 2] - shown[i + 2])) > 24) differing++
+    return 100 * differing / (area.width * area.height)
+  }, { screen: screen.toString("base64"), area })
+}
+
+test("a region over the desktop saves the picture on screen", async t => {
+  const page = await openTerminal(t)
+  if (!page) return
+  const area = { x: 4, y: 4, width: 1270, height: 600 }
+  const screen = await page.screenshot({ caret: "initial" })
+  assert.deepEqual(await capture(page, area), [])
+  // Text keeps its shape but may shift by part of a pixel, so its edges differ.
+  const differing = await difference(page, screen, area)
+  assert.ok(differing < 2, `${differing.toFixed(2)}% of the saved picture differs from the screen`)
+})
+
+test("a failed capture says so above the prompt bar", async t => {
+  const page = await openTerminal(t)
+  if (!page) return
+  await page.evaluate(() => document.querySelector(".shell").append(document.createElement("meter")))
+  assert.deepEqual(await capture(page, { x: 100, y: 100, width: 400, height: 300 }), ["Couldn't capture this area exactly — try scrolling it into view"])
+  const { notice, bar, background } = await page.evaluate(() => {
+    const toast = document.querySelector(".ds-toast")
+    return { notice: toast.getBoundingClientRect().toJSON(), bar: document.querySelector(".prompt-bar").getBoundingClientRect().toJSON(), background: getComputedStyle(toast).backgroundColor }
+  })
+  assert.ok(notice.top > 0 && notice.bottom <= bar.top, JSON.stringify({ notice, bar }))
+  assert.doesNotMatch(background, /\/ 0?\.|rgba\(/, "the notice text needs a solid background")
+})
+
+test("a page's own pixels keep what is painted over them", async t => {
+  const page = await openPage(t, route => route.fulfill({ contentType: "text/html", body: `<!doctype html><body style="margin:0;background:#fff">
+    <div id="bar" style="position:relative;z-index:2;height:40px;background:#fed;box-shadow:0 12px 26px rgba(0,0,0,.5)"></div>
+    <div id="surface" style="position:relative;z-index:1;isolation:isolate;width:600px;height:400px;background:rgb(255, 255, 255)"></div>
+    <div id="menu" style="position:absolute;z-index:3;left:200px;top:150px;width:200px;height:100px;background:rgba(255,255,255,.3);backdrop-filter:blur(12px)"></div>` }))
+  if (!page) return
+  const bundle = await build({
+    stdin: { contents: 'export * from "@chariox/ui-shell/screenshot/capture"; export * from "@chariox/ui-shell/screenshot/registry"', resolveDir: import.meta.dirname },
+    bundle: true, write: false, format: "iife", globalName: "shell", platform: "browser", target: "es2022", define: { "import.meta.url": JSON.stringify(origin + "/client.js") },
+  })
+  await page.goto(origin)
+  await page.addScriptTag({ content: bundle.outputFiles[0].text })
+  const area = { x: 10, y: 10, width: 580, height: 420 }
+  const notes = await page.evaluate(async area => {
+    const element = document.getElementById("surface"), source = { kind: "kernel_browser", tab_id: "tab", generation: 1 }
+    // The machine answers with the page's pixels: a sharp two-colour pattern.
+    const pattern = (x, y, width, height) => {
+      const canvas = new OffscreenCanvas(width, height), context = canvas.getContext("2d")
+      for (let column = 0; column < 30; column++) { context.fillStyle = column % 2 ? "#e33" : "#33e"; context.fillRect(column * 20 - x, -y, 20, 400) }
+      return canvas
+    }
+    const client = { localDaemonProtocolVersion: 9999, send: async ({ CaptureVisibleRegion: { capture_id, surface, region } }) => {
+      const bytes = new Uint8Array(await (await pattern(region.x, region.y, region.width, region.height).convertToBlob()).arrayBuffer())
+      const sha256 = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))].map(byte => byte.toString(16).padStart(2, "0")).join("")
+      return { VisibleRegionCaptured: { capture: { capture_id, surface, sha256, data_base64: btoa(String.fromCharCode(...bytes)), media_type: "image/png", captured_at_ms: 1, width: region.width, height: region.height } } }
+    } }
+    shell.registerScreenshotSurface(element, () => ({ client, source, bounds: element.getBoundingClientRect(), frameWidth: 600, frameHeight: 400 }))
+    const { file, provenance } = await shell.captureTerminalRegion(area, { client, attachmentId: null, check() {} })
+    globalThis.savedPicture = file
+    element.replaceChildren(Object.assign(document.createElement("canvas"), { width: 600, height: 400 }))
+    element.firstChild.style.display = "block"
+    element.firstChild.getContext("2d").drawImage(pattern(0, 0, 600, 400), 0, 0)
+    return provenance.sources.map(source => source.kind ?? source.surface.kind)
+  }, area)
+  assert.deepEqual(notes, ["web_native", "kernel_browser"])
+  // The screen and a picture blur the outermost pixels of a backdrop differently.
+  const differing = await difference(page, await page.screenshot(), area)
+  assert.ok(differing < 1.5, `${differing.toFixed(2)}% of the saved picture differs from the screen`)
+})

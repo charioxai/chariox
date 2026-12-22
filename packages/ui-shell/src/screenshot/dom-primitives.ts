@@ -94,6 +94,13 @@ export const domPrimitives = typeof window === "undefined" ? null : freezeRecord
   highlightCount: (()=>{const registry=typeof CSS==='undefined'?undefined:CSS.highlights;if(!registry)return ()=>0;const read=accessor(Object.getPrototypeOf(registry),'size');return ()=>read(registry)})(),
   rules: accessor(CSSStyleSheet.prototype,'cssRules'), ruleCount: accessor(CSSRuleList.prototype,'length'), ruleAt: method(CSSRuleList.prototype.item),
   containerRule: (()=>{const read=accessor(CSSContainerRule.prototype,'containerName');return (rule:CSSRule)=>{try{read(rule);return true}catch{return false}}})(),
+  // @property registers a variable and @starting-style names where a transition begins. Neither paints: the clone copies the resolved values.
+  inertRule: (()=>{
+    const reads:((rule:CSSRule)=>unknown)[]=[]
+    if(typeof CSSPropertyRule==='function')reads.push(accessor(CSSPropertyRule.prototype,'syntax'))
+    if(typeof CSSStartingStyleRule==='function')reads.push(accessor(CSSStartingStyleRule.prototype,'cssRules'))
+    return (rule:CSSRule)=>{for(let i=0;i<reads.length;i++)try{reads[i]!(rule);return true}catch{ /* not this kind of rule */ }return false}
+  })(),
   ruleType: accessor(CSSRule.prototype,'type'), selector: accessor(CSSStyleRule.prototype,'selectorText'),
   groupRules: accessor(CSSGroupingRule.prototype,'cssRules'), importSheet: accessor(CSSImportRule.prototype,'styleSheet'),
   computed: window.getComputedStyle.bind(window), property: method(CSSStyleDeclaration.prototype.getPropertyValue),
