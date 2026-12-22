@@ -153,7 +153,6 @@ const ENROLLMENT_AUTHORITY_POLICY = ['enrollment authority policy', /provider_re
 const VERBATIM_FSF_LICENCE_SHA256 = new Map([
   ['LICENSE', 'd8a6cc31abc16b6748c7a21f21611f5a1ec33f67d22ca23d7da1c19b95496bee'],
   ['LICENSES/AGPL-3.0-only.txt', 'd8a6cc31abc16b6748c7a21f21611f5a1ec33f67d22ca23d7da1c19b95496bee'],
-  ['LICENSES/GPL-2.0-only.txt', 'edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6'],
   ['LICENSES/GPL-3.0-or-later.txt', '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986'],
 ])
 export function vocabularyFindings(path, text) {
