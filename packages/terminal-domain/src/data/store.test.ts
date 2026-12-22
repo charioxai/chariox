@@ -5,6 +5,7 @@ import test from "node:test"
 
 import type { KernelId } from "../platform/kernel-link.js"
 import type { ExternalChange, StoredRecord } from "../platform/resource-persistence.js"
+import { personInboxResource } from "../notification-center/person-inbox.js"
 import { mergeById } from "./merge.js"
 import { defineResource, noParams } from "./resource.js"
 import { kernelsResource, roomListResource, roomViewLimit, roomViewResource } from "./resources.js"
@@ -363,4 +364,55 @@ test("Row 670 store.holders overlays active predictions without persisting them 
   store.predict(multi, k("k1"), undefined, undefined)
   assert.deepEqual(store.holders(multi).map(holder => [holder.kernel, holder.data]), [["k1", "confirmed"]], "clearing prediction restores confirmed value")
   store.close()
+})
+
+// Row 1225: two tabs of one person watch the same machine's Inbox. The second tab's answer was written to the shared store, and the first tab
+// took that copy in place of the one its own feed had confirmed: no longer "confirmed here", while its feed (holding the same revision) had
+// nothing more to say. Its Notification center waited for the machine forever.
+test("row 1225 a sibling tab's copy of a record does not take away what this tab confirmed itself", async () => {
+  const time = manualTime()
+  const disk = memoryPersistence()
+  const tabs = new Set<(change: ExternalChange) => void>()
+  const one = memoryPersistence(disk.shared, tabs), two = memoryPersistence(disk.shared, tabs)
+  const first = createDataStore({ principal: "p1", persistence: one.persistence, ...time })
+  const second = createDataStore({ principal: "p1", persistence: two.persistence, ...time })
+  const inbox = { cards: [], mutes: [], appRules: [] }
+  first.put(personInboxResource, k("a"), undefined, inbox, { revision: "r1" })
+  time.advance(persistBatchMs); await flushPromises()
+  const shown = second.view(personInboxResource, k("a"), undefined)
+  assert.ok(shown.state === "data" && !shown.fresh, "the second tab shows the first tab's copy at once, not confirmed there yet")
+  // The second tab's own feed answers; its copy is written to the shared store and the first tab hears of it.
+  time.advance(1_000)
+  second.put(personInboxResource, k("a"), undefined, inbox, { revision: "r1" })
+  time.advance(persistBatchMs); await flushPromises()
+  for (const [label, store] of [["first", first], ["second", second]] as const) {
+    const view = store.view(personInboxResource, k("a"), undefined)
+    assert.ok(view.state === "data" && view.fresh, `the ${label} tab still has the machine's Inbox confirmed`)
+  }
+  assert.equal(first.revision(personInboxResource, k("a"), undefined), "r1", "the first tab keeps the revision its feed confirmed")
+  first.close(); second.close()
+})
+
+test("row 1225 a sibling's newer copy is shown and stays confirmed here; its older copy does not replace a newer one", async () => {
+  const time = manualTime()
+  const disk = memoryPersistence()
+  const tabs = new Set<(change: ExternalChange) => void>()
+  const one = memoryPersistence(disk.shared, tabs), two = memoryPersistence(disk.shared, tabs)
+  const first = createDataStore({ principal: "p1", persistence: one.persistence, ...time })
+  const second = createDataStore({ principal: "p1", persistence: two.persistence, ...time })
+  first.put(kernelsResource, null, undefined, [entry("a", "Studio") as never])
+  time.advance(persistBatchMs); await flushPromises()
+  time.advance(1_000)
+  second.put(kernelsResource, null, undefined, [entry("a", "Studio renamed") as never])
+  time.advance(persistBatchMs); await flushPromises()
+  const newer = first.view(kernelsResource, null, undefined)
+  assert.ok(newer.state === "data" && newer.data[0]!.displayName === "Studio renamed" && newer.fresh, "the newer copy is shown, still confirmed")
+  // An older record arrives late (a sibling's write that was still on its way): what this tab holds is newer and stays.
+  const older = { ...[...disk.shared.values()][0]!, data: [entry("a", "Old name")], confirmedAt: 1, fetchedAt: 1 }
+  disk.shared.set([...disk.shared.keys()][0]!, older)
+  for (const tell of tabs) tell({ kind: "records", addresses: [older] })
+  await flushPromises()
+  const kept = first.view(kernelsResource, null, undefined)
+  assert.ok(kept.state === "data" && kept.data[0]!.displayName === "Studio renamed" && kept.fresh, "an older copy never replaces a newer one")
+  first.close(); second.close()
 })
