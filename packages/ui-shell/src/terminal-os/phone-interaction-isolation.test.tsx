@@ -15054,3 +15054,24 @@ test("1394 Wave 172: PendingPrompts, InteractionStripes, PromptAttachmentTiles, 
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
 })
+
+test("1394 Wave 173: AgentsPanel, AppViewFooter, AppViewAgentPane, PhoneRecents, RecentNumberInfo, and Skills lists memoize", async () => {
+  const { AgentsPanel } = await import("./agents-panel/agents-panel.js")
+  const { AppViewFooter } = await import("./programs/app-view-footer-view.js")
+  const { AppViewAgentPane } = await import("./programs/app-view-agent-pane-view.js")
+  const { PhoneRecents, RecentNumberInfo } = await import("./programs/phone/phone-recents.js")
+  const { SkillList, InheritedList, ProviderList } = await import("./programs/skills-list.js")
+
+  for (const [name, comp] of [
+    ["AgentsPanel", AgentsPanel],
+    ["AppViewFooter", AppViewFooter],
+    ["AppViewAgentPane", AppViewAgentPane],
+    ["PhoneRecents", PhoneRecents],
+    ["RecentNumberInfo", RecentNumberInfo],
+    ["SkillList", SkillList],
+    ["InheritedList", InheritedList],
+    ["ProviderList", ProviderList],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+})

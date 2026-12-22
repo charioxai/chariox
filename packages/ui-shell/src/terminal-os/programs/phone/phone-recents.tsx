@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { memo } from "react"
 import { type CallSnapshot, type CallTranscriptLine, type PhoneContact } from "@chariox/terminal-domain"
 import { formatCallDuration, formatDialNumber, matchContactForNumber } from "@chariox/terminal-domain/phone"
 import { Icon } from "../../icon.js"
@@ -21,7 +22,7 @@ function callLabel(call: CallSnapshot): string {
   return dir
 }
 
-export function PhoneRecents({
+export const PhoneRecents = memo(function PhoneRecents({
   history,
   contacts,
   filter,
@@ -113,7 +114,7 @@ export function PhoneRecents({
       )}
     </div>
   )
-}
+})
 
 const rawAgentIdInSentence = /\bAgent\s+agent-[0-9a-f]{8,}(?:-[0-9a-f]+)*\b/gi
 const rawAgentIdAtStart = /^agent-[0-9a-f]{8,}(?:-[0-9a-f]+)*\b/i
@@ -137,7 +138,7 @@ function callHandlerLabel(call: CallSnapshot): string | null {
   }
 }
 
-export function RecentNumberInfo({
+export const RecentNumberInfo = memo(function RecentNumberInfo({
   entry,
   contactName,
   lines = [],
@@ -201,4 +202,4 @@ export function RecentNumberInfo({
       ) : null}
     </div>
   )
-}
+})

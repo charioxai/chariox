@@ -2,7 +2,7 @@
 // Chariox-owned Agent Pane rendered strictly outside the opaque srcdoc App iframe.
 // Reads Room/transcript context only through `useResource` and submits prompts only through `useAction`.
 // App code never receives transcript state, cannot read or inject prompts, and cannot answer approvals.
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react"
+import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react"
 import { createPortal } from "react-dom"
 import { roomListResource, roomViewResource, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import type { ShellState } from "@chariox/terminal-os-model"
@@ -80,7 +80,7 @@ function pickRoomId(shell: ShellState | undefined, kernelId: KernelId, firstList
   return firstListedRoomId
 }
 
-export function AppViewAgentPane({
+export const AppViewAgentPane = memo(function AppViewAgentPane({
   navigator,
   kernelId,
   shell,
@@ -389,4 +389,4 @@ export function AppViewAgentPane({
       </form>
     </aside>
   )
-}
+})

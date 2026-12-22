@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The rows of one scope: grouped by package, each with the state the kernel resolved and one menu of what can be done to it.
-import { useMemo } from "react"
+import { memo, useMemo } from "react"
 import { skillGroups, providerLabel, type NativeSkillEntry, type SkillCatalogAction, type SkillCatalogView, type SkillProjection, type SkillScope, type SkillSelection, type SkillState } from "@chariox/terminal-domain"
 
 import { ActionMenu, type MenuItem } from "./skills-menu.js"
@@ -85,7 +85,7 @@ function GroupHead({ group, scope, actions, own }: { readonly group: SkillGroup;
   </header>
 }
 
-export function SkillList({ catalog, scope, other, actions }: { readonly catalog: SkillCatalogView; readonly scope: SkillScope; /** The scope a skill here can move to, when there is one. */ readonly other: SkillScope | null; readonly actions: SkillRowActions }) {
+export const SkillList = memo(function SkillList({ catalog, scope, other, actions }: { readonly catalog: SkillCatalogView; readonly scope: SkillScope; /** The scope a skill here can move to, when there is one. */ readonly other: SkillScope | null; readonly actions: SkillRowActions }) {
   const scopeKind = scope.kind
   const scopeProjectId = scope.kind === "project" ? scope.project_id : null
   const groups = useMemo(() => {
@@ -99,10 +99,10 @@ export function SkillList({ catalog, scope, other, actions }: { readonly catalog
     <GroupHead group={group} scope={scope} actions={actions} own />
     <ul>{group.members.map(projection => <SkillRow key={projection.skill.id} projection={projection} scope={scope} other={other} actions={actions} />)}</ul>
   </section>)}</div>
-}
+})
 
 /** The Chariox skills a Project inherits, in their Chariox packages: each skill, or a whole package, can be set for this Project alone. */
-export function InheritedList({ catalog, scope, actions }: { readonly catalog: SkillCatalogView; readonly scope: SkillScope; readonly actions: SkillRowActions }) {
+export const InheritedList = memo(function InheritedList({ catalog, scope, actions }: { readonly catalog: SkillCatalogView; readonly scope: SkillScope; readonly actions: SkillRowActions }) {
   const groups = useMemo(() => {
     const inherited = catalog.skills.filter(projection => projection.skill.scope.kind === "chariox")
     if (inherited.length === 0) return null
@@ -115,12 +115,12 @@ export function InheritedList({ catalog, scope, actions }: { readonly catalog: S
       <GroupHead group={group} scope={scope} actions={actions} own={false} />
       <ul>{group.members.map(projection => <SkillRow key={projection.skill.id} projection={projection} scope={scope} other={null} actions={actions} />)}</ul>
     </div>)}</section>
-}
+})
 
 const exposureText = { confirmed: "Available", unverified: "Not verified", disabled: "Disabled" } as const
 
 /** Every installed provider's own skills, one section per provider in the order the kernel lists them. */
-export function ProviderList({ entries, inspect, importEntry }: { readonly entries: readonly NativeSkillEntry[]; readonly inspect: (selection: SkillSelection) => void; readonly importEntry: (selection: Extract<SkillSelection, { source: "native" }>) => void }) {
+export const ProviderList = memo(function ProviderList({ entries, inspect, importEntry }: { readonly entries: readonly NativeSkillEntry[]; readonly inspect: (selection: SkillSelection) => void; readonly importEntry: (selection: Extract<SkillSelection, { source: "native" }>) => void }) {
   useProviderRegistry()
   const grouped = useMemo(() => {
     const byProvider = new Map<string, { readonly entry: NativeSkillEntry; readonly selection: Extract<SkillSelection, { source: "native" }> }[]>()
@@ -139,7 +139,7 @@ export function ProviderList({ entries, inspect, importEntry }: { readonly entri
       <ul>{own.map(({ entry, selection }) => <NativeRow key={selection.entry_id} entry={entry} selection={selection} inspect={inspect} importEntry={importEntry} />)}</ul>
     </section>
   ))}</div>
-}
+})
 
 function NativeRow({ entry, selection, inspect, importEntry }: { readonly entry: NativeSkillEntry; readonly selection: Extract<SkillSelection, { source: "native" }>; readonly inspect: (selection: SkillSelection) => void; readonly importEntry: (selection: Extract<SkillSelection, { source: "native" }>) => void }) {
   return <li className="skills-row" data-native-skill={selection.entry_id}>

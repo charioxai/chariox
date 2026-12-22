@@ -5,7 +5,7 @@
 // - Compact (pinnable): each row is the Room panel's agent row (room-agent-rows.tsx markup: name with its time or status dot,
 //   worktree with the provider, the route chip with the machine and the Room) and its ⋮ menu (RoomAgentMenu).
 // - Expanded: the same rows and first column (with status marks beside the name), then where the agent lives. It lies over the content.
-import { Fragment, startTransition, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { Fragment, memo, startTransition, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import { favoriteRoomKey } from "@chariox/terminal-os-model"
 import {
@@ -98,7 +98,7 @@ export interface AgentsPanelProps {
   readonly onBack?: () => void
 }
 
-export function AgentsPanel({ navigator, agents, assistants = noAssistants, assistantMachines = noMachines, selectedAssistant = null, onOpenAssistant, onCreateAssistant, onNewRoom, place, choices, change, collapsedStatuses = [], onToggleStatus, search, onSearch, selected, takeFocus, startButton, onOpen, changeRoom, favoriteRooms, toggleFavorite, openRoom, openProject, pinnedProjects, toggleProjectPin, usageSummaries, onUsageVisible, onBack }: AgentsPanelProps) {
+export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assistants = noAssistants, assistantMachines = noMachines, selectedAssistant = null, onOpenAssistant, onCreateAssistant, onNewRoom, place, choices, change, collapsedStatuses = [], onToggleStatus, search, onSearch, selected, takeFocus, startButton, onOpen, changeRoom, favoriteRooms, toggleFavorite, openRoom, openProject, pinnedProjects, toggleProjectPin, usageSummaries, onUsageVisible, onBack }: AgentsPanelProps) {
   const panel = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const thumbRef = useRef<HTMLDivElement>(null)
@@ -434,7 +434,7 @@ export function AgentsPanel({ navigator, agents, assistants = noAssistants, assi
         change={next => changeRoom(roomMenu.room, next)} onClose={() => setRoomMenu(null)} /> : null}
     </div>
   )
-}
+})
 
 function FilterButton({ label, value, open, onClick, plain = false }: { readonly label: string; readonly value: string; readonly open: boolean; readonly onClick: (event: React.MouseEvent<HTMLElement>) => void; readonly plain?: boolean }) {
   return (
