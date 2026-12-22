@@ -13,6 +13,9 @@ const MAX_PLAYOUT_DRIFT_SECS = 0.25
 const DEFAULT_SAMPLE_RATE_HZ = 48_000
 const DEFAULT_CHANNELS = 2
 const DEFAULT_FRAME_DURATION_US = 20_000
+const ENDED_RETRY_BASE_MS = 500
+const ENDED_RETRY_MAX_ATTEMPTS = 3
+const NON_RETRYABLE_END_REASONS = new Set(["tab_closed", "browser_stopped", "unsubscribed"])
 
 const unlockCallbacks = new Set<() => void>()
 
@@ -133,7 +136,8 @@ type WebCodecsGlobals = {
 
 function scheduleAudioData(ctx: AudioContext, data: AudioData, nextStartRef: { value: number }): void {
   const frames = data.numberOfFrames
-  const channels = Math.max(1, Math.min(2, data.numberOfChannels || 1))
+  const srcChannels = Math.max(1, data.numberOfChannels || 1)
+  const channels = Math.min(2, srcChannels)
   const sampleRate = data.sampleRate || ctx.sampleRate || DEFAULT_SAMPLE_RATE_HZ
   if (frames <= 0) return
   const buffer = ctx.createBuffer(channels, frames, sampleRate)
@@ -151,11 +155,11 @@ function scheduleAudioData(ctx: AudioContext, data: AudioData, nextStartRef: { v
         buffer.copyToChannel(plane, ch)
       }
     } catch {
-      const interleaved = new Float32Array(frames * channels)
+      const interleaved = new Float32Array(frames * srcChannels)
       data.copyTo(interleaved, { planeIndex: 0, format: "f32" })
       for (let ch = 0; ch < channels; ch++) {
         const plane = new Float32Array(frames)
-        for (let i = 0; i < frames; i++) plane[i] = interleaved[i * channels + ch]!
+        for (let i = 0; i < frames; i++) plane[i] = interleaved[i * srcChannels + ch]!
         buffer.copyToChannel(plane, ch)
       }
     }
@@ -234,6 +238,7 @@ export function createWebCodecsOpusAudioPlayer(): RemoteBrowserAudioPlayer {
       try {
         ctx = new AudioCtx({ sampleRate: sampleRateHz })
       } catch {
+        // Some audio outputs reject explicit sampleRate options; createBuffer resamples to ctx.sampleRate.
         try {
           ctx = new AudioCtx()
         } catch {
@@ -364,6 +369,10 @@ type ActiveKernelAudioSession = {
 type KernelAudioCoordinator = {
   readonly participants: Set<KernelAudioParticipant>
   active: ActiveKernelAudioSession | null
+  retryTimer: ReturnType<typeof setTimeout> | null
+  retryKey: string | null
+  retryCount: number
+  retryExhausted: boolean
 }
 
 let participantOrder = 0
@@ -387,6 +396,18 @@ function desiredTargetOf(controller: RemoteBrowserAudioControllerLike): DesiredT
       : null
   if (audible === false) return null
   return { key: `${tabId}\0${generation}`, tabId, generation }
+}
+
+function clearRetry(coordinator: KernelAudioCoordinator, resetCount = false): void {
+  if (coordinator.retryTimer !== null) {
+    clearTimeout(coordinator.retryTimer)
+    coordinator.retryTimer = null
+  }
+  if (resetCount) {
+    coordinator.retryKey = null
+    coordinator.retryCount = 0
+    coordinator.retryExhausted = false
+  }
 }
 
 function stopKernelSession(coordinator: KernelAudioCoordinator): void {
@@ -416,6 +437,7 @@ function reconcileKernelAudio(kernelId: KernelId): void {
   }
 
   if (!winner) {
+    clearRetry(coordinator, true)
     stopKernelSession(coordinator)
     if (coordinator.participants.size === 0) {
       kernelAudioCoordinators.delete(kernelId)
@@ -423,7 +445,19 @@ function reconcileKernelAudio(kernelId: KernelId): void {
     return
   }
 
+  if (coordinator.retryKey && coordinator.retryKey !== winner.target.key) {
+    clearRetry(coordinator, true)
+  }
+
   if (coordinator.active && coordinator.active.key === winner.target.key) {
+    return
+  }
+
+  if (
+    !coordinator.active
+    && coordinator.retryKey === winner.target.key
+    && (coordinator.retryTimer !== null || coordinator.retryExhausted)
+  ) {
     return
   }
 
@@ -437,82 +471,98 @@ function reconcileKernelAudio(kernelId: KernelId): void {
     player: null,
     localOnly: false,
   }
-  let sessionStopped = false
-  let unsubscribeFeed: (() => void) | null = null
-  const teardownSession = () => {
-    if (sessionStopped) return
-    sessionStopped = true
-    if (coordinator.active === session) coordinator.active = null
-    session.player?.stop()
-    session.player = null
-    const stop = unsubscribeFeed
-    unsubscribeFeed = null
-    stop?.()
-  }
-  session.stopFeed = teardownSession
   coordinator.active = session
   const createPlayer = winner.participant.createPlayer
 
-  const unsub = winner.participant.watchKernelFeed(
-    kernelId,
-    BROWSER_AUDIO_RESOURCE,
-    { tab_id: winner.target.tabId, generation: winner.target.generation },
-    {
-      snapshot(data) {
-        if (sessionStopped || coordinator.active !== session) return
-        const event = parseBrowserAudioFeedEvent(data)
-        if (!event) return
-        if (event.kind === "local_audio") {
-          session.localOnly = true
-          session.player?.stop()
-          session.player = null
-          return
-        }
-        if (session.localOnly) return
-        if (event.kind === "ready") {
-          session.player ??= createPlayer()
-          session.player.configure({
-            codec: event.codec,
-            sampleRateHz: event.sample_rate_hz,
-            channels: event.channels,
-          })
-          return
-        }
-        if (event.kind === "frame") {
-          let bytes: Uint8Array
-          try {
-            bytes = decodeAudioBase64(event.data_base64)
-          } catch {
+  let stopFeed: () => void
+  try {
+    stopFeed = winner.participant.watchKernelFeed(
+      kernelId,
+      BROWSER_AUDIO_RESOURCE,
+      { tab_id: winner.target.tabId, generation: winner.target.generation },
+      {
+        snapshot(data) {
+          if (coordinator.active !== session) return
+          const event = parseBrowserAudioFeedEvent(data)
+          if (!event) return
+          if (event.kind === "local_audio") {
+            session.localOnly = true
+            session.player?.stop()
+            session.player = null
             return
           }
-          if (bytes.byteLength === 0) return
-          session.player ??= createPlayer()
-          session.player.playFrame({
-            data: bytes,
-            timestampUs: event.timestamp_us,
-            durationUs: event.duration_us,
-            codec: event.codec,
-            sampleRateHz: event.sample_rate_hz,
-            channels: event.channels,
-          })
-          return
-        }
-        if (event.kind === "ended") {
-          session.player?.stop()
-          session.player = null
-        }
+          if (session.localOnly) return
+          if (event.kind === "ready") {
+            session.player ??= createPlayer()
+            session.player.configure({
+              codec: event.codec,
+              sampleRateHz: event.sample_rate_hz,
+              channels: event.channels,
+            })
+            return
+          }
+          if (event.kind === "frame") {
+            let bytes: Uint8Array
+            try {
+              bytes = decodeAudioBase64(event.data_base64)
+            } catch {
+              return
+            }
+            if (bytes.byteLength === 0) return
+            if (coordinator.retryKey === session.key) {
+              clearRetry(coordinator, true)
+            }
+            session.player ??= createPlayer()
+            session.player.playFrame({
+              data: bytes,
+              timestampUs: event.timestamp_us,
+              durationUs: event.duration_us,
+              codec: event.codec,
+              sampleRateHz: event.sample_rate_hz,
+              channels: event.channels,
+            })
+            return
+          }
+          if (event.kind === "ended") {
+            const key = session.key
+            stopKernelSession(coordinator)
+            if (NON_RETRYABLE_END_REASONS.has(event.reason) || coordinator.participants.size === 0) {
+              clearRetry(coordinator, false)
+              coordinator.retryKey = key
+              coordinator.retryExhausted = true
+              return
+            }
+            const attempts = coordinator.retryKey === key ? coordinator.retryCount : 0
+            clearRetry(coordinator, false)
+            coordinator.retryKey = key
+            if (attempts < ENDED_RETRY_MAX_ATTEMPTS) {
+              coordinator.retryCount = attempts + 1
+              coordinator.retryExhausted = false
+              const delayMs = ENDED_RETRY_BASE_MS * (2 ** attempts)
+              coordinator.retryTimer = setTimeout(() => {
+                coordinator.retryTimer = null
+                reconcileKernelAudio(kernelId)
+              }, delayMs)
+            } else {
+              coordinator.retryExhausted = true
+            }
+          }
+        },
+        refused() {
+          if (coordinator.active === session) stopKernelSession(coordinator)
+        },
       },
-      refused() {
-        if (sessionStopped || coordinator.active !== session) return
-        teardownSession()
-      },
-    },
-  )
-  if (sessionStopped) {
-    unsub()
-  } else {
-    unsubscribeFeed = unsub
+    )
+  } catch (error) {
+    if (coordinator.active === session) stopKernelSession(coordinator)
+    throw error
   }
+  // A synchronous `ended` or refusal inside watchKernelFeed already retired `session`: release its watch handle now.
+  if (coordinator.active !== session) {
+    stopFeed()
+    return
+  }
+  session.stopFeed = stopFeed
 }
 
 export interface RemoteBrowserAudioAttachment {
@@ -529,7 +579,7 @@ export function attachRemoteBrowserAudio(options: {
 }): RemoteBrowserAudioAttachment {
   let coordinator = kernelAudioCoordinators.get(options.kernelId)
   if (!coordinator) {
-    coordinator = { participants: new Set(), active: null }
+    coordinator = { participants: new Set(), active: null, retryTimer: null, retryKey: null, retryCount: 0, retryExhausted: false }
     kernelAudioCoordinators.set(options.kernelId, coordinator)
   }
 
