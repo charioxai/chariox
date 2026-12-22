@@ -114,4 +114,14 @@ impl KernelRuntimeState {
             .unwrap()
             .len()
     }
+
+    pub(crate) fn next_unstopped_worker_attempt_ms_for_test(&self) -> Option<u64> {
+        self.owned
+            .durable_state_store
+            .unstopped_worker_runs()
+            .unwrap()
+            .into_iter()
+            .map(|run| run.next_attempt_ms)
+            .min()
+    }
 }

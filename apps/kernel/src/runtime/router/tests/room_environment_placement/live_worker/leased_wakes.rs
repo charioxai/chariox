@@ -144,9 +144,12 @@ pub(super) async fn complete_worker_turn(worker: &CommandRouter, leased_agent_id
     }
 }
 
+/// The Room's local default agent, switched to the dev stub so waking it in a
+/// placement test never launches a real provider installed on the host.
 async fn local_agent(fixture: &LiveWorker, room: &str, leased: &str) -> String {
     let app = fixture.home.app.lock().await;
-    app.agents()
+    let agent = app
+        .agents()
         .list_agents()
         .into_iter()
         .find(|agent| {
@@ -154,7 +157,11 @@ async fn local_agent(fixture: &LiveWorker, room: &str, leased: &str) -> String {
         })
         .expect("the room's local default agent")
         .id()
-        .to_string()
+        .to_string();
+    app.agents()
+        .update_agent_profile(&agent, Some("dev-stub".into()), None, None)
+        .unwrap();
+    agent
 }
 
 async fn binding(fixture: &LiveWorker, agent: &str) -> crate::agent::RemoteAgentBinding {
