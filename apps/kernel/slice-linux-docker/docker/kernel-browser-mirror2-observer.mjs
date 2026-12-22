@@ -4,7 +4,8 @@
 // attributes travel instead of a computed-style dump. Page code never sees
 // this object; raw mutation records, URLs and unsanitized values stay here.
 import { nativeFontRequirements, nativeAbsentFonts } from './kernel-browser-mirror2-fonts.mjs';
-export const mirror2ObserverExpression = () => `(${installMirror2.toString()})(${sanitizeMirrorCss.toString()},${nativeFontRequirements.toString()},${nativeAbsentFonts.toString()},${densityMediaBlocks.toString()})`;
+// `imageSetSpans` is in scope for both functions there, as it is in this module.
+export const mirror2ObserverExpression = () => `(imageSetSpans => (${installMirror2.toString()})(${sanitizeMirrorCss.toString()},${nativeFontRequirements.toString()},${nativeAbsentFonts.toString()},${densityMediaBlocks.toString()}))(${imageSetSpans.toString()})`;
 
 // Extract `@media` blocks that test device-pixel-ratio/resolution and contain mirrored `url("mr:r...")`
 // image references, stripping `@font-face` and non-URL rules. Shared verbatim between kernel cross-origin
@@ -208,6 +209,39 @@ export function densityMediaCss(css) {
   }).join('');
 }
 
+// Every image-set() of a sheet, past comments, strings and nested parentheses: where it and its options start and end.
+export function imageSetSpans(text) {
+  const spans = [], opening = /(?:-webkit-)?image-set\(/iy;
+  if (!/image-set\(/i.test(text)) return spans;
+  // The index after an escape, a string or a comment at `i`, else `i`.
+  const skip = i => {
+    const c = text[i];
+    if (c === '\\') return i + 2;
+    if (c === '"' || c === "'") { for (i++; i < text.length && text[i] !== c && text[i] !== '\n'; i++) if (text[i] === '\\') i++; return i + 1; }
+    if (c === '/' && text[i + 1] === '*') { const end = text.indexOf('*/', i + 2); return end < 0 ? text.length : end + 2; }
+    return i;
+  };
+  for (let i = 0; i < text.length;) {
+    const next = skip(i);
+    if (next !== i) { i = next; continue; }
+    opening.lastIndex = i;
+    const found = /[-i]/i.test(text[i]) && !/[\w-]/.test(text[i - 1] ?? '') && opening.exec(text);
+    if (!found) { i++; continue; }
+    const bodyStart = i + found[0].length;
+    let end = bodyStart, depth = 1;
+    while (end < text.length && depth) {
+      const after = skip(end);
+      if (after !== end) { end = after; continue; }
+      if (text[end] === '(') depth++; else if (text[end] === ')') depth--;
+      end++;
+    }
+    end = Math.min(end, text.length);
+    spans.push({ start: i, bodyStart, bodyEnd: depth ? end : end - 1, end });
+    i = end;
+  }
+  return spans;
+}
+
 // Pure CSS sanitizer, shared verbatim with the kernel (cross-origin sheets read
 // through CDP). Every url() becomes a kernel resource key or `none`; nothing
 // executable or network-addressable survives. Input must be CSSOM-serialized.
@@ -253,15 +287,19 @@ export function sanitizeMirrorCss(text, base, resource) {
     let result = '', depth = 0;
     for (let i = 0; i < body.length; i++) {
       const c = body[i];
-      if (c === '"' || c === "'") { let end = i + 1; while (end < body.length && body[end] !== c) end += body[end] === '\\' ? 2 : 1; const string = body.slice(i, end + 1); result += depth ? string : `url(${string})`; i = end; continue; }
-      if (c === '(') depth++; else if (c === ')') depth--;
+      if (c === '\\') { result += body.slice(i, i + 2); i++; continue; }
+      if (c === '/' && body[i + 1] === '*') { const end = body.indexOf('*/', i + 2), next = end < 0 ? body.length : end + 2; result += body.slice(i, next); i = next - 1; continue; }
+      if (c === '"' || c === "'") { let end = i + 1; while (end < body.length && body[end] !== c) end += body[end] === '\\' ? 2 : 1; const stop = Math.min(end + 1, body.length), string = body.slice(i, stop); result += depth ? string : `url(${string})`; i = stop - 1; continue; }
+      if (c === '(') depth++; else if (c === ')') depth = Math.max(0, depth - 1);
       result += c;
     }
     return result;
   };
   // Custom properties and var()-bearing declarations keep their source tokens,
   // so every url() spelling occurs; image-set() strings are URLs too.
-  if (/image-set\(/i.test(out)) out = out.replace(/((?:-webkit-)?image-set\()([^()]*(?:\([^()]*\)[^()]*)*)\)/gi, (_, open, body) => `${open}${imageSetUrls(body)})`);
+  let setFrom = 0, setOut = '';
+  for (const { bodyStart, bodyEnd } of imageSetSpans(out)) { setOut += out.slice(setFrom, bodyStart) + imageSetUrls(out.slice(bodyStart, bodyEnd)); setFrom = bodyEnd; }
+  out = setOut + out.slice(setFrom);
   // Every @font-face block of a sheet, in any letter case, past comments and strings: from its "{" to its end, and the body between.
   const fontFaceBlocks = text => {
     if (!/@font-face/i.test(text)) return [];
@@ -1227,17 +1265,15 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const image = doc.createElement('img'); image.onload = wake; image.src = url; loads.set(url, image);
       };
       const urlForKey = key => [...urlKeys.values()].find(entry => entry.key === key)?.url;
-      if (/image-set\(/i.test(css)) {
-        for (const [, body] of css.matchAll(/image-set\(([^()]*(?:\([^()]*\)[^()]*)*)\)/gi)) {
-          const options = topLevel(body).flatMap(option => {
-            const key = /url\("mr:(r\d+)"\)/.exec(option)?.[1], type = /type\(\s*["']([^"']*)["']\s*\)/i.exec(option)?.[1];
-            const mime = type?.split(';')[0].trim();
-            const resolution = /(?:^|\s)(\d*\.?\d+)(x|dppx|dpi|dpcm)\s*$/i.exec(option.replace(/(?:url|type)\([^)]*\)/gi, ' '));
-            return key && (!mime || IMAGE_TYPES.test(mime)) ? [{ key, scale: resolution ? resolution[1] * RESOLUTION[resolution[2].toLowerCase()] : 1 }] : [];
-          }).sort((a, b) => a.scale - b.scale);
-          const pick = options.find(option => option.scale >= viewerDensity) ?? options.at(-1);
-          if (pick) preload(urlForKey(pick.key));
-        }
+      for (const { bodyStart, bodyEnd } of imageSetSpans(css)) {
+        const options = topLevel(css.slice(bodyStart, bodyEnd)).flatMap(option => {
+          const key = /url\("mr:(r\d+)"\)/.exec(option)?.[1], type = /type\(\s*["']([^"']*)["']\s*\)/i.exec(option)?.[1];
+          const mime = type?.split(';')[0].trim();
+          const resolution = /(?:^|\s)(\d*\.?\d+)(x|dppx|dpi|dpcm)\s*$/i.exec(option.replace(/(?:url|type)\([^)]*\)/gi, ' '));
+          return key && (!mime || IMAGE_TYPES.test(mime)) ? [{ key, scale: resolution ? resolution[1] * RESOLUTION[resolution[2].toLowerCase()] : 1 }] : [];
+        }).sort((a, b) => a.scale - b.scale);
+        const pick = options.find(option => option.scale >= viewerDensity) ?? options.at(-1);
+        if (pick) preload(urlForKey(pick.key));
       }
       if (/@media\b/i.test(css) && /(?:device-pixel-ratio|resolution)/i.test(css) && /url\("mr:r\d+"\)/.test(css)) {
         let keep = null;
@@ -1252,7 +1288,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
             if (extra.some(m => !mediaMatchesAt(m, viewerDensity, doc))) continue;
             if (outerAtHost && extra.every(m => mediaMatchesAt(m, window.devicePixelRatio, doc))) continue;
             if (keep && !(isShadow && /(?:^|[\s,>+~(]):host(?:-context)?\b|::slotted\b/i.test(selector)) && !keep(selector)) continue;
-            for (const [, key] of decls.replace(/(?:-webkit-)?image-set\([^()]*(?:\([^()]*\)[^()]*)*\)/gi, '').matchAll(/url\("mr:(r\d+)"\)/g)) {
+            // An image-set() in the declarations was picked from above.
+            let from = 0, plain = '';
+            for (const { start, end } of imageSetSpans(decls)) { plain += decls.slice(from, start); from = end; }
+            for (const [, key] of (plain + decls.slice(from)).matchAll(/url\("mr:(r\d+)"\)/g)) {
               preload(urlForKey(key));
             }
           }

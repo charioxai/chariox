@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { createDeflateRaw, constants as zlib } from 'node:zlib';
 import { mirrorExceptionReason } from './kernel-browser-error-label.mjs';
 import { timestamp } from './kernel-browser-timing.mjs';
-import { mirror2ObserverExpression, sanitizeMirrorCss, densityMediaCss } from './kernel-browser-mirror2-observer.mjs';
+import { mirror2ObserverExpression, sanitizeMirrorCss, densityMediaCss, imageSetSpans } from './kernel-browser-mirror2-observer.mjs';
 import {captureDocumentOwner} from './browser-controller-frames.mjs';
 import { assertCurrentDocument, assertNotCancelled, BrowserActionError } from './browser-controller-actions.mjs';
 import { captureRegionMasks } from './kernel-browser-region-protection.mjs';
@@ -49,8 +49,7 @@ const FIRST_PAINT_SHEET = 32 * 1024;
 // resource batch) stays unacknowledged in flight so background page backfill never queues ahead of
 // user input echoes or navigations on bandwidth-limited links.
 const BULK_PACKET_BYTES = 32 * 1024;
-// The observer's own patterns: a sheet's image-set() options (loadViewerOptions) and selectors on a link's or element's value (sheetCss).
-const IMAGE_SET = /image-set\(([^()]*(?:\([^()]*\)[^()]*)*)\)/gi;
+// The observer's own pattern: selectors on a link's or element's value (sheetCss).
 const VALUE_SELECTOR = { href: /\[\s*chariox-href\s*[~|^$*]?=/i, src: /\[\s*chariox-src\s*[~|^$*]?=/i };
 // A font sent as a subset is checked against the document's characters at most this often.
 const FONT_REFRESH_MS = 1000;
@@ -1985,7 +1984,7 @@ export class Mirror2 {
     // retains: the page's usedCss would answer null for it). A url() is `mr:r<n>` (its occurrence number, the shape of a key, which the sanitizer's
     // last pass requires) until its key is known.
     const drafts = sheets.map((sheet, i) => { const urls = []; return { urls, css: sanitizeMirrorCss(bodies[i], sheet.url, (value, base, kind, face) => { urls.push(face ? [value, base, kind, face] : [value, base, kind]); return `r${urls.length}`; }) }; });
-    const parts = drafts.map(({ urls, css }) => { const densityMedia = densityMediaCss(css); return { urls, imageSets: /image-set\(/i.test(css) ? [...css.matchAll(IMAGE_SET)].map(match => match[0]).join(' ') : '', ...(densityMedia ? { densityMedia } : {}), values: ['href', 'src'].filter(name => VALUE_SELECTOR[name].test(css)) }; });
+    const parts = drafts.map(({ urls, css }) => { const densityMedia = densityMediaCss(css); return { urls, imageSets: imageSetSpans(css).map(({ start, end }) => css.slice(start, end)).join(' '), ...(densityMedia ? { densityMedia } : {}), values: ['href', 'src'].filter(name => VALUE_SELECTOR[name].test(css)) }; });
     const resourceKeys = await this.evaluate(world, `${world.ref}.sheetKeys(${JSON.stringify(parts)})`);
     const css = drafts.map(({ css }, i) => css.replace(/url\("mr:r(\d+)"\)/g, (_, n) => resourceKeys[i][n - 1] ? `url("mr:${resourceKeys[i][n - 1]}")` : 'none')).join('');
     // A first paint prunes the rules no element uses. The page answers only which selectors are in use (usedSelectors, the

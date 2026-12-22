@@ -76,6 +76,27 @@ test('MP-11: an image-set() string inside url() or type() is not a second URL', 
   assert.deepEqual(seen.map(([href]) => href), ['https://site.example/q.png', 'https://site.example/r.png', 'https://site.example/s.png']);
 });
 
+test('MP-11: image-set() scanner handles parenthesized/unbalanced quoted URLs and ignores image-set() in strings and comments', () => {
+  const { seen, resource } = keys();
+  const css = [
+    '.wiki { --bg: image-set(url("Icon_(1x).png") 1x, "Icon_(2x).png" 2x); }',
+    '.paren { --bg: image-set("a).png" 1x, "b_(2x).png" 2x); }',
+    '.str { content: "image-set(\'literal\' 1x)"; }',
+    '/* image-set("commented.png" 1x) */',
+  ].join('\n');
+  const out = sanitizeMirrorCss(css, 'https://site.example/', resource);
+  assert.ok(onlyKernelUrls(out), out);
+  assert.ok(!/Icon_\(2x\)\.png|b_\(2x\)\.png|urlx/.test(out), out);
+  assert.ok(out.includes(`content: "image-set('literal' 1x)"`), out);
+  assert.ok(out.includes('/* image-set("commented.png" 1x) */'), out);
+  assert.deepEqual(seen.map(([href]) => href), [
+    'https://site.example/Icon_(1x).png',
+    'https://site.example/Icon_(2x).png',
+    'https://site.example/a).png',
+    'https://site.example/b_(2x).png',
+  ]);
+});
+
 test('MP-11: CSS-escaped fetching function names are decoded before the url() rewrite', () => {
   const { seen, resource } = keys();
   // Custom properties keep raw tokens; `u\\72l(` is a url() token once substituted.
