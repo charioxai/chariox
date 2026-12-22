@@ -48,7 +48,7 @@ function formatHostForUrl(rawHost: string): string {
 }
 
 function isValidPresenceHost(rawHost: string): boolean {
-  if (!rawHost || /[\s/\\?#@\u0000-\u001f\u007f]/.test(rawHost)) return false
+  if (!rawHost || rawHost.length > 255 || /[\s/\\?#@\u0000-\u001f\u007f]/.test(rawHost)) return false
   try {
     const parsed = new URL(`ws://${formatHostForUrl(rawHost)}:1/kernel`)
     return parsed.pathname === "/kernel" && !parsed.username && !parsed.password
@@ -58,11 +58,12 @@ function isValidPresenceHost(rawHost: string): boolean {
 }
 
 export function localKernelEndpoint(presence: LocalKernelPresence): string {
-  const host = formatHostForUrl(presence.host)
+  const host = formatHostForUrl(presence.host.trim())
   return `ws://${host}:${presence.port}/kernel`
 }
 
 function readPresence(path: string, nowMs: number): LocalKernelPresence[] {
+  if (!Number.isFinite(nowMs)) return []
   let fd: number | null = null
   try {
     fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK)
@@ -70,27 +71,27 @@ function readPresence(path: string, nowMs: number): LocalKernelPresence[] {
     if (!stat.isFile() || stat.size <= 0 || stat.size > maxPresenceFileBytes) {
       return []
     }
-    const parsed = JSON.parse(readFileSync(fd, "utf8")) as unknown
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    const record = JSON.parse(readFileSync(fd, "utf8")) as unknown
+    if (!record || typeof record !== "object" || Array.isArray(record)) {
       return []
     }
-    const record = parsed as {
-      readonly schema_version?: unknown
-      readonly kernel_id?: unknown
-      readonly machine_id?: unknown
-      readonly machine_alias?: unknown
-      readonly host?: unknown
-      readonly port?: unknown
-      readonly heartbeat_at_ms?: unknown
-      readonly local_daemon_protocol_version?: unknown
+    const own = (key: string): unknown => Object.hasOwn(record, key) ? (record as Record<string, unknown>)[key] : undefined
+    const text = (key: string): string => {
+      const value = own(key)
+      return typeof value === "string" ? value.trim() : ""
     }
-    const kernelId = typeof record.kernel_id === "string" ? record.kernel_id.trim() : ""
-    const machineId = typeof record.machine_id === "string" ? record.machine_id.trim() : ""
-    const host = typeof record.host === "string" ? record.host.trim() : ""
-    const port = typeof record.port === "number" ? record.port : Number.NaN
-    const heartbeatAtMs = typeof record.heartbeat_at_ms === "number" ? record.heartbeat_at_ms : Number.NaN
+    const number = (key: string): number => {
+      const value = own(key)
+      return typeof value === "number" ? value : Number.NaN
+    }
+    const kernelId = text("kernel_id")
+    const machineId = text("machine_id")
+    const host = text("host")
+    const port = number("port")
+    const heartbeatAtMs = number("heartbeat_at_ms")
+    const protocolVersion = number("local_daemon_protocol_version")
     if (
-      record.schema_version !== presenceSchemaVersion
+      own("schema_version") !== presenceSchemaVersion
       || !kernelId
       || !machineId
       || !isValidPresenceHost(host)
@@ -103,21 +104,14 @@ function readPresence(path: string, nowMs: number): LocalKernelPresence[] {
     ) {
       return []
     }
-    const protocolVersion = typeof record.local_daemon_protocol_version === "number"
-      && Number.isInteger(record.local_daemon_protocol_version)
-      && record.local_daemon_protocol_version > 0
-      ? record.local_daemon_protocol_version
-      : undefined
     return [{
       kernelId,
       machineId,
-      machineAlias: typeof record.machine_alias === "string" && record.machine_alias.trim()
-        ? record.machine_alias.trim()
-        : null,
+      machineAlias: text("machine_alias") || null,
       host,
       port,
       heartbeatAtMs,
-      ...(protocolVersion !== undefined ? { protocolVersion } : {}),
+      ...(Number.isSafeInteger(protocolVersion) && protocolVersion > 0 ? { protocolVersion } : {}),
     }]
   } catch {
     return []

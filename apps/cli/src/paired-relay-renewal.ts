@@ -5,15 +5,25 @@ import { issueKernelCloudRelayClientToken, issueKernelRelayClientToken, requireR
 // Read only scheduling/binding metadata. The relay verifies the signature.
 function grantMetadata(token: string, identity: RelayClientIdentity, target: string) {
   requireRelayTokenKeyBinding(token, identity.publicKeyThumbprint, "paired terminal renewal")
-  const claims = JSON.parse(Buffer.from(token.split(".")[1]!, "base64url").toString("utf8"))
-  const expiry = claims.exp * 1_000
-  const subject = claims.sub
+  const invalid = "paired terminal grant has invalid expiry, subject or target"
+  let claims: unknown
+  try {
+    claims = JSON.parse(Buffer.from(token.split(".")[1] ?? "", "base64url").toString("utf8"))
+  } catch {
+    throw new Error(invalid)
+  }
+  if (!claims || typeof claims !== "object" || Array.isArray(claims)) throw new Error(invalid)
+  const own = (key: string): unknown => Object.hasOwn(claims, key) ? (claims as Record<string, unknown>)[key] : undefined
+  const expirySeconds = own("exp")
+  const expiry = typeof expirySeconds === "number" ? expirySeconds * 1_000 : Number.NaN
+  const subject = own("sub")
+  const allowedTargets = own("allowed_targets")
   // Both issuers sign with Ed25519. Only a standalone home issues a grant
   // for its own machine without an account relay audience.
-  const standalone = claims.iss === `chariox-kernel:${target}` && claims.aud === undefined
-  if (!Number.isFinite(expiry) || expiry <= Date.now() || typeof subject !== "string" || !subject
-      || !Array.isArray(claims.allowed_targets) || !claims.allowed_targets.includes(target)) {
-    throw new Error("paired terminal grant has invalid expiry, subject or target")
+  const standalone = own("iss") === `chariox-kernel:${target}` && own("aud") === undefined
+  if (!Number.isFinite(expiry) || expiry <= Date.now() || typeof subject !== "string" || !subject.trim()
+      || !Array.isArray(allowedTargets) || !allowedTargets.includes(target)) {
+    throw new Error(invalid)
   }
   return {expiry, subject, standalone}
 }
@@ -45,6 +55,9 @@ export function startPairedRelayRenewal(client: LocalIpcClient, input: {
       const metadata = grantMetadata(fresh.relayToken, input.identity, input.target)
       if (metadata.standalone !== initial.standalone || metadata.subject !== initial.subject || fresh.relayUrl !== input.endpoint) {
         throw new Error("paired terminal renewal changed its issuer type, subject or relay")
+      }
+      if (!Number.isFinite(fresh.tokenExpiresAtMs) || fresh.tokenExpiresAtMs <= Date.now()) {
+        throw new Error("paired terminal renewal returned an invalid expiry")
       }
       token = fresh.relayToken
       expiry = Math.min(metadata.expiry, fresh.tokenExpiresAtMs)

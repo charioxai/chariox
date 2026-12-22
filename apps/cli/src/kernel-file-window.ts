@@ -62,11 +62,11 @@ export async function transferWindowed<T extends { length: number }>(input: {
   accept: (answer: T) => Promise<void>
 }): Promise<void> {
   const { size, now, request, accept } = input
-  if (!Number.isSafeInteger(size) || size < 0 || !Number.isSafeInteger(input.from) || input.from < 0) {
-    throw new CommandFailure("file_io_failed", `Invalid transfer bounds (${input.from}..${size})`)
+  if (!Number.isSafeInteger(size) || size < 0 || !Number.isSafeInteger(input.from) || input.from < 0 || input.from > size) {
+    throw new CommandFailure("file_io_failed", `Invalid transfer range [${input.from}, ${size})`)
   }
-  const safeRoundTripMs = Number.isFinite(input.roundTripMs) ? Math.max(input.roundTripMs, 1) : 1
-  const sizer = new WindowSizer(safeRoundTripMs)
+  const roundTripMs = Number.isFinite(input.roundTripMs) ? Math.max(input.roundTripMs, 1) : 1
+  const sizer = new WindowSizer(roundTripMs)
   const issued: Issued<T>[] = []
   let next = input.from
   const settleAll = async () => { await Promise.allSettled(issued.map(item => item.reply)) }
