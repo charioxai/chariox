@@ -10,8 +10,8 @@ export function watchInputModality(doc: Document) {
   keyboardLast.set(doc, false)
   doc.addEventListener("keydown", event => {
     if (!MODIFIER_KEYS.has((event as KeyboardEvent).key)) keyboardLast.set(doc, true)
-  }, true)
-  doc.addEventListener("pointerdown", () => keyboardLast.set(doc, false), true)
+  }, { capture: true, passive: true })
+  doc.addEventListener("pointerdown", () => keyboardLast.set(doc, false), { capture: true, passive: true })
 }
 
 /**

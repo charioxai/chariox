@@ -125,9 +125,9 @@ export class NoteSelectionLayer {
       if (stream) { ++this.epoch; this.pending = null; this.native = null; this.preferred = stream.element; this.deps.changed() }
       else select()
     }
-    document.addEventListener("pointerdown", gesture, true)
-    document.addEventListener("keydown", gesture, true)
-    document.addEventListener("pointerup", pointer, true)
+    document.addEventListener("pointerdown", gesture, { capture: true, passive: true })
+    document.addEventListener("keydown", gesture, { capture: true, passive: true })
+    document.addEventListener("pointerup", pointer, { capture: true, passive: true })
     document.addEventListener("selectionchange", select)
     return () => {
       ++this.epoch; this.native = null; this.pending = null

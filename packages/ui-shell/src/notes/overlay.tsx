@@ -60,7 +60,7 @@ function NoteComposer({ request }: { request: NoteComposerRequest }) {
   }, [placed])
   useEffect(() => {
     const outside = (event: PointerEvent) => { if (!root.current?.contains(event.target as Node)) noteComposer.close() }
-    document.addEventListener("pointerdown", outside, true)
+    document.addEventListener("pointerdown", outside, { capture: true, passive: true })
     return () => document.removeEventListener("pointerdown", outside, true)
   }, [])
   const send = async () => {
@@ -178,7 +178,7 @@ export function mountNotesOverlay(deps: {
       reachable.add(doc)
       if (!frames.has(doc)) {
         doc.addEventListener("selectionchange", selectionCleared, true)
-        doc.addEventListener("pointerdown", pressed, true)
+        doc.addEventListener("pointerdown", pressed, { capture: true, passive: true })
         doc.addEventListener("load", wakeOnStructure, true)
         const watcher = new MutationObserver(wakeOnStructure)
         watcher.observe(doc, { childList: true, subtree: true })
@@ -191,7 +191,7 @@ export function mountNotesOverlay(deps: {
       hookFrames(doc, reachable)
     }
   }
-  window.addEventListener("pointerdown", pressed, true)
+  window.addEventListener("pointerdown", pressed, { capture: true, passive: true })
   const watch = () => {
     frame = 0
     if (pendingPlace || needsTracking()) { pendingPlace = false; place() }

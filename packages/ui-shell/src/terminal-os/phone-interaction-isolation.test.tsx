@@ -15431,3 +15431,23 @@ test("1394 Wave 188: carry-state, choice-menu, splitter, terminal, app-view pane
     assert.match(src, pattern, `${rel} pointer listener must be passive`)
   }
 })
+
+test("1394 Wave 189: input-modality, browser context/tools/wheel-guard, notes selection/overlay, Menu, and strip-drag listeners are passive", async () => {
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+  const root = path.join(process.cwd(), "packages/ui-shell/src")
+  const checks: readonly [string, RegExp][] = [
+    ["kernel-browser/input-modality.ts", /doc\.addEventListener\("pointerdown", \(\) => keyboardLast\.set\(doc, false\), \{ capture: true, passive: true \}\)/],
+    ["kernel-browser/BrowserContextMenu.tsx", /document\.addEventListener\("wheel", onOuterScroll, \{ capture: true, passive: true \}\)[\s\S]*document\.addEventListener\("scroll", onOuterScroll, \{ capture: true, passive: true \}\)/],
+    ["kernel-browser/mirror-wheel-guard.ts", /document\.defaultView\?\.addEventListener\("pointerdown", down, \{ capture: true, passive: true \}\)[\s\S]*document\.defaultView\?\.addEventListener\("pointermove", move, \{ capture: true, passive: true \}\)/],
+    ["kernel-browser/BrowserSessionTools.tsx", /document\.addEventListener\("pointerdown", outside, \{ capture: true, passive: true \}\)/],
+    ["notes/selection-layer.ts", /document\.addEventListener\("pointerdown", gesture, \{ capture: true, passive: true \}\)[\s\S]*document\.addEventListener\("pointerup", pointer, \{ capture: true, passive: true \}\)/],
+    ["notes/overlay.tsx", /document\.addEventListener\("pointerdown", outside, \{ capture: true, passive: true \}\)[\s\S]*window\.addEventListener\("pointerdown", pressed, \{ capture: true, passive: true \}\)/],
+    ["design-system/Menu.tsx", /document\.addEventListener\("mousedown", handleClick, \{ passive: true \}\)/],
+    ["terminal-os/use-strip-drag.ts", /win\.addEventListener\("pointermove", move, \{ passive: true \}\); win\.addEventListener\("pointerup", up, \{ passive: true \}\); win\.addEventListener\("pointercancel", finish, \{ passive: true \}\)/],
+  ]
+  for (const [rel, pattern] of checks) {
+    const src = fs.readFileSync(path.join(root, rel), "utf8")
+    assert.match(src, pattern, `${rel} listener must be passive`)
+  }
+})

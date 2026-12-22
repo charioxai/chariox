@@ -110,7 +110,7 @@ export function useStripDrag(strip: RoomStrip): (event: ReactPointerEvent<HTMLEl
       latest.current.update((layout, size) => dropPane(layout, pane, target, size))
       latest.current.focusPane(pane)
     }
-    win.addEventListener("pointermove", move); win.addEventListener("pointerup", up); win.addEventListener("pointercancel", finish)
+    win.addEventListener("pointermove", move, { passive: true }); win.addEventListener("pointerup", up, { passive: true }); win.addEventListener("pointercancel", finish, { passive: true })
     win.addEventListener("resize", invalidateRect); doc.addEventListener("scroll", invalidateRect, scrollOptions)
   }, [])
 }
