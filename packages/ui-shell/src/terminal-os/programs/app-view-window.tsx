@@ -618,14 +618,36 @@ export const AppViewWindow = memo(function AppViewWindow({
     }
   }, [navigator, kernelId, installationId, windowId, storage])
 
+  const deskActiveRef = useRef(deskActive)
+  deskActiveRef.current = deskActive
+  const flushHiddenThemePushRef = useRef<() => void>(() => {})
+
   useEffect(() => {
     if (!look) return
     const viewWindow = surface.current?.ownerDocument.defaultView
     let lastSerializedPublic = ""
     let lastSerializedBuiltIn = ""
     let rafId: number | null = null
+    let pendingHiddenPush = false
+    const nonThemeStyleProps = new Set(["height", "bottom", "--phone-keyboard", "--phone-vh", "--terminal-keyboard", "--keyboard-offset"])
+    const themeStyleSignature = (root: HTMLElement): string => {
+      let sig = root.getAttribute("data-look") ?? ""
+      const style = root.style
+      for (let i = 0; i < style.length; i++) {
+        const prop = style[i]
+        if (!prop || nonThemeStyleProps.has(prop)) continue
+        sig += `\0${prop}=${style.getPropertyValue(prop)}`
+      }
+      return sig
+    }
+    const isSurfaceHidden = () => !deskActiveRef.current || Boolean(surface.current?.closest("[hidden]"))
     const pushNow = (overrideLook?: ReturnType<LookHost["current"]>) => {
       if (mountedHandlesRef.current.size === 0) return
+      if (isSurfaceHidden()) {
+        pendingHiddenPush = true
+        return
+      }
+      pendingHiddenPush = false
       const currentLook = overrideLook ?? look.current()
       const shellHost = surface.current?.closest<HTMLElement>(".shell") ?? surface.current?.closest<HTMLElement>(".terminal-os")
       let builtInTheme: AppViewTheme | null = null
@@ -654,6 +676,14 @@ export const AppViewWindow = memo(function AppViewWindow({
       }
     }
     const schedulePush = (overrideLook?: ReturnType<LookHost["current"]>) => {
+      if (isSurfaceHidden()) {
+        pendingHiddenPush = true
+        if (rafId !== null && viewWindow && typeof viewWindow.cancelAnimationFrame === "function") {
+          viewWindow.cancelAnimationFrame(rafId)
+          rafId = null
+        }
+        return
+      }
       // Push synchronously when rAF is unavailable (tests); otherwise wait one frame so paintLook
       // and CSS media/attribute cascades settle before getComputedStyle reads the new tokens.
       if (!viewWindow || typeof viewWindow.requestAnimationFrame !== "function") {
@@ -666,16 +696,37 @@ export const AppViewWindow = memo(function AppViewWindow({
         pushNow(overrideLook)
       })
     }
+    flushHiddenThemePushRef.current = () => {
+      if (pendingHiddenPush && !isSurfaceHidden()) {
+        pendingHiddenPush = false
+        schedulePush()
+      }
+    }
     const unsubLook = look.subscribe(nextLook => {
       pushNow(nextLook)
       schedulePush(nextLook)
     })
     const cleanups: (() => void)[] = [unsubLook]
+    const ObserverCtor = viewWindow?.MutationObserver ?? (typeof MutationObserver === "function" ? MutationObserver : null)
     const themeRoot = surface.current?.closest<HTMLElement>(".terminal-os")
-    if (themeRoot && typeof MutationObserver === "function") {
-      const observer = new MutationObserver(() => schedulePush())
+    if (themeRoot && ObserverCtor) {
+      let lastStyleSig = themeStyleSignature(themeRoot)
+      const observer = new ObserverCtor(() => {
+        const nextSig = themeStyleSignature(themeRoot)
+        if (nextSig === lastStyleSig) return
+        lastStyleSig = nextSig
+        schedulePush()
+      })
       observer.observe(themeRoot, { attributes: true, attributeFilter: ["data-look", "style"] })
       cleanups.push(() => observer.disconnect())
+    }
+    const hiddenHost = surface.current?.closest<HTMLElement>(".window-frame")
+    if (hiddenHost && ObserverCtor) {
+      const revealObserver = new ObserverCtor(() => {
+        if (!hiddenHost.hasAttribute("hidden")) flushHiddenThemePushRef.current()
+      })
+      revealObserver.observe(hiddenHost, { attributes: true, attributeFilter: ["hidden"] })
+      cleanups.push(() => revealObserver.disconnect())
     }
     if (viewWindow && typeof viewWindow.matchMedia === "function") {
       const mql = viewWindow.matchMedia("(prefers-reduced-transparency: reduce)")
@@ -685,12 +736,17 @@ export const AppViewWindow = memo(function AppViewWindow({
     }
     if (mountedHandlesRef.current.size > 0) schedulePush()
     return () => {
+      flushHiddenThemePushRef.current = () => {}
       if (rafId !== null && viewWindow && typeof viewWindow.cancelAnimationFrame === "function") {
         viewWindow.cancelAnimationFrame(rafId)
       }
       for (const cleanup of cleanups) cleanup()
     }
   }, [look, phone])
+
+  useEffect(() => {
+    if (deskActive) flushHiddenThemePushRef.current()
+  }, [deskActive])
 
   // Deliver deep-link `navigate({ route, params })` through the active per-mount App chrome bridge once mounted.
   const activeNavigation = useMemo<AppNavigationRequest | undefined>(() => {

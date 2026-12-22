@@ -49,7 +49,7 @@ const Column = memo(function Column({ path, trail, read, contextRef }: { readonl
 const columnWidth = 232, previewWidth = 340
 
 /** One column per folder from the root to the folder shown, and the viewer as the last column when a file is open. */
-export function FilesColumns({ chain, reads, active, context, viewer }: { readonly chain: readonly string[]; readonly reads: ReadonlyMap<string, FolderRead>; readonly active: string | null; readonly context: EntryContext; readonly viewer: ReactNode }) {
+export const FilesColumns = memo(function FilesColumns({ chain, reads, active, context, viewer }: { readonly chain: readonly string[]; readonly reads: ReadonlyMap<string, FolderRead>; readonly active: string | null; readonly context: EntryContext; readonly viewer: ReactNode }) {
   const folder = chain.at(-1)
   const strip = useRef<HTMLDivElement>(null)
   const contextRef = useRef(context)
@@ -57,11 +57,14 @@ export function FilesColumns({ chain, reads, active, context, viewer }: { readon
   // The newest column is the one the person works in, so the strip follows it. The last column takes the width that leaves the others whole, so no column is cut at the left edge.
   const follow = () => {
     const element = strip.current
-    if (!element || element.clientWidth === 0) return
+    if (!element || element.closest("[hidden]") || element.clientWidth === 0) return
     const smallest = active ? previewWidth : columnWidth
     const width = `${smallest + ((((element.clientWidth - smallest) % columnWidth) + columnWidth) % columnWidth)}px`
     const last = element.lastElementChild as HTMLElement | null
-    for (const child of element.children) (child as HTMLElement).style.flexBasis = child === last ? width : ""
+    for (const child of element.children) {
+      const target = child === last ? width : ""
+      if ((child as HTMLElement).style.flexBasis !== target) (child as HTMLElement).style.flexBasis = target
+    }
     element.scrollLeft = element.scrollWidth
   }
   const followRef = useRef(follow)
@@ -78,4 +81,4 @@ export function FilesColumns({ chain, reads, active, context, viewer }: { readon
     {chain.map((path, index) => <Column key={path} path={path} trail={chain[index + 1] ?? active} read={reads.get(path)!} stateKey={columnStateKey(path, context)} contextRef={contextRef} />)}
     {active ? <div className="files-column files-preview">{viewer}</div> : null}
   </div>
-}
+})

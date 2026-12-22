@@ -12,21 +12,27 @@ export const displayParty = (contactName: string | null | undefined, number: str
 /** Fit the name to the visible screen after zoom, resizing or a change of caller. */
 export const CallerHeading = memo(function CallerHeading({ name, number }: { readonly name: string; readonly number?: string | null | undefined }) {
   const ref = useRef<HTMLHeadingElement>(null)
+  const lastFitRef = useRef<{ readonly name: string; readonly width: number } | null>(null)
   const fitRef = useRef<() => void>(() => {})
   fitRef.current = () => {
     const heading = ref.current
-    if (!heading || !heading.clientWidth) return
+    if (!heading || heading.closest("[hidden]")) return
+    const width = heading.clientWidth
+    if (!width) return
+    if (lastFitRef.current && lastFitRef.current.name === name && lastFitRef.current.width === width) return
+    lastFitRef.current = { name, width }
     if (heading.style.getPropertyValue("--caller-scale")) heading.style.removeProperty("--caller-scale")
-    if (heading.scrollWidth > heading.clientWidth) {
-      const scale = Math.max(1, 2 * (heading.clientWidth - 1) / heading.scrollWidth)
+    if (heading.scrollWidth > width) {
+      const scale = Math.max(1, 2 * (width - 1) / heading.scrollWidth)
       heading.style.setProperty("--caller-scale", String(scale))
     }
   }
   useLayoutEffect(() => { fitRef.current() }, [name])
   useEffect(() => {
     const heading = ref.current
-    if (!heading || typeof ResizeObserver !== "function") return
-    const observer = new ResizeObserver(() => { fitRef.current() })
+    const ObserverCtor = heading?.ownerDocument.defaultView?.ResizeObserver ?? (typeof ResizeObserver === "function" ? ResizeObserver : null)
+    if (!heading || !ObserverCtor) return
+    const observer = new ObserverCtor(() => { fitRef.current() })
     observer.observe(heading)
     return () => observer.disconnect()
   }, [])

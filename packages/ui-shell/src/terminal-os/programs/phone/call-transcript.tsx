@@ -24,7 +24,7 @@ export const CallTranscript = memo(function CallTranscript({ lines, label = "Liv
     if (!element || typeof ResizeObserver !== "function") return
     // A handover request can shorten the visible log without adding any speech; reuse one observer across lines.
     const observer = new ResizeObserver(() => {
-      if (element.clientHeight > 0) element.scrollTop = element.scrollHeight
+      if (!element.closest("[hidden]") && element.clientHeight > 0) element.scrollTop = element.scrollHeight
     })
     observer.observe(element)
     return () => observer.disconnect()
