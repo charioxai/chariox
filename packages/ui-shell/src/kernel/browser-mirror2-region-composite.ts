@@ -66,6 +66,8 @@ const createsFixedContainingBlock = (style: CSSStyleDeclaration): boolean =>
   || /\b(?:paint|layout|strict|content)\b/.test(style.contain ?? '')
   || style.contentVisibility === 'auto' || style.contentVisibility === 'hidden'
   || /\b(?:transform|translate|rotate|scale|filter|backdrop-filter|perspective)\b/.test(style.willChange ?? '')
+  || style.contentVisibility === 'auto' || style.contentVisibility === 'hidden'
+  || /(?:^|[\s,])(?:transform|translate|rotate|scale|filter|perspective|backdrop-filter|contain)(?=$|[\s,])/.test(style.willChange ?? '')
 
 /**
  * Visible clip rectangle (in root mirror viewport coordinates) imposed on `element` by enclosing
@@ -199,7 +201,7 @@ export function compositedSize(element: HTMLElement, layout: readonly [number, n
     const view: Window | null = at.ownerDocument.defaultView
     if (view) {
       const style = view.getComputedStyle(at)
-      if (compositing(style) || (at === element && element.localName === 'video' && videoBoxInset(style))) composited = true
+      if ((at === element || style.display !== 'contents') && (compositing(style) || (at === element && element.localName === 'video' && videoBoxInset(style)))) composited = true
     }
     const root = at.getRootNode?.() as (Node & { host?: Element }) | undefined
     const frame: Element | null | undefined = view?.frameElement
