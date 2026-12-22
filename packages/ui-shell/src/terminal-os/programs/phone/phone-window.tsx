@@ -25,7 +25,7 @@ import { useAction } from "../../data/use-action.js"
 import { useRecentCallDetail } from "../../data/use-call-transcript.js"
 import { useContactsData, type ContactsDataState } from "../../data/use-contacts-client.js"
 import { useHandsetService } from "../../data/use-phone-status.js"
-import { usePhoneData } from "../../data/use-phone-client.js"
+import { useOtherCallingMachines, usePhoneData } from "../../data/use-phone-client.js"
 import { SelectedMachineContext } from "../../selected-machine.js"
 import { Icon } from "../../icon.js"
 import { OpenMessagesContext } from "../../pane-turn-info.js"
@@ -342,6 +342,10 @@ export function PhoneWindow({
   const recentContact = recentEntry ? matchContactForNumber(recentEntry.number, effectiveContactsData.contacts) : null
   const showRecentContact = recentEntry !== null && recentContact !== null && viewingRecentContact
 
+  const noModem = !activeCall && !serviceNotice && statusLoaded && !isVoiceCapableKernel(status)
+  const canReturn = !here && !!handset && kernels.some(kernel => kernel.id === handset && kernel.availability.listed)
+  const calling = useOtherCallingMachines(navigator?.openViewLink, kernels, client?.kernelId ?? null, noModem && !canReturn)
+
   if (liveCallId && (!activeCall || !client)) return null
   if (!client) {
     return (
@@ -353,13 +357,20 @@ export function PhoneWindow({
   }
 
   if (!activeCall && (serviceNotice || (statusLoaded && !isVoiceCapableKernel(status)))) {
-    const canReturn = !here && handset && kernels.some(kernel => kernel.id === handset && kernel.availability.listed)
-    const line = serviceNotice ?? error ?? (canReturn ? "Calls go through your phone" : "This machine has no voice-capable modem.")
+    const noModemLine = calling.settled && calling.machines.length === 0
+      ? "This machine has no voice-capable modem. Connect a machine with a cellular modem to make calls."
+      : "This machine has no voice-capable modem."
+    const line = serviceNotice ?? error ?? (canReturn ? "Calls go through your phone" : noModemLine)
     return (
       <div className="phone-window" data-phone-window>
         <style>{phoneProgramStyles}</style>
         <PlaceholderView icon="phone" title="Phone" line={line} data-phone-unavailable>
-          {canReturn && <button type="button" className="button-inverted" onClick={() => machine.select(handset)}>Use Mobile</button>}
+          {canReturn && handset && <button type="button" className="button-inverted" onClick={() => machine.select(handset)}>Use Mobile</button>}
+          {!canReturn && machine && calling.machines.map(kernel => (
+            <button key={kernel.id} type="button" className="button-inverted" data-phone-use-machine={kernel.id} onClick={() => machine.select(kernel.id)}>
+              Use {kernel.name}
+            </button>
+          ))}
         </PlaceholderView>
       </div>
     )
