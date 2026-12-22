@@ -180,6 +180,8 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
    css_width:source.region.css_width,css_height:source.region.css_height,region_offset:placement};
   stream=new DisplayStream({...result,tab_id:tab.tab_id,observed_by:scope,relay_binary:command.codecs.includes('chariox-relay-binary-v96'),
    dependencies:command.codecs.includes('chariox-video-dependencies-v1'),stripes:false},{timing:host.timing,encoder});
+  stream.viewFocused = command.focused !== false;
+  host.cpuGovernor?.register(stream.subscription_id, { focused: stream.viewFocused, parked: Boolean(stream.parked) });
   // A screencast region has no window: its frames are current while its source is (policy, document and fences).
   // Row 1218: wire steady-state publishCurrent (4 Hz + immediate on attr/scroll) for per-frame publication checks
   // like headed regions do, keeping full live isCurrent for startup and input.
@@ -240,8 +242,9 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   let closing;
   stream.close=()=>closing??=(async()=>{
    const failedBeforeClose=encoderFailed(encoder);
+   host.cpuGovernor?.unregister(stream.subscription_id);
    try{const errors=(await Promise.allSettled([close(),source.close()])).filter(r=>r.status==='rejected').map(r=>r.reason);if(errors.length)throw new AggregateError(errors,'MD-DISPLAY: region teardown failed');}
-   finally{if(failedBeforeClose)host.portableEncoderUnavailable=true;await lease.close();if(!usedDirect&&!host.portableEncoderUnavailable)warmSpareEncoder(host);}
+   finally{if(failedBeforeClose)host.portableEncoderUnavailable=true;await lease.close();if(!usedDirect&&!host.portableEncoderUnavailable&&host.generation===generation&&!host.stopping&&!host.stopped)warmSpareEncoder(host);}
   })();
   lease.attachDisplay(stream);host.armDisplayExpiry(stream);
   return result;
