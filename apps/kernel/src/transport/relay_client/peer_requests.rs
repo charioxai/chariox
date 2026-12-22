@@ -1011,6 +1011,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
                 | RelayPeerRequest::UnsubscribeWorkflowNotifications { .. }
                 | RelayPeerRequest::DeliverWorkflowNotification { .. }
                 | RelayPeerRequest::PeerAgentMessage { .. }
+                | RelayPeerRequest::PeerAppMessage { .. }
                 | RelayPeerRequest::PeerAgentCancel { .. }
                 | RelayPeerRequest::SetWorkflowResponsible { .. }
                 | RelayPeerRequest::ApplyWorkflowResponsible { .. }
@@ -3274,6 +3275,7 @@ fn peer_agent_request(request: &RelayPeerRequest) -> bool {
     matches!(
         request,
         RelayPeerRequest::PeerAgentMessage { .. }
+            | RelayPeerRequest::PeerAppMessage { .. }
             | RelayPeerRequest::PeerAgentCancel { .. }
             | RelayPeerRequest::SetWorkflowResponsible { .. }
             | RelayPeerRequest::ApplyWorkflowResponsible { .. }
@@ -3296,6 +3298,7 @@ fn peer_agent_stamp_matches(request: &RelayPeerRequest, from_daemon_id: &str) ->
         | RelayPeerRequest::SpawnRoomPeer { sender, .. }
         | RelayPeerRequest::DeleteRoomPeer { sender, .. }
         | RelayPeerRequest::StartRoomWorkflow { sender, .. } => sender.kernel_id.as_str(),
+        RelayPeerRequest::PeerAppMessage { sender, .. } => sender.kernel_id.as_str(),
         RelayPeerRequest::ApplyWorkflowResponsible { workflow, .. } => workflow.kernel_id.as_str(),
         RelayPeerRequest::DeliverPeerAgentOutcome {
             outcome:
@@ -7376,6 +7379,28 @@ mod peer_agent_stamp_tests {
                 permission_level: crate::provider::AgentPermissionLevel::Required,
             },
         }
+    }
+
+    #[test]
+    fn an_app_stamp_naming_another_kernel_is_refused() {
+        let from = |kernel: &str| RelayPeerRequest::PeerAppMessage {
+            protocol_version: RELAY_PEER_PROTOCOL_VERSION,
+            request_id: "request-1".into(),
+            sender: crate::transport::relay_peer::PeerAppStamp {
+                kernel_id: kernel.into(),
+                installation_id: "app-1".into(),
+                app_id: "com.chariox.todo".into(),
+                app_display_name: "Todo".into(),
+            },
+            target: PeerAgentAddress {
+                room: "room-b".into(),
+                agent: "peer".into(),
+            },
+            message: "Todo due now".into(),
+        };
+        assert!(peer_agent_request(&from("kernel-a")));
+        assert!(peer_agent_stamp_matches(&from("kernel-a"), "kernel-a"));
+        assert!(!peer_agent_stamp_matches(&from("kernel-c"), "kernel-a"));
     }
 
     #[test]

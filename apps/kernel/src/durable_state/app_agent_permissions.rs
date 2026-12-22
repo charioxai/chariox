@@ -43,6 +43,15 @@ pub(crate) struct AgentPromptPermission {
     pub(crate) agent_id: String,
     pub(crate) decision: AgentPromptDecision,
     pub(crate) decided_at_ms: u64,
+    /// Set for an agent on another machine of the person.
+    pub(crate) remote: Option<RemoteAgent>,
+}
+
+/// An agent on another machine: its kernel, and the name the person chose it by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemoteAgent {
+    pub(crate) kernel_id: String,
+    pub(crate) label: String,
 }
 
 pub(crate) enum AgentPermissionCommand {
@@ -113,7 +122,18 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
             owner_id TEXT NOT NULL, installation_id TEXT NOT NULL, agent_id TEXT NOT NULL,
             app_id TEXT NOT NULL, app_display_name TEXT NOT NULL, prompt_text TEXT NOT NULL,
             prompt_key TEXT, answer_by_ms INTEGER NOT NULL);",
-    )
+    )?;
+    let columns: Vec<String> = connection
+        .prepare("PRAGMA table_info(app_agent_permissions)")?
+        .query_map([], |row| row.get(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !columns.iter().any(|column| column == "kernel_id") {
+        connection.execute_batch(
+            "ALTER TABLE app_agent_permissions ADD COLUMN kernel_id TEXT;
+             ALTER TABLE app_agent_permissions ADD COLUMN agent_label TEXT;",
+        )?;
+    }
+    Ok(())
 }
 
 impl DurableKernelStateStore {
@@ -130,11 +150,13 @@ impl DurableKernelStateStore {
         crate::durable_state::await_writer_response(receiver).map_err(|_| "STORAGE_UNAVAILABLE")?
     }
 
+    /// `kernel` is the other machine the agent is on; an answer counts for that place only.
     pub(crate) fn app_agent_permission(
         &self,
         owner: &str,
         installation: &str,
         agent_id: &str,
+        kernel: Option<&str>,
     ) -> Result<Option<AgentPromptDecision>, &'static str> {
         let connection = self
             .lock_connection("durable_state.app_agent_permissions")
@@ -142,8 +164,8 @@ impl DurableKernelStateStore {
         let word: Option<String> = connection
             .query_row(
                 "SELECT decision FROM app_agent_permissions
-                 WHERE owner_id=?1 AND installation_id=?2 AND agent_id=?3",
-                params![owner, installation, agent_id],
+                 WHERE owner_id=?1 AND installation_id=?2 AND agent_id=?3 AND kernel_id IS ?4",
+                params![owner, installation, agent_id, kernel],
                 |row| row.get(0),
             )
             .optional()
@@ -213,7 +235,8 @@ impl DurableKernelStateStore {
             .map_err(|_| "STORAGE_UNAVAILABLE")?;
         let mut statement = connection
             .prepare(
-                "SELECT agent_id, decision, decided_at_ms FROM app_agent_permissions
+                "SELECT agent_id, decision, decided_at_ms, kernel_id, agent_label
+                 FROM app_agent_permissions
                  WHERE owner_id=?1 AND installation_id=?2 ORDER BY decided_at_ms, agent_id",
             )
             .map_err(|_| "STORAGE_UNAVAILABLE")?;
@@ -223,15 +246,22 @@ impl DurableKernelStateStore {
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, i64>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             })
             .map_err(|_| "STORAGE_UNAVAILABLE")?;
         rows.map(|row| {
-            let (agent_id, decision, decided_at_ms) = row.map_err(|_| "STORAGE_UNAVAILABLE")?;
+            let (agent_id, decision, decided_at_ms, kernel_id, label) =
+                row.map_err(|_| "STORAGE_UNAVAILABLE")?;
             Ok(AgentPromptPermission {
                 agent_id,
                 decision: AgentPromptDecision::from_word(&decision).ok_or("STORAGE_UNAVAILABLE")?,
                 decided_at_ms: decided_at_ms as u64,
+                remote: kernel_id.map(|kernel_id| RemoteAgent {
+                    kernel_id,
+                    label: label.unwrap_or_default(),
+                }),
             })
         })
         .collect()
@@ -289,14 +319,17 @@ fn apply(connection: &mut Connection, command: AgentPermissionCommand) -> Result
             transaction
                 .execute(
                     "INSERT OR REPLACE INTO app_agent_permissions
-                       (owner_id, installation_id, agent_id, decision, decided_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                       (owner_id, installation_id, agent_id, decision, decided_at_ms, kernel_id,
+                        agent_label)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![
                         owner,
                         installation,
                         permission.agent_id,
                         permission.decision.word(),
                         permission.decided_at_ms as i64,
+                        permission.remote.as_ref().map(|remote| &remote.kernel_id),
+                        permission.remote.as_ref().map(|remote| &remote.label),
                     ],
                 )
                 .map_err(storage)?;

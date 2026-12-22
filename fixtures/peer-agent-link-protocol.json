@@ -1,5 +1,5 @@
 {
-  "peer": 469,
+  "peer": 475,
   "requests": [
     {
       "kind": "peer_agent_message",
@@ -21,6 +21,22 @@
         "mode": "build",
         "permission_level": "required"
       }
+    },
+    {
+      "kind": "peer_app_message",
+      "protocol_version": 0,
+      "request_id": "request-6",
+      "sender": {
+        "kernel_id": "kernel-a",
+        "installation_id": "app-1",
+        "app_id": "com.chariox.todo",
+        "app_display_name": "Todo"
+      },
+      "target": {
+        "room": "room-b",
+        "agent": "peer"
+      },
+      "message": "Todo due now"
     },
     {
       "kind": "peer_agent_cancel",
@@ -164,6 +180,12 @@
         "room_id": "room-b",
         "agent_id": "agent-b"
       }
+    },
+    {
+      "kind": "peer_app_message_accepted",
+      "protocol_version": 0,
+      "duplicate": false,
+      "prompt_id": "prompt-1"
     },
     {
       "kind": "peer_agent_subscribed",

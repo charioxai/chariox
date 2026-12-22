@@ -1907,6 +1907,8 @@ const agents = Object.freeze({
     };
     if (opts?.kind !== undefined && opts?.kind !== null) payload.kind = String(opts.kind);
     if (opts?.roomId !== undefined && opts?.roomId !== null) payload.roomId = String(opts.roomId);
+    // An agent on another machine, as `chariox.ui.pickAgent` named it.
+    if (opts?.machineId !== undefined && opts?.machineId !== null) payload.machineId = String(opts.machineId);
     // The same key again is the same prompt: an App that stopped before it noted the answer may repeat it.
     if (opts?.idempotencyKey !== undefined && opts?.idempotencyKey !== null) {
       payload.idempotencyKey = String(opts.idempotencyKey);

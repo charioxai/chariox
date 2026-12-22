@@ -35,6 +35,9 @@ export interface AppPickedAgent {
   readonly name: string
   readonly roomId: string
   readonly roomName: string
+  /** Only for an agent on another machine than the App's: where `agents.prompt` finds it. */
+  readonly machineId?: string
+  readonly machineName?: string
 }
 
 export interface AppChromeBridgeCallbacks {

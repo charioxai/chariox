@@ -344,7 +344,7 @@ pub use api::{
     PauseAppAutomationRequest, PrepareDeploymentAppsRequest, PreviewDeploymentAppsRequest,
     RestoreAppDataSnapshotRequest, RevokeAppAccountRequest, RevokeAppAgentPermissionRequest,
     RevokeAppConnectionRequest, RevokeAppFileGrantsRequest, RevokeAppFolderGrantRequest,
-    RevokeAppStandingRequest, SaveAppFileExportRequest, SetAppAgentPermissionRequest,
+    RevokeAppStandingRequest, SaveAppFileExportRequest, SetAppAgentPermissionRequest, AppAgentMachine,
     SetAppInboxRoutePausedRequest,
     SetAppViewPanelRequest, StartAppOAuthRequest, SubscribeUserAppViewsRequest,
     TestAppInboxRouteRequest, UninstallAppRequest, UserAppView, UserAppViewHost,

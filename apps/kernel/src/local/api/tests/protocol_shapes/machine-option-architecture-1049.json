@@ -1,6 +1,6 @@
 {
   "protocol_version": 1054,
-  "relay_peer_protocol_version": 469,
+  "relay_peer_protocol_version": 475,
   "requests": [
     { "MachineAcquisition": { "action": "options", "architecture": "arm64" } },
     { "MachineAcquisition": { "action": "options", "query": "arm64", "region": "fsn1", "architecture": "aarch64", "min_vcpu": 4, "min_ram_gb": 8, "max_rate_per_minute_micros": 1000 } }

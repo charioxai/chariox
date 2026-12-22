@@ -12,7 +12,7 @@ import { AgentPicker } from "./agent-picker.js"
 
 test.afterEach(cleanup)
 
-const here = "k-here" as KernelId, away = "k-away" as KernelId
+const here = "k-here" as KernelId, away = "k-away" as KernelId, theirs = "k-theirs" as KernelId
 const still = <T,>(value: T) => ({ get: () => value, subscribe: () => () => {} })
 const kernel = (id: KernelId, name: string) => ({ id, name, machineName: name, presence: "online", machinePresence: "online", link: { state: "ready", protocol: 1051 }, connectivity: { state: "connected", protocol: 1051 }, heartbeatAt: null, lastSeenAt: null })
 const agent = (kernelId: KernelId, roomId: string, id: string, name: string, hidden = false) =>
@@ -24,29 +24,32 @@ const assistant = (id: string, name: string, agentId: string) =>
 
 const kept = new Map<string, "always" | "deny">()
 const sent: Record<string, unknown>[] = []
-let refuses = false
+let refuses = false, apart = false
 const answers = async (_kernel: KernelId, request: Record<string, any>) => {
   const set = request.SetAppAgentPermission
   if (set) {
     sent.push(set)
     if (refuses) throw new Error("the machine is gone")
+    if (apart) return { AppRequestFailed: { code: "unauthorized" } }
     kept.set(set.agent_id, set.decision)
   }
   return { AppAgentPermissions: { installation_id: "app-todo", permissions: [...kept].map(([agent_id, decision]) => ({ agent_id, agent_name: "", decision, decided_at_ms: 1 })) } }
 }
-test.beforeEach(() => { kept.clear(); sent.length = 0; refuses = false })
+test.beforeEach(() => { kept.clear(); sent.length = 0; refuses = false; apart = false })
 
 const navigator = {
   requestKernel: answers,
   directoryPhase: still({ state: "ready" }),
-  kernels: still({ order: [here, away], byId: { [here]: kernel(here, "Laptop"), [away]: kernel(away, "Server") } }),
+  kernels: still({ order: [here, away, theirs], byId: { [here]: kernel(here, "Laptop"), [away]: kernel(away, "Server"), [theirs]: { ...kernel(theirs, "Their Mac"), shared: true } } }),
   rooms: still({
     [here]: { phase: { state: "ready" }, projects: [], rooms: [room(here, "r1", "Launch")] },
     [away]: { phase: { state: "ready" }, projects: [], rooms: [room(away, "r9", "Infra")] },
+    [theirs]: { phase: { state: "ready" }, projects: [], rooms: [room(theirs, "r7", "Guests")] },
   }),
   agents: still({
     [here]: { r1: [agent(here, "r1", "a1", "Planner"), agent(here, "r1", "a2", "Writer"), agent(here, "r1", "a3", "Shelved", true)] },
     [away]: { r9: [agent(away, "r9", "a9", "Deployer")] },
+    [theirs]: { r7: [agent(theirs, "r7", "a7", "Their helper")] },
   }),
   assistants: still({ [here]: [assistant("s1", "Ada", "a-ada")], [away]: [assistant("s9", "Bob", "a-bob")] }),
   prompts: { pendingDeletes: still([]) },
@@ -63,10 +66,30 @@ function open() {
   return { chosen, names }
 }
 
-test("the list holds the agents and Assistants of the App's own machine, without the ones the person hid", () => {
+test("the list holds the agents and Assistants of all the person's own machines, without hidden ones and other people's", () => {
   const { names } = open()
   assert.equal(document.querySelector("[role=dialog]")?.getAttribute("aria-label"), "Choose an agent for Todo")
-  assert.deepEqual(names().sort(), ["Ada", "Planner", "Writer"])
+  assert.deepEqual(names().sort(), ["Ada", "Bob", "Deployer", "Planner", "Writer"])
+  assert.equal(document.querySelector("[data-one-machine]"), null, "the machine filter is offered")
+})
+
+test("an agent on another machine is named with it, and the App learns where it is", async () => {
+  const { chosen } = open()
+  await settle()
+  fireEvent.input(document.querySelector(".agents-search input")!, { target: { value: "deploy" } })
+  click("[data-agent]")
+  const label = "Deployer in Infra on Server"
+  assert.match(document.querySelector("[data-agent-pick-question]")!.textContent!, new RegExp(`^Let Todo message ${label}\\?`))
+  apart = true
+  click('[data-action="agent-pick-allow"]')
+  await settle()
+  assert.equal(document.querySelector("[role=alert]")?.textContent, "Todo’s machine isn’t connected to your account, so it can’t reach Server. Connect it first, or choose an agent on its own machine.")
+  assert.equal(chosen.length, 0)
+  apart = false
+  click('[data-action="agent-pick-allow"]')
+  await settle()
+  assert.deepEqual(sent.at(-1), { installation_id: "app-todo", agent_id: "a9", decision: "always", machine: { machine_id: away, agent_label: label } })
+  assert.deepEqual(chosen, [{ id: "a9", kind: "agent", name: "Deployer", roomId: "r9", roomName: "Infra", machineId: away, machineName: "Server" }])
 })
 
 test("search narrows the list, and a click gives the App that one agent", async () => {

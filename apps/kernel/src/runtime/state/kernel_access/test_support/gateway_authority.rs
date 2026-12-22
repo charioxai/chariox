@@ -85,6 +85,7 @@ fn refused_shapes() -> Vec<LocalDaemonRequest> {
             installation_id: "todo".into(),
             agent_id: "agent-planner".into(),
             decision: crate::local::AppAgentPromptDecision::Always,
+            machine: None,
         }),
     ]
 }

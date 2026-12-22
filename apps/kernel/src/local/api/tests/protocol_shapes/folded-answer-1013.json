@@ -1,6 +1,6 @@
 {
   "protocol_version": 1054,
-  "relay_peer_protocol_version": 469,
+  "relay_peer_protocol_version": 475,
   "outcome": {
     "kind": "answered_in_turn",
     "reason": "",

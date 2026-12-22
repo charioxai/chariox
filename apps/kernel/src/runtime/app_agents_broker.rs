@@ -3,10 +3,12 @@
 //!
 //! - `host.notify_person {title, body?, tag?}` -> `{ok: true, noticeId}`
 //! - `agents.list {}` -> `{items: [{id, kind, name, roomId, roomName, machineName, status}]}`
-//! - `agents.prompt {targetId, kind?, roomId?, text, idempotencyKey?}` -> `{ok: true, promptId}`, or
+//! - `agents.prompt {targetId, kind?, roomId?, machineId?, text, idempotencyKey?}` -> `{ok: true, promptId}`, or
 //!   `{ok: true, promptId: null, awaiting: "person"}` while the person's first-use card for this
 //!   App and agent is open (row 1473); `PERMISSION_DENIED` once the person denied it. A repeat
-//!   under the same `idempotencyKey` sends nothing and gets the first answer.
+//!   under the same `idempotencyKey` sends nothing and gets the first answer. With another
+//!   machine's `machineId`: `MACHINE_UNREACHABLE` (retryable) while it is off, and
+//!   `PERMISSION_REQUIRED` when the person has not allowed it in the picker.
 //!
 //! `agents.*` requires signed manifest `capabilities.agents` (`read`/`select`/`activate`
 //! to list; `activate` to prompt). App identity (`displayName`, `appId`) always comes
@@ -14,6 +16,7 @@
 use super::app_event_routing_broker::RoutingHostSlot;
 use super::app_operation_budget::AppOperationBudget;
 use super::state::app_agent_prompt_card::{AppPromptAnswer, AppPromptFailure, AppPromptSender};
+use super::state::app_agent_remote_prompt::RemotePromptTarget;
 use crate::agent::AgentState;
 use crate::durable_state::{StoredNotice, APP_NOTIFY_NOTICE_PREFIX};
 use crate::local::PersonInboxPriority;
@@ -62,6 +65,9 @@ struct PromptAgentParams {
     kind: Option<String>,
     #[serde(default)]
     room_id: Option<String>,
+    /// The machine the agent is on, as `chariox.ui.pickAgent` gave it. Absent: this one.
+    #[serde(default)]
+    machine_id: Option<String>,
     text: String,
     #[serde(default)]
     idempotency_key: Option<String>,
@@ -417,14 +423,53 @@ impl AppAgentsBroker {
             }
         }
 
+        let sender = AppPromptSender {
+            owner: self.owner.clone(),
+            installation: self.installation.clone(),
+            app_id: self.app_id.clone(),
+            app_display_name: self.app_display_name.clone(),
+        };
+        if let Some(machine) = input
+            .machine_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|machine| !machine.is_empty() && !state.is_this_machine(machine))
+        {
+            let room = input.room_id.as_deref().map(str::trim).unwrap_or_default();
+            if room.is_empty() {
+                return Err(error(
+                    "INVALID_ARGUMENT",
+                    "roomId is required for an agent on another machine",
+                    false,
+                ));
+            }
+            let sent = state.prompt_agent_on_machine(
+                sender,
+                RemotePromptTarget {
+                    kernel: machine.to_owned(),
+                    room: room.to_owned(),
+                    agent: target_id.to_owned(),
+                },
+                text.to_owned(),
+                input.idempotency_key,
+            );
+            return match tokio::time::timeout_at(deadline, sent).await {
+                Ok(Ok(prompt_id)) => Ok(json!({ "ok": true, "promptId": prompt_id })),
+                Ok(Err(failure)) => Err(error(
+                    failure.code(),
+                    failure.message(),
+                    failure.retryable(),
+                )),
+                Err(_) => Err(error(
+                    "APP_OPERATION_STOPPED",
+                    "App operation timed out",
+                    true,
+                )),
+            };
+        }
         let prompt = state
             .app_agent_prompt(
-                AppPromptSender {
-                    owner: self.owner.clone(),
-                    installation: self.installation.clone(),
-                    app_id: self.app_id.clone(),
-                    app_display_name: self.app_display_name.clone(),
-                },
+                sender,
                 target_id,
                 input.room_id.as_deref(),
                 text,
@@ -1236,6 +1281,7 @@ mod tests {
                 installation_id: "inst-todo-1".into(),
                 agent_id: agent_id.to_owned(),
                 decision,
+                machine: None,
             });
             state.app_agent_permission_request(owner.clone(), "inst-todo-1".into(), request)
         };

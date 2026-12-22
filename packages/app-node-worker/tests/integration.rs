@@ -532,6 +532,9 @@ impl Broker for MockBroker {
             "agents.prompt" if params["text"] == "held" => {
                 Ok(json!({ "ok": true, "promptId": null, "awaiting": "person" }))
             }
+            "agents.prompt" if params["machineId"] == "kernel-server" => Ok(
+                json!({ "ok": true, "promptId": format!("there-in-{}", params["roomId"].as_str().unwrap_or("?")) }),
+            ),
             "agents.prompt" if params["idempotencyKey"] == "todo-1:1" => {
                 Ok(json!({ "ok": true, "promptId": "prompt-of-todo-1" }))
             }
@@ -1147,6 +1150,7 @@ export default {
       sent: await prompt({ targetId: 'agent-1', text: 'sent' }),
       held: await prompt({ targetId: 'agent-1', text: 'held' }),
       keyed: await prompt({ targetId: 'agent-1', text: 'sent', idempotencyKey: 'todo-1:1' }),
+      there: await prompt({ targetId: 'agent-9', text: 'sent', roomId: 'room-9', machineId: 'kernel-server' }),
     }),
   },
 };
@@ -1198,7 +1202,8 @@ export default {
         matches!(res, Outcome::Success(ref s) if s.result == json!({
             "sent": { "ok": true, "promptId": "prompt-7" },
             "held": { "ok": true, "promptId": "", "awaiting": "person" },
-            "keyed": { "ok": true, "promptId": "prompt-of-todo-1" }
+            "keyed": { "ok": true, "promptId": "prompt-of-todo-1" },
+            "there": { "ok": true, "promptId": "there-in-room-9" }
         })),
         "unexpected agents.prompt results: {res:?}"
     );

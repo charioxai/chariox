@@ -258,10 +258,13 @@ non-configurable guest APIs validated at both the guest boundary and the trusted
     user override precedence outside the iframe.
 - **Choosing one of the person's agents (`window.chariox.ui`):**
   - `pickAgent()` asks the client to show the person its own agent list over the App's
-    window (the same rows, search and filters as the agents panel, for the App's own
-    machine). It resolves with the one chosen agent
-    (`{id, kind: "assistant" | "agent", name, roomId, roomName}`) or `null` when the person
-    closed the list. The page never gets the list. Only trusted Apps may ask
+    window (the same rows, search and filters as the agents panel, for the person's own
+    machines). It resolves with the one chosen agent
+    (`{id, kind: "assistant" | "agent", name, roomId, roomName}`, and `machineId` and
+    `machineName` when the agent is on another machine than the App) or `null` when the
+    person closed the list. The App passes `machineId` and `roomId` on to `agents.prompt`,
+    which answers `MACHINE_UNREACHABLE` (retryable, safe to repeat under one
+    `idempotencyKey`) while that machine is off. The page never gets the list. Only trusted Apps may ask
     (`AGENT_PICK_NOT_ALLOWED`); one list is open at a time (`AGENT_PICK_OPEN`).
     The first time the person chooses an agent for this App, the client also asks whether
     the App may message it (`SetAppAgentPermission`) and returns the agent only after

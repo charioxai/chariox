@@ -1,6 +1,6 @@
 {
   "local_protocol": 1054,
-  "peer_protocol": 469,
+  "peer_protocol": 475,
   "claude_foreground_completed": {
     "tool": "Read",
     "status": "completed",

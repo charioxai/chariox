@@ -14,6 +14,7 @@ fn app_agent_permissions_contract_snapshot() {
         json!({"ListAppAgentPermissions":{"installation_id":"todo"}}),
         json!({"RevokeAppAgentPermission":{"installation_id":"todo","agent_id":"agent-planner"}}),
         json!({"SetAppAgentPermission":{"installation_id":"todo","agent_id":"agent-planner","decision":"always"}}),
+        json!({"SetAppAgentPermission":{"installation_id":"todo","agent_id":"agent-deployer","decision":"deny","machine":{"machine_id":"kernel-server","agent_label":"Deployer in Infra on Server"}}}),
     ];
     for value in &requests {
         let request: LocalDaemonRequest = serde_json::from_value(value.clone()).unwrap();
@@ -37,7 +38,7 @@ fn app_agent_permissions_contract_snapshot() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "9a7b106c5bbb1fdac2e53fc698f57893490cfd2f3157dd1535cfd432a1bb2b0a"
+        "a60e2820e150faacdb12b1724a6f0a5013431acb5eb2c470270e5f8f502fdc3b"
     );
     // Only the person ends or gives a kept answer, and only by agent: no field names an owner.
     for forged in [
@@ -46,6 +47,7 @@ fn app_agent_permissions_contract_snapshot() {
         json!({"ListAppAgentPermissions":{"installation_id":"todo","agent_id":"a"}}),
         json!({"SetAppAgentPermission":{"installation_id":"todo","agent_id":"a","decision":"allow_once"}}),
         json!({"SetAppAgentPermission":{"installation_id":"todo","agent_id":"a","decision":"always","owner":"someone-else"}}),
+        json!({"SetAppAgentPermission":{"installation_id":"todo","agent_id":"a","decision":"always","machine":{"machine_id":"kernel-server"}}}),
     ] {
         assert!(serde_json::from_value::<LocalDaemonRequest>(forged).is_err());
     }

@@ -4,8 +4,8 @@ mod snapshot_wire;
 use serde::{Deserialize, Serialize};
 
 pub use super::relay_peer_agents::{
-    PeerAgentAddress, PeerAgentOutcome, PeerAgentRefusal, PeerAgentStamp, PeerCallerAuthority,
-    PeerFollow, PeerOutcomeAck,
+    PeerAgentAddress, PeerAgentOutcome, PeerAgentRefusal, PeerAgentStamp, PeerAppStamp,
+    PeerCallerAuthority, PeerFollow, PeerOutcomeAck,
 };
 use crate::agent::GitWorktreePlacement;
 use crate::execution_lease::{ExecutionLease, LeasedAgent, RemoteWorkflowTurnContext};
@@ -283,7 +283,8 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// one owner (`JoinFolderSyncPeer`, `GetFolderSyncManifest`, `FolderSyncNotify`).
 /// Peer 464 (local 1041, row 507): `VaultUseTarget::MachineLogin { kernel_id }` carried in home Vault workspace-secret requests.
 /// Peer 469 (L22 union, o#2918 MH-4): binds sealed direct WebRTC offers (466) and ICE gathering phase (468) to the peer version.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 469;
+/// Peer 475 (issue 467): `PeerAppMessage` -> `PeerAppMessageAccepted`, an App's prompt to an agent on another machine of its owner.
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 475;
 /// Protocol 1041 / Peer 464: one file or tombstone entry exchanged in a generic folder-sync
 /// manifest between paired kernels of the same owner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1089,6 +1090,15 @@ pub enum RelayPeerRequest {
         reply_requested: bool,
         caller_authority: PeerCallerAuthority,
     },
+    /// An App on the sending kernel prompts an ordinary agent of a room here. The person allowed
+    /// that App and agent on the sending kernel; one `request_id` is one prompt.
+    PeerAppMessage {
+        protocol_version: u32,
+        request_id: String,
+        sender: PeerAppStamp,
+        target: PeerAgentAddress,
+        message: String,
+    },
     PeerAgentCancel {
         protocol_version: u32,
         request_id: String,
@@ -1831,6 +1841,11 @@ pub enum RelayPeerResponse {
         duplicate: bool,
         target: PeerAgentStamp,
         delivery: Option<crate::transport::relay_peer_agents::AgentMessageDelivery>,
+    },
+    PeerAppMessageAccepted {
+        protocol_version: u32,
+        duplicate: bool,
+        prompt_id: String,
     },
     PeerAgentSubscribed {
         protocol_version: u32,

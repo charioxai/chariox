@@ -261,6 +261,8 @@ test("the person gives, lists and ends an answer about an App messaging their ag
   const { listAppAgentPermissionsRequest, revokeAppAgentPermissionRequest, setAppAgentPermissionRequest } = await import("./ipc-app-requests.js")
   assert.deepEqual(listAppAgentPermissionsRequest("todo"), { ListAppAgentPermissions: { installation_id: "todo" } })
   assert.deepEqual(revokeAppAgentPermissionRequest("todo", "agent-planner"), { RevokeAppAgentPermission: { installation_id: "todo", agent_id: "agent-planner" } })
+  assert.deepEqual(setAppAgentPermissionRequest("todo", "agent-deployer", "deny", { machineId: "kernel-server", agentLabel: "Deployer in Infra on Server" }),
+    { SetAppAgentPermission: { installation_id: "todo", agent_id: "agent-deployer", decision: "deny", machine: { machine_id: "kernel-server", agent_label: "Deployer in Infra on Server" } } })
   assert.deepEqual(setAppAgentPermissionRequest("todo", "agent-planner", "always"), { SetAppAgentPermission: { installation_id: "todo", agent_id: "agent-planner", decision: "always" } })
 })
 

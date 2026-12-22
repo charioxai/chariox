@@ -114,6 +114,16 @@ impl KernelRuntimeState {
                     result => result,
                 }
             }
+            RelayPeerRequest::PeerAppMessage {
+                protocol_version: VERSION,
+                request_id,
+                sender,
+                target,
+                message,
+            } => {
+                self.receive_peer_app_message(kernel, owner, request_id, sender, target, message)
+                    .await
+            }
             RelayPeerRequest::PeerAgentCancel {
                 protocol_version: VERSION,
                 request_id,
@@ -145,6 +155,7 @@ impl KernelRuntimeState {
                     .await
             }
             RelayPeerRequest::PeerAgentMessage { .. }
+            | RelayPeerRequest::PeerAppMessage { .. }
             | RelayPeerRequest::PeerAgentCancel { .. } => {
                 Err(ledger::error("peer agent protocol version mismatch"))
             }

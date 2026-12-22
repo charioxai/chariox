@@ -248,9 +248,11 @@ export function revokeAppAgentPermissionRequest(installationId: string, agentId:
   return { RevokeAppAgentPermission: { installation_id: installationId, agent_id: agentId } }
 }
 
-/** Issue 467 (local 1054): the person's answer about an App messaging one agent, given while they choose that agent for the App. */
-export function setAppAgentPermissionRequest(installationId: string, agentId: string, decision: AppAgentPermissionSummary["decision"]) {
-  return { SetAppAgentPermission: { installation_id: installationId, agent_id: agentId, decision } }
+/** Issue 467 (local 1054): the person's answer about an App messaging one agent, given while they choose that agent for the App.
+ * `elsewhere` names the machine of an agent that is not on the App's own, and what the person calls that agent. */
+export function setAppAgentPermissionRequest(installationId: string, agentId: string, decision: AppAgentPermissionSummary["decision"], elsewhere?: { readonly machineId: string; readonly agentLabel: string }) {
+  return { SetAppAgentPermission: { installation_id: installationId, agent_id: agentId, decision,
+    ...(elsewhere ? { machine: { machine_id: elsewhere.machineId, agent_label: elsewhere.agentLabel } } : {}) } }
 }
 
 export function removeAppInboxRouteRequest(installationId: string, routeId: string) {

@@ -666,6 +666,17 @@ pub struct SetAppAgentPermissionRequest {
     pub installation_id: String,
     pub agent_id: String,
     pub decision: AppAgentPromptDecision,
+    /// Set for an agent on another of the person's machines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<AppAgentMachine>,
+}
+
+/// Where an agent on another machine is, and the name the person chose it by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppAgentMachine {
+    pub machine_id: String,
+    pub agent_label: String,
 }
 
 /// What the person decided once about an App messaging one of their agents.

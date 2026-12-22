@@ -65,6 +65,7 @@ pub(crate) use context_handoff::PendingAgentContextHandoffStore;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_account_runtime;
 pub(crate) mod app_agent_prompt_card;
+pub(crate) mod app_agent_remote_prompt;
 mod app_automation_owned_state;
 mod app_connection_runtime;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]

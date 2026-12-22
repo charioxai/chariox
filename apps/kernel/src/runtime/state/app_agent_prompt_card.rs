@@ -123,7 +123,7 @@ pub(crate) struct HeldAppPrompts {
     cards: Arc<std::sync::Mutex<BTreeMap<CardKey, OpenCard>>>,
     /// Held from looking a key up until its prompt is sent and remembered, so a repeat that
     /// arrives meanwhile finds the first one.
-    keyed: Arc<tokio::sync::Mutex<()>>,
+    pub(super) keyed: Arc<tokio::sync::Mutex<()>>,
     /// Set once the prompts that waited before this start wait again. No App prompts before.
     restored: Arc<tokio::sync::OnceCell<()>>,
 }
@@ -141,7 +141,7 @@ impl KernelRuntimeState {
             request.agent_id.clone(),
         );
         let kept = tokio::task::spawn_blocking(move || {
-            store.app_agent_permission(&owner, &installation, &agent)
+            store.app_agent_permission(&owner, &installation, &agent, None)
         })
         .await
         .map_err(|_| "STORAGE_UNAVAILABLE")??;
@@ -357,6 +357,7 @@ impl KernelRuntimeState {
                         agent_id,
                         decision,
                         decided_at_ms: crate::session::unix_epoch_ms(),
+                        remote: None,
                     },
                 })
             })
@@ -648,8 +649,14 @@ impl KernelRuntimeState {
                     Wire::Always => AgentPromptDecision::Always,
                     Wire::Deny => AgentPromptDecision::Deny,
                 };
-                self.set_app_agent_permission(&owner, &installation, request.agent_id, decision)
-                    .await?;
+                self.set_app_agent_permission(
+                    &owner,
+                    &installation,
+                    request.agent_id,
+                    decision,
+                    request.machine,
+                )
+                .await?;
                 None
             }
             _ => return Err(AppRequestErrorCode::InvalidRequest),
@@ -677,12 +684,15 @@ impl KernelRuntimeState {
         let permissions = kept
             .into_iter()
             .map(|permission| AppAgentPermissionSummary {
-                agent_name: self
-                    .owned
-                    .agent_store
-                    .get_agent(&permission.agent_id)
-                    .map(|_| self.app_prompt_agent_label(&permission.agent_id))
-                    .unwrap_or_default(),
+                agent_name: match permission.remote {
+                    Some(remote) => remote.label,
+                    None => self
+                        .owned
+                        .agent_store
+                        .get_agent(&permission.agent_id)
+                        .map(|_| self.app_prompt_agent_label(&permission.agent_id))
+                        .unwrap_or_default(),
+                },
                 agent_id: permission.agent_id,
                 decision: match permission.decision {
                     AgentPromptDecision::Always => Wire::Always,
@@ -707,10 +717,17 @@ impl KernelRuntimeState {
         installation: &str,
         agent_id: String,
         decision: AgentPromptDecision,
+        machine: Option<crate::local::AppAgentMachine>,
     ) -> Result<(), crate::local::AppRequestErrorCode> {
         use crate::local::AppRequestErrorCode;
-        self.resolve_app_prompt_target(owner, &agent_id, None)
-            .map_err(|_| AppRequestErrorCode::NotFound)?;
+        let remote = match machine {
+            Some(machine) => self.remote_agent_for_app(owner, &agent_id, machine)?,
+            None => None,
+        };
+        if remote.is_none() {
+            self.resolve_app_prompt_target(owner, &agent_id, None)
+                .map_err(|_| AppRequestErrorCode::NotFound)?;
+        }
         let store = self.owned.durable_state_store.clone();
         let permit = self.app_control().try_admit()?;
         let key = (owner.to_owned(), installation.to_owned(), agent_id);
@@ -728,6 +745,7 @@ impl KernelRuntimeState {
                         agent_id,
                         decision,
                         decided_at_ms: crate::session::unix_epoch_ms(),
+                        remote,
                     },
                 })
                 .map_err(|_| AppRequestErrorCode::StorageUnavailable)

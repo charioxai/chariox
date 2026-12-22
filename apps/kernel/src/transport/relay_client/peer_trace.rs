@@ -133,6 +133,7 @@ fn request_kind(request: &RelayPeerRequest) -> &'static str {
         }
         RelayPeerRequest::DeliverWorkflowNotification { .. } => "deliver_workflow_notification",
         RelayPeerRequest::PeerAgentMessage { .. } => "peer_agent_message",
+        RelayPeerRequest::PeerAppMessage { .. } => "peer_app_message",
         RelayPeerRequest::PeerAgentCancel { .. } => "peer_agent_cancel",
         RelayPeerRequest::SetWorkflowResponsible { .. } => "set_workflow_responsible",
         RelayPeerRequest::ApplyWorkflowResponsible { .. } => "apply_workflow_responsible",

@@ -18,6 +18,17 @@
         "agent_id": "agent-planner",
         "decision": "always"
       }
+    },
+    {
+      "SetAppAgentPermission": {
+        "installation_id": "todo",
+        "agent_id": "agent-deployer",
+        "decision": "deny",
+        "machine": {
+          "machine_id": "kernel-server",
+          "agent_label": "Deployer in Infra on Server"
+        }
+      }
     }
   ],
   "responses": [

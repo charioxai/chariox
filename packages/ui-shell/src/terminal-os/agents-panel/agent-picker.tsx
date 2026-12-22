@@ -24,7 +24,8 @@ const agentPickerStyles = `
 .terminal-os .shell .workspace-app-view .agents-panel.agent-picker[data-phone-start-panel] { inset: 0; width: auto; translate: none; transform: none; opacity: 1; border: 0; border-radius: 0; }
 .terminal-os .shell .workspace-app-view .agents-panel.agent-picker[data-phone-start-panel]::before { display: none; }
 .terminal-os .agent-picker[data-phone-start-panel] .agents-list { padding-bottom: var(--phone-prompt-reserve, var(--density-gap)); }
-.terminal-os .agent-picker :is([data-action="pin-panel"], [data-action="panel-width"], [data-action="new-assistant"], [data-action="open-new-room"], [data-section="archive"], .assistants-machine-chip, .agents-section-actions, .room-agent-menu-trigger) { display: none; }
+.terminal-os .agent-picker :is([data-action="pin-panel"], [data-action="panel-width"], [data-action="new-assistant"], [data-action="open-new-room"], [data-section="archive"], .agents-section-actions, .room-agent-menu-trigger) { display: none; }
+.terminal-os .agent-picker[data-one-machine] .assistants-machine-chip { display: none; }
 .terminal-os .shell .workspace-app-view .agent-pick-question { position: absolute; inset: auto auto auto 50%; top: 50%; z-index: calc(var(--z-dropdown) + var(--z-overlay) + var(--z-raised)); display: grid; gap: calc(var(--density-gap) * 1.25); width: min(var(--panel-compact), calc(100% - var(--density-gap) * 2)); padding: calc(var(--density-gap) * 2); translate: -50% -50%; border: var(--rule); border-radius: calc(var(--density-radius) + var(--density-pad-block)); outline: 0; background: var(--panel); color: var(--ink); }
 .terminal-os .agent-pick-question p { margin: 0; overflow-wrap: anywhere; }
 .terminal-os .agent-pick-question .agent-pick-title { font-weight: 600; }
@@ -37,18 +38,22 @@ const agentPickerStyles = `
 const nothing = () => {}
 const noRooms: readonly string[] = []
 
-/** The agents an App on this machine can reach: its own machine's, without the ones the person put away. */
-export function agentsForPick(agents: PersonAgents, kernelId: KernelId): PersonAgents {
+/** The agents an App can reach: the ones on the person's own machines (not on one somebody shares with them), without the ones the
+ * person put away. */
+export function agentsForPick(agents: PersonAgents, own: (kernelId: KernelId) => boolean): PersonAgents {
   return {
     ...agents,
-    rows: agents.rows.filter(row => row.kernel_id === kernelId && !row.hidden),
+    rows: agents.rows.filter(row => own(row.kernel_id) && !row.hidden),
     groups: {
-      machines: agents.groups.machines.filter(machine => machine.id === kernelId),
-      projects: agents.groups.projects.filter(project => project.kernel_id === kernelId),
-      rooms: agents.groups.rooms.filter(room => room.kernel_id === kernelId),
+      machines: agents.groups.machines.filter(machine => own(machine.id)),
+      projects: agents.groups.projects.filter(project => own(project.kernel_id)),
+      rooms: agents.groups.rooms.filter(room => own(room.kernel_id)),
     },
   }
 }
+
+const placeOf = (agent: AppPickedAgent) => `${agent.name}${agent.roomName ? ` in ${agent.roomName}` : ""}${agent.machineName ? ` on ${agent.machineName}` : ""}`
+const refusedFor = (reply: unknown) => (reply as { readonly AppRequestFailed?: { readonly code?: unknown } } | null)?.AppRequestFailed?.code
 
 /** The page that has the keyboard: the App's view host frames the App's own page. */
 function innermostFrame(frame: HTMLIFrameElement): HTMLIFrameElement {
@@ -68,20 +73,23 @@ export function AgentPicker({ navigator, kernelId, installationId, appName, phon
   useHeadStyle("agent-picker", agentPickerStyles)
   const dialog = useRef<HTMLDivElement>(null)
   const everyone = usePersonAgents(navigator)
-  const agents = useMemo(() => everyone && agentsForPick(everyone, kernelId), [everyone, kernelId])
   const assistantsState = useStore(navigator.assistants)
   const kernels = useStore(navigator.kernels)
+  const own = useMemo(() => (id: KernelId) => id === kernelId || !kernels.byId[id]?.shared, [kernels, kernelId])
+  const agents = useMemo(() => everyone && agentsForPick(everyone, own), [everyone, own])
   const assistants = useMemo(
-    () => personAssistantRows(assistantsState, kernels).filter(row => row.kernel_id === kernelId && row.agent_id && row.session_id),
-    [assistantsState, kernels, kernelId],
+    () => personAssistantRows(assistantsState, kernels).filter(row => own(row.kernel_id) && row.agent_id && row.session_id),
+    [assistantsState, kernels, own],
   )
+  // Only an agent somewhere else says where it is.
+  const machineOf = (row: { readonly kernel_id: KernelId; readonly machine: string }) => row.kernel_id === kernelId ? {} : { machineId: row.kernel_id, machineName: row.machine }
   // The person's own panel keeps its filters and grouping; this list starts fresh each time.
   const [choices, setChoices] = useState<AgentsPanelChoices>(defaultAgentsPanelChoices)
   const [search, setSearch] = useState("")
   const [collapsed, setCollapsed] = useState<readonly PersonAgentStatus[]>([])
   const [allowed, setAllowed] = useState<ReadonlySet<string>>(new Set())
   const [asked, setAsked] = useState<AppPickedAgent | null>(null)
-  const [answer, setAnswer] = useState<"none" | "saving" | "failed">("none")
+  const [answer, setAnswer] = useState<"none" | "saving" | "failed" | "apart">("none")
   useEffect(() => {
     let live = true
     // Without the list the person is asked once more; that changes nothing they decided.
@@ -95,8 +103,10 @@ export function AgentPicker({ navigator, kernelId, installationId, appName, phon
   const decide = async (agent: AppPickedAgent, decision: "always" | "deny") => {
     setAnswer("saving")
     try {
-      if (!appAgentPermissionsFromReply(await navigator.requestKernel(kernelId, setAppAgentPermissionRequest(installationId, agent.id, decision)))) throw new Error("not confirmed")
-      done(decision === "always" ? agent : null)
+      const elsewhere = agent.machineId ? { machineId: agent.machineId, agentLabel: placeOf(agent) } : undefined
+      const reply = await navigator.requestKernel(kernelId, setAppAgentPermissionRequest(installationId, agent.id, decision, elsewhere))
+      if (appAgentPermissionsFromReply(reply)) done(decision === "always" ? agent : null)
+      else setAnswer(elsewhere && refusedFor(reply) === "unauthorized" ? "apart" : "failed")
     } catch {
       setAnswer("failed")
     }
@@ -142,10 +152,11 @@ export function AgentPicker({ navigator, kernelId, installationId, appName, phon
   if (asked) return (
     <>
       <div className="agent-picker-scrim" data-agent-picker-scrim onClick={() => done(null)} />
-      <div ref={dialog} className="agent-pick-question" role="dialog" aria-modal="true" tabIndex={-1} aria-label={`Let ${appName} message ${asked.name}?`} data-agent-pick-question={asked.id}>
-        <p className="agent-pick-title">Let {appName} message {asked.name}{asked.roomName ? ` in ${asked.roomName}` : ""}?</p>
+      <div ref={dialog} className="agent-pick-question" role="dialog" aria-modal="true" tabIndex={-1} aria-label={`Let ${appName} message ${placeOf(asked)}?`} data-agent-pick-question={asked.id}>
+        <p className="agent-pick-title">Let {appName} message {placeOf(asked)}?</p>
         <p className="agent-pick-note">{appName} can then send {asked.name} messages without asking again. You can change this in Settings &gt; Apps.</p>
         {answer === "failed" ? <p role="alert">Your answer couldn’t be saved. Try again.</p> : null}
+        {answer === "apart" ? <p role="alert">{appName}’s machine isn’t connected to your account, so it can’t reach {asked.machineName}. Connect it first, or choose an agent on its own machine.</p> : null}
         <div className="dialog-actions">
           <button type="button" className="button-secondary" data-action="agent-pick-deny" disabled={answer === "saving"} onClick={() => void decide(asked, "deny")}>Don’t allow</button>
           <button type="button" className="button-inverted" data-action="agent-pick-allow" disabled={answer === "saving"} onClick={() => void decide(asked, "always")}>Allow</button>
@@ -156,14 +167,14 @@ export function AgentPicker({ navigator, kernelId, installationId, appName, phon
   return (
     <>
       <div className="agent-picker-scrim" data-agent-picker-scrim onClick={() => done(null)} />
-      <div ref={dialog} className="agents-panel agent-picker" role="dialog" aria-modal="true" tabIndex={-1} aria-label={`Choose an agent for ${appName}`} data-agent-picker data-width="compact" {...phone ? { "data-phone-start-panel": "" } : {}}>
+      <div ref={dialog} className="agents-panel agent-picker" role="dialog" aria-modal="true" tabIndex={-1} aria-label={`Choose an agent for ${appName}`} data-agent-picker data-width="compact" {...(agents?.groups.machines.length ?? 0) > 1 ? {} : { "data-one-machine": "" }} {...phone ? { "data-phone-start-panel": "" } : {}}>
         {agents === null ? <LoadingMark /> : (
           <AgentsPanel navigator={navigator} agents={agents} assistants={assistants} place={place}
             choices={choices} change={setChoices} search={search} onSearch={setSearch}
             collapsedStatuses={collapsed} onToggleStatus={status => setCollapsed(current => current.includes(status) ? current.filter(entry => entry !== status) : [...current, status])}
             selected={null} takeFocus={!phone} startButton={() => null}
-            onOpen={row => choose({ id: row.agent_id, kind: "agent", name: row.name, roomId: row.room_id, roomName: row.room_name })}
-            onOpenAssistant={row => choose({ id: row.agent_id!, kind: "assistant", name: row.name, roomId: row.session_id!, roomName: "" })}
+            onOpen={row => choose({ id: row.agent_id, kind: "agent", name: row.name, roomId: row.room_id, roomName: row.room_name, ...machineOf(row) })}
+            onOpenAssistant={row => choose({ id: row.agent_id!, kind: "assistant", name: row.name, roomId: row.session_id!, roomName: "", ...machineOf(row) })}
             changeRoom={async () => false} onSeeArchive={nothing} favoriteRooms={noRooms} toggleFavorite={nothing} pinnedProjects={noRooms} toggleProjectPin={nothing}
             onBack={phone ? () => done(null) : undefined} />
         )}

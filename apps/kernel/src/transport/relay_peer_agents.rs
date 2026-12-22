@@ -24,6 +24,15 @@ pub struct PeerAgentStamp {
     pub agent_id: String,
 }
 
+/// The App a message comes from, as its verified manifest on the sending kernel names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerAppStamp {
+    pub kernel_id: String,
+    pub installation_id: String,
+    pub app_id: String,
+    pub app_display_name: String,
+}
+
 /// An agent of a room on the receiving kernel: id, ref or alias, in a room id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerAgentAddress {
@@ -153,6 +162,18 @@ mod shapes {
                 reply_requested: false,
                 caller_authority: authority,
             },
+            RelayPeerRequest::PeerAppMessage {
+                protocol_version: v,
+                request_id: "request-6".into(),
+                sender: PeerAppStamp {
+                    kernel_id: "kernel-a".into(),
+                    installation_id: "app-1".into(),
+                    app_id: "com.chariox.todo".into(),
+                    app_display_name: "Todo".into(),
+                },
+                target: target.clone(),
+                message: "Todo due now".into(),
+            },
             RelayPeerRequest::PeerAgentCancel {
                 protocol_version: v,
                 request_id: "request-2".into(),
@@ -236,6 +257,11 @@ mod shapes {
                 duplicate: false,
                 target: b.clone(),
                 delivery: Some(AgentMessageDelivery::Steered),
+            },
+            RelayPeerResponse::PeerAppMessageAccepted {
+                protocol_version: v,
+                duplicate: false,
+                prompt_id: "prompt-1".into(),
             },
             RelayPeerResponse::PeerAgentSubscribed {
                 protocol_version: v,
