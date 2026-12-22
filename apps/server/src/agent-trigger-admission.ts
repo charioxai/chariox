@@ -22,6 +22,8 @@ export type TriggerAdmission = {
 const loopbackHosts = ["127.0.0.1", "localhost", "[::1]"]
 export const isLoopbackUrl = (url: URL) => loopbackHosts.includes(url.hostname)
 
+const AUTHORITATIVE_ADMISSION_HEADERS = new Set(["content-type", "host", "x-forwarded-host", "x-forwarded-proto"])
+
 /** The admission service is reached at a configured URL; `{id}` stands for the deployment id. */
 export function remoteAdmission(options: {url: string; publicOrigin: URL; forwardedHeaders: readonly string[]}): TriggerAdmission {
   if (!options.url.includes("{id}")) throw Error("Set the admission URL with an {id} placeholder")
@@ -31,9 +33,19 @@ export function remoteAdmission(options: {url: string; publicOrigin: URL; forwar
   return {
     forwardedHeaders: options.forwardedHeaders,
     async admit(call) {
+      if (typeof call.deploymentId !== "string" || !call.deploymentId || call.deploymentId === "." || call.deploymentId === ".." || /[/?#\\]/.test(call.deploymentId)) {
+        throw Error("Admission deployment id must be a non-empty path segment")
+      }
       const target = new URL(options.url.replaceAll("{id}", encodeURIComponent(call.deploymentId)))
       target.searchParams.set("access", call.access); target.searchParams.set("method", call.method)
-      const headers = {"content-type": "application/json", host: publicOrigin.host, "x-forwarded-host": publicOrigin.host, "x-forwarded-proto": "https", ...call.headers}
+      const headers: Record<string, string> = {}
+      for (const [name, value] of Object.entries(call.headers)) {
+        if (!AUTHORITATIVE_ADMISSION_HEADERS.has(name.toLowerCase())) headers[name] = value
+      }
+      headers["content-type"] = "application/json"
+      headers.host = publicOrigin.host
+      headers["x-forwarded-host"] = publicOrigin.host
+      headers["x-forwarded-proto"] = "https"
       const response = await fetch(target, {method: "POST", headers, body: JSON.stringify(call.thumbprint ? {publicKeyThumbprint: call.thumbprint} : {}), redirect: "manual", signal: AbortSignal.timeout(15_000)})
       return {status: response.status, headers: Object.fromEntries(response.headers), cookies: response.headers.getSetCookie(), ...(response.ok ? {value: await response.json() as NonNullable<AdmissionReply["value"]>} : {})}
     },
@@ -49,7 +61,9 @@ const digest = (value: string) => createHash("sha256").update(value).digest()
 /** Reads and checks the self-hosted deployments file once, at start, so a bad file stops the process. */
 export function loadSelfHostedAdmissionConfig(path: string): SelfHostedAdmissionConfig {
   if ((statSync(path).mode & 0o077) !== 0) throw Error(`${path} holds access tokens: make it private (chmod 600)`)
-  const raw = JSON.parse(readFileSync(path, "utf8")) as Partial<SelfHostedAdmissionConfig>
+  const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw Error(`${path}: config must be a JSON object`)
+  const raw = parsed as Partial<SelfHostedAdmissionConfig>
   const text = (value: unknown, what: string, min = 1) => {
     if (typeof value !== "string" || value.length < min || value.length >= 256) throw Error(`${path}: ${what} must be a string of ${min} to 255 characters`)
     return value
@@ -60,14 +74,16 @@ export function loadSelfHostedAdmissionConfig(path: string): SelfHostedAdmission
     if (!/^[A-Za-z0-9._~+/=-]+$/.test(value)) throw Error(`${path}: relay.token may only hold letters, digits and . _ ~ + / = - characters: paste the token without spaces or line breaks`)
     return value
   }
-  const relayUrl = new URL(text(raw.relay?.url, "relay.url"))
+  if (!raw.relay || typeof raw.relay !== "object" || Array.isArray(raw.relay)) throw Error(`${path}: relay must be an object`)
+  const relayUrl = new URL(text(raw.relay.url, "relay.url"))
   if (relayUrl.protocol !== "wss:" && !(relayUrl.protocol === "ws:" && isLoopbackUrl(relayUrl))) throw Error(`${path}: relay.url must be wss:// (ws:// only on loopback)`)
-  const relay = {url: relayUrl.href, token: relayToken(raw.relay?.token)}
+  const relay = {url: relayUrl.href, token: relayToken(raw.relay.token)}
   if (!Array.isArray(raw.deployments) || raw.deployments.length === 0) throw Error(`${path}: list at least one deployment`)
   const ids = new Set<string>()
   const deployments = raw.deployments.map((item, index) => {
     const label = `deployments[${index}]`
-    const id = text(item?.id, `${label}.id`)
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw Error(`${path}: ${label} must be an object`)
+    const id = text(item.id, `${label}.id`)
     if (ids.has(id)) throw Error(`${path}: deployment id ${id} is listed twice`)
     ids.add(id)
     return {id, kernelId: text(item.kernelId, `${label}.kernelId`), sessionId: text(item.sessionId, `${label}.sessionId`), triggerId: text(item.triggerId, `${label}.triggerId`), accessToken: text(item.accessToken, `${label}.accessToken`, 32)}

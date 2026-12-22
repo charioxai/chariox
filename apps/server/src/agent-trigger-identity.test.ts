@@ -55,3 +55,22 @@ test("pairing refuses a link that is not a terminal pairing link or names a kern
     assert.equal(loadTriggerIdentity(join(dir, "agent-trigger-identity.json")), null, "a refused link leaves no key behind")
   } finally {rmSync(dir, {recursive: true, force: true})}
 })
+
+test("loadTriggerIdentity rejects non-object JSON, non-canonical base64url, and invalid P-256 scalars", () => {
+  const dir = mkdtempSync(join(tmpdir(), "trigger-identity-"))
+  try {
+    const path = join(dir, "identity.json")
+    const cases = [
+      "null",
+      "[]",
+      JSON.stringify({version: 1, private_key: 12345}),
+      JSON.stringify({version: 1, private_key: `${"A".repeat(43)}=`}),
+      JSON.stringify({version: 1, private_key: Buffer.alloc(32, 0).toString("base64url")}),
+      JSON.stringify({version: 1, private_key: Buffer.alloc(32, 0xff).toString("base64url")}),
+    ]
+    for (const content of cases) {
+      writeFileSync(path, content, {mode: 0o600})
+      assert.throws(() => loadTriggerIdentity(path), /pair again/)
+    }
+  } finally {rmSync(dir, {recursive: true, force: true})}
+})
