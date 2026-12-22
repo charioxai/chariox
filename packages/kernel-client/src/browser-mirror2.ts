@@ -496,14 +496,19 @@ export class BrowserMirror2Renderer {
   // A face whose bytes have not arrived points at an empty Blob: Chromium fetches a face only for text in its unicode-range,
   // so the faces the native page never loaded stay `unloaded` as there, and only a face the text needs fails until its bytes arrive.
   // Each resource has its own Blob: Chromium shares a font fetch by URL, so one failed face would fail every face naming the same URL.
-  private substitute(raw: string): string { return kernelScriptingCss(raw).replace(styledResourcePattern, (_match, key: string, suffix: string) => `url("${this.resources.get(key) ?? this.placeholder(key)}")${suffix ?? ''}`) }
+  private substitute(raw: string): string {
+    const base = kernelScriptingCss(raw)
+    return base.includes('url("mr:r')
+      ? base.replace(styledResourcePattern, (_match, key: string, suffix: string) => `url("${this.resources.get(key) ?? this.placeholder(key)}")${suffix ?? ''}`)
+      : base
+  }
   private placeholder(key: string): string {
     let url = this.placeholders.get(key)
     if (!url) { url = URL.createObjectURL(new Blob([])); this.placeholders.set(key, url) }
     return url
   }
   private clearPlaceholders(): void { for (const url of this.placeholders.values()) URL.revokeObjectURL(url); this.placeholders.clear() }
-  private keysOf(raw: string): string[] { return [...raw.matchAll(resourcePattern)].map(m => m[1]!) }
+  private keysOf(raw: string): string[] { return raw.includes('url("mr:r') ? [...raw.matchAll(resourcePattern)].map(m => m[1]!) : [] }
   private async addResource(resource: Mirror2Resource): Promise<void> {
     const bytes = bytesOf(resource.data_base64)
     if (await digest(bytes) !== resource.resource_id) throw Error('MP-11: mirror resource digest')
@@ -914,8 +919,21 @@ export class BrowserMirror2Renderer {
       mark('apply_build')
       for (const op of packet.ops ?? []) this.op(op, scrolls)
       mark('apply_ops')
-      for (const resource of complete) for (const entry of this.styled.values()) if (entry.keys.includes(resource.key)) this.restyle(entry)
-      for (const resource of complete) for (const [id, record] of this.records) if (record.res === resource.key) { const node = this.dom.get(id); if (node?.nodeType === 1) this.image(id, node as Element, record.res) }
+      if (complete.length > 0) {
+        const arrived = new Set<string>()
+        for (let i = 0; i < complete.length; i += 1) arrived.add(complete[i]!.key)
+        for (const entry of this.styled.values()) {
+          for (let i = 0; i < entry.keys.length; i += 1) {
+            if (arrived.has(entry.keys[i]!)) { this.restyle(entry); break }
+          }
+        }
+        for (const [id, record] of this.records) {
+          if (record.res && arrived.has(record.res)) {
+            const node = this.dom.get(id)
+            if (node?.nodeType === 1) this.image(id, node as Element, record.res)
+          }
+        }
+      }
       for (const tile of packet.tiles) this.tile(tile)
       mark('apply_resources')
       const states = this.states; this.states = []
