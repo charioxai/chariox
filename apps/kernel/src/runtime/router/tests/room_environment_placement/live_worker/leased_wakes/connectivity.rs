@@ -233,7 +233,7 @@ async fn offline_worker_ends_the_leased_turn_failed_and_wakes_the_delegator() {
     let attachment = owner_attachment(&fixture, &room).await;
     run_turn(&fixture, &room, &attachment, &agent, "A10-S04 hold").await;
     let store = store(&fixture).await;
-    let delegator = local_agent(&fixture, &room, &agent).await;
+    let delegator = dev_stub_local_agent(&fixture, &room, &agent).await;
     delegator_waiting_on(&store, &room, &delegator, &agent);
     let running = eventually("the leased turn runs", || {
         store
@@ -369,6 +369,16 @@ struct RelayCut {
     room_removal: Option<RoomRemoval>,
 }
 
+/// The Room's local agent on the dev stub: its wake starts no provider installed on this machine.
+async fn dev_stub_local_agent(fixture: &LiveWorker, room: &str, leased: &str) -> String {
+    let agent = local_agent(fixture, room, leased).await;
+    let app = fixture.home.app.lock().await;
+    app.agents()
+        .update_agent_profile(&agent, Some("dev-stub".into()), None, None)
+        .unwrap();
+    agent
+}
+
 /// The worker's relay link drops past the grace period while its provider keeps
 /// running. The delegator is woken in bounded time, but the loss is not proof
 /// that the worker stopped: when the worker is reachable again the home cancels
@@ -384,7 +394,7 @@ async fn relay_cut_then_reconnect(cut: RelayCut) {
     let attachment = owner_attachment(&fixture, &room).await;
     run_turn(&fixture, &room, &attachment, &agent, "A10-S04 relay cut").await;
     let mut store = store(&fixture).await;
-    let delegator = local_agent(&fixture, &room, &agent).await;
+    let delegator = dev_stub_local_agent(&fixture, &room, &agent).await;
     delegator_waiting_on(&store, &room, &delegator, &agent);
     let running = eventually("the leased turn runs", || {
         store
