@@ -14683,3 +14683,29 @@ test("1394 Wave 159: FilesPathBar, FilesKernelPicker, FileViewer, ThreadActions,
   const treeSrc = readFileSync(new URL("../../src/terminal-os/machines/machine-tree.tsx", import.meta.url), "utf8")
   assert.match(treeSrc, /!el\.ownerDocument\.hidden && !el\.closest\("\[hidden\]"\)/, "MachineTree scrollIntoView must skip hidden tables")
 })
+
+test("1394 Wave 160: AgentsPanel parts/first-paint and Appearance rows/icons memoize and AssistantsMenuSection uses shared minute tick", async () => {
+  const { readFileSync } = await import("node:fs")
+  const parts = await import("./agents-panel/agents-panel-parts.js")
+  const { AgentsPanelFirstPaint } = await import("./agents-panel/agents-panel-first-paint.js")
+  const { AppearanceRow, LastChangeRow } = await import("./appearance/appearance-rows.js")
+  const { AppearanceIcon } = await import("./appearance/appearance-icons.js")
+
+  for (const [name, comp] of [
+    ["PanelTop", parts.PanelTop],
+    ["CompactFilter", parts.CompactFilter],
+    ["SectionTitle", parts.SectionTitle],
+    ["AgentRow", parts.AgentRow],
+    ["AssistantsMenuSection", parts.AssistantsMenuSection],
+    ["RoomsSectionHeader", parts.RoomsSectionHeader],
+    ["AgentsPanelFirstPaint", AgentsPanelFirstPaint],
+    ["AppearanceRow", AppearanceRow],
+    ["LastChangeRow", LastChangeRow],
+    ["AppearanceIcon", AppearanceIcon],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+
+  const partsSrc = readFileSync(new URL("../../src/terminal-os/agents-panel/agents-panel-parts.tsx", import.meta.url), "utf8")
+  assert.match(partsSrc, /useMinuteNow/, "AssistantsMenuSection must use shared useMinuteNow tick instead of inline Date.now()")
+})

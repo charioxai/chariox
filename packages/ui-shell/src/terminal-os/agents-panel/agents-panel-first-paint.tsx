@@ -3,6 +3,7 @@
 // filter row and rows as AgentsPanel, from the remembered agents, filters and grouping. The panel is there at once, with no spinner,
 // and nothing moves when the whole panel takes over. What needs no chunk works already: pin, width, opening an agent, a Room or a
 // Project. Search, filters and menus come with the chunk; when its download failed, the panel says so and offers a reload.
+import { memo } from "react"
 import { agentsPanelView, narrowFilters, personAgentKey, sortAssistants, type AgentSearchHit, type AgentsPanelChoices, type AgentsPanelProjectRef, type AgentsPanelRoomRef, type PersonAgentRow, type PersonAgents, type PersonAgentStatus, type PersonAssistantRow } from "@chariox/terminal-domain"
 import { ChunkLoadFailed } from "../chunk-load-failed.js"
 import { AgentRow, AssistantsMenuSection, CompactFilter, filterSummaries, PanelTop, RoomsSectionHeader, rowPlace, SectionTitle } from "./agents-panel-parts.js"
@@ -21,7 +22,7 @@ export interface FirstPaintOpeners {
   readonly newRoom?: () => void
 }
 
-export function AgentsPanelFirstPaint({ agents, assistants = noAssistants, selectedAssistant = null, choices, collapsedStatuses = [], onToggleStatus, place, selected, open, failed, showAll, onBack }: {
+export const AgentsPanelFirstPaint = memo(function AgentsPanelFirstPaint({ agents, assistants = noAssistants, selectedAssistant = null, choices, collapsedStatuses = [], onToggleStatus, place, selected, open, failed, showAll, onBack }: {
   readonly agents: PersonAgents
   readonly assistants?: readonly PersonAssistantRow[]
   readonly selectedAssistant?: string | null
@@ -93,4 +94,4 @@ export function AgentsPanelFirstPaint({ agents, assistants = noAssistants, selec
       </div>
     </div>
   )
-}
+})
