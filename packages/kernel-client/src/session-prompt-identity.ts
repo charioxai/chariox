@@ -61,14 +61,16 @@ export function sessionHasPendingPrompt(session: RuntimeSession, agentId: string
     }
     const promptState = sessionPromptStateRecordForAgent(session, agentId)
     if (promptState !== undefined) {
-      return Boolean(promptState?.queued_prompts?.some((prompt) => promptMatchesId(prompt, promptId)))
+      const queued = Array.isArray(promptState?.queued_prompts) ? promptState.queued_prompts : []
+      return queued.some((prompt) => promptMatchesId(prompt, promptId))
     }
     return false
   }
   const promptState = sessionPromptStateRecordForAgent(session, agentId)
   if (promptState !== undefined) {
+    const queued = Array.isArray(promptState?.queued_prompts) ? promptState.queued_prompts : []
     return promptMatchesId(promptState?.active_prompt, promptId)
-      || Boolean(promptState?.queued_prompts?.some((prompt) => promptMatchesId(prompt, promptId)))
+      || queued.some((prompt) => promptMatchesId(prompt, promptId))
   }
   return false
 }
@@ -117,7 +119,10 @@ function activePromptForAgent(session: RuntimeSession, agentId: string): PromptQ
 }
 
 function promptMatchesId(prompt: PromptQueueItem | null | undefined, promptId: string): boolean {
-  return prompt?.id === promptId || prompt?.pending_prompt_id === promptId
+  if (!prompt || typeof promptId !== "string" || !promptId) {
+    return false
+  }
+  return prompt.id === promptId || prompt.pending_prompt_id === promptId
 }
 
 function promptMatchesProjectedActiveTurn(
