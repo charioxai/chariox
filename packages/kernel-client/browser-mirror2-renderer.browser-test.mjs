@@ -2098,3 +2098,76 @@ test('Row 1449: BrowserMirror2Renderer tags WebP video tile Blobs as image/webp 
     assert.deepEqual(info.dims, { w: 120, h: 80 }, 'WebP tile Blob must decode at full native size');
   } finally { await page.close(); }
 });
+
+// Row 1449: sites with CSS `scroll-behavior: smooth` (e.g. shopify.com, github.com) must apply kernel scroll
+// positions instantaneously for the root viewport, nested scroll containers and child frames without triggering
+// smooth-scroll animations that record stale applied positions and echo bogus scroll_to inputs back to the kernel.
+test('Row 1449: kernel-applied scrolls snap instantaneously under scroll-behavior: smooth without echoing scroll_to', async () => {
+  const page = await viewer();
+  try {
+    const css = 'html{scroll-behavior:smooth}body{margin:0;height:4000px}#box{overflow:auto;height:200px;width:300px;scroll-behavior:smooth}#inner{height:2000px}iframe{width:300px;height:200px;border:0}';
+    const frameCss = 'html{scroll-behavior:smooth}body{margin:0;height:2000px}';
+    await apply(page, snapshot([
+      { id: 'n1', parent: null, kind: 'document' },
+      { id: 'n2', parent: 'n1', kind: 'element', tag: 'html' },
+      { id: 'n3', parent: 'n2', kind: 'element', tag: 'head' },
+      { id: 'n4', parent: 'n3', kind: 'element', tag: 'style', css },
+      { id: 'n5', parent: 'n2', kind: 'element', tag: 'body' },
+      { id: 'n6', parent: 'n5', kind: 'element', tag: 'div', attrs: { id: 'box' } },
+      { id: 'n7', parent: 'n6', kind: 'element', tag: 'div', attrs: { id: 'inner' } },
+      { id: 'n8', parent: 'n5', kind: 'frame', tag: 'iframe' },
+      { id: 'n9', parent: 'n8', kind: 'document' },
+      { id: 'n10', parent: 'n9', kind: 'element', tag: 'html' },
+      { id: 'n11', parent: 'n10', kind: 'element', tag: 'head' },
+      { id: 'n12', parent: 'n11', kind: 'element', tag: 'style', css: frameCss },
+      { id: 'n13', parent: 'n10', kind: 'element', tag: 'body' },
+      { id: 'n14', parent: 'n5', kind: 'element', tag: 'p' },
+      { id: 'n15', parent: 'n14', kind: 'text', text: 'v1' },
+    ]));
+    await frames();
+    await page.evaluate(() => { window.sent = []; });
+    await apply(page, delta(2, [
+      { op: 'scroll', id: 'n6', scroll: [0, 600] },
+      { op: 'scroll', id: 'n9', scroll: [0, 400] },
+    ], { scroll: [0, 900] }));
+    const immediate = await page.evaluate(() => {
+      const d = window.r.frame.contentDocument;
+      return {
+        rootY: window.r.frame.contentWindow.scrollY,
+        boxY: d.querySelector('#box').scrollTop,
+        childY: d.querySelector('iframe').contentWindow.scrollY,
+      };
+    });
+    assert.deepEqual(immediate, { rootY: 900, boxY: 600, childY: 400 }, 'kernel-applied scrolls must snap immediately even with scroll-behavior: smooth');
+    await new Promise(r => setTimeout(r, 250));
+    await frames();
+    const afterWait = await page.evaluate(() => ({
+      rootY: window.r.frame.contentWindow.scrollY,
+      boxY: window.r.frame.contentDocument.querySelector('#box').scrollTop,
+      childY: window.r.frame.contentDocument.querySelector('iframe').contentWindow.scrollY,
+      scrollToSent: window.sent.filter(a => a.kind === 'scroll_to'),
+    }));
+    assert.deepEqual(afterWait, { rootY: 900, boxY: 600, childY: 400, scrollToSent: [] }, 'kernel-applied scrolls must not animate or echo scroll_to back to the kernel');
+
+    // Unrelated deltas must not re-dirty documentElement.style when overflow-anchor is already none !important,
+    // while an explicit html style attribute replacement still restores overflow-anchor: none !important.
+    await page.evaluate(() => {
+      window.htmlStyleMutations = 0;
+      const obs = new MutationObserver(recs => { window.htmlStyleMutations += recs.length; });
+      obs.observe(window.r.frame.contentDocument.documentElement, { attributes: true, attributeFilter: ['style'] });
+      window._obs = obs;
+    });
+    await apply(page, delta(3, [{ op: 'text', id: 'n15', text: 'v2' }], { scroll: [0, 900] }));
+    await frames();
+    const unrelatedMutations = await page.evaluate(() => window.htmlStyleMutations);
+    assert.equal(unrelatedMutations, 0, 'unrelated delta must not re-mutate documentElement style attribute');
+    await apply(page, delta(4, [{ op: 'attr', id: 'n2', name: 'style', value: 'color:red' }], { scroll: [0, 900] }));
+    await frames();
+    const anchorAfterAttr = await page.evaluate(() => {
+      window._obs.disconnect();
+      const s = window.r.frame.contentDocument.documentElement.style;
+      return [s.getPropertyValue('overflow-anchor'), s.getPropertyPriority('overflow-anchor')];
+    });
+    assert.deepEqual(anchorAfterAttr, ['none', 'important'], 'html style update still preserves overflow-anchor: none !important');
+  } finally { await page.close(); }
+});
