@@ -160,6 +160,46 @@ fn mp11_codec_lease_prevents_reuse_and_keeps_mapping_alive_after_owner_drop() {
     std::fs::remove_dir(root).unwrap();
 }
 #[test]
+fn mp08_warm_slots_take_no_page_fault_on_the_first_readback() {
+    use std::os::unix::fs::DirBuilderExt;
+    let root =
+        std::env::temp_dir().join(format!("chariox-mp08-warm-{:032x}", rand::random::<u128>()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let length = 1920 * 1080 * 4;
+    let slots: Vec<_> = (0..3)
+        .map(|i| raster::Slot::create(&root, i, length).unwrap())
+        .collect();
+    raster::Slot::warm(&slots[1..]);
+    let resident = |slot: &raster::Slot| {
+        let mut pages = vec![0u8; length.div_ceil(4096)];
+        assert_eq!(
+            unsafe { libc::mincore(slot.pixels.cast(), length, pages.as_mut_ptr()) },
+            0
+        );
+        pages.iter().filter(|p| **p & 1 == 1).count()
+    };
+    let total = length.div_ceil(4096);
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while (resident(&slots[1]) < total
+        || resident(&slots[2]) < total
+        || !slots[1..].iter().all(|s| s.available()))
+        && std::time::Instant::now() < end
+    {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(resident(&slots[0]), 0, "only the named slots take memory");
+    assert_eq!([resident(&slots[1]), resident(&slots[2])], [total; 2]);
+    assert!(
+        slots.iter().all(|s| s.available() && s.bytes()[0] == 0),
+        "warmed slots stay free and blank"
+    );
+    drop(slots);
+    std::fs::remove_dir(root).unwrap();
+}
+#[test]
 fn mp08_native_damage_covers_disjoint_changes_since_the_exact_base_and_rejects_dense_tiles() {
     let (w, h) = (1280, 800);
     let base = vec![255; w * h * 4];

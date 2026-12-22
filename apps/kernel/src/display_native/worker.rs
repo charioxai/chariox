@@ -755,6 +755,8 @@ pub(super) fn run() -> Result<(), String> {
     let mut slots = (0..RASTER_SLOTS)
         .map(|i| Slot::create(&config.pool, i, (w * h * 4) as usize))
         .collect::<Result<Vec<_>, _>>()?;
+    // The startup readback uses slot 0; motion adds up to two more at once.
+    Slot::warm(&slots[1..3]);
     let mut control = Vec::new();
     let mut serial = 0u64;
     let mut rejected = [0u64; 5];
