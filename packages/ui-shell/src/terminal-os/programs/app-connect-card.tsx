@@ -25,7 +25,7 @@ export const AppConnectCard = memo(function AppConnectCard({ navigator, kernelId
   )
 })
 
-function AppConnectForm({ navigator, kernelId, installationId, name, need, onConnected, onLater }: Props & { readonly need: AppConnectNeed; readonly onConnected: () => void; readonly onLater: () => void }) {
+const AppConnectForm = memo(function AppConnectForm({ navigator, kernelId, installationId, name, need, onConnected, onLater }: Props & { readonly need: AppConnectNeed; readonly onConnected: () => void; readonly onLater: () => void }) {
   const [entryId, setEntryId] = useState("")
   const [token, setToken] = useState("")
   const [pending, setPending] = useState(false)
@@ -60,4 +60,4 @@ function AppConnectForm({ navigator, kernelId, installationId, name, need, onCon
       </div>
     </form>
   )
-}
+})

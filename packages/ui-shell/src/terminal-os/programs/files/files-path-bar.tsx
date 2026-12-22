@@ -27,7 +27,7 @@ export const FilesPathBar = memo(function FilesPathBar({ folder, go, drag, typin
   </nav>
 })
 
-function PathField({ folder, goTo, cancel }: { readonly folder: string; readonly goTo: (typed: string) => void; readonly cancel: (refocus: boolean) => void }) {
+const PathField = memo(function PathField({ folder, goTo, cancel }: { readonly folder: string; readonly goTo: (typed: string) => void; readonly cancel: (refocus: boolean) => void }) {
   const [text, setText] = useState(folder)
   const field = useRef<HTMLInputElement>(null)
   useLayoutEffect(() => { field.current?.focus(); field.current?.select() }, [])
@@ -41,4 +41,4 @@ function PathField({ folder, goTo, cancel }: { readonly folder: string; readonly
     }}
     // A click elsewhere ends the field; the page losing focus to another app does not, so a path copied there can be pasted on return.
     onBlur={event => { if (event.relatedTarget !== null || event.currentTarget.ownerDocument.hasFocus()) cancel(false) }} />
-}
+})

@@ -97,7 +97,7 @@ export const Accounts = memo(function Accounts({ services, kernels, kernel }: { 
   )
 })
 
-function KernelAccounts({ services, kernel, kernels, now }: { readonly services: AccountsServices; readonly kernel: OutlineKernel; readonly kernels: readonly OutlineKernel[]; readonly now: number }) {
+const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels, now }: { readonly services: AccountsServices; readonly kernel: OutlineKernel; readonly kernels: readonly OutlineKernel[]; readonly now: number }) {
   useProviderRegistry()
   const phone = useCompact()
   const [copyList, setCopyList] = useState(false)
@@ -254,7 +254,7 @@ function KernelAccounts({ services, kernel, kernels, now }: { readonly services:
       {dialog?.kind === "login" ? <LoginDialog model={model} account={dialog.account} method={dialog.method} askMethod={dialog.askMethod} initialLogin={dialog.initialLogin} vaultEntries={vaultEntries} begin={dialog.begin} onClose={() => setDialog(null)} notify={notify} /> : null}
     </>
   )
-}
+})
 
 function signInLine(account: ProviderAccountView): string {
   switch (account.authState) {
@@ -266,7 +266,7 @@ function signInLine(account: ProviderAccountView): string {
   }
 }
 
-function AccountRow({ account, summary, freshness, now, alert, open, onMenu }: { readonly account: ProviderAccountView; readonly summary?: AccountUsageSummary; readonly freshness?: AccountUsageFreshness; readonly now: number; readonly alert?: UsageAlertRule; readonly open: boolean; readonly onMenu: (trigger: HTMLElement) => void }) {
+const AccountRow = memo(function AccountRow({ account, summary, freshness, now, alert, open, onMenu }: { readonly account: ProviderAccountView; readonly summary?: AccountUsageSummary; readonly freshness?: AccountUsageFreshness; readonly now: number; readonly alert?: UsageAlertRule; readonly open: boolean; readonly onMenu: (trigger: HTMLElement) => void }) {
   const { label } = account.identity
   const usageReading = accountUsageReadingView(summary, freshness, now)
   const alertLine = usageAlertLabel(alert)
@@ -311,7 +311,7 @@ function AccountRow({ account, summary, freshness, now, alert, open, onMenu }: {
       ) : null}
     </div>
   )
-}
+})
 
 function AddDialog({ model, kernel, provider: initial, onClose, onStarted }: { readonly model: ProviderAccountsModel; readonly kernel: OutlineKernel; readonly provider: string; readonly onClose: () => void; readonly onStarted: (account: ProviderAccountIdentity, login: ProviderLoginStart, method: string) => void }) {
   const connected = kernel.connectivity.state === "connected"

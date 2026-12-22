@@ -64,7 +64,7 @@ export const InteractionStripes = memo(function InteractionStripes({ sudoWindows
 })
 
 /** The deadline reads in minutes and the kernel owns it, so this only counts down what the kernel last said. */
-function SudoStripe({ window, actions }: { readonly window: RoomSudoWindow; readonly actions: InteractionActions }) {
+const SudoStripe = memo(function SudoStripe({ window, actions }: { readonly window: RoomSudoWindow; readonly actions: InteractionActions }) {
   const now = useQuarterMinuteNow(true)
   const [busy, setBusy] = useState<"extend" | "revoke" | null>(null)
   const minutes = Math.max(0, Math.ceil((window.expiresAtMs - now) / 60_000))
@@ -85,4 +85,4 @@ function SudoStripe({ window, actions }: { readonly window: RoomSudoWindow; read
       </span>
     </article>
   )
-}
+})
