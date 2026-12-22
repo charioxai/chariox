@@ -237,6 +237,13 @@ const fitsUnclippedVideo = (g: Mirror2RegionGeometry, slotWidth: number, slotHei
     matchesInwardAxis(g.y, g.height, slotHeight, s),
   )
 }
+/** This device's browser keeps the screen on for every playing video, and here it would for a page's canvas or advert too,
+ * which are painted through one (row 1524). It listens for these two events; the pictures go on. Whether the page plays a
+ * real video comes from the kernel (`useScreenWake`). */
+function letScreenSleep(this: HTMLVideoElement): void {
+  this.dispatchEvent(new (this.ownerDocument.defaultView ?? globalThis).Event('pause'))
+}
+
 // the mirror forbids scripts. Chromium does not paint
 // video nested in a canvas. Canvas pixels use the existing root patch, with
 // input still hitting the original canvas; other opaque tags host their video.
@@ -338,6 +345,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
   if (video !== element) video.setAttribute('data-chariox-region-video', '')
   hideViewerControls(video)
   video.muted = true; video.autoplay = true; video.controls = false
+  video.addEventListener?.('playing', letScreenSleep)
   element.dataset.mirrorRegionMode = 'still'
   // Worker-direct MediaStreamTrackGenerator for composited regions (e.g. <canvas>): the decode worker writes
   // VideoFrames straight to the track off the main thread, avoiding rAF pacing, main-thread VideoFrame clones,

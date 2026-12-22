@@ -844,7 +844,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     focusPrompt()
   }, [compact, agentsPanel, host, focusPrompt])
   const enforcedLock = useEnforcedDeviceLock(navigator, kernelChoicesOutline)
-  useDeviceAutoLock(navigator, kernelChoicesOutline)
+  useDeviceAutoLock(navigator, kernelChoicesOutline, kiosk !== null)
   const screenLocked = Boolean(enforcedLock && !popouts.child)
   const screenBlanked = useEnforcedScreenBlanked(kernelChoicesOutline) && !popouts.child
   useEffect(() => {

@@ -19,8 +19,11 @@ import kiosk_screen as ks
 class MockWaylandServer:
     """Minimal AF_UNIX Wayland server exposing wl_output + zwlr_output_power_manager_v1."""
 
-    def __init__(self, path, *, fail_first_set_mode=False):
+    def __init__(self, path, *, fail_first_set_mode=False, idle_notifier=False):
         self.path = str(path)
+        self.idle_timeout_ms = None
+        self._idle_notifier = idle_notifier
+        self._idle_conn = None
         self.modes = []
         self.bound_interfaces = []
         self.connections = 0
@@ -38,6 +41,10 @@ class MockWaylandServer:
         self._thread.join(timeout=2)
         self._sock.close()
 
+    def seat_active(self, active):
+        conn, notification = self._idle_conn
+        conn.sendall(ks._wl_message(notification, 1 if active else 0))
+
     def _run(self):
         while not self._stop.is_set():
             try:
@@ -52,6 +59,7 @@ class MockWaylandServer:
         self.connections += 1
         registry_id = None
         mgr_id = None
+        idle_id = None
         power_ids = set()
         rx = bytearray()
         try:
@@ -80,6 +88,7 @@ class MockWaylandServer:
                             for name, iface, ver in (
                                 (10, "wl_output", 4),
                                 (20, ks.WLR_OUTPUT_POWER_MANAGER, 1),
+                                *(((30, "wl_seat", 9), (31, ks.EXT_IDLE_NOTIFIER, 2)) if self._idle_notifier else ()),
                             ):
                                 ev = struct.pack("=I", name) + ks._wl_string(iface) + struct.pack("=I", ver)
                                 conn.sendall(ks._wl_message(registry_id, 0, ev))
@@ -93,6 +102,11 @@ class MockWaylandServer:
                             self.bound_interfaces.append(iface)
                             if iface == ks.WLR_OUTPUT_POWER_MANAGER:
                                 mgr_id = new_id
+                            elif iface == ks.EXT_IDLE_NOTIFIER:
+                                idle_id = new_id
+                        elif idle_id and obj_id == idle_id and opcode == 1:  # get_idle_notification
+                            notification, self.idle_timeout_ms, _seat = struct.unpack("=III", payload)
+                            self._idle_conn = (conn, notification)
                         elif mgr_id and obj_id == mgr_id and opcode == 0:  # get_output_power
                             pwr_id, _out_id = struct.unpack_from("=II", payload, 0)
                             power_ids.add(pwr_id)
@@ -629,6 +643,60 @@ class KioskScreenTests(unittest.TestCase):
             self.assertTrue(client.set_power(False))
             self.assertEqual(server.connections, 2)
             self.assertEqual(server.modes, [ks.WLR_OUTPUT_POWER_OFF])
+
+    def test_compositor_says_whether_the_seat_is_used(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sock = pathlib.Path(tmp) / "wayland-0"
+            server = MockWaylandServer(sock, idle_notifier=True)
+            heard = []
+            client = ks.IdleClient(heard.append, socket_path=sock)
+            try:
+                self.assertTrue(client.start())
+                self.assertEqual(server.idle_timeout_ms, ks.USE_PAUSE_MS)
+                server.seat_active(False)
+                client.dispatch()
+                server.seat_active(True)
+                client.dispatch()
+                self.assertEqual(heard, [False, True])
+            finally:
+                server.close()
+            with self.assertRaises(OSError):
+                client.dispatch()
+            client.close()
+            # A compositor without the protocol.
+            old = pathlib.Path(tmp) / "wayland-1"
+            server = MockWaylandServer(old)
+            try:
+                self.assertFalse(ks.IdleClient(heard.append, socket_path=old).start())
+            finally:
+                server.close()
+
+    def test_screen_use_joins_touches_and_videos_and_stays_unknown_without_the_compositor(self):
+        states = []
+        use = ks.ScreenUse(lambda: states.append(use.state()))
+        self.assertEqual(use.state(), {})
+        # A video alone does not make the use known: unknown must lock.
+        early = use.video_starts(":1.1")
+        self.assertEqual((use.state(), states), ({}, []))
+        use.video_ends(":1.1", early)
+
+        use.on_active(True)
+        use.on_active(False)
+        use.on_active(True)
+        self.assertEqual(states, [
+            {"in_use": True, "uses": 1}, {"in_use": False, "uses": 1}, {"in_use": True, "uses": 2},
+        ])
+        first, second = use.video_starts(":1.1"), use.video_starts(":1.2")
+        use.on_active(False)
+        self.assertEqual(use.state(), {"in_use": True, "uses": 2}, "a playing video is use")
+        use.video_ends(":1.2", first)  # not its own
+        use.video_ends(":1.1", first)
+        self.assertTrue(use.state()["in_use"], "the second video still plays")
+        use.owner_gone(":1.2")
+        self.assertEqual(use.state(), {"in_use": False, "uses": 2}, "a crashed app holds nothing")
+        use.video_ends(":1.2", second)
+        use.on_active(None)
+        self.assertEqual(states[-1], {})
 
     def test_lock_and_screen_state_files_and_capability_bitmask(self):
         # 64-bit capability mask: KEY_POWER=116 (word 1 from right, bit 52)

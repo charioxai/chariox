@@ -11406,7 +11406,7 @@ test("1394 Wave 116: UiSurface defers shellUiState serialization post-paint and 
   assert.match(indexSource, /const uiSurfaceSnapshot = useMemo\(\(\) => readyState \? \{/)
   assert.match(indexSource, /<UiSurface[^>]*outline=\{kernelChoicesOutline\}[\s\S]*snapshot=\{uiSurfaceSnapshot\}/)
   assert.match(indexSource, /useEnforcedDeviceLock\(navigator, kernelChoicesOutline\)/)
-  assert.match(indexSource, /useDeviceAutoLock\(navigator, kernelChoicesOutline\)/)
+  assert.match(indexSource, /useDeviceAutoLock\(navigator, kernelChoicesOutline, kiosk !== null\)/)
   assert.match(indexSource, /useEnforcedScreenBlanked\(kernelChoicesOutline\)/)
   assert.match(indexSource, /runCreateAssistant\(\{[\s\S]*outline: kernelChoicesOutline/)
   assert.match(indexSource, /runEnsureDefaultAssistant\(\{ draft, outline: kernelChoicesOutline/)
