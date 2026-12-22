@@ -304,12 +304,24 @@ fn all_pids() -> Vec<u32> {
     Vec::new()
 }
 
-pub(crate) fn holder(peer: &ProcessIdentity, pid: u32) -> io::Result<ProcessIdentity> {
-    let result = ancestry(peer)?
+/// Why resolving a requested `--holder-pid` against the requester's ancestry failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HolderLookupError {
+    /// Ancestry was confirmed, and `pid` is not the requester or one of its OS ancestors.
+    NotAncestor,
+    /// The OS process check failed transiently or could not confirm ancestry.
+    Unconfirmed,
+}
+
+pub(crate) fn holder(
+    peer: &ProcessIdentity,
+    pid: u32,
+) -> Result<ProcessIdentity, HolderLookupError> {
+    let chain = ancestry(peer).map_err(|_| HolderLookupError::Unconfirmed)?;
+    chain
         .into_iter()
         .find(|p| p.pid == pid && p.uid == peer.uid)
-        .ok_or_else(|| io::Error::other("holder-pid must name the requester or an OS ancestor"))?;
-    Ok(result)
+        .ok_or(HolderLookupError::NotAncestor)
 }
 
 #[cfg(target_os = "linux")]
@@ -657,33 +669,38 @@ pub(crate) fn born_after(_: &ProcessIdentity, _: u64) -> bool {
 #[cfg(test)]
 pub(crate) mod fault {
     use super::*;
-    static FAULTS: std::sync::Mutex<Vec<(u32, i32)>> = std::sync::Mutex::new(Vec::new());
+    static FAULTS: std::sync::Mutex<Vec<(u32, i32, usize)>> = std::sync::Mutex::new(Vec::new());
     #[cfg(target_os = "linux")]
     static EXE_FAULTS: std::sync::Mutex<Vec<(u32, i32)>> = std::sync::Mutex::new(Vec::new());
 
     pub(crate) struct Fault(u32);
 
     pub(crate) fn inject(pid: u32, errno: i32) -> Fault {
-        FAULTS.lock().unwrap().push((pid, errno));
+        inject_after(pid, 0, errno)
+    }
+
+    pub(crate) fn inject_after(pid: u32, skip: usize, errno: i32) -> Fault {
+        FAULTS.lock().unwrap().push((pid, errno, skip));
         Fault(pid)
     }
 
     impl Drop for Fault {
         fn drop(&mut self) {
-            FAULTS.lock().unwrap().retain(|(pid, _)| *pid != self.0);
+            FAULTS.lock().unwrap().retain(|(pid, _, _)| *pid != self.0);
         }
     }
 
     pub(super) fn check(pid: u32) -> io::Result<()> {
-        match FAULTS
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(faulted, _)| *faulted == pid)
-        {
-            Some((_, errno)) => Err(classify(io::Error::from_raw_os_error(*errno))),
-            None => Ok(()),
+        let mut faults = FAULTS.lock().unwrap();
+        let Some((_, errno, remaining)) = faults.iter_mut().find(|(faulted, _, _)| *faulted == pid)
+        else {
+            return Ok(());
+        };
+        if *remaining > 0 {
+            *remaining -= 1;
+            return Ok(());
         }
+        Err(classify(io::Error::from_raw_os_error(*errno)))
     }
 
     #[cfg(target_os = "linux")]

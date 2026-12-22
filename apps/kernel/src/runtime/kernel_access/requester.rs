@@ -13,8 +13,19 @@ pub(crate) fn project(holder: &ProcessIdentity) -> KernelAccessRequester {
     }
 }
 
-pub(crate) fn default_holder(peer: &ProcessIdentity) -> std::io::Result<ProcessIdentity> {
-    let chain = super::process::ancestry(peer)?;
+/// Why selecting a default holder process from the requester's ancestry failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DefaultHolderError {
+    /// Ancestry was confirmed, but no long-lived non-nested ancestor can hold access.
+    Unavailable,
+    /// The OS process check failed transiently or could not confirm ancestry.
+    Unconfirmed,
+}
+
+pub(crate) fn default_holder(
+    peer: &ProcessIdentity,
+) -> Result<ProcessIdentity, DefaultHolderError> {
+    let chain = super::process::ancestry(peer).map_err(|_| DefaultHolderError::Unconfirmed)?;
     let nested = |process: &ProcessIdentity| {
         super::process::in_nested_pid_namespace(process.pid).unwrap_or(true)
     };
@@ -39,10 +50,7 @@ pub(crate) fn default_holder(peer: &ProcessIdentity) -> std::io::Result<ProcessI
         return Ok(chain[at].clone());
     }
     if nested(peer) {
-        return Err(std::io::Error::other(
-            "no installed provider harness runs this sandbox; \
-             pass --holder-pid with the host pid of the program that holds the grant",
-        ));
+        return Err(DefaultHolderError::Unavailable);
     }
     // Prefer the grandparent or the first non-wrapper ancestor above it (skipping
     // a per-command subshell and transient command wrappers like `timeout`). Only
@@ -70,7 +78,7 @@ pub(crate) fn default_holder(peer: &ProcessIdentity) -> std::io::Result<ProcessI
             return Ok(parent.clone());
         }
     }
-    Err(std::io::Error::other("holder ancestor unavailable"))
+    Err(DefaultHolderError::Unavailable)
 }
 
 /// Single-command execution wrappers that exit as soon as their child exits and
