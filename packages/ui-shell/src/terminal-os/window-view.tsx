@@ -15,7 +15,7 @@ import { TabArrangementPopover } from "./lazy-surfaces.js"
 import type { TabDragView } from "./use-tab-drag.js"
 import { windowIcon, windowTitle } from "./window-title.js"
 import { AgentDot } from "./agent-dot.js"
-import { markWindowScrollTracked, rememberWindowScrollOffset } from "./window-preview.js"
+import { markWindowScrollTracked, rememberWindowScrollOffset } from "./window-scroll-memory.js"
 
 export type WindowActions = {
   readonly popOutWindow: (windowId: string) => void

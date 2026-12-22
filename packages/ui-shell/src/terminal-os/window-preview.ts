@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { rememberedScrollOffsets, storeScrollOffset, trackedScrollRoots } from "./window-scroll-memory.js"
+
 const scrollOptions = { capture: true, passive: true } as const
 const formEventOptions = { capture: true, passive: true } as const
 const isFormControl = (tag: string) => tag === "input" || tag === "textarea" || tag === "select" || tag === "option"
@@ -8,28 +10,6 @@ const mayHaveScrollOffset = (el: Element) =>
   el.namespaceURI === "http://www.w3.org/1999/xhtml" &&
   !nonScrollableTag.test(el.localName) &&
   (el.childElementCount > 0 || el.localName === "textarea" || el.localName === "pre")
-const rememberedScrollOffsets = new WeakMap<Element, { readonly top: number; readonly left: number }>()
-const trackedScrollRoots = new WeakSet<Element>()
-
-/** Mark a window frame whose capture scroll listener feeds `rememberWindowScrollOffset` so previews avoid probing off-screen `content-visibility: auto` descendants. */
-export function markWindowScrollTracked(root: Element): void {
-  trackedScrollRoots.add(root)
-}
-
-function storeScrollOffset(element: Element, top: number, left: number): boolean {
-  if (top !== 0 || left !== 0) {
-    rememberedScrollOffsets.set(element, { top, left })
-    return true
-  }
-  rememberedScrollOffsets.delete(element)
-  return false
-}
-
-/** Record a visible element's scroll offsets so hidden window previews restore them without forcing layout. */
-export function rememberWindowScrollOffset(element: Element): void {
-  storeScrollOffset(element, element.scrollTop, element.scrollLeft)
-}
-
 /** Copy only the presented DOM and media. The kernel's admitted mirror remains the sole browser viewer. */
 export function windowPreview(source: HTMLElement, surface: HTMLElement, options?: { readonly onRefresh?: () => void }) {
   const view = source.ownerDocument.defaultView!
