@@ -1427,12 +1427,15 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     // Only the home commits a provider switch or managed profile update; a
                     // lagging event of the previous worker run must not revert it.
                     if agent.provider() == projected_run.provider() {
+                        let merged_resume = projected_run
+                            .resume_state()
+                            .with_preserved_remembered_sessions(agent.provider_resume_state());
                         if projected_run.client_interface().is_chariox() {
                             if !projected_run.resume_state().is_empty() {
-                                let _ = self.app.agents.set_agent_provider_resume_state(
-                                    agent_id,
-                                    projected_run.resume_state().clone(),
-                                );
+                                let _ = self
+                                    .app
+                                    .agents
+                                    .set_agent_provider_resume_state(agent_id, merged_resume);
                             }
                         } else {
                             let _ = self.app.agents.set_agent_runtime_profile(
@@ -1443,7 +1446,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                                     .variant()
                                     .map(str::to_string)
                                     .or_else(|| agent.effort().map(str::to_string)),
-                                projected_run.resume_state().clone(),
+                                merged_resume,
                             );
                         }
                     }

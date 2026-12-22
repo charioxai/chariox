@@ -401,7 +401,10 @@ impl AgentServiceStore {
                 {
                     return Ok(previous);
                 }
-                agents.set_agent_provider_resume_state(agent_id, run.resume_state().clone())?
+                let merged_resume = run
+                    .resume_state()
+                    .with_preserved_remembered_sessions(previous.provider_resume_state());
+                agents.set_agent_provider_resume_state(agent_id, merged_resume)?
             } else {
                 let same_provider_family =
                     crate::provider::canonical_provider_family(run.provider())
@@ -418,13 +421,22 @@ impl AgentServiceStore {
                         .then(|| previous.effort().map(str::to_string))
                         .flatten()
                 });
+                let transitioned = previous.provider_resume_state().after_profile_change(
+                    previous.provider(),
+                    previous.provider_account_profile(),
+                    run.provider(),
+                    &account_selection,
+                );
+                let merged_resume = run
+                    .resume_state()
+                    .with_preserved_remembered_sessions(&transitioned);
                 agents.set_agent_runtime_profile_with_account_profile(
                     agent_id,
                     run.provider(),
                     model,
                     effort,
                     Some(account_selection),
-                    run.resume_state().clone(),
+                    merged_resume,
                 )?
             };
             drop(providers);
@@ -500,7 +512,9 @@ impl AgentServiceStore {
         if (previous.provider(), previous.provider_account_profile()) != run_selection {
             return Ok(previous);
         }
-        let updated = agents.set_agent_provider_resume_state(agent_id, resume_state)?;
+        let merged_resume =
+            resume_state.with_preserved_remembered_sessions(previous.provider_resume_state());
+        let updated = agents.set_agent_provider_resume_state(agent_id, merged_resume)?;
         if updated == previous {
             return Ok(updated);
         }
@@ -538,7 +552,9 @@ impl AgentServiceStore {
                 message: format!("provider `{adapter_key}` has no resumable session identity"),
             });
         }
-        let updated = agents.set_agent_provider_resume_state(agent_id, resume_state)?;
+        let merged_resume =
+            resume_state.with_preserved_remembered_sessions(previous.provider_resume_state());
+        let updated = agents.set_agent_provider_resume_state(agent_id, merged_resume)?;
         if updated == previous {
             return Ok(updated);
         }

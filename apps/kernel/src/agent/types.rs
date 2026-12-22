@@ -346,7 +346,10 @@ pub struct AgentInstance {
     remote_execution: Option<RemoteAgentBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     agent_move: Option<crate::agent_move::AgentMoveStatus>,
-    #[serde(default, skip_serializing_if = "ProviderResumeState::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "ProviderResumeState::is_serialization_empty"
+    )]
     provider_resume_state: ProviderResumeState,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     failed_requests: Vec<super::FailedRequest>,

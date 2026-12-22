@@ -1669,3 +1669,162 @@ async fn assistant_prewarm_revalidates_profile_after_credential_prep_and_does_no
         "pre-warm completion must not revert the durable agent model"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_463_switching_assistant_provider_away_and_back_restores_conversation_link() {
+    let home = crate::test_support::TestWorktree::new("row_463_assistant_provider_roundtrip");
+    let mut config = DaemonConfig::for_tests();
+    config.user_config_path = home.path().join("config.toml");
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config.clone()).unwrap()));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let (provider, initial_model) = CHOICES;
+
+    let AssistantsResult::Ensured { assistant, .. } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "ensure_default", "provider": provider, "model": initial_model,
+        }),
+    )
+    .await
+    else {
+        panic!("expected ensured default assistant")
+    };
+
+    // Put the assistant on Claude with an established conversation link.
+    owner(
+        &router,
+        serde_json::json!({
+            "UpdateAgentProfile": {
+                "session_id": assistant.thread.session_id,
+                "agent_id": assistant.thread.agent_id,
+                "provider": "claude",
+                "model": "sonnet",
+            }
+        }),
+    )
+    .await
+    .expect("switching assistant to claude should succeed");
+    {
+        let guard = app.lock().await;
+        let durable = guard.durable_state_store();
+        let claude_account = guard
+            .agents()
+            .get_agent(&assistant.thread.agent_id)
+            .unwrap()
+            .provider_account_profile()
+            .to_string();
+        guard
+            .agents()
+            .set_agent_provider_resume_state_durably(
+                &durable,
+                &assistant.thread.agent_id,
+                crate::provider::ProviderResumeState::from_claude_session_id("claude-conv-463"),
+                "claude-run-463",
+                ("claude", claude_account.as_str()),
+            )
+            .unwrap();
+    }
+
+    // Switch away to Codex (for example an accidental tap or temporary switch).
+    owner(
+        &router,
+        serde_json::json!({
+            "UpdateAgentProfile": {
+                "session_id": assistant.thread.session_id,
+                "agent_id": assistant.thread.agent_id,
+                "provider": "codex",
+                "model": "gpt-5.5",
+            }
+        }),
+    )
+    .await
+    .expect("switching assistant to codex should succeed");
+
+    // Simulate a Codex turn establishing its own conversation link while Claude's is remembered.
+    {
+        let guard = app.lock().await;
+        let switched = guard
+            .agents()
+            .get_agent(&assistant.thread.agent_id)
+            .unwrap();
+        assert!(
+            switched.provider_resume_state().is_empty(),
+            "codex must not inherit claude's active session"
+        );
+        let durable = guard.durable_state_store();
+        let codex_account = switched.provider_account_profile().to_string();
+        guard
+            .agents()
+            .set_agent_provider_resume_state_durably(
+                &durable,
+                &assistant.thread.agent_id,
+                crate::provider::ProviderResumeState::from_codex_thread_id("codex-thread-463"),
+                "codex-run-463",
+                ("codex", codex_account.as_str()),
+            )
+            .unwrap();
+    }
+
+    // Restart the kernel from durable state before switching back.
+    drop(router);
+    drop(app);
+    let restarted = Arc::new(Mutex::new(
+        crate::test_support::bootstrap_after_test_owner_exit(config).await,
+    ));
+    let restarted_router = CommandRouter::with_interactive_capacity(Arc::clone(&restarted), 4);
+
+    owner(
+        &restarted_router,
+        serde_json::json!({
+            "UpdateAgentProfile": {
+                "session_id": assistant.thread.session_id,
+                "agent_id": assistant.thread.agent_id,
+                "provider": "claude",
+                "model": "opus",
+            }
+        }),
+    )
+    .await
+    .expect("switching assistant back to claude should succeed");
+    {
+        let guard = restarted.lock().await;
+        let agent = guard
+            .agents()
+            .get_agent(&assistant.thread.agent_id)
+            .unwrap();
+        assert_eq!(
+            agent.provider_resume_state().claude_session_id(),
+            Some("claude-conv-463"),
+            "switching back to claude must restore its earlier conversation link even after restart"
+        );
+        assert_eq!(agent.provider_resume_state().codex_thread_id(), None);
+    }
+
+    // Switching back to Codex restores Codex's earlier link too.
+    owner(
+        &restarted_router,
+        serde_json::json!({
+            "UpdateAgentProfile": {
+                "session_id": assistant.thread.session_id,
+                "agent_id": assistant.thread.agent_id,
+                "provider": "codex",
+                "model": "gpt-5.5",
+            }
+        }),
+    )
+    .await
+    .expect("switching assistant back to codex should succeed");
+    {
+        let guard = restarted.lock().await;
+        let agent = guard
+            .agents()
+            .get_agent(&assistant.thread.agent_id)
+            .unwrap();
+        assert_eq!(
+            agent.provider_resume_state().codex_thread_id(),
+            Some("codex-thread-463"),
+            "switching back to codex must restore its earlier conversation link"
+        );
+        assert_eq!(agent.provider_resume_state().claude_session_id(), None);
+    }
+}

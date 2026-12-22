@@ -164,15 +164,104 @@ pub struct ProviderResumeState {
     antigravity_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     required_native_session: Option<super::RequiredNativeSession>,
+    /// Native conversation links remembered per canonical provider family and account profile
+    /// when the agent switches away, so switching back resumes the earlier conversation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    remembered_sessions: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl ProviderResumeState {
+    fn normalized_account_key(account_profile: &str) -> String {
+        let trimmed = account_profile.trim();
+        if trimmed.is_empty() {
+            "default".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.opencode_session_id.is_none()
             && self.codex_thread_id.is_none()
             && self.claude_session_id.is_none()
             && self.antigravity_session_id.is_none()
             && self.required_native_session.is_none()
+    }
+
+    pub fn is_serialization_empty(&self) -> bool {
+        self.is_empty() && self.remembered_sessions.is_empty()
+    }
+
+    /// Returns only the active provider session identity for launching a provider run.
+    pub fn for_launch(&self) -> Self {
+        Self {
+            opencode_session_id: self.opencode_session_id.clone(),
+            codex_thread_id: self.codex_thread_id.clone(),
+            claude_session_id: self.claude_session_id.clone(),
+            antigravity_session_id: self.antigravity_session_id.clone(),
+            required_native_session: self.required_native_session.clone(),
+            remembered_sessions: BTreeMap::new(),
+        }
+    }
+
+    /// Preserves remembered links from `previous` when an active run reports its resolved session.
+    pub fn with_preserved_remembered_sessions(&self, previous: &Self) -> Self {
+        let mut next = self.clone();
+        for (provider, accounts) in &previous.remembered_sessions {
+            let entry = next
+                .remembered_sessions
+                .entry(provider.clone())
+                .or_default();
+            for (account, session_id) in accounts {
+                entry
+                    .entry(account.clone())
+                    .or_insert_with(|| session_id.clone());
+            }
+        }
+        next
+    }
+
+    pub fn remembered_session_id(&self, provider: &str, account_profile: &str) -> Option<&str> {
+        let family = super::canonical_provider_family(provider).unwrap_or_else(|| provider.trim());
+        let account = Self::normalized_account_key(account_profile);
+        self.remembered_sessions
+            .get(family)
+            .and_then(|accounts| accounts.get(&account))
+            .map(String::as_str)
+    }
+
+    fn remember_session(&mut self, provider_family: &str, account_profile: &str, session_id: &str) {
+        let trimmed = session_id.trim();
+        if provider_family.is_empty() || trimmed.is_empty() {
+            return;
+        }
+        self.remembered_sessions
+            .entry(provider_family.to_string())
+            .or_default()
+            .insert(
+                Self::normalized_account_key(account_profile),
+                trimmed.to_string(),
+            );
+    }
+
+    fn take_remembered_session(
+        &mut self,
+        provider_family: &str,
+        account_profile: &str,
+    ) -> Option<String> {
+        let account = Self::normalized_account_key(account_profile);
+        let removed = self
+            .remembered_sessions
+            .get_mut(provider_family)
+            .and_then(|accounts| accounts.remove(&account));
+        if self
+            .remembered_sessions
+            .get(provider_family)
+            .is_some_and(BTreeMap::is_empty)
+        {
+            self.remembered_sessions.remove(provider_family);
+        }
+        removed
     }
 
     pub fn required_native_session(&self) -> Option<&super::RequiredNativeSession> {
@@ -301,6 +390,7 @@ impl ProviderResumeState {
             claude_session_id: self.claude_session_id.clone(),
             antigravity_session_id: self.antigravity_session_id.clone(),
             required_native_session: self.required_without_provider("opencode"),
+            remembered_sessions: self.remembered_sessions.clone(),
         }
     }
 
@@ -311,6 +401,7 @@ impl ProviderResumeState {
             claude_session_id: self.claude_session_id.clone(),
             antigravity_session_id: self.antigravity_session_id.clone(),
             required_native_session: self.required_without_provider("codex"),
+            remembered_sessions: self.remembered_sessions.clone(),
         }
     }
 
@@ -321,6 +412,7 @@ impl ProviderResumeState {
             claude_session_id: None,
             antigravity_session_id: self.antigravity_session_id.clone(),
             required_native_session: self.required_without_provider("claude"),
+            remembered_sessions: self.remembered_sessions.clone(),
         }
     }
 
@@ -331,6 +423,7 @@ impl ProviderResumeState {
             claude_session_id: self.claude_session_id.clone(),
             antigravity_session_id: None,
             required_native_session: self.required_without_provider("antigravity"),
+            remembered_sessions: self.remembered_sessions.clone(),
         }
     }
 
@@ -347,7 +440,8 @@ impl ProviderResumeState {
     /// The resume state an agent keeps across a profile change. Every official
     /// harness resumes its native session under another model or effort, so the
     /// provider keeps the whole conversation; a different provider or account
-    /// cannot read that session, so the kernel transfers the conversation instead.
+    /// cannot read that session, so the kernel remembers the outgoing link per
+    /// `(provider, account)` and restores any earlier link for the target.
     pub fn after_profile_change(
         &self,
         from_provider: &str,
@@ -355,17 +449,28 @@ impl ProviderResumeState {
         to_provider: &str,
         to_account_profile: &str,
     ) -> Self {
+        let from_family =
+            super::canonical_provider_family(from_provider).unwrap_or_else(|| from_provider.trim());
+        let to_family =
+            super::canonical_provider_family(to_provider).unwrap_or_else(|| to_provider.trim());
         let same_provider = super::canonical_provider_family(from_provider)
             .is_some_and(|family| super::canonical_provider_family(to_provider) == Some(family));
-        if same_provider && from_account_profile == to_account_profile {
+        if same_provider
+            && Self::normalized_account_key(from_account_profile)
+                == Self::normalized_account_key(to_account_profile)
+        {
             return self.clone();
         }
-        self.without_provider_session_id(
-            super::canonical_provider_family(from_provider).unwrap_or(from_provider),
-        )
-        .without_provider_session_id(
-            super::canonical_provider_family(to_provider).unwrap_or(to_provider),
-        )
+        let mut next = self
+            .without_provider_session_id(from_family)
+            .without_provider_session_id(to_family);
+        if let Some(session_id) = self.provider_session_id(from_family) {
+            next.remember_session(from_family, from_account_profile, session_id);
+        }
+        if let Some(restored) = next.take_remembered_session(to_family, to_account_profile) {
+            let _ = next.set_provider_session_id(to_family, restored);
+        }
+        next
     }
 
     pub fn replacement_after_provider_resume_failure(
@@ -404,6 +509,7 @@ impl ProviderResumeState {
             codex_thread_id: self.codex_thread_id.clone(),
             claude_session_id: self.claude_session_id.clone(),
             antigravity_session_id: self.antigravity_session_id.clone(),
+            remembered_sessions: self.remembered_sessions.clone(),
         }
     }
 
@@ -1399,6 +1505,73 @@ mod tests {
         assert_eq!(
             state.after_profile_change("claude-p", "work", "claude-headless", "work"),
             state
+        );
+    }
+
+    #[test]
+    fn row_463_provider_resume_state_restores_conversation_link_when_switching_back() {
+        let initial = ProviderResumeState::from_claude_session_id("claude-default-1");
+
+        // Accidental tap to another provider and right back without running a turn.
+        let switched_to_codex =
+            initial.after_profile_change("claude", "default", "codex", "default");
+        assert!(switched_to_codex.is_empty());
+        assert!(!switched_to_codex.is_serialization_empty());
+        assert_eq!(
+            switched_to_codex.remembered_session_id("claude", "default"),
+            Some("claude-default-1")
+        );
+        assert!(switched_to_codex.for_launch().is_serialization_empty());
+
+        // Survives durable JSON serialization while switched away.
+        let persisted: ProviderResumeState =
+            serde_json::from_slice(&serde_json::to_vec(&switched_to_codex).unwrap()).unwrap();
+        let back_to_claude =
+            persisted.after_profile_change("codex", "default", "claude", "default");
+        assert_eq!(back_to_claude.claude_session_id(), Some("claude-default-1"));
+        assert_eq!(back_to_claude.codex_thread_id(), None);
+        assert!(back_to_claude
+            .remembered_session_id("claude", "default")
+            .is_none());
+
+        // Running a turn on the second provider keeps both links when bouncing back and forth.
+        let codex_active = ProviderResumeState::from_codex_thread_id("codex-default-1")
+            .with_preserved_remembered_sessions(&switched_to_codex);
+        let back_from_codex =
+            codex_active.after_profile_change("codex", "default", "claude", "default");
+        assert_eq!(
+            back_from_codex.claude_session_id(),
+            Some("claude-default-1")
+        );
+        assert_eq!(back_from_codex.codex_thread_id(), None);
+        assert_eq!(
+            back_from_codex.remembered_session_id("codex", "default"),
+            Some("codex-default-1")
+        );
+        let back_to_codex =
+            back_from_codex.after_profile_change("claude", "default", "codex", "default");
+        assert_eq!(back_to_codex.codex_thread_id(), Some("codex-default-1"));
+        assert_eq!(back_to_codex.claude_session_id(), None);
+
+        // Switching accounts on the same provider isolates links per account and restores on return.
+        let work_claude =
+            back_from_codex.after_profile_change("claude", "default", "claude", "work");
+        assert_eq!(work_claude.claude_session_id(), None);
+        assert_eq!(
+            work_claude.remembered_session_id("claude", "default"),
+            Some("claude-default-1")
+        );
+        let work_with_session = ProviderResumeState::from_claude_session_id("claude-work-1")
+            .with_preserved_remembered_sessions(&work_claude);
+        let back_to_default_claude =
+            work_with_session.after_profile_change("claude", "work", "claude", "default");
+        assert_eq!(
+            back_to_default_claude.claude_session_id(),
+            Some("claude-default-1")
+        );
+        assert_eq!(
+            back_to_default_claude.remembered_session_id("claude", "work"),
+            Some("claude-work-1")
         );
     }
 
