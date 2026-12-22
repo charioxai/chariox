@@ -238,8 +238,10 @@ test('Row 1452: package-runtime-release.mjs rejects a host-built ELF whose GLIBC
     await put(join(inputs, name), `stub-${name}\n`, 0o644);
   }
   const builtinApps = join(root, 'builtin-apps');
-  await put(join(builtinApps, 'com.chariox.mail.chariox-app'), 'mail\n');
-  await put(join(builtinApps, 'com.chariox.mail.publisher.json'), '{}\n');
+  for (const app of ['calendar', 'mail']) {
+    await put(join(builtinApps, `com.chariox.${app}.chariox-app`), `${app}\n`);
+    await put(join(builtinApps, `com.chariox.${app}.publisher.json`), '{}\n');
+  }
   const { privateKey } = generateKeyPairSync('ed25519');
   const keyPem = join(root, 'key.pem');
   await put(keyPem, privateKey.export({ type: 'pkcs8', format: 'pem' }), 0o600);

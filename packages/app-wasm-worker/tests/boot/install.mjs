@@ -19,8 +19,10 @@ for (const name of ['libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-
 await put(join(inputs, 'COPYING.LGPLv2.1'), 'GNU LESSER GENERAL PUBLIC LICENSE Version 2.1\n', 0o644);
 await put(join(inputs, 'COPYING.VAAPI-MIT'), 'VAAPI MIT licence\n', 0o644);
 await put(join(inputs, 'FFMPEG-NOTICE.txt'), 'FFmpeg 7.1.6 notice\n', 0o644);
-await put(join(inputs, 'builtin-apps/com.chariox.mail.chariox-app'), 'mail app\n', 0o644);
-await put(join(inputs, 'builtin-apps/com.chariox.mail.publisher.json'), '{}\n', 0o644);
+for (const app of ['calendar', 'mail']) {
+  await put(join(inputs, `builtin-apps/com.chariox.${app}.chariox-app`), `${app} app\n`, 0o644);
+  await put(join(inputs, `builtin-apps/com.chariox.${app}.publisher.json`), '{}\n', 0o644);
+}
 await copyFile(worker, join(inputs, 'chariox-app-wasm-worker'));
 const { privateKey, publicKey } = generateKeyPairSync('ed25519');
 await put(join(inputs, 'signing-key.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }), 0o600);
