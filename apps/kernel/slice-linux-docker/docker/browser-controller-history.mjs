@@ -39,6 +39,7 @@ export async function navigateBrowserHistory({
         targetId,
         documentId,
       );
+  const initialUrl = frameUrl(initialFrame);
   let expectedEntry = null;
 
   if (action === "reload") {
@@ -60,6 +61,7 @@ export async function navigateBrowserHistory({
   }
 
   const startedAt = now();
+  // The navigation is dispatched: its physical result stays authoritative, so a late cancellation keeps observing it.
   while (now() - startedAt <= timeoutMs) {
     assertNotCancelled(signal);
     let frameTree;
@@ -71,12 +73,13 @@ export async function navigateBrowserHistory({
       continue;
     }
     const frame = frameTree?.frameTree?.frame;
+    const currentUrl = frameUrl(frame);
     if (typeof frame?.loaderId === "string" && frame.loaderId && frame.loaderId !== documentId) {
       return {
         target_id: targetId,
         document_id: frame.loaderId,
         action,
-        url: frame.url,
+        url: currentUrl,
       };
     }
     if (expectedEntry && frame?.loaderId === documentId) {
@@ -84,13 +87,13 @@ export async function navigateBrowserHistory({
       const currentEntry = history?.entries?.[history.currentIndex];
       const reachedEntry = currentEntry?.id === expectedEntry.id;
       const reachedUrl =
-        frame?.url === expectedEntry.url || expectedEntry.url === initialFrame.url;
+        currentUrl === expectedEntry.url || expectedEntry.url === initialUrl;
       if (reachedEntry && reachedUrl) {
         return {
           target_id: targetId,
           document_id: documentId,
           action,
-          url: frame.url,
+          url: currentUrl,
         };
       }
     }
@@ -100,6 +103,13 @@ export async function navigateBrowserHistory({
     "browser_history_timeout",
     `browser ${action} did not produce a new document within ${timeoutMs}ms`,
   );
+}
+
+function frameUrl(frame) {
+  if (typeof frame?.url !== "string") return frame?.url;
+  return typeof frame.urlFragment === "string" && !frame.url.includes("#")
+    ? `${frame.url}${frame.urlFragment}`
+    : frame.url;
 }
 
 async function assertCurrentDocument(connection, sessionId, targetId, documentId) {
