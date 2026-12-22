@@ -1350,7 +1350,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const ops = []; let op, fresh;
       for (const record of records) {
         if (!op || record.parent !== op.id && !fresh.has(record.parent)) {
-          op = { op: 'children', id: record.parent, children: [], nodes: [] };
+          // The first build goes on: like a reset, these records list every animation their elements still have.
+          op = { op: 'children', id: record.parent, children: [], nodes: [], continued: true };
           fresh = new Set(); ops.push(op);
         }
         op.nodes.push(record); fresh.add(record.id);
@@ -1734,7 +1735,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // Echoes and page changes go alone for one credit; the continuation then resumes even on a busy page.
       // When an earlier large packet is still unacknowledged on the wire (`holdBulk`), hold continuation
       // chunks so below-the-fold DOM never piles up behind the link ahead of echoes or navigations.
-      if (!holdBulk && continuation && (yielded || !urgent && !ops.length)) { yielded = false; ops.push(...continuationOps(chunk())); } else if (!holdBulk && continuation) yielded = true;
+      if (!holdBulk && continuation && (yielded || !urgent && !ops.length)) { yielded = false; for (const root of [document, ...roots.values()]) collectClocks(root); ops.push(...continuationOps(chunk())); } else if (!holdBulk && continuation) yielded = true;
       return { ops: fontOps(ops), changed: rebound, ...take(), ...header(urgent && !scrolled, urgent && styleDirtied), closed_candidates: closedTodo.size > 0, pressed: Math.max(0, Math.ceil(pressedAt + 12 - performance.now())), loaded: loadedCount() };
     };
     const topBox = node => {

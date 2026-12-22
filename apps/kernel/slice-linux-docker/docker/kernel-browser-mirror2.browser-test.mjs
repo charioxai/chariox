@@ -3043,6 +3043,24 @@ test("Row 1449: a snapshot carries how far each CSS animation has run, also in s
     assert.deepEqual(clock(row => row[2] === "html"), [], "the root says the list is whole");
   }));
 
+test("Row 1449: later parts of a large page's first build say so and carry clocks read when they are sent", () => mirrored(
+  `<style>@keyframes rise{from{opacity:0}to{opacity:1}}#late.go{animation:rise 60s}</style>${"<p>text</p>".repeat(10600)}<p id="late">late</p>`, async ({ next, evaluate }) => {
+    const first = await next(0, true);
+    assert(!JSON.stringify(first).includes('"id":"late"'), "the element is not in the first part");
+    await evaluate("document.getElementById('late').classList.add('go')");
+    let late; // the part that carries the element
+    for (let i = 0; i < 80 && !late; i++) for (const op of (await next()).ops ?? []) {
+      if (op.op !== "children") continue;
+      assert.equal(op.continued, true, "nothing was added to the page: every part belongs to the first build");
+      late ??= op.nodes.find(row => row[3]?.id === "late");
+    }
+    assert.equal(JSON.parse(late[3]["chariox-animations"])[0][0], "rise", "an animation that began after the first part is listed");
+    await evaluate("document.body.append(document.createElement('hr'))");
+    let added;
+    for (let i = 0; i < 20 && !added; i++) added = (await next()).ops?.find(op => op.op === "children" && !op.continued);
+    assert(added, "what the page adds later is not part of the first build");
+  }));
+
 // browserperf r6 (CPU): pruning a large sheet checks a selector against the few elements its rightmost compound names,
 // not with a whole-document query per selector (most of the in-page sheet cost of every navigation's first paint).
 const narrowCss = "p.used{color:rgb(1, 2, 3)}" + Array.from({ length: 1500 }, (_, i) => `.absent-${i % 7} .c${i % 300}{padding:${i}px}`).join("");

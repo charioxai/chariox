@@ -10,9 +10,10 @@ function readClocks(element: Element): Clock[] {
   } catch { return [] }
 }
 
-// `whole`: the records list every animation of the page (a reset), so one they do not name has finished there.
+// `listed`: elements whose records list every animation they still have (the first build, in one packet or continued), so one
+// they do not name has finished on the page.
 // `elapsed`: ms since the clocks arrived. Returns how many elements had all their clocks applied.
-export function syncMirror2Animations(roots: Iterable<DocumentOrShadowRoot>, whole: boolean, elapsed: number): number {
+export function syncMirror2Animations(roots: Iterable<DocumentOrShadowRoot>, listed: { has(element: Element): boolean }, elapsed: number): number {
   const copies = new Map<Element, CSSAnimation[]>()
   for (const root of roots) for (const animation of root.getAnimations()) {
     const target = (animation.effect as KeyframeEffect | null)?.target
@@ -28,7 +29,7 @@ export function syncMirror2Animations(roots: Iterable<DocumentOrShadowRoot>, who
       const effect = animation.effect as KeyframeEffect
       const at = clocks.findIndex(([name, , pseudo]) => name === animation.animationName && (pseudo ?? null) === effect.pseudoElement)
       if (at >= 0) animation.currentTime = clocks.splice(at, 1)[0]![1] + (animation.playState === 'paused' ? 0 : elapsed)
-      else if (whole && root.hasAttribute(mirror2AnimationClock)) {
+      else if (listed.has(element) && root.hasAttribute(mirror2AnimationClock)) {
         const end = effect.getComputedTiming().endTime
         if (typeof end === 'number' && Number.isFinite(end)) animation.currentTime = end
       }

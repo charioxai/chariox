@@ -17,7 +17,8 @@ export type Mirror2Record = {
 // height that holds it (null: display none, no box) and its top and bottom margins with the children collapsing through.
 export type Mirror2Deferred = [number, number, number, number, number | null, number, number]
 export type Mirror2Op =
-  | { op: 'children'; id: string; children: string[]; nodes: Mirror2Record[] }
+  /** `continued`: a later part of the first build, not something the page added since. */
+  | { op: 'children'; id: string; children: string[]; nodes: Mirror2Record[]; continued?: boolean }
   | { op: 'attr'; id: string; name: string; value: string | null }
   | { op: 'text'; id: string; text: string }
   | { op: 'css'; id: string; css: string; css_ref?: string }

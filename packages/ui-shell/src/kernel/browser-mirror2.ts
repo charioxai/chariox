@@ -3248,11 +3248,13 @@ export class BrowserMirror2Renderer {
   // The page's CSS animations continue where the kernel saw them, before this copy is shown. A sheet that arrives later starts
   // the animations it names then: their clocks have moved on by the time in between.
   private syncAnimations(packet: Mirror2Packet): void {
-    const built = packet.reset || (packet.ops ?? []).some(op => op.op === 'children')
+    const ops = packet.ops ?? [], built = packet.reset || ops.some(op => op.op === 'children')
+    const continued = new Set(ops.flatMap(op => op.op === 'children' && op.continued ? op.nodes.map(record => this.dom.get(record.id)) : []))
     if (packet.reset || built && this.clocksUnread) this.clocksAt = performance.now()
-    if (!packet.reset && (!this.clocksUnread || !built && !(packet.ops ?? []).some(op => op.op === 'css'))) return
+    if (!packet.reset && !continued.size && (!this.clocksUnread || !built && !ops.some(op => op.op === 'css'))) return
     const frames = [...this.frameDocuments].map(id => this.dom.get(id)).filter((node): node is Document => node?.nodeType === 9)
-    this.clocksUnread -= syncMirror2Animations([this.doc!, ...frames, ...this.shadowRoots.values()], packet.reset === true, performance.now() - this.clocksAt)
+    const listed = packet.reset ? { has: () => true } : continued
+    this.clocksUnread -= syncMirror2Animations([this.doc!, ...frames, ...this.shadowRoots.values()], listed, performance.now() - this.clocksAt)
   }
   private reset(packet: Mirror2Packet, scrolls: Array<[Element, number, number]>): void {
     const doc = this.doc!
