@@ -104,7 +104,7 @@ impl UPowerWorld {
     }
 
     pub(crate) async fn serve(&self, bus: &PrivateBus) -> Connection {
-        let service = bus.serve(UPOWER).await;
+        let service = bus.connect().await;
         let server = service.object_server();
         server
             .at("/org/freedesktop/UPower", UPowerRoot)
@@ -114,6 +114,7 @@ impl UPowerWorld {
             .at(DISPLAY_DEVICE, DisplayDevice(self.clone()))
             .await
             .unwrap();
+        service.request_name(UPOWER).await.unwrap();
         service
     }
 }
@@ -170,12 +171,13 @@ impl NetworkWorld {
     }
 
     pub(crate) async fn serve(&self, bus: &PrivateBus) -> Connection {
-        let service = bus.serve(NETWORK_MANAGER).await;
+        let service = bus.connect().await;
         service
             .object_server()
             .at(NETWORK_MANAGER_PATH, NetworkManager(self.clone()))
             .await
             .unwrap();
+        service.request_name(NETWORK_MANAGER).await.unwrap();
         service
     }
 
@@ -255,12 +257,13 @@ impl ObjectsWorld {
         name: &str,
         manager: &'static str,
     ) -> Connection {
-        let service = bus.serve(name).await;
+        let service = bus.connect().await;
         service
             .object_server()
             .at(manager, ObjectManager(self.clone()))
             .await
             .unwrap();
+        service.request_name(name).await.unwrap();
         service
     }
 }

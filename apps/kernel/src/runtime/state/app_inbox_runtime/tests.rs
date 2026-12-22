@@ -63,6 +63,20 @@ fn counts(state: &KernelRuntimeState) -> InboxCounts {
     routes.into_iter().next().unwrap().1
 }
 
+/// The accepted items a delivery pass at `now_ms` would take.
+fn held_inbox(
+    store: &crate::durable_state::DurableKernelStateStore,
+    now_ms: u64,
+) -> Vec<InboxItem> {
+    let AppInboxOutcome::Due(due) = store
+        .app_inbox(AppInboxOperation::Due { now_ms, limit: 8 })
+        .unwrap()
+    else {
+        panic!("held inbox")
+    };
+    due
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quarantined_inbox_and_wake_keep_attempts_and_deliver_once_after_explicit_start() {
     let config = DaemonConfig::for_tests();
@@ -191,10 +205,19 @@ async fn quarantined_inbox_and_wake_keep_attempts_and_deliver_once_after_explici
         .unwrap());
     // Advance the production delivery pass beyond every retry deadline and the
     // former eight-attempt budget, without waiting minutes in the test suite.
-    let now = crate::session::unix_epoch_ms();
-    for pass in 1..=MAX_ATTEMPTS + 2 {
-        let at = now + u64::from(pass) * 60_000;
+    let mut at = crate::session::unix_epoch_ms();
+    for _ in 1..=MAX_ATTEMPTS + 2 {
+        at += 60_000;
+        let held = held_inbox(&store, at);
+        assert_eq!(held.len(), 1, "every pass finds the held item due");
+        assert_eq!(
+            held[0].attempts, 0,
+            "quarantine must not consume delivery attempts"
+        );
+        let pass_started = std::time::Instant::now();
         state.app_inbox_pass(at).await;
+        // The pass counts its wait from its own clock, which ran on while it worked.
+        at += pass_started.elapsed().as_millis() as u64;
         let AppWakeOutcome::Due(due) = store
             .app_wakes(AppWakeOperation::Due {
                 now_ms: at,
@@ -233,15 +256,8 @@ async fn quarantined_inbox_and_wake_keep_attempts_and_deliver_once_after_explici
     let held = counts(&state);
     assert!(!control.is_app_dormant("alice", "installed"));
     assert_eq!((held.pending, held.failed, held.delivered), (1, 0, 4));
-    let AppInboxOutcome::Due(due) = store
-        .app_inbox(AppInboxOperation::Due {
-            now_ms: now + u64::from(MAX_ATTEMPTS + 3) * 60_000,
-            limit: 8,
-        })
-        .unwrap()
-    else {
-        panic!("held inbox")
-    };
+    let recovered_at = at + 60_000;
+    let due = held_inbox(&store, recovered_at);
     assert_eq!(due.len(), 1);
     assert_eq!(
         due[0].attempts, 0,
@@ -252,7 +268,6 @@ async fn quarantined_inbox_and_wake_keep_attempts_and_deliver_once_after_explici
         .start_active_blocking("alice", "installed", tokio::runtime::Handle::current())
         .unwrap();
     wait(|| control.active_app_lease("alice", "installed").is_some()).await;
-    let recovered_at = now + 11 * 60_000;
     let AppWakeOutcome::Due(due) = store
         .app_wakes(AppWakeOperation::Due {
             now_ms: recovered_at,

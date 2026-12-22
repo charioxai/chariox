@@ -390,26 +390,30 @@ async fn cell_7_the_caller_talks_over_the_agent_and_its_voice_stops_within_200_m
     while phone.voice.sink.total_bytes_written() == pre_reply_bytes && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let before = phone.voice.sink.total_bytes_written();
-
+    // The caller's speech is the clock (20 ms a frame): after this much of it the voice must have
+    // stopped. How long the loop waits for the processor says nothing about that.
+    let budget = DEFAULT_MIN_SPEECH_FRAMES + 1;
     phone
         .voice
-        .caller_says("Sorry, can I just leave my number?");
+        .caller_interrupts("Sorry, can I just leave my number?", budget);
 
     let (heard, _) = waiting.await.unwrap();
     assert_eq!(
         heard,
         Heard::Interrupted("Sorry, can I just leave my number?".into())
     );
-    assert!(phone.voice.sink.stop_count() >= 1, "playback stopped");
-    let after_onset = phone.voice.sink.total_bytes_written() - before;
-    let budget = (DEFAULT_MIN_SPEECH_FRAMES + 1) * VAD_FRAME_BYTES;
+    let held = phone.voice.held().expect("the caller waited for the voice");
     assert!(
-        after_onset <= budget,
-        "{after_onset} bytes after the caller spoke"
+        held.stopped,
+        "the voice did not stop after {budget} frames of the caller's speech"
+    );
+    assert_eq!(
+        phone.voice.sink.total_bytes_written(),
+        held.bytes_written,
+        "nothing more is played once the voice stopped"
     );
     assert!(
-        budget <= 200 * 32,
+        budget * VAD_FRAME_BYTES <= 200 * 32,
         "the onset budget is at most 200 ms of audio"
     );
     assert!(
