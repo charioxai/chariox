@@ -161,12 +161,36 @@ const PATCH_STYLE_ENTRIES: ReadonlyArray<readonly [string, string]> = [
 ]
 // A root patch is a child of `documentElement`; when `<html>` has CSS `zoom`, Chromium multiplies
 // the patch's CSS geometry by that zoom, so viewport-space coordinates/sizes divide by it first.
-const patchZoom = (node: HTMLElement, view: Window): number => {
-  const direct = (node as HTMLElement & { currentCSSZoom?: number }).currentCSSZoom
+const patchZoom = (root: HTMLElement, view: Window): number => {
+  const direct = (root as HTMLElement & { currentCSSZoom?: number }).currentCSSZoom
   if (typeof direct === 'number' && Number.isFinite(direct) && direct > 0) return direct
-  const root = node.ownerDocument?.documentElement
-  const raw = root ? parseFloat(view.getComputedStyle?.(root)?.zoom ?? '') : NaN
+  const raw = parseFloat(view.getComputedStyle?.(root)?.zoom ?? '')
   return Number.isFinite(raw) && raw > 0 ? raw : 1
+}
+type PatchBox = { x: number; y: number; width: number; height: number; docX: number; docY: number; zoom: number; clipPath: string; shown: boolean; key: string }
+/** Where a root patch of this viewport rectangle goes, cut to what `element`'s ancestors show; `shown` is false off-screen or fully clipped. */
+const patchBox = (element: Element, owner: Document, root: HTMLElement, view: Window, x: number, y: number, width: number, height: number): PatchBox => {
+  const zoom = patchZoom(root, view), bounds = ancestorClipRect(element, owner)
+  // The clip is cut in the patch's own (html-zoomed) CSS space, like its box.
+  const cut = overlayClipPath(x / zoom, y / zoom, width / zoom, height / zoom, bounds && { left: bounds.left / zoom, top: bounds.top / zoom, right: bounds.right / zoom, bottom: bounds.bottom / zoom })
+  const offViewport = view.innerWidth > 0 && view.innerHeight > 0 && (x + width <= 0 || x >= view.innerWidth || y + height <= 0 || y >= view.innerHeight)
+  const docX = x + view.scrollX, docY = y + view.scrollY
+  // Keyed by document position: a patch scrolls with the page on the compositor, so a scroll alone writes no style and reads no layout.
+  const key = `${Math.round(docX * 100)},${Math.round(docY * 100)},${width},${height},${zoom},${cut.css}`
+  return { x, y, width, height, docX, docY, zoom, clipPath: cut.css, shown: cut.visible && !offViewport, key }
+}
+const writePatchBox = (patch: HTMLElement, { width, height, docX, docY, zoom, clipPath }: PatchBox): void => {
+  patch.style.setProperty('width', `${width / zoom}px`, 'important'); patch.style.setProperty('height', `${height / zoom}px`, 'important')
+  patch.style.setProperty('left', `${docX / zoom}px`, 'important'); patch.style.setProperty('top', `${docY / zoom}px`, 'important')
+  if (clipPath) patch.style.setProperty('clip-path', clipPath, 'important')
+  else patch.style.removeProperty('clip-path')
+}
+/** Moves a patch whose containing block is not the page's origin. In the top layer it always is, so nothing is measured there. */
+const correctPatchBox = (patch: HTMLElement, { x, y, docX, docY, zoom }: PatchBox): void => {
+  try { if (patch.matches?.(':popover-open')) return } catch { /* no top layer here */ }
+  const at = patch.getBoundingClientRect()
+  if (Math.abs(at.x - x) <= 0.5 && Math.abs(at.y - y) <= 0.5) return
+  patch.style.setProperty('left', `${(docX + x - at.x) / zoom}px`, 'important'); patch.style.setProperty('top', `${(docY + y - at.y) / zoom}px`, 'important')
 }
 /**
  * Row 497: a root patch shows the kernel's composited pixels of its rect, so nothing of the mirrored page may paint over it.
@@ -441,26 +465,14 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
       return
     }
     const connected = video.isConnected
-    if (!connected) { patchBackdrop(r.doc); r.doc.documentElement.append(video) }
-    video.style.removeProperty('visibility')
-    const x = r.x + (clip?.x ?? 0), y = r.y + (clip?.y ?? 0)
-    const wVal = clip?.width ?? width, hVal = clip?.height ?? height
-    const z = patchZoom(video, view)
-    // The clip is cut in the patch's own (html-zoomed) CSS space, like its box.
-    const clipBounds = ancestorClipRect(element, owner)
-    const cp = overlayClipPath(x / z, y / z, wVal / z, hVal / z, clipBounds && { left: clipBounds.left / z, top: clipBounds.top / z, right: clipBounds.right / z, bottom: clipBounds.bottom / z })
-    const placeKey = `${x},${y},${view.scrollX},${view.scrollY},${wVal},${hVal},${z},${cp.css}`
-    if (!placed || !connected || placeKey !== lastPlaceKey) {
+    const box = patchBox(element, owner, r.doc.documentElement, view, r.x + (clip?.x ?? 0), r.y + (clip?.y ?? 0), clip?.width ?? width, clip?.height ?? height)
+    if (!placed || !connected || box.key !== lastPlaceKey) {
+      writePatchBox(video, box)
+      video.style.removeProperty('visibility')
+      if (!connected) { patchBackdrop(r.doc); r.doc.documentElement.append(video) }
       raisePatch(video)
-      video.style.setProperty('width', `${wVal / z}px`, 'important'); video.style.setProperty('height', `${hVal / z}px`, 'important')
-      video.style.setProperty('left', `${(x + view.scrollX) / z}px`, 'important'); video.style.setProperty('top', `${(y + view.scrollY) / z}px`, 'important')
-      const b = video.getBoundingClientRect()
-      if (Math.abs(b.x - x) > 0.5 || Math.abs(b.y - y) > 0.5) {
-        video.style.setProperty('left', `${(x + view.scrollX + x - b.x) / z}px`, 'important'); video.style.setProperty('top', `${(y + view.scrollY + y - b.y) / z}px`, 'important')
-      }
-      if (cp.css) video.style.setProperty('clip-path', cp.css, 'important')
-      else video.style.removeProperty('clip-path')
-      lastPlaceKey = placeKey
+      correctPatchBox(video, box)
+      lastPlaceKey = box.key
     }
     validPlacement = true; placeDirty = false; lastPlacedAt = performance.now()
     // A snapshot held from the previous patch goes once this one is placed; a later snapshot is its own.
@@ -472,7 +484,17 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     if (workerCallback !== undefined) video.cancelVideoFrameCallback?.(workerCallback)
     workerCallback = undefined
     const holdDirectVideo = Boolean(holdVideoStill && originalVideo && stream && element.isConnected)
-    const willHold = Boolean((overlay && stream && element.isConnected && validPlacement) || holdDirectVideo || (shadow && element === element.ownerDocument.body && stream))
+    const heldBox = (): { doc: Document; box: PatchBox } | null => {
+      if (!element.isConnected) return null
+      const r = rootRect(element, owner), view = r.doc.defaultView
+      if (!view || !r.doc.documentElement || r.width < 1 || r.height < 1) return null
+      const size = clip ?? (overlay ? { width, height } : r)
+      const box = patchBox(element, owner, r.doc.documentElement, view, r.x + (clip?.x ?? 0), r.y + (clip?.y ?? 0), size.width, size.height)
+      return box.shown ? { doc: r.doc, box } : null
+    }
+    // Asked before a picture is captured and encoded: a region that retires off-screen or clipped away needs none.
+    const hold = holdDirectVideo || (overlay && stream && validPlacement) ? heldBox() : null
+    const willHold = Boolean(hold || (shadow && element === element.ownerDocument.body && stream))
     // Capture retirement still BEFORE detaching video.srcObject / stopping tracks so drawImage(video) can read live decoded pixels when snapshot() returns false.
     if (willHold && lastSnapshot && lastWidth > 0 && lastHeight > 0) {
       try {
@@ -520,53 +542,28 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     if (video !== element) video.remove()
     lastVideoFrame = undefined; lastSnapshot = undefined
     const snapshotCanvas = paintHasFrame ? paint : (!workerTrack ? lastSource : undefined)
-    const mountHeldPatch = (doc: Document, snap: HTMLImageElement, heldClip: Mirror2RegionGeometry | undefined, fixedSize?: [number, number]) => {
-      if (!doc.documentElement) { release(element); return }
-      const placeHeld = (): boolean => {
-        if (!element.isConnected || !snap.isConnected) { release(element); return false }
-        const r = rootRect(element, owner), view = r.doc.defaultView
-        if (!view || r.width < 1 || r.height < 1) { release(element); return false }
-        const x = r.x + (heldClip?.x ?? 0), y = r.y + (heldClip?.y ?? 0)
-        const wVal = heldClip?.width ?? fixedSize?.[0] ?? r.width
-        const hVal = heldClip?.height ?? fixedSize?.[1] ?? r.height
-        const z = patchZoom(snap, view)
-        const clipBounds = ancestorClipRect(element, owner)
-        const cp = overlayClipPath(x / z, y / z, wVal / z, hVal / z, clipBounds && { left: clipBounds.left / z, top: clipBounds.top / z, right: clipBounds.right / z, bottom: clipBounds.bottom / z })
-        const offViewport = view.innerWidth > 0 && view.innerHeight > 0 && (x + wVal <= 0 || x >= view.innerWidth || y + hVal <= 0 || y >= view.innerHeight)
-        if (!cp.visible || offViewport) { release(element); return false }
-        snap.style.setProperty('width', `${wVal / z}px`, 'important'); snap.style.setProperty('height', `${hVal / z}px`, 'important')
-        snap.style.setProperty('left', `${(x + view.scrollX) / z}px`, 'important'); snap.style.setProperty('top', `${(y + view.scrollY) / z}px`, 'important')
-        const b = snap.getBoundingClientRect()
-        if (Math.abs(b.x - x) > 0.5 || Math.abs(b.y - y) > 0.5) {
-          snap.style.setProperty('left', `${(x + view.scrollX + x - b.x) / z}px`, 'important'); snap.style.setProperty('top', `${(y + view.scrollY + y - b.y) / z}px`, 'important')
-        }
-        if (cp.css) snap.style.setProperty('clip-path', cp.css, 'important')
-        else snap.style.removeProperty('clip-path')
-        return true
-      }
-      release(element); patchBackdrop(doc); doc.documentElement.append(snap); raisePatch(snap)
-      const cleanup = watchOverlayMovement(element, doc, owner, () => { placeHeld() }, false)
-      held.set(element, { node: snap, timer: setTimeout(() => release(element), HOLD_MS), cleanup })
-      placeHeld()
-    }
-    if (overlay && stream && snapshotCanvas && element.isConnected && validPlacement) {
+    if (hold && (snapshotCanvas || holdDirectVideo)) {
       // The sandboxed mirror draws no canvas bitmap: the held frame is an image.
-      const doc = video.ownerDocument, snap = doc.createElement('img')
-      snap.src = snapshotCanvas.toDataURL?.('image/jpeg', 0.85) ?? paint.toDataURL('image/jpeg', 0.85); snap.style.cssText = video.style.cssText; snap.setAttribute('data-chariox-region-held', '')
-      mountHeldPatch(doc, snap, clip, [width, height])
-    } else if (holdDirectVideo) {
-      const r = rootRect(element, owner), rView = r.doc.defaultView
-      if (rView && r.width > 0 && r.height > 0 && r.doc.documentElement) {
-        const snap = r.doc.createElement('img')
-        snap.src = (snapshotCanvas ?? paint).toDataURL?.('image/jpeg', 0.85) ?? paint.toDataURL('image/jpeg', 0.85)
-        for (let i = 0; i < PATCH_STYLE_ENTRIES.length; i += 1) {
-          const [key, value] = PATCH_STYLE_ENTRIES[i]!
-          snap.style.setProperty(key, value, 'important')
-        }
+      const { doc } = hold, snap = doc.createElement('img')
+      snap.src = (snapshotCanvas ?? paint).toDataURL?.('image/jpeg', 0.85) ?? paint.toDataURL('image/jpeg', 0.85)
+      if (overlay) snap.style.cssText = video.style.cssText
+      else {
+        for (const [key, value] of PATCH_STYLE_ENTRIES) snap.style.setProperty(key, value, 'important')
         snap.style.setProperty('object-fit', 'fill', 'important')
-        snap.setAttribute('data-chariox-region-held', '')
-        mountHeldPatch(r.doc, snap, undefined)
-      } else release(element)
+      }
+      snap.setAttribute('data-chariox-region-held', '')
+      let key = hold.box.key
+      writePatchBox(snap, hold.box)
+      release(element); patchBackdrop(doc); doc.documentElement.append(snap); raisePatch(snap)
+      correctPatchBox(snap, hold.box)
+      const follow = () => {
+        const next = snap.isConnected ? heldBox() : null
+        if (!next) { release(element); return }
+        if (next.box.key === key) return
+        key = next.box.key
+        writePatchBox(snap, next.box); correctPatchBox(snap, next.box)
+      }
+      held.set(element, { node: snap, timer: setTimeout(() => release(element), HOLD_MS), cleanup: watchOverlayMovement(element, doc, owner, follow, false) })
     } else if (overlay || originalVideo) release(element)
     if (iframe) { iframe.setAttribute('sandbox', ''); iframe.removeAttribute('srcdoc') }
     if (shadow) {
