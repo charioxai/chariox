@@ -60,8 +60,16 @@ export class BusyInputQueue {
     return this.reply(command, options);
   }
 
+  sleep(queue, ms) {
+    return new Promise(resolve => {
+      const done = () => { clearTimeout(timer); if (queue.wake === done) queue.wake = null; resolve(); };
+      const timer = setTimeout(done, ms);
+      queue.wake = done;
+    });
+  }
+
   async drain(queue) {
-    await new Promise(resolve => setTimeout(resolve, this.retryMs)); // the fence just failed: let a burst join before the first retry
+    await this.sleep(queue, this.retryMs); // the fence just failed: let a burst join before the first retry
     while (!this.stopped && queue.entries.length) {
       const entry = queue.entries[0];
       if (Date.now() > entry.expires) { queue.entries.shift(); this.event('input_expired'); continue; }
@@ -70,27 +78,38 @@ export class BusyInputQueue {
       catch (error) {
         queue.active = null;
         if (entry.abort.signal.aborted) continue;
-        if (busy(error) || stale(error) && this.sameDocument(entry.command) && Date.now() < (entry.staleUntil ??= Date.now() + this.staleMs)) { await new Promise(resolve => setTimeout(resolve, this.retryMs)); continue; }
-        queue.entries.shift(); this.event(`input_dropped ${/^[a-z_]{1,48}$/.test(error?.code) ? error.code : 'error'}`); // the cause, as a fixed code, for the display timing
+        if (busy(error) || stale(error) && this.sameDocument(entry.command) && Date.now() < (entry.staleUntil ??= Date.now() + this.staleMs)) { await this.sleep(queue, this.retryMs); continue; }
+        if (queue.entries[0] === entry) queue.entries.shift();
+        this.event(`input_dropped ${/^[a-z_]{1,48}$/.test(error?.code) ? error.code : 'error'}`); // the cause, as a fixed code, for the display timing
         // Typing that lost a key is dropped whole: the rest would arrive as a mangled word (a URL typed without its first letter).
         if (typed(entry.command)) while (queue.entries.length && typed(queue.entries[0].command)) { queue.entries.shift(); this.event('input_dropped'); }
       }
     }
-    this.queues.delete(queue.slot);
+    if (this.queues.get(queue.slot) === queue) this.queues.delete(queue.slot);
   }
 
   // The parking reply ended the kernel's action for this input, so its authority ends here: the terminal that parked it
   // disconnected, or another actor took over its tab. A request already being admitted is cancelled at its next fence.
   retire(drop) {
     for (const attempt of this.attempts) if (drop(attempt.key, attempt.command)) attempt.abort.abort();
-    for (const queue of this.queues.values()) {
+    for (const queue of [...this.queues.values()]) {
       const kept = [];
       for (const entry of queue.entries) if (drop(queue.key, entry.command)) { entry.abort.abort(); this.event('input_dropped'); } else kept.push(entry);
       queue.entries = kept;
+      if (!kept.length && !queue.active) { queue.wake?.(); this.queues.delete(queue.slot); }
     }
   }
 
   retireAll() { this.retire(() => true); }
 
-  stop() { this.stopped = true; this.queues.clear(); }
+  stop() {
+    this.stopped = true;
+    for (const attempt of this.attempts) attempt.abort.abort();
+    for (const queue of this.queues.values()) {
+      for (const entry of queue.entries) entry.abort.abort();
+      queue.entries = [];
+      queue.wake?.();
+    }
+    this.queues.clear();
+  }
 }
