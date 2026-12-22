@@ -15,7 +15,9 @@ import time
 
 LOCKDOWN = pathlib.Path(__file__).resolve().parents[1] / "bundle/lockdown"
 sys.path.insert(0, str(LOCKDOWN))
+sys.path.insert(0, "/owned")
 import kiosk_screen as ks
+from owned_process_signals import OwnedProcesses
 
 STATE = pathlib.Path(os.environ["XDG_RUNTIME_DIR"]) / "chariox-kiosk-screen.json"
 LOG = open("use.log", "w", buffering=1)
@@ -55,6 +57,7 @@ const run = {
 } })()
 </script>"""
 step = {"id": 0, "name": ""}
+owned_signals = OwnedProcesses()
 answers = {}
 
 
@@ -140,10 +143,11 @@ def page(name):
 
 def browser():
     step.update(id=step["id"] + 1, name="none")
-    return subprocess.Popen(
+    chromium = subprocess.Popen(
         ["chromium", "--ozone-platform=wayland", "--no-first-run", "--kiosk", "--user-data-dir=/tmp/kiosk-use",
          "--autoplay-policy=no-user-gesture-required", "http://127.0.0.1:8099/"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    return chromium, owned_signals.record(chromium.pid, fresh_launch=True)
 
 
 def renderers(chromium):
@@ -163,7 +167,7 @@ def main():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     check("the screen controller says when nobody uses the screen", becomes(False, 10))
     check("its file names its process", state()["pid"] == guard.pid)
-    chromium = browser()
+    chromium, launch = browser()
     try:
         page("picture")
         check("a silent animation is no use, also drawn through a video element", becomes(False) and stays(False))
@@ -191,16 +195,16 @@ def main():
         for pid in renderers(chromium):
             os.kill(pid, signal.SIGKILL)
         check("a page that crashes holds nothing", becomes(False))
-        os.killpg(chromium.pid, signal.SIGTERM)
+        owned_signals.group(launch, signal.SIGTERM)
         chromium.wait(10)
-        chromium = browser()
+        chromium, launch = browser()
         page("video")
         check("the new browser's video plays", becomes(True) and stays(True))
-        os.killpg(chromium.pid, signal.SIGKILL)
+        owned_signals.group(launch, signal.SIGKILL)
         check("a browser that crashes holds nothing", becomes(False))
     finally:
         if chromium.poll() is None:
-            os.killpg(chromium.pid, signal.SIGKILL)
+            owned_signals.group(launch, signal.SIGKILL)
         guard.terminate()
 
 
