@@ -142,3 +142,41 @@ test("maybeLoadForShortViewport stays idle when detached or already loading", ()
 
   assert.equal(loads, 0)
 })
+
+test("autoload controller deduplicates in-flight loads, catches rejections, and skips recheck after detach", async () => {
+  const timers: Array<() => void> = []
+  let loads = 0
+  let attached = true
+  let resolveFirst!: (loaded: boolean) => void
+  const controller = createTranscriptHistoryAutoloadController({
+    scheduleTimer: (callback) => { timers.push(callback) },
+    getScrollbox: () => ({ height: 80, scrollHeight: 40, scrollTop: 0 }),
+    isScrollRestoring: () => false,
+    isAttached: () => attached,
+    isLoadingHistory: () => false,
+    hasMoreHistory: () => true,
+    getLastScrollTop: () => 0,
+    setLastScrollTop: () => {},
+    loadOlderHistory: () => {
+      loads += 1
+      if (loads === 1) {
+        return new Promise<boolean>((resolve) => { resolveFirst = resolve })
+      }
+      return Promise.reject(new Error("network offline"))
+    },
+  })
+
+  controller.maybeLoadForShortViewport()
+  controller.maybeLoadForShortViewport()
+  assert.equal(loads, 1)
+
+  attached = false
+  resolveFirst(true)
+  await Promise.resolve()
+  assert.equal(timers.length, 0)
+
+  attached = true
+  controller.maybeLoadForShortViewport()
+  await Promise.resolve()
+  assert.equal(loads, 2)
+})

@@ -3,7 +3,7 @@ import test from "node:test"
 
 import { createTerminalResizeController } from "./terminal-resize-controller.js"
 
-test("terminal resize controller resizes only attached sessions", () => {
+test("terminal resize controller resizes only attached sessions", async () => {
   const resizedSessions: string[] = []
   let attached = false
   let sessionId = "session-a"
@@ -12,6 +12,10 @@ test("terminal resize controller resizes only attached sessions", () => {
     sessionId: () => sessionId,
     resizeSession: (id) => {
       resizedSessions.push(id)
+      if (id === "session-reject") {
+        return Promise.reject(new Error("socket closed"))
+      }
+      return undefined
     },
     rebuildRoomList: () => {},
   })
@@ -26,6 +30,15 @@ test("terminal resize controller resizes only attached sessions", () => {
   sessionId = "session-b"
   controller.handleResize()
   assert.deepEqual(resizedSessions, ["session-a", "session-b"])
+
+  sessionId = "   "
+  assert.equal(controller.handleResize(), false)
+  assert.deepEqual(resizedSessions, ["session-a", "session-b"])
+
+  sessionId = "session-reject"
+  assert.equal(controller.handleResize(), true)
+  await Promise.resolve()
+  assert.deepEqual(resizedSessions, ["session-a", "session-b", "session-reject"])
 })
 
 // The room list draws its rows to the terminal width of the moment it was built; a panel that is resized or

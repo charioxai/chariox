@@ -15,7 +15,15 @@ export function createTerminalResizeController(
         deps.rebuildRoomList()
         return false
       }
-      void deps.resizeSession(deps.sessionId())
+      const sessionId = deps.sessionId()
+      if (typeof sessionId !== "string" || !sessionId.trim()) {
+        return false
+      }
+      try {
+        void Promise.resolve(deps.resizeSession(sessionId)).catch(() => undefined)
+      } catch (_err) {
+        // Resize errors are best-effort; caller retries on next layout change.
+      }
       return true
     },
   }

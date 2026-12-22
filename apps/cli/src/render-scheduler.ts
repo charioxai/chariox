@@ -16,18 +16,28 @@ export function createRenderScheduler(options: {
 }) {
   const schedule = options.schedule ?? ((callback) => setTimeout(callback, 0))
   const clearSchedule = options.clearSchedule ?? clearTimeout
-  const maxTreesPerFlush = Math.max(1, options.maxTreesPerFlush ?? Number.POSITIVE_INFINITY)
-  const maxRenderablesPerFlush = Math.max(1, options.maxRenderablesPerFlush ?? Number.POSITIVE_INFINITY)
+  const normalizeBudget = (value: number | undefined) => (
+    typeof value === "number" && Number.isFinite(value)
+      ? Math.max(1, Math.floor(value))
+      : Number.POSITIVE_INFINITY
+  )
+  const maxTreesPerFlush = normalizeBudget(options.maxTreesPerFlush)
+  const maxRenderablesPerFlush = normalizeBudget(options.maxRenderablesPerFlush)
   const dirtyRenderables = new Set<RenderTreeNode>()
   const dirtyTrees = new Set<RenderTreeNode>()
   let rootDirty = false
   let timer: SchedulerTimer | null = null
+  let timerGeneration = 0
 
   const ensureScheduled = () => {
     if (timer) {
       return
     }
+    const generation = ++timerGeneration
     timer = schedule(() => {
+      if (generation !== timerGeneration) {
+        return
+      }
       timer = null
       flush()
     })
@@ -55,18 +65,20 @@ export function createRenderScheduler(options: {
   }
 
   function flush() {
+    timerGeneration += 1
     if (timer) {
       clearSchedule(timer)
       timer = null
     }
     const seen = new Set<string | number>()
+    const visited = new Set<RenderTreeNode>()
     let renderedTrees = 0
     for (const tree of [...dirtyTrees]) {
       if (renderedTrees >= maxTreesPerFlush) {
         break
       }
-      requestRenderableTreeRender(tree, seen)
       dirtyTrees.delete(tree)
+      requestRenderableTreeRender(tree, seen, visited)
       renderedTrees += 1
     }
     let renderedRenderables = 0
@@ -102,10 +114,12 @@ export function createRenderScheduler(options: {
 export function requestRenderableTreeRender(
   renderable: RenderTreeNode | null | undefined,
   seen: Set<string | number> = new Set(),
+  visited: Set<RenderTreeNode> = new Set(),
 ) {
-  if (!renderable) {
+  if (!renderable || visited.has(renderable)) {
     return
   }
+  visited.add(renderable)
   const renderableId = renderable.id
   if (renderableId !== undefined) {
     if (seen.has(renderableId)) {
@@ -115,7 +129,11 @@ export function requestRenderableTreeRender(
   }
   renderable.requestRebuild?.()
   renderable.requestRender?.()
-  for (const child of renderable.getChildren?.() ?? []) {
-    requestRenderableTreeRender(child, seen)
+  const children = renderable.getChildren?.()
+  if (!Array.isArray(children)) {
+    return
+  }
+  for (const child of children) {
+    requestRenderableTreeRender(child, seen, visited)
   }
 }

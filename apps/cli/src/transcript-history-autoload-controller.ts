@@ -31,11 +31,29 @@ export function createTranscriptHistoryAutoloadController(
   options: TranscriptHistoryAutoloadControllerOptions,
 ): TranscriptHistoryAutoloadController {
   let controller: TranscriptHistoryAutoloadController
+  let loadInFlight = false
+  const finiteMetric = (value: number | undefined) => (
+    typeof value === "number" && Number.isFinite(value) ? value : 0
+  )
   const requestLoad = () => {
-    void Promise.resolve(options.loadOlderHistory()).then((loaded) => {
-      if (loaded === true) {
+    if (loadInFlight) {
+      return
+    }
+    loadInFlight = true
+    let result: Promise<boolean | void> | boolean | void
+    try {
+      result = options.loadOlderHistory()
+    } catch (_err) {
+      loadInFlight = false
+      return
+    }
+    void Promise.resolve(result).then((loaded) => {
+      loadInFlight = false
+      if (loaded === true && options.isAttached()) {
         controller.scheduleShortViewportCheck()
       }
+    }, () => {
+      loadInFlight = false
     })
   }
 
@@ -45,8 +63,8 @@ export function createTranscriptHistoryAutoloadController(
       const decision = evaluateTranscriptScrollMonitor({
         hasScrollbox: Boolean(scrollbox),
         pendingHistoryScrollRestore: options.isScrollRestoring() ? 1 : 0,
-        currentScrollTop: scrollbox?.scrollTop ?? 0,
-        lastTranscriptScrollTop: options.getLastScrollTop(),
+        currentScrollTop: finiteMetric(scrollbox?.scrollTop),
+        lastTranscriptScrollTop: finiteMetric(options.getLastScrollTop()),
         hasMoreHistory: options.hasMoreHistory(),
         loadingHistory: options.isLoadingHistory(),
       })
@@ -62,9 +80,9 @@ export function createTranscriptHistoryAutoloadController(
         attached: options.isAttached(),
         loadingHistory: options.isLoadingHistory(),
         hasMoreHistory: options.hasMoreHistory(),
-        scrollTop: scrollbox?.scrollTop ?? 0,
-        scrollHeight: scrollbox?.scrollHeight ?? 0,
-        viewportHeight: scrollbox?.height ?? 0,
+        scrollTop: finiteMetric(scrollbox?.scrollTop),
+        scrollHeight: finiteMetric(scrollbox?.scrollHeight),
+        viewportHeight: finiteMetric(scrollbox?.height),
       })) {
         requestLoad()
       }
