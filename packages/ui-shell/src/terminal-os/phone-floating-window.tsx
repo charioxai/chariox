@@ -5,6 +5,7 @@ import { clientStorageChoiceKey, type ClientStorage } from "@chariox/terminal-do
 import { ensureHeadStyle, warmHeadStyle } from "./head-style.js"
 import { Icon } from "./icon.js"
 import { phoneFloatingStyles } from "./phone-floating-styles.js"
+import { followPromptBar } from "./phone-prompt-space.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 
 warmHeadStyle("phone-floating", phoneFloatingStyles)
@@ -149,6 +150,7 @@ const PhoneFloatingWindow = memo(function PhoneFloatingWindow({ name, storage, c
   useLayoutEffect(() => {
     ensureHeadStyle(panel.current?.ownerDocument, "phone-floating", phoneFloatingStyles)
   }, [])
+  useLayoutEffect(() => followPromptBar(panel.current), [])
   useLayoutEffect(() => {
     const shell = panel.current?.closest<HTMLElement>(".shell")
     if (!shell || mode !== "full") return

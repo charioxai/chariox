@@ -17,6 +17,15 @@ export const phoneFloatingStyles = `
   top: calc(var(--top-h) + 8 * var(--px));
   height: min(clamp(16rem, 62vw, 21rem), var(--phone-content-height, calc(100dvh - var(--phone-status-height, 0px))) - calc(var(--top-h) + 8 * var(--px)) - max(calc(8 * var(--px)), env(safe-area-inset-bottom), ${promptSpace}));
 }
+/* The window is a sibling of the Prompt bar, outside .desktop, so it reserves the bar's place itself (the bar's own rules: phone-prompt-styles,
+   phone-quick-styles). phone-prompt-space.ts copies the bar's height and keyboard here; nothing goes on .shell, which would restyle every descendant. */
+.terminal-os .shell > .phone-floating {
+  --phone-prompt-bottom: calc(var(--phone-dock-height, 4rem) + env(safe-area-inset-bottom) + var(--density-radius));
+  --phone-prompt-reserve: calc(var(--phone-prompt-bottom) + var(--phone-prompt-height, 3.375rem) + var(--density-radius));
+}
+.terminal-os .shell[data-phone-window="true"] > .phone-floating { --phone-prompt-bottom: calc(18 * var(--px) + env(safe-area-inset-bottom)); }
+.terminal-os .shell > .phone-floating[data-prompt-typing] { --phone-prompt-bottom: calc(max(env(safe-area-inset-bottom), var(--phone-keyboard-inset, 0px)) + var(--density-radius)); }
+.terminal-os .shell > .phone-floating[data-prompt-typing="inapp"] { --phone-prompt-bottom: calc(284 * var(--px) + env(safe-area-inset-bottom) + var(--density-radius)); }
 .terminal-os .phone-floating[data-mode="mini"], .terminal-os .phone-floating > [data-floating-tab]::before {
   box-shadow: var(--window-shadow) !important;
 }
