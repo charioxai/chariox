@@ -252,12 +252,16 @@ function parseOptions(args: string[]):
   let limit = 20
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]
-    if (arg === "--category") category = args[++index]
-    else if (arg === "--verification") verification = args[++index]
-    else if (arg === "--cursor") cursor = args[++index]
-    else if (arg === "--limit") {
-      const value = Number.parseInt(args[++index] ?? "", 10)
-      if (!Number.isInteger(value) || value < 1 || value > 50) return failure("--limit must be between 1 and 50")
+    if (arg === "--category" || arg === "--verification" || arg === "--cursor") {
+      const value = args[++index]
+      if (!value?.trim() || value.startsWith("--")) return failure(`${arg} requires a value`)
+      if (arg === "--category") category = value
+      else if (arg === "--verification") verification = value
+      else cursor = value
+    } else if (arg === "--limit") {
+      const raw = args[++index] ?? ""
+      const value = /^\d+$/.test(raw) ? Number.parseInt(raw, 10) : Number.NaN
+      if (!Number.isSafeInteger(value) || value < 1 || value > 50) return failure("--limit must be between 1 and 50")
       limit = value
     } else if (arg?.startsWith("--")) return failure(`unknown option: ${arg}`)
     else if (arg) query.push(arg)
@@ -288,10 +292,17 @@ function formatConnections(page: EventConnectionPage): string {
   return lines.join("\n") || "no notification services installed"
 }
 
+function formatIsoTimestamp(ms: unknown): string | null {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || Math.abs(ms) > 8_640_000_000_000_000) {
+    return null
+  }
+  return new Date(ms).toISOString()
+}
+
 function formatConnection(connection: EventConnection): string {
-  const validated = connection.last_validated_at_ms ? new Date(connection.last_validated_at_ms).toISOString() : "never"
+  const validated = connection.last_validated_at_ms ? (formatIsoTimestamp(connection.last_validated_at_ms) ?? "never") : "never"
   const health = connection.last_successful_health_check_at_ms
-    ? new Date(connection.last_successful_health_check_at_ms).toISOString()
+    ? (formatIsoTimestamp(connection.last_successful_health_check_at_ms) ?? "unsupported or never")
     : "unsupported or never"
   const problem = connection.problem_message ? `  problem=${connection.problem_message}` : ""
   return `${connection.connection_id}  ${connection.lifecycle_state}  ${connection.generator_id}  triggers=${connection.attached_trigger_count}  last validated=${validated}  health=${health}${problem}`
@@ -308,10 +319,12 @@ function formatAuthorization(authorization: EventConnectionAuthorization): strin
 
 function formatReceivedEvent(event: ReceivedEvent): string {
   const target = ` ${event.connection_scope}${event.subject ?? ""}`
-  const published = event.published_at_ms ? ` published=${new Date(event.published_at_ms).toISOString()}` : ""
+  const publishedIso = event.published_at_ms ? formatIsoTimestamp(event.published_at_ms) : null
+  const published = publishedIso ? ` published=${publishedIso}` : ""
   const problem = event.last_error ? ` error=${event.last_error}` : ""
+  const receivedIso = formatIsoTimestamp(event.received_at_ms) ?? "unknown-time"
   return `${event.delivery_id}  ${event.event_type}${target}  ${event.status}`
-    + `  received=${new Date(event.received_at_ms).toISOString()}${published}${problem}`
+    + `  received=${receivedIso}${published}${problem}`
 }
 
 function formatDependencies(items: EventConnectionDependency[]): string {
@@ -322,12 +335,20 @@ function formatDependencies(items: EventConnectionDependency[]): string {
 }
 
 function expectField<T>(response: Record<string, unknown>, variant: string, field: string): T {
-  return expectVariant<Record<string, unknown>>(response, variant)[field] as T
+  const container = expectVariant<Record<string, unknown>>(response, variant)
+  if (!Object.prototype.hasOwnProperty.call(container, field)) {
+    throw new Error(`kernel returned an unexpected response; missing ${variant}.${field}`)
+  }
+  return container[field] as T
 }
 
 function expectVariant<T>(response: Record<string, unknown>, variant: string): T {
-  const value = response[variant]
-  if (!value || typeof value !== "object") throw new Error(`kernel returned an unexpected response; expected ${variant}`)
+  const value = response && typeof response === "object" && Object.prototype.hasOwnProperty.call(response, variant)
+    ? response[variant]
+    : undefined
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`kernel returned an unexpected response; expected ${variant}`)
+  }
   return value as T
 }
 

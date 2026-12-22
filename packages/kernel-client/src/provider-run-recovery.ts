@@ -20,7 +20,10 @@ export type ProviderRunRecoveryContext = {
 }
 
 export function providerRunRecoveryActions(context: ProviderRunRecoveryContext): string[] {
-  const agent = context.agent
+  const agent = context?.agent
+  if (!agent) {
+    return []
+  }
   const sessionRunId = context.activeProviderRunId?.trim()
   const sessionRunAgentId = context.activeProviderRunAgentId?.trim()
   if (sessionRunId && (!sessionRunAgentId || sessionRunAgentId !== agent.id)) {
@@ -40,14 +43,18 @@ export function providerRunRecoveryActions(context: ProviderRunRecoveryContext):
 }
 
 export function remoteWorkerProviderRunIsMissing(context: Pick<ProviderRunRecoveryContext, "agent" | "agentBusy">): boolean {
-  const agent = context.agent
+  const agent = context?.agent
+  if (!agent) {
+    return false
+  }
   const workerRunId = agent.remote_execution?.active_worker_provider_run_id?.trim()
   const busy = context.agentBusy === true
   return Boolean(agent.remote_execution && busy && !workerRunId)
 }
 
 export function sessionNeedsAttachedRuntimeCatchUp(session: RuntimeSession): boolean {
-  return Boolean(session.active_provider_run_id) || sessionHasTurnWork(session)
+  const activeRunId = typeof session?.active_provider_run_id === "string" ? session.active_provider_run_id.trim() : ""
+  return activeRunId.length > 0 || sessionHasTurnWork(session)
 }
 
 export function sessionShouldRecoverMissingActiveProviderRun(session: RuntimeSession): boolean {
