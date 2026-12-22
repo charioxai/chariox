@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { type ButtonHTMLAttributes, type ReactElement, type ReactNode } from "react"
+import { memo, type ButtonHTMLAttributes, type ReactElement, type ReactNode } from "react"
 
 export type ButtonVariant = "primary" | "secondary" | "ghost" | "minimal"
 export type ButtonSize = "sm" | "md" | "lg"
@@ -10,7 +10,7 @@ export type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
   readonly icon?: ReactNode
 }
 
-export function Button({
+export const Button = memo(function Button({
   variant = "ghost",
   size = "md",
   icon,
@@ -29,4 +29,4 @@ export function Button({
       {children}
     </button>
   )
-}
+})

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { type HTMLAttributes, type ReactElement } from "react"
+import { memo, type HTMLAttributes, type ReactElement } from "react"
 
 export type SkeletonProps = HTMLAttributes<HTMLSpanElement> & {
   readonly width?: string
@@ -11,7 +11,7 @@ export type SkeletonTextProps = HTMLAttributes<HTMLDivElement> & {
   readonly lines?: number
 }
 
-export function Skeleton({
+const SkeletonBase = memo(function Skeleton({
   width,
   height,
   radius = "sm",
@@ -28,9 +28,9 @@ export function Skeleton({
       {...rest}
     />
   )
-}
+})
 
-Skeleton.Text = function SkeletonText({
+const SkeletonText = memo(function SkeletonText({
   lines = 1,
   className,
   ...rest
@@ -50,4 +50,6 @@ Skeleton.Text = function SkeletonText({
       ))}
     </div>
   )
-}
+})
+
+export const Skeleton = Object.assign(SkeletonBase, { Text: SkeletonText })
