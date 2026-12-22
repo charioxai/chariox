@@ -63,3 +63,21 @@ test("MP-08/MP-10/MP-11 legacy namespace refusal stays unchecked instead of deny
   assert.equal(controller.label("codex", "missing"), "Account status not checked · profile lookup failed")
   controller.dispose()
 })
+
+test("provider account label controller recovers from synchronous readProfile throws", async () => {
+  const inventory: ProviderAccountProfile[] = []
+  let repaints = 0
+  const controller = createProviderAccountLabelController({
+    profiles: () => inventory,
+    kernelId: () => "worker",
+    changed: () => { repaints += 1 },
+    readProfile: () => {
+      throw new Error("sync failure")
+    },
+  })
+  assert.equal(controller.label("codex", "replica"), "Account status not checked")
+  await settle()
+  assert.equal(controller.label("codex", "replica"), "Account status not checked · refresh needed")
+  assert.equal(repaints, 1)
+  controller.dispose()
+})

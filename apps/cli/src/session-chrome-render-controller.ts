@@ -79,8 +79,13 @@ export function createSessionChromeRenderController<TState, TBox = unknown>(
         ? `Loading session ${deps.getSession().alias?.trim() || deps.getSession().id}…`
         : SESSION_NEW_FOOTER_HINT
     const footerFlashWidth = footerFlash && footerFlash.display !== "toast" ? ` • ${footerFlash.message}`.length : 0
-    const compactFooterWidth = deps.getTerminalWidth
-      ? Math.max(0, deps.getTerminalWidth() - (deps.getFooterSummaryColumn?.(footerSummaryBox) ?? 0) - footerFlashWidth)
+    const rawTerminalWidth = deps.getTerminalWidth?.()
+    const rawSummaryColumn = deps.getFooterSummaryColumn?.(footerSummaryBox)
+    const summaryColumn = typeof rawSummaryColumn === "number" && Number.isFinite(rawSummaryColumn) && rawSummaryColumn > 0
+      ? rawSummaryColumn
+      : 0
+    const compactFooterWidth = typeof rawTerminalWidth === "number" && Number.isFinite(rawTerminalWidth)
+      ? Math.max(0, rawTerminalWidth - summaryColumn - footerFlashWidth)
       : null
     deps.syncPromptPlaceholder()
     deps.renderSummary({
