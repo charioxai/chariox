@@ -212,7 +212,7 @@ export const AppearancePage = memo(function AppearancePage({ services, onCustomi
 })
 
 /** Inline card editor for creating a new own theme or renaming an existing one (UI rule 5: Enter saves, Esc cancels only the field). */
-function InlineThemeCard({
+const InlineThemeCard = memo(function InlineThemeCard({
   initial,
   placeholder,
   inputAttr,
@@ -250,7 +250,7 @@ function InlineThemeCard({
       </div>
     </div>
   )
-}
+})
 
 const phoneDock = "layout.phone.dock"
 type LayoutField = "dockHidden" | "panelWidth" | "panelPinned"
@@ -264,7 +264,7 @@ const layoutRows: readonly { readonly field: LayoutField; readonly label: string
  * The dock's and the agents panel's choices of this device kind's section, each with its "this device only" toggle. A phone has no agents
  * panel to lay out and always shows its Dock, so it lists the Dock's apps alone: kept on this phone, or shared by every phone.
  */
-function LayoutRows({ record, device, look }: { readonly record: PersonDocRecord | null; readonly device: PersonDocDevice; readonly look: LookHost }) {
+const LayoutRows = memo(function LayoutRows({ record, device, look }: { readonly record: PersonDocRecord | null; readonly device: PersonDocDevice; readonly look: LookHost }) {
   const [open, setOpen] = useState<{ readonly field: LayoutField; readonly anchor: HTMLElement } | null>(null)
   const section = record?.layout[device] ?? null
   const panel = agentsPanelOf(section)
@@ -302,4 +302,4 @@ function LayoutRows({ record, device, look }: { readonly record: PersonDocRecord
     </div>
     {open && openRow ? <OptionChooser anchor={open.anchor} label={openRow.label} choices={openRow.choices} selected={current[open.field]} onClose={() => setOpen(null)} onChoose={value => choose(open.field, value)} /> : null}
   </>
-}
+})

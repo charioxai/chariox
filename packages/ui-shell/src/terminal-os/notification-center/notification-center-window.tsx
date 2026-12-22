@@ -208,7 +208,7 @@ export function useLiveNotificationOutline(navigator: Navigator, fallback: reado
   )
 }
 
-function NotificationSubscriptionsTab({ navigator, kernels, selected, select, openTurn }: {
+const NotificationSubscriptionsTab = memo(function NotificationSubscriptionsTab({ navigator, kernels, selected, select, openTurn }: {
   readonly navigator: Navigator
   readonly kernels: readonly OutlineKernel[]
   readonly selected: string | null
@@ -227,9 +227,9 @@ function NotificationSubscriptionsTab({ navigator, kernels, selected, select, op
     if (successor) select(successor.key)
   }, [subscriptions, selected, select])
   return <SubscriptionsView navigator={navigator} entries={subscriptions} kernels={liveKernels} actions={subscriptionActions} selected={selected} select={select} openTurn={openTurn} />
-}
+})
 
-function NotificationSourcesTab({ navigator, kernels, notify, view, show }: {
+const NotificationSourcesTab = memo(function NotificationSourcesTab({ navigator, kernels, notify, view, show }: {
   readonly navigator: Navigator
   readonly kernels: readonly OutlineKernel[]
   readonly notify: (message: string) => void
@@ -238,7 +238,7 @@ function NotificationSourcesTab({ navigator, kernels, notify, view, show }: {
 }) {
   const liveKernels = useLiveNotificationOutline(navigator, kernels)
   return <SourcesPane navigator={navigator} outline={liveKernels} notify={notify} view={view} show={show} />
-}
+})
 
 export const NotificationCenterWindow = memo(function NotificationCenterWindow({ navigator, kernels, machines, entries, openRoom, openPage, openTurn, roomBrowser, notify, storage, principal = null, active = true, focusedCardId = null, onFocusedCardHandled }: {
   readonly navigator: Navigator

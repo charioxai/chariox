@@ -14550,7 +14550,8 @@ test("1394 Wave 157: useComposerSize rAF-coalesces and skips hidden resizes, use
   assert.match(paneScrollSrc, /pane\.ownerDocument\.hidden \|\| pane\.closest\("\[hidden\]"\)/, "usePaneScroll remember() must skip hidden panes")
 
   const panePlaceSrc = readFileSync(new URL("../../src/terminal-os/use-pane-place.ts", import.meta.url), "utf8")
-  assert.match(panePlaceSrc, /requestAnimationFrame\(capturePlace\)/, "usePanePlace must rAF-coalesce scroll position measurement")
+  assert.match(panePlaceSrc, /requestAnimationFrame\(capturePending\)/, "usePanePlace must rAF-coalesce burst scroll position measurements")
+  assert.match(panePlaceSrc, /pane\.ownerDocument\.addEventListener\("visibilitychange", onVisibilityChange\)/, "usePanePlace must flush pending scroll capture when document hides")
 
   const kbdSrc = readFileSync(new URL("../../src/terminal-os/use-phone-keyboard.ts", import.meta.url), "utf8")
   assert.match(kbdSrc, /if \(doc\.hidden\) return/, "usePhoneKeyboard must guard hidden documents")
@@ -15383,7 +15384,7 @@ test("1394 Wave 188: carry-state, choice-menu, splitter, terminal, app-view pane
     ["programs/app-view-agent-pane-view.tsx", /doc\.addEventListener\("pointerdown", onPointerDown, \{ passive: true \}\)/],
     ["programs/contacts/contacts-view.tsx", /document\.addEventListener\("pointerdown", onPointerDown, \{ passive: true \}\)/],
     ["programs/files/files-splitter.tsx", /document\.addEventListener\("pointermove", move, \{ passive: true \}\)[\s\S]*document\.addEventListener\("pointerup", end, \{ passive: true \}\)[\s\S]*document\.addEventListener\("pointercancel", end, \{ passive: true \}\)/],
-    ["carry-state.tsx", /document\.addEventListener\("pointermove", move, \{ passive: true \}\); document\.addEventListener\("pointerdown", release, \{ passive: true \}\)/],
+    ["carry-state.tsx", /document\.addEventListener\("pointermove", move, \{ passive: true \}\)[\s\S]*document\.addEventListener\("pointerdown", release, \{ passive: true \}\)/],
     ["strip-handles.tsx", /win\.addEventListener\("pointermove", move, \{ passive: true \}\); win\.addEventListener\("pointerup", up, \{ passive: true \}\); win\.addEventListener\("pointercancel", up, \{ passive: true \}\)/],
   ]
   for (const [rel, pattern] of checks) {
@@ -15573,4 +15574,166 @@ test("1394 Wave 196: phone keyboard, browser navigation/mirror/canvas pointer li
   ] as const) {
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
+})
+
+test("1394 Wave 198: phone presence pill, appearance scrim, and customize bar drop backdrop blur; launcher tile, appearance and notification subcomponents memoize", async () => {
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
+  const checks: readonly [string, RegExp][] = [
+    ["ui-actions/agent-presence-styles.ts", /\.phone-agent-presence \.ui-agent-pill \{[^}]*backdrop-filter: none;/],
+    ["appearance/appearance-styles.ts", /\.appearance-phone-scrim \{[^}]*backdrop-filter: none;/],
+    ["appearance/customize-styles.ts", /\.customize-pick-bar \{[^}]*backdrop-filter: none;/],
+    ["apps-launcher.tsx", /const LauncherInstalledTile = memo\(function LauncherInstalledTile/],
+    ["appearance/appearance-page.tsx", /const InlineThemeCard = memo\(function InlineThemeCard/],
+    ["appearance/appearance-page.tsx", /const LayoutRows = memo\(function LayoutRows/],
+    ["notification-center/notification-center-window.tsx", /const NotificationSubscriptionsTab = memo\(function NotificationSubscriptionsTab/],
+    ["notification-center/notification-center-window.tsx", /const NotificationSourcesTab = memo\(function NotificationSourcesTab/],
+  ]
+  for (const [rel, pattern] of checks) {
+    const src = fs.readFileSync(path.join(root, rel), "utf8")
+    assert.match(src, pattern, `${rel} Wave 198 optimization must be present`)
+  }
+})
+
+test("1394 Wave 157 follow-up: usePanePlace preserves pending scroll capture across unmount, pagehide, and hide before rAF", async () => {
+  const { PanePlaceContext, usePanePlace } = await import("./use-pane-place.js")
+  const { readPanePlace } = await import("@chariox/terminal-os-model")
+
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  const prevHiddenDesc = Object.getOwnPropertyDescriptor(document, "hidden")
+  const prevVisibilityDesc = Object.getOwnPropertyDescriptor(document, "visibilityState")
+  const rafQueue: FrameRequestCallback[] = []
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => { rafQueue.push(cb); return rafQueue.length }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+
+  const store = new Map<string, string>()
+  const storage: ClientStorage = {
+    read(key) {
+      const raw = store.get(key.name)
+      return raw === undefined ? undefined : key.parse(raw)
+    },
+    write(key, value) {
+      store.set(key.name, key.serialize(value))
+      return { saved: true }
+    },
+  }
+  const address = { kernelId: "k1" as import("@chariox/terminal-domain").KernelId, roomId: "r1", agentId: "a1" }
+
+  const runScenario = async (mode: "unmount" | "pagehide" | "visibilitychange" | "hidden-pane") => {
+    store.clear()
+    rafQueue.length = 0
+    let docHidden = false
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => docHidden })
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => (docHidden ? "hidden" : "visible") })
+
+    const host = document.createElement("div")
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    let paneEl: HTMLDivElement | null = null
+    let t1El: HTMLDivElement | null = null
+    let t2El: HTMLDivElement | null = null
+    let scrollTopVal = 0
+
+    function PaneProbe() {
+      const area = useRef<HTMLDivElement>(null)
+      const moved = useRef<(() => void) | null>(null)
+      usePanePlace(area, () => false, moved, address, true, "t1,t2", "whole", () => {}, () => true)
+      return (
+        <div ref={node => { area.current = node; paneEl = node }}>
+          <div ref={node => { t1El = node }} data-turn-id="t1" />
+          <div ref={node => { t2El = node }} data-turn-id="t2" />
+        </div>
+      )
+    }
+
+    try {
+      await act(async () => {
+        root.render(
+          <PanePlaceContext.Provider value={{ storage, principal: "p1" }}>
+            <PaneProbe />
+          </PanePlaceContext.Provider>,
+        )
+      })
+      assert.ok(paneEl && t1El && t2El)
+      const pane = paneEl as HTMLDivElement
+      const t1 = t1El as HTMLDivElement
+      const t2 = t2El as HTMLDivElement
+      Object.defineProperty(pane, "clientHeight", { configurable: true, get: () => (pane.isConnected && !pane.hidden ? 400 : 0) })
+      Object.defineProperty(pane, "clientWidth", { configurable: true, get: () => (pane.isConnected && !pane.hidden ? 360 : 0) })
+      Object.defineProperty(pane, "scrollHeight", { configurable: true, get: () => 2000 })
+      Object.defineProperty(pane, "scrollTop", { configurable: true, get: () => scrollTopVal, set(v: number) { scrollTopVal = v } })
+      pane.getBoundingClientRect = () => ({ top: 0, bottom: pane.isConnected && !pane.hidden ? 400 : 0, left: 0, right: 360, width: pane.isConnected && !pane.hidden ? 360 : 0, height: pane.isConnected && !pane.hidden ? 400 : 0, x: 0, y: 0, toJSON() {} })
+      t1.getBoundingClientRect = () => ({ top: -scrollTopVal, bottom: 200 - scrollTopVal, left: 0, right: 360, width: 360, height: 200, x: 0, y: -scrollTopVal, toJSON() {} })
+      t2.getBoundingClientRect = () => ({ top: 200 - scrollTopVal, bottom: 500 - scrollTopVal, left: 0, right: 360, width: 360, height: 300, x: 0, y: 200 - scrollTopVal, toJSON() {} })
+
+      // First scroll captures leading position at t1 (offset 40) and queues 1 trailing rAF.
+      scrollTopVal = 40
+      pane.dispatchEvent(new window.Event("scroll"))
+      assert.equal(rafQueue.length, 1, "leading scroll should arm a single trailing rAF")
+
+      if (mode === "hidden-pane") {
+        // Pane loses layout via [hidden] before rAF runs; leading capture must survive flush on unmount.
+        pane.hidden = true
+        await act(async () => { root.unmount() })
+        assert.deepEqual(readPanePlace(storage, "p1", address), { turnId: "t1", offset: 40 })
+        return
+      }
+
+      // Second scroll in same frame moves to t2 (offset 60) without queueing a second rAF.
+      scrollTopVal = 260
+      pane.dispatchEvent(new window.Event("scroll"))
+      assert.equal(rafQueue.length, 1, "burst scroll in same frame must coalesce into existing rAF")
+
+      if (mode === "unmount") {
+        // Unmount before queued rAF runs: layout-effect cleanup must capture and persist t2 before detachment.
+        await act(async () => { root.unmount() })
+        assert.deepEqual(readPanePlace(storage, "p1", address), { turnId: "t2", offset: 60 })
+      } else {
+        // The page goes to the background before the queued rAF runs: both visibility properties change, and t2 is still persisted.
+        docHidden = true
+        if (mode === "pagehide") window.dispatchEvent(new window.Event("pagehide"))
+        else document.dispatchEvent(new window.Event("visibilitychange"))
+        assert.deepEqual(readPanePlace(storage, "p1", address), { turnId: "t2", offset: 60 })
+        await act(async () => { root.unmount() })
+      }
+    } finally {
+      host.remove()
+      if (prevHiddenDesc) Object.defineProperty(document, "hidden", prevHiddenDesc)
+      else delete (document as unknown as Record<string, unknown>).hidden
+      if (prevVisibilityDesc) Object.defineProperty(document, "visibilityState", prevVisibilityDesc)
+      else delete (document as unknown as Record<string, unknown>).visibilityState
+    }
+  }
+
+  try {
+    await runScenario("unmount")
+    await runScenario("pagehide")
+    await runScenario("visibilitychange")
+    await runScenario("hidden-pane")
+  } finally {
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+  }
+})
+
+test("1394 Wave 197: CarryProvider gates global listeners, CarryPane uses passive pointerup/cancel, screenshot editor/notes pause when hidden, and PhoneModelSheet memoizes", async () => {
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+  const root = path.join(process.cwd(), "packages/ui-shell/src")
+  const checks: readonly [string, RegExp][] = [
+    ["terminal-os/carry-state.tsx", /event\.pointerType !== "touch"/],
+    ["terminal-os/carry-state.tsx", /if \(!carriedFocused\) return/],
+    ["terminal-os/carry-state.tsx", /if \(!hasCarried\) return/],
+    ["terminal-os/carry-pane.tsx", /document\.addEventListener\("pointerup", stop, \{ passive: true \}\); document\.addEventListener\("pointercancel", stop, \{ passive: true \}\)/],
+    ["screenshot/editor/dialog.tsx", /if \(timer === undefined && !document\.hidden\) timer = setInterval\(tick, 100\)/],
+    ["terminal-os/prompt-bar.tsx", /if \(typeof document !== "undefined" && document\.hidden\) \{ pendingRetry = true; return \}/],
+  ]
+  for (const [rel, pattern] of checks) {
+    const src = fs.readFileSync(path.join(root, rel), "utf8")
+    assert.match(src, pattern, `${rel} Wave 197 optimization must be present`)
+  }
+  const { PhoneModelSheet } = await import("./phone-model-sheet-lazy.js")
+  assert.equal((PhoneModelSheet as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "PhoneModelSheet must be memoized")
 })
