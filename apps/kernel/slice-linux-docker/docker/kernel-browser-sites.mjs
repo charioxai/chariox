@@ -77,12 +77,56 @@ export function siteMatches(domain, targetSite) {
   return host === target || host.endsWith(`.${target}`) || registrableSite(host) === target;
 }
 
+// Row 1613: anonymous consent, anti-abuse, preference, and analytics cookies set on
+// unauthenticated page loads (such as Google's start page) do not mean the person signed in.
+// Checked in-process only; cookie names and values never leave this boundary.
+const ANONYMOUS_COOKIE_NAMES = new Set([
+  "aec",
+  "nid",
+  "socs",
+  "consent",
+  "search_samesite",
+  "__secure-enid",
+  "__secure-bucket",
+  "1p_jar",
+  "dv",
+  "ogpc",
+  "otz",
+  "uule",
+  "pref",
+  "gps",
+  "ysc",
+  "visitor_info1_live",
+  "visitor_privacy_metadata",
+  "cf_clearance",
+  "__cf_bm",
+  "_cfuvid",
+  "_ga",
+  "_gid",
+  "_gat",
+  "_fbp",
+  "optanonconsent",
+  "optanonalertboxclosed",
+  "cookieconsent",
+  "euconsent-v2",
+  "cookieyes-consent",
+]);
+
+function isAnonymousCookie(cookie) {
+  const name = typeof cookie?.name === "string" ? cookie.name.trim().toLowerCase() : "";
+  if (!name) return false;
+  if (ANONYMOUS_COOKIE_NAMES.has(name)) return true;
+  if (name.startsWith("_ga_") || name.startsWith("_gat_")) return true;
+  return false;
+}
+
 export function summarizeSignedInSites(cookies, nowSeconds = Date.now() / 1000) {
   const counts = new Map();
   if (Array.isArray(cookies)) {
     for (const cookie of cookies) {
       if (!cookie || typeof cookie !== "object") continue;
       if (typeof cookie.expires === "number" && cookie.expires > 0 && cookie.expires < nowSeconds) continue;
+      if (isAnonymousCookie(cookie)) continue;
       const site = registrableSite(cookie.domain);
       if (!site) continue;
       counts.set(site, (counts.get(site) ?? 0) + 1);

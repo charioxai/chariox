@@ -191,3 +191,34 @@ test("Row 1449: signOutSite clears nameless cookies, canonicalizes partitionKey 
     assert.throws(() => normalizeSignOutSite(bad), /valid domain or host name/, bad);
   }
 });
+
+test("Row 1613: unauthenticated start-page consent and anti-abuse cookies do not list google.com as signed in", async () => {
+  const now = 2_000_000_000;
+  // Exact cookies observed on an unauthenticated https://www.google.com/ load plus EU consent/analytics cookies.
+  const anonymousGoogle = [
+    { name: "SEARCH_SAMESITE", value: "v1", domain: ".google.com", path: "/", expires: now + 3600 },
+    { name: "AEC", value: "v2", domain: ".google.com", path: "/", expires: now + 3600, httpOnly: true, secure: true },
+    { name: "__Secure-ENID", value: "v3", domain: ".google.com", path: "/", expires: now + 3600, httpOnly: true, secure: true },
+    { name: "NID", value: "v4", domain: ".google.com", path: "/", expires: now + 3600, httpOnly: true, secure: true },
+    { name: "SOCS", value: "v5", domain: ".google.com", path: "/", expires: now + 3600, secure: true },
+    { name: "CONSENT", value: "v6", domain: ".google.com", path: "/", expires: now + 3600, secure: true },
+    { name: "_ga", value: "v7", domain: ".news.example", path: "/", expires: now + 3600 },
+    { name: "_ga_123456", value: "v8", domain: ".news.example", path: "/", expires: now + 3600 },
+    { name: "cf_clearance", value: "v9", domain: ".docs.example", path: "/", expires: now + 3600 },
+  ];
+  assert.deepEqual(summarizeSignedInSites(anonymousGoogle, now), []);
+
+  // Once the person actually signs into Google, google.com is listed and signOutSite clears all cookies (including anonymous ones).
+  const jar = chromiumCookieJar([
+    ...anonymousGoogle.slice(0, 5),
+    { name: "SID", value: "google-real-sid", domain: ".google.com", path: "/", expires: now + 3600 },
+    { name: "__Secure-1PSID", value: "google-real-1psid", domain: ".google.com", path: "/", expires: now + 3600, httpOnly: true, secure: true },
+  ]);
+  const listed = await listSignedInSites(jar, { nowSeconds: now });
+  assert.deepEqual(listed, { state: "ready", sites: [{ site: "google.com", cookie_count: 2 }] });
+
+  const signedOut = await signOutSite(jar, "google.com", { keepaliveSession: "keepalive-session", nowSeconds: now });
+  assert.equal(signedOut.cleared_cookies, 7);
+  assert.deepEqual(signedOut.sites, []);
+  assert.equal(jar.cookies.length, 0);
+});
