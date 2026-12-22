@@ -40,27 +40,27 @@ async function bounded(work:Promise<unknown>|undefined,ms:number):Promise<void>{
   await Promise.race([work?.catch(()=>{}),new Promise(resolve=>{timer=setTimeout(resolve,ms)})])
   clearTimeout(timer)
 }
-async function visibleAfter(document: Document|undefined, ms: number, active: () => boolean, signal?: AbortSignal) {
+export async function visibleAfter(document: Document|undefined, ms: number, active: () => boolean, signal?: AbortSignal) {
   await new Promise<void>(resolve=>{
-    if(signal?.aborted){resolve();return}
+    if(signal?.aborted||!active()){resolve();return}
     const finish=()=>{clearTimeout(timer);signal?.removeEventListener("abort",finish);resolve()}
     const timer=setTimeout(finish,ms)
     signal?.addEventListener("abort",finish,{once:true})
   })
-  if (active() && document?.hidden && !signal?.aborted) {
-    await new Promise<void>(resolve => {
-      const done = () => {
-        document.removeEventListener?.("visibilitychange", onVis)
-        signal?.removeEventListener("abort", done)
-        clearInterval(poll)
-        resolve()
-      }
-      const onVis = () => { if (!document.hidden || !active()) done() }
-      const poll = setInterval(() => { if (!active() || !document.hidden) done() }, 250)
-      document.addEventListener?.("visibilitychange", onVis)
-      signal?.addEventListener("abort", done, { once: true })
-    })
-  }
+  if(!active()||signal?.aborted||!document?.hidden)return
+  await new Promise<void>(resolve=>{
+    const done=()=>{
+      document.removeEventListener?.("visibilitychange",check)
+      signal?.removeEventListener("abort",done)
+      clearInterval(poll)
+      resolve()
+    }
+    const check=()=>{if(!active()||!document.hidden)done()}
+    // Visibility and abort wake at once; the poll notices a view that went inactive without either event.
+    const poll=setInterval(check,250)
+    document.addEventListener?.("visibilitychange",check)
+    signal?.addEventListener("abort",done,{once:true})
+  })
 }
 const attachOptionalDisplay:typeof attachBrowserDisplay=async(...args)=>(await import("./display.js")).attachBrowserDisplay(...args)
 // A navigation's native preview starts with the display presenter; load it while the person reads the first page.
