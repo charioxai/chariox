@@ -8,8 +8,10 @@ export function formatToolStatusBadge(status?: string | null) {
       return " · ERROR"
     case "cancelled":
       return " · CANCELLED"
-    default:
-      return status ? ` · ${status.trim().toUpperCase()}` : ""
+    default: {
+      const trimmed = typeof status === "string" ? status.trim() : ""
+      return trimmed ? ` · ${trimmed.toUpperCase()}` : ""
+    }
   }
 }
 
