@@ -400,6 +400,22 @@ impl KernelRuntimeState {
         first_error.map_or(Ok(last), Err)
     }
 
+    /// Whether `prompt` is still the agent's turn and no cancel has reached it yet.
+    fn turn_waits_for_its_cancel(
+        &self,
+        task: &AgentTaskExecution,
+        prompt: &str,
+    ) -> Result<bool, DaemonError> {
+        let session = self.owned.session_store.get_session(&task.room_id)?;
+        Ok(self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &task.agent_id)
+            .is_some_and(|active| {
+                active.id() == prompt && active.status() != crate::session::PromptStatus::Cancelling
+            }))
+    }
+
     pub(super) async fn cancel_agent_task_resources(
         &self,
         root: &AgentTaskExecution,
@@ -451,18 +467,29 @@ impl KernelRuntimeState {
                     }
                     Ok(Some(_)) => {}
                     Ok(None) => {
-                        if let Some(cancellation) = self.owned.cancel_local_prompt_if_matches(
+                        match self.owned.cancel_local_prompt_if_matches(
                             &task.room_id,
                             &task.agent_id,
                             prompt.source_attachment_id(),
                             Some(prompt.id()),
-                        )? {
-                            if let Some(dispatch) = cancellation.dispatch {
-                                self.spawn_prompt_abort(
-                                    dispatch,
-                                    self.provider_runtime_lanes.clone(),
-                                );
+                        ) {
+                            Ok(Some(cancellation)) => {
+                                if let Some(dispatch) = cancellation.dispatch {
+                                    self.spawn_prompt_abort(
+                                        dispatch,
+                                        self.provider_runtime_lanes.clone(),
+                                    );
+                                }
                             }
+                            Ok(None) => {}
+                            // Another cancel of this turn (the sweep's, beside a Stop) got there
+                            // first: it ended the run and settles the turn, so nothing is left
+                            // to abort here.
+                            Err(
+                                DaemonError::NoActiveProviderRun { .. }
+                                | DaemonError::NoActivePrompt { .. },
+                            ) if !self.turn_waits_for_its_cancel(&task, prompt.id())? => {}
+                            Err(error) => return Err(error),
                         }
                     }
                 }
