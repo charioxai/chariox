@@ -5154,7 +5154,25 @@ test('observer opaqueBoxes, regionBoxes, and measureRegion iterate only tracked 
     setTimeout: () => 1, clearTimeout() {},
   };
   const ctx = vm.createContext(win);
-  const realWin = vm.runInContext('this.window = this; this.top = this; this.globalThis = this; this', ctx);
+  const realWin = vm.runInContext(`
+    this.window = this; this.top = this; this.globalThis = this;
+    this.__largeMapSteps = 0;
+    const origIter = Map.prototype[Symbol.iterator];
+    Map.prototype[Symbol.iterator] = function () {
+      const iter = origIter.call(this);
+      if (this.size < 400) return iter;
+      const self = globalThis;
+      return {
+        next() {
+          const res = iter.next();
+          if (!res.done) self.__largeMapSteps++;
+          return res;
+        },
+        [Symbol.iterator]() { return this; },
+      };
+    };
+    this;
+  `, ctx);
   doc.defaultView = realWin;
   vm.runInContext(mirror2ObserverExpression('s1'), ctx);
   const obs = realWin.__charioxMirror2.get('s1');
@@ -5163,13 +5181,19 @@ test('observer opaqueBoxes, regionBoxes, and measureRegion iterate only tracked 
     while (obs.pending()) obs.drain();
     const cid = snap.nodes.find(n => n.attrs?.id === 'c').id;
     nonOpaqueConnectedReads = 0;
+    realWin.__largeMapSteps = 0;
     const oboxes = obs.opaqueBoxes();
     assert.equal(oboxes.length, 2, 'opaqueBoxes must return both opaque tile regions');
+    assert.equal(realWin.__largeMapSteps, 0, 'opaqueBoxes must not iterate the full nodes Map');
     assert.equal(nonOpaqueConnectedReads, 0, 'opaqueBoxes must not visit non-opaque mirrored nodes');
+    realWin.__largeMapSteps = 0;
     const rboxes = obs.regionBoxes();
     assert.equal(rboxes.length, 2, 'regionBoxes must return both opaque tile regions');
+    assert.equal(realWin.__largeMapSteps, 0, 'regionBoxes must not iterate the full nodes Map');
+    realWin.__largeMapSteps = 0;
     const measured = obs.measureRegion(cid);
     assert.ok(measured && measured.box, 'measureRegion must still measure opaque canvas');
+    assert.equal(realWin.__largeMapSteps, 0, 'measureRegion must not iterate the full nodes Map');
     assert.equal(nonOpaqueConnectedReads, 0, 'regionBoxes and measureRegion must not visit non-opaque mirrored nodes');
   } finally {
     obs.dispose();
