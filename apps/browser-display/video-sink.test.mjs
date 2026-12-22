@@ -138,18 +138,27 @@ test('interactive Tab display transfers sibling canvas control to worker Offscre
   if(name==='visible')node.transferControlToOffscreen=()=>({marker:'offscreen'});
   node.getContext=()=>{if(name==='visible')mainDraws++;return context??=({clearRect(){clears++},drawImage(){mainDraws++}});};
   return node;};
- const document={defaultView:{getComputedStyle:()=>({position:'relative',objectFit:'fill'})},createElement:()=>make('visible')};
+ const rafs=[];
+ const document={defaultView:{getComputedStyle:()=>({position:'relative',objectFit:'fill'}),requestAnimationFrame:cb=>{rafs.push(cb);return rafs.length;}},createElement:()=>make('visible')};
  const canvas=make('overlay');canvas.ownerDocument=document;canvas.parentElement={style:{},insertBefore(){}};
  const sink=new VideoSink(canvas,()=>{},{direct:true,offscreen:true});
  try{
   const decoder={setCanvas(c,opts){transferred.push({c,opts});}};
   sink.setup(decoder);
-  assert.deepEqual(transferred,[{c:{marker:'offscreen'},opts:{alpha:false,willReadFrequently:true}}]);
+  assert.deepEqual(transferred,[{c:{marker:'offscreen'},opts:{alpha:false}}]);
   assert.equal(canvas.dataset.displaySink,'worker-canvas');
   const outcome=await sink.commit({image:null,decodedAt:10,committedAt:12},{width:8,height:8,sequence:1});
   assert.equal(outcome.drawn,true);assert.equal(outcome.committedAt,12);
   assert.equal(mainDraws,0,'worker OffscreenCanvas must avoid main-thread 2D drawImage');
-  assert.equal(clears,1,'first worker-committed frame retires overlay');
+  assert.equal(clears,1,'first worker-committed frame retires an empty overlay immediately without waiting two rAFs');
+  assert.equal(rafs.length,0,'fresh empty overlay must not schedule 2-rAF hold');
+  // Reconnect with a preserved frozen frame still holds the overlay across two rAFs.
+  canvas.dataset.displayFrozen='1';sink.awaitingFirst=true;sink.retiredRevision=undefined;
+  await sink.commit({image:null,decodedAt:20,committedAt:22},{width:8,height:8,sequence:2});
+  assert.equal(clears,1,'frozen reconnect overlay stays visible until two rAFs elapse');
+  assert.equal(rafs.length,1);
+  rafs.shift()();assert.equal(clears,1);assert.equal(rafs.length,1);
+  rafs.shift()();assert.equal(clears,2);assert.equal(canvas.dataset.displayFrozen,undefined);
  }finally{sink.close()}
 });
 

@@ -33,7 +33,7 @@ export class VideoSink {
   // 1920x1080 drawImage and rAF stalls); paced page crops stay vsync-synced; Chrome UI keeps desynchronized:true.
   let workerCanvas=false;
   if(this.offscreen&&!track&&typeof video.transferControlToOffscreen==='function'&&typeof decoder?.setCanvas==='function'){
-   try{const transferred=video.transferControlToOffscreen();decoder.setCanvas(transferred,{alpha:false,willReadFrequently:true});workerCanvas=true;}
+   try{const transferred=video.transferControlToOffscreen();decoder.setCanvas(transferred,{alpha:false});workerCanvas=true;}
    catch{workerCanvas=false;}
   }
   this.workerCanvas=workerCanvas;
@@ -139,14 +139,15 @@ export class VideoSink {
    return outcome;
   }
   if(result.committedAt!==undefined){
+   const hadFrozen=this.overlayActive||this.canvasFull||this.canvas.dataset?.displayFrozen==='1';
    this.canvasFull=false;
    this.last?.close();this.last=null;
-   if(this.awaitingFirst&&this.video){
+   if(this.awaitingFirst&&this.video&&hadFrozen){
     this.firstRevision=this.overlayRevision;this.firstTimer??=setTimeout(()=>this.firstPresented(),FIRST_PRESENT_MS);
     const view=this.canvas.ownerDocument?.defaultView;
     if(view?.requestAnimationFrame)view.requestAnimationFrame(()=>view.requestAnimationFrame(()=>this.firstPresented()));
     else this.firstPresented();
-   }else this.retireOverlay();
+   }else{this.awaitingFirst=false;this.retireOverlay();}
    return {decodedAt,committedAt:result.committedAt,drawn:true};
   }
   return new Promise(resolve=>{
@@ -241,6 +242,7 @@ export class VideoSink {
   // Clear the bitmap too: snapshots and later patches must not revive it.
   this.canvas.getContext('2d').clearRect(0,0,this.canvas.width,this.canvas.height);
   this.canvas.style.background='transparent';this.canvas.style.opacity='0';this.overlayActive=false;
+  if(this.canvas.dataset)delete this.canvas.dataset.displayFrozen;
   this.retiredRevision=this.overlayRevision;
  }
  overlay(frame,partial=false){
@@ -286,6 +288,7 @@ export class VideoSink {
    const copy=new OffscreenCanvas(this.canvas.width,this.canvas.height);this.snapshot(copy.getContext('2d'));
    this.canvas.getContext('2d').drawImage(copy,0,0);copy.width=1;copy.height=1;
    this.skippedDraw=false;this.canvasFull=true;
+   if(this.canvas.dataset)this.canvas.dataset.displayFrozen='1';
   }
  }
  close({preserveFrame=false}={}){
