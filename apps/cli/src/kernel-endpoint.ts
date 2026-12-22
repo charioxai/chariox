@@ -18,7 +18,7 @@ export async function isKernelEndpointReachable(endpoint: string): Promise<boole
   }
 
   const port = Number(url.port || (url.protocol === "wss:" ? 443 : 80))
-  if (!Number.isInteger(port) || port <= 0 || port > 65_535) {
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
     return true
   }
   const host = url.hostname.startsWith("[") && url.hostname.endsWith("]")
@@ -26,7 +26,13 @@ export async function isKernelEndpointReachable(endpoint: string): Promise<boole
     : url.hostname
   return new Promise((resolve) => {
     let settled = false
-    const socket = createConnection({ host, port })
+    let socket: ReturnType<typeof createConnection>
+    try {
+      socket = createConnection({ host, port })
+    } catch {
+      resolve(false)
+      return
+    }
     const settle = (reachable: boolean) => {
       if (settled) return
       settled = true

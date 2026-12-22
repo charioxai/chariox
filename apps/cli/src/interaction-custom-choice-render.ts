@@ -3,13 +3,15 @@ export function renderInteractionCustomChoiceValue(
   placeholder: string,
   inputKind?: "text" | "secret" | null,
 ): string {
-  if (!value) {
-    return placeholder ? `<${placeholder}>` : ""
+  const safeValue = typeof value === "string" ? value : ""
+  const safePlaceholder = typeof placeholder === "string" ? placeholder : ""
+  if (!safeValue) {
+    return safePlaceholder ? `<${safePlaceholder}>` : ""
   }
   if (inputKind !== "secret") {
-    return value
+    return safeValue
   }
-  return "*".repeat(Math.max(1, Math.min(value.length, 24)))
+  return "*".repeat(Math.max(1, Math.min(safeValue.length, 24)))
 }
 
 /** The free-text option's line: the agent's own label (none, none shown), then the value or the agent's hint, with no text of ours. */
@@ -20,6 +22,7 @@ export function customChoiceLine(
   selected: boolean,
   editing: boolean,
 ): string {
+  const safeIndex = Number.isFinite(index) && index >= 0 ? Math.floor(index) : 0
   const rendered = renderInteractionCustomChoiceValue(value, custom.placeholder ?? "", custom.input_kind)
-  return `${selected ? ">" : " "} ${index + 1}.${custom.label ? `${custom.label}: ` : " "}${rendered}${editing ? "_" : ""}`
+  return `${selected ? ">" : " "} ${safeIndex + 1}.${custom.label ? `${custom.label}: ` : " "}${rendered}${editing ? "_" : ""}`
 }
