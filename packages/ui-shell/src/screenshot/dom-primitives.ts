@@ -40,22 +40,27 @@ const unitlessLineHeight=(()=>{
   const map=method(Element.prototype.computedStyleMap),get=method(StylePropertyMapReadOnly.prototype.get),unit=accessor(CSSUnitValue.prototype,'unit'),value=accessor(CSSUnitValue.prototype,'value'),finite=Number.isFinite
   return (element:Element):number|null=>{try{const height=get(map(element),'line-height'),number=value(height);return unit(height)==='number'&&finite(number)&&number>=0?number:null}catch{return null}}
 })()
-// Same-origin font bytes for the capture's SVG, which cannot fetch. Read through the saved fetch so App code
-// cannot swap them; the response is bounded before it is encoded.
+// Same-origin files for the capture's SVG, which cannot fetch. Read through the saved fetch so App code
+// cannot swap them; each is bounded before it is encoded.
 const nativeFetch = typeof window === "undefined" ? null : window.fetch.bind(window)
 const responseOk = typeof window === "undefined" ? null : accessor(Response.prototype,"ok"), responseBuffer = typeof window === "undefined" ? null : method(Response.prototype.arrayBuffer)
+const blobBuffer = typeof window === "undefined" ? null : method(Blob.prototype.arrayBuffer)
 const bufferSize = typeof window === "undefined" ? null : accessor(ArrayBuffer.prototype,"byteLength")
 const bytesLength = accessor(Object.getPrototypeOf(Uint8Array.prototype),"length"), toBase64 = typeof window === "undefined" ? null : window.btoa.bind(window), charFor = String.fromCharCode
-async function fontBytes(url: string, limit: number): Promise<{base64: string, size: number} | null> {
-  const response = await pinPromise(nativeFetch!(url,captureRecord<RequestInit>({credentials:"omit",cache:"force-cache",redirect:"error"})))
-  if (!responseOk!(response)) return null
-  const buffer = await pinPromise(responseBuffer!(response)) as ArrayBuffer, size = bufferSize!(buffer) as number
+type FileBytes = {base64: string, size: number}
+function encodeBytes(buffer: ArrayBuffer, limit: number): FileBytes | null {
+  const size = bufferSize!(buffer) as number
   if (size > limit) return null
   const bytes = new Uint8Array(buffer)
   let binary = ""
   for (let i = 0, n = bytesLength(bytes) as number; i < n; i++) binary += charFor(bytes[i]!)
   return captureRecord({base64: toBase64!(binary), size})
 }
+async function fetchBytes(url: string, limit: number): Promise<FileBytes | null> {
+  const response = await pinPromise(nativeFetch!(url,captureRecord<RequestInit>({credentials:"omit",cache:"force-cache",redirect:"error"})))
+  return responseOk!(response) ? encodeBytes(await pinPromise(responseBuffer!(response)) as ArrayBuffer, limit) : null
+}
+const blobBytes = async (blob: Blob, limit: number): Promise<FileBytes | null> => encodeBytes(await pinPromise(blobBuffer!(blob)) as ArrayBuffer, limit)
 // Row 354: Chromium exposes no FontFaceSet global before 131 at least (document.fonts is far older): take the prototype from the
 // document's own font set then, at the same load time, instead of failing the whole startup on a ReferenceError.
 // Without a window the primitives record is not built (domPrimitives is null), so the null here is never read.
@@ -87,7 +92,7 @@ export const domPrimitives = typeof window === "undefined" ? null : freezeRecord
   fontStretch: accessor(FontFace.prototype,"stretch"), fontRange: accessor(FontFace.prototype,"unicodeRange"), fontStatus: accessor(FontFace.prototype,"status"),
   fontRuleStyle: accessor(CSSFontFaceRule.prototype,"style"), sheetHref: accessor(CSSStyleSheet.prototype,"href"),
   baseUrl: accessor(Node.prototype,"baseURI"), pageOrigin: window.location.origin,
-  fetchBytes: fontBytes,
+  fetchBytes, blobBytes,
   selection: method(Document.prototype.getSelection), clearSelection: method(Selection.prototype.removeAllRanges), collapsed: accessor(Selection.prototype,"isCollapsed"),
   // Row 354: a browser without the CSS Custom Highlight API (Firefox before 140) has no registry, so no highlights; reading its
   // prototype at load used to throw and fail the whole startup.

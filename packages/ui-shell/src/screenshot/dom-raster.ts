@@ -32,10 +32,11 @@ export async function renderVisibleDom(region: Rect, options: {surfacePicture?(e
   const bounded=modalCaptureRoot(region)
   const sourceRoot=bounded?.root??p.root(document)
   const maskPaint=await prepareProviderMasks(sourceRoot,region,scale)
-  const policy=createPaintPolicy(e=>!!options.surfacePicture && isScreenshotSurface(e),sourceRoot,region,maskPaint,await prepareWallpaper())
+  const wallpaper=await prepareWallpaper()
+  const policy=createPaintPolicy(e=>!!options.surfacePicture && isScreenshotSurface(e),sourceRoot,region,maskPaint,wallpaper)
   await loadDeclaredFonts()
   policy.verifyDocument()
-  const fonts=await embedDocumentFonts(policy.fonts()),fontCss=fontFaceCss(fonts)
+  const fonts=await embedDocumentFonts(policy.fonts()),imageCss=wallpaper.style+fontFaceCss(fonts)
   const verification=captureVerification(region,policy,sourceRoot,()=>{if(bounded&&bounded.check()!==bounded.background)verification.fail()})
   const textScroll=textScrollers(region)
   let paintTarget: Element|null=null,paintClip: Rect|null=null
@@ -247,7 +248,7 @@ export async function renderVisibleDom(region: Rect, options: {surfacePicture?(e
     const root=clone(sourceRoot,0,0,null,!!bounded) as Element | null
     if(!root)throw new p.Error("Native capture root unavailable")
     // The image keeps the page's own viewport, which a fixed background is placed against, and the canvas crops it to the region.
-    const serialize=(element: Element)=>`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">${fontCss ? `<style>${fontCss}</style>` : ""}<foreignObject width="${width}" height="${height}">${p.serialize(new p.XMLSerializer(),element)}</foreignObject></svg>`
+    const serialize=(element: Element)=>`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">${imageCss ? `<style>${imageCss}</style>` : ""}<foreignObject width="${width}" height="${height}">${p.serialize(new p.XMLSerializer(),element)}</foreignObject></svg>`
     const rootPseudoStyle=addPseudoStyle(root)
     freezePositions(frame,root,positions,positionCount,()=>{verification.measure(recordStart);layers[layerCount++]=p.freeze(p.record({svg:serialize(root),clip:null,backdrop:null}))},rootPseudoStyle)
     const addModal=(element: Element)=>{

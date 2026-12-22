@@ -4,6 +4,8 @@ import assert from "node:assert/strict"
 import { existsSync } from "node:fs"
 import { join } from "node:path"
 import test from "node:test"
+import { themes } from "@chariox/terminal-os-model"
+import { landscapeAssets } from "@chariox/ui-shell/landscape-assets"
 import { build } from "esbuild"
 import { chromium } from "playwright-core"
 
@@ -37,6 +39,20 @@ async function openTerminal(t) {
   return page
 }
 
+async function loadModules(page, contents) {
+  const bundle = await build({
+    stdin: { contents, resolveDir: import.meta.dirname },
+    bundle: true, write: false, format: "iife", globalName: "shell", platform: "browser", target: "es2022", define: { "import.meta.url": JSON.stringify(origin + "/client.js") },
+  })
+  await page.addScriptTag({ content: bundle.outputFiles[0].text })
+}
+
+/** Loads the capture code alone into a page of the test's own. */
+async function loadCapture(page) {
+  await page.goto(origin)
+  await loadModules(page, 'export * from "@chariox/ui-shell/screenshot/capture"; export * from "@chariox/ui-shell/screenshot/registry"')
+}
+
 async function capture(page, { x, y, width, height }) {
   await page.keyboard.press("Control+Shift+S")
   await page.locator(".screenshot-capture-overlay").waitFor()
@@ -64,9 +80,17 @@ async function difference(page, screen, area) {
   }, { screen: screen.toString("base64"), area })
 }
 
-test("a region over the desktop saves the picture on screen", async t => {
+// Themes differ in wallpaper, colours and corner shape.
+for (const { id } of themes) test(`a region over the desktop saves the picture on screen (${id})`, async t => {
   const page = await openTerminal(t)
   if (!page) return
+  if (id !== await page.evaluate(() => document.querySelector("[data-look]").dataset.look)) {
+    const wallpaper = page.waitForResponse(response => response.url().endsWith("/" + landscapeAssets(id, false).full))
+    await loadModules(page, 'export * from "@chariox/ui-shell/terminal-os/theme-paint"')
+    await page.evaluate(id => shell.paintTheme(document.querySelector("[data-look]"), id), id)
+    await (await wallpaper).finished()
+    await page.waitForTimeout(1000)
+  }
   const area = { x: 4, y: 4, width: 1270, height: 600 }
   const screen = await page.screenshot({ caret: "initial" })
   assert.deepEqual(await capture(page, area), [])
@@ -94,12 +118,7 @@ test("a page's own pixels keep what is painted over them", async t => {
     <div id="surface" style="position:relative;z-index:1;isolation:isolate;width:600px;height:400px;background:rgb(255, 255, 255)"></div>
     <div id="menu" style="position:absolute;z-index:3;left:200px;top:150px;width:200px;height:100px;background:rgba(255,255,255,.3);backdrop-filter:blur(12px)"></div>` }))
   if (!page) return
-  const bundle = await build({
-    stdin: { contents: 'export * from "@chariox/ui-shell/screenshot/capture"; export * from "@chariox/ui-shell/screenshot/registry"', resolveDir: import.meta.dirname },
-    bundle: true, write: false, format: "iife", globalName: "shell", platform: "browser", target: "es2022", define: { "import.meta.url": JSON.stringify(origin + "/client.js") },
-  })
-  await page.goto(origin)
-  await page.addScriptTag({ content: bundle.outputFiles[0].text })
+  await loadCapture(page)
   const area = { x: 10, y: 10, width: 580, height: 420 }
   const notes = await page.evaluate(async area => {
     const element = document.getElementById("surface"), source = { kind: "kernel_browser", tab_id: "tab", generation: 1 }
@@ -126,4 +145,30 @@ test("a page's own pixels keep what is painted over them", async t => {
   // The screen and a picture blur the outermost pixels of a backdrop differently.
   const differing = await difference(page, await page.screenshot(), area)
   assert.ok(differing < 1.5, `${differing.toFixed(2)}% of the saved picture differs from the screen`)
+})
+
+const cornerPage = shape => `<!doctype html><body style="margin:0;background:#fff">
+  <div style="position:absolute;left:20px;top:20px;width:160px;height:120px;box-sizing:border-box;background:#36c;border:6px solid #fa0;border-radius:40px;corner-shape:${shape};box-shadow:0 0 0 4px #333"></div>`
+const cornerArea = { x: 10, y: 10, width: 180, height: 140 }
+const captureAlone = area => shell.captureTerminalRegion(area, { client: {}, attachmentId: null, check() {} }).then(({ file }) => { globalThis.savedPicture = file; return "saved" }, error => error.message)
+
+for (const shape of ["round", "squircle", "bevel", "scoop", "notch", "square", "superellipse(0.55)", "superellipse(-3)"]) test(`corners keep their shape (${shape})`, async t => {
+  const page = await openPage(t, route => route.fulfill({ contentType: "text/html", body: cornerPage(shape) }))
+  if (!page) return
+  await loadCapture(page)
+  assert.equal(await page.evaluate(captureAlone, cornerArea), "saved")
+  const differing = await difference(page, await page.screenshot(), cornerArea)
+  assert.ok(differing < 1, `${differing.toFixed(2)}% of the saved picture differs from the screen`)
+})
+
+test("a corner shape the capture does not know is refused", async t => {
+  const page = await openPage(t, route => route.fulfill({ contentType: "text/html", body: cornerPage("bevel") }))
+  if (!page) return
+  // A later browser may answer with a shape function that does not exist today.
+  await page.addInitScript(() => {
+    const read = CSSStyleDeclaration.prototype.getPropertyValue
+    CSSStyleDeclaration.prototype.getPropertyValue = function (name) { const value = read.call(this, name); return name === "corner-top-left-shape" && value === "superellipse(0)" ? "wave(3)" : value }
+  })
+  await loadCapture(page)
+  assert.equal(await page.evaluate(captureAlone, cornerArea), "Couldn't capture this area exactly — try scrolling it into view")
 })
