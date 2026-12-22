@@ -7,10 +7,23 @@ export const EVENT_VERBS = ["subscribe", "unsubscribe", "subscription", "sources
 export type EventVerb = typeof EVENT_VERBS[number]
 export type EventFlags = Map<string, string | true>
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function ownRecord(value: unknown, key: string): Record<string, unknown> | undefined {
+  if (!isPlainRecord(value) || !Object.hasOwn(value, key)) return undefined
+  const child = value[key]
+  return isPlainRecord(child) ? child : undefined
+}
+
 function integer(value: string | true | undefined, fallback: number, flag: string, max = Number.MAX_SAFE_INTEGER): number {
   if (value === undefined) return fallback
+  if (typeof value !== "string" || !/^\d+$/.test(value)) {
+    throw new CommandFailure("usage", `${flag} needs an integer from 0 to ${max}`)
+  }
   const number = Number(value)
-  if (typeof value !== "string" || !Number.isSafeInteger(number) || number < 0 || number > max) throw new CommandFailure("usage", `${flag} needs an integer from 0 to ${max}`)
+  if (!Number.isSafeInteger(number) || number < 0 || number > max) throw new CommandFailure("usage", `${flag} needs an integer from 0 to ${max}`)
   return number
 }
 function since(flags: EventFlags): { since?: number } {
@@ -20,7 +33,13 @@ function target(flags: EventFlags): { kernel: string; session_id: string; agent_
   const kernel = flags.get("--kernel")
   const session = flags.get("--session")
   const agent = flags.get("--agent")
-  if (typeof kernel !== "string" || !kernel || typeof session !== "string" || !session || (agent !== undefined && typeof agent !== "string")) throw new CommandFailure("usage", "events subscribe/unsubscribe needs --kernel K --session S [--agent A], or unsubscribe --all")
+  if (
+    typeof kernel !== "string" || !kernel.trim()
+    || typeof session !== "string" || !session.trim()
+    || (agent !== undefined && (typeof agent !== "string" || !agent.trim()))
+  ) {
+    throw new CommandFailure("usage", "events subscribe/unsubscribe needs --kernel K --session S [--agent A], or unsubscribe --all")
+  }
   return { kernel, session_id: session, ...(typeof agent === "string" ? { agent_id: agent } : {}) }
 }
 // One wait is one request the kernel holds open; longer than this it ends in an error, not a timeout. Refused up front.
@@ -31,19 +50,35 @@ export function eventTimeoutSeconds(verb: EventVerb, flags: EventFlags): number 
 // What a grant that follows nothing is told, by `access` and `events subscription`. The kernel says the same to a wait or list.
 export const FOLLOWS_NOTHING_NOTE = "this grant follows nothing: follow an agent with chariox events subscribe --kernel K --session S [--agent A], or take over an earlier grant's targets with chariox events subscribe --like <grant id> (chariox access list shows the ids)"
 function batch(response: unknown): EventsBatch {
-  if (!response || typeof response !== "object") throw new CommandFailure("events_response_invalid", "kernel returned an invalid event response; update Chariox")
-  const wire = response as { EventsListed?: EventsBatch; EventsCursorExpired?: { oldest_cursor: number } }
-  if (wire.EventsCursorExpired) throw new CommandFailure("cursor_expired", "event cursor expired; read the followed targets again, then resume from oldest_cursor - 1", { oldest_cursor: wire.EventsCursorExpired.oldest_cursor })
-  if (!wire.EventsListed) throw new CommandFailure("events_response_invalid", "kernel returned no event batch; update Chariox")
-  return wire.EventsListed
+  if (!isPlainRecord(response)) throw new CommandFailure("events_response_invalid", "kernel returned an invalid event response; update Chariox")
+  const expired = ownRecord(response, "EventsCursorExpired")
+  if (expired) {
+    const oldest = Object.hasOwn(expired, "oldest_cursor") && typeof expired.oldest_cursor === "number" && Number.isSafeInteger(expired.oldest_cursor) && expired.oldest_cursor >= 0
+      ? expired.oldest_cursor
+      : undefined
+    if (oldest === undefined) throw new CommandFailure("events_response_invalid", "kernel returned an invalid expired cursor; update Chariox")
+    throw new CommandFailure("cursor_expired", "event cursor expired; read the followed targets again, then resume from oldest_cursor - 1", { oldest_cursor: oldest })
+  }
+  const listed = ownRecord(response, "EventsListed")
+  if (
+    !listed
+    || !Object.hasOwn(listed, "events") || !Array.isArray(listed.events)
+    || !Object.hasOwn(listed, "next_cursor") || typeof listed.next_cursor !== "number" || !Number.isSafeInteger(listed.next_cursor) || listed.next_cursor < 0
+  ) {
+    throw new CommandFailure("events_response_invalid", "kernel returned no event batch; update Chariox")
+  }
+  return listed as unknown as EventsBatch
 }
 function ended(events: readonly OutsideEvent[]): boolean { return events.some(event => event.type === "subscription_ended") }
 
 // Notification sources are followed by id; a person or model may name one by its display name instead.
 export async function listSources(send: SendRequest): Promise<WorkflowNotificationSourceSummary[]> {
-  const wire = await send({ ListNotificationSources: {} }) as { NotificationSources?: { sources: WorkflowNotificationSourceSummary[] } }
-  if (!wire?.NotificationSources) throw new CommandFailure("events_response_invalid", "kernel returned no source list; update Chariox")
-  return wire.NotificationSources.sources
+  const wire = await send({ ListNotificationSources: {} })
+  const notificationSources = ownRecord(wire, "NotificationSources")
+  if (!notificationSources || !Object.hasOwn(notificationSources, "sources") || !Array.isArray(notificationSources.sources)) {
+    throw new CommandFailure("events_response_invalid", "kernel returned no source list; update Chariox")
+  }
+  return notificationSources.sources as WorkflowNotificationSourceSummary[]
 }
 // A source is named by id or, when no id matches, by display name or by the name `events sources` prints.
 function resolveSource(sources: readonly { source_id: string; display_name: string; name?: string | undefined }[], reference: string, refused: string): string {
@@ -57,9 +92,12 @@ function resolveSource(sources: readonly { source_id: string; display_name: stri
 }
 // What the kernel answers to a subscription request: `{ subscription }`, printed as it is.
 function subscriptionBody(response: unknown): { subscription: EventSubscription } {
-  const wire = response as { EventSubscription?: { subscription: EventSubscription } } | undefined
-  if (!wire?.EventSubscription?.subscription) throw new CommandFailure("events_response_invalid", "kernel returned no subscription; update Chariox")
-  return wire.EventSubscription
+  const eventSubscription = ownRecord(response, "EventSubscription")
+  const subscription = ownRecord(eventSubscription, "subscription")
+  if (!eventSubscription || !subscription || !Object.hasOwn(subscription, "targets") || !Array.isArray(subscription.targets)) {
+    throw new CommandFailure("events_response_invalid", "kernel returned no subscription; update Chariox")
+  }
+  return eventSubscription as unknown as { subscription: EventSubscription }
 }
 function followsNothing(subscription: EventSubscription): boolean {
   return !subscription.ended && subscription.targets.length === 0 && !subscription.sources?.length
@@ -83,20 +121,20 @@ export async function unfollowSource(send: SendRequest, reference: string): Prom
 export async function runEventsVerb(verb: EventVerb, flags: EventFlags, args: readonly string[], send: SendRequest, write: (value: unknown) => void): Promise<number> {
   if (verb === "sources") {
     const kernel = flags.get("--kernel")
-    if (kernel !== undefined && (typeof kernel !== "string" || kernel.length === 0)) throw new CommandFailure("usage", "events sources --kernel needs a kernel id")
+    if (kernel !== undefined && (typeof kernel !== "string" || !kernel.trim())) throw new CommandFailure("usage", "events sources --kernel needs a kernel id")
     const sources = await listSources(send)
     write({ sources: kernel === undefined ? sources : sources.filter(source => source.kernel_id === kernel) })
     return 0
   }
   if (verb === "subscribe" && flags.has("--like")) {
     const like = flags.get("--like")
-    if (typeof like !== "string" || !like || ["--kernel", "--session", "--agent", "--source"].some(flag => flags.has(flag))) throw new CommandFailure("usage", "events subscribe --like takes an earlier grant id and no other target flag")
+    if (typeof like !== "string" || !like.trim() || ["--kernel", "--session", "--agent", "--source"].some(flag => flags.has(flag))) throw new CommandFailure("usage", "events subscribe --like takes an earlier grant id and no other target flag")
     write(subscriptionBody(await send({ SubscribeEvents: { targets: [], like } })))
     return 0
   }
   if ((verb === "subscribe" || verb === "unsubscribe") && flags.has("--source")) {
     const source = flags.get("--source")
-    if (typeof source !== "string" || !source || ["--kernel", "--session", "--agent", "--all"].some(flag => flags.has(flag))) throw new CommandFailure("usage", `events ${verb} --source takes a source id or name and no other target flag`)
+    if (typeof source !== "string" || !source.trim() || ["--kernel", "--session", "--agent", "--all"].some(flag => flags.has(flag))) throw new CommandFailure("usage", `events ${verb} --source takes a source id or name and no other target flag`)
     write(await (verb === "subscribe" ? followSource : unfollowSource)(send, source))
     return 0
   }
@@ -104,7 +142,7 @@ export async function runEventsVerb(verb: EventVerb, flags: EventFlags, args: re
     const all = flags.has("--all")
     if (all && (verb !== "unsubscribe" || flags.has("--kernel") || flags.has("--session") || flags.has("--agent"))) throw new CommandFailure("usage", "unsubscribe uses targets or --all")
     const response = await send(verb === "subscribe" ? { SubscribeEvents: { targets: [target(flags)] } } : { UnsubscribeEvents: all ? { all: true } : { targets: [target(flags)] } })
-    write((response as { EventSubscription: unknown }).EventSubscription)
+    write(subscriptionBody(response))
     return 0
   }
   if (verb === "subscription") {
@@ -113,7 +151,14 @@ export async function runEventsVerb(verb: EventVerb, flags: EventFlags, args: re
     return 0
   }
   if (verb === "mcp") throw new CommandFailure("usage", "events mcp serves a harness over stdio")
-  if (verb === "ack") { const response = await send({ AckEvents: { cursor: integer(args[0], 0, "cursor") } }); write((response as { EventsAcknowledged: unknown }).EventsAcknowledged); return 0 }
+  if (verb === "ack") {
+    if (args.length !== 1 || args[0] === undefined) throw new CommandFailure("usage", "events ack needs a non-negative integer cursor")
+    const response = await send({ AckEvents: { cursor: integer(args[0], 0, "cursor") } })
+    const acknowledged = ownRecord(response, "EventsAcknowledged")
+    if (!acknowledged) throw new CommandFailure("events_response_invalid", "kernel returned no event acknowledgement; update Chariox")
+    write(acknowledged)
+    return 0
+  }
   const limit = integer(flags.get("--limit"), 1000, "--limit", 1000)
   if (limit === 0) throw new CommandFailure("usage", "--limit needs an integer from 1 to 1000")
   const timeout_ms = eventTimeoutSeconds(verb, flags) * 1000

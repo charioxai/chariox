@@ -40,7 +40,7 @@ export async function runAppCommand(
 ): Promise<boolean> {
   if (argv[0] !== "app") return false
   if (isAppDeveloperCommand(argv[1])) return runAppDeveloperCommand(argv.slice(1), deps.developer)
-  if (isTuiOnlyAppCommand(argv[1]!, argv[2])) throw new Error(`app ${argv[1]} runs in a Chariox terminal: use /app ${argv[1]} there`)
+  if (argv[1] && isTuiOnlyAppCommand(argv[1], argv[2])) throw new Error(`app ${argv[1]} runs in a Chariox terminal: use /app ${argv[1]} there`)
   const args: string[] = []
   const connectionArgs: string[] = []
   const seen = new Set<string>()
@@ -57,7 +57,7 @@ export async function runAppCommand(
     const valueCount = arg === "--relay-token-issuer" ? 2 : 1
     for (let valueIndex = 0; valueIndex < valueCount; valueIndex++) {
       const value = argv[++index]
-      if (!value || value.startsWith("--")) throw new Error(`missing value for ${arg}`)
+      if (!value || !value.trim() || value.startsWith("--")) throw new Error(`missing value for ${arg}`)
       connectionArgs.push(value)
     }
   }
@@ -108,11 +108,12 @@ async function installFile(
   deps: AppCommandDeps,
 ): Promise<void> {
   const at = args.indexOf("--session")
+  if (at > 0 && args.indexOf("--session", at + 1) >= 0) throw new Error(installUsage)
   const session = at > 0 ? args[at + 1] : undefined
   const rest = at > 0 ? [...args.slice(0, at), ...args.slice(at + 2)] : args
   const [action, ...targets] = rest
-  if (!session || session.startsWith("--") || targets.length !== (action === "install" ? 1 : 2)
-    || targets.some((value) => !value || value.startsWith("--"))) {
+  if (!session || !session.trim() || session.startsWith("--") || targets.length !== (action === "install" ? 1 : 2)
+    || targets.some((value) => !value || !value.trim() || value.startsWith("--"))) {
     throw new Error(installUsage)
   }
   const installer = new AppFileInstaller(send)
