@@ -186,6 +186,9 @@ pub struct DaemonConfig {
     /// Optional Store URL advertised by the linked Cloud (used only when `[store] url` and
     /// `CHARIOX_STORE_URL` are unset and the linked Cloud transport is active).
     pub cloud_store_url: Option<String>,
+    /// The Cloud this kernel's own local page may sign in to (`CHARIOX_CLOUD_API_URL`), as a web
+    /// origin. The page never chooses the address; without it the page cannot sign in.
+    pub cloud_sign_in_origin: Option<String>,
     // Enrollment identity remains visible when a private relay suppresses the Cloud profile.
     persisted_cloud_kernel_id: Option<String>,
     pub(crate) former_cloud_kernel_id: Option<String>,
@@ -333,6 +336,7 @@ impl DaemonConfig {
             managed_slice_relay_owner_public_key: None,
             cloud_relay: None,
             cloud_store_url: None,
+            cloud_sign_in_origin: None,
             persisted_cloud_kernel_id: None,
             former_cloud_kernel_id: None,
             relay_public_key,

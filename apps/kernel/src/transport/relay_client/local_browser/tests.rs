@@ -92,6 +92,13 @@ impl Kernel {
         self.direct.refresh_authority();
     }
 
+    pub(super) fn update_config(&self, change: impl FnOnce(&mut DaemonConfig)) {
+        let mut config = self.projection.snapshot();
+        change(&mut config);
+        self.projection.update(config);
+        self.direct.refresh_authority();
+    }
+
     pub(super) fn configure_self_hosted_relay(&self) {
         let mut config = self.projection.snapshot();
         config.cloud_relay = None;
@@ -1535,7 +1542,7 @@ fn every_retry_of_a_pending_command_is_answered_when_it_finishes() {
 
 // MP-08/MP-11: an ordinary paired CLI identity may outlive its explicit
 // terminal lease. Only authenticated relay renewal extends that short lease.
-async fn terminal_request(
+pub(super) async fn terminal_request(
     kernel: &Kernel,
     terminal: &Browser,
     identity: RelayCallerIdentity,

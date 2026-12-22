@@ -332,6 +332,14 @@ impl CommandRouter {
         }
     }
 
+    /// Whether a page this kernel serves itself has a connection open with this key.
+    pub(super) fn local_ui_terminal_is_open(&self, thumbprint: &str) -> bool {
+        self.local_ui_terminals
+            .lock()
+            .expect("local ui terminals poisoned")
+            .contains_key(thumbprint)
+    }
+
     pub(crate) fn admit_self_host_terminal(
         &self,
         public_key: &str,
@@ -345,12 +353,7 @@ impl CommandRouter {
                     crate::runtime::terminal_pairings::public_key_thumbprint(public_key);
                 let expected_id = format!("local-ui:{thumbprint}");
                 let id_matches = client_id.is_none_or(|id| id == expected_id);
-                let admitted_locally = id_matches
-                    && self
-                        .local_ui_terminals
-                        .lock()
-                        .expect("local ui terminals poisoned")
-                        .contains_key(&thumbprint);
+                let admitted_locally = id_matches && self.local_ui_terminal_is_open(&thumbprint);
                 if admitted_locally && crate::runtime::self_host_terminal_grants::required(&config)
                 {
                     Ok(Some(crate::config::PersistedClientPairing {
