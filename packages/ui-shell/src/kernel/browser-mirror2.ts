@@ -135,7 +135,13 @@ function wireBytes(packet: Mirror2WirePacket): number {
   for (const media of [...packet.resources ?? [], ...packet.tiles ?? []]) bytes += media.data_base64.length
   return bytes
 }
-function bytesOf(data: string): Uint8Array { return Uint8Array.from(atob(data), c => c.charCodeAt(0)) }
+const nativeFromBase64 = (Uint8Array as Uint8ArrayConstructor & { fromBase64?: (input: string) => Uint8Array<ArrayBuffer> }).fromBase64
+function bytesOf(data: string): Uint8Array<ArrayBuffer> {
+  if (typeof nativeFromBase64 === 'function') return nativeFromBase64.call(Uint8Array, data)
+  const raw = atob(data), out = new Uint8Array(raw.length)
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i)
+  return out
+}
 async function digest(bytes: Uint8Array): Promise<string> {
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes as Uint8Array<ArrayBuffer>)), b => b.toString(16).padStart(2, '0')).join('')
 }
