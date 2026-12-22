@@ -79,7 +79,7 @@ function renderInteractionStrip(
   box: BoxRenderable | undefined,
   agent: AgentInstance | null | undefined,
 ): void {
-  if (!box) {
+  if (!box || box.isDestroyed || (options.renderer as { isDestroyed?: boolean }).isDestroyed) {
     return
   }
   const interaction = options.activeInteractionForAgent(agent?.id ?? null)

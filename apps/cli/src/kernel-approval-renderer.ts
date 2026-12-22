@@ -19,11 +19,11 @@ export function createKernelApprovalRenderer(renderer: CliRenderer, actions: {
     assign(value: BoxRenderable) { box = value; lastFrame = "" },
     scroll(direction: -1 | 1) { body?.scrollBy(direction * 4) },
     render(view: KernelApprovalView, dimensions: { width: number; height: number }) {
-      if (!box && !banner) return
+      if (renderer.isDestroyed || ((!box || box.isDestroyed) && (!banner || banner.isDestroyed))) return
       const frame = JSON.stringify([view, dimensions, theme.text, theme.primary, theme.backgroundPanel, theme.backgroundElement])
       if (lastFrame === frame) return
       lastFrame = frame
-      if (banner) {
+      if (banner && !banner.isDestroyed) {
         for (const child of [...banner.getChildren()]) {
           banner.remove(String(child.id))
           child.destroyRecursively()
@@ -54,7 +54,7 @@ export function createKernelApprovalRenderer(renderer: CliRenderer, actions: {
         }
         banner.requestRender()
       }
-      if (!box) return
+      if (!box || box.isDestroyed) return
       body = undefined
       for (const child of [...box.getChildren()]) {
         box.remove(String(child.id))

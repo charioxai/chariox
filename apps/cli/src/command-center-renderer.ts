@@ -28,7 +28,7 @@ export function renderCommandCenterOverlay({
   promptHeight,
   overlayFootprint,
 }: RenderCommandCenterOptions): void {
-  if (!box) {
+  if (!box || box.isDestroyed || (renderer as { isDestroyed?: boolean }).isDestroyed) {
     return
   }
   // MP-08/MP-10/MP-11: a transparent closed overlay still intercepts mouse
