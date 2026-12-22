@@ -21,8 +21,11 @@ already have as external agents. This note fixes the shape the kernel, the deskt
 | `created_at_ms` | |
 
 The person's default assistant is the one with the newest `default_since_ms` among the machines a client sees. Making an
-assistant the default stamps it on its own machine and clears the flag of the other assistants there; nothing is written
-to other machines, so no machine depends on another (AGENTS.md rule 8).
+assistant the default stamps it on its own machine and clears the flag of the person's other assistants there; nothing is
+written to other machines, so no machine depends on another (AGENTS.md rule 8). When a machine's account changes, each
+person keeps a default of their own: one whose thread they can prompt. The list names every assistant of the machine and
+marks only the caller's default (falling back to the caller's first visible assistant when their stored default is hidden
+or deleted, without clobbering a hidden default's stored flag).
 
 ## Hosting: one machine, one hidden thread
 
@@ -65,7 +68,8 @@ CLI in its shell, `--kernel` through the gateway):
 ## Default selection
 
 A prompt sent with nothing focused goes to the default assistant. If the person has none, the client asks the machine
-chosen in the composer to make one: `EnsureDefaultAssistant` returns the machine's default or creates it (with the
+chosen in the composer to make one: `EnsureDefaultAssistant` returns the person's default there, else makes their first
+assistant there the default, else creates one (with the
 composer's machine, provider, model and account) and makes it the default, atomically, so two clients never make two.
 The client then submits the prompt to its thread. The person can create more assistants and change the default.
 

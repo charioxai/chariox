@@ -285,6 +285,111 @@ async fn an_assistants_thread_room_is_in_no_rooms_list_and_hosts_nothing_else() 
     );
 }
 
+/// The machine's account changes from one person to the next, as signing out and in does.
+async fn sign_in(app: &Arc<Mutex<DaemonApp>>, person: &str) {
+    let mut app = app.lock().await;
+    app.persist_cloud_relay_profile(None).unwrap();
+    let kernel_id = Some(app.config().daemon_id.clone());
+    app.persist_cloud_relay_profile(Some(crate::config::PersistedCloudRelayProfile {
+        user_id: person.into(),
+        realm_id: "realm".into(),
+        kernel_id,
+        ..Default::default()
+    }))
+    .unwrap();
+}
+
+async fn ensured(router: &CommandRouter) -> (AssistantView, bool) {
+    let (provider, model) = CHOICES;
+    let request = serde_json::json!({
+        "action": "ensure_default", "provider": provider, "model": model,
+    });
+    match assistants(router, request).await {
+        AssistantsResult::Ensured { assistant, created } => (assistant, created),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// The default the caller's client reads from the list, which names every assistant here.
+async fn listed_default(router: &CommandRouter, of: usize) -> Option<String> {
+    let all = listed(router).await;
+    assert_eq!(all.len(), of, "every assistant stays listed");
+    let mut defaults = all.into_iter().filter(|a| a.is_default);
+    let default = defaults.next().map(|a| a.assistant_id);
+    assert!(defaults.next().is_none(), "one default at most");
+    default
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_person_on_the_machine_has_a_default_assistant_they_can_prompt() {
+    crate::test_support::isolated_env_test!();
+    let home = crate::test_support::TestWorktree::new("assistants_two_people");
+    let app = app_on(&home);
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let opens = |assistant: &AssistantView| {
+        owner(
+            &router,
+            serde_json::json!({ "GetSessionState": { "session_id": assistant.thread.session_id } }),
+        )
+    };
+    // Made before the first sign-in, it goes with the first person.
+    let (first, created) = ensured(&router).await;
+    assert!(created);
+    sign_in(&app, "first-person").await;
+    assert_eq!(
+        listed_default(&router, 1).await.as_ref(),
+        Some(&first.assistant_id)
+    );
+
+    sign_in(&app, "second-person").await;
+    assert_eq!(listed_default(&router, 1).await, None);
+    let (second, created) = ensured(&router).await;
+    assert!(created, "the second person gets one of their own");
+    assert_ne!(second.assistant_id, first.assistant_id);
+    assert!(second.is_default);
+    opens(&second).await.expect("and can use its thread");
+    assert_eq!(
+        listed_default(&router, 2).await.as_ref(),
+        Some(&second.assistant_id)
+    );
+    let refused = owner(
+        &router,
+        serde_json::json!({ "Assistants": {
+            "action": "set_default", "assistant_id": first.assistant_id,
+        } }),
+    )
+    .await
+    .unwrap_err();
+    assert!(refused.to_string().contains("one of your own"), "{refused}");
+    let (again, created) = ensured(&router).await;
+    assert!(!created);
+    assert_eq!(again.assistant_id, second.assistant_id);
+
+    sign_in(&app, "first-person").await;
+    let (back, created) = ensured(&router).await;
+    assert!(!created, "the first person's default stayed theirs");
+    assert_eq!(back.assistant_id, first.assistant_id);
+    opens(&back).await.expect("and is still usable");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_whose_default_is_gone_gets_their_first_assistant_back_as_default() {
+    let home = crate::test_support::TestWorktree::new("assistants_default_gone");
+    let router = router_on(&home);
+    let (provider, model) = CHOICES;
+    let (first, _) = ensured(&router).await;
+    let create = serde_json::json!({ "action": "create", "provider": provider, "model": model });
+    let AssistantsResult::Created { assistant: second } = assistants(&router, create).await else {
+        panic!("a second assistant")
+    };
+    let delete = serde_json::json!({ "action": "delete", "assistant_id": first.assistant_id });
+    assistants(&router, delete).await;
+    let (next, created) = ensured(&router).await;
+    assert!(!created);
+    assert!(next.is_default);
+    assert_eq!(next.assistant_id, second.assistant_id);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_the_machines_owner_keeps_assistants() {
     let home = crate::test_support::TestWorktree::new("assistants_owner");
@@ -1104,6 +1209,79 @@ async fn hiding_default_assistant_preserves_default_across_ensure_default_create
     );
 
     // Unhiding restores the original assistant as the sole default.
+    owner(
+        &router,
+        serde_json::json!({
+            "HideAgent": {
+                "session_id": first.thread.session_id,
+                "agent_id": first.thread.agent_id,
+                "hidden": false,
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let after = listed(&router).await;
+    assert_eq!(
+        after
+            .iter()
+            .map(|a| (a.assistant_id.as_str(), a.is_default))
+            .collect::<Vec<_>>(),
+        vec![
+            (first.assistant_id.as_str(), true),
+            (second.assistant_id.as_str(), false),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hiding_default_assistant_routes_to_first_visible_and_unhide_restores_it() {
+    let home = crate::test_support::TestWorktree::new("assistants_hide_default_visible_fallback");
+    let router = router_on(&home);
+    let (provider, model) = CHOICES;
+
+    let (first, _) = ensured(&router).await;
+    let AssistantsResult::Created { assistant: second } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "create", "provider": provider, "model": model, "make_default": false,
+        }),
+    )
+    .await
+    else {
+        panic!("second assistant")
+    };
+    assert!(!second.is_default);
+
+    // Hide the default assistant while a second visible assistant exists.
+    owner(
+        &router,
+        serde_json::json!({
+            "HideAgent": {
+                "session_id": first.thread.session_id,
+                "agent_id": first.thread.agent_id,
+                "hidden": true,
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    // The list marks the first visible assistant as default so the page routes home prompts to it
+    // instead of offering a new assistant.
+    let visible = listed(&router).await;
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].assistant_id, second.assistant_id);
+    assert!(visible[0].is_default);
+    assert_eq!(visible[0].default_since_ms, Some(0));
+
+    // ensure_default also returns the first visible assistant rather than the hidden one.
+    let (ensured_while_hidden, created) = ensured(&router).await;
+    assert!(!created);
+    assert_eq!(ensured_while_hidden.assistant_id, second.assistant_id);
+    assert!(ensured_while_hidden.is_default);
+
+    // Unhiding restores the original stored default.
     owner(
         &router,
         serde_json::json!({

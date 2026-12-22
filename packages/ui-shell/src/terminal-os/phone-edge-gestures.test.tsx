@@ -166,6 +166,97 @@ for (const [source, draft] of [["room", ""], ["room", "Room draft"], ["files", "
   })
 }
 
+test("1586 a second person's home prompt never goes to the first person's Assistant and ensures one of their own", async t => {
+  const firstPersons = {
+    assistant_id: "asst-first",
+    name: "First",
+    is_default: false,
+    default_since_ms: null,
+    machine_name: "k1",
+    provider: "codex",
+    model: "gpt-5",
+    account_profile: null,
+    status: "idle" as const,
+    last_active_ms: null,
+    thread: { session_id: "hidden-first", agent_id: "agent-first" },
+    created_at_ms: 1000,
+  }
+  const shell = await mount(t, {
+    ...kiosk,
+    beforeStart: parts => {
+      codexConfigured(parts)
+      // First person's Assistant is listed by the phone without the default mark for the second person.
+      parts.kernel.assistants = [firstPersons]
+    },
+  })
+  const { doc, kernel } = shell
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+
+  const field = () => doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.equal(field().placeholder, "Ask an assistant…", "never pre-selects another person's Assistant")
+  kernel.startedPromptId = "second-person-turn"
+  const start = kernel.requests.length
+  await act(async () => {
+    field().value = "Hello from second person"
+    field().dispatchEvent(new doc.defaultView!.Event("input", { bubbles: true }))
+  })
+  await shell.click("[data-action=send-prompt]")
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
+
+  const requests = kernel.requests.slice(start)
+  assert.ok(requests.some(request => "Assistants" in request && (request.Assistants as { action?: string }).action === "ensure_default"))
+  const sends = requests.flatMap(request => "SubmitPrompt" in request ? [request.SubmitPrompt as { session_id: string; target_agent_id: string; prompt: string }] : [])
+  assert.equal(sends.length, 1)
+  assert.notEqual(sends[0]!.session_id, firstPersons.thread.session_id, "must never submit to the first person's Assistant")
+  assert.notEqual(sends[0]!.target_agent_id, firstPersons.thread.agent_id)
+  assert.equal(sends[0]!.prompt, "Hello from second person")
+})
+
+test("1586 hiding a person's default Assistant sends their home prompt to their first visible Assistant without offering a new one", async t => {
+  // When the stored default is hidden, the kernel marks the person's first visible Assistant as default (default_since_ms: 0).
+  const firstVisible = {
+    assistant_id: "asst-visible",
+    name: "Second",
+    is_default: true,
+    default_since_ms: 0,
+    machine_name: "k1",
+    provider: "codex",
+    model: "gpt-5",
+    account_profile: null,
+    status: "idle" as const,
+    last_active_ms: null,
+    thread: { session_id: "hidden-visible", agent_id: "agent-visible" },
+    created_at_ms: 1500,
+  }
+  const shell = await mount(t, {
+    ...kiosk,
+    beforeStart: parts => {
+      codexConfigured(parts)
+      parts.kernel.assistants = [firstVisible]
+    },
+  })
+  const { doc, kernel } = shell
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+
+  const field = () => doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.equal(field().placeholder, "Ask Second…", "home prompt targets the first visible Assistant directly")
+  kernel.startedPromptId = "visible-fallback-turn"
+  const start = kernel.requests.length
+  await act(async () => {
+    field().value = "Go to the visible one"
+    field().dispatchEvent(new doc.defaultView!.Event("input", { bubbles: true }))
+  })
+  await shell.click("[data-action=send-prompt]")
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
+
+  const requests = kernel.requests.slice(start)
+  assert.equal(requests.filter(request => "Assistants" in request && (request.Assistants as { action?: string }).action === "ensure_default").length, 0, "does not ask to create a new Assistant")
+  const sends = requests.flatMap(request => "SubmitPrompt" in request ? [request.SubmitPrompt as { session_id: string; target_agent_id: string; prompt: string }] : [])
+  assert.deepEqual(sends.map(s => [s.session_id, s.target_agent_id, s.prompt]), [["hidden-visible", "agent-visible", "Go to the visible one"]])
+})
+
 for (const [area, label] of [["airplane", "Airplane mode"], ["notifications", "Do not disturb"]] as const) {
   test("1090 " + label + " opens a live Settings switch without toggling and follows capability loss", async t => {
     const { doc, kernel } = await mount(t, kiosk)

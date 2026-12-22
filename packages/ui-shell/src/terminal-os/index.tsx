@@ -988,7 +988,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
     }
     // The focused window's tab (as the navigation signature reads it). A window opened without a choice shows the default;
     // it records that choice (assistants-window.tsx) at once.
-    return navTab && featureId(navTab) === "assistants" ? focus(selectedAssistantKey(navTab) ?? (assistantRows.length ? assistantKey(defaultAssistantOf(assistantRows)!) : null)) : null
+    return navTab && featureId(navTab) === "assistants" ? focus(selectedAssistantKey(navTab) ?? (assistantRows.length ? assistantKey(defaultAssistantOf(assistantRows) ?? assistantRows[0]!) : null)) : null
   }, [navTab, assistantRows, floating, phoneAssistant])
   const [pendingLockCard, setPendingLockCard] = useState<{
     readonly kernelId: KernelId

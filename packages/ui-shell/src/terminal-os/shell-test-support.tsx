@@ -721,7 +721,7 @@ export class FakeKernel implements KernelLink {
         return { Assistants: { result: { kind: "created", assistant: created } } }
       }
       case "ensure_default": {
-        const existing = this.assistants.find(item => item.is_default) ?? this.assistants[0]
+        const existing = this.assistants.find(item => item.is_default)
         if (existing) return { Assistants: { result: { kind: "ensured", assistant: existing, created: false } } }
         const created = makeAssistant(command, true)
         this.assistants = [...this.assistants, created]

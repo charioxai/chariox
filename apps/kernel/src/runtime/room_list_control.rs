@@ -232,7 +232,7 @@ async fn projected_room_list_full_snapshot(
         })?;
     // Row 1134: the owner's assistants; their threads' Rooms are hidden, so never in `sessions`.
     let assistants = if runtime_state.is_gateway_owner(caller_user_id) {
-        runtime_state.list_assistants()
+        runtime_state.list_assistants(caller_user_id)
     } else {
         Vec::new()
     };
