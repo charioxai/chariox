@@ -102,9 +102,10 @@ export function RoomViewLayout({ tab, views, content, heading, tiles, phoneServi
       if (handle.getAttribute("aria-valuenow") !== valueNow) handle.setAttribute("aria-valuenow", valueNow)
     }
     const handles = [...element.querySelectorAll<HTMLElement>("[data-room-view-split]")]
-    handles.forEach(update)
+    if (!element.ownerDocument.hidden && !element.closest("[hidden]")) handles.forEach(update)
     const view = element.ownerDocument.defaultView!
     const observer = typeof view.ResizeObserver === "function" ? new view.ResizeObserver(entries => {
+      if (element.ownerDocument.hidden || element.closest("[hidden]")) return
       const anyVisible = entries.some(entry => {
         const box = entry.borderBoxSize?.[0]
         return box ? (box.inlineSize > 0 && box.blockSize > 0) : (entry.contentRect.width > 0 && entry.contentRect.height > 0)

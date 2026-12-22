@@ -30,10 +30,11 @@ export function useRoomNarrow(shell: RefObject<HTMLElement | null>): boolean {
     const read = () => narrowAt(element.getBoundingClientRect().width)
     if (typeof view.ResizeObserver !== "function") { setNarrow(read()); return }
     const resize = new view.ResizeObserver(entries => {
+      // Hidden phone windows ([hidden] / content-visibility: hidden) report width 0; preserve the last visible narrow state
+      // so swiping Home and reopening a Room avoids redundant flushSync double renders and forced layout reads (Row 1394).
+      if (element.ownerDocument.hidden || element.closest("[hidden]")) return
       const inlineSize = entries[0]?.borderBoxSize?.[0]?.inlineSize
       const width = typeof inlineSize === "number" && Number.isFinite(inlineSize) ? inlineSize : element.getBoundingClientRect().width
-      // Hidden phone windows ([hidden] / content-visibility: hidden) report width 0; preserve the last visible narrow state
-      // so swiping Home and reopening a Room avoids redundant flushSync double renders (Row 1394).
       if (width <= 0) return
       const next = narrowAt(width)
       if (next !== current.current) flushSync(() => setNarrow(next))

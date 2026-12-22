@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { connectionGraceMs, refusedByKernel, type KernelId, type OutlineKernel } from "@chariox/terminal-domain"
 import { useKeyedAction } from "./use-action.js"
 
@@ -63,9 +63,17 @@ export function useKernelRestart(kernels: readonly Pick<OutlineKernel, "id" | "c
   })
   useEffect(() => {
     if (waiting.size === 0) return
-    const timer = setInterval(() => setTick(count => count + 1), 250)
-    return () => clearInterval(timer)
-  }, [waiting.size])
+    const now = Date.now()
+    let earliest = Infinity
+    for (const [id, since] of waiting) {
+      if (left.current.has(id)) continue
+      const deadline = since + settleMs
+      if (deadline > now && deadline < earliest) earliest = deadline
+    }
+    if (!Number.isFinite(earliest)) return
+    const timer = setTimeout(() => setTick(count => count + 1), Math.max(1, earliest - now))
+    return () => clearTimeout(timer)
+  }, [waiting, settleMs, tick])
   useEffect(() => {
     for (const [id, since] of waiting) {
       const state = kernels.find(kernel => kernel.id === id)?.connectivity.state
@@ -73,5 +81,6 @@ export function useKernelRestart(kernels: readonly Pick<OutlineKernel, "id" | "c
       else if (state === "connected" && (left.current.has(id) || Date.now() - since >= settleMs)) { left.current.delete(id); mark(id, null) }
     }
   }, [kernels, waiting, tick, settleMs])
-  return { restarting: new Set(waiting.keys()) as ReadonlySet<KernelId>, refused, restart: action.run }
+  const restarting = useMemo<ReadonlySet<KernelId>>(() => new Set(waiting.keys()), [waiting])
+  return { restarting, refused, restart: action.run }
 }

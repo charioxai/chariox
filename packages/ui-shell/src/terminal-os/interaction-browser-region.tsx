@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // /09/10/11 PCD-08: the popup shows a crop of the shared Tab display. The
 // kernel owns the crop; scroll/resize updates never resize that source Tab.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import type { KernelId, RoomBrowserRegion, RoomBrowserBinding } from "@chariox/terminal-domain"
 import type { RoomBrowserClient, RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { RoomBoundBrowserPage } from "../kernel-browser/RoomBoundBrowserPage.js"
@@ -86,7 +86,7 @@ export function shownOrigin(region: RoomBrowserRegion, popup: { readonly url: st
   return region.origin === "null" ? "Local page" : region.origin
 }
 
-export function InteractionBrowserRegion({ region, roomBinding, browser, onOpenFullTab }: { readonly roomBinding?:RoomBrowserBinding; readonly region: RoomBrowserRegion; readonly browser: InteractionBrowser; readonly onOpenFullTab: (tabId: string) => void }) {
+export const InteractionBrowserRegion = memo(function InteractionBrowserRegion({ region, roomBinding, browser, onOpenFullTab }: { readonly roomBinding?:RoomBrowserBinding; readonly region: RoomBrowserRegion; readonly browser: InteractionBrowser; readonly onOpenFullTab: (tabId: string) => void }) {
   const [unscopedClient, setClient] = useState<RoomBrowserClient | null>(null)
   const client=roomBinding?null:unscopedClient
   const roomAvailable=!roomBinding||browser.room?.roomId===roomBinding.session_id&&!!browser.host.openRoom
@@ -132,11 +132,13 @@ export function InteractionBrowserRegion({ region, roomBinding, browser, onOpenF
       }
       setCropMax(available)
     }
-    const observer = new ResizeObserver(resize)
-    if (popup) observer.observe(popup)
-    if (body) observer.observe(body)
-    window.addEventListener("resize", resize); resize()
-    return () => { observer.disconnect(); window.removeEventListener("resize", resize) }
+    const view = element.ownerDocument.defaultView ?? window
+    const ObserverCtor = view?.ResizeObserver ?? (typeof ResizeObserver === "function" ? ResizeObserver : null)
+    const observer = ObserverCtor ? new ObserverCtor(resize) : null
+    if (observer && popup) observer.observe(popup)
+    if (observer && body) observer.observe(body)
+    view.addEventListener("resize", resize); resize()
+    return () => { observer?.disconnect(); view.removeEventListener("resize", resize) }
   }, [])
   const [mode, setMode] = useState<BrowserPaintMode | null>(null)
   const pages = useRef(new Set<{ close(): Promise<void> }>())
@@ -149,11 +151,13 @@ export function InteractionBrowserRegion({ region, roomBinding, browser, onOpenF
   useEffect(() => {
     const element = host.current!
     const apply = (next: number) => { if (next > 0) setWidth(next) }
-    if (typeof ResizeObserver !== "function") {
-      apply(element.clientWidth)
+    const ObserverCtor = element.ownerDocument.defaultView?.ResizeObserver ?? (typeof ResizeObserver === "function" ? ResizeObserver : null)
+    if (!ObserverCtor) {
+      if (!element.ownerDocument.hidden && !element.closest("[hidden]")) apply(element.clientWidth)
       return
     }
-    const observer = new ResizeObserver(entries => {
+    const observer = new ObserverCtor(entries => {
+      if (element.ownerDocument.hidden || element.closest("[hidden]")) return
       const entry = entries[entries.length - 1]
       const box = entry?.contentBoxSize?.[0]
       const next = box ? box.inlineSize : entry?.contentRect ? entry.contentRect.width : element.clientWidth
@@ -335,4 +339,4 @@ export function InteractionBrowserRegion({ region, roomBinding, browser, onOpenF
       </div> : null}
     </div>
   </div>
-}
+})

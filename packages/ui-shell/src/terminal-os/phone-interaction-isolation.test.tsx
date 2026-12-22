@@ -14397,3 +14397,70 @@ test("1394 Wave 153: CallerHeading skips hidden and identical-width reflows, Fil
     window.ResizeObserver = prevRO
   }
 })
+
+test("1394 Wave 154: InteractionBrowserRegion/RoomBoundBrowser/MermaidFigure memoize, hidden layout observers skip work, and useKernelRestart avoids 4Hz polling and preserves restarting Set identity", async () => {
+  const { readFileSync } = await import("node:fs")
+  const { InteractionBrowserRegion } = await import("./interaction-browser-region.js")
+  const { RoomBoundBrowser } = await import("./room-bound-browser.js")
+  const { MermaidFigure } = await import("./mermaid-figure.js")
+  const { useKernelRestart } = await import("./data/use-kernel-restart.js")
+  const { useRoomNarrow } = await import("./use-room-narrow.js")
+
+  assert.equal((InteractionBrowserRegion as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "InteractionBrowserRegion must be memoized")
+  assert.equal((RoomBoundBrowser as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "RoomBoundBrowser must be memoized")
+  assert.equal((MermaidFigure as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "MermaidFigure must be memoized")
+
+  const layoutSrc = readFileSync(new URL("../../src/terminal-os/room-view-layout.tsx", import.meta.url), "utf8")
+  assert.match(layoutSrc, /closest\("\[hidden\]"\)/, "room-view-layout must skip hidden separator style/layout reads")
+  const restartSrc = readFileSync(new URL("../../src/terminal-os/data/use-kernel-restart.ts", import.meta.url), "utf8")
+  assert.doesNotMatch(restartSrc, /setInterval/, "useKernelRestart must not poll with setInterval")
+
+  // 1) useRoomNarrow skips getBoundingClientRect while inside [hidden].
+  const prevRO = window.ResizeObserver
+  const callbacks: ResizeObserverCallback[] = []
+  window.ResizeObserver = class {
+    constructor(cb: ResizeObserverCallback) { callbacks.push(cb) }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  } as unknown as typeof ResizeObserver
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  try {
+    let rectReads = 0
+    let shellNode: HTMLDivElement | null = null
+    function NarrowProbe() {
+      const ref = useRef<HTMLDivElement>(null)
+      useRoomNarrow(ref)
+      return <div ref={node => { ref.current = node; shellNode = node }} />
+    }
+    await act(async () => { root.render(<NarrowProbe />) })
+    assert.ok(shellNode)
+    ;(shellNode as HTMLDivElement).getBoundingClientRect = () => {
+      rectReads += 1
+      return { width: 400, height: 800, top: 0, left: 0, bottom: 800, right: 400, x: 0, y: 0, toJSON() {} } as DOMRect
+    }
+    host.hidden = true
+    for (const cb of callbacks) cb([], {} as ResizeObserver)
+    assert.equal(rectReads, 0, "hidden useRoomNarrow must skip getBoundingClientRect fallback")
+
+    // 2) useKernelRestart preserves restarting Set identity across unrelated re-renders.
+    const seenSets: ReadonlySet<unknown>[] = []
+    const kernels = [{ id: "k1", connectivity: { state: "connected" as const } }] as unknown as Parameters<typeof useKernelRestart>[0]
+    function RestartProbe({ tick }: { readonly tick: number }) {
+      const { restarting } = useKernelRestart(kernels, async () => {}, 50)
+      seenSets.push(restarting)
+      return <span data-tick={tick}>{restarting.size}</span>
+    }
+    await act(async () => { root.render(<RestartProbe tick={1} />) })
+    await act(async () => { root.render(<RestartProbe tick={2} />) })
+    assert.equal(seenSets.length, 2)
+    assert.equal(seenSets[0], seenSets[1], "useKernelRestart must keep restarting Set referentially stable across idle renders")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+    window.ResizeObserver = prevRO
+  }
+})
