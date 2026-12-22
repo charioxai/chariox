@@ -14,6 +14,13 @@ const DEFAULT_SAMPLE_RATE_HZ = 48_000
 const DEFAULT_CHANNELS = 2
 const DEFAULT_FRAME_DURATION_US = 20_000
 
+const unlockCallbacks = new Set<() => void>()
+
+/** Synchronously resume any suspended remote-browser AudioContext inside a trusted gesture from a mirrored iframe. */
+export function unlockRemoteBrowserAudio(): void {
+  for (const resume of [...unlockCallbacks]) resume()
+}
+
 export type BrowserAudioFeedEvent =
   | { readonly kind: "local_audio"; readonly tab_id: string; readonly generation: number }
   | {
@@ -181,6 +188,7 @@ export function createWebCodecsOpusAudioPlayer(): RemoteBrowserAudioPlayer {
   const nextStartRef = { value: -1 }
 
   const detachUnlock = () => {
+    unlockCallbacks.delete(tryResume)
     if (!unlockAttached || typeof window === "undefined") return
     unlockAttached = false
     window.removeEventListener("pointerdown", tryResume, true)
@@ -188,7 +196,9 @@ export function createWebCodecsOpusAudioPlayer(): RemoteBrowserAudioPlayer {
   }
 
   const attachUnlock = () => {
-    if (closed || unlockAttached || typeof window === "undefined") return
+    if (closed) return
+    unlockCallbacks.add(tryResume)
+    if (unlockAttached || typeof window === "undefined") return
     unlockAttached = true
     window.addEventListener("pointerdown", tryResume, { capture: true, passive: true })
     window.addEventListener("keydown", tryResume, { capture: true, passive: true })
@@ -224,7 +234,11 @@ export function createWebCodecsOpusAudioPlayer(): RemoteBrowserAudioPlayer {
       try {
         ctx = new AudioCtx({ sampleRate: sampleRateHz })
       } catch {
-        return null
+        try {
+          ctx = new AudioCtx()
+        } catch {
+          return null
+        }
       }
     }
     if (ctx.state !== "running") resumeContext(ctx)
@@ -362,7 +376,8 @@ function desiredTargetOf(controller: RemoteBrowserAudioControllerLike): DesiredT
   const generation = view.generation
   if (!tabId || !Number.isSafeInteger(generation) || generation < 1) return null
   const latestTab = controller.tabs.find(tab => tab.tab_id === tabId)
-  if (view.tab.muted || latestTab?.muted) return null
+  const muted = typeof latestTab?.muted === "boolean" ? latestTab.muted : Boolean(view.tab.muted)
+  if (muted) return null
   // Only subscribe remote tab audio when Chromium reports the tab is audible (when boolean `audible`
   // is reported); silent tabs must not keep tabCapture / offscreen audio capture spinning in Chromium.
   const audible = typeof latestTab?.audible === "boolean"
