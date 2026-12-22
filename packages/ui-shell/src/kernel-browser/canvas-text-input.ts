@@ -3,6 +3,7 @@
 import { excludeCaptureNode } from "../screenshot/capture-exclusions.js"
 import { browserKeyboardModifiersMinimumProtocol } from "@chariox/kernel-transport/multidomain-protocol"
 import { browserKeyInput } from "./input.js"
+import { mirrorPageShortcut } from "./page-shortcuts.js"
 import { isPaneKey, leavePageByPaneKey, pageKeyExit } from "./page-key-exit.js"
 import { isPhoneKeyboardActive, notifyBrowserKeyboardTap, registerBrowserKeyboardTarget, subscribePhoneKeyboardActive, type BrowserKeyboardTarget } from "./phone-keyboard-sink.js"
 import type { KernelBrowserInput } from "../kernel/kernel-types-kernel-browser.js"
@@ -46,7 +47,7 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
   const focus = () => { sink.value = ""; sink.focus({preventScroll:true}) }
   const leavesPage = pageKeyExit()
   const keydown = (event: KeyboardEvent) => {
-    if (!admitted(event)) return
+    if (!admitted(event) || event.defaultPrevented) return
     if (isPaneKey(event)) { event.preventDefault(); leavePageByPaneKey(canvas); return }
     if (leavesPage(event)) return
     const chord = event.ctrlKey || event.metaKey || event.altKey
@@ -60,6 +61,11 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
     if (event.isComposing || composing || event.key === "Process" || event.keyCode === 229) return
     const platform = canvas.ownerDocument.defaultView?.navigator.platform ?? globalThis.window?.navigator.platform ?? ""
     if (isAltCharacterInput(event, platform)) return
+    // On macOS, Cmd page shortcuts (Cmd+B/I/U/Z/K/...) target Linux Chromium as Ctrl chords.
+    if (MAC_PLATFORM.test(platform) && event.metaKey && !event.ctrlKey && !event.altKey) {
+      const macChord = mirrorPageShortcut(event, platform)
+      if (macChord) { event.preventDefault(); send(macChord); return }
+    }
     const modifiers = (event.altKey?1:0) | (event.ctrlKey?2:0) | (event.metaKey?4:0) | (event.shiftKey?8:0)
     // Route Space through the key path so non-editable pages scroll on Space/Shift+Space while editable fields still insert a space.
     const key = event.key === " " ? "Space" : event.key

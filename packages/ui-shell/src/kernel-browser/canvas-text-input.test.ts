@@ -143,3 +143,27 @@ test("bindBrowserCanvasInput ignores IME Process/keyCode 229 Enter keydowns so c
     unbind()
   }
 })
+
+test("bindBrowserCanvasInput maps macOS Cmd page shortcuts to Linux Ctrl chords and respects defaultPrevented", () => {
+  const { sink, sent, unbind } = setup("MacIntel")
+  try {
+    const bold = sink.dispatch("keydown", { key: "b", code: "KeyB", metaKey: true })
+    assert.equal(bold.defaultPrevented, true)
+    const italic = sink.dispatch("keydown", { key: "i", code: "KeyI", metaKey: true })
+    assert.equal(italic.defaultPrevented, true)
+    const underline = sink.dispatch("keydown", { key: "u", code: "KeyU", metaKey: true })
+    assert.equal(underline.defaultPrevented, true)
+    assert.deepEqual(sent, [
+      { kind: "key", key: "b", modifiers: 2 },
+      { kind: "key", key: "i", modifiers: 2 },
+      { kind: "key", key: "u", modifiers: 2 },
+    ])
+
+    // Already-handled Chariox/browser shortcut (defaultPrevented) is not re-sent.
+    const prevented = sink.dispatch("keydown", { key: "b", code: "KeyB", metaKey: true, defaultPrevented: true })
+    assert.equal(prevented.defaultPrevented, true)
+    assert.equal(sent.length, 3)
+  } finally {
+    unbind()
+  }
+})

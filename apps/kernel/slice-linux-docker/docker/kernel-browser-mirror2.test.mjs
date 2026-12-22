@@ -1098,12 +1098,22 @@ test('MP-08/MP-11 mirrored Ctrl+Z / Ctrl+Shift+Z resolve to modifier chords unde
   const mirror = new Mirror2({ host: { generation: 1, protection: policy, browser: { connection } }, assertWebTab() {}, require: () => stream });
   mirror.world = async () => world;
   for (const [key, expected] of [
+    ['Ctrl+B', { kind: 'key', key: 'b', modifiers: 2 }],
+    ['Ctrl+I', { kind: 'key', key: 'i', modifiers: 2 }],
+    ['Ctrl+U', { kind: 'key', key: 'u', modifiers: 2 }],
+    ['Ctrl+Shift+X', { kind: 'key', key: 'x', modifiers: 10 }],
+    ['Ctrl+/', { kind: 'key', key: '/', modifiers: 2 }],
     ['Ctrl+Z', { kind: 'key', key: 'z', modifiers: 2 }],
     ['Ctrl+Shift+Z', { kind: 'key', key: 'z', modifiers: 10 }],
     ['Ctrl+K', { kind: 'key', key: 'k', modifiers: 2 }],
     ['Ctrl+Enter', { kind: 'key', key: 'Enter', modifiers: 2 }],
     ['Ctrl+W', { kind: 'key', key: 'Ctrl+W' }],
     ['Ctrl+L', { kind: 'key', key: 'Ctrl+L' }],
+    ['Ctrl+R', { kind: 'key', key: 'Ctrl+R' }],
+    ['Ctrl+F', { kind: 'key', key: 'Ctrl+F' }],
+    ['Ctrl+P', { kind: 'key', key: 'Ctrl+P' }],
+    ['Ctrl+Shift+S', { kind: 'key', key: 'Ctrl+Shift+S' }],
+    ['Ctrl+Shift+I', { kind: 'key', key: 'Ctrl+Shift+I' }],
     ['Tab', { kind: 'key', key: 'Tab' }],
     ['constructor', { kind: 'key', key: 'constructor' }],
   ]) {

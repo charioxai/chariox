@@ -24,10 +24,14 @@ import { discoverClosedHosts } from './kernel-browser-mirror2-closed.mjs';
 // Protocol 530: mirrored undo/redo as named mirror keys (the renderer never sends raw modifiers here).
 const LAYOUT_MOVED = /mirror layout changed during observation/;
 const MIRROR_CHORDS = new Map([
-  ['Ctrl+Z', { key: 'z', modifiers: 2 }],
-  ['Ctrl+Shift+Z', { key: 'z', modifiers: 10 }],
-  ['Ctrl+K', { key: 'k', modifiers: 2 }],
+  // Unshifted Linux Chromium page shortcuts (Control=2).
+  ...['B', 'D', 'E', 'I', 'K', 'M', 'S', 'U', 'Z'].map(letter => [`Ctrl+${letter}`, { key: letter.toLowerCase(), modifiers: 2 }]),
   ['Ctrl+Enter', { key: 'Enter', modifiers: 2 }],
+  ...['/', '\\', '[', ']', '.', ',', '`', "'", ';'].map(punct => [`Ctrl+${punct}`, { key: punct, modifiers: 2 }]),
+  // Shifted Linux Chromium page shortcuts (Control=2 | Shift=8 = 10).
+  ...['E', 'K', 'L', 'U', 'X', 'Z'].map(letter => [`Ctrl+Shift+${letter}`, { key: letter.toLowerCase(), modifiers: 10 }]),
+  ['Ctrl+Shift+Enter', { key: 'Enter', modifiers: 10 }],
+  ...['7', '8', '9', ',', '.'].map(token => [`Ctrl+Shift+${token}`, { key: token, modifiers: 10 }]),
 ]);
 import { Mirror2Regions, packetAffectsRegionLayout } from './kernel-browser-mirror2-regions.mjs';
 import { FontSubsets } from './kernel-browser-font-subset.mjs';

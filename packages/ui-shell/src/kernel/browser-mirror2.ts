@@ -15,6 +15,7 @@ import { Mirror2RegionSlots } from './browser-mirror2-region-slots.js'
 import { mirror2AnimationClock, syncMirror2Animations } from './browser-mirror2-animations.js'
 import { newestCursor } from '../kernel-browser/page-cursor.js'
 import { browserHistoryEvent, historyShortcut } from '../kernel-browser/history-shortcut.js'
+import { mirrorChordKey, mirrorPageShortcut } from '../kernel-browser/page-shortcuts.js'
 import { browserTabShortcut, browserTabShortcutEvent } from '../kernel-browser/tab-strip-keys.js'
 import { supportsPointerCursor } from '../kernel-browser/mirror-policy.js'
 import { focusBeyond, isPaneKey, leavePageByPaneKey, pageKeyExit } from '../kernel-browser/page-key-exit.js'
@@ -2539,7 +2540,7 @@ export class BrowserMirror2Renderer {
       }
       // Keys while composing belong to the viewer's IME (candidates, confirmation); its range is
       // not the kernel's either. The committed text travels on compositionend.
-      if (isComposing || keyCode === 229) return
+      if (event.defaultPrevented || isComposing || keyCode === 229) return
       this.clearSelectAllContextMenuSuppression()
       if (isPaneKey(event as KeyboardEvent)) { event.preventDefault(); leavePageByPaneKey(this.frame); return }
       if (this.leavesPage(event as KeyboardEvent)) { event.preventDefault(); focusBeyond(this.frame, shiftKey); return }
@@ -2558,13 +2559,8 @@ export class BrowserMirror2Renderer {
       }
       this.syncRange()
       if (ctrlKey || metaKey || altKey) {
-        const chord: Chord | undefined = altKey ? undefined
-          : /^z$/i.test(key) ? HISTORY[shiftKey ? 'historyRedo' : 'historyUndo']
-          : ctrlKey && !shiftKey && /^y$/i.test(key) ? HISTORY.historyRedo
-          : !shiftKey && /^k$/i.test(key) ? { kind: 'key', key: 'k', modifiers: 2 }
-          : !shiftKey && key === 'Enter' ? { kind: 'key', key: 'Enter', modifiers: 2 }
-          : undefined
-        if (chord) { event.preventDefault(); this.rangeHold = null; if (chord === HISTORY.historyUndo || chord === HISTORY.historyRedo) this.supersedeLocalEcho(); this.enqueue(chord); return }
+        const chord = mirrorPageShortcut(event as KeyboardEvent)
+        if (chord) { event.preventDefault(); this.syncSelection(doc); this.rangeHold = null; this.supersedeLocalEcho(); this.enqueue(chord); return }
         if ((ctrlKey || metaKey) && !altKey && !shiftKey && /^a$/i.test(key)) this.markSelectAllContextMenuSuppression()
         if (isTextRangeField(active) && isInputRangeChord(event as KeyboardEvent)) this.markRangeSync(active)
         return
@@ -4078,8 +4074,7 @@ const INCOMPLETE_SNAPSHOT_IDLE_AFTER_MS = 15_000
 function mirrorTransportAction(action:Mirror2Input):Mirror2Action|null {
   if (action.kind === 'drag') return null
   if (!('modifiers' in action)) return action
-  const key = action.key === 'k' ? 'Ctrl+K' : action.key === 'Enter' ? 'Ctrl+Enter' : action.modifiers & 8 ? 'Ctrl+Shift+Z' : 'Ctrl+Z'
-  return { kind: 'key', key }
+  return { kind: 'key', key: mirrorChordKey(action) }
 }
 type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'holdPendingTyping' | 'pin' | 'resolve' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'rootScrollIncluded' | 'onPositionDue' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'seenDocument' | 'shownDocument' | 'releaseTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'pasteText' | 'deleteSelection' | 'selectAll'>>
 // A failure streak that outlives this with no packet is terminal (the runtime then

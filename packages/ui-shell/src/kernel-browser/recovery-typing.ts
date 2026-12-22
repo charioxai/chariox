@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { browserKeyInput } from "./input.js"
+import { mirrorChordKey, mirrorPageShortcut } from "./page-shortcuts.js"
 import { registerBrowserKeyboardTarget, subscribePhoneKeyboardActive } from "./phone-keyboard-sink.js"
 import { locateNode } from "../kernel/mirror-locator.js"
 import type { FocusAction, NodeLocator, Pin, TypingAction } from "../kernel/mirror-typing-hold.js"
@@ -107,8 +108,8 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
     let key=event.key
     // The mirror's key vocabulary uses named editing chords, not display modifier bits.
     if(event.ctrlKey||event.metaKey||event.altKey){
-      if(!event.altKey&&/^[zZ]$/.test(key))key=event.shiftKey?'Ctrl+Shift+Z':'Ctrl+Z'
-      else if(event.ctrlKey&&!event.metaKey&&!event.altKey&&!event.shiftKey&&/^[yY]$/.test(key))key='Ctrl+Shift+Z'
+      const chord = mirrorPageShortcut(event)
+      if (chord) key = mirrorChordKey(chord)
       else if(event.ctrlKey&&!event.metaKey&&!event.altKey&&(key==='Backspace'||key==='Delete'))key='Ctrl+'+key
       else return
     }else if(event.shiftKey&&shiftedRecoveryKeys.has(key))key='Shift+'+key
