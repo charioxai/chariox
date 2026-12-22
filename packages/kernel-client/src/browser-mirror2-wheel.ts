@@ -16,7 +16,18 @@ const notch = (delta: number): boolean => delta !== 0 && (delta % 120 === 0 || M
 type Axis = 'x' | 'y'
 type Glide = { el: Element; x: number; y: number; rx: number; ry: number; tau: number; last: number }
 
-const root = (el: Element): boolean => el === el.ownerDocument.scrollingElement || el === el.ownerDocument.documentElement || el === el.ownerDocument.body
+const bodyPropagates = (doc: Document): boolean => {
+  const html = doc.documentElement ? doc.defaultView?.getComputedStyle(doc.documentElement) : null
+  return !html || html.overflowX === 'visible' && html.overflowY === 'visible'
+}
+// CSS Overflow §3.1: <body> overflow propagates to the viewport only when <html> is
+// visible on both axes (or when <body> is document.scrollingElement in quirks mode).
+// Otherwise (e.g. html { overflow: hidden|clip } body { overflow-y: auto }), <body> is
+// an independent element scroll container scrolled via body.scrollTo, not window.
+const root = (el: Element): boolean => {
+  const doc = el.ownerDocument
+  return el === doc.scrollingElement || el === doc.documentElement || el === doc.body && bodyPropagates(doc)
+}
 const view = (el: Element): Window => el.ownerDocument.defaultView!
 const position = (el: Element): [number, number] => root(el) ? [view(el).scrollX, view(el).scrollY] : [el.scrollLeft, el.scrollTop]
 const limit = (el: Element): [number, number] => { const s = root(el) ? el.ownerDocument.scrollingElement ?? el : el; return [s.scrollWidth - s.clientWidth, s.scrollHeight - s.clientHeight] }
@@ -111,7 +122,8 @@ export class Mirror2Wheel {
     if (!top) return null
     const html = view(top).getComputedStyle(doc.documentElement), body = doc.body ? view(top).getComputedStyle(doc.body) : null
     if (html.direction === 'rtl' || html.writingMode !== 'horizontal-tb') { this.cancel(top); return null }
-    const overflow = (axis: 'overflowX' | 'overflowY'): string => html[axis] !== 'visible' || !body ? html[axis] : body[axis]
+    const propagates = !!body && html.overflowX === 'visible' && html.overflowY === 'visible'
+    const overflow = (axis: 'overflowX' | 'overflowY'): string => propagates ? body![axis] : html[axis]
     if (html.scrollSnapType !== 'none' || ['hidden', 'clip'].includes(overflow('overflowX')) && dx || ['hidden', 'clip'].includes(overflow('overflowY')) && dy) return null
     return can(top, 'x', dx) || can(top, 'y', dy) ? top : null
   }
