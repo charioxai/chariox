@@ -10,7 +10,7 @@ use crate::{
 };
 use chariox_app_runtime::app_outbox::{
     AppOutbox, EventCatalog, Maintenance, OutboxError, Receipt, ReceiptState, VerifiedAutomation,
-    MAX_ATTEMPTS,
+    MAX_ATTEMPTS, MAX_OCCURRENCE_AGE_MS,
 };
 use rusqlite::{params, Connection, TransactionBehavior};
 use std::sync::{mpsc, Arc};
@@ -107,23 +107,31 @@ impl DurableKernelStateStore {
     }
     /// Kernel-only discovery; page carries no effect authority. Includes inactive
     /// installations so uninstall/revocation cannot disable expiry or reclamation.
+    /// Each sweep is a write, so an installation without a receipt that a sweep could
+    /// change is left out: an idle kernel then writes nothing.
     pub(crate) fn app_event_installations_page(
         &self,
         after: Option<(&str, &str)>,
         limit: usize,
+        now: u64,
     ) -> Result<Vec<(String, String)>> {
         if !(1..=16).contains(&limit) {
             return Err(OutboxError::Limit.into());
         }
         let connection = self.lock_connection("app.events.installations")?;
-        let mut statement = connection.prepare(
-            "SELECT owner_id,installation_id FROM app_installations
-          WHERE (owner_id,installation_id)>(?1,?2) ORDER BY owner_id,installation_id LIMIT ?3",
+        let mut statement = connection.prepare_cached(
+            "SELECT owner_id,installation_id FROM app_installations i
+          WHERE (owner_id,installation_id)>(?1,?2) AND EXISTS(SELECT 1 FROM app_outbox o
+            WHERE o.owner_id=i.owner_id AND o.installation_id=i.installation_id
+            AND (o.state IN ('accepted','retryable','queued') OR o.occurred_at_ms<?4))
+          ORDER BY owner_id,installation_id LIMIT ?3",
         )?;
         let (owner, installation) = after.unwrap_or(("", ""));
-        let rows = statement.query_map(params![owner, installation, limit as i64], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })?;
+        let prunable = i64::try_from(now.saturating_sub(MAX_OCCURRENCE_AGE_MS)).unwrap_or(i64::MAX);
+        let rows = statement.query_map(
+            params![owner, installation, limit as i64, prunable],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
     /// Whether the installation still has receipts to deliver. Delivery needs

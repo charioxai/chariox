@@ -85,6 +85,18 @@ fn kernel_registered(kind: crate::local::NotificationSourceKind) -> bool {
     )
 }
 
+fn active_subscriptions(
+    db: &Connection,
+    owner: &str,
+) -> Result<Vec<WorkflowNotificationSubscription>, DaemonError> {
+    db.prepare_cached("SELECT notification_json FROM app_automations WHERE owner_id=?1 AND source_kind='workflow_completion' AND status='active' ORDER BY automation_id LIMIT 1024")
+        .map_err(sql)?
+        .query_map([owner], |r| r.get::<_, String>(0))
+        .map_err(sql)?
+        .map(|r| decode(&r.map_err(sql)?))
+        .collect()
+}
+
 /// The one source-limit rule, applied where a kernel lists its sources and where another kernel
 /// accepts the list: every source the kernel registers itself stays, and the first
 /// `MAX_USER_SOURCES` others. True when any other source had to be dropped.
@@ -570,12 +582,7 @@ impl DurableKernelStateStore {
             .map(|r| decode(&r.map_err(sql)?))
             .collect::<Result<Vec<WorkflowNotificationSource>, _>>()?;
         cap_user_sources(&mut sources, |s| s.kind);
-        let mut query = db.prepare("SELECT notification_json FROM app_automations WHERE owner_id=?1 AND source_kind='workflow_completion' AND status='active' ORDER BY automation_id LIMIT 1024").map_err(sql)?;
-        let subscriptions = query
-            .query_map([owner], |r| r.get::<_, String>(0))
-            .map_err(sql)?
-            .map(|r| decode(&r.map_err(sql)?))
-            .collect::<Result<Vec<_>, _>>()?;
+        let subscriptions = active_subscriptions(&db, owner)?;
         let mut query = db.prepare("SELECT DISTINCT o.source_id,o.occurrence_id,o.diagnostic FROM workflow_notification_occurrences o LEFT JOIN workflow_notification_exit_sources s ON s.source_id=o.source_id LEFT JOIN app_automations a ON a.installation_id=o.source_id AND a.source_kind='workflow_completion' WHERE (s.owner_id=?1 OR a.owner_id=?1) AND o.diagnostic IS NOT NULL ORDER BY o.rowid DESC LIMIT 64").map_err(sql)?;
         let diagnostics = query
             .query_map([owner], |r| {
@@ -589,6 +596,16 @@ impl DurableKernelStateStore {
             .collect::<Result<Vec<_>, _>>()
             .map_err(sql)?;
         Ok((sources, subscriptions, diagnostics))
+    }
+    /// The subscriptions of `notification_inventory` alone, for the maintenance pass, which asks every few seconds.
+    pub(crate) fn notification_subscriptions(
+        &self,
+        owner: &str,
+    ) -> Result<Vec<WorkflowNotificationSubscription>, DaemonError> {
+        active_subscriptions(
+            &*self.lock_connection("workflow.notifications.subscriptions")?,
+            owner,
+        )
     }
     /// What the kernel's presence source last told (`RecordKernelPresence`); none before it
     /// told anything.
@@ -630,7 +647,7 @@ impl DurableKernelStateStore {
         let rows = {
             let db = self.lock_connection("workflow.notifications.pending")?;
             let state = if accepted { "accepted" } else { "retryable" };
-            let mut q = db.prepare("SELECT s.notification_json,d.payload_json FROM app_outbox d JOIN app_automations s ON s.owner_id=d.owner_id AND s.installation_id=d.installation_id AND s.automation_id=d.automation_id WHERE d.source_kind='workflow_completion' AND d.state=?1 AND d.expires_at_ms>?2 AND d.next_attempt_at_ms<=?2 AND s.status='active' AND NOT EXISTS (SELECT 1 FROM notification_subscription_settings p WHERE p.subscription_id=d.automation_id AND p.parked_reason IS NOT NULL) ORDER BY d.next_attempt_at_ms,d.sequence LIMIT ?3").map_err(sql)?;
+            let mut q = db.prepare_cached("SELECT s.notification_json,d.payload_json FROM app_outbox d JOIN app_automations s ON s.owner_id=d.owner_id AND s.installation_id=d.installation_id AND s.automation_id=d.automation_id WHERE d.source_kind='workflow_completion' AND d.state=?1 AND d.expires_at_ms>?2 AND d.next_attempt_at_ms<=?2 AND s.status='active' AND NOT EXISTS (SELECT 1 FROM notification_subscription_settings p WHERE p.subscription_id=d.automation_id AND p.parked_reason IS NOT NULL) ORDER BY d.next_attempt_at_ms,d.sequence LIMIT ?3").map_err(sql)?;
             let rows = q
                 .query_map(params![state, now as i64, limit as i64], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
