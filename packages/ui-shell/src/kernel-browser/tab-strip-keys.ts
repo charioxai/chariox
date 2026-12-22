@@ -7,8 +7,19 @@ export type BrowserTabShortcut = "new" | "close" | "next" | "prev"
 /** Dispatched by the mirrored page surface when a browser tab shortcut is pressed inside the page iframe. */
 export const browserTabShortcutEvent = "kernel-browser-tab-shortcut"
 
+type TabShortcutEvent = Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey"> & {
+  isComposing?: boolean
+  keyCode?: number
+  nativeEvent?: { isComposing?: boolean; keyCode?: number }
+}
+
+function isImeComposing(event: { key?: string; isComposing?: boolean; keyCode?: number; nativeEvent?: { isComposing?: boolean; keyCode?: number } }): boolean {
+  return Boolean(event.isComposing || event.nativeEvent?.isComposing || event.key === "Process" || event.keyCode === 229 || event.nativeEvent?.keyCode === 229)
+}
+
 /** Chrome-style browser tab shortcuts: Ctrl/Cmd+T (new tab), Ctrl/Cmd+W (close tab), Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+PageDown / Ctrl+PageUp, and macOS Cmd+Option+Arrow / Cmd+Shift+]/[ (switch tabs). */
-export function browserTabShortcut(event: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey">): BrowserTabShortcut | null {
+export function browserTabShortcut(event: TabShortcutEvent): BrowserTabShortcut | null {
+  if (isImeComposing(event)) return null
   const mac = /Mac|iPhone|iPad/.test(globalThis.window?.navigator.platform ?? "")
   if (mac && event.metaKey && event.altKey && !event.ctrlKey && !event.shiftKey) {
     if (event.key === "ArrowRight") return "next"
@@ -36,6 +47,7 @@ export function browserTabShortcut(event: Pick<KeyboardEvent, "key" | "ctrlKey" 
 
 /** WAI-ARIA tabs with a roving tabindex: the arrows, Home and End move focus between the tabs; Delete closes the focused one. */
 export function tabStripKey(event: KeyboardEvent<HTMLElement>, close: (tabId: string) => void): void {
+  if (isImeComposing(event) || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
   const tabs = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]:not(:disabled)')]
   const at = tabs.indexOf(event.target as HTMLButtonElement)
   if (at < 0) return
