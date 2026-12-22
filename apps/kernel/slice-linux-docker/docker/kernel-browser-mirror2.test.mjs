@@ -5075,3 +5075,103 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     clearInterval(service.expiry);
   }
 });
+
+test('observer opaqueBoxes, regionBoxes, and measureRegion iterate only tracked opaque ids instead of scanning all mirrored nodes', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} takeRecords() { return []; } }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  let nonOpaqueConnectedReads = 0;
+  const mkRect = (x, y, w, h) => ({ x, y, width: w, height: h, left: x, top: y, right: x + w, bottom: y + h });
+  const mkEl = (tag, attrs = {}, rect = mkRect(0, 0, 1280, 800), track = false) => {
+    const map = new Map(Object.entries(attrs));
+    let connected = true;
+    const el = {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, parentElement: null, childNodes: [],
+      get isConnected() { if (track) nonOpaqueConnectedReads++; return connected; },
+      set isConnected(v) { connected = v; },
+      baseURI: 'https://example.test/',
+      get attributes() { return [...map.entries()].map(([name, value]) => ({ name, value })); },
+      getAttribute: name => (map.has(name) ? map.get(name) : null),
+      hasAttribute: name => map.has(name),
+      matches: () => false,
+      contains: () => false,
+      compareDocumentPosition: () => 0,
+      getRootNode() { return el.ownerDocument; },
+      addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => rect,
+      clientLeft: 0, clientTop: 0, clientWidth: rect.width, clientHeight: rect.height, offsetWidth: rect.width, offsetHeight: rect.height,
+      scrollLeft: 0, scrollTop: 0,
+    };
+    return el;
+  };
+  const html = mkEl('html'), head = mkEl('head'), body = mkEl('body');
+  html.childNodes.push(head, body); head.parentNode = head.parentElement = html; body.parentNode = body.parentElement = html;
+  const canvas = mkEl('canvas', { id: 'c' }, mkRect(10, 10, 200, 100));
+  const video = mkEl('video', { id: 'v' }, mkRect(240, 10, 200, 100));
+  body.childNodes.push(canvas, video);
+  canvas.parentNode = canvas.parentElement = body;
+  video.parentNode = video.parentElement = body;
+  const all = [html, head, body, canvas, video];
+  for (let i = 0; i < 400; i++) {
+    const span = mkEl('span', {}, mkRect(0, 0, 10, 10), true);
+    span.parentNode = span.parentElement = body;
+    body.childNodes.push(span);
+    all.push(span);
+  }
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => null, getElementsByTagName: () => all,
+    elementsFromPoint: () => [],
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc;
+  for (const n of all) n.ownerDocument = doc;
+  const baseStyle = {
+    display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none',
+    rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible',
+    pointerEvents: 'auto', overflowX: 'visible', overflowY: 'visible',
+    clipPath: 'none', maskImage: 'none', position: 'static', zIndex: 'auto', contain: 'none',
+    backdropFilter: 'none', isolation: 'auto', perspective: 'none', willChange: 'auto',
+    borderLeftWidth: '0px', borderTopWidth: '0px', borderRightWidth: '0px', borderBottomWidth: '0px',
+    borderTopLeftRadius: '0px', borderTopRightRadius: '0px', borderBottomLeftRadius: '0px', borderBottomRightRadius: '0px',
+    backgroundColor: 'rgba(0, 0, 0, 0)', fontFamily: 'sans-serif',
+  };
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    CSSStyleSheet: class { constructor() { this.cssRules = []; } replaceSync(t) { this.cssRules = [{ cssText: t }]; } },
+    CSSLayerStatementRule: class {},
+    ShadowRoot: class {},
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+    getComputedStyle: el => (el === canvas ? { ...baseStyle, pointerEvents: 'none' } : baseStyle),
+    addEventListener() {}, removeEventListener() {}, URL,
+    setTimeout: () => 1, clearTimeout() {},
+  };
+  const ctx = vm.createContext(win);
+  const realWin = vm.runInContext('this.window = this; this.top = this; this.globalThis = this; this', ctx);
+  doc.defaultView = realWin;
+  vm.runInContext(mirror2ObserverExpression('s1'), ctx);
+  const obs = realWin.__charioxMirror2.get('s1');
+  try {
+    const snap = obs.snapshot([]);
+    while (obs.pending()) obs.drain();
+    const cid = snap.nodes.find(n => n.attrs?.id === 'c').id;
+    nonOpaqueConnectedReads = 0;
+    const oboxes = obs.opaqueBoxes();
+    assert.equal(oboxes.length, 2, 'opaqueBoxes must return both opaque tile regions');
+    assert.equal(nonOpaqueConnectedReads, 0, 'opaqueBoxes must not visit non-opaque mirrored nodes');
+    const rboxes = obs.regionBoxes();
+    assert.equal(rboxes.length, 2, 'regionBoxes must return both opaque tile regions');
+    const measured = obs.measureRegion(cid);
+    assert.ok(measured && measured.box, 'measureRegion must still measure opaque canvas');
+    assert.equal(nonOpaqueConnectedReads, 0, 'regionBoxes and measureRegion must not visit non-opaque mirrored nodes');
+  } finally {
+    obs.dispose();
+  }
+});
