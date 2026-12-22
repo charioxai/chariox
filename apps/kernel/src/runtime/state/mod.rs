@@ -182,6 +182,7 @@ pub(crate) use passkey_prompts::INTERACTION_CLOSED;
 #[cfg(test)]
 pub(crate) use passkey_prompts::PASSKEY_ALREADY_ANSWERED;
 mod address_book;
+mod contact_sync;
 mod legacy_room_owner;
 mod metadata_utility_scratch;
 mod native_catalog_refresh;
@@ -553,6 +554,7 @@ struct KernelRuntimeOwnedState {
     owner_view: Arc<owner_view::OwnerView>,
     person_inbox_changes: Arc<RuntimeChangeSignal>,
     address_book: Arc<address_book::AddressBookLive>,
+    contact_sync: Arc<contact_sync::ContactSyncLive>,
     person_contacts: Arc<person_contacts::PersonContactsLive>,
     person_doc: Arc<person_doc::PersonDocLive>,
     workflow_design_events: WorkflowDesignEventStore,
@@ -1656,6 +1658,7 @@ impl KernelRuntimeState {
                 owner_view: Arc::new(owner_view::OwnerView::default()),
                 person_inbox_changes,
                 address_book: Arc::default(),
+                contact_sync: Arc::default(),
                 person_contacts: Arc::default(),
                 person_doc: Arc::new(person_doc::PersonDocLive::new(
                     crate::person_assets::PersonAssetStore::new(config.person_asset_root()),

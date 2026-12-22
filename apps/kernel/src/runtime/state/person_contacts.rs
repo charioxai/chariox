@@ -126,15 +126,16 @@ impl KernelRuntimeState {
         make: impl FnOnce(&ShownContacts) -> Result<Vec<ContactChange>, DaemonError>,
     ) -> Result<Arc<ShownContacts>, DaemonError> {
         self.change_held_contacts(|held| make(&held.shown))
+            .map(|(shown, _)| shown)
     }
 
-    /// As `change_person_contacts`, from the contacts' records.
+    /// As `change_person_contacts`, from the contacts' records. Answers how many of them changed.
     pub(super) fn change_contact_records(
         &self,
         make: impl FnOnce(&BTreeMap<String, ContactRecord>) -> Result<Vec<ContactChange>, DaemonError>,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<u64, DaemonError> {
         self.change_held_contacts(|held| make(&held.records))
-            .map(|_| ())
+            .map(|(_, changed)| changed)
     }
 
     pub(super) fn with_contact_records<T>(
@@ -147,15 +148,15 @@ impl KernelRuntimeState {
     fn change_held_contacts(
         &self,
         make: impl FnOnce(&Held) -> Result<Vec<ContactChange>, DaemonError>,
-    ) -> Result<Arc<ShownContacts>, DaemonError> {
+    ) -> Result<(Arc<ShownContacts>, u64), DaemonError> {
         let (shown, changed) = self.with_person_contacts(|held| {
             let changes = make(held)?;
             let changed = self
                 .durable_state_store()
                 .change_person_contacts(changes, crate::session::unix_epoch_ms())?;
-            let any = !changed.is_empty();
-            if any {
-                let sequence = held.shown.sequence + changed.len() as u64;
+            let count = changed.len() as u64;
+            if count > 0 {
+                let sequence = held.shown.sequence + count;
                 let mut records = std::mem::take(&mut held.records);
                 records.extend(
                     changed
@@ -164,12 +165,12 @@ impl KernelRuntimeState {
                 );
                 *held = Held::new(records, sequence);
             }
-            Ok((Arc::clone(&held.shown), any))
+            Ok((Arc::clone(&held.shown), count))
         })?;
-        if changed {
+        if changed > 0 {
             self.person_contacts_moved();
         }
-        Ok(shown)
+        Ok((shown, changed))
     }
 
     fn with_person_contacts<T>(

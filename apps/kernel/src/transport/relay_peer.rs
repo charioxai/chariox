@@ -8,6 +8,7 @@ pub use super::relay_peer_agents::{
     PeerFollow, PeerOutcomeAck,
 };
 use crate::agent::GitWorktreePlacement;
+use crate::durable_state::person_contacts::ReadUpTo;
 use crate::execution_lease::{ExecutionLease, LeasedAgent, RemoteWorkflowTurnContext};
 use crate::history::{HistoryAttributionConfidence, HistoryEventKind, HistoryEventTurnContext};
 use crate::io::WorkspaceIdentity;
@@ -283,7 +284,14 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// one owner (`JoinFolderSyncPeer`, `GetFolderSyncManifest`, `FolderSyncNotify`).
 /// Peer 464 (local 1041, row 507): `VaultUseTarget::MachineLogin { kernel_id }` carried in home Vault workspace-secret requests.
 /// Peer 469 (L22 union, o#2918 MH-4): binds sealed direct WebRTC offers (466) and ICE gathering phase (468) to the peer version.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 469;
+/// Peer 474 (local 1052, row 1482): the person's contacts between the kernels of one owner (`ReadContactChanges`,
+/// `ContactsChanged`, `ReadContactPhoto`), each of which keeps a full copy.
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 474;
+/// Contacts on their way between the person's machines. `Debug` tells their ids only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PeerContacts(pub(crate) Vec<crate::person_contacts::ContactRecord>);
+
 /// Protocol 1041 / Peer 464: one file or tombstone entry exchanged in a generic folder-sync
 /// manifest between paired kernels of the same owner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1393,6 +1401,21 @@ pub enum RelayPeerRequest {
     FolderSyncNotify {
         sync_id: String,
     },
+    /// Peer 474: the contacts that changed on this machine after `after`, all of them when it is of another store;
+    /// the answer is `ContactChanges`.
+    ReadContactChanges {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<ReadUpTo>,
+    },
+    /// Peer 474: the sender's contacts changed, up to `now`. The answer, `ContactsChangeNoted`, says nothing about
+    /// when they are read.
+    ContactsChanged {
+        now: ReadUpTo,
+    },
+    /// Peer 474: a photo that a contact here names; the answer is `ContactPhoto`.
+    ReadContactPhoto {
+        sha256: String,
+    },
     /// Drops what an unfinished `WriteLeasedAgentFile` staged for `path`.
     DiscardLeasedAgentFile {
         leased_agent_id: String,
@@ -2016,6 +2039,24 @@ pub enum RelayPeerResponse {
     },
     /// Protocol 1040 / Peer 463: peer acknowledged a folder-sync wakeup.
     FolderSyncNotified,
+    /// Peer 474: contacts with their history, in the order of their changes, deleted ones too. With `more`, the next
+    /// request goes on after `read`.
+    ContactChanges {
+        contacts: PeerContacts,
+        read: ReadUpTo,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
+    },
+    ContactsChangeNoted,
+    ContactPhoto {
+        /// `None` when this machine does not hold it.
+        #[serde(
+            default,
+            rename = "data_base64",
+            skip_serializing_if = "Option::is_none"
+        )]
+        photo: Option<RemoteFileBytes>,
+    },
     /// The other kernel will not do that to that path; repeating the request cannot change it.
     FileRefused {
         reason: String,

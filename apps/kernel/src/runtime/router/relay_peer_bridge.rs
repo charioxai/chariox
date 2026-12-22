@@ -225,6 +225,16 @@ impl CommandRouter {
         self.runtime_state.serve_machine_files(request).await
     }
 
+    pub(crate) async fn relay_person_contacts(
+        &self,
+        sender: &str,
+        request: crate::transport::relay_peer::RelayPeerRequest,
+    ) -> Result<crate::transport::relay_peer::RelayPeerResponse, DaemonError> {
+        self.runtime_state
+            .serve_contacts_peer(sender, request)
+            .await
+    }
+
     pub(crate) async fn relay_room_browser_controller(
         &self,
         kernel_id: &str,

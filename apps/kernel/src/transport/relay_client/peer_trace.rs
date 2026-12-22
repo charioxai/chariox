@@ -185,6 +185,9 @@ fn request_kind(request: &RelayPeerRequest) -> &'static str {
         RelayPeerRequest::JoinFolderSyncPeer { .. } => "join_folder_sync_peer",
         RelayPeerRequest::GetFolderSyncManifest { .. } => "get_folder_sync_manifest",
         RelayPeerRequest::FolderSyncNotify { .. } => "folder_sync_notify",
+        RelayPeerRequest::ReadContactChanges { .. } => "read_contact_changes",
+        RelayPeerRequest::ContactsChanged { .. } => "contacts_changed",
+        RelayPeerRequest::ReadContactPhoto { .. } => "read_contact_photo",
         RelayPeerRequest::UpdateLeasedAgentRemoteExtensionManifest { .. } => {
             "update_leased_agent_remote_extension_manifest"
         }

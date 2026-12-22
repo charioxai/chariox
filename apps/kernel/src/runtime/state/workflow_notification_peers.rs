@@ -157,6 +157,27 @@ impl KernelRuntimeState {
         {
             return Ok(());
         }
+        self.renew_stale_inventory().await;
+        self.refresh_notification_sources_from_inventory(owner, true)
+            .await
+    }
+
+    /// The ids of the owner's other kernels that the relay lists live; none for a slice or a leased worker.
+    pub(super) async fn other_home_kernels(&self) -> Vec<String> {
+        if self.ensure_notification_home_role().is_err() {
+            return Vec::new();
+        }
+        self.renew_stale_inventory().await;
+        let home = self.owned.config_projection.snapshot().daemon_id;
+        let (_, kernels) = self.owned.notification_inventory_projection.snapshot();
+        kernels
+            .into_iter()
+            .map(|kernel| kernel.kernel_id)
+            .filter(|kernel| *kernel != home && !kernel.starts_with("slice:"))
+            .collect()
+    }
+
+    async fn renew_stale_inventory(&self) {
         let stale_after_ms = self
             .owned
             .config_projection
@@ -181,8 +202,6 @@ impl KernelRuntimeState {
             )
             .await;
         }
-        self.refresh_notification_sources_from_inventory(owner, true)
-            .await
     }
 
     pub(super) async fn refresh_notification_sources(

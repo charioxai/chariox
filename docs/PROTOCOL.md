@@ -7467,7 +7467,7 @@ response samples timing entries when necessary, with the full kind count in
 
 ### Contacts
 
-`PersonContacts { command }` (local 1052, relay peer unchanged) reads and changes the person's contacts, which every
+`PersonContacts { command }` (local 1052, relay peer 474) reads and changes the person's contacts, which every
 machine the person owns keeps, with or without a phone's address book. Only the kernel's owner may send it (`not_owner`),
 and a locked phone refuses it (`device_locked`). It replaces the `contacts` area of `Device`, which no longer exists. The
 step is in `action`, and the reply is `PersonContacts { contacts }`, told apart by `kind`.
@@ -7498,6 +7498,14 @@ contact does not have is left out.
   of callers still come from the phone's address book. `put_book_back` makes the address book as the copy has it and ends
   the exchange, until `take_book_over` starts it again; the contacts here stay.
   When many contacts were gone from the address book at once, nothing goes on until `answer_book_gone { deleted }`.
+
+Every machine of the owner keeps a full copy, and they exchange changes directly (relay peer 474), with no client open.
+`ReadContactChanges { after? }` answers `ContactChanges { contacts, read, more? }`: contacts with their history, deleted
+ones too, after the place `read` of an earlier answer; a place in another store answers everything. The reader stores the
+contacts and the place together, so a stop in between loses and doubles nothing. `ContactsChanged { now }` tells the others
+that there is something to read, and `ReadContactPhoto { sha256 }` answers a photo that a contact names. A machine asks
+every other one when it starts, when its relay link is up and every 30 minutes. Only kernels of the same owner are
+answered; slices and leased workers neither ask nor answer.
 
 The kernel resource `person_contacts` (no parameters) is `{ sequence, book }` and holds no contact: `sequence` moves with
 every change, whoever made it, and a client reads its list again then. `list`, `get`, `by_number`, `maybe_one`,

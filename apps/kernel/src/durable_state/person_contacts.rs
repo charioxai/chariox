@@ -44,6 +44,11 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
             copy TEXT NOT NULL,
             since_ms INTEGER NOT NULL,
             ended INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS person_contacts_read (
+            kernel TEXT PRIMARY KEY,
+            store TEXT NOT NULL,
+            sequence INTEGER NOT NULL
         );",
     )?;
     // Random, so it names no machine; kept, so this copy's stamps never collide with its own earlier ones.
@@ -71,6 +76,11 @@ pub(crate) enum ContactChange {
     },
     /// Another machine's copy of a contact.
     Merge(ContactRecord),
+    /// All of another machine's contacts up to `read` are here.
+    ReadFrom {
+        kernel: String,
+        read: ReadUpTo,
+    },
     /// The address book holds the contact as this card.
     AgreeOnCard(BookCard),
     /// The address book no longer holds a card under this uid.
@@ -102,6 +112,22 @@ pub(crate) struct BookCard {
     pub(crate) card: String,
     /// The sha256 of the card's photo.
     pub(crate) photo: Option<String>,
+}
+
+/// How far a store was read: every change up to `sequence` of the store of that name.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadUpTo {
+    /// The name the store has given itself; a new store of the same machine has another one.
+    pub store: String,
+    pub sequence: u64,
+}
+
+/// Contacts that changed after a place in this store, in the order of their changes.
+pub(crate) struct ContactPage {
+    pub(crate) records: Vec<ContactRecord>,
+    pub(crate) read: ReadUpTo,
+    pub(crate) more: bool,
 }
 
 /// Every contact of this copy, deleted ones too.
@@ -171,6 +197,74 @@ impl DurableKernelStateStore {
             })
         };
         read().map_err(|error| state_error(error.0))
+    }
+
+    /// The contacts that changed after `after`; all of them when `after` is of another store. A page ends at
+    /// `most` characters or with the last change.
+    pub(crate) fn person_contacts_after(
+        &self,
+        after: Option<&ReadUpTo>,
+        most: usize,
+    ) -> Result<ContactPage, DaemonError> {
+        let connection = self.lock_connection("person_contacts.read_after")?;
+        let read = || -> Result<ContactPage, StoreError> {
+            let transaction = connection.unchecked_transaction()?;
+            let now = here(&transaction)?;
+            // Beyond the last change is only a store that was put back to an earlier state.
+            let from = after
+                .filter(|after| after.store == now.store && after.sequence <= now.sequence)
+                .map_or(0, |after| after.sequence);
+            let mut statement = transaction.prepare(
+                "SELECT id, sequence, record_json FROM person_contacts WHERE sequence > ?1 ORDER BY sequence",
+            )?;
+            let mut rows = statement.query(params![whole(from)])?;
+            let (mut records, mut length, mut last) = (Vec::new(), 0, from);
+            while let Some(row) = rows.next()? {
+                let (id, sequence, text): (String, i64, String) =
+                    (row.get(0)?, row.get(1)?, row.get(2)?);
+                length += text.len();
+                if length > most && !records.is_empty() {
+                    let read = ReadUpTo {
+                        sequence: last,
+                        ..now
+                    };
+                    return Ok(ContactPage {
+                        records,
+                        read,
+                        more: true,
+                    });
+                }
+                records.push(read_record(&id, &text)?);
+                last = u64::try_from(sequence).unwrap_or_default();
+            }
+            Ok(ContactPage {
+                records,
+                read: now,
+                more: false,
+            })
+        };
+        read().map_err(|error| state_error(error.0))
+    }
+
+    /// This store's name and its last change.
+    pub(crate) fn person_contacts_here(&self) -> Result<ReadUpTo, DaemonError> {
+        here(&*self.lock_connection("person_contacts.read_here")?)
+            .map_err(|error| state_error(error.to_string()))
+    }
+
+    /// How far `kernel`'s contacts were read; `None` before the first time.
+    pub(crate) fn person_contacts_read_from(
+        &self,
+        kernel: &str,
+    ) -> Result<Option<ReadUpTo>, DaemonError> {
+        self.lock_connection("person_contacts.read_from")?
+            .query_row(
+                "SELECT store, sequence FROM person_contacts_read WHERE kernel = ?1",
+                params![kernel],
+                read_up_to,
+            )
+            .optional()
+            .map_err(|error| state_error(error.to_string()))
     }
 
     /// `None` before the address book was first taken over.
@@ -304,6 +398,13 @@ impl<'a> Writing<'a> {
                 };
                 self.store(record).map(Some)
             }
+            ContactChange::ReadFrom { kernel, read } => {
+                self.transaction.execute(
+                    "INSERT OR REPLACE INTO person_contacts_read (kernel, store, sequence) VALUES (?1, ?2, ?3)",
+                    params![kernel, read.store, whole(read.sequence)],
+                )?;
+                Ok(None)
+            }
             ContactChange::AgreeOnCard(BookCard {
                 uid,
                 contact_id,
@@ -427,6 +528,21 @@ impl<'a> Writing<'a> {
         )?;
         Ok(())
     }
+}
+
+fn here(connection: &Connection) -> rusqlite::Result<ReadUpTo> {
+    connection.query_row(
+        "SELECT replica, sequence FROM person_contacts_clock",
+        [],
+        read_up_to,
+    )
+}
+
+fn read_up_to(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReadUpTo> {
+    Ok(ReadUpTo {
+        store: row.get(0)?,
+        sequence: u64::try_from(row.get::<_, i64>(1)?).unwrap_or_default(),
+    })
 }
 
 /// A count as the database holds it.

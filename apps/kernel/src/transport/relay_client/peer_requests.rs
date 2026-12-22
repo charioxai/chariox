@@ -670,7 +670,8 @@ pub(super) async fn handle_daemon_peer_request_inner(
             | RelayPeerRequest::DeliverWorkflowNotification { .. }
     ) || project_environment_request(&request)
         || peer_agent_request(&request)
-        || machine_file_request(&request);
+        || machine_file_request(&request)
+        || contacts_request(&request);
     if same_owner_request {
         // The existing relay projects home-kernel claims to a bound Machine
         // identity for peer requests (the same seam used by execution leases).
@@ -734,6 +735,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
         };
         let is_project_env = project_environment_request(&request);
         let is_machine_file = machine_file_request(&request);
+        let is_contacts = contacts_request(&request);
         let recheck_owner = || {
             let ok = if is_project_env {
                 router.environment_peer_user_id(identity).is_some()
@@ -802,8 +804,13 @@ pub(super) async fn handle_daemon_peer_request_inner(
         );
         return peer_direct
             .dedup_run_checked(dedup_key, recheck_owner, || async {
-                if is_machine_file {
-                    let response = match router.relay_machine_files(sender, request).await {
+                if is_machine_file || is_contacts {
+                    let answered = if is_contacts {
+                        router.relay_person_contacts(sender, request).await
+                    } else {
+                        router.relay_machine_files(sender, request).await
+                    };
+                    let response = match answered {
                         Ok(response) => response,
                         Err(error) => {
                             return RelayRequestOutcome {
@@ -1035,6 +1042,9 @@ pub(super) async fn handle_daemon_peer_request_inner(
                 | RelayPeerRequest::JoinFolderSyncPeer { .. }
                 | RelayPeerRequest::GetFolderSyncManifest { .. }
                 | RelayPeerRequest::FolderSyncNotify { .. }
+                | RelayPeerRequest::ReadContactChanges { .. }
+                | RelayPeerRequest::ContactsChanged { .. }
+                | RelayPeerRequest::ReadContactPhoto { .. }
                 | RelayPeerRequest::ReadProjectEnvironment { .. }
                 | RelayPeerRequest::PullProjectEnvironmentSecret { .. }
                 | RelayPeerRequest::PullProjectEnvironmentFile { .. }
@@ -3270,6 +3280,16 @@ fn machine_file_request(request: &RelayPeerRequest) -> bool {
     )
 }
 
+/// The person's contacts, which only the kernels of the same owner exchange: no slice and no leased worker.
+fn contacts_request(request: &RelayPeerRequest) -> bool {
+    matches!(
+        request,
+        RelayPeerRequest::ReadContactChanges { .. }
+            | RelayPeerRequest::ContactsChanged { .. }
+            | RelayPeerRequest::ReadContactPhoto { .. }
+    )
+}
+
 fn peer_agent_request(request: &RelayPeerRequest) -> bool {
     matches!(
         request,
@@ -4119,6 +4139,12 @@ mod tests {
             panic!("a refusal")
         };
         assert!(reason.contains("own state or Vault"), "{reason}");
+        // It is served the person's contacts too.
+        let contacts = RelayPeerRequest::ReadContactChanges { after: None };
+        assert!(matches!(
+            ask(same_owner.clone(), contacts.clone()).await,
+            Ok(RelayPeerResponse::ContactChanges { more: false, .. })
+        ));
         // Another owner, an identity without the key binding, and a service are refused.
         let mut other_owner = same_owner.clone();
         other_owner.user_id = Some("someone-else".to_string());
@@ -4135,6 +4161,10 @@ mod tests {
                 RelayPeerRequest::DeleteMachinePath {
                     path: notes.display().to_string(),
                     expect_revision: None,
+                },
+                contacts.clone(),
+                RelayPeerRequest::ReadContactPhoto {
+                    sha256: "ab".repeat(32),
                 },
             ] {
                 let refused = ask(identity.clone(), request).await;
