@@ -83,27 +83,29 @@ async function createCloudInvite(
     deps.flashFooter("cloud invite creation is unavailable in this build", "error")
     return
   }
-  const collaborationLevel = parseCollaborationLevel(args)
-  if (!collaborationLevel) {
+  const parsedArgs = parseCloudInviteCreateArgs(args)
+  if (!parsedArgs) {
     deps.flashFooter("usage: /cloud invite create [max-uses|--max-uses n] [--level private|transparent|full]", "error")
     return
   }
-  const maxUsesIndex = args.findIndex((value) => value === "--max-uses")
-  const maxUses = parsePositiveInt(maxUsesIndex >= 0 ? args[maxUsesIndex + 1] : args[0]) ?? 1
-  if (maxUses <= 0) {
-    deps.flashFooter("usage: /cloud invite create [max-uses|--max-uses n] [--level private|transparent|full]", "error")
-    return
-  }
+  const { maxUses, collaborationLevel } = parsedArgs
   const session = deps.sessionState()
   const local = await deps.createSessionInvite(session.id, null, maxUses, collaborationLevel)
+  if (!deps.isAttached() || deps.sessionState().id !== session.id) {
+    return
+  }
   deps.applySessionState(local.session)
   const cloud = await deps.createCloudSessionInvite(session.id, {
     displayName: session.alias ?? session.id,
     maxUses,
     collaborationLevel,
   })
-  const cloudInvite = cloud.invite as { invite_id?: string; invite_token?: string }
-  if (!cloudInvite.invite_token) {
+  const cloudInvite = cloud && typeof cloud === "object" && !Array.isArray(cloud)
+    && Object.prototype.hasOwnProperty.call(cloud, "invite")
+    && cloud.invite && typeof cloud.invite === "object"
+    ? (cloud.invite as { invite_id?: string; invite_token?: string })
+    : null
+  if (!cloudInvite || typeof cloudInvite.invite_token !== "string" || !cloudInvite.invite_token.trim()) {
     deps.flashFooter("cloud invite response was incomplete", "error")
     return
   }
@@ -143,8 +145,14 @@ async function acceptCloudInvite(
     return
   }
   const accepted = await deps.acceptCloudSessionInvite(parsed.cloudInviteToken)
-  const acceptance = accepted.acceptance as { user_id?: string }
-  const userId = acceptance.user_id ?? profile.userId
+  const acceptance = accepted && typeof accepted === "object" && !Array.isArray(accepted)
+    && Object.prototype.hasOwnProperty.call(accepted, "acceptance")
+    && accepted.acceptance && typeof accepted.acceptance === "object"
+    ? (accepted.acceptance as { user_id?: string })
+    : null
+  const userId = (typeof acceptance?.user_id === "string" && acceptance.user_id.trim())
+    ? acceptance.user_id
+    : profile.userId
   if (!parsed.localInviteToken) {
     deps.appendNotice("cloud invite accepted, but no local_invite token was present; use the local session invite token to join the kernel session")
     deps.flashFooter(`cloud invite accepted as ${userId}`, "info")
@@ -166,7 +174,12 @@ async function listCloudMembers(deps: CloudSessionCommandHandlerDeps): Promise<v
     return
   }
   const listed = await deps.listCloudSessionMembers(deps.sessionState().id)
-  const members = (listed.members as Array<{ user_id: string; email: string; display_name?: string | null }> | undefined) ?? []
+  const rawMembers = listed && typeof listed === "object" && Object.prototype.hasOwnProperty.call(listed, "members")
+    ? listed.members
+    : undefined
+  const members = Array.isArray(rawMembers)
+    ? (rawMembers as Array<{ user_id: string; email: string; display_name?: string | null }>)
+    : []
   deps.appendNotice(members.length === 0
     ? "No cloud members in this session."
     : members.map((member) => `${member.user_id} ${member.email}${member.display_name ? ` (${member.display_name})` : ""}`).join("\n"))
@@ -178,7 +191,8 @@ async function listCloudCollaborators(deps: CloudSessionCommandHandlerDeps): Pro
     deps.flashFooter("cloud collaborator listing is unavailable in this build", "error")
     return
   }
-  const collaborators = await deps.listCloudCollaborators()
+  const rawCollaborators = await deps.listCloudCollaborators()
+  const collaborators = Array.isArray(rawCollaborators) ? rawCollaborators : []
   deps.appendNotice(collaborators.length === 0
     ? "No recent cloud collaborators."
     : collaborators.map((collaborator) => {
@@ -216,14 +230,50 @@ export function parseCloudInviteReference(value: string): { cloudInviteToken: st
 
 function parsePositiveInt(value: string | undefined): number | null | undefined {
   if (value === undefined) return undefined
-  const parsed = Number.parseInt(value, 10)
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+  if (!/^[1-9]\d*$/.test(value)) return null
+  const parsed = Number(value)
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null
+}
+
+function parseCloudInviteCreateArgs(args: readonly string[]): {
+  maxUses: number
+  collaborationLevel: CollaborationLevel
+} | null {
+  let maxUses: number | undefined
+  let collaborationLevel: CollaborationLevel | undefined
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!
+    if (arg === "--max-uses") {
+      if (maxUses !== undefined) return null
+      const parsed = parsePositiveInt(args[i + 1])
+      if (parsed == null) return null
+      maxUses = parsed
+      i += 1
+    } else if (arg === "--level") {
+      if (collaborationLevel !== undefined) return null
+      const raw = args[i + 1]
+      if (raw !== "private" && raw !== "transparent" && raw !== "full") return null
+      collaborationLevel = raw
+      i += 1
+    } else if (arg.startsWith("-")) {
+      return null
+    } else {
+      if (maxUses !== undefined) return null
+      const parsed = parsePositiveInt(arg)
+      if (parsed == null) return null
+      maxUses = parsed
+    }
+  }
+  return {
+    maxUses: maxUses ?? 1,
+    collaborationLevel: collaborationLevel ?? "private",
+  }
 }
 
 export function parseCollaborationLevel(args: readonly string[]): CollaborationLevel | null {
   const levelIndex = args.findIndex((value) => value === "--level")
-  const raw = levelIndex >= 0 ? args[levelIndex + 1] : undefined
-  if (raw === undefined) return "private"
+  if (levelIndex < 0) return "private"
+  const raw = args[levelIndex + 1]
   if (raw === "private" || raw === "transparent" || raw === "full") return raw
   return null
 }
