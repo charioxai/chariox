@@ -10,7 +10,7 @@ import { useStillLoading } from "./loading-patience.js"
 import { reportUiError } from "./ui-error.js"
 import { KernelStatus, useKernelRoster } from "./kernel-status.js"
 import { createPortal } from "react-dom"
-import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { createWorktreeValue, defaultAgentName, defaultKernel, existingWorktreeValue, formatServiceTierLabel, kernelEntrySupportsServiceTier, providerCatalogBackendOptions, kernelConnectivity, connectivityLabel, listedKernelIds, shownKernelIds, readNewRoomPicks, type LaunchWorktrees, launchOf, resolveNewRoom, type Collaborator, type CollaborationLevel, type ClientStorage, type KernelId, type Navigator, type NewRoomOptions, type NewRoomPicks, type NewRoomSlice, type NewRoomRow, type NewRoomRowKey } from "@chariox/terminal-domain"
 
 import { Icon } from "./icon.js"
@@ -41,7 +41,7 @@ export interface NewRoomRetry extends NewRoomDraft {
   readonly preparation?: { readonly requested: NewRoomOptions; readonly ready: NewRoomOptions }
 }
 
-export function NewRoom({ navigator, storage, principal, preferred, chooseMachine, initialPicks, restored, begin, close, openAccounts, setupActions, autoCreate = false, landed, initialNames }: {readonly initialNames?: { readonly alias: string; readonly agentName: string };  readonly setupActions?: MachineSetupActions; readonly autoCreate?: boolean; /** The Project a Cloud machine launch carried to its kernel, which that kernel confirmed. */ readonly landed?: PreparedProject; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string; readonly preferred: KernelId | null; /** The machine the dialog shows is the prompt bar's too: it follows every change made here. */ readonly chooseMachine?: (kernel: KernelId) => void; readonly initialPicks?: NewRoomPicks; readonly restored: NewRoomRetry | null; readonly begin: (kernel: KernelId, options: NewRoomOptions, projectName: string | null, draft: NewRoomDraft) => void; readonly close: () => void; readonly openAccounts: (kernel: KernelId) => void }) {
+export const NewRoom = memo(function NewRoom({ navigator, storage, principal, preferred, chooseMachine, initialPicks, restored, begin, close, openAccounts, setupActions, autoCreate = false, landed, initialNames }: {readonly initialNames?: { readonly alias: string; readonly agentName: string };  readonly setupActions?: MachineSetupActions; readonly autoCreate?: boolean; /** The Project a Cloud machine launch carried to its kernel, which that kernel confirmed. */ readonly landed?: PreparedProject; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string; readonly preferred: KernelId | null; /** The machine the dialog shows is the prompt bar's too: it follows every change made here. */ readonly chooseMachine?: (kernel: KernelId) => void; readonly initialPicks?: NewRoomPicks; readonly restored: NewRoomRetry | null; readonly begin: (kernel: KernelId, options: NewRoomOptions, projectName: string | null, draft: NewRoomDraft) => void; readonly close: () => void; readonly openAccounts: (kernel: KernelId) => void }) {
   const compact = useCompact()
   const setupDescription = useContext(MachineContributionsContext)?.setupDescription
   const kernels = useKernelRoster(navigator.kernels)
@@ -324,4 +324,4 @@ export function NewRoom({ navigator, storage, principal, preferred, chooseMachin
     {confirmSavedRetry ? <Overlay label={`A Room may already exist on ${confirmSavedRetry}`} className="health-confirmation" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => { setConfirmSavedRetry(null); setPendingCreate(null) }}><p><strong>A Room may already exist on {confirmSavedRetry}.</strong></p><p>Check the Sidebar first so you do not create a duplicate Room. The saved machine will stay intact.</p><div className="health-confirmation-actions"><button type="button" className="workflow-settings-button" onClick={() => { setConfirmSavedRetry(null); setPendingCreate(null) }}>Cancel</button><button type="button" className="button-inverted" onClick={() => { const next = pendingCreate; setConfirmSavedRetry(null); setPendingCreate(null); next?.() }}>Create another Room</button></div></Overlay> : null}
     </>
   )
-}
+})

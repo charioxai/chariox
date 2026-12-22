@@ -30,17 +30,17 @@ export function openedSurface<M extends object, P extends object>(scope: string,
 }
 
 /** While a popover's code loads it is not drawn yet, but Esc and a click elsewhere already close it (so it never opens after them). */
-export function DismissWhileLoading({ anchor, onClose }: { readonly anchor: HTMLElement | null; readonly onClose: () => void }) {
+export const DismissWhileLoading = memo(function DismissWhileLoading({ anchor, onClose }: { readonly anchor: HTMLElement | null; readonly onClose: () => void }) {
   useEffect(() => {
     const doc = anchor?.ownerDocument
     if (!doc) return
     const key = (event: KeyboardEvent) => { if (event.key === "Escape") onClose() }
     const down = (event: PointerEvent) => { if (!anchor.contains(event.target as Node)) onClose() }
-    doc.addEventListener("keydown", key); doc.addEventListener("pointerdown", down, true)
+    doc.addEventListener("keydown", key); doc.addEventListener("pointerdown", down, { capture: true, passive: true })
     return () => { doc.removeEventListener("keydown", key); doc.removeEventListener("pointerdown", down, true) }
   }, [anchor, onClose])
   return null
-}
+})
 
 const failedOverlay = (label: string, close: () => void) =>
   <Overlay label={label} className="overview-sheet" onClose={close}><ChunkLoadFailed message={`${label} did not load.`} autoFocus /></Overlay>

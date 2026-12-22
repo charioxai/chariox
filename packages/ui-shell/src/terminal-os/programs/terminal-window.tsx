@@ -19,7 +19,7 @@ export const terminalMinimumKernelProtocol = 1012
 export const terminalNeedsKernelUpdate = (link: KernelLinkStatus | null | undefined) => link?.state === "ready" && typeof link.protocol === "number" && link.protocol < terminalMinimumKernelProtocol
 
 /** Frame-0 shell drawn from remembered `kernel.terminals` while the terminal emulator chunk loads, avoiding an empty loading flash on reload. */
-export function RememberedTerminalShell({ navigator, kernel }: { readonly navigator: Navigator; readonly kernel: OutlineKernel | null }) {
+export const RememberedTerminalShell = memo(function RememberedTerminalShell({ navigator, kernel }: { readonly navigator: Navigator; readonly kernel: OutlineKernel | null }) {
   const phone = useCompact()
   const [, bump] = useState(0)
   useEffect(() => navigator.data?.subscribe(() => bump(v => v + 1)), [navigator.data])
@@ -42,7 +42,7 @@ export function RememberedTerminalShell({ navigator, kernel }: { readonly naviga
     </header>
     <div className="room-terminal-screens" />
   </section>
-}
+})
 
 /** Row 1026: one Terminal window that follows the machine chosen in the top bar; `kernels` are the machines whose terminals it keeps listed for a quick switch back. */
 export const TerminalWindow = memo(function TerminalWindow({ navigator, host, kernel, kernels, title, deskActive }: { readonly navigator: Navigator; readonly host: RoomBrowserHost | undefined; readonly kernel: OutlineKernel | null; readonly kernels: readonly OutlineKernel[]; readonly title: string; readonly deskActive: boolean }) {

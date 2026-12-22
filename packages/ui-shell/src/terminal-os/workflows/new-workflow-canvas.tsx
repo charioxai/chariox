@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // A workflow window opened with no Room in focus: the empty canvas, with its Room chosen on it the way New Room chooses its
 // machine. Nothing is guessed: the workflow is created only in the Room the person picks.
-import { useState } from "react"
+import { memo, useState } from "react"
 import type { KernelId, OutlineKernel } from "@chariox/terminal-domain"
 
 import { Icon } from "../icon.js"
@@ -20,7 +20,7 @@ export function workflowRoomChoices(kernels: readonly OutlineKernel[]) {
   })))
 }
 
-export function NewWorkflowCanvas({ kernels, create, newRoom }: {
+export const NewWorkflowCanvas = memo(function NewWorkflowCanvas({ kernels, create, newRoom }: {
   readonly kernels: readonly OutlineKernel[]
   /** Creates the workflow in the chosen Room; this window then shows it. */
   readonly create: (room: WorkflowRoom) => Promise<void>
@@ -44,4 +44,4 @@ export function NewWorkflowCanvas({ kernels, create, newRoom }: {
     </button>
     {menu ? <OptionChooser anchor={menu} label="Choose Room" choices={[...rooms, { value: newRoomChoice, label: "New Room…" }]} selected="" onClose={() => setMenu(null)} onChoose={choose} /> : null}
   </section>
-}
+})

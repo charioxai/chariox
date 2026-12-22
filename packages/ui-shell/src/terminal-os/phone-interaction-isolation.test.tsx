@@ -15363,3 +15363,31 @@ test("1394 Wave 185: EdgeSettings, ExitNotifications, WorkflowQueues, EndpointSe
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
 })
+
+test("1394 Wave 186: ServiceSection, NewRoom, NewWorkflowCanvas, PublicationCard, EndpointTrigger, HttpTriggerFields, ScheduleTriggerFields, RememberedTerminalShell, and DismissWhileLoading memoize + passive pointerdown", async () => {
+  const { ServiceSection } = await import("./service-section.js")
+  const { NewRoom } = await import("./new-room.js")
+  const { NewWorkflowCanvas } = await import("./workflows/new-workflow-canvas.js")
+  const { PublicationCard } = await import("./workflows/publication-controls.js")
+  const { EndpointTrigger, HttpTriggerFields, ScheduleTriggerFields } = await import("./workflows/endpoint-trigger.js")
+  const { RememberedTerminalShell } = await import("./programs/terminal-window.js")
+  const { DismissWhileLoading } = await import("./lazy-surfaces.js")
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+
+  for (const [name, comp] of [
+    ["ServiceSection", ServiceSection],
+    ["NewRoom", NewRoom],
+    ["NewWorkflowCanvas", NewWorkflowCanvas],
+    ["PublicationCard", PublicationCard],
+    ["EndpointTrigger", EndpointTrigger],
+    ["HttpTriggerFields", HttpTriggerFields],
+    ["ScheduleTriggerFields", ScheduleTriggerFields],
+    ["RememberedTerminalShell", RememberedTerminalShell],
+    ["DismissWhileLoading", DismissWhileLoading],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+  const lazySrc = fs.readFileSync(path.join(process.cwd(), "packages/ui-shell/src/terminal-os/lazy-surfaces.tsx"), "utf8")
+  assert.match(lazySrc, /addEventListener\("pointerdown", down, \{ capture: true, passive: true \}\)/, "DismissWhileLoading pointerdown listener must be passive")
+})
