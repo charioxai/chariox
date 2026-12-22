@@ -142,7 +142,7 @@ impl TerminalOwner {
         }
     }
 
-    fn is_cached_busy(&self) -> bool {
+    pub(super) fn is_cached_busy(&self) -> bool {
         (self.work_state.load(Ordering::Acquire) & BUSY_BIT) != 0
     }
 

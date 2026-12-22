@@ -3048,18 +3048,27 @@ fn packaged_boot_release_passes_managed_bootstrap_evidence_verification() {
     fs::create_dir_all(&inputs).unwrap();
     fs::create_dir_all(&source).unwrap();
 
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("repo root");
+    let elf_fixture = repo_root.join("scripts/lib/linux-elf-fixture.mjs");
+    let elf_gen = Command::new("node")
+        .args([
+            "--input-type=module",
+            "-e",
+            "import { writeFileSync } from 'node:fs'; import { join } from 'node:path'; import { pathToFileURL } from 'node:url'; const { createMinimalLinuxElfFixture } = await import(pathToFileURL(process.argv[1]).href); const dir = process.argv[2]; for (const name of ['chariox-kernel','chariox-managed-bootstrap','chariox-relay','chariox-app-package','chariox-app-wasm-worker','chariox-app-node-worker']) writeFileSync(join(dir, name), createMinimalLinuxElfFixture('linux-x64', 'executable', name)); for (const name of ['libavcodec.so.61','libavutil.so.59','libva.so.2','libva-drm.so.2','libdrm.so.2']) writeFileSync(join(dir, name), createMinimalLinuxElfFixture('linux-x64', 'codec', name));",
+            elf_fixture.to_str().unwrap(),
+            inputs.to_str().unwrap(),
+        ])
+        .status()
+        .expect("generate synthetic Linux ELF64 fixtures");
+    assert!(
+        elf_gen.success(),
+        "synthetic Linux ELF64 fixture generation failed"
+    );
+
     for (name, content) in [
-        ("chariox-kernel", "#!/bin/sh\nexit 0\n"),
-        ("chariox-managed-bootstrap", "#!/bin/sh\nexit 0\n"),
-        ("chariox-relay", "#!/bin/sh\nexit 0\n"),
-        ("chariox-app-package", "#!/bin/sh\nexit 0\n"),
-        ("chariox-app-wasm-worker", "#!/bin/sh\nexit 0\n"),
-        ("chariox-app-node-worker", "#!/bin/sh\nexit 0\n"),
-        ("libavcodec.so.61", "synthetic libavcodec\n"),
-        ("libavutil.so.59", "synthetic libavutil\n"),
-        ("libva.so.2", "synthetic libva\n"),
-        ("libva-drm.so.2", "synthetic libva-drm\n"),
-        ("libdrm.so.2", "synthetic libdrm\n"),
         ("COPYING.LGPLv2.1", "LGPL 2.1\n"),
         ("COPYING.VAAPI-MIT", "MIT\n"),
         ("FFMPEG-NOTICE.txt", "FFmpeg notice\n"),
@@ -3120,10 +3129,6 @@ fn packaged_boot_release_passes_managed_bootstrap_evidence_verification() {
     )
     .unwrap();
 
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("repo root");
     let packager = repo_root.join("scripts/package-runtime-release.mjs");
     let missing_builtin = Command::new("node")
         .arg(&packager)

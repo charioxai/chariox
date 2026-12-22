@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { createMinimalLinuxElfFixture } from './lib/linux-elf-fixture.mjs';
 import { SLICE_CONTEXT, SLICE_PROVISIONER, assemble, exportSliceBuildContext, parseArgs, signBundle, verifyBundle } from './release-bundle.mjs';
 import { SLICE_DOCKERFILE } from './slice-build-context.mjs';
 
@@ -25,10 +26,10 @@ async function put(path, contents, mode = 0o644) {
 async function bundleInputs(root, target) {
   const executables = join(root, 'executables');
   for (const name of ['chariox', 'chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker'])
-    await put(join(executables, 'bin', name), `#!/bin/sh\necho ${name}\n`, 0o755);
+    await put(join(executables, 'bin', name), target.startsWith('linux-') ? createMinimalLinuxElfFixture(target, 'executable', name) : `#!/bin/sh\necho ${name}\n`, 0o755);
   if (target.startsWith('linux-')) {
     for (const name of ['libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-drm.so.2', 'libdrm.so.2', 'COPYING.LGPLv2.1', 'COPYING.VAAPI-MIT', 'FFMPEG-NOTICE.txt'])
-      await put(join(executables, 'lib/chariox/display-codecs', name), `CODEC-${name}\n`, 0o644);
+      await put(join(executables, 'lib/chariox/display-codecs', name), /\.so(?:\.\d+)*$/.test(name) ? createMinimalLinuxElfFixture(target, 'codec', name) : `CODEC-${name}\n`, 0o644);
   }
   const source = join(root, 'source-root');
   for (const name of ['install-browser-dependencies.sh', 'install-root.sh', 'install-user.sh', 'start-kernel.sh']) await put(join(source, 'deploy/local-linux', name), '#!/bin/sh\n', 0o755);
@@ -142,18 +143,18 @@ test('assembly refuses inputs that are not the release it names', async (context
   // A release kernel opens the worker only beside itself: a bundle without it cannot run any installed App.
   await rm(executable('bin/chariox-app-wasm-worker'));
   await refused({}, /bin\/chariox-app-wasm-worker is missing/);
-  await put(executable('bin/chariox-app-wasm-worker'), '#!/bin/sh\necho chariox-app-wasm-worker\n', 0o755);
+  await put(executable('bin/chariox-app-wasm-worker'), createMinimalLinuxElfFixture('linux-x64', 'executable', 'chariox-app-wasm-worker'), 0o755);
   await rm(executable('bin/chariox-app-wasm-worker'));
   await symlink(executable('bin/chariox-relay'), executable('bin/chariox-app-wasm-worker'));
   await refused({}, /bin\/chariox-app-wasm-worker must be a regular file/);
   await rm(executable('bin/chariox-app-wasm-worker'));
-  await put(executable('bin/chariox-app-wasm-worker'), '#!/bin/sh\necho chariox-app-wasm-worker\n', 0o755);
+  await put(executable('bin/chariox-app-wasm-worker'), createMinimalLinuxElfFixture('linux-x64', 'executable', 'chariox-app-wasm-worker'), 0o755);
   await rm(executable('lib/chariox/display-codecs/libavcodec.so.61'));
   await refused({}, /lib\/chariox\/display-codecs\/libavcodec\.so\.61 is missing/);
-  await put(executable('lib/chariox/display-codecs/libavcodec.so.61'), 'CODEC-libavcodec.so.61\n', 0o644);
+  await put(executable('lib/chariox/display-codecs/libavcodec.so.61'), createMinimalLinuxElfFixture('linux-x64', 'codec', 'libavcodec.so.61'), 0o644);
   await rm(executable('lib/chariox/display-codecs/libva.so.2'));
   await refused({}, /lib\/chariox\/display-codecs\/libva\.so\.2 is missing/);
-  await put(executable('lib/chariox/display-codecs/libva.so.2'), 'CODEC-libva.so.2\n', 0o644);
+  await put(executable('lib/chariox/display-codecs/libva.so.2'), createMinimalLinuxElfFixture('linux-x64', 'codec', 'libva.so.2'), 0o644);
   await rm(executable('lib/chariox/display-codecs/COPYING.LGPLv2.1'));
   await refused({}, /lib\/chariox\/display-codecs\/COPYING\.LGPLv2\.1 is missing/);
   await put(executable('lib/chariox/display-codecs/COPYING.LGPLv2.1'), 'CODEC-COPYING.LGPLv2.1\n', 0o644);
@@ -324,7 +325,7 @@ test('assembly and signing reject an incomplete context even when its manifest c
 
 test('MP-07 generic Setup is included in the signed distribution inventory when built', async context => {
   const { options, releaseKeyPath, releasePublic } = await fixture(context);
-  await put(join(options.executables, 'bin/chariox-setup'), '#!/bin/sh\necho generic-setup\n', 0o755);
+  await put(join(options.executables, 'bin/chariox-setup'), createMinimalLinuxElfFixture('linux-x64', 'executable', 'generic-setup'), 0o755);
   await assemble(options);
   await signBundle(options.output, releaseKeyPath);
   await verifyBundle(options.output, releasePublic);
@@ -372,7 +373,7 @@ test('release-bundle workflow isolates package installs and esbuild from release
 
 test('a Linux arm64 bundle is assembled, signed and verified with its display codecs (row 1348), and install.sh --check accepts it', async context => {
   const { options, releaseKeyPath, releasePublic } = await fixture(context, { target: 'linux-arm64' });
-  await put(join(options.executables, 'bin/chariox-setup'), '#!/bin/sh\necho setup-arm64\n', 0o755);
+  await put(join(options.executables, 'bin/chariox-setup'), createMinimalLinuxElfFixture('linux-arm64', 'executable', 'setup-arm64'), 0o755);
   await assemble(options);
   await signBundle(options.output, releaseKeyPath);
   const receipt = await verifyBundle(options.output, releasePublic);

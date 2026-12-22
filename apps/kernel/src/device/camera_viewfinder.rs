@@ -14,22 +14,8 @@ use std::time::{Duration, Instant};
 
 /// Upper bound on a single viewfinder JPEG frame (2 MiB) so malformed stdout cannot grow memory unboundedly.
 const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
-/// Maximum age of an already-settled viewfinder ZSL frame eligible for immediate Zero-Shutter-Lag capture
-/// (sized above 2x the 3 fps ZSL branch interval so live captures never falsely treat a fresh frame as stale).
+/// Maximum age of an already-settled viewfinder ZSL frame eligible for immediate Zero-Shutter-Lag capture.
 const ZSL_FRESHNESS_WINDOW: Duration = Duration::from_millis(750);
-
-/// How `pump_jpeg_stdout` routes complete JPEGs arriving over `fdsink fd=1`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StreamMode {
-    /// Single JPEG stream: every settled frame feeds both preview and (if resolution matches) ZSL.
-    Single,
-    /// Dual-branch `tee` + `funnel` stream: compact frames feed live preview (`360x640`), while full
-    /// photo-resolution frames (`720x1280`, gated by preview AE settle) feed ZSL capture.
-    Dual {
-        preview_dims: (u32, u32),
-        zsl_dims: (u32, u32),
-    },
-}
 
 #[derive(Default)]
 struct FrameSlot {
@@ -128,23 +114,17 @@ impl ViewfinderStream {
 
     /// Start the viewfinder pipeline for `key` in the background without waiting for `LIBCAMERA_SETTLE_FRAMES`,
     /// so sensor startup and auto-exposure settle overlap with UI/RPC work after Camera open or shutter capture.
-    pub(crate) fn warm(
-        &self,
-        key: &str,
-        mode: StreamMode,
-        build_command: impl FnOnce() -> Command,
-    ) {
+    pub(crate) fn warm(&self, key: &str, build_command: impl FnOnce() -> Command) {
         let Ok(mut slot) = self.slot.lock() else {
             return;
         };
-        let _ = self.ensure_session_locked(&mut slot, key, mode, build_command);
+        let _ = self.ensure_session_locked(&mut slot, key, build_command);
     }
 
     fn ensure_session_locked(
         &self,
         slot: &mut Option<Session>,
         key: &str,
-        mode: StreamMode,
         build_command: impl FnOnce() -> Command,
     ) -> Result<(), StreamFailure> {
         let running = slot
@@ -157,7 +137,7 @@ impl ViewfinderStream {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let mut cmd = build_command();
             cmd.stdout(Stdio::piped()).stderr(Stdio::null());
-            configure_pdeathsig(&mut cmd);
+            configure_viewfinder_child(&mut cmd);
             let frames: SharedFrameBuffer =
                 Arc::new((Mutex::new(FrameSlot::default()), Condvar::new()));
             let last_asked = Arc::new(Mutex::new(Instant::now()));
@@ -167,7 +147,6 @@ impl ViewfinderStream {
             let owner = spawn_session_owner(
                 cmd,
                 Arc::clone(&frames),
-                mode,
                 Arc::clone(&last_asked),
                 Arc::clone(&exited),
                 self.idle,
@@ -207,7 +186,6 @@ impl ViewfinderStream {
     pub(crate) fn latest_picture(
         &self,
         key: &str,
-        mode: StreamMode,
         build_command: impl FnOnce() -> Command,
         timeout: Duration,
     ) -> Result<Arc<Vec<u8>>, StreamFailure> {
@@ -216,7 +194,7 @@ impl ViewfinderStream {
                 .slot
                 .lock()
                 .map_err(|_| StreamFailure::Failed("viewfinder lock poisoned".into()))?;
-            self.ensure_session_locked(&mut slot, key, mode, build_command)?;
+            self.ensure_session_locked(&mut slot, key, build_command)?;
             let session = slot.as_mut().expect("the session was just started");
             touch_asked(&session.last_asked);
             (
@@ -398,15 +376,78 @@ fn mark_frames_closed(frames: &SharedFrameBuffer) {
     condvar.notify_all();
 }
 
-/// Bind `PR_SET_PDEATHSIG(SIGINT)` on Linux so a kernel crash (`SIGKILL`/OOM/panic) or unexpected exec ends the
-/// persistent `gst-launch-1.0` child cleanly instead of leaving it holding libcamera. Must be spawned from the
-/// dedicated session-lived thread (never a transient Tokio `spawn_blocking` worker).
-fn configure_pdeathsig(cmd: &mut Command) {
+/// Process nice value applied to the live viewfinder `gst-launch-1.0` child so interactive UI, audio, and
+/// kernel work stay responsive while the camera streams.
+#[cfg(target_os = "linux")]
+pub(crate) const VIEWFINDER_CHILD_NICE: libc::c_int = 10;
+
+/// Detect efficiency ("little") CPU indices on asymmetric big.LITTLE Linux SoCs (e.g. Snapdragon 845
+/// `cpu0..cpu3` capacity 407 / 1.77 GHz vs `cpu4..cpu7` capacity 1024 / 2.65 GHz) from sysfs.
+/// Returns `None` on symmetric machines so desktop/server CPUs are never artificially restricted.
+pub(crate) fn detect_efficiency_cpus_from_sysfs(cpu_root: &std::path::Path) -> Option<Vec<usize>> {
+    let entries = std::fs::read_dir(cpu_root).ok()?;
+    let mut scored: Vec<(usize, u64)> = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|s| s.strip_prefix("cpu")) else {
+            continue;
+        };
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(cpu_idx) = rest.parse::<usize>() else {
+            continue;
+        };
+        let path = entry.path();
+        if read_sysfs_u64(&path.join("online")) == Some(0) {
+            continue;
+        }
+        let score = read_sysfs_u64(&path.join("cpu_capacity"))
+            .or_else(|| read_sysfs_u64(&path.join("cpufreq/cpuinfo_max_freq")));
+        if let Some(score) = score.filter(|&v| v > 0) {
+            scored.push((cpu_idx, score));
+        }
+    }
+    if scored.len() < 2 {
+        return None;
+    }
+    let min_score = scored.iter().map(|&(_, s)| s).min()?;
+    let max_score = scored.iter().map(|&(_, s)| s).max()?;
+    if min_score >= max_score {
+        return None;
+    }
+    let mut little: Vec<usize> = scored
+        .into_iter()
+        .filter_map(|(idx, score)| (score == min_score).then_some(idx))
+        .collect();
+    little.sort_unstable();
+    (!little.is_empty()).then_some(little)
+}
+
+fn read_sysfs_u64(path: &std::path::Path) -> Option<u64> {
+    std::fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+/// Configure the persistent `gst-launch-1.0` viewfinder child on Linux before `exec`:
+/// 1. Bind `PR_SET_PDEATHSIG(SIGINT)` so a kernel crash never leaves `libcamerasrc` holding the sensor.
+/// 2. Lower scheduling priority (`nice +10`).
+/// 3. On asymmetric big.LITTLE SoCs, pin the viewfinder child (and its `libcamera` SoftISP threads) to the
+///    efficiency/little cores so continuous debayering never spikes high-wattage big cores.
+///
+/// Must be spawned from the dedicated session-lived thread (never a transient Tokio `spawn_blocking` worker).
+fn configure_viewfinder_child(cmd: &mut Command) {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
         let parent_pid = unsafe { libc::getpid() };
-        // SAFETY: async-signal-safe `prctl` and `getppid` only before exec.
+        let efficiency_cpus =
+            detect_efficiency_cpus_from_sysfs(std::path::Path::new("/sys/devices/system/cpu"));
+        // SAFETY: only async-signal-safe syscalls (`prctl`, `getppid`, `setpriority`, `sched_setaffinity`)
+        // and stack `cpu_set_t` manipulation run between `fork` and `exec`.
         unsafe {
             cmd.pre_exec(move || {
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGINT) < 0 {
@@ -414,6 +455,25 @@ fn configure_pdeathsig(cmd: &mut Command) {
                 }
                 if libc::getppid() != parent_pid {
                     libc::_exit(1);
+                }
+                let _ = libc::setpriority(libc::PRIO_PROCESS, 0, VIEWFINDER_CHILD_NICE);
+                if let Some(ref cpus) = efficiency_cpus {
+                    let mut set: libc::cpu_set_t = std::mem::zeroed();
+                    libc::CPU_ZERO(&mut set);
+                    let mut added = false;
+                    for &cpu in cpus {
+                        if cpu < libc::CPU_SETSIZE as usize {
+                            libc::CPU_SET(cpu, &mut set);
+                            added = true;
+                        }
+                    }
+                    if added {
+                        let _ = libc::sched_setaffinity(
+                            0,
+                            std::mem::size_of::<libc::cpu_set_t>(),
+                            &set,
+                        );
+                    }
                 }
                 Ok(())
             });
@@ -429,7 +489,6 @@ fn configure_pdeathsig(cmd: &mut Command) {
 fn spawn_session_owner(
     mut cmd: Command,
     frames: SharedFrameBuffer,
-    mode: StreamMode,
     last_asked: Arc<Mutex<Instant>>,
     exited: Arc<AtomicBool>,
     idle: Duration,
@@ -455,7 +514,7 @@ fn spawn_session_owner(
                 let reader_frames = Arc::clone(&frames);
                 std::thread::Builder::new()
                     .name("camera-viewfinder-reader".into())
-                    .spawn(move || pump_jpeg_stdout(stdout, reader_frames, mode))
+                    .spawn(move || pump_jpeg_stdout(stdout, reader_frames))
                     .ok()
             });
             let mut already_exited = false;
@@ -490,7 +549,7 @@ fn spawn_session_owner(
         .map_err(|error| StreamFailure::Failed(error.to_string()))
 }
 
-fn pump_jpeg_stdout(mut stdout: impl Read, frames: SharedFrameBuffer, mode: StreamMode) {
+fn pump_jpeg_stdout(mut stdout: impl Read, frames: SharedFrameBuffer) {
     let mut extractor = JpegFrameExtractor::new();
     let mut chunk = [0u8; 64 * 1024];
     loop {
@@ -500,51 +559,15 @@ fn pump_jpeg_stdout(mut stdout: impl Read, frames: SharedFrameBuffer, mode: Stre
                 extractor.push(&chunk[..n], |jpeg| {
                     let (lock, condvar) = &*frames;
                     if let Ok(mut guard) = lock.lock() {
-                        match mode {
-                            StreamMode::Single => {
-                                guard.total_preview_frames =
-                                    guard.total_preview_frames.saturating_add(1);
-                                if guard.total_preview_frames >= u64::from(LIBCAMERA_SETTLE_FRAMES)
-                                {
-                                    let arc = Arc::new(jpeg);
-                                    guard.preview_seq = guard.preview_seq.saturating_add(1);
-                                    guard.preview_bytes = Some(Arc::clone(&arc));
-                                    guard.zsl_seq = guard.zsl_seq.saturating_add(1);
-                                    guard.zsl_settled_at = Some(Instant::now());
-                                    guard.zsl_bytes = Some(arc);
-                                    condvar.notify_all();
-                                }
-                            }
-                            StreamMode::Dual {
-                                preview_dims,
-                                zsl_dims,
-                            } => {
-                                let is_zsl = super::camera_media::jpeg_dimensions(&jpeg)
-                                    .is_some_and(|(w, h)| {
-                                        (w, h) == zsl_dims
-                                            || w.max(h) > preview_dims.0.max(preview_dims.1)
-                                    });
-                                if is_zsl {
-                                    if guard.total_preview_frames
-                                        >= u64::from(LIBCAMERA_SETTLE_FRAMES)
-                                    {
-                                        guard.zsl_seq = guard.zsl_seq.saturating_add(1);
-                                        guard.zsl_settled_at = Some(Instant::now());
-                                        guard.zsl_bytes = Some(Arc::new(jpeg));
-                                        condvar.notify_all();
-                                    }
-                                } else {
-                                    guard.total_preview_frames =
-                                        guard.total_preview_frames.saturating_add(1);
-                                    if guard.total_preview_frames
-                                        >= u64::from(LIBCAMERA_SETTLE_FRAMES)
-                                    {
-                                        guard.preview_seq = guard.preview_seq.saturating_add(1);
-                                        guard.preview_bytes = Some(Arc::new(jpeg));
-                                        condvar.notify_all();
-                                    }
-                                }
-                            }
+                        guard.total_preview_frames = guard.total_preview_frames.saturating_add(1);
+                        if guard.total_preview_frames >= u64::from(LIBCAMERA_SETTLE_FRAMES) {
+                            let arc = Arc::new(jpeg);
+                            guard.preview_seq = guard.preview_seq.saturating_add(1);
+                            guard.preview_bytes = Some(Arc::clone(&arc));
+                            guard.zsl_seq = guard.zsl_seq.saturating_add(1);
+                            guard.zsl_settled_at = Some(Instant::now());
+                            guard.zsl_bytes = Some(arc);
+                            condvar.notify_all();
                         }
                     }
                 });

@@ -123,6 +123,8 @@ pub enum LocalDaemonRequest {
     GrantAppStanding(GrantAppStandingRequest),
     RevokeAppStanding(RevokeAppStandingRequest),
     ListAppStanding(AppWorkerRequest),
+    ListAppAgentPermissions(AppWorkerRequest),
+    RevokeAppAgentPermission(RevokeAppAgentPermissionRequest),
     GrantAppFile(GrantAppFileRequest),
     OpenAppExternalFiles(OpenAppExternalFilesRequest),
     SaveAppFileExport(SaveAppFileExportRequest),

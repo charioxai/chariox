@@ -13,6 +13,17 @@ impl DaemonApp {
         Ok(())
     }
 
+    pub(crate) fn persist_cloud_store_url(
+        &mut self,
+        expected: &crate::config::PersistedCloudRelayProfile,
+        store_url: Option<String>,
+    ) -> Result<(), DaemonError> {
+        if self.config.persist_cloud_store_url(expected, store_url)? {
+            self.config_projection.update(self.config.clone());
+        }
+        Ok(())
+    }
+
     pub(crate) fn mark_cloud_kernel_removal(
         &mut self,
         expected: &crate::config::PersistedCloudRelayProfile,

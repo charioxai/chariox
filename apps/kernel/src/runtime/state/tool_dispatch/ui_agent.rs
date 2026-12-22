@@ -107,6 +107,18 @@ struct HighlightArguments {
     control: String,
 }
 
+/// `app.open` naming a page: the kernel opens it, not the screen (row 1372).
+fn opens_a_page(name: &str, arguments: &Value) -> bool {
+    name == INVOKE && arguments["action"] == "app.open" && arguments["input"].get("url").is_some()
+}
+
+fn page_input() -> UiSurfaceError {
+    refusal(
+        "invalid_input",
+        "a page opens in the Browser: input is {\"app\": \"browser\", \"url\": \"https://...\"}",
+    )
+}
+
 fn empty_input() -> Value {
     json!({})
 }
@@ -201,7 +213,12 @@ impl KernelRuntimeState {
         let target = arguments
             .get("target")
             .map_or_else(|| "-".to_owned(), Value::to_string);
-        let result = self.run_ui_tool(&turn, name, arguments).await;
+        let result = if opens_a_page(name, &arguments) {
+            self.open_page_for_person(auth_token, &turn, arguments)
+                .await
+        } else {
+            self.run_ui_tool(&turn, name, arguments).await
+        };
         // One line per outcome, codes only: inputs and values stay out of the log.
         crate::logging::info_with_fields(
             "daemon.ui_tools",
@@ -222,6 +239,85 @@ impl KernelRuntimeState {
                 payload: json!({"ok": false, "code": error.code, "message": error.message}),
             },
         })
+    }
+
+    /// Row 1372: `app.open` with a `url` asks for a page, not just the Browser window. The screen's `app.open`
+    /// opens the window only, so the kernel browser opens the page (in front, for the Assistant, which also shows
+    /// the Browser) and the answer is the tab it opened, or why it did not: never a window that only looks right.
+    async fn open_page_for_person(
+        &self,
+        auth_token: &str,
+        turn: &UiTurn,
+        arguments: Value,
+    ) -> Result<Value, UiSurfaceError> {
+        let call: InvokeArguments = serde_json::from_value(arguments).map_err(malformed)?;
+        let input = call.input.as_object().map_or(0, serde_json::Map::len);
+        let Some(url) = call.input["url"].as_str().filter(|_| input == 2) else {
+            return Err(page_input());
+        };
+        if !url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https")) {
+            return Err(refusal(
+                "invalid_input",
+                "a page for the person is an http or https address",
+            ));
+        }
+        if call.input["app"] != "browser" {
+            return Err(page_input());
+        }
+        if call.target.named() {
+            return Err(refusal(
+                "invalid_input",
+                "a page opens on the screen this prompt came from; leave out target",
+            ));
+        }
+        self.acting_turn(turn)?;
+        let assistant = self
+            .owned
+            .provider_store
+            .get_runs_by_runtime_mcp_auth_token(auth_token)
+            .iter()
+            .any(|run| run.is_assistant());
+        if !assistant {
+            return Err(refusal(
+                "invalid_input",
+                "only the person's Assistant opens a page in their Browser; a Room agent browses with chariox.kernel_browser in its Room",
+            ));
+        }
+        let not_opened = |reason: String| {
+            refusal(
+                "page_not_opened",
+                format!("the Browser did not open {url}: {reason}"),
+            )
+        };
+        let load = Box::pin(self.dispatch_authenticated_runtime_tool_call(
+            auth_token,
+            "chariox.load_kernel_browser",
+            json!({}),
+        ))
+        .await
+        .map_err(|error| not_opened(error.to_string()))?;
+        if !load.ok {
+            return Err(not_opened(load.payload.to_string()));
+        }
+        let opened = Box::pin(self.dispatch_authenticated_runtime_tool_call(
+            auth_token,
+            "chariox.kernel_browser",
+            json!({"command": {"op": "open", "url": url}}),
+        ))
+        .await
+        .map_err(|error| not_opened(error.to_string()))?;
+        if !opened.ok {
+            return Err(not_opened(opened.payload.to_string()));
+        }
+        if opened.payload["shown_on_screen"] != true {
+            return Err(refusal(
+                "UI_CLIENT_NOT_OPEN",
+                format!(
+                    "{url} loaded in the Browser, but no screen of the person is open to show it"
+                ),
+            ));
+        }
+        Ok(json!({"ok": true, "value": opened.payload}))
     }
 
     /// The person's Assistant opened a page in the Browser: the page loads in a background tab, so the same turn

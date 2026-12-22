@@ -127,12 +127,10 @@ pub(crate) const INBOX_RENAME_MIGRATION_KEY: &str = "row816_inbox_rename_migrati
 const INBOX_INDEX_BACKFILL_KEY: &str = "row780_inbox_index_backfill";
 /// Exact predicate of `agent_inbox_unsettled`: matches every non-terminal row (plus corrupt JSON
 /// rows so quarantine queries still surface them) while skipping handled/expired/failed history.
-const UNSETTLED_INBOX_PREDICATE: &str =
-    "(NOT json_valid(payload) OR json_extract(payload,'$.state') NOT IN ('handled','expired','failed'))";
+const UNSETTLED_INBOX_PREDICATE: &str = "(NOT json_valid(payload) OR json_extract(payload,'$.state') NOT IN ('handled','expired','failed'))";
 /// Exact predicate of `agent_inbox_open`: excludes ordinary `acknowledged` history too so inbox
 /// reads, delivery sweeps, and range ACKs skip settled non-timer acknowledged rows (row 780).
-const OPEN_INBOX_PREDICATE: &str =
-    "(NOT json_valid(payload) OR json_extract(payload,'$.state') NOT IN ('acknowledged','handled','expired','failed'))";
+const OPEN_INBOX_PREDICATE: &str = "(NOT json_valid(payload) OR json_extract(payload,'$.state') NOT IN ('acknowledged','handled','expired','failed'))";
 
 fn sql_integer(value: u64) -> Result<i64, DaemonError> {
     i64::try_from(value).map_err(|_| error("integer exceeds durable storage bound"))
@@ -1738,6 +1736,36 @@ impl DurableKernelStateStore {
         .collect()
     }
 
+    /// Most recent inbox rows for an agent, newest first (bounded by `limit`).
+    pub(crate) fn agent_inbox_recent(
+        &self,
+        room: &str,
+        agent: &str,
+        limit: usize,
+    ) -> Result<Vec<InboxEvent>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.inbox_recent")?;
+        let mut q = db
+            .prepare_cached("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 ORDER BY sequence DESC LIMIT ?3")
+            .map_err(sql)?;
+        let rows = q
+            .query_map(params![room, agent, sql_integer(limit as u64)?], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(sql)?;
+        rows.map(|r| {
+            let (seq, source, id, payload) = r.map_err(sql)?;
+            #[cfg(test)]
+            INBOX_ROWS_READ.with(|n| n.set(n.get() + 1));
+            decode_inbox(seq, room, agent, &source, &id, &payload)
+        })
+        .collect()
+    }
+
     /// Truly open inbox events in `(after, upto]`, read through `agent_inbox_open` so neither
     /// ordinary `acknowledged` history nor terminal history is scanned (row 780).
     pub(crate) fn agent_work_inbox_open(
@@ -2030,11 +2058,15 @@ pub(super) fn execute(
         let applied = std::time::Instant::now();
         if faults.writer_fails() {
             drop(tx);
-            return Err(error("agent lifecycle write failed (CHARIOX_AGENT_FAULT_DIR/writer-fail); nothing was committed"));
+            return Err(error(
+                "agent lifecycle write failed (CHARIOX_AGENT_FAULT_DIR/writer-fail); nothing was committed",
+            ));
         }
         if receipt_fails {
             drop(tx);
-            return Err(error("worker receipt write failed (CHARIOX_AGENT_FAULT_DIR/worker-receipt-fail); nothing was committed"));
+            return Err(error(
+                "worker receipt write failed (CHARIOX_AGENT_FAULT_DIR/worker-receipt-fail); nothing was committed",
+            ));
         }
         let committed = tx.commit();
         if let Some((key, action)) = trace {
@@ -2062,7 +2094,9 @@ pub(super) fn execute(
         }
         if let Some(kind) = dropped_ack {
             faults.ack_dropped(kind);
-            return Err(error("agent lifecycle acknowledgement dropped (CHARIOX_AGENT_FAULT_DIR/drop-ack); the write committed"));
+            return Err(error(
+                "agent lifecycle acknowledgement dropped (CHARIOX_AGENT_FAULT_DIR/drop-ack); the write committed",
+            ));
         }
         Ok(value)
     })();
@@ -2524,7 +2558,9 @@ fn current_prompt(task: &AgentTaskExecution, prompt: &str) -> Result<(), DaemonE
         return Err(error("completion_check cannot mutate work or authority"));
     }
     if task.prompt_id != prompt {
-        return Err(error("origin_prompt_id is not this running turn's. Retry with the work_id and origin_prompt_id from this turn's <chariox-work-context>; never reuse ids from an earlier turn"));
+        return Err(error(
+            "origin_prompt_id is not this running turn's. Retry with the work_id and origin_prompt_id from this turn's <chariox-work-context>; never reuse ids from an earlier turn",
+        ));
     }
     Ok(())
 }
@@ -2534,10 +2570,14 @@ fn current(task: &AgentTaskExecution, prompt: &str) -> Result<(), DaemonError> {
         && task.owner_action == Some(TaskOwnerAction::Question)
         && task.pending_prompt_id.is_none()
     {
-        return Err(error("this task is blocked on its question to the owner, so this turn cannot wait on or change other work. End the turn: the owner's answer continues the task"));
+        return Err(error(
+            "this task is blocked on its question to the owner, so this turn cannot wait on or change other work. End the turn: the owner's answer continues the task",
+        ));
     }
     if task.state != ExecutionState::Working || task.pending_prompt_id.is_some() {
-        return Err(error("this turn can no longer change its work: it is waiting, finished or already ending. End the turn without more tools"));
+        return Err(error(
+            "this turn can no longer change its work: it is waiting, finished or already ending. End the turn without more tools",
+        ));
     }
     Ok(())
 }

@@ -796,6 +796,7 @@ async fn run_daemon_relay_connector_inner(
             shutdown.clone(),
         ));
     }
+    let _local_ui = local_browser.start_local_ui_from_env().await;
     let mut missing_relay_config_reported = false;
     let mut reconnect_attempt = 0_u32;
     let mut token_refresh_failures = 0_u32;

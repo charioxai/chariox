@@ -471,6 +471,19 @@ impl CallAudioBridge for DspCallBridge {
         };
         let restored = self.give_back(&current.saved, &current.displaced);
         let _ = self.ask_call_audio(call_id, CallAudioMode::Default);
+        // After switching back to HiFi, avoid leaving built-in dictation pinned to the far-side
+        // top noise-cancellation mic (`HiFi__Mic2__source`) when the mouth-facing bottom mic
+        // (`HiFi__Mic1__source`) is available on the same card. External mics are untouched.
+        if let Ok(Some(selected)) = self.speaker_profile.restore_hifi_speech_source() {
+            crate::logging::info_with_fields(
+                "calls.audio",
+                "restored HiFi bottom microphone as default audio source after call end",
+                serde_json::json!({
+                    "modem_call_id": call_id,
+                    "source": selected,
+                }),
+            );
+        }
         // Restore the pre-call PipeWire default source mute state AFTER switching back to Default
         // (HiFi), because callaudiod's MuteMic can persist Mic2 "mute": true in WirePlumber across
         // profile switches. Never leave an originally unmuted mic muted after hangup; if the mic

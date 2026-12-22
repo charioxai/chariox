@@ -6,8 +6,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::DaemonError;
 
 /// Optional self-hosted or custom Chariox Store configuration (`[store]` in `config.toml`).
-/// When `url` is unset and `CHARIOX_STORE_URL` is unset, Store requests return a plain
-/// `StoreResponse::NotConfigured` state with no error.
+/// Resolution order: `CHARIOX_STORE_URL` > `[store] url` > linked Cloud Store URL
+/// (advertised by Cloud or derived from `{cloud.api_url}/store`).
+/// When none applies, Store requests return a plain `StoreResponse::NotConfigured` state.
 /// Trusts the Chariox publisher pins shipped beside the kernel (`builtin_apps::chariox_publisher_keys()`)
 /// plus any explicitly configured custom publisher pin.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +44,23 @@ pub(crate) fn is_allowed_store_url(raw: &str) -> Result<url::Url, DaemonError> {
             message: "the Store URL must use https:// (http:// is allowed only for loopback)",
         })
     }
+}
+
+/// Validates a Store URL advertised by a linked Cloud: plain https:// (or loopback http://)
+/// without query string, fragment, or embedded credentials.
+pub(crate) fn parse_cloud_store_url(raw: &str) -> Result<String, DaemonError> {
+    let parsed = is_allowed_store_url(raw)?;
+    if parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(DaemonError::InvalidConfig {
+            field: "store.url",
+            message: "a Cloud Store URL must not include query, fragment, or credentials",
+        });
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
 }
 
 pub(crate) fn parse_store_public_key(public_key_base64: &str) -> Result<VerifyingKey, DaemonError> {
@@ -253,5 +271,30 @@ mod tests {
             .store
             .configured_publisher_pin()
             .is_none());
+    }
+
+    #[test]
+    fn parse_cloud_store_url_accepts_plain_https_or_loopback_and_rejects_unsafe_forms() {
+        assert_eq!(
+            parse_cloud_store_url("https://store.example.test/").unwrap(),
+            "https://store.example.test"
+        );
+        assert_eq!(
+            parse_cloud_store_url("https://cloud.example.test/store/").unwrap(),
+            "https://cloud.example.test/store"
+        );
+        assert_eq!(
+            parse_cloud_store_url("http://127.0.0.1:8790/store/").unwrap(),
+            "http://127.0.0.1:8790/store"
+        );
+        for bad in [
+            "http://store.example.test",
+            "https://store.example.test?a=1",
+            "https://store.example.test#frag",
+            "https://u:p@store.example.test",
+            "not a url",
+        ] {
+            assert!(parse_cloud_store_url(bad).is_err(), "{bad}");
+        }
     }
 }

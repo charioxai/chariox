@@ -59,6 +59,7 @@ impl DaemonConfig {
             profile.machine_credential = None;
             profile.cloud_session_token = None;
             profile.cloud_session_expires_at_ms = None;
+            updated.cloud_store_url = None;
         }
         updated.cloud_relay = Some(profile);
         updated.persist_kernel_cloud_state()?;
@@ -90,14 +91,49 @@ impl DaemonConfig {
         })
     }
 
+    pub(crate) fn persist_cloud_store_url(
+        &mut self,
+        expected: &PersistedCloudRelayProfile,
+        store_url: Option<String>,
+    ) -> Result<bool, DaemonError> {
+        let Some(current) = self.cloud_relay.as_ref() else {
+            return Ok(false);
+        };
+        if current.kernel_unlinked
+            || !crate::runtime::projection::same_cloud_enrollment(current, expected)
+            || !crate::runtime::cloud_relay_control::cloud_relay_transport_selected(self)
+        {
+            return Ok(false);
+        }
+        let normalized = match store_url {
+            Some(raw) => Some(crate::config::store::parse_cloud_store_url(&raw)?),
+            None => None,
+        };
+        if self.cloud_store_url == normalized {
+            return Ok(false);
+        }
+        let mut updated = self.clone();
+        updated.cloud_store_url = normalized;
+        updated.persist_kernel_cloud_state()?;
+        *self = updated;
+        Ok(true)
+    }
+
     fn with_cloud_relay_profile(&self, profile: Option<PersistedCloudRelayProfile>) -> Self {
         let mut updated = self.clone();
         if profile.is_none() {
             if let Some(kernel_id) = updated.enrolled_cloud_kernel_id() {
                 updated.former_cloud_kernel_id = Some(kernel_id.to_owned());
             }
+            updated.cloud_store_url = None;
         }
-        updated.cloud_relay = profile.map(PersistedCloudRelayProfile::canonicalized);
+        let next_profile = profile.map(PersistedCloudRelayProfile::canonicalized);
+        if next_profile.as_ref().map(|p| p.api_url.as_str())
+            != updated.cloud_relay.as_ref().map(|p| p.api_url.as_str())
+        {
+            updated.cloud_store_url = None;
+        }
+        updated.cloud_relay = next_profile;
         updated.persisted_cloud_kernel_id = updated
             .cloud_relay
             .as_ref()

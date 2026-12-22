@@ -79,6 +79,21 @@ fn apply_issued_route(
     Ok(())
 }
 
+fn parse_advertised_store_url(raw: Option<&str>) -> Option<String> {
+    let raw = raw.map(str::trim).filter(|value| !value.is_empty())?;
+    match crate::config::store::parse_cloud_store_url(raw) {
+        Ok(url) => Some(url),
+        Err(error) => {
+            crate::logging::warn_with_fields(
+                "daemon.relay_client",
+                "ignoring invalid Cloud-advertised Store URL",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+            None
+        }
+    }
+}
+
 pub(crate) async fn execute_cloud_relay_status_request(
     config_projection: &DaemonConfigProjectionStore,
 ) -> Result<LocalDaemonResponse, DaemonError> {
@@ -175,16 +190,19 @@ pub(crate) async fn ensure_cloud_relay_connection_replacing(
     // write follows on its own task, so a slow disk under the app lock cannot stall presence.
     // The save is accepted against what the app and the disk still carry, not against a
     // projected profile that already shows an earlier unsaved renewal.
+    let cloud_store_url = parse_advertised_store_url(issued.store_url.as_deref());
     config_projection.install_cloud_relay_renewal(
         &config,
         updated_profile.clone(),
         issued.token.clone(),
     )?;
+    config_projection.set_cloud_store_url(&updated_profile, cloud_store_url.clone());
     spawn_renewed_token_save(
         runtime_state.clone(),
         profile,
         updated_profile,
         issued.token,
+        cloud_store_url,
     );
     Ok(())
 }
@@ -197,15 +215,27 @@ fn spawn_renewed_token_save(
     expected: crate::config::PersistedCloudRelayProfile,
     updated: crate::config::PersistedCloudRelayProfile,
     token: String,
+    cloud_store_url: Option<String>,
 ) {
     tokio::spawn(async move {
         if let Err(error) = runtime_state
-            .finish_cloud_relay_renewal(expected, Some((updated, token)))
+            .finish_cloud_relay_renewal(expected, Some((updated.clone(), token)))
             .await
         {
             crate::logging::warn_with_fields(
                 "daemon.relay_client",
                 "renewed relay token was not saved",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+            return;
+        }
+        if let Err(error) = runtime_state
+            .persist_cloud_store_url(updated, cloud_store_url)
+            .await
+        {
+            crate::logging::warn_with_fields(
+                "daemon.relay_client",
+                "Cloud-advertised Store URL was not saved",
                 serde_json::json!({ "error": error.to_string() }),
             );
         }
@@ -256,9 +286,20 @@ pub(crate) async fn execute_connect_cloud_relay_request(
     };
     let expected = profile.clone();
     apply_issued_route(&mut profile, &issued)?;
+    let cloud_store_url = parse_advertised_store_url(issued.store_url.as_deref());
     let profile = runtime_state
         .connect_cloud_relay(expected, profile, issued.token)
         .await?;
+    if let Err(error) = runtime_state
+        .persist_cloud_store_url(profile.clone(), cloud_store_url)
+        .await
+    {
+        crate::logging::warn_with_fields(
+            "daemon.relay_client",
+            "Cloud-advertised Store URL was not saved on connect",
+            serde_json::json!({ "error": error.to_string() }),
+        );
+    }
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {

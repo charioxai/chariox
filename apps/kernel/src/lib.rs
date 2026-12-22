@@ -108,6 +108,7 @@ pub(crate) mod workspace_live_sync_journal;
 pub use app::DaemonApp;
 pub use config::DaemonConfig;
 pub use error::DaemonError;
+pub use transport::relay_client::local_browser::local_ui::run_local_ui_ticket_cli;
 pub use transport::relay_client::rtc_dial::run_cli_rtc_dial;
 
 /// This kernel's version: the release a release build was stamped with, else the crate's.

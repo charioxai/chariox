@@ -310,6 +310,7 @@ async fn connection_closing_for_backpressure_admits_no_more_requests() {
                 watch_task: None,
                 resource_watch: None,
                 outside_wait_requests: Default::default(),
+                local_owner_cloud_bootstrap_requests: Default::default(),
             })),
             inbound_request_admission: &InboundRequestAdmission::new(
                 MIN_PROCESS_INBOUND_REQUEST_LIMIT,
@@ -2282,6 +2283,7 @@ async fn dispatch_transport_test_request(
             watch_task: None,
             resource_watch: None,
             outside_wait_requests: Default::default(),
+            local_owner_cloud_bootstrap_requests: Default::default(),
         })),
     )
     .await
@@ -2853,6 +2855,7 @@ async fn md3_transport_disconnect_fences_input_queued_behind_vault_barrier() {
         watch_task: None,
         resource_watch: None,
         outside_wait_requests: Default::default(),
+        local_owner_cloud_bootstrap_requests: Default::default(),
     }));
     let queued_router = router.clone();
     let queued_connection = connection.clone();

@@ -6,12 +6,20 @@
 set -euo pipefail
 
 floor="${CHARIOX_GLIBC_FLOOR:-$(getconf GNU_LIBC_VERSION | awk '{print $2}')}"
+glibcxx_floor="${CHARIOX_GLIBCXX_FLOOR:-}"
 rejected=0
 for binary in "$@"; do
-  required="$(objdump -T "$binary" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -Vu | tail -n 1)"
+  required="$({ objdump -T "$binary" | grep -o 'GLIBC_[0-9][0-9.]*' || true; } | sed 's/^GLIBC_//' | sort -Vu | tail -n 1)"
   if [[ -n "$required" && "$(printf '%s\n%s\n' "$required" "$floor" | sort -V | tail -n 1)" != "$floor" ]]; then
     echo "prebuilt $(basename "$binary") needs glibc $required but the slice image has glibc $floor" >&2
     rejected=1
+  fi
+  if [[ -n "$glibcxx_floor" ]]; then
+    cxx_required="$({ objdump -T "$binary" | grep -o 'GLIBCXX_[0-9][0-9.]*' || true; } | sed 's/^GLIBCXX_//' | sort -Vu | tail -n 1)"
+    if [[ -n "$cxx_required" && "$(printf '%s\n%s\n' "$cxx_required" "$glibcxx_floor" | sort -V | tail -n 1)" != "$glibcxx_floor" ]]; then
+      echo "prebuilt $(basename "$binary") needs GLIBCXX_$cxx_required but the floor is GLIBCXX_$glibcxx_floor" >&2
+      rejected=1
+    fi
   fi
 done
 if [[ "$rejected" != 0 ]]; then

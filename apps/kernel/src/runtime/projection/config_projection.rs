@@ -182,6 +182,28 @@ impl DaemonConfigProjectionStore {
         Ok(())
     }
 
+    pub(crate) fn set_cloud_store_url(
+        &self,
+        expected: &crate::config::PersistedCloudRelayProfile,
+        store_url: Option<String>,
+    ) {
+        let updated = {
+            let mut config = self
+                .config
+                .lock()
+                .expect("daemon config projection lock should not be poisoned");
+            let matches = config.cloud_relay.as_ref().is_some_and(|current| {
+                !current.kernel_unlinked && same_cloud_enrollment(current, expected)
+            });
+            if !matches || config.cloud_store_url == store_url {
+                return;
+            }
+            config.cloud_store_url = store_url;
+            config.clone()
+        };
+        self.notify_observers(&updated);
+    }
+
     /// Asked under the app lock. The projected address can change repeatedly while
     /// the first save waits. Only the exact durable baseline may be overwritten.
     pub(crate) fn can_save_renewal(&self, token: &str, config: &DaemonConfig) -> bool {

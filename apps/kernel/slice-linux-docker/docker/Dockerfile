@@ -70,12 +70,27 @@ ARG CHARIOX_PREBUILT_RUNTIME=0
 ARG CARGO_PROFILE_RELEASE_OPT_LEVEL=3
 ARG CHARIOX_RUNTIME_BUILD_PROFILE=release
 ARG CHARIOX_CARGO_BUILD_JOBS=1
+ARG CHARIOX_SOURCE_COMMIT=""
 RUN mkdir -p /opt/chariox-runtime-bin /opt/chariox-runtime-lib/chariox/display-codecs \
   && case "$CHARIOX_CARGO_BUILD_JOBS" in 1|2) ;; *) echo "Cargo jobs must be 1 or 2" >&2; exit 2 ;; esac \
+  && if [ -n "$CHARIOX_SOURCE_COMMIT" ]; then \
+      case "$CHARIOX_SOURCE_COMMIT" in \
+        *[!0-9a-f]*) echo "CHARIOX_SOURCE_COMMIT must be a 40-character lowercase hex commit" >&2; exit 2 ;; \
+      esac; \
+      [ "${#CHARIOX_SOURCE_COMMIT}" -eq 40 ] || { echo "CHARIOX_SOURCE_COMMIT must be a 40-character lowercase hex commit" >&2; exit 2; }; \
+      export CHARIOX_SOURCE_COMMIT; \
+    else \
+      unset CHARIOX_SOURCE_COMMIT; \
+    fi \
   && if [ "$CHARIOX_PREBUILT_RUNTIME" = "1" ]; then \
       test -x /opt/chariox-prebuilt/chariox-kernel \
       && test -x /opt/chariox-prebuilt/chariox-relay \
       && bash apps/kernel/slice-linux-docker/docker/check-prebuilt-glibc.sh /opt/chariox-prebuilt/chariox-kernel /opt/chariox-prebuilt/chariox-relay \
+      && if [ -n "${CHARIOX_SOURCE_COMMIT:-}" ]; then \
+        actual_commit="$(/opt/chariox-prebuilt/chariox-kernel --source-commit)" \
+        && [ "$actual_commit" = "$CHARIOX_SOURCE_COMMIT" ] \
+        || { echo "prebuilt chariox-kernel --source-commit ($actual_commit) did not match CHARIOX_SOURCE_COMMIT ($CHARIOX_SOURCE_COMMIT)" >&2; exit 2; }; \
+      fi \
       && install -m 0755 /opt/chariox-prebuilt/chariox-kernel /opt/chariox-runtime-bin/chariox-kernel \
       && install -m 0755 /opt/chariox-prebuilt/chariox-relay /opt/chariox-runtime-bin/chariox-relay \
       && if [ -e /opt/chariox-prebuilt/chariox ]; then \
@@ -112,6 +127,7 @@ RUN mkdir -p /opt/chariox-runtime-bin /opt/chariox-runtime-lib/chariox/display-c
           && CARGO_BUILD_JOBS="$CHARIOX_CARGO_BUILD_JOBS" CARGO_INCREMENTAL=0 cargo build --locked --release --package chariox-app-package --bin chariox-app-package \
           && CARGO_BUILD_JOBS="$CHARIOX_CARGO_BUILD_JOBS" CARGO_INCREMENTAL=0 cargo build --locked --release --package chariox-app-wasm-worker --bin chariox-app-wasm-worker \
           && CARGO_BUILD_JOBS="$CHARIOX_CARGO_BUILD_JOBS" CARGO_INCREMENTAL=0 cargo build --locked --release --package chariox-app-node-worker --bin chariox-app-node-worker \
+          && CHARIOX_GLIBC_FLOOR=2.36 CHARIOX_GLIBCXX_FLOOR=3.4.30 bash apps/kernel/slice-linux-docker/docker/check-prebuilt-glibc.sh target/release/chariox-kernel target/release/chariox-managed-bootstrap target/release/chariox-relay target/release/chariox-app-package target/release/chariox-app-wasm-worker target/release/chariox-app-node-worker \
           && profile_dir="release" \
           ;; \
         dev) \
@@ -121,6 +137,12 @@ RUN mkdir -p /opt/chariox-runtime-bin /opt/chariox-runtime-lib/chariox/display-c
           ;; \
         *) echo "unsupported runtime build profile: $CHARIOX_RUNTIME_BUILD_PROFILE" >&2; exit 2 ;; \
       esac \
+      && if [ -n "${CHARIOX_SOURCE_COMMIT:-}" ]; then \
+        actual_commit="$("target/$profile_dir/chariox-kernel" --source-commit)" \
+        && [ "$actual_commit" = "$CHARIOX_SOURCE_COMMIT" ] \
+        || { echo "built chariox-kernel --source-commit ($actual_commit) did not match CHARIOX_SOURCE_COMMIT ($CHARIOX_SOURCE_COMMIT)" >&2; exit 2; }; \
+        printf '%s\n' "$actual_commit" > "target/$profile_dir/chariox-kernel.source-commit"; \
+      fi \
       && install -m 0755 "target/$profile_dir/chariox-kernel" /opt/chariox-runtime-bin/chariox-kernel \
       && install -m 0755 "target/$profile_dir/chariox-relay" /opt/chariox-runtime-bin/chariox-relay \
       && install -m 0644 /opt/chariox-display-codecs/lib/libavcodec.so.61 /opt/chariox-runtime-lib/chariox/display-codecs/libavcodec.so.61 \
@@ -149,6 +171,8 @@ RUN --mount=type=bind,from=cli-source,target=/src \
 FROM scratch AS managed-release-artifacts
 COPY --from=cli-builder /out/chariox /chariox
 COPY --from=rust-builder /opt/chariox-source/target/release/chariox-kernel /chariox-kernel
+# Recorded by running the kernel inside this Linux build, so the caller never executes the Linux binary.
+COPY --from=rust-builder /opt/chariox-source/target/release/chariox-kernel.source-commit /chariox-kernel.source-commit
 COPY --from=rust-builder /opt/chariox-source/target/release/chariox-managed-bootstrap /chariox-managed-bootstrap
 COPY --from=rust-builder /opt/chariox-source/target/release/chariox-relay /chariox-relay
 COPY --from=rust-builder /opt/chariox-source/target/release/chariox-app-package /chariox-app-package

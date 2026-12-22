@@ -1184,6 +1184,7 @@ async fn a_wait_reply_queued_when_the_run_ends_is_sent_as_the_ending_receipt() {
         watch_task: None,
         resource_watch: None,
         outside_wait_requests: [("wait".to_string(), state.track_outside_wait())].into(),
+        local_owner_cloud_bootstrap_requests: Default::default(),
     }));
     let outbound = crate::runtime_transport::outbound::OutboundBoundary::new(
         state.clone(),
@@ -1293,6 +1294,7 @@ async fn a_wait_reply_written_during_the_grants_teardown_is_sent_as_the_ending_r
             ("wait-3".into(), state.track_outside_wait()),
         ]
         .into(),
+        local_owner_cloud_bootstrap_requests: Default::default(),
     }));
     let outbound = crate::runtime_transport::outbound::OutboundBoundary::new(
         state.clone(),
@@ -1420,6 +1422,7 @@ async fn shutdown_waits_for_admitted_outside_wait_write_then_drains_promptly() {
         watch_task: None,
         resource_watch: None,
         outside_wait_requests: [("wait-shutdown".to_string(), state.track_outside_wait())].into(),
+        local_owner_cloud_bootstrap_requests: Default::default(),
     }));
     let outbound = crate::runtime_transport::outbound::OutboundBoundary::new(
         state.clone(),

@@ -1154,20 +1154,23 @@ impl RoomTerminalService {
             let notified = owner.output_changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let (ready, sweep, epoch) = {
+            let (ready, sweep) = {
                 let state = owner.lock();
                 let terminal = &state.terminal;
                 let prompt_ready =
                     terminal.mark_tracking || terminal.first_prompt_deadline.is_none();
+                // Wait for bash's PS1 bytes after the first prompt finish mark to drain
+                // and for pump_terminal itself to observe a quiet idle tick, so a late
+                // prompt burst cannot call owner.mark_busy() right after we return.
+                let quiet = terminal.last_output_at.elapsed() >= PUMP_INTERVAL;
                 let idle = prompt_ready
+                    && quiet
+                    && !owner.is_cached_busy()
                     && !terminal.is_busy(&state.pty)
                     && !terminal.driver.has_submission();
-                (idle, terminal.session_sweep, owner.work_epoch())
+                (idle, terminal.session_sweep)
             };
-            if ready
-                && !sweep.is_some_and(|sweep| sweep.has_jobs())
-                && !owner.record_sweep_work(epoch, false)
-            {
+            if ready && !sweep.is_some_and(|sweep| sweep.has_jobs()) {
                 self.report_work();
                 return;
             }

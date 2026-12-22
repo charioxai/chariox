@@ -25,6 +25,8 @@ pub(crate) mod agent_subtree_deletion;
 pub(crate) mod app_accounts;
 pub(crate) mod app_activation;
 pub(crate) mod app_active_release;
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+pub(crate) mod app_agent_permissions;
 pub(crate) mod app_automations;
 pub(crate) mod app_bindings;
 pub(crate) mod app_connections;
@@ -45,7 +47,6 @@ pub(crate) mod app_logs;
 pub(crate) mod app_owner_enrollment;
 pub(crate) mod app_publisher_operations;
 pub(crate) mod app_publishers;
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub(crate) mod app_snapshot_restore;
 pub(crate) mod app_snapshots;
 pub(crate) mod app_standing;
@@ -304,6 +305,7 @@ enum DurableWriterRequest {
     AppConnectionGrant(Box<app_connections::ConnectionGrantRequest>),
     AppAccount(Box<app_accounts::AccountRequest>),
     AppStanding(Box<app_standing::StandingRequest>),
+    AppAgentPermission(Box<app_agent_permissions::AgentPermissionRequest>),
     AppBinding(Box<app_bindings::AppBindingRequest>),
     AppAutomation(Box<app_automations::AppAutomationRequest>),
     AgentLifecycle(Box<agent_lifecycle::Request>),
@@ -675,6 +677,7 @@ impl DurableKernelStateStore {
             .and_then(|()| app_connections::initialize(&connection))
             .and_then(|()| app_accounts::initialize(&connection))
             .and_then(|()| app_standing::initialize(&connection))
+            .and_then(|()| app_agent_permissions::initialize(&connection))
             .map_err(|_| DaemonError::LocalTransport {
                 operation: "durable_state.app_file_grants",
                 message: "App file grant schema could not be initialized".into(),
@@ -2043,6 +2046,10 @@ fn run_durable_writer_with(
             }
             DurableWriterRequest::AppStanding(request) => {
                 app_standing::execute(&mut connection, *request);
+                continue;
+            }
+            DurableWriterRequest::AppAgentPermission(request) => {
+                app_agent_permissions::execute(&mut connection, *request);
                 continue;
             }
             DurableWriterRequest::AppConnectionGrant(request) => {

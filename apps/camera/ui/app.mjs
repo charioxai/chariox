@@ -687,12 +687,26 @@ function wireEvents() {
   el('btn-banner-close').addEventListener('click', hideBanner);
 
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) {
-      if (el('camera-app').dataset.view === 'capture') {
-        ensureViewfinderOpenAndKick();
-      } else {
-        previewLoop.kick();
+    if (document.hidden) {
+      previewLoop.stop();
+      state.viewfinderPausedByHide = true;
+      call('camera_viewfinder_stop', {})
+        .then((res) => {
+          if (document.hidden && res?.state) applyCameraState(res.state);
+        })
+        .catch(() => {});
+      return;
+    }
+    const wasPausedByHide = state.viewfinderPausedByHide === true;
+    state.viewfinderPausedByHide = false;
+    previewLoop.start();
+    if (el('camera-app').dataset.view === 'capture') {
+      if (wasPausedByHide && state.cameraState) {
+        state.cameraState = { ...state.cameraState, viewfinder_open: false };
       }
+      ensureViewfinderOpenAndKick();
+    } else {
+      previewLoop.kick();
     }
   });
 

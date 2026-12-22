@@ -48,6 +48,9 @@ pub const HOLD_FOR_CALLER: Duration = Duration::from_secs(5);
 pub const QUESTION_WAIT: Duration = Duration::from_secs(45);
 /// What the cascade says first when the live voice failed during the call.
 pub const VOICE_RESUMED: &str = "Sorry, the line dropped for a moment. Please go on.";
+/// Maximum automatic call-agent turn retries on transient stall/network failure before handing off.
+pub const MAX_CALL_AGENT_TURN_RETRIES: u8 = 2;
+
 /// What the caller hears at once when the agent cannot go on (row 1273).
 pub const AGENT_FAILED_LINE: &str = "One moment, please.";
 /// The rules of every agent call, for the supervising call agent.
@@ -222,6 +225,10 @@ struct ConversationState {
     caller_speaking: bool,
     reply: ReplyWindow,
     ended: Option<ConversationEnd>,
+    /// Automatic recovery retries already attempted for transient call-agent turn stalls.
+    turn_retries: u8,
+    /// True while a transient call-agent turn failure is actively being retried in the background.
+    retrying_turn: bool,
     tools_used: BTreeSet<String>,
     /// A live voice talks with the caller; the agent supervises it.
     live: bool,
@@ -509,6 +516,35 @@ impl AgentConversation {
 
     pub(super) fn farewell_queued(&self) -> bool {
         self.lock().farewell
+    }
+
+    /// Claims one automatic turn-recovery retry slot for a transient call-agent failure while
+    /// the call is still active. Returns the 1-based attempt number, or `None` when retries are
+    /// exhausted, a retry is already in flight, or the call has ended/failed.
+    pub fn try_claim_turn_retry(&self) -> Option<u8> {
+        let mut state = self.lock();
+        if state.ended.is_some()
+            || state.agent_failed.is_some()
+            || state.retrying_turn
+            || state.turn_retries >= MAX_CALL_AGENT_TURN_RETRIES
+        {
+            return None;
+        }
+        state.turn_retries += 1;
+        state.retrying_turn = true;
+        Some(state.turn_retries)
+    }
+
+    pub fn finish_turn_retry(&self) {
+        self.lock().retrying_turn = false;
+    }
+
+    pub fn is_retrying_turn(&self) -> bool {
+        self.lock().retrying_turn
+    }
+
+    pub fn turn_retry_count(&self) -> u8 {
+        self.lock().turn_retries
     }
 
     /// The agent cannot go on (row 1273): the caller hears at once that someone is coming and the transcript says why.

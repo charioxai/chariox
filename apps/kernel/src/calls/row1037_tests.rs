@@ -484,9 +484,9 @@ fn row_1334_alsa_capture_and_playback_pass_low_latency_period_and_start_delay() 
         .expect("aplay command logged");
     assert!(
         aplay_line.contains("--period-time=20000")
-            && aplay_line.contains("--buffer-time=100000")
-            && aplay_line.contains("--start-delay=40000"),
-        "aplay must configure 20 ms period / 100 ms buffer / 40 ms start delay: {aplay_line}"
+            && aplay_line.contains("--buffer-time=240000")
+            && aplay_line.contains("--start-delay=120000"),
+        "aplay must configure 20 ms period / 240 ms buffer / 120 ms start delay: {aplay_line}"
     );
     assert_eq!(sink.spawn_count(), 1);
 }
@@ -1115,6 +1115,161 @@ fn row1335_alsa_sink_counts_aplay_stderr_underruns() {
     );
 }
 
+#[test]
+fn alsa_sink_finish_turn_playback_drains_stdin_cleanly_without_killing_tail() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TestTempDir::new("calls-alsa-finish-turn");
+    let drained_path = dir.path().join("drained.raw");
+    let arecord = dir.path().join("fake-arecord.sh");
+    let aplay = dir.path().join("fake-aplay.sh");
+    std::fs::write(&arecord, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::write(
+        &aplay,
+        format!(
+            "#!/bin/sh\ncat > \"{}\"\necho DONE >> \"{}\"\n",
+            drained_path.display(),
+            dir.path().join("done.flag").display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&arecord, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&aplay, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let handle = BridgeHandle {
+        call_id: "turn-drain".to_string(),
+        playback_target: super::dsp_bridge::CALL_PLAYBACK_PCM.to_string(),
+        capture_source: super::dsp_bridge::CALLER_CAPTURE_PCM.to_string(),
+        sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
+        channels: 1,
+        call_audio_mode: CallAudioModeState::Call,
+        audio_use: CallAudioUse::KernelVoice,
+    };
+    let streams = AlsaCallBridge::with_binaries(
+        arecord.to_string_lossy().to_string(),
+        aplay.to_string_lossy().to_string(),
+    );
+    let sink = streams.open_sink(&handle).expect("open sink");
+    let frame = speech_frame_20ms(4_000);
+    sink.write_16khz_pcm(&frame).unwrap();
+    sink.write_16khz_pcm(&frame).unwrap();
+    sink.finish_turn_playback().unwrap();
+
+    let done_flag = dir.path().join("done.flag");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !done_flag.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        done_flag.exists(),
+        "finish_turn_playback must let aplay drain stdin and exit cleanly"
+    );
+    assert_eq!(std::fs::read(&drained_path).unwrap().len(), frame.len() * 2);
+}
+
+#[test]
+fn alsa_sink_barge_in_cuts_off_turn_end_drain_immediately() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TestTempDir::new("calls-alsa-bargein-drain");
+    let arecord = dir.path().join("fake-arecord.sh");
+    let aplay = dir.path().join("fake-aplay.sh");
+    let draining_flag = dir.path().join("draining.flag");
+    std::fs::write(&arecord, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::write(
+        &aplay,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\necho DRAINING > \"{}\"\nsleep 5\n",
+            draining_flag.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&arecord, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&aplay, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let handle = BridgeHandle {
+        call_id: "bargein-drain".to_string(),
+        playback_target: super::dsp_bridge::CALL_PLAYBACK_PCM.to_string(),
+        capture_source: super::dsp_bridge::CALLER_CAPTURE_PCM.to_string(),
+        sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
+        channels: 1,
+        call_audio_mode: CallAudioModeState::Call,
+        audio_use: CallAudioUse::KernelVoice,
+    };
+    let streams = AlsaCallBridge::with_binaries(
+        arecord.to_string_lossy().to_string(),
+        aplay.to_string_lossy().to_string(),
+    );
+    let sink = streams.open_sink(&handle).expect("open sink");
+    sink.write_16khz_pcm(&speech_frame_20ms(4_000)).unwrap();
+    sink.finish_turn_playback().unwrap();
+
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !draining_flag.exists() && std::time::Instant::now() < wait_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        draining_flag.exists(),
+        "fake aplay must enter post-EOF drain before barge-in"
+    );
+
+    let start = std::time::Instant::now();
+    sink.stop_playback().unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(300),
+        "barge-in during turn-end drain must terminate aplay within 300 ms, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn alsa_sink_stop_playback_does_not_deadlock_when_write_queue_is_full() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TestTempDir::new("calls-alsa-full-queue");
+    let arecord = dir.path().join("fake-arecord.sh");
+    let aplay = dir.path().join("fake-aplay.sh");
+    let started_flag = dir.path().join("started.flag");
+    std::fs::write(&arecord, "#!/bin/sh\nexit 0\n").unwrap();
+    // Simulate a momentarily slow aplay consumer so >48 writes pile up in the queue,
+    // then confirm stop_playback() never blocks waiting for write slots.
+    std::fs::write(
+        &aplay,
+        format!(
+            "#!/bin/sh\necho STARTED > \"{}\"\nwhile dd bs=640 count=1 >/dev/null 2>&1; do sleep 0.05; done\n",
+            started_flag.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&arecord, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&aplay, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let handle = BridgeHandle {
+        call_id: "full-queue".to_string(),
+        playback_target: super::dsp_bridge::CALL_PLAYBACK_PCM.to_string(),
+        capture_source: super::dsp_bridge::CALLER_CAPTURE_PCM.to_string(),
+        sample_rate_hz: DEFAULT_CALL_SAMPLE_RATE_HZ,
+        channels: 1,
+        call_audio_mode: CallAudioModeState::Call,
+        audio_use: CallAudioUse::KernelVoice,
+    };
+    let streams = AlsaCallBridge::with_binaries(
+        arecord.to_string_lossy().to_string(),
+        aplay.to_string_lossy().to_string(),
+    );
+    let sink = streams.open_sink(&handle).expect("open sink");
+    let frame = speech_frame_20ms(4_000);
+    for _ in 0..80 {
+        sink.write_16khz_pcm(&frame).unwrap();
+    }
+    let start = std::time::Instant::now();
+    sink.stop_playback().unwrap();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "stop_playback must never deadlock when the write queue is full"
+    );
+}
+
 #[tokio::test]
 async fn row1335_cascade_multi_sentence_reply_does_not_reprefill_at_sentence_boundaries() {
     struct TimestampSink {
@@ -1180,18 +1335,248 @@ async fn row1335_cascade_multi_sentence_reply_does_not_reprefill_at_sentence_bou
     let writes = sink.writes.lock().unwrap().clone();
     assert_eq!(writes.len(), 20, "all 4 sentences (20 frames) must play");
 
-    // Only the opening tick pre-fills 3 frames (60 ms lead). Subsequent sentence boundaries must
-    // keep steady 20 ms pacing instead of resetting and bursting 3 frames (+40 ms bloat each).
+    // Only the opening tick pre-fills `PLAYBACK_PREFILL_FRAMES` (8 frames = 160 ms lead).
+    // Subsequent sentence boundaries must keep steady 20 ms pacing instead of resetting and
+    // re-prefilling, so the remaining 12 frames of a 400 ms (20-frame) reply span ~240 ms.
+    let prefill = super::playback_pacer::PLAYBACK_PREFILL_FRAMES;
     let total_span = writes[19].saturating_duration_since(writes[0]);
     assert!(
-        total_span >= std::time::Duration::from_millis(300),
-        "400 ms multi-sentence reply with 60 ms initial lead should span >=300 ms, got {total_span:?}"
+        total_span >= std::time::Duration::from_millis(200),
+        "400 ms multi-sentence reply with 160 ms initial lead should span >=200 ms, got {total_span:?}"
     );
-    for idx in 3..=17 {
+    for idx in prefill..=17 {
         let burst_span = writes[idx + 2].saturating_duration_since(writes[idx]);
         assert!(
-            burst_span >= std::time::Duration::from_millis(20),
-            "unexpected 3-frame re-prefill burst at frame {idx}: span={burst_span:?}"
+            burst_span >= std::time::Duration::from_millis(15),
+            "unexpected re-prefill burst at frame {idx}: span={burst_span:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn cascade_opening_greeting_is_not_aborted_by_caller_speech_before_first_audio_frame() {
+    struct DelayedGreetingTts {
+        delay: std::time::Duration,
+        sample_rate_hz: u32,
+        samples: usize,
+    }
+
+    impl TtsEngine for DelayedGreetingTts {
+        fn synthesize(
+            &self,
+            _voice_dir: &std::path::Path,
+            _voice: &crate::voice::catalog::VoiceSpec,
+            _text: &str,
+        ) -> Result<crate::voice::engine::SynthesizedAudio, DaemonError> {
+            std::thread::sleep(self.delay);
+            Ok(crate::voice::engine::SynthesizedAudio {
+                pcm: vec![0x22; self.samples * 2],
+                sample_rate_hz: self.sample_rate_hz,
+            })
+        }
+
+        fn release(&self) {}
+    }
+
+    struct CountingSink {
+        bytes: AtomicUsize,
+    }
+
+    impl CallAudioSink for CountingSink {
+        fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
+            self.bytes
+                .fetch_add(pcm_16khz_s16le.len(), Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn stop_playback(&self) -> Result<(), DaemonError> {
+            Ok(())
+        }
+    }
+
+    let dir = TestTempDir::new("chariox-cascade-opening-greeting-protected");
+    let sink = Arc::new(CountingSink {
+        bytes: AtomicUsize::new(0),
+    });
+    // 120 ms synthesis delay + 10 frames (200 ms) of opening disclosure audio.
+    let tts = Arc::new(DelayedGreetingTts {
+        delay: std::time::Duration::from_millis(120),
+        sample_rate_hz: 16_000,
+        samples: 3_200,
+    });
+    let session = CallAgentSession::new(
+        CallAgentConfig::new(
+            "call-opening-protected",
+            "0",
+            "+14155550188",
+            ModemCallDirection::Incoming,
+            dir.path().to_path_buf(),
+        ),
+        Arc::new(FixedTranscriber("Hello?")),
+        Arc::new(StaticResponder {
+            reply: Ok(String::new()),
+        }),
+        tts,
+        sink.clone(),
+    );
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let capture = Box::new(PacedChannelCapture {
+        rx,
+        stops: Arc::new(AtomicUsize::new(0)),
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let driver = tokio::spawn(super::voice_driver::run_call_voice_duplex_owned(
+        session,
+        capture,
+        cancel.clone(),
+        ResponderOnly,
+        Some("Hello, this is the automated assistant.".to_string()),
+    ));
+
+    // Caller says "Hello?" immediately while Piper is still synthesizing frame 0.
+    // This must NOT abort the opening greeting into 0-frame dead silence.
+    for _ in 0..4 {
+        let _ = tx.send(speech_frame_20ms(4_500));
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while sink.bytes.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+        let _ = tx.send(silence_frame_20ms());
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    assert!(
+        sink.bytes.load(Ordering::SeqCst) > 0,
+        "opening greeting must play audio instead of being aborted before frame 0"
+    );
+
+    drop(tx);
+    cancel.store(true, Ordering::Release);
+    let summary = driver.await.unwrap().expect("driver exits cleanly");
+    assert!(
+        summary.outbound_bytes_written > 0,
+        "opening greeting must write outbound PCM bytes: {summary:?}"
+    );
+    assert_eq!(
+        summary.barge_in_count, 0,
+        "speech before first greeting frame must not count as barge-in abort"
+    );
+}
+
+#[tokio::test]
+async fn cascade_two_sentence_reply_finishes_playback_once_after_both_sentences() {
+    struct SecondSentenceDelayedTts {
+        calls: AtomicUsize,
+        second_delay: std::time::Duration,
+        sample_rate_hz: u32,
+        samples: usize,
+    }
+
+    impl TtsEngine for SecondSentenceDelayedTts {
+        fn synthesize(
+            &self,
+            _voice_dir: &std::path::Path,
+            _voice: &crate::voice::catalog::VoiceSpec,
+            _text: &str,
+        ) -> Result<crate::voice::engine::SynthesizedAudio, DaemonError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 1 {
+                // Keep sentence 2 in flight past sentence 1's drain so `pending_outbound_sentences`
+                // is empty while `has_tts` is still true.
+                std::thread::sleep(self.second_delay);
+            }
+            Ok(crate::voice::engine::SynthesizedAudio {
+                pcm: vec![0x33; self.samples * 2],
+                sample_rate_hz: self.sample_rate_hz,
+            })
+        }
+
+        fn release(&self) {}
+    }
+
+    struct FinishRecordingSink {
+        frames_written: AtomicUsize,
+        finish_at_frames: Mutex<Vec<usize>>,
+    }
+
+    impl CallAudioSink for FinishRecordingSink {
+        fn write_16khz_pcm(&self, _pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
+            self.frames_written.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn finish_turn_playback(&self) -> Result<(), DaemonError> {
+            let written = self.frames_written.load(Ordering::SeqCst);
+            self.finish_at_frames.lock().unwrap().push(written);
+            Ok(())
+        }
+
+        fn stop_playback(&self) -> Result<(), DaemonError> {
+            Ok(())
+        }
+    }
+
+    let dir = TestTempDir::new("chariox-cascade-two-sentence-single-finish");
+    let sink = Arc::new(FinishRecordingSink {
+        frames_written: AtomicUsize::new(0),
+        finish_at_frames: Mutex::new(Vec::new()),
+    });
+    // 5 frames (100 ms) per sentence × 2 sentences = 10 frames total.
+    let tts = Arc::new(SecondSentenceDelayedTts {
+        calls: AtomicUsize::new(0),
+        second_delay: std::time::Duration::from_millis(160),
+        sample_rate_hz: 16_000,
+        samples: 1_600,
+    });
+    let session = CallAgentSession::new(
+        CallAgentConfig::new(
+            "call-two-sentence-finish",
+            "0",
+            "+14155550177",
+            ModemCallDirection::Incoming,
+            dir.path().to_path_buf(),
+        ),
+        Arc::new(FixedTranscriber("")),
+        Arc::new(StaticResponder {
+            reply: Ok(String::new()),
+        }),
+        tts,
+        sink.clone(),
+    );
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let capture = Box::new(PacedChannelCapture {
+        rx,
+        stops: Arc::new(AtomicUsize::new(0)),
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let driver = tokio::spawn(super::voice_driver::run_call_voice_duplex_owned(
+        session,
+        capture,
+        cancel.clone(),
+        ResponderOnly,
+        Some("First sentence. Second sentence.".to_string()),
+    ));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while sink.finish_at_frames.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+        let _ = tx.send(silence_frame_20ms());
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    // Feed a few extra idle ticks to verify no duplicate finish fires after the reply ends.
+    for _ in 0..4 {
+        let _ = tx.send(silence_frame_20ms());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    drop(tx);
+    cancel.store(true, Ordering::Release);
+    let _summary = driver.await.unwrap().expect("driver exits cleanly");
+
+    let finishes = sink.finish_at_frames.lock().unwrap().clone();
+    assert_eq!(
+        finishes,
+        vec![10],
+        "finish_turn_playback must fire exactly once after all 10 frames of both sentences, got {finishes:?}"
+    );
 }

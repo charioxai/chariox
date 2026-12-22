@@ -656,21 +656,32 @@ async function runOffscreenCaptureHarness({ audioFrames }) {
       resume() { this.resumed += 1; return Promise.resolve(); }
       close() { this.closed += 1; return Promise.resolve(); }
     }
+    const configured = [];
+    let flushes = 0;
+    let closedFrames = 0;
     class FakeAudioEncoder {
       static isConfigSupported = async () => ({ supported: true });
       constructor({ output }) {
         this.output = output;
         this.state = 'unconfigured';
       }
-      configure() { this.state = 'configured'; }
+      configure(cfg) {
+        configured.push({ ...cfg });
+        this.state = 'configured';
+      }
+      flush() {
+        flushes += 1;
+        return Promise.resolve();
+      }
       encode(frame) {
         encoded.push(frame);
+        const last = configured[configured.length - 1];
         this.output({
           byteLength: 4,
           timestamp: frame.timestamp ?? 0,
           duration: 20_000,
           copyTo(dest) { dest.set([1, 2, 3, 4]); },
-        });
+        }, { decoderConfig: { sampleRate: 48_000, numberOfChannels: last?.numberOfChannels ?? 2 } });
       }
       close() { this.state = 'closed'; }
     }
@@ -684,11 +695,12 @@ async function runOffscreenCaptureHarness({ audioFrames }) {
                 return {
                   done: false,
                   value: {
+                    sampleRate: raw.sampleRate ?? 48_000,
                     numberOfFrames: raw.planes[0].length,
                     numberOfChannels: raw.planes.length,
                     timestamp: raw.timestamp ?? frameIndex * 20_000,
                     copyTo(dest, { planeIndex }) { dest.set(raw.planes[planeIndex]); },
-                    close() {},
+                    close() { closedFrames += 1; },
                   },
                 };
               }
@@ -705,7 +717,12 @@ async function runOffscreenCaptureHarness({ audioFrames }) {
       source,
     )(chrome, navigator, FakeAudioContext, FakeAudioEncoder, FakeMediaStreamTrackProcessor, s => Buffer.from(s, 'binary').toString('base64'));
     const dispatch = msg => Promise.all(listeners.map(fn => fn(msg)));
-    return { dispatch, stream, posted, audioContexts, encoded, getTrackStopped: () => trackStopped };
+    return {
+      dispatch, stream, posted, audioContexts, encoded, configured,
+      getFlushes: () => flushes,
+      getClosedFrames: () => closedFrames,
+      getTrackStopped: () => trackStopped,
+    };
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -753,4 +770,26 @@ test('Row 1347 offscreen frameHasSignal checks all stereo channels (encodes righ
   const frames = h.posted.filter(m => m.op === 'frame');
   // 2 initial right-only + 4 trailing silent + 1 resumed right-only = 7 frames
   assert.equal(frames.length, 7, `expected 2 right-only + 4 trailing silent + 1 resumed right-only = 7 frames, got ${frames.length}`);
+});
+
+test('Row 1347 offscreen encoder configures from AudioData rate/channels, reconfigures mid-stream, and rejects >2 channels cleanly', async () => {
+  const stereo44k = { sampleRate: 44_100, planes: [new Float32Array([0.2, -0.2]), new Float32Array([0.2, -0.2])] };
+  const mono48k = { sampleRate: 48_000, planes: [new Float32Array([0.25, -0.25])] };
+  const surround = { sampleRate: 48_000, planes: [new Float32Array([0.1]), new Float32Array([0.1]), new Float32Array([0.1])] };
+  const h = await runOffscreenCaptureHarness({ audioFrames: [stereo44k, mono48k, surround] });
+  const run = h.dispatch({ op: 'start', target: 'tab-3', streamId: 'stream-3', sampleRate: 48_000, channels: 2, bitrate: 64_000 });
+  await run;
+
+  assert.deepEqual(
+    h.configured.map(c => [c.sampleRate, c.numberOfChannels]),
+    [[44_100, 2], [48_000, 1]],
+    'encoder must configure from actual AudioData sampleRate/channels rather than hardcoded 48000/2',
+  );
+  assert.equal(h.getFlushes(), 1, 'mid-stream format change must flush pending frames before reconfiguring');
+  const frames = h.posted.filter(m => m.op === 'frame');
+  assert.equal(frames.length, 2);
+  assert.deepEqual(frames.map(f => [f.sample_rate_hz, f.channels]), [[48_000, 2], [48_000, 1]]);
+  const ended = h.posted.filter(m => m.op === 'ended');
+  assert.deepEqual(ended.map(e => e.reason), ['opus_unsupported']);
+  assert.equal(h.getClosedFrames(), 3, 'every AudioData frame must be closed even on unsupported channel count');
 });

@@ -2311,3 +2311,488 @@ async fn assessment_preserves_initial_blocked_work_after_owner_resume() {
     .unwrap();
     assert!(protected["prior_work_results"].is_null());
 }
+
+#[tokio::test]
+async fn row1477_retryable_provider_error_on_goal_continuation_retries_before_blocking() {
+    use crate::durable_state::agent_lifecycle::{ExecutionState, Operation, Outcome};
+    use crate::provider::{TurnOutcome, TurnOutcomeKind};
+
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let (app, runtime, room, agent) = agent_config_runtime_with_config(config).await;
+    let store = &runtime.owned.durable_state_store;
+    let run_id = {
+        let mut guard = app.lock().await;
+        let run = guard
+            .launch_provider(
+                crate::provider::LaunchProviderRequest::new(
+                    &room,
+                    "dev-stub",
+                    "claude-code",
+                    "default",
+                    "sonnet",
+                )
+                .with_agent_id(&agent),
+            )
+            .expect("launch dev-stub provider run");
+        guard.update_provider_run_projection(run.clone());
+        run.id().to_string()
+    };
+    let owner = runtime
+        .owned
+        .session_store
+        .get_session(&room)
+        .unwrap()
+        .owner_user_id()
+        .to_string();
+
+    // Start a durable goal and advance it into its first continuation turn.
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: owner.clone(),
+            room: room.clone(),
+            agent: agent.clone(),
+            prompt: "goal-work-1".into(),
+            run: Some(run_id.clone()),
+            now: 1,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::StartGoal {
+            task: "goal-work-1".into(),
+            owner,
+            objective: "Keep shipping video latency fixes".into(),
+            minutes: 10,
+            now: 1,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::Settle {
+            room: room.clone(),
+            agent: agent.clone(),
+            prompt: "goal-work-1".into(),
+            run: run_id.clone(),
+            has_answer: true,
+            cancelled: false,
+            now: 2,
+        })
+        .unwrap();
+    let check_prompt = store
+        .agent_task("goal-work-1")
+        .unwrap()
+        .unwrap()
+        .pending_prompt_id
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: String::new(),
+            room: room.clone(),
+            agent: agent.clone(),
+            prompt: check_prompt.clone(),
+            run: Some(run_id.clone()),
+            now: 3,
+        })
+        .unwrap();
+    let Outcome::Settled { task, .. } = store
+        .agent_lifecycle(Operation::EvaluateGoal {
+            task: "goal-work-1".into(),
+            prompt: check_prompt,
+            result: serde_json::json!({
+                "status": "continue",
+                "reason": "Continue benchmarking remaining cases"
+            })
+            .to_string(),
+            now: 4,
+        })
+        .unwrap()
+    else {
+        panic!("expected settled evaluation");
+    };
+    let cont_prompt = task.pending_prompt_id.expect("continuation prompt id");
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: String::new(),
+            room: room.clone(),
+            agent: agent.clone(),
+            prompt: cont_prompt.clone(),
+            run: Some(run_id.clone()),
+            now: 5,
+        })
+        .unwrap();
+
+    // Put the continuation prompt active in session state so failure settlement runs the real path.
+    // Use a short base backoff so the unit test verifies bounded retry without waiting 2s.
+    runtime
+        .owned
+        .goal_continuation_retry_base_ms
+        .store(5_000, std::sync::atomic::Ordering::Relaxed);
+    let attachment = runtime
+        .ensure_agent_message_attachment(
+            &room,
+            &runtime.owned.agent_store.get_agent(&agent).unwrap(),
+        )
+        .unwrap();
+    let prompt_item = crate::session::PromptQueueItem::new(
+        cont_prompt.clone(),
+        &attachment,
+        &agent,
+        "Continue working toward the goal",
+        crate::session::PromptStatus::Running,
+    );
+    runtime
+        .owned
+        .prompt_state_owner
+        .sync_external_active_prompt(
+            &runtime.owned.session_store.get_session(&room).unwrap(),
+            &agent,
+            Some(prompt_item),
+        );
+
+    // Trigger a retryable provider error on the continuation turn -> must retry (1/3), not block.
+    runtime
+        .fail_owned_provider_prompt_with_termination_if_matches(
+            &room,
+            &run_id,
+            "HTTP 503 overloaded",
+            false,
+            Some(&cont_prompt),
+            None,
+            Some(TurnOutcome::new(
+                TurnOutcomeKind::Overloaded,
+                true,
+                "HTTP 503 overloaded",
+            )),
+        )
+        .await
+        .unwrap();
+
+    let after_first_error = store.agent_task("goal-work-1").unwrap().unwrap();
+    assert_eq!(
+        after_first_error.state,
+        ExecutionState::Working,
+        "retryable provider error on a goal continuation turn must retry with backoff before blocking (reason: {})",
+        after_first_error.reason
+    );
+    assert!(
+        after_first_error.pending_prompt_id.is_some(),
+        "retry must schedule a fresh durable continuation prompt"
+    );
+    assert!(
+        after_first_error.reason.contains("(1/3)"),
+        "retry reason should report attempt 1/3: {}",
+        after_first_error.reason
+    );
+
+    // Exhaust retries 2/3, 3/3, then the 4th retryable failure must transition to Blocked.
+    let mut current_prompt = after_first_error.pending_prompt_id.unwrap();
+    for expected_attempt in 2_u32..=3 {
+        store
+            .agent_lifecycle(Operation::Begin {
+                owner: String::new(),
+                room: room.clone(),
+                agent: agent.clone(),
+                prompt: current_prompt.clone(),
+                run: Some(run_id.clone()),
+                now: 5 + u64::from(expected_attempt),
+            })
+            .unwrap();
+        runtime
+            .owned
+            .prompt_state_owner
+            .sync_external_active_prompt(
+                &runtime.owned.session_store.get_session(&room).unwrap(),
+                &agent,
+                Some(crate::session::PromptQueueItem::new(
+                    current_prompt.clone(),
+                    &attachment,
+                    &agent,
+                    "Continue working toward the goal",
+                    crate::session::PromptStatus::Running,
+                )),
+            );
+        runtime
+            .fail_owned_provider_prompt_with_termination_if_matches(
+                &room,
+                &run_id,
+                "HTTP 503 overloaded",
+                false,
+                Some(&current_prompt),
+                None,
+                Some(TurnOutcome::new(
+                    TurnOutcomeKind::Overloaded,
+                    true,
+                    "HTTP 503 overloaded",
+                )),
+            )
+            .await
+            .unwrap();
+        let updated = store.agent_task("goal-work-1").unwrap().unwrap();
+        assert_eq!(updated.state, ExecutionState::Working);
+        assert!(
+            updated.reason.contains(&format!("({expected_attempt}/3)")),
+            "expected attempt {expected_attempt}/3 in {}",
+            updated.reason
+        );
+        current_prompt = updated.pending_prompt_id.unwrap();
+    }
+
+    // 4th retryable failure exhausts the retry budget and transitions cleanly to Blocked.
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: String::new(),
+            room: room.clone(),
+            agent: agent.clone(),
+            prompt: current_prompt.clone(),
+            run: Some(run_id.clone()),
+            now: 10,
+        })
+        .unwrap();
+    runtime
+        .owned
+        .prompt_state_owner
+        .sync_external_active_prompt(
+            &runtime.owned.session_store.get_session(&room).unwrap(),
+            &agent,
+            Some(crate::session::PromptQueueItem::new(
+                current_prompt.clone(),
+                &attachment,
+                &agent,
+                "Continue working toward the goal",
+                crate::session::PromptStatus::Running,
+            )),
+        );
+    runtime
+        .fail_owned_provider_prompt_with_termination_if_matches(
+            &room,
+            &run_id,
+            "HTTP 503 overloaded",
+            false,
+            Some(&current_prompt),
+            None,
+            Some(TurnOutcome::new(
+                TurnOutcomeKind::Overloaded,
+                true,
+                "HTTP 503 overloaded",
+            )),
+        )
+        .await
+        .unwrap();
+    let exhausted = store.agent_task("goal-work-1").unwrap().unwrap();
+    assert_eq!(
+        exhausted.state,
+        ExecutionState::Blocked,
+        "goal must block once bounded continuation retries are exhausted"
+    );
+
+    // Verify shared goal status + owner controls (edit / interval / cancel) and non-owner refusal.
+    let goals = runtime
+        .goal_status_for_room(&room, Some(&agent))
+        .expect("goal status should list the goal");
+    assert_eq!(goals.len(), 1);
+    let goal_id = goals[0].goal.as_ref().unwrap().id.clone();
+    let rev = goals[0].revision;
+    let owner_id = runtime
+        .owned
+        .session_store
+        .get_session(&room)
+        .unwrap()
+        .owner_user_id()
+        .to_string();
+
+    assert!(
+        runtime
+            .control_goal_for_owner(crate::runtime::state::GoalControlInput {
+                session_id: &room,
+                owner: "not-the-owner",
+                target_agent_id: Some(&agent),
+                goal_id: &goal_id,
+                revision: rev,
+                action: "cancel",
+                value: None,
+                sudo: None,
+            })
+            .await
+            .is_err(),
+        "non-owner must be refused when controlling a goal"
+    );
+
+    let edited = runtime
+        .control_goal_for_owner(crate::runtime::state::GoalControlInput {
+            session_id: &room,
+            owner: &owner_id,
+            target_agent_id: Some(&agent),
+            goal_id: &goal_id,
+            revision: rev,
+            action: "edit",
+            value: Some("Updated objective after transient failure".into()),
+            sudo: None,
+        })
+        .await
+        .expect("owner edit should succeed");
+    assert_eq!(
+        edited.goal.as_ref().unwrap().objective,
+        "Updated objective after transient failure"
+    );
+
+    let cancelled = runtime
+        .control_goal_for_owner(crate::runtime::state::GoalControlInput {
+            session_id: &room,
+            owner: &owner_id,
+            target_agent_id: Some(&agent),
+            goal_id: &goal_id,
+            revision: edited.revision,
+            action: "cancel",
+            value: None,
+            sudo: None,
+        })
+        .await
+        .expect("owner cancel should succeed");
+    assert_eq!(cancelled.state, ExecutionState::Cancelled);
+}
+
+#[tokio::test]
+async fn row1477_goal_interval_during_first_work_turn_retry_delay_keeps_retry_timer() {
+    use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+    use crate::provider::{TurnOutcome, TurnOutcomeKind};
+
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let (app, runtime, room, agent) = agent_config_runtime_with_config(config).await;
+    let store = &runtime.owned.durable_state_store;
+    let run_id = {
+        let mut guard = app.lock().await;
+        let run = guard
+            .launch_provider(
+                crate::provider::LaunchProviderRequest::new(
+                    &room,
+                    "dev-stub",
+                    "claude-code",
+                    "default",
+                    "sonnet",
+                )
+                .with_agent_id(&agent),
+            )
+            .expect("launch dev-stub provider run");
+        guard.update_provider_run_projection(run.clone());
+        run.id().to_string()
+    };
+    let owner = runtime
+        .owned
+        .session_store
+        .get_session(&room)
+        .unwrap()
+        .owner_user_id()
+        .to_string();
+
+    // First work turn of a new goal (no prior evaluation yet).
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: owner.clone(),
+            room: room.clone(),
+            agent: agent.clone(),
+            prompt: "goal-first-work-1".into(),
+            run: Some(run_id.clone()),
+            now: 1,
+        })
+        .unwrap();
+    store
+        .agent_lifecycle(Operation::StartGoal {
+            task: "goal-first-work-1".into(),
+            owner: owner.clone(),
+            objective: "Finish the first work turn after transient overload".into(),
+            minutes: 10,
+            now: 1,
+        })
+        .unwrap();
+
+    runtime
+        .owned
+        .goal_continuation_retry_base_ms
+        .store(120, std::sync::atomic::Ordering::Relaxed);
+    let attachment = runtime
+        .ensure_agent_message_attachment(
+            &room,
+            &runtime.owned.agent_store.get_agent(&agent).unwrap(),
+        )
+        .unwrap();
+    runtime
+        .owned
+        .prompt_state_owner
+        .sync_external_active_prompt(
+            &runtime.owned.session_store.get_session(&room).unwrap(),
+            &agent,
+            Some(crate::session::PromptQueueItem::new(
+                "goal-first-work-1",
+                &attachment,
+                &agent,
+                "Finish the first work turn after transient overload",
+                crate::session::PromptStatus::Running,
+            )),
+        );
+
+    runtime
+        .fail_owned_provider_prompt_with_termination_if_matches(
+            &room,
+            &run_id,
+            "HTTP 503 overloaded",
+            false,
+            Some("goal-first-work-1"),
+            None,
+            Some(TurnOutcome::new(
+                TurnOutcomeKind::Overloaded,
+                true,
+                "HTTP 503 overloaded",
+            )),
+        )
+        .await
+        .unwrap();
+
+    let retrying = store.agent_task("goal-first-work-1").unwrap().unwrap();
+    assert_eq!(retrying.state, ExecutionState::Working);
+    let retry_prompt_id = retrying
+        .pending_prompt_id
+        .clone()
+        .expect("retry timer scheduled a pending continuation prompt");
+    let goal_id = retrying.goal.as_ref().unwrap().id.clone();
+
+    // Change goal check-in interval while the retry backoff timer is pending.
+    let after_interval = runtime
+        .control_goal_for_owner(crate::runtime::state::GoalControlInput {
+            session_id: &room,
+            owner: &owner,
+            target_agent_id: Some(&agent),
+            goal_id: &goal_id,
+            revision: retrying.revision,
+            action: "interval",
+            value: Some("25".into()),
+            sudo: None,
+        })
+        .await
+        .expect("interval update during retry delay should succeed");
+    assert_eq!(after_interval.revision, retrying.revision + 1);
+    assert_eq!(after_interval.goal.as_ref().unwrap().check_in_minutes, 25);
+    assert_eq!(after_interval.state, ExecutionState::Working);
+    assert_eq!(
+        after_interval.pending_prompt_id.as_deref(),
+        Some(retry_prompt_id.as_str())
+    );
+
+    // Wait for the retry timer to fire; it must dispatch the pending continuation instead of dropping it.
+    let mut dispatched = false;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let current = store.agent_task("goal-first-work-1").unwrap().unwrap();
+        if current.prompt_id == retry_prompt_id
+            || current.pending_prompt_id.as_deref() != Some(retry_prompt_id.as_str())
+        {
+            dispatched = true;
+            break;
+        }
+    }
+    let final_task = store.agent_task("goal-first-work-1").unwrap().unwrap();
+    assert!(
+        dispatched,
+        "goal interval change during retry backoff must not discard the pending retry timer (prompt_id={}, pending_prompt_id={:?}, state={:?}, reason={})",
+        final_task.prompt_id, final_task.pending_prompt_id, final_task.state, final_task.reason
+    );
+}

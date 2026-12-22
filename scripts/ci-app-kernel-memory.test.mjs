@@ -24,20 +24,56 @@ function memoryStep(workflow) {
   return { start, block, script };
 }
 
-function runPreparation(t, script, fail = '') {
+function runPreparation(t, script, failOrOptions = '') {
+  const options = typeof failOrOptions === 'string' ? { fail: failOrOptions } : failOrOptions;
+  const { fail = '', mntAvailMib = 76800 } = options;
   const dir = mkdtempSync(join(tmpdir(), 'app-kernel-memory-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const bin = join(dir, 'bin');
   const log = join(dir, 'calls.jsonl');
+  const stateFile = join(dir, 'mnt-avail-mib.txt');
+  const githubEnv = join(dir, 'github-env.txt');
   mkdirSync(bin);
-  const fixture = `#!/usr/bin/env node\nconst fs=require('node:fs'),path=require('node:path');\nconst args=[path.basename(process.argv[1]),...process.argv.slice(2)];\nfs.appendFileSync(process.env.CI_TEST_SWAP_LOG,JSON.stringify(args)+'\\n');\nif(args[0]==='sudo'&&args[1]===process.env.CI_TEST_SWAP_FAIL)process.exit(73);\n`;
-  for (const name of ['sudo', 'free']) writeFileSync(join(bin, name), fixture, { mode: 0o755 });
+  writeFileSync(stateFile, `${mntAvailMib}\n`);
+  writeFileSync(githubEnv, '');
+  const fixture = `#!/usr/bin/env node
+const fs = require('node:fs'), path = require('node:path');
+const name = path.basename(process.argv[1]);
+const args = [name, ...process.argv.slice(2)];
+fs.appendFileSync(process.env.CI_TEST_SWAP_LOG, JSON.stringify(args) + '\\n');
+if (name === 'df') {
+  const avail = Number(fs.readFileSync(process.env.CI_TEST_MNT_AVAIL, 'utf8').trim());
+  if (args.includes('-Pm')) {
+    process.stdout.write('Filesystem 1048576-blocks Used Available Capacity Mounted on\\n');
+    process.stdout.write('/dev/sdb1 ' + (avail + 1024) + ' 1024 ' + avail + ' 2% /mnt\\n');
+  }
+  process.exit(0);
+}
+if (name === 'sudo' && args[1] === 'fallocate') {
+  const idx = args.indexOf('-l');
+  const match = idx >= 0 ? String(args[idx + 1] || '').match(/^(\\d+)G$/) : null;
+  if (match) {
+    const avail = Number(fs.readFileSync(process.env.CI_TEST_MNT_AVAIL, 'utf8').trim());
+    fs.writeFileSync(process.env.CI_TEST_MNT_AVAIL, String(Math.max(0, avail - Number(match[1]) * 1024)) + '\\n');
+  }
+}
+if (name === 'sudo' && args[1] === process.env.CI_TEST_SWAP_FAIL) process.exit(73);
+`;
+  for (const name of ['sudo', 'free', 'df']) writeFileSync(join(bin, name), fixture, { mode: 0o755 });
   const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', script], {
-    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, CI_TEST_SWAP_LOG: log, CI_TEST_SWAP_FAIL: fail },
+    env: {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH}`,
+      CI_TEST_SWAP_LOG: log,
+      CI_TEST_SWAP_FAIL: fail,
+      CI_TEST_MNT_AVAIL: stateFile,
+      GITHUB_ENV: githubEnv,
+    },
     encoding: 'utf8',
   });
-  const calls = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-  return { result, calls };
+  const calls = readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+  const envLines = readFileSync(githubEnv, 'utf8').trim().split('\n').filter(Boolean);
+  return { result, calls, envLines };
 }
 
 function assertLinuxComponentsSwapOrder(workflow) {
@@ -71,6 +107,15 @@ test('App kernel compilation uses the existing Linux memory prerequisite before 
   assert.equal(expected.result.status, 0, expected.result.stderr);
   assert.equal(actual.result.status, 0, actual.result.stderr);
   assert.deepEqual(actual.calls, expected.calls, 'the two hosted kernel builds prepare the same memory envelope');
+  assert.deepEqual(actual.envLines, ['CARGO_TARGET_DIR=/mnt/chariox-target']);
+  assert.ok(actual.calls.some(call => call[0] === 'sudo' && call[1] === 'fallocate' && call[3] === '32G'));
+});
+
+test('smaller /mnt disks keep 24 GiB swap and skip /mnt CARGO_TARGET_DIR when under reserve', t => {
+  const { result, calls, envLines } = runPreparation(t, memoryStep(core).script, { mntAvailMib: 40 * 1024 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(calls.some(call => call[0] === 'sudo' && call[1] === 'fallocate' && call[3] === '24G'));
+  assert.deepEqual(envLines, []);
 });
 
 test('restricting swap setup to native-cli leaves Linux components unswapped and is detected', () => {
