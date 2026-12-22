@@ -69,7 +69,9 @@ def write(targets):
     path = store_path()
     if path is None: return
     temporary = path.with_suffix('.new')
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    # The folder can belong to the desktop user: never write into a file someone else put there.
+    temporary.unlink(missing_ok=True)
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'w') as output: json.dump(targets, output)
     os.replace(temporary, path)
 

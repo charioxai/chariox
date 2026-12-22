@@ -57,6 +57,22 @@ class FillTests(unittest.TestCase):
         for case in [(0, '997', 998), (0, None, 997), (0, '', 997), (0, '-997', 997), (1000, '997', 997), (0, '997', 997, 0o750)]:
             with self.subTest(case=case): self.assertFalse(accepted(*case))
 
+    def test_mp11_store_never_writes_into_a_file_left_in_the_folder(self):
+        # A program of the desktop user can put the next store file there first and keep it open.
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'XDG_RUNTIME_DIR': directory, 'DISPLAY': ':7'}, clear=True):
+            planted = fill.store_path().with_suffix('.new')
+            planted.touch(mode=0o666)
+            with planted.open() as reader:
+                fill.write([{'value_hash': 'fingerprint', 'length': 24}])
+                self.assertEqual(reader.read(), '')
+            self.assertEqual(fill.read(), [{'value_hash': 'fingerprint', 'length': 24}])
+            self.assertEqual(fill.store_path().stat().st_mode & 0o777, 0o600)
+            # Put back between removal and creation: refused, nothing written.
+            planted.touch()
+            with patch.object(fill.Path, 'unlink'), self.assertRaises(FileExistsError):
+                fill.write([{'value_hash': 'second'}])
+            self.assertEqual(planted.read_text(), '')
+
     def test_mp11_plain_replacement_clear_and_password_toggle(self):
         value = 'public-test-canary'
         target = {'pid': 200, 'started': 'one', 'path': '/entry', 'value_hash': hashlib.sha256(value.encode()).hexdigest(), 'length': len(value)}
