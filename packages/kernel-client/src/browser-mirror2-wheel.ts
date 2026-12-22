@@ -21,6 +21,18 @@ const view = (el: Element): Window => el.ownerDocument.defaultView!
 const position = (el: Element): [number, number] => root(el) ? [view(el).scrollX, view(el).scrollY] : [el.scrollLeft, el.scrollTop]
 const limit = (el: Element): [number, number] => { const s = root(el) ? el.ownerDocument.scrollingElement ?? el : el; return [s.scrollWidth - s.clientWidth, s.scrollHeight - s.clientHeight] }
 const scrollable = (overflow: string): boolean => overflow === 'auto' || overflow === 'scroll' || overflow === 'overlay'
+function stopsBodyPropagation(style: CSSStyleDeclaration): boolean {
+  const contain = style.contain
+  if (contain && contain !== 'none') return true
+  const containerType = (style as CSSStyleDeclaration & { containerType?: string }).containerType
+  if (containerType && /\b(?:inline-)?size\b/.test(containerType)) return true
+  const contentVisibility = (style as CSSStyleDeclaration & { contentVisibility?: string }).contentVisibility
+  return contentVisibility === 'auto' || contentVisibility === 'hidden'
+}
+const bodyPropagates = (html: CSSStyleDeclaration, body: CSSStyleDeclaration): boolean =>
+  (!html.overflowX || html.overflowX === 'visible') && (!html.overflowY || html.overflowY === 'visible')
+  && body.display !== 'contents' && body.display !== 'none'
+  && !stopsBodyPropagation(html) && !stopsBodyPropagation(body)
 
 export class Mirror2Wheel {
   private glides = new Map<Element, Glide>()
@@ -97,7 +109,7 @@ export class Mirror2Wheel {
       const at = axis === 'x' ? (glide ? glide.x + glide.rx : px) : (glide ? glide.y + glide.ry : py), max = axis === 'x' ? mx : my
       return d > 0 ? at < max - 0.5 : d < 0 ? at > 0.5 : false
     }
-    for (let el: Element | null = target; el; el = el.parentElement ?? ((el.getRootNode() as ShadowRoot).host ?? null)) {
+    for (let el: Element | null = target; el; el = el.assignedSlot ?? el.parentElement ?? ((el.getRootNode() as ShadowRoot).host ?? null)) {
       if (root(el)) continue
       const style = view(el).getComputedStyle(el)
       // Native scrolling owns signed or reversed ranges (RTL, vertical writing, reversed flex).
@@ -111,8 +123,13 @@ export class Mirror2Wheel {
     if (!top) return null
     const html = view(top).getComputedStyle(doc.documentElement), body = doc.body ? view(top).getComputedStyle(doc.body) : null
     if (html.direction === 'rtl' || html.writingMode !== 'horizontal-tb') { this.cancel(top); return null }
-    const overflow = (axis: 'overflowX' | 'overflowY'): string => html[axis] !== 'visible' || !body ? html[axis] : body[axis]
-    if (html.scrollSnapType !== 'none' || ['hidden', 'clip'].includes(overflow('overflowX')) && dx || ['hidden', 'clip'].includes(overflow('overflowY')) && dy) return null
+    const propagate = Boolean(body && bodyPropagates(html, body))
+    const overflow = (axis: 'overflowX' | 'overflowY'): string => propagate ? body![axis] : html[axis]
+    if (html.scrollSnapType !== 'none') return null
+    // A body that scrolls on its own (overflow did not propagate to the viewport and it is not itself the scrollingElement) is handled natively.
+    if (body && !propagate && doc.body && doc.body !== top && body.display !== 'none' && body.display !== 'contents' && body.visibility !== 'hidden' && body.visibility !== 'collapse'
+      && (scrollable(body.overflowX) && doc.body.scrollWidth > doc.body.clientWidth || scrollable(body.overflowY) && doc.body.scrollHeight > doc.body.clientHeight)) return null
+    if (['hidden', 'clip'].includes(overflow('overflowX')) && dx || ['hidden', 'clip'].includes(overflow('overflowY')) && dy) return null
     return can(top, 'x', dx) || can(top, 'y', dy) ? top : null
   }
 }
