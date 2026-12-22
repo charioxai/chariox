@@ -669,6 +669,61 @@ pub(super) async fn call_text(
     .expect("utf8")
 }
 
+/// Row 1583: a lean run lists what `chariox.load_kernel_browser` and `chariox.load_kernel_computer`
+/// loaded at once, without a second `chariox.tools.find`; before the loader it lists neither.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_lean_run_lists_and_calls_what_the_browser_and_computer_loaders_loaded() {
+    for (provider, model) in [("claude", "sonnet"), ("codex", "gpt-5.4")] {
+        let token = format!("{provider}-loader-token");
+        let router = provider_router(provider, model, false, &token);
+        let mut listed = listed_names(&listing(&router, &token).await.1);
+        for (loader, tool) in [
+            ("chariox.load_kernel_computer", "chariox.kernel_computer"),
+            ("chariox.load_kernel_browser", "chariox.kernel_browser"),
+        ] {
+            let catalog = listed_names(&full_authoritative_tools(&router, &token).await);
+            for names in [&listed, &catalog] {
+                assert!(!names.iter().any(|name| name == tool), "{provider}: {tool}");
+            }
+            let loaded = call_text(&router, &token, loader, serde_json::json!({})).await;
+            assert!(
+                loaded
+                    .find("notifications/tools/list_changed")
+                    .expect("the run is told that its list changed")
+                    < loaded.find(tool).expect("result"),
+                "{provider}: {loaded}"
+            );
+            // Everything the loader brought into the catalog is listed, and nothing else.
+            let mut expected = listed.clone();
+            expected.extend(
+                listed_names(&full_authoritative_tools(&router, &token).await)
+                    .into_iter()
+                    .filter(|name| !catalog.contains(name)),
+            );
+            expected.sort_unstable();
+            listed = listed_names(&listing(&router, &token).await.1);
+            assert_eq!(listed, expected, "{provider}: after {loader}");
+            assert!(listed.iter().any(|name| name == tool), "{provider}: {tool}");
+            // The tool itself answers a direct call: it misses its command, the name is known.
+            let called = call_text(&router, &token, tool, serde_json::json!({})).await;
+            assert!(
+                called.contains("command") && !called.contains("unknown runtime tool"),
+                "{provider}: {tool} answered {called}"
+            );
+        }
+        let other = format!("{provider}-loader-token-two");
+        let second = provider_router(provider, model, false, &other);
+        let mut core = super::super::tool_loading::upfront_names(provider, "agent").to_vec();
+        core.sort_unstable();
+        assert_eq!(
+            listed_names(&listing(&second, &other).await.1),
+            core,
+            "{provider}: an agent that loaded nothing starts with the upfront list only"
+        );
+    }
+}
+
 const OPENCODE: &str = "opencode-go/deepseek-v4.1-flash";
 const ANTIGRAVITY: &str = "gemini-4-carbon";
 

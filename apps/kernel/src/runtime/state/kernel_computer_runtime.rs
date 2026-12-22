@@ -6,7 +6,7 @@ use crate::runtime::kernel_browser_host::KernelBrowserCapability;
 use crate::transport::runtime_tools::{RuntimeToolResult, RuntimeToolSpec};
 mod schema;
 const LOADER: &str = "chariox.load_kernel_computer";
-const TOOL: &str = "chariox.kernel_computer";
+pub(super) const TOOL: &str = "chariox.kernel_computer";
 
 fn params(command: KernelComputerCommand) -> Result<serde_json::Value, DaemonError> {
     let mut value = serde_json::to_value(command)
