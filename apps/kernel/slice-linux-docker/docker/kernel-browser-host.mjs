@@ -114,19 +114,25 @@ export const UNWATCHED_MEDIA_PAUSE_MS = 5_000;
 // never burn CPU/heat on the phone even while Chromium runs with renderer backgrounding disabled for active agents.
 export const BACKGROUND_FREEZE_MS = 30_000;
 const SHOWN_IDLE_CHECK_MS = 5_000;
-const PAUSE_MEDIA_EXPRESSION = `(() => {
+// Unwatched Tabs pause playing <video> elements (stopping background video playback/30fps decode)
+// while leaving <audio> / Web Audio music playing on Home or behind another tab (Row 1566).
+const PAUSE_VIDEO_EXPRESSION = `(() => {
   let paused = 0;
-  const pauseDocument = (doc) => {
+  let audioPlaying = 0;
+  const visit = (doc) => {
     if (!doc) return;
-    for (const media of doc.querySelectorAll('video, audio')) {
-      try { if (!media.paused) { media.pause(); paused++; } } catch {}
+    for (const video of doc.querySelectorAll('video')) {
+      try { if (!video.paused) { video.pause(); paused++; } } catch {}
+    }
+    for (const audio of doc.querySelectorAll('audio')) {
+      try { if (!audio.paused && !audio.muted) audioPlaying++; } catch {}
     }
     for (const frame of doc.querySelectorAll('iframe')) {
-      try { pauseDocument(frame.contentDocument); } catch {}
+      try { visit(frame.contentDocument); } catch {}
     }
   };
-  pauseDocument(document);
-  return paused;
+  visit(document);
+  return { paused, audioPlaying };
 })()`;
 // A group's mark: a dot at rest, a spinner while the agent acts, and "needs you" while a card asks the person to act in one of its Tabs.
 const SPINNER = ['◐', '◓', '◑', '◒'], IDLE_MARK = '●', NEEDS_MARK = '▲';
@@ -165,7 +171,7 @@ export class KernelBrowserHost {
     this.backgroundFreezeMs = backgroundFreezeMs;
     this.usedAt = Date.now(); this.running = 0; this.frozen = null; this.freezing = null;
     this.agentActivity = new Map(); this.tabUnwatchedAt = new Map();
-    this.frozenTargets = new Map(); this.mediaPausedTargets = new Set();
+    this.frozenTargets = new Map(); this.mediaPausedTargets = new Set(); this.audioPlayingTargets = new Set();
     this.shownTimer = setInterval(() => { this.freezing ??= this.freezeIdleShown().catch(() => {}).finally(() => { this.freezing = null; }); }, SHOWN_IDLE_CHECK_MS);
     this.shownTimer.unref?.();
     this.timing = displayTiming(root);
@@ -434,7 +440,7 @@ export class KernelBrowserHost {
     if(this.displayTeardownErrors.length)throw new AggregateError(this.displayTeardownErrors.splice(0),'MD-DISPLAY: owned display teardown failed');
     this.backgroundHolds.clear();this.personInputAt.clear();
     clearInterval(this.spinner);this.spinner=null;this.agentBusy.clear();clearInterval(this.keepTimer);this.keepTimer=null;this.frozen=null;
-    this.agentActivity.clear();this.tabUnwatchedAt.clear();this.frozenTargets.clear();this.mediaPausedTargets.clear();
+    this.agentActivity.clear();this.tabUnwatchedAt.clear();this.frozenTargets.clear();this.mediaPausedTargets.clear();this.audioPlayingTargets.clear();
     this.tabs.clear();this.restoredOpeners.clear();this.tabHistory.clear();this.header.clear();this.layouts.clear();this.layoutRevisions.clear();this.windowLayout=null;this.resizeSettled=null;
     this.quarantinedRestoreUrls.clear();
     this.popupEvidence.clear();
@@ -1979,6 +1985,7 @@ export class KernelBrowserHost {
     if (!targetId) return;
     await this.freezing;
     this.mediaPausedTargets.delete(targetId);
+    this.audioPlayingTargets.delete(targetId);
     for (const tab of this.tabs.values()) {
       if (tab.target_id === targetId) this.tabUnwatchedAt.delete(tab.tab_id);
     }
@@ -1989,6 +1996,16 @@ export class KernelBrowserHost {
       await frozen.connection.send('Page.setWebLifecycleState', { state: 'active' }, frozen.sessionId).catch(() => {});
     }
   }
+  isTabPlayingBackgroundAudio(tab) {
+    return Boolean(tab && !tab.muted && (this.audioPlayingTargets.has(tab.target_id) || tab.audible));
+  }
+  parsePauseVideoResult(evalResult) {
+    const raw = evalResult?.result?.value;
+    if (typeof raw === 'object' && raw !== null) {
+      return { pausedCount: Number(raw.paused ?? 0), audioPlaying: Number(raw.audioPlaying ?? 0) };
+    }
+    return { pausedCount: Number(raw ?? 0), audioPlaying: 0 };
+  }
   async pauseUnwatchedMedia() {
     if (this.running || !this.browser) return;
     const now = Date.now();
@@ -1997,12 +2014,14 @@ export class KernelBrowserHost {
     for (const id of this.tabUnwatchedAt.keys()) if (!liveTabIds.has(id)) this.tabUnwatchedAt.delete(id);
     for (const id of this.agentActivity.keys()) if (!liveTabIds.has(id)) this.agentActivity.delete(id);
     for (const targetId of this.mediaPausedTargets) if (!liveTargets.has(targetId)) this.mediaPausedTargets.delete(targetId);
+    for (const targetId of this.audioPlayingTargets) if (!liveTargets.has(targetId)) this.audioPlayingTargets.delete(targetId);
     for (const targetId of this.frozenTargets.keys()) if (!liveTargets.has(targetId)) this.frozenTargets.delete(targetId);
     for (const tab of this.tabs.values()) {
       if (this.running || !this.browser) return;
       if (this.isTabActiveOrProtected(tab, now)) {
         this.tabUnwatchedAt.delete(tab.tab_id);
         this.mediaPausedTargets.delete(tab.target_id);
+        this.audioPlayingTargets.delete(tab.target_id);
         continue;
       }
       const unwatchedSince = this.tabUnwatchedAt.get(tab.tab_id);
@@ -2014,14 +2033,24 @@ export class KernelBrowserHost {
       try {
         const { connection, sessionId } = await this.browser.resolvePageTarget(tab.target_id);
         if (this.running || this.isTabActiveOrProtected(tab)) continue;
-        const evalResult = await connection.send('Runtime.evaluate', { expression: PAUSE_MEDIA_EXPRESSION, returnByValue: true }, sessionId);
-        const pausedCount = Number(evalResult?.result?.value ?? 0);
-        if (pausedCount > 0 && !this.running && !this.isTabActiveOrProtected(tab)) {
+        const evalResult = await connection.send('Runtime.evaluate', { expression: PAUSE_VIDEO_EXPRESSION, returnByValue: true }, sessionId);
+        const { pausedCount, audioPlaying } = this.parsePauseVideoResult(evalResult);
+        const keepsAudio = !tab.muted && (audioPlaying > 0 || (pausedCount === 0 && Boolean(tab.audible)));
+        if (keepsAudio) {
+          this.audioPlayingTargets.add(tab.target_id);
+        } else {
+          this.audioPlayingTargets.delete(tab.target_id);
+        }
+        if (pausedCount > 0 && !keepsAudio && !this.running && !this.isTabActiveOrProtected(tab)) {
           await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
           const entry = { connection, sessionId, targetId: tab.target_id };
           this.mediaPausedTargets.add(tab.target_id);
           this.frozenTargets.set(tab.target_id, entry);
           if (tab.target_id === this.activeTarget) this.frozen = entry;
+          if (tab.audible) {
+            tab.audible = false;
+            this.stateSignal.notify();
+          }
         }
       } catch {
         // Closing or unavailable target is skipped; next idle tick retries if it stays unwatched.
@@ -2039,6 +2068,7 @@ export class KernelBrowserHost {
         this.tabUnwatchedAt.delete(tab.tab_id);
         continue;
       }
+      if (this.isTabPlayingBackgroundAudio(tab)) continue;
       const unwatchedSince = this.tabUnwatchedAt.get(tab.tab_id);
       if (unwatchedSince === undefined) {
         this.tabUnwatchedAt.set(tab.tab_id, now);
@@ -2047,11 +2077,20 @@ export class KernelBrowserHost {
       if (now - unwatchedSince < this.backgroundFreezeMs) continue;
       try {
         const { connection, sessionId } = await this.browser.resolvePageTarget(tab.target_id);
-        if (this.running || tab.target_id === this.activeTarget || this.isTabActiveOrProtected(tab) || this.frozenTargets.has(tab.target_id)) continue;
-        await connection.send('Runtime.evaluate', { expression: PAUSE_MEDIA_EXPRESSION, returnByValue: true }, sessionId).catch(() => {});
+        if (this.running || tab.target_id === this.activeTarget || this.isTabActiveOrProtected(tab) || this.isTabPlayingBackgroundAudio(tab) || this.frozenTargets.has(tab.target_id)) continue;
+        const evalResult = await connection.send('Runtime.evaluate', { expression: PAUSE_VIDEO_EXPRESSION, returnByValue: true }, sessionId).catch(() => null);
+        const { pausedCount, audioPlaying } = this.parsePauseVideoResult(evalResult);
+        if (!tab.muted && (audioPlaying > 0 || (pausedCount === 0 && Boolean(tab.audible)))) {
+          this.audioPlayingTargets.add(tab.target_id);
+          continue;
+        }
         if (this.running || tab.target_id === this.activeTarget || this.isTabActiveOrProtected(tab) || this.frozenTargets.has(tab.target_id)) continue;
         await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
         this.frozenTargets.set(tab.target_id, { connection, sessionId, targetId: tab.target_id });
+        if (pausedCount > 0 && tab.audible) {
+          tab.audible = false;
+          this.stateSignal.notify();
+        }
       } catch {
         // Closing or unavailable target is skipped; next idle tick retries if it stays unwatched.
       }
@@ -2064,7 +2103,7 @@ export class KernelBrowserHost {
     const target = this.activeTarget;
     if (this.frozen || this.running || !this.browser || !target || this.watched() || Date.now() - this.usedAt < this.shownIdleMs) return;
     const activeTab = [...this.tabs.values()].find(tab => tab.target_id === target);
-    if (activeTab && this.isTabActiveOrProtected(activeTab)) return;
+    if (activeTab && (this.isTabActiveOrProtected(activeTab) || this.isTabPlayingBackgroundAudio(activeTab))) return;
     const { connection, sessionId } = await this.browser.resolvePageTarget(target);
     await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
     const entry = { connection, sessionId, targetId: target };
@@ -2477,7 +2516,10 @@ export class KernelBrowserHost {
       const applied = await this.tabGroups.setMuted(tab.target_id, command.muted);
       if (applied === null) throw new UserDomainRefusal("stale_reference", "display_retired");
       tab.muted = Boolean(applied);
-      if (tab.muted) tab.audible = false;
+      if (tab.muted) {
+        tab.audible = false;
+        this.audioPlayingTargets.delete(tab.target_id);
+      }
       this.stateSignal.notify();
       void this.save().catch(() => {});
       return this.observe(this.tabState(), null, scope);

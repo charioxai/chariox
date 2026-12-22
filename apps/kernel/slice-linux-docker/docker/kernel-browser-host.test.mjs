@@ -6454,7 +6454,7 @@ test("unwatched hidden video tab pauses media and freezes after grace, then wake
   let mediaPlaying = true;
   const origSend = connection.send.bind(connection);
   connection.send = async (method, params = {}, sessionId) => {
-    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video, audio')")) {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
       sent.push({ method, params, sessionId });
       const paused = mediaPlaying ? 1 : 0;
       mediaPlaying = false;
@@ -6464,7 +6464,7 @@ test("unwatched hidden video tab pauses media and freezes after grace, then wake
   };
 
   const lifecycleStates = () => sent.filter(c => c.method === "Page.setWebLifecycleState").map(c => c.params.state);
-  const pauseCalls = () => sent.filter(c => c.method === "Runtime.evaluate" && String(c.params?.expression || "").includes("querySelectorAll('video, audio')")).length;
+  const pauseCalls = () => sent.filter(c => c.method === "Runtime.evaluate" && String(c.params?.expression || "").includes("querySelectorAll('video')")).length;
 
   // While watched by a person viewer, media is NEVER paused or frozen.
   host.mirror.streams.set("viewer-1", { tab_id: tabId });
@@ -6502,7 +6502,7 @@ test("off-screen agent task and projected browser_region card are NEVER paused o
 
   const origSend = connection.send.bind(connection);
   connection.send = async (method, params = {}, sessionId) => {
-    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video, audio')")) {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
       sent.push({ method, params, sessionId });
       return { result: { value: 1 } };
     }
@@ -6514,7 +6514,7 @@ test("off-screen agent task and projected browser_region card are NEVER paused o
   assert.equal(host.watched(), false);
   await new Promise(resolve => setTimeout(resolve, 80));
   await host.freezeIdleShown();
-  const pauseCalls = sent.filter(c => c.method === "Runtime.evaluate" && String(c.params?.expression || "").includes("querySelectorAll('video, audio')"));
+  const pauseCalls = sent.filter(c => c.method === "Runtime.evaluate" && String(c.params?.expression || "").includes("querySelectorAll('video')"));
   const frozenCalls = sent.filter(c => c.method === "Page.setWebLifecycleState" && c.params?.state === "frozen");
   assert.equal(pauseCalls.length, 0, "must never pause media on an agent-driven or card-anchored tab");
   assert.equal(frozenCalls.length, 0, "must never freeze an agent-driven or card-anchored tab");
@@ -6541,7 +6541,7 @@ test("Computer desktop viewer protects visible browser video and delayed autopla
   let mediaPlaying = true;
   const origSend = connection.send.bind(connection);
   connection.send = async (method, params = {}, sessionId) => {
-    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video, audio')")) {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
       sent.push({ method, params, sessionId });
       const paused = mediaPlaying ? 1 : 0;
       mediaPlaying = false;
@@ -6583,7 +6583,7 @@ test("Row 1484: non-active unwatched background tabs freeze after backgroundFree
 
   const origSend = connection.send.bind(connection);
   connection.send = async (method, params = {}, sessionId) => {
-    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video, audio')")) {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
       sent.push({ method, params, sessionId });
       return { result: { value: 0 } };
     }
@@ -6602,9 +6602,9 @@ test("Row 1484: non-active unwatched background tabs freeze after backgroundFree
   assert.equal(host.frozenTargets.has(fgTarget), false, "watched foreground tab stays active");
 
   // Already-frozen background tab is not poked again by subsequent pauseUnwatchedMedia ticks.
-  const evalsBefore = sent.filter(c => c.method === "Runtime.evaluate" && String(c.params?.expression || "").includes("querySelectorAll('video, audio')")).length;
+  const evalsBefore = sent.filter(c => c.method === "Runtime.evaluate" && String(c.params?.expression || "").includes("querySelectorAll('video')")).length;
   await host.pauseUnwatchedMedia();
-  const evalsAfter = sent.filter(c => c.method === "Runtime.evaluate" && String(c.params?.expression || "").includes("querySelectorAll('video, audio')")).length;
+  const evalsAfter = sent.filter(c => c.method === "Runtime.evaluate" && String(c.params?.expression || "").includes("querySelectorAll('video')")).length;
   assert.equal(evalsAfter, evalsBefore, "already-frozen background tab is not woken by media checks");
 
   // Focusing/subscribing to the frozen background tab wakes it immediately.
@@ -6613,6 +6613,96 @@ test("Row 1484: non-active unwatched background tabs freeze after backgroundFree
   const lifecycle = sent.filter(c => c.method === "Page.setWebLifecycleState").map(c => c.params.state);
   assert.deepEqual(lifecycle, ["frozen", "active"]);
 }, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 50 }));
+
+test("Row 1566: after Home music (<audio> or audible audio-only tab) plays on past idle freezes while <video> pauses, freezes, and clears audible", () => using(async ({ host, sent, connection }) => {
+  const musicTab = await host.request({ op: "open", url: "https://music.example/radio" });
+  const videoTab = await host.request({ op: "open", url: "https://video.example/watch" });
+  const musicEntry = host.tabs.get(musicTab.tab_id);
+  const videoEntry = host.tabs.get(videoTab.tab_id);
+  musicEntry.audible = true;
+  videoEntry.audible = true;
+  host.activeTarget = musicEntry.target_id;
+
+  let videoPaused = false;
+  let audioPaused = false;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video")) {
+      sent.push({ method, params, sessionId });
+      // Evaluate the real selector logic against simulated DOM elements so the test fails if <audio> is paused.
+      const pausesAudio = params.expression.includes("video, audio");
+      if (sessionId === `session-${musicEntry.target_id}`) {
+        if (pausesAudio) {
+          audioPaused = true;
+          return { result: { value: 1 } };
+        }
+        return { result: { value: { paused: 0, audioPlaying: 1 } } };
+      }
+      if (sessionId === `session-${videoEntry.target_id}`) {
+        const paused = videoPaused ? 0 : 1;
+        videoPaused = true;
+        return { result: { value: pausesAudio ? paused : { paused, audioPlaying: 0 } } };
+      }
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  const signalBefore = host.stateSignal.count;
+  // Go to Home: zero viewers watching either tab.
+  host.noteTabUnwatched(musicTab.tab_id);
+  host.noteTabUnwatched(videoTab.tab_id);
+  await new Promise(resolve => setTimeout(resolve, 110));
+  await host.freezeIdleShown();
+
+  // Video tab MUST pause, freeze, and clear audible (and notify Home so the speaker sign clears).
+  assert.equal(videoPaused, true, "video must pause after Home");
+  assert.equal(host.frozenTargets.has(videoEntry.target_id), true, "paused video tab must freeze to stop 30fps rendering");
+  assert.equal(videoEntry.audible, false, "paused video tab must clear audible for the Home speaker sign");
+  assert.ok(host.stateSignal.count > signalBefore, "clearing audible on paused video must notify stateSignal");
+
+  // Music tab MUST keep playing and stay unfrozen past unwatchedMediaPauseMs, backgroundFreezeMs, AND shownIdleMs!
+  assert.equal(audioPaused, false, "music (<audio>) must never be paused after Home");
+  assert.equal(host.frozenTargets.has(musicEntry.target_id), false, "music tab must stay unfrozen on Home");
+  assert.equal(host.frozen, null, "active music tab must stay unfrozen past shownIdleMs");
+  assert.equal(musicEntry.audible, true, "music tab stays audible so Home speaker sign stays active");
+
+  // Once muted (e.g. from Home's speaker sign), music protection ends and the tab freezes cleanly once idle.
+  host.tabGroups = { setMuted: async () => true };
+  await host.request({ op: "mute", tab_id: musicTab.tab_id, generation: host.generation, muted: true });
+  assert.equal(musicEntry.muted, true);
+  assert.equal(musicEntry.audible, false);
+  host.usedAt = Date.now() - 200;
+  await host.freezeIdleShown();
+  assert.equal(host.frozenTargets.has(musicEntry.target_id), true, "muted music tab freezes once idle");
+}, { shownIdleMs: 60, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 40 }));
+
+test("Row 1566: background music tab behind another active tab stays unfrozen while silent background tab freezes", () => using(async ({ host, connection }) => {
+  const musicTab = await host.request({ op: "open", url: "https://music.example/web-audio" });
+  const silentTab = await host.request({ op: "open", url: "https://silent.example/article" });
+  const fgTab = await host.request({ op: "open", url: "https://fg.example/reading" });
+  const musicEntry = host.tabs.get(musicTab.tab_id);
+  const silentEntry = host.tabs.get(silentTab.tab_id);
+  const fgEntry = host.tabs.get(fgTab.tab_id);
+  musicEntry.audible = true; // e.g. Web Audio API (no <audio> element, audible reported by Chrome)
+  host.activeTarget = fgEntry.target_id;
+  host.mirror.streams.set("viewer-fg", { tab_id: fgTab.tab_id });
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video")) {
+      return { result: { value: { paused: 0, audioPlaying: 0 } } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  await host.freezeIdleShown();
+  await new Promise(resolve => setTimeout(resolve, 75));
+  await host.freezeIdleShown();
+
+  assert.equal(host.frozenTargets.has(musicEntry.target_id), false, "audible Web Audio music tab behind another tab stays unfrozen");
+  assert.equal(host.frozenTargets.has(silentEntry.target_id), true, "silent background tab still freezes cleanly");
+  assert.equal(host.frozenTargets.has(fgEntry.target_id), false, "watched foreground tab stays active");
+}, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 40 }));
 
 test("Row 1484: stale audio subscription is reaped on idle tick so active tab can freeze", () => using(async ({ host, sent }) => {
   const shown = await host.request({ op: "open", url: "https://example.com/audio" });
@@ -6766,7 +6856,7 @@ test("audio_unsubscribe immediately marks the tab unwatched when the last viewer
   let mediaPlaying = true;
   const origSend = connection.send.bind(connection);
   connection.send = async (method, params = {}, sessionId) => {
-    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video, audio')")) {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
       sent.push({ method, params, sessionId });
       const paused = mediaPlaying ? 1 : 0;
       mediaPlaying = false;
