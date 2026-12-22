@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useRef } from "react"
+import { memo, useEffect, useRef } from "react"
 import { editorRectangle, type Point } from "./raster.js"
 import { paintAnnotation, shapeBounds, type Annotation } from "./shapes.js"
 
@@ -24,7 +24,7 @@ export function paintEditorPreview(context: CanvasRenderingContext2D, preview: E
   context.setLineDash([6, 4]); context.strokeRect(rect.x, rect.y, rect.width, rect.height)
   context.restore()
 }
-export function ScreenshotGesturePreview({ preview, width, height }: { preview: EditorPreview | null; width: number; height: number }) {
+export const ScreenshotGesturePreview = memo(function ScreenshotGesturePreview({ preview, width, height }: { preview: EditorPreview | null; width: number; height: number }) {
   const canvas = useRef<HTMLCanvasElement>(null)
   useEffect(() => {
     const element = canvas.current!, context = element.getContext("2d")!
@@ -33,4 +33,4 @@ export function ScreenshotGesturePreview({ preview, width, height }: { preview: 
     return () => { context.clearRect(0, 0, width, height) }
   }, [preview, width, height])
   return <canvas ref={canvas} width={width} height={height} className="screenshot-editor-preview" aria-hidden="true" data-preview-tool={preview?.tool} />
-}
+})

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { type HTMLAttributes, type ReactElement, type ReactNode } from "react"
+import { memo, type HTMLAttributes, type ReactElement, type ReactNode } from "react"
 
 export type PanelShellProps = Omit<HTMLAttributes<HTMLDivElement>, "title"> & {
   readonly title: ReactNode
@@ -10,7 +10,7 @@ export type PanelShellProps = Omit<HTMLAttributes<HTMLDivElement>, "title"> & {
   readonly children: ReactNode
 }
 
-export function PanelShell({
+export const PanelShell = memo(function PanelShell({
   title,
   meta,
   actions,
@@ -38,4 +38,4 @@ export function PanelShell({
       {footer != null && <footer className="ds-panel-footer">{footer}</footer>}
     </div>
   )
-}
+})

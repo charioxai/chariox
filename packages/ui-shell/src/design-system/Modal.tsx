@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { type HTMLAttributes, type ReactElement, type ReactNode, useEffect, useId, useRef, useState } from "react"
+import { memo, type HTMLAttributes, type ReactElement, type ReactNode, useEffect, useId, useRef, useState } from "react"
 
 import { PhoneSheet } from "../terminal-os/phone-sheet.js"
 
@@ -22,7 +22,7 @@ export type ModalProps = ModalBaseProps & (
   | { readonly header?: undefined; readonly "aria-label": string }
 )
 
-export function Modal({
+export const Modal = memo(function Modal({
   open,
   onClose,
   header,
@@ -94,4 +94,4 @@ export function Modal({
       </div>
     </dialog>
   )
-}
+})

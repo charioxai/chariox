@@ -15525,3 +15525,27 @@ test("1394 Wave 192: design-system Button, Badge, ScrollArea, Select, FormField,
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
 })
+
+test("1394 Wave 193: PanelShell, ToastRegion, Modal, Screenshot editor components, MachineTree, and RowMenu memoize", async () => {
+  const { PanelShell } = await import("../design-system/PanelShell.js")
+  const { ToastRegion } = await import("../design-system/ToastRegion.js")
+  const { Modal } = await import("../design-system/Modal.js")
+  const { ScreenshotEditorToolbar } = await import("../screenshot/editor/toolbar.js")
+  const { ScreenshotTextInput } = await import("../screenshot/editor/text-input.js")
+  const { ScreenshotGesturePreview } = await import("../screenshot/editor/preview.js")
+  const { MachineTree } = await import("./machines/machine-tree.js")
+  const { RowMenu } = await import("./machines/machine-list.js")
+
+  for (const [name, comp] of [
+    ["PanelShell", PanelShell],
+    ["ToastRegion", ToastRegion],
+    ["Modal", Modal],
+    ["ScreenshotEditorToolbar", ScreenshotEditorToolbar],
+    ["ScreenshotTextInput", ScreenshotTextInput],
+    ["ScreenshotGesturePreview", ScreenshotGesturePreview],
+    ["MachineTree", MachineTree],
+    ["RowMenu", RowMenu],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+})

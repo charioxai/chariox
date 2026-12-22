@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { type ReactElement } from "react"
+import { memo, type ReactElement } from "react"
 import { useToastStore, type ToastItem } from "./toast-store.js"
 
-export function ToastRegion(): ReactElement {
+export const ToastRegion = memo(function ToastRegion(): ReactElement {
   const items = useToastStore((s) => s.items)
   const dismiss = useToastStore((s) => s.dismiss)
 
@@ -25,9 +25,9 @@ export function ToastRegion(): ReactElement {
       </div>
     </div>
   )
-}
+})
 
-function ToastView({
+const ToastView = memo(function ToastView({
   item,
   onDismiss,
 }: {
@@ -47,4 +47,4 @@ function ToastView({
       </button>
     </div>
   )
-}
+})
