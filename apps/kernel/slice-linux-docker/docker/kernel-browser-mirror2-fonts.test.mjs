@@ -215,3 +215,15 @@ test('nativeAbsentFonts scans nested open Shadow DOM, ignores errored @font-face
  ]);
  assert.equal(installed.has('loadedface'),false,'loaded @font-face family must not be probed or shadowed');
 });
+
+test('nativeAbsentFonts does not report an installed font that has no Latin letters',()=>{
+ // Its letters come from the next font of the stack, so only the height of the text tells that it is there.
+ const height={'"noto sans myanmar"':[79,38],monospace:[53,19],serif:[57,14]};
+ const context={font:'',measureText(){
+  const stack=this.font.replace('64px ','').split(', '),first=stack.find(name=>height[name]);
+  return {width:stack.at(-1)==='monospace'?100:110,fontBoundingBoxAscent:height[first][0],fontBoundingBoxDescent:height[first][1]};
+ }};
+ const root={fonts:new Set(),defaultView:{getComputedStyle:()=>({fontFamily:'Padauk, "Noto Sans Myanmar", sans-serif'})},
+  getElementsByTagName:()=>[{localName:'span'}],createElement:()=>({getContext:()=>context})};
+ assert.deepEqual(nativeAbsentFonts(root,new Map()),['padauk']);
+});

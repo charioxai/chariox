@@ -43,17 +43,18 @@ export function nativeAbsentFonts(root, installed) {
       stacks.add(view.getComputedStyle(el).fontFamily);
     }
   }
-  let context = null, contextReady = false, monoWidth = 0, serifWidth = 0;
-  const width = family => { context.font = `64px ${family}`; return context.measureText('mmmmmmmmmmlliWi@#').width; };
+  let context = null, contextReady = false, mono = '', serif = '';
+  // The height tells a font without Latin letters (Noto Sans Myanmar): those are drawn, and measured, in the next font of the stack.
+  const look = family => { context.font = `64px ${family}`; const text = context.measureText('mmmmmmmmmmlliWi@#'); return [text.width, text.fontBoundingBoxAscent, text.fontBoundingBoxDescent].join(); };
   const present = name => {
     if (!installed.has(name)) {
       if (!contextReady) {
         contextReady = true;
         context = root.createElement('canvas').getContext('2d');
-        if (context) { monoWidth = width('monospace'); serifWidth = width('serif'); }
+        if (context) { mono = look('monospace'); serif = look('serif'); }
       }
       const quoted = JSON.stringify(name);
-      installed.set(name, !context || width(`${quoted}, monospace`) !== monoWidth || width(`${quoted}, serif`) !== serifWidth);
+      installed.set(name, !context || look(`${quoted}, monospace`) !== mono || look(`${quoted}, serif`) !== serif);
     }
     return installed.get(name);
   };
