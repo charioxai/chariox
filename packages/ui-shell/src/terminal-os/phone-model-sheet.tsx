@@ -455,14 +455,19 @@ function SheetBody({
     let baselineWidth = view.innerWidth
     let baselineHeight = view.innerHeight
     let fitted = false
+    let lastTop = ""
+    let lastHeight = ""
     const clear = () => {
       if (!fitted) return
       fitted = false
+      lastTop = ""
+      lastHeight = ""
       scrim.style.removeProperty("top")
       scrim.style.removeProperty("bottom")
       scrim.style.removeProperty("height")
     }
     const fit = () => {
+      if (scrim.ownerDocument.hidden) return
       if (view.innerWidth !== baselineWidth) {
         baselineWidth = view.innerWidth
         baselineHeight = view.innerHeight
@@ -491,9 +496,11 @@ function SheetBody({
         clear()
         return
       }
-      scrim.style.top = top + "px"
-      scrim.style.bottom = "auto"
-      scrim.style.height = height + "px"
+      const nextTop = top + "px"
+      const nextHeight = height + "px"
+      if (!fitted || nextTop !== lastTop) { lastTop = nextTop; scrim.style.top = nextTop }
+      if (!fitted) scrim.style.bottom = "auto"
+      if (!fitted || nextHeight !== lastHeight) { lastHeight = nextHeight; scrim.style.height = nextHeight }
       fitted = true
     }
     fit()

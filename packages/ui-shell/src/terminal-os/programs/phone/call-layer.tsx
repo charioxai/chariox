@@ -1,22 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from "react"
+import { memo, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from "react"
 import { createPortal } from "react-dom"
 
 // A window's z-index cannot rise above a modal. Use the browser top layer and release it
 // before unmount so the browser can restore focus to the interrupted window.
-export function CallScreen(props: ComponentProps<"dialog">) {
+export const CallScreen = memo(function CallScreen(props: ComponentProps<"dialog">) {
   const ref = useRef<HTMLDialogElement>(null)
   useLayoutEffect(() => {
     const dialog = ref.current!
     // Fixed positioning alone uses the layout viewport, which extends beyond
     // the visible screen when the user zooms, pans or raises the keyboard.
     const viewport = dialog.ownerDocument.defaultView?.visualViewport
+    let lastLeft = ""
+    let lastTop = ""
+    let lastWidth = ""
+    let lastHeight = ""
     const fit = () => {
-      if (!viewport) return
-      dialog.style.left = viewport.offsetLeft + "px"
-      dialog.style.top = viewport.offsetTop + "px"
-      dialog.style.width = viewport.width + "px"
-      dialog.style.height = viewport.height + "px"
+      if (!viewport || dialog.ownerDocument.hidden) return
+      const left = viewport.offsetLeft + "px"
+      const top = viewport.offsetTop + "px"
+      const width = viewport.width + "px"
+      const height = viewport.height + "px"
+      if (left !== lastLeft) { lastLeft = left; dialog.style.left = left }
+      if (top !== lastTop) { lastTop = top; dialog.style.top = top }
+      if (width !== lastWidth) { lastWidth = width; dialog.style.width = width }
+      if (height !== lastHeight) { lastHeight = height; dialog.style.height = height }
     }
     fit()
     dialog.showModal()
@@ -31,7 +39,7 @@ export function CallScreen(props: ComponentProps<"dialog">) {
     }
   }, [])
   return <dialog {...props} ref={ref} className={`call-layer ${props.className ?? ""}`} onCancel={event => event.preventDefault()} />
-}
+})
 
 // A popover above a modal is still inert unless it belongs to that modal.
 // Move the portal host, not the React subtree, to keep unsent guidance and controls intact.
@@ -114,7 +122,7 @@ export function CallBanners({ children }: { readonly children: ReactNode }) {
 // Row 1275: reserves a dedicated shell grid strip above the Desk while mounting the interactive
 // compact call bar in a top-layer manual popover so Mute, Speaker, Hang up, and Expand remain
 // reachable above `.shell-overlay` and native modal dialogs without hiding Desk tiles.
-export function CallDock({ children }: { readonly children: ReactNode }) {
+export const CallDock = memo(function CallDock({ children }: { readonly children: ReactNode }) {
   const spacerRef = useRef<HTMLDivElement>(null)
   const home = useRef<HTMLDivElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
@@ -123,7 +131,7 @@ export function CallDock({ children }: { readonly children: ReactNode }) {
   const syncGeometry = () => {
     const spacer = spacerRef.current
     const panel = panelRef.current
-    if (!spacer || !panel) return
+    if (!spacer || !panel || spacer.ownerDocument.hidden || spacer.closest("[hidden]")) return
     // Batch both geometry reads before mutating inline styles so CallDock never triggers read-write-read layout thrash (Row 1394).
     const rect = spacer.getBoundingClientRect()
     const panelRect = panel.getBoundingClientRect()
@@ -225,4 +233,4 @@ export function CallDock({ children }: { readonly children: ReactNode }) {
       host,
     )}
   </>
-}
+})

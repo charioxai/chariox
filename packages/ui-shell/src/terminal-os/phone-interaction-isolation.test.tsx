@@ -14464,3 +14464,76 @@ test("1394 Wave 154: InteractionBrowserRegion/RoomBoundBrowser/MermaidFigure mem
     window.ResizeObserver = prevRO
   }
 })
+
+test("1394 Wave 155: CallScreen/CallDock memoize and cache geometry, incoming-call and owner-view timers pause when hidden, and viewport fit guards avoid redundant writes", async () => {
+  const { readFileSync } = await import("node:fs")
+  const { CallScreen, CallDock } = await import("./programs/phone/call-layer.js")
+
+  assert.equal((CallScreen as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "CallScreen must be memoized")
+  assert.equal((CallDock as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "CallDock must be memoized")
+
+  const ownerViewSrc = readFileSync(new URL("../../src/terminal-os/data/use-owner-view.ts", import.meta.url), "utf8")
+  assert.match(ownerViewSrc, /visibilityState !== "visible"[\s\S]*stopStats/, "useOwnerView must pause stats interval while document is hidden")
+  const incomingSrc = readFileSync(new URL("../../src/terminal-os/programs/phone/incoming-call-surface.tsx", import.meta.url), "utf8")
+  assert.match(incomingSrc, /addEventListener\("visibilitychange",\s*onVisibility\)/, "IncomingCallSurface call clock must pause on visibilitychange")
+  const sheetSrc = readFileSync(new URL("../../src/terminal-os/phone-model-sheet.tsx", import.meta.url), "utf8")
+  assert.match(sheetSrc, /scrim\.ownerDocument\.hidden/, "PhoneModelSheet fit must skip when document is hidden")
+  assert.match(sheetSrc, /nextTop !== lastTop/, "PhoneModelSheet fit must cache top/height to skip redundant style writes")
+  const dictationSrc = readFileSync(new URL("../../src/terminal-os/phone-field-dictation.tsx", import.meta.url), "utf8")
+  assert.match(dictationSrc, /requestAnimationFrame\(update\)/, "PhoneFieldDictation viewport listeners must rAF-coalesce updates")
+
+  // Verify CallScreen skips redundant inline style writes on repeated identical visualViewport events.
+  const listeners = new Map<string, Set<() => void>>()
+  const fakeViewport = {
+    offsetLeft: 0,
+    offsetTop: 12,
+    width: 412,
+    height: 780,
+    addEventListener(type: string, fn: () => void) {
+      let set = listeners.get(type)
+      if (!set) { set = new Set(); listeners.set(type, set) }
+      set.add(fn)
+    },
+    removeEventListener(type: string, fn: () => void) { listeners.get(type)?.delete(fn) },
+  }
+  const prevVV = window.visualViewport
+  Object.defineProperty(window, "visualViewport", { configurable: true, value: fakeViewport })
+  const DialogProto = (window.HTMLDialogElement ?? window.HTMLElement).prototype as HTMLDialogElement
+  const origShowModal = DialogProto.showModal
+  const origClose = DialogProto.close
+  DialogProto.showModal = function () { this.setAttribute("open", "") }
+  DialogProto.close = function () { this.removeAttribute("open") }
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  try {
+    await act(async () => { root.render(<CallScreen aria-label="Test call"><span>Hi</span></CallScreen>) })
+    const dialog = host.querySelector<HTMLDialogElement>("dialog.call-layer")!
+    assert.ok(dialog)
+    assert.equal(dialog.style.height, "780px")
+
+    let heightWrites = 0
+    const desc = Object.getOwnPropertyDescriptor(window.CSSStyleDeclaration.prototype, "height")
+    Object.defineProperty(dialog.style, "height", {
+      configurable: true,
+      get() { return desc?.get?.call(this) ?? "780px" },
+      set(v: string) { heightWrites += 1; desc?.set?.call(this, v) },
+    })
+
+    // Identical viewport event must write 0 inline style mutations.
+    for (const fn of listeners.get("scroll") ?? []) fn()
+    assert.equal(heightWrites, 0, "CallScreen must skip redundant style writes for identical viewport geometry")
+
+    // Changed viewport height writes once.
+    fakeViewport.height = 500
+    for (const fn of listeners.get("resize") ?? []) fn()
+    assert.equal(heightWrites, 1, "CallScreen must update height when visualViewport changes")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+    DialogProto.showModal = origShowModal
+    DialogProto.close = origClose
+    Object.defineProperty(window, "visualViewport", { configurable: true, value: prevVV })
+  }
+})

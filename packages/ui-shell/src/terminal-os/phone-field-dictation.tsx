@@ -261,20 +261,28 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
     const view = focusedField?.ownerDocument?.defaultView ?? (typeof window !== "undefined" ? window : null)
     const viewport = view?.visualViewport
     if (!visible || !view || !viewport) { setViewportBottom(null); return }
+    let raf = 0
     const update = () => {
+      raf = 0
+      if (view.document.hidden) return
       const bottom = Math.round(viewport.offsetTop + viewport.height)
       setViewportBottom(bottom > 0 ? bottom : null)
     }
+    const schedule = () => {
+      if (view.document.hidden) return
+      if (typeof view.requestAnimationFrame !== "function") { update(); return }
+      if (!raf) raf = view.requestAnimationFrame(update)
+    }
     update()
-    const raf = typeof view.requestAnimationFrame === "function" ? view.requestAnimationFrame(update) : 0
-    viewport.addEventListener("resize", update)
-    viewport.addEventListener("scroll", update, { passive: true })
-    view.addEventListener("resize", update)
+    if (typeof view.requestAnimationFrame === "function") raf = view.requestAnimationFrame(update)
+    viewport.addEventListener("resize", schedule)
+    viewport.addEventListener("scroll", schedule, { passive: true })
+    view.addEventListener("resize", schedule)
     return () => {
       if (raf && typeof view.cancelAnimationFrame === "function") view.cancelAnimationFrame(raf)
-      viewport.removeEventListener("resize", update)
-      viewport.removeEventListener("scroll", update)
-      view.removeEventListener("resize", update)
+      viewport.removeEventListener("resize", schedule)
+      viewport.removeEventListener("scroll", schedule)
+      view.removeEventListener("resize", schedule)
       setViewportBottom(null)
     }
   }, [visible, focusedField])

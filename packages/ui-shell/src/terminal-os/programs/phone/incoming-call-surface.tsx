@@ -734,9 +734,27 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   const [clockMs, setClockMs] = useState(now)
   useEffect(() => {
     if (!hasConnectedCall) return
+    let timer: ReturnType<typeof setInterval> | undefined
+    const start = () => {
+      if (timer || (typeof document !== "undefined" && document.hidden)) return
+      timer = setInterval(() => setClockMs(now()), 1000)
+    }
+    const stop = () => {
+      if (!timer) return
+      clearInterval(timer)
+      timer = undefined
+    }
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && document.hidden) stop()
+      else { setClockMs(now()); start() }
+    }
     setClockMs(now())
-    const timer = setInterval(() => setClockMs(now()), 1000)
-    return () => clearInterval(timer)
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility)
+    start()
+    return () => {
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility)
+      stop()
+    }
   }, [hasConnectedCall, now])
 
   if (entries.length === 0 && agentCalls.length === 0 && answered.length === 0 && bannerRemoteCalls.length === 0) return null
