@@ -63,7 +63,7 @@ export function CarryProvider({ state, change, navigator, children }: { readonly
       if (!latest.current) return
       dispatch({ type: "resize", ...bounds() })
     }
-    document.addEventListener("pointermove", move); document.addEventListener("pointerdown", release); window.addEventListener("resize", resize)
+    document.addEventListener("pointermove", move, { passive: true }); document.addEventListener("pointerdown", release, { passive: true }); window.addEventListener("resize", resize)
     return () => { document.removeEventListener("pointermove", move); document.removeEventListener("pointerdown", release); window.removeEventListener("resize", resize) }
   }, [])
   const controls = useMemo<CarryControls>(() => ({

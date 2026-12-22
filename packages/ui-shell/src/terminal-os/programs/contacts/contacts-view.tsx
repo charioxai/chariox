@@ -145,7 +145,7 @@ export const ContactsView = memo(function ContactsView({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") setMenuOpen(false)
     }
-    document.addEventListener("pointerdown", onPointerDown)
+    document.addEventListener("pointerdown", onPointerDown, { passive: true })
     document.addEventListener("keydown", onKeyDown)
     return () => {
       document.removeEventListener("pointerdown", onPointerDown)

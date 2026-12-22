@@ -10,7 +10,7 @@ function track(event: ReactPointerEvent, move: (event: PointerEvent) => void, en
   event.preventDefault()
   const win = event.currentTarget.ownerDocument.defaultView!
   const up = () => { win.removeEventListener("pointermove", move); win.removeEventListener("pointerup", up); win.removeEventListener("pointercancel", up); end() }
-  win.addEventListener("pointermove", move); win.addEventListener("pointerup", up); win.addEventListener("pointercancel", up)
+  win.addEventListener("pointermove", move, { passive: true }); win.addEventListener("pointerup", up, { passive: true }); win.addEventListener("pointercancel", up, { passive: true })
 }
 
 export const StripHandles = memo(function StripHandles({ strip }: { readonly strip: RoomStrip }) {

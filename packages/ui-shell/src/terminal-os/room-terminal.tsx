@@ -262,7 +262,7 @@ function TerminalScreen({ terminal, roomId, clientRef, tabs, shown, phone }: { r
         }
         const unregisterTarget = registerBrowserKeyboardTarget(textarea, target)
         const onPointerDown = () => { if (isPhoneKeyboardActive()) notifyBrowserKeyboardTap(target) }
-        element.addEventListener("pointerdown", onPointerDown, true)
+        element.addEventListener("pointerdown", onPointerDown, { capture: true, passive: true })
         unregisterKeyboard = () => {
           element.removeEventListener("pointerdown", onPointerDown, true)
           stopActive()

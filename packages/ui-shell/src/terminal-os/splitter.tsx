@@ -27,8 +27,8 @@ export const Splitter = memo(function Splitter({ split, desktop, onResize }: { r
       document.removeEventListener("pointercancel", end)
     }
     document.addEventListener("pointermove", move, { passive: true })
-    document.addEventListener("pointerup", end)
-    document.addEventListener("pointercancel", end)
+    document.addEventListener("pointerup", end, { passive: true })
+    document.addEventListener("pointercancel", end, { passive: true })
   }
   const nudge = (event: KeyboardEvent) => {
     const smaller = horizontal ? "ArrowUp" : "ArrowLeft"

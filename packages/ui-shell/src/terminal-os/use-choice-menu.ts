@@ -146,7 +146,7 @@ export function useMenuKeys(anchor: HTMLElement | null, panel: RefObject<HTMLEle
         if (match) { event.preventDefault(); event.stopPropagation(); match.focus() }
       }
     }
-    doc.addEventListener("pointerdown", outside); doc.addEventListener("keydown", key, true)
+    doc.addEventListener("pointerdown", outside, { passive: true }); doc.addEventListener("keydown", key, true)
     return () => {
       doc.removeEventListener("pointerdown", outside); doc.removeEventListener("keydown", key, true)
       if (!dismissedOutside && !panel.current?.isConnected && doc.activeElement === doc.body && !opener.closest(".shell[data-phone-window='true'] .dock")) opener.focus({ preventScroll: true })

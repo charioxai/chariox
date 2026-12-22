@@ -192,7 +192,7 @@ export const AppViewAgentPane = memo(function AppViewAgentPane({
       onCollapse()
     }
     doc.addEventListener("keydown", onKeyDown)
-    doc.addEventListener("pointerdown", onPointerDown)
+    doc.addEventListener("pointerdown", onPointerDown, { passive: true })
     return () => {
       doc.removeEventListener("keydown", onKeyDown)
       doc.removeEventListener("pointerdown", onPointerDown)
