@@ -49,7 +49,15 @@ const debian = [
   { name: 'OpenH264 (libopenh264-7)', version: '2.3.1+dfsg-3+deb12u2', licence: 'BSD-2-Clause', source: 'https://tracker.debian.org/pkg/openh264' },
   { name: 'FFmpeg (libavcodec59, libavutil57, libswresample4)', version: '7:5.1.8-0+deb12u1', licence: 'GPL-2.0-or-later', source: 'https://tracker.debian.org/pkg/ffmpeg' },
 ].map(entry => ({ ...entry, name: `${entry.name}, Debian's build in the Linux desktop image`, file: 'debian-video.md' }))
+const inventory = new Set(storedText('slice-packages.md').split('\n').map(line => line.split(' · ')[0]))
+const { dependencies } = JSON.parse(readFileSync(join(root, 'apps/kernel/slice-linux-docker/toolchain/package.json'), 'utf8'))
+const requirements = readFileSync(join(root, 'apps/kernel/slice-linux-docker/selkies-runtime.requirements.txt'), 'utf8')
+const pins = [...Object.entries(dependencies), ...Array.from(requirements.matchAll(/^(\S+?)==(\S+)/gm), match => match.slice(1))]
+for (const [name, version] of pins) {
+  if (!inventory.has(`${name} ${version}`)) throw new Error(`Rebuild the Linux desktop image and update scripts/licensing/native/slice-packages.md for ${name} ${version}`)
+}
 const native = [
+  { name: 'x86-64 Linux desktop image packages', version: 'by installed version', licence: 'see package list', source: 'apps/kernel/slice-linux-docker/docker/Dockerfile', file: 'slice-packages.md' },
   ...desktop,
   ...debian,
   { name: 'Bun, the runtime inside chariox and chariox-setup', version: '1.4.2', licence: 'MIT, with LGPL-2.0 JavaScriptCore', source: 'https://github.com/oven-sh/bun/tree/bun-v1.4.2', file: 'bun.md' },
