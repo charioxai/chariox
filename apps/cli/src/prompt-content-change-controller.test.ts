@@ -190,3 +190,67 @@ test("handleChange is idle without a prompt input", () => {
   assert.equal(controller.handleChange(), false)
   assert.equal(called, false)
 })
+
+test("handleChange clears dropPending on synchronous attach throw and suppresses cross-Room failure callbacks", async () => {
+  const droppedPath = path.join(process.cwd(), "package.json")
+  const syncFailures: unknown[] = []
+  const syncController = createPromptContentChangeController({
+    getPromptText: () => `attach ${JSON.stringify(droppedPath)}`,
+    isAttached: () => true,
+    getPreviousSnapshot: () => "attach ",
+    isProgrammaticMutation: () => false,
+    isPromptHistoryActive: () => false,
+    getSessionId: () => "session-1",
+    getCwd: () => process.cwd(),
+    setPromptTextSnapshot: () => {},
+    resetPromptHistory: () => {},
+    syncPendingAttachmentsFromText: () => {},
+    setPromptText: () => {},
+    syncCommandCenter: () => {},
+    schedulePromptDraftPersist: () => {},
+    attachPromptFiles: () => {
+      throw new Error("sync attach boom")
+    },
+    onDropFailed: (error) => {
+      syncFailures.push(error)
+    },
+  })
+
+  assert.equal(syncController.handleChange(), true)
+  assert.equal(syncController.isDropPending(), false)
+  assert.equal(syncFailures.length, 1)
+
+  let sessionId: string | null = "session-1"
+  let rejectAttach: ((error: Error) => void) | null = null
+  const crossRoomFailures: unknown[] = []
+  const asyncController = createPromptContentChangeController({
+    getPromptText: () => `attach ${JSON.stringify(droppedPath)}`,
+    isAttached: () => true,
+    getPreviousSnapshot: () => "attach ",
+    isProgrammaticMutation: () => false,
+    isPromptHistoryActive: () => false,
+    getSessionId: () => sessionId,
+    getCwd: () => process.cwd(),
+    setPromptTextSnapshot: () => {},
+    resetPromptHistory: () => {},
+    syncPendingAttachmentsFromText: () => {},
+    setPromptText: () => {},
+    syncCommandCenter: () => {},
+    schedulePromptDraftPersist: () => {},
+    attachPromptFiles: () => new Promise<void>((_resolve, reject) => {
+      rejectAttach = reject
+    }),
+    onDropFailed: (error) => {
+      crossRoomFailures.push(error)
+    },
+  })
+
+  assert.equal(asyncController.handleChange(), true)
+  assert.equal(asyncController.isDropPending(), true)
+  sessionId = "session-2"
+  ;(rejectAttach as ((error: Error) => void) | null)?.(new Error("stale room error"))
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.equal(asyncController.isDropPending(), false)
+  assert.deepEqual(crossRoomFailures, [])
+})
