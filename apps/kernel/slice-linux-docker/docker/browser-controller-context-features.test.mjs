@@ -710,6 +710,7 @@ class ControllerConnection {
           : `session-${params.targetId}`;
       return { sessionId };
     }
+    if (method === "Page.createIsolatedWorld") return { executionContextId: 7 };
     if (method === "Target.closeTarget") {
       this.closedTargetIds.add(params.targetId);
       return { success: true };
