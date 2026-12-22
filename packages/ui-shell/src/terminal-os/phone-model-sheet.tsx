@@ -506,14 +506,19 @@ function SheetBody({
       if (!fitted || nextHeight !== lastHeight) { lastHeight = nextHeight; scrim.style.height = nextHeight }
       fitted = true
     }
+    const onVisibilityChange = () => {
+      if (!scrim.ownerDocument.hidden) fit()
+    }
     fit()
     viewport.addEventListener("resize", fit)
     viewport.addEventListener("scroll", fit, { passive: true })
     view.addEventListener("resize", fit)
+    scrim.ownerDocument.addEventListener("visibilitychange", onVisibilityChange)
     return () => {
       viewport.removeEventListener("resize", fit)
       viewport.removeEventListener("scroll", fit)
       view.removeEventListener("resize", fit)
+      scrim.ownerDocument.removeEventListener("visibilitychange", onVisibilityChange)
       clear()
     }
   }, [target])
