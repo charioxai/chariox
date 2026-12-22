@@ -13,7 +13,9 @@ function phone(t: TestContext, compact = true) {
   const dom = new JSDOM("<!doctype html><div id=surface><iframe></iframe></div>", { pretendToBeVisual: true }), owner = dom.window as unknown as Window & typeof globalThis
   t.after(() => dom.window.close())
   owner.matchMedia = (() => ({ matches: compact })) as unknown as typeof owner.matchMedia
-  t.mock.property(globalThis, "ResizeObserver", class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver)
+  const observer = globalThis.ResizeObserver
+  globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver
+  t.after(() => { globalThis.ResizeObserver = observer })
   const surface = owner.document.getElementById("surface")!, frame = owner.document.querySelector("iframe")!, view = frame.contentWindow as Window & typeof globalThis
   Object.defineProperties(surface, { clientWidth: { value: 400 }, clientHeight: { value: 600 } })
   surface.getBoundingClientRect = () => box(0, 100, 400, 600) as DOMRect
