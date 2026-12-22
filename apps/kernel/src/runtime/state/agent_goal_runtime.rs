@@ -16,7 +16,14 @@ pub(super) const UNRESPONSIVE_TURN_MAX_RETRIES: u32 = 2;
 /// Whether `prompt_id` belongs to an active, unpaused `/goal` work turn (initial or continuation,
 /// excluding completion checks) that should retry with backoff on retryable provider errors.
 pub(super) fn is_goal_continuation_turn(task: &AgentTaskExecution, prompt_id: &str) -> bool {
-    if task.state != ExecutionState::Working || ledger::goals::is_check(task, prompt_id) {
+    if task.state != ExecutionState::Working
+        || ledger::goals::is_check(task, prompt_id)
+        || ledger::goals::is_completion_check_prompt_id(prompt_id)
+        || task.pending_prompt_id.as_deref().is_some_and(|pending| {
+            ledger::goals::is_check(task, pending)
+                || ledger::goals::is_completion_check_prompt_id(pending)
+        })
+    {
         return false;
     }
     task.goal.as_ref().is_some_and(|goal| !goal.paused)
