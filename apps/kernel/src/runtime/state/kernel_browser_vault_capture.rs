@@ -204,7 +204,7 @@ impl KernelRuntimeState {
         self.recheck_vault_agent(&turn)?;
         check_authority()?;
         let secret = {
-            let _barrier = protection.barrier(&scope)?.write_owned().await;
+            let _barrier = self.kernel_browser_exclusive(&scope).await?;
             check_authority()?;
             if protection.revision(&scope)? != epoch {
                 return Err(host_error(

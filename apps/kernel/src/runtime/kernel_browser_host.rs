@@ -458,6 +458,25 @@ impl KernelBrowserHost {
         }
         Ok(())
     }
+
+    /// Answers every viewer request that waits for its page to change; the viewer then asks again.
+    pub(crate) fn end_viewer_waits(&self, profile_key: &str) -> Result<(), String> {
+        let backend = self
+            .inner
+            .lock()
+            .map_err(|_| "MD-2: browser host lock poisoned")?
+            .browsers
+            .iter()
+            .find(|(user, _)| Self::profile_key(user) == profile_key)
+            .map(|(_, backend)| backend.clone());
+        if let Some(backend) = backend {
+            let mut backend = backend.lock().map_err(|_| "MD-2: browser lock poisoned")?;
+            if backend.host_is_live()? {
+                backend.host_request("host.end_waits", serde_json::json!({}))?;
+            }
+        }
+        Ok(())
+    }
     fn backend(
         &self,
         user: &str,
