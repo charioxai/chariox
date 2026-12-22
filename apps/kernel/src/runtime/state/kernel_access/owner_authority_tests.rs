@@ -32,6 +32,16 @@ fn owner_requests() -> Vec<LocalDaemonRequest> {
             directory: None,
             operation: RoomTerminalOperation::List,
         }),
+        // Row 1501: provider updates are neither a payment nor a secret.
+        LocalDaemonRequest::ListComponentUpdates(ListComponentUpdatesRequest { check_now: true }),
+        LocalDaemonRequest::SkipComponentUpdate(SkipComponentUpdateRequest {
+            install_id: "i".into(),
+            expected_available_version: "1.0.0".into(),
+        }),
+        LocalDaemonRequest::ApplyComponentUpdate(ApplyComponentUpdateRequest {
+            install_id: "i".into(),
+            expected_available_version: "1.0.0".into(),
+        }),
         LocalDaemonRequest::HideAgent(HideAgentRequest {
             session_id: "s".into(),
             agent_id: "a".into(),

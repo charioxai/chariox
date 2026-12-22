@@ -199,7 +199,7 @@ impl KernelRuntimeState {
     ) -> Result<String, DaemonError> {
         let turn = self.sudo_window_bound(id)?;
         if sudo_request_forbidden(request) {
-            return Err(error("sudo cannot answer approvals, grant authority, read secrets, change the passkey or access configuration"));
+            return Err(error("/sudo does not cover this request: only the person can make it, in a Chariox terminal"));
         }
         // No session has an empty id, so the request cannot work as written.
         if matches!(
@@ -293,10 +293,6 @@ pub(crate) fn sudo_request_forbidden(request: &LocalDaemonRequest) -> bool {
             | LocalDaemonRequest::ArmDeploymentCredentialEnrollment(_)
             | LocalDaemonRequest::SetProviderAccountCredential(_)
             | LocalDaemonRequest::ImportNativeProviderAccountProfile(_)
-            // Row 989: which provider CLI the machine runs is the owner's to decide.
-            | LocalDaemonRequest::ListComponentUpdates(_)
-            | LocalDaemonRequest::SkipComponentUpdate(_)
-            | LocalDaemonRequest::ApplyComponentUpdate(_)
     ) || matches!(request, LocalDaemonRequest::SetUserConfigValue(config) if sudo_config_forbidden(&config.path))
         || matches!(request, LocalDaemonRequest::UnsetUserConfigValue(config) if sudo_config_forbidden(&config.path))
         || matches!(request, LocalDaemonRequest::SubmitPrompt(prompt) if is_sudo_prompt(&prompt.prompt) || is_sudo_control(&prompt.prompt))

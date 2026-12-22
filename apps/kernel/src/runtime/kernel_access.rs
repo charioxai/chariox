@@ -465,7 +465,7 @@ impl Refusal {
 
     pub(crate) fn message(self) -> &'static str {
         match self {
-            Self::HumanOnly => "Only the person can do this, in a Chariox terminal: payments and secrets stay with them. Ask them.",
+            Self::HumanOnly => "Only the person can do this, in a Chariox terminal; approved access and /sudo do not cover it. Ask them.",
             Self::PersonCard => "The person keeps this card: it asks for a secret, unlocks the Vault, approves a payment, needs the passkey, changes the agent’s time limit, or is a critical decision. `chariox interaction list` shows its person_only reason. Ask the person to answer it in a Chariox client.",
             Self::NotCovered => "This process has no access. From this program, run `chariox access request --until-exit` to request its own access. Only the agent you approved and programs its grant reaches are covered. To preserve access for a background process, run `chariox access cover --pid <its pid>` from the approved agent's or the owner's agent's shell immediately after starting it, while that grant still reaches it; cover cannot recover access after ancestry is lost. For a scheduled job (launchd, cron, systemd timer), run `chariox access cover --job <name>` from the approved agent and set CHARIOX_ACCESS_JOB_FILE.",
             Self::Ended => "Access ended. Run `chariox access request --no-wait` if you still need access.",
@@ -621,6 +621,17 @@ mod tests {
         }
         assert!(!message.contains("App action"), "{message}");
         assert_ne!(message, Refusal::HumanOnly.message());
+    }
+
+    // The same text answers every request kept for the person, so it names no reason that is
+    // wrong for some of them (tracker#393: a provider update is no payment and no secret).
+    #[test]
+    fn the_person_only_refusal_claims_no_payment_or_secret() {
+        let message = Refusal::HumanOnly.message();
+        assert!(message.contains("Only the person"), "{message}");
+        for claim in ["payment", "secret"] {
+            assert!(!message.contains(claim), "{claim}: {message}");
+        }
     }
 
     #[test]
