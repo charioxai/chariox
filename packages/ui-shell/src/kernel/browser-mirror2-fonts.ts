@@ -22,20 +22,39 @@ export function mirror2AbsentFont(): Blob {
 // or `-webkit-mask-position-x: ;`). Writing that lossy cssText back through CSSOM drops the
 // shorthand declaration, and identical lossy cssText hides URL updates inside it.
 const LOSSY_CSSOM = /(?:^|[;{])\s*(?!--)[a-z-][a-z0-9-]*:\s*;/i
-type MutableRule = CSSRule & { style?: CSSStyleDeclaration; selectorText?: string; cssRules?: CSSRuleList }
+type MutableRule = CSSRule & {
+  style?: CSSStyleDeclaration; selectorText?: string; keyText?: string; media?: MediaList; conditionText?: string
+  containerName?: string; containerQuery?: string; name?: string; start?: string | null; end?: string | null
+}
+type RuleContainer = { cssRules: CSSRuleList; deleteRule?: (index: number) => void; insertRule?: (rule: string, index?: number) => number }
+type EditableContainer = Required<RuleContainer>
+const isContainer = (rule: object): rule is RuleContainer => Boolean((rule as Partial<RuleContainer>).cssRules)
+const isEditable = (rule: object): rule is EditableContainer => isContainer(rule) && typeof rule.deleteRule === 'function' && typeof rule.insertRule === 'function'
+/** What a rule is apart from its declarations and its nested rules: only a rule with the same header can be edited into another. */
+const ruleHeader = (rule: MutableRule): string => JSON.stringify([
+  rule.constructor.name, rule.selectorText, rule.keyText, rule.media?.mediaText, rule.conditionText,
+  rule.containerName, rule.containerQuery, rule.name, rule.start, rule.end,
+].map(part => part ?? null))
+/** Edits `container` rule by rule into `next`, of the same length; false when a rule could not be edited in place. */
+function syncRules(container: RuleContainer, next: CSSRuleList): boolean {
+  if (container.cssRules.length !== next.length) return false
+  for (let i = 0; i < next.length; i++) {
+    const before = container.cssRules[i] as MutableRule, after = next[i] as MutableRule
+    if (before.cssText === after.cssText) continue
+    if ((before.style || isContainer(before)) && ruleHeader(before) === ruleHeader(after)) {
+      if (before.style && after.style && before.style.cssText !== after.style.cssText) before.style.cssText = after.style.cssText
+      if (isContainer(before) && isContainer(after) ? syncRules(before, after.cssRules) : isContainer(before) === isContainer(after)) continue
+    }
+    if (!isEditable(container)) return false
+    container.deleteRule(i); container.insertRule(after.cssText, i)
+  }
+  return true
+}
 export function patchMirror2FontSheet(sheet: CSSStyleSheet, text: string, view: Window & typeof globalThis): boolean {
   try {
     const parsed = new view.CSSStyleSheet(); parsed.replaceSync(text)
-    const next = [...parsed.cssRules]
-    if (next.length !== sheet.cssRules.length || next.some(rule => LOSSY_CSSOM.test(rule.cssText))) return false
-    for (let i = 0; i < next.length; i++) {
-      const before = sheet.cssRules[i] as MutableRule, after = next[i] as MutableRule
-      if (before.cssText === after.cssText) continue
-      const nested = Boolean(before.cssRules?.length || after.cssRules?.length)
-      if (!nested && before.type === after.type && before.style && after.style && before.selectorText === after.selectorText) before.style.cssText = after.style.cssText
-      else { sheet.deleteRule(i); sheet.insertRule(after.cssText, i) }
-    }
-    return true
+    if ([...parsed.cssRules].some(rule => LOSSY_CSSOM.test(rule.cssText))) return false
+    return syncRules(sheet, parsed.cssRules)
   } catch { return false }
 }
 export class Mirror2FontStyle {
