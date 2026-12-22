@@ -116,6 +116,36 @@ test("clampSessionBrowserIndex keeps selection in range", () => {
   assert.equal(clampSessionBrowserIndex(-1, 3), 0)
   assert.equal(clampSessionBrowserIndex(5, 3), 2)
   assert.equal(clampSessionBrowserIndex(5, 0), 0)
+  assert.equal(clampSessionBrowserIndex(Number.NaN, 3), 0)
+  assert.equal(clampSessionBrowserIndex(1, Number.NaN), 0)
+  assert.equal(clampSessionBrowserIndex(1.9, 3.8), 1)
+})
+
+test("session browser policy guards non-integer and non-finite indices and limits", () => {
+  assert.deepEqual(resolveSessionBrowserKeyAction({
+    open: true,
+    event: { name: "enter" },
+    sessionCount: 2,
+    selectedIndex: Number.NaN,
+  }), { action: "empty" })
+  assert.deepEqual(resolveSessionBrowserKeyAction({
+    open: true,
+    event: { name: "enter" },
+    sessionCount: 2,
+    selectedIndex: 0.5,
+  }), { action: "empty" })
+  assert.deepEqual(resolveSessionBrowserKeyAction({
+    open: true,
+    event: { name: "a" },
+    sessionCount: Number.NaN,
+    selectedIndex: 0,
+  }), { action: "empty" })
+  assert.equal(nextSessionBrowserIndex(Number.NaN, 1, 3), 0)
+  assert.equal(nextSessionBrowserIndex(0, Number.POSITIVE_INFINITY, 3), 0)
+  assert.equal(nextSessionBrowserIndex(1, 1, Number.NaN), 1)
+  assert.deepEqual(sessionBrowserPreviewSessions([
+    session("one", { created_at_ms: 1 }),
+  ], Number.NaN), [])
 })
 
 function session(id: string, overrides: Partial<Parameters<typeof sessionBrowserVisibleSessions>[0][number]> = {}) {
