@@ -5902,3 +5902,92 @@ test('row 1449: select() refuses same-root selections spanning a protected mask 
   },
   {},
 ));
+
+test('MP-08/MP-10 Row 1449: BrowserResponseBodies reads same-origin iframe and srcdoc no-store stylesheets and images with intact UTF-8', () => mirrored(
+  `<iframe id="f1" src="/child.html" style="width:200px;height:80px;border:0"></iframe>
+   <iframe id="f2" srcdoc="<link rel=stylesheet href=http://localhost:PORT/sd.css><p id=sd>S</p>" style="width:200px;height:80px;border:0"></iframe>`,
+  async ({ host, subscription_id, next, evaluate }) => {
+    const packet = await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const port = await evaluate('location.port');
+    const childCssUrl = `http://localhost:${port}/child.css`;
+    const sdCssUrl = `http://localhost:${port}/sd.css`;
+    const childImgUrl = `http://127.0.0.1:${port}/child.png`;
+    const sheets = host.browser.responseBodies.stylesheets(stream.world);
+    assert.ok(sheets.includes(childCssUrl), `stylesheets(world) must include same-origin iframe CDN stylesheet; got ${JSON.stringify(sheets)}`);
+    assert.ok(sheets.includes(sdCssUrl), `stylesheets(world) must include same-origin srcdoc CDN stylesheet; got ${JSON.stringify(sheets)}`);
+    const source1 = stream.world.sheetSources?.get(childCssUrl);
+    const source2 = stream.world.sheetSources?.get(sdCssUrl);
+    assert.ok(source1?.includes('→'), `child.css source must be populated via BrowserResponseBodies prefetch with UTF-8 arrow; got ${JSON.stringify(source1)}`);
+    assert.ok(source2?.includes('★'), `sd.css source must be populated via BrowserResponseBodies prefetch with UTF-8 star; got ${JSON.stringify(source2)}`);
+    // Load a fresh no-store image inside the same-origin iframe and verify BrowserResponseBodies reads it directly.
+    await evaluate(`new Promise((resolve, reject) => {
+      const doc = document.getElementById('f1').contentDocument;
+      const img = doc.createElement('img');
+      img.onload = () => resolve(true);
+      img.onerror = () => reject(new Error('img load failed'));
+      img.src = '/child.png';
+      doc.body.appendChild(img);
+    })`);
+    const img1 = await host.browser.responseBodies.read(stream.world, childImgUrl);
+    assert.ok(img1 && img1.length > 20, 'same-origin iframe no-store PNG must read from BrowserResponseBodies');
+    const allCss = JSON.stringify([...(packet.nodes ?? []), ...(packet.ops ?? [])]);
+    assert.ok(allCss.includes('→'), `mirrored iframe CSS must preserve UTF-8 arrow`);
+    assert.ok(allCss.includes('★'), `mirrored srcdoc CSS must preserve UTF-8 star`);
+
+    // Simulate attaching to an already-loaded tab (no Page.frameNavigated replay for top):
+    // clear tracked frames, re-run real configurePageTargetSession(..., seedFrame=true),
+    // then dynamically append a new same-origin iframe loading a no-store stylesheet.
+    const tabId = host.tabs.keys().next().value;
+    const targetId = host.tabs.get(tabId).target_id;
+    host.browser.responseBodies.drop(stream.world.sessionId);
+    host.browser.pageFramesByTarget.delete(targetId);
+    host.browser.documentIdsByTarget.delete(targetId);
+    await host.browser.configurePageTargetSession(stream.world.connection, stream.world.sessionId, targetId, true);
+    await evaluate(`new Promise((resolve, reject) => {
+      const f = document.createElement('iframe');
+      f.onload = () => resolve(true);
+      f.onerror = () => reject(new Error('late iframe load failed'));
+      f.src = '/late.html';
+      document.body.appendChild(f);
+    })`);
+    const lateCssUrl = `http://localhost:${port}/late.css`;
+    const lateSheets = host.browser.responseBodies.stylesheets(stream.world);
+    assert.ok(lateSheets.includes(lateCssUrl), `after cold attach seeding, stylesheets(world) must include dynamically appended iframe stylesheet; got ${JSON.stringify(lateSheets)}`);
+    const lateCss = (await host.browser.responseBodies.read(stream.world, lateCssUrl))?.toString('utf8');
+    assert.ok(lateCss?.includes('✓'), `after cold attach seeding, read(world, late.css) must return UTF-8 body; got ${JSON.stringify(lateCss)}`);
+  },
+  {
+    '/child.html': {
+      type: 'text/html',
+      headers: { 'Cache-Control': 'no-store' },
+      body: `<!doctype html><link rel="stylesheet" href="http://localhost:PORT/child.css"><p class="b">Hi</p>`,
+    },
+    '/child.css': {
+      type: 'text/css; charset=utf-8',
+      headers: { 'Cache-Control': 'no-store' },
+      body: `.b{color:rgb(12,34,56)}.b::after{content:"→"}`,
+    },
+    '/sd.css': {
+      type: 'text/css; charset=utf-8',
+      headers: { 'Cache-Control': 'no-store' },
+      body: `#sd::after{content:"★"}`,
+    },
+    '/late.html': {
+      type: 'text/html',
+      headers: { 'Cache-Control': 'no-store' },
+      body: `<!doctype html><link rel="stylesheet" href="http://localhost:PORT/late.css"><p class="l">Late</p>`,
+    },
+    '/late.css': {
+      type: 'text/css; charset=utf-8',
+      headers: { 'Cache-Control': 'no-store' },
+      body: `.l::after{content:"✓"}`,
+    },
+    '/child.png': {
+      type: 'image/png',
+      headers: { 'Cache-Control': 'no-store' },
+      binary: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAFklEQVR42mP8z8BQz0AEYBxVSF+FABJADveWkH6oAAAAAElFTkSuQmCC', 'base64'),
+    },
+  },
+));
+
