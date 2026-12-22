@@ -1,0 +1,130 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// The Cloud account of the device whose kernel serves this page: the kernel's own device sign-in, started, followed and
+// ended from the page. The kernel keeps the account and names the Cloud; the page only holds the running sign-in.
+import {
+  cloudRelayStatusRequest, connectCloudRelayRequest, logoutCloudRelayRequest, pollCloudRelayLoginRequest, startCloudRelayLoginRequest,
+} from "@chariox/kernel-client/ipc-relay-control-requests"
+import type { CloudRelayLoginPoll, CloudRelayLoginStart, CloudRelayProfile } from "@chariox/kernel-client/kernel-types"
+import { createStore, type Store } from "@chariox/terminal-domain"
+
+export type LocalUiAccountState =
+  | { readonly phase: "checking" | "starting" | "signing-out" | "finished" }
+  /** `problem`: why the last sign-in ended without an account. */
+  | { readonly phase: "signed-out"; readonly problem?: string }
+  | { readonly phase: "waiting"; readonly code: string; readonly url: string }
+  /** `problem`: why the last sign-out did not happen. */
+  | { readonly phase: "signed-in"; readonly email: string; readonly problem?: string }
+
+export interface LocalUiAccount {
+  readonly state: Pick<Store<LocalUiAccountState>, "get" | "subscribe">
+  /** Asks the kernel once which account is linked. */
+  read(): Promise<void>
+  signIn(): Promise<void>
+  cancel(): void
+  signOut(): Promise<void>
+}
+
+// Once an account is linked, a page opened before is refused everything; one opened after may only not sign in a second time.
+const alreadyLinked = (error: unknown) => error instanceof Error && /already linked to an account|cannot perform `use this kernel outside a room`/.test(error.message)
+
+export function localUiAccount(deps: {
+  /** The Cloud this device signs in to, as its kernel names it. */
+  readonly cloudOrigin: string
+  /** A request to this device's own kernel. */
+  readonly request: (request: Record<string, unknown>) => Promise<unknown>
+  /**
+   * The account changed: opens the page, and every other open one, anew. A connection keeps the identity it was opened with, so an
+   * account counts from the next one, and a page that stayed would keep its connections to the account's other machines.
+   */
+  readonly changed: (account: "signed-in" | "signed-out") => void
+  readonly now?: () => number
+  readonly wait?: (ms: number) => Promise<void>
+}): LocalUiAccount {
+  const now = deps.now ?? Date.now
+  const wait = deps.wait ?? (ms => new Promise<void>(resolve => { setTimeout(resolve, ms) }))
+  const state = createStore<LocalUiAccountState>({ phase: "checking" })
+  const set = (next: LocalUiAccountState) => state.update(() => next)
+  // Counts up when a sign-in starts or ends, so an older one's late answers change nothing.
+  let attempt = 0
+  const finish = (account: "signed-in" | "signed-out") => { attempt++; set({ phase: "finished" }); deps.changed(account) }
+  const answer = async <T>(request: Record<string, unknown>, variant: string): Promise<T> => {
+    const response = await deps.request(request) as Record<string, T> | null
+    const value = response?.[variant]
+    if (!value) throw new Error(`unexpected answer: expected ${variant}`)
+    return value
+  }
+
+  const follow = async (mine: number, login: CloudRelayLoginStart) => {
+    const expires = Date.parse(login.expires_at)
+    let seconds = login.interval_seconds
+    while (attempt === mine) {
+      await wait(Math.max(1, Number.isFinite(seconds) ? seconds : 5) * 1000)
+      if (attempt !== mine) return
+      let status: CloudRelayLoginPoll["status"] = "authorization_pending"
+      try {
+        const { result } = await answer<{ result: CloudRelayLoginPoll }>(pollCloudRelayLoginRequest(deps.cloudOrigin, login.device_code, true), "CloudRelayLoginPolled")
+        status = result.status
+        seconds = result.interval_seconds ?? seconds
+      } catch (error) {
+        // The approval's own answer can get lost with the connection; the kernel then has the account already.
+        if (alreadyLinked(error)) status = "approved"
+      }
+      if (attempt !== mine) return
+      if (status === "approved") return finish("signed-in")
+      if (status === "access_denied") { attempt++; set({ phase: "signed-out", problem: "The sign-in was denied." }) }
+      else if (status === "expired_token" || now() >= expires) { attempt++; set({ phase: "signed-out", problem: "The code expired. Connect again to get a new one." }) }
+    }
+  }
+
+  return {
+    state,
+    async read() {
+      const mine = attempt
+      let profile: CloudRelayProfile | null = null
+      // A kernel without an account refuses the question.
+      try { profile = (await answer<{ profile?: CloudRelayProfile | null }>(cloudRelayStatusRequest(), "CloudRelayStatus")).profile ?? null } catch { /* no account */ }
+      if (attempt !== mine || state.get().phase !== "checking") return
+      set(profile ? { phase: "signed-in", email: profile.email } : { phase: "signed-out" })
+      // The kernel connects by itself after an approval; asking once more finishes a first connection that failed.
+      if (profile && profile.token_expires_at_ms == null) await deps.request(connectCloudRelayRequest()).catch(() => {})
+    },
+    async signIn() {
+      if (state.get().phase !== "signed-out") return
+      const mine = ++attempt
+      set({ phase: "starting" })
+      try {
+        const { login } = await answer<{ login: CloudRelayLoginStart }>(startCloudRelayLoginRequest(deps.cloudOrigin, {}), "CloudRelayLoginStarted")
+        if (attempt !== mine) return
+        const url = new URL(login.verification_url)
+        if (url.protocol !== "https:" && url.hostname !== "127.0.0.1") throw new Error("the approval page is not a web address")
+        set({ phase: "waiting", code: login.user_code, url: url.href })
+        void follow(mine, login)
+      } catch (error) {
+        if (attempt !== mine) return
+        if (alreadyLinked(error)) return finish("signed-in")
+        console.error("[account] sign-in did not start", error)
+        attempt++
+        set({ phase: "signed-out", problem: "Chariox Cloud could not be reached. Check the connection and try again." })
+      }
+    },
+    cancel() {
+      if (state.get().phase !== "starting" && state.get().phase !== "waiting") return
+      attempt++
+      set({ phase: "signed-out" })
+    },
+    async signOut() {
+      const before = state.get()
+      if (before.phase !== "signed-in") return
+      set({ phase: "signing-out" })
+      try {
+        const response = await deps.request(logoutCloudRelayRequest())
+        if ((response as unknown) !== "CloudRelayLoggedOut") throw new Error("unexpected answer: expected CloudRelayLoggedOut")
+        finish("signed-out")
+      } catch (error) {
+        console.error("[account] sign-out did not finish", error)
+        set({ phase: "signed-in", email: before.email, problem: "The sign-out did not go through. You are still signed in, and everything on this device keeps working." })
+      }
+    },
+  }
+}

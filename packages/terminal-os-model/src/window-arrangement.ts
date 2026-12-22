@@ -6,7 +6,7 @@
 // of the Desk whatever kernel it shows.
 
 import { desktopTilesReconciled, placeDetachedTile, reconcileDesktopTiles, resizeDesktopSplit, swapDesktopTiles, tileLeaves, tileSplits, type TileRect, type TileSplit } from "./desktop-tiling.js"
-import { excludedFromTiles, isFrameVisibleOnDesk, visibleDeskWindows } from "./machine-windows.js"
+import { excludedFromTiles, isFrameVisibleOnDesk, switchShellMachine, visibleDeskWindows } from "./machine-windows.js"
 import { activeDesk, clearUnfocusedMaximized, closeWindow, focusDeskWindowImmutably, focusWindow, openWindow, selectWindowTab, switchDesk, updateActiveDeskTab, type Desk, type ShellState } from "./shell-state.js"
 import { adjacentOrderedId } from "./spatial-navigation.js"
 import { showRoomAgent } from "./room-view-state.js"
@@ -295,17 +295,30 @@ export function closeWindowTab(state: ShellState, windowId: string, tabId: strin
   return { ...state, desks }
 }
 
-/** Closes every tab that shows the Room (or one of its workflows) on every Desk, for a Room the kernel no longer has. */
-export function closeRoomWindows(state: ShellState, kernelId: string, roomId: string): ShellState {
+/** Closes the tabs `closes` names on every Desk; the Desk in view stays in view. */
+function closeTabs(state: ShellState, closes: (tab: WindowTab) => boolean): ShellState {
   let next = state
   for (const desk of state.desks) {
-    const shown = desk.windows.flatMap(frame => tabsForFrame(frame).filter(tab => (tab.kind === "room" || tab.kind === "workflow") && tab.kernel === kernelId && tab.roomId === roomId).map(tab => [frame.id, tab.id] as const))
+    const shown = desk.windows.flatMap(frame => tabsForFrame(frame).filter(closes).map(tab => [frame.id, tab.id] as const))
     if (shown.length === 0) continue
     let onDesk = switchDesk(next, desk.id)
     for (const [windowId, tabId] of shown) onDesk = closeWindowTab(onDesk, windowId, tabId)
     next = { ...onDesk, activeDeskId: next.activeDeskId }
   }
   return next
+}
+
+/** Closes every tab that shows the Room (or one of its workflows) on every Desk, for a Room the kernel no longer has. */
+export function closeRoomWindows(state: ShellState, kernelId: string, roomId: string): ShellState {
+  return closeTabs(state, tab => (tab.kind === "room" || tab.kind === "workflow") && tab.kernel === kernelId && tab.roomId === roomId)
+}
+
+/** Closes every tab of a machine other than this one and shows this one on every Desk, for a page that no longer reaches the others. */
+export function closeOtherMachineWindows(state: ShellState, kernelId: string): ShellState {
+  const own = state.desks.some(desk => desk.activeMachineId && desk.activeMachineId !== kernelId) ? switchShellMachine(state, kernelId) : state
+  const closed = closeTabs(own, tab => typeof tab.kernel === "string" && tab.kernel !== "" && tab.kernel !== kernelId)
+  if (!closed.desks.some(desk => desk.machineLayouts)) return closed
+  return { ...closed, desks: closed.desks.map(({ machineLayouts: _, ...desk }) => desk) as [Desk, ...Desk[]] }
 }
 
 /**

@@ -13,6 +13,7 @@
     "./store-catalog": "./dist/store-catalog.js",
     "./ipc": "./dist/ipc.js",
     "./ipc-requests": "./dist/ipc-requests.js",
+    "./ipc-relay-control-requests": "./dist/ipc-relay-control-requests.js",
     "./default-control-plane": "./dist/default-control-plane.js",
     "./ipc-managed-context-requests": "./dist/ipc-managed-context-requests.js",
     "./ipc-project-environment-requests": "./dist/ipc-project-environment-requests.js",
