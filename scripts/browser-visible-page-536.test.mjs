@@ -9,7 +9,7 @@ import * as region from '../apps/browser-display/region-binding.mjs';
 test('MP-08/MP-10/MP-11: default native subscribe reaches visible-page admission before legacy viewport fitting',async()=>{
  const previous=process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;process.env.CHARIOX_KERNEL_BROWSER_DISPLAY='1';
  const host=Object.assign(Object.create(KernelBrowserHost.prototype),{
-  generation:1,start:async()=>{},protection:{unknown:false},streams:new Map(),displays:new Map(),chromium:{desktop:{binding:()=>({})}},
+  generation:1,h264:true,start:async()=>{},protection:{unknown:false},streams:new Map(),displays:new Map(),chromium:{desktop:{binding:()=>({})}},
   tabs:new Map([['t',{target_id:'foreground'}]]),activeTarget:'foreground',
   mediaPausedTargets:new Set(),tabUnwatchedAt:new Map(),frozenTargets:new Map(),
   target:async()=>assert.fail('default subscribe must never reach the resizing legacy capture'),

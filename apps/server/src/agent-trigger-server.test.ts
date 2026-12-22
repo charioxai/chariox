@@ -181,7 +181,8 @@ test("AT-26: path prompt, JSON body, query params and webhook envelope build the
   const path = await fixture({ route: "/run", methods: ["GET", "POST"], parser: { kind: "path_template", template: "/run/:prompt" }, mode: "async" })
   try {
     assert.equal((await path.app.inject({ method: "GET", url: "/local-test/run/check%20the%20build" })).statusCode, 202)
-    assert.deepEqual(path.invocations, [{ prompt: "check the build" }])
+    // Path parameters come in an object without a prototype.
+    assert.deepEqual(path.invocations, [Object.assign(Object.create(null), { prompt: "check the build" })])
     assert.equal((await path.app.inject({ method: "GET", url: "/local-test/run" })).statusCode, 404)
   } finally { await path.app.close() }
   const query = await fixture({ route: "/", methods: ["GET"], parser: { kind: "query_params" }, mode: "async" })
