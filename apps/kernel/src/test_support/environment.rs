@@ -73,6 +73,7 @@ pub(crate) fn isolate_environment_test(timeout: Duration) -> bool {
     let stderr = root.path().join("stderr");
     command
         .env(CHILD_TEST, name)
+        .stdin(Stdio::null())
         .stdout(Stdio::from(File::create(&stdout).unwrap()))
         .stderr(Stdio::from(File::create(&stderr).unwrap()));
     #[cfg(unix)]
@@ -217,6 +218,54 @@ mod tests {
             stderr.contains(&fixture.display().to_string()),
             "stderr should name {}: {stderr}",
             fixture.display()
+        );
+    }
+
+    #[test]
+    fn an_isolated_test_does_not_inherit_open_parent_stdin() {
+        const STDIN_PROBE: &str = "CHARIOX_ISOLATED_STDIN_PROBE";
+        if environment_test_isolated() {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            std::io::stdin()
+                .read_to_end(&mut bytes)
+                .expect("isolated child stdin should reach immediate EOF");
+            assert!(bytes.is_empty(), "isolated child stdin should be /dev/null");
+            return;
+        }
+        let name = std::thread::current().name().unwrap().to_string();
+        if std::env::var_os(STDIN_PROBE).is_some() {
+            assert!(super::isolate_environment_test(Duration::from_secs(5)));
+            return;
+        }
+        let scratch = TestTempDir::new("isolated-stdin-probe");
+        let stdout_path = scratch.path().join("stdout");
+        let stderr_path = scratch.path().join("stderr");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+            .env(STDIN_PROBE, "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::from(
+                std::fs::File::create(&stdout_path).unwrap(),
+            ))
+            .stderr(std::process::Stdio::from(
+                std::fs::File::create(&stderr_path).unwrap(),
+            ))
+            .spawn()
+            .expect("stdin probe parent should spawn");
+        let _open_stdin = child.stdin.take().expect("piped stdin should exist");
+        let status = wait_timeout::ChildExt::wait_timeout(&mut child, Duration::from_secs(15))
+            .expect("wait_timeout should succeed");
+        if status.is_none() {
+            // The std Child handle still owns this unreaped child.
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+        assert!(
+            status.is_some_and(|s| s.success()),
+            "isolated environment test inherited open parent stdin ({status:?}):\n{stdout}\n{stderr}"
         );
     }
 
