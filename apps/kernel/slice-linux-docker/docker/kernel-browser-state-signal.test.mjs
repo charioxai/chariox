@@ -32,3 +32,23 @@ test('655 the controller\'s own detach from a frame renderer (a card reading geo
  for(let i=0;i<2000;i++)expectDetach(connection,'s'+i);
  assert.ok(connection.expectedDetaches.size<=1024,'bounded');
 });
+test('row 1449: expectDetach evicts oldest entries without wiping active detaches, and wait clamps >32-bit delays', async () => {
+ const connection = {};
+ for (let i = 0; i < 1024; i++) expectDetach(connection, `old-${i}`);
+ expectDetach(connection, 'active-newest');
+ assert.equal(connection.expectedDetaches.size, 1024);
+ assert.equal(stateChangingEvent({ method: 'Target.detachedFromTarget', params: { sessionId: 'old-1023' } }, connection), false, 'recent active detach must not be wiped at cap');
+ assert.equal(stateChangingEvent({ method: 'Target.detachedFromTarget', params: { sessionId: 'active-newest' } }, connection), false);
+ assert.equal(stateChangingEvent({ method: 'Target.detachedFromTarget', params: { sessionId: 'old-0' } }, connection), true, 'oldest entry is evicted first');
+
+ // Infinity / >2^31-1 ms wait must not overflow setTimeout and fire immediately in 1 ms.
+ const signal = new StateSignal();
+ const abort = new AbortController();
+ let settled = false;
+ const wait = signal.wait(0, Infinity, abort.signal).then(v => { settled = true; return v; });
+ await new Promise(r => setTimeout(r, 25));
+ assert.equal(settled, false, 'Infinity wait must stay parked until notified or aborted');
+ abort.abort();
+ assert.equal(await wait, 0);
+ assert.equal(signal.waiters.size, 0);
+});
