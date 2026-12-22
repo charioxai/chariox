@@ -578,3 +578,40 @@ test('Row 1449: materializeMirrorResources parses JPEGs with 0xFF fill bytes/sta
   assert.equal([...result.resources.values()][0].mime_type, 'image/jpeg');
   assert.equal(contentReads, 3, 'duplicate-content URL b.jpg must be cached after its first read (a, b, huge = 3 reads)');
 });
+
+test('row 1449: transient mirrorInitialStyles failure does not poison later world() calls, and dropped inline subscribe fails closed', async () => {
+ const { service, host } = fixture();
+ const { connection } = await host.browser.resolvePageTarget('target');
+ const origSend = connection.send.bind(connection);
+ let createCalls = 0;
+ connection.send = async (method, params, sessionId) => {
+  if (method === 'Target.createTarget') {
+   createCalls++;
+   if (createCalls === 1) throw new Error('transient target create failure');
+   return { targetId: 'blank-target' };
+  }
+  return origSend(method, params, sessionId);
+ };
+ try {
+  await assert.rejects(service.world({ target_id: 'target', document_id: 'd' }), /transient target create failure/);
+  const recovered = await service.world({ target_id: 'target', document_id: 'd' });
+  assert.equal(recovered.contextId, 1);
+  assert.equal(createCalls, 2, 'must retry mirrorInitialStyles after a transient rejection');
+
+  // Dropping a v2 stream while subscribe() waits for inline_initial_packet must fail closed instead of returning a dropped subscription.
+  host.browser.inputCapture = { async hold() { return async () => {}; } };
+  host.browser.documentIdsByTarget = new Map([['target', 'd']]);
+  service.v2.begin = (stream) => {
+   stream.earlyPolicy = host.protection;
+   stream.earlyLayout = service.v2.layoutKey(stream.tab_id);
+   stream.early = new Promise(resolve => setTimeout(() => { service.drop(stream.id); resolve({ sequence: 1 }); }, 20));
+  };
+  await assert.rejects(
+   service.subscribe({ tab_id: 't', generation: 1, device_scale_factor: 1, wire: 2, inline_initial_packet: true, inline_wait_ms: 200 }, 'a'),
+   (error) => error?.code === 'user_domain_stale_reference',
+  );
+ } finally {
+  clearInterval(service.expiry);
+  service.clear();
+ }
+});
