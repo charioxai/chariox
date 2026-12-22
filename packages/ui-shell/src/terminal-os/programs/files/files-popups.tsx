@@ -56,6 +56,6 @@ export const FilesPanel = memo(function FilesPanel({ anchor, close, revision, sh
 })
 
 /** What a drop from another machine would do, at the pointer; it takes no clicks. */
-export function FilesDragHint({ host, label, x, y }: { readonly host: HTMLElement; readonly label: string; readonly x: number; readonly y: number }) {
+export const FilesDragHint = memo(function FilesDragHint({ host, label, x, y }: { readonly host: HTMLElement; readonly label: string; readonly x: number; readonly y: number }) {
   return createPortal(<div className="files-drag-hint" data-files-drag-hint style={{ left: x + 14, top: y + 14 }}>{label}</div>, hostOf(host))
-}
+})

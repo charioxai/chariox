@@ -15151,3 +15151,27 @@ test("1394 Wave 176: FilesTree, FilesList, FilesIcons, EntryGlyph, FilesTransfer
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
 })
+
+test("1394 Wave 177: TextPane, TextView, DelayedLoadingMark, FilesDragHint, AppConnectCard, VaultUseEdit, and Skills forms memoize", async () => {
+  const { TextPane, TextView } = await import("./programs/files/file-viewer-text.js")
+  const { DelayedLoadingMark } = await import("./programs/files/delayed-loading-mark.js")
+  const { FilesDragHint } = await import("./programs/files/files-popups.js")
+  const { AppConnectCard } = await import("./programs/app-connect-card.js")
+  const { VaultUseEdit } = await import("./programs/vault-use-edit.js")
+  const { InstallForm, RepositoryImport, NativeImport, PackageForm } = await import("./programs/skills-forms.js")
+
+  for (const [name, comp] of [
+    ["TextPane", TextPane],
+    ["TextView", TextView],
+    ["DelayedLoadingMark", DelayedLoadingMark],
+    ["FilesDragHint", FilesDragHint],
+    ["AppConnectCard", AppConnectCard],
+    ["VaultUseEdit", VaultUseEdit],
+    ["InstallForm", InstallForm],
+    ["RepositoryImport", RepositoryImport],
+    ["NativeImport", NativeImport],
+    ["PackageForm", PackageForm],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+})

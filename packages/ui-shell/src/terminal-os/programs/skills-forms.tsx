@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The forms that change the catalog: install or update from a source, import a public repository, import a provider's skill, make a package.
-import { useState } from "react"
+import { memo, useState } from "react"
 import type { RepositoryListing, SkillCatalogAction, SkillCatalogView, SkillCollisionAction, SkillInstallSource, SkillProjection, SkillScope, SkillSelection } from "@chariox/terminal-domain"
 
 import { packageNameFor, updateSource } from "./skills-text.js"
@@ -15,7 +15,7 @@ function collisionAction(kind: string, value: string): SkillCollisionAction {
   return kind === "rename" ? { action: "rename", name: value } : kind === "replace" ? { action: "replace", skill_id: value } : { action: "reject" }
 }
 
-export function InstallForm({ catalog, scope, disabled, preset, stage }: { readonly catalog: SkillCatalogView; readonly scope: SkillScope; readonly disabled: boolean; readonly preset: InstallPreset; readonly stage: Stage }) {
+export const InstallForm = memo(function InstallForm({ catalog, scope, disabled, preset, stage }: { readonly catalog: SkillCatalogView; readonly scope: SkillScope; readonly disabled: boolean; readonly preset: InstallPreset; readonly stage: Stage }) {
   const recorded = preset.kind === "update" ? updateSource(preset.skill) : null
   const [sourceKind, setSourceKind] = useState<"folder" | "content" | "url">(recorded?.kind === "url" ? "url" : recorded?.kind === "folder" ? "folder" : preset.kind === "update" ? "content" : "folder")
   const [value, setValue] = useState(recorded?.kind === "url" ? recorded.url : recorded?.kind === "folder" ? recorded.path : "")
@@ -50,9 +50,9 @@ export function InstallForm({ catalog, scope, disabled, preset, stage }: { reado
     </> : null}
     <span className="skills-form-actions"><button type="submit" className="button-inverted" disabled={disabled}>{preset.kind === "update" ? "Review update" : "Review install"}</button></span>
   </form>
-}
+})
 
-export function RepositoryImport({ listing, disabled, find, clear, stage, scope }: { readonly listing: RepositoryListing | null; readonly disabled: boolean; readonly find: (url: string) => void; readonly clear: () => void; readonly stage: Stage; readonly scope: SkillScope }) {
+export const RepositoryImport = memo(function RepositoryImport({ listing, disabled, find, clear, stage, scope }: { readonly listing: RepositoryListing | null; readonly disabled: boolean; readonly find: (url: string) => void; readonly clear: () => void; readonly stage: Stage; readonly scope: SkillScope }) {
   const [url, setUrl] = useState("")
   const [excluded, setExcluded] = useState<ReadonlySet<string>>(new Set())
   const [name, setName] = useState("")
@@ -82,9 +82,9 @@ export function RepositoryImport({ listing, disabled, find, clear, stage, scope 
       {listing ? <button type="button" className="button-secondary" onClick={clear}>Choose another repository</button> : null}
     </span>
   </form>
-}
+})
 
-export function NativeImport({ selection, catalog, projectId, disabled, stage, done }: { readonly selection: Extract<SkillSelection, { source: "native" }>; readonly catalog: SkillCatalogView; readonly projectId: string | null; readonly disabled: boolean; readonly stage: Stage; readonly done: () => void }) {
+export const NativeImport = memo(function NativeImport({ selection, catalog, projectId, disabled, stage, done }: { readonly selection: Extract<SkillSelection, { source: "native" }>; readonly catalog: SkillCatalogView; readonly projectId: string | null; readonly disabled: boolean; readonly stage: Stage; readonly done: () => void }) {
   const [target, setTarget] = useState<"chariox" | "project">("chariox")
   const [collision, setCollision] = useState("reject")
   const [name, setName] = useState("")
@@ -102,12 +102,12 @@ export function NativeImport({ selection, catalog, projectId, disabled, stage, d
       <button type="button" className="button-secondary" onClick={done}>Cancel</button>
     </span>
   </form>
-}
+})
 
-export function PackageForm({ scope, disabled, stage }: { readonly scope: SkillScope; readonly disabled: boolean; readonly stage: Stage }) {
+export const PackageForm = memo(function PackageForm({ scope, disabled, stage }: { readonly scope: SkillScope; readonly disabled: boolean; readonly stage: Stage }) {
   const [name, setName] = useState("")
   return <form className="skills-form skills-inline" aria-label="Create a package" onSubmit={event => { event.preventDefault(); stage(scope, [{ action: "create_package", package_id: crypto.randomUUID(), name }]) }}>
     <input className="ui-input" aria-label="Package name" required value={name} placeholder="New package" onChange={event => setName(event.target.value)} />
     <button type="submit" className="button-inverted" disabled={disabled}>Create package</button>
   </form>
-}
+})

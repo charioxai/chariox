@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 1375: an App installs with no account setup. When it is opened and calls a service with a credential it has no account for,
 // this card says so in plain words and connects one (a Vault entry picked by name, or a pasted token saved as a new entry).
-import { useEffect, useState } from "react"
+import { memo, useEffect, useState } from "react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { connectAllowText, type AppConnectNeed } from "@chariox/terminal-domain/passkeys/app-connect"
 import { useAppConnectForm, useAppConnectNeed } from "../data/use-app-connect.js"
 
 interface Props { readonly navigator: Navigator; readonly kernelId: KernelId; readonly installationId: string; readonly name: string; readonly onConnected?: () => void }
 
-export function AppConnectCard({ navigator, kernelId, installationId, name, onConnected }: Props) {
+export const AppConnectCard = memo(function AppConnectCard({ navigator, kernelId, installationId, name, onConnected }: Props) {
   const { need, connected } = useAppConnectNeed(navigator, kernelId, installationId)
   const [open, setOpen] = useState(false)
   const [hidden, setHidden] = useState(false)
@@ -23,7 +23,7 @@ export function AppConnectCard({ navigator, kernelId, installationId, name, onCo
         : <div className="app-view-recovery-actions"><button type="button" className="app-view-footer-btn variant-primary" data-action="open-app-connect" onClick={() => setOpen(true)}><span>Connect</span></button>{later}</div>}
     </div>
   )
-}
+})
 
 function AppConnectForm({ navigator, kernelId, installationId, name, need, onConnected, onLater }: Props & { readonly need: AppConnectNeed; readonly onConnected: () => void; readonly onLater: () => void }) {
   const [entryId, setEntryId] = useState("")

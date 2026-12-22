@@ -83,7 +83,7 @@ function placeOf(pages: readonly TextPage[], startOf: (index: number) => PageSta
 type Seek = { readonly state: "none" } | { readonly state: "offered" | "going"; readonly line: ShownLine } | { readonly state: "reached"; readonly request: number }
 const noSeek: Seek = { state: "none" }
 
-export function TextPane({ paged, info, name, language, line = null }: { readonly paged: PagedText; readonly info: FileInfo; readonly name: string; readonly language: string | null; readonly line?: ShownLine | null }) {
+export const TextPane = memo(function TextPane({ paged, info, name, language, line = null }: { readonly paged: PagedText; readonly info: FileInfo; readonly name: string; readonly language: string | null; readonly line?: ShownLine | null }) {
   const { pages, total, error } = paged
   const highlight = language === null ? null : highlightLanguage(language)
   const scroller = useRef<HTMLDivElement>(null)
@@ -219,11 +219,11 @@ export function TextPane({ paged, info, name, language, line = null }: { readonl
       {total > 1 && !(lastLoaded && atBottom) ? <button type="button" className="window-action" data-files-goto-end aria-label="Go to end" data-tooltip="Go to end" onClick={goToEnd}><Icon name="down" /></button> : null}
     </div> : null}
   </>
-}
+})
 
 /** A text file, read and shown as pages. */
-export function TextView({ files, path, info, firstPage, name, language, line, onState }: { readonly files: KernelFiles; readonly path: string; readonly info: FileInfo; readonly firstPage: TextPage | undefined; readonly name: string; readonly language: string | null; readonly line: ShownLine | null; readonly onState: (state: ViewState) => void }) {
+export const TextView = memo(function TextView({ files, path, info, firstPage, name, language, line, onState }: { readonly files: KernelFiles; readonly path: string; readonly info: FileInfo; readonly firstPage: TextPage | undefined; readonly name: string; readonly language: string | null; readonly line: ShownLine | null; readonly onState: (state: ViewState) => void }) {
   const paged = usePagedText(files, path, info, firstPage)
   useReportState(onState, paged.state)
   return <TextPane paged={paged} info={info} name={name} language={language} line={line} />
-}
+})
