@@ -58,3 +58,29 @@ test("MP-08/MP-10 Row 1449: cancelled/204 navigation, within-document nav, and t
   assert.deepEqual(visited.from("https://c.test"), ["https://c.test/"]);
   assert.deepEqual(visited.from("https://d.test"), ["https://d.test/"]);
 });
+
+test("MP-08/MP-10 protocol 629: aborted/204/download requests do not hijack later typed navigations and URLs canonicalize to a.href", () => {
+  const visited = new VisitedLinks();
+  // Download disposition is never recorded as a visited page.
+  visited.observe("T", requested("https://a.test/report.pdf", "download"), "https://a.test/");
+  assert.deepEqual(visited.from("https://a.test"), []);
+
+  // Aborted / 204 navigation ends with Page.frameStoppedLoading; a later omnibox navigation counts on its own origin.
+  visited.observe("T", requested("https://a.test/204"), "https://a.test/");
+  visited.observe("T", { method: "Page.frameStoppedLoading", params: { frameId: "T" } }, "https://a.test/");
+  visited.observe("T", committed("https://b.test/other"), "https://a.test/");
+  assert.deepEqual(visited.from("https://a.test"), []);
+  assert.deepEqual(visited.from("https://b.test"), ["https://b.test/other"]);
+
+  // An in-flight link request interrupted by an omnibox navigation to a different URL does not hijack the omnibox visit.
+  visited.observe("T", requested("https://b.test/slow"), "https://b.test/");
+  visited.observe("T", { method: "Page.frameStartedNavigating", params: { frameId: "T", url: "https://c.test/" } }, "https://b.test/");
+  visited.observe("T", committed("https://c.test/"), "https://b.test/");
+  assert.deepEqual(visited.from("https://b.test"), ["https://b.test/other"]);
+  assert.deepEqual(visited.from("https://c.test"), ["https://c.test/"]);
+
+  // Canonical origin + URL normalization matches HTMLAnchorElement.href (trailing slash, lowercased host, default port stripped).
+  visited.record("HTTPS://D.TEST:443", "HTTPS://E.TEST:443");
+  assert.deepEqual(visited.from("https://d.test"), ["https://e.test/"]);
+  assert.deepEqual(visited.from("HTTPS://D.TEST:443"), ["https://e.test/"]);
+});
