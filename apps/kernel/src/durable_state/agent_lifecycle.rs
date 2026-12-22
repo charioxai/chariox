@@ -33,6 +33,8 @@ mod inbox_lookup_tests;
 #[cfg(test)]
 mod unread_steer_tests;
 mod unread_steers;
+#[cfg(test)]
+mod unread_work_tests;
 mod worker_stops;
 pub use leased_processes::{LeasedJobStatus, LeasedProcessBinding, LeasedProcessReceipt};
 pub(crate) use worker_stops::{UnstoppedWorkerRun, WorkerStopMutation};
@@ -1967,6 +1969,26 @@ impl DurableKernelStateStore {
                 .map_err(sql)?,
         };
         Ok(count.max(0) as usize)
+    }
+
+    /// Whether an open row the agent was never shown still asks something of it. A person's cancel
+    /// notice does not: it waits for a next turn, which it never starts.
+    pub(crate) fn agent_has_unread_work(
+        &self,
+        room: &str,
+        agent: &str,
+    ) -> Result<bool, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.inbox.unread_work")?;
+        let mut q = db
+            .prepare_cached(&format!(
+                "SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 \
+                 AND {OPEN_INBOX_PREDICATE} AND json_valid(payload) \
+                 AND json_extract(payload,'$.kind') IS NOT 'work_cancelled' \
+                 AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence))"
+            ))
+            .map_err(sql)?;
+        q.query_row(params![room, agent], |row| row.get(0))
+            .map_err(sql)
     }
 
     /// Open rows with `after < sequence <= upto` the agent was never shown by an inbox read, whatever
