@@ -44,7 +44,7 @@ export type WifiPageSlotContext = {
   readonly refreshAreas: () => Promise<void>
 }
 
-function AreaUnavailable({ title, reason, onRetry }: { readonly title: string; readonly reason: string; readonly onRetry: () => void }) {
+const AreaUnavailable = memo(function AreaUnavailable({ title, reason, onRetry }: { readonly title: string; readonly reason: string; readonly onRetry: () => void }) {
   return (
     <div className="settings-window" data-device-area-unavailable>
       <h2 className="settings-window-title" data-owner-view-row>{title}</h2>
@@ -54,9 +54,9 @@ function AreaUnavailable({ title, reason, onRetry }: { readonly title: string; r
       </div>
     </div>
   )
-}
+})
 
-function WifiServiceFallback({ availability, onRetry }: { readonly availability: DeviceAvailability | null; readonly onRetry: () => void }) {
+const WifiServiceFallback = memo(function WifiServiceFallback({ availability, onRetry }: { readonly availability: DeviceAvailability | null; readonly onRetry: () => void }) {
   return (
     <div className="settings-window" data-device-panel="wifi" data-wifi-slot="row-1040">
       <h2 className="settings-window-title" data-owner-view-row>Wi-Fi</h2>
@@ -69,7 +69,7 @@ function WifiServiceFallback({ availability, onRetry }: { readonly availability:
       </div>
     </div>
   )
-}
+})
 
 export const DeviceSettingsPage = memo(function DeviceSettingsPage({
   section,
