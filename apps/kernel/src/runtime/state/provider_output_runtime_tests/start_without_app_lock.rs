@@ -218,6 +218,118 @@ async fn row1514_a_stop_during_the_start_ends_the_run_and_its_prompt_never_runs(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_419_stop_command_during_provider_start_does_not_wait_behind_submit() {
+    let workspace = crate::test_support::TestWorktree::new("row-419-stop-during-start");
+    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(workspace.session_request().with_agent_defaults(
+            crate::session::SessionAgentDefaults {
+                provider: "dev-stub".into(),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "row-419-stop-client",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(
+        Arc::new(Mutex::new(app)),
+        crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+    );
+    let session_id = session.id().to_string();
+    let agent_id = agent.id().to_string();
+    let attachment_id = attachment.id().to_string();
+
+    let hold = ProviderInitializationHold::install(&agent_id, HOLD_LIMIT);
+    let submit_router = router.clone();
+    let submit_req =
+        crate::local::LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            session_id: session_id.clone(),
+            attachment_id: attachment_id.clone(),
+            target_agent_id: Some(agent_id.clone()),
+            prompt: "waiting for opencode start".into(),
+            attachments: Vec::new(),
+        });
+    let submit = tokio::spawn(async move {
+        let cmd = crate::runtime::command::KernelCommand::from_local_request(
+            "row-419-submit",
+            None,
+            None,
+            &submit_req,
+        );
+        submit_router.dispatch(cmd, submit_req).await
+    });
+    until("the provider start is held", || hold.holding()).await;
+
+    let stop_req = crate::local::LocalDaemonRequest::CancelActivePrompt(
+        crate::local::CancelActivePromptRequest {
+            session_id: session_id.clone(),
+            attachment_id: attachment_id.clone(),
+            target_agent_id: Some(agent_id.clone()),
+            expected_prompt_id: None,
+            expected_stop_ends: None,
+        },
+    );
+    let stop_cmd = crate::runtime::command::KernelCommand::from_local_request(
+        "row-419-stop",
+        None,
+        None,
+        &stop_req,
+    );
+    let stop_response =
+        tokio::time::timeout(Duration::from_secs(2), router.dispatch(stop_cmd, stop_req))
+            .await
+            .expect("Stop must not wait behind the starting provider handshake")
+            .expect("Stop during provider start must succeed");
+    assert!(
+        matches!(
+            stop_response,
+            crate::local::LocalDaemonResponse::NothingToStop { .. }
+        ),
+        "unexpected Stop response: {stop_response:?}"
+    );
+
+    let submit_result = tokio::time::timeout(Duration::from_secs(2), submit)
+        .await
+        .expect("SubmitPrompt must unblock promptly when its starting run is stopped")
+        .unwrap();
+    assert!(
+        matches!(
+            submit_result,
+            Err(DaemonError::InvalidProviderRunState { .. })
+        ),
+        "stopped start must fail its pending SubmitPrompt cleanly: {submit_result:?}"
+    );
+
+    hold.release();
+
+    let runtime = router.runtime_state();
+    let states: Vec<_> = runtime
+        .owned
+        .provider_store
+        .list_runs()
+        .into_iter()
+        .filter(|run| run.agent_instance_id() == Some(agent_id.as_str()))
+        .map(|run| run.state())
+        .collect();
+    assert_eq!(states, [ProviderRunState::Ended]);
+    let snapshot = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap();
+    assert!(runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&snapshot, &agent_id)
+        .is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn row1514_a_start_whose_sender_went_away_still_ends_starting() {
     let room = Room::new(1);
     let agent = room.agents[0].as_str();

@@ -334,6 +334,58 @@ impl AgentRuntime {
                 agent_id,
             });
         }
+        if request.expected_prompt_id.is_none()
+            && self
+                .store
+                .has_starting_run_without_active_prompt(&request.session_id, &agent_id)
+        {
+            let local_request =
+                crate::local::LocalDaemonRequest::CancelActivePrompt(request.clone());
+            let mut prompt_commands = self
+                .store
+                .prompt_command_service(self.provider_runtime_lanes.clone());
+            if let Some(grant_id) = command.external_grant_id() {
+                self.store
+                    .state
+                    .authorize_external_request(&grant_id, &local_request)?;
+                let sudo_binding = self
+                    .store
+                    .state
+                    .with_kernel_command_authority(command, &local_request)
+                    .sudo_binding();
+                prompt_commands =
+                    prompt_commands.with_external_authority(grant_id, local_request, sudo_binding);
+            }
+            if let Some(response) =
+                prompt_commands.changed_stop_scope(&request, &agent_id, &caller_user_id)?
+            {
+                return Ok(response);
+            }
+            if let Some(response) = prompt_commands
+                .cancel_parked_agent_task(&request, &agent_id)
+                .await?
+            {
+                return Ok(response);
+            }
+            if self
+                .store
+                .has_starting_run_without_active_prompt(&request.session_id, &agent_id)
+            {
+                self.store
+                    .end_starting_provider_run_for_stop(&request.session_id, &agent_id)
+                    .await?;
+                let session = self.store.session_snapshot(&request.session_id).await?;
+                publish_session_runtime_projection(
+                    &self.session_projection,
+                    &self.agent_runtime_projection,
+                    &session,
+                );
+                return Ok(LocalDaemonResponse::NothingToStop {
+                    session_id: request.session_id,
+                    agent_id,
+                });
+            }
+        }
         self.dispatch_to_agent(
             agent_id.clone(),
             CommandTrace::from_command(command),
@@ -658,6 +710,23 @@ impl AgentRuntimeStore {
     ) -> Result<crate::agent::AgentInstance, DaemonError> {
         self.state
             .ensure_agent_prompt_access(agent_id, caller_user_id, operation)
+            .await
+    }
+
+    fn has_starting_run_without_active_prompt(&self, session_id: &str, agent_id: &str) -> bool {
+        self.state
+            .has_starting_run_without_active_prompt(session_id, agent_id)
+    }
+
+    async fn end_starting_provider_run_for_stop(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<(), DaemonError> {
+        let session_id = session_id.to_string();
+        let agent_id = agent_id.to_string();
+        self.state
+            .with_app_side_effect(move |app| app.end_agent_provider_run(&session_id, &agent_id))
             .await
     }
 

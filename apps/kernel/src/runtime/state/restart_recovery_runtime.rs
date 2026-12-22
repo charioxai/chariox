@@ -1826,20 +1826,26 @@ impl KernelRuntimeState {
             .provider_runtime_lanes
             .acquire(started.provider_run_id())
             .await;
-        let binding =
-            tokio::task::spawn_blocking(started.handshake(self.owned.provider_store.spawn_gate()))
-                .await
-                .unwrap_or_else(|error| {
-                    Err(DaemonError::LocalTransport {
-                        operation: "initialize recovered provider runtime",
-                        message: error.to_string(),
-                    })
-                });
-        self.with_app_side_effect(|app| {
-            let provider_run_id = app.finish_prompt_provider_run(started, binding)?;
-            bind(app, provider_run_id, noted)
-        })
+        let run_id = started.provider_run_id().to_string();
+        let start_cancel = self.owned.provider_store.start_cancellation(&run_id);
+        let binding = tokio::task::spawn_blocking(
+            started.handshake(self.owned.provider_store.spawn_gate(), start_cancel),
+        )
         .await
+        .unwrap_or_else(|error| {
+            Err(DaemonError::LocalTransport {
+                operation: "initialize recovered provider runtime",
+                message: error.to_string(),
+            })
+        });
+        let result = self
+            .with_app_side_effect(|app| {
+                let provider_run_id = app.finish_prompt_provider_run(started, binding)?;
+                bind(app, provider_run_id, noted)
+            })
+            .await;
+        self.owned.provider_store.clear_start_cancellation(&run_id);
+        result
     }
 
     /// Reuses an already-live leased provider run for an active continuation when it is not

@@ -35,6 +35,10 @@ impl ProviderSpawnGate {
         *self.lock() = true;
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        *self.lock()
+    }
+
     pub(crate) fn refuse_if_closed(&self) -> Result<(), DaemonError> {
         if *self.lock() {
             return Err(kernel_stopping());

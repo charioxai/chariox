@@ -272,6 +272,7 @@ pub(crate) use runtime_run::{
     worker_provider_run_id_from_projected_leased_id, ProcessStart,
 };
 pub use runtime_run::{ProviderRunTokenUsage, RuntimeProviderRun};
+pub(crate) use service::ProviderStartCancellation;
 pub use service::{ProviderProcessService, ProviderProcessServiceStore};
 pub(crate) use service::{ProviderRunLivenessReconciliation, ProviderRuntimeBinding};
 #[doc(hidden)]

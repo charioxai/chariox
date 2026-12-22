@@ -15,7 +15,9 @@ use super::super::{
         initialize_claude_runtime_with_credentials, ClaudeRunSelection, ClaudeRuntimeBinding,
     },
     codex_runtime::{initialize_codex_runtime, CodexRuntimeBinding},
-    opencode_binding::{initialize_opencode_runtime, OpenCodeRunSelection, OpenCodeRuntimeBinding},
+    opencode_binding::{
+        initialize_opencode_runtime_with_cancel, OpenCodeRunSelection, OpenCodeRuntimeBinding,
+    },
 };
 use super::ProviderProcessService;
 
@@ -66,6 +68,20 @@ impl ProviderProcessService {
         credentials: &crate::provider::ProviderCredentialEnvironment,
         spawn_gate: &crate::provider::ProviderSpawnGate,
     ) -> Result<Option<ProviderRuntimeBinding>, DaemonError> {
+        Self::initialize_runtime_binding_with_credentials_and_cancel(
+            run,
+            credentials,
+            spawn_gate,
+            None,
+        )
+    }
+
+    pub(crate) fn initialize_runtime_binding_with_credentials_and_cancel(
+        run: &RuntimeProviderRun,
+        credentials: &crate::provider::ProviderCredentialEnvironment,
+        spawn_gate: &crate::provider::ProviderSpawnGate,
+        start_cancel: Option<&crate::provider::ProviderStartCancellation>,
+    ) -> Result<Option<ProviderRuntimeBinding>, DaemonError> {
         // A held handshake can be failed on release: the failure is read after the hold.
         #[cfg(test)]
         crate::provider::wait_out_provider_initialization_hold_for_test(run);
@@ -92,7 +108,8 @@ impl ProviderProcessService {
         // from an async worker. The provider calls back into this kernel's MCP
         // server during initialization, so yield the worker while waiting.
         // Calls already on a blocking thread or outside Tokio stay synchronous.
-        let initialize = || Self::initialize_runtime_binding_sync(run, credentials, spawn_gate);
+        let initialize =
+            || Self::initialize_runtime_binding_sync(run, credentials, spawn_gate, start_cancel);
         if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
             handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
         }) {
@@ -106,6 +123,7 @@ impl ProviderProcessService {
         run: &RuntimeProviderRun,
         credentials: &crate::provider::ProviderCredentialEnvironment,
         spawn_gate: &crate::provider::ProviderSpawnGate,
+        start_cancel: Option<&crate::provider::ProviderStartCancellation>,
     ) -> Result<Option<ProviderRuntimeBinding>, DaemonError> {
         if run.adapter_key() == "dev-stub" && run.provider() == "runtime-init-fail" {
             return Err(DaemonError::ProviderProtocol {
@@ -133,9 +151,13 @@ impl ProviderProcessService {
                 .map(Some);
         }
         if crate::provider::provider_run_uses_opencode_io(run) {
-            return initialize_opencode_runtime(run)
-                .map(ProviderRuntimeBinding::OpenCode)
-                .map(Some);
+            return initialize_opencode_runtime_with_cancel(run, || {
+                spawn_gate.is_closed()
+                    || start_cancel
+                        .is_some_and(crate::provider::ProviderStartCancellation::is_cancelled)
+            })
+            .map(ProviderRuntimeBinding::OpenCode)
+            .map(Some);
         }
         Ok(None)
     }

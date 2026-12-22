@@ -13,6 +13,7 @@ pub(crate) use outcomes::{
 pub use outcomes::{ProviderRunParkedOutcome, ProviderRunResumedOutcome};
 pub(crate) use runtime_io::ProviderRuntimeBinding;
 pub use store::ProviderProcessServiceStore;
+pub(crate) use store::ProviderStartCancellation;
 
 use super::{
     LaunchProviderRequest, ProviderNativeInteractionBridge, ProviderRegistry,

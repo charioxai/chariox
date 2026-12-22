@@ -589,22 +589,58 @@ impl KernelRuntimeState {
             operation: "initialize provider runtime",
             message: error.to_string(),
         };
+        let run_id = started.provider_run_id().to_string();
+        let start_cancel = self.owned.provider_store.start_cancellation(&run_id);
+        let task_cancel = start_cancel.clone();
         let state = self.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let _permit = state
                 .provider_runtime_lanes
                 .acquire(started.provider_run_id())
                 .await;
-            let handshake = started.handshake(state.owned.provider_store.spawn_gate());
+            let handshake = started.handshake(state.owned.provider_store.spawn_gate(), task_cancel);
             let binding = tokio::task::spawn_blocking(handshake)
                 .await
                 .unwrap_or_else(|error| Err(handshake_failed(error)));
-            state
+            let run_id = started.provider_run_id().to_string();
+            let result = state
                 .with_app_side_effect(|app| app.finish_prompt_provider_run(started, binding))
-                .await
-        })
-        .await
-        .unwrap_or_else(|error| Err(handshake_failed(error)))
+                .await;
+            state.owned.provider_store.clear_start_cancellation(&run_id);
+            result
+        });
+        tokio::select! {
+            result = handle => result.unwrap_or_else(|error| Err(handshake_failed(error))),
+            _ = start_cancel.cancelled() => Err(DaemonError::InvalidProviderRunState {
+                provider_run_id: run_id,
+                state: crate::provider::ProviderRunState::Ended,
+                operation: "finish prompt provider start",
+            }),
+        }
+    }
+
+    pub(crate) fn has_starting_run_without_active_prompt(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> bool {
+        let Some(run) = self
+            .owned
+            .provider_store
+            .get_run_for_agent(session_id, agent_id)
+        else {
+            return false;
+        };
+        if run.state() != crate::provider::ProviderRunState::Starting {
+            return false;
+        }
+        let Ok(session) = self.owned.session_store.get_session(session_id) else {
+            return false;
+        };
+        self.owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id)
+            .is_none()
     }
 
     /// Runs on a blocking thread; refused once the kernel stops (see the store's).

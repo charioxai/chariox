@@ -40,6 +40,13 @@ pub(crate) struct OpenCodeRuntimeBinding {
 pub(crate) fn initialize_opencode_runtime(
     run: &RuntimeProviderRun,
 ) -> Result<OpenCodeRuntimeBinding, DaemonError> {
+    initialize_opencode_runtime_with_cancel(run, || false)
+}
+
+pub(crate) fn initialize_opencode_runtime_with_cancel(
+    run: &RuntimeProviderRun,
+    mut should_stop: impl FnMut() -> bool,
+) -> Result<OpenCodeRuntimeBinding, DaemonError> {
     #[cfg(unix)]
     if let Some(handover) = crate::hot_reload::take_opencode(run.id()) {
         let base_url = handover.base_url().to_string();
@@ -76,7 +83,14 @@ pub(crate) fn initialize_opencode_runtime(
             "base_url": base_url.clone(),
         }),
     );
-    client.wait_until_healthy(Duration::from_secs(30))?;
+    client.wait_until_healthy_until(Duration::from_secs(30), &mut should_stop)?;
+    if should_stop() {
+        return Err(DaemonError::ProviderProtocol {
+            provider_run_id: run.id().to_string(),
+            operation: "opencode_startup_stopped",
+            message: "opencode run stopped while starting".to_string(),
+        });
+    }
     crate::logging::info_with_fields(
         "daemon.provider.opencode",
         "opencode became healthy",
@@ -623,7 +637,9 @@ pub(crate) fn run_opencode_utility_prompt(
         })?
         .to_string();
     let client = OpenCodeClient::new(run.id(), &base_url)?;
-    client.wait_until_healthy(Duration::from_secs(30))?;
+    client.wait_until_healthy_until(Duration::from_secs(30), || {
+        stop.is_some_and(crate::provider::UtilityStop::is_stopped)
+    })?;
     let allow_native_writes = opencode_workspace_live_sync_native_writes_allowed(run);
     let session_permission = if policy.is_metadata_only() {
         Some(serde_json::json!([{ "permission": "*", "pattern": "*", "action": "deny" }]))
