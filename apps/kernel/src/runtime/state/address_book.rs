@@ -20,6 +20,8 @@ use super::KernelRuntimeState;
 const RETRY: Duration = Duration::from_secs(60);
 /// A machine without an address book may get one while it runs.
 const LOOK_AGAIN: Duration = Duration::from_secs(10 * 60);
+/// So often the way back begins anew when a card changed under it.
+const WAY_BACK_TRIES: usize = 5;
 /// Changes come in bursts, as from an import; one exchange takes them all.
 const BURST: Duration = Duration::from_millis(300);
 
@@ -155,13 +157,28 @@ impl KernelRuntimeState {
                 )
             })?;
         let copy = book_copy::read(Path::new(&exchange.copy)).map_err(copy_error)?;
-        let now = self.owned.device.address_book_cards().await?;
+        let mut now = self.owned.device.address_book_cards().await?;
         self.keep_copy(&format!("until-{}", crate::session::unix_epoch_ms()), &now)?;
-        // Said again after a stop, this goes on where it was: what is back already needs no step.
-        self.owned
-            .device
-            .address_book_steps(book_copy::steps_back(&copy, &now), |_| Ok(()))
-            .await?;
+        // Said again after a stop, this goes on where it was: what is back already needs no step. A card that a
+        // phone's app changes meanwhile is looked at again.
+        for tries_left in (0..WAY_BACK_TRIES).rev() {
+            let steps = book_copy::steps_back(&copy, &now);
+            let left_out = self
+                .owned
+                .device
+                .address_book_steps(steps, |_| Ok(()))
+                .await?;
+            if left_out == 0 {
+                break;
+            }
+            if tries_left == 0 {
+                return Err(refusal(
+                    "contacts_unavailable",
+                    "The phone's address book kept changing while it was put back. Try again in a moment.",
+                ));
+            }
+            now = self.owned.device.address_book_cards().await?;
+        }
         self.durable_state_store().change_person_contacts(
             vec![ContactChange::EndExchange],
             crate::session::unix_epoch_ms(),
@@ -184,6 +201,7 @@ impl KernelRuntimeState {
             CardsGone::AddAgain
         })
         .await
+        .map(|_| ())
     }
 
     /// Runs until shutdown.
@@ -242,12 +260,17 @@ impl KernelRuntimeState {
             }
             let mut again = None;
             if !matches!(self.address_book_now(), Now::ManyGone(_)) {
-                if let Err(error) = self.exchange(CardsGone::AskWhenMany).await {
-                    warn(
-                        "the exchange with the phone's address book failed; it is tried again",
-                        &error,
-                    );
-                    again = Some(RETRY);
+                match self.exchange(CardsGone::AskWhenMany).await {
+                    Ok(0) => {}
+                    // The address book tells of the change that was in the way, unless that was lost.
+                    Ok(_) => again = Some(RETRY),
+                    Err(error) => {
+                        warn(
+                            "the exchange with the phone's address book failed; it is tried again",
+                            &error,
+                        );
+                        again = Some(RETRY);
+                    }
                 }
             }
             drop(running);
@@ -261,13 +284,13 @@ impl KernelRuntimeState {
         }
     }
 
-    /// The address book's changes in, then the store's out.
-    async fn exchange(&self, when_gone: CardsGone) -> Result<(), DaemonError> {
+    /// The address book's changes in, then the store's out. Answers how many of those wait for the next exchange.
+    async fn exchange(&self, when_gone: CardsGone) -> Result<usize, DaemonError> {
         let book = self.owned.device.address_book_cards().await?;
         let book = self.keep_photos(book).await?;
         if let Err(gone) = self.take_in(&book, when_gone, Vec::new())? {
             self.set_address_book_now(Now::ManyGone(gone));
-            return Ok(());
+            return Ok(0);
         }
         self.set_address_book_now(Now::Idle);
         let agreed = self.durable_state_store().person_contacts_book_cards()?;

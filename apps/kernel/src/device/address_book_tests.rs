@@ -446,7 +446,7 @@ async fn the_exchange_adds_changes_and_removes_cards_and_leaves_one_that_moved_o
         photo: None,
     };
     let mut agreed = Vec::new();
-    machine
+    let left_out = machine
         .services
         .address_book_steps(
             vec![
@@ -474,6 +474,7 @@ async fn the_exchange_adds_changes_and_removes_cards_and_leaves_one_that_moved_o
         )
         .await
         .unwrap();
+    assert_eq!(left_out, 1, "the one that moved on is told");
     assert_eq!(agreed, ["Person A", "forgotten", "new"]);
     let mut names: Vec<String> = machine
         .services

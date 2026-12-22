@@ -242,22 +242,23 @@ impl DeviceServices {
     }
 
     /// Takes the steps in their order and hands on after each what is now agreed. A step whose card the phone's apps
-    /// changed meanwhile is left out; the next exchange reads that change first. Between that look and the write
+    /// changed meanwhile is left out; the next exchange reads that change first. Answers how many were. Between that look and the write
     /// there is a moment in which a change by a phone's app would be written over: the address book has no way to
     /// refuse a write to a card that moved on.
     pub(crate) async fn address_book_steps(
         &self,
         steps: Vec<BookStep>,
         mut agreed: impl FnMut(ContactChange) -> Result<(), DaemonError> + Send,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<usize, DaemonError> {
         if steps.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let bus = self
             .request_bus(Bus::Session, self.environment.waits.call)
             .await?;
         let book = AddressBook(&bus).open().await?;
         let result = async {
+            let mut left_out = 0;
             for step in steps {
                 let is_still = |uid: String, before: String| {
                     let book = &book;
@@ -308,6 +309,8 @@ impl DeviceServices {
                                 card,
                                 photo,
                             }))?;
+                        } else {
+                            left_out += 1;
                         }
                     }
                     BookStep::Remove { uid, before } => {
@@ -316,11 +319,13 @@ impl DeviceServices {
                                 .await
                                 .map_err(refused)?;
                             agreed(ContactChange::ForgetCard { uid })?;
+                        } else {
+                            left_out += 1;
                         }
                     }
                 }
             }
-            Ok(())
+            Ok(left_out)
         }
         .await;
         let _ = book.close().await;
