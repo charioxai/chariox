@@ -45,7 +45,89 @@
       ],
       "requireTls": true,
       "allowStartTls": true
-    }
+    },
+    "signIn": [
+      {
+        "id": "google",
+        "provider": "google",
+        "credential": "mail-account",
+        "scopes": [
+          "https://mail.google.com/"
+        ],
+        "endpoints": [
+          { "host": "imap.gmail.com", "port": 993 },
+          { "host": "smtp.gmail.com", "port": 465 }
+        ]
+      },
+      {
+        "id": "google-calendar",
+        "provider": "google",
+        "credential": "mail-calendar",
+        "scopes": [
+          "https://mail.google.com/",
+          "https://www.googleapis.com/auth/calendar"
+        ],
+        "endpoints": [
+          { "host": "imap.gmail.com", "port": 993 },
+          { "host": "smtp.gmail.com", "port": 465 },
+          { "host": "www.googleapis.com", "port": 443 }
+        ]
+      },
+      {
+        "id": "microsoft",
+        "provider": "microsoft",
+        "credential": "mail-account",
+        "scopes": [
+          "offline_access",
+          "https://outlook.office.com/IMAP.AccessAsUser.All",
+          "https://outlook.office.com/SMTP.Send"
+        ],
+        "endpoints": [
+          { "host": "outlook.office365.com", "port": 993 },
+          { "host": "smtp.office365.com", "port": 587, "starttls": true }
+        ]
+      },
+      {
+        "id": "microsoft-calendar",
+        "provider": "microsoft",
+        "credential": "mail-calendar",
+        "scopes": [
+          "offline_access",
+          "https://outlook.office.com/IMAP.AccessAsUser.All",
+          "https://outlook.office.com/SMTP.Send",
+          "https://graph.microsoft.com/Calendars.ReadWrite"
+        ],
+        "endpoints": [
+          { "host": "outlook.office365.com", "port": 993 },
+          { "host": "smtp.office365.com", "port": 587, "starttls": true },
+          { "host": "graph.microsoft.com", "port": 443 }
+        ]
+      },
+      {
+        "id": "yahoo",
+        "provider": "yahoo",
+        "credential": "mail-account",
+        "scopes": [
+          "mail-w"
+        ],
+        "endpoints": [
+          { "host": "imap.mail.yahoo.com", "port": 993 },
+          { "host": "smtp.mail.yahoo.com", "port": 465 }
+        ]
+      },
+      {
+        "id": "aol",
+        "provider": "aol",
+        "credential": "mail-account",
+        "scopes": [
+          "mail-w"
+        ],
+        "endpoints": [
+          { "host": "imap.aol.com", "port": 993 },
+          { "host": "smtp.aol.com", "port": 465 }
+        ]
+      }
+    ]
   },
   "idempotentTools": [
     "mail_account_register_preview",

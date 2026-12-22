@@ -55,5 +55,5 @@ test('an account with a server typed in by hand is not called Google', inChrome,
   await form.getByRole('button', { name: 'Save account' }).click();
   await page.waitForFunction(() => window.calls.some(([method]) => method === 'mail_account_register'), null, { timeout: 2000 });
   const [account] = await calls('mail_account_register');
-  assert.deepEqual([account.providerId, account.imap.host], ['generic', 'mail.example.org']);
+  assert.deepEqual([account.providerId, account.imap.host, account.authKind], ['generic', 'mail.example.org', 'app_password']);
 });

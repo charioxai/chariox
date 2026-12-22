@@ -350,40 +350,21 @@ export function inspectAppConfirmationInputRequest(
   }
 }
 
+/** `signIn` names one of the sign-ins the App's package offers; its rights and servers come from there. */
 export function startAppOAuthRequest(options: {
   installationId: string
-  providerId: string
-  vaultCredentialId: string
-  scopes?: string[]
-  tcpEndpoints?: Array<{ host: string; port: number; starttls?: boolean }>
-  loginHint?: string
+  signIn: string
+  account: string
+  email: string
   presentInSessionId?: string
-  bindOnComplete?: {
-    account: string
-    credential: string
-    allow: "read" | "write" | "destructive"
-  }
 }) {
   return {
     StartAppOAuth: {
       installation_id: options.installationId,
-      provider_id: options.providerId,
-      vault_credential_id: options.vaultCredentialId,
-      ...(options.scopes?.length ? { scopes: options.scopes } : {}),
-      ...(options.tcpEndpoints?.length
-        ? {
-            tcp_endpoints: options.tcpEndpoints.map((ep) => ({
-              host: ep.host,
-              port: ep.port,
-              ...(ep.starttls ? { starttls: true } : {}),
-            })),
-          }
-        : {}),
-      ...(options.loginHint ? { login_hint: options.loginHint } : {}),
-      ...(options.presentInSessionId !== undefined
-        ? { present_in_session_id: options.presentInSessionId }
-        : {}),
-      ...(options.bindOnComplete ? { bind_on_complete: options.bindOnComplete } : {}),
+      sign_in: options.signIn,
+      account: options.account,
+      email: options.email,
+      ...(options.presentInSessionId === undefined ? {} : { present_in_session_id: options.presentInSessionId }),
     },
   }
 }

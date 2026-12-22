@@ -16,31 +16,19 @@ import { normalizeAccountSlug } from '../setup-helpers.mjs';
 const GOOGLE_DEFAULT_CONFIG = Object.freeze({
   providerId: 'google',
   recommendedAuth: 'oauth2',
-  oauth: Object.freeze({ scopes: Object.freeze(['https://mail.google.com/']) }),
   imap: Object.freeze({ host: 'imap.gmail.com', port: 993 }),
   smtp: Object.freeze({ host: 'smtp.gmail.com', port: 465 }),
 });
 
-const OAUTH_PROVIDER_SCOPES = Object.freeze({
-  google: ['https://mail.google.com/'],
-  microsoft: [
-    'offline_access',
-    'https://outlook.office.com/IMAP.AccessAsUser.All',
-    'https://outlook.office.com/SMTP.Send',
-  ],
-  yahoo: ['mail-w'],
-  aol: ['mail-w'],
-});
-
-// A provider Mail can sign in to with its own button (Google, Microsoft, Yahoo, AOL).
-const offersProviderSignIn = (cfg) => Boolean(OAUTH_PROVIDER_SCOPES[(cfg?.providerId || '').toLowerCase()]);
-
+// The providers Mail can sign in to with its own button. What each sign-in may do, and with which servers, is in app.json.
 const OAUTH_PROVIDER_LABELS = Object.freeze({
   google: 'Google',
   microsoft: 'Microsoft',
   yahoo: 'Yahoo',
   aol: 'AOL',
 });
+
+const offersProviderSignIn = (cfg) => Boolean(OAUTH_PROVIDER_LABELS[(cfg?.providerId || '').toLowerCase()]);
 
 export function normalizeAccountLabel(raw, fallback = 'mail-acct') {
   const cleaned = String(raw || '')
@@ -51,43 +39,15 @@ export function normalizeAccountLabel(raw, fallback = 'mail-acct') {
   return cleaned || fallback;
 }
 
-const CALENDAR_ACCESS = {
-  google: { host: 'www.googleapis.com', scope: 'https://www.googleapis.com/auth/calendar' },
-  microsoft: { host: 'graph.microsoft.com', scope: 'https://graph.microsoft.com/Calendars.ReadWrite' },
-};
+// The sign-ins in app.json that also connect Calendar.
+const CALENDAR_SIGN_INS = Object.freeze({ google: 'google-calendar', microsoft: 'microsoft-calendar' });
 
-export function buildHostOAuthStartPayload({
-  providerId,
-  email,
-  vaultAccountLabel,
-  imap,
-  smtp,
-  scopes,
-  calendar = false,
-}) {
-  const normalizedProvider = String(providerId || '').trim().toLowerCase();
-  const account = normalizeAccountLabel(vaultAccountLabel || email?.split('@')[0], 'mail-acct');
-  const vaultCredentialId = `mail-oauth-${normalizedProvider || 'provider'}-${account}`.slice(0, 128);
-  const extra = calendar && CALENDAR_ACCESS[normalizedProvider];
-  const resolvedScopes =
-    Array.isArray(scopes) && scopes.length > 0
-      ? scopes
-      : OAUTH_PROVIDER_SCOPES[normalizedProvider] || [];
+export function buildHostOAuthStartPayload({ providerId, email, vaultAccountLabel, calendar = false }) {
+  const provider = String(providerId || '').trim().toLowerCase();
   return {
-    provider_id: normalizedProvider,
-    vault_credential_id: vaultCredentialId,
-    scopes: extra ? [...resolvedScopes, extra.scope] : resolvedScopes,
-    tcp_endpoints: [
-      { host: imap.host, port: imap.port, ...(imap.starttls ? { starttls: true } : {}) },
-      { host: smtp.host, port: smtp.port, ...(smtp.starttls ? { starttls: true } : {}) },
-      ...(extra ? [{ host: extra.host, port: 443 }] : []),
-    ],
-    login_hint: email,
-    bind_on_complete: {
-      account,
-      credential: extra ? 'mail-calendar' : 'mail-account',
-      allow: 'write',
-    },
+    sign_in: (calendar && CALENDAR_SIGN_INS[provider]) || provider,
+    account: normalizeAccountLabel(vaultAccountLabel || email?.split('@')[0], 'mail-acct'),
+    email,
   };
 }
 
@@ -295,9 +255,9 @@ export function createSettingsController({
 
     const syncAuthButtons = () => {
       const supportsHostOAuth =
-        authSel.value === 'oauth2' && Boolean(OAUTH_PROVIDER_SCOPES[activeProviderId]);
+        authSel.value === 'oauth2' && Boolean(OAUTH_PROVIDER_LABELS[activeProviderId]);
       dav.wrap.hidden = authSel.value !== 'app_password';
-      calendarLabel.hidden = !supportsHostOAuth || !CALENDAR_ACCESS[activeProviderId];
+      calendarLabel.hidden = !supportsHostOAuth || !CALENDAR_SIGN_INS[activeProviderId];
       oauthRow.classList.toggle('hidden', !supportsHostOAuth);
       oauthBtn.textContent = `Sign in with ${activeProviderLabel}`;
       saveBtn.className = supportsHostOAuth ? 'btn-ghost' : 'btn-primary';
@@ -348,17 +308,32 @@ export function createSettingsController({
 
       const email = emailInput.value.trim();
       vaultLabel.inp.value = defaultVaultLabelFor(email, cfg.vaultAccountLabel || '');
-      imapHost.inp.value = cfg.imap?.host || '';
-      imapPort.inp.value = String(cfg.imap?.port || 993);
-      smtpHost.inp.value = cfg.smtp?.host || '';
-      smtpPort.inp.value = String(cfg.smtp?.port || 465);
+      showServers();
       authSel.value = authKind;
 
       syncAuthButtons();
       manualDetails.open = Boolean(expandManual);
     };
 
-    authSel.addEventListener('change', syncAuthButtons);
+    // A provider sign-in works only with that provider's own servers (app.json): another server typed in by hand takes an
+    // app password, and choosing the sign-in again brings the provider's servers back.
+    const showServers = () => {
+      imapHost.inp.value = activeCfg.imap?.host || '';
+      imapPort.inp.value = String(activeCfg.imap?.port || 993);
+      smtpHost.inp.value = activeCfg.smtp?.host || '';
+      smtpPort.inp.value = String(activeCfg.smtp?.port || 465);
+    };
+    for (const { inp } of [imapHost, imapPort, smtpHost, smtpPort]) {
+      inp.addEventListener('input', () => {
+        if (authSel.value !== 'oauth2') return;
+        authSel.value = 'app_password';
+        syncAuthButtons();
+      });
+    }
+    authSel.addEventListener('change', () => {
+      if (authSel.value === 'oauth2' && OAUTH_PROVIDER_LABELS[activeProviderId]) showServers();
+      syncAuthButtons();
+    });
 
     let activeFlowId = null;
     let pollTimer = null;
@@ -453,33 +428,12 @@ export function createSettingsController({
         vaultLabel.inp.value = defaultVaultLabelFor(email);
       }
       if (!labelIsFree(email)) return;
-      const checkImap = validateMailPort(Number(imapPort.inp.value), 'IMAP');
-      if (!checkImap.ok) {
-        errBox.textContent = checkImap.message;
-        return;
-      }
-      const checkSmtp = validateMailPort(Number(smtpPort.inp.value), 'SMTP');
-      if (!checkSmtp.ok) {
-        errBox.textContent = checkSmtp.message;
-        return;
-      }
       const providerId = activeProviderId;
       const providerLabel = activeProviderLabel;
       const payload = buildHostOAuthStartPayload({
         providerId,
         email,
         vaultAccountLabel: vaultLabel.inp.value,
-        imap: {
-          host: imapHost.inp.value.trim(),
-          port: checkImap.port,
-          starttls: checkImap.port === 143,
-        },
-        smtp: {
-          host: smtpHost.inp.value.trim(),
-          port: checkSmtp.port,
-          starttls: checkSmtp.port === 587 || checkSmtp.port === 2525,
-        },
-        scopes: activeCfg.oauth?.scopes,
         calendar: calendar.checked,
       });
       stopOAuthPoll();
@@ -546,7 +500,7 @@ export function createSettingsController({
                 stopOAuthPoll();
                 try {
                   const accountId = await registerAccount(
-                    flow.bound_account?.account || payload.bind_on_complete.account,
+                    flow.bound_account?.account || payload.account,
                     flow.bound_account?.vault_binding_id || '',
                   );
                   latestDiscovery = null;

@@ -296,29 +296,23 @@ test("an owner gives, lists and ends a standing permission, 30 days unless told 
   }
 })
 
-test("protocol 1032 App OAuth requests serialize cleanly without secrets", async () => {
+test("App OAuth requests serialize cleanly without secrets", async () => {
   const { startAppOAuthRequest, getAppOAuthStatusRequest, cancelAppOAuthRequest } = await import("./ipc-app-requests.js")
   assert.deepEqual(
     startAppOAuthRequest({
       installationId: "inst-mail",
-      providerId: "google",
-      vaultCredentialId: "mail-gmail-oauth",
-      scopes: ["https://mail.google.com/"],
-      tcpEndpoints: [{ host: "imap.gmail.com", port: 993 }],
-      loginHint: "alice@gmail.com",
+      signIn: "google",
+      account: "gmail-main",
+      email: "alice@gmail.com",
       presentInSessionId: "room-1",
-      bindOnComplete: { account: "gmail-main", credential: "mail-account", allow: "write" },
     }),
     {
       StartAppOAuth: {
         installation_id: "inst-mail",
-        provider_id: "google",
-        vault_credential_id: "mail-gmail-oauth",
-        scopes: ["https://mail.google.com/"],
-        tcp_endpoints: [{ host: "imap.gmail.com", port: 993 }],
-        login_hint: "alice@gmail.com",
+        sign_in: "google",
+        account: "gmail-main",
+        email: "alice@gmail.com",
         present_in_session_id: "room-1",
-        bind_on_complete: { account: "gmail-main", credential: "mail-account", allow: "write" },
       },
     },
   )
