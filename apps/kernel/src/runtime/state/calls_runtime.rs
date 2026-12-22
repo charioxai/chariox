@@ -1548,17 +1548,17 @@ impl KernelRuntimeState {
     /// The ringing card: Answer or Decline, from any client of the owner. The first answer wins; the card closes
     /// on every client when the call stops ringing.
     fn ring(&self, call: &CallSnapshot) {
-        self.ring_with_message(call, None);
+        self.ring_after(call, None);
     }
 
-    fn ring_with_message(&self, call: &CallSnapshot, message_override: Option<String>) {
+    /// `failed` names the card text for the choice that did not go through, when the card comes up again after one.
+    fn ring_after(&self, call: &CallSnapshot, failed: Option<&'static str>) {
         let Some((modem_id, modem_call_id)) = self.owned.calls.modem_identity(&call.call_id) else {
             return;
         };
         let copy = |key: &str, values: &[(&str, &str)]| card_copy(CALL_CARD_TYPE, key, values);
         let config = self.owned.config_projection.snapshot();
         let card = crate::local::CallCard::new(call, &config);
-        let message = message_override.unwrap_or_else(|| copy("message", &[]));
         let interaction = RuntimeInteraction::for_kernel_operation(
             card_id(&call.call_id),
             format!(
@@ -1566,7 +1566,7 @@ impl KernelRuntimeState {
                 config.daemon_id
             ),
             card.title(CALL_CARD_TYPE),
-            message,
+            copy(failed.unwrap_or("message"), &[]),
             vec![
                 RuntimeInteractionChoice::new(
                     "answer",
@@ -1602,6 +1602,16 @@ impl KernelRuntimeState {
         let call_id = call.call_id.clone();
         let owner = self.owned.config_projection.local_owner_user_id();
         tokio::spawn(async move {
+            let mut interaction = interaction;
+            // An agent that cannot reach its service is not offered; the card says why.
+            if state.owned.device.mobile_data_cut().await {
+                interaction = interaction.without_choice("agent_answers");
+                if !matches!(failed, Some("answer_failed" | "decline_failed")) {
+                    let why = card_copy(CALL_CARD_TYPE, "agent_no_data", &[]);
+                    let ringing = card_copy(CALL_CARD_TYPE, "message", &[]);
+                    interaction = interaction.with_message(format!("{ringing}. {why}"));
+                }
+            }
             let answer = match state
                 .create_kernel_operation_interaction(
                     crate::runtime::state::InteractionSurface::named(CALL_CARD_TYPE),
@@ -1684,21 +1694,17 @@ impl KernelRuntimeState {
                         }),
                     );
                     log_card_closed(&call_id, "action_failed");
-                    if matches!(
-                        &error,
-                        DaemonError::RelayTransport { code, .. } if code == "call_not_found"
-                    ) {
-                        state.reconcile_calls(ModemSignal::Calls).await;
-                    }
+                    // The caller may have hung up during the action, when the call was left alone: a call that is
+                    // over gets no card again.
+                    state.reconcile_calls(ModemSignal::Calls).await;
                     if let Some(still_ringing) = state.owned.calls.open_call(&call_id) {
                         if still_ringing.state == CallState::RingingIn {
-                            let guidance_key = match choice_name.as_deref() {
+                            let failed = match choice_name.as_deref() {
                                 Some("decline") => "decline_failed",
                                 Some("answer") => "answer_failed",
                                 _ => "action_failed",
                             };
-                            let guidance = card_copy(CALL_CARD_TYPE, guidance_key, &[]);
-                            state.ring_with_message(&still_ringing, Some(guidance));
+                            state.ring_after(&still_ringing, Some(failed));
                             state.owned.calls.changes().record_change();
                         }
                     }
@@ -1726,6 +1732,9 @@ impl KernelRuntimeState {
                 .mark_agent_unavailable(call_id, reason)
                 .ok_or_else(|| call_error("call_not_ringing", "This call is no longer ringing."))
         };
+        if self.owned.device.mobile_data_cut().await {
+            return unavailable(&card_copy(CALL_CARD_TYPE, "agent_no_data", &[]));
+        }
         // Without the person's words the choice's own reply comes back: no instruction, the first chip.
         let reply = reply
             .map(str::trim)

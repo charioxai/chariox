@@ -111,6 +111,30 @@ test("row 1038 on the ringing phone itself an incoming_call renders full-screen 
   assert.ok(shell.doc.querySelector("[data-incoming-call-fullscreen]") === null, "answering closes the incoming-call screen")
 })
 
+for (const [where, compact, surfaceName] of [["on the phone", true, "fullscreen"], ["on another device", false, "banner"]] as const) {
+  test(`row 1568 a call that cuts the phone's internet says ${where} why the agent cannot answer and offers only Answer and Decline`, async t => {
+    const why = "Incoming call. There’s no internet during this call, so your agent can’t answer"
+    const phoneKernel = new FakeKernel(id("phone-1"))
+    const entries: KernelEntry[] = [
+      { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+    ]
+    const card = incomingCallInteraction("c1", "+491705550101")
+    phoneKernel.kernelAccessInteractions = [{ ...card, message: why, choices: card.choices.filter(choice => choice.id !== "agent_answers") }]
+    const shell = await mount(t, { kernels: [phoneKernel], entries, compact })
+    await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1037 }) })
+    await settle()
+    const surface = shell.doc.querySelector<HTMLElement>(`[data-incoming-call-${surfaceName}='call-ring-c1']`)
+    assert.ok(surface)
+    assert.ok(surface.textContent?.includes(why))
+    assert.deepEqual([...surface.querySelectorAll<HTMLElement>("[data-choice-id]")].map(button => button.dataset.choiceId).sort(), ["answer", "decline"])
+    assert.ok(!surface.querySelector("input"), "nothing to tell an agent that cannot answer")
+    await shell.click(`[data-incoming-call-${surfaceName}='call-ring-c1'] [data-choice-id='answer']`)
+    await settle()
+    const responded = phoneKernel.requests.filter((request: KernelRequest) => "RespondToInteraction" in request).map(request => request.RespondToInteraction)
+    assert.deepEqual(responded, [{ session_id: "kernel-access", interaction_id: "call-ring-c1", choice_id: "answer", custom_reply: null }])
+  })
+}
+
 test("row 1038 on another device an incoming_call renders the Notification Centre banner with machine name (never model) and closes when declined", async t => {
   const phoneKernel = new FakeKernel(id("phone-1"))
   const entries: KernelEntry[] = [

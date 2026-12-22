@@ -549,6 +549,35 @@ fn allow_automatic_answer(rig: &Rig, configured: bool) -> String {
 }
 
 #[test]
+fn row_1568_a_call_the_policy_gives_the_agent_rings_for_the_person_when_it_cuts_mobile_data() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("policy-agent-no-data");
+    let caller = allow_automatic_answer(&rig, true);
+    rig.harness
+        .runtime_state()
+        .device_services()
+        .test_data_cut
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let ringing = rig.ring(&caller);
+    assert_eq!(ringing.state, CallState::RingingIn);
+    assert!(ringing.agent_unavailable.is_some());
+    rig.until("the person's card", || rig.card("incoming_call").is_some());
+    let (_, card) = rig.card("incoming_call").unwrap();
+    assert!(
+        card.message().contains("no internet during this call"),
+        "{}",
+        card.message()
+    );
+    assert!(card.choice("agent_answers").is_none());
+    rig.answer_card("incoming_call", "answer");
+    rig.until("the answered call", || {
+        rig.open_calls().first().is_some_and(|call| {
+            call.state == CallState::Active && call.handler == CallHandler::Person
+        })
+    });
+}
+
+#[test]
 fn policy_answer_starts_the_assigned_agent_and_the_owner_can_take_over() {
     crate::test_support::isolated_env_test!();
     let rig = Rig::new("policy-agent");

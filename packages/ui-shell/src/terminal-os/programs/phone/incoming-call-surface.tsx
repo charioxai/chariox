@@ -73,6 +73,10 @@ export function isRingingOnThisDevice({
   return device === "phone" || compact
 }
 
+/** Whether the machine offers its call agent for this call; it does not while the call cuts its internet. */
+const offersCallAgent = (interaction: { readonly choices: readonly { readonly id: string }[] }) =>
+  interaction.choices.some(choice => choice.id === "agent_answers")
+
 /** Extract the call id from an `incoming_call` interaction id (`call-ring-<call_id>`), when present. */
 export function callIdFromIncomingInteraction(interactionId: string): string | null {
   const match = /^call-ring-(.+)$/.exec(interactionId.trim())
@@ -888,7 +892,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                   )
                 })}
               </div>
-              {!locked ? (
+              {!locked && offersCallAgent(interaction) ? (
                 <CallGuidanceComposer
                   variant="phone"
                   targetKey={`incoming-phone:${activeFullIncoming.key}`}
@@ -999,7 +1003,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                         <small className="call-banner-status">{status}</small>
                       </span>
                     ),
-                    footer: (
+                    footer: offersCallAgent(interaction) ? (
                       <CallGuidanceComposer
                         variant="banner"
                         targetKey={`incoming-banner:${entry.key}`}
@@ -1015,7 +1019,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                             : onAnswer(entry, "agent_answers", false)
                         }
                       />
-                    ),
+                    ) : null,
                   },
                 )}
               </div>

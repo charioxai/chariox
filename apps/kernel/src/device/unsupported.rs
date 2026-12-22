@@ -70,6 +70,10 @@ impl DeviceServices {
         }
     }
 
+    pub(crate) async fn mobile_data_cut(&self) -> bool {
+        false
+    }
+
     pub(crate) fn connectivity_revert_wait(&self) -> std::time::Duration {
         connectivity_guard::DEFAULT_CONNECTIVITY_REVERT_WAIT
     }
