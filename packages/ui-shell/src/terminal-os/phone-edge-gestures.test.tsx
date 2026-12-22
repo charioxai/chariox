@@ -480,3 +480,70 @@ test("Location Quick Settings tiles surface failure notices and save/retry issue
   assert.equal(dialog().querySelector('[role="alert"]'), null)
   assert.equal(retry(), null)
 })
+
+test("Location settings offers the keep-off retry only for a failed save, never under a GPS issue", async t => {
+  const { doc, kernel } = await mount(t, kiosk)
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1047 }))
+  const publish = async (result: unknown, detail = false) => act(async () => {
+    kernel.emit({ event: "kernel_resource_changed", resource: detail ? "device_area" : "device_areas",
+      params: detail ? { area: "location" } : {}, revision: JSON.stringify(result), body: { snapshot: { data: { result } } } } as never)
+  })
+  const idle = { enabled: true, allow_agents: false, tracking: false, in_use: false, actor: null, interval_s: null }
+  await publish({ op: "areas", areas: [{ area: "location", availability: { state: "available", service: "ModemManager" } }] })
+  await publish({ op: "location", location: { ...idle, issue: null } }, true)
+  const writes: unknown[] = []
+  const send = kernel.send.bind(kernel)
+  kernel.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
+    if (!("Device" in request)) return send<T>(request)
+    writes.push((request.Device as { command: unknown }).command)
+    return { Device: { result: { op: "location", location: { ...idle, issue: null } } } } as T
+  }
+  await act(async () => { swipe(doc.querySelector(".phone-status-bar")!, 8, 205) })
+  await act(async () => {
+    doc.querySelector<HTMLButtonElement>('.quick-tile[aria-label="Location"]')!
+      .dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "ContextMenu", bubbles: true }))
+  })
+  const panel = () => doc.querySelector("[data-device-panel=location]")!
+  const retry = () => panel().querySelector<HTMLButtonElement>("button[data-retry-off]")
+  const alert = () => panel().querySelector<HTMLElement>("[role=alert]")
+
+  for (const issue of ["No fresh location fix. Move outdoors and try again.", "No GPS receiver found. Connect a modem or configure GeoClue’s local location file."]) {
+    await publish({ op: "location", location: { ...idle, issue } }, true)
+    assert.equal(alert()?.textContent, issue)
+    assert.ok(retry() === null, `a GPS issue must not offer a settings retry: ${issue}`)
+    await publish({ op: "location", location: { ...idle, enabled: false, issue } }, true)
+    assert.ok(retry() === null, `a GPS issue must not offer a settings retry with Location off: ${issue}`)
+  }
+
+  await publish({ op: "location", location: { ...idle, issue: "Location settings were not saved. Check storage and retry before restarting." } }, true)
+  assert.equal(retry()?.textContent, "Keep agent access off", "a failed agent-access save still offers its retry")
+  await act(async () => retry()!.click())
+  assert.ok(retry() === null)
+  await publish({ op: "location", location: { ...idle, enabled: false, allow_agents: false,
+    issue: "Could not read Location settings. Both switches are off. Check storage and save again." } }, true)
+  assert.equal(retry()?.textContent, "Keep Location off", "an unreadable settings file still offers its retry")
+  assert.deepEqual(writes, [{ op: "location", action: "set_agents", allowed: false }])
+})
+
+test("Location Quick Settings offers the keep-off retry only for a failed save, never under a GPS issue", async t => {
+  const { doc, kernel } = await mount(t, kiosk)
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1047 }))
+  const publish = async (result: unknown, detail = false) => act(async () => {
+    kernel.emit({ event: "kernel_resource_changed", resource: detail ? "device_area" : "device_areas",
+      params: detail ? { area: "location" } : {}, revision: JSON.stringify(result), body: { snapshot: { data: { result } } } } as never)
+  })
+  const idle = { enabled: true, allow_agents: false, tracking: false, in_use: false, actor: null, interval_s: null }
+  await publish({ op: "areas", areas: [{ area: "location", availability: { state: "available", service: "ModemManager" } }] })
+  await publish({ op: "location", location: { ...idle, issue: null } }, true)
+  await act(async () => { swipe(doc.querySelector(".phone-status-bar")!, 8, 205) })
+  const issueRow = () => doc.querySelector<HTMLElement>(".quick-location-issue")
+  const retry = () => issueRow()?.querySelector<HTMLButtonElement>("button[data-retry-off]") ?? null
+  for (const enabled of [true, false]) {
+    const issue = "No fresh location fix. Move outdoors and try again."
+    await publish({ op: "location", location: { ...idle, enabled, issue } }, true)
+    assert.equal(issueRow()?.querySelector("[role=alert]")?.textContent, issue, "the GPS issue itself stays visible")
+    assert.ok(retry() === null, `a GPS issue must not offer a settings retry (Location ${enabled ? "on" : "off"})`)
+  }
+  await publish({ op: "location", location: { ...idle, issue: "Location settings were not saved. Check storage and retry before restarting." } }, true)
+  assert.equal(retry()?.textContent, "Keep agent access off", "a failed save still offers its retry")
+})

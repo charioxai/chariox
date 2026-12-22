@@ -4,7 +4,7 @@ import { IconAntennaBars5, IconBluetooth, IconMoon, IconMapPin, IconUsers, IconP
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { Button } from "../design-system/Button.js"
 import { useAction } from "./data/use-action.js"
-import { usePhoneControls, type usePhoneStatus } from "./data/use-phone-status.js"
+import { locationSaveFailed, usePhoneControls, type usePhoneStatus } from "./data/use-phone-status.js"
 import type { QuickSettingsSection } from "./settings-window.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import { PhoneBattery } from "./phone-battery.js"
@@ -184,7 +184,7 @@ export function QuickSettings({ navigator, kernel, status, close, onSettings, on
           <div className="quick-location-issue">
             <p role="alert">{locationState.issue}</p>
             {/* Either Off command saves both switches. Never replay a grant from a stale view. */}
-            {(!locationState.enabled || !locationState.allow_agents) && (
+            {locationSaveFailed(locationState.issue) && (!locationState.enabled || !locationState.allow_agents) && (
               <button
                 type="button"
                 className="button-secondary"
