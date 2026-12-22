@@ -8,6 +8,8 @@ export async function startTerminalOs(document: Document, onFailure = showTermin
     // Exchange the short-lived ticket before loading the shell. A failed
     // exchange must never open the pairing page or try a hosted session.
     const connection = local ? await connectLocalUi(document) : null
+    // Asked while the shell loads: the page shows nothing stored before it knows whose it is.
+    void connection?.identity.principal()
     const { mount } = await import("./mount.js")
     await mount(document, connection)
   } catch (error) {

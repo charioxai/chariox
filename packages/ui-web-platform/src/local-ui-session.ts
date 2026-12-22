@@ -11,6 +11,8 @@ import type {
   RelayAccess,
   RelayGrant,
 } from "@chariox/terminal-domain"
+import { cloudRelayStatusRequest } from "@chariox/kernel-client/ipc-relay-control-requests"
+import type { CloudRelayProfile } from "@chariox/kernel-client/kernel-types"
 import { BrowserRoomDisplayClient } from "@chariox/kernel-transport/browser-room-display-client"
 import { BrowserKernelClient } from "@chariox/kernel-transport/browser-kernel-client"
 import {
@@ -24,8 +26,10 @@ import {
   type EncryptedRelayPayload,
   type RelayKeypair,
 } from "@chariox/kernel-transport/relay-crypto"
+import { browserClientStorage } from "./browser-client-storage.js"
 import { openBrowserKernelLink } from "./browser-kernel-link.js"
 import type { LinkCarriers } from "./link-carriers.js"
+import { localUiPerson } from "./local-ui-person.js"
 
 const LOCAL_UI_SESSION_PATH = "/v1/local-ui/session"
 const LOCAL_UI_WS_NONCE_PATH = "/v1/local-ui/ws-nonce"
@@ -314,10 +318,9 @@ export function createLocalUiSocketOpener(deps: {
 }
 
 /** Open the local machine without a hosted account, lease or relay connection. */
-export async function connectLocalUi(document: Document) {
+export async function connectLocalUi(document: Document, openLink: typeof openBrowserKernelLink = openBrowserKernelLink) {
   const win = document.defaultView ?? window
   const session = await bootstrapLocalUiSession(win.location, win.history)
-  const principal = `local-ui:${session.kernelId}`
   // The direct socket and Room display must prove the same page identity.
   const display = new BrowserRoomDisplayClient()
   const getKeypair = () => display.runtimeRelayKeypair(session.kernelId)
@@ -363,9 +366,21 @@ export async function connectLocalUi(document: Document) {
     },
   }
 
+  /** The account this device is signed in to, asked over a connection of its own: the page opens its others for a person. */
+  const signedInAccount = async () => {
+    const link = openKernelLink(session.kernelId)
+    try {
+      const answer = await link.send<{ readonly CloudRelayStatus?: { readonly profile?: CloudRelayProfile | null } }>(cloudRelayStatusRequest())
+      return answer.CloudRelayStatus?.profile?.user_id ?? null
+    } finally { void link.close() }
+  }
+  let principal: string | null = null
+  let person: Promise<string> | null = null
   const identity: Identity = {
     ensureSession: async () => {},
-    principal: async () => principal,
+    principal: () => person ??= localUiPerson({
+      kernelId: session.kernelId, storage: browserClientStorage(() => win.localStorage, () => win.sessionStorage), account: signedInAccount, reload: () => win.location.reload(),
+    }).then(name => principal = name),
     lastPrincipal: () => principal,
     generation: () => 1,
     userId: () => null,
@@ -382,7 +397,7 @@ export async function connectLocalUi(document: Document) {
     setMode: async () => {},
   }
 
-  const openKernelLink = (kernelId: KernelId) => openBrowserKernelLink(kernelId, {
+  const openKernelLink = (kernelId: KernelId) => openLink(kernelId, {
     relayAccess,
     publicKeyThumbprint,
     // Loopback 127.0.0.1 stays reachable even when Wi-Fi/cellular is off (navigator.onLine === false).
@@ -398,5 +413,5 @@ export async function connectLocalUi(document: Document) {
     }),
   })
 
-  return { principal, identity, directory, openKernelLink, display, linkCarriers, accountOrigin: session.cloudOrigin, localKernelId: session.kernelId }
+  return { identity, directory, openKernelLink, display, linkCarriers, accountOrigin: session.cloudOrigin, localKernelId: session.kernelId }
 }
