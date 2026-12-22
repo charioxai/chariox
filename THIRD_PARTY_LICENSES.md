@@ -880,14 +880,15 @@ zustand 4.5.7 · MIT · https://www.npmjs.com/package/zustand/v/4.5.7 [483]
 zustand 5.0.13 · MIT · https://www.npmjs.com/package/zustand/v/5.0.13 [483]
 zwitch 2.0.4 · MIT · https://www.npmjs.com/package/zwitch/v/2.0.4 [341]
 
-Native code
-===========
+Native code and artwork
+=======================
 
 Bun, the runtime inside chariox and chariox-setup 1.4.2 · MIT, with LGPL-2.0 JavaScriptCore · https://github.com/oven-sh/bun/tree/bun-v1.4.2 [484]
-OpenH264, downloaded from Cisco on first use 2.6.0 · BSD-2-Clause, with Cisco's AVC/H.264 conditions · https://www.openh264.org [485]
-Rust standard library of the pinned toolchain · MIT OR Apache-2.0 · https://github.com/rust-lang/rust [486]
-libwebp of the build system · BSD-3-Clause · https://github.com/webmproject/libwebp [487]
-libyuv of the build system · BSD-3-Clause · https://chromium.googlesource.com/libyuv/libyuv [488]
+LobeHub icons, the Antigravity mark 1.106.0 · MIT · https://github.com/lobehub/lobe-icons [485]
+OpenH264, downloaded from Cisco on first use 2.6.0 · BSD-2-Clause, with Cisco's AVC/H.264 conditions · https://www.openh264.org [486]
+Rust standard library of the pinned toolchain · MIT OR Apache-2.0 · https://github.com/rust-lang/rust [487]
+libwebp of the build system · BSD-3-Clause · https://github.com/webmproject/libwebp [488]
+libyuv of the build system · BSD-3-Clause · https://chromium.googlesource.com/libyuv/libyuv [489]
 
 ------------------------------------------------------------------------
 [1]
@@ -34276,6 +34277,31 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 ------------------------------------------------------------------------
 [485]
 
+MIT License
+
+Copyright (c) 2023 LobeHub
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------
+[486]
+
 -------------------------------------------------------
 About The Cisco-Provided Binary of OpenH264 Video Codec
 -------------------------------------------------------
@@ -34337,7 +34363,7 @@ In addition, the Cisco-provided binary of this Software is licensed under Cisco'
                           v1.0
 
 ------------------------------------------------------------------------
-[486]
+[487]
 
 The Rust Standard Library is dual-licensed under Apache 2.0 and MIT terms.
 
@@ -34409,7 +34435,7 @@ dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
 ------------------------------------------------------------------------
-[487]
+[488]
 
 Copyright (c) 2010, Google Inc. All rights reserved.
 
@@ -34467,7 +34493,7 @@ for these implementations of WebM shall terminate as of the date such
 litigation is filed.
 
 ------------------------------------------------------------------------
-[488]
+[489]
 
 Copyright 2011 The LibYuv Project Authors. All rights reserved.
 
