@@ -290,17 +290,13 @@ impl KernelRuntimeState {
                         reason = Some("scheduled wake".to_string());
                     }
 
-                    if reason.is_none() {
-                        let unread = self.owned.durable_state_store.agent_unread_inbox(
-                            node.session_id(),
-                            node.id(),
-                            0,
-                            i64::MAX as u64,
-                            None,
-                        )?;
-                        if !unread.is_empty() {
-                            reason = Some("pending inbox message".to_string());
-                        }
+                    if reason.is_none()
+                        && self
+                            .owned
+                            .durable_state_store
+                            .agent_has_unread_work(node.session_id(), node.id())?
+                    {
+                        reason = Some("pending inbox message".to_string());
                     }
 
                     if reason.is_none() {
