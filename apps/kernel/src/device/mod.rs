@@ -24,6 +24,7 @@ mod airplane_tests;
 mod bluetooth;
 #[cfg(test)]
 pub(crate) mod bluetooth_tests;
+mod book_cards;
 pub(crate) mod camera;
 mod camera_colour;
 mod camera_linux;
@@ -86,6 +87,7 @@ mod vcard;
 #[cfg(test)]
 mod vcard_tests;
 
+pub(crate) use book_cards::BookCards;
 pub(crate) use event_kinds::{DeviceCondition, DeviceEvent, DeviceSignal};
 pub(crate) use pairing::{
     PairingAnswer, PairingAsk, PairingAsker, PairingQuestion, PAIRING_ANSWER_WAIT,

@@ -283,7 +283,7 @@ fn join_seen(seen: &mut Seen, other: &Seen) {
 }
 
 /// The items by key; of two with one key the first counts.
-fn keyed(items: &[Item]) -> Vec<(String, &Item)> {
+pub(super) fn keyed(items: &[Item]) -> Vec<(String, &Item)> {
     let mut known = BTreeSet::new();
     items
         .iter()

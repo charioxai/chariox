@@ -1,0 +1,316 @@
+//! The bridge's rules against an address book in memory that behaves as evolution-data-server does: it gives each
+//! card its uid and notes the time of every change on it. Made-up contacts only.
+use super::*;
+use crate::device::BookCards;
+use crate::durable_state::person_contacts::ContactChange;
+use crate::durable_state::DurableKernelStateStore;
+use crate::local::ContactPhone;
+use crate::test_temp_dir::TestTempDir;
+use std::collections::BTreeMap;
+
+const NOW: u64 = 1_800_000_000_000;
+
+struct Phone {
+    _dir: TestTempDir,
+    store: DurableKernelStateStore,
+    book: BTreeMap<String, String>,
+    /// Uids and times the address book gave out.
+    given: u32,
+    ids: u32,
+}
+
+impl Phone {
+    fn new() -> Self {
+        let dir = TestTempDir::new("contacts-bridge");
+        let store = DurableKernelStateStore::open(dir.path().join("kernel.db")).unwrap();
+        Self {
+            _dir: dir,
+            store,
+            book: BTreeMap::new(),
+            given: 0,
+            ids: 0,
+        }
+    }
+
+    /// A card saved by the phone's own app or from here: the address book writes its own lines on it.
+    fn save(&mut self, uid: Option<&str>, card: &str) -> String {
+        self.given += 1;
+        let uid = uid.map_or_else(|| format!("pas-id-{:05}", self.given), str::to_owned);
+        let lines: Vec<&str> = card
+            .split("\r\n")
+            .filter(|line| !line.starts_with("UID:") && !line.starts_with("REV:"))
+            .collect();
+        let (end, lines) = lines.split_last().unwrap();
+        let card = format!(
+            "{}\r\nUID:{uid}\r\nREV:{}\r\n{end}",
+            lines.join("\r\n"),
+            self.given
+        );
+        self.book.insert(uid.clone(), card);
+        uid
+    }
+
+    /// One exchange. `steps` is after how many steps, counted over both sides, the machine stops.
+    fn exchange(&mut self, mut steps: usize) -> Result<bool, ManyCardsGone> {
+        let book: Vec<CardNow> = self
+            .book
+            .iter()
+            .map(|(uid, card)| CardNow {
+                uid: uid.clone(),
+                card: card.clone(),
+            })
+            .collect();
+        let agreed = self.store.person_contacts_book_cards().unwrap();
+        let records = self.store.person_contacts().unwrap().records;
+        let mut ids = self.ids;
+        let changes = changes_from_book(&BookCards, &book, &agreed, &records, || {
+            ids += 1;
+            format!("contact-{ids:05}")
+        })?;
+        self.ids = ids;
+        let mut go_on = || {
+            let more = steps > 0;
+            steps = steps.saturating_sub(1);
+            more
+        };
+        if !go_on() {
+            return Ok(false);
+        }
+        self.change(changes);
+        let agreed = self.store.person_contacts_book_cards().unwrap();
+        let records = self.store.person_contacts().unwrap().records;
+        for step in changes_to_book(&BookCards, &agreed, &records) {
+            if !go_on() {
+                return Ok(false);
+            }
+            let noted = match step {
+                BookStep::Add { contact_id, card } => {
+                    let uid = self.save(None, &card);
+                    self.agree(uid, contact_id)
+                }
+                BookStep::Change {
+                    uid,
+                    contact_id,
+                    before,
+                    card,
+                } => {
+                    assert!(self.book[&uid] == before);
+                    self.save(Some(&uid), &card);
+                    self.agree(uid, contact_id)
+                }
+                BookStep::Remove { uid, .. } => {
+                    self.book.remove(&uid);
+                    ContactChange::ForgetCard { uid }
+                }
+            };
+            // The machine may also stop between the address book and the note of it.
+            if !go_on() {
+                return Ok(false);
+            }
+            self.change(vec![noted]);
+        }
+        Ok(true)
+    }
+
+    fn agree(&self, uid: String, contact_id: String) -> ContactChange {
+        let card = self.book[&uid].clone();
+        ContactChange::AgreeOnCard(crate::durable_state::person_contacts::BookCard {
+            uid,
+            contact_id,
+            card,
+        })
+    }
+
+    fn change(&self, changes: Vec<ContactChange>) {
+        self.store.change_person_contacts(changes, NOW).unwrap();
+    }
+
+    fn edit(&self, id: &str, change: impl FnOnce(&mut Details)) {
+        let records = self.store.person_contacts().unwrap().records;
+        let was = records
+            .iter()
+            .find(|record| record.id() == id)
+            .unwrap()
+            .details();
+        let mut now = was.clone();
+        change(&mut now);
+        self.change(vec![ContactChange::Write {
+            id: id.into(),
+            was,
+            now,
+        }]);
+    }
+
+    /// The names of the contacts that are there, sorted.
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .store
+            .person_contacts()
+            .unwrap()
+            .records
+            .iter()
+            .filter(|record| !record.is_deleted())
+            .map(|record| record.details().name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn names_in_book(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .book
+            .values()
+            .map(|card| BookCards.details(card).name)
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+fn card(name: &str, lines: &[&str]) -> String {
+    let mut all = vec![
+        "BEGIN:VCARD".to_owned(),
+        "VERSION:3.0".to_owned(),
+        format!("FN:{name}"),
+    ];
+    all.extend(lines.iter().map(|line| (*line).to_owned()));
+    all.push("END:VCARD".to_owned());
+    all.join("\r\n")
+}
+
+fn number(number: &str) -> Item {
+    Item::Phone(ContactPhone {
+        number: number.into(),
+        label: None,
+    })
+}
+
+#[test]
+fn two_thousand_contacts_are_taken_over_once_and_the_address_book_stays_as_it_was() {
+    let mut phone = Phone::new();
+    for index in 0..2000 {
+        let tel = format!("TEL;TYPE=CELL:+99 100 {index:05}");
+        let shared = format!("TEL;TYPE=HOME:+99 200 {:05}", index / 4);
+        let again = format!("TEL;TYPE=WORK:+99-100-{index:05}");
+        let lines: Vec<&str> = match index % 5 {
+            // The same number twice, under two labels.
+            0 => vec![&tel, &again, "BDAY:2000-01-01"],
+            // A number a family shares.
+            1 => vec![&tel, &shared],
+            2 => vec![&shared, "ADR;TYPE=HOME:;;1 Example Street;Example Town;;;"],
+            3 => vec!["NICKNAME:One\\, Two,Three", "NOTE:a\\nb"],
+            _ => vec![],
+        };
+        // Every tenth name is there twice: two people, as far as anyone knows.
+        let name = format!("Person {}", if index % 10 == 9 { index - 1 } else { index });
+        phone.save(None, &card(&name, &lines));
+    }
+    let before = phone.book.clone();
+    for _ in 0..3 {
+        assert_eq!(phone.exchange(usize::MAX), Ok(true));
+        assert!(phone.book == before, "the address book changed");
+        assert_eq!(phone.names().len(), 2000);
+        assert!(phone.names() == phone.names_in_book());
+    }
+}
+
+#[test]
+fn a_stop_at_any_step_loses_and_doubles_nothing() {
+    for stop in 0..12 {
+        let mut phone = Phone::new();
+        for name in ["Person A", "Person B", "Person C"] {
+            phone.save(None, &card(name, &["TEL:+99 100 20001"]));
+        }
+        assert_eq!(phone.exchange(usize::MAX), Ok(true));
+        // The store: one new, one changed, one deleted. The phone's own app: one new.
+        phone.change(vec![
+            ContactChange::Create {
+                id: "new".into(),
+                details: Details {
+                    name: "Person N".into(),
+                    items: vec![number("+99 100 20009")],
+                    ..Details::default()
+                },
+            },
+            ContactChange::Delete {
+                id: "contact-00001".into(),
+            },
+        ]);
+        phone.edit("contact-00002", |c| c.name = "Person B2".into());
+        phone.save(None, &card("Person P", &[]));
+
+        phone.exchange(stop).unwrap();
+        assert_eq!(phone.exchange(usize::MAX), Ok(true));
+        let expected = ["Person B2", "Person C", "Person N", "Person P"];
+        assert_eq!(phone.names(), expected, "stopped after {stop}");
+        assert_eq!(phone.names_in_book(), expected, "stopped after {stop}");
+        let settled = phone.book.clone();
+        assert_eq!(phone.exchange(usize::MAX), Ok(true));
+        assert!(phone.book == settled, "the exchange does not settle");
+    }
+}
+
+#[test]
+fn a_change_on_each_side_of_one_contact_both_stay() {
+    let mut phone = Phone::new();
+    let uid = phone.save(
+        None,
+        &card(
+            "Person A",
+            &["TEL;TYPE=CELL;X-OTHER=1:+99 100 20001", "BDAY:2000-01-01"],
+        ),
+    );
+    phone.exchange(usize::MAX).unwrap();
+    phone.edit("contact-00001", |c| {
+        c.items.insert(1, number("+99 100 20002"))
+    });
+    let changed = phone.book[&uid].replace("FN:Person A", "FN:Person Z");
+    phone.save(Some(&uid), &changed);
+    phone.exchange(usize::MAX).unwrap();
+    assert_eq!(phone.names(), ["Person Z"]);
+    let card = &phone.book[&uid];
+    for kept in [
+        "FN:Person Z",
+        "X-OTHER=1:+99 100 20001",
+        "+99 100 20002",
+        "BDAY:2000-01-01",
+    ] {
+        assert!(card.contains(kept), "{kept} is not in the card");
+    }
+}
+
+#[test]
+fn a_contact_deleted_by_the_phones_app_goes_unless_it_was_changed_here() {
+    let mut phone = Phone::new();
+    let gone = phone.save(None, &card("Person A", &[]));
+    phone.exchange(usize::MAX).unwrap();
+    phone.book.remove(&gone);
+    phone.exchange(usize::MAX).unwrap();
+    assert!(phone.names().is_empty());
+
+    let gone = phone.save(None, &card("Person B", &["TEL:+99 100 20001"]));
+    phone.exchange(usize::MAX).unwrap();
+    phone.edit("contact-00002", |c| c.note = Some("a note".into()));
+    phone.book.remove(&gone);
+    phone.exchange(usize::MAX).unwrap();
+    assert_eq!(phone.names(), ["Person B"]);
+    assert_eq!(phone.names_in_book(), ["Person B"]);
+}
+
+#[test]
+fn an_emptied_address_book_deletes_nothing() {
+    let mut phone = Phone::new();
+    for index in 0..40 {
+        phone.save(None, &card(&format!("Person {index}"), &[]));
+    }
+    phone.exchange(usize::MAX).unwrap();
+    phone.book.clear();
+    assert_eq!(
+        phone.exchange(usize::MAX),
+        Err(ManyCardsGone {
+            known: 40,
+            gone: 40
+        })
+    );
+    assert_eq!(phone.names().len(), 40);
+}

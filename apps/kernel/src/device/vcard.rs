@@ -171,7 +171,7 @@ impl Line {
 
     fn components(&self) -> Vec<String> {
         if self.is_quoted_printable() {
-            split_unescaped_semicolons(&self.value)
+            split_unescaped(&self.value, ';')
                 .into_iter()
                 .map(|part| {
                     decode_quoted_printable(&part, self.charset.as_deref()).replace("\r\n", "\n")
@@ -519,6 +519,52 @@ impl Card {
         out
     }
 
+    /// The other names of the contact.
+    pub(super) fn aliases(&self) -> Vec<String> {
+        self.named("NICKNAME")
+            .flat_map(|line| split_unescaped(&line.value, ','))
+            .map(|alias| unescape(&alias).trim().to_owned())
+            .filter(|alias| !alias.is_empty())
+            .collect()
+    }
+
+    pub(super) fn set_aliases(&mut self, aliases: &[String]) {
+        if self.aliases() != aliases {
+            let value: Vec<String> = aliases.iter().map(|alias| escape(alias)).collect();
+            let line = (!value.is_empty()).then(|| Line::structured("NICKNAME", &value.join(",")));
+            self.replace("NICKNAME", line);
+        }
+    }
+
+    /// The lines Chariox reads nothing from, as they came: an address, a birthday, what another app added. Not
+    /// among them is what the address book itself writes on every card, and the photo.
+    pub(super) fn other_lines(&self) -> Vec<String> {
+        self.lines
+            .iter()
+            .filter(|line| is_other(line))
+            .map(|line| line.text.clone())
+            .collect()
+    }
+
+    /// Makes the card hold these other lines; one it holds already stays in its place.
+    pub(super) fn set_other_lines(&mut self, wanted: &[String]) {
+        self.lines
+            .retain(|line| !is_other(line) || wanted.contains(&line.text));
+        let held = self.other_lines();
+        for text in wanted.iter().filter(|text| !held.contains(text)) {
+            self.lines.extend(Card::parse(text).lines);
+        }
+    }
+
+    /// The id of the contact this card was written for from here.
+    pub(super) fn chariox_id(&self) -> Option<String> {
+        self.value(CHARIOX_ID).map(Line::text)
+    }
+
+    pub(super) fn set_chariox_id(&mut self, id: &str) {
+        self.replace(CHARIOX_ID, Some(Line::written(CHARIOX_ID, id)));
+    }
+
     fn named(&self, name: &'static str) -> impl Iterator<Item = &Line> {
         self.lines.iter().filter(move |line| line.name == name)
     }
@@ -754,6 +800,31 @@ impl Card {
         self.lines.retain(|line| line.name != name);
         self.lines.splice(place..place, lines);
     }
+}
+
+const CHARIOX_ID: &str = "X-CHARIOX-ID";
+
+fn is_other(line: &Line) -> bool {
+    !matches!(
+        line.name.as_str(),
+        "VERSION"
+            | "PRODID"
+            | "UID"
+            | "REV"
+            | "FN"
+            | "N"
+            | "NICKNAME"
+            | "TEL"
+            | "EMAIL"
+            | "NOTE"
+            | "ORG"
+            | "PHOTO"
+            | "X-FOLKS-FAVOURITE"
+            | "X-EVOLUTION-STARRED"
+            | "X-EVOLUTION-FILE-AS"
+            | "X-CHARIOX-MY-CARD"
+            | CHARIOX_ID
+    )
 }
 
 fn is_truthy(value: &str) -> bool {
@@ -1019,17 +1090,17 @@ fn escape(text: &str) -> String {
     value
 }
 
-fn split_unescaped_semicolons(value: &str) -> Vec<String> {
+fn split_unescaped(value: &str, separator: char) -> Vec<String> {
     let mut parts = Vec::new();
     let mut part = String::new();
     let mut characters = value.chars();
     while let Some(character) = characters.next() {
         match character {
-            ';' => parts.push(std::mem::take(&mut part)),
             '\\' => {
                 part.push(character);
                 part.extend(characters.next());
             }
+            split if split == separator => parts.push(std::mem::take(&mut part)),
             plain => part.push(plain),
         }
     }
@@ -1040,7 +1111,7 @@ fn split_unescaped_semicolons(value: &str) -> Vec<String> {
 /// The parts of a structured value such as `N` or `ORG`: split at each semicolon that is not
 /// escaped, each part as the text it stands for.
 fn components(value: &str) -> Vec<String> {
-    split_unescaped_semicolons(value)
+    split_unescaped(value, ';')
         .into_iter()
         .map(|part| unescape(&part))
         .collect()
