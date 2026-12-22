@@ -1236,6 +1236,8 @@ async fn dispatch_on_behalf_of(
                     Ok(response) => RelayDispatchOutcome::Response(serde_json::to_value(response).expect("typed exec response serializes")),
                     Err(error) => RelayDispatchOutcome::RelayError(map_relay_error(&error)),
                 }
+            } else if !from_the_person && crate::runtime::state::is_sms_send(&request) {
+                approved_agent_text_outcome(router, &command, request).await
             } else {
                 dispatch_relay_client_request(
                     router,
@@ -1281,6 +1283,30 @@ async fn dispatch_on_behalf_of(
         Settled::Unavailable(reason) => {
             RelayDispatchOutcome::RelayError(relay_error("ledger_unavailable", &reason, true))
         }
+    }
+}
+
+/// A text an agent on another kernel sends under the person's approval there (row 1336):
+/// recorded as the agent's, with no Send card.
+async fn approved_agent_text_outcome(
+    router: &CommandRouter,
+    command: &KernelCommand,
+    request: LocalDaemonRequest,
+) -> RelayDispatchOutcome {
+    let LocalDaemonRequest::Messages(request) = request else {
+        unreachable!("the caller matched a Messages send");
+    };
+    let owner = crate::runtime::command::command_caller_user_id(command);
+    match router
+        .runtime_state()
+        .messages_for_approved_agent(&owner, request.command)
+        .await
+    {
+        Ok(result) => RelayDispatchOutcome::Response(
+            serde_json::to_value(LocalDaemonResponse::Messages { result })
+                .expect("typed Messages response serializes"),
+        ),
+        Err(error) => RelayDispatchOutcome::RelayError(map_relay_error(&error)),
     }
 }
 

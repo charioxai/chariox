@@ -364,6 +364,8 @@ pub(crate) enum Refusal {
     HumanOnly,
     /// The card is one the person keeps (its `person_only` reason in `ListOwnerInteractions`).
     PersonCard,
+    /// An owner's agent texts through another kernel without /sudo.
+    TextNeedsApproval,
     /// The peer is not the approved holder or one of its sub-processes.
     NotCovered,
     /// The grant ended for a reason the kernel no longer has.
@@ -410,9 +412,10 @@ pub(crate) enum Refusal {
 }
 
 impl Refusal {
-    pub(crate) const ALL: [Self; 23] = [
+    pub(crate) const ALL: [Self; 24] = [
         Self::HumanOnly,
         Self::PersonCard,
+        Self::TextNeedsApproval,
         Self::NotCovered,
         Self::Ended,
         Self::EndedExpired,
@@ -438,7 +441,9 @@ impl Refusal {
 
     pub(crate) fn code(self) -> &'static str {
         match self {
-            Self::HumanOnly | Self::PersonCard => "kernel_access_human_only",
+            Self::HumanOnly | Self::PersonCard | Self::TextNeedsApproval => {
+                "kernel_access_human_only"
+            }
             Self::NotCovered => "kernel_access_not_covered",
             Self::Ended
             | Self::EndedExpired
@@ -467,6 +472,7 @@ impl Refusal {
         match self {
             Self::HumanOnly => "Only the person can do this, in a Chariox terminal: payments and secrets stay with them. Ask them.",
             Self::PersonCard => "The person keeps this card: it asks for a secret, unlocks the Vault, approves a payment, needs the passkey, changes the agent’s time limit, or is a critical decision. `chariox interaction list` shows its person_only reason. Ask the person to answer it in a Chariox client.",
+            Self::TextNeedsApproval => "The person has not approved this text. Ask them to start your work with /sudo, then send it again. Or ask an agent on the kernel with the phone to send it: the person confirms that text on a card.",
             Self::NotCovered => "This process has no access. From this program, run `chariox access request --until-exit` to request its own access. Only the agent you approved and programs its grant reaches are covered. To preserve access for a background process, run `chariox access cover --pid <its pid>` from the approved agent's or the owner's agent's shell immediately after starting it, while that grant still reaches it; cover cannot recover access after ancestry is lost. For a scheduled job (launchd, cron, systemd timer), run `chariox access cover --job <name>` from the approved agent and set CHARIOX_ACCESS_JOB_FILE.",
             Self::Ended => "Access ended. Run `chariox access request --no-wait` if you still need access.",
             Self::EndedExpired => "Access expired. Run `chariox access request --no-wait` to continue.",

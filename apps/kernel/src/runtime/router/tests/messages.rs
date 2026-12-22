@@ -1241,6 +1241,88 @@ fn messages_sms_send_preview_card_is_person_only_across_all_agent_paths() {
     );
 }
 
+/// Row 1336: the person's approved access grant is their OK to text, so the external agent's SMS
+/// goes out with no Send card, recorded as an agent's. It ends with the grant.
+#[test]
+fn an_approved_external_agent_texts_without_a_send_card_until_its_grant_ends() {
+    use crate::local::KernelConnectionClass;
+    use crate::runtime::command::KernelCaller;
+
+    let rig = SendPreviewRig::new_local();
+    let state = rig.harness.runtime_state();
+    let grant = state.insert_access_grant_for_test(&rig.session);
+    let send = |body: &str| {
+        LocalDaemonRequest::Messages(MessagesRequest {
+            command: MessagesCommand::Send {
+                to: "+15550000336".into(),
+                body: body.into(),
+            },
+        })
+    };
+    let as_external = |user: &str, request: LocalDaemonRequest| {
+        let mut caller =
+            KernelCaller::default().with_connection_class(KernelConnectionClass::ExternalAgent);
+        caller.caller_id = grant.clone();
+        caller.user_id = Some(user.to_owned());
+        rig.harness.dispatch_with_caller(request, caller)
+    };
+
+    state
+        .authorize_external_request(&grant, &send("Approved"))
+        .expect("the socket admits an approved agent's text");
+    let LocalDaemonResponse::Messages {
+        result: MessagesResult::Sent { message, .. },
+    } = as_external(&rig.owner, send("Approved")).expect("an approved agent texts")
+    else {
+        panic!("the text is sent, not held on a card");
+    };
+    assert_eq!(message.sent_by, SmsSenderKind::Agent);
+    assert_eq!(rig.backend.sent_messages().len(), 1);
+
+    // Every run of the CLI is a new process: a retry is known by its command id alone.
+    let retry = |command_id: &str, body: &str| {
+        let mut caller =
+            KernelCaller::default().with_connection_class(KernelConnectionClass::ExternalAgent);
+        caller.caller_id = grant.clone();
+        caller.user_id = Some(rig.owner.clone());
+        rig.harness
+            .dispatch_command_with_caller(command_id, send(body), caller)
+    };
+    let first = retry("text-1", "Once").expect("the text goes out");
+    let again = retry("text-1", "Once").expect("a retry gets the first answer");
+    assert_eq!(
+        serde_json::to_value(first).unwrap(),
+        serde_json::to_value(again).unwrap()
+    );
+    assert!(
+        retry("text-1", "Another text").is_err(),
+        "one command id stands for one text"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), 2, "sent once");
+
+    // The grant names one owner, and standing rules would outlive it.
+    assert!(as_external("someone-else", send("Not theirs")).is_err());
+    let rules = LocalDaemonRequest::Messages(MessagesRequest {
+        command: MessagesCommand::SetRules {
+            rules: Default::default(),
+        },
+    });
+    assert!(state.authorize_external_request(&grant, &rules).is_err());
+
+    state
+        .revoke_kernel_access(Some(&rig.owner), Some(&grant), "test_done")
+        .expect("the person ends the grant");
+    assert!(state
+        .authorize_external_request(&grant, &send("After"))
+        .is_err());
+    assert!(as_external(&rig.owner, send("After")).is_err());
+    assert_eq!(
+        rig.backend.sent_messages().len(),
+        2,
+        "nothing after the grant"
+    );
+}
+
 #[test]
 fn messages_agent_cannot_delete_contact_opt_out_under_auto_reply_default() {
     let rig = SendPreviewRig::new();

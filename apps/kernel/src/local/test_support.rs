@@ -171,8 +171,17 @@ impl LocalRouterTestHarness {
             "local-router-test-{}",
             LOCAL_ROUTER_TEST_COMMAND_ID.fetch_add(1, Ordering::SeqCst)
         );
+        self.dispatch_command_with_caller(&command_id, request, caller)
+    }
+
+    pub(crate) fn dispatch_command_with_caller(
+        &self,
+        command_id: &str,
+        request: LocalDaemonRequest,
+        caller: KernelCaller,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
         let command = KernelCommand::from_local_request_with_caller(
-            &command_id,
+            command_id,
             crate::runtime::command::KernelCommandSource::LocalCli,
             caller,
             None,
