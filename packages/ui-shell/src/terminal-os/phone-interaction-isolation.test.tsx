@@ -15987,3 +15987,24 @@ test("1394 Wave 209: PhoneStatusBar icons, QuickSettings Tile/Level, WindowPageH
     assert.match(src, pattern, `${rel} Wave 209 memoization must be present`)
   }
 })
+
+test("1394 Wave 210: RoomTranscript streaming activity, tool, blob, prompt, failure, and compaction rows memoize", async () => {
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+  const src = fs.readFileSync(path.join(process.cwd(), "packages/ui-shell/src/terminal-os/room-transcript.tsx"), "utf8")
+  const patterns: readonly RegExp[] = [
+    /const TurnFailure = memo\(function TurnFailure/,
+    /const ToolRun = memo\(function ToolRun/,
+    /const StoppableWait = memo\(function StoppableWait/,
+    /const ToolCall = memo\(function ToolCall/,
+    /const ActivityItem = memo\(function ActivityItem/,
+    /const BlobPending = memo\(function BlobPending/,
+    /const RestOfMessage = memo\(function RestOfMessage/,
+    /const HistoryBlob = memo\(function HistoryBlob/,
+    /const UserPrompt = memo\(function UserPrompt/,
+    /const CompactionRow = memo\(function CompactionRow/,
+  ]
+  for (const pattern of patterns) {
+    assert.match(src, pattern, `room-transcript.tsx Wave 210 memoization ${pattern} must be present`)
+  }
+})
