@@ -42,10 +42,35 @@ function warningText(warning: PowerState["warning"]): string | null {
   }
 }
 
+function notChargingReason(state: PowerState): { readonly code: string; readonly text: string } | null {
+  if (!state.on_external_power || (state.state !== "not_charging" && state.state !== "discharging")) return null
+  switch (state.not_charging_reason) {
+    case "thermal":
+      return { code: "thermal", text: "Paused because the battery is too warm or too cold to charge safely. Charging resumes once temperature returns to normal." }
+    case "charge_limit":
+      return { code: "charge_limit", text: "Paused because the battery reached its charge limit." }
+    case "paused":
+      return { code: "paused", text: "Charging is paused." }
+    case "weak_charger":
+      return { code: "weak_charger", text: "Plugged in, but this USB source does not supply enough power. Use a higher-power charger." }
+    case "full":
+      return { code: "full", text: "Battery is full and holding charge on external power." }
+    case undefined:
+      if (state.state === "discharging") {
+        return { code: "weak_charger", text: "Plugged in, but the battery is still draining. This USB source may be too slow for current use." }
+      }
+      if (state.battery_percent >= 98) {
+        return { code: "full", text: "Battery is full and holding charge on external power." }
+      }
+      return { code: "unknown", text: "Plugged in, not charging. Charging may be paused due to heat, a charge limit, or a weak USB source." }
+  }
+}
+
 export const PowerPanel = memo(function PowerPanel({ navigator, kernelId }: { readonly navigator: Navigator; readonly kernelId: KernelId }) {
   const power = usePowerArea(navigator, kernelId, true)
   const state = power.data
   const warning = state ? warningText(state.warning) : null
+  const reason = state ? notChargingReason(state) : null
 
   return (
     <div className="settings-window" data-device-panel="power">
@@ -60,6 +85,7 @@ export const PowerPanel = memo(function PowerPanel({ navigator, kernelId }: { re
           {warning ? <SettingsRow label={warning} data-power-warning={state.warning} /> : null}
           <SettingsRow label="Battery" value={`${state.battery_percent}%`} />
           <SettingsRow label="State" value={batteryStateLabel(state)} />
+          {reason ? <small className="nav-row-count" role="status" data-power-not-charging-reason={reason.code}>{reason.text}</small> : null}
           <SettingsRow label="Power source" value={state.on_external_power ? "External power" : "Battery"} />
         </div>
       )}

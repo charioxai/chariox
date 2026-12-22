@@ -327,10 +327,23 @@ test("the device feed keeps lock alongside Location and the other system areas",
   assert.deepEqual(deviceAreasResource.sanitize({ result: { op: "areas", areas } }), areas)
 })
 
-test("power reports why charging paused and rejects an unknown reason", () => {
-  const power = { battery_percent: 74, on_external_power: true, warning: "none", state: "not_charging", not_charging_reason: "thermal" }
-  assert.deepEqual(devicePowerResource.sanitize({ result: { op: "power", power } }), power)
-  assert.equal(devicePowerResource.sanitize({ ...power, not_charging_reason: "invalid" }), undefined)
+test("row 1399: powerStateOf decodes all not_charging_reason values and ignores unknown future reasons without dropping PowerState", () => {
+  const base = { battery_percent: 74, on_external_power: true, warning: "none", state: "not_charging" }
+  assert.deepEqual(devicePowerResource.sanitize({ result: { op: "power", power: base } }), base)
+  for (const reason of ["thermal", "charge_limit", "paused", "weak_charger", "full"] as const) {
+    assert.deepEqual(
+      devicePowerResource.sanitize({ result: { op: "power", power: { ...base, not_charging_reason: reason } } }),
+      { ...base, not_charging_reason: reason },
+    )
+  }
+  assert.deepEqual(
+    devicePowerResource.sanitize({ result: { op: "power", power: { ...base, not_charging_reason: "future_reason" } } }),
+    base,
+  )
+  assert.deepEqual(
+    devicePowerResource.sanitize({ result: { op: "power", power: { ...base, not_charging_reason: null } } }),
+    base,
+  )
 })
 
 test("soundStateOf decodes optional ringer state strictly and startKernelDevice.sound targets ringer", async () => {
