@@ -6,10 +6,11 @@ import { promptBarStyles } from "./prompt-bar-styles.js"
 // Canonical standalone button, form control, tab and status primitives shared across terminal-os.
 // Repeated class selectors raise specificity to beat scoped element resets (e.g. .workflow-inspector button, .ap-preview-actions button, .workflow-settings input).
 // Every control answers a press at once, whatever its action takes (`data-pressed` is a finger's press, press-feedback.ts): the shade lies over the control's own surface, so no control needs a
-// pressed rule of its own and none changes size. It must win over each control's hover surface.
+// pressed rule of its own and none changes size. It must win over each control's own and hover surface. A field takes it as an inner shadow:
+// its background may hold the arrow of a select.
 export const buttonStyles = `
 .terminal-os :is(button, summary, a[href], [role="button"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"], [role="tab"], [role="switch"], [role="row"][tabindex]):is(:active, [data-pressed]):not(:disabled, [aria-disabled="true"], :has(:is(button, a[href], [role="button"]):active)) { background-image: linear-gradient(var(--press-shade), var(--press-shade)) !important; }
-.terminal-os :is(input, textarea)[data-pressed]:not(:disabled) { background-image: linear-gradient(var(--press-shade), var(--press-shade)); }
+.terminal-os :is(input, textarea, select)[data-pressed]:not(:disabled) { box-shadow: inset 0 0 0 100vmax var(--press-shade) !important; }
 .terminal-os .button-inverted.button-inverted { display: inline-flex; flex: 0 0 auto; align-items: center; justify-content: center; gap: calc(var(--px) * 6); height: calc(var(--px) * 28); min-height: calc(var(--px) * 28); padding: calc(var(--px) * 4) calc(var(--px) * 10); border: var(--px) solid transparent; border-radius: var(--density-radius); background: var(--action-fill); color: var(--action-label); font: inherit; font-weight: 500 !important; line-height: 1.43; text-decoration: none; white-space: nowrap; cursor: var(--cursor-pointer); }
 .terminal-os .button-inverted.button-inverted:hover:not(:disabled) { background: color-mix(in srgb, var(--action-fill) 92%, var(--action-label)); }
 .terminal-os .button-inverted.button-inverted:active:not(:disabled) { background: color-mix(in srgb, var(--action-fill) 84%, var(--action-label)); }

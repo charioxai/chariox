@@ -56,39 +56,62 @@ for (const theme of ["light", "dark"]) test(`every kind of control looks pressed
   assert.equal((await press("<button disabled>Open</button>", "button")).answered, false, "a control that is off shows no press")
 })
 
-test("a finger's press shows within 100 ms, a quick tap too, and a finger that scrolls shows none", { timeout: 60_000 }, async t => {
+const touched = {
+  "a button": "<button>Open</button>",
+  "a text field": '<input class="ui-input" aria-label="Name" value="Open">',
+  "a long text field": '<textarea class="ui-textarea" aria-label="Note">Open</textarea>',
+  "a select": '<select class="ui-select" aria-label="Provider"><option>Open</option></select>',
+  "a select that draws its own arrow": '<div class="vault-design"><select class="ui-select" aria-label="Kind"><option>Open</option></select></div>',
+  "a text field in a settings table": '<div class="workflow-settings"><input class="ui-input ui-input-compact" aria-label="Name" value="Open"></div>',
+}
+
+for (const theme of ["light", "dark"]) for (const [name, html] of Object.entries(touched)) test(`a finger's press on ${name} shows within 100 ms, a quick tap too, and a finger that scrolls shows none, ${theme}`, { timeout: 60_000 }, async t => {
   if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) { t.skip("No local browser installed"); return }
   assert.ok(executablePath)
   const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
   t.after(() => browser.close())
   const page = await (await browser.newContext({ viewport: { width: 390, height: 300 }, isMobile: true, hasTouch: true })).newPage()
-  await page.setContent(`<!doctype html><meta name="viewport" content="width=device-width"><style>${terminalOsStyles}</style><div class="terminal-os"><button style="position:fixed;left:40px;top:40px;width:200px;height:60px">Open</button></div>`)
+  await page.setContent(`<!doctype html><html data-theme="${theme}"><meta name="viewport" content="width=device-width"><style>${terminalOsStyles}</style><div class="terminal-os"><div style="position:fixed;left:40px;top:40px;width:200px">${html}</div></div></html>`)
   const bundle = await build({ entryPoints: [join(import.meta.dirname, "../../packages/ui-shell/src/terminal-os/press-feedback.ts")], bundle: true, write: false, format: "iife", globalName: "presses" })
   await page.addScriptTag({ content: bundle.outputFiles[0].text })
-  // Every change of the button's picture, in ms after the finger landed.
+  const control = page.locator("button, input, textarea, select")
+  const box = await control.boundingBox()
+  const at = { x: box.x + 30, y: box.y + box.height / 2 }
+  // Every change of the shade, in ms after the finger landed.
   await page.evaluate(() => {
     globalThis.presses.bindPressFeedback(document)
-    const button = document.querySelector("button")
-    let landed = 0, last = getComputedStyle(button).backgroundImage
+    const control = document.querySelector("button, input, textarea, select")
+    const shade = () => { const { backgroundImage, boxShadow } = getComputedStyle(control); return `${backgroundImage} ${boxShadow}` }
+    const rest = shade()
+    let landed = 0, last = rest
     globalThis.seen = []
     addEventListener("pointerdown", event => { landed = event.timeStamp; globalThis.seen = [] }, true)
-    const look = () => { const now = getComputedStyle(button).backgroundImage; if (now !== last) globalThis.seen.push({ shaded: now !== "none", ms: performance.now() - landed }); last = now; requestAnimationFrame(look) }
+    const look = () => { const now = shade(); if (now !== last) globalThis.seen.push({ shaded: now !== rest, ms: performance.now() - landed }); last = now; requestAnimationFrame(look) }
     look()
   })
+  // Its surface away from the text, the caret, the arrow and the edge, where only the shade changes the picture.
+  const surface = () => page.screenshot({ clip: { x: box.x + box.width * .55, y: box.y + box.height * .3, width: box.width * .2, height: box.height * .4 } })
   const input = await page.context().newCDPSession(page)
   const touch = (type, ...touchPoints) => input.send("Input.dispatchTouchEvent", { type, touchPoints })
-  const seen = async () => { await page.waitForTimeout(400); return page.evaluate(() => globalThis.seen) }
+  await touch("touchStart", at)
+  await touch("touchMove", { x: at.x, y: at.y + 30 })
+  await page.waitForTimeout(60)
+  assert.equal(await page.evaluate(() => document.querySelectorAll("[data-pressed]").length), 0)
+  await touch("touchEnd")
+  await page.waitForTimeout(200)
+  const resting = await surface()
+  await touch("touchStart", at)
+  await page.waitForTimeout(80)
+  assert.equal(resting.equals(await surface()), false, "the shade is painted")
+  await touch("touchCancel")
   for (const held of [10, 60, 300]) {
-    await touch("touchStart", { x: 100, y: 70 })
+    await page.waitForTimeout(200)
+    await touch("touchStart", at)
     await page.waitForTimeout(held)
     await touch("touchEnd")
-    const changes = await seen()
+    await page.waitForTimeout(400)
+    const changes = await page.evaluate(() => globalThis.seen)
     assert.ok(changes[0]?.shaded && changes[0].ms < 100, `held for ${held} ms: ${JSON.stringify(changes)}`)
     assert.equal(changes.at(-1).shaded, false, "the shade goes with the finger")
   }
-  await touch("touchStart", { x: 100, y: 70 })
-  await touch("touchMove", { x: 100, y: 100 })
-  await page.waitForTimeout(60)
-  assert.deepEqual(await page.evaluate(() => document.querySelectorAll("[data-pressed]").length), 0)
-  await touch("touchEnd")
 })

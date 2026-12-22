@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
-const controls = 'button, summary, a[href], [role="button"], [role^="menuitem"], [role="option"], [role="tab"], [role="switch"], [role="row"][tabindex], input, textarea'
+const controls = 'button, summary, a[href], [role="button"], [role^="menuitem"], [role="option"], [role="tab"], [role="switch"], [role="row"][tabindex], input, textarea, select'
 /** A finger that begins to scroll moves within this time, so a list does not flash under it; a press is still seen well within 100 ms. */
 const restingMs = 40
 const movedPx = 8
