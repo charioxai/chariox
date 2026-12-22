@@ -46,9 +46,9 @@ export async function resolveShellSliceRef(
     workspaceMount: worktree,
     workerKernelRef: workerKernelRef ?? null,
   }))
-  const slice = expectVariant<{ slice: SliceRecord }>(created, "SliceCreated").slice
+  const slice = expectSliceRecord(expectVariant<Record<string, unknown>>(created, "SliceCreated"), "SliceCreated")
   const started = await deps.client.send(startSliceRequest(slice.id))
-  return expectVariant<{ slice: SliceRecord }>(started, "SliceStarted").slice.id
+  return expectSliceRecord(expectVariant<Record<string, unknown>>(started, "SliceStarted"), "SliceStarted").id
 }
 
 async function resolveExistingShellSlice(
@@ -58,9 +58,15 @@ async function resolveExistingShellSlice(
   deps: ShellSlicePlacementDeps,
 ): Promise<SliceRecord> {
   const response = await deps.client.send(listSlicesRequest())
-  const slices = expectVariant<{ slices: SliceRecord[] }>(response, "SlicesListed").slices
-  const slice = slices.find((candidate) => candidate.id === sliceRef || candidate.name === sliceRef)
-  if (!slice) {
+  const listed = expectVariant<Record<string, unknown>>(response, "SlicesListed")
+  const slices = Object.hasOwn(listed, "slices") && Array.isArray(listed.slices)
+    ? listed.slices as SliceRecord[]
+    : null
+  if (!slices) {
+    throw new Error("expected SlicesListed response")
+  }
+  const slice = slices.find((candidate) => candidate && typeof candidate === "object" && (candidate.id === sliceRef || candidate.name === sliceRef))
+  if (!slice || typeof slice.id !== "string" || slice.id.length === 0) {
     throw new Error(`slice ${sliceRef} is not available for this kernel`)
   }
   if (slice.workspace_id !== context.workspace) {
@@ -79,9 +85,24 @@ function defaultShellSliceName(worktreePath: string): string {
   return `${leaf}-slice-${suffix}`.replace(/[^a-zA-Z0-9_.-]/g, "-")
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function expectSliceRecord(payload: Record<string, unknown>, key: string): SliceRecord {
+  const slice = Object.hasOwn(payload, "slice") ? payload.slice : undefined
+  if (!isPlainRecord(slice) || typeof slice.id !== "string" || slice.id.length === 0) {
+    throw new Error(`expected ${key} response`)
+  }
+  return slice as unknown as SliceRecord
+}
+
 function expectVariant<T>(response: Record<string, unknown>, key: string): T {
+  if (!isPlainRecord(response) || !Object.hasOwn(response, key)) {
+    throw new Error(`expected ${key} response`)
+  }
   const value = response[key]
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
+  if (!isPlainRecord(value)) {
     throw new Error(`expected ${key} response`)
   }
   return value as T
