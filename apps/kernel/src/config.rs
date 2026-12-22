@@ -189,6 +189,8 @@ pub struct DaemonConfig {
     // Enrollment identity remains visible when a private relay suppresses the Cloud profile.
     persisted_cloud_kernel_id: Option<String>,
     pub(crate) former_cloud_kernel_id: Option<String>,
+    /// The account that signed out of this kernel last. It stays the local owner until another account links.
+    pub(crate) signed_out_owner_user_id: Option<String>,
     pub relay_public_key: String,
     pub relay_private_key: String,
     pub relay_heartbeat_ms: u64,
@@ -335,6 +337,7 @@ impl DaemonConfig {
             cloud_store_url: None,
             persisted_cloud_kernel_id: None,
             former_cloud_kernel_id: None,
+            signed_out_owner_user_id: None,
             relay_public_key,
             relay_private_key,
             relay_heartbeat_ms: DEFAULT_RELAY_HEARTBEAT_MS,

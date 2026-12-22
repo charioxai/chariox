@@ -24,9 +24,9 @@ impl CommandRouter {
         connection_class: KernelConnectionClass,
     ) -> KernelCaller {
         let mut caller = KernelCaller::for_source(&source).with_connection_class(connection_class);
-        let cloud_profile = self.config_projection.snapshot().cloud_relay;
-        if let Some(profile) = cloud_profile {
-            caller.user_id = Some(profile.user_id);
+        let config = self.config_projection.snapshot();
+        caller.user_id = config.owner_user_id().map(str::to_owned).or(caller.user_id);
+        if let Some(profile) = config.cloud_relay {
             caller.client_id = profile.client_id;
             caller.machine_id = profile.machine_id;
             caller.realm_id = Some(profile.realm_id);

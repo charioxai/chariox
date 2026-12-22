@@ -73,7 +73,7 @@ impl Browser {
 
 pub(super) struct Kernel {
     pub(super) direct: Arc<LocalBrowserDirect>,
-    projection: crate::runtime::projection::DaemonConfigProjectionStore,
+    pub(super) projection: crate::runtime::projection::DaemonConfigProjectionStore,
     daemon_id: String,
     daemon_public_key: String,
     _shutdown: watch::Sender<bool>,

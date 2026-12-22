@@ -114,11 +114,7 @@ pub(crate) fn provider_account_authority_owner_user_id(
     config: &crate::config::DaemonConfig,
     runtime_owner_user_id: &str,
 ) -> String {
-    if config
-        .cloud_relay
-        .as_ref()
-        .is_some_and(|profile| profile.user_id == runtime_owner_user_id)
-    {
+    if config.owner_user_id() == Some(runtime_owner_user_id) {
         crate::session::DEFAULT_LOCAL_USER_ID.to_string()
     } else {
         runtime_owner_user_id.to_string()

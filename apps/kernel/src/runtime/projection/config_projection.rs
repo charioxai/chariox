@@ -83,10 +83,9 @@ impl DaemonConfigProjectionStore {
         self.config
             .lock()
             .expect("daemon config projection lock should not be poisoned")
-            .cloud_relay
-            .as_ref()
-            .map(|profile| profile.user_id.clone())
-            .unwrap_or_else(|| crate::session::DEFAULT_LOCAL_USER_ID.into())
+            .owner_user_id()
+            .unwrap_or(crate::session::DEFAULT_LOCAL_USER_ID)
+            .to_owned()
     }
 
     /// Pre-enrollment rooms keep their member identity after the owner enrolls.
@@ -117,10 +116,7 @@ impl DaemonConfigProjectionStore {
         let config = self.config.lock().expect("daemon config projection lock");
         config.daemon_id == kernel_id
             && (user_id == crate::session::DEFAULT_LOCAL_USER_ID
-                || config
-                    .cloud_relay
-                    .as_ref()
-                    .is_some_and(|profile| profile.user_id == user_id))
+                || config.owner_user_id() == Some(user_id))
     }
 
     /// Installs a renewed Cloud relay token where the connector and every other relay sender read
@@ -307,10 +303,7 @@ impl DaemonConfigProjectionStore {
 fn room_member_user_id_in(config: &DaemonConfig, room_owner: &str, user_id: &str) -> String {
     if room_owner == crate::session::DEFAULT_LOCAL_USER_ID
         && !user_id.is_empty()
-        && config
-            .cloud_relay
-            .as_ref()
-            .is_some_and(|profile| profile.user_id == user_id)
+        && config.owner_user_id() == Some(user_id)
     {
         crate::session::DEFAULT_LOCAL_USER_ID.into()
     } else {

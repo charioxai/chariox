@@ -151,10 +151,9 @@ impl KernelRuntimeState {
         let canonical = self.provider_account_authority_owner_user_id(owner);
         let mut aliases = vec![canonical.clone()];
         if canonical == crate::session::DEFAULT_LOCAL_USER_ID {
-            if let Some(profile) = self.owned.config_projection.snapshot().cloud_relay {
-                if !profile.user_id.is_empty() && profile.user_id != canonical {
-                    aliases.push(profile.user_id);
-                }
+            let owner = self.owned.config_projection.local_owner_user_id();
+            if !owner.is_empty() && owner != canonical {
+                aliases.push(owner);
             }
         }
         aliases
