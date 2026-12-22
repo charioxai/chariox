@@ -7,8 +7,19 @@ const USAGE = `${usageOf("interaction list")} | ${usageOf("interaction answer")}
 
 type Send = (body: Record<string, unknown>) => Promise<unknown>
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
 async function ownerCards(send: Send): Promise<OwnerInteraction[]> {
-  return ((await send({ ListOwnerInteractions: {} })) as OwnerInteractionsListedResponse).OwnerInteractionsListed.interactions
+  const response = await send({ ListOwnerInteractions: {} })
+  const listed = isPlainRecord(response) && Object.hasOwn(response, "OwnerInteractionsListed")
+    ? response.OwnerInteractionsListed
+    : undefined
+  if (!isPlainRecord(listed) || !Object.hasOwn(listed, "interactions") || !Array.isArray(listed.interactions)) {
+    throw new Error("Unexpected kernel response: expected OwnerInteractionsListed.interactions")
+  }
+  return listed.interactions as OwnerInteraction[]
 }
 
 async function list(argv: string[]): Promise<void> {
@@ -22,12 +33,13 @@ async function list(argv: string[]): Promise<void> {
 async function answer(argv: string[]): Promise<void> {
   const { flags, positionals } = parseArguments("interaction answer", argv)
   const [id, choice] = positionals
-  if (!id || !choice || positionals.length !== 2) throw new CommandFailure("usage", usageOf("interaction answer"))
+  if (!id?.trim() || !choice?.trim() || positionals.length !== 2) throw new CommandFailure("usage", usageOf("interaction answer"))
   const reply = flags.get("--reply")
   await withKernel({ socket: flags.get("--socket") as string | undefined, kernel: flags.get("--kernel") as string | undefined, timeoutSeconds: REQUEST_SECONDS }, async send => {
-    const card = (await ownerCards(send)).find(entry => entry.interaction_id === id)
+    const card = (await ownerCards(send)).find(entry => entry && entry.interaction_id === id)
     if (!card) throw new CommandFailure("usage", `no open card ${id}; run chariox interaction list`)
-    const selected = card.choices.find(option => option.id === choice)
+    const choices = Array.isArray(card.choices) ? card.choices : []
+    const selected = choices.find(option => option && option.id === choice)
     if (selected?.description) console.error(`${selected.label}. ${selected.description}`)
     if (choice === card.reply_choice_id && card.reply_choice_description) console.error(card.reply_choice_description)
     // A card outside any Room has no Room to answer in: it takes its own request, and no reply.
@@ -37,7 +49,7 @@ async function answer(argv: string[]): Promise<void> {
       await send({ AnswerUserDomainInteraction: { interaction_id: id, choice_id: choice } })
     } else {
       const response = (await send({ RespondToInteraction: { session_id: card.session_id, interaction_id: id, choice_id: choice, ...(typeof reply === "string" ? { custom_reply: reply } : {}) } })) as Partial<InteractionRespondedResponse> | null
-      if (response?.InteractionResponded?.outcome === "dismissed") outcome = "dismissed"
+      if (isPlainRecord(response) && Object.hasOwn(response, "InteractionResponded") && isPlainRecord(response.InteractionResponded) && response.InteractionResponded.outcome === "dismissed") outcome = "dismissed"
     }
     console.log(JSON.stringify({
       interaction_id: id,
