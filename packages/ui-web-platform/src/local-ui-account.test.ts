@@ -9,8 +9,8 @@ const started = { CloudRelayLoginStarted: { login: { api_url: cloudOrigin, devic
 const polled = (status: string) => ({ CloudRelayLoginPolled: { result: { status, interval_seconds: 5 } } })
 const refusal = (message: string) => new Error(`local transport \`sign in from the local page\` failed: ${message}`)
 
-/** An account whose kernel gives `answers` in turn; the page's waits end when `tick` is called. */
-function page(answers: unknown[]) {
+/** An account whose kernel gives `answers` in turn; the page's waits end when `tick` is called. `link`: how the way to the kernel is. */
+function page(answers: unknown[], link: { linkUp?: () => Promise<void>; ready?: () => Promise<void> } = {}) {
   const sent: Record<string, unknown>[] = []
   const waits: { readonly ms: number; readonly end: () => void }[] = []
   const ended: string[] = []
@@ -18,6 +18,7 @@ function page(answers: unknown[]) {
   const account = localUiAccount({
     cloudOrigin, now: () => time, changed: account => { ended.push(account) },
     wait: ms => new Promise(end => { waits.push({ ms, end }) }),
+    linkUp: link.linkUp ?? (async () => {}), ready: link.ready ?? (async () => {}),
     async request(request) {
       sent.push(request)
       const next = answers.shift()
@@ -57,6 +58,35 @@ test("an approval whose answer was lost still opens the page anew, a lost connec
     await open.tick()
     assert.deepEqual(open.ended, ["signed-in"], words)
   }
+})
+
+test("while the kernel is away nothing is asked and nobody is called signed out; the answer comes with the link", async () => {
+  let up = () => {}
+  const open = page([{ CloudRelayStatus: { profile: { email: "owner@example.test", token_expires_at_ms: 1 } } }], { linkUp: () => new Promise(resolve => { up = resolve }) })
+  void open.account.read()
+  await open.settle()
+  assert.deepEqual([open.account.state.get(), open.sent.length], [{ phase: "checking" }, 0])
+  up()
+  await open.settle()
+  assert.deepEqual(open.account.state.get(), { phase: "signed-in", email: "owner@example.test" })
+})
+
+test("a sign-in waits for a kernel that is just coming back, and says so when it stays away", async () => {
+  let back = () => {}, away = (_: Error) => {}
+  const open = page([refusal("not linked"), started], { ready: () => new Promise((resolve, reject) => { back = resolve; away = reject }) })
+  await open.account.read()
+  void open.account.signIn()
+  await open.settle()
+  assert.deepEqual([open.account.state.get().phase, open.sent.length], ["starting", 1])
+  away(new Error("Could not reach Desk. Try again when it is back."))
+  await open.settle()
+  assert.deepEqual(open.account.state.get(), { phase: "signed-out", problem: "Could not reach Desk. Try again when it is back." })
+  assert.equal(open.sent.length, 1, "nothing is sent later")
+  void open.account.signIn()
+  await open.settle()
+  back()
+  await open.settle()
+  assert.equal(open.account.state.get().phase, "waiting")
 })
 
 test("a denied, expired or cancelled sign-in ends without an account and can start again", async () => {
