@@ -16,6 +16,8 @@ enum Phase {
 pub(super) struct SweepFlight {
     phase: Arc<Mutex<Phase>>,
     #[cfg(test)]
+    idle: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
     runs: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -52,6 +54,35 @@ impl SweepFlight {
     pub(super) fn is_idle(&self) -> bool {
         *self.phase() == Phase::Idle
     }
+
+    #[cfg(test)]
+    pub(super) async fn wait_idle(&self) {
+        loop {
+            let notified = self.idle.notified();
+            if *self.phase() == Phase::Idle {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn acquire_for_test(&self) -> SweepRun {
+        loop {
+            let notified = self.idle.notified();
+            {
+                let mut phase = self.phase();
+                if *phase == Phase::Idle {
+                    *phase = Phase::Running;
+                    return SweepRun {
+                        flight: self.clone(),
+                        finished: false,
+                    };
+                }
+            }
+            notified.await;
+        }
+    }
 }
 
 /// The right to run sweeps, held until a sweep ends with nobody having asked again. Dropping it
@@ -71,6 +102,9 @@ impl SweepRun {
         }
         *phase = Phase::Idle;
         self.finished = true;
+        drop(phase);
+        #[cfg(test)]
+        self.flight.idle.notify_waiters();
         false
     }
 }
@@ -79,6 +113,8 @@ impl Drop for SweepRun {
     fn drop(&mut self) {
         if !self.finished {
             *self.flight.phase() = Phase::Idle;
+            #[cfg(test)]
+            self.flight.idle.notify_waiters();
         }
     }
 }

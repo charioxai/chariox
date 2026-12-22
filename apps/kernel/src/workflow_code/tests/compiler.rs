@@ -859,12 +859,13 @@ fn row253_cpu_cap_kill_reports_plain_user_reason_and_agent_cap_limit() {
     if !crate::test_support::has_unshared_user_namespace() {
         return;
     }
+    // Pin RLIMIT_CPU to 1s beneath a generous wall-clock deadline so the OS CPU cap fires
+    // deterministically even when host CPU contention keeps the child below 1.0x CPU/wall.
+    let _cpu_cap = super::super::compiler::override_cpu_limit_seconds_for_test(1);
     let limits = WorkflowCodeLimitsConfig {
-        script_timeout_ms: 2_000,
+        script_timeout_ms: 20_000,
         ..Default::default()
     };
-    // Rapid allocations keep V8 concurrent GC threads busy alongside the main
-    // thread (~1.7x CPU/wall), hitting the 2s RLIMIT_CPU cap before the 2s wall deadline.
     let cpu_burner = r#"
 let keep = [];
 for (let i = 0; i < 1e9; i++) {
@@ -886,7 +887,7 @@ for (let i = 0; i < 1e9; i++) {
     assert!(
         agent_error.contains("the workflow script used up its CPU time")
             && agent_error.contains("RLIMIT_CPU")
-            && agent_error.contains("2s"),
+            && agent_error.contains("1s"),
         "agent tool error must name the plain reason, CPU cap, and limit: {agent_error}"
     );
 

@@ -236,17 +236,21 @@ async fn history_reads_build_no_full_session_snapshot() {
 
 // b3, 2026-11-18: a reconnecting web view asked for the same outline once per pane and per
 // attachment, 59 times in two minutes. Identical outline reads in flight read the history once.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn identical_outline_reads_in_flight_read_the_history_once() {
     let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
     let (session, _) = crate::app::KernelSessionService::new(&mut app)
         .create_session(CreateSessionRequest::new("workspace", "worktree"))
         .unwrap();
-    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 16);
-    let dispatch = |n: usize| {
+    let router = Arc::new(CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(app)),
+        16,
+    ));
+    let session_id = session.id().to_string();
+    let make_outline = |n: usize| {
         let request = LocalDaemonRequest::GetSessionHistoryOutline(
             crate::local::GetSessionHistoryOutlineRequest {
-                session_id: session.id().to_string(),
+                session_id: session_id.clone(),
                 agent_ids: None,
                 latest_prompt_count: Some(2),
                 cursor: None,
@@ -256,17 +260,44 @@ async fn identical_outline_reads_in_flight_read_the_history_once() {
         );
         let command =
             KernelCommand::from_local_request(format!("outline-{n}"), None, None, &request);
-        router.dispatch(command, request)
+        (command, request)
     };
-    dispatch(0).await.expect("first outline");
+    let (command, request) = make_outline(0);
+    router
+        .dispatch(command, request)
+        .await
+        .expect("first outline");
     let served = || router.operational_history_store.reads_served();
     let before = served();
-    dispatch(1).await.expect("one outline");
+    let (command, request) = make_outline(1);
+    router
+        .dispatch(command, request)
+        .await
+        .expect("one outline");
     let one = served() - before;
     assert!(one > 0, "an outline reads the history");
     let before = served();
-    for outline in futures_util::future::join_all((2..8).map(dispatch)).await {
-        outline.expect("concurrent outline");
+    // Hold the leader's history read open until the other five callers have joined it in flight,
+    // so CPU scheduling cannot finish the fast empty-room read before followers arrive.
+    let gate = router.operational_history_store.pause_reads_for_test();
+    let tasks: Vec<_> = (2..8)
+        .map(|n| {
+            let router = Arc::clone(&router);
+            let (command, request) = make_outline(n);
+            tokio::spawn(async move { router.dispatch(command, request).await })
+        })
+        .collect();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        router.runtime_state.wait_for_in_flight_read_followers(5),
+    )
+    .await
+    .expect("five identical outline callers joined the leader read in flight");
+    drop(gate);
+    for task in tasks {
+        task.await
+            .expect("outline task")
+            .expect("concurrent outline");
     }
     assert_eq!(
         served() - before,
