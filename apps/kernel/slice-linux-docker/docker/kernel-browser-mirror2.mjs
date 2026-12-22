@@ -1706,12 +1706,13 @@ export class Mirror2 {
     // Do not block initial reset DOM delivery on a slow CDP viewport screenshot crop when a live display is present;
     // capture the crop on the immediately following credit once the page copy is already painted.
     if (reset && this.host.chromium?.display) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
+    if (budget <= 0) return out;
     boxes = shots;
     // A closed root's still covers what its content paints (ink), placed relative to its host's box.
     const area = b => b.ink ?? b.box;
     const x0 = Math.max(0, Math.floor(Math.min(...boxes.map(b => area(b)[0])))), y0 = Math.max(0, Math.floor(Math.min(...boxes.map(b => area(b)[1]))));
     const x1 = Math.min(viewport.width, Math.ceil(Math.max(...boxes.map(b => area(b)[0] + area(b)[2])))), y1 = Math.min(viewport.height, Math.ceil(Math.max(...boxes.map(b => area(b)[1] + area(b)[3]))));
-    if (x1 <= x0 || y1 <= y0) return [];
+    if (x1 <= x0 || y1 <= y0) return out;
     const clip = { x: x0, y: y0, width: x1 - x0, height: y1 - y0, scale: 1 };
     const masks = await captureRegionMasks(world.connection, world.sessionId);
     const captured = await this.host.screenshot(tab, clip);
@@ -1724,6 +1725,7 @@ export class Mirror2 {
     }
     const frame = maskPixels(decoded, protectedRegions.map(r => [r.x - clip.x * scale, r.y - clip.y * scale, r.width, r.height]));
     for (const b of boxes) {
+      if (budget <= 0) break;
       const { id, box } = b, [ax, ay, aw, ah] = area(b);
       const left = Math.max(ax, x0), top = Math.max(ay, y0), right = Math.min(ax + aw, x1), bottom = Math.min(ay + ah, y1);
       const x = Math.floor((left - x0) * scale), y = Math.floor((top - y0) * scale);

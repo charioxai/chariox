@@ -5075,3 +5075,57 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     clearInterval(service.expiry);
   }
 });
+
+test('tiles() preserves already-captured elementPixels stills when a shot clips empty and skips screenshot when budget is exhausted', async () => {
+  const { MirrorService } = await import('./kernel-browser-mirror.mjs');
+  let screenshotCalls = 0;
+  let elemPng = 'AAAA'.repeat(20);
+  const boxes = [
+    { id: 'n1', box: [0, 0, 100, 100], distorted: false },
+    { id: 'n2', box: [2000, 2000, 100, 100], foreign: true },
+  ];
+  const connection = {
+    async send(method, params) {
+      if (method === 'Runtime.evaluate') {
+        const expr = params.expression;
+        if (expr.includes('.opaqueBoxes()')) return { result: { value: boxes } };
+        if (expr.includes('.coveredBy(')) return { result: { value: {} } };
+        if (expr.includes('.elementPixels(')) return { result: { value: { x: 0, y: 0, width: 100, height: 100, data_base64: elemPng, opaque: true } } };
+      }
+      return { result: { value: null } };
+    },
+  };
+  const host = {
+    protection: {},
+    pageSize: () => ({ width: 800, height: 600 }),
+    scales: new Map([['t1', 1]]),
+    screenshot: async () => { screenshotCalls++; return { data_base64: '' }; },
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D']]), sessionsByTarget: new Map([['T', 's1']]) },
+  };
+  const service = new MirrorService(host);
+  const stream = service.v2.stream({
+    id: 'm-tiles', scope: 'owner', audience: 'owner', tab_id: 't1',
+    expires: Date.now() + 60000, policy: host.protection,
+    releaseRender: async () => {}, initialDocument: 'D', density: 1,
+  });
+  const world = { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D' } };
+  const tab = { tab_id: 't1', target_id: 'T', document_id: 'D' };
+  try {
+    // 1. Off-screen shot n2 clips to empty (x1 <= x0): already-captured n1 still must still be returned.
+    const out1 = await service.v2.tiles(world, tab, stream, true, true);
+    assert.equal(out1.length, 1, 'tiles() must return already-captured elementPixels stills when shots clip empty');
+    assert.equal(out1[0].node_id, 'n1');
+    assert.equal(screenshotCalls, 0);
+
+    // 2. When elementPixels fills STILL_PACKET_BYTES (budget <= 0), skip viewport screenshot for on-screen shots.
+    boxes[1] = { id: 'n2', box: [10, 10, 100, 100], foreign: true };
+    elemPng = 'A'.repeat(2 * 1024 * 1024);
+    stream.tilesAt = 0;
+    const out2 = await service.v2.tiles(world, tab, stream, true, true);
+    assert.equal(out2.length, 1, 'tiles() must return the captured elementPixels still');
+    assert.equal(screenshotCalls, 0, 'tiles() must not capture a viewport screenshot when still packet budget is exhausted');
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});
