@@ -22,12 +22,13 @@ import {
   type KernelPhoneClient,
   type OutlineKernel,
   type PhoneActionOutcome,
-  type PhoneContact,
   type PhoneEvent,
   type PhoneStatus,
 } from "@chariox/terminal-domain"
 import { DataProvider } from "../../data/data-context.js"
 import { SelectedMachineContext } from "../../selected-machine.js"
+import type { Contact } from "@chariox/terminal-domain/contacts"
+import { contactsReply, FakeContacts, madeUpContact } from "../contacts/fake-contacts.testing.js"
 import { PhoneWindow } from "./phone-window.js"
 import { phoneProgramStyles } from "./phone-styles.js"
 
@@ -38,13 +39,13 @@ const phoneKernel = {
   id: "phone-1" as KernelId,
   name: "Personal phone",
   machineName: "oneplus6",
-  connectivity: { state: "connected", protocol: 1038 },
+  connectivity: { state: "connected", protocol: 1052 },
   projects: [],
 } as unknown as OutlineKernel
 
-const sampleContacts: readonly PhoneContact[] = [
-  { id: "c1", name: "Anna Becker", phones: [{ number: "+49 170 555 0101", label: "mobile" }] },
-  { id: "c2", name: "Dr. Weber", phones: [{ number: "030 555 0199", label: "work" }] },
+const sampleContacts: readonly Contact[] = [
+  madeUpContact("c1", "Anna Becker", { phones: [{ number: "+49 170 555 0101", label: "mobile" }] }),
+  madeUpContact("c2", "Dr. Weber", { phones: [{ number: "030 555 0199", label: "work" }] }),
 ]
 
 const sampleHistory: readonly CallSnapshot[] = [
@@ -89,7 +90,7 @@ class FakePhoneClient implements KernelPhoneClient {
   readCallError: Error | null = null
   handToAgentError: Error | null = null
   historyCalls: CallSnapshot[] = [...sampleHistory]
-  contactList: PhoneContact[] = [...sampleContacts]
+  contactList: readonly Contact[] = sampleContacts
   initialPlaceState: CallSnapshot["state"] = "active"
   readonly log: string[] = []
   private readonly listeners = new Set<(event: PhoneEvent) => void>()
@@ -116,10 +117,6 @@ class FakePhoneClient implements KernelPhoneClient {
   async history(): Promise<readonly CallSnapshot[]> {
     this.log.push("history")
     return this.historyCalls
-  }
-  async contacts(): Promise<readonly PhoneContact[]> {
-    this.log.push("contacts")
-    return this.contactList
   }
   async place(number: string, handler: CallHandlerChoice = { kind: "person" }): Promise<PhoneActionOutcome> {
     this.log.push(`place:${number}`)
@@ -209,12 +206,13 @@ async function mountPhone(t: test.TestContext, client: FakePhoneClient, nowMs = 
   const host = document.createElement("div")
   document.body.appendChild(host)
   const root = createRoot(host)
+  const contactsClient = new FakeContacts([...client.contactList])
   t.after(async () => {
     await act(async () => { root.unmount() })
     host.remove()
   })
   await act(async () => {
-    const phone = <PhoneWindow client={client} initial={phoneKernel.id} kernels={[phoneKernel]} now={() => nowMs} />
+    const phone = <PhoneWindow client={client} contactsClient={contactsClient} initial={phoneKernel.id} kernels={[phoneKernel]} now={() => nowMs} />
     const view = handset
       ? <SelectedMachineContext.Provider value={{ kernel: phoneKernel, handset: phoneKernel.id, select: () => {} }}>{phone}</SelectedMachineContext.Provider>
       : phone
@@ -499,9 +497,7 @@ test("row 1038 PhoneWindow opens watchRoomList through view link and populates D
   const openViewLink = (kernelId: KernelId): KernelLink => ({
     kernelId,
     send: async request => {
-      if ("Device" in request) {
-        return { Device: { result: { op: "contacts", contacts: { kind: "list", contacts: sampleContacts, total: sampleContacts.length } } } } as never
-      }
+      if ("PersonContacts" in request) return contactsReply(sampleContacts) as never
       const cmd = (request as { Call: { command: { op: string } } }).Call.command
       if (cmd.op === "status") {
         return { Call: { result: { event: "status", status: { voice_capable: true, modem_name: "OnePlus 6", open_calls: [], missed_count: 1 } } } } as never
@@ -609,7 +605,7 @@ test("row 1038 answered from the card: the window follows the calls feed, waits 
   const openViewLink = (kernelId: KernelId): KernelLink => ({
     kernelId,
     send: async request => {
-      if ("Device" in request) return { Device: { result: { op: "contacts", contacts: { kind: "list", contacts: [], total: 0 } } } } as never
+      if ("PersonContacts" in request) return contactsReply([]) as never
       const cmd = (request as { Call: { command: { op: string } } }).Call.command
       sent.push(cmd.op)
       if (cmd.op === "status") return { Call: { result: { event: "status", status: { voice_capable: true, open_calls: kernelCalls, missed_count: 0 } } } } as never
@@ -937,7 +933,7 @@ test("Demo P1 (A): PhoneWindow warns 'Microphone is muted' with one-tap Unmute o
   const navigator = {
     openViewLink: (kernelId: KernelId): KernelLink => ({
       kernelId,
-      send: async () => ({ Device: { result: { op: "contacts", contacts: { kind: "list", contacts: [], total: 0 } } } }) as never,
+      send: async () => contactsReply([]) as never,
       onEvent: () => () => {},
       onStatus: () => () => {},
       status: () => ({ state: "ready", protocol: 1041 }),

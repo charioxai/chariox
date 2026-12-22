@@ -1,41 +1,34 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// Shared data-layer hook for the kernel Contacts service (rows 1014, 1145): opens a view link on
-// the selected kernel, watches the `device_area` (`area: "contacts"`) mark feed (zero polling),
-// keeps contacts strictly in memory inside `contactsListResource` so Contacts, Phone, and Messages
-// share one live store, and runs all CRUD / vCard import / undo / export operations outside views.
+// Shared data-layer hook for the person's contacts (rows 1014, 1145, 1482): opens a view link on the selected kernel, watches the
+// `person_contacts` kernel resource (zero polling), keeps the contacts strictly in memory inside `contactsListResource` so Contacts,
+// Phone and Messages share one list, and runs every change, import and export outside views.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
+  contactsNeedUpdate,
   createKernelContactsClient,
-  type ContactDetail,
+  type Contact,
+  type ContactBookState,
   type ContactDraft,
   type ContactExportResult,
   type ContactImportPreview,
   type ContactImportResult,
   type ContactImportSource,
   type ContactImportUndoResult,
-  type ContactSummary,
+  type ContactPair,
   type KernelContactsClient,
 } from "@chariox/terminal-domain/contacts"
-import { contactsListResource, contactsMarkResource, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { contactsFeedResource, contactsListResource, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { reportBackgroundReadError } from "../ui-error.js"
 import { useOptionalDataStore } from "./data-context.js"
+import { contactPhotos, type ContactPhotos } from "./use-contact-photo.js"
 import { useOptionalResource } from "./use-resource.js"
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
-// Up to 20,000 contacts, read one page at a time.
-const contactsListPages = 100
 
 /** What the Contacts list says when the machine cannot list contacts. */
 function listUnavailableText(error: unknown): string {
   const code = error instanceof Error ? (error as { readonly code?: unknown }).code : undefined
-  // No address book, or no desktop session bus to reach one: either way this machine keeps no contacts.
-  if (code === "contacts_absent" || code === "device_bus_unavailable") return "This machine has no address book."
   if (typeof code === "string" && code.endsWith("_invalid")) return "Could not load contacts."
-  return errorMessage(error)
+  return error instanceof Error ? error.message : String(error)
 }
 
 export function useContactsClient(
@@ -70,19 +63,27 @@ export function useContactsClient(
 export interface ContactsDataState {
   readonly client: KernelContactsClient | null
   readonly kernelId: KernelId | null
-  readonly contacts: readonly ContactSummary[]
-  readonly total: number
+  readonly contacts: readonly Contact[]
+  /** Counts the reads of the list, so what is read beside it is read again too. */
+  readonly reads: number
   readonly loading: boolean
   readonly unavailable: string | null
+  /** How it stands with this machine's own address book; null until the machine said so. */
+  readonly book: ContactBookState | null
+  readonly photos: ContactPhotos | null
   readonly refresh: () => Promise<void>
-  readonly getDetail: (id: string) => Promise<ContactDetail>
-  readonly createContact: (draft: ContactDraft) => Promise<ContactDetail>
-  readonly updateContact: (id: string, draft: ContactDraft) => Promise<ContactDetail>
+  readonly createContact: (draft: ContactDraft) => Promise<Contact>
+  /** Changes what differs between the contact as the person saw it and `now`. */
+  readonly updateContact: (was: Contact, now: ContactDraft) => Promise<Contact>
   readonly deleteContact: (id: string) => Promise<void>
+  readonly answerPair: (pair: ContactPair, same: boolean) => Promise<void>
   readonly previewImport: (source: ContactImportSource) => Promise<ContactImportPreview>
   readonly importVcard: (source: ContactImportSource) => Promise<ContactImportResult>
   readonly undoImport: (batchId: string) => Promise<ContactImportUndoResult>
   readonly exportVcard: (ids?: readonly string[]) => Promise<ContactExportResult>
+  readonly takeBookOver: () => Promise<void>
+  readonly putBookBack: () => Promise<void>
+  readonly answerBookGone: (deleted: boolean) => Promise<void>
 }
 
 export function useContactsData(
@@ -91,141 +92,174 @@ export function useContactsData(
   kernels: readonly OutlineKernel[],
   injected?: KernelContactsClient,
 ): ContactsDataState {
-  const client = useContactsClient(navigator, initial, kernels, injected)
+  const connected = useContactsClient(navigator, initial, kernels, injected)
   const store = useOptionalDataStore()
-  const kernelId = client?.kernelId ?? initial
+  const kernelId = connected?.kernelId ?? initial
+  const outdated = kernels.some(kernel => kernel.id === kernelId && contactsNeedUpdate(kernel))
+  const client = outdated ? null : connected
   const remembered = useOptionalResource(contactsListResource, kernelId, undefined)
 
-  const [localContacts, setLocalContacts] = useState<readonly ContactSummary[]>([])
-  const [total, setTotal] = useState(0)
+  const [localContacts, setLocalContacts] = useState<readonly Contact[]>([])
+  const [reads, setReads] = useState(0)
   const [loading, setLoading] = useState(false)
-  const [unavailable, setUnavailable] = useState<string | null>(null)
+  const [failure, setFailure] = useState<string | null>(null)
+  const [book, setBook] = useState<ContactBookState | null>(null)
   const contacts = remembered.state === "data" ? remembered.data : localContacts
-  const contactsRef = useRef<readonly ContactSummary[]>(contacts)
+  const contactsRef = useRef<readonly Contact[]>(contacts)
   contactsRef.current = contacts
 
-  const publish = useCallback((next: readonly ContactSummary[], nextTotal?: number) => {
+  const photos = useMemo(() => client && contactPhotos(sha256 => client.photo(sha256)), [client])
+  useEffect(() => () => photos?.release(), [photos])
+
+  const publish = useCallback((next: readonly Contact[]) => {
+    contactsRef.current = next
     setLocalContacts(next)
-    setTotal(nextTotal ?? next.length)
     if (store && kernelId) store.put(contactsListResource, kernelId, undefined, next)
   }, [store, kernelId])
 
+  // One read at a time: a change told while one runs is read right after it, however many were told.
+  const reading = useRef<{ readonly client: KernelContactsClient; readonly done: Promise<void>; again: boolean } | null>(null)
   const refresh = useCallback(async () => {
     if (!client) return
-    setLoading(true)
-    try {
-      const collected: ContactSummary[] = []
-      let offset = 0
-      let totalCount = 0
-      for (let page = 0; page < contactsListPages; page++) {
-        const listed = await client.list(undefined, undefined, offset)
-        collected.push(...listed.contacts)
-        totalCount = listed.total
-        if (listed.next_offset === undefined || listed.next_offset <= offset || listed.contacts.length === 0) break
-        offset = listed.next_offset
-      }
-      publish(collected, totalCount)
-      setUnavailable(null)
-    } catch (err) {
-      // Keep last-known in-memory contacts on transient failures (UI rule 6).
-      if (contactsRef.current.length === 0) setUnavailable(listUnavailableText(err))
-      else reportBackgroundReadError("contacts.list", err)
-    } finally {
-      setLoading(false)
+    if (reading.current?.client === client) {
+      reading.current.again = true
+      return reading.current.done
     }
+    const read = async () => {
+      setLoading(true)
+      try {
+        do {
+          if (reading.current?.client === client) reading.current.again = false
+          // By id, so a contact that moved to the next page meanwhile is there once.
+          const collected = new Map<string, Contact>()
+          let offset: number | undefined = 0
+          while (offset !== undefined) {
+            const page: Awaited<ReturnType<KernelContactsClient["list"]>> = await client.list(offset)
+            for (const contact of page.contacts) collected.set(contact.id, contact)
+            offset = page.next_offset !== undefined && page.next_offset > offset ? page.next_offset : undefined
+          }
+          if (reading.current?.client !== client) return
+          publish([...collected.values()])
+          setReads(count => count + 1)
+          setFailure(null)
+        } while (reading.current?.client === client && reading.current.again)
+      } catch (err) {
+        if (reading.current?.client !== client) return
+        // Keep last-known in-memory contacts on transient failures (UI rule 6).
+        if (contactsRef.current.length === 0) setFailure(listUnavailableText(err))
+        else reportBackgroundReadError("contacts.list", err)
+      } finally {
+        if (reading.current?.client === client) {
+          reading.current = null
+          setLoading(false)
+        }
+      }
+    }
+    let finished = () => {}
+    const done = new Promise<void>(resolve => { finished = resolve })
+    reading.current = { client, done, again: false }
+    void read().finally(finished)
+    return done
   }, [client, publish])
 
   useEffect(() => {
-    if (!client) return
     void refresh()
-  }, [client, refresh])
+    return () => {
+      reading.current = null
+      setLoading(false)
+    }
+  }, [refresh])
 
-  // Watch the kernel's `device_area` (`area: "contacts"`) mark feed so external changes
-  // (agents, GNOME Contacts, Phone/Messages edits) refresh the shared list with zero polling.
+  // Every change, whoever made it (an agent, another machine, the phone's own apps), moves the kernel's `person_contacts` resource.
   useEffect(() => {
+    setBook(null)
     if (!client || typeof navigator?.watchKernelResource !== "function") return
-    let lastMark: string | null = null
-    return navigator.watchKernelResource(client.kernelId, contactsMarkResource, undefined, { area: "contacts" }, next => {
-      if (store) store.put(contactsMarkResource, client.kernelId, undefined, next)
-      if (lastMark !== null && next.mark !== lastMark) {
-        void refresh()
-      }
-      lastMark = next.mark
+    let seen: number | null = null
+    return navigator.watchKernelResource(client.kernelId, contactsFeedResource, undefined, {}, next => {
+      if (store) store.put(contactsFeedResource, client.kernelId, undefined, next)
+      setBook(next.book)
+      if (seen !== null && next.sequence !== seen) void refresh()
+      seen = next.sequence
     })
   }, [client, navigator, store, refresh])
 
-  const getDetail = useCallback(async (id: string): Promise<ContactDetail> => {
-    if (!client) throw new Error("Connect a machine to read contact details.")
-    return client.get(id)
-  }, [client])
-
-  const createContact = useCallback(async (draft: ContactDraft): Promise<ContactDetail> => {
-    if (!client) throw new Error("Connect a machine to save contacts.")
-    const created = await client.create(draft)
-    const base = contactsRef.current.map(item => (created.is_me && item.is_me ? { ...item, is_me: false } : item))
-    publish([...base.filter(item => item.id !== created.id), created])
-    setUnavailable(null)
-    return created
-  }, [client, publish])
-
-  const updateContact = useCallback(async (id: string, draft: ContactDraft): Promise<ContactDetail> => {
-    if (!client) throw new Error("Connect a machine to update contacts.")
-    const updated = await client.update(id, draft)
-    const next = contactsRef.current.map(item => {
-      if (item.id === updated.id) return updated
-      return updated.is_me && item.is_me ? { ...item, is_me: false } : item
-    })
-    const exists = next.some(item => item.id === updated.id)
-    publish(exists ? next : [...next, updated])
-    setUnavailable(null)
-    return updated
-  }, [client, publish])
-
-  const deleteContact = useCallback(async (id: string): Promise<void> => {
-    if (!client) throw new Error("Connect a machine to delete contacts.")
-    const deletedId = await client.delete(id)
-    publish(contactsRef.current.filter(item => item.id !== deletedId))
-  }, [client, publish])
-
-  const previewImport = useCallback(async (source: ContactImportSource): Promise<ContactImportPreview> => {
-    if (!client) throw new Error("Connect a machine to import contacts.")
-    return client.previewImport(source)
-  }, [client])
-
-  const importVcard = useCallback(async (source: ContactImportSource): Promise<ContactImportResult> => {
-    if (!client) throw new Error("Connect a machine to import contacts.")
-    const result = await client.importVcard(source)
-    await refresh()
-    return result
-  }, [client, refresh])
-
-  const undoImport = useCallback(async (batchId: string): Promise<ContactImportUndoResult> => {
-    if (!client) throw new Error("Connect a machine to undo the import.")
-    const result = await client.undoImport(batchId)
-    await refresh()
-    return result
-  }, [client, refresh])
-
-  const exportVcard = useCallback(async (ids?: readonly string[]): Promise<ContactExportResult> => {
-    if (!client) throw new Error("Connect a machine to export contacts.")
-    return client.exportVcard(ids)
-  }, [client])
+  const actions = useMemo(() => {
+    const machine = (purpose: string): KernelContactsClient => {
+      if (!client) throw new Error(`Connect a machine to ${purpose}.`)
+      return client
+    }
+    const show = (contact: Contact) => {
+      const others = contactsRef.current
+        .filter(item => item.id !== contact.id)
+        .map(item => contact.is_me && item.is_me ? { ...item, is_me: false } : item)
+      publish([...others, contact])
+      setFailure(null)
+      return contact
+    }
+    return {
+      createContact: async (draft: ContactDraft) => show(await machine("save contacts").create(draft)),
+      updateContact: async (was: Contact, now: ContactDraft) => show(await machine("update contacts").update(was, now)),
+      deleteContact: async (id: string) => {
+        await machine("delete contacts").delete(id)
+        publish(contactsRef.current.filter(item => item.id !== id))
+      },
+      answerPair: async (pair: ContactPair, same: boolean) => {
+        await machine("save your answer").answerPair(pair, same)
+        await refresh()
+      },
+      previewImport: async (source: ContactImportSource) => machine("import contacts").previewImport(source),
+      importVcard: async (source: ContactImportSource) => {
+        const result = await machine("import contacts").importVcard(source)
+        await refresh()
+        return result
+      },
+      undoImport: async (batchId: string) => {
+        const result = await machine("undo the import").undoImport(batchId)
+        await refresh()
+        return result
+      },
+      exportVcard: async (ids?: readonly string[]) => machine("export contacts").exportVcard(ids),
+      takeBookOver: async () => {
+        setBook(await machine("take in its address book").takeBookOver())
+        await refresh()
+      },
+      putBookBack: async () => setBook(await machine("put its address book back").putBookBack()),
+      answerBookGone: async (deleted: boolean) => {
+        setBook(await machine("save your answer").answerBookGone(deleted))
+        await refresh()
+      },
+    }
+  }, [client, publish, refresh])
 
   return {
     client,
     kernelId: kernelId ?? null,
     contacts,
-    total: Math.max(total, contacts.length),
+    reads,
     loading,
-    unavailable,
+    unavailable: outdated ? "Update Chariox on this machine to see your contacts here." : failure,
+    book,
+    photos,
     refresh,
-    getDetail,
-    createContact,
-    updateContact,
-    deleteContact,
-    previewImport,
-    importVcard,
-    undoImport,
-    exportVcard,
+    ...actions,
   }
+}
+
+/** The contacts that may be one person each, read again with every read of the list. */
+export function useContactPairs({ client, contacts, reads }: Pick<ContactsDataState, "client" | "contacts" | "reads">): readonly ContactPair[] {
+  const [found, setFound] = useState<{ readonly client: KernelContactsClient; readonly pairs: readonly ContactPair[] } | null>(null)
+  const several = contacts.length > 1
+  useEffect(() => {
+    if (!client || !several) {
+      setFound(null)
+      return
+    }
+    let live = true
+    client.pairs().then(
+      pairs => { if (live) setFound({ client, pairs }) },
+      err => { if (live) reportBackgroundReadError("contacts.pairs", err) },
+    )
+    return () => { live = false }
+  }, [client, several, reads])
+  return found && found.client === client ? found.pairs : []
 }

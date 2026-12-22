@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// The Phone window's side of phone calls and contacts (loaded with the windows that show calls): the window's typed requests and strict
+// The Phone window's side of phone calls (loaded with the windows that show calls): the window's typed requests and strict
 // reply reading, the pure helpers for dialing, the in-call audio controls (mute, speaker, DTMF keypad), the call log with its missed-call
-// count, and memory-only contacts lookup via the kernel's Device Contacts service. What the shell reads from its first frame (the call
+// count, and whose number a call has. The contacts themselves are in `contacts/`. What the shell reads from its first frame (the call
 // types and the `calls` feed's status) is in `kernel-phone.ts`.
 import { given, isRecord, listOf, oneOf, optional, whole, words, type Read } from "../data/sanitize.js"
 import { plainFailureText } from "../failure/plain-kernel-failure.js"
@@ -11,14 +11,9 @@ import { announcesMissedEvents, type KernelEventRecord, type KernelId, type Kern
 import {
   callAgentConfigOf, callHandToAgentRequest, callHangupRequest, callRequest, callSetAudioRouteRequest, callSnapshotOf, callTakeOverRequest, callTranscriptLineOf, PhoneServiceError, phoneStatusOf,
   readCallEnvelope, readPhoneActionResponse,
-  type CallHandlerChoice, type CallPolicy, type CallSnapshot, type PhoneActionOutcome, type PhoneContact, type PhoneContactNumber, type PhoneEvent,
+  type CallHandlerChoice, type CallPolicy, type CallSnapshot, type PhoneActionOutcome, type PhoneContact, type PhoneEvent,
   type PhoneStatus, type RemoteCallAudioAttached, type RemoteCallAudioFeedEvent,
 } from "./kernel-phone.js"
-
-const phoneLabel = oneOf<NonNullable<PhoneContactNumber["label"]>>("mobile", "home", "work", "other")
-
-/** Minimum protocol version where `Device` (Contacts, row 1014) is supported. */
-export const contactsMinimumProtocolVersion = 1040
 
 export const remoteCallAudioMinimumProtocolVersion = 1040
 
@@ -63,22 +58,6 @@ export const remoteCallAudioFeedEventOf: Read<RemoteCallAudioFeedEvent> = value 
     return { kind: "ended", reason: value.reason }
   }
   return undefined
-}
-
-const contactPhoneOf: Read<PhoneContactNumber> = value =>
-  isRecord(value) && words(value.number) && optional(value.label, phoneLabel)
-    ? { number: value.number, ...given("label", value.label) }
-    : undefined
-
-export const phoneContactOf: Read<PhoneContact> = value => {
-  if (!isRecord(value) || !words(value.id) || !words(value.name)) return undefined
-  const phones = listOf(value.phones, contactPhoneOf)
-  return phones ? { id: value.id, name: value.name, phones } : undefined
-}
-
-export const phoneContactListOf: Read<readonly PhoneContact[]> = value => {
-  if (!isRecord(value)) return undefined
-  return listOf(value.contacts, phoneContactOf)
 }
 
 /** Normalize user dial input: keep digits, `*`, `#`, and a single leading `+`. */
@@ -138,7 +117,7 @@ export function digitsOnly(number: string): string {
 }
 
 /** Match a phone number against an in-memory contacts list (exact normalized or suffix match for national numbers). */
-export function matchContactForNumber(number: string, contacts: readonly PhoneContact[]): PhoneContact | null {
+export function matchContactForNumber<C extends PhoneContact>(number: string, contacts: readonly C[]): C | null {
   const target = normalizeDialNumber(number)
   const targetDigits = digitsOnly(target)
   if (!targetDigits) return null
@@ -180,10 +159,6 @@ export function isVoiceCapableKernel(status: PhoneStatus | null): boolean {
   return status !== null && status.voice_capable
 }
 
-export function kernelSupportsContacts(kernel: OutlineKernel): boolean {
-  return kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= contactsMinimumProtocolVersion
-}
-
 export function kernelSupportsRemoteCallAudio(kernel: Partial<Pick<OutlineKernel, "connectivity">> | null | undefined): boolean {
   return kernel?.connectivity?.state === "connected" && (kernel.connectivity.protocol ?? 0) >= remoteCallAudioMinimumProtocolVersion
 }
@@ -192,7 +167,7 @@ export function kernelSupportsHandToAgent(kernel: Partial<Pick<OutlineKernel, "c
   return kernel?.connectivity?.state === "connected" && (kernel.connectivity.protocol ?? 0) >= handToAgentMinimumProtocolVersion
 }
 
-// The Phone window's typed `Call` requests (ROW_1029_DESIGN.md) and `Device.Contacts` requests (o#2105).
+// The Phone window's typed `Call` requests (ROW_1029_DESIGN.md).
 export const callStatusRequest = (): KernelRequest => callRequest({ op: "status" })
 // The phone chooses its own agent. Construct the wire value explicitly so a richer
 // caller object cannot forward any other fields to a strict CallHandlerChoice.
@@ -230,13 +205,6 @@ export const callHistoryRequest = (limit = 50, beforeMs?: number): KernelRequest
   callRequest({ op: "history", limit, ...(beforeMs === undefined ? {} : { before_ms: beforeMs }) })
 export const callMarkMissedSeenRequest = (): KernelRequest =>
   callRequest({ op: "mark_missed_seen" })
-
-export const contactsListRequest = (limit = 200): KernelRequest => ({
-  Device: { command: { op: "contacts", action: "list", limit } },
-})
-export const contactsSearchRequest = (query: string, limit = 50): KernelRequest => ({
-  Device: { command: { op: "contacts", action: "list", query, limit } },
-})
 
 interface CallRefusal {
   readonly code: string
@@ -306,19 +274,6 @@ export function readCallAudioAcceptedResponse(response: unknown): boolean {
   throw new PhoneServiceError("The machine did not accept the call audio frame.")
 }
 
-export function readContactsResponse(response: unknown): readonly PhoneContact[] {
-  if (!isRecord(response) || !isRecord(response.Device) || !isRecord(response.Device.result)) {
-    throw new PhoneServiceError("The machine returned an unexpected reply to a contacts request.")
-  }
-  const result = response.Device.result
-  if (result.op !== "contacts" || !isRecord(result.contacts) || result.contacts.kind !== "list") {
-    throw new PhoneServiceError("The machine did not return contacts.")
-  }
-  const list = phoneContactListOf(result.contacts)
-  if (!list) throw new PhoneServiceError("The machine returned a contacts list this client could not read.")
-  return list
-}
-
 /**
  * Parse a kernel stream event relevant to the Phone window (`call_transcript`, or missed-event resync). Call changes are not
  * events: the kernel announces them on the `calls` resource feed (`phoneStatusResource`).
@@ -334,12 +289,11 @@ export function readPhoneEvent(event: KernelEventRecord): PhoneEvent | null {
   return null
 }
 
-/** High-level kernel client for the Phone program. Keeps zero persistent local copies of contacts or call logs. */
+/** High-level kernel client for the Phone program. Keeps no persistent local copy of the call log. */
 export interface KernelPhoneClient {
   readonly kernelId: KernelId
   status(): Promise<PhoneStatus>
   history(limit?: number, beforeMs?: number): Promise<readonly CallSnapshot[]>
-  contacts(query?: string): Promise<readonly PhoneContact[]>
   place(number: string, handler?: CallHandlerChoice): Promise<PhoneActionOutcome>
   answer(callId: string, handler?: CallHandlerChoice): Promise<PhoneActionOutcome>
   decline(callId: string): Promise<PhoneActionOutcome>
@@ -480,7 +434,6 @@ export function createKernelPhoneClient(
     kernelId,
     status: () => run(callStatusRequest(), readPhoneStatusResponse),
     history: (limit, beforeMs) => run(callHistoryRequest(limit, beforeMs), readPhoneHistoryResponse),
-    contacts: query => run(query && query.trim() ? contactsSearchRequest(query.trim()) : contactsListRequest(), readContactsResponse),
     place: (number, handler) => run(callPlaceRequest(number, handler), readPhoneActionResponse),
     answer: (callId, handler) => run(callAnswerRequest(callId, handler), readPhoneActionResponse, true),
     decline: callId => run(callDeclineRequest(callId), readPhoneActionResponse, true),

@@ -30,7 +30,7 @@ const panelTitles: Readonly<Record<DeviceSettingsSection, string>> = {
   about: "About",
 }
 
-const sectionHardwareArea: Readonly<Partial<Record<DeviceSettingsSection, Exclude<DeviceArea, "contacts">>>> = {
+const sectionHardwareArea: Readonly<Partial<Record<DeviceSettingsSection, DeviceArea>>> = {
   wifi: "network",
   mobile: "modem",
   bluetooth: "bluetooth",

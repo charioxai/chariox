@@ -74,7 +74,6 @@ function configureMachineServices(
             result: {
               op: "areas",
               areas: [
-                { area: "contacts", availability: { state: "absent", reason: "no address book" } },
                 opts.cameraAvailable
                   ? { area: "camera", availability: { state: "available", service: "pipewire" } }
                   : { area: "camera", availability: { state: "absent", reason: "no camera" } },

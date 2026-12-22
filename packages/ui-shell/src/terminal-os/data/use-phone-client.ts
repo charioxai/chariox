@@ -1,9 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Data-layer hooks for the built-in Phone window (row 1038): opens a view link on the selected
-// kernel, establishes the owner's kernel event subscription (`watchRoomList`), reads and updates
-// memory-only `phoneStatusResource` and `phoneHistoryResource` through the client DataStore, and
-// loads memory-only Contacts outside the view component (Cloud AGENTS.md UI rule 6).
+// kernel, establishes the owner's kernel event subscription (`watchRoomList`), and reads and updates
+// memory-only `phoneStatusResource` and `phoneHistoryResource` through the client DataStore.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   phoneHistoryResource,
@@ -18,7 +17,6 @@ import {
   type Navigator,
   type OutlineKernel,
   type PhoneActionOutcome,
-  type PhoneContact,
   type PhoneStatus,
   type Store,
 } from "@chariox/terminal-domain"
@@ -118,9 +116,6 @@ export interface PhoneDataState {
   readonly activeCall: CallSnapshot | null
   readonly transcript: readonly CallTranscriptLine[]
   readonly history: readonly CallSnapshot[]
-  readonly contacts: readonly PhoneContact[]
-  readonly contactsLoading: boolean
-  readonly contactsUnavailable: string | null
   readonly readError: string | null
   readonly applyOutcome: (outcome: PhoneActionOutcome) => string | null
   /** Reads the phone's status again from the kernel (after a call moved on); resolves once it is shown. */
@@ -153,9 +148,6 @@ export function usePhoneData(
   const [localActiveCall, setActiveCall] = useState<CallSnapshot | null>(null)
   const [syncCount, setSyncCount] = useState(0)
   const [localHistory, setLocalHistory] = useState<readonly CallSnapshot[]>([])
-  const [contacts, setContacts] = useState<readonly PhoneContact[]>([])
-  const [contactsLoading, setContactsLoading] = useState(false)
-  const [contactsUnavailable, setContactsUnavailable] = useState<string | null>(null)
   const [readError, setReadError] = useState<string | null>(null)
 
   const status = statusView.state === "data" ? statusView.data : localStatus
@@ -230,30 +222,6 @@ export function usePhoneData(
     void client.history().then(publishHistory, err => reportBackgroundReadError("phone.history", err))
   }, [client, activeCallId, publishHistory])
 
-  useEffect(() => {
-    if (!client || !status?.voice_capable) return
-    let cancelled = false
-    setContactsLoading(true)
-    setContactsUnavailable(null)
-    void client.contacts().then(
-      list => {
-        if (!cancelled) {
-          setContacts(list)
-          setContactsLoading(false)
-        }
-      },
-      err => {
-        if (!cancelled) {
-          setContactsUnavailable(errorMessage(err))
-          setContactsLoading(false)
-        }
-      },
-    )
-    return () => {
-      cancelled = true
-    }
-  }, [client, status?.voice_capable])
-
   const clearReadError = useCallback(() => setReadError(null), [])
 
   const applyOutcome = useCallback((outcome: PhoneActionOutcome): string | null => {
@@ -289,9 +257,6 @@ export function usePhoneData(
     activeCall,
     transcript,
     history,
-    contacts,
-    contactsLoading,
-    contactsUnavailable,
     readError,
     applyOutcome,
     resync: refresh,

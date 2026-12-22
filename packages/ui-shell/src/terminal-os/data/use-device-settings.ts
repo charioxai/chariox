@@ -54,7 +54,7 @@ export type DeviceSettingsHost = {
   readonly appliesOn: (kernelId: KernelId) => boolean
   /** Sends one machine-scoped change to another machine; one without `area` available is skipped without a word. */
   readonly applyToMachine: (
-    area: Exclude<DeviceArea, "contacts" | "network">,
+    area: Exclude<DeviceArea, "network">,
     kernelId: KernelId,
     apply: (device: KernelDevice) => Promise<unknown>,
   ) => Promise<void>
@@ -67,7 +67,7 @@ export function areaStatusOf(areas: readonly DeviceAreaStatus[] | null, area: De
 function useWatchedDeviceArea<T>(
   navigator: Navigator,
   resource: Resource<T, undefined>,
-  area: Exclude<DeviceArea, "contacts" | "network">,
+  area: Exclude<DeviceArea, "network">,
   kernelId: KernelId | null,
   enabled: boolean,
 ): { readonly view: ResourceView<T>; readonly data: T | null; readonly set: (value: T) => void } {
@@ -176,7 +176,7 @@ export function useDeviceSettingsHost(
   }, [allKernels])
 
   const applyToMachine = useCallback(async (
-    area: Exclude<DeviceArea, "contacts" | "network">,
+    area: Exclude<DeviceArea, "network">,
     targetId: KernelId,
     apply: (device: KernelDevice) => Promise<unknown>,
   ) => {

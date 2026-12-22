@@ -3,7 +3,7 @@
 // Device services (local protocol 1040, kernel resource feed o#2110): the system controls of the machine a kernel runs on —
 // a phone's Wi-Fi, Mobile/SIM, Bluetooth, Sound, Display and Power. The kernel is the authority: panels watch the `device_areas`
 // and `device_area` feeds (zero polling), and every action answers with the authoritative state after it.
-// Only the kernel resolves Wi-Fi credentials. Contacts stays an App, never a Settings resource.
+// Only the kernel resolves Wi-Fi credentials.
 // Only windows load this module: the areas list and the camera, which a page reads from its first paint, are in device-feeds.ts, and the
 // other areas' readers in device-area-readers.ts.
 import type {
@@ -22,13 +22,13 @@ export const deviceMinimumProtocolVersion = 1040
 export const kernelSupportsDevice = (kernel: OutlineKernel): boolean =>
   kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= deviceMinimumProtocolVersion
 
-/** System-settings areas surfaced in Phone Settings (Contacts is intentionally excluded: it stays an App). */
+/** System-settings areas surfaced in Phone Settings. */
 export const settingsDeviceAreas = ["network", "modem", "bluetooth", "sound", "display", "power", "location"] as const
 export type SettingsDeviceArea = (typeof settingsDeviceAreas)[number]
 
-/** True when at least one system-settings area (excluding Contacts) is available on this kernel. */
+/** True when at least one system-settings area is available on this kernel. */
 export const hasAvailablePhoneSettings = (areas: readonly DeviceAreaStatus[] | null | undefined): boolean =>
-  !!areas?.some(entry => entry.area !== "contacts" && entry.availability.state === "available")
+  !!areas?.some(entry => entry.availability.state === "available")
 
 export interface KernelDevice {
   readonly airplane: {

@@ -40,8 +40,6 @@ import {
   callSetAudioRouteRequest,
   callSetPolicyRequest,
   callStatusRequest,
-  contactsListRequest,
-  contactsSearchRequest,
   createKernelPhoneClient,
   formatCallDuration,
   formatDialNumber,
@@ -51,7 +49,6 @@ import {
   matchContactForNumber,
   missedCallsCount,
   normalizeDialNumber,
-  readContactsResponse,
   readPhoneEvent,
   readPhoneHistoryResponse,
   readPhoneStatusResponse,
@@ -154,7 +151,7 @@ test("missedCallsCount counts only unseen missed calls", () => {
   assert.equal(missedCallsCount(history, 5_000), 0)
 })
 
-test("strict kernel phone and contacts readers accept valid replies and reject malformed ones", () => {
+test("strict kernel phone readers accept valid replies and reject malformed ones", () => {
   const status = readPhoneStatusResponse({
     Call: {
       result: {
@@ -224,63 +221,15 @@ test("strict kernel phone and contacts readers accept valid replies and reject m
   })
   assert.equal(history.length, 1)
   assert.equal(history[0]?.missed, true)
-
-  // Exact wire shape from o#2105 `protocol_shapes/device-1040.json` (`contacts_list`).
-  const contacts = readContactsResponse({
-    Device: {
-      result: {
-        op: "contacts",
-        contacts: {
-          kind: "list",
-          contacts: [
-            {
-              id: "pas-id-675F1A2B00000001",
-              name: "Ana García",
-              phones: [
-                { number: "+34 612 345 678", label: "mobile" },
-                { number: "956 000 444" },
-              ],
-              emails: [{ address: "ana@example.org", label: "home" }],
-            },
-            {
-              id: "pas-id-675F1A2B00000002",
-              name: "",
-              phones: [{ number: "+34 600 000 004" }],
-              emails: [],
-            },
-          ],
-          total: 37,
-        },
-      },
-    },
-  })
-  assert.equal(contacts.length, 2)
-  assert.equal(contacts[0]?.name, "Ana García")
-  assert.equal(contacts[1]?.name, "")
-  assert.throws(
-    () => readContactsResponse({ Device: { event: "contacts", contacts: { contacts: [] } } }),
-    PhoneServiceError,
-    "rejects non-o#2105 envelope without Device.result.op=contacts and contacts.kind=list",
-  )
 })
 
-test("createKernelPhoneClient sends exact Call and Device.Contacts commands and subscribes to live phone events", async () => {
+test("createKernelPhoneClient sends exact Call commands and subscribes to live phone events", async () => {
   const sent: KernelRequest[] = []
   const eventListeners = new Set<(event: KernelEventRecord) => void>()
   const statusListeners = new Set<(status: KernelLinkStatus) => void>()
   const client = createKernelPhoneClient("phone-1" as KernelId, {
     async send<TResponse>(request: KernelRequest): Promise<TResponse> {
       sent.push(request)
-      if ("Device" in request) {
-        return {
-          Device: {
-            result: {
-              op: "contacts",
-              contacts: { kind: "list", contacts: sampleContacts, total: sampleContacts.length },
-            },
-          },
-        } as TResponse
-      }
       const cmd = (request as { Call: { command: { op: string } } }).Call.command
       if (cmd.op === "status") {
         return { Call: { result: { event: "status", status: { voice_capable: true, open_calls: [], missed_count: 1 } } } } as TResponse
@@ -316,8 +265,6 @@ test("createKernelPhoneClient sends exact Call and Device.Contacts commands and 
   })
 
   await client.status()
-  await client.contacts("Anna")
-  await client.contacts()
   await client.place("+49 170 555 0101")
   await client.answer("call-9")
   await client.setAudioRoute("call-9", true, false)
@@ -325,15 +272,11 @@ test("createKernelPhoneClient sends exact Call and Device.Contacts commands and 
   await client.hangup("call-9")
 
   assert.deepEqual(sent[0], callStatusRequest())
-  assert.deepEqual(sent[1], { Device: { command: { op: "contacts", action: "list", query: "Anna", limit: 50 } } })
-  assert.deepEqual(sent[1], contactsSearchRequest("Anna"))
-  assert.deepEqual(sent[2], { Device: { command: { op: "contacts", action: "list", limit: 200 } } })
-  assert.deepEqual(sent[2], contactsListRequest())
-  assert.deepEqual(sent[3], callPlaceRequest("+491705550101"))
-  assert.deepEqual(sent[4], callAnswerRequest("call-9"))
-  assert.deepEqual(sent[5], callSetAudioRouteRequest("call-9", true, false))
-  assert.deepEqual(sent[6], callSendDtmfRequest("call-9", "5#"))
-  assert.deepEqual(sent[7], callHangupRequest("call-9"))
+  assert.deepEqual(sent[1], callPlaceRequest("+491705550101"))
+  assert.deepEqual(sent[2], callAnswerRequest("call-9"))
+  assert.deepEqual(sent[3], callSetAudioRouteRequest("call-9", true, false))
+  assert.deepEqual(sent[4], callSendDtmfRequest("call-9", "5#"))
+  assert.deepEqual(sent[5], callHangupRequest("call-9"))
 
   const received: PhoneEvent[] = []
   const stop = client.onEvent(event => received.push(event))

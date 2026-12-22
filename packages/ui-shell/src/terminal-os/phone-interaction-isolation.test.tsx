@@ -8,6 +8,7 @@ import { createRoot } from "react-dom/client"
 import type { ClientStorage } from "@chariox/terminal-domain"
 import { phoneKeyboardStyles } from "./phone-keyboard/keyboard-styles.js"
 import PhoneKeyboardHost from "./phone-keyboard/keyboard-view.js"
+import { contactsReply, FakeContacts, madeUpContact } from "./programs/contacts/fake-contacts.testing.js"
 import { codexConfigured, id, mount } from "./shell-test-support.js"
 import { useComposerSize } from "./use-composer-size.js"
 import { usePhonePrompt } from "./use-phone-prompt.js"
@@ -3748,8 +3749,8 @@ test("1394 Wave 52: phone SettingsWindow sections/back and PhoneWindow bottom do
   // PhoneWindow bottom dock attaches fast-touch-tap when the navigator-managed client becomes ready after the initial placeholder render.
   const phoneNavigator = {
     openViewLink: () => ({
-      send: async (req: { readonly Device?: unknown; readonly Call?: { readonly command?: { readonly op?: string } } }) => {
-        if ("Device" in req) return { Device: { result: { op: "contacts", contacts: { kind: "list", contacts: [], total: 0 } } } }
+      send: async (req: { readonly PersonContacts?: unknown; readonly Call?: { readonly command?: { readonly op?: string } } }) => {
+        if ("PersonContacts" in req) return contactsReply([])
         const op = req.Call?.command?.op
         if (op === "status") return { Call: { result: { event: "status", status: { voice_capable: true, open_calls: [], missed_count: 0 } } } }
         if (op === "history") return { Call: { result: { event: "history", calls: [] } } }
@@ -3922,7 +3923,6 @@ test("1394 Wave 54: phone MessagesWindow and ContactsView attach fast-touch-tap 
     status: async () => ({ sms_capable: true, unread_count: 1, rules: { incoming: "notify" } }),
     listThreads: async () => ({ threads: [thread], unread_count: 1 }),
     getThread: async () => ({ thread, messages: [] }),
-    listContacts: async () => [],
     send: async () => ({ ok: true }),
     deleteThread: async () => ({ ok: true }),
     markRead: async () => ({ ok: true }),
@@ -3969,17 +3969,15 @@ test("1394 Wave 54: phone MessagesWindow and ContactsView attach fast-touch-tap 
   assert.ok(host.querySelector("[data-messages-thread-list]"), "Messages thread list must return synchronously")
 
   // 2) ContactsView: clean tap opens detail, returning to list remounts listRootRef and re-attaches fast-touch-tap.
-  const contact = { id: "c1", name: "Alice", phones: [{ number: "+358401234567", label: "Mobile" }], emails: [], favorite: true, is_me: false }
+  const contactsClient = new FakeContacts([madeUpContact("c1", "Alice", { phones: [{ number: "+358401234567", label: "mobile" }], favorite: true })], "k1" as never)
   const contactsData = {
-    client: {
-      kernelId: "k1",
-      get: async () => ({ ...contact, notes: "", company: "", photo_data_url: null }),
-    },
+    client: contactsClient,
     kernelId: "k1",
-    contacts: [contact],
-    total: 1,
+    contacts: contactsClient.contacts,
     loading: false,
     unavailable: null,
+    book: null,
+    photos: null,
     refresh: async () => {},
   } as unknown as Parameters<typeof ContactsView>[0]["data"]
 
@@ -6746,19 +6744,10 @@ test("1394 Wave 73: ContactDetail/Editor/ImportPreview are memoized with phone f
 
   // ContactDetailView: clean tap fast-taps Favourite, scrolling cancels fast tap.
   let favClicks = 0
-  const contact = {
-    id: "c1",
-    name: "Ana",
-    organization: "Chariox",
-    phones: [{ number: "+15550100", label: "mobile" }],
-    emails: [],
-    favorite: false,
-    is_me: false,
-  } as unknown as Parameters<typeof ContactDetailView>[0]["contact"]
+  const contact = madeUpContact("c1", "Ana", { organization: "Chariox", phones: [{ number: "+15550100", label: "mobile" }] })
   await act(async () => root.render(
     <ContactDetailView
       contact={contact}
-      detailReady
       busy={false}
       backLabel="Back"
       onBack={() => {}}

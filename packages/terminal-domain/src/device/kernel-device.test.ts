@@ -51,14 +51,12 @@ test("kernelSupportsDevice gates on connected protocol >= 1040", () => {
   assert.equal(kernelSupportsDevice(fakeKernel(1041, true)), true)
 })
 
-test("all Phone Settings device resources use kernel-feed (zero polling) and exclude Contacts", () => {
+test("all Phone Settings device resources use kernel-feed (zero polling)", () => {
   assert.equal(deviceResources.length, 11)
   for (const resource of deviceResources) {
     assert.equal(resource.revision, "kernel-feed", `${resource.name} must use kernel-feed`)
     assert.ok(resource.feed === "device_areas" || resource.feed === "device_area", `${resource.name} feed`)
-    assert.notEqual(resource.name, "device.contacts", "Contacts stays an App, not a Settings resource")
   }
-  assert.equal(hasAvailablePhoneSettings([{ area: "contacts", availability: { state: "available", service: "EDS" } }]), false)
   assert.equal(hasAvailablePhoneSettings([{ area: "network", availability: { state: "absent", reason: "No NM" } }]), false)
   assert.equal(hasAvailablePhoneSettings([{ area: "network", availability: { state: "available", service: "NetworkManager" } }]), true)
 })
@@ -322,7 +320,7 @@ test("default input mute helpers read status, tolerate unavailable sound service
 })
 
 test("the device feed keeps lock alongside Location and the other system areas", () => {
-  const areas = ["network", "bluetooth", "modem", "sound", "display", "power", "contacts", "lock", "airplane", "notifications", "camera", "location"]
+  const areas = ["network", "bluetooth", "modem", "sound", "display", "power", "lock", "airplane", "notifications", "camera", "location"]
     .map(area => ({ area, availability: { state: "available", service: area } }))
   assert.deepEqual(deviceAreasResource.sanitize({ result: { op: "areas", areas } }), areas)
 })

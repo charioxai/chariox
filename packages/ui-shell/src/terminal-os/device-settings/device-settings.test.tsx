@@ -63,7 +63,6 @@ const fullAreas: readonly DeviceAreaStatus[] = [
   { area: "display", availability: { state: "available", service: "GNOME DisplayConfig" } },
   { area: "power", availability: { state: "available", service: "UPower" } },
   { area: "location", availability: { state: "available", service: "Location" } },
-  { area: "contacts", availability: { state: "available", service: "Evolution Data Server" } },
 ]
 
 const absentAreas: readonly DeviceAreaStatus[] = [
@@ -73,7 +72,6 @@ const absentAreas: readonly DeviceAreaStatus[] = [
   { area: "sound", availability: { state: "absent", reason: "No PipeWire" } },
   { area: "display", availability: { state: "absent", reason: "No display service" } },
   { area: "power", availability: { state: "absent", reason: "No battery" } },
-  { area: "contacts", availability: { state: "available", service: "Evolution Data Server" } },
 ]
 
 const sampleMobileLocked: MobileState = {

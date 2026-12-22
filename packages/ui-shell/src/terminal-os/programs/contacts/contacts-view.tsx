@@ -1,30 +1,33 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared iOS-style Contacts view (row 1145): renders identically as the Contacts tab inside the
-// Phone app and as the standalone Contacts app, backed by the kernel Contacts service (`Device.Contacts`).
+// Phone app and as the standalone Contacts app, over the person's contacts (`PersonContacts`).
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   CONTACT_INDEX_LETTERS,
   contactDisplayName,
   filterContacts,
   groupContactsForIos,
-  type ContactDetail,
+  type Contact,
   type ContactDraft,
   type ContactImportPreview,
   type ContactImportResult,
   type ContactImportSource,
-  type ContactSummary,
+  type ContactPair,
 } from "@chariox/terminal-domain/contacts"
 import { formatDialNumber } from "@chariox/terminal-domain/phone"
 import { useAction } from "../../data/use-action.js"
 import { useFastTouchTap } from "../../use-fast-touch-tap.js"
-import type { ContactsDataState } from "../../data/use-contacts-client.js"
+import { useContactPairs, type ContactsDataState } from "../../data/use-contacts-client.js"
+import { ContactPhotosContext } from "../../data/use-contact-photo.js"
 import { Icon } from "../../icon.js"
 import { saveBlob } from "../files/save-blob.js"
 import { ContactAvatar } from "./contact-avatar.js"
+import { ContactBookNotice } from "./contact-book-notice.js"
 import { ContactDetailView } from "./contact-detail.js"
 import { ContactEditorView } from "./contact-editor.js"
 import { ContactImportPreviewView } from "./contact-import-preview.js"
+import { ContactPairsView } from "./contact-pairs.js"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import { contactsProgramStyles } from "./contacts-styles.js"
 
@@ -32,9 +35,11 @@ warmHeadStyle("contacts-program", contactsProgramStyles)
 
 type ActiveScreen =
   | { readonly kind: "list" }
-  | { readonly kind: "detail"; readonly contactId: string }
+  /** `last` is the contact as the person last saw it, shown while the list is read again. */
+  | { readonly kind: "detail"; readonly contactId: string; readonly last?: Contact }
+  | { readonly kind: "pairs" }
   | { readonly kind: "create"; readonly defaultMyCard: boolean }
-  | { readonly kind: "edit"; readonly contact: ContactDetail }
+  | { readonly kind: "edit"; readonly contact: Contact }
   | {
     readonly kind: "import-preview"
     readonly source: ContactImportSource
@@ -68,7 +73,16 @@ export interface ContactsViewProps {
   readonly onBack?: () => void
 }
 
-export const ContactsView = memo(function ContactsView({
+/** The view inside the photos of its machine's contacts. */
+export const ContactsView = memo(function ContactsView(props: ContactsViewProps) {
+  return (
+    <ContactPhotosContext.Provider value={props.data.photos}>
+      <ContactsScreens {...props} />
+    </ContactPhotosContext.Provider>
+  )
+})
+
+const ContactsScreens = memo(function ContactsScreens({
   data,
   mode,
   searchOpen: controlledSearchOpen,
@@ -105,19 +119,17 @@ export const ContactsView = memo(function ContactsView({
 
   const [query, setQuery] = useState("")
   const [menuOpen, setMenuOpen] = useState(false)
-  const [detailCache, setDetailCache] = useState<ContactDetail | null>(null)
-  const [detailLoadedId, setDetailLoadedId] = useState<string | null>(null)
-  const [detailLoading, setDetailLoading] = useState(false)
-  const [detailError, setDetailError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [lastImport, setLastImport] = useState<ContactImportResult | null>(null)
+  const [keptAfterUndo, setKeptAfterUndo] = useState(0)
+  const [confirmPutBack, setConfirmPutBack] = useState(false)
+  const pairs = useContactPairs(data)
 
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
   const handledImportPathRef = useRef<string | null>(null)
-  const detailRequestSeqRef = useRef(0)
 
   const mutation = useAction("contacts.action", async (run: () => Promise<void>) => {
     setActionError(null)
@@ -167,43 +179,11 @@ export const ContactsView = memo(function ContactsView({
     }).catch(() => undefined)
   }, [initialImportPath, data, mutation, onInitialImportHandled])
 
-  // Load full ContactDetail (including `note`) whenever Detail opens or retries.
-  // Replacement edits (Edit, Favourite, My Card) stay disabled until this read succeeds so
-  // an incomplete summary (which omits `note`) can never overwrite a saved note on the kernel.
-  const loadDetail = useCallback((contactId: string) => {
-    const seq = ++detailRequestSeqRef.current
-    setDetailLoading(true)
-    setDetailError(null)
-    void data.getDetail(contactId).then(
-      full => {
-        if (detailRequestSeqRef.current !== seq) return
-        setDetailCache(full)
-        setDetailLoadedId(full.id)
-        setDetailLoading(false)
-      },
-      err => {
-        if (detailRequestSeqRef.current !== seq) return
-        setDetailLoading(false)
-        setDetailError(errorMessage(err))
-      },
-    )
-  }, [data])
-
-  const pendingInitialDetail = useRef(initialDetailId)
-  useEffect(() => {
-    if (!pendingInitialDetail.current || !data.client) return
-    loadDetail(pendingInitialDetail.current)
-    pendingInitialDetail.current = undefined
-  }, [data.client, loadDetail])
-
-  const openDetail = useCallback((summary: ContactSummary) => {
+  const openDetail = useCallback((contact: Contact) => {
     setActionError(null)
     setMenuOpen(false)
-    setDetailCache(summary)
-    setDetailLoadedId(null)
-    setScreen({ kind: "detail", contactId: summary.id })
-    loadDetail(summary.id)
-  }, [loadDetail])
+    setScreen({ kind: "detail", contactId: contact.id, last: contact })
+  }, [])
 
   const filtered = useMemo(() => filterContacts(data.contacts, query), [data.contacts, query])
   const grouped = useMemo(() => groupContactsForIos(filtered), [filtered])
@@ -231,69 +211,18 @@ export const ContactsView = memo(function ContactsView({
     if (letter) jumpToLetter(letter)
   }, [jumpToLetter])
 
-  const handleSaveNew = (draft: ContactDraft) => {
-    void mutation.run(async () => {
-      const created = await data.createContact(draft)
-      setDetailCache(created)
-      setDetailLoadedId(created.id)
-      setDetailError(null)
-      setScreen({ kind: "detail", contactId: created.id })
-    }).catch(() => undefined)
-  }
+  const act = (run: () => Promise<void>) => { void mutation.run(run).catch(() => undefined) }
 
-  const handleSaveEdit = (id: string, draft: ContactDraft) => {
-    void mutation.run(async () => {
-      const updated = await data.updateContact(id, draft)
-      setDetailCache(updated)
-      setDetailLoadedId(updated.id)
-      setDetailError(null)
-      setScreen({ kind: "detail", contactId: updated.id })
-    }).catch(() => undefined)
-  }
+  const handleSaveNew = (draft: ContactDraft) => act(async () => openDetail(await data.createContact(draft)))
 
-  const handleToggleFavorite = (contact: ContactDetail) => {
-    if (detailLoading || detailLoadedId !== contact.id) return
-    void mutation.run(async () => {
-      const updated = await data.updateContact(contact.id, {
-        name: contact.name,
-        phones: contact.phones,
-        emails: contact.emails,
-        note: contact.note,
-        organization: contact.organization,
-        favorite: !contact.favorite,
-        is_me: contact.is_me,
-      })
-      setDetailCache(updated)
-      setDetailLoadedId(updated.id)
-    }).catch(() => undefined)
-  }
+  const handleUpdate = (was: Contact, now: ContactDraft) => act(async () => openDetail(await data.updateContact(was, now)))
 
-  const handleToggleMyCard = (contact: ContactDetail) => {
-    if (detailLoading || detailLoadedId !== contact.id) return
-    void mutation.run(async () => {
-      const updated = await data.updateContact(contact.id, {
-        name: contact.name,
-        phones: contact.phones,
-        emails: contact.emails,
-        note: contact.note,
-        organization: contact.organization,
-        favorite: contact.favorite,
-        is_me: !contact.is_me,
-      })
-      setDetailCache(updated)
-      setDetailLoadedId(updated.id)
-    }).catch(() => undefined)
-  }
+  const handleDelete = (id: string) => act(async () => {
+    await data.deleteContact(id)
+    leaveDetail()
+  })
 
-  const handleDelete = (id: string) => {
-    void mutation.run(async () => {
-      await data.deleteContact(id)
-      setDetailCache(null)
-      setDetailLoadedId(null)
-      setDetailError(null)
-      leaveDetail()
-    }).catch(() => undefined)
-  }
+  const handleAnswerPair = (pair: ContactPair, same: boolean) => act(() => data.answerPair(pair, same))
 
   const handleFileChosen = async (file: File) => {
     const text = await file.text()
@@ -315,10 +244,11 @@ export const ContactsView = memo(function ContactsView({
   const handleUndoImport = () => {
     if (!lastImport) return
     const batchId = lastImport.batch_id
-    void mutation.run(async () => {
-      await data.undoImport(batchId)
+    act(async () => {
+      const undone = await data.undoImport(batchId)
       setLastImport(null)
-    }).catch(() => undefined)
+      setKeptAfterUndo(undone.kept)
+    })
   }
 
   const handleExport = (ids?: readonly string[], filename = "contacts.vcf") => {
@@ -330,16 +260,12 @@ export const ContactsView = memo(function ContactsView({
   }
 
   if (screen.kind === "detail") {
-    const summary = data.contacts.find(c => c.id === screen.contactId)
-    const activeContact: ContactDetail | null =
-      detailCache && detailCache.id === screen.contactId
-        ? { ...detailCache, ...(summary ?? {}) }
-        : summary ?? null
-    if (!activeContact) {
+    const contact = data.contacts.find(c => c.id === screen.contactId) ?? (data.loading ? screen.last : undefined)
+    if (!contact) {
       return (
         <div className="contacts-root" data-contacts-view data-mode={mode}>
           <div className="contacts-empty-box">
-            <p>This contact is no longer in the address book.</p>
+            <p>This contact is no longer here.</p>
             <button type="button" className="contacts-pill-btn" onClick={leaveDetail}>
               {initialDetailId ? "Back to Recents" : "Back to Contacts"}
             </button>
@@ -347,23 +273,8 @@ export const ContactsView = memo(function ContactsView({
         </div>
       )
     }
-    const detailReady = !detailLoading && detailLoadedId === activeContact.id
     return (
       <div className="contacts-root" data-contacts-view data-mode={mode}>
-        {detailError ? (
-          <div className="contacts-notice" data-tone="danger" role="alert" data-contacts-detail-error>
-            <span>{detailError}</span>
-            <button
-              type="button"
-              className="contacts-pill-btn"
-              data-action="contact-detail-retry"
-              disabled={detailLoading}
-              onClick={() => loadDetail(activeContact.id)}
-            >
-              Retry
-            </button>
-          </div>
-        ) : null}
         {actionError ? (
           <div className="contacts-notice" data-tone="danger" role="alert">
             <span>{actionError}</span>
@@ -371,21 +282,17 @@ export const ContactsView = memo(function ContactsView({
           </div>
         ) : null}
         <ContactDetailView
-          contact={activeContact}
-          detailReady={detailReady}
+          contact={contact}
           busy={busy}
           onBack={leaveDetail}
           backLabel={initialDetailId ? "Back to Recents" : "Back to Contacts"}
-          onEdit={() => {
-            if (!detailReady) return
-            setScreen({ kind: "edit", contact: activeContact })
-          }}
+          onEdit={() => setScreen({ kind: "edit", contact })}
           onCall={onCall}
           onMessage={onMessage}
-          onToggleFavorite={() => handleToggleFavorite(activeContact)}
-          onToggleMyCard={() => handleToggleMyCard(activeContact)}
-          onExportSingle={() => handleExport([activeContact.id], safeVcardFilename(contactDisplayName(activeContact)))}
-          onDelete={() => handleDelete(activeContact.id)}
+          onToggleFavorite={() => handleUpdate(contact, { ...contact, favorite: !contact.favorite })}
+          onToggleMyCard={() => handleUpdate(contact, { ...contact, is_me: !contact.is_me })}
+          onExportSingle={() => handleExport([contact.id], safeVcardFilename(contactDisplayName(contact)))}
+          onDelete={() => handleDelete(contact.id)}
         />
       </div>
     )
@@ -405,12 +312,26 @@ export const ContactsView = memo(function ContactsView({
           defaultMyCard={screen.kind === "create" ? screen.defaultMyCard : false}
           busy={busy}
           onCancel={() =>
-            setScreen(screen.kind === "edit" ? { kind: "detail", contactId: screen.contact.id } : { kind: "list" })
+            setScreen(screen.kind === "edit" ? { kind: "detail", contactId: screen.contact.id, last: screen.contact } : { kind: "list" })
           }
           onSave={draft =>
-            screen.kind === "edit" ? handleSaveEdit(screen.contact.id, draft) : handleSaveNew(draft)
+            screen.kind === "edit" ? handleUpdate(screen.contact, draft) : handleSaveNew(draft)
           }
         />
+      </div>
+    )
+  }
+
+  if (screen.kind === "pairs") {
+    return (
+      <div className="contacts-root" data-contacts-view data-mode={mode}>
+        {actionError ? (
+          <div className="contacts-notice" data-tone="danger" role="alert">
+            <span>{actionError}</span>
+            <button type="button" className="contacts-pill-btn" onClick={() => setActionError(null)}>Dismiss</button>
+          </div>
+        ) : null}
+        <ContactPairsView pairs={pairs} busy={busy} onBack={() => setScreen({ kind: "list" })} onAnswer={handleAnswerPair} />
       </div>
     )
   }
@@ -436,6 +357,81 @@ export const ContactsView = memo(function ContactsView({
   }
 
   const myCard = allGrouped.myCard
+  const menu = (
+    <div ref={menuRef} className="contacts-menu-anchor">
+      <button
+        type="button"
+        className="contacts-circle-btn"
+        data-action="contacts-menu"
+        aria-label="Contacts actions"
+        aria-haspopup="menu"
+        aria-expanded={menuOpen}
+        onClick={() => setMenuOpen(open => !open)}
+      >
+        <Icon name="more-vertical" />
+      </button>
+      {menuOpen ? (
+        <div className="contacts-menu-popover" role="menu" aria-label="Contacts actions">
+          <button
+            type="button"
+            role="menuitem"
+            className="contacts-menu-item"
+            data-action="contacts-import"
+            disabled={busy || !data.client}
+            onClick={() => {
+              setMenuOpen(false)
+              fileInputRef.current?.click()
+            }}
+          >
+            <Icon name="upload" />
+            <span>Import…</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="contacts-menu-item"
+            data-action="contacts-export"
+            disabled={busy || !data.client || data.contacts.length === 0}
+            onClick={() => handleExport(undefined, "contacts.vcf")}
+          >
+            <Icon name="download" />
+            <span>Export… (.vcf)</span>
+          </button>
+          {data.book?.state === "taken_over" || data.book?.state === "many_gone" ? (
+            <button
+              type="button"
+              role="menuitem"
+              className="contacts-menu-item"
+              data-action="contacts-book-put-back"
+              disabled={busy}
+              onClick={() => {
+                setMenuOpen(false)
+                setConfirmPutBack(true)
+              }}
+            >
+              <Icon name="history" />
+              <span>Restore phone's address book…</span>
+            </button>
+          ) : data.book?.state === "put_back" ? (
+            <button
+              type="button"
+              role="menuitem"
+              className="contacts-menu-item"
+              data-action="contacts-book-take-over"
+              disabled={busy}
+              onClick={() => {
+                setMenuOpen(false)
+                act(data.takeBookOver)
+              }}
+            >
+              <Icon name="people" />
+              <span>Add phone's address book</span>
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  )
 
   return (
     <div ref={listRootRef} className="contacts-root" data-contacts-view data-phone-contacts data-mode={mode}>
@@ -465,99 +461,13 @@ export const ContactsView = memo(function ContactsView({
             >
               <Icon name="chevron" className="contacts-back-icon" />
             </button>
-          ) : (
-            <div ref={menuRef} className="contacts-menu-anchor">
-              <button
-                type="button"
-                className="contacts-circle-btn"
-                data-action="contacts-menu"
-                aria-label="Contacts actions"
-                aria-haspopup="menu"
-                aria-expanded={menuOpen}
-                onClick={() => setMenuOpen(open => !open)}
-              >
-                <Icon name="more-vertical" />
-              </button>
-              {menuOpen ? (
-                <div className="contacts-menu-popover" role="menu" aria-label="Contacts actions">
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="contacts-menu-item"
-                    data-action="contacts-import"
-                    disabled={busy || !data.client}
-                    onClick={() => {
-                      setMenuOpen(false)
-                      fileInputRef.current?.click()
-                    }}
-                  >
-                    <Icon name="upload" />
-                    <span>Import…</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="contacts-menu-item"
-                    data-action="contacts-export"
-                    disabled={busy || !data.client || data.contacts.length === 0}
-                    onClick={() => handleExport(undefined, "contacts.vcf")}
-                  >
-                    <Icon name="download" />
-                    <span>Export… (.vcf)</span>
-                  </button>
-                </div>
-              ) : null}
-            </div>
-          )}
+          ) : menu}
         </div>
 
         <h2 className="contacts-header-title">Contacts</h2>
 
         <div className="contacts-header-right">
-          {onBack ? (
-            <div ref={menuRef} className="contacts-menu-anchor">
-              <button
-                type="button"
-                className="contacts-circle-btn"
-                data-action="contacts-menu"
-                aria-label="Contacts actions"
-                aria-haspopup="menu"
-                aria-expanded={menuOpen}
-                onClick={() => setMenuOpen(open => !open)}
-              >
-                <Icon name="more-vertical" />
-              </button>
-              {menuOpen ? (
-                <div className="contacts-menu-popover" role="menu" aria-label="Contacts actions">
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="contacts-menu-item"
-                    data-action="contacts-import"
-                    disabled={busy || !data.client}
-                    onClick={() => {
-                      setMenuOpen(false)
-                      fileInputRef.current?.click()
-                    }}
-                  >
-                    <Icon name="upload" />
-                    <span>Import…</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="contacts-menu-item"
-                    data-action="contacts-export"
-                    disabled={busy || !data.client || data.contacts.length === 0}
-                    onClick={() => handleExport(undefined, "contacts.vcf")}
-                  >
-                    <Icon name="download" />
-                    <span>Export… (.vcf)</span>
-                  </button>
-                </div>
-              ) : null}
-            </div>
-          ) : null}
+          {onBack ? menu : null}
           <button
             type="button"
             className="contacts-circle-btn"
@@ -578,6 +488,46 @@ export const ContactsView = memo(function ContactsView({
         <div className="contacts-notice" data-tone="danger" role="alert" data-contacts-error>
           <span>{actionError}</span>
           <button type="button" className="contacts-pill-btn" onClick={() => setActionError(null)}>Dismiss</button>
+        </div>
+      ) : null}
+
+      <ContactBookNotice
+        book={data.book}
+        busy={busy}
+        onTakeOver={() => act(data.takeBookOver)}
+        onAnswerGone={deleted => act(() => data.answerBookGone(deleted))}
+      />
+
+      {confirmPutBack ? (
+        <div className="contacts-notice" role="alert" data-contacts-put-back-confirm>
+          <span>
+            This phone's address book becomes as it was before Chariox, and later changes are no longer shared with it. The contacts here stay.
+          </span>
+          <div className="contacts-notice-actions">
+            <button type="button" className="contacts-pill-btn" disabled={busy} onClick={() => setConfirmPutBack(false)}>Cancel</button>
+            <button
+              type="button"
+              className="contacts-pill-btn"
+              data-action="contacts-book-confirm-put-back"
+              data-primary="true"
+              disabled={busy}
+              onClick={() => act(async () => {
+                await data.putBookBack()
+                setConfirmPutBack(false)
+              })}
+            >
+              Restore
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {keptAfterUndo > 0 ? (
+        <div className="contacts-notice" role="status" data-contacts-undo-kept>
+          <span>
+            {keptAfterUndo === 1 ? "1 imported contact stays: it was" : `${keptAfterUndo} imported contacts stay: they were`} changed since.
+          </span>
+          <button type="button" className="contacts-pill-btn" onClick={() => setKeptAfterUndo(0)}>Dismiss</button>
         </div>
       ) : null}
 
@@ -670,6 +620,22 @@ export const ContactsView = memo(function ContactsView({
                 </span>
                 <span className="contacts-mycard-sub">My Card</span>
               </span>
+            </button>
+          ) : null}
+
+          {!isSearching && pairs.length > 0 ? (
+            <button
+              type="button"
+              className="contacts-row"
+              data-action="contacts-open-pairs"
+              onClick={() => setScreen({ kind: "pairs" })}
+            >
+              <span className="contacts-row-body">
+                <span className="contacts-row-name">
+                  {pairs.length === 1 ? "1 possible duplicate" : `${pairs.length} possible duplicates`}
+                </span>
+              </span>
+              <Icon name="chevron" />
             </button>
           ) : null}
 

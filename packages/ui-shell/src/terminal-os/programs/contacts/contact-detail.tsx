@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useRef, useState } from "react"
-import { contactDisplayName, type ContactDetail } from "@chariox/terminal-domain/contacts"
+import { contactDisplayName, type Contact } from "@chariox/terminal-domain/contacts"
 import { formatDialNumber } from "@chariox/terminal-domain/phone"
 import { Icon } from "../../icon.js"
 import { useCompact } from "../../use-compact.js"
@@ -10,7 +10,6 @@ import { ContactAvatar } from "./contact-avatar.js"
 
 export const ContactDetailView = memo(function ContactDetailView({
   contact,
-  detailReady,
   busy,
   onBack,
   backLabel,
@@ -22,8 +21,7 @@ export const ContactDetailView = memo(function ContactDetailView({
   onExportSingle,
   onDelete,
 }: {
-  readonly contact: ContactDetail
-  readonly detailReady: boolean
+  readonly contact: Contact
   readonly busy: boolean
   readonly backLabel: string
   readonly onBack: () => void
@@ -64,7 +62,7 @@ export const ContactDetailView = memo(function ContactDetailView({
             type="button"
             className="contacts-pill-btn"
             data-action="contacts-detail-edit"
-            disabled={busy || !detailReady}
+            disabled={busy}
             onClick={onEdit}
           >
             Edit
@@ -131,7 +129,7 @@ export const ContactDetailView = memo(function ContactDetailView({
             data-action="contact-detail-favorite"
             data-active={contact.favorite ? "true" : "false"}
             aria-pressed={contact.favorite}
-            disabled={busy || !detailReady}
+            disabled={busy}
             onClick={onToggleFavorite}
           >
             <Icon name="star" />
@@ -187,6 +185,27 @@ export const ContactDetailView = memo(function ContactDetailView({
           </section>
         ) : null}
 
+        {contact.aliases.length > 0 || contact.handles.length > 0 ? (
+          <section className="contacts-card" aria-label="Other names">
+            {contact.aliases.map(alias => (
+              <div key={alias} className="contacts-card-row">
+                <div className="contacts-card-field">
+                  <span className="contacts-card-label">also called</span>
+                  <span className="contacts-card-value-plain">{alias}</span>
+                </div>
+              </div>
+            ))}
+            {contact.handles.map(handle => (
+              <div key={`${handle.namespace} ${handle.value}`} className="contacts-card-row">
+                <div className="contacts-card-field">
+                  <span className="contacts-card-label">{handle.namespace}</span>
+                  <span className="contacts-card-value-plain">{handle.value}</span>
+                </div>
+              </div>
+            ))}
+          </section>
+        ) : null}
+
         {contact.note ? (
           <section className="contacts-card" aria-label="Notes">
             <div className="contacts-card-row">
@@ -203,7 +222,7 @@ export const ContactDetailView = memo(function ContactDetailView({
             type="button"
             className="contacts-card-action-btn"
             data-action="contact-toggle-favorite-row"
-            disabled={busy || !detailReady}
+            disabled={busy}
             onClick={onToggleFavorite}
           >
             {contact.favorite ? "Remove from Favourites" : "Add to Favourites"}
@@ -212,7 +231,7 @@ export const ContactDetailView = memo(function ContactDetailView({
             type="button"
             className="contacts-card-action-btn"
             data-action="contact-toggle-mycard"
-            disabled={busy || !detailReady}
+            disabled={busy}
             onClick={onToggleMyCard}
           >
             {contact.is_me ? "Remove as My Card" : "Make This My Card"}

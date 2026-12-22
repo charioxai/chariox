@@ -1,13 +1,12 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Built-in Phone window (rows 1038, 1145): iOS-style floating bottom pill (Calls / Contacts / Keypad
-// + Search), shared iOS Contacts view on the kernel Contacts service (`Device.Contacts`), keypad
+// + Search), shared iOS Contacts view over the person's contacts, keypad
 // dialing, call log with missed badge, and live in-call screen (mute, speaker, DTMF, hang up, take over).
 import { memo, useContext, useEffect, useMemo, useRef, useState } from "react"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import {
   type CallSnapshot,
-  type ContactSummary,
   type KernelContactsClient,
   type KernelId,
   type KernelPhoneClient,
@@ -24,7 +23,8 @@ import {
 import { readDefaultInputMuted, unmuteDefaultInput } from "@chariox/terminal-domain/device"
 import { useAction } from "../../data/use-action.js"
 import { useRecentCallDetail } from "../../data/use-call-transcript.js"
-import { useContactsData, type ContactsDataState } from "../../data/use-contacts-client.js"
+import { useContactsData } from "../../data/use-contacts-client.js"
+import { ContactPhotosContext } from "../../data/use-contact-photo.js"
 import { useFastTouchTap } from "../../use-fast-touch-tap.js"
 import { useHandsetService } from "../../data/use-phone-status.js"
 import { useOtherCallingMachines, usePhoneData } from "../../data/use-phone-client.js"
@@ -106,9 +106,6 @@ export const PhoneWindow = memo(function PhoneWindow({
     activeCall,
     transcript,
     history,
-    contacts: phoneContacts,
-    contactsLoading: phoneContactsLoading,
-    contactsUnavailable: phoneContactsUnavailable,
     readError,
     applyOutcome,
     resync,
@@ -123,26 +120,6 @@ export const PhoneWindow = memo(function PhoneWindow({
   const serviceNotice = useHandsetService(here)
   const openMessages = useContext(OpenMessagesContext)
 
-  const effectiveContactsData = useMemo<ContactsDataState>(() => {
-    if (sharedContacts.client || sharedContacts.contacts.length > 0) return sharedContacts
-    const adapted: readonly ContactSummary[] = phoneContacts.map(contact => ({
-      id: contact.id,
-      name: contact.name,
-      phones: contact.phones,
-      emails: [],
-      favorite: false,
-      is_me: false,
-    }))
-    return {
-      ...sharedContacts,
-      contacts: adapted,
-      total: adapted.length,
-      loading: phoneContactsLoading,
-      unavailable: phoneContactsUnavailable,
-    }
-  }, [sharedContacts, phoneContacts, phoneContactsLoading, phoneContactsUnavailable])
-
-  const lookupContacts = effectiveContactsData.contacts.length > 0 ? effectiveContactsData.contacts : phoneContacts
   const showBottomDock = Boolean(client && !activeCall && !liveCallId && !serviceNotice && !(statusLoaded && !isVoiceCapableKernel(status)))
   useFastTouchTap(bottomDockRef, showBottomDock, ".phone-pill-tab, .phone-bottom-search")
 
@@ -362,10 +339,10 @@ export const PhoneWindow = memo(function PhoneWindow({
     if (ended && attempt) onReleaseRemoteCall?.(attempt.client.kernelId, attempt.id)
   }, [ended, attempt, onReleaseRemoteCall])
 
-  const activeContact = activeCall ? matchContactForNumber(activeCall.number, lookupContacts) : null
+  const activeContact = activeCall ? matchContactForNumber(activeCall.number, sharedContacts.contacts) : null
   const recentEntry = tab === "recents" ? recent : null
   const recentDetail = useRecentCallDetail(client, recentEntry)
-  const recentContact = recentEntry ? matchContactForNumber(recentEntry.number, effectiveContactsData.contacts) : null
+  const recentContact = recentEntry ? matchContactForNumber(recentEntry.number, sharedContacts.contacts) : null
   const showRecentContact = recentEntry !== null && recentContact !== null && viewingRecentContact
 
   const noModem = !activeCall && !serviceNotice && statusLoaded && !isVoiceCapableKernel(status)
@@ -441,10 +418,10 @@ export const PhoneWindow = memo(function PhoneWindow({
         data-phone-view={activeCall ? "incall" : tab !== "keypad" && recentEntry && !showRecentContact ? "recent-detail" : undefined}
       >
         {activeCall ? (
-          <PhoneInCall
+          <ContactPhotosContext.Provider value={sharedContacts.photos}><PhoneInCall
             call={activeCall}
             contactName={activeContact?.name ?? null}
-            photo={activeContact && effectiveContactsData.contacts.find(c => c.id === activeContact.id)?.photo_data_url}
+            photo={activeContact?.photo}
             lines={transcript}
             nowMs={clockMs}
             busy={busy}
@@ -492,11 +469,11 @@ export const PhoneWindow = memo(function PhoneWindow({
               })
             }}
             onOpenVoiceSettings={onOpenVoiceSettings ? () => onOpenVoiceSettings(client.kernelId) : undefined}
-          />
+          /></ContactPhotosContext.Provider>
         ) : tab === "keypad" ? (
           <PhoneDialpad
             value={dial.digits}
-            contacts={lookupContacts}
+            contacts={sharedContacts.contacts}
             busy={busy}
             onChange={digits => { setDial({ digits }); setAttempt(null) }}
             onCall={handleCall}
@@ -515,7 +492,7 @@ export const PhoneWindow = memo(function PhoneWindow({
         ) : tab === "recents" && !showRecentContact ? (
           <PhoneRecents
             history={history}
-            contacts={lookupContacts}
+            contacts={sharedContacts.contacts}
             filter={recentsFilter}
             busy={busy}
             onInfo={entry => { setRecent(entry); setViewingRecentContact(false) }}
@@ -527,7 +504,7 @@ export const PhoneWindow = memo(function PhoneWindow({
           <ContactsView
             key={showRecentContact ? recentContact.id : "contacts"}
             {...showRecentContact && { initialDetailId: recentContact.id, onBack: () => setViewingRecentContact(false) }}
-            data={effectiveContactsData}
+            data={sharedContacts}
             mode="phone-tab"
             searchOpen={contactSearchOpen}
             onSearchOpenChange={setContactSearchOpen}

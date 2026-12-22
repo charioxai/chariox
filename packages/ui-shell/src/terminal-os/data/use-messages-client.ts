@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Data-layer hooks for the built-in Messages window (row 1039): watches the memory-only
-// `messages` kernel resource feed (zero polling), loads threads/messages/contacts strictly
+// `messages` kernel resource feed (zero polling), loads threads and messages strictly
 // in React memory, and keeps zero SMS data in localStorage or sessionStorage.
 import { NonSmsKernels, SmsKernels } from "./use-messages-unread.js"
 import { useContext, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
-  contactsListResource,
   kernelSupportsMessages,
   messagesStatusResource,
+  type KernelContactsClient,
   type KernelId,
   type KernelMessagesClient,
   type MessagesRules,
@@ -21,7 +21,7 @@ import {
 } from "@chariox/terminal-domain"
 import { createKernelMessagesClient } from "@chariox/terminal-domain/messages"
 import { reportBackgroundReadError } from "../ui-error.js"
-import { useOptionalResource } from "./use-resource.js"
+import { useContactsData } from "./use-contacts-client.js"
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -94,9 +94,10 @@ export function useMessagesData(
   showingThread: boolean,
   injected?: KernelMessagesClient,
   initialThreadId?: string | null,
+  injectedContacts?: KernelContactsClient,
 ): MessagesDataState {
   const client = useMessagesClient(navigator, initial, kernels, injected)
-  const sharedContactsView = useOptionalResource(contactsListResource, client?.kernelId ?? initial, undefined)
+  const { contacts } = useContactsData(navigator, client?.kernelId ?? initial, kernels, injectedContacts)
   const [status, setStatus] = useState<MessagesStatus | null>(null)
   const [statusLoaded, setStatusLoaded] = useState(false)
   const [threads, setThreads] = useState<readonly SmsThreadSummary[]>([])
@@ -104,8 +105,6 @@ export function useMessagesData(
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(initialThreadId ?? null)
   const [activeThread, setActiveThread] = useState<SmsThreadSummary | null>(null)
   const [messages, setMessages] = useState<readonly SmsMessageRecord[]>([])
-  const [localContacts, setContacts] = useState<readonly PhoneContact[]>([])
-  const contacts = sharedContactsView.state === "data" ? sharedContactsView.data : localContacts
   const [loadingThreads, setLoadingThreads] = useState(false)
   const [loadingMessages, setLoadingMessages] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -165,7 +164,7 @@ export function useMessagesData(
     }).catch(err => reportBackgroundReadError("messages.mark_read", err))
   }, [client, selectedThreadId, readThrough, loadThreads])
 
-  // Initial status + contacts load when kernel changes.
+  // Initial status load when kernel changes.
   useEffect(() => {
     // The window is keyed by kernel. A transport interruption leaves its
     // last reading in memory until the same machine supplies fresh data.
@@ -183,11 +182,6 @@ export function useMessagesData(
       setStatusLoaded(true)
       setThreadsLoaded(true)
       setError(errorMessage(err))
-    })
-    void client.listContacts(undefined, 200).then(list => {
-      if (!cancelled) setContacts(list)
-    }).catch(err => {
-      if (!cancelled) reportBackgroundReadError("messages.contacts", err)
     })
     return () => { cancelled = true }
   }, [client, loadThreads])

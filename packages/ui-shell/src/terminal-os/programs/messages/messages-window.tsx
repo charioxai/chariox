@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Built-in Messages App window (row 1039): cellular SMS threads per contact/number,
-// Contacts picker via Device.Contacts (o#2105), unread badges, inline "Sent by <Agent>"
+// picker of the person's contacts, unread badges, inline "Sent by <Agent>"
 // attribution, failed-send inline retry, and incoming-SMS rules.
 import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react"
 import {

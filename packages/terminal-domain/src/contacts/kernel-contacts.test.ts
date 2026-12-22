@@ -8,28 +8,40 @@ import {
   contactDisplayName,
   contactInitials,
   contactSectionLetter,
-  contactsCreateRequest,
-  contactsDeleteRequest,
-  contactsExportVcardRequest,
-  contactsGetRequest,
-  contactsImportVcardRequest,
-  contactsListAllRequest,
   contactsListPageLimit,
-  contactsServiceMinimumProtocolVersion,
-  contactsPreviewImportRequest,
-  contactsUndoImportRequest,
-  contactsUpdateRequest,
+  contactsNeedUpdate,
   createKernelContactsClient,
   filterContacts,
   groupContactsForIos,
-  type ContactSummary,
+  type Contact,
 } from "./kernel-contacts.js"
-import { contactsListResource, contactsMarkResource, decodeWindowResources } from "../data/window-resources.js"
+import { contactsFeedResource, contactsListResource, decodeWindowResources } from "../data/window-resources.js"
+import type { OutlineKernel } from "../navigator/outline.js"
 import type { KernelId, KernelRequest } from "../platform/kernel-link.js"
 
 await decodeWindowResources()
 
-const sampleContacts: readonly ContactSummary[] = [
+/** The requests and answers the kernel pins for local 1052. */
+const shapes = JSON.parse(readFileSync(
+  new URL("../../../../apps/kernel/src/local/api/tests/protocol_shapes/person-contacts-1052.json", import.meta.url), "utf8",
+)) as Record<string, Record<string, unknown>>
+
+/** A client whose machine gives `answers` in their order. */
+function clientOf(...answers: readonly unknown[]) {
+  const sent: KernelRequest[] = []
+  const left = [...answers]
+  const client = createKernelContactsClient("k-1" as KernelId, {
+    send: async <T,>(request: KernelRequest): Promise<T> => {
+      sent.push(JSON.parse(JSON.stringify(request)) as KernelRequest)
+      const answer = left.shift()
+      if (answer instanceof Error) throw answer
+      return answer as T
+    },
+  })
+  return { client, sent }
+}
+
+const sampleContacts: readonly Contact[] = ([
   {
     id: "c-morgan",
     name: "Morgan Rivera",
@@ -64,7 +76,7 @@ const sampleContacts: readonly ContactSummary[] = [
     favorite: false,
     is_me: false,
   },
-]
+] as const).map(contact => ({ aliases: [], handles: [], ...contact }))
 
 test("contactDisplayName, contactInitials, and contactSectionLetter match iOS Contacts", () => {
   assert.equal(contactDisplayName(sampleContacts[0]!), "Morgan Rivera")
@@ -99,249 +111,97 @@ test("filterContacts matches name, normalized phone digits, email, and organizat
   assert.deepEqual(filterContacts(sampleContacts, "415-555-0199").map(c => c.id), ["c-num"])
 })
 
-test("Device.Contacts request builders and client parse full CRUD, import preview, import, undo, and export", async () => {
-  assert.deepEqual(contactsListAllRequest("Ana", 100), {
-    Device: { command: { op: "contacts", action: "list", query: "Ana", limit: 100 } },
-  })
-  assert.deepEqual(contactsGetRequest("c-1"), {
-    Device: { command: { op: "contacts", action: "get", id: "c-1" } },
-  })
-  assert.deepEqual(contactsCreateRequest({
-    name: "  Ana  ",
-    phones: [{ number: " +1 555 0105 ", label: "mobile" }, { number: "   " }],
-    emails: [{ address: " ana@x.test ", label: "work" }],
-    organization: " Harbour ",
-    note: " Note ",
-    favorite: true,
-    is_me: true,
-  }), {
-    Device: {
-      command: {
-        op: "contacts",
-        action: "create",
-        name: "Ana",
-        phones: [{ number: "+1 555 0105", label: "mobile" }],
-        emails: [{ address: "ana@x.test", label: "work" }],
-        note: "Note",
-        organization: "Harbour",
-        favorite: true,
-        is_me: true,
-      },
-    },
-  })
-  assert.deepEqual(contactsUpdateRequest("c-1", {
-    name: "Ana",
-    phones: [],
-    emails: [{ address: "ana@x.test" }], favorite: false, is_me: false,
-  }), {
-    Device: {
-      command: {
-        op: "contacts",
-        action: "update",
-        id: "c-1",
-        name: "Ana",
-        phones: [],
-        emails: [{ address: "ana@x.test" }], favorite: false, is_me: false,
-      },
-    },
-  })
-  assert.deepEqual(contactsDeleteRequest("c-1"), {
-    Device: { command: { op: "contacts", action: "delete", id: "c-1" } },
-  })
-  assert.deepEqual(contactsPreviewImportRequest({ path: "/tmp/a.vcf" }), {
-    Device: { command: { op: "contacts", action: "preview_import", path: "/tmp/a.vcf" } },
-  })
-  assert.deepEqual(contactsImportVcardRequest({ vcard_text: "BEGIN:VCARD\r\nEND:VCARD" }), {
-    Device: { command: { op: "contacts", action: "import_vcard", vcard_text: "BEGIN:VCARD\r\nEND:VCARD" } },
-  })
-  assert.deepEqual(contactsUndoImportRequest("imp-1"), {
-    Device: { command: { op: "contacts", action: "undo_import", batch_id: "imp-1" } },
-  })
-  assert.deepEqual(contactsExportVcardRequest(["c-1"]), {
-    Device: { command: { op: "contacts", action: "export_vcard", ids: ["c-1"] } },
-  })
-
-  const sent: KernelRequest[] = []
-  const client = createKernelContactsClient("k-1" as KernelId, {
-    send: async <T,>(request: KernelRequest): Promise<T> => {
-      sent.push(request)
-      const cmd = (request as { Device: { command: { action: string } } }).Device.command
-      if (cmd.action === "list") {
-        return {
-          Device: {
-            result: {
-              op: "contacts",
-              contacts: {
-                kind: "list",
-                contacts: [
-                  {
-                    id: "c-1",
-                    name: "Ana",
-                    phones: [{ number: "+1 555 0106", label: "mobile" }],
-                    emails: [{ address: "ana@x.test", label: "work" }],
-                    favorite: true,
-                    is_me: false,
-                    photo_data_url: "data:image/jpeg;base64,/9j/4AAQ",
-                  },
-                ],
-                total: 1,
-              },
-            },
-          },
-        } as T
-      }
-      if (cmd.action === "get" || cmd.action === "create" || cmd.action === "update") {
-        return {
-          Device: {
-            result: {
-              op: "contacts",
-              contacts: {
-                kind: "contact",
-                contact: {
-                  id: "c-1",
-                  name: "Ana",
-                  phones: [{ number: "+1 555 0106", label: "mobile" }],
-                  emails: [],
-                  note: "Harbour",
-                  favorite: true,
-                  is_me: false,
-                },
-              },
-            },
-          },
-        } as T
-      }
-      if (cmd.action === "delete") {
-        return { Device: { result: { op: "contacts", contacts: { kind: "deleted", id: "c-1" } } } } as T
-      }
-      if (cmd.action === "preview_import") {
-        return {
-          Device: {
-            result: {
-              op: "contacts",
-              contacts: {
-                kind: "import_preview",
-                total_in_file: 2,
-                new_count: 1,
-                merge_count: 1,
-                unchanged_count: 0,
-                skipped_count: 0,
-                items: [
-                  { action: "create", name: "Bob", phones: [{ number: "+1 555 0107" }], emails: [], has_photo: true },
-                  { action: "merge", name: "Ana", existing_id: "c-1", existing_name: "Ana", phones: [], emails: [], has_photo: false },
-                ],
-              },
-            },
-          },
-        } as T
-      }
-      if (cmd.action === "import_vcard") {
-        return {
-          Device: {
-            result: {
-              op: "contacts",
-              contacts: { kind: "imported", batch_id: "imp-42", total_in_file: 2, created: 1, merged: 1, unchanged: 0, skipped: 0 },
-            },
-          },
-        } as T
-      }
-      if (cmd.action === "undo_import") {
-        return {
-          Device: {
-            result: {
-              op: "contacts",
-              contacts: { kind: "import_undone", batch_id: "imp-42", removed: 1, restored: 1 },
-            },
-          },
-        } as T
-      }
-      return {
-        Device: {
-          result: {
-            op: "contacts",
-            contacts: { kind: "exported", vcard_text: "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ana\r\nEND:VCARD\r\n", count: 1 },
-          },
-        },
-      } as T
-    },
-  })
-
-  const listed = await client.list()
-  assert.equal(listed.total, 1)
-  assert.equal(listed.contacts[0]!.favorite, true)
-  assert.equal(listed.contacts[0]!.photo_data_url, "data:image/jpeg;base64,/9j/4AAQ")
-
-  const detail = await client.get("c-1")
-  assert.equal(detail.note, "Harbour")
-
-  const created = await client.create({ name: "Ana", phones: [{ number: "+1 555 0106" }], emails: [], favorite: false, is_me: false })
-  assert.equal(created.id, "c-1")
-
-  const updated = await client.update("c-1", { name: "Ana", phones: [{ number: "+1 555 0106" }], emails: [], favorite: false, is_me: false })
-  assert.equal(updated.id, "c-1")
-
-  const preview = await client.previewImport({ vcard_text: "BEGIN:VCARD\r\nEND:VCARD" })
-  assert.equal(preview.new_count, 1)
-  assert.equal(preview.merge_count, 1)
-
-  const imported = await client.importVcard({ vcard_text: "BEGIN:VCARD\r\nEND:VCARD" })
-  assert.equal(imported.batch_id, "imp-42")
-
-  const undone = await client.undoImport("imp-42")
-  assert.equal(undone.removed, 1)
-  assert.equal(undone.restored, 1)
-
-  const exported = await client.exportVcard()
-  assert.equal(exported.count, 1)
-  assert.ok(exported.vcard_text.includes("BEGIN:VCARD"))
-
-  assert.equal(await client.delete("c-1"), "c-1")
-  assert.equal(sent.length, 9)
+test("filterContacts also finds a contact by another name it goes by", () => {
+  const known = [{ ...sampleContacts[0]!, aliases: ["Mo"] }, sampleContacts[1]!]
+  assert.deepEqual(filterContacts(known, "mo").map(contact => contact.id), ["c-morgan"])
 })
 
-test("contactsListResource and contactsMarkResource stay strictly memory-only and reject unsafe photo URLs", () => {
-  assert.equal(contactsListResource.cache, "memory")
-  assert.equal(contactsMarkResource.cache, "memory")
-  const sanitized = contactsListResource.sanitize([
-    { id: "c-1", name: "Ana", phones: [], emails: [], photo_data_url: "javascript:alert(1)" },
+test("every request of the client is the one the kernel pins, and every pinned answer is read", async () => {
+  const listed = clientOf(shapes.list)
+  const page = await listed.client.list(100)
+  assert.deepEqual(listed.sent, [{ PersonContacts: { command: { action: "list", limit: contactsListPageLimit, offset: 100 } } }])
+  assert.equal(page.total, 3)
+  assert.equal(page.next_offset, 2)
+  const [ana, short] = page.contacts as [Contact, Contact]
+  assert.deepEqual(ana.aliases, ["Anita"])
+  assert.deepEqual(ana.handles, [{ namespace: "example.chat", value: "ana1" }])
+  assert.equal(ana.photo, "a".repeat(64))
+  assert.deepEqual(short.emails, [])
+
+  const { id: _, ...anaDraft } = ana
+  const { client, sent } = clientOf(
+    shapes.contact, shapes.contact, shapes.deleted, shapes.maybe_one, shapes.contact, shapes.maybe_one, shapes.import_preview,
+    shapes.imported, shapes.import_undone, shapes.book_taken_over, shapes.book_put_back, shapes.book_taken_over,
+  )
+  assert.equal((await client.create(anaDraft)).id, "contact-1")
+  assert.equal((await client.update(short, { ...short, name: "Ana García" })).name, "Ana García")
+  await client.delete("contact-1")
+  const [pair] = await client.pairs()
+  assert.deepEqual([pair!.one.id, pair!.other.id], ["contact-1", "contact-2"])
+  await client.answerPair(pair!, true)
+  await client.answerPair(pair!, false)
+  assert.equal((await client.previewImport({ path: "/home/person/contacts.vcf" })).items[0]!.existing_id, "contact-2")
+  assert.equal((await client.importVcard({ vcard_text: "BEGIN:VCARD\r\nFN:Ana\r\nEND:VCARD" })).batch_id, "imp-1")
+  assert.deepEqual(await client.undoImport("imp-1"), { batch_id: "imp-1", removed: 0, restored: 1, kept: 0 })
+  assert.equal((await client.takeBookOver()).state, "taken_over")
+  assert.equal((await client.putBookBack()).state, "put_back")
+  assert.equal((await client.answerBookGone(false)).state, "taken_over")
+  const keepApart = structuredClone(shapes.answer_maybe_one_request) as { PersonContacts: { command: { same: boolean } } }
+  keepApart.PersonContacts.command.same = false
+  assert.deepEqual(sent, [
+    shapes.create_request, shapes.update_request, shapes.delete_request, shapes.maybe_one_request, shapes.answer_maybe_one_request, keepApart,
+    shapes.preview_import_request, shapes.import_request, shapes.undo_import_request, shapes.take_book_over_request, shapes.put_book_back_request,
+    shapes.answer_book_gone_request,
   ])
-  assert.ok(sanitized)
-  assert.equal(sanitized[0]!.photo_data_url, undefined)
-  assert.deepEqual(contactsMarkResource.sanitize({ mark: "7" }), { mark: "7" })
 })
 
-test("a name-only edit keeps both flags and clearing either flag is explicit", async () => {
-  const fixture = new URL("../../../../apps/kernel/src/local/api/tests/protocol_shapes/device-contacts-1041.json", import.meta.url)
-  const { contacts_contact_extended: reply } = JSON.parse(readFileSync(fixture, "utf8"))
-  const requests: KernelRequest[] = []
-  const client = createKernelContactsClient("local" as KernelId, {
-    async send<T>(request: KernelRequest) { requests.push(request); return reply as T },
-  })
-  const contact = await client.get(reply.Device.result.contacts.contact.id)
-  const { photo_data_url, ...fields } = contact
-  assert.ok(photo_data_url)
-  for (const favorite of [true, false]) {
-    const draft = { ...contact, name: "New name", favorite }
-    await client.update(contact.id, draft)
-    assert.deepEqual(requests.at(-1), {
-      Device: { command: { op: "contacts", action: "update", ...fields, name: "New name", favorite, is_me: true } },
-    })
+test("an edit sends the contact as the person saw it beside what they wrote, so nothing they did not touch is lost", async () => {
+  const { client, sent } = clientOf(shapes.contact)
+  const seen: Contact = {
+    id: "contact-1", name: "Ana ", phones: [{ number: "+1 555 0105" }], emails: [], aliases: ["Anita"], handles: [{ namespace: "example.chat", value: "ana1" }],
+    photo: "a".repeat(64), favorite: true, is_me: false,
   }
+  await client.update(seen, { ...seen, phones: [{ number: " +1 555 0105 ", label: "work" }, { number: "  " }], organization: "  ", note: " met at the harbour " })
+  const same = { aliases: ["Anita"], handles: [{ namespace: "example.chat", value: "ana1" }], photo: "a".repeat(64), favorite: true, is_me: false }
+  assert.deepEqual(sent, [{ PersonContacts: { command: {
+    action: "update",
+    id: "contact-1",
+    was: { name: "Ana ", phones: [{ number: "+1 555 0105" }], ...same },
+    now: { name: "Ana", phones: [{ number: "+1 555 0105", label: "work" }], note: "met at the harbour", ...same },
+  } } }])
 })
 
-test("Row 1145: a contacts list page fits every kernel Contacts supports, so the oldest one never refuses the request", async () => {
-  // Protocol 1040 kernels hold 1 to 200 contacts per list call; 1041 raised the maximum to 2000.
-  assert.equal(contactsServiceMinimumProtocolVersion, 1040)
-  assert.ok(contactsListPageLimit >= 1 && contactsListPageLimit <= 200, `page ${contactsListPageLimit} must fit a 1040 kernel`)
-  const sent: KernelRequest[] = []
-  const client = createKernelContactsClient("k-1" as KernelId, {
-    send: async <T,>(request: KernelRequest): Promise<T> => {
-      sent.push(request)
-      return { Device: { result: { op: "contacts", contacts: { kind: "list", contacts: [], total: 0 } } } } as T
-    },
-  })
-  await client.list()
-  await client.list(undefined, undefined, 400)
-  assert.deepEqual(sent.map(r => (r as { Device: { command: { limit: number } } }).Device.command.limit), [contactsListPageLimit, contactsListPageLimit])
-  assert.deepEqual(contactsListAllRequest(), { Device: { command: { op: "contacts", action: "list", limit: contactsListPageLimit } } })
+test("an export joins every part the machine sends, and one that does not go on is an error", async () => {
+  const part = (vcard_text: string, next_offset?: number) => ({ PersonContacts: { contacts: { kind: "exported", vcard_text, count: 2, next_offset } } })
+  const { client, sent } = clientOf(part("A", 2), part("B", 4), part("C"))
+  assert.deepEqual(await client.exportVcard(["one"]), { vcard_text: "ABC", count: 6 })
+  assert.deepEqual(sent.map(request => (request.PersonContacts as { command: { offset?: number } }).command.offset), [undefined, 2, 4])
+  await assert.rejects(clientOf(part("A", 2), part("B", 2)).client.exportVcard(), /Could not export contacts/)
+})
+
+test("an answer of another kind or with a missing field is an error, and a refusal keeps its code", async () => {
+  await assert.rejects(clientOf(shapes.deleted).client.list(), /could not read/)
+  await assert.rejects(clientOf({ PersonContacts: { contacts: { kind: "list", contacts: [{ id: "one", details: { name: "Ana" } }], total: 1 } } }).client.list(), /could not read/)
+  const refused = Object.assign(new Error("There is no contact with that id."), { code: "contacts_not_found" })
+  await assert.rejects(clientOf(refused).client.delete("gone"), { name: "ContactsServiceError", code: "contacts_not_found" })
+})
+
+test("the contacts stay in memory only, and a photo is the name of a file and never an address", () => {
+  assert.equal(contactsListResource.cache, "memory")
+  assert.equal(contactsFeedResource.cache, "memory")
+  const contact = sampleContacts[0]!
+  assert.deepEqual(contactsListResource.sanitize([contact]), [contact])
+  assert.equal(contactsListResource.sanitize([{ ...contact, photo: "javascript:alert(1)" }]), undefined)
+  const { snapshot } = shapes.person_contacts_changed_event!.body as { snapshot: { data: unknown } }
+  assert.deepEqual(contactsFeedResource.sanitize(snapshot.data), { sequence: 7, book: { state: "no_address_book" } })
+  const manyGone = { sequence: 8, book: { state: "many_gone", since_ms: 1, known: 40, gone: 31 } }
+  assert.deepEqual(contactsFeedResource.sanitize(manyGone), manyGone)
+  assert.equal(contactsFeedResource.sanitize({ sequence: 8, book: { state: "many_gone", since_ms: 1 } }), undefined)
+})
+
+test("a machine from before the person's own contacts says it needs an update", () => {
+  const machine = (protocol: number, state = "connected") => ({ connectivity: { state, protocol } }) as unknown as OutlineKernel
+  assert.equal(contactsNeedUpdate(machine(1051)), true)
+  assert.equal(contactsNeedUpdate(machine(1052)), false)
+  assert.equal(contactsNeedUpdate(machine(1051, "offline")), false)
 })

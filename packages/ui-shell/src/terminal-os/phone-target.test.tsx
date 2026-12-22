@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import "./test-dom.js"
+import { contactsReply } from "./programs/contacts/fake-contacts.testing.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
@@ -32,9 +33,9 @@ function voiceService(kernel: FakeKernel, present: boolean, delay?: Promise<void
       }
       if (op === "history") return { Call: { result: { event: "history", calls: [] } } } as T
     }
+    if ("PersonContacts" in request) return contactsReply([]) as T
     if ("Device" in request) {
       const { op } = (request.Device as { command: { op: string } }).command
-      if (op === "contacts") return { Device: { result: { op, contacts: { kind: "list", contacts: [] } } } } as T
       if (op === "areas") {
         const availability = present ? { state: "available", service: "ModemManager" } : { state: "absent", reason: "No modem" }
         return { Device: { result: { op, areas: [{ area: "modem", availability }] } } } as T

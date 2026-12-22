@@ -216,6 +216,12 @@ export const contactsProgramStyles = `
   box-shadow: var(--glass-shine-top);
   flex: none;
 }
+.terminal-os .contacts-notice:is([data-contacts-book], [data-contacts-put-back-confirm]) {
+  flex-wrap: wrap;
+}
+.terminal-os .contacts-notice:is([data-contacts-book], [data-contacts-put-back-confirm]) > span {
+  flex: 1 1 calc(var(--px) * 220);
+}
 .terminal-os .contacts-notice[data-tone="danger"] {
   border-color: color-mix(in srgb, var(--danger) 36%, var(--line));
   background: color-mix(in srgb, var(--danger) 8%, var(--panel));
@@ -642,6 +648,9 @@ ${contactAvatarStyles}
   gap: var(--density-gap);
   padding: calc(var(--px) * 10) calc(var(--px) * 14);
   background: color-mix(in srgb, var(--danger) 8%, var(--panel));
+}
+.terminal-os [data-contact-pair] > .contacts-confirm-row {
+  background: transparent;
 }
 /* Editor form */
 .terminal-os .contacts-field-input,

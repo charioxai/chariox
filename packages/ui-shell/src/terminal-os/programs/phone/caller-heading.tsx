@@ -88,7 +88,7 @@ warmHeadStyle("phone-conversation", conversationStyles)
 export const CallerAvatar = memo(function CallerAvatar({ name, photo }: { readonly name: string | null | undefined; readonly photo?: string | null | undefined }) {
   useHeadStyle("phone-conversation", conversationStyles)
   return (
-    <ContactAvatar size="lg" contact={{ name: name ?? "", phones: [], emails: [], ...(photo && { photo_data_url: photo }) }} />
+    <ContactAvatar size="lg" contact={{ name: name ?? "", phones: [], emails: [], ...(photo && { photo }) }} />
   )
 })
 

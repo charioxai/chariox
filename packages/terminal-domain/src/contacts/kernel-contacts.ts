@@ -1,48 +1,48 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// Kernel Contacts service client and pure iOS-style list helpers (rows 1014, 1145).
-// Powered by `Device.Contacts` (evolution-data-server on the kernel) and its `device_area`
-// (`area: "contacts"`) mark feed. Zero contact data is ever persisted in browser storage.
-import { contactSummaryOf, contactPhoneOf, contactEmailOf } from "./contact-resources.js"
-import {
-  contactUpdateRequest, type Contact, type ContactFields, type ContactImportSource, type ContactImportPreviewItem,
-  type ContactSummary, type ContactsCommand, type ContactsResult,
-} from "@chariox/kernel-client/device"
+// The kernel's `PersonContacts` client and the pure iOS-style list helpers (rows 1014, 1145, 1482): the person's contacts, the same on
+// every machine. The `person_contacts` kernel resource says when they changed. No contact is ever written to browser storage.
+import { contactBookStateOf, contactEmailOf, contactOf, contactPhoneOf, type Contact } from "./contact-resources.js"
+import type {
+  ContactBookState, ContactDetails, ContactImportPreviewItem, ContactImportSource, PersonContactsCommand, PersonContactsResult,
+} from "@chariox/kernel-client/person-contacts"
+import { readPersonAssetFrom } from "../person-doc/person-asset-moves.js"
 import { formatDialNumber } from "../phone/phone-client.js"
-import { flag, given, isRecord, listOf, oneOf, optional, words, type Read } from "../data/sanitize.js"
+import { flag, given, isRecord, listOf, oneOf, optional, whole, words, type Read } from "../data/sanitize.js"
 import { plainFailureText } from "../failure/plain-kernel-failure.js"
 import type { OutlineKernel } from "../navigator/outline.js"
 import type { KernelId, KernelLink, KernelRequest } from "../platform/kernel-link.js"
 
-export { contactSummaryOf } from "./contact-resources.js"
 export type {
-  ContactPhone, ContactEmail, ContactSummary, ContactPhoneLabel, ContactEmailLabel,
-  ContactImportSource, ContactImportPreviewItem,
-} from "@chariox/kernel-client/device"
+  ContactBookState, ContactPhone, ContactEmail, ContactPhoneLabel, ContactEmailLabel, ContactImportSource, ContactImportPreviewItem,
+} from "@chariox/kernel-client/person-contacts"
+export type { Contact, ContactsFeed } from "./contact-resources.js"
 
-/** Minimum protocol version where `Device.Contacts` exists. */
-export const contactsServiceMinimumProtocolVersion = 1040
+/** Minimum protocol version where `PersonContacts` exists. */
+export const contactsMinimumProtocolVersion = 1052
 
-/** Contacts asked for in one list page: kernels from `contactsServiceMinimumProtocolVersion` (1040) take at most 200. */
-export const contactsListPageLimit = 200
+/** Contacts asked for in one list page. */
+export const contactsListPageLimit = 1000
 
-export type ContactDetail = Contact
-export type ContactDraft = ContactFields
+export type ContactDraft = Omit<Contact, "id">
 export type ContactImportAction = ContactImportPreviewItem["action"]
-type ContactPayload<K extends ContactsResult["kind"]> = Omit<Extract<ContactsResult, { kind: K }>, "kind">
+type ContactPayload<K extends PersonContactsResult["kind"]> = Omit<Extract<PersonContactsResult, { kind: K }>, "kind">
 export type ContactImportPreview = ContactPayload<"import_preview">
 export type ContactImportResult = ContactPayload<"imported">
 export type ContactImportUndoResult = ContactPayload<"import_undone">
 export type ContactExportResult = ContactPayload<"exported">
+/** Two contacts that may be one person; the person says which. */
+export interface ContactPair { readonly one: Contact; readonly other: Contact }
+export interface ContactsPage { readonly contacts: readonly Contact[]; readonly total: number; readonly next_offset?: number }
 
 export interface ContactSection {
   readonly letter: string
-  readonly contacts: readonly ContactSummary[]
+  readonly contacts: readonly Contact[]
 }
 
 export interface GroupedContacts {
-  readonly myCard: ContactSummary | null
-  readonly favorites: readonly ContactSummary[]
+  readonly myCard: Contact | null
+  readonly favorites: readonly Contact[]
   readonly sections: readonly ContactSection[]
   readonly availableLetters: ReadonlySet<string>
 }
@@ -61,14 +61,7 @@ export class ContactsServiceError extends Error {
   }
 }
 
-const whole = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 0
 const importAction = oneOf<ContactImportAction>("create", "merge", "unchanged")
-
-export const contactDetailOf: Read<ContactDetail> = value => {
-  const base = contactSummaryOf(value)
-  if (!base || !isRecord(value) || !optional(value.note, words)) return undefined
-  return { ...base, ...given("note", value.note) }
-}
 
 const importPreviewItemOf: Read<ContactImportPreviewItem> = value => {
   if (!isRecord(value) || !importAction(value.action) || !words(value.name)) return undefined
@@ -130,22 +123,23 @@ export const contactImportResultOf: Read<ContactImportResult> = value => {
 }
 
 export const contactImportUndoResultOf: Read<ContactImportUndoResult> = value => {
-  if (!isRecord(value) || !words(value.batch_id) || !whole(value.removed) || !whole(value.restored)) return undefined
-  return { batch_id: value.batch_id, removed: value.removed, restored: value.restored }
+  if (!isRecord(value) || !words(value.batch_id) || !whole(value.removed) || !whole(value.restored) || !whole(value.kept)) return undefined
+  return { batch_id: value.batch_id, removed: value.removed, restored: value.restored, kept: value.kept }
 }
 
 export const contactExportResultOf: Read<ContactExportResult> = value => {
-  if (!isRecord(value) || !words(value.vcard_text) || !whole(value.count)) return undefined
-  return { vcard_text: value.vcard_text, count: value.count }
+  if (!isRecord(value) || !words(value.vcard_text) || !whole(value.count) || !optional(value.next_offset, whole)) return undefined
+  return { vcard_text: value.vcard_text, count: value.count, ...given("next_offset", value.next_offset) }
 }
 
-export function kernelSupportsContactsService(kernel: OutlineKernel): boolean {
-  return kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= contactsServiceMinimumProtocolVersion
+/** Whether a connected machine runs a version of Chariox from before its contacts were the person's own store. */
+export function contactsNeedUpdate(kernel: OutlineKernel): boolean {
+  return kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) < contactsMinimumProtocolVersion
 }
 
 // --- Pure iOS Contacts display, grouping, sorting, and search helpers ---
 
-export function contactDisplayName(contact: Pick<ContactSummary, "name" | "phones" | "emails">): string {
+export function contactDisplayName(contact: Pick<Contact, "name" | "phones" | "emails">): string {
   const trimmed = contact.name.trim()
   if (trimmed) return trimmed
   if (contact.phones[0]?.number.trim()) return formatDialNumber(contact.phones[0].number)
@@ -154,7 +148,7 @@ export function contactDisplayName(contact: Pick<ContactSummary, "name" | "phone
 }
 
 /** Monogram initials matching iOS Contacts avatars (`Morgan Rivera` -> `MR`, `Aaco` -> `A`, phone-only -> `#`). */
-export function contactInitials(contact: Pick<ContactSummary, "name" | "phones" | "emails">): string {
+export function contactInitials(contact: Pick<Contact, "name" | "phones" | "emails">): string {
   const trimmed = contact.name.trim()
   if (!trimmed) return "#"
   const parts = trimmed.split(/\s+/).filter(Boolean)
@@ -172,14 +166,14 @@ export function contactInitials(contact: Pick<ContactSummary, "name" | "phones" 
 }
 
 /** Alphabetical section letter (`A`..`Z` with Latin diacritics folded, or `#` for digits/symbols/unnamed). */
-export function contactSectionLetter(contact: Pick<ContactSummary, "name" | "phones" | "emails">): string {
+export function contactSectionLetter(contact: Pick<Contact, "name" | "phones" | "emails">): string {
   const label = contactDisplayName(contact)
   const folded = label.normalize("NFD").replace(/[\u0300-\u036f]/g, "")
   const first = folded.trim()[0]?.toUpperCase() ?? ""
   return first >= "A" && first <= "Z" ? first : "#"
 }
 
-export function sortContacts(contacts: readonly ContactSummary[]): readonly ContactSummary[] {
+export function sortContacts(contacts: readonly Contact[]): readonly Contact[] {
   return [...contacts].sort((a, b) => {
     const aUnnamed = a.name.trim().length === 0
     const bUnnamed = b.name.trim().length === 0
@@ -190,11 +184,11 @@ export function sortContacts(contacts: readonly ContactSummary[]): readonly Cont
   })
 }
 
-export function groupContactsForIos(contacts: readonly ContactSummary[]): GroupedContacts {
+export function groupContactsForIos(contacts: readonly Contact[]): GroupedContacts {
   const sorted = sortContacts(contacts)
   const myCard = sorted.find(contact => contact.is_me) ?? null
   const favorites = sorted.filter(contact => contact.favorite)
-  const buckets = new Map<string, ContactSummary[]>()
+  const buckets = new Map<string, Contact[]>()
   for (const contact of sorted) {
     const letter = contactSectionLetter(contact)
     let group = buckets.get(letter)
@@ -216,13 +210,14 @@ export function groupContactsForIos(contacts: readonly ContactSummary[]): Groupe
   return { myCard, favorites, sections, availableLetters }
 }
 
-/** Live client-side filter over the loaded contacts list (name, phone digits, email, organization). */
-export function filterContacts(contacts: readonly ContactSummary[], query: string): readonly ContactSummary[] {
+/** Live client-side filter over the loaded contacts list (name, other names, phone digits, email, organization). */
+export function filterContacts(contacts: readonly Contact[], query: string): readonly Contact[] {
   const trimmed = query.trim().toLowerCase()
   if (!trimmed) return contacts
   const queryDigits = trimmed.replace(/\D+/g, "")
   return contacts.filter(contact => {
     if (contact.name.toLowerCase().includes(trimmed)) return true
+    if (contact.aliases.some(alias => alias.toLowerCase().includes(trimmed))) return true
     if (contact.organization?.toLowerCase().includes(trimmed)) return true
     if (contact.emails.some(email => email.address.toLowerCase().includes(trimmed))) return true
     if (contact.phones.some(phone => {
@@ -234,149 +229,89 @@ export function filterContacts(contacts: readonly ContactSummary[], query: strin
   })
 }
 
-// --- Typed kernel Device.Contacts requests ---
+// --- Typed `PersonContacts` requests ---
 
-const contactsReq = (command: ContactsCommand): KernelRequest => ({
-  Device: { command: { op: "contacts", ...command } },
-})
+export const contactsRequest = (command: PersonContactsCommand): KernelRequest => ({ PersonContacts: { command } })
 
-export const contactsListAllRequest = (query?: string, limit = contactsListPageLimit, offset?: number): KernelRequest =>
-  contactsReq({
-    action: "list",
-    ...(query && query.trim() ? { query: query.trim() } : {}),
-    limit,
-    ...(offset !== undefined && offset > 0 ? { offset } : {}),
-  })
-
-export const contactsGetRequest = (id: string): KernelRequest =>
-  contactsReq({ action: "get", id })
-
-function cleanDraftFields(draft: ContactDraft): ContactFields {
-  const phones = draft.phones
-    .map(phone => ({ number: phone.number.trim(), ...(phone.label ? { label: phone.label } : {}) }))
-    .filter(phone => phone.number.length > 0)
-  const emails = draft.emails
-    .map(email => ({ address: email.address.trim(), ...(email.label ? { label: email.label } : {}) }))
-    .filter(email => email.address.length > 0)
-  const note = draft.note?.trim()
-  const organization = draft.organization?.trim()
+/** What a contact says, as a request sends it: without its id and its empty lists. */
+function detailsOf({ name, phones, emails, aliases, handles, note, organization, photo, favorite, is_me }: ContactDraft): ContactDetails {
   return {
+    name,
+    ...(phones.length > 0 ? { phones } : {}),
+    ...(emails.length > 0 ? { emails } : {}),
+    ...(aliases.length > 0 ? { aliases } : {}),
+    ...(handles.length > 0 ? { handles } : {}),
+    ...given("note", note),
+    ...given("organization", organization),
+    ...given("photo", photo),
+    favorite,
+    is_me,
+  }
+}
+
+/** A contact as the person wrote it in the editor, without the spaces around and the rows left empty. */
+function written(draft: ContactDraft): ContactDetails {
+  const phones = draft.phones.map(phone => ({ ...phone, number: phone.number.trim() })).filter(phone => phone.number.length > 0)
+  const emails = draft.emails.map(email => ({ ...email, address: email.address.trim() })).filter(email => email.address.length > 0)
+  return detailsOf({
+    ...draft,
     name: draft.name.trim(),
     phones,
     emails,
-    ...(note ? { note } : {}),
-    ...(organization ? { organization } : {}),
-    favorite: draft.favorite,
-    is_me: draft.is_me,
-  }
-}
-
-export const contactsCreateRequest = (draft: ContactDraft): KernelRequest =>
-  contactsReq({ action: "create", ...cleanDraftFields(draft) })
-
-export const contactsUpdateRequest = (id: string, draft: ContactDraft): KernelRequest =>
-  contactUpdateRequest(id, cleanDraftFields(draft))
-
-export const contactsDeleteRequest = (id: string): KernelRequest =>
-  contactsReq({ action: "delete", id })
-
-export const contactsPreviewImportRequest = (source: ContactImportSource): KernelRequest =>
-  contactsReq({ action: "preview_import", ...source })
-
-export const contactsImportVcardRequest = (source: ContactImportSource): KernelRequest =>
-  contactsReq({ action: "import_vcard", ...source })
-
-export const contactsUndoImportRequest = (batchId: string): KernelRequest =>
-  contactsReq({ action: "undo_import", batch_id: batchId })
-
-export const contactsExportVcardRequest = (ids?: readonly string[]): KernelRequest =>
-  contactsReq({
-    action: "export_vcard",
-    ...(ids && ids.length > 0 ? { ids: [...ids] } : {}),
+    note: draft.note?.trim() || undefined,
+    organization: draft.organization?.trim() || undefined,
   })
-
-function readContactsEnvelope(response: unknown): Record<string, unknown> {
-  if (!isRecord(response) || !isRecord(response.Device) || !isRecord(response.Device.result)) {
-    throw new ContactsServiceError("The machine returned an unexpected reply to a contacts request.")
-  }
-  const result = response.Device.result
-  if (result.op !== "contacts" || !isRecord(result.contacts)) {
-    throw new ContactsServiceError("The machine did not return a contacts reply.")
-  }
-  return result.contacts
 }
 
-export function readContactsListResponse(response: unknown): {
-  readonly contacts: readonly ContactSummary[]
-  readonly total: number
-  readonly next_offset?: number
-} {
-  const body = readContactsEnvelope(response)
-  if (body.kind !== "list") throw new ContactsServiceError("The machine did not return a contacts list.")
-  const contacts = listOf(body.contacts, contactSummaryOf)
-  if (!contacts || !whole(body.total) || !optional(body.next_offset, whole)) {
-    throw new ContactsServiceError("The machine returned a contacts list this client could not read.")
-  }
-  return { contacts, total: body.total, ...given("next_offset", body.next_offset) }
+export const contactsCreateRequest = (draft: ContactDraft): KernelRequest => contactsRequest({ action: "create", contact: written(draft) })
+
+/** `was` is the contact as the person saw it, so what another machine changed meanwhile stays. */
+export const contactsUpdateRequest = (was: Contact, now: ContactDraft): KernelRequest =>
+  contactsRequest({ action: "update", id: was.id, was: detailsOf(was), now: written(now) })
+
+/** The answer of one `kind`, read strictly. */
+function answer<T>(response: unknown, kind: PersonContactsResult["kind"], read: Read<T>): T {
+  const contacts = isRecord(response) && isRecord(response.PersonContacts) ? response.PersonContacts.contacts : undefined
+  const value = isRecord(contacts) && contacts.kind === kind ? read(contacts) : undefined
+  if (value === undefined) throw new ContactsServiceError("The machine answered a contacts request in a way this client could not read.")
+  return value
 }
 
-export function readContactDetailResponse(response: unknown): ContactDetail {
-  const body = readContactsEnvelope(response)
-  if (body.kind !== "contact") throw new ContactsServiceError("The machine did not return the contact.")
-  const contact = contactDetailOf(body.contact)
-  if (!contact) throw new ContactsServiceError("The machine returned a contact this client could not read.")
-  return contact
+const pageOf: Read<ContactsPage> = value => {
+  if (!isRecord(value) || !whole(value.total) || !optional(value.next_offset, whole)) return undefined
+  const contacts = listOf(value.contacts, contactOf)
+  return contacts && { contacts, total: value.total, ...given("next_offset", value.next_offset) }
 }
-
-export function readContactDeletedResponse(response: unknown): string {
-  const body = readContactsEnvelope(response)
-  if (body.kind !== "deleted" || !words(body.id)) throw new ContactsServiceError("The machine did not confirm deleting the contact.")
-  return body.id
-}
-
-export function readContactImportPreviewResponse(response: unknown): ContactImportPreview {
-  const body = readContactsEnvelope(response)
-  if (body.kind !== "import_preview") throw new ContactsServiceError("The machine did not return an import preview.")
-  const preview = contactImportPreviewOf(body)
-  if (!preview) throw new ContactsServiceError("The machine returned an import preview this client could not read.")
-  return preview
-}
-
-export function readContactImportResponse(response: unknown): ContactImportResult {
-  const body = readContactsEnvelope(response)
-  if (body.kind !== "imported") throw new ContactsServiceError("The machine did not confirm the contacts import.")
-  const result = contactImportResultOf(body)
-  if (!result) throw new ContactsServiceError("The machine returned an import result this client could not read.")
-  return result
-}
-
-export function readContactUndoImportResponse(response: unknown): ContactImportUndoResult {
-  const body = readContactsEnvelope(response)
-  if (body.kind !== "import_undone") throw new ContactsServiceError("The machine did not confirm undoing the import.")
-  const result = contactImportUndoResultOf(body)
-  if (!result) throw new ContactsServiceError("The machine returned an undo result this client could not read.")
-  return result
-}
-
-export function readContactExportResponse(response: unknown): ContactExportResult {
-  const body = readContactsEnvelope(response)
-  if (body.kind !== "exported") throw new ContactsServiceError("The machine did not return exported contacts.")
-  const result = contactExportResultOf(body)
-  if (!result) throw new ContactsServiceError("The machine returned exported contacts this client could not read.")
-  return result
-}
+const answeredContact: Read<Contact> = value => isRecord(value) ? contactOf(value.contact) : undefined
+const answeredBook: Read<ContactBookState> = value => isRecord(value) ? contactBookStateOf(value.book) : undefined
+const pairsOf: Read<readonly ContactPair[]> = value => isRecord(value)
+  ? listOf(value.pairs, pair => {
+    const one = isRecord(pair) ? contactOf(pair.one) : undefined
+    const other = isRecord(pair) ? contactOf(pair.other) : undefined
+    return one && other && { one, other }
+  })
+  : undefined
 
 export interface KernelContactsClient {
   readonly kernelId: KernelId
-  list(query?: string, limit?: number, offset?: number): Promise<{ readonly contacts: readonly ContactSummary[]; readonly total: number; readonly next_offset?: number }>
-  get(id: string): Promise<ContactDetail>
-  create(draft: ContactDraft): Promise<ContactDetail>
-  update(id: string, draft: ContactDraft): Promise<ContactDetail>
-  delete(id: string): Promise<string>
+  list(offset?: number): Promise<ContactsPage>
+  create(draft: ContactDraft): Promise<Contact>
+  update(was: Contact, now: ContactDraft): Promise<Contact>
+  delete(id: string): Promise<void>
+  /** The pairs that may be one person each. */
+  pairs(): Promise<readonly ContactPair[]>
+  /** The person's answer to a pair. */
+  answerPair(pair: ContactPair, same: boolean): Promise<void>
   previewImport(source: ContactImportSource): Promise<ContactImportPreview>
   importVcard(source: ContactImportSource): Promise<ContactImportResult>
   undoImport(batchId: string): Promise<ContactImportUndoResult>
+  /** The whole file, however many parts the machine sends it in. */
   exportVcard(ids?: readonly string[]): Promise<ContactExportResult>
+  takeBookOver(): Promise<ContactBookState>
+  putBookBack(): Promise<ContactBookState>
+  answerBookGone(deleted: boolean): Promise<ContactBookState>
+  /** The bytes of a contact's photo. */
+  photo(sha256: string): Promise<Uint8Array<ArrayBuffer>>
 }
 
 function normalizeFailure(error: unknown, fallback: string): ContactsServiceError {
@@ -391,33 +326,54 @@ export function createKernelContactsClient(
   kernelId: KernelId,
   link: Pick<KernelLink, "send">,
 ): KernelContactsClient {
-  const send = async <T>(request: KernelRequest, parse: (reply: unknown) => T, fallback: string): Promise<T> => {
+  const ask = async <T>(request: KernelRequest, kind: PersonContactsResult["kind"], read: Read<T>, fallback: string): Promise<T> => {
     try {
-      const reply = await link.send<unknown>(request)
-      return parse(reply)
+      return answer(await link.send<unknown>(request), kind, read)
     } catch (error) {
       throw normalizeFailure(error, fallback)
     }
   }
+  const book = (command: PersonContactsCommand, fallback: string) => ask(contactsRequest(command), "book", answeredBook, fallback)
   return {
     kernelId,
-    list: (query, limit = contactsListPageLimit, offset?: number) =>
-      send(contactsListAllRequest(query, limit, offset), readContactsListResponse, "Could not load contacts."),
-    get: id =>
-      send(contactsGetRequest(id), readContactDetailResponse, "Could not load this contact."),
+    list: (offset = 0) =>
+      ask(contactsRequest({ action: "list", limit: contactsListPageLimit, ...(offset > 0 ? { offset } : {}) }), "list", pageOf, "Could not load contacts."),
     create: draft =>
-      send(contactsCreateRequest(draft), readContactDetailResponse, "Could not save the contact."),
-    update: (id, draft) =>
-      send(contactsUpdateRequest(id, draft), readContactDetailResponse, "Could not update the contact."),
-    delete: id =>
-      send(contactsDeleteRequest(id), readContactDeletedResponse, "Could not delete the contact."),
+      ask(contactsCreateRequest(draft), "contact", answeredContact, "Could not save the contact."),
+    update: (was, now) =>
+      ask(contactsUpdateRequest(was, now), "contact", answeredContact, "Could not update the contact."),
+    delete: async id => {
+      await ask(contactsRequest({ action: "delete", id }), "deleted", value => value, "Could not delete the contact.")
+    },
+    pairs: () =>
+      ask(contactsRequest({ action: "maybe_one" }), "maybe_one", pairsOf, "Could not look for duplicates."),
+    answerPair: async ({ one, other }, same) => {
+      const request = contactsRequest({ action: "answer_maybe_one", one: one.id, other: other.id, same })
+      await ask<unknown>(request, same ? "contact" : "maybe_one", value => value, "Could not save your answer.")
+    },
     previewImport: source =>
-      send(contactsPreviewImportRequest(source), readContactImportPreviewResponse, "Could not read this vCard file."),
+      ask(contactsRequest({ action: "preview_import", ...source }), "import_preview", contactImportPreviewOf, "Could not read this vCard file."),
     importVcard: source =>
-      send(contactsImportVcardRequest(source), readContactImportResponse, "Could not import contacts."),
+      ask(contactsRequest({ action: "import_vcard", ...source }), "imported", contactImportResultOf, "Could not import contacts."),
     undoImport: batchId =>
-      send(contactsUndoImportRequest(batchId), readContactUndoImportResponse, "Could not undo the import."),
-    exportVcard: ids =>
-      send(contactsExportVcardRequest(ids), readContactExportResponse, "Could not export contacts."),
+      ask(contactsRequest({ action: "undo_import", batch_id: batchId }), "import_undone", contactImportUndoResultOf, "Could not undo the import."),
+    exportVcard: async ids => {
+      const parts: string[] = []
+      let count = 0
+      let offset: number | undefined
+      do {
+        const command = { action: "export_vcard", ...(ids && ids.length > 0 ? { ids } : {}), ...given("offset", offset) } as const
+        const part: ContactExportResult = await ask(contactsRequest(command), "exported", contactExportResultOf, "Could not export contacts.")
+        parts.push(part.vcard_text)
+        count += part.count
+        if (part.next_offset !== undefined && part.next_offset <= (offset ?? 0)) throw new ContactsServiceError("Could not export contacts.")
+        offset = part.next_offset
+      } while (offset !== undefined)
+      return { vcard_text: parts.join(""), count }
+    },
+    takeBookOver: () => book({ action: "take_book_over" }, "Could not take in this phone's address book."),
+    putBookBack: () => book({ action: "put_book_back" }, "Could not put this phone's address book back."),
+    answerBookGone: deleted => book({ action: "answer_book_gone", deleted }, "Could not save your answer."),
+    photo: sha256 => readPersonAssetFrom((_, request) => link.send<unknown>(request), kernelId, sha256),
   }
 }

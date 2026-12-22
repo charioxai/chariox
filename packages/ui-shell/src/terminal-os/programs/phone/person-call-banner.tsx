@@ -13,7 +13,7 @@ import {
   type PhoneActionOutcome,
   type Store,
 } from "@chariox/terminal-domain"
-import { formatCallDuration, isCallMovedOn, matchContactForNumber } from "@chariox/terminal-domain/phone"
+import { formatCallDuration, isCallMovedOn } from "@chariox/terminal-domain/phone"
 import { useAction } from "../../data/use-action.js"
 import { useCallBannerActions, usePhoneData } from "../../data/use-phone-client.js"
 import { Icon } from "../../icon.js"
@@ -104,7 +104,6 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
     client,
     status,
     activeCall: liveCall,
-    contacts,
     applyOutcome,
     resync,
     syncCount,
@@ -138,8 +137,7 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
 
   if (!activeCall) return null
 
-  const contactName = matchContactForNumber(activeCall.number, contacts)?.name ?? null
-  const caller = displayParty(activeCall.contact_name?.trim() || contactName, activeCall.number)
+  const caller = displayParty(activeCall.contact_name, activeCall.number)
   const statusLine = activeCall.state === "dialing"
     ? "Calling…"
     : activeCall.state === "ringing_out"

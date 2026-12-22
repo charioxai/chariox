@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { ChoiceRow } from "../../choice-row.js"
 import { memo, useRef, useState } from "react"
-import type { ContactDetail, ContactDraft, ContactEmailLabel, ContactPhoneLabel } from "@chariox/terminal-domain"
+import type { Contact, ContactDraft, ContactEmailLabel, ContactPhoneLabel } from "@chariox/terminal-domain"
 import { Icon } from "../../icon.js"
 import { useCompact } from "../../use-compact.js"
 import { useFastTouchTap } from "../../use-fast-touch-tap.js"
@@ -28,7 +28,7 @@ export const ContactEditorView = memo(function ContactEditorView({
   onCancel,
   onSave,
 }: {
-  readonly initial: ContactDetail | null
+  readonly initial: Contact | null
   readonly defaultMyCard?: boolean
   readonly busy: boolean
   readonly onCancel: () => void
@@ -62,6 +62,10 @@ export const ContactEditorView = memo(function ContactEditorView({
     event.preventDefault()
     if (!hasContent || busy) return
     onSave({
+      // What the editor does not show stays as it is.
+      aliases: initial?.aliases ?? [],
+      handles: initial?.handles ?? [],
+      photo: initial?.photo,
       name: name.trim(),
       organization: organization.trim() || undefined,
       phones: phones
@@ -114,7 +118,7 @@ export const ContactEditorView = memo(function ContactEditorView({
               name,
               phones,
               emails,
-              ...(initial?.photo_data_url ? { photo_data_url: initial.photo_data_url } : {}),
+              ...(initial?.photo ? { photo: initial.photo } : {}),
             }}
             size="lg"
           />
