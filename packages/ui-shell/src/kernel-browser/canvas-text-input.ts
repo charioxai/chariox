@@ -108,7 +108,7 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
     const alreadyFocused = canvas.ownerDocument.activeElement === sink || canvas.ownerDocument.activeElement === canvas
     notifyBrowserKeyboardTap(alreadyFocused ? phoneTarget : null)
   }
-  canvas.addEventListener("pointerdown", onCanvasPointerDown)
+  canvas.addEventListener("pointerdown", onCanvasPointerDown, { passive: true })
   const unregisterPhoneTarget = registerBrowserKeyboardTarget(sink, phoneTarget)
   const unregisterCanvasTarget = registerBrowserKeyboardTarget(canvas, phoneTarget)
   if (retainedFocus) focus()

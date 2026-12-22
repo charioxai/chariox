@@ -99,10 +99,10 @@ export class BrowserNavigationTransition {
  }) {
   // The previous page is visible but inert until the native preview or the new mirror takes over: keep the click, never drop it.
   this.held=new HeldClickKeeper(options.container,()=>!this.closed&&this.active&&!this.showing,state=>options.diagnostic('held_click',state),()=>options.mirror()?.renderer.releaseTypeAhead?.())
-  options.canvas.ownerDocument.addEventListener('pointerdown',this.press,true)
-  options.canvas.ownerDocument.addEventListener('pointermove',this.move,true)
-  options.canvas.ownerDocument.addEventListener('pointerup',this.release,true)
-  options.canvas.ownerDocument.addEventListener('pointercancel',this.release,true)
+  options.canvas.ownerDocument.addEventListener('pointerdown',this.press,{capture:true,passive:true})
+  options.canvas.ownerDocument.addEventListener('pointermove',this.move,{capture:true,passive:true})
+  options.canvas.ownerDocument.addEventListener('pointerup',this.release,{capture:true,passive:true})
+  options.canvas.ownerDocument.addEventListener('pointercancel',this.release,{capture:true,passive:true})
   options.canvas.ownerDocument.defaultView?.addEventListener('blur',this.release)
  }
  private press = (event: Event) => {
