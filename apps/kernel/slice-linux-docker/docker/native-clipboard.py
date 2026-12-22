@@ -35,14 +35,18 @@ def clipboard_source(connection, processes, tree, accessibility):
     # with a proved process identity may supply an agent-requested clipboard.
     identity=owner_identity(connection)
     if identity is None or identity[1] is None:return None
+    if not isinstance(tree,dict) or not isinstance(processes,list):return None
     # MP-11 #904 review 1: retained public nodes of a truncated walk can hide
     # a protected subtree of the owner; only a complete traversal proves it.
-    if not tree.get('available') or tree.get('traversed') is not True:return None
+    if tree.get('available') is not True or tree.get('traversed') is not True:return None
+    raw_nodes=tree.get('nodes',[])
+    if not isinstance(raw_nodes,list):return None
     pid=identity[1]
-    process=next((p for p in processes if p['pid']==pid),None)
-    nodes=[n for n in tree.get('nodes',[]) if n.get('pid')==pid]
-    if not process or not accessibility.alive(process) or not nodes:return None
-    return (identity[0],pid,process['started'])
+    process=next((p for p in processes if isinstance(p,dict) and p.get('pid')==pid),None)
+    started=process.get('started') if process else None
+    nodes=[n for n in raw_nodes if isinstance(n,dict) and n.get('pid')==pid]
+    if not process or not isinstance(started,str) or not started or not accessibility.alive(process) or not nodes:return None
+    return (identity[0],pid,started)
 
 
 def display_module():
@@ -54,9 +58,10 @@ def display_module():
 
 
 def public_clipboard(processes, accessibility, browser_processes=None):
+    if not isinstance(processes,list) or not processes:return None
     before=accessibility.snapshot(processes,browser_processes)
-    if not before['available'] or not before['complete'] or before.get('uncovered'):return None
-    if not processes or not before.get('nodes'):return None
+    if not isinstance(before,dict) or before.get('available') is not True or before.get('complete') is not True or before.get('uncovered'):return None
+    if not isinstance(before.get('nodes'),list) or not before.get('nodes'):return None
     connection=None
     try:
         connection=_x11_module.open_display(display_module())
