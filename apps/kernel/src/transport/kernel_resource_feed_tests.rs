@@ -437,7 +437,10 @@ async fn the_person_contacts_resource_moves_with_a_contact_and_says_nothing_of_i
         .unwrap();
     assert!(refused.is_empty(), "{refused:?}");
     let (_, body) = next_change(&mut events).await;
-    assert_eq!(body["snapshot"]["data"], json!({ "sequence": 0 }));
+    assert_eq!(
+        body["snapshot"]["data"],
+        json!({ "sequence": 0, "book": { "state": "not_taken_over" } })
+    );
 
     let details = crate::local::ContactDetails {
         name: "Anna".into(),
@@ -456,7 +459,10 @@ async fn the_person_contacts_resource_moves_with_a_contact_and_says_nothing_of_i
         })
         .unwrap();
     let (_, body) = next_change(&mut events).await;
-    assert_eq!(body["snapshot"]["data"], json!({ "sequence": 1 }));
+    assert_eq!(
+        body["snapshot"]["data"],
+        json!({ "sequence": 1, "book": { "state": "not_taken_over" } })
+    );
 
     let (inbox, _events) = kernel.feed();
     let refused = submit_watch_set(&inbox, vec![watch("person_contacts", None)], collaborator())

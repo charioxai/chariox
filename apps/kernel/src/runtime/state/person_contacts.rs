@@ -4,8 +4,10 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use crate::durable_state::person_contacts::ContactChange;
 use crate::error::DaemonError;
-use crate::person_contacts::{ContactRecord, ShownContacts};
+use crate::person_contacts::{BookCards, CardNow, Cards as _, ContactRecord, ShownContacts};
+use crate::person_doc::Stamp;
 
+use super::address_book::address_book_is_absent;
 use super::{KernelRuntimeState, RuntimeChangeSignal};
 
 #[derive(Default)]
@@ -52,7 +54,7 @@ impl KernelRuntimeState {
     }
 
     /// The contacts for a caller's or a sender's name; `None` when they cannot be read.
-    pub(super) async fn contacts_for_names(&self) -> Option<Arc<ShownContacts>> {
+    pub(crate) async fn contacts_for_names(&self) -> Option<Arc<ShownContacts>> {
         #[cfg(test)]
         {
             let held = self
@@ -68,10 +70,32 @@ impl KernelRuntimeState {
         }
         // Only the first read of all goes to the disk.
         let state = self.clone();
-        tokio::task::spawn_blocking(move || state.person_contacts().ok())
-            .await
-            .ok()
-            .flatten()
+        let stored = tokio::task::spawn_blocking(move || {
+            if state.address_book_is_followed() {
+                state.person_contacts().map(NamesFrom::Contacts)
+            } else {
+                state
+                    .with_contact_records(|records| records.values().cloned().collect())
+                    .map(NamesFrom::ContactsAndBook)
+            }
+        })
+        .await
+        .ok()?
+        .ok()?;
+        let mut records = match stored {
+            NamesFrom::Contacts(shown) => return Some(shown),
+            NamesFrom::ContactsAndBook(records) => records,
+        };
+        // Not taken over yet, or put back: a name may be known only to the phone's address book.
+        match self.owned.device.address_book_cards().await {
+            Ok(cards) => records.extend(records_of_cards(&cards)),
+            // There is none, so the contacts here are all there are.
+            Err(error) if address_book_is_absent(&error) => {}
+            // Without contacts either, nobody can say that the number is unknown.
+            Err(_) if records.is_empty() => return None,
+            Err(_) => {}
+        }
+        Some(Arc::new(ShownContacts::new(&records, 0)))
     }
 
     #[cfg(test)]
@@ -137,7 +161,7 @@ impl KernelRuntimeState {
             Ok((Arc::clone(&held.shown), any))
         })?;
         if changed {
-            self.owned.person_contacts.changes.record_change();
+            self.person_contacts_moved();
         }
         Ok(shown)
     }
@@ -172,6 +196,11 @@ impl KernelRuntimeState {
         result
     }
 
+    /// Wakes those who watch the contacts, also when only the state of the phone's address book moved.
+    pub(super) fn person_contacts_moved(&self) {
+        self.owned.person_contacts.changes.record_change();
+    }
+
     pub(crate) fn person_contacts_change_sequence(&self) -> u64 {
         self.owned.person_contacts.changes.sequence()
     }
@@ -183,4 +212,25 @@ impl KernelRuntimeState {
             .wait_for_change_after(sequence)
             .await;
     }
+}
+
+enum NamesFrom {
+    Contacts(Arc<ShownContacts>),
+    ContactsAndBook(Vec<ContactRecord>),
+}
+
+/// The address book's cards as contacts for one reading; nothing of them is stored.
+fn records_of_cards(cards: &[CardNow]) -> impl Iterator<Item = ContactRecord> + '_ {
+    cards.iter().map(|card| {
+        let stamp = Stamp {
+            ms: 0,
+            n: 0,
+            r: "0".repeat(16),
+        };
+        ContactRecord::new(
+            format!("card-{}", card.uid),
+            &BookCards.details(&card.card),
+            &stamp,
+        )
+    })
 }

@@ -35,7 +35,8 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS person_contacts_exchange (
             only_row INTEGER PRIMARY KEY CHECK (only_row = 1),
             copy TEXT NOT NULL,
-            since_ms INTEGER NOT NULL
+            since_ms INTEGER NOT NULL,
+            ended INTEGER NOT NULL
         );",
     )?;
     // Random, so it names no machine; kept, so this copy's stamps never collide with its own earlier ones.
@@ -71,7 +72,7 @@ pub(crate) enum ContactChange {
     },
     /// The address book was taken over: from now on both sides exchange their changes.
     BeginExchange(BookExchange),
-    /// The address book is by itself again. The contacts here stay.
+    /// The address book is by itself again, and stays so until the person says otherwise. The contacts here stay.
     EndExchange,
 }
 
@@ -80,6 +81,8 @@ pub(crate) struct BookExchange {
     /// Where the copy of the address book is that was made before the take-over.
     pub(crate) copy: String,
     pub(crate) since_ms: u64,
+    /// The person put the address book back.
+    pub(crate) ended: bool,
 }
 
 /// A contact's card in the machine's own address book, as it was when both last held the same.
@@ -159,16 +162,17 @@ impl DurableKernelStateStore {
         read().map_err(|error| state_error(error.0))
     }
 
-    /// `None` while the address book is not taken over.
+    /// `None` before the address book was first taken over.
     pub(crate) fn person_contacts_exchange(&self) -> Result<Option<BookExchange>, DaemonError> {
         self.lock_connection("person_contacts.read_exchange")?
             .query_row(
-                "SELECT copy, since_ms FROM person_contacts_exchange",
+                "SELECT copy, since_ms, ended FROM person_contacts_exchange",
                 [],
                 |row| {
                     Ok(BookExchange {
                         copy: row.get(0)?,
                         since_ms: u64::try_from(row.get::<_, i64>(1)?).unwrap_or_default(),
+                        ended: row.get(2)?,
                     })
                 },
             )
@@ -305,16 +309,20 @@ impl<'a> Writing<'a> {
                 )?;
                 Ok(None)
             }
-            ContactChange::BeginExchange(BookExchange { copy, since_ms }) => {
+            ContactChange::BeginExchange(BookExchange {
+                copy,
+                since_ms,
+                ended,
+            }) => {
                 self.transaction.execute(
-                    "INSERT INTO person_contacts_exchange (only_row, copy, since_ms) VALUES (1, ?1, ?2)",
-                    params![copy, i64::try_from(since_ms).unwrap_or(i64::MAX)],
+                    "INSERT OR REPLACE INTO person_contacts_exchange (only_row, copy, since_ms, ended) VALUES (1, ?1, ?2, ?3)",
+                    params![copy, i64::try_from(since_ms).unwrap_or(i64::MAX), ended],
                 )?;
                 Ok(None)
             }
             ContactChange::EndExchange => {
                 self.transaction
-                    .execute("DELETE FROM person_contacts_exchange", [])?;
+                    .execute("UPDATE person_contacts_exchange SET ended = 1", [])?;
                 self.transaction
                     .execute("DELETE FROM person_contacts_book_cards", [])?;
                 Ok(None)

@@ -59,8 +59,9 @@ pub enum PersonContactsCommand {
     },
     /// How it stands with the phone's own address book on this machine.
     BookStatus,
-    /// Takes every contact of the phone's address book over and keeps both the same from then on. A private copy of
-    /// the address book is made first.
+    /// Takes every contact of the phone's address book over and keeps both the same from then on; a private copy of
+    /// the address book is made first. Happens by itself the first time. Sent after `put_book_back`, or to try again
+    /// at once.
     TakeBookOver,
     /// Makes the phone's address book as it was before it was taken over, and ends the exchange. The contacts here
     /// stay.
@@ -212,10 +213,19 @@ pub enum PersonContactsResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ContactBookState {
-    /// It stands by itself.
+    /// This machine has none; contacts work here without it.
+    NoAddressBook,
+    /// Not taken over yet. Names of callers still come from it.
     NotTakenOver,
+    TakingOver,
+    /// Nothing was changed, and it is tried again. Names of callers still come from it.
+    TakeOverFailed,
+    /// The person put it back; it stands by itself.
+    PutBack,
     /// Both are kept the same.
-    TakenOver { since_ms: u64 },
+    TakenOver {
+        since_ms: u64,
+    },
     /// `gone` of the `known` contacts are not in it any more. Nothing goes on until `answer_book_gone`.
     ManyGone {
         since_ms: u64,

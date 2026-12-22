@@ -177,7 +177,7 @@ enum FeedResource {
     /// The owner's person document: the kernel's sequence, so a client syncs when it moves,
     /// and the appearance preview an agent shows on this kernel's open clients.
     PersonDoc,
-    /// The person's contacts: the store's sequence and none of their data.
+    /// The person's contacts: the store's sequence and how it stands with the phone's address book.
     PersonContacts,
     MachineRoomResources {
         session_id: String,
@@ -732,7 +732,10 @@ impl Feed {
                 // The request makes the owner check; what it answers stays here.
                 self.read_request(first_contact_request()).await?;
                 let shown = self.router.runtime_state().person_contacts()?;
-                Ok(serde_json::json!({ "sequence": shown.sequence }))
+                Ok(serde_json::json!({
+                    "sequence": shown.sequence,
+                    "book": self.router.runtime_state().address_book_state()?,
+                }))
             }
             FeedResource::Calls => {
                 let locked = self.is_locked_screen();

@@ -2061,9 +2061,9 @@ async fn the_exchange_adds_changes_and_removes_cards_and_leaves_one_that_moved_o
 
     let machine = phone().await;
     machine.seed(&[
-        card(&["FN:Person A"]),
-        card(&["FN:Person B"]),
-        card(&["FN:Person C"]),
+        card(&["UID:a", "FN:Person A"]),
+        card(&["UID:b", "FN:Person B"]),
+        card(&["UID:c", "FN:Person C"]),
     ]);
     let cards = machine.services.address_book_cards().await.unwrap();
     assert_eq!(cards.len(), 3);
@@ -2120,4 +2120,118 @@ async fn the_exchange_adds_changes_and_removes_cards_and_leaves_one_that_moved_o
         .collect();
     names.sort();
     assert_eq!(names, ["Changed A", "Person B", "Person N"]);
+}
+
+/// The whole machine on this address book, as it runs.
+fn running_on(
+    machine: Machine,
+) -> (
+    crate::runtime::router::CommandRouter,
+    PathBuf,
+    Vec<Box<dyn std::any::Any>>,
+) {
+    let Machine {
+        _temp,
+        _bus,
+        _eds,
+        services,
+        world: _,
+    } = machine;
+    let config = crate::DaemonConfig::for_tests();
+    let copies = config
+        .person_asset_root()
+        .with_file_name("address-book-copies");
+    let mut app = crate::DaemonApp::bootstrap(config).unwrap();
+    app.device = Arc::new(services);
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity(
+        Arc::new(tokio::sync::Mutex::new(app)),
+        1,
+    );
+    (
+        router,
+        copies,
+        vec![Box::new(_eds), Box::new(_bus), Box::new(_temp)],
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caller_keeps_the_name_before_after_and_without_the_take_over() {
+    use crate::local::ContactBookState;
+
+    let machine = phone().await;
+    machine.seed(&[
+        card(&["UID:a", "FN:Person A", "TEL;TYPE=CELL:+99 100 20001"]),
+        card(&["UID:b", "FN:Person B", "TEL;TYPE=CELL:+99 100 20002"]),
+    ]);
+    let world = machine.world.clone();
+    let before = world.get().cards.clone();
+    let (router, copies, _served) = running_on(machine);
+    let state = router.runtime_state();
+    let name = || async {
+        let contacts = state.contacts_for_names().await.expect("contacts");
+        contacts.name_of_number("+99 100 20001")
+    };
+    assert_eq!(name().await.as_deref(), Some("Person A"));
+
+    // The private copy cannot be written: nothing is taken over and nothing changed.
+    std::fs::create_dir_all(copies.parent().unwrap()).unwrap();
+    std::fs::write(&copies, "in the way").unwrap();
+    state.take_address_book_over().await.unwrap_err();
+    assert_eq!(
+        state.address_book_state().unwrap(),
+        ContactBookState::TakeOverFailed
+    );
+    assert!(state.person_contacts().unwrap().people().is_empty());
+    assert_eq!(name().await.as_deref(), Some("Person A"));
+
+    // At the start of the machine it happens by itself.
+    std::fs::remove_file(&copies).unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let exchange = tokio::spawn(state.clone().run_address_book_exchange(stopped));
+    let until = |wanted: fn(&ContactBookState) -> bool| {
+        let state = state.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while !wanted(&state.address_book_state().unwrap()) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the address book's state")
+        }
+    };
+    until(|book| matches!(book, ContactBookState::TakenOver { .. })).await;
+    assert_eq!(name().await.as_deref(), Some("Person A"));
+    assert_eq!(state.person_contacts().unwrap().people().len(), 2);
+    assert!(world.get().cards == before, "the address book changed");
+
+    // Put back, it stays so, and the names stay.
+    state.put_address_book_back().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        state.address_book_state().unwrap(),
+        ContactBookState::PutBack
+    );
+    assert_eq!(name().await.as_deref(), Some("Person A"));
+    assert!(world.get().cards == before, "the address book changed");
+
+    // The person's own wish takes it over again, and nobody is there twice.
+    state.take_address_book_over().await.unwrap();
+    until(|book| matches!(book, ContactBookState::TakenOver { .. })).await;
+    assert_eq!(state.person_contacts().unwrap().people().len(), 2);
+    stop.send_replace(true);
+    exchange.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_machine_without_an_address_book_says_so_and_names_from_its_contacts() {
+    let (router, _, _served) = running_on(machine_with(Eds::Missing, |_| {}).await);
+    let state = router.runtime_state();
+    state.take_address_book_over().await.unwrap_err();
+    assert_eq!(
+        state.address_book_state().unwrap(),
+        crate::local::ContactBookState::NoAddressBook
+    );
+    let contacts = state.contacts_for_names().await.expect("contacts");
+    assert_eq!(contacts.name_of_number("+99 100 20001"), None);
 }

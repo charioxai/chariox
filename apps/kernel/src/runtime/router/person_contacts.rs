@@ -2,9 +2,8 @@
 use crate::durable_state::person_contacts::ContactChange;
 use crate::error::DaemonError;
 use crate::local::{
-    ContactBookState, ContactDetails, LocalDaemonResponse, MaybeOneContact, PersonContact,
-    PersonContactsCommand, PersonContactsResult, PERSON_CONTACTS_LIST_LIMIT,
-    PERSON_CONTACTS_LIST_LIMIT_MAX,
+    ContactDetails, LocalDaemonResponse, MaybeOneContact, PersonContact, PersonContactsCommand,
+    PersonContactsResult, PERSON_CONTACTS_LIST_LIMIT, PERSON_CONTACTS_LIST_LIMIT_MAX,
 };
 use crate::person_contacts::{Details, Item, Person, ShownContacts};
 use crate::runtime::command::KernelCommand;
@@ -103,37 +102,26 @@ async fn run(
                 Ok(maybe_one(&shown))
             }
         }
-        PersonContactsCommand::BookStatus => book(state).await,
+        PersonContactsCommand::BookStatus => book(state),
         PersonContactsCommand::TakeBookOver => {
             state.take_address_book_over().await?;
-            book(state).await
+            book(state)
         }
         PersonContactsCommand::PutBookBack => {
             state.put_address_book_back().await?;
-            book(state).await
+            book(state)
         }
         PersonContactsCommand::AnswerBookGone { deleted } => {
             state.answer_cards_gone(deleted).await?;
-            book(state).await
+            book(state)
         }
     }
 }
 
-async fn book(state: &KernelRuntimeState) -> Result<PersonContactsResult, DaemonError> {
-    let now = state.address_book_state().await?;
-    let count = |count: usize| u32::try_from(count).unwrap_or(u32::MAX);
-    let book = match (now.exchange, now.gone) {
-        (None, _) => ContactBookState::NotTakenOver,
-        (Some(exchange), None) => ContactBookState::TakenOver {
-            since_ms: exchange.since_ms,
-        },
-        (Some(exchange), Some(gone)) => ContactBookState::ManyGone {
-            since_ms: exchange.since_ms,
-            known: count(gone.known),
-            gone: count(gone.gone),
-        },
-    };
-    Ok(PersonContactsResult::Book { book })
+fn book(state: &KernelRuntimeState) -> Result<PersonContactsResult, DaemonError> {
+    Ok(PersonContactsResult::Book {
+        book: state.address_book_state()?,
+    })
 }
 
 /// An edit of a person. One shown from several contacts becomes one contact with it, so nothing the editor took out
