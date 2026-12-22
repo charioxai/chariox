@@ -1978,7 +1978,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     const rootSignatures = new Map();
     const replaceNode = node => { const id = mirrored(node); if (!id) return; const parent = nodes.get(parentOf.get(id)); forget(id); if (parent) dirty.children.add(parent); };
-    const insideMask = node => { for (let n = node, depth = 0; n && depth < DEPTH; depth++) { const id = mirrored(n); if (id && kindOf.get(id) === 'mask') return n; n = n.parentNode ?? n.host; } return null; };
+    const insideMask = node => { for (let n = node, depth = 0; n && depth < DEPTH; depth++) { const id = mirrored(n); if (id && kindOf.get(id) === 'mask') return n; n = n.assignedSlot ?? n.parentNode ?? (n.nodeType === 11 ? n.host : null); } return null; };
     const deepActive = () => {
       let node = document.activeElement;
       for (let depth = 0; depth < 128; depth++) {
@@ -3245,7 +3245,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // listeners run. The viewer's menu needs to know whether the page cancelled it (its own menu) and the link,
     // editability and selection of the node the click actually reached, which an overlay may cover since the frame.
     let pendingMenu = null;
-    const startElement = node => node?.nodeType === 1 ? node : (node?.assignedSlot ?? node?.parentElement ?? null);
+    const startElement = node => node?.nodeType === 1 ? node : (node?.assignedSlot ?? node?.parentElement ?? (node?.parentNode?.nodeType === 11 ? node.parentNode.host : null));
     const isSecretTarget = node => {
       for (let at = startElement(node), depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at)) {
         if (at.localName === 'input' && at.type === 'password') return true;
