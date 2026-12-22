@@ -1,3 +1,4 @@
+import { dragEvents } from './drag.mjs';
 const minute = 60000;
 const nextDay = (day) => new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1);
 
@@ -61,7 +62,7 @@ export function allDaySpans(days) {
 function dayHours(day) {
   const hours = new Map();
   const end = +nextDay(day);
-  for (let ms = +day; ms < end; ) {
+  for (let ms = +day; ms < end;) {
     const date = new Date(ms);
     const key = date.getHours() * 2;
     const until = Math.min(end, ms + (60 - date.getMinutes()) * minute);
@@ -90,12 +91,43 @@ function segments(keys, hours, start, end) {
   return spans;
 }
 
+// One column's rows as times: the row a time falls in, and the time a row position names. A row for an hour
+// this day does not have (a clock change elsewhere in the week) names no time. An end is drawn at the bottom of
+// the row it closes, so where a gap follows, it sits above the gap rather than at the next row's top.
+function clockOf(keys, plan) {
+  const rows = keys.flatMap((key, index) => {
+    const hour = plan.get(key);
+    if (!hour) return [];
+    const from = +hour.date;
+    return [{ index, hour, from, to: from + (hour.end - hour.start) * minute }];
+  });
+  const at = ({ index, hour, from }, ms) => index * 60 + hour.date.getMinutes() + (ms - from) / minute;
+  return {
+    instantAt(position) {
+      if (position >= keys.length * 60) return rows.at(-1).to;
+      const index = Math.max(0, Math.floor(position / 60));
+      const row = rows.find((row) => row.index === index);
+      if (!row) return null;
+      const into = position - index * 60 - row.hour.date.getMinutes();
+      return Math.min(Math.max(row.from + into * minute, row.from), row.to);
+    },
+    rowMinuteOf(ms) {
+      const row = rows.find(({ from, to }) => ms >= from && ms < to) ?? rows.find(({ to }) => ms === to);
+      return row ? at(row, ms) : null;
+    },
+    endMinuteOf(ms) {
+      const row = rows.find(({ from, to }) => ms > from && ms <= to) ?? rows.find(({ from }) => ms === from);
+      return row ? at(row, ms) : null;
+    },
+  };
+}
+
 const zoneLabel = new Intl.DateTimeFormat(undefined, { timeZoneName: 'short' });
 function zone(date) {
   return zoneLabel.formatToParts(date).find((part) => part.type === 'timeZoneName').value;
 }
 
-export function timeline(grid, days, { element, dateLabel, eventRow, add, now = null }) {
+export function timeline(grid, days, { element, dateLabel, eventRow, add, now = null, drag = null }) {
   const allDay = element('div', '', 'all-day');
   const hours = element('div', '', 'hours');
   const axis = element('div', '', 'axis');
@@ -126,7 +158,9 @@ export function timeline(grid, days, { element, dateLabel, eventRow, add, now = 
       allDay.append(row);
     }
   }
-  for (const { date, entries, hours: plan } of columns) {
+  const attach =
+    drag && dragEvents(hours, { ...drag, clocks: columns.map((column) => clockOf(keys, column.hours)) });
+  for (const [index, { date, entries, hours: plan }] of columns.entries()) {
     const slots = element('div', '', 'slots');
     const dayLabel = dateLabel(date);
     for (const key of keys) {
@@ -143,8 +177,12 @@ export function timeline(grid, days, { element, dateLabel, eventRow, add, now = 
       date,
       entries.filter((e) => !e.allDay),
     )) {
-      for (const { top, bottom } of segments(keys, plan, start, end)) {
+      const parts = segments(keys, plan, start, end);
+      // Only an event that starts and ends on this day can be dragged as one block.
+      const whole = parts.length === 1 && event.startMs >= +date && event.endMs <= +nextDay(date);
+      for (const { top, bottom } of parts) {
         const row = eventRow(event);
+        if (whole && attach && drag.movable(event)) attach(row, event, index);
         row.style.top = (top / (keys.length * 60)) * 100 + '%';
         row.style.height = ((bottom - top) / (keys.length * 60)) * 100 + '%';
         row.style.left = (column / columns) * 100 + '%';

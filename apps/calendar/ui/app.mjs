@@ -1,4 +1,5 @@
 import { timeline } from './timeline.mjs';
+import { settled } from './drag.mjs';
 import { eventSheet } from './sheet.mjs';
 const el = (id) => document.getElementById(id);
 const invoke = (name, input = {}) => window.chariox.call('calendar_' + name, input);
@@ -143,6 +144,29 @@ function monthGrid(days, events) {
     grid.append(button);
   }
 }
+// A series asks which occurrences to change, so it stays in the editor.
+function movable(entry) {
+  const calendar = calendars.find((c) => c.id === entry.calendarId);
+  return (
+    calendar && !calendar.readOnly && !entry.readOnly && !entry.invited && !entry.seriesId && !entry.repeat
+  );
+}
+async function reschedule(entry, { startMs, endMs }) {
+  const meeting = entry.guests?.length;
+  let failure = null;
+  try {
+    await invoke(meeting ? 'update_meeting' : 'edit', {
+      id: entry.id,
+      revision: entry.revision,
+      startMs,
+      endMs,
+    });
+  } catch (error) {
+    failure = error;
+  }
+  // The redraw runs once the drop has settled; a declined or stale move snaps back, and the reason stays visible.
+  render().then(() => failure && showError(failure), showError);
+}
 function schedule(days, events, scroll) {
   const strip = element('div', '', 'strip');
   for (const d of days) {
@@ -155,12 +179,24 @@ function schedule(days, events, scroll) {
     date,
     entries: onDay(date, events),
   }));
-  const hours = timeline(grid, columns, { element, dateLabel, eventRow, add, now: new Date() });
+  const hours = timeline(grid, columns, {
+    element,
+    dateLabel,
+    eventRow,
+    add,
+    now: new Date(),
+    drag: {
+      movable,
+      label: ({ startMs, endMs }) => clock(startMs) + ' – ' + clock(endMs),
+      commit: reschedule,
+    },
+  });
   const focus =
     hours.querySelector('.now-line') ?? hours.querySelector('.event') ?? hours.querySelector('.axis').children[8];
   hours.scrollTop = scroll ?? Math.max(0, focus.offsetTop - 80);
 }
 async function render() {
+  await settled();
   const current = ++sequence;
   const first = mode === 'month' ? new Date(selected.getFullYear(), selected.getMonth(), 1) : selected;
   const timed = mode === 'day' || mode === 'week';
