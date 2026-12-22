@@ -78,6 +78,7 @@ const contents = new Map([
   ['libva.so.2', libva], ['libva-drm.so.2', libvaDrm], ['libdrm.so.2', libdrm],
   ['COPYING.LGPLv2.1', ffmpegLicense], ['COPYING.VAAPI-MIT', vaapiLicense], ['FFMPEG-NOTICE.txt', ffmpegNotice],
   ['com.chariox.mail.chariox-app', mailArchive], ['com.chariox.mail.publisher.json', mailPin],
+  ['LICENSE', await readFile(join(source, 'LICENSE'))], ['THIRD_PARTY_LICENSES.md', await readFile(join(source, 'THIRD_PARTY_LICENSES.md'))],
   ['chariox-enrollment-observer', await readFile(options['--enrollment-observer'])],
   ['chariox-managed-bootstrap.service', await readFile(options['--bootstrap-unit'])],
   ['chariox-build-attestation', attestation],

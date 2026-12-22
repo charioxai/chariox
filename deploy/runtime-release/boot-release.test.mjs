@@ -2,12 +2,14 @@ import assert from 'node:assert/strict'
 import { generateKeyPairSync, sign, createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm, mkdir, writeFile, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { test } from 'node:test'
+import { execFileSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 
 const sha = bytes => `sha256:${createHash('sha256').update(bytes).digest('hex')}`
-const names = ['chariox-kernel', 'chariox-managed-bootstrap', 'chariox-managed-bootstrap.service', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker', 'libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-drm.so.2', 'libdrm.so.2', 'COPYING.LGPLv2.1', 'COPYING.VAAPI-MIT', 'FFMPEG-NOTICE.txt', 'com.chariox.mail.chariox-app', 'com.chariox.mail.publisher.json', 'chariox-build-attestation', 'chariox-build-attestation-signature', 'chariox-builder-public-key', 'chariox-enrollment-observer']
-const paths = ['/usr/local/bin/chariox-kernel', '/usr/local/bin/chariox-managed-bootstrap', '/etc/systemd/system/chariox-managed-bootstrap.service', '/usr/local/bin/chariox-app-package', '/usr/local/bin/chariox-app-wasm-worker', '/usr/local/bin/chariox-app-node-worker', '/usr/local/lib/chariox/display-codecs/libavcodec.so.61', '/usr/local/lib/chariox/display-codecs/libavutil.so.59', '/usr/local/lib/chariox/display-codecs/libva.so.2', '/usr/local/lib/chariox/display-codecs/libva-drm.so.2', '/usr/local/lib/chariox/display-codecs/libdrm.so.2', '/usr/local/lib/chariox/display-codecs/COPYING.LGPLv2.1', '/usr/local/lib/chariox/display-codecs/COPYING.VAAPI-MIT', '/usr/local/lib/chariox/display-codecs/FFMPEG-NOTICE.txt', '/usr/local/share/chariox/apps/com.chariox.mail.chariox-app', '/usr/local/share/chariox/apps/com.chariox.mail.publisher.json', '/usr/lib/chariox/build-attestation.json', '/usr/lib/chariox/build-attestation.sig', '/usr/lib/chariox/builder-public-key', '/usr/lib/chariox/enrollment-evidence.mjs']
+const names = ['chariox-kernel', 'chariox-managed-bootstrap', 'chariox-managed-bootstrap.service', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker', 'libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-drm.so.2', 'libdrm.so.2', 'COPYING.LGPLv2.1', 'COPYING.VAAPI-MIT', 'FFMPEG-NOTICE.txt', 'com.chariox.mail.chariox-app', 'com.chariox.mail.publisher.json', 'chariox-build-attestation', 'chariox-build-attestation-signature', 'chariox-builder-public-key', 'chariox-enrollment-observer', 'LICENSE', 'THIRD_PARTY_LICENSES.md']
+const paths = ['/usr/local/bin/chariox-kernel', '/usr/local/bin/chariox-managed-bootstrap', '/etc/systemd/system/chariox-managed-bootstrap.service', '/usr/local/bin/chariox-app-package', '/usr/local/bin/chariox-app-wasm-worker', '/usr/local/bin/chariox-app-node-worker', '/usr/local/lib/chariox/display-codecs/libavcodec.so.61', '/usr/local/lib/chariox/display-codecs/libavutil.so.59', '/usr/local/lib/chariox/display-codecs/libva.so.2', '/usr/local/lib/chariox/display-codecs/libva-drm.so.2', '/usr/local/lib/chariox/display-codecs/libdrm.so.2', '/usr/local/lib/chariox/display-codecs/COPYING.LGPLv2.1', '/usr/local/lib/chariox/display-codecs/COPYING.VAAPI-MIT', '/usr/local/lib/chariox/display-codecs/FFMPEG-NOTICE.txt', '/usr/local/share/chariox/apps/com.chariox.mail.chariox-app', '/usr/local/share/chariox/apps/com.chariox.mail.publisher.json', '/usr/lib/chariox/build-attestation.json', '/usr/lib/chariox/build-attestation.sig', '/usr/lib/chariox/builder-public-key', '/usr/lib/chariox/enrollment-evidence.mjs', '/usr/local/share/doc/chariox/LICENSE', '/usr/local/share/doc/chariox/THIRD_PARTY_LICENSES.md']
 const { privateKey, publicKey } = generateKeyPairSync('ed25519')
 const key = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64')
 async function fixture(t, alter = () => {}) {
@@ -61,6 +63,30 @@ test('the WASM worker installs read-only beside the kernel and a manifest withou
     })
     await assert.rejects(installBootRelease({ ...without.options, digest: sha(without.files.get('release-manifest.json')) }), /unsupported boot release manifest/)
     assert.equal(without.activated(), 0)
+  }
+})
+test('a packaged release installs the licence and the notices of its own source commit', async t => {
+  const { installBootRelease } = await import('./boot-release.mjs')
+  const root = await mkdtemp(join(tmpdir(), 'boot-package-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const put = async (path, text) => { await mkdir(dirname(join(root, path)), { recursive: true }); await writeFile(join(root, path), text); return join(root, path) }
+  await put('image/etc/chariox/boot/release-public-key', key)
+  await put('source/LICENSE', 'the licence of this commit\n')
+  await put('source/THIRD_PARTY_LICENSES.md', 'the notices of this commit\n')
+  for (const args of [['init', '-q'], ['add', '.'], ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'source']]) execFileSync('git', ['-C', join(root, 'source'), ...args])
+  const inputs = []
+  for (const name of ['kernel', 'bootstrap', 'enrollment-observer', 'bootstrap-unit', 'app-package', 'worker', 'node-worker', 'relay', 'avcodec', 'avutil', 'libva', 'libva-drm', 'libdrm', 'ffmpeg-license', 'vaapi-license', 'ffmpeg-notice'])
+    inputs.push(`--${name}`, await put(`inputs/${name}`, `test-${name}\n`))
+  for (const name of ['com.chariox.mail.chariox-app', 'com.chariox.mail.publisher.json']) await put(`apps/${name}`, name)
+  const { digest } = JSON.parse(execFileSync(process.execPath, [fileURLToPath(new URL('../../scripts/package-runtime-release.mjs', import.meta.url)), ...inputs,
+    '--builtin-apps-dir', join(root, 'apps'), '--signing-key', await put('signing-key.pem', privateKey.export({ type: 'pkcs8', format: 'pem' })),
+    '--source', join(root, 'source'), '--output', join(root, 'release')], { encoding: 'utf8' }))
+  const fetcher = async url => readFile(join(root, 'release', url.pathname.replace('/immutable/', ''))).then(bytes => new Response(bytes))
+  await installBootRelease({ root: join(root, 'image'), url: 'https://releases.example/immutable/', digest, fetcher, activate: async () => {} })
+  for (const [name, text] of [['LICENSE', 'the licence of this commit\n'], ['THIRD_PARTY_LICENSES.md', 'the notices of this commit\n']]) {
+    const path = join(root, 'image/usr/local/share/doc/chariox', name)
+    assert.equal(await readFile(path, 'utf8'), text)
+    assert.equal((await stat(path)).mode & 0o777, 0o644)
   }
 })
 for (const target of ['release-manifest.json', 'release-manifest.sig', 'artifacts/chariox-kernel', 'artifacts/chariox-managed-bootstrap.service']) {
