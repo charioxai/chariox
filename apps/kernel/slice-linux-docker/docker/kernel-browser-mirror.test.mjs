@@ -377,6 +377,20 @@ test('MP-08/MP-10/MP-11: a v2 view retains the existing render lease until close
  service.clear();await Promise.resolve();assert.equal(active,0);assert.equal(released,2);
 });
 
+test('MP-08 a v2 view prepares the pop-up observer after its first packet, so the first click does not install it',async()=>{
+ const {service,host}=fixture();host.browser.inputCapture={async hold(){return async()=>{}}};
+ const prepared=[];host.popupEvidence={async prepare(browser,tab){assert.equal(browser,host.browser);prepared.push([tab.tab_id,packet]);}};
+ let packet='pending',done;const begin=service.v2.begin;
+ service.v2.begin=stream=>{stream.early=new Promise(resolve=>{done=()=>{packet='sent';resolve(null)}})};
+ const first=await service.subscribe({tab_id:'t',generation:1,device_scale_factor:1,wire:2},'terminal:one');
+ await new Promise(resolve=>setImmediate(resolve));assert.deepEqual(prepared,[]);
+ done();await new Promise(resolve=>setImmediate(resolve));assert.deepEqual(prepared,[['t','sent']]);
+ const second=await service.subscribe({tab_id:'t',generation:1,device_scale_factor:1,wire:2},'terminal:two');
+ service.drop(second.subscription_id);done();await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(prepared.length,1,'a view closed meanwhile prepares nothing');
+ service.v2.begin=begin;service.drop(first.subscription_id);service.clear();
+});
+
 // MP-08/MP-10 (owner A/B 2026-10-14, finding 8): a new Tab's v2 view subscribes without an all-tab reconcile.
 test('MP-08/MP-10 a v2 subscription reads its own Tab without an all-tab reconcile', async () => {
  const {service,host}=fixture();host.browser.inputCapture={async hold(){return async()=>{}}};let reconciles=0;const target=host.target;host.target=async(...args)=>{reconciles++;return target(...args)};

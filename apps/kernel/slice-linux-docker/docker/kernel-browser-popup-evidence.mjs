@@ -52,6 +52,11 @@ export class BrowserPopupEvidence {
     }
     return source;
   }
+  /** Installs the observer before the first input: its five page round trips held a person's first click 11-15 ms.
+   * A failure (a navigation, a closed tab) leaves the first input to install it, as before. */
+  async prepare(browser, tab) {
+    try { await this.source(browser, tab); } catch { /* the first input installs it */ }
+  }
   observe(message) {
     if(message.method==='Chariox.browserDisconnected'){this.clear();return;}
     const source=[...this.sources.values()].find(s=>s.sessions.has(message.sessionId));
