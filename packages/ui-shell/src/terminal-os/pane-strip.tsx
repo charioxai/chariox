@@ -7,6 +7,7 @@ import { memo, useMemo, useState, type ReactNode } from "react"
 import { overviewMetrics } from "@chariox/terminal-os-model"
 import { PaneOverview, type OverviewAgent } from "./pane-overview.js"
 import { StripHandles } from "./strip-handles.js"
+import { useCompact } from "./use-compact.js"
 import { useDrawnPanes } from "./use-drawn-panes.js"
 import { useStripDrag } from "./use-strip-drag.js"
 import { useStripWheel } from "./use-strip-wheel.js"
@@ -44,6 +45,7 @@ export const PaneStrip = memo(function PaneStrip({ strip, agents, ready, renderP
   })
   const startDrag = useStripDrag(strip)
   const measured = size.width > 0
+  const compact = useCompact()
   const classes = ["room-strip", layout.fullScreen && !overview ? "strip-full" : "", overview ? "strip-over" : "", hasSinglePane(layout) ? "strip-single" : "", settled ? "" : "strip-still"].filter(Boolean).join(" ")
   // In full screen one pane is in view; otherwise the panes of the columns in view.
   const shown = useMemo(() => {
@@ -67,9 +69,11 @@ export const PaneStrip = memo(function PaneStrip({ strip, agents, ready, renderP
       <div className="strip-inner" style={overview && metrics ? { transform: `translate(${metrics.x}px, ${metrics.y}px) scale(${metrics.scale})` } : undefined}>
         {agents.map(id => {
           const box = geometry.boxes[id]
+          // A phone hides a pane out of view with content-visibility, which also takes it from focus and from screen readers. `inert` on
+          // top of that would restyle the whole conversation at each switch, because every element inherits it.
           const off = measured && !overview && !shown.has(id)
           return (
-            <div key={id} className="strip-pane" data-strip-pane={id} style={box ? { left: box.x, top: box.y, width: box.w, height: box.h } : { display: "none" }} inert={off || undefined} aria-hidden={off || undefined}>
+            <div key={id} className="strip-pane" data-strip-pane={id} style={box ? { transform: `translate(${box.x}px, ${box.y}px)`, width: box.w, height: box.h } : { display: "none" }} data-out-of-view={off || undefined} inert={off && !compact || undefined} aria-hidden={off || undefined}>
               {renderPane(id, drawn(id))}
             </div>
           )

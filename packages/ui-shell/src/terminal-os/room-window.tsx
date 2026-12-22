@@ -439,6 +439,8 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
   // An App's view is the owner's: the kernel answers its open and its calls to the owner only, so only the owner is offered Apps.
   const apps = useRoomApps(navigator, kernelId, roomId, menu && viewerOwnsRoom)
   useChoiceMenu(menu ? openTrigger.current : null, openMenu, () => setMenu(false), apps)
+  const panelRegions = useRef<HTMLDivElement>(null)
+  useFastTouchTap(panelRegions, compact, "[data-room-agent]", ".room-section-items")
   useFastTouchTap(openMenu, compact && menu, 'button[role="menuitem"]:not(:disabled)', ".room-view-open-menu")
   const decisions = useMemo(() => paneDecisions(roomAgents, state.decisions), [roomAgents, state.decisions])
   // A sub-agent's decision also shows in its own read-only pane; the first answer in either pane closes it.
@@ -852,7 +854,7 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
             {menu ? createPortal(<div ref={openMenu} className="provider-menu room-view-open-menu" role="menu" aria-label="Open a view"><PhoneSheet back={() => setMenu(false)} opener={openTrigger.current} deferFocus={compact} />{roomCatalogViews.filter(view => (view !== "terminal" || terminalAllowed) && (view !== "browser" || viewerOwnsRoom) && (view !== "files" || viewerOwnsRoom) && (view !== "extensions" || viewerOwnsRoom)).map(view => <ActionControl key={view} action="room.view_open"><button type="button" className="nav-row nav-row-primary" role="menuitem" data-open-room-view={view} onClick={() => { setMenu(false); views.open(view) }}><Icon name={catalogLabels[view].icon} /><span>{catalogLabels[view].label}</span>{open.includes(view) ? <small>Open</small> : null}</button></ActionControl>)}{apps.map(app => <ActionControl key={app.installationId} action="room.app_open"><button type="button" className="nav-row nav-row-primary" role="menuitem" data-open-room-app={app.installationId} data-tooltip={app.name} data-tooltip-overflow="span" onClick={() => { setMenu(false); views.openApp(app.installationId, app.name, app.windowMode) }}><Icon name="grid" /><span>{app.name}</span></button></ActionControl>)}</div>, openTrigger.current!.closest(".shell")!) : null}
           </div>
         </nav>
-        <div className="room-panel-regions">
+        <div ref={panelRegions} className="room-panel-regions">
           {shown === "workflows" && workflows ? <RoomWorkflowRows controller={workflows} listed={listedRoom?.workflows ?? []} workflowId={tab.workflowId} choose={views.workflow} />
             : inSubAgentsView ? <RoomSubAgentTreeHost roots={subAgentTreeRoots} fallbackRows={subAgentTreeFallback} selectedSubAgentId={focusedSubAgentId} unreachable={kernelOffline} collapsed={panelCollapsed} onFocusRoomAgent={reveal} onSelectSubAgent={openSubAgent} />
             : <div className="inner-panel-content room-section-items" role="group" aria-label="Room agents">

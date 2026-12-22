@@ -6477,12 +6477,12 @@ test("1394 Wave 70: useRoomNarrow starts collapsed on phone viewports without fr
   // 1) Off-screen inert panes skip style/layout/paint during initial Room open (strip-still) and continuously on phone viewports.
   assert.match(
     paneStripStyles,
-    /\.room-strip\.strip-still:not\(\.strip-over\)\s*>\s*\.strip-inner\s*>\s*\.strip-pane\[inert\]\s*\{\s*content-visibility:\s*hidden;\s*\}/,
+    /\.room-strip\.strip-still:not\(\.strip-over\)\s*>\s*\.strip-inner\s*>\s*\.strip-pane\[data-out-of-view\]\s*\{\s*content-visibility:\s*hidden;\s*\}/,
     "initial strip-still off-screen inert panes must set content-visibility:hidden",
   )
   assert.match(
     paneStripStyles,
-    /@media\s*\(max-width:\s*700px\)\s*\{\s*\.terminal-os\s+\.room-strip:not\(\.strip-over\)\s*>\s*\.strip-inner\s*>\s*\.strip-pane\[inert\]\s*\{\s*content-visibility:\s*hidden;\s*\}\s*\}/,
+    /@media\s*\(max-width:\s*700px\)\s*\{\s*\.terminal-os\s+\.room-strip:not\(\.strip-over\)\s*>\s*\.strip-inner\s*>\s*\.strip-pane\[data-out-of-view\]\s*\{\s*content-visibility:\s*hidden;\s*\}\s*\}/,
     "phone off-screen inert strip panes must set content-visibility:hidden",
   )
 

@@ -3,22 +3,25 @@
 import "./test-dom.js"
 import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
+import { phoneMediaQuery } from "@chariox/terminal-os-model"
 import { act, useState } from "react"
 import { createRoot } from "react-dom/client"
 import { PaneStrip } from "./pane-strip.js"
+import { paneStripStyles } from "./pane-strip-styles.js"
 import { useRoomStrip } from "./use-room-strip.js"
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 const agents = ["agent-a", "agent-b", "agent-c"]
 
 /** A Room of three agents in a view as wide as a phone, which shows one of them, on a page whose idle moments the test gives. */
-async function openRoom(t: TestContext) {
+async function openRoom(t: TestContext, phone = false) {
   const idle: Array<() => void> = [], laidOut: string[] = []
   const define = (target: object, name: string, descriptor: PropertyDescriptor) => {
     const before = Object.getOwnPropertyDescriptor(target, name)
     Object.defineProperty(target, name, { configurable: true, ...descriptor })
     t.after(() => { if (before) Object.defineProperty(target, name, before); else Reflect.deleteProperty(target, name) })
   }
+  define(window, "matchMedia", { value: (query: string) => ({ matches: phone && query === phoneMediaQuery, addEventListener() {}, removeEventListener() {} }) })
   define(window, "requestIdleCallback", { value: (run: () => void) => idle.push(run) })
   define(window, "cancelIdleCallback", { value: (id: number) => { idle[id - 1] = () => {} } })
   define(window.HTMLElement.prototype, "offsetWidth", { get: () => 390 })
@@ -38,6 +41,7 @@ async function openRoom(t: TestContext) {
   await act(async () => root.render(<Room />))
   return {
     laidOut,
+    pane: (id: string) => host.querySelector<HTMLElement>(`[data-strip-pane="${id}"]`)!,
     drawn: () => agents.filter(id => host.textContent!.includes(`talk of ${id}`)),
     choose: (id: string) => act(async () => choose(id)),
     read: () => act(async () => read()),
@@ -66,4 +70,22 @@ test("an agent chosen before the page is idle is drawn at once, and stays drawn 
   assert.deepEqual(room.drawn(), ["agent-a", "agent-c"])
   await room.choose("agent-a")
   assert.deepEqual(room.drawn(), ["agent-a", "agent-c"])
+})
+
+test("going to another agent moves the panes with a transform, so no step of the slide lays the page out again", async t => {
+  const room = await openRoom(t)
+  await room.choose("agent-b")
+  const { transform, left } = room.pane("agent-b").style
+  assert.match(transform, /^translate\(-?\d+px, -?\d+px\)$/)
+  assert.equal(left, "")
+  assert.match(paneStripStyles, /\.strip-pane \{[^}]*transition: transform /)
+})
+
+test("a phone hides a pane out of view without `inert`, which would restyle its whole conversation; a desktop keeps `inert`", async t => {
+  const phone = await openRoom(t, true)
+  await phone.choose("agent-c")
+  assert.deepEqual([phone.pane("agent-a").dataset.outOfView, phone.pane("agent-a").hasAttribute("inert"), phone.pane("agent-c").dataset.outOfView], ["true", false, undefined])
+  const desktop = await openRoom(t)
+  await desktop.choose("agent-c")
+  assert.equal(desktop.pane("agent-a").hasAttribute("inert"), true)
 })

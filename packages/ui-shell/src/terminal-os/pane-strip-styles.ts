@@ -9,11 +9,11 @@ export const paneStripStyles = `
 .terminal-os .room-strip { position: relative; overflow: hidden; background: var(--desktop); overscroll-behavior: contain; touch-action: pan-y; }
 .terminal-os .strip-inner { position: relative; width: 100%; height: 100%; transform-origin: 0 0; will-change: transform; transition: transform var(--desk-slide-duration) cubic-bezier(.2, 0, 0, 1); }
 .terminal-os .strip-still .strip-inner { transition: none; }
-.terminal-os .strip-pane { position: absolute; display: grid; min-width: 0; min-height: 0; transition: left calc(var(--ms) * 200) cubic-bezier(.2, 0, 0, 1), top calc(var(--ms) * 200) cubic-bezier(.2, 0, 0, 1), width calc(var(--ms) * 200) cubic-bezier(.2, 0, 0, 1), height calc(var(--ms) * 200) cubic-bezier(.2, 0, 0, 1), opacity calc(var(--ms) * 160) ease; }
+.terminal-os .strip-pane { position: absolute; left: 0; top: 0; display: grid; min-width: 0; min-height: 0; transition: transform calc(var(--ms) * 200) cubic-bezier(.2, 0, 0, 1), width calc(var(--ms) * 200) cubic-bezier(.2, 0, 0, 1), height calc(var(--ms) * 200) cubic-bezier(.2, 0, 0, 1), opacity calc(var(--ms) * 160) ease; }
 .terminal-os .strip-still .strip-pane { transition: none; }
-/* Skip style/layout/paint for off-screen inert panes during initial Room open (strip-still) and continuously on phone viewports. */
-.terminal-os .room-strip.strip-still:not(.strip-over) > .strip-inner > .strip-pane[inert] { content-visibility: hidden; }
-@media (max-width: 700px) { .terminal-os .room-strip:not(.strip-over) > .strip-inner > .strip-pane[inert] { content-visibility: hidden; } }
+/* Skip style/layout/paint for panes out of view during initial Room open (strip-still) and continuously on phone viewports. */
+.terminal-os .room-strip.strip-still:not(.strip-over) > .strip-inner > .strip-pane[data-out-of-view] { content-visibility: hidden; }
+@media (max-width: 700px) { .terminal-os .room-strip:not(.strip-over) > .strip-inner > .strip-pane[data-out-of-view] { content-visibility: hidden; } }
 .terminal-os .strip-pane > .agent-pane { min-height: 0; }
 .terminal-os .strip-pane.dragging-src { opacity: .35; }
 .terminal-os .strip-pane .agent-head { cursor: var(--cursor-grab); }
