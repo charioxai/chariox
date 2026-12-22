@@ -43,6 +43,20 @@ class FillTests(unittest.TestCase):
                 with patch.dict(os.environ, {'CHARIOX_SLICE_ID': 'slice-1', 'CHARIOX_SLICE_ROOT': directory}, clear=True):
                     with self.assertRaises(ValueError): fill.update(lambda current: [{'registration': 1}])
 
+    def test_mp11_root_kernel_accepts_the_folder_of_its_own_desktop_user_only(self):
+        # A root kernel hands the desktop's folder to the browser user; Computer screenshots read the store there.
+        def accepted(kernel, desktop, owner, mode=0o700):
+            env = {'XDG_RUNTIME_DIR': '/desktop', 'DISPLAY': ':7', **({'CHARIOX_OWNED_DESKTOP_UID': desktop} if desktop else {})}
+            folder = SimpleNamespace(st_mode=0o040000 | mode, st_uid=owner)
+            with patch.dict(os.environ, env, clear=True), patch.object(fill.os, 'getuid', return_value=kernel), patch.object(fill.Path, 'lstat', return_value=folder):
+                try: return fill.store_path().parent == Path('/desktop')
+                except ValueError: return False
+        self.assertTrue(accepted(0, '997', 997), 'the desktop user of this root kernel')
+        self.assertTrue(accepted(0, '997', 0))
+        self.assertTrue(accepted(1000, None, 1000))
+        for case in [(0, '997', 998), (0, None, 997), (0, '', 997), (0, '-997', 997), (1000, '997', 997), (0, '997', 997, 0o750)]:
+            with self.subTest(case=case): self.assertFalse(accepted(*case))
+
     def test_mp11_plain_replacement_clear_and_password_toggle(self):
         value = 'public-test-canary'
         target = {'pid': 200, 'started': 'one', 'path': '/entry', 'value_hash': hashlib.sha256(value.encode()).hexdigest(), 'length': len(value)}
