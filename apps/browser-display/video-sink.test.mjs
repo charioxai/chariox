@@ -344,3 +344,54 @@ test('V4 paced page crop avoids desynchronized front-buffer tearing and commits 
   assert.equal((await second).drawn,true);
  }finally{sink.close()}
 });
+test('sibling video sink mirrors canvas visibility, display:none, and z-index across ancestor attribute changes without frame-metadata reflows',()=>{
+ const priorMutation=globalThis.MutationObserver;
+ const observed=[];let onMutate=null,computedCalls=0;
+ globalThis.MutationObserver=class{
+  constructor(cb){onMutate=cb;}
+  observe(node,opts){observed.push({node,opts});}
+  disconnect(){}
+ };
+ try{
+  let windowFront=true,hideDisplay=false;
+  const video={style:{},dataset:{},setAttribute(){},remove(){}};
+  const root={style:{},parentElement:null};
+  const parent={style:{position:'relative'},parentElement:root,insertBefore(){}};
+  const view={getComputedStyle(el){
+   if(el===canvas){
+    computedCalls++;
+    return {position:'absolute',objectFit:'fill',visibility:windowFront?'visible':'hidden',display:hideDisplay?'none':'block',zIndex:'9'};
+   }
+   return {position:'relative'};
+  }};
+  const document={hidden:false,defaultView:view,createElement:()=>video};
+  const canvas={width:320,height:200,offsetLeft:0,offsetTop:0,offsetWidth:320,offsetHeight:200,hidden:false,style:{},dataset:{},ownerDocument:document,parentElement:parent,getContext:()=>({clearRect(){},drawImage(){}})};
+  const sink=new VideoSink(canvas,()=>{},{direct:true});
+  try{
+   sink.setup({});
+   assert.deepEqual(observed.map(o=>o.node),[canvas,parent,root]);
+   assert.equal(video.style.zIndex,'9');
+   assert.equal(video.style.visibility,'');
+   assert.equal(video.style.display,'');
+   // Ancestor toggles data-window-front off -> sibling video hides too.
+   windowFront=false;
+   onMutate([{target:parent,attributeName:'data-window-front'}]);
+   assert.equal(video.style.visibility,'hidden');
+   // Ancestor toggles data-window-front back on -> sibling video restores inherited visibility.
+   windowFront=true;
+   onMutate([{target:parent,attributeName:'data-window-front'}]);
+   assert.equal(video.style.visibility,'');
+   // CSS display:none on canvas mirrors to sibling video.
+   hideDisplay=true;
+   onMutate([{target:parent,attributeName:'data-hide-display'}]);
+   assert.equal(video.style.display,'none');
+   hideDisplay=false;
+   onMutate([{target:parent,attributeName:'data-hide-display'}]);
+   assert.equal(video.style.display,'');
+   // Per-frame data-display-* / data-stream-* telemetry writes on canvas must not trigger sync reflows.
+   const before=computedCalls;
+   onMutate([{target:canvas,attributeName:'data-display-sequence'},{target:canvas,attributeName:'data-display-decoded-at'},{target:canvas,attributeName:'data-stream-kind'}]);
+   assert.equal(computedCalls,before);
+  }finally{sink.close()}
+ }finally{globalThis.MutationObserver=priorMutation}
+});

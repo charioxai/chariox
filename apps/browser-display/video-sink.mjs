@@ -44,11 +44,26 @@ export class VideoSink {
   parent.insertBefore(video,this.canvas);
   const sync=()=>{
    video.hidden=this.canvas.hidden;
-   Object.assign(video.style,{left:`${this.canvas.offsetLeft??0}px`,top:`${this.canvas.offsetTop??0}px`,width:`${this.canvas.offsetWidth??this.canvas.width}px`,height:`${this.canvas.offsetHeight??this.canvas.height}px`,objectFit:document.defaultView?.getComputedStyle(this.canvas).objectFit??'fill'});
+   const style=document.defaultView?.getComputedStyle(this.canvas);
+   Object.assign(video.style,{
+    left:`${this.canvas.offsetLeft??0}px`,
+    top:`${this.canvas.offsetTop??0}px`,
+    width:`${this.canvas.offsetWidth??this.canvas.width}px`,
+    height:`${this.canvas.offsetHeight??this.canvas.height}px`,
+    objectFit:style?.objectFit??'fill',
+    visibility:style?.visibility&&style.visibility!=='visible'?style.visibility:'',
+    display:style?.display==='none'?'none':'',
+    zIndex:style?.zIndex&&style.zIndex!=='auto'?style.zIndex:'',
+   });
   };
   sync();
   if(globalThis.ResizeObserver){this.resize=new ResizeObserver(sync);this.resize.observe(this.canvas);this.resize.observe(parent);}
-  if(globalThis.MutationObserver){this.mutation=new MutationObserver(sync);this.mutation.observe(this.canvas,{attributes:true,attributeFilter:['style','hidden','class']});}
+  if(globalThis.MutationObserver){
+   this.mutation=new MutationObserver(records=>{
+    if(!records||records.some(record=>record.target!==this.canvas||!(record.attributeName?.startsWith('data-display-')||record.attributeName?.startsWith('data-stream-'))))sync();
+   });
+   for(let node=this.canvas;node;node=node.parentElement)this.mutation.observe(node,{attributes:true});
+  }
   // Row 487: a new media element shows nothing until it presents its first frame. The overlay keeps the picture it holds
   // (the frozen last frame of the stream this one replaces) until then, so a reconnect never shows an empty pane.
   // A new canvas sink (direct region crops: a desynchronized context) reaches the screen on its own schedule too.
