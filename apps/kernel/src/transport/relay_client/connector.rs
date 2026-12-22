@@ -1208,9 +1208,7 @@ async fn run_daemon_relay_connector_inner(
                         if let Some(presence) = presence.filter(|_| changed) {
                             presence.publish(false, "relay registration refused");
                         }
-                        if !token_refused
-                            && wait_for_reconnect_delay(shutdown, &mut path, delay).await
-                        {
+                        if wait_for_reconnect_delay(shutdown, &mut path, delay).await {
                             break 'connector;
                         }
                         continue;

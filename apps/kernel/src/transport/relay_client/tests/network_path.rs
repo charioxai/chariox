@@ -5,8 +5,9 @@ use super::super::{
     run_daemon_relay_connector_with_static_relay_and_network, NetworkPath,
 };
 use super::support::*;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 fn on(v4: &str) -> NetworkPath {
     NetworkPath {
@@ -98,8 +99,11 @@ async fn a_change_that_keeps_the_socket_address_never_reconnects() {
     );
 }
 
-/// A Cloud that answers every relay-token request with a rate limit naming a 30 s retry, and counts them.
-fn rate_limiting_cloud() -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
+/// A Cloud that gives every request the same status and `body(n)`, where n counts relay-token requests.
+fn answering_cloud(
+    status: &'static str,
+    body: impl Fn(usize) -> String + Send + 'static,
+) -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let api_url = format!("http://{}", listener.local_addr().unwrap());
     let token_requests = Arc::new(AtomicUsize::new(0));
@@ -128,11 +132,32 @@ fn rate_limiting_cloud() -> (String, Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<
             if request.starts_with(b"POST /relay/token ") {
                 counted.fetch_add(1, Ordering::SeqCst);
             }
-            let body = r#"{"error":{"code":"rate_limited","message":"Rate limit exceeded, retry in 30 seconds"}}"#;
-            let _ = write!(stream, "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            let body = body(counted.load(Ordering::SeqCst));
+            let _ = write!(stream, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
         }
     });
     (api_url, token_requests, seen)
+}
+
+/// A kernel enrolled at `api_url` whose saved relay token has run out.
+fn enrolled_config(api_url: &str, relay_url: &str) -> DaemonConfig {
+    let mut config = DaemonConfig::for_tests();
+    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+        api_url: api_url.to_string(),
+        email: "user@example.test".to_string(),
+        account_id: "account-1".to_string(),
+        user_id: "user-1".to_string(),
+        account_slug: "account".to_string(),
+        realm_id: "realm-1".to_string(),
+        relay_url: relay_url.to_string(),
+        issuer_id: "issuer-1".to_string(),
+        // A phone that already holds its kernel credential renews at POST /relay/token.
+        kernel_credential: Some("kernel-credential".to_string()),
+        token_expires_at_ms: Some(1),
+        ..crate::config::PersistedCloudRelayProfile::default()
+    });
+    config.relay_heartbeat_ms = 50;
+    config
 }
 
 async fn until_count_exceeds(counter: &AtomicUsize, before: usize, window: Duration) -> bool {
@@ -151,23 +176,11 @@ async fn until_count_exceeds(counter: &AtomicUsize, before: usize, window: Durat
 async fn an_expired_cloud_token_renews_at_once_when_the_network_path_changes() {
     let _relay_test_guard = relay_client_test_guard().await;
     let _home = RelayTestHome::new();
-    let (api_url, token_requests, seen) = rate_limiting_cloud();
-    let mut config = DaemonConfig::for_tests();
-    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
-        api_url: api_url.clone(),
-        email: "user@example.test".to_string(),
-        account_id: "account-1".to_string(),
-        user_id: "user-1".to_string(),
-        account_slug: "account".to_string(),
-        realm_id: "realm-1".to_string(),
-        relay_url: "ws://127.0.0.1:9".to_string(),
-        issuer_id: "issuer-1".to_string(),
-        // A phone that already holds its kernel credential renews at POST /relay/token.
-        kernel_credential: Some("kernel-credential".to_string()),
-        token_expires_at_ms: Some(1),
-        ..crate::config::PersistedCloudRelayProfile::default()
+    let (api_url, token_requests, seen) = answering_cloud("429 Too Many Requests", |_| {
+        r#"{"error":{"code":"rate_limited","message":"Rate limit exceeded, retry in 30 seconds"}}"#
+            .into()
     });
-    config.relay_heartbeat_ms = 50;
+    let config = enrolled_config(&api_url, "ws://127.0.0.1:9");
     let (path_tx, path_rx) = watch::channel(on("192.168.1.20"));
     let app = DaemonApp::bootstrap(config).expect("daemon should bootstrap");
     let (stop_tx, stop_rx) = watch::channel(false);
@@ -199,4 +212,159 @@ async fn an_expired_cloud_token_renews_at_once_when_the_network_path_changes() {
         renewed,
         "a network change renews the expired token at once, not after the 30 s wait"
     );
+}
+
+/// A relay that answers each registration as `accepts` says and drops accepted kernels on `drop_kernels`.
+async fn deciding_relay(
+    accepts: Arc<AtomicBool>,
+    drop_kernels: Arc<tokio::sync::Notify>,
+) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_url = format!("ws://{}/", listener.local_addr().unwrap());
+    let registrations = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&registrations);
+    let relay = tokio::spawn(async move {
+        let mut peers = tokio::task::JoinSet::new();
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (accepts, drop_kernels) = (Arc::clone(&accepts), Arc::clone(&drop_kernels));
+            let counted = Arc::clone(&counted);
+            peers.spawn(async move {
+                let mut socket = crate::transport::relay_socket_connect::accept_as_relay(stream)
+                    .await
+                    .unwrap();
+                // The kernel also asks the relay for other machines, on sockets of their own.
+                let Some(Ok(Message::Text(first))) = socket.next().await else {
+                    return;
+                };
+                if !matches!(
+                    serde_json::from_str(&first),
+                    Ok(RelayEnvelope::DaemonRegister { .. })
+                ) {
+                    return;
+                }
+                counted.fetch_add(1, Ordering::SeqCst);
+                let accepted = accepts.load(Ordering::SeqCst);
+                let answer = if accepted {
+                    RelayEnvelope::DaemonRegistered
+                } else {
+                    RelayEnvelope::Close {
+                        reason: "invalid relay token".into(),
+                        kernel_reload: false,
+                    }
+                };
+                let answer = serde_json::to_string(&answer).unwrap();
+                let _ = socket.send(Message::Text(answer.into())).await;
+                if accepted {
+                    drop_kernels.notified().await;
+                }
+            });
+        }
+    });
+    (relay_url, registrations, relay)
+}
+
+/// The refusal the kernel shows, with the time until its next attempt.
+async fn refusal_and_wait(
+    state: &RwLock<RelayClientState>,
+    relay_url: &str,
+) -> (crate::local::RelayRegistrationRefusal, Duration) {
+    let refusal = state
+        .read()
+        .await
+        .registration_refusal(Some(relay_url))
+        .expect("the refusal stays visible while the kernel waits");
+    let next = refusal.next_retry_at_ms.expect("the next attempt is known");
+    let wait = next.saturating_sub(crate::session::unix_epoch_ms());
+    (refusal, Duration::from_millis(wait))
+}
+
+// Row 1537. Cloud and the relay disagree on the signing key, as between the two steps of an upgrade: the
+// relay refuses every new grant. The kernel replaces the grant once and then waits, instead of dialing in
+// a loop until Cloud's rate limit shuts it out. It is back within that wait once the relay accepts its
+// grants, and a later refusal starts from the short wait again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_that_refuses_every_new_grant_is_retried_after_a_pause() {
+    let _relay_test_guard = relay_client_test_guard().await;
+    let _home = RelayTestHome::new();
+    let accepts = Arc::new(AtomicBool::new(false));
+    let drop_kernels = Arc::new(tokio::sync::Notify::new());
+    let (relay_url, registrations, relay) =
+        deciding_relay(Arc::clone(&accepts), Arc::clone(&drop_kernels)).await;
+    let mut config = enrolled_config("", &relay_url);
+    let audience = relay_url.clone();
+    let kernel_key =
+        crate::runtime::terminal_pairings::public_key_thumbprint(&config.relay_public_key);
+    let (api_url, _, seen) = answering_cloud("200 OK", move |issued| {
+        let part = |value: serde_json::Value| URL_SAFE_NO_PAD.encode(value.to_string());
+        let token = format!(
+            "{}.{}.{}",
+            part(serde_json::json!({"alg": "EdDSA", "typ": "JWT", "kid": "key-of-cloud"})),
+            part(serde_json::json!({
+                "aud": audience, "realm_id": "realm-1", "exp": 32_472_144_000_u64, "jti": issued,
+                "public_key_thumbprint": kernel_key,
+            })),
+            URL_SAFE_NO_PAD.encode([0; 64]),
+        );
+        serde_json::json!({"token": token, "expiresAt": "2999-01-01T00:00:00.000Z"}).to_string()
+    });
+    config.cloud_relay.as_mut().unwrap().api_url = api_url;
+    let app = DaemonApp::bootstrap(config).unwrap();
+    let state = Arc::new(RwLock::new(RelayClientState::default()));
+    let (_path_tx, path_rx) = watch::channel(on("127.0.0.1"));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let connector = tokio::spawn(run_daemon_relay_connector_with_network(
+        Arc::new(Mutex::new(app)),
+        Arc::clone(&state),
+        stop_rx,
+        path_rx,
+    ));
+    let observe = Duration::from_secs(2);
+    let first_step = Duration::from_millis(15_500);
+
+    assert!(
+        until_count_exceeds(&registrations, 1, Duration::from_secs(8)).await,
+        "the refused grant is replaced at once; Cloud saw {:?}",
+        seen.lock().unwrap()
+    );
+    sleep(observe).await;
+    assert_eq!(registrations.load(Ordering::SeqCst), 2, "then it waits");
+    let (first, wait) = refusal_and_wait(&state, &relay_url).await;
+    assert_eq!(first.reason, "invalid relay token");
+    assert!(wait <= first_step, "waits {wait:?}");
+
+    accepts.store(true, Ordering::SeqCst);
+    assert!(
+        until_count_exceeds(&registrations, 2, wait + observe).await,
+        "the kernel is back within the announced wait"
+    );
+    timeout(observe, async {
+        while !state.read().await.connected() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the accepted grant connects the kernel");
+
+    accepts.store(false, Ordering::SeqCst);
+    drop_kernels.notify_one();
+    assert!(
+        until_count_exceeds(&registrations, 4, Duration::from_secs(8)).await,
+        "after a good connection a refused grant is replaced at once again"
+    );
+    sleep(observe).await;
+    assert_eq!(registrations.load(Ordering::SeqCst), 5, "then it waits");
+    let (second, wait) = refusal_and_wait(&state, &relay_url).await;
+    assert!(second.since_ms > first.since_ms);
+    assert!(
+        wait <= first_step,
+        "starts from the short wait, not {wait:?}"
+    );
+
+    let _ = stop_tx.send(true);
+    let _ = timeout(Duration::from_secs(5), connector).await;
+    relay.abort();
 }
