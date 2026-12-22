@@ -3,16 +3,19 @@
 //!
 //! - `host.notify_person {title, body?, tag?}` -> `{ok: true, noticeId}`
 //! - `agents.list {}` -> `{items: [{id, kind, name, roomId, roomName, machineName, status}]}`
-//! - `agents.prompt {targetId, kind?, roomId?, text}` -> `{ok: true, promptId}`, or
+//! - `agents.prompt {targetId, kind?, roomId?, text, idempotencyKey?}` -> `{ok: true, promptId}`, or
 //!   `{ok: true, promptId: null, awaiting: "person"}` while the person's first-use card for this
-//!   App and agent is open (row 1473); `PERMISSION_DENIED` once the person denied it.
+//!   App and agent is open (row 1473); `PERMISSION_DENIED` once the person denied it. A repeat
+//!   under the same `idempotencyKey` sends nothing and gets the first answer.
 //!
 //! `agents.*` requires signed manifest `capabilities.agents` (`read`/`select`/`activate`
 //! to list; `activate` to prompt). App identity (`displayName`, `appId`) always comes
 //! from the verified signed manifest, never from request fields.
 use super::app_event_routing_broker::RoutingHostSlot;
 use super::app_operation_budget::AppOperationBudget;
-use super::state::app_agent_prompt_card::{AppAgentPromptRequest, AppPromptGate};
+use super::state::app_agent_prompt_card::{
+    AppAgentPromptRequest, AppPromptAnswer, AppPromptFailure,
+};
 use crate::agent::AgentState;
 use crate::durable_state::{StoredNotice, APP_NOTIFY_NOTICE_PREFIX};
 use crate::local::PersonInboxPriority;
@@ -26,6 +29,7 @@ use sha2::{Digest, Sha256};
 const MAX_NOTICE_TITLE_BYTES: usize = 256;
 const MAX_NOTICE_BODY_BYTES: usize = 4 * 1024;
 const MAX_NOTICE_TAG_BYTES: usize = 128;
+const MAX_IDEMPOTENCY_KEY_BYTES: usize = 256;
 const MAX_AGENT_PROMPT_BYTES: usize = 32 * 1024;
 
 #[derive(Clone)]
@@ -61,6 +65,8 @@ struct PromptAgentParams {
     #[serde(default)]
     room_id: Option<String>,
     text: String,
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
 impl AppAgentsBroker {
@@ -392,6 +398,17 @@ impl AppAgentsBroker {
                 false,
             ));
         }
+        if input
+            .idempotency_key
+            .as_deref()
+            .is_some_and(|key| key.is_empty() || key.len() > MAX_IDEMPOTENCY_KEY_BYTES)
+        {
+            return Err(error(
+                "INVALID_ARGUMENT",
+                "idempotencyKey must be 1 to 256 bytes",
+                false,
+            ));
+        }
         if let Some(kind) = input.kind.as_deref() {
             if !matches!(kind, "assistant" | "agent") {
                 return Err(error(
@@ -421,56 +438,46 @@ impl AppAgentsBroker {
         .with_hidden_system_context(hidden_context);
 
         // Row 1473: the person decides, once per App and agent, whether this App may message it.
-        let gate = tokio::time::timeout_at(
+        let answer = tokio::time::timeout_at(
             deadline,
-            state.gate_app_agent_prompt(AppAgentPromptRequest {
+            state.prompt_agent_for_app(AppAgentPromptRequest {
                 owner: self.owner.clone(),
                 installation: self.installation.clone(),
                 app_display_name: self.app_display_name.clone(),
                 agent_id: target_id.to_owned(),
                 agent_label: state.app_prompt_agent_label(target_id),
-                session_id: session_id.clone(),
+                session_id,
                 text: text.to_owned(),
-                prompt: prompt.clone(),
+                prompt,
+                key: input.idempotency_key,
             }),
         )
         .await
         .map_err(|_| error("APP_OPERATION_STOPPED", "App operation timed out", false))?
-        .map_err(|code| match code {
-            "LIMIT_EXCEEDED" => error(
+        .map_err(|failure| match failure {
+            AppPromptFailure::Gate("LIMIT_EXCEEDED") => error(
                 "LIMIT_EXCEEDED",
                 "Too many messages to this agent are waiting for the person's answer",
                 true,
             ),
-            code => error(
+            AppPromptFailure::Gate(code) => error(
                 code,
                 "The message could not be held for the person's answer",
                 true,
             ),
+            AppPromptFailure::Send(err) => error("PROMPT_FAILED", &err.to_string(), true),
         })?;
-        match gate {
-            AppPromptGate::Send => {}
-            AppPromptGate::Denied => {
-                return Err(error(
-                    "PERMISSION_DENIED",
-                    "The person doesn't let this App message this agent; they can change it in Settings > Apps",
-                    false,
-                ))
+        match answer {
+            AppPromptAnswer::Sent(prompt_id) => Ok(json!({ "ok": true, "promptId": prompt_id })),
+            AppPromptAnswer::Held => {
+                Ok(json!({ "ok": true, "promptId": null, "awaiting": "person" }))
             }
-            AppPromptGate::Held => {
-                return Ok(json!({"ok": true, "promptId": null, "awaiting": "person"}))
-            }
+            AppPromptAnswer::Denied => Err(error(
+                "PERMISSION_DENIED",
+                "The person doesn't let this App message this agent; they can change it in Settings > Apps",
+                false,
+            )),
         }
-        let submitted =
-            tokio::time::timeout_at(deadline, state.submit_app_agent_prompt(session_id, prompt))
-                .await
-                .map_err(|_| error("APP_OPERATION_STOPPED", "App operation timed out", false))?
-                .map_err(|err| error("PROMPT_FAILED", &err.to_string(), true))?;
-
-        Ok(json!({
-            "ok": true,
-            "promptId": submitted,
-        }))
     }
 }
 
@@ -1073,6 +1080,54 @@ mod tests {
             .into_iter()
             .flatten()
             .all(|item| !item.prompt().contains("Old message")));
+    }
+
+    #[tokio::test]
+    async fn a_message_repeated_under_its_key_reaches_the_agent_once() {
+        let (_dir, state, room, agent) = runtime_with_agent().await;
+        let owner = room.owner_user_id().to_owned();
+        let (broker, _host) = broker_for(&state, &owner, vec![AssetAccess::Activate]);
+        let keyed = |key: &str| {
+            request(
+                "agents.prompt",
+                json!({"targetId": agent.id(), "text": "Todo due now", "idempotencyKey": key}),
+            )
+        };
+
+        // Repeated while the person is still being asked: one card, one message.
+        for _ in 0..2 {
+            let (_signal, repeated) = keyed("todo-1:1");
+            let answer = broker.dispatch(repeated).await.unwrap();
+            assert_eq!(answer["awaiting"], "person");
+        }
+        let cards = open_cards(&state, room.id()).await;
+        assert_eq!(cards.len(), 1);
+        state
+            .answer_app_agent_prompt_card(room.id(), &cards[0], "always", &owner)
+            .unwrap();
+        let first = sent_prompts(&state, room.id(), agent.id(), 1).await;
+        assert_eq!(first.len(), 1);
+
+        // Repeated after it was sent: the first answer again, from a new start of the App too.
+        let (restarted, _host) = broker_for(&state, &owner, vec![AssetAccess::Activate]);
+        let (_signal, repeated) = keyed("todo-1:1");
+        let answer = restarted.dispatch(repeated).await.unwrap();
+        assert_eq!(answer, json!({"ok": true, "promptId": first[0].id()}));
+
+        // The App stops while its message is on the way, and sends it again once it is back.
+        let (_signal, interrupted) = keyed("todo-2:1");
+        let mut on_the_way = Box::pin(broker.dispatch(interrupted));
+        assert!(futures_util::poll!(&mut on_the_way).is_pending());
+        drop(on_the_way);
+        let (_signal, repeated) = keyed("todo-2:1");
+        let answer = restarted.dispatch(repeated).await.unwrap();
+        let sent = sent_prompts(&state, room.id(), agent.id(), 2).await;
+        assert_eq!(sent.len(), 2, "one message for each key");
+        assert!(sent.iter().any(|prompt| answer["promptId"] == prompt.id()));
+
+        let (_signal, empty) = keyed("");
+        let refused = broker.dispatch(empty).await.unwrap_err();
+        assert_eq!(refused.code, "INVALID_ARGUMENT");
     }
 
     #[tokio::test]

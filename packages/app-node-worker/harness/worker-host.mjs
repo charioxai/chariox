@@ -1907,6 +1907,10 @@ const agents = Object.freeze({
     };
     if (opts?.kind !== undefined && opts?.kind !== null) payload.kind = String(opts.kind);
     if (opts?.roomId !== undefined && opts?.roomId !== null) payload.roomId = String(opts.roomId);
+    // The same key again is the same prompt: an App that stopped before it noted the answer may repeat it.
+    if (opts?.idempotencyKey !== undefined && opts?.idempotencyKey !== null) {
+      payload.idempotencyKey = String(opts.idempotencyKey);
+    }
     const res = await brokerCall('agents.prompt', payload);
     const answer = { ok: Boolean(res?.ok), promptId: String(res?.promptId ?? '') };
     // Held for the person's first-use answer: nothing was sent yet, and the App must not say it was.

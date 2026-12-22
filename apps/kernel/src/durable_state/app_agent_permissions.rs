@@ -2,12 +2,17 @@
 //! lets the App's prompts to that agent through without asking; "Deny" refuses them. "Allow once"
 //! keeps nothing. The person makes and ends these; never an App or an agent. They end with the
 //! installation's active release.
+//!
+//! Beside them: the prompts an App sent under its own key. An App that stops before it records an
+//! answer sends the same prompt again; the kernel then answers with the first one.
 use super::{DurableKernelStateStore, DurableWriterRequest};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::sync::mpsc;
 
 /// Kept answers per installation.
 const MAX_KEPT: i64 = 200;
+/// Keyed prompts remembered per installation, newest first.
+const MAX_SENT: i64 = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AgentPromptDecision {
@@ -50,6 +55,17 @@ pub(crate) enum AgentPermissionCommand {
         installation: String,
         agent_id: String,
     },
+    Sent(SentAppPrompt),
+}
+
+/// One prompt an App sent under its own key.
+#[derive(Debug, Clone)]
+pub(crate) struct SentAppPrompt {
+    pub(crate) owner: String,
+    pub(crate) installation: String,
+    pub(crate) agent_id: String,
+    pub(crate) key: String,
+    pub(crate) prompt_id: String,
 }
 
 pub(super) struct AgentPermissionRequest {
@@ -67,7 +83,12 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
         "CREATE TABLE IF NOT EXISTS app_agent_permissions (
             owner_id TEXT NOT NULL, installation_id TEXT NOT NULL, agent_id TEXT NOT NULL,
             decision TEXT NOT NULL, decided_at_ms INTEGER NOT NULL,
-            PRIMARY KEY(owner_id, installation_id, agent_id));",
+            PRIMARY KEY(owner_id, installation_id, agent_id));
+         CREATE TABLE IF NOT EXISTS app_agent_sent_prompts (
+            sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_id TEXT NOT NULL, installation_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+            prompt_key TEXT NOT NULL, prompt_id TEXT NOT NULL,
+            UNIQUE(owner_id, installation_id, agent_id, prompt_key));",
     )
 }
 
@@ -107,6 +128,26 @@ impl DurableKernelStateStore {
             .transpose()
     }
 
+    /// The prompt this App already sent to this agent under this key.
+    pub(crate) fn app_agent_sent_prompt(
+        &self,
+        owner: &str,
+        installation: &str,
+        agent_id: &str,
+        key: &str,
+    ) -> Result<Option<String>, &'static str> {
+        self.lock_connection("durable_state.app_agent_sent_prompts")
+            .map_err(|_| "STORAGE_UNAVAILABLE")?
+            .query_row(
+                "SELECT prompt_id FROM app_agent_sent_prompts
+                 WHERE owner_id=?1 AND installation_id=?2 AND agent_id=?3 AND prompt_key=?4",
+                params![owner, installation, agent_id, key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| "STORAGE_UNAVAILABLE")
+    }
+
     pub(crate) fn app_agent_permissions(
         &self,
         owner: &str,
@@ -142,18 +183,22 @@ impl DurableKernelStateStore {
     }
 }
 
-/// Kept answers end with the installation's active release.
+/// Kept answers and remembered prompts end with the installation's active release.
 pub(crate) fn forget_inactive(
     connection: &Connection,
     owner: &str,
     installation: &str,
 ) -> rusqlite::Result<()> {
-    connection.execute(
-        "DELETE FROM app_agent_permissions WHERE owner_id=?1 AND installation_id=?2
-           AND NOT EXISTS (SELECT 1 FROM app_installations
-                           WHERE installation_id=?2 AND active_json IS NOT NULL)",
-        params![owner, installation],
-    )?;
+    for table in ["app_agent_permissions", "app_agent_sent_prompts"] {
+        connection.execute(
+            &format!(
+                "DELETE FROM {table} WHERE owner_id=?1 AND installation_id=?2
+                   AND NOT EXISTS (SELECT 1 FROM app_installations
+                                   WHERE installation_id=?2 AND active_json IS NOT NULL)"
+            ),
+            params![owner, installation],
+        )?;
+    }
     Ok(())
 }
 
@@ -212,6 +257,32 @@ fn apply(connection: &mut Connection, command: AgentPermissionCommand) -> Result
             if removed == 0 {
                 return Err("NOT_FOUND");
             }
+        }
+        AgentPermissionCommand::Sent(sent) => {
+            transaction
+                .execute(
+                    "INSERT OR REPLACE INTO app_agent_sent_prompts
+                       (owner_id, installation_id, agent_id, prompt_key, prompt_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        sent.owner,
+                        sent.installation,
+                        sent.agent_id,
+                        sent.key,
+                        sent.prompt_id
+                    ],
+                )
+                .map_err(storage)?;
+            transaction
+                .execute(
+                    "DELETE FROM app_agent_sent_prompts
+                     WHERE owner_id=?1 AND installation_id=?2 AND sequence NOT IN (
+                       SELECT sequence FROM app_agent_sent_prompts
+                       WHERE owner_id=?1 AND installation_id=?2
+                       ORDER BY sequence DESC LIMIT ?3)",
+                    params![sent.owner, sent.installation, MAX_SENT],
+                )
+                .map_err(storage)?;
         }
     }
     transaction.commit().map_err(storage)

@@ -532,6 +532,9 @@ impl Broker for MockBroker {
             "agents.prompt" if params["text"] == "held" => {
                 Ok(json!({ "ok": true, "promptId": null, "awaiting": "person" }))
             }
+            "agents.prompt" if params["idempotencyKey"] == "todo-1:1" => {
+                Ok(json!({ "ok": true, "promptId": "prompt-of-todo-1" }))
+            }
             "agents.prompt" => Ok(json!({ "ok": true, "promptId": "prompt-7" })),
             other => Err(RemoteError {
                 code: "METHOD_NOT_FOUND".into(),
@@ -1140,16 +1143,17 @@ import { prompt } from 'chariox:app/agents@1.2.0';
 
 export default {
   tools: {
-    prompt_twice: async () => ({
+    send_prompts: async () => ({
       sent: await prompt({ targetId: 'agent-1', text: 'sent' }),
       held: await prompt({ targetId: 'agent-1', text: 'held' }),
+      keyed: await prompt({ targetId: 'agent-1', text: 'sent', idempotencyKey: 'todo-1:1' }),
     }),
   },
 };
 "#;
     let tools_json = json!({
         "tools": [
-            { "name": "prompt_twice", "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false } }
+            { "name": "send_prompts", "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false } }
         ]
     });
     let app = InstalledNodeApp::new(
@@ -1189,11 +1193,12 @@ export default {
         );
     }
 
-    let res = invoke_tool(&peer, "prompt_twice", json!({}), Duration::from_secs(5)).await;
+    let res = invoke_tool(&peer, "send_prompts", json!({}), Duration::from_secs(5)).await;
     assert!(
         matches!(res, Outcome::Success(ref s) if s.result == json!({
             "sent": { "ok": true, "promptId": "prompt-7" },
-            "held": { "ok": true, "promptId": "", "awaiting": "person" }
+            "held": { "ok": true, "promptId": "", "awaiting": "person" },
+            "keyed": { "ok": true, "promptId": "prompt-of-todo-1" }
         })),
         "unexpected agents.prompt results: {res:?}"
     );
