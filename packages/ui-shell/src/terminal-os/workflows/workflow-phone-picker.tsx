@@ -1,12 +1,13 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { memo } from "react"
 import type { Edge } from "@xyflow/react"
 import { ActionControl } from "../action-control.js"
 import { Overlay } from "../overlay.js"
 import type { GraphNode } from "./workflow-graph.js"
 import type { Inspector } from "./workflow-flow.js"
 
-export default function WorkflowPhonePicker({nodes, edges, choose, close}: {
+const WorkflowPhonePicker = memo(function WorkflowPhonePicker({nodes, edges, choose, close}: {
   nodes: readonly GraphNode[]; edges: readonly Edge[]; choose: (target: NonNullable<Inspector>) => void; close: () => void
 }) {
   const labelsById = new Map<string, string>()
@@ -37,4 +38,6 @@ export default function WorkflowPhonePicker({nodes, edges, choose, close}: {
       choose(target)
     }}>{target.label}</button></ActionControl>)}
   </Overlay>
-}
+})
+
+export default WorkflowPhonePicker

@@ -70,7 +70,7 @@ const hideCursor = new TextEncoder().encode("\x1b[?25l")
 type Link = { readonly client: RoomBrowserClient | null }
 
 /** The Room's Terminal view: the Room's terminals as tabs, the active one drawn by a terminal emulator. */
-export default function RoomTerminal({ host, kernelId, roomId, agents, selectedAgent, machineOf, visible = true, offlineLine = null }: { readonly host: RoomBrowserHost; readonly kernelId: KernelId; readonly roomId: string | null; readonly name: string; readonly agents: readonly RoomAgent[]; readonly selectedAgent: string | null; readonly machineOf: (agentId: string) => RoomMachine | null; readonly visible?: boolean; /** What the one shared link state says of an unreachable kernel; shown only while there is no terminal to show. */ readonly offlineLine?: string | null }) {
+const RoomTerminal = memo(function RoomTerminal({ host, kernelId, roomId, agents, selectedAgent, machineOf, visible = true, offlineLine = null }: { readonly host: RoomBrowserHost; readonly kernelId: KernelId; readonly roomId: string | null; readonly name: string; readonly agents: readonly RoomAgent[]; readonly selectedAgent: string | null; readonly machineOf: (agentId: string) => RoomMachine | null; readonly visible?: boolean; /** What the one shared link state says of an unreachable kernel; shown only while there is no terminal to show. */ readonly offlineLine?: string | null }) {
   const clientRef = useRef<RoomBrowserClient | null>(null)
   const visibleRef = useRef(visible)
   visibleRef.current = visible
@@ -89,7 +89,9 @@ export default function RoomTerminal({ host, kernelId, roomId, agents, selectedA
   }, [list, visible])
   if (!list) return null
   return <TerminalTabs offlineLine={offlineLine} visible={visible} list={list} clientRef={clientRef} roomId={roomId} agents={agents} selectedAgent={selectedAgent} machineOf={machineOf} />
-}
+})
+
+export default RoomTerminal
 
 const TerminalTabs = memo(function TerminalTabs({ offlineLine, visible, list, clientRef, roomId, agents, selectedAgent, machineOf }: { readonly offlineLine: string | null; readonly visible: boolean; readonly list: RoomTerminalList; readonly clientRef: { readonly current: RoomBrowserClient | null }; readonly roomId: string | null; readonly agents: readonly RoomAgent[]; readonly selectedAgent: string | null; readonly machineOf: (agentId: string) => RoomMachine | null }) {
   const state = useSyncExternalStore(list.subscribe.bind(list), () => list.state)

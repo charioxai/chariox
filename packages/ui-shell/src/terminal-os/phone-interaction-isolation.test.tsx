@@ -15840,3 +15840,31 @@ test("1394 Wave 203: IncomingCallSurface and SecretPage subcomponents memoize", 
     assert.match(src, pattern, `${rel} Wave 203 memoization must be present`)
   }
 })
+
+test("1394 Wave 204: PhoneKeyboardHost, PhonePromptLayout, PromptSound, RoomTerminal, RoomBrowser, and WorkflowPhonePicker default exports memoize", async () => {
+  const [
+    { default: PhoneKeyboardHost },
+    { default: PhonePromptLayout },
+    { default: PromptSound },
+    { default: RoomTerminal },
+    { default: RoomBrowser },
+    { default: WorkflowPhonePicker },
+  ] = await Promise.all([
+    import("./phone-keyboard/keyboard-view.js"),
+    import("./phone-prompt-layout.js"),
+    import("./prompt-sound.js"),
+    import("./room-terminal.js"),
+    import("./room-browser.js"),
+    import("./workflows/workflow-phone-picker.js"),
+  ])
+  for (const [name, comp] of [
+    ["PhoneKeyboardHost", PhoneKeyboardHost],
+    ["PhonePromptLayout", PhonePromptLayout],
+    ["PromptSound", PromptSound],
+    ["RoomTerminal", RoomTerminal],
+    ["RoomBrowser", RoomBrowser],
+    ["WorkflowPhonePicker", WorkflowPhonePicker],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+})
