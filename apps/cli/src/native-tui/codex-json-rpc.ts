@@ -6,26 +6,34 @@ export type CodexJsonRpcMessage = {
   error?: unknown
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value)
+}
+
 export function parseCodexJsonRpcMessage(raw: { toString(): string }): CodexJsonRpcMessage | null {
   try {
-    return JSON.parse(raw.toString()) as CodexJsonRpcMessage
+    const parsed: unknown = JSON.parse(raw.toString())
+    return isRecord(parsed) ? (parsed as CodexJsonRpcMessage) : null
   } catch {
     return null
   }
 }
 
 export function isCodexKernelInitialize(message: CodexJsonRpcMessage): boolean {
-  const clientInfo = message.params?.clientInfo
-  if (!clientInfo || typeof clientInfo !== "object") return false
-  const name = (clientInfo as Record<string, unknown>).name
+  if (!isRecord(message) || !isRecord(message.params)) return false
+  const clientInfo = message.params.clientInfo
+  if (!isRecord(clientInfo)) return false
+  const name = clientInfo.name
   return typeof name === "string" && name.includes("chariox")
 }
 
 export function extractCodexThreadId(message: CodexJsonRpcMessage): string | null {
-  const thread = message.result?.thread
-  if (thread && typeof thread === "object" && "id" in thread && typeof thread.id === "string") {
+  if (!isRecord(message) || !isRecord(message.result)) return null
+  const thread = message.result.thread
+  if (isRecord(thread) && Object.hasOwn(thread, "id") && typeof thread.id === "string") {
     return thread.id
   }
-  const id = message.result?.id
-  return typeof id === "string" ? id : null
+  return Object.hasOwn(message.result, "id") && typeof message.result.id === "string"
+    ? message.result.id
+    : null
 }

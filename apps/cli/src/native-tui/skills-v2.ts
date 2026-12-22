@@ -5,14 +5,22 @@ import { skillCatalogRequest } from "@chariox/kernel-client/ipc-skills-v2-reques
 import type { SkillSelection, SkillsV2Response } from "@chariox/kernel-client/kernel-types-skills-v2"
 
 type Catalog = Extract<SkillsV2Response, { kind: "catalog" }>
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value)
+}
+
 export async function nativeSkillCatalog(client: LocalIpcClient, sessionId: string, agentId: string): Promise<Catalog> {
-  const state = await client.send<{ SessionState: { session: { project_id: string | null } } }>(getSessionStateRequest(sessionId))
-  if (!state.SessionState) throw new Error("kernel did not return native skill session context")
-  const response = await client.send<{ SkillsV2: { result: SkillsV2Response } }>(
-    skillCatalogRequest(state.SessionState.session.project_id, agentId))
-  const result = response.SkillsV2?.result
-  if (result?.kind !== "catalog") throw new Error("kernel did not return the Skills v2 catalog; upgrade or refresh Skills")
-  return result
+  const state = await client.send<{ SessionState?: { session?: { project_id?: string | null } } }>(getSessionStateRequest(sessionId))
+  const session = isRecord(state) && isRecord(state.SessionState) && isRecord(state.SessionState.session)
+    ? state.SessionState.session
+    : null
+  if (!session) throw new Error("kernel did not return native skill session context")
+  const projectId = typeof session.project_id === "string" ? session.project_id : null
+  const response = await client.send<{ SkillsV2?: { result?: SkillsV2Response } }>(
+    skillCatalogRequest(projectId, agentId))
+  const result = isRecord(response) && isRecord(response.SkillsV2) ? response.SkillsV2.result : undefined
+  if (!isRecord(result) || result.kind !== "catalog") throw new Error("kernel did not return the Skills v2 catalog; upgrade or refresh Skills")
+  return result as Catalog
 }
 
 // `offered` holds names the user picked from the upstream native completion.
@@ -43,13 +51,14 @@ const nativeEntries = (catalog: Catalog, name: string) => catalog.native.filter(
 export const CHARIOX_SKILL_HANDLE_PREFIX = "/.chariox-skill-handle/"
 
 export function projectCodexSkillList(result: Record<string, unknown>, catalog: Catalog): Record<string, unknown> {
-  if (!Array.isArray(result.data)) throw new Error("Codex skills/list response has no cwd inventory")
-  return { ...result, data: result.data.map((item: Record<string, unknown>) => {
+  if (!isRecord(result) || !Array.isArray(result.data)) throw new Error("Codex skills/list response has no cwd inventory")
+  return { ...result, data: result.data.map((item: unknown) => {
+    if (!isRecord(item)) return item
     const skills = Array.isArray(item.skills) ? [...item.skills] : []
     for (const row of catalog.skills) {
       if (row.effective_state === "off" || row.delivery.kind === "provided_by") continue
       const name = row.skill.name
-      const index = skills.findIndex(skill => typeof skill.name === "string" && skill.name.toLowerCase() === name.toLowerCase())
+      const index = skills.findIndex(skill => isRecord(skill) && typeof skill.name === "string" && skill.name.toLowerCase() === name.toLowerCase())
       const projected = {
         name, description: row.skill.description,
         shortDescription: row.skill.short_description,

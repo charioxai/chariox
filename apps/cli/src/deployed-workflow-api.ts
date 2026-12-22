@@ -59,7 +59,7 @@ export async function getDeploymentProject(
   profile: RelayCloudProfile,
   projectId: string,
 ): Promise<DeploymentProjectResult> {
-  return getJson(profile, `/deployment-projects/${encodeURIComponent(projectId)}`, {
+  return getJson(profile, `/deployment-projects/${requirePathSegment(projectId, "project id")}`, {
     accountId: profile.accountId,
   })
 }
@@ -92,7 +92,7 @@ export async function createDeploymentRelease(
   const prepared = await preparePublicationReleasePackage(packagePath)
   return postJsonWithRequestIdentity(
     profile,
-    `/deployment-projects/${encodeURIComponent(projectId)}/releases`,
+    `/deployment-projects/${requirePathSegment(projectId, "project id")}/releases`,
     {
       accountId: profile.accountId,
       ...prepared,
@@ -113,8 +113,7 @@ export async function promoteDeploymentRelease(
 ): Promise<ReleasePromotionResult & DeploymentCloudRequestIdentity> {
   return postJsonWithRequestIdentity(
     profile,
-    `/deployment-projects/${encodeURIComponent(input.projectId)}`
-      + `/environments/${encodeURIComponent(input.environmentId)}/promotions`,
+    `${deploymentEnvironmentPath(input.projectId, input.environmentId)}/promotions`,
     {
       accountId: profile.accountId,
       releaseId: input.releaseId,
@@ -136,8 +135,7 @@ export async function rollbackDeploymentEnvironment(
 ): Promise<ReleasePromotionResult & DeploymentCloudRequestIdentity> {
   return postJsonWithRequestIdentity(
     profile,
-    `/deployment-projects/${encodeURIComponent(input.projectId)}`
-      + `/environments/${encodeURIComponent(input.environmentId)}/rollbacks`,
+    `${deploymentEnvironmentPath(input.projectId, input.environmentId)}/rollbacks`,
     {
       accountId: profile.accountId,
       promotionId: input.promotionId,
@@ -157,8 +155,7 @@ export async function changeDeploymentEnvironmentLifecycle(
 ): Promise<DeploymentEnvironmentResult> {
   return postJson(
     profile,
-    `/deployment-projects/${encodeURIComponent(input.projectId)}`
-      + `/environments/${encodeURIComponent(input.environmentId)}/${input.action}`,
+    `${deploymentEnvironmentPath(input.projectId, input.environmentId)}/${input.action}`,
     {
       accountId: profile.accountId,
       idempotencyKey: input.idempotencyKey,
@@ -244,7 +241,7 @@ export async function createDeploymentClaim(
     readonly expiresInSeconds?: number
   },
 ): Promise<CreateDeploymentClaimResult> {
-  return postJson(profile, `/deployment-projects/${encodeURIComponent(input.projectId)}/claims`, {
+  return postJson(profile, `/deployment-projects/${requirePathSegment(input.projectId, "project id")}/claims`, {
     accountId: profile.accountId,
     releaseId: input.releaseId,
     ownershipMode: input.ownershipMode,
@@ -290,7 +287,7 @@ export async function revokeDeploymentClaim(
 ): Promise<DeploymentClaimResult> {
   return postJson(
     profile,
-    `/deployment-projects/${encodeURIComponent(projectId)}/claims/${encodeURIComponent(claimId)}/revoke`,
+    `/deployment-projects/${requirePathSegment(projectId, "project id")}/claims/${requirePathSegment(claimId, "claim id")}/revoke`,
     { accountId: profile.accountId },
   )
 }
@@ -299,7 +296,7 @@ export async function getDeploymentAccess(
   profile: RelayCloudProfile,
   projectId: string,
 ): Promise<DeploymentAccessResult> {
-  return getJson(profile, `/deployment-projects/${encodeURIComponent(projectId)}/access`, {
+  return getJson(profile, `/deployment-projects/${requirePathSegment(projectId, "project id")}/access`, {
     accountId: profile.accountId,
   })
 }
@@ -313,7 +310,7 @@ export async function upsertDeploymentProjectMember(
     readonly role: DeploymentControlRole
   },
 ): Promise<DeploymentAccessResult> {
-  return postJson(profile, `/deployment-projects/${encodeURIComponent(input.projectId)}/members`, {
+  return postJson(profile, `/deployment-projects/${requirePathSegment(input.projectId, "project id")}/members`, {
     accountId: profile.accountId,
     granteeAccountId: input.granteeAccountId,
     userEmail: input.userEmail,
@@ -328,7 +325,7 @@ export async function revokeDeploymentProjectMember(
 ): Promise<DeploymentAccessResult> {
   return postJson(
     profile,
-    `/deployment-projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(memberId)}/revoke`,
+    `/deployment-projects/${requirePathSegment(projectId, "project id")}/members/${requirePathSegment(memberId, "member id")}/revoke`,
     { accountId: profile.accountId },
   )
 }
@@ -389,7 +386,7 @@ export async function revokeDeploymentAudienceGrant(
 ): Promise<DeploymentAudienceResult> {
   return postJson(
     profile,
-    `${deploymentAudiencePath(projectId, environmentId)}/grants/${encodeURIComponent(grantId)}/revoke`,
+    `${deploymentAudiencePath(projectId, environmentId)}/grants/${requirePathSegment(grantId, "grant id")}/revoke`,
     { accountId: profile.accountId },
   )
 }
@@ -420,7 +417,7 @@ export async function revokeDeploymentAudienceApiKey(
 ): Promise<DeploymentAudienceResult> {
   return postJson(
     profile,
-    `${deploymentAudiencePath(projectId, environmentId)}/api-keys/${encodeURIComponent(apiKeyId)}/revoke`,
+    `${deploymentAudiencePath(projectId, environmentId)}/api-keys/${requirePathSegment(apiKeyId, "api key id")}/revoke`,
     { accountId: profile.accountId },
   )
 }
@@ -479,7 +476,7 @@ export async function revokeDeploymentAudienceMachineCredential(
 ): Promise<DeploymentAudienceResult> {
   return postJson(
     profile,
-    `${deploymentAudiencePath(projectId, environmentId)}/machine-credentials/${encodeURIComponent(credentialId)}/revoke`,
+    `${deploymentAudiencePath(projectId, environmentId)}/machine-credentials/${requirePathSegment(credentialId, "credential id")}/revoke`,
     { accountId: profile.accountId },
   )
 }
@@ -511,7 +508,7 @@ export async function getDeploymentCredentialEnrollment(
 ): Promise<DeploymentCredentialEnrollmentResult> {
   return getJson(
     profile,
-    `/deployment-credentials/${encodeURIComponent(profileId)}/enrollment`,
+    `/deployment-credentials/${requirePathSegment(profileId, "profile id")}/enrollment`,
     { accountId: profile.accountId },
   )
 }
@@ -535,7 +532,7 @@ export async function armDeploymentCredentialCallbackChannel(
   const { profileId, ...body } = input
   return postJson(
     profile,
-    `/deployment-credentials/${encodeURIComponent(profileId)}/enrollment/callback-channel/arm`,
+    `/deployment-credentials/${requirePathSegment(profileId, "profile id")}/enrollment/callback-channel/arm`,
     body,
   )
 }
@@ -548,8 +545,8 @@ export async function waitForDeploymentCredentialEnrollment(
     readonly maxAttempts?: number
   } = {},
 ): Promise<DeploymentCredentialEnrollmentResult> {
-  const intervalMs = Math.max(0, options.intervalMs ?? 1_000)
-  const maxAttempts = Math.max(1, options.maxAttempts ?? 6)
+  const intervalMs = Number.isFinite(options.intervalMs) ? Math.max(0, options.intervalMs!) : 1_000
+  const maxAttempts = Number.isFinite(options.maxAttempts) ? Math.max(1, Math.floor(options.maxAttempts!)) : 6
   let latest: DeploymentCredentialEnrollmentResult = { enrollment: null }
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     latest = await getDeploymentCredentialEnrollment(profile, profileId)
@@ -594,7 +591,7 @@ export async function requestDeploymentCredentialOperation(
   const routeOperation = operation === "retry" ? "setup" : operation
   const result = await postJson<DeploymentCredentialProfileResult>(
     profile,
-    `/deployment-credentials/${encodeURIComponent(profileId)}/${routeOperation}`,
+    `/deployment-credentials/${requirePathSegment(profileId, "profile id")}/${routeOperation}`,
     { accountId: profile.accountId },
   )
   if (operation !== "rotate" && operation !== "retry") return result
@@ -613,8 +610,7 @@ export async function getDeploymentEnvironmentCredentials(
 ): Promise<DeploymentEnvironmentCredentialsResult> {
   return getJson(
     profile,
-    `/deployment-projects/${encodeURIComponent(input.projectId)}`
-      + `/environments/${encodeURIComponent(input.environmentId)}/credentials`,
+    `${deploymentEnvironmentPath(input.projectId, input.environmentId)}/credentials`,
     {
       accountId: profile.accountId,
       ...(input.releaseId ? { releaseId: input.releaseId } : {}),
@@ -634,8 +630,7 @@ export async function bindDeploymentEnvironmentCredential(
 ): Promise<DeploymentEnvironmentCredentialsResult & DeploymentCloudRequestIdentity> {
   return postJsonWithRequestIdentity(
     profile,
-    `/deployment-projects/${encodeURIComponent(input.projectId)}`
-      + `/environments/${encodeURIComponent(input.environmentId)}/credential-bindings`,
+    `${deploymentEnvironmentPath(input.projectId, input.environmentId)}/credential-bindings`,
     {
       accountId: profile.accountId,
       releaseId: input.releaseId,
@@ -655,8 +650,7 @@ export async function revokeDeploymentEnvironmentCredentialBinding(
 ): Promise<DeploymentEnvironmentCredentialsResult> {
   return postJson(
     profile,
-    `/deployment-projects/${encodeURIComponent(input.projectId)}`
-      + `/environments/${encodeURIComponent(input.environmentId)}/credential-bindings/revoke`,
+    `${deploymentEnvironmentPath(input.projectId, input.environmentId)}/credential-bindings/revoke`,
     { accountId: profile.accountId, slotId: input.slotId },
   )
 }
@@ -756,7 +750,7 @@ export async function operateDeploymentEnvironmentDomain(
   return postJson(
     profile,
     `${deploymentDomainsPath(input.projectId, input.environmentId)}`
-      + `/${encodeURIComponent(input.domainId)}/${input.operation}`,
+      + `/${requirePathSegment(input.domainId, "domain id")}/${input.operation}`,
     { accountId: profile.accountId },
   )
 }
@@ -770,8 +764,15 @@ function deploymentAudiencePath(projectId: string, environmentId: string): strin
 }
 
 function deploymentEnvironmentPath(projectId: string, environmentId: string): string {
-  return `/deployment-projects/${encodeURIComponent(projectId)}`
-    + `/environments/${encodeURIComponent(environmentId)}`
+  return `/deployment-projects/${requirePathSegment(projectId, "project id")}`
+    + `/environments/${requirePathSegment(environmentId, "environment id")}`
+}
+
+function requirePathSegment(value: string, label: string): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error(`deployed workflow ${label} must not be empty`)
+  }
+  return encodeURIComponent(value)
 }
 
 async function getJson<TResponse>(
@@ -816,15 +817,21 @@ async function postJsonResponse<TResponse>(
 }
 
 async function readJson<TResponse>(response: Response): Promise<TResponse> {
-  const body = await response.json().catch(() => null)
+  const body: unknown = await response.json().catch(() => null)
   if (!response.ok) {
-    const message = typeof body?.error?.message === "string"
-      ? body.error.message
+    const errorRecord = body && typeof body === "object" && !Array.isArray(body)
+      ? (body as { error?: { message?: unknown } }).error
+      : undefined
+    const message = typeof errorRecord?.message === "string"
+      ? errorRecord.message
       : `deployed workflow request failed with ${response.status}`
     throw new Error(message)
   }
   if (body === null) {
     throw new Error(`deployed workflow request returned non-JSON HTTP ${response.status}`)
+  }
+  if (typeof body !== "object" || Array.isArray(body)) {
+    throw new Error(`deployed workflow request returned invalid JSON object HTTP ${response.status}`)
   }
   return body as TResponse
 }
