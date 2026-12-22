@@ -183,7 +183,7 @@ export function useRunningAgentsForDelete(
   )
 }
 
-function ConfirmAgentDelete({ navigator, target, agent, transcripts, host, onCancel, onConfirm }: {
+const ConfirmAgentDelete = memo(function ConfirmAgentDelete({ navigator, target, agent, transcripts, host, onCancel, onConfirm }: {
   readonly navigator: Navigator
   readonly target: AgentRef
   readonly agent: DeleteAgentTargetInfo
@@ -194,9 +194,9 @@ function ConfirmAgentDelete({ navigator, target, agent, transcripts, host, onCan
 }) {
   const running = useRunningAgentsForDelete(navigator, target, agent, transcripts)
   return <DeleteAgentConfirm agentName={agent.name} targetId={target.agentId} running={running} host={host} onCancel={onCancel} onConfirm={onConfirm} />
-}
+})
 
-export function ConfirmAgentSummaryDelete({ navigator, agent, host, onClose }: {
+export const ConfirmAgentSummaryDelete = memo(function ConfirmAgentSummaryDelete({ navigator, agent, host, onClose }: {
   readonly navigator: Navigator
   readonly agent: AgentSummary
   readonly host?: HTMLElement
@@ -204,7 +204,7 @@ export function ConfirmAgentSummaryDelete({ navigator, agent, host, onClose }: {
 }) {
   const target = useMemo(() => ({ kernelId: agent.kernelId, sessionId: agent.roomId, agentId: agent.id }), [agent.kernelId, agent.roomId, agent.id])
   return <ConfirmAgentDelete navigator={navigator} target={target} agent={agent} host={host} onCancel={onClose} onConfirm={() => { navigator.prompts.deleteAgentWithUndo(target); onClose() }} />
-}
+})
 
 export const DeleteAgentConfirm = memo(function DeleteAgentConfirm({ agentName, targetId, running, host, onCancel, onConfirm }: {
   readonly agentName: string

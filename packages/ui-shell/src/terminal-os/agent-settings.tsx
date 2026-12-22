@@ -209,7 +209,7 @@ export function useAgentSettings(navigator: Navigator, agent: AgentRef, enabled 
 }
 export type AgentSettings = ReturnType<typeof useAgentSettings>
 
-export function AgentChoices({ settings, hover = false }: { readonly settings: AgentSettings; readonly hover?: boolean }) {
+export const AgentChoices = memo(function AgentChoices({ settings, hover = false }: { readonly settings: AgentSettings; readonly hover?: boolean }) {
   const open = settings.open
   if (!open || !settings.config) return null
   const owner = open.anchor.closest(submenuParents)
@@ -225,7 +225,7 @@ export function AgentChoices({ settings, hover = false }: { readonly settings: A
     return <OptionChooser {...pointer} takeFocus={open.focus} anchor={open.anchor} label="Choose mode" choices={accessModeChoices} selected={selected} renderLabel={renderAccessChoice} onClose={settings.close} onChoose={value => { void settings.choose(value) }} />
   }
   return <OptionChooser {...pointer} takeFocus={open.focus} anchor={open.anchor} label={`Choose ${settingLabels[open.field].toLowerCase()}`} choices={settings.choices} selected={settings.label(open.field) ?? ""} onClose={settings.close} onChoose={value => { void settings.choose(value) }} />
-}
+})
 
 /** A setting the kernel did not take, said in the agent's pane in product words: the field is back on what the agent has. The kernel's sentence is in the log.
  * The words' code loads with the agent's first refusal. */

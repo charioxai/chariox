@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // the Collaborators panel's Invite dialog: the access level and expiry the person picks, then the link to copy.
-import { useContext, useState } from "react"
+import { memo, useContext, useState } from "react"
 import type { CollaborationLevel, KernelId, Navigator } from "@chariox/terminal-domain"
 import { Icon } from "./icon.js"
 import { KernelStatus } from "./kernel-status.js"
@@ -17,7 +17,7 @@ const levels: readonly { readonly level: CollaborationLevel; readonly name: stri
 ]
 const expiries = [{ ms: hour, label: "1 hour" }, { ms: 24 * hour, label: "1 day" }, { ms: 7 * 24 * hour, label: "7 days" }] as const
 
-export function RoomInvite({ navigator, kernelId, roomId, title, close }: { readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly title: string; readonly close: () => void }) {
+export const RoomInvite = memo(function RoomInvite({ navigator, kernelId, roomId, title, close }: { readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly title: string; readonly close: () => void }) {
   const compact = useCompact()
   const clipboard = useContext(PaneClipboardContext)
   const [level, setLevel] = useState<CollaborationLevel>("private"), [expiresInMs, setExpiresInMs] = useState<number>(24 * hour)
@@ -48,4 +48,4 @@ export function RoomInvite({ navigator, kernelId, roomId, title, close }: { read
       </form>
     </div>
   </Overlay>
-}
+})

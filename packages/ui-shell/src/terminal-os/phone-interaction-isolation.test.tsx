@@ -15270,3 +15270,25 @@ test("1394 Wave 181: ModelChooser, AgentSettingRows/ReadOnlySettingRows, Dictati
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
 })
+
+test("1394 Wave 182: DictationSettings, RoomInvite, RoomTaskHistory, AgentChoices, ConfirmAgentSummaryDelete, WorkflowConfiguration, and EndpointMenu memoize", async () => {
+  const { DictationSettings } = await import("./dictation-settings.js")
+  const { RoomInvite } = await import("./room-invite.js")
+  const { RoomTaskHistory } = await import("./room-task-history.js")
+  const { AgentChoices } = await import("./agent-settings.js")
+  const { ConfirmAgentSummaryDelete } = await import("./delete-agent-confirm.js")
+  const { WorkflowConfiguration } = await import("./workflows/workflow-configuration.js")
+  const { EndpointMenu } = await import("./workflows/endpoint-menu.js")
+
+  for (const [name, comp] of [
+    ["DictationSettings", DictationSettings],
+    ["RoomInvite", RoomInvite],
+    ["RoomTaskHistory", RoomTaskHistory],
+    ["AgentChoices", AgentChoices],
+    ["ConfirmAgentSummaryDelete", ConfirmAgentSummaryDelete],
+    ["WorkflowConfiguration", WorkflowConfiguration],
+    ["EndpointMenu", EndpointMenu],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+})
