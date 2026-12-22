@@ -70,14 +70,15 @@ test('MP-08/MP-10 Row 1449: Mirror2RegionSlots refreshes composited size on size
       ['n12', can],
     ])
     const idsByNode = new Map([...nodes].map(([id, node]) => [node, id]))
-    let latest = []
+    let latest = [], published
+    const allVisible = new Promise(resolve => { published = resolve })
     const slots = new SlotsMod.Mirror2RegionSlots('sub-1', {
       owner: document,
       record: id => records.get(id),
       node: id => nodes.get(id),
       id: node => idsByNode.get(node),
       bind: () => () => {},
-    }, published => { latest = published })
+    }, slots => { latest = slots; if (slots.length === 3) published() })
 
     slots.add('n10')
     slots.add('n11')
@@ -91,7 +92,7 @@ test('MP-08/MP-10 Row 1449: Mirror2RegionSlots refreshes composited size on size
 
     // Initial snapshot packet.
     slots.apply(pkt(1, [], true))
-    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    await allVisible
 
     const slotOf = id => latest.find(s => s.region_id === id)
     const initVid = slotOf('n10')

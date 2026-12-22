@@ -68,7 +68,7 @@ test('MP-08/MP-10 Row 1449: suspendForScroll suspends slotted and nested-shadow 
     for (const id of nodes.keys()) slots.add(id)
     slots.apply({ document_id: 'd1', sequence: 1, reset: true, device_scale_factor: 1, ops: [] })
     // Wait for IntersectionObserver to mark all three visible
-    await new Promise(r => setTimeout(r, 80))
+    while (published.length < 3) await new Promise(requestAnimationFrame)
     const initial = [...published]
 
     // 1) Scrolling Shadow DOM #scroller1 must suspend slotted #cSlotted (n1), leaving n2 & n3 active
