@@ -24,7 +24,9 @@ EnvironmentFile=/etc/chariox/kiosk.env
 Environment=XDG_SESSION_TYPE=wayland
 # The boot screen stays up until phoc draws the first frame.
 ExecStartPre=+-/usr/bin/plymouth quit --retain-splash
-ExecStart=/usr/bin/phoc -C /etc/chariox/phoc.ini -E /usr/local/libexec/chariox/kiosk-session
+# Without the session bus phoc offers no idle inhibitor. The one of phoc before 0.48 writes to freed memory when an app
+# drops it before the screen saver service has answered. Chromium asks that service itself; kiosk-session has the bus.
+ExecStart=/usr/bin/env DBUS_SESSION_BUS_ADDRESS=disabled: /usr/bin/phoc -C /etc/chariox/phoc.ini -E /usr/local/libexec/chariox/kiosk-session
 Restart=always
 RestartSec=1
 

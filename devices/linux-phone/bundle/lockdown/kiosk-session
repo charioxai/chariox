@@ -1,7 +1,11 @@
 #!/bin/sh
 # Runs inside phoc as the kernel's owner: the on-screen keyboard, and the Chariox web app in a maximized window. When the app
 # ends (closed, killed or crashed) it is back within a second; phoc itself is restarted by chariox-kiosk.service.
-export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+# phoc itself runs without the session bus (chariox-kiosk.service); everything started here has it.
+case "${DBUS_SESSION_BUS_ADDRESS:-disabled:}" in
+disabled:) DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus" ;;
+esac
+export DBUS_SESSION_BUS_ADDRESS
 
 # phoc can run -E through a shell. Walk only this session's parents, never other compositors on the machine.
 restart_phoc() {

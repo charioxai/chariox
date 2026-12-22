@@ -32,6 +32,7 @@ docker run --rm --network none --cap-add SYS_ADMIN -v "$here:/src:ro" "$image" b
 docker run --rm --network none --cap-add SYS_ADMIN -v "$here:/src:ro" "$image" bash /src/test/kiosk-kernel-restart-in-container.sh late
 docker run --rm --network none --cap-add SYS_ADMIN -v "$here:/src:ro" "$image" bash /src/test/kiosk-kernel-restart-in-container.sh restart
 docker run --rm --network none --cap-add SYS_ADMIN -v "$here:/src:ro" "$image" bash /src/test/kiosk-osk-gate-in-container.sh
+docker run --rm --network none --cap-add SYS_ADMIN -v "$here:/src:ro" "$image" bash /src/test/kiosk-session-bus-in-container.sh
 docker run --rm --network none --cap-add SYS_ADMIN --security-opt apparmor=unconfined -v "$here:/src:ro" \
   -v "$here/../../apps/kernel/slice-linux-docker/owned_process_signals.py:/owned/owned_process_signals.py:ro" "$image" bash /src/test/kiosk-use-in-container.sh
 if [ -n "${KIOSK_KERNEL:-}" ] && [ -n "${KIOSK_WEB_UI:-}" ]; then
