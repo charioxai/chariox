@@ -1400,7 +1400,7 @@ export const EXTENDED_CELLS = {
   },
 
   /**
-   * PC-33: Provider CLI updates (detect new version + person-driven per-machine Update all / each / Skip)
+   * PC-33: Provider CLI updates (detect new version + per-machine Update all / each / Skip)
    */
   async 'PC-33'(ctx) {
     const fam = providerFamily(ctx.provider)
@@ -1421,7 +1421,7 @@ export const EXTENDED_CELLS = {
       status: hasUpdateCheckField ? 'PASS' : 'FAIL',
       reason: hasUpdateCheckField
         ? `Kernel exposes provider CLI update status for ${fam} (current=${detectedVersion})`
-        : `Kernel detects current CLI version (${detectedVersion ?? 'none'}) but has no provider CLI update detection or person-driven Update all / each / Skip offer for ${fam}`,
+        : `Kernel detects current CLI version (${detectedVersion ?? 'none'}) but has no provider CLI update detection or Update all / each / Skip offer for ${fam}`,
       turnsUsed: 0,
       resolvedModel: ctx.model,
       evidence: { detectedVersion, hasUpdateCheckField },

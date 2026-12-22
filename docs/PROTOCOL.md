@@ -9732,7 +9732,8 @@ and error codes.
 ### Provider CLI updates — local 1040 / relay peer 463
 
 A kernel reports the provider CLI installs it launches from, one row per install on its machine, and one row for
-itself, with the newest official release of each. Nothing installs unless the person asks for it.
+itself, with the newest official release of each. Nothing installs unless the person, or an agent with the
+owner's authority (the owner's agents and approved external agents, `docs/KERNEL_ACCESS.md`), asks for it.
 
 - `ListComponentUpdates { check_now }` answers `ComponentUpdates { entries }` at once. `check_now: true` also asks for a
   release check; requests coalesce (one check at a time, and an install checked by any kernel of the machine within the

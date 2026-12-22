@@ -1,6 +1,7 @@
 //! Local 1037 (row 989): the provider CLIs this kernel launches and this kernel itself, one row per
 //! install on its machine, with the newest official release and whether the person can update it.
-//! Nothing installs without the person's explicit `ApplyComponentUpdate`.
+//! Nothing installs without an explicit `ApplyComponentUpdate` from the person or an agent with the
+//! owner's authority.
 use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

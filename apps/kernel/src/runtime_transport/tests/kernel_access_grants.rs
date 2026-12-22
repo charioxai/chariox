@@ -1383,9 +1383,21 @@ async fn kernel_access_grants_authorize_all_local_sessions_and_refuse_siblings_a
         serde_json::json!({"ResolveSession":{"session_ref":"other-session"}}),
         serde_json::json!({"GetSessionState":{"session_id":"other-session"}}),
         serde_json::json!({"GetDaemonHealth":null}),
+        // Row 1501 (tracker#393): an approved agent reads and applies provider updates.
+        serde_json::json!({"ListComponentUpdates":{"check_now":false}}),
     ] {
         let result = holder.request(request);
         assert!(result["error"].is_null(), "{result}");
+    }
+    for change in ["SkipComponentUpdate", "ApplyComponentUpdate"] {
+        // An install this kernel does not serve: the request is admitted and nothing installs.
+        let result = holder.request(serde_json::json!({
+            change: {"install_id":"not-served","expected_available_version":"1.0.0"}
+        }));
+        assert_eq!(
+            result["error"]["code"], "component_install_not_served",
+            "{change}: {result}"
+        );
     }
     let unfiltered = kernel
         .cached_request(

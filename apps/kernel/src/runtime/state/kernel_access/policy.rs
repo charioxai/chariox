@@ -507,10 +507,6 @@ pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
                 | LocalDaemonRequest::ConnectCloudRelay(_)
                 | LocalDaemonRequest::IssueCloudRelayClientToken(_)
                 | LocalDaemonRequest::ResolveKernelClientConnection(_)
-                // Row 989: which provider CLI the machine runs is the owner's to decide.
-                | LocalDaemonRequest::ListComponentUpdates(_)
-                | LocalDaemonRequest::SkipComponentUpdate(_)
-                | LocalDaemonRequest::ApplyComponentUpdate(_)
         )
         || matches!(request, LocalDaemonRequest::SetUserConfigValue(config)
             if protected_config(&config.path))
@@ -528,7 +524,7 @@ fn owner_vault_is_not_a_kernel_access_operation() {
 
 #[cfg(test)]
 #[test]
-fn provider_updates_are_the_owners_alone() {
+fn provider_updates_need_only_the_owners_authority() {
     let requests: [LocalDaemonRequest; 3] = [
         serde_json::from_value(serde_json::json!({ "ListComponentUpdates": { "check_now": true } }))
             .unwrap(),
@@ -542,10 +538,18 @@ fn provider_updates_are_the_owners_alone() {
         .unwrap(),
     ];
     for request in requests {
-        assert!(restricted_request(&request), "a grant sends {request:?}");
         assert!(
-            crate::runtime::state::sudo_request_forbidden(&request),
-            "an agent sends {request:?} through chariox_kernel_request"
+            !restricted_request(&request),
+            "an approved external agent is refused {request:?}"
+        );
+        assert!(
+            !crate::runtime::state::sudo_request_forbidden(&request),
+            "an agent is refused {request:?} through chariox_kernel_request"
+        );
+        assert_eq!(
+            super::reach::reach_need(&request),
+            super::reach::ReachNeed::Owner,
+            "the owner's agent is refused {request:?}"
         );
     }
 }
