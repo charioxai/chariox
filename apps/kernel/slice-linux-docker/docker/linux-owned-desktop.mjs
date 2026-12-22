@@ -81,12 +81,32 @@ function authorityCookie(cookie, display) {
 async function firstLine(stream, child) {
   return new Promise((resolve, reject) => {
     let data = '';
+    let settled = false;
+    const finish = (error, line) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      stream.off('data', onData);
+      stream.off('end', onEnd);
+      stream.off('close', onEnd);
+      stream.off('error', onError);
+      child.off('exit', onExit);
+      child.off('error', onError);
+      error ? reject(error) : resolve(line);
+    };
     const timer = setTimeout(() => finish(new Error('MP-08: desktop readiness timeout')), 5000);
-    const finish = (error, line) => { clearTimeout(timer); stream.off('data', onData); child.off('exit', onExit); child.off('error', onError); error ? reject(error) : resolve(line); };
     const onData = chunk => { data += chunk; if (data.length > 4096) finish(new Error('MP-11: invalid desktop readiness')); else if (data.includes('\n')) finish(null, data.split('\n')[0]); };
+    const onEnd = () => finish(new Error('MP-08: desktop child closed readiness pipe'));
     const onExit = () => finish(new Error('MP-08: desktop child exited before readiness'));
     const onError = () => finish(new Error('MP-08: desktop executable unavailable'));
-    stream.on('data', onData); child.once('exit', onExit); child.once('error', onError);
+    if (child.exitCode !== null || child.signalCode !== null) { onExit(); return; }
+    if (stream.readableEnded || stream.destroyed) { onEnd(); return; }
+    stream.on('data', onData);
+    stream.once('end', onEnd);
+    stream.once('close', onEnd);
+    stream.once('error', onError);
+    child.once('exit', onExit);
+    child.once('error', onError);
   });
 }
 export class LinuxOwnedDesktop {
@@ -131,14 +151,19 @@ export class LinuxOwnedDesktop {
     const command=desktopCommand(target.binary,target.args);
     const child=await this.launch(command.binary,command.args,binding.environment,undefined,{supervisor:true});
     const record=this.children.find(item=>item.child===child);
-    const stop=()=>void settleOwned([record]);
+    let settling=null;
+    const settleRecord=()=>{
+      this.children=this.children.filter(item=>item!==record);
+      return settling??=settleOwned([record]);
+    };
+    const stop=()=>void settleRecord().catch(()=>{});
     signal?.addEventListener('abort',stop,{once:true});
     try {
       if(signal?.aborted || this.current!==binding)throw Error('MP-11: application launch cancelled');
       const observation=await observe?.();
       if(signal?.aborted || this.current!==binding)throw Error('MP-11: application launch cancelled');
       return {application_id:app.application_id,name:app.name,launched:true,...(observation?{observation}:{})};
-    } catch(error) {await settleOwned([record]);throw error;}
+    } catch(error) {await settleRecord();throw error;}
     finally {signal?.removeEventListener('abort',stop);}
 
   }
@@ -271,7 +296,24 @@ export class LinuxOwnedDesktop {
       if (!config) throw new Error('MP-08: AT-SPI bus configuration unavailable');
       env.AT_SPI_BUS_ADDRESS = await startBus([`--config-file=${config}`], 'AT_SPI_BUS_ADDRESS');
       const keymap=await this.launch('setxkbmap',['-layout','us'],env);
-      const keymapExit=keymap.exitCode??await new Promise(resolve=>keymap.once('exit',resolve));
+      const keymapExit = keymap.exitCode !== null ? keymap.exitCode
+        : keymap.signalCode !== null ? null
+        : await new Promise(resolve => {
+            let settled = false;
+            const finish = code => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              keymap.off('exit', onExit);
+              keymap.off('error', onErr);
+              resolve(code);
+            };
+            const onExit = code => finish(code);
+            const onErr = () => finish(null);
+            const timer = setTimeout(() => finish(null), 5000);
+            keymap.once('exit', onExit);
+            keymap.once('error', onErr);
+          });
       if(keymapExit!==0)throw new Error('MP-08: owned display keymap unavailable');
       await this.launch('openbox', ['--sm-disable'], env);
       await delay(100);
@@ -289,8 +331,11 @@ export class LinuxOwnedDesktop {
     // This stop owns what exists now: the fields are emptied before the first await.
     const children = this.children, known = [...this.known.values()], runtime = this.runtime;
     this.children = []; this.known = new Map(); this.browserKnown = new Map(); this.runtime = null;
-    await settleOwned(children.filter(({child}) => child.pid), known);
-    if (runtime) await rm(runtime, { recursive: true, force: true });
+    try {
+      await settleOwned(children.filter(({child}) => child.pid), known);
+    } finally {
+      if (runtime) await rm(runtime, { recursive: true, force: true });
+    }
   }
   close() { return this.stop(); }
 }
