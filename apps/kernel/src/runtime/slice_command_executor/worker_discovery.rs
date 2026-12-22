@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 use tokio::time::{sleep, Duration};
 
 use crate::config::DaemonConfig;
@@ -73,6 +74,9 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::Mutex;
 
+    const RELAY_URL: &str = "wss://relay.example.test/";
+    const REALM_ID: &str = "realm-1";
+
     fn expired_cloud_profile(
         api_url: String,
         config: &crate::config::DaemonConfig,
@@ -88,8 +92,8 @@ mod tests {
             account_id: "account-1".to_string(),
             user_id: "user-1".to_string(),
             account_slug: "acct".to_string(),
-            realm_id: "realm-1".to_string(),
-            relay_url: "wss://relay.example.test".to_string(),
+            realm_id: REALM_ID.to_string(),
+            relay_url: RELAY_URL.to_string(),
             issuer_id: "issuer-1".to_string(),
             client_id: Some("client-1".to_string()),
             client_alias: None,
@@ -137,6 +141,8 @@ mod tests {
 
     fn fresh_owner_token(config: &crate::config::DaemonConfig) -> String {
         let payload = serde_json::json!({
+            "realm_id": REALM_ID,
+            "aud": RELAY_URL,
             "public_key_thumbprint":
                 crate::runtime::terminal_pairings::public_key_thumbprint(
                     &config.relay_public_key,
@@ -253,7 +259,7 @@ mod tests {
         });
 
         let mut owner = crate::config::DaemonConfig::for_tests();
-        owner.relay_url = Some("wss://relay.example.test".to_string());
+        owner.relay_url = Some(RELAY_URL.to_string());
         owner.relay_token = Some(fresh_owner_token(&owner));
         let mut profile = expired_cloud_profile(format!("http://{address}"), &owner);
         profile.token_expires_at_ms = Some(crate::session::unix_epoch_ms() + 300_000);
@@ -263,8 +269,8 @@ mod tests {
         let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 1);
         let runtime_state = router.runtime_state();
         let relay = LocalDockerSliceRelay {
-            relay_url: "wss://relay.example.test".to_string(),
-            container_relay_url: Some("wss://relay.example.test".to_string()),
+            relay_url: RELAY_URL.to_string(),
+            container_relay_url: Some(RELAY_URL.to_string()),
             relay_token: "worker-bootstrap-token".to_string(),
             owner_public_key: Some("owner-public".to_string()),
             cloud_relay_config_json: None,
@@ -300,7 +306,6 @@ mod tests {
         let provisioned = Arc::new(AtomicBool::new(false));
         let fixture_provisioned = Arc::clone(&provisioned);
         let mut expired = crate::config::DaemonConfig::for_tests();
-        // The kernel reads the refreshed owner token's expiry, so it must carry one.
         let refreshed_owner_token = fresh_owner_token(&expired);
         let expected_owner_token = refreshed_owner_token.clone();
         let fixture = std::thread::spawn(move || {
@@ -334,7 +339,7 @@ mod tests {
                 .expect("write Cloud token response");
             }
         });
-        expired.relay_url = Some("wss://relay.example.test".to_string());
+        expired.relay_url = Some(RELAY_URL.to_string());
         expired.relay_token = Some("expired-owner-token".to_string());
         expired.cloud_relay = Some(expired_cloud_profile(format!("http://{address}"), &expired));
         let app = DaemonApp::bootstrap(expired).expect("test daemon should boot");
@@ -342,8 +347,8 @@ mod tests {
         let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 1);
         let runtime_state = router.runtime_state();
         let relay = LocalDockerSliceRelay {
-            relay_url: "wss://relay.example.test".to_string(),
-            container_relay_url: Some("wss://relay.example.test".to_string()),
+            relay_url: RELAY_URL.to_string(),
+            container_relay_url: Some(RELAY_URL.to_string()),
             relay_token: "worker-bootstrap-token".to_string(),
             owner_public_key: Some("owner-public".to_string()),
             cloud_relay_config_json: None,
