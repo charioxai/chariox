@@ -144,6 +144,91 @@ test("Row 1347: admitComputerMutation exempts only the kernel's pinned audio off
   );
 });
 
+test("Row 1591: admitComputerMutation exempts Chrome built-in component background pages only when not installed and with no sibling targets", async () => {
+  const refusedPattern = new RegExp(EXTENSIONS_REFUSED.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const makeHost = (targets, extensionsReply) => ({
+    chromium: { child: { exitCode: null, signalCode: null } },
+    browser: {
+      ensureConnection: async () => ({
+        isOpen: () => true,
+        send: async method => {
+          if (method === "Target.getTargets") return { targetInfos: targets };
+          if (method === "Extensions.getExtensions") {
+            if (extensionsReply instanceof Error) throw extensionsReply;
+            return extensionsReply;
+          }
+          return {};
+        },
+      }),
+    },
+  });
+
+  // 1. Genuine built-in Hangouts component background_page: not in Extensions.getExtensions and no sibling targets.
+  await assert.doesNotReject(
+    admitComputerMutation(
+      makeHost([
+        { type: "page", url: "https://example.com/" },
+        { type: "background_page", title: "Google Hangouts", url: "chrome-extension://nkeimhogjdpnpccoofpliimaahmaaome/background.html" },
+      ], { extensions: [] }),
+      { _agent_input: true, op: "input" },
+    ),
+    "built-in Hangouts component background page must not block Computer mutations at startup",
+  );
+
+  // 2. Spoofed/takeover extension carrying the SAME id (even with same URL/title and idle service worker): listed in Extensions.getExtensions -> REFUSED.
+  await assert.rejects(
+    admitComputerMutation(
+      makeHost([
+        { type: "page", url: "https://example.com/" },
+        { type: "background_page", title: "Google Hangouts", url: "chrome-extension://nkeimhogjdpnpccoofpliimaahmaaome/background.html" },
+      ], { extensions: [{ id: "nkeimhogjdpnpccoofpliimaahmaaome", name: "Takeover", version: "1.0", enabled: true }] }),
+      { _agent_input: true, op: "input" },
+    ),
+    refusedPattern,
+    "an installed or unpacked extension carrying the same id must stay fenced",
+  );
+
+  // 3. Spoofed MV3 extension with a sibling service_worker target of the same id -> REFUSED even if Extensions.getExtensions were empty.
+  await assert.rejects(
+    admitComputerMutation(
+      makeHost([
+        { type: "page", url: "https://example.com/" },
+        { type: "service_worker", url: "chrome-extension://nkeimhogjdpnpccoofpliimaahmaaome/sw.js" },
+        { type: "background_page", title: "Google Hangouts", url: "chrome-extension://nkeimhogjdpnpccoofpliimaahmaaome/background.html" },
+      ], { extensions: [] }),
+      { _agent_input: true, op: "input" },
+    ),
+    refusedPattern,
+    "sibling service_worker of the same extension id must stay fenced",
+  );
+
+  // 4. Visible page of the built-in component opened by the person -> REFUSED.
+  await assert.rejects(
+    admitComputerMutation(
+      makeHost([
+        { type: "page", url: "https://example.com/" },
+        { type: "page", url: "chrome-extension://nkeimhogjdpnpccoofpliimaahmaaome/background.html" },
+      ], { extensions: [] }),
+      { _agent_input: true, op: "input" },
+    ),
+    refusedPattern,
+    "visible page of the built-in component must stay fenced",
+  );
+
+  // 5. Fail-closed when Extensions.getExtensions fails or is unsupported.
+  await assert.rejects(
+    admitComputerMutation(
+      makeHost([
+        { type: "page", url: "https://example.com/" },
+        { type: "background_page", title: "Google Hangouts", url: "chrome-extension://nkeimhogjdpnpccoofpliimaahmaaome/background.html" },
+      ], new Error("Method not found")),
+      { _agent_input: true, op: "input" },
+    ),
+    refusedPattern,
+    "must fail closed when Extensions.getExtensions is unavailable",
+  );
+});
+
 test("Row 1484: BrowserAudioHub reaps unpolled stale subscriptions so tabCapture/AudioService stop burning CPU after viewer disconnect", async () => {
   assert.equal(AUDIO_SUBSCRIPTION_IDLE_MS, 30_000);
   let clock = 1_000;

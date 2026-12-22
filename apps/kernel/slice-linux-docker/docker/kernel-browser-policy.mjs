@@ -102,6 +102,42 @@ export function extensionManagementUrl(url) {
 
 export const EXTENSIONS_REFUSED = "MP-11: extensions are the person's own; an agent cannot open the Web Store or chrome://extensions or act on them";
 
+// Row 1591: Chrome starts built-in component background pages (e.g. Hangouts Services)
+// briefly on launch. They have ManifestLocation::kComponent and never appear in CDP's
+// Extensions.getExtensions registry, unlike any user-installed or unpacked extension —
+// even one forged with the same extension key/id.
+const BUILTIN_COMPONENT_BACKGROUND_PAGES = new Map([
+  ["chrome-extension://nkeimhogjdpnpccoofpliimaahmaaome/background.html", "nkeimhogjdpnpccoofpliimaahmaaome"],
+  ["chrome-extension://nmmhkkegccagdldgiimedpiccmgmieda/_generated_background_page.html", "nmmhkkegccagdldgiimedpiccmgmieda"],
+]);
+
+async function isUninstalledBuiltinComponentBackground(connection, targetInfos, target, state) {
+  if (target.type !== "background_page" || target.pendingUrl) return false;
+  const componentId = BUILTIN_COMPONENT_BACKGROUND_PAGES.get(target.url);
+  if (!componentId) return false;
+  const prefix = `chrome-extension://${componentId}/`;
+  for (const other of targetInfos) {
+    if (other === target) continue;
+    if (
+      (typeof other.url === "string" && other.url.startsWith(prefix))
+      || (typeof other.pendingUrl === "string" && other.pendingUrl.startsWith(prefix))
+    ) {
+      return false;
+    }
+  }
+  if (state.installedIds === undefined) {
+    const reply = await connection.send("Extensions.getExtensions");
+    if (!reply || !Array.isArray(reply.extensions)) return false;
+    const ids = new Set();
+    for (const entry of reply.extensions) {
+      if (!entry || typeof entry.id !== "string" || !entry.id) return false;
+      ids.add(entry.id);
+    }
+    state.installedIds = ids;
+  }
+  return !state.installedIds.has(componentId);
+}
+
 // MP-11 review #1001 P1: Computer can click an unfocused window or a native install
 // confirmation. A cached active Tab is insufficient. Fence the whole owned desktop
 // while ANY live extension surface is open; an unreadable inventory cannot prove safety.
@@ -114,11 +150,13 @@ export async function admitComputerMutation(host, command) {
     const connection = await browser.ensureConnection();
     const { targetInfos } = await connection.send('Target.getTargets');
     if (host.browser !== browser || connection.isOpen?.() === false || !Array.isArray(targetInfos) || !targetInfos.length) throw new Error();
+    const extensionState = { installedIds: undefined };
     let destinations = 0;
     for (const target of targetInfos) {
       if (['browser', 'tab', 'service_worker', 'shared_worker', 'worker'].includes(target.type)) continue;
       // Row 1347: the kernel's own pinned offscreen document streams tab audio; it has no visible UI or page input surface.
       if (target.type === 'background_page' && target.url === `chrome-extension://${TAB_GROUPS_EXTENSION_ID}${TAB_AUDIO_OFFSCREEN_PATH}`) continue;
+      if (await isUninstalledBuiltinComponentBackground(connection, targetInfos, target, extensionState)) continue;
       destinations++;
       // Empty/unparseable URLs occur while a target is being created. Do not input
       // through that transition. Worker targets include our tab-groups extension.
