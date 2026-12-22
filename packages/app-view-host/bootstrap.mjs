@@ -1252,8 +1252,9 @@ export function bootstrap() {
     return () => { dictationListeners.delete(fn); };
   };
   // Chariox shows its own list; the page learns only the one agent the person chose, or null when they closed it.
-  const pickAgent = async () => {
-    const { agent } = await call('chariox.ui.pickAgent');
+  // With an agent the page already knows, the person is asked about that one instead of being shown the list.
+  const pickAgent = async (known) => {
+    const { agent } = await call('chariox.ui.pickAgent', known === undefined ? {} : known);
     return agent ? Object.freeze({ ...agent }) : null;
   };
   const ui = Object.freeze({

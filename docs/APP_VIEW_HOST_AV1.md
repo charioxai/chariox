@@ -270,6 +270,9 @@ non-configurable guest APIs validated at both the guest boundary and the trusted
     the App may message it (`SetAppAgentPermission`) and returns the agent only after
     Allow, so `agents.prompt` to it does not ask again later. An App that messages an agent
     it got another way still raises the first-use card.
+    `pickAgent({ id, machineId? })` asks about one agent the App already has, for example
+    after `PERMISSION_REQUIRED`: the question comes without the list, an agent that is
+    already allowed comes back at once, and the list opens when that agent isn't there.
 - **Deep-link navigation (`window.chariox.onNavigate`):**
   - `onNavigate(fn)` delivers frozen `{route, params}` payloads from host
     `chariox.app-view.navigate` messages, buffering initial route(s) emitted before the

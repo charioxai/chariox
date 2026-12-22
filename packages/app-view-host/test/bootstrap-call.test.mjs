@@ -615,6 +615,9 @@ test('chariox.ui.pickAgent gives the page the one chosen agent, or null when the
     assert.equal(await chariox.ui.pickAgent(), null);
     await assert.rejects(chariox.ui.pickAgent(), error => error.code === 'AGENT_PICK_NOT_ALLOWED');
     assert.deepEqual(calls, Array(3).fill(['chariox.ui.pickAgent', {}]));
+    answers.push({ ok: true, result: { agent } });
+    await chariox.ui.pickAgent({ id: 'agent-1', machineId: 'k-2' });
+    assert.deepEqual(calls.at(-1), ['chariox.ui.pickAgent', { id: 'agent-1', machineId: 'k-2' }]);
   } finally {
     channel.port1.close(); channel.port2.close();
   }

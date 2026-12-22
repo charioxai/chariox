@@ -14,7 +14,7 @@ import { appAgentPermissionsFromReply } from "@chariox/terminal-domain/dist/data
 import { usePersonAgents } from "../data/use-person-agents.js"
 import { useHeadStyle } from "../head-style.js"
 import { LoadingMark } from "../loading-mark.js"
-import type { AppPickedAgent } from "../programs/app-view-chrome-bridge.js"
+import type { AppKnownAgent, AppPickedAgent } from "../programs/app-view-chrome-bridge.js"
 import { useStore } from "../use-store.js"
 import { AgentsPanel, type AgentsPanelPlace } from "./agents-panel.js"
 
@@ -61,12 +61,14 @@ function innermostFrame(frame: HTMLIFrameElement): HTMLIFrameElement {
   return inner?.tagName === "IFRAME" ? innermostFrame(inner as HTMLIFrameElement) : frame
 }
 
-export function AgentPicker({ navigator, kernelId, installationId, appName, phone, done }: {
+export function AgentPicker({ navigator, kernelId, installationId, appName, phone, known, done }: {
   readonly navigator: Navigator
   readonly kernelId: KernelId
   readonly installationId: string
   readonly appName: string
   readonly phone: boolean
+  /** The agent the App knows already: the question comes at once, and the list only when that agent isn't there. */
+  readonly known?: AppKnownAgent | undefined
   /** The person's choice, or null when they closed the list. */
   readonly done: (agent: AppPickedAgent | null) => void
 }) {
@@ -87,7 +89,8 @@ export function AgentPicker({ navigator, kernelId, installationId, appName, phon
   const [choices, setChoices] = useState<AgentsPanelChoices>(defaultAgentsPanelChoices)
   const [search, setSearch] = useState("")
   const [collapsed, setCollapsed] = useState<readonly PersonAgentStatus[]>([])
-  const [allowed, setAllowed] = useState<ReadonlySet<string>>(new Set())
+  // Null until the answers the person gave before are here.
+  const [allowed, setAllowed] = useState<ReadonlySet<string> | null>(null)
   const [asked, setAsked] = useState<AppPickedAgent | null>(null)
   const [answer, setAnswer] = useState<"none" | "saving" | "failed" | "apart">("none")
   useEffect(() => {
@@ -95,11 +98,23 @@ export function AgentPicker({ navigator, kernelId, installationId, appName, phon
     // Without the list the person is asked once more; that changes nothing they decided.
     navigator.requestKernel(kernelId, listAppAgentPermissionsRequest(installationId)).then(reply => {
       const kept = appAgentPermissionsFromReply(reply)
-      if (live && kept) setAllowed(new Set(kept.filter(entry => entry.decision === "always").map(entry => entry.agentId)))
-    }, () => {})
+      if (live) setAllowed(new Set(kept?.filter(entry => entry.decision === "always").map(entry => entry.agentId)))
+    }, () => { if (live) setAllowed(new Set()) })
     return () => { live = false }
   }, [navigator, kernelId, installationId])
-  const choose = (agent: AppPickedAgent) => { if (allowed.has(agent.id)) done(agent); else setAsked(agent) }
+  const choose = (agent: AppPickedAgent) => { if (allowed?.has(agent.id)) done(agent); else setAsked(agent) }
+  const pickedAgent = (row: PersonAgents["rows"][number]): AppPickedAgent => ({ id: row.agent_id, kind: "agent", name: row.name, roomId: row.room_id, roomName: row.room_name, ...machineOf(row) })
+  const pickedAssistant = (row: (typeof assistants)[number]): AppPickedAgent => ({ id: row.agent_id!, kind: "assistant", name: row.name, roomId: row.session_id!, roomName: "", ...machineOf(row) })
+  // The App asked about one agent: that question first. The list takes over when the agent isn't found.
+  const [looking, setLooking] = useState(known !== undefined)
+  useEffect(() => {
+    if (!looking || !known || !agents || !allowed) return
+    const isIt = (row: { readonly agent_id?: string | null | undefined; readonly kernel_id: KernelId }) => row.agent_id === known.id && row.kernel_id === (known.machineId ?? kernelId)
+    const assistant = assistants.find(isIt), agent = agents.rows.find(isIt)
+    setLooking(false)
+    if (assistant) choose(pickedAssistant(assistant))
+    else if (agent) choose(pickedAgent(agent))
+  })
   const decide = async (agent: AppPickedAgent, decision: "always" | "deny") => {
     setAnswer("saving")
     try {
@@ -168,13 +183,13 @@ export function AgentPicker({ navigator, kernelId, installationId, appName, phon
     <>
       <div className="agent-picker-scrim" data-agent-picker-scrim onClick={() => done(null)} />
       <div ref={dialog} className="agents-panel agent-picker" role="dialog" aria-modal="true" tabIndex={-1} aria-label={`Choose an agent for ${appName}`} data-agent-picker data-width="compact" {...(agents?.groups.machines.length ?? 0) > 1 ? {} : { "data-one-machine": "" }} {...phone ? { "data-phone-start-panel": "" } : {}}>
-        {agents === null ? <LoadingMark /> : (
+        {agents === null || looking ? <LoadingMark /> : (
           <AgentsPanel navigator={navigator} agents={agents} assistants={assistants} place={place}
             choices={choices} change={setChoices} search={search} onSearch={setSearch}
             collapsedStatuses={collapsed} onToggleStatus={status => setCollapsed(current => current.includes(status) ? current.filter(entry => entry !== status) : [...current, status])}
             selected={null} takeFocus={!phone} startButton={() => null}
-            onOpen={row => choose({ id: row.agent_id, kind: "agent", name: row.name, roomId: row.room_id, roomName: row.room_name, ...machineOf(row) })}
-            onOpenAssistant={row => choose({ id: row.agent_id!, kind: "assistant", name: row.name, roomId: row.session_id!, roomName: "", ...machineOf(row) })}
+            onOpen={row => choose(pickedAgent(row))}
+            onOpenAssistant={row => choose(pickedAssistant(row))}
             changeRoom={async () => false} onSeeArchive={nothing} favoriteRooms={noRooms} toggleFavorite={nothing} pinnedProjects={noRooms} toggleProjectPin={nothing}
             onBack={phone ? () => done(null) : undefined} />
         )}

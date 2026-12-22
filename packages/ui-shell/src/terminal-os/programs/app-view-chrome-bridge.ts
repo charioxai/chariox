@@ -40,12 +40,21 @@ export interface AppPickedAgent {
   readonly machineName?: string
 }
 
+/** An agent the App knows already: the person is asked about it, without the list. */
+export type AppKnownAgent = Readonly<Pick<AppPickedAgent, "id" | "machineId">>
+
+function knownAgent(input: unknown): AppKnownAgent | undefined {
+  const { id, machineId } = (input ?? {}) as { readonly id?: unknown; readonly machineId?: unknown }
+  if (typeof id !== "string" || !id) return undefined
+  return typeof machineId === "string" && machineId ? { id, machineId } : { id }
+}
+
 export interface AppChromeBridgeCallbacks {
   readonly onSetFooter: (footer: AppFooterState) => void
   readonly onSetAgentPane: (config: AppAgentPaneConfig) => void
   readonly onDictation?: (action: AppDictationAction) => void | Promise<void>
-  /** Lets the person choose one of their agents; null when they closed the list. */
-  readonly onPickAgent?: () => Promise<AppPickedAgent | null>
+  /** Lets the person choose one of their agents, or asks about the one the App knows; null when they closed it. */
+  readonly onPickAgent?: (known?: AppKnownAgent) => Promise<AppPickedAgent | null>
   readonly onPrepareReady?: (input: unknown) => void | Promise<void>
   readonly onHandoffApplied?: (input: unknown) => void | Promise<void>
   readonly onDraftConflict?: (input: unknown) => void | Promise<void>
@@ -196,7 +205,7 @@ export function createAppChromeBridge(callbacks: AppChromeBridgeCallbacks): AppC
       if (!callbacks.onPickAgent) {
         throw Object.assign(new Error("Only an App from Chariox can ask for one of the person's agents"), { code: "AGENT_PICK_NOT_ALLOWED" })
       }
-      return { agent: await callbacks.onPickAgent() }
+      return { agent: await callbacks.onPickAgent(knownAgent(input)) }
     }
     if (method === "chariox.view.prepareReady") {
       await callbacks.onPrepareReady?.(input)

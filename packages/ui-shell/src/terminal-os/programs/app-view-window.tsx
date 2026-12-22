@@ -410,7 +410,7 @@ export const AppViewWindow = memo(function AppViewWindow({
           onDictation: (action: AppDictationAction) => {
             if (isActive()) dictationActionRef.current(action)
           },
-          onPickAgent: () => isActive() ? pickAgent() : Promise.resolve(null),
+          onPickAgent: known => isActive() ? pickAgent(known) : Promise.resolve(null),
         } : {}),
         onPrepareReady: input => {
           if (isActive()) sessionRef.current?.completePrepare(input)

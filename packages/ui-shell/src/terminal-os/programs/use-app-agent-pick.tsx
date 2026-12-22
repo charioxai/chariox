@@ -4,10 +4,10 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { deferredChunk } from "../deferred-chunk.js"
-import type { AppPickedAgent } from "./app-view-chrome-bridge.js"
+import type { AppKnownAgent, AppPickedAgent } from "./app-view-chrome-bridge.js"
 
 type Picker = typeof import("../agents-panel/agent-picker.js")["AgentPicker"]
-type Pick = { readonly Picker: Picker; readonly done: (agent: AppPickedAgent | null) => void }
+type Pick = { readonly Picker: Picker; readonly known: AppKnownAgent | undefined; readonly done: (agent: AppPickedAgent | null) => void }
 
 const pickerChunk = deferredChunk("agent-picker.load", () => import("../agents-panel/agent-picker.js"))
 
@@ -19,12 +19,12 @@ export function useAppAgentPick({ navigator, kernelId, installationId, appName, 
   readonly phone: boolean
   /** The list closed: the App's page, inert while it was open, takes the keyboard back. */
   readonly onClosed: () => void
-}): { readonly pickAgent: () => Promise<AppPickedAgent | null>; readonly closeAgentPick: () => void; readonly agentPicker: ReactNode } {
+}): { readonly pickAgent: (known?: AppKnownAgent) => Promise<AppPickedAgent | null>; readonly closeAgentPick: () => void; readonly agentPicker: ReactNode } {
   const [pick, setPick] = useState<Pick | null>(null)
   const open = useRef<((agent: AppPickedAgent | null) => void) | null>(null)
   const closed = useRef(onClosed)
   closed.current = onClosed
-  const pickAgent = useCallback(() => new Promise<AppPickedAgent | null>((resolve, reject) => {
+  const pickAgent = useCallback((known?: AppKnownAgent) => new Promise<AppPickedAgent | null>((resolve, reject) => {
     if (open.current) {
       reject(Object.assign(new Error("The list of agents is already open"), { code: "AGENT_PICK_OPEN" }))
       return
@@ -37,7 +37,7 @@ export function useAppAgentPick({ navigator, kernelId, installationId, appName, 
     }
     open.current = done
     void pickerChunk.load().then(
-      ({ AgentPicker }) => { if (open.current === done) setPick({ Picker: AgentPicker, done }) },
+      ({ AgentPicker }) => { if (open.current === done) setPick({ Picker: AgentPicker, known, done }) },
       () => {
         if (open.current !== done) return
         open.current = null
@@ -55,6 +55,6 @@ export function useAppAgentPick({ navigator, kernelId, installationId, appName, 
   return {
     pickAgent,
     closeAgentPick,
-    agentPicker: pick ? <pick.Picker navigator={navigator} kernelId={kernelId} installationId={installationId} appName={appName} phone={phone} done={pick.done} /> : null,
+    agentPicker: pick ? <pick.Picker navigator={navigator} kernelId={kernelId} installationId={installationId} appName={appName} phone={phone} known={pick.known} done={pick.done} /> : null,
   }
 }

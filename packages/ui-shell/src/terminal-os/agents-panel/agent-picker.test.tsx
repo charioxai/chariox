@@ -6,7 +6,7 @@ import test from "node:test"
 import { act, cleanup, fireEvent, render } from "@testing-library/react"
 import { createDataStore, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import { DataProvider } from "../data/data-context.js"
-import { createAppChromeBridge, type AppPickedAgent } from "../programs/app-view-chrome-bridge.js"
+import { createAppChromeBridge, type AppKnownAgent, type AppPickedAgent } from "../programs/app-view-chrome-bridge.js"
 import { useAppAgentPick } from "../programs/use-app-agent-pick.js"
 import { AgentPicker } from "./agent-picker.js"
 
@@ -59,9 +59,9 @@ const store = createDataStore({ principal: "person-1", persistence: null })
 const click = (selector: string) => fireEvent.click(document.querySelector(selector)!)
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
 
-function open() {
+function open(known?: AppKnownAgent) {
   const chosen: (AppPickedAgent | null)[] = []
-  render(<DataProvider store={store}><AgentPicker navigator={navigator} kernelId={here} installationId="app-todo" appName="Todo" phone={false} done={agent => chosen.push(agent)} /></DataProvider>)
+  render(<DataProvider store={store}><AgentPicker navigator={navigator} kernelId={here} installationId="app-todo" appName="Todo" phone={false} known={known} done={agent => chosen.push(agent)} /></DataProvider>)
   const names = () => [...document.querySelectorAll("[data-agent] strong, [data-assistant] strong")].map(name => name.textContent)
   return { chosen, names }
 }
@@ -136,6 +136,26 @@ test("Don’t allow is kept and gives the App nobody; closing the question decid
   click('[data-action="agent-pick-deny"]')
   await settle()
   assert.deepEqual([chosen, sent], [[null, null], [{ installation_id: "app-todo", agent_id: "a-ada", decision: "deny" }]])
+})
+
+test("an agent the App knows is asked about at once; one that is allowed comes back, and one that isn't there gives the list", async () => {
+  const first = open({ id: "a9", machineId: "k-away" })
+  await settle()
+  assert.equal(document.querySelector("[data-agent-pick-question] .agent-pick-title")?.textContent, "Let Todo message Deployer in Infra on Server?")
+  assert.equal(document.querySelector("[data-agent-picker]"), null, "no list")
+  click('[data-action="agent-pick-allow"]')
+  await settle()
+  assert.equal(first.chosen[0]?.id, "a9")
+  cleanup()
+  const again = open({ id: "a9", machineId: "k-away" })
+  await settle()
+  assert.deepEqual(again.chosen.map(agent => agent?.machineName), ["Server"])
+  cleanup()
+  // The same id on the App's own machine is another agent.
+  const gone = open({ id: "a9" })
+  await settle()
+  assert.deepEqual(gone.chosen, [])
+  assert.ok(gone.names().includes("Deployer"))
 })
 
 test("an Assistant is chosen by the agent behind it", async () => {

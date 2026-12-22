@@ -303,6 +303,18 @@ function validateDraftPayload(raw, code) {
 const DICTATION_ACTIONS = new Set(['toggle', 'stop', 'cancel']);
 const DICTATION_PHASES = new Set(['idle', 'listening', 'transcribing']);
 
+/** `pickAgent()` asks for the list; `pickAgent({ id, machineId? })` asks about one agent the App knows. */
+function parsePickAgentInput(input) {
+  if (input === undefined || input === null) return {};
+  const known = value => typeof value === 'string' && value.length > 0 && value.length <= 200;
+  if (!plain(input)) throw coded('INVALID_AGENT_PICK', 'pickAgent takes nothing or the agent to ask about');
+  if (input.id === undefined && input.machineId === undefined) return {};
+  if (!known(input.id) || (input.machineId !== undefined && !known(input.machineId))) {
+    throw coded('INVALID_AGENT_PICK', 'pickAgent needs the id of the agent, and machineId when it is on another machine');
+  }
+  return { id: input.id, ...(input.machineId === undefined ? {} : { machineId: input.machineId }) };
+}
+
 export function parseDictationInput(input) {
   const action = typeof input === 'string' ? input : (plain(input) ? input.action : null);
   if (typeof action !== 'string' || !DICTATION_ACTIONS.has(action)) {
@@ -321,7 +333,7 @@ export function validateReservedCall(method, input) {
   if (method === 'chariox.ui.dictation') {
     return { method: 'chariox.ui.dictation', input: parseDictationInput(input) };
   }
-  if (method === 'chariox.ui.pickAgent') return { method, input: {} };
+  if (method === 'chariox.ui.pickAgent') return { method, input: parsePickAgentInput(input) };
   if (method === 'chariox.view.prepareReady') {
     if (!plain(input)) throw coded('INVALID_HANDOFF', 'prepareReady requires an object');
     if (input.handoff_id !== undefined && (typeof input.handoff_id !== 'string' || !SAFE_ID_PATTERN.test(input.handoff_id))) {
