@@ -6,9 +6,9 @@ import subprocess
 import sys
 import tempfile
 
-REPO = Path(__file__).resolve().parents[3]
-KIOSK_SESSION = REPO / "devices/oneplus6/bundle/lockdown/kiosk-session"
-DESKTOP_FILE = REPO / "devices/oneplus6/bundle/app/chariox.desktop"
+PHONE = Path(__file__).resolve().parents[1]
+KIOSK_SESSION = PHONE / "bundle/lockdown/kiosk-session"
+DESKTOP_FILE = PHONE / "bundle/app/chariox.desktop"
 
 
 def test_kiosk_session_chromium_flags() -> None:

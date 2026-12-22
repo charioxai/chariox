@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Row 1088: verify nm-wifi-powersave.sh writes /etc/NetworkManager/conf.d/55-chariox-wifi-powersave.conf
-# idempotently, respects --dry-run and missing NetworkManager conf.d, and is wired into provision-phone.sh.
+# idempotently, respects --dry-run and missing NetworkManager conf.d, and is wired into the device
+# pack's provision-phone.sh (checked on the tree a pack builds its image from; see ../README.md).
+# shellcheck disable=SC2034  # the *_out values are read by the check expressions, which check evaluates
 set -uo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 script="$here/bundle/network/nm-wifi-powersave.sh"
@@ -11,8 +13,12 @@ check() { if eval "$2"; then echo "PASS  $1"; else echo "FAIL  $1"; fails=$((fai
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 
-check "provisioning runs nm-wifi-powersave.sh" "grep -q 'bash \"\$here/network/nm-wifi-powersave.sh\"' '$here/provision-phone.sh'"
-check "provisioning refuses a bundle without nm-wifi-powersave files" "grep -q 'network/nm-wifi-powersave.sh network/nm-wifi-powersave.conf' '$here/provision-phone.sh'"
+if [ -f "$here/provision-phone.sh" ]; then
+  check "provisioning runs nm-wifi-powersave.sh" "grep -q 'bash \"\$here/network/nm-wifi-powersave.sh\"' '$here/provision-phone.sh'"
+  check "provisioning refuses a bundle without nm-wifi-powersave files" "grep -q 'network/nm-wifi-powersave.sh network/nm-wifi-powersave.conf' '$here/provision-phone.sh'"
+else
+  echo "SKIP  no provision-phone.sh here: the provisioning checks run with a device pack over this directory"
+fi
 check "bundle carries executable script and conf" "[ -x '$script' ] && [ -f '$source_conf' ]"
 
 missing_out=$(CHARIOX_NM_CONF_DIR="$tmp/absent" bash "$script" 2>&1)
