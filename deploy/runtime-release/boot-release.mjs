@@ -34,6 +34,9 @@ export const bootArtifacts = new Map([
   // Signed built-in Apps (e.g. com.chariox.mail) scanned by apps/kernel/src/runtime/builtin_apps.rs.
   ['com.chariox.mail.chariox-app', '/usr/local/share/chariox/apps/com.chariox.mail.chariox-app'],
   ['com.chariox.mail.publisher.json', '/usr/local/share/chariox/apps/com.chariox.mail.publisher.json'],
+  // The licence texts of Chariox and of every crate and package compiled into the binaries above.
+  ['LICENSE', '/usr/local/share/doc/chariox/LICENSE'],
+  ['THIRD_PARTY_LICENSES.md', '/usr/local/share/doc/chariox/THIRD_PARTY_LICENSES.md'],
   ['chariox-build-attestation', '/usr/lib/chariox/build-attestation.json'],
   ['chariox-build-attestation-signature', '/usr/lib/chariox/build-attestation.sig'],
   ['chariox-builder-public-key', '/usr/lib/chariox/builder-public-key'],

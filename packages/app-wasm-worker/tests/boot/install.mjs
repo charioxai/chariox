@@ -19,11 +19,14 @@ await put(join(inputs, 'libavcodec.so.61'), 'test-libavcodec.so.61\n', 0o644);
 await put(join(inputs, 'libavutil.so.59'), 'test-libavutil.so.59\n', 0o644);
 await put(join(inputs, 'COPYING.LGPLv2.1'), 'GNU LESSER GENERAL PUBLIC LICENSE Version 2.1\n', 0o644);
 await put(join(inputs, 'FFMPEG-NOTICE.txt'), 'FFmpeg 7.1.6 notice\n', 0o644);
+for (const name of ['libva.so.2', 'libva-drm.so.2', 'libdrm.so.2', 'COPYING.VAAPI-MIT', 'apps/com.chariox.mail.chariox-app', 'apps/com.chariox.mail.publisher.json'])
+  await put(join(inputs, name), `test-${name}\n`, 0o644);
 await copyFile(worker, join(inputs, 'chariox-app-wasm-worker'));
 const { privateKey, publicKey } = generateKeyPairSync('ed25519');
 await put(join(inputs, 'signing-key.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }), 0o600);
 const source = join(root, 'source');
-await put(join(source, 'README'), 'release source\n', 0o644);
+await mkdir(source);
+for (const name of ['LICENSE', 'THIRD_PARTY_LICENSES.md']) await copyFile(join(sourceRoot, name), join(source, name));
 for (const args of [['init', '-q'], ['add', '.'], ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'source']])
   execFileSync('git', ['-C', source, ...args]);
 const output = join(root, 'release');
@@ -32,6 +35,7 @@ const packaged = JSON.parse(execFileSync('node', [join(sourceRoot, 'scripts/pack
   '--kernel', join(inputs, 'chariox-kernel'), '--bootstrap', join(inputs, 'chariox-managed-bootstrap'),
   '--app-package', join(inputs, 'chariox-app-package'), '--worker', join(inputs, 'chariox-app-wasm-worker'), '--node-worker', join(inputs, 'chariox-app-node-worker'), '--relay', join(inputs, 'chariox-relay'),
   '--avcodec', join(inputs, 'libavcodec.so.61'), '--avutil', join(inputs, 'libavutil.so.59'),
+  '--libva', join(inputs, 'libva.so.2'), '--libva-drm', join(inputs, 'libva-drm.so.2'), '--libdrm', join(inputs, 'libdrm.so.2'), '--vaapi-license', join(inputs, 'COPYING.VAAPI-MIT'), '--builtin-apps-dir', join(inputs, 'apps'),
   '--ffmpeg-license', join(inputs, 'COPYING.LGPLv2.1'), '--ffmpeg-notice', join(inputs, 'FFMPEG-NOTICE.txt'),
   '--signing-key', join(inputs, 'signing-key.pem'), '--source', source, '--output', output], { encoding: 'utf8' }));
 const image = join(root, 'image');
