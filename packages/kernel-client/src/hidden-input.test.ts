@@ -106,3 +106,26 @@ test("hidden input ignores split SS3 keys and keeps ordinary keys following ESC"
   for (const byte of Buffer.from("s\x1bOA\x1bOP\x1bz!\r")) tty.input.emit("data", Buffer.from([byte]))
   assert.equal(await promise, "sz!")
 })
+
+test("hidden input still disables bracketed paste when renderMask throws and drops C1 controls", async () => {
+  const tty = terminal()
+  let calls = 0
+  const promise = readHiddenInput({
+    ...tty,
+    input: tty.input as unknown as NodeJS.ReadStream,
+    prompt: "Secret: ",
+    manageBracketedPaste: true,
+    renderMask: () => {
+      calls += 1
+      if (calls > 1) throw new Error("mask failed")
+    },
+  })
+  tty.input.emit("data", Buffer.from("a"))
+  await assert.rejects(promise, /hidden input display failed/)
+  assert.equal(tty.rendered(), "\x1b[?2004hSecret: \x1b[?2004l\n")
+
+  const tty2 = terminal()
+  const promise2 = readHiddenInput({ ...tty2, input: tty2.input as unknown as NodeJS.ReadStream })
+  tty2.input.emit("data", Buffer.from("a\u0085b\u009fc\r", "utf8"))
+  assert.equal(await promise2, "abc")
+})
