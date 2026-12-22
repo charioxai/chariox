@@ -13,13 +13,11 @@
 //! from the verified signed manifest, never from request fields.
 use super::app_event_routing_broker::RoutingHostSlot;
 use super::app_operation_budget::AppOperationBudget;
-use super::state::app_agent_prompt_card::{
-    AppAgentPromptRequest, AppPromptAnswer, AppPromptFailure,
-};
+use super::state::app_agent_prompt_card::{AppPromptAnswer, AppPromptFailure, AppPromptSender};
 use crate::agent::AgentState;
 use crate::durable_state::{StoredNotice, APP_NOTIFY_NOTICE_PREFIX};
 use crate::local::PersonInboxPriority;
-use crate::session::{PromptOrigin, PromptQueueItem, PromptStatus, SessionStatus};
+use crate::session::SessionStatus;
 use chariox_app_package::AssetAccess;
 use chariox_app_runtime::{wire::RemoteError, worker_peer::BrokerRequest};
 use serde::Deserialize;
@@ -419,54 +417,38 @@ impl AppAgentsBroker {
             }
         }
 
-        let (session_id, source_attachment_id, prompt_id) = state
-            .resolve_app_prompt_target(&self.owner, target_id, input.room_id.as_deref())
+        let prompt = state
+            .app_agent_prompt(
+                AppPromptSender {
+                    owner: self.owner.clone(),
+                    installation: self.installation.clone(),
+                    app_id: self.app_id.clone(),
+                    app_display_name: self.app_display_name.clone(),
+                },
+                target_id,
+                input.room_id.as_deref(),
+                text,
+                input.idempotency_key,
+            )
             .map_err(|(code, message)| error(code, message, false))?;
-        let labeled_text = format!("[App: {} ({})]\n{text}", self.app_display_name, self.app_id);
-        let hidden_context = format!(
-            "<chariox-app-origin app_id=\"{}\" display_name=\"{}\" installation_id=\"{}\">This prompt was submitted by the verified App {} ({}).</chariox-app-origin>",
-            self.app_id, self.app_display_name, self.installation, self.app_display_name, self.app_id,
-        );
-        let prompt = PromptQueueItem::new(
-            prompt_id,
-            source_attachment_id,
-            target_id,
-            &labeled_text,
-            PromptStatus::Queued,
-        )
-        .with_prompt_origin(PromptOrigin::Notification)
-        .with_hidden_system_context(hidden_context);
 
         // Row 1473: the person decides, once per App and agent, whether this App may message it.
-        let answer = tokio::time::timeout_at(
-            deadline,
-            state.prompt_agent_for_app(AppAgentPromptRequest {
-                owner: self.owner.clone(),
-                installation: self.installation.clone(),
-                app_display_name: self.app_display_name.clone(),
-                agent_id: target_id.to_owned(),
-                agent_label: state.app_prompt_agent_label(target_id),
-                session_id,
-                text: text.to_owned(),
-                prompt,
-                key: input.idempotency_key,
-            }),
-        )
-        .await
-        .map_err(|_| error("APP_OPERATION_STOPPED", "App operation timed out", false))?
-        .map_err(|failure| match failure {
-            AppPromptFailure::Gate("LIMIT_EXCEEDED") => error(
-                "LIMIT_EXCEEDED",
-                "Too many messages to this agent are waiting for the person's answer",
-                true,
-            ),
-            AppPromptFailure::Gate(code) => error(
-                code,
-                "The message could not be held for the person's answer",
-                true,
-            ),
-            AppPromptFailure::Send(err) => error("PROMPT_FAILED", &err.to_string(), true),
-        })?;
+        let answer = tokio::time::timeout_at(deadline, state.prompt_agent_for_app(prompt))
+            .await
+            .map_err(|_| error("APP_OPERATION_STOPPED", "App operation timed out", false))?
+            .map_err(|failure| match failure {
+                AppPromptFailure::Gate("LIMIT_EXCEEDED") => error(
+                    "LIMIT_EXCEEDED",
+                    "Too many messages to this agent are waiting for the person's answer",
+                    true,
+                ),
+                AppPromptFailure::Gate(code) => error(
+                    code,
+                    "The message could not be held for the person's answer",
+                    true,
+                ),
+                AppPromptFailure::Send(err) => error("PROMPT_FAILED", &err.to_string(), true),
+            })?;
         match answer {
             AppPromptAnswer::Sent(prompt_id) => Ok(json!({ "ok": true, "promptId": prompt_id })),
             AppPromptAnswer::Held => {
@@ -505,6 +487,7 @@ mod tests {
     use crate::local::{LocalDaemonResponse, PersonInboxCardBody, PersonInboxNoticeOrigin};
     use crate::runtime::command::{KernelCaller, KernelCommandSource};
     use crate::runtime::event_catalog_control::AegsManagementHttpClient;
+    use crate::session::{PromptOrigin, PromptQueueItem};
     use chariox_app_runtime::worker_peer::BrokerCancellation;
     use std::sync::Arc;
     use std::time::Duration;
@@ -553,11 +536,22 @@ mod tests {
         crate::session::RuntimeSession,
         crate::agent::AgentInstance,
     ) {
+        let (dir, _config, state, room, agent) = restartable_runtime_with_agent().await;
+        (dir, state, room, agent)
+    }
+
+    async fn restartable_runtime_with_agent() -> (
+        crate::test_support::TestTempDir,
+        crate::DaemonConfig,
+        crate::runtime::state::KernelRuntimeState,
+        crate::session::RuntimeSession,
+        crate::agent::AgentInstance,
+    ) {
         let dir = crate::test_support::TestTempDir::new("app-agents-broker");
         let worktree = dir.path().to_string_lossy().into_owned();
         let mut config = crate::DaemonConfig::for_tests();
         config.machine_name_for_tests = Some("mobian".into());
-        let mut app = crate::DaemonApp::bootstrap(config).expect("the kernel should boot");
+        let mut app = crate::DaemonApp::bootstrap(config.clone()).expect("the kernel should boot");
         let mut sessions = crate::app::KernelSessionService::new(&mut app);
         sessions
             .create_session(crate::session::CreateSessionRequest::new(
@@ -578,7 +572,7 @@ mod tests {
             )
             .await
             .unwrap();
-        (dir, state, room, agent)
+        (dir, config, state, room, agent)
     }
 
     #[tokio::test]
@@ -1128,6 +1122,103 @@ mod tests {
         let (_signal, empty) = keyed("");
         let refused = broker.dispatch(empty).await.unwrap_err();
         assert_eq!(refused.code, "INVALID_ARGUMENT");
+    }
+
+    #[tokio::test]
+    async fn a_message_waiting_on_the_person_is_asked_again_after_a_restart() {
+        use crate::durable_state::app_agent_permissions::{AgentPermissionCommand, HeldAppPrompt};
+        let (_dir, config, state, room, agent) = restartable_runtime_with_agent().await;
+        let owner = room.owner_user_id().to_owned();
+        let (broker, host) = broker_for(&state, &owner, vec![AssetAccess::Activate]);
+        let keyed = || {
+            request(
+                "agents.prompt",
+                json!({"targetId": agent.id(), "text": "Buy milk", "idempotencyKey": "todo-1:1"}),
+            )
+        };
+        let (_s1, first) = keyed();
+        assert_eq!(broker.dispatch(first).await.unwrap()["awaiting"], "person");
+        let (_s2, second) = prompt_request(agent.id(), "Call Ana");
+        assert_eq!(broker.dispatch(second).await.unwrap()["awaiting"], "person");
+        let before = open_cards(&state, room.id()).await;
+        assert_eq!(before.len(), 1);
+        // Beside them, one whose time ends while Chariox is off, and one whose agent is gone.
+        let waiting = state
+            .durable_state_store()
+            .app_agent_held_prompts()
+            .unwrap();
+        assert_eq!(waiting.len(), 2);
+        for (id, agent_id, answer_by_ms) in [
+            ("expired", agent.id(), 1),
+            ("agent-gone", "agent-gone", waiting[0].answer_by_ms),
+        ] {
+            state
+                .durable_state_store()
+                .app_agent_permission_command(AgentPermissionCommand::Hold(HeldAppPrompt {
+                    id: id.into(),
+                    agent_id: agent_id.into(),
+                    text: "Too late".into(),
+                    key: None,
+                    answer_by_ms,
+                    ..waiting[0].clone()
+                }))
+                .unwrap();
+        }
+
+        // Chariox stops, which closes the card, and starts again.
+        state.close_decisions_for_shutdown();
+        assert!(open_cards(&state, room.id()).await.is_empty());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop((broker, host, state));
+        let app = crate::test_support::bootstrap_after_test_owner_exit(config).await;
+        let state = crate::runtime::router::CommandRouter::with_interactive_capacity(
+            Arc::new(tokio::sync::Mutex::new(app)),
+            1,
+        )
+        .runtime_state();
+        state.restore_held_app_agent_prompts().await.unwrap();
+
+        let cards = open_cards(&state, room.id()).await;
+        assert_eq!(cards.len(), 1, "the person is asked again");
+        assert_ne!(cards, before);
+        assert_eq!(
+            state
+                .durable_state_store()
+                .app_agent_held_prompts()
+                .unwrap(),
+            waiting,
+            "only what can still be answered waits on"
+        );
+        // The App repeats its message after the start: still one card and one message.
+        let (broker, _host) = broker_for(&state, &owner, vec![AssetAccess::Activate]);
+        let (_s3, repeated) = keyed();
+        assert_eq!(
+            broker.dispatch(repeated).await.unwrap()["awaiting"],
+            "person"
+        );
+        assert_eq!(open_cards(&state, room.id()).await, cards);
+
+        state
+            .answer_app_agent_prompt_card(room.id(), &cards[0], "allow_once", &owner)
+            .unwrap();
+        let sent = sent_prompts(&state, room.id(), agent.id(), 2).await;
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].prompt().contains("Buy milk") && sent[1].prompt().contains("Call Ana"));
+        assert!(sent.iter().all(|prompt| prompt
+            .prompt()
+            .starts_with("[App: ToDo (com.chariox.todo)]")));
+        for _ in 0..200 {
+            if state
+                .durable_state_store()
+                .app_agent_held_prompts()
+                .unwrap()
+                .is_empty()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("an answered message still waits");
     }
 
     #[tokio::test]

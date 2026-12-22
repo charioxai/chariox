@@ -4,7 +4,8 @@
 //! installation's active release.
 //!
 //! Beside them: the prompts an App sent under its own key. An App that stops before it records an
-//! answer sends the same prompt again; the kernel then answers with the first one.
+//! answer sends the same prompt again; the kernel then answers with the first one. And the prompts
+//! still waiting on the person's card, so a restart asks again instead of losing them.
 use super::{DurableKernelStateStore, DurableWriterRequest};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::sync::mpsc;
@@ -56,6 +57,24 @@ pub(crate) enum AgentPermissionCommand {
         agent_id: String,
     },
     Sent(SentAppPrompt),
+    Hold(HeldAppPrompt),
+    /// These prompts wait no longer: sent, refused or expired.
+    Release(Vec<String>),
+}
+
+/// One prompt waiting on the person's card, with what it takes to ask again after a restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HeldAppPrompt {
+    pub(crate) id: String,
+    pub(crate) owner: String,
+    pub(crate) installation: String,
+    pub(crate) agent_id: String,
+    pub(crate) app_id: String,
+    pub(crate) app_display_name: String,
+    pub(crate) text: String,
+    pub(crate) key: Option<String>,
+    /// The person can answer until then.
+    pub(crate) answer_by_ms: u64,
 }
 
 /// One prompt an App sent under its own key.
@@ -88,7 +107,12 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
             sequence INTEGER PRIMARY KEY AUTOINCREMENT,
             owner_id TEXT NOT NULL, installation_id TEXT NOT NULL, agent_id TEXT NOT NULL,
             prompt_key TEXT NOT NULL, prompt_id TEXT NOT NULL,
-            UNIQUE(owner_id, installation_id, agent_id, prompt_key));",
+            UNIQUE(owner_id, installation_id, agent_id, prompt_key));
+         CREATE TABLE IF NOT EXISTS app_agent_held_prompts (
+            sequence INTEGER PRIMARY KEY AUTOINCREMENT, held_id TEXT NOT NULL UNIQUE,
+            owner_id TEXT NOT NULL, installation_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+            app_id TEXT NOT NULL, app_display_name TEXT NOT NULL, prompt_text TEXT NOT NULL,
+            prompt_key TEXT, answer_by_ms INTEGER NOT NULL);",
     )
 }
 
@@ -148,6 +172,37 @@ impl DurableKernelStateStore {
             .map_err(|_| "STORAGE_UNAVAILABLE")
     }
 
+    /// Every prompt still waiting on a card, oldest first.
+    pub(crate) fn app_agent_held_prompts(&self) -> Result<Vec<HeldAppPrompt>, &'static str> {
+        let connection = self
+            .lock_connection("durable_state.app_agent_held_prompts")
+            .map_err(|_| "STORAGE_UNAVAILABLE")?;
+        let mut statement = connection
+            .prepare(
+                "SELECT held_id, owner_id, installation_id, agent_id, app_id, app_display_name,
+                        prompt_text, prompt_key, answer_by_ms
+                 FROM app_agent_held_prompts ORDER BY sequence",
+            )
+            .map_err(|_| "STORAGE_UNAVAILABLE")?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(HeldAppPrompt {
+                    id: row.get(0)?,
+                    owner: row.get(1)?,
+                    installation: row.get(2)?,
+                    agent_id: row.get(3)?,
+                    app_id: row.get(4)?,
+                    app_display_name: row.get(5)?,
+                    text: row.get(6)?,
+                    key: row.get(7)?,
+                    answer_by_ms: row.get::<_, i64>(8)? as u64,
+                })
+            })
+            .map_err(|_| "STORAGE_UNAVAILABLE")?;
+        rows.collect::<Result<_, _>>()
+            .map_err(|_| "STORAGE_UNAVAILABLE")
+    }
+
     pub(crate) fn app_agent_permissions(
         &self,
         owner: &str,
@@ -183,13 +238,17 @@ impl DurableKernelStateStore {
     }
 }
 
-/// Kept answers and remembered prompts end with the installation's active release.
+/// Kept answers, remembered prompts and waiting ones end with the installation's active release.
 pub(crate) fn forget_inactive(
     connection: &Connection,
     owner: &str,
     installation: &str,
 ) -> rusqlite::Result<()> {
-    for table in ["app_agent_permissions", "app_agent_sent_prompts"] {
+    for table in [
+        "app_agent_permissions",
+        "app_agent_sent_prompts",
+        "app_agent_held_prompts",
+    ] {
         connection.execute(
             &format!(
                 "DELETE FROM {table} WHERE owner_id=?1 AND installation_id=?2
@@ -283,6 +342,37 @@ fn apply(connection: &mut Connection, command: AgentPermissionCommand) -> Result
                     params![sent.owner, sent.installation, MAX_SENT],
                 )
                 .map_err(storage)?;
+        }
+        AgentPermissionCommand::Hold(held) => {
+            transaction
+                .execute(
+                    "INSERT INTO app_agent_held_prompts
+                       (held_id, owner_id, installation_id, agent_id, app_id, app_display_name,
+                        prompt_text, prompt_key, answer_by_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        held.id,
+                        held.owner,
+                        held.installation,
+                        held.agent_id,
+                        held.app_id,
+                        held.app_display_name,
+                        held.text,
+                        held.key,
+                        held.answer_by_ms as i64,
+                    ],
+                )
+                .map_err(storage)?;
+        }
+        AgentPermissionCommand::Release(ids) => {
+            for id in ids {
+                transaction
+                    .execute(
+                        "DELETE FROM app_agent_held_prompts WHERE held_id=?1",
+                        params![id],
+                    )
+                    .map_err(storage)?;
+            }
         }
     }
     transaction.commit().map_err(storage)

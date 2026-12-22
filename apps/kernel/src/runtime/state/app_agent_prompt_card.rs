@@ -2,7 +2,8 @@
 //! card naming the App, the agent and what it will send: Allow once, Always or Deny. Always and
 //! Deny are kept per App and agent (`durable_state::app_agent_permissions`) and the person revokes
 //! them in Settings > Apps. While the card is open the App's prompts to that agent wait here; the
-//! App's call never waits on a person. Only the person answers: no agent, not even one reaching the
+//! App's call never waits on a person. They are kept on disk too, so after a restart the person is
+//! asked again. Only the person answers: no agent, not even one reaching the
 //! Room, decides what an App may tell an agent.
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -10,10 +11,12 @@ use std::time::Duration;
 
 use super::KernelRuntimeState;
 use crate::durable_state::app_agent_permissions::{
-    AgentPermissionCommand, AgentPromptDecision, AgentPromptPermission, SentAppPrompt,
+    AgentPermissionCommand, AgentPromptDecision, AgentPromptPermission, HeldAppPrompt,
+    SentAppPrompt,
 };
 use crate::session::{
-    PromptQueueItem, RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionChoiceStyle,
+    PromptOrigin, PromptQueueItem, PromptStatus, RuntimeInteraction, RuntimeInteractionChoice,
+    RuntimeInteractionChoiceStyle,
 };
 
 /// Every card's kernel operation starts with this; it makes the card the person's alone.
@@ -54,11 +57,18 @@ pub(crate) enum AppPromptFailure {
     Send(crate::DaemonError),
 }
 
-/// The App, the agent and the words a card shows.
-pub(crate) struct AppAgentPromptRequest {
+/// The App a prompt comes from, as its verified manifest names it.
+#[derive(Clone)]
+pub(crate) struct AppPromptSender {
     pub(crate) owner: String,
     pub(crate) installation: String,
+    pub(crate) app_id: String,
     pub(crate) app_display_name: String,
+}
+
+/// The App, the agent and the words a card shows.
+pub(crate) struct AppAgentPromptRequest {
+    pub(crate) sender: AppPromptSender,
     pub(crate) agent_id: String,
     pub(crate) agent_label: String,
     pub(crate) session_id: String,
@@ -67,11 +77,24 @@ pub(crate) struct AppAgentPromptRequest {
     pub(crate) prompt: PromptQueueItem,
     /// The App's own key for this prompt: a repeat under it is the same prompt.
     pub(crate) key: Option<String>,
+    /// Set for a prompt that waited on a card before a restart: its record and its deadline.
+    held: Option<(String, u64)>,
+}
+
+impl AppAgentPromptRequest {
+    fn card_key(&self) -> CardKey {
+        (
+            self.sender.owner.clone(),
+            self.sender.installation.clone(),
+            self.agent_id.clone(),
+        )
+    }
 }
 
 type CardKey = (String, String, String);
-/// A held prompt, the Room it goes to and the App's key for it.
+/// A held prompt, its record on disk, the Room it goes to and the App's key for it.
 struct HeldPrompt {
+    id: Option<String>,
     session_id: String,
     prompt: PromptQueueItem,
     key: Option<String>,
@@ -85,6 +108,15 @@ struct OpenCard {
     prompts: Vec<HeldPrompt>,
 }
 
+/// How a card ended.
+enum CardOutcome {
+    Answered(String),
+    /// The person's time was over.
+    Expired,
+    /// It closed without the person: its prompts stay kept for the next start.
+    Closed,
+}
+
 /// The open cards, by owner, installation and agent.
 #[derive(Clone, Default)]
 pub(crate) struct HeldAppPrompts {
@@ -92,6 +124,8 @@ pub(crate) struct HeldAppPrompts {
     /// Held from looking a key up until its prompt is sent and remembered, so a repeat that
     /// arrives meanwhile finds the first one.
     keyed: Arc<tokio::sync::Mutex<()>>,
+    /// Set once the prompts that waited before this start wait again. No App prompts before.
+    restored: Arc<tokio::sync::OnceCell<()>>,
 }
 
 impl KernelRuntimeState {
@@ -102,8 +136,8 @@ impl KernelRuntimeState {
     ) -> Result<AppPromptGate, &'static str> {
         let store = self.owned.durable_state_store.clone();
         let (owner, installation, agent) = (
-            request.owner.clone(),
-            request.installation.clone(),
+            request.sender.owner.clone(),
+            request.sender.installation.clone(),
             request.agent_id.clone(),
         );
         let kept = tokio::task::spawn_blocking(move || {
@@ -146,11 +180,43 @@ impl KernelRuntimeState {
     }
 
     async fn hold_for_card(&self, request: AppAgentPromptRequest) -> Result<(), &'static str> {
-        let key = (
-            request.owner.clone(),
-            request.installation.clone(),
-            request.agent_id.clone(),
-        );
+        let key = request.card_key();
+        if request.key.is_some() && self.holds_app_key(&key, &request.key)? {
+            // A repeat of a waiting one adds nothing.
+            return Ok(());
+        }
+        let kept_before = request.held.is_some();
+        let (held_id, answer_by_ms) = match request.held.clone() {
+            Some(held) => held,
+            None => self.keep_held_prompt(&request).await?,
+        };
+        let held = self
+            .join_or_open_card(key, request, held_id.clone(), answer_by_ms)
+            .await;
+        if held.is_err() && !kept_before {
+            self.release_held_prompts(vec![held_id]).await;
+        }
+        held
+    }
+
+    fn holds_app_key(&self, card: &CardKey, key: &Option<String>) -> Result<bool, &'static str> {
+        let cards = self
+            .app_agent_prompts
+            .cards
+            .lock()
+            .map_err(|_| "STORAGE_UNAVAILABLE")?;
+        Ok(cards
+            .get(card)
+            .is_some_and(|open| open.prompts.iter().any(|held| &held.key == key)))
+    }
+
+    async fn join_or_open_card(
+        &self,
+        key: CardKey,
+        request: AppAgentPromptRequest,
+        held_id: String,
+        answer_by_ms: u64,
+    ) -> Result<(), &'static str> {
         let card_id = format!("app-agent-prompt-{}", uuid::Uuid::new_v4());
         {
             let mut held = self
@@ -159,16 +225,12 @@ impl KernelRuntimeState {
                 .lock()
                 .map_err(|_| "STORAGE_UNAVAILABLE")?;
             if let Some(open) = held.get_mut(&key) {
-                // One card per App and agent: a later prompt waits on the open one, a repeat of a
-                // waiting one adds nothing.
-                if request.key.is_some() && open.prompts.iter().any(|held| held.key == request.key)
-                {
-                    return Ok(());
-                }
+                // One card per App and agent: a later prompt waits on the open one.
                 if open.prompts.len() >= MAX_HELD {
                     return Err("LIMIT_EXCEEDED");
                 }
                 open.prompts.push(HeldPrompt {
+                    id: Some(held_id),
                     session_id: request.session_id,
                     prompt: request.prompt,
                     key: request.key,
@@ -181,6 +243,7 @@ impl KernelRuntimeState {
                     card_id: card_id.clone(),
                     session_id: request.session_id.clone(),
                     prompts: vec![HeldPrompt {
+                        id: Some(held_id),
                         session_id: request.session_id.clone(),
                         prompt: request.prompt.clone(),
                         key: request.key.clone(),
@@ -193,7 +256,7 @@ impl KernelRuntimeState {
             .create_kernel_operation_interaction(
                 super::InteractionSurface::named(CARD_TYPE),
                 &request.session_id,
-                &request.owner,
+                &request.sender.owner,
                 interaction,
             )
             .await
@@ -208,16 +271,23 @@ impl KernelRuntimeState {
         let state = self.clone();
         let session_id = request.session_id;
         tokio::spawn(async move {
-            let answer = tokio::time::timeout(ANSWER_WINDOW, receiver).await;
-            let choice = match answer {
-                Ok(Ok(answer)) if answer.status == "answered" => answer.choice_id,
-                _ => None,
+            let window = answer_by_ms.saturating_sub(crate::session::unix_epoch_ms());
+            let answer = tokio::time::timeout(Duration::from_millis(window), receiver).await;
+            let expired = crate::session::unix_epoch_ms() >= answer_by_ms;
+            let outcome = match answer {
+                Ok(Ok(answer)) if answer.status == "answered" => {
+                    CardOutcome::Answered(answer.choice_id.unwrap_or_default())
+                }
+                Err(_) => CardOutcome::Expired,
+                _ if expired => CardOutcome::Expired,
+                // Chariox stops, or the Room went away: the next start asks again if it can.
+                _ => CardOutcome::Closed,
             };
             // No-op once answered: closes a card that expired unanswered on every screen.
             let _ = state
                 .owned
                 .timeout_runtime_interaction(&session_id, &card_id);
-            state.resolve_card(&key, &card_id, choice.as_deref()).await;
+            state.resolve_card(&key, &card_id, outcome).await;
         });
         Ok(())
     }
@@ -246,19 +316,30 @@ impl KernelRuntimeState {
             }
             Err(_) => return,
         };
+        let mut released = Vec::new();
         for open in retired {
             let _ = self
                 .owned
                 .timeout_runtime_interaction(&open.session_id, &open.card_id);
+            released.extend(open.prompts.into_iter().filter_map(|held| held.id));
+        }
+        if !released.is_empty() {
+            let state = self.clone();
+            tokio::spawn(async move { state.release_held_prompts(released).await });
         }
     }
 
-    /// The person's answer, or none when the card expired or closed unanswered. A card retired
-    /// meanwhile (the App was uninstalled) keeps and sends nothing.
-    async fn resolve_card(&self, key: &CardKey, card_id: &str, choice: Option<&str>) {
+    /// The person's answer, or how the card ended without one. A card retired meanwhile (the App
+    /// was uninstalled) keeps and sends nothing.
+    async fn resolve_card(&self, key: &CardKey, card_id: &str, outcome: CardOutcome) {
         let _keyed = self.app_agent_prompts.keyed.lock().await;
         let Some(held) = self.take_held(key, card_id) else {
             return;
+        };
+        let choice = match &outcome {
+            CardOutcome::Answered(choice) => Some(choice.as_str()),
+            CardOutcome::Expired => None,
+            CardOutcome::Closed => return,
         };
         let kept = match choice {
             Some(ALWAYS) => Some(AgentPromptDecision::Always),
@@ -285,13 +366,161 @@ impl KernelRuntimeState {
             }
         }
         if !matches!(choice, Some(ALLOW_ONCE | ALWAYS)) {
+            self.release_held_prompts(held.into_iter().filter_map(|held| held.id).collect())
+                .await;
             return;
         }
-        for prompt in held {
+        for mut prompt in held {
+            let held_id = prompt.id.take();
             if let Err(error) = self.send_app_agent_prompt(key, prompt).await {
                 tracing::warn!(%error, "an allowed app agent prompt could not be sent");
             }
+            self.release_held_prompts(held_id.into_iter().collect())
+                .await;
         }
+    }
+
+    /// Keeps a waiting prompt on disk before the App is told that it waits.
+    async fn keep_held_prompt(
+        &self,
+        request: &AppAgentPromptRequest,
+    ) -> Result<(String, u64), &'static str> {
+        let held = HeldAppPrompt {
+            id: uuid::Uuid::new_v4().to_string(),
+            owner: request.sender.owner.clone(),
+            installation: request.sender.installation.clone(),
+            agent_id: request.agent_id.clone(),
+            app_id: request.sender.app_id.clone(),
+            app_display_name: request.sender.app_display_name.clone(),
+            text: request.text.clone(),
+            key: request.key.clone(),
+            answer_by_ms: crate::session::unix_epoch_ms() + ANSWER_WINDOW.as_millis() as u64,
+        };
+        let kept = (held.id.clone(), held.answer_by_ms);
+        let store = self.owned.durable_state_store.clone();
+        tokio::task::spawn_blocking(move || {
+            store.app_agent_permission_command(AgentPermissionCommand::Hold(held))
+        })
+        .await
+        .map_err(|_| "STORAGE_UNAVAILABLE")??;
+        Ok(kept)
+    }
+
+    async fn release_held_prompts(&self, ids: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        let store = self.owned.durable_state_store.clone();
+        let released = tokio::task::spawn_blocking(move || {
+            store.app_agent_permission_command(AgentPermissionCommand::Release(ids))
+        })
+        .await;
+        if !matches!(released, Ok(Ok(()))) {
+            tracing::warn!("a settled app agent prompt is still kept as waiting");
+        }
+    }
+
+    /// After a start, prompts that waited on the person's card wait on a new one. One whose agent
+    /// is gone or whose time is over is dropped; one the person decided on meanwhile follows that.
+    /// Run it in a task of its own.
+    pub(crate) async fn restore_held_app_agent_prompts(&self) -> Result<(), &'static str> {
+        self.app_agent_prompts
+            .restored
+            .get_or_try_init(|| async {
+                let store = self.owned.durable_state_store.clone();
+                let waiting = tokio::task::spawn_blocking(move || store.app_agent_held_prompts())
+                    .await
+                    .map_err(|_| "STORAGE_UNAVAILABLE")??;
+                let _keyed = self.app_agent_prompts.keyed.lock().await;
+                for held in waiting {
+                    self.restore_held_app_agent_prompt(held).await;
+                }
+                Ok(())
+            })
+            .await
+            .map(|_| ())
+    }
+
+    /// The runtime pump asks for it until it is done; the pump itself never waits on it.
+    pub(super) fn schedule_held_app_agent_prompts(&self) {
+        if self.app_agent_prompts.restored.initialized() {
+            return;
+        }
+        let state = self.clone();
+        tokio::spawn(async move {
+            if let Err(code) = state.restore_held_app_agent_prompts().await {
+                tracing::warn!(code, "waiting app agent prompts could not be read yet");
+            }
+        });
+    }
+
+    async fn restore_held_app_agent_prompt(&self, held: HeldAppPrompt) {
+        let id = held.id.clone();
+        let sender = AppPromptSender {
+            owner: held.owner,
+            installation: held.installation,
+            app_id: held.app_id,
+            app_display_name: held.app_display_name,
+        };
+        let over = if held.answer_by_ms <= crate::session::unix_epoch_ms() {
+            true
+        } else {
+            match self.app_agent_prompt(sender, &held.agent_id, None, &held.text, held.key) {
+                Ok(mut request) => {
+                    request.held = Some((id.clone(), held.answer_by_ms));
+                    match self.prompt_agent_once(request).await {
+                        Ok(AppPromptAnswer::Held) | Err(AppPromptFailure::Gate(_)) => false,
+                        Ok(_) | Err(AppPromptFailure::Send(_)) => true,
+                    }
+                }
+                Err((code, _)) => matches!(code, "AGENT_NOT_FOUND" | "AGENT_UNAVAILABLE"),
+            }
+        };
+        if over {
+            self.release_held_prompts(vec![id]).await;
+        }
+    }
+
+    /// An App's prompt as the agent will receive it, with the App named in it.
+    pub(crate) fn app_agent_prompt(
+        &self,
+        sender: AppPromptSender,
+        agent_id: &str,
+        room_id: Option<&str>,
+        text: &str,
+        key: Option<String>,
+    ) -> Result<AppAgentPromptRequest, (&'static str, &'static str)> {
+        let (session_id, source_attachment_id, prompt_id) =
+            self.resolve_app_prompt_target(&sender.owner, agent_id, room_id)?;
+        let AppPromptSender {
+            installation,
+            app_id,
+            app_display_name,
+            ..
+        } = &sender;
+        let labeled_text = format!("[App: {app_display_name} ({app_id})]\n{text}");
+        let hidden_context = format!(
+            "<chariox-app-origin app_id=\"{app_id}\" display_name=\"{app_display_name}\" installation_id=\"{installation}\">This prompt was submitted by the verified App {app_display_name} ({app_id}).</chariox-app-origin>",
+        );
+        let prompt = PromptQueueItem::new(
+            prompt_id,
+            source_attachment_id,
+            agent_id,
+            &labeled_text,
+            PromptStatus::Queued,
+        )
+        .with_prompt_origin(PromptOrigin::Notification)
+        .with_hidden_system_context(hidden_context);
+        Ok(AppAgentPromptRequest {
+            agent_label: self.app_prompt_agent_label(agent_id),
+            agent_id: agent_id.to_owned(),
+            session_id,
+            text: text.to_owned(),
+            prompt,
+            key,
+            held: None,
+            sender,
+        })
     }
 
     /// Sends one prompt and remembers it under the App's key, if it has one.
@@ -329,43 +558,54 @@ impl KernelRuntimeState {
         &self,
         request: AppAgentPromptRequest,
     ) -> Result<AppPromptAnswer, AppPromptFailure> {
-        let Some(key) = request.key.clone() else {
+        if !self.app_agent_prompts.restored.initialized() {
+            // In its own task: this App's deadline must not end it halfway.
+            let state = self.clone();
+            tokio::spawn(async move { state.restore_held_app_agent_prompts().await })
+                .await
+                .unwrap_or(Err("STORAGE_UNAVAILABLE"))
+                .map_err(AppPromptFailure::Gate)?;
+        }
+        if request.key.is_none() {
             return self.gate_and_send_app_agent_prompt(request).await;
-        };
+        }
         let state = self.clone();
         tokio::spawn(async move {
             let _keyed = state.app_agent_prompts.keyed.lock().await;
-            let store = state.owned.durable_state_store.clone();
-            let (owner, installation, agent) = (
-                request.owner.clone(),
-                request.installation.clone(),
-                request.agent_id.clone(),
-            );
+            state.prompt_agent_once(request).await
+        })
+        .await
+        .unwrap_or(Err(AppPromptFailure::Gate("PROMPT_FAILED")))
+    }
+
+    /// Under the `keyed` lock: the first answer again if this key was sent, else the prompt's way.
+    async fn prompt_agent_once(
+        &self,
+        request: AppAgentPromptRequest,
+    ) -> Result<AppPromptAnswer, AppPromptFailure> {
+        if let Some(key) = request.key.clone() {
+            let store = self.owned.durable_state_store.clone();
+            let (owner, installation, agent) = request.card_key();
             let sent = tokio::task::spawn_blocking(move || {
                 store.app_agent_sent_prompt(&owner, &installation, &agent, &key)
             })
             .await
             .unwrap_or(Err("STORAGE_UNAVAILABLE"))
             .map_err(AppPromptFailure::Gate)?;
-            match sent {
-                Some(prompt_id) => Ok(AppPromptAnswer::Sent(prompt_id)),
-                None => state.gate_and_send_app_agent_prompt(request).await,
+            if let Some(prompt_id) = sent {
+                return Ok(AppPromptAnswer::Sent(prompt_id));
             }
-        })
-        .await
-        .unwrap_or(Err(AppPromptFailure::Gate("PROMPT_FAILED")))
+        }
+        self.gate_and_send_app_agent_prompt(request).await
     }
 
     async fn gate_and_send_app_agent_prompt(
         &self,
         request: AppAgentPromptRequest,
     ) -> Result<AppPromptAnswer, AppPromptFailure> {
-        let card_key = (
-            request.owner.clone(),
-            request.installation.clone(),
-            request.agent_id.clone(),
-        );
+        let card_key = request.card_key();
         let held = HeldPrompt {
+            id: None,
             session_id: request.session_id.clone(),
             prompt: request.prompt.clone(),
             key: request.key.clone(),
@@ -450,6 +690,11 @@ impl KernelRuntimeState {
 
 #[cfg(test)]
 impl KernelRuntimeState {
+    /// What a stop of Chariox does to open cards.
+    pub(crate) fn close_decisions_for_shutdown(&self) {
+        self.owned.sweep_kernel_operation_interactions(true);
+    }
+
     /// The person (the card's operation owner) answers a first-use card, as their terminal would.
     pub(crate) fn answer_app_agent_prompt_card(
         &self,
@@ -478,9 +723,16 @@ fn card(card_id: &str, request: &AppAgentPromptRequest) -> RuntimeInteraction {
     };
     RuntimeInteraction::for_kernel_operation(
         card_id.to_owned(),
-        format!("{APP_AGENT_PROMPT_OPERATION}{}", request.installation),
-        title(&request.app_display_name, &request.agent_label),
-        message(&request.app_display_name, &request.agent_label, &preview),
+        format!(
+            "{APP_AGENT_PROMPT_OPERATION}{}",
+            request.sender.installation
+        ),
+        title(&request.sender.app_display_name, &request.agent_label),
+        message(
+            &request.sender.app_display_name,
+            &request.agent_label,
+            &preview,
+        ),
         vec![
             RuntimeInteractionChoice::new(
                 ALLOW_ONCE,
@@ -538,9 +790,12 @@ mod tests {
                 .replace("{text}", "Todo due now")
         };
         let request = AppAgentPromptRequest {
-            owner: "owner".into(),
-            installation: "inst".into(),
-            app_display_name: "ToDo".into(),
+            sender: AppPromptSender {
+                owner: "owner".into(),
+                installation: "inst".into(),
+                app_id: "com.chariox.todo".into(),
+                app_display_name: "ToDo".into(),
+            },
             agent_id: "agent".into(),
             agent_label: "Planner in Ops".into(),
             session_id: "room".into(),
@@ -553,6 +808,7 @@ mod tests {
                 crate::session::PromptStatus::Queued,
             ),
             key: None,
+            held: None,
         };
         let card = card("app-agent-prompt-1", &request);
         assert_eq!(card.title(), Some(fill(word("title")).as_str()));
