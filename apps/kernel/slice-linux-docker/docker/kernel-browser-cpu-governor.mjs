@@ -20,8 +20,8 @@ export class DisplayCpuGovernor {
     this.lastDuty = 0;
   }
 
-  register(id, { focused = true, parked = false } = {}) {
-    this.streams.set(id, { focused: Boolean(focused), parked: Boolean(parked) });
+  register(id, { focused = true, parked = false, suspended = false } = {}) {
+    this.streams.set(id, { focused: Boolean(focused), parked: Boolean(parked), suspended: Boolean(suspended) });
   }
 
   unregister(id) {
@@ -45,10 +45,26 @@ export class DisplayCpuGovernor {
     }
   }
 
+  setSuspended(id, suspended) {
+    const entry = this.streams.get(id);
+    if (entry) entry.suspended = Boolean(suspended);
+    if (this.activeCount() <= 1) {
+      this.cpuBound = false;
+    }
+  }
+
+  rename(oldId, newId) {
+    if (oldId === newId) return;
+    const entry = this.streams.get(oldId);
+    if (!entry) return;
+    this.streams.delete(oldId);
+    this.streams.set(newId, entry);
+  }
+
   activeCount() {
     let n = 0;
     for (const entry of this.streams.values()) {
-      if (!entry.parked) n++;
+      if (!entry.parked && !entry.suspended) n++;
     }
     return n;
   }
@@ -91,7 +107,7 @@ export class DisplayCpuGovernor {
     }
     if (!this.cpuBound) return 0;
     const entry = this.streams.get(id);
-    if (!entry || entry.focused) return 0;
+    if (!entry || entry.focused || entry.parked || entry.suspended) return 0;
     return this.lastDuty >= SEVERE_DUTY ? SEVERE_UNFOCUSED_INTERVAL_MS : UNFOCUSED_INTERVAL_MS;
   }
 }

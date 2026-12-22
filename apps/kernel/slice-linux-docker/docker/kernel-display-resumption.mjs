@@ -17,7 +17,7 @@ export class DisplaySessions {
   }
   async retire(stream) {
     if(this.host.removeDisplay)return this.host.removeDisplay(stream);
-    this.host.displays.delete(stream.subscription_id);await stream.close();
+    this.host.displays.delete(stream.subscription_id);this.host.cpuGovernor?.unregister?.(stream.subscription_id);await stream.close();
   }
   async suspend(id,owner,generation,binding) {
     const stream=this.require(id,owner,generation),now=this.now();
@@ -30,6 +30,7 @@ export class DisplaySessions {
     stream.resumeUntil=this.clock()+displayResumeGraceMs;
     stream.deliveryEpoch=(stream.deliveryEpoch??0)+1;
     stream.suspended=true;
+    this.host.cpuGovernor?.setSuspended?.(id,true);
     stream.expires=Math.min(stream.expires,now+displayResumeGraceMs);
     // Keeps the producer/encoder. Its bounded queue holds a newly independent
     // protected frame through the grace; obsolete reference packets retire.
@@ -48,8 +49,10 @@ export class DisplaySessions {
     if(this.host.displays.get(id)!==stream)throw new UserDomainRefusal('stale_reference');
     const next=this.id();
     this.host.displays.delete(id);stream.subscription_id=next;
+    this.host.cpuGovernor?.rename?.(id,next);
     stream.deliveryEpoch=(stream.deliveryEpoch??0)+1;
     stream.sequence=0;stream.suspended=false;stream.resumeBinding=null;stream.resumeUntil=null;
+    this.host.cpuGovernor?.setSuspended?.(next,false);
     stream.resumed=true;stream.lastCreditAt=this.now();stream.expires=this.now()+60000;
     this.host.displays.set(next,stream);this.host.armDisplayExpiry(stream);
     return {generation,subscription_id:next,codec:stream.codec,bitrate:stream.bitrate,

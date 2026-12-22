@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DisplaySessions, displayResumeGraceMs } from './kernel-display-resumption.mjs';
+import { DisplayCpuGovernor } from './kernel-browser-cpu-governor.mjs';
 import { KernelBrowserHost } from './kernel-browser-host.mjs';
 
 function fixture(kind='browser') {
@@ -106,4 +107,59 @@ test('MP-08/MP-10 retired display resume hints are races while foreign owners st
  await assert.rejects(f.sessions.resume('old','owner',6,()=>f.binding),error=>error.code==='user_domain_stale_reference'&&error.race==='display_retired');
  await assert.rejects(f.sessions.resume('old','foreign',7,()=>f.binding),{code:'user_domain_not_granted'});
  assert.equal(f.host.displays.get('old'),f.stream);
+});
+
+test('Row 1449: DisplaySessions suspend/resume/retire keeps host.cpuGovernor in sync with replacement subscription_id', async () => {
+  const f = fixture('browser');
+  const gov = new DisplayCpuGovernor();
+  f.host.cpuGovernor = gov;
+  gov.register('other', { focused: true, parked: false });
+  gov.register('old', { focused: false, parked: false });
+  assert.equal(gov.activeCount(), 2);
+
+  await f.sessions.suspend('old', 'owner', 7, () => f.binding);
+  assert.equal(gov.activeCount(), 1, 'suspended stream must not inflate cpuGovernor activeCount');
+
+  const resumed = await f.sessions.resume('old', 'owner', 7, () => f.binding);
+  assert.equal(resumed.subscription_id, 'new');
+  assert.equal(gov.streams.has('old'), false, 'old subscription_id must not leak in cpuGovernor');
+  assert.equal(gov.streams.has('new'), true, 'resumed subscription_id must be tracked in cpuGovernor');
+  assert.equal(gov.activeCount(), 2);
+
+  // Failed resume retires the stream and unregisters it from cpuGovernor.
+  await f.sessions.suspend('new', 'owner', 7, () => f.binding);
+  f.host.protection = {};
+  await assert.rejects(f.sessions.resume('new', 'owner', 7, () => f.binding));
+  assert.equal(gov.streams.has('new'), false, 'retired resumed stream must be unregistered from cpuGovernor');
+  assert.equal(gov.activeCount(), 1);
+});
+
+test('Row 1449: removeDisplay unregisters display stream from cpuGovernor immediately', async () => {
+  const host = Object.create(KernelBrowserHost.prototype);
+  const gov = new DisplayCpuGovernor();
+  let closed = 0;
+  const stream = {
+    subscription_id: 'sub-cdp-1',
+    tab_id: 'tab-1',
+    timer: null,
+    async close() { closed++; },
+  };
+  Object.assign(host, {
+    cpuGovernor: gov,
+    displays: new Map([['sub-cdp-1', stream]]),
+    displayTeardowns: new Set(),
+    displayTeardownErrors: [],
+    timing: () => {},
+    closeCompositors: async () => {},
+    releaseWatchedWindow: async () => {},
+    releaseTabScale: async () => {},
+  });
+  gov.register('other', { focused: true });
+  gov.register('sub-cdp-1', { focused: false });
+  assert.equal(gov.activeCount(), 2);
+
+  await host.removeDisplay(stream);
+  assert.equal(gov.streams.has('sub-cdp-1'), false);
+  assert.equal(gov.activeCount(), 1);
+  assert.equal(closed, 1);
 });
