@@ -90,6 +90,20 @@ export function bindPageZoom(root: HTMLElement) {
     return true
   }
 
+  const startPinch = (event: TouchEvent) => {
+    const two = pair(event.touches), at = inSurface(event.view as Window, two.client)
+    pinch = { distance: two.distance, scale, at, page: { x: (at.x - x) / scale, y: (at.y - y) / scale }, screen: two.screen }
+    finger = null; tapped = null; claim()
+  }
+  /** The browser tells a gesture to the document of its first finger. A second finger in another document gets no touchstart there: it first
+   * shows in a move, and may be outside the page, on the address bar for one. */
+  const joined = (event: TouchEvent) => {
+    const view = event.view as Window
+    return view !== owner && event.touches.length === 2 && owner.matchMedia(phoneMediaQuery).matches && Array.from(event.touches).every(touch => {
+      const at = inSurface(view, { x: touch.clientX, y: touch.clientY })
+      return at.x >= 0 && at.y >= 0 && at.x <= root.clientWidth && at.y <= root.clientHeight
+    })
+  }
   const start = (event: TouchEvent) => {
     if (!owner.matchMedia(phoneMediaQuery).matches) return
     stop()
@@ -97,9 +111,7 @@ export function bindPageZoom(root: HTMLElement) {
     // A second finger outside the page, on the address bar for one, makes no pinch of it.
     if (view === owner && Array.from(event.touches).some(touch => !root.contains(touch.target as Node))) finger = null
     else if (event.touches.length === 2) {
-      const two = pair(event.touches), at = inSurface(view, two.client)
-      pinch = { distance: two.distance, scale, at, page: { x: (at.x - x) / scale, y: (at.y - y) / scale }, screen: two.screen }
-      finger = null; tapped = null; claim()
+      startPinch(event)
       if (event.cancelable) event.preventDefault()
     } else if (event.touches.length === 1) {
       const touch = event.touches[0]!, screen = screenOf(touch), now = event.timeStamp
@@ -108,6 +120,7 @@ export function bindPageZoom(root: HTMLElement) {
     listen(true)
   }
   const move = (event: TouchEvent) => {
+    if (!pinch && joined(event)) startPinch(event)
     if (pinch && event.touches.length >= 2) {
       const held = event.cancelable
       if (held) event.preventDefault()
@@ -146,7 +159,11 @@ export function bindPageZoom(root: HTMLElement) {
   }
   const pointer = (event: PointerEvent) => {
     if (event.pointerType !== "touch") return
-    if (event.type === "pointerdown") { if (event.isPrimary) press = { id: event.pointerId, target: targetOf(event) }; if (!claimed) return }
+    if (event.type === "pointerdown") {
+      // A new gesture. The one before ends unheard when its last finger was in another document than its first.
+      if (event.isPrimary) { press = { id: event.pointerId, target: targetOf(event) }; claimed = false }
+      if (!claimed) return
+    }
     if (claimed) { event.stopImmediatePropagation(); if (event.type !== "pointermove") event.preventDefault() }
   }
 
