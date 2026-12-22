@@ -60,14 +60,17 @@ async function executeAndRenderPublicationCommand(
     return
   }
   const updatedSession = sessionFromResult(result.data)
-  if (updatedSession) deps.applySessionState(updatedSession)
+  if (updatedSession && updatedSession.id === deps.sessionState().id) {
+    deps.applySessionState(updatedSession)
+  }
   if (result.message) deps.appendNotice(result.message)
 }
 
 function sessionFromResult(value: unknown): RuntimeSession | null {
-  if (!value || typeof value !== "object") return null
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null
+  if (!Object.prototype.hasOwnProperty.call(value, "session")) return null
   const session = (value as { session?: unknown }).session
-  if (!session || typeof session !== "object" || typeof (session as { id?: unknown }).id !== "string") {
+  if (!session || typeof session !== "object" || Array.isArray(session) || typeof (session as { id?: unknown }).id !== "string") {
     return null
   }
   return session as RuntimeSession
