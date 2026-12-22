@@ -67,6 +67,7 @@ mod created_resources;
 mod decision_holders;
 pub(crate) mod local_ui_state;
 mod owner_view;
+pub(crate) mod person_contacts;
 pub(crate) mod person_doc;
 mod person_inbox;
 pub(crate) mod remote_prompt_settlements;
@@ -344,6 +345,7 @@ enum DurableWriterRequest {
     AppKernelEntries(Box<app_logs::AppKernelEntriesRequest>),
     AppOwnerEnrollment(Box<app_owner_enrollment::AppOwnerEnrollmentRequest>),
     LocalUiState(Box<local_ui_state::LocalUiStateRequest>),
+    PersonContacts(Box<person_contacts::PersonContactsRequest>),
     PersonDoc(Box<person_doc::PersonDocRequest>),
     AppValidation(Box<app_validations::ValidationRequest>),
     AppFileGrant(Box<app_file_grants::FileGrantRequest>),
@@ -715,6 +717,10 @@ impl DurableKernelStateStore {
         })?;
         local_ui_state::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.local_ui_state",
+            message: error.to_string(),
+        })?;
+        person_contacts::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
+            operation: "durable_state.person_contacts",
             message: error.to_string(),
         })?;
         person_doc::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
@@ -2168,6 +2174,10 @@ fn run_durable_writer_with(
             }
             DurableWriterRequest::LocalUiState(request) => {
                 local_ui_state::execute(&mut connection, *request);
+                continue;
+            }
+            DurableWriterRequest::PersonContacts(request) => {
+                person_contacts::execute(&mut connection, *request);
                 continue;
             }
             DurableWriterRequest::PersonDoc(request) => {

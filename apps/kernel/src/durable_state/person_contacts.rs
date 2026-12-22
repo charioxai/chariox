@@ -1,0 +1,352 @@
+//! This machine's full copy of the person's contacts, and what it last agreed on with the machine's own address
+//! book. Every change is one transaction on the sole writer: the contacts and the agreement with the address book
+//! are stored together or not at all, so a stop in the middle leaves neither half. A record is written and read as
+//! text in one place each (`write_record`, `read_record`).
+//!
+//! Contact data is the person's: an error here names a contact by its id and never quotes a record.
+use std::sync::mpsc;
+
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+
+use super::{DurableKernelStateStore, DurableWriterRequest};
+use crate::error::DaemonError;
+use crate::person_contacts::{ContactRecord, Details};
+use crate::person_doc::{next, observe, Stamp};
+
+pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS person_contacts (
+            id TEXT PRIMARY KEY,
+            sequence INTEGER NOT NULL UNIQUE,
+            record_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS person_contacts_clock (
+            only_row INTEGER PRIMARY KEY CHECK (only_row = 1),
+            replica TEXT NOT NULL,
+            ms INTEGER NOT NULL,
+            n INTEGER NOT NULL,
+            sequence INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS person_contacts_book_cards (
+            uid TEXT PRIMARY KEY,
+            contact_id TEXT NOT NULL UNIQUE,
+            card TEXT NOT NULL
+        );",
+    )?;
+    // Random, so it names no machine; kept, so this copy's stamps never collide with its own earlier ones.
+    connection.execute(
+        "INSERT OR IGNORE INTO person_contacts_clock (only_row, replica, ms, n, sequence) VALUES (1, ?1, 0, 0, 0)",
+        params![format!("{:016x}", rand::random::<u64>())],
+    )?;
+    Ok(())
+}
+
+/// One change to this copy. Several given together are stored together.
+pub(crate) enum ContactChange {
+    Create {
+        id: String,
+        details: Details,
+    },
+    /// What a writer changed of a contact: as it saw the contact, and as it wants it.
+    Write {
+        id: String,
+        was: Details,
+        now: Details,
+    },
+    Delete {
+        id: String,
+    },
+    /// Another machine's copy of a contact.
+    Merge(ContactRecord),
+    /// The address book holds the contact as this card.
+    AgreeOnCard(BookCard),
+    /// The address book no longer holds a card under this uid.
+    ForgetCard {
+        uid: String,
+    },
+}
+
+/// A contact's card in the machine's own address book, as it was when both last held the same.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct BookCard {
+    /// The address book's id of the card.
+    pub(crate) uid: String,
+    pub(crate) contact_id: String,
+    pub(crate) card: String,
+}
+
+/// Every contact of this copy, deleted ones too.
+pub(crate) struct StoredContacts {
+    pub(crate) records: Vec<ContactRecord>,
+    pub(crate) sequence: u64,
+}
+
+pub(super) enum PersonContactsRequest {
+    Apply {
+        changes: Vec<ContactChange>,
+        now_ms: u64,
+        response: mpsc::Sender<Result<Vec<ContactRecord>, String>>,
+    },
+}
+
+impl std::fmt::Debug for PersonContactsRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PersonContactsRequest(..)")
+    }
+}
+
+impl DurableKernelStateStore {
+    /// Stores all of `changes` or none, in their order, and answers with the contacts that changed.
+    pub(crate) fn change_person_contacts(
+        &self,
+        changes: Vec<ContactChange>,
+        now_ms: u64,
+    ) -> Result<Vec<ContactRecord>, DaemonError> {
+        let (response, receiver) = mpsc::channel();
+        self.writer
+            .enqueue(DurableWriterRequest::PersonContacts(Box::new(
+                PersonContactsRequest::Apply {
+                    changes,
+                    now_ms,
+                    response,
+                },
+            )))?;
+        super::await_writer_response(receiver)
+            .map_err(|error| state_error(error.to_string()))?
+            .map_err(state_error)
+    }
+
+    pub(crate) fn person_contacts(&self) -> Result<StoredContacts, DaemonError> {
+        let connection = self.lock_connection("person_contacts.read")?;
+        let read = || -> Result<StoredContacts, StoreError> {
+            // One transaction, so the sequence belongs to these records.
+            let transaction = connection.unchecked_transaction()?;
+            let sequence: i64 =
+                transaction.query_row("SELECT sequence FROM person_contacts_clock", [], |row| {
+                    row.get(0)
+                })?;
+            let mut statement =
+                transaction.prepare("SELECT id, record_json FROM person_contacts ORDER BY id")?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut records = Vec::new();
+            for row in rows {
+                let (id, text) = row?;
+                records.push(read_record(&id, &text)?);
+            }
+            Ok(StoredContacts {
+                records,
+                sequence: u64::try_from(sequence).unwrap_or_default(),
+            })
+        };
+        read().map_err(|error| state_error(error.0))
+    }
+
+    pub(crate) fn person_contacts_book_cards(&self) -> Result<Vec<BookCard>, DaemonError> {
+        let connection = self.lock_connection("person_contacts.read_book_cards")?;
+        let read = || -> rusqlite::Result<Vec<BookCard>> {
+            connection
+                .prepare(
+                    "SELECT uid, contact_id, card FROM person_contacts_book_cards ORDER BY uid",
+                )?
+                .query_map([], |row| {
+                    Ok(BookCard {
+                        uid: row.get(0)?,
+                        contact_id: row.get(1)?,
+                        card: row.get(2)?,
+                    })
+                })?
+                .collect()
+        };
+        read().map_err(|error| state_error(error.to_string()))
+    }
+}
+
+pub(super) fn execute(connection: &mut Connection, request: PersonContactsRequest) {
+    match request {
+        PersonContactsRequest::Apply {
+            changes,
+            now_ms,
+            response,
+        } => {
+            let result = (|| {
+                let transaction =
+                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let mut writing = Writing::begin(&transaction, now_ms)?;
+                let mut changed = Vec::new();
+                for change in changes {
+                    changed.extend(writing.apply(change)?);
+                }
+                writing.keep_clock()?;
+                transaction.commit()?;
+                Ok(changed)
+            })()
+            .map_err(|error: StoreError| error.0);
+            let _ = response.send(result);
+        }
+    }
+}
+
+struct Writing<'a> {
+    transaction: &'a Transaction<'a>,
+    clock: Stamp,
+    now_ms: u64,
+    /// Moves with every contact stored: what a reader compares to know whether anything is new.
+    sequence: i64,
+}
+
+impl<'a> Writing<'a> {
+    fn begin(transaction: &'a Transaction<'a>, now_ms: u64) -> Result<Self, StoreError> {
+        let (r, ms, n, sequence): (String, i64, i64, i64) = transaction.query_row(
+            "SELECT replica, ms, n, sequence FROM person_contacts_clock",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        Ok(Self {
+            transaction,
+            clock: Stamp {
+                ms: u64::try_from(ms).unwrap_or_default(),
+                n: u64::try_from(n).unwrap_or_default(),
+                r,
+            },
+            now_ms,
+            sequence,
+        })
+    }
+
+    fn apply(&mut self, change: ContactChange) -> Result<Option<ContactRecord>, StoreError> {
+        match change {
+            ContactChange::Create { id, details } => {
+                if self.held(&id)?.is_some() {
+                    return Err(StoreError(format!("contact {id} is already there")));
+                }
+                let record = ContactRecord::new(id, &details, &self.stamp());
+                self.store(record).map(Some)
+            }
+            ContactChange::Write { id, was, now } => {
+                let mut record = self.known(&id)?;
+                let stamp = self.stamp();
+                if !record.write(&was, &now, &stamp) {
+                    return Ok(None);
+                }
+                self.store(record).map(Some)
+            }
+            ContactChange::Delete { id } => {
+                let mut record = self.known(&id)?;
+                if !record.delete() {
+                    return Ok(None);
+                }
+                self.store(record).map(Some)
+            }
+            ContactChange::Merge(theirs) => {
+                if let Some(latest) = theirs.latest() {
+                    self.clock = observe(&self.clock, latest, self.now_ms);
+                }
+                let record = match self.held(theirs.id())? {
+                    Some(mut held) => {
+                        if !held.merge(&theirs) {
+                            return Ok(None);
+                        }
+                        held
+                    }
+                    None => theirs,
+                };
+                self.store(record).map(Some)
+            }
+            ContactChange::AgreeOnCard(BookCard {
+                uid,
+                contact_id,
+                card,
+            }) => {
+                self.transaction.execute(
+                    "INSERT OR REPLACE INTO person_contacts_book_cards (uid, contact_id, card) VALUES (?1, ?2, ?3)",
+                    params![uid, contact_id, card],
+                )?;
+                Ok(None)
+            }
+            ContactChange::ForgetCard { uid } => {
+                self.transaction.execute(
+                    "DELETE FROM person_contacts_book_cards WHERE uid = ?1",
+                    params![uid],
+                )?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn stamp(&mut self) -> Stamp {
+        self.clock = next(&self.clock, self.now_ms);
+        self.clock.clone()
+    }
+
+    fn held(&self, id: &str) -> Result<Option<ContactRecord>, StoreError> {
+        self.transaction
+            .query_row(
+                "SELECT record_json FROM person_contacts WHERE id = ?1",
+                params![id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|text| read_record(id, &text))
+            .transpose()
+    }
+
+    fn known(&self, id: &str) -> Result<ContactRecord, StoreError> {
+        self.held(id)?
+            .ok_or_else(|| StoreError(format!("there is no contact {id}")))
+    }
+
+    fn store(&mut self, record: ContactRecord) -> Result<ContactRecord, StoreError> {
+        self.sequence += 1;
+        self.transaction.execute(
+            "INSERT INTO person_contacts (id, sequence, record_json) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET sequence = excluded.sequence, record_json = excluded.record_json",
+            params![record.id(), self.sequence, write_record(&record)?],
+        )?;
+        Ok(record)
+    }
+
+    fn keep_clock(&self) -> Result<(), StoreError> {
+        let count = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+        self.transaction.execute(
+            "UPDATE person_contacts_clock SET ms = ?1, n = ?2, sequence = ?3",
+            params![count(self.clock.ms), count(self.clock.n), self.sequence],
+        )?;
+        Ok(())
+    }
+}
+
+fn write_record(record: &ContactRecord) -> Result<String, StoreError> {
+    serde_json::to_string(record)
+        .map_err(|_| StoreError(format!("contact {} cannot be written", record.id())))
+}
+
+fn read_record(id: &str, text: &str) -> Result<ContactRecord, StoreError> {
+    // The reader's own message could quote the record.
+    serde_json::from_str(text).map_err(|error| {
+        StoreError(format!(
+            "the stored contact {id} is damaged at column {}",
+            error.column()
+        ))
+    })
+}
+
+struct StoreError(String);
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self(error.to_string())
+    }
+}
+
+fn state_error(message: String) -> DaemonError {
+    DaemonError::LocalTransport {
+        operation: "person_contacts.durable_state",
+        message: format!("the contact store failed: {message}"),
+    }
+}
+
+#[cfg(test)]
+#[path = "person_contacts_tests.rs"]
+mod tests;

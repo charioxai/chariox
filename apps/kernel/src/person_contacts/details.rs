@@ -1,5 +1,6 @@
 use crate::device::same_phone_number;
 use crate::local::{ContactEmail, ContactPhone};
+use serde::{Deserialize, Serialize};
 
 /// A contact as a person or an address book states it, without its history.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -26,7 +27,8 @@ impl std::fmt::Debug for Details {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Item {
     Phone(ContactPhone),
     Email(ContactEmail),
@@ -38,7 +40,8 @@ pub(crate) enum Item {
 }
 
 /// What an App's service knows the contact by.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ContactHandle {
     pub(crate) namespace: String,
     pub(crate) value: String,

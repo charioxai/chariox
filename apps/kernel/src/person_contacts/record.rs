@@ -1,5 +1,6 @@
 use super::details::{Details, Item};
 use crate::person_doc::Stamp;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The newest write of each copy, by the copy's replica id: which writes a record, or a delete, has seen.
@@ -11,7 +12,8 @@ type Seen = BTreeMap<String, Stamp>;
 /// - numbers, addresses and the like are joined, and one is taken out only by a writer that had seen it;
 /// - a delete takes the contact away only if it had seen every write to it. The contact's details stay in the
 ///   record, so a write it had not seen brings the whole contact back.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ContactRecord {
     id: String,
     name: Field<String>,
@@ -22,6 +24,7 @@ pub(crate) struct ContactRecord {
     is_me: Field<bool>,
     /// By the item's key and the write that put it there. Copies that wrote one item apart leave it here twice until
     /// a later write replaces both; the later one is shown.
+    #[serde(with = "item_list")]
     items: BTreeMap<(String, Stamp), PlacedItem>,
     written: Seen,
     deleted: Seen,
@@ -38,7 +41,7 @@ impl std::fmt::Debug for ContactRecord {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PlacedItem {
     item: Item,
     /// Where the item comes among the contact's items.
@@ -46,7 +49,7 @@ struct PlacedItem {
 }
 
 /// One value and the write that set it; `None` before the first.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Field<T> {
     value: T,
     stamp: Option<Stamp>,
@@ -240,6 +243,33 @@ impl ContactRecord {
         join_seen(&mut self.written, &other.written);
         join_seen(&mut self.deleted, &other.deleted);
         *self != before
+    }
+}
+
+/// The items as a list: an item says its own key, so the key is not written.
+mod item_list {
+    use super::{BTreeMap, PlacedItem, Stamp};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        items: &BTreeMap<(String, Stamp), PlacedItem>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        items
+            .iter()
+            .map(|((_, stamp), placed)| (stamp, placed))
+            .collect::<Vec<_>>()
+            .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<(String, Stamp), PlacedItem>, D::Error> {
+        let items = Vec::<(Stamp, PlacedItem)>::deserialize(deserializer)?;
+        Ok(items
+            .into_iter()
+            .map(|(stamp, placed)| ((placed.item.key(), stamp), placed))
+            .collect())
     }
 }
 
