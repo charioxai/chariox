@@ -8,7 +8,7 @@ warmHeadStyle("settings-device", settingsDeviceStyles)
 // rows to pick a section and open machine setup.
 import type { KernelAccessGrantsService } from "@chariox/terminal-domain"
 import { reportUiError } from "./ui-error.js"
-import { lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
+import { memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from "react"
 import { KioskWifiContext } from "./shell-link.js"
 import { LocalWifiButton } from "./local-wifi.js"
 import { ActionControl } from "./action-control.js"
@@ -26,6 +26,8 @@ import { areaStatusOf, useDeviceSettingsHost } from "./data/use-device-settings.
 import { sortedSettingsSections, type SettingsExtensions, type SettingsSlotContext } from "./extensions.js"
 
 import { Icon } from "./icon.js"
+import { ChunkLoadFailed } from "./chunk-load-failed.js"
+import { openedSurface } from "./lazy-surfaces.js"
 import { LoadingMark } from "./loading-mark.js"
 import { TileBadge } from "./dock.js"
 import type { AccountsServices } from "./settings-accounts.js"
@@ -129,10 +131,14 @@ const sectionLooks: Readonly<Record<WorkspaceSettingsSection | "archived", { rea
 const dictationIndex = settingsSections.indexOf("dictation")
 const sections = [...settingsSections.slice(0, dictationIndex + 1), "archived" as const, ...settingsSections.slice(dictationIndex + 1)].map(id => ({ id, ...sectionLooks[id] }))
 // Section pages load in one deferred chunk so opening Settings on phone (section list only) skips parsing and evaluating off-screen pages.
-const LazySettingsSectionPage = lazy(() => import("./settings-pages.js"))
+// Not lazy(): React then held a page that came a moment after Settings itself back for 300 ms.
+type SettingsPageProps = ComponentProps<typeof import("./settings-pages.js")["default"]>
+const { Surface: SettingsSectionPage } = openedSurface("settings-pages.load", () => import("./settings-pages.js"), (module, props: SettingsPageProps) => <module.default {...props} />, () => <ChunkLoadFailed message="Settings did not load." />, () => <LoadingMark />)
 
 type CustomizeModule = typeof import("./appearance/customize.js")
-const LazyWifiSettings = lazy(() => import("./wifi-settings.js").then(module => ({ default: module.WifiSettingsPage })))
+type WifiSettingsProps = ComponentProps<typeof import("./wifi-settings.js")["WifiSettingsPage"]>
+const { Surface: WifiSettings } = openedSurface("wifi-settings.load", () => import("./wifi-settings.js"), (module, props: WifiSettingsProps) => <module.WifiSettingsPage {...props} />, () => <ChunkLoadFailed message="Wi-Fi settings did not load." />,
+  () => <div className="settings-window" data-wifi-settings role="status"><LoadingMark /></div>)
 type DeviceSettingsModule = typeof import("./device-settings/device-settings-page.js")
 
 const PhoneBackTrap = memo(function PhoneBackTrap({ onBack }: { readonly onBack: () => void }) {
@@ -400,10 +406,8 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
             <PhoneLocalButton data-phone-local="settings-back" type="button" className="nav-row" ref={back} data-phone-page-back onClick={() => { entered.current = false; returned.current = "sections"; setDetail(false) }}><Icon name="chevron" />Settings</PhoneLocalButton>
           </>)}
         {showWorkspace ? <section className="workspace-surface settings-view"><Suspense fallback={<LoadingMark />}>{editor ? <editor.CustomizePage look={services.look} node={node} onNode={selectNode} Chooser={OptionChooser} phone={phone} PhoneBack={phoneBack} /> : activeExtensionSection ? activeExtensionSection.render(settingsSlotContext) : mode && phoneKernel ? <PhoneModePage key={mode.id} mode={mode} enabled={mode.enabled} navigator={programs.navigator} kernel={phoneKernel} /> : isDeviceSettingsSection(effectiveSection) && selectedKernel ? (deviceModule ? <deviceModule.DeviceSettingsPage section={effectiveSection} navigator={programs.navigator} host={deviceHost} renderWifi={services.renderWifi ?? (context => (
-          <Suspense fallback={<div className="settings-window" data-wifi-settings role="status"><LoadingMark /></div>}>
-            <LazyWifiSettings key={context.kernelId} {...context} active={programs.current && (!phone || detail)} openVault={() => services.accounts.openVault(selectedKernel)} />
-          </Suspense>
-        ))} /> : <LoadingMark />) : <LazySettingsSectionPage section={effectiveSection} services={services} programs={programs} kernels={kernels} selectedKernel={selectedKernel} selectedTargets={selectedTargets} shown={shown} phone={phone} PhoneBack={phoneBack} onCustomize={openCustomize} onOpenMachines={() => chooseSection("machines")} updateRequest={updateRequest} dictationRequest={dictationRequest} voice={voice} voiceKernel={voiceKernel} archived={archived} />}</Suspense></section> : null}
+          <WifiSettings key={context.kernelId} {...context} active={programs.current && (!phone || detail)} openVault={() => services.accounts.openVault(selectedKernel)} />
+        ))} /> : <LoadingMark />) : <SettingsSectionPage section={effectiveSection} services={services} programs={programs} kernels={kernels} selectedKernel={selectedKernel} selectedTargets={selectedTargets} shown={shown} phone={phone} PhoneBack={phoneBack} onCustomize={openCustomize} onOpenMachines={() => chooseSection("machines")} updateRequest={updateRequest} dictationRequest={dictationRequest} voice={voice} voiceKernel={voiceKernel} archived={archived} />}</Suspense></section> : null}
       </div>
     </section>
   )

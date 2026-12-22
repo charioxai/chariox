@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { Fragment, lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, memo, useMemo, useSyncExternalStore, type ComponentType, type FormEvent } from "react"
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, memo, useMemo, useSyncExternalStore, type ComponentProps, type ComponentType, type FormEvent } from "react"
 import { clientTokenPlaceholder, parseTerminalPairingLink } from "@chariox/control-plane-none"
 import { agentsOfRoom, listedKernels, navigatorOutline, roomsOf, type AgentsState, type KernelId, type KernelsState, type Navigator, type OutlineKernel, type RoomsState } from "@chariox/terminal-domain"
 import type { KernelVoice } from "@chariox/terminal-domain/voice"
@@ -8,10 +8,13 @@ import type { SettingsSection } from "@chariox/terminal-os-model"
 import { ActionControl } from "./action-control.js"
 import { AppearancePage } from "./appearance/appearance-page.js"
 import type { useArchivedRooms } from "./data/use-archived-rooms.js"
+import { ChunkLoadFailed } from "./chunk-load-failed.js"
 import { DictationSettings } from "./dictation-settings.js"
 import { sortedSettingsSubsections, type SettingsSlotContext } from "./extensions.js"
 import { Icon } from "./icon.js"
 import { KernelRows } from "./kernel-choices.js"
+import { openedSurface } from "./lazy-surfaces.js"
+import { LoadingMark } from "./loading-mark.js"
 import { KernelRestartButton } from "./kernel-restart-button.js"
 import type { KernelSetup, SetupKernel } from "./kernel-setup.js"
 import { ToolLoadingSettings } from "./tool-loading-settings.js"
@@ -30,11 +33,12 @@ import { SETTINGS_COMMAND_EVENT, type SettingsCommandEnvelope } from "./ui-actio
 import { reportUiError } from "./ui-error.js"
 import { useStore } from "./use-store.js"
 
-const LazyLockSettingsPage = lazy(() => import("./lock-settings.js"))
-const LazyNotificationsSettingsPage = lazy(() => import("./settings-notifications.js"))
-const LazyCallAgentSettings = lazy(() =>
-  import("./programs/phone/call-agent-settings.js").then(module => ({ default: module.CallAgentSettings })),
-)
+type LockProps = ComponentProps<typeof import("./lock-settings.js")["default"]>
+type NotificationsProps = ComponentProps<typeof import("./settings-notifications.js")["default"]>
+type CallAgentProps = ComponentProps<typeof import("./programs/phone/call-agent-settings.js")["CallAgentSettings"]>
+const { Surface: LockSettingsPage } = openedSurface("lock-settings.load", () => import("./lock-settings.js"), (module, props: LockProps) => <module.default {...props} />, () => <ChunkLoadFailed message="Lock screen settings did not load." />, () => <LoadingMark />)
+const { Surface: NotificationsSettingsPage } = openedSurface("settings-notifications.load", () => import("./settings-notifications.js"), (module, props: NotificationsProps) => <module.default {...props} />, () => <ChunkLoadFailed message="Notification settings did not load." />, () => <LoadingMark />)
+const { Surface: CallAgentSettings } = openedSurface("call-agent-settings.load", () => import("./programs/phone/call-agent-settings.js"), (module, props: CallAgentProps) => <module.CallAgentSettings {...props} />, () => <ChunkLoadFailed message="Call settings did not load." />)
 
 const noopSubscribe = () => () => {}
 const emptyKernels: KernelsState = { order: [], byId: {} }
@@ -94,7 +98,7 @@ const DictationSection = memo(function DictationSection({ services, programs, ke
   }, [hasRoomStores, callKernelId, rooms, agents, callKernel])
   return <>
     <DictationSettings key={dictationRequest?.sequence ?? "dictation"} dictation={services.dictation} voice={voice} voiceNavigator={services.voiceNavigator} storage={services.storage} principal={services.principal} vaults={services.accounts.registry} kernels={services.kernels} focus={dictationRequest !== null} />
-    {services.callNavigator ? <Suspense fallback={null}><LazyCallAgentSettings navigator={services.callNavigator} kernelId={callKernelId} machineName={callKernel?.name ?? null} openVault={callKernel ? () => services.accounts.openVault(callKernel) : undefined} agents={callAgents} /></Suspense> : null}
+    {services.callNavigator ? <CallAgentSettings navigator={services.callNavigator} kernelId={callKernelId} machineName={callKernel?.name ?? null} openVault={callKernel ? () => services.accounts.openVault(callKernel) : undefined} agents={callAgents} /> : null}
   </>
 })
 
@@ -134,11 +138,11 @@ const SettingsSectionPage = memo(function SettingsSectionPage({
   readonly archived: ReturnType<typeof useArchivedRooms>
 }) {
   if (section === "appearance") return <AppearancePage services={services} onCustomize={onCustomize} phone={phone} PhoneBack={PhoneBack} />
-  if (section === "notification-settings") return <Suspense fallback={null}><LazyNotificationsSettingsPage navigator={programs.navigator} kernels={kernels} storage={services.storage} principal={services.principal} /></Suspense>
+  if (section === "notification-settings") return <NotificationsSettingsPage navigator={programs.navigator} kernels={kernels} storage={services.storage} principal={services.principal} />
   if (section === "machines") return <Machines services={services} navigator={programs.navigator} phone={phone} updateKernelId={updateRequest?.kernelId ?? null} />
   if (section === "updates") return <SoftwareUpdate updates={services.updates} renderOutdatedUpgrade={services.renderOutdatedUpgrade} onOpenMachines={onOpenMachines} />
   if (section === "lock" && services.accounts.navigator) {
-    return <Suspense fallback={null}><LazyLockSettingsPage key={shown} navigator={services.accounts.navigator} kernels={selectedTargets} storage={services.storage} principal={services.principal} /></Suspense>
+    return <LockSettingsPage key={shown} navigator={services.accounts.navigator} kernels={selectedTargets} storage={services.storage} principal={services.principal} />
   }
   if (section === "apps") return <AppsSettings kernels={services.kernels} host={services.roomBrowser} navigator={programs.navigator} openApp={programs.openApp} onUninstallApp={services.onUninstallApp} />
   if (section === "accounts") return <Accounts services={services.accounts} kernels={kernels} kernel={selectedKernel} />
