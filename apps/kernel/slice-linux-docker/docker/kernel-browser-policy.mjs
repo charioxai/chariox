@@ -1,7 +1,7 @@
 // MP-11: the kernel's own Chromium is locked down by kernel-owned managed
 // policies. They are visible only inside its private mount namespace, never in
 // a system-wide policy directory (a person's own Chrome must not inherit them).
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { TAB_AUDIO_OFFSCREEN_PATH, TAB_GROUPS_EXTENSION_ID } from "./kernel-browser-tab-groups.mjs";
 
@@ -70,9 +70,19 @@ export async function writePolicyLayer(root, environment = process.env) {
   // overlayfs options are comma/colon separated: such a path cannot be a layer.
   if (!path.isAbsolute(layer) || /[,:\\\s]/.test(layer)) throw new Error("MP-11: browser policy layer path is not mountable");
   await rm(layer, { recursive: true, force: true });
+  await mkdir(layer, { recursive: true, mode: 0o755 });
+  await chmod(layer, 0o755);
+  const policyJson = JSON.stringify({ ...managedPolicy, ...homePolicy(environment) });
   for (const directory of policyDirectories) {
-    await mkdir(path.join(layer, directory), { recursive: true, mode: 0o755 });
-    await writeFile(path.join(layer, directory, "chariox.json"), JSON.stringify({ ...managedPolicy, ...homePolicy(environment) }), { mode: 0o644 });
+    let current = layer;
+    for (const segment of directory.split("/")) {
+      current = path.join(current, segment);
+      await mkdir(current, { recursive: true, mode: 0o755 });
+      await chmod(current, 0o755);
+    }
+    const policyFile = path.join(current, "chariox.json");
+    await writeFile(policyFile, policyJson, { mode: 0o644 });
+    await chmod(policyFile, 0o644);
   }
   return layer;
 }

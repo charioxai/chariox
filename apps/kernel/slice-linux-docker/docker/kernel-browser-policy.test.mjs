@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { blockedUrl, extensionManagementUrl, managedPolicy, writePolicyLayer } from "./kernel-browser-policy.mjs";
@@ -18,6 +18,26 @@ test("MP-11 the policy layer carries every compiled Chromium policy root", async
     }
   } finally { await rm(root, { recursive: true, force: true }); }
   await assert.rejects(writePolicyLayer("/tmp/a,b"), /not mountable/);
+});
+
+test("Row 1558: writePolicyLayer sets 0755 directories and 0644 policy files even under umask 0077", async () => {
+  const previousUmask = process.umask(0o077);
+  const root = await mkdtemp(path.join(os.tmpdir(), "chariox-policy-umask-"));
+  try {
+    const layer = await writePolicyLayer(root);
+    assert.equal((await stat(layer)).mode & 0o777, 0o755, "overlay /etc root must be world-traversable");
+    for (const dir of ["chromium/policies/managed", "opt/chrome/policies/managed", "opt/chrome_for_testing/policies/managed"]) {
+      let current = layer;
+      for (const segment of dir.split("/")) {
+        current = path.join(current, segment);
+        assert.equal((await stat(current)).mode & 0o777, 0o755, `${current} must be 0755`);
+      }
+      assert.equal((await stat(path.join(current, "chariox.json"))).mode & 0o777, 0o644, `${current}/chariox.json must be 0644`);
+    }
+  } finally {
+    process.umask(previousUmask);
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("MP-11 the policy keeps the kernel's own CDP and the native browser UI usable", () => {
