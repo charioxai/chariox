@@ -49,53 +49,6 @@ pub(super) fn record_and_route_workflow_failure(
     route_workflow_failure_mailboxes(app, session_id, workflow_run_id, failure, &policy);
 }
 
-#[cfg(test)]
-mod row_921_tests {
-    use super::*;
-    use crate::provider::{
-        AgentEndpointMode, LaunchProviderRequest, ProviderLaunchResult, RuntimeProviderRun,
-    };
-
-    #[test]
-    fn row_921_workflow_node_ran_on_reads_projected_remote_worker_run() {
-        let worktree = crate::test_support::TestWorktree::new("row-921-ran-on");
-        let config = crate::config::DaemonConfig::for_tests()
-            .with_session_history_root(worktree.path().join("history"));
-        let app = DaemonApp::bootstrap(config).unwrap();
-        let launch = LaunchProviderRequest::new(
-            "session-r921",
-            "codex",
-            "codex",
-            "acct-remote-1",
-            "gpt-6-luna",
-        )
-        .with_agent_id("agent-remote-1");
-        let run = RuntimeProviderRun::new(
-            "remote-run-921",
-            &launch,
-            ProviderLaunchResult {
-                endpoint_mode: AgentEndpointMode::External,
-                process_label: "remote-worker".into(),
-                pty_target: None,
-                pty_program: None,
-                pty_args: vec![],
-                pty_env: Default::default(),
-                pty_env_remove: vec![],
-                working_directory: None,
-                structured_endpoint: Some("remote://worker".into()),
-            },
-        );
-        // Run lives ONLY in provider_run_projection (leased worker run), NOT local app.providers().
-        app.provider_run_projection_store().update(run);
-        let ran_on = workflow_node_ran_on(&app, Some("remote-run-921"))
-            .expect("projected remote worker run must populate ran_on");
-        assert_eq!(ran_on.provider, "codex");
-        assert_eq!(ran_on.model, "gpt-6-luna");
-        assert_eq!(ran_on.account_profile, "acct-remote-1");
-        assert_eq!(ran_on.provider_run_id, "remote-run-921");
-    }
-}
-
 fn workflow_failure_policy() -> WorkflowFailurePolicy {
     WorkflowFailurePolicy::default()
 }
@@ -151,5 +104,52 @@ fn route_workflow_failure_mailboxes(
             edge.to_node_id(),
             failure,
         );
+    }
+}
+
+#[cfg(test)]
+mod row_921_tests {
+    use super::*;
+    use crate::provider::{
+        AgentEndpointMode, LaunchProviderRequest, ProviderLaunchResult, RuntimeProviderRun,
+    };
+
+    #[test]
+    fn row_921_workflow_node_ran_on_reads_projected_remote_worker_run() {
+        let worktree = crate::test_support::TestWorktree::new("row-921-ran-on");
+        let config = crate::config::DaemonConfig::for_tests()
+            .with_session_history_root(worktree.path().join("history"));
+        let app = DaemonApp::bootstrap(config).unwrap();
+        let launch = LaunchProviderRequest::new(
+            "session-r921",
+            "codex",
+            "codex",
+            "acct-remote-1",
+            "gpt-6-luna",
+        )
+        .with_agent_id("agent-remote-1");
+        let run = RuntimeProviderRun::new(
+            "remote-run-921",
+            &launch,
+            ProviderLaunchResult {
+                endpoint_mode: AgentEndpointMode::External,
+                process_label: "remote-worker".into(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: vec![],
+                pty_env: Default::default(),
+                pty_env_remove: vec![],
+                working_directory: None,
+                structured_endpoint: Some("remote://worker".into()),
+            },
+        );
+        // Run lives ONLY in provider_run_projection (leased worker run), NOT local app.providers().
+        app.provider_run_projection_store().update(run);
+        let ran_on = workflow_node_ran_on(&app, Some("remote-run-921"))
+            .expect("projected remote worker run must populate ran_on");
+        assert_eq!(ran_on.provider, "codex");
+        assert_eq!(ran_on.model, "gpt-6-luna");
+        assert_eq!(ran_on.account_profile, "acct-remote-1");
+        assert_eq!(ran_on.provider_run_id, "remote-run-921");
     }
 }

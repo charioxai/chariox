@@ -473,6 +473,7 @@ fn drain_active_playback(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_aplay_writer(
     config: AlsaCallConfig,
     rx: std::sync::mpsc::Receiver<WriterCommand>,

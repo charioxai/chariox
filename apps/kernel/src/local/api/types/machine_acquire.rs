@@ -119,6 +119,7 @@ pub struct NoAskLimitsReading {
 /// The answer to a [`MachineAcquisitionRequest`], and the payload of the `chariox.machines.*` tools.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
+#[allow(clippy::large_enum_variant)]
 pub enum MachineAcquisitionResult {
     Options {
         options: Vec<MachineOption>,

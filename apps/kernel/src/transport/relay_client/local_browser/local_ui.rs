@@ -360,6 +360,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 }
 
 /// The ticket and launch endpoints answer only the local OS user holding the endpoint file's secret.
+#[allow(clippy::result_large_err)]
 fn check_owner_request(
     state: &LocalUiState,
     req: &Request<Incoming>,

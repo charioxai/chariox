@@ -30,6 +30,7 @@ pub(crate) enum AppPublisherError {
 
 /// Kernel-only, never deserialized from App code or treated as human approval.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum AppPublisherMutation {
     BindDevIdentity {
         public_key: [u8; 32],

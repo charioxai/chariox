@@ -99,7 +99,7 @@ impl KernelRuntimeState {
                         });
                     }
                 };
-                let previous_catalog = self.runtime_catalog_signature_for_agent(&agent);
+                let previous_catalog = self.runtime_catalog_signature_for_agent(agent);
                 let granted_agent = self
                     .grant_agent_app_for_tool(
                         agent.id(),

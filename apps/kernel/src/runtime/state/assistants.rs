@@ -771,6 +771,7 @@ struct AssistantPrewarmProfile {
     working_directory: String,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum StartAssistantPrewarmOutcome {
     Started(crate::app::StartedProviderLaunch, u64),
     StaleProfile,

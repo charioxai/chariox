@@ -274,13 +274,12 @@ impl KernelRuntimeState {
         )?;
         Ok(events
             .into_iter()
-            .filter(|event| {
+            .rfind(|event| {
                 event.payload["owner"] == owner
                     && event.payload["at_ms"]
                         .as_u64()
                         .is_none_or(|at_ms| now_ms.saturating_sub(at_ms) < FINISHED_RETENTION_MS)
             })
-            .last()
             .and_then(|event| event.payload["status"].as_str().map(str::to_owned)))
     }
 }

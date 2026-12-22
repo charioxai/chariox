@@ -2169,9 +2169,7 @@ async fn row_1459_notifications_docs_use_json_object_syntax() {
         .filter_map(|v| v.as_str())
         .collect();
     assert!(
-        examples
-            .iter()
-            .any(|example| *example == r#"notifications mark_read '{"card_ids":["c1"]}'"#),
+        examples.contains(&r#"notifications mark_read '{"card_ids":["c1"]}'"#),
         "notifications docs must show JSON object syntax for mark_read: {examples:?}"
     );
     assert!(

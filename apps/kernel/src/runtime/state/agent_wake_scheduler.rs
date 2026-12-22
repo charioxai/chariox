@@ -57,6 +57,7 @@ pub(crate) struct AgentWakeMonitor {
     pub(super) started_at_ms: u64,
     scheduler_tick_ms: AtomicU64,
     sweep_ms: AtomicU64,
+    #[cfg(test)]
     last_deadline_clock_beat_ms: AtomicU64,
     scheduler_stall_alerted: AtomicBool,
     sweep_stall_alerted: AtomicBool,
@@ -105,6 +106,7 @@ impl AgentWakeMonitor {
             started_at_ms: crate::session::unix_epoch_ms(),
             scheduler_tick_ms: AtomicU64::new(0),
             sweep_ms: AtomicU64::new(0),
+            #[cfg(test)]
             last_deadline_clock_beat_ms: AtomicU64::new(0),
             scheduler_stall_alerted: AtomicBool::new(false),
             sweep_stall_alerted: AtomicBool::new(false),

@@ -1218,6 +1218,7 @@ impl PromptStateOwner {
 
     /// Run `before_update` and update the queued prompt text under one `prompt_state_owner` lock,
     /// so the prompt cannot start between durable admission (e.g. `/goal`) and stripping the text.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn update_queued_prompt_with(
         &self,
         session: &RuntimeSession,

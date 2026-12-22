@@ -298,7 +298,7 @@ impl KernelRuntimeState {
             flow_rx.borrow().state,
             OAuthFlowState::Completed | OAuthFlowState::Failed
         ) {
-            (flow_rx.borrow().state.clone(), false)
+            (flow_rx.borrow().state, false)
         } else {
             let browser_fronted = self.bring_oauth_browser_to_front(&spec).await;
 

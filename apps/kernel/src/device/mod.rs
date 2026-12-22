@@ -419,10 +419,6 @@ impl DeviceServices {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(list);
     }
 
-    pub(crate) fn device_environment_settings_dir(&self) -> &std::path::Path {
-        &self.environment.settings_dir
-    }
-
     pub(crate) fn connectivity_revert_wait(&self) -> Duration {
         self.environment.waits.connectivity_revert
     }
@@ -566,6 +562,7 @@ impl DeviceServices {
 
     /// Restores saved connectivity switches in safe order (airplane off, then Wi-Fi on, then
     /// mobile data on), retrying transient D-Bus errors without mutating the durable revert file.
+    #[allow(clippy::result_large_err)]
     pub(crate) async fn revert_steps(
         &self,
         mut snapshot: connectivity_guard::PendingConnectivityRevert,
