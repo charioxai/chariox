@@ -27,3 +27,22 @@ test("bulk details materialize sibling placeholders in one commit", async () => 
   assert.equal(entries.length, 2)
   assert.ok(entries.every(entry => !entry.historyBlobId && entry.historyBlobLoaded))
 })
+
+test("bulk details skips committing stale completion or error when entries were replaced mid-load", async () => {
+  let resolveOk!: (value: Array<{ blob_id: string; entries: [] }>) => void
+  let entries = [{ id: 1, role: "tool", text: "placeholder", blobCollapsible: true, blobCollapsed: true, historyBlobAgentId: "a", historyBlobId: "blob-1" }] as TranscriptEntry[]
+  let commits = 0
+  toggleTranscriptDetails({
+    entries: () => entries,
+    collapsedTurns: () => [],
+    commit: (_current, next) => { entries = next; commits++ },
+    load: () => new Promise((resolve) => { resolveOk = resolve as never }),
+  })
+  assert.equal(commits, 1)
+  // Pane switched to another agent/Room while loading
+  entries = [{ id: 9, role: "assistant", text: "new room" }] as TranscriptEntry[]
+  resolveOk([{ blob_id: "blob-1", entries: [] }])
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(commits, 1)
+  assert.equal(entries[0]?.text, "new room")
+})
