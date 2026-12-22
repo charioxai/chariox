@@ -59,14 +59,24 @@ export function createLazyRenderer<TInput>(options: {
       }
     }
   }
+  const serializeInput = (input: TInput): string | null => {
+    try {
+      const serialized = JSON.stringify(input)
+      return typeof serialized === "string" ? serialized : null
+    } catch {
+      return null
+    }
+  }
+  const selectorFor = (key: string): string =>
+    `[${options.attribute}="${key.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"]`
   const retry = (key: string, input: TInput, attempt: number, failures: number) => {
     if (failures < 2) {
       pending.set(key, { input, attempt, failures: failures + 1 })
       schedule()
     } else {
-      remember(key, JSON.stringify(input), null)
+      remember(key, serializeInput(input), null)
       if (typeof document !== "undefined") {
-        for (const element of document.querySelectorAll<HTMLElement>(`[${options.attribute}="${key}"]`)) options.apply(element, null)
+        for (const element of document.querySelectorAll<HTMLElement>(selectorFor(key))) options.apply(element, null)
       }
     }
   }
@@ -82,7 +92,7 @@ export function createLazyRenderer<TInput>(options: {
     for (const [key, { input, attempt, failures }] of batch) {
       const elements = typeof document === "undefined"
         ? []
-        : [...document.querySelectorAll<HTMLElement>(`[${options.attribute}="${key}"]`)]
+        : [...document.querySelectorAll<HTMLElement>(selectorFor(key))]
       // Streaming content changes on every delta; skip inputs no longer on
       // screen (after one retry for markup rendered but not yet attached).
       if (typeof document !== "undefined" && elements.length === 0) {
@@ -95,14 +105,15 @@ export function createLazyRenderer<TInput>(options: {
       let html: string | null
       try { html = await render(input) }
       catch { retry(key, input, attempt, failures); continue }
-      remember(key, JSON.stringify(input), html)
+      remember(key, serializeInput(input), html)
       for (const element of elements) options.apply(element, html)
     }
   }
 
   return {
     key: (input) => {
-      const serialized = JSON.stringify(input)
+      const serialized = serializeInput(input)
+      if (serialized === null) return "oversized"
       if (options.maxInputChars !== undefined && serialized.length > options.maxInputChars) return "oversized"
       return cachedKeys.get(serialized) ?? contentKey(serialized)
     },
@@ -110,7 +121,8 @@ export function createLazyRenderer<TInput>(options: {
     request: (key, input) => {
       if (key === "oversized") return
       if (cache.has(key) || pending.has(key)) return
-      if (options.maxInputChars !== undefined && JSON.stringify(input).length > options.maxInputChars) {
+      const serialized = serializeInput(input)
+      if (serialized === null || (options.maxInputChars !== undefined && serialized.length > options.maxInputChars)) {
         remember(key, null, null)
         return
       }
@@ -120,6 +132,10 @@ export function createLazyRenderer<TInput>(options: {
     },
     flush,
     setRenderForTests: (render) => {
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
       override = render
       renderPromise = null
       cache.clear()
