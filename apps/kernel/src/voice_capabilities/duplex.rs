@@ -28,6 +28,9 @@ pub const OPENAI_REALTIME_SAMPLE_RATE_HZ: u32 = 24_000;
 /// finished turns endpoint ~400-600 ms faster toward the <= 1.5 s reply target while still keeping
 /// `semantic_vad` protection against mid-sentence pauses without a blind `silence_duration_ms`).
 pub const OPENAI_REALTIME_VAD_EAGERNESS: &str = "high";
+/// Reasoning effort for OpenAI Realtime GA (`minimal` = skip heavy internal chain-of-thought
+/// before streaming audio; the supervising Chariox Call Agent owns deep reasoning via tool calls).
+pub const OPENAI_REALTIME_REASONING_EFFORT: &str = "minimal";
 pub(crate) const MAX_TOOL_OUTPUT_CHARS: usize = 1_500;
 pub const MAX_GUIDANCE_CHARS: usize = 1_500;
 const WRITER_CHANNEL_CAPACITY: usize = 256;
@@ -296,6 +299,7 @@ impl OpenAiRealtimeCodec {
             "session": {
                 "type": "realtime",
                 "output_modalities": ["audio"],
+                "reasoning": { "effort": OPENAI_REALTIME_REASONING_EFFORT },
                 "instructions": instructions,
                 "audio": {
                     "input": {
