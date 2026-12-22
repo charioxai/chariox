@@ -162,11 +162,12 @@ export async function createDrill(flags, { captureLedgers = true, kernelEnvironm
     }
   }
   try {
-    const testIssuer = relayTestIssuer(), realm = `ao-${randomUUID()}`
+    // A kernel connects to the address its token names, so the token names this loopback relay.
+    const relayPort = await freePort()
+    const testIssuer = relayTestIssuer({ audience: `ws://127.0.0.1:${relayPort}/` }), realm = `ao-${randomUUID()}`
     const token = (subject, kind, actions, thumbprint, targets) => {
       return testIssuer.sign({ iss: realm, sub: subject, subject_kind: kind, realm_id: realm, allowed_actions: actions, allowed_targets: targets ?? null, ...(thumbprint ? { public_key_thumbprint: thumbprint } : {}), iat: Math.floor(Date.now()/1000)-1, exp: Math.floor(Date.now()/1000)+7200, jti: randomUUID(), user_id: "local" })
     }
-    const relayPort = await freePort()
     const startRelay = () => start(required("--relay-binary"), [], { CHARIOX_RELAY_HOST: "127.0.0.1", CHARIOX_RELAY_PORT: String(relayPort), CHARIOX_RELAY_SCOPED_ISSUER: realm, ...testIssuer.env }, "relay")
     let relayProcess = startRelay()
     // A drill may cut the relay and bring it back on the same port.
