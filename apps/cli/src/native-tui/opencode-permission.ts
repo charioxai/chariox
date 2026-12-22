@@ -13,6 +13,7 @@ export async function resolveActiveOpenCodePermissionInteraction(
 }
 
 export function openCodeNativePermissionChoice(body: Record<string, unknown>): string | null {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return null
   const raw = [
     body.reply,
     body.response,
@@ -20,8 +21,8 @@ export function openCodeNativePermissionChoice(body: Record<string, unknown>): s
     body.choice,
     body.action,
     body.status,
-  ].find((value) => typeof value === "string")
-  const value = typeof raw === "string" ? raw.toLowerCase() : ""
+  ].find((value): value is string => typeof value === "string" && value.trim().length > 0)
+  const value = raw ? raw.trim().toLowerCase() : ""
   if (["always", "session", "allow_session"].includes(value)) return "allow_session"
   if (["reject", "deny", "decline"].includes(value)) return "deny"
   if (["once", "allow_once", "allow", "approve", "approved"].includes(value)) return "allow_once"
