@@ -99,7 +99,7 @@ export function mountScreenshotCapture(deps: CaptureDeps): (()=>void) | undefine
       if(!doc||!doc.documentElement)continue
       if(!frames.has(doc)){
         doc.addEventListener("keydown",keydown,true)
-        for(const type of rehook)doc.addEventListener(type,onActivity,true)
+        for(const type of rehook)doc.addEventListener(type,onActivity,{capture:true,passive:true})
         const childDoc=doc
         const watcher=new MutationObserver(records=>{if(hasRelevantMutation(records,childDoc))hook(childDoc)})
         watcher.observe(doc.documentElement,{childList:true,subtree:true});frames.set(doc,{frame,watcher})
@@ -109,7 +109,7 @@ export function mountScreenshotCapture(deps: CaptureDeps): (()=>void) | undefine
   }
   const onActivity=()=>{if(frames.size===0&&document.getElementsByTagName("iframe").length===0)return;hook()}
   const observer=new MutationObserver(records=>{if(hasRelevantMutation(records,document))hook()});observer.observe(document.documentElement,{childList:true,subtree:true})
-  for(const type of rehook)document.addEventListener(type,onActivity,true)
+  for(const type of rehook)document.addEventListener(type,onActivity,{capture:true,passive:true})
   hook()
   armRequest=arm;for(const listener of armListeners)listener()
   window.addEventListener("keydown",keydown,true);window.addEventListener("blur",blur)

@@ -50,7 +50,7 @@ export function regionOverlay(deps: CaptureDeps, notice: CaptureNotice) {
       end={x:event.clientX,y:event.clientY}
       const rect=selection(start,end,{x:0,y:0,width:innerWidth,height:innerHeight})
       if(rect&&box){box.style.left=rect.x+"px";box.style.top=rect.y+"px";box.style.width=rect.width+"px";box.style.height=rect.height+"px"}
-    })
+    },{passive:true})
     overlay.addEventListener("pointerup",event=>{
       if(!event.isTrusted||!start)return
       event.preventDefault();event.stopPropagation();end={x:event.clientX,y:event.clientY}

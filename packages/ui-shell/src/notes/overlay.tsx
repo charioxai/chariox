@@ -144,7 +144,7 @@ export function mountNotesOverlay(deps: {
   // and runs no elementFromPoint() hit-tests.
   let frame = 0, until = 0, framesDirty = true, placeDirty = false
   const hasOverlayWork = () => controller.hasLiveState() || noteComposer.current !== null
-  const scheduleWatch = () => { if (active && !frame) frame = requestAnimationFrame(watch) }
+  const scheduleWatch = () => { if (active && !frame && !document.hidden) frame = requestAnimationFrame(watch) }
   const wake = () => { if (!hasOverlayWork()) return; until = performance.now() + 1000; scheduleWatch() }
   const wakeFrames = () => { framesDirty = true; scheduleWatch() }
   const onFrameLoad = (event: Event) => { if ((event.target as Element | null)?.localName === "iframe") wakeFrames() }

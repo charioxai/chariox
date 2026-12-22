@@ -15529,3 +15529,20 @@ test("1394 Wave 194: DataTable, MachineTable, WorkspaceSidebarPanel, ExtensionsS
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
 })
+
+test("1394 Wave 195: screenshot overlay/region-overlay, notes overlay, call-layer observer, and panel resize use passive listeners and zero-alloc/hidden guards", async () => {
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+  const root = path.join(process.cwd(), "packages/ui-shell/src")
+  const checks: readonly [string, RegExp][] = [
+    ["screenshot/overlay.ts", /document\.addEventListener\(type,onActivity,\{capture:true,passive:true\}\)/],
+    ["notes/overlay.tsx", /if \(active && !frame && !document\.hidden\) frame = requestAnimationFrame\(watch\)/],
+    ["terminal-os/programs/phone/call-layer.tsx", /if \(dialogs\.size === 0 && !changed\)/],
+    ["screenshot/region-overlay.ts", /overlay\.addEventListener\("pointermove",event=>\{[\s\S]*\},\{passive:true\}\)/],
+    ["terminal-os/use-panel-resize.ts", /doc\.addEventListener\("pointermove", move, \{ passive: true \}\); doc\.addEventListener\("pointerup", end, \{ passive: true \}\); doc\.addEventListener\("pointercancel", end, \{ passive: true \}\)/],
+  ]
+  for (const [rel, pattern] of checks) {
+    const src = fs.readFileSync(path.join(root, rel), "utf8")
+    assert.match(src, pattern, `${rel} Wave 195 guard must be present`)
+  }
+})
