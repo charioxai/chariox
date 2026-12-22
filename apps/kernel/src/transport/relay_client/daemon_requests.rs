@@ -256,7 +256,7 @@ pub(super) async fn handle_prepared_daemon_request(
                 let outcome = if router.is_device_screen_locked(&caller, same_computer) {
                     Err(relay_error(
                         "device_locked",
-                        "This device is locked. Enter your PIN to unlock.",
+                        router.runtime_state().device_services().locked_message(),
                         false,
                     ))
                 } else {

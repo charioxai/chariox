@@ -53,7 +53,7 @@ pub(crate) fn conversation_error(code: &str, message: impl Into<String>) -> Daem
 /// The open conversations of this kernel; at most one per person.
 pub struct VoiceConversations {
     sessions: Arc<DuplexSessionManager>,
-    lock_changes: tokio::sync::watch::Receiver<bool>,
+    lock: crate::device::lock::LockController,
     open: Mutex<HashMap<String, Arc<Conversation>>>,
     me: Weak<VoiceConversations>,
 }
@@ -177,13 +177,13 @@ pub struct NewConversation {
 }
 
 impl VoiceConversations {
-    pub fn new(
+    pub(crate) fn new(
         sessions: Arc<DuplexSessionManager>,
-        lock_changes: tokio::sync::watch::Receiver<bool>,
+        lock: crate::device::lock::LockController,
     ) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
             sessions,
-            lock_changes,
+            lock,
             open: Mutex::new(HashMap::new()),
             me: me.clone(),
         })
@@ -193,10 +193,10 @@ impl VoiceConversations {
         &self.sessions
     }
 
-    fn device_locked_error() -> DaemonError {
+    fn device_locked_error(&self) -> DaemonError {
         DaemonError::MachineRequest {
             code: "device_locked".into(),
-            message: "This device is locked. Enter your PIN to unlock.".into(),
+            message: self.lock.locked_message().into(),
         }
     }
 
@@ -229,7 +229,7 @@ impl VoiceConversations {
                 self.me.clone(),
                 conversation.owner_id.clone(),
                 conversation_id,
-                self.lock_changes.clone(),
+                self.lock.subscribe_lock_changes(),
             );
             *conversation
                 .lock_guard
@@ -303,12 +303,12 @@ impl VoiceConversations {
                 *stand_in = true;
             }
         }
-        if new.from_device_screen && *self.lock_changes.borrow() {
+        if new.from_device_screen && self.lock.is_locked() {
             let _ = self
                 .sessions
                 .stop_session(&new.owner_id, &started.summary.session_id)
                 .await;
-            return Err(Self::device_locked_error());
+            return Err(self.device_locked_error());
         }
         let conversation = Arc::new(Conversation {
             owner_id: new.owner_id,
@@ -339,8 +339,8 @@ impl VoiceConversations {
         transcriber: Arc<dyn crate::calls::CallTranscriber>,
         voice: Arc<crate::voice::VoiceService>,
     ) -> Result<VoiceConversationView, DaemonError> {
-        if new.from_device_screen && *self.lock_changes.borrow() {
-            return Err(Self::device_locked_error());
+        if new.from_device_screen && self.lock.is_locked() {
+            return Err(self.device_locked_error());
         }
         self.make_room_for_talk(&new.owner_id).await?;
         let conversation_id = format!("voice-{}", uuid::Uuid::new_v4().simple());
@@ -435,8 +435,8 @@ impl VoiceConversations {
             vault,
             vault_open,
         } = new;
-        if from_device_screen && *self.lock_changes.borrow() {
-            return Err(Self::device_locked_error());
+        if from_device_screen && self.lock.is_locked() {
+            return Err(self.device_locked_error());
         }
         let open: Vec<_> = self
             .open()

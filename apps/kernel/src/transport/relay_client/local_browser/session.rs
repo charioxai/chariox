@@ -372,7 +372,11 @@ async fn handle_client_frame(
                     request_id,
                     relay_error(
                         "device_locked",
-                        "This device is locked. Enter your PIN to unlock.",
+                        direct
+                            .router
+                            .runtime_state()
+                            .device_services()
+                            .locked_message(),
                         false,
                     ),
                 );

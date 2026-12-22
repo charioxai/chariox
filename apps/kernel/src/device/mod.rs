@@ -313,7 +313,7 @@ pub struct DeviceServices {
     contacts_undo: contacts::ImportUndoStore,
     connectivity_guard: connectivity_guard::ConnectivityGuard,
     connectivity_persist_lock: tokio::sync::Mutex<()>,
-    lock: lock::LockController,
+    pub(crate) lock: lock::LockController,
     camera: std::sync::Arc<camera::CameraController>,
     location: location::Controller,
     panels: Panels,
@@ -735,6 +735,10 @@ impl DeviceServices {
 
     pub(crate) fn is_locked(&self) -> bool {
         self.lock.is_locked()
+    }
+
+    pub(crate) fn locked_message(&self) -> &'static str {
+        self.lock.locked_message()
     }
 
     pub(crate) fn locked_since_ms(&self) -> Option<u64> {

@@ -140,6 +140,15 @@ impl LockController {
         guard.persisted.chariox_locked || guard.shell_locked
     }
 
+    /// Why a locked device refuses, with the way to open it: every refusal names this one.
+    pub(crate) fn locked_message(&self) -> &'static str {
+        if self.is_pin_configured() {
+            "This device is locked. Enter your PIN to unlock."
+        } else {
+            "This device is locked. Swipe up on its screen to unlock."
+        }
+    }
+
     pub(crate) fn locked_since_ms(&self) -> Option<u64> {
         self.lock_runtime().locked_since_ms
     }

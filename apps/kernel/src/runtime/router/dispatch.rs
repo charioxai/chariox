@@ -236,7 +236,7 @@ impl CommandRouter {
         }
         Err(DaemonError::MachineRequest {
             code: "device_locked".into(),
-            message: "This device is locked. Enter your PIN to unlock.".into(),
+            message: self.runtime_state.device_services().locked_message().into(),
         })
     }
 
