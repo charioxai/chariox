@@ -380,4 +380,20 @@ class PhysicalChordTests(unittest.TestCase):
             with self.assertRaises(SystemExit):m.key_repeat('s',2)
             hold.assert_called_once();self.assertEqual(signals.call_count,2)
 
+    def test_mp11_strict_types_unknown_button_and_trailing_plus_chords_fail_closed(self):
+        m,c=self.native()
+        c.screen.return_value.width_in_pixels=c.screen.return_value.height_in_pixels=100
+        for bad_dur in (True, 1.5, 0, 10001):
+            with self.assertRaises(ValueError):m.hold_input('key','s',bad_dur)
+        for bad_repeat in (True, 1.5, 0, 33):
+            with self.assertRaises(ValueError):m.key_repeat('s',bad_repeat)
+        with patch.object(m.signal,'signal'):
+            with self.assertRaisesRegex(ValueError,'invalid chord'):m.hold_input('key',123,1)
+            with self.assertRaisesRegex(ValueError,'invalid pointer button'):m.hold_input('button','side',1,10,10)
+            for bx,by in ((True,10),(10,False),(10.5,10)):
+                with self.assertRaisesRegex(ValueError,'invalid pointer coordinates'):m.hold_input('button','left',1,bx,by)
+        for bad_nav in (None, '', 'alt+', 'super++a', '+tab'):
+            self.assertFalse(m.inserts_no_text(bad_nav))
+        self.assertTrue(m.inserts_no_text('alt+f4'))
+
 if __name__ == "__main__": unittest.main()

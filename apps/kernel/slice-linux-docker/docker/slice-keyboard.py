@@ -266,7 +266,7 @@ def hold_input(kind, value, duration_ms, x=None, y=None, before_press=None, key_
     Hold only existing base-layout keys; text overlays stay in type_text.
     Reject pre-existing native holds instead of releasing another actor's input.
     """
-    if not 1 <= duration_ms <= 10000:
+    if type(duration_ms) is not int or not 1 <= duration_ms <= 10000:
         raise ValueError("invalid hold duration")
     connection = _x11_module.open_display(display)
     pressed = []
@@ -277,7 +277,7 @@ def hold_input(kind, value, duration_ms, x=None, y=None, before_press=None, key_
             if kind=="key":expected_target=focused_target(connection)
             before_press()
         if kind == "key":
-            if not value or len(value.encode("utf-8")) > 128 or not value.isascii():
+            if not isinstance(value, str) or not value or len(value.encode("utf-8")) > 128 or not value.isascii():
                 raise ValueError("invalid chord")
             # MP-08: chords name physical base keys; provider casing is not Shift.
             aliases = {"ctrl": "Control_L", "control": "Control_L", "alt": "Alt_L",
@@ -315,9 +315,13 @@ def hold_input(kind, value, duration_ms, x=None, y=None, before_press=None, key_
                 before_press()
             event_type, release_type = Xlib.X.KeyPress, Xlib.X.KeyRelease
         elif kind == "button":
-            codes = [{"left": 1, "middle": 2, "right": 3}[value]]
-            if x is None or y is None or not (0 <= x < connection.screen().width_in_pixels
-                                              and 0 <= y < connection.screen().height_in_pixels):
+            button_code = {"left": 1, "middle": 2, "right": 3}.get(value)
+            if button_code is None:
+                raise ValueError("invalid pointer button")
+            codes = [button_code]
+            if (type(x) is not int or type(y) is not int
+                    or not (0 <= x < connection.screen().width_in_pixels
+                            and 0 <= y < connection.screen().height_in_pixels)):
                 raise ValueError("invalid pointer coordinates")
             event_type, release_type = Xlib.X.ButtonPress, Xlib.X.ButtonRelease
         else:
@@ -350,7 +354,7 @@ def hold_input(kind, value, duration_ms, x=None, y=None, before_press=None, key_
 
 def key_repeat(value, repeat, before_press=None):
     """MP-08/MP-11: strict shared native chords, bounded repeat, cancellable."""
-    if not 1 <= repeat <= 32:
+    if type(repeat) is not int or not 1 <= repeat <= 32:
         raise ValueError("invalid key repeat")
     for index in range(repeat):
         handlers = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGINT)}
@@ -398,7 +402,11 @@ WINDOW_MANAGER_MODIFIERS = frozenset(('super', 'meta', 'alt', 'super_l', 'super_
 
 
 def inserts_no_text(value):
+    if not isinstance(value, str) or not value:
+        return False
     names = value.lower().split('+')
+    if not all(names):
+        return False
     function_key = len(names) == 1 and re.fullmatch(r'f(?:[1-9]|1[0-2])', names[0]) is not None
     return (value.lower() in NAVIGATION_KEYS or function_key
             or any(name in WINDOW_MANAGER_MODIFIERS for name in names[:-1]))
