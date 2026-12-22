@@ -5,7 +5,7 @@ import { AgentTriggerMenu, DictationBanner, DictationModelMenu, DictationWavefor
 import { createWorktreeValue, defaultKernel, kernelEntrySupportsServiceTier, kernelEntrySupportsUsageAlert, launchOf, notificationInventory, createNotificationAgentTrigger, kernelIsListed, listedKernelIds, shownKernelIds, promptFailureCause, readNewRoomPicks, rememberCreatedRoom, rememberPromptPicks, resolveNewRoom, type LaunchState, type NewRoomPicks, type PromptFailureCause } from "@chariox/terminal-domain"
 import { createPortal, flushSync } from "react-dom"
 import { reportUiError } from "./ui-error.js"
-import { notifyPromptDraftChanged, subscribeHydratedPromptDrafts } from "./data/use-local-ui-continuity.js"
+import { notifyPromptDraftChanged, subscribeHydratedPromptDrafts } from "./data/prompt-draft-events.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { lazy, memo, startTransition, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type Dispatch, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject, type SetStateAction } from "react"

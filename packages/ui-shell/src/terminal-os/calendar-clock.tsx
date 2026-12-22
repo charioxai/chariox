@@ -1,11 +1,19 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { memo, useCallback, useMemo, useState } from "react"
+import { memo, useCallback, useMemo, useState, type ComponentProps } from "react"
 import type { Navigator } from "@chariox/terminal-domain"
 import type { MachineAppEntry } from "./machine-apps.js"
-import { CalendarPopover } from "./calendar-popover.js"
 import { useCalendarEvents } from "./data/use-calendar-events.js"
+import { ChunkLoadFailed } from "./chunk-load-failed.js"
+import { openedSurface } from "./lazy-surfaces.js"
 import { useMinuteNow } from "./minute-tick.js"
+import { Overlay } from "./overlay.js"
+
+type CalendarPopoverProps = ComponentProps<typeof import("./calendar-popover.js")["CalendarPopover"]>
+const calendarPopover = openedSurface("calendar-popover.load", () => import("./calendar-popover.js"), (module, props: CalendarPopoverProps) => <module.CalendarPopover {...props} />,
+  props => <Overlay label="Calendar" className="overview-sheet" onClose={props.onDismiss}><ChunkLoadFailed message="Calendar did not load." autoFocus /></Overlay>)
+/** The month loads when the pointer reaches the clock, so the click usually finds it ready. */
+const loadCalendar = () => { void calendarPopover.load().catch(() => {}) }
 
 function compactDate(now: Date) {
   return [now.getDate(), now.getMonth() + 1].map(n => String(n).padStart(2, "0")).join("/")
@@ -22,10 +30,10 @@ const CalendarClock = memo(function CalendarClock({ navigator, app, openCalendar
   const dismiss = useCallback(() => setOpen(false), [])
   const loadEvents = useCalendarEvents(navigator, app)
   return <>
-    <button className="calendar-clock" type="button" aria-label={time + ", " + compactDate(now) + ", Calendar"} aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(value => !value)}>
+    <button className="calendar-clock" type="button" aria-label={time + ", " + compactDate(now) + ", Calendar"} aria-haspopup="dialog" aria-expanded={open} onPointerEnter={loadCalendar} onClick={() => setOpen(value => !value)}>
       <StatusTime now={now} time={time} />
     </button>
-    {open && <CalendarPopover now={now} loadEvents={loadEvents} openCalendar={openCalendar} onDismiss={dismiss} />}
+    {open && <calendarPopover.Surface now={now} loadEvents={loadEvents} openCalendar={openCalendar} onDismiss={dismiss} />}
   </>
 })
 

@@ -28,11 +28,8 @@ import {
 } from "@chariox/terminal-os-model"
 
 import { useShellState } from "../use-shell-state.js"
-import {
-  notifyPromptDraftChanged,
-  subscribeHydratedPromptDrafts,
-  useLocalUiContinuity,
-} from "./use-local-ui-continuity.js"
+import { notifyPromptDraftChanged, subscribeHydratedPromptDrafts, subscribePromptDraftChanges } from "./prompt-draft-events.js"
+import { useLocalUiContinuity } from "./use-local-ui-continuity.js"
 import { memoryStorage } from "../shell-test-support.js"
 
 test.afterEach(cleanup)
@@ -522,4 +519,14 @@ test("Row 1439: clearing a draft while kernel is offline persists across reconne
   assert.equal(readPromptDraft(storage, "local-ui:phone-a", draftId).text, "", "offline clear survives reconnect")
   assert.deepEqual(kernel.state?.drafts, [], "reconnect flushes offline draft clear to kernel")
   view.unmount()
+})
+
+test("a draft edited before this part has loaded is told to it once, with what is stored then", () => {
+  const heard: string[] = []
+  notifyPromptDraftChanged("person-early", "early-draft", { text: "first", attachments: [] })
+  const stop = subscribePromptDraftChanges((principal, id, draft) => heard.push(`${principal} ${id} ${draft.text}`), () => ({ text: "first and more", attachments: [] }))
+  const stopSecond = subscribePromptDraftChanges(() => heard.push("again"), () => ({ text: "", attachments: [] }))
+  stopSecond()
+  stop()
+  assert.deepEqual(heard, ["person-early early-draft first and more"])
 })
