@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { type ReactElement } from "react"
+import { memo, type ReactElement } from "react"
 import { IconFileText, IconRefresh, IconX } from "@tabler/icons-react"
 import { Button } from "../../design-system/index.js"
 
@@ -30,7 +30,7 @@ export type WorkspaceFileViewerView = {
   readonly body: WorkspaceFileViewerBodyView
 }
 
-export function WorkspaceFileViewer({ state }: { readonly state: WorkspaceFileViewerView }): ReactElement {
+export const WorkspaceFileViewer = memo(function WorkspaceFileViewer({ state }: { readonly state: WorkspaceFileViewerView }): ReactElement {
   const hasStats = Boolean(state.additions || state.deletions)
   return (
     <div className="workspace-file-viewer-overlay" data-workspace-file-viewer-close>
@@ -55,9 +55,9 @@ export function WorkspaceFileViewer({ state }: { readonly state: WorkspaceFileVi
       </section>
     </div>
   )
-}
+})
 
-function WorkspaceFileViewerBody({ body }: { readonly body: WorkspaceFileViewerBodyView }): ReactElement {
+const WorkspaceFileViewerBody = memo(function WorkspaceFileViewerBody({ body }: { readonly body: WorkspaceFileViewerBodyView }): ReactElement {
   if (body.kind === "message") {
     return <p className="drawer-empty">{body.message}</p>
   }
@@ -75,4 +75,4 @@ function WorkspaceFileViewerBody({ body }: { readonly body: WorkspaceFileViewerB
       ))}
     </pre>
   )
-}
+})

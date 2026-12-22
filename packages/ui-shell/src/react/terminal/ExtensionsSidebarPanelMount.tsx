@@ -115,7 +115,7 @@ export type ExtensionsSidebarPanelView = {
   readonly fileViewer: WorkspaceFileViewerView | null
 }
 
-export function ExtensionsSidebarPanel({ state }: { readonly state: ExtensionsSidebarPanelView }): ReactElement {
+export const ExtensionsSidebarPanel = memo(function ExtensionsSidebarPanel({ state }: { readonly state: ExtensionsSidebarPanelView }): ReactElement {
   const focusedAgent = state.agents.find((agent) => agent.selected) ?? null
   return (
     <PanelShell title="Extensions" headerClassName="extensions-panel-header" className="extensions-panel" data-extensions-panel>
@@ -172,7 +172,7 @@ export function ExtensionsSidebarPanel({ state }: { readonly state: ExtensionsSi
       {state.fileViewer ? <WorkspaceFileViewer state={state.fileViewer} /> : null}
     </PanelShell>
   )
-}
+})
 
 function extensionAgentTitle(agent: ExtensionsSidebarPanelAgentView, sessionLabel: string): string {
   return [
