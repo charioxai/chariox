@@ -620,6 +620,145 @@ class KioskScreenTests(unittest.TestCase):
         self.assertEqual(ctrl.on_idle_timeout(42.0), "blank")
         self.assertTrue(ctrl.screen_off)
 
+    def _woken_after_lock(self, *, reports=True):
+        ctrl, events, _scheduled, releases = self._make_controller()
+        if reports:
+            ctrl.on_page_shows((False, False), 0.0)
+        ctrl.on_lock_changed(True, False, 10.0)
+        ctrl.on_power_key(1, 10.9)
+        self.assertEqual(ctrl.on_power_key(0, 11.0), "wake")
+        events.clear()
+        return ctrl, events, releases
+
+    def test_row_1617_cover_stays_until_the_page_has_drawn_the_lock_screen(self):
+        ctrl, events, releases = self._woken_after_lock()
+        # However late the page is, time alone never uncovers the unlocked screen.
+        for late in (12.0, 13.5, 14.5, 25.0):
+            ctrl.on_cover_release_timeout(late)
+            self.assertTrue(ctrl.cover_visible, f"covered at {late}")
+        self.assertNotIn("hide_cover", events)
+        self.assertEqual(ctrl.on_page_shows((True, False), 26.0), "drawn")
+        self.assertEqual(ctrl.on_cover_release_timeout(26.0 + releases[-1][1]), "hide_cover")
+        self.assertFalse(ctrl.cover_visible)
+
+    def test_row_1617_cover_goes_as_soon_as_the_lock_screen_is_drawn(self):
+        ctrl, _events, releases = self._woken_after_lock()
+        self.assertEqual(ctrl.on_page_shows((True, False), 11.3), "drawn")
+        self.assertLess(releases[-1][1], 0.1)
+        self.assertEqual(ctrl.on_cover_release_timeout(11.4), "hide_cover")
+
+    def test_row_1617_a_call_uncovers_only_the_call_screen(self):
+        # Awake under the cover, and dark: a ringing call never uncovers what the page showed before.
+        for dark in (False, True):
+            with self.subTest(dark=dark):
+                ctrl, events, releases = self._woken_after_lock()
+                if dark:
+                    ctrl._request_blank(11.1)
+                    events.clear()
+                self.assertEqual(ctrl.on_call_ringing(True, 11.2), "wake_call" if dark else "hold_cover")
+                self.assertFalse(ctrl.display_off, "the glass is on for the call")
+                self.assertTrue(ctrl.cover_visible)
+                ctrl.on_cover_release_timeout(12.3)
+                self.assertTrue(ctrl.cover_visible)
+                self.assertNotIn("hide_cover", events)
+                self.assertEqual(ctrl.on_page_shows((False, True), 12.4), "drawn")
+                self.assertEqual(ctrl.on_cover_release_timeout(12.4 + releases[-1][1]), "hide_cover")
+
+    def test_row_1617_the_unlocked_screen_stays_covered_when_the_call_screen_goes_first(self):
+        ctrl, _events, releases = self._woken_after_lock()
+        ctrl.on_call_ringing(True, 11.2)
+        ctrl.on_page_shows((False, True), 11.3)
+        ctrl.on_cover_release_timeout(11.3 + releases[-1][1])
+        self.assertFalse(ctrl.cover_visible)
+        ctrl.on_call_ringing(False, 14.0)
+        self.assertEqual(ctrl.on_page_shows((False, False), 14.1), "cover_again")
+        self.assertTrue(ctrl.cover_visible)
+        self.assertEqual(ctrl.on_page_shows((True, False), 14.3), "drawn")
+
+    def test_row_1617_a_silent_page_leaves_a_neutral_picture_and_the_phone_goes_dark_later(self):
+        shown = []
+        ctrl, events, _scheduled, _releases = self._make_controller(show_neutral=shown.append)
+        ctrl.on_page_shows((False, False), 0.0)
+        ctrl.on_lock_changed(True, False, 10.0)
+        self.assertEqual(ctrl.on_touch(True, 11.0), "wake")
+        self.assertEqual(ctrl.on_cover_release_timeout(11.0 + ks.NEUTRAL_AFTER_SECS), "neutral")
+        self.assertEqual(shown, [False])
+        self.assertEqual(ctrl.on_call_ringing(True, 13.0), "hold_cover")
+        self.assertEqual(shown, [False, True])
+        self.assertIsNone(ctrl.on_idle_timeout(60.0), "stays lit while a call rings")
+        self.assertEqual(ctrl.on_call_ringing(False, 61.0), "arm_idle")
+        self.assertEqual(ctrl.on_idle_timeout(68.0), "blank")
+        self.assertTrue(ctrl.display_off)
+        self.assertNotIn("hide_cover", events)
+
+    def test_row_1617_an_old_lock_mark_is_not_taken_for_the_new_lock(self):
+        ctrl, _events, releases = self._woken_after_lock()
+        ctrl.on_page_shows((True, False), 11.3)
+        ctrl.on_cover_release_timeout(11.3 + releases[-1][1])
+        # Unlocked and locked again before the page has drawn either.
+        ctrl.on_lock_changed(False, False, 12.0)
+        ctrl.on_lock_changed(True, False, 12.1)
+        self.assertEqual(ctrl.on_touch(True, 12.5), "wake")
+        ctrl.on_page_shows((False, False), 12.6)
+        self.assertIsNone(ctrl.on_cover_release_timeout(12.8))
+        self.assertTrue(ctrl.cover_visible)
+        self.assertEqual(ctrl.on_page_shows((True, False), 12.9), "drawn")
+
+    def test_row_1617_a_page_without_marks_or_loaded_anew_leaves_the_cover_to_the_clock(self):
+        ctrl, _events, releases = self._woken_after_lock(reports=False)
+        self.assertEqual(ctrl.on_cover_release_timeout(10.0 + ks.LOCK_COVER_MIN_LOCK_AGE_SECS), "hide_cover")
+        ctrl, _events, releases = self._woken_after_lock()
+        ctrl.on_page_shows(None, 11.5)
+        self.assertEqual(ctrl.on_cover_release_timeout(11.5 + releases[-1][1]), "hide_cover")
+
+    def test_row_1617_the_marks_are_read_from_the_page_title(self):
+        watcher = ks.ToplevelWatcher()
+        watcher._drain = lambda: True
+        title = lambda text: {"title": text, "done": True}
+        for titles, want in (
+            (["Chariox"], None),
+            (["Chariox\u2061"], (False, False)),
+            (["Sign in", "Chariox\u2060\u2061\u2062"], (True, False)),
+            (["Chariox\u2061\u2062\u2063"], (True, True)),
+            ([], None),
+        ):
+            watcher._handles = dict(enumerate(map(title, titles)))
+            self.assertEqual(watcher.glass_report(), want, titles)
+
+    def test_row_1617_a_lost_compositor_connection_is_watched_anew(self):
+        watched, later, reports = [], [], []
+
+        class FakeGLib:
+            class IOCondition:
+                IN, ERR, HUP = 1, 8, 16
+
+            io_add_watch = staticmethod(lambda fd, *_: watched.append(fd) or len(watched))
+            timeout_add_seconds = staticmethod(lambda secs, run: later.append(run) or 99)
+
+        class FakePage:
+            fd, report = 5, (True, False)
+
+            def close(self):
+                self.fd = self.report = None
+
+            def fileno(self):
+                return self.fd
+
+            def glass_report(self):
+                return self.report
+
+        guard = ks.ScreenGuard.__new__(ks.ScreenGuard)
+        guard._GLib, guard._page = FakeGLib, FakePage()
+        guard.controller = type("C", (), {"on_page_shows": lambda _self, report, _now: reports.append(report)})()
+        self.assertFalse(guard._watch_page())
+        self.assertTrue(guard._page_says(5, FakeGLib.IOCondition.IN))
+        self.assertEqual((watched, reports), ([5], [(True, False), (True, False)]))
+        self.assertFalse(guard._page_says(5, FakeGLib.IOCondition.HUP), "the dead connection is not watched on")
+        self.assertIsNone(reports[-1])
+        guard._page.fd, guard._page.report = 6, (False, True)
+        self.assertFalse(later.pop()())
+        self.assertEqual((watched, reports[-1]), ([5, 6], (False, True)))
+
     def test_wayland_output_power_client_drives_zwlr_output_power_v1(self):
         with tempfile.TemporaryDirectory() as tmp:
             sock_path = pathlib.Path(tmp) / "wayland-test"
