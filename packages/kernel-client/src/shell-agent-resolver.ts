@@ -19,13 +19,17 @@ export async function resolveShellAgent(
   if (!sessionId) {
     return { ok: false, message: "no current session; run `session new` or `session use <ref>` first" }
   }
-  const reference = agentRef ?? context.agentId
+  const reference = (agentRef ?? context.agentId)?.trim()
   if (!reference) {
     return { ok: false, message: "usage: mcp|skill grants <agent-ref>" }
   }
   const response = await deps.client.send(listAgentsRequest(sessionId))
-  const agents = expectVariant<{ agents: AgentInstance[] }>(response, "AgentsListed").agents
-  const matches = agents.filter((agent) => agent.id === reference || agent.agent_ref === reference || agent.alias === reference)
+  const listed = expectVariant<{ agents?: unknown }>(response, "AgentsListed")
+  if (!listed || typeof listed !== "object" || !Array.isArray(listed.agents)) {
+    throw new Error("unexpected response variant: expected AgentsListed")
+  }
+  const agents = listed.agents as AgentInstance[]
+  const matches = agents.filter((agent) => agent && (agent.id === reference || agent.agent_ref === reference || agent.alias === reference))
   if (matches.length === 0) {
     return { ok: false, message: `unknown agent ${reference}` }
   }
@@ -45,7 +49,7 @@ export async function tryResolveShellAgent(
 }
 
 function expectVariant<T>(response: Record<string, unknown>, variant: string): T {
-  if (!(variant in response)) {
+  if (!response || typeof response !== "object" || Array.isArray(response) || !Object.hasOwn(response, variant)) {
     throw new Error(`unexpected response variant: expected ${variant}`)
   }
   return response[variant] as T

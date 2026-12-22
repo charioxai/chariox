@@ -70,7 +70,12 @@ export function createDefaultShellContext(options: Partial<ShellContext> = {}): 
   }
 }
 
+const FORBIDDEN_VARIABLE_NAMES = new Set(["__proto__", "constructor", "prototype"])
+
 export function parseShellCommand(input: string, context: Pick<ShellContext, "variables"> = { variables: {} }): ParsedShellCommand {
+  if (typeof input !== "string") {
+    return { kind: "empty", raw: "", normalized: "", args: [] }
+  }
   const raw = input.trim()
   if (!raw || raw.startsWith("#")) {
     return { kind: "empty", raw: input, normalized: "", args: [] }
@@ -126,17 +131,21 @@ export function parseShellCommand(input: string, context: Pick<ShellContext, "va
 }
 
 export function applyShellCommandResult(context: ShellContext, result: ShellCommandResult): ShellContext {
-  const variables = { ...context.variables }
+  const variables: Record<string, string> = Object.assign(Object.create(null), context.variables)
   for (const name of result.variableRemovals ?? []) {
-    delete variables[name]
+    if (!FORBIDDEN_VARIABLE_NAMES.has(name)) {
+      delete variables[name]
+    }
+  }
+  for (const [name, value] of Object.entries(result.bindings ?? {})) {
+    if (!FORBIDDEN_VARIABLE_NAMES.has(name)) {
+      variables[name] = value
+    }
   }
   return {
     ...context,
     ...result.contextUpdates,
-    variables: {
-      ...variables,
-      ...(result.bindings ?? {}),
-    },
+    variables: { ...variables },
   }
 }
 
@@ -145,7 +154,11 @@ export function renderShellCommandResult(result: ShellCommandResult): string {
   if (result.message) {
     lines.push(result.message)
   } else if (result.data !== undefined) {
-    lines.push(JSON.stringify(result.data, null, 2))
+    try {
+      lines.push(JSON.stringify(result.data, null, 2) ?? String(result.data))
+    } catch {
+      lines.push(String(result.data))
+    }
   } else if (result.ok) {
     lines.push("ok")
   }
@@ -209,12 +222,12 @@ export function tokenizeShellLine(input: string): string[] {
 }
 
 function substituteVariables(tokens: string[], variables: Record<string, string>): string[] {
+  const source = variables && typeof variables === "object" ? variables : {}
   return tokens.map((token) => token.replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (_match, name: string) => {
-    const value = variables[name]
-    if (value === undefined) {
+    if (!Object.hasOwn(source, name) || typeof source[name] !== "string") {
       throw new Error(`unknown variable $${name}`)
     }
-    return value
+    return source[name]!
   }))
 }
 
@@ -227,7 +240,7 @@ function extractAssignment(tokens: string[]): string | undefined {
     return undefined
   }
   const name = tokens[markerIndex + 1]
-  if (!name || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+  if (!name || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || FORBIDDEN_VARIABLE_NAMES.has(name)) {
     throw new Error("assignment must use `as <name>` with an identifier")
   }
   tokens.splice(markerIndex, 2)
