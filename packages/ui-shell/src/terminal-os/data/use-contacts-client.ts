@@ -26,6 +26,18 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+// Up to 20,000 contacts, read one page at a time.
+const contactsListPages = 100
+
+/** What the Contacts list says when the machine cannot list contacts. */
+function listUnavailableText(error: unknown): string {
+  const code = error instanceof Error ? (error as { readonly code?: unknown }).code : undefined
+  // No address book, or no desktop session bus to reach one: either way this machine keeps no contacts.
+  if (code === "contacts_absent" || code === "device_bus_unavailable") return "This machine has no address book."
+  if (typeof code === "string" && code.endsWith("_invalid")) return "Could not load contacts."
+  return errorMessage(error)
+}
+
 export function useContactsClient(
   navigator: Pick<Navigator, "openViewLink"> | undefined,
   initial: KernelId | null,
@@ -105,7 +117,7 @@ export function useContactsData(
       const collected: ContactSummary[] = []
       let offset = 0
       let totalCount = 0
-      for (let page = 0; page < 10; page++) {
+      for (let page = 0; page < contactsListPages; page++) {
         const listed = await client.list(undefined, undefined, offset)
         collected.push(...listed.contacts)
         totalCount = listed.total
@@ -116,7 +128,7 @@ export function useContactsData(
       setUnavailable(null)
     } catch (err) {
       // Keep last-known in-memory contacts on transient failures (UI rule 6).
-      if (contactsRef.current.length === 0) setUnavailable(errorMessage(err))
+      if (contactsRef.current.length === 0) setUnavailable(listUnavailableText(err))
       else reportBackgroundReadError("contacts.list", err)
     } finally {
       setLoading(false)
