@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use crate::app::provider_output;
 use crate::error::DaemonError;
 use crate::execution_lease::LeasedAgent;
@@ -406,8 +408,10 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .as_ref()
             .and_then(|turn| turn.provider_termination.clone());
         let failure = completed_turn
-            .and_then(|turn| turn.outcome)
-            .filter(crate::provider::TurnOutcome::is_error);
+            .as_ref()
+            .and_then(|turn| turn.outcome.as_ref())
+            .filter(|outcome| outcome.is_error())
+            .cloned();
         let mut drained_completions = self
             .app
             .terminal
@@ -777,25 +781,44 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 }
             }
         }
+        // A worker can settle between drains after its output has already reached
+        // home. Recover the matching prompt's completion even when this drain
+        // neither settled the prompt nor received a terminal completion record.
+        let settled_home_turn = completed_turn.as_ref().filter(|_| {
+            active_home_prompt_id.is_some()
+                && !requires_explicit_completion
+                && !completion_already_projected
+        });
         if completions.is_empty()
             && !completion_waits_for_runtime_tools
             && !backing_prompt_active
             && !explicit_completion_waiting
             && !((requires_explicit_completion || provider_run_failed || provider_run_ended)
                 && completion_already_projected)
-            && (settled_quiet
+            && (settled_home_turn.is_some()
+                || settled_quiet
                 || (requires_explicit_completion && provider_run_has_projected_output)
                 || provider_run_ended
                 || provider_run_failed)
         {
-            let message_id = leased_synthetic_completion_message_id(
-                &leased_agent,
-                provider_run_id,
-                backing_active_prompt_id.as_deref(),
-                latest_home_origin_prompt_key.as_deref(),
-                latest_output_history_completion_key.as_deref(),
-                &output_chunks,
-            );
+            let (message_id, completed_at_ms) = if let Some(turn) = settled_home_turn {
+                (
+                    format!("prompt-complete:{}", turn.prompt_id),
+                    turn.completed_at_ms,
+                )
+            } else {
+                (
+                    leased_synthetic_completion_message_id(
+                        &leased_agent,
+                        provider_run_id,
+                        backing_active_prompt_id.as_deref(),
+                        latest_home_origin_prompt_key.as_deref(),
+                        latest_output_history_completion_key.as_deref(),
+                        &output_chunks,
+                    ),
+                    crate::session::unix_epoch_ms(),
+                )
+            };
             let completion_key =
                 leased_provider_run_completion_key(&leased_agent, provider_run_id, &message_id);
             if !leased_agent
@@ -808,7 +831,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     background_notifications: Vec::new(),
                     failure: failure.clone(),
                     message_id,
-                    completed_at_ms: crate::session::unix_epoch_ms(),
+                    completed_at_ms,
                     home_prompt_id: home_prompt_id.clone(),
                     provider_termination: provider_termination.clone(),
                 });
@@ -3765,6 +3788,84 @@ mod explicit_completion_tests {
             assert!(
                 completions.is_empty(),
                 "cancellation completion should project exactly once"
+            );
+        }
+    }
+
+    #[test]
+    fn leased_final_output_followed_by_worker_settlement_completes_the_home_turn_once() {
+        let (mut app, leased) = super::history_tests::worker_lease();
+        let (run, outcome) = RemoteLeaseRuntime::new(&mut app)
+            .submit_leased_prompt(&leased.id, "reply once", Vec::new())
+            .unwrap();
+        let PromptSubmissionOutcome::Started { prompt } = outcome else {
+            panic!("the worker should start the prompt");
+        };
+        let home = "remote-home-turn";
+        correlate_home_prompt(&mut app, &leased, &run, home);
+        app.terminal_mut().fan_out_output(
+            &leased.backing_session_id,
+            &run,
+            Some(&leased.backing_agent_id),
+            TerminalOutputKind::ProviderOutput,
+            Some("answer".into()),
+            vec![leased.backing_attachment_id.clone()],
+            b"worker output",
+        );
+        let drain = |app: &mut crate::app::DaemonApp| {
+            RemoteLeaseRuntime::new(app)
+                .drain_leased_runtime_projection(&leased.id, &run, false)
+                .unwrap()
+        };
+        let (
+            _,
+            RelayPeerEvent::LeasedRuntimeProjection {
+                output_chunks,
+                completions,
+                ..
+            },
+        ) = drain(&mut app).expect("the home receives the output first");
+        assert!(output_chunks
+            .iter()
+            .any(|chunk| chunk.bytes == b"worker output"));
+        assert!(
+            completions.is_empty(),
+            "output alone must not end a live turn"
+        );
+
+        // The worker can settle between drains without another terminal message.
+        app.prompt_owner_complete_active_prompt_only(
+            &leased.backing_session_id,
+            &leased.backing_agent_id,
+        )
+        .unwrap();
+        let settled_at = crate::session::unix_epoch_ms();
+        app.completed_git_turn_snapshot_store()
+            .record_prompt_settlement(
+                &leased.backing_session_id,
+                &leased.backing_agent_id,
+                &run,
+                &prompt,
+                settled_at,
+                Some(prompt.created_at_ms()),
+                crate::git_observer::CompletedTurnSettlementStatus::Completed,
+            );
+        let (_, RelayPeerEvent::LeasedRuntimeProjection { completions, .. }) =
+            drain(&mut app).expect("the settled worker turn must reach home");
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].home_prompt_id.as_deref(), Some(home));
+        assert_eq!(
+            completions[0].message_id,
+            format!("prompt-complete:{}", prompt.id())
+        );
+        assert_eq!(completions[0].completed_at_ms, settled_at);
+        assert!(completions[0].failure.is_none());
+        if let Some((_, RelayPeerEvent::LeasedRuntimeProjection { completions, .. })) =
+            drain(&mut app)
+        {
+            assert!(
+                completions.is_empty(),
+                "a second drain must not settle the turn twice"
             );
         }
     }
