@@ -8,6 +8,9 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 
+/// `DEFAULT_RINGER_VOLUME_PCT` in ringd, which plays the ring. Change both together.
+const RINGD_DEFAULT_PERCENT: u8 = 15;
+
 const HEADPHONES: u32 = 46;
 const SPEAKER: u32 = 47;
 const HEADSET_MICROPHONE: u32 = 48;
@@ -360,7 +363,7 @@ async fn status_lists_outputs_and_inputs_with_the_default_first() {
             outputs: outputs((true, 40, false), (false, 74, false)),
             inputs: inputs(85),
             ringer: Some(RingerState {
-                volume_percent: 35,
+                volume_percent: RINGD_DEFAULT_PERCENT,
                 muted: false,
             }),
         }
@@ -413,7 +416,7 @@ async fn set_volume_changes_the_default_output_and_nothing_else() {
             outputs: outputs((true, 55, false), (false, 74, false)),
             inputs: inputs(85),
             ringer: Some(RingerState {
-                volume_percent: 35,
+                volume_percent: RINGD_DEFAULT_PERCENT,
                 muted: false,
             }),
         }
@@ -837,12 +840,12 @@ async fn ringer_volume_and_mute_persist_without_clobbering_call_routes_or_wpctl(
     let call_vol_path = phone.temp.path().join("call-volume.json");
     std::fs::write(&call_vol_path, r#"{"earpiece":30,"speaker":80}"#).unwrap();
 
-    // Missing ringer key defaults to quiet 35%, unmuted.
+    // Without a ringer key, Settings shows what ringd rings at.
     let initial = phone.sound(SoundCommand::Status).await.unwrap();
     assert_eq!(
         initial.ringer,
         Some(RingerState {
-            volume_percent: 35,
+            volume_percent: RINGD_DEFAULT_PERCENT,
             muted: false,
         })
     );
@@ -852,14 +855,14 @@ async fn ringer_volume_and_mute_persist_without_clobbering_call_routes_or_wpctl(
     let updated = phone
         .sound(SoundCommand::SetVolume {
             target: SoundTarget::Ringer,
-            percent: 20,
+            percent: 60,
         })
         .await
         .unwrap();
     assert_eq!(
         updated.ringer,
         Some(RingerState {
-            volume_percent: 20,
+            volume_percent: 60,
             muted: false,
         })
     );
@@ -873,7 +876,7 @@ async fn ringer_volume_and_mute_persist_without_clobbering_call_routes_or_wpctl(
     assert_eq!(
         muted.ringer,
         Some(RingerState {
-            volume_percent: 20,
+            volume_percent: 60,
             muted: true,
         })
     );
@@ -886,7 +889,7 @@ async fn ringer_volume_and_mute_persist_without_clobbering_call_routes_or_wpctl(
         serde_json::from_slice(&std::fs::read(&call_vol_path).unwrap()).unwrap();
     assert_eq!(saved["earpiece"], 30);
     assert_eq!(saved["speaker"], 80);
-    assert_eq!(saved["ringer"], 20);
+    assert_eq!(saved["ringer"], 60);
     assert_eq!(saved["ringer_muted"], true);
 
     // Invalid ringer percent and SetDefault on Ringer are refused cleanly.
@@ -986,12 +989,52 @@ async fn ringer_refuses_to_replace_unreadable_route_state() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_keeps_the_ringer_level_somebody_set() {
+    for level in [10, 35, 100] {
+        let phone = phone(Setup::default());
+        let path = phone.temp.path().join("call-volume.json");
+        let saved = format!(r#"{{"ringer":{level},"ringer_muted":false}}"#);
+        std::fs::write(&path, &saved).unwrap();
+
+        let sound = phone.sound(SoundCommand::Status).await.unwrap();
+
+        assert_eq!(sound.ringer.unwrap().volume_percent, level);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn muting_the_ringer_does_not_save_the_default_as_a_chosen_level() {
+    let phone = phone(Setup::default());
+
+    let sound = phone
+        .sound(SoundCommand::SetMuted {
+            target: SoundTarget::Ringer,
+            muted: true,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        sound.ringer,
+        Some(RingerState {
+            volume_percent: RINGD_DEFAULT_PERCENT,
+            muted: true,
+        })
+    );
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(phone.temp.path().join("call-volume.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved, serde_json::json!({ "ringer_muted": true }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ringer_waits_for_ringd_file_lock_and_merges_the_written_route() {
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let phone = phone(Setup::default());
     let path = phone.temp.path().join("call-volume.json");
-    std::fs::write(&path, r#"{"earpiece":30,"speaker":40,"ringer":15}"#).unwrap();
+    std::fs::write(&path, r#"{"earpiece":30,"speaker":40,"ringer":25}"#).unwrap();
 
     // Hold the same flock as ringd across a simulated Volume Down and atomic rename.
     let mut writer = tokio::process::Command::new("python3")
@@ -1044,7 +1087,7 @@ with open(path + ".lock", "a") as lock:
     assert_eq!(
         saved,
         serde_json::json!({
-            "earpiece": 20, "speaker": 40, "ringer": 15, "ringer_muted": true,
+            "earpiece": 20, "speaker": 40, "ringer": 25, "ringer_muted": true,
         })
     );
     assert!(phone.changes().is_empty());

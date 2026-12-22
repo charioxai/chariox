@@ -5,7 +5,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 
-const DEFAULT_PERCENT: u8 = 35;
+/// What ringd rings at while nobody has set a level. Settings must show the same.
+const DEFAULT_PERCENT: u8 = 15;
 
 pub(super) fn unavailable(error: impl std::fmt::Display) -> DaemonError {
     failure(
