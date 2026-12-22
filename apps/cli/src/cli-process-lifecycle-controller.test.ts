@@ -52,3 +52,41 @@ test("CLI process lifecycle start and stop are idempotent", () => {
     "clear-terminal-timer",
   ])
 })
+
+test("CLI process lifecycle rolls back automation server if onSigint throws and runs all stop cleanup hooks", () => {
+  const calls: string[] = []
+  let failSigint = true
+  const controller = createCliProcessLifecycleController({
+    handleSigint: () => {},
+    startAutomationServer: () => calls.push("start-server"),
+    stopAutomationServer: () => calls.push("stop-server"),
+    onSigint: () => {
+      calls.push("on-sigint")
+      if (failSigint) {
+        throw new Error("sigint registration failed")
+      }
+    },
+    offSigint: () => {
+      calls.push("off-sigint")
+      throw new Error("off-sigint failed")
+    },
+    clearTerminalOutputRecordTimer: () => calls.push("clear-terminal-timer"),
+  })
+
+  assert.throws(() => controller.start(), /sigint registration failed/)
+  assert.deepEqual(calls, ["start-server", "on-sigint", "stop-server"])
+
+  failSigint = false
+  controller.start()
+  assert.throws(() => controller.stop(), /off-sigint failed/)
+  assert.deepEqual(calls, [
+    "start-server",
+    "on-sigint",
+    "stop-server",
+    "start-server",
+    "on-sigint",
+    "off-sigint",
+    "stop-server",
+    "clear-terminal-timer",
+  ])
+})

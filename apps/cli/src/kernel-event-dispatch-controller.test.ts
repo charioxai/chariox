@@ -844,3 +844,69 @@ test("optional incremental session feeds do not replace CLI snapshot state", asy
   await harness.controller.handleKernelEvent({ event: "home_extension_audit_appended", session_id: "session-1", agent_id: "agent-1", audit_event: {} })
   assert.equal(harness.snapshots.length, 0)
 })
+
+test("kernel event dispatch rejects malformed snapshots, arrays, and non-integer kernel_count", async () => {
+  const harness = createHarness()
+  await harness.controller.handleKernelEvent({
+    event: "session_snapshot",
+    session: null as unknown as Record<string, unknown>,
+    provider_run: null,
+    agent_activity: {},
+    agent_activity_revision: 0,
+  })
+  await harness.controller.handleKernelEvent({
+    event: "terminal_output",
+    records: "not-array" as unknown as TerminalOutputRecord[],
+  })
+  await harness.controller.handleKernelEvent({
+    event: "runtime_notices",
+    notices: null as unknown as [],
+  })
+  await harness.controller.handleKernelEvent({
+    event: "remote_machines_changed",
+    machines: [{
+      machine_id: "m1",
+      display_name: "M1",
+      trust_status: "approved",
+      presence: "online",
+      pending: false,
+      kernel_count: Number.NaN,
+    }],
+  } as never)
+
+  assert.equal(harness.snapshots.length, 0)
+  assert.equal(harness.terminalRecords.length, 0)
+  assert.equal(harness.calls.filter((call) => call.startsWith("notice:")).length, 4)
+})
+
+test("kernel event dispatch delivers terminal output and notices safely when resync or backfill rejects", async () => {
+  let rejectResync!: (error: Error) => void
+  const harness = createHarness({
+    resync: () => new Promise<void>((_, reject) => { rejectResync = reject }),
+    refreshAssistantMessageHistory: async () => {
+      throw new Error("history timeout")
+    },
+  })
+
+  await harness.controller.handleKernelEvent({ event: "replay_gap" } as never)
+  const outputPromise = harness.controller.handleKernelEvent({
+    event: "terminal_output",
+    records: [{ id: 1 } as unknown as TerminalOutputRecord],
+  })
+  rejectResync(new Error("resync offline"))
+  await outputPromise
+  await new Promise((resolve) => setImmediate(resolve))
+
+  assert.equal(harness.terminalRecords.length, 1)
+  assert.ok(harness.calls.some((call) => call.includes("Failed to refresh session state after replay gap: resync offline")))
+
+  await harness.controller.handleKernelEvent({
+    event: "agent_activity_changed",
+    session_id: "session-1",
+    agent_activity: {
+      "agent-1": { last_completed_turn: { turn_id: "t-1" } },
+    },
+    agent_activity_revision: Number.NaN,
+  } as never)
+  assert.ok(harness.calls.includes("apply-agent-activity:session-1:agent-1:none"))
+})

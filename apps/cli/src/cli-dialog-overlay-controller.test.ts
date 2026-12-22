@@ -228,3 +228,75 @@ test("project picker loads older Rooms before deciding the project is empty", as
   assert.equal(harness.sessionBrowserOpen(), true)
   assert.equal(harness.footerMessages().some(row => row.message === "no sessions available to join"), false)
 })
+
+test("dialog overlay controller ignores stale focus restore after switching overlays", () => {
+  const harness = createHarness({ terminalPairingOpen: true })
+  const controller = createCliDialogOverlayController(harness.deps)
+
+  controller.toggleHotkeys()
+  assert.equal(harness.terminalPairingOpen(), false)
+  assert.equal(harness.hotkeysOpen(), true)
+  assert.equal(controller.savedFocusDebug()?.id, "current")
+
+  harness.flushFocusRestores()
+  assert.equal(harness.currentFocus.focusCount, 0)
+  assert.equal(controller.savedFocusDebug()?.id, "current")
+})
+
+test("dialog overlay controller drops stale terminal pairing completions and rejections after close", async () => {
+  let resolvePairing!: (value: TerminalPairingLinkView) => void
+  let rejectSecond!: (error: Error) => void
+  let attempt = 0
+  const harness = createHarness({
+    createTerminalPairingLink: () => {
+      attempt += 1
+      if (attempt === 1) {
+        return new Promise<TerminalPairingLinkView>((resolve) => { resolvePairing = resolve })
+      }
+      return new Promise<TerminalPairingLinkView>((_, reject) => { rejectSecond = reject })
+    },
+  })
+  const controller = createCliDialogOverlayController(harness.deps)
+
+  const firstOpen = controller.openTerminalPairing()
+  controller.closeTerminalPairing()
+  resolvePairing(pairingLink())
+  await firstOpen
+
+  assert.equal(harness.terminalPairing(), null)
+  assert.deepEqual(harness.terminalPairingQrLines(), [])
+  assert.equal(harness.footerMessages().length, 0)
+
+  const secondOpen = controller.openTerminalPairing()
+  controller.closeTerminalPairing()
+  rejectSecond(new Error("stale failure"))
+  await secondOpen
+  assert.equal(harness.footerMessages().length, 0)
+})
+
+test("dialog overlay controller drops superseded session browser loads", async () => {
+  let rejectFirst!: (error: Error) => void
+  let resolveSecond!: () => void
+  let loads = 0
+  const harness = createHarness({ sessionCount: 2 })
+  const controller = createCliDialogOverlayController({
+    ...harness.deps,
+    loadSessions: () => {
+      loads += 1
+      if (loads === 1) {
+        return new Promise<void>((_, reject) => { rejectFirst = reject })
+      }
+      return new Promise<void>((resolve) => { resolveSecond = resolve })
+    },
+  })
+
+  controller.openSessionBrowser()
+  controller.openSessionBrowser()
+  rejectFirst(new Error("stale load failed"))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(harness.footerMessages().some(row => row.tone === "error"), false)
+
+  resolveSecond()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(harness.sessionBrowserOpen(), true)
+})
