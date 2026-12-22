@@ -101,6 +101,37 @@ test("workflow max-turns command reads and updates session config", async () => 
   ])
 })
 
+test("workflow max-turns rejects negative, fractional, empty, and non-decimal counts and skips stale Room refresh", async () => {
+  const harness = createHarness({
+    updateSessionConfig: async () => {
+      throw new Error("should not update invalid max-turns")
+    },
+  })
+
+  for (const invalid of ["   ", "-5", "1.5", "0x10", "1e2"]) {
+    await handleWorkflowSettingsCommand(harness.deps, harness.context, ["max-turns", invalid])
+  }
+  assert.deepEqual(
+    harness.calls,
+    Array(5).fill("footer:error:usage: /workflow max-turns <count|off>"),
+  )
+
+  let currentSession = session({ id: "session-1" })
+  const applied: string[] = []
+  const switching = createHarness({
+    sessionState: () => currentSession,
+    updateSessionConfig: async (sessionId, _attachmentId, values) => {
+      currentSession = session({ id: "session-2" })
+      return { session: session({ id: sessionId }), config: { version: 2, values } }
+    },
+    applySessionState: (next) => {
+      applied.push(next.id)
+    },
+  })
+  await handleWorkflowSettingsCommand(switching.deps, switching.context, ["max-turns", "5"])
+  assert.deepEqual(applied, [])
+})
+
 type HarnessOptions = Partial<WorkflowSettingsCommandDeps> & {
   attachment?: RuntimeAttachment | null
   context?: Partial<WorkflowSettingsCommandContext>
