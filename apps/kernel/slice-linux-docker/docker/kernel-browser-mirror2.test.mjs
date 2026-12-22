@@ -1,6 +1,7 @@
 // MP-08/MP-10/MP-11: DOM mirror v2 sanitizer and resource typing (unit level).
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { MirrorService } from './kernel-browser-mirror.mjs';
 import { sanitizeMirrorCss } from './kernel-browser-mirror2-observer.mjs';
 import { BrowserResponseBodies } from './browser-controller-response-bodies.mjs';
 import { inflateRawSync, constants as zlib } from 'node:zlib';
@@ -2168,6 +2169,45 @@ test('Row 497 on Row 426: repeated region lease checks during one long poll run 
   assert.equal(stream.issued, 2, 'one answer, one sequence');
   assert.ok(!packet.reset && !packet.ops?.length, 'an ordinary empty answer at the wait, not a reset');
   assert.equal(stream.regionWaiting, 0, 'nothing left waiting');
+});
+
+// A Vault fill has the browser to itself: the controller answers the credits of every open window at once, the queued one too,
+// and a credit that comes after the fill waits for the page again.
+test('ending the viewer waits answers every waiting credit and no later one', async () => {
+  const policy = { targets: [] }, tab = { tab_id: 't', target_id: 'T', document_id: 'D1' };
+  const connection = { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'D1' } } }) };
+  const world = { connection, sessionId: 'S', frame: { loaderId: 'D1' }, ref: 'm' };
+  const stream = { wire: 2, tab_id: 't', world, issued: 2, resetAt: 1, document_id: 'D1', policy, fallback: null, resources: new Map(), attrSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0, tileKeys: '', hurry: 0, chain: Promise.resolve(), header: { snapshot_complete: 'false', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' } };
+  const host = { protection: policy, generation: 1, pageSize, scales: new Map(), tabs: new Map([['t', tab]]), displayTarget: async () => tab,
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]) } };
+  const service = new MirrorService(host);
+  service.streams.set('s', stream); service.require = () => stream;
+  const mirror = service.v2;
+  mirror.world = async () => world;
+  const quiet = { ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0 };
+  let woken = null;
+  mirror.evaluate = async (_world, expression) => {
+    if (expression.endsWith('.wake()')) { woken?.(); return null; }
+    if (expression.includes('waitDrain')) { const ms = Number(/waitDrain\((\d+)/.exec(expression)?.[1] ?? 500); await new Promise(resolve => { woken = resolve; setTimeout(resolve, ms); }); woken = null; }
+    return quiet;
+  };
+  mirror.frames = { drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source };
+  mirror.materialize = async () => [];
+  mirror.encode = async (_stream, packet) => packet;
+  const credit = after => mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: after, wait_ms: 3000 }, 'scope');
+  const waiting = [credit(1), credit(2)];
+  await new Promise(resolve => setTimeout(resolve, 60));
+  const at = Date.now();
+  service.endWaits();
+  const packets = await Promise.all(waiting);
+  assert.ok(Date.now() - at < 400, `both credits answered at once (${Date.now() - at} ms)`);
+  assert.deepEqual(packets.map(packet => packet.sequence), [3, 4], 'in order, no gap');
+  let later = false;
+  const next = credit(4).then(() => { later = true; });
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal(later, false, 'the next credit waits for the page again');
+  service.endWaits(); await next;
+  clearInterval(service.expiry);
 });
 
 const rewrite=css=>sanitizeMirrorCss(css,'https://site.example/',()=>null);

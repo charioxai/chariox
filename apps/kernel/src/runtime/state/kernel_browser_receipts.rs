@@ -120,6 +120,7 @@ while IFS= read -r request; do
  case "$request" in
   *'"method":"health"'*) printf '{"id":%s,"ok":true,"result":{"state":"ready","process_id":%s,"diagnostic_code":null}}\n' "$id" "$$" ;;
   *'"method":"host.revoke_subscriptions"'*) printf 'revoked\n' > "$1/subscriptions-revoked"; printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+  *'"method":"host.end_waits"'*) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
   *'"method":"host.downloads.cleanup"'*) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
   *'"method":"host.protect"'*) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
   *'"method":"host.computer.retire"'*) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
@@ -147,6 +148,23 @@ done
         self.owned
             .kernel_browser_host
             .install_fixture_backend(user, &script, root);
+    }
+    /// A controller whose requests may take longer than the usual fixture allows.
+    #[cfg(test)]
+    pub(crate) fn install_quiet_browser_fixture(
+        &self,
+        user: &str,
+        script: &std::path::Path,
+        root: &std::path::Path,
+    ) {
+        self.owned
+            .kernel_browser_host
+            .install_fixture_backend_with_timeout(
+                user,
+                script,
+                root,
+                std::time::Duration::from_secs(30),
+            );
     }
     #[cfg(test)]
     pub(crate) fn kernel_browser_fixture_actors(&self, user: &str) -> serde_json::Value {

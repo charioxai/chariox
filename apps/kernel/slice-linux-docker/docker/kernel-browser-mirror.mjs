@@ -31,6 +31,8 @@ export class MirrorService {
   invalidate() {for(const stream of this.streams.values()){if(stream.wire===2){this.v2.invalidate(stream);continue;}stream.previous=null;stream.observed=null;stream.resources.clear();stream.cache.clear();stream.policy=null;stream.epochs=[];stream.refinePending=false;}}
   clear() {for(const id of [...this.streams.keys()])this.drop(id);}
   drop(id) {const stream=this.streams.get(id);this.streams.delete(id);if(stream)this.host.releaseLayout?.(stream.tab_id,id);if(stream?.wire===2){stream.releaseRender?.().catch(()=>{});this.v2.dispose(stream);}else stream?.deflate?.close();}
+  // The kernel needs the browser to itself for a moment: every waiting credit answers now and its viewer asks again.
+  endWaits() {for(const stream of this.streams.values())if(stream.wire===2)this.v2.hurry(stream);}
   removeTab(tabId) {for(const [id,s] of this.streams)if(s.tab_id===tabId)this.drop(id);}
   expire() {for(const [id,s] of this.streams)if(Date.now()>s.expires)this.drop(id);}
   require(id,scope,generation) {

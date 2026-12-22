@@ -900,6 +900,7 @@ pub(crate) use waiting_tool_call_handover::{ActionCardRunner, WaitingToolCallKin
 mod kernel_browser_audience;
 mod kernel_browser_command_error;
 mod kernel_browser_downloads;
+mod kernel_browser_exclusive;
 mod kernel_browser_favicons;
 mod kernel_browser_find;
 mod kernel_browser_mirror;

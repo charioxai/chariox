@@ -69,7 +69,7 @@ impl KernelRuntimeState {
         }
         let scope = KernelBrowserHost::profile_key(&user);
         let protection = &self.owned.kernel_browser_secret_observations;
-        let _barrier = protection.barrier(&scope)?.write_owned().await;
+        let _barrier = self.kernel_browser_exclusive(&scope).await?;
         protection.require(&scope, false)?;
         let policy = self.kernel_browser_capture_policy(&user)?;
         let host = self.owned.kernel_browser_host.clone();

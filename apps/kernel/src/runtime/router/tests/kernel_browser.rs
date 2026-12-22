@@ -7,6 +7,7 @@ mod capability_grants;
 mod computer;
 mod implicit_start;
 mod screenshot;
+mod secret_fill;
 mod state_wait;
 
 fn run_test(test: fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>) {
