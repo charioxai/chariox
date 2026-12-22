@@ -141,7 +141,8 @@ export class HostChromium {
     this.activeLaunch = null;
     // A resized browser window must remain inside its owned screen. Its page
     // renders at native density; screenshot DPR does not enlarge this desktop.
-    this.desktop = process.platform === "linux" ? new LinuxOwnedDesktop(root, { environment,
+    // Headless Linux has no owned X11 desktop and keeps native displayGeometry.dpr (2x).
+    this.desktop = process.platform === "linux" && environment.CHARIOX_KERNEL_BROWSER_HEADLESS !== "1" ? new LinuxOwnedDesktop(root, { environment,
       size:{width:pageBound.headed.side,height:pageBound.headed.side+chromeBandHeight} }) : null;
     // MP-08/MP-10: on the shared owned desktop Chromium is one window at the
     // desktop's scale; only a private owned display may rescale it.
