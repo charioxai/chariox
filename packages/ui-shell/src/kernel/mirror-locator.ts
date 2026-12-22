@@ -55,10 +55,34 @@ function twins(node: Node, sig = signature(node)): number {
   }
   return count
 }
+const MAX_SCOPE_DEPTH = 32
+function findUniqueById(tree: Document | ShadowRoot | undefined, id: string): Element | null {
+  if (!tree) return null
+  const hasGetById = typeof tree.getElementById === 'function'
+  const byId = hasGetById ? tree.getElementById(id) : null
+  if (hasGetById && !byId) return null
+  if (typeof tree.querySelectorAll !== 'function') return byId
+  let list: ArrayLike<Element>
+  if (/[\n\r\f\0]/.test(id)) {
+    list = tree.querySelectorAll('[id]')
+  } else {
+    const escaped = id.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+    try { list = tree.querySelectorAll(`[id="${escaped}"]`) } catch { list = tree.querySelectorAll('[id]') }
+  }
+  let match: Element | null = null
+  for (let i = 0; i < list.length; i++) {
+    const el = list[i]!
+    if (el.getAttribute('id') !== id) continue
+    if (match !== null) return null
+    match = el
+  }
+  return match
+}
 function describe(at: Node, path: number[]): NodeLocator {
   const own = at.nodeType === 1 ? (at as Element).getAttribute('id') : null
-  if (own) return { path, type: at.nodeType, name: at.nodeName, id: own }
-  const sig = signature(at), tree = at.getRootNode?.() as Document | ShadowRoot | undefined
+  const tree = at.getRootNode?.() as Document | ShadowRoot | undefined
+  if (own && findUniqueById(tree, own) === at) return { path, type: at.nodeType, name: at.nodeName, id: own }
+  const sig = signature(at)
   const unique = CONTROL_TAG.test(at.nodeName) && hasIdentifyingSig(sig) && findUniqueControl(tree, at.nodeName, sig) !== null
   return { path, type: at.nodeType, name: at.nodeName, sig, twins: twins(at, sig), ...(unique ? { unique: true } : {}) }
 }
@@ -69,7 +93,7 @@ export function locateNode(doc: Node, at: Node, depth = 0): NodeLocator | null {
     const parent: Node | null = node.parentNode
     if (!parent) {
       const host = node.nodeType === 11 ? (node as ShadowRoot).host : node.nodeType === 9 ? (node as Document).defaultView?.frameElement : null
-      const root = host && depth < 4 ? locateNode(doc, host, depth + 1) : null
+      const root = host && depth < MAX_SCOPE_DEPTH ? locateNode(doc, host, depth + 1) : null
       if (!root) return null
       path.reverse()
       return { ...describe(at, path), scope: node.nodeType === 11 ? 'shadow' : 'frame', root }
@@ -84,17 +108,18 @@ export function locateNode(doc: Node, at: Node, depth = 0): NodeLocator | null {
   path.reverse()
   return describe(at, path)
 }
-export function findNode(doc: Node, locator: NodeLocator): Node | null {
+export function findNode(doc: Node, locator: NodeLocator, depth = 0): Node | null {
+  if (depth > MAX_SCOPE_DEPTH) return null
   let root: Node | null | undefined = doc
   if (locator.root) {
-    const host = findNode(doc, locator.root)
+    const host = findNode(doc, locator.root, depth + 1)
     root = locator.scope === 'shadow' ? (host as Element | null)?.shadowRoot : (host as HTMLIFrameElement | null)?.contentDocument
   }
   if (!root) return null
-  // A page's own element id is its identity: it survives the markup around it changing between two snapshots.
-  // Else its position, which must also look like it did (a node that shifted into the place is not it).
+  // A page's own unique element id is its identity: it survives the markup around it changing between two snapshots.
+  // Duplicate ids fall back to structural position and signature so recovery never targets the wrong twin.
   let node: Node | null | undefined
-  if (locator.id) node = (root as Document | ShadowRoot).getElementById?.(locator.id)
+  if (locator.id) node = findUniqueById(root as Document | ShadowRoot, locator.id)
   else { node = root; for (let i = 0; i < locator.path.length; i++) node = node?.childNodes[locator.path[i]!] }
   if (node && node.nodeType === locator.type && node.nodeName === locator.name) {
     if (locator.id) return node
