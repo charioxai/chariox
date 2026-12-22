@@ -99,3 +99,16 @@ test("MP-08/MP-10/MP-11 jumping to the oldest turn loads the earlier history onc
   history.monitorScroll()
   assert.equal(loads, 1, "the same top position must not repeatedly load history")
 })
+
+test("prompt turn navigation does not mutate caller prompt offsets and ignores non-finite offsets or scroll state", () => {
+  const callerOffsets = [50, Number.NaN, 0, 20]
+  const harness = createHarness({ scrollTop: 30, promptOffsets: callerOffsets })
+
+  assert.equal(harness.controller.handleKey({ name: "up", eventType: "press", shift: true }), true)
+  assert.deepEqual(callerOffsets, [50, Number.NaN, 0, 20])
+  assert.deepEqual(harness.scrolls(), [{ x: 4, y: 0 }])
+
+  const badScroll = createHarness({ scrollTop: Number.NaN, promptOffsets: [0, 20] })
+  assert.equal(badScroll.controller.handleKey({ name: "up", eventType: "press", shift: true }), true)
+  assert.deepEqual(badScroll.scrolls(), [])
+})
