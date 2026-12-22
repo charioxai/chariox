@@ -26,6 +26,9 @@ lock = threading.Condition()
 subscriber = None
 turn = {"status": None, "text": ""}
 tools = {}
+# With `during_record_read` in the usage fixture, the turn streams once the kernel
+# asks for the stored turns, and the answer waits until the turn has ended.
+record_read = threading.Event()
 
 
 def note(name, line):
@@ -117,6 +120,8 @@ def run_turn():
         notify("turn/completed", {"threadId": THREAD, "turn": {"id": TURN, "status": "failed", "error": error, "items": []}})
         return
     if usage_fixture:
+        if usage_fixture.get("during_record_read"):
+            record_read.wait()
         for update in usage_fixture["updates"]:
             notify("thread/tokenUsage/updated", update)
         stream(1)
@@ -178,8 +183,12 @@ def answer(conn, request):
         note("prompts", "prompt 1")
         turn["status"] = "inProgress"
         result = {"turn": {"id": TURN, "status": "inProgress", "items": []}}
-        threading.Thread(target=run_turn, daemon=True).start()
+        turn["thread"] = threading.Thread(target=run_turn, daemon=True)
+        turn["thread"].start()
     elif method == "thread/turns/list":
+        if usage_fixture and usage_fixture.get("during_record_read") and turn["status"]:
+            record_read.set()
+            turn["thread"].join()
         result = {"data": [turn_view()] if turn["status"] else [], "nextCursor": None}
     elif method == "thread/read":
         result = {"thread": {"id": THREAD, "turns": [turn_view()] if turn["status"] else []}}

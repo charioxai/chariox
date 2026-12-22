@@ -370,6 +370,35 @@ fn reader_end_refused_token(reader_end: &mut oneshot::Receiver<socket_thread::Re
     }
 }
 
+/// The safety net for a stopping kernel's last Close; a working writer writes it in milliseconds.
+const RELAY_LAST_CLOSE_WAIT: Duration = Duration::from_secs(2);
+
+/// A stopping kernel's Close tells the relay why it left: a hot reload (its browsers retry
+/// within the swap) or a stop (they back off as for an outage). The relay goes by the last
+/// message of the connection, so the Close goes behind what is already queued, nothing is queued
+/// after it, and the writer ends once it has written it. This waits for that, and only gives up
+/// on a writer stuck for [`RELAY_LAST_CLOSE_WAIT`].
+async fn write_last_close(
+    outgoing_tx: &RelayOutgoingSender,
+    writer_done: &mut oneshot::Receiver<()>,
+    kernel_reload: bool,
+) {
+    let close = RelayEnvelope::Close {
+        reason: "daemon shutting down".to_string(),
+        kernel_reload,
+    };
+    if !outgoing_tx.queue_last_close(close) {
+        return;
+    }
+    if timeout(RELAY_LAST_CLOSE_WAIT, writer_done).await.is_err() {
+        crate::logging::warn_with_fields(
+            "daemon.relay_client",
+            "relay writer did not write the closing message in time; stopping it",
+            serde_json::json!({ "wait_ms": RELAY_LAST_CLOSE_WAIT.as_millis() }),
+        );
+    }
+}
+
 /// Why the connection ended when the writer finished. The reader hands over the relay's
 /// closing frame before its exit closes the writer, so both can be ready together and the
 /// writer's end may be chosen first. A queue-full close the reader already holds still names
@@ -1194,6 +1223,13 @@ async fn run_daemon_relay_connector_inner(
                 };
                 match registration {
                     None => {
+                        // The relay may have read the registration already.
+                        write_last_close(
+                            &outgoing_tx,
+                            &mut writer_done_rx,
+                            crate::hot_reload::handing_over(),
+                        )
+                        .await;
                         writer_task.abort();
                         break 'connector;
                     }
@@ -1312,11 +1348,12 @@ async fn run_daemon_relay_connector_inner(
                             if changed.is_ok() && *shutdown.borrow() {
                                 // A hot reload is back within about a second: the relay
                                 // tells this kernel's browsers to retry soon.
-                                let _ = send_outgoing_envelope(&outgoing_tx, RelayEnvelope::Close {
-                                    reason: "daemon shutting down".to_string(),
-                                    kernel_reload: crate::hot_reload::handing_over(),
-                                });
-                                sleep(Duration::from_millis(25)).await;
+                                write_last_close(
+                                    &outgoing_tx,
+                                    &mut writer_done_rx,
+                                    crate::hot_reload::handing_over(),
+                                )
+                                .await;
                                 abort_leased_projection_pump_task(&mut leased_projection_pump_task);
                                 abort_inventory_refresh_task(&mut inventory_refresh_task);
                                 payload_tasks.shutdown().await;

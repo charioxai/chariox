@@ -5,7 +5,34 @@ use crate::runtime::bounded_process::BoundedChildExt as _;
 /// stripper. It runs inside the isolated compiler for every Node build.
 pub(super) const TYPESCRIPT_STRIPPER: &str = include_str!("../../vendor/amaro/index.js");
 
+#[cfg(test)]
+thread_local! {
+    static TEST_CPU_LIMIT_SECONDS_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct CpuLimitSecondsOverrideGuard {
+    previous: Option<u64>,
+}
+
+#[cfg(test)]
+impl Drop for CpuLimitSecondsOverrideGuard {
+    fn drop(&mut self) {
+        TEST_CPU_LIMIT_SECONDS_OVERRIDE.with(|cell| cell.set(self.previous));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn override_cpu_limit_seconds_for_test(seconds: u64) -> CpuLimitSecondsOverrideGuard {
+    let previous = TEST_CPU_LIMIT_SECONDS_OVERRIDE.with(|cell| cell.replace(Some(seconds.max(1))));
+    CpuLimitSecondsOverrideGuard { previous }
+}
+
 pub(super) fn cpu_limit_seconds(limits: &WorkflowCodeLimitsConfig) -> u64 {
+    #[cfg(test)]
+    if let Some(seconds) = TEST_CPU_LIMIT_SECONDS_OVERRIDE.with(std::cell::Cell::get) {
+        return seconds;
+    }
     limits.script_timeout_ms.div_ceil(1000).max(1)
 }
 

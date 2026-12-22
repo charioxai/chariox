@@ -5,22 +5,22 @@ import { chmod, copyFile, mkdir, readFile, readlink, writeFile } from 'node:fs/p
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { installBootRelease } from '../../../../deploy/runtime-release/boot-release.mjs';
+import { createMinimalLinuxElfFixture } from '../../../../scripts/lib/linux-elf-fixture.mjs';
 
 const [root, worker] = process.argv.slice(2);
 const sourceRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const put = async (path, bytes, mode = 0o755) => { await mkdir(dirname(path), { recursive: true }); await writeFile(path, bytes); await chmod(path, mode); };
 const inputs = join(root, 'inputs');
-await put(join(inputs, 'chariox-kernel'), '#!/bin/sh\nexit 0\n');
-await put(join(inputs, 'chariox-managed-bootstrap'), '#!/bin/sh\nexit 0\n');
-await put(join(inputs, 'chariox-relay'), '#!/bin/sh\nexit 0\n');
-await put(join(inputs, 'chariox-app-package'), '#!/bin/sh\nexit 0\n');
-await put(join(inputs, 'chariox-app-node-worker'), '#!/bin/sh\nexit 0\n');
-await put(join(inputs, 'libavcodec.so.61'), 'test-libavcodec.so.61\n', 0o644);
-await put(join(inputs, 'libavutil.so.59'), 'test-libavutil.so.59\n', 0o644);
+// The packager accepts only Linux ELF executables and codec libraries.
+for (const name of ['chariox-kernel', 'chariox-managed-bootstrap', 'chariox-relay', 'chariox-app-package', 'chariox-app-node-worker'])
+  await put(join(inputs, name), createMinimalLinuxElfFixture('linux-x64', 'executable', name));
+for (const name of ['libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-drm.so.2', 'libdrm.so.2'])
+  await put(join(inputs, name), createMinimalLinuxElfFixture('linux-x64', 'codec', name), 0o644);
 await put(join(inputs, 'COPYING.LGPLv2.1'), 'GNU LESSER GENERAL PUBLIC LICENSE Version 2.1\n', 0o644);
+await put(join(inputs, 'COPYING.VAAPI-MIT'), 'VAAPI MIT licence\n', 0o644);
 await put(join(inputs, 'FFMPEG-NOTICE.txt'), 'FFmpeg 7.1.6 notice\n', 0o644);
-for (const name of ['libva.so.2', 'libva-drm.so.2', 'libdrm.so.2', 'COPYING.VAAPI-MIT', 'apps/com.chariox.mail.chariox-app', 'apps/com.chariox.mail.publisher.json'])
-  await put(join(inputs, name), `test-${name}\n`, 0o644);
+await put(join(inputs, 'builtin-apps/com.chariox.mail.chariox-app'), 'mail app\n', 0o644);
+await put(join(inputs, 'builtin-apps/com.chariox.mail.publisher.json'), '{}\n', 0o644);
 await copyFile(worker, join(inputs, 'chariox-app-wasm-worker'));
 const { privateKey, publicKey } = generateKeyPairSync('ed25519');
 await put(join(inputs, 'signing-key.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }), 0o600);
@@ -35,8 +35,9 @@ const packaged = JSON.parse(execFileSync('node', [join(sourceRoot, 'scripts/pack
   '--kernel', join(inputs, 'chariox-kernel'), '--bootstrap', join(inputs, 'chariox-managed-bootstrap'),
   '--app-package', join(inputs, 'chariox-app-package'), '--worker', join(inputs, 'chariox-app-wasm-worker'), '--node-worker', join(inputs, 'chariox-app-node-worker'), '--relay', join(inputs, 'chariox-relay'),
   '--avcodec', join(inputs, 'libavcodec.so.61'), '--avutil', join(inputs, 'libavutil.so.59'),
-  '--libva', join(inputs, 'libva.so.2'), '--libva-drm', join(inputs, 'libva-drm.so.2'), '--libdrm', join(inputs, 'libdrm.so.2'), '--vaapi-license', join(inputs, 'COPYING.VAAPI-MIT'), '--builtin-apps-dir', join(inputs, 'apps'),
-  '--ffmpeg-license', join(inputs, 'COPYING.LGPLv2.1'), '--ffmpeg-notice', join(inputs, 'FFMPEG-NOTICE.txt'),
+  '--libva', join(inputs, 'libva.so.2'), '--libva-drm', join(inputs, 'libva-drm.so.2'), '--libdrm', join(inputs, 'libdrm.so.2'),
+  '--ffmpeg-license', join(inputs, 'COPYING.LGPLv2.1'), '--vaapi-license', join(inputs, 'COPYING.VAAPI-MIT'), '--ffmpeg-notice', join(inputs, 'FFMPEG-NOTICE.txt'),
+  '--builtin-apps-dir', join(inputs, 'builtin-apps'),
   '--signing-key', join(inputs, 'signing-key.pem'), '--source', source, '--output', output], { encoding: 'utf8' }));
 const image = join(root, 'image');
 await put(join(image, 'etc/chariox/boot/release-public-key'), publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64'), 0o644);

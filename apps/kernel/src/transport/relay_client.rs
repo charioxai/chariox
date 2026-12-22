@@ -208,11 +208,36 @@ const RELAY_HEARTBEAT_APP_WORK_SLOW_THRESHOLD: Duration = Duration::from_millis(
 const REMOTE_INVENTORY_RELAY_TIMEOUT_MS: u64 = 10_000;
 const REMOTE_INVENTORY_KERNEL_PROBE_TIMEOUT_MS: u64 = 5_000;
 
+/// How far a relay connection is from closing; its senders and its writer read it.
+#[derive(Debug, Default)]
+struct RelayClosing {
+    /// MP-08/MP-10/MP-11: a Close is queued, so stale stream events are no longer written.
+    closing: AtomicBool,
+    /// The kernel is stopping. The Close it queued on the priority lane is the connection's
+    /// last frame: nothing new is queued, and the writer ends once it has written that Close.
+    last: AtomicBool,
+}
+
+impl RelayClosing {
+    fn closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+
+    fn refuses_new(&self) -> bool {
+        self.last.load(Ordering::Acquire)
+    }
+
+    /// Whether writing `envelope` from the priority lane ends the connection.
+    fn ends_with(&self, envelope: &RelayEnvelope) -> bool {
+        self.refuses_new() && matches!(envelope, RelayEnvelope::Close { .. })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct RelayOutgoingSender {
     priority_tx: mpsc::Sender<RelayEnvelope>,
     event_tx: mpsc::Sender<RelayEnvelope>,
-    closing: Arc<AtomicBool>,
+    closing: Arc<RelayClosing>,
     /// Who each queued reply answers; the writer reads it.
     notes: Arc<reply_notes::ReplyNotes>,
 }
@@ -226,6 +251,9 @@ impl RelayOutgoingSender {
         envelope: RelayEnvelope,
     ) -> Result<(), mpsc::error::SendError<RelayEnvelope>> {
         debug_assert!(matches!(envelope, RelayEnvelope::DaemonEvent { .. }));
+        if self.closing.refuses_new() {
+            return Err(mpsc::error::SendError(envelope));
+        }
         let small = matches!(&envelope, RelayEnvelope::DaemonEvent { encrypted_event, .. } if encrypted_event.ciphertext.len() <= 12 * 1024);
         if small {
             self.priority_tx.send(envelope).await
@@ -240,7 +268,7 @@ impl RelayOutgoingSender {
         Self {
             priority_tx,
             event_tx,
-            closing: Arc::new(AtomicBool::new(false)),
+            closing: Arc::default(),
             notes: Arc::default(),
         }
     }
@@ -265,6 +293,9 @@ impl RelayOutgoingSender {
         &self,
         envelope: RelayEnvelope,
     ) -> Result<(), mpsc::error::TrySendError<RelayEnvelope>> {
+        if self.closing.refuses_new() {
+            return Err(mpsc::error::TrySendError::Closed(envelope));
+        }
         if relay_envelope_uses_event_lane(&envelope) {
             self.event_tx.try_send(envelope)
         } else {
@@ -277,12 +308,18 @@ impl RelayOutgoingSender {
         envelope: RelayEnvelope,
     ) -> Result<(), mpsc::error::SendError<RelayEnvelope>> {
         debug_assert!(relay_envelope_uses_event_lane(&envelope));
+        if self.closing.refuses_new() {
+            return Err(mpsc::error::SendError(envelope));
+        }
         self.event_tx.send(envelope).await
     }
 
     /// A reply to a client's request: the writer names `origin` in its diagnostics, and a bulk
     /// reply waits while the client already has its share queued.
     async fn send_reply(&self, envelope: RelayEnvelope, origin: reply_notes::ReplyOrigin) -> bool {
+        if self.closing.refuses_new() {
+            return false;
+        }
         let bulk = relay_envelope_uses_event_lane(&envelope);
         // The replies that hold the bulk slots are dropped with the writer's lanes and never
         // release them, so a reply waiting for a slot ends with the writer instead.
@@ -300,6 +337,9 @@ impl RelayOutgoingSender {
     /// MP-08/MP-10/MP-11: replies wait for lane capacity; they are never dropped.
     /// Returns false only when the writer is closed.
     async fn send(&self, envelope: RelayEnvelope) -> bool {
+        if self.closing.refuses_new() {
+            return false;
+        }
         if relay_envelope_uses_event_lane(&envelope) {
             self.event_tx.send(envelope).await.is_ok()
         } else {
@@ -311,18 +351,40 @@ impl RelayOutgoingSender {
     // including coalesced events, but retain every queued reply and Close.
     #[cfg(test)]
     fn should_write(&self, envelope: &RelayEnvelope) -> bool {
-        relay_envelope_should_write(envelope, self.closing.load(Ordering::Acquire))
+        relay_envelope_should_write(envelope, self.closing.closing())
     }
 
     /// MP-08/MP-10/MP-11: a deferred reconnect Close follows every queued bulk
     /// reply through the FIFO event lane instead of overtaking it.
     /// Returns false only when the writer is closed.
     fn send_after_queued_events(&self, envelope: RelayEnvelope) -> bool {
-        self.closing.store(true, Ordering::Release);
+        if self.closing.refuses_new() {
+            return false;
+        }
+        self.closing.closing.store(true, Ordering::Release);
         match self.event_tx.try_send(envelope) {
             Err(mpsc::error::TrySendError::Full(envelope)) => {
                 let event_tx = self.event_tx.clone();
                 tokio::spawn(async move { event_tx.send(envelope).await });
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+            Ok(()) => true,
+        }
+    }
+
+    /// The kernel is stopping: `close` goes behind what the priority lane already holds and is
+    /// the last frame the writer writes. From here on every send is refused, so nothing (a
+    /// metadata query, a reply) is queued or written after it. Returns false only when the
+    /// writer is closed.
+    fn queue_last_close(&self, close: RelayEnvelope) -> bool {
+        debug_assert!(matches!(close, RelayEnvelope::Close { .. }));
+        self.closing.closing.store(true, Ordering::Release);
+        self.closing.last.store(true, Ordering::Release);
+        match self.priority_tx.try_send(close) {
+            Err(mpsc::error::TrySendError::Full(close)) => {
+                let priority_tx = self.priority_tx.clone();
+                tokio::spawn(async move { priority_tx.send(close).await });
                 true
             }
             Err(mpsc::error::TrySendError::Closed(_)) => false,

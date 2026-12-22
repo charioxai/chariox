@@ -106,6 +106,11 @@ impl KernelRuntimeState {
     }
 
     #[cfg(test)]
+    pub(crate) async fn wait_for_in_flight_read_followers(&self, expected: usize) {
+        self.in_flight_reads.wait_for_followers(expected).await;
+    }
+
+    #[cfg(test)]
     pub(crate) fn take_session_snapshot_builds() -> usize {
         super::session::call_counts::SNAPSHOT_BUILDS.with(|count| count.replace(0))
     }

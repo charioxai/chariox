@@ -82,6 +82,17 @@ impl SweepFlight {
     pub(super) fn is_idle(&self) -> bool {
         *self.phase() == Phase::Idle
     }
+
+    #[cfg(test)]
+    pub(super) async fn wait_idle(&self) {
+        loop {
+            let notified = self.idle.notified();
+            if *self.phase() == Phase::Idle {
+                return;
+            }
+            notified.await;
+        }
+    }
 }
 
 /// The right to run sweeps, held until a sweep ends with nobody having asked again. Dropping it

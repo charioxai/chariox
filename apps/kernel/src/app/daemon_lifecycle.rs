@@ -275,6 +275,10 @@ impl DaemonApp {
         stop: Option<impl std::future::Future<Output = ()>>,
         started: impl FnOnce(&Arc<crate::runtime::router::CommandRouter>),
     ) -> Result<(), DaemonError> {
+        // Before anything outside can see this kernel: a stop signal without a handler ends the
+        // process on the spot, and a relay it had already joined would never hear why it left.
+        #[cfg(unix)]
+        let stop_signals = stop.is_none().then(StopSignals::register);
         // Row 497: once per kernel process, off every controller's start path.
         #[cfg(all(feature = "native-display", target_os = "linux"))]
         crate::runtime::browser_controller_process::native_codec::start_native_codec_probe();
@@ -443,7 +447,10 @@ impl DaemonApp {
                         crate::shutdown::begin_hot_reload();
                     }
                 }
-                None => stop_or_hand_over(StopSignals::register(), hot_reload).await,
+                None => {
+                    let stop_signals = stop_signals.unwrap_or_else(StopSignals::register);
+                    stop_or_hand_over(stop_signals, hot_reload).await;
+                }
             }
             #[cfg(not(unix))]
             match stop {
@@ -793,6 +800,60 @@ mod tests {
         assert!(output.status.success(), "{diagnostic}");
         assert!(
             diagnostic.contains("hot reload became a stop: SIGTERM"),
+            "{diagnostic}"
+        );
+    }
+
+    /// The supervisor can stop a kernel that is still starting. From the moment its lifecycle
+    /// runs, before the relay or a client can see it, a stop signal ends it in order. Run in a
+    /// child process, which a signal without a handler would kill.
+    #[test]
+    fn a_stop_signal_while_the_kernel_starts_is_an_orderly_stop() {
+        const CHILD: &str = "CHARIOX_START_STOP_TEST";
+        let name = concat!(
+            module_path!(),
+            "::a_stop_signal_while_the_kernel_starts_is_an_orderly_stop"
+        );
+        if std::env::var_os(CHILD).is_some() {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let listener =
+                    crate::runtime_transport::KernelBootListener::from_std_listener(listener)
+                        .unwrap();
+                app.run_inner(
+                    Some(listener),
+                    None,
+                    None::<std::future::Pending<()>>,
+                    |_| unsafe {
+                        libc::kill(libc::getpid(), libc::SIGTERM);
+                    },
+                )
+                .await
+                .unwrap();
+            });
+            eprintln!("the kernel stopped in order");
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name.split_once("::").unwrap().1, "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "the stop signal ended the starting kernel: {}\n{diagnostic}",
+            output.status
+        );
+        assert!(
+            diagnostic.contains("the kernel stopped in order"),
             "{diagnostic}"
         );
     }

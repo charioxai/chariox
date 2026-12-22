@@ -1017,7 +1017,7 @@ fn the_viewfinder_is_one_pipeline_per_session_that_closes_when_nobody_asks_or_a_
     write_tool(
         "gst-launch-1.0",
         &format!(
-            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{}'\nloc=''\nis_stream=0\nfor a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; fdsink) is_stream=1;; esac; done\nif [ \"$is_stream\" -eq 0 ]; then\n  printf 'PHOTO' > \"$loc\"\n  echo photo >> \"$LOG\"\n  exit 0\nfi\necho start >> \"$LOG\"\ntrap 'echo closed >> \"$LOG\"; exit 0' INT TERM\ni=0\nwhile :; do\n  printf '\\377\\330\\377\\376\\000\\015picture%04d\\377\\331' \"$i\"\n  i=$((i+1))\n  sleep 0.01\ndone",
+            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{}'\nloc=''\nis_stream=0\nfor a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; fdsink) is_stream=1;; esac; done\nif [ \"$is_stream\" -eq 0 ]; then\n  printf 'PHOTO' > \"$loc\"\n  echo photo >> \"$LOG\"\n  exit 0\nfi\ntrap 'echo closed >> \"$LOG\"; exit 0' INT TERM\necho start >> \"$LOG\"\ni=0\nwhile :; do\n  printf '\\377\\330\\377\\376\\000\\015picture%04d\\377\\331' \"$i\"\n  i=$((i+1))\n  sleep 0.01\ndone",
             log.display()
         ),
     );
@@ -1339,7 +1339,7 @@ fn viewfinder_teardown_finishes_before_photo_and_switching_to_pipewire_stops_str
     write_tool(
         "gst-launch-1.0",
         &format!(
-            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{}'\nloc=''\nis_stream=0\nfor a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; fdsink) is_stream=1;; esac; done\nif [ \"$is_stream\" -eq 0 ]; then\n  echo shot >> \"$LOG\"\n  printf 'JPEG' > \"$loc\"\n  exit 0\nfi\necho start >> \"$LOG\"\ntrap 'sleep 0.2; echo closed >> \"$LOG\"; exit 0' INT TERM\ni=0\nwhile :; do\n  printf '\\377\\330\\377\\376\\000\\013frame%04d\\377\\331' \"$i\"\n  i=$((i+1))\n  sleep 0.01\ndone",
+            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{}'\nloc=''\nis_stream=0\nfor a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; fdsink) is_stream=1;; esac; done\nif [ \"$is_stream\" -eq 0 ]; then\n  echo shot >> \"$LOG\"\n  printf 'JPEG' > \"$loc\"\n  exit 0\nfi\ntrap 'sleep 0.2; echo closed >> \"$LOG\"; exit 0' INT TERM\necho start >> \"$LOG\"\ni=0\nwhile :; do\n  printf '\\377\\330\\377\\376\\000\\013frame%04d\\377\\331' \"$i\"\n  i=$((i+1))\n  sleep 0.01\ndone",
             log.display()
         ),
     );
@@ -2177,8 +2177,8 @@ async fn start_viewfinder_and_capture_photo_prewarm_stream_and_encode_quality_85
                printf '\\377\\330\\377\\376\\000\\007photo\\377\\331' > \"$loc\"\n\
                exit 0\n\
              fi\n\
-             echo start >> \"$LOG\"\n\
              trap 'echo closed >> \"$LOG\"; exit 0' INT TERM\n\
+             echo start >> \"$LOG\"\n\
              i=0\n\
              while :; do\n\
                printf '\\377\\330\\377\\300\\000\\013\\010\\002\\200\\001\\150\\001\\001\\021\\000\\377\\376\\000\\013prev_%04d\\377\\331' \"$i\"\n\
@@ -3322,8 +3322,8 @@ async fn thermal_guard_downshifts_live_viewfinder_to_640x360_10fps_and_stops_wit
              LOG='{}'\n\
              ARGS='{}'\n\
              echo \"$@\" > \"$ARGS\"\n\
-             echo start >> \"$LOG\"\n\
              trap 'echo closed >> \"$LOG\"; exit 0' INT TERM\n\
+             echo start >> \"$LOG\"\n\
              i=0\n\
              while :; do\n\
                printf '\\377\\330\\377\\376\\000\\013frame%04d\\377\\331' \"$i\"\n\

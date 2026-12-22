@@ -12,9 +12,13 @@ use sha2::{Digest, Sha256};
 use std::{
     ffi::{OsStr, OsString},
     fs::File,
-    io::{Read, Write},
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    io::{ErrorKind, Read, Write},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileExt, MetadataExt},
+    },
     path::PathBuf,
+    time::{Duration, SystemTime},
 };
 
 const COPY_NAME: &str = "worker";
@@ -59,6 +63,7 @@ pub(in crate::worker_process) struct PrivateCopy {
     _directory: Directory,
     path: PathBuf,
     pinned: Fingerprint,
+    digest: [u8; 32],
 }
 
 impl PrivateCopy {
@@ -97,6 +102,11 @@ impl PrivateCopy {
             copy.write_all(&buffer[..size])?;
         }
         copy.sync_all()?;
+        // Pin mtime away from the current coarse kernel clock tick so any
+        // same-tick in-place write (even of identical bytes on a coarse-tick
+        // filesystem) visibly moves mtime.
+        let sentinel_secs = if copy.metadata()?.mtime() == 1 { 2 } else { 1 };
+        copy.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(sentinel_secs))?;
         if unsafe { libc::fchmod(copy.as_raw_fd(), COPY_MODE as libc::mode_t) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
@@ -107,6 +117,8 @@ impl PrivateCopy {
             .read_file(OsStr::new(COPY_NAME), true)
             .map_err(unusable)?;
         let pinned = Fingerprint::of(&executable.metadata()?);
+        let digest = hash.finalize();
+        let build = format!("sha256:{digest:x}");
         let path = parent_path.join(&name).join(COPY_NAME);
         Ok((
             executable,
@@ -114,8 +126,9 @@ impl PrivateCopy {
                 _directory: directory,
                 path,
                 pinned,
+                digest: digest.into(),
             },
-            format!("sha256:{:x}", hash.finalize()),
+            build,
         ))
     }
 
@@ -129,11 +142,30 @@ impl PrivateCopy {
             || named.nlink() != 1
             || named.mode() & 0o7777 != COPY_MODE
             || named.uid() != unsafe { libc::geteuid() }
+            || digest_file(executable)? != (self.pinned.length, self.digest)
         {
             return Err(AotError::Integrity);
         }
         Ok(self.path.clone())
     }
+}
+
+fn digest_file(file: &File) -> Result<(u64, [u8; 32]), std::io::Error> {
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    let mut offset = 0u64;
+    loop {
+        match file.read_at(&mut buffer, offset) {
+            Ok(0) => break,
+            Ok(size) => {
+                hash.update(&buffer[..size]);
+                offset += size as u64;
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok((offset, hash.finalize().into()))
 }
 
 fn unusable(error: FsError) -> AotError {
@@ -203,6 +235,40 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(&path, b"pinned bytes").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(COPY_MODE)).unwrap();
+        assert!(matches!(copy.path(&executable), Err(AotError::Integrity)));
+    }
+
+    #[test]
+    fn a_copy_pins_mtime_off_current_clock_so_same_tick_rewrites_move_mtime() {
+        let scratch = Scratch::new();
+        let mut installed = scratch.installed(b"pinned bytes");
+        let (executable, copy, _) = PrivateCopy::create(&mut installed, &scratch.0).unwrap();
+        assert!(
+            matches!(copy.pinned.modified, (1, 0) | (2, 0)),
+            "pinned mtime should be pinned off the current clock tick, got {:?}",
+            copy.pinned.modified
+        );
+        let path = copy.path(&executable).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&path, b"pinned bytes").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(COPY_MODE)).unwrap();
+        let after = Fingerprint::of(&executable.metadata().unwrap());
+        assert_ne!(after.modified, copy.pinned.modified);
+        assert!(matches!(copy.path(&executable), Err(AotError::Integrity)));
+    }
+
+    #[test]
+    fn a_copy_rewritten_with_different_bytes_is_refused_even_if_fingerprint_matches() {
+        let scratch = Scratch::new();
+        let mut installed = scratch.installed(b"pinned bytes");
+        let (executable, mut copy, _) = PrivateCopy::create(&mut installed, &scratch.0).unwrap();
+        let path = copy.path(&executable).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&path, b"evil payload").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(COPY_MODE)).unwrap();
+        // Simulate a coarse-tick filesystem where a same-length rewrite and
+        // mtime forgery left every stat field identical to the pinned snapshot.
+        copy.pinned = Fingerprint::of(&executable.metadata().unwrap());
         assert!(matches!(copy.path(&executable), Err(AotError::Integrity)));
     }
 

@@ -170,28 +170,14 @@ pub fn drain_codex_events(
             account_rate_limits.push(rate_limits);
             continue;
         }
-        if let crate::provider::CodexNotification::TokenUsageUpdated {
-            thread_id: observed_thread,
-            ..
-        } = &notification
-        {
-            if observed_thread != &thread_id {
-                continue;
-            }
-            if let Some(tokens) = state.usage_tracker.observe(
-                &notification,
-                &thread_id,
-                state.active_turn_id.as_deref(),
-            ) {
-                let model = state
-                    .selected_model
-                    .as_deref()
-                    .unwrap_or_else(|| run.model());
-                model_usage = Some(crate::provider::ModelTurnUsage {
-                    model: model.trim_start_matches("codex/").to_string(),
-                    tokens,
-                });
-            }
+        if let Some(usage) = observe_turn_usage(
+            &mut state.usage_tracker,
+            &notification,
+            &thread_id,
+            state.active_turn_id.as_deref(),
+            state.selected_model.as_deref().unwrap_or(run.model()),
+        ) {
+            model_usage = Some(usage);
         }
         let stream_closed = matches!(
             notification,
@@ -282,6 +268,7 @@ pub fn drain_codex_events(
         && !state.notification_only
         && !approval_waits_for_successor
     {
+        let reconciled_turn_id = state.active_turn_id.clone();
         backfill_completed_turn(
             &client,
             state,
@@ -294,6 +281,31 @@ pub fn drain_codex_events(
             &mut terminal_failure,
         )?;
         if prompt_completed {
+            // The stored record can end the turn while reports it streamed before are still
+            // buffered. The turn settles with this batch, so its usage is counted here; a later
+            // drain has no turn left to give it to.
+            for notification in &state.buffered_notifications {
+                if let Some(usage) = observe_turn_usage(
+                    &mut state.usage_tracker,
+                    notification,
+                    &thread_id,
+                    reconciled_turn_id.as_deref(),
+                    state.selected_model.as_deref().unwrap_or(run.model()),
+                ) {
+                    model_usage = Some(usage);
+                }
+                if let crate::provider::CodexNotification::TokenUsageUpdated {
+                    thread_id: observed,
+                    turn_id,
+                    usage,
+                    ..
+                } = notification
+                {
+                    if *observed == thread_id && Some(turn_id) == reconciled_turn_id.as_ref() {
+                        resolved_usage = Some(*usage);
+                    }
+                }
+            }
             state.turn_tracker.clear_legacy_completion_hint();
             state.authoritative_backfill_gate.reset();
         }
@@ -387,6 +399,21 @@ pub(super) fn codex_turn_should_backfill(
         drained_to_quiet,
     )
     .is_some()
+}
+
+/// The model usage of `turn_id` so far, when `notification` reports a new total for it.
+fn observe_turn_usage(
+    tracker: &mut super::model_usage::CodexUsageTracker,
+    notification: &crate::provider::CodexNotification,
+    thread_id: &str,
+    turn_id: Option<&str>,
+    model: &str,
+) -> Option<crate::provider::ModelTurnUsage> {
+    let tokens = tracker.observe(notification, thread_id, turn_id)?;
+    Some(crate::provider::ModelTurnUsage {
+        model: model.trim_start_matches("codex/").to_string(),
+        tokens,
+    })
 }
 
 // MP-08 / MP-10 / MP-11: another thread cannot contribute accounting counters.
@@ -561,6 +588,91 @@ mod tests {
             ["codex", "spark"],
             "a bounded poll must keep every observed account limit"
         );
+    }
+
+    #[test]
+    fn usage_buffered_while_the_stored_record_ends_the_turn_is_counted_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let (done_tx, done_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = accept(stream).unwrap();
+            let Message::Text(request) = socket.read().unwrap() else {
+                panic!("expected a request");
+            };
+            let request: Value = serde_json::from_str(&request).unwrap();
+            assert_eq!(request["method"], "thread/turns/list");
+            let tokens = |input: u64, output: u64| {
+                json!({"inputTokens": input, "outputTokens": output, "cachedInputTokens": 0,
+                    "reasoningOutputTokens": 0, "totalTokens": input + output})
+            };
+            for (thread_id, turn_id, total, last) in [
+                ("thread", "turn", tokens(1_000, 100), tokens(400, 40)),
+                ("thread", "turn", tokens(1_500, 150), tokens(500, 50)),
+                ("thread", "next", tokens(9_000, 900), tokens(7_500, 750)),
+                ("other", "turn", tokens(8_000, 800), tokens(8_000, 800)),
+            ] {
+                socket
+                    .send(Message::Text(
+                        json!({"method": "thread/tokenUsage/updated", "params": {
+                            "threadId": thread_id, "turnId": turn_id,
+                            "tokenUsage": {"total": total, "last": last,
+                                "modelContextWindow": 128_000}}})
+                        .to_string()
+                        .into(),
+                    ))
+                    .unwrap();
+            }
+            socket
+                .send(Message::Text(
+                    json!({"jsonrpc": "2.0", "id": request["id"], "result": {"data": [{
+                        "id": "turn", "status": "completed",
+                        "items": [{"type": "agentMessage", "id": "reply", "text": "done"}]
+                    }]}})
+                    .to_string()
+                    .into(),
+                ))
+                .unwrap();
+            done_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        });
+        let (socket, _) = connect(&endpoint).unwrap();
+        let run = RuntimeProviderRun::new(
+            "run",
+            &LaunchProviderRequest::new("session", "codex", "codex", "default", "default"),
+            ProviderLaunchResult {
+                endpoint_mode: AgentEndpointMode::Managed,
+                process_label: "usage backfill fixture".into(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: vec![],
+                pty_env: BTreeMap::new(),
+                pty_env_remove: vec![],
+                working_directory: None,
+                structured_endpoint: Some(endpoint.clone()),
+            },
+        );
+        let mut state = CodexRuntimeState::new(endpoint, "thread".into(), socket, 1);
+        state.active_turn_id = Some("turn".into());
+
+        let ended = drain_codex_events(&run, &mut state, None).unwrap();
+        assert!(ended.prompt_completed);
+        let counted = ended
+            .model_usage
+            .iter()
+            .map(|usage| (usage.tokens.input_tokens, usage.tokens.output_tokens))
+            .collect::<Vec<_>>();
+        assert_eq!(counted, [(900, 90)]);
+        assert_eq!(
+            ended.resolved_usage.and_then(|usage| usage.total_tokens),
+            Some(1_650)
+        );
+
+        let later = drain_codex_events(&run, &mut state, None).unwrap();
+        assert!(later.model_usage.is_empty());
+        assert!(later.resolved_usage.is_none());
+        done_tx.send(()).unwrap();
+        server.join().unwrap();
     }
 
     #[test]

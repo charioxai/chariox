@@ -1064,6 +1064,79 @@ fn a_hot_reload_tells_the_relay_it_is_a_reload() {
     );
 }
 
+/// A kernel can be stopped the moment it registers, before the relay has answered and while its
+/// start is still under way. It still tells the relay why it leaves.
+#[test]
+fn a_stop_during_the_relay_registration_still_closes_the_connection() {
+    let scratch = std::env::temp_dir().join(format!("hr-relay-stop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch).unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let relay = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let relay_url = format!("ws://{}", relay.local_addr().unwrap());
+    let (pid_tx, pid_rx) = tokio::sync::watch::channel(0);
+    let (read_tx, read_rx) = std::sync::mpsc::channel();
+    // A relay that stops the kernel as soon as it reads the registration, never answers it, and
+    // reports what that connection said once it ends.
+    runtime.spawn(async move {
+        while let Ok((stream, _)) = relay.accept().await {
+            let (mut pid_rx, read_tx) = (pid_rx.clone(), read_tx.clone());
+            tokio::spawn(async move {
+                let Ok(mut socket) = accept_as_relay(stream).await else {
+                    return;
+                };
+                let mut read = Vec::<Value>::new();
+                while let Some(Ok(message)) = socket.next().await {
+                    let Message::Text(text) = message else {
+                        continue;
+                    };
+                    let value: Value = serde_json::from_str(&text).unwrap();
+                    if value["kind"] == "daemon_register" {
+                        let pid = *pid_rx.wait_for(|pid| *pid > 1).await.unwrap();
+                        unsafe { libc::kill(pid, libc::SIGTERM) };
+                    }
+                    read.push(value);
+                }
+                if read.iter().any(|value| value["kind"] == "daemon_register") {
+                    let _ = read_tx.send(read);
+                }
+            });
+        }
+    });
+    let mut kernel = start_kernel_with(
+        &scratch,
+        &[
+            ("CHARIOX_RELAY_URL", PathBuf::from(&relay_url)),
+            ("CHARIOX_RELAY_TOKEN", PathBuf::from("hot-reload-stop")),
+            ("CHARIOX_DAEMON_ID", PathBuf::from("hr-relay-stop")),
+        ],
+    );
+    pid_tx.send(kernel.child.id() as i32).unwrap();
+    let read = read_rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the kernel registered and its connection ended");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = kernel.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the kernel did not stop");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let kinds: Vec<_> = read.iter().map(|message| message["kind"].clone()).collect();
+    let last = read.last().unwrap();
+    assert!(
+        last["kind"] == "close" && last.get("kernel_reload").is_none() && status.success(),
+        "the stopped kernel's last relay message is not its Close ({status}): {kinds:?}"
+    );
+}
+
 /// A managed kernel reaches its slice Docker broker over a connection its
 /// supervisor handed it (`CHARIOX_SLICE_DOCKER_BROKER_FD`, with no socket path
 /// to reconnect to): the new program keeps that connection.

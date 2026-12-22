@@ -3008,6 +3008,10 @@ impl KernelRuntimeState {
         swept
     }
 
+    pub(crate) async fn wait_for_lifecycle_sweeps_idle(&self) {
+        self.lifecycle_sweeps.wait_idle().await;
+    }
+
     pub(crate) async fn sweep_agent_lifecycle_at_for_test(
         &self,
         now: u64,
