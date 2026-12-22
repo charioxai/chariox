@@ -1141,9 +1141,11 @@ know the setting: the home kernel removes H.264 from the offer it forwards. A ch
 same `display_retired` refusal as a navigation, and each viewer subscribes again. A Computer screen in VP8 needs PyAV
 on the machine; without it the refusal says to turn the setting on or install the library.
 
-Two known limits of the setting. The web client's Room browser card decodes only H.264, so with the setting off it shows
-the message that says to turn H.264 back on, not the page. And the setting does not reach a slice's own screen viewer
-(Selkies): it always encodes H.264, in software with x264, never with OpenH264.
+Three known limits of the setting. The web client's Room browser card decodes only H.264, so with the setting off it shows
+the message that says to turn H.264 back on, not the page. The setting does not reach a slice's own screen viewer
+(Selkies): it always encodes H.264, in software with x264, never with OpenH264. Last, a slice's kernel
+does not know the setting: once a Room browser in a slice was watched in H.264, its encoder goes on with VP8 after the
+setting is switched off, and keeps Cisco's OpenH264 loaded, unused, while that encoder process lives.
 
 When a turn ends with the usage-limit outcome, the kernel records `AgentInstance.usage_limit_stop`
 `{prompt_id, provider, account_profile, account_label, stopped_at_ms, resumes_at_ms?, refused?,
