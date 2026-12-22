@@ -154,7 +154,7 @@ test("deployed-workflow-api rejects non-object 200 JSON, blank path IDs, and NaN
 
     await assert.rejects(
       () => getDeploymentProject(testProfile, "   "),
-      /project id must not be empty/i,
+      /deployment project id is required/,
     )
 
     calls = 0

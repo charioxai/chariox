@@ -59,7 +59,8 @@ export async function getDeploymentProject(
   profile: RelayCloudProfile,
   projectId: string,
 ): Promise<DeploymentProjectResult> {
-  return getJson(profile, `/deployment-projects/${requirePathSegment(projectId, "project id")}`, {
+  const safeProjectId = requireNonBlank(projectId, "deployment project id")
+  return getJson(profile, `/deployment-projects/${encodeURIComponent(safeProjectId)}`, {
     accountId: profile.accountId,
   })
 }
@@ -89,10 +90,11 @@ export async function createDeploymentRelease(
   projectId: string,
   packagePath: string,
 ): Promise<PublicationReleaseResult & DeploymentCloudRequestIdentity> {
+  const safeProjectId = requireNonBlank(projectId, "deployment project id")
   const prepared = await preparePublicationReleasePackage(packagePath)
   return postJsonWithRequestIdentity(
     profile,
-    `/deployment-projects/${requirePathSegment(projectId, "project id")}/releases`,
+    `/deployment-projects/${encodeURIComponent(safeProjectId)}/releases`,
     {
       accountId: profile.accountId,
       ...prepared,
@@ -241,7 +243,7 @@ export async function createDeploymentClaim(
     readonly expiresInSeconds?: number
   },
 ): Promise<CreateDeploymentClaimResult> {
-  return postJson(profile, `/deployment-projects/${requirePathSegment(input.projectId, "project id")}/claims`, {
+  return postJson(profile, `/deployment-projects/${encodeURIComponent(requireNonBlank(input.projectId, "deployment project id"))}/claims`, {
     accountId: profile.accountId,
     releaseId: input.releaseId,
     ownershipMode: input.ownershipMode,
@@ -285,9 +287,11 @@ export async function revokeDeploymentClaim(
   projectId: string,
   claimId: string,
 ): Promise<DeploymentClaimResult> {
+  const safeProjectId = requireNonBlank(projectId, "deployment project id")
+  const safeClaimId = requireNonBlank(claimId, "deployment claim id")
   return postJson(
     profile,
-    `/deployment-projects/${requirePathSegment(projectId, "project id")}/claims/${requirePathSegment(claimId, "claim id")}/revoke`,
+    `/deployment-projects/${encodeURIComponent(safeProjectId)}/claims/${encodeURIComponent(safeClaimId)}/revoke`,
     { accountId: profile.accountId },
   )
 }
@@ -296,7 +300,8 @@ export async function getDeploymentAccess(
   profile: RelayCloudProfile,
   projectId: string,
 ): Promise<DeploymentAccessResult> {
-  return getJson(profile, `/deployment-projects/${requirePathSegment(projectId, "project id")}/access`, {
+  const safeProjectId = requireNonBlank(projectId, "deployment project id")
+  return getJson(profile, `/deployment-projects/${encodeURIComponent(safeProjectId)}/access`, {
     accountId: profile.accountId,
   })
 }
@@ -310,7 +315,7 @@ export async function upsertDeploymentProjectMember(
     readonly role: DeploymentControlRole
   },
 ): Promise<DeploymentAccessResult> {
-  return postJson(profile, `/deployment-projects/${requirePathSegment(input.projectId, "project id")}/members`, {
+  return postJson(profile, `/deployment-projects/${encodeURIComponent(requireNonBlank(input.projectId, "deployment project id"))}/members`, {
     accountId: profile.accountId,
     granteeAccountId: input.granteeAccountId,
     userEmail: input.userEmail,
@@ -323,9 +328,11 @@ export async function revokeDeploymentProjectMember(
   projectId: string,
   memberId: string,
 ): Promise<DeploymentAccessResult> {
+  const safeProjectId = requireNonBlank(projectId, "deployment project id")
+  const safeMemberId = requireNonBlank(memberId, "deployment member id")
   return postJson(
     profile,
-    `/deployment-projects/${requirePathSegment(projectId, "project id")}/members/${requirePathSegment(memberId, "member id")}/revoke`,
+    `/deployment-projects/${encodeURIComponent(safeProjectId)}/members/${encodeURIComponent(safeMemberId)}/revoke`,
     { accountId: profile.accountId },
   )
 }
@@ -384,9 +391,10 @@ export async function revokeDeploymentAudienceGrant(
   environmentId: string,
   grantId: string,
 ): Promise<DeploymentAudienceResult> {
+  const safeGrantId = requireNonBlank(grantId, "deployment audience grant id")
   return postJson(
     profile,
-    `${deploymentAudiencePath(projectId, environmentId)}/grants/${requirePathSegment(grantId, "grant id")}/revoke`,
+    `${deploymentAudiencePath(projectId, environmentId)}/grants/${encodeURIComponent(safeGrantId)}/revoke`,
     { accountId: profile.accountId },
   )
 }
@@ -415,9 +423,10 @@ export async function revokeDeploymentAudienceApiKey(
   environmentId: string,
   apiKeyId: string,
 ): Promise<DeploymentAudienceResult> {
+  const safeApiKeyId = requireNonBlank(apiKeyId, "deployment audience API key id")
   return postJson(
     profile,
-    `${deploymentAudiencePath(projectId, environmentId)}/api-keys/${requirePathSegment(apiKeyId, "api key id")}/revoke`,
+    `${deploymentAudiencePath(projectId, environmentId)}/api-keys/${encodeURIComponent(safeApiKeyId)}/revoke`,
     { accountId: profile.accountId },
   )
 }
@@ -474,9 +483,10 @@ export async function revokeDeploymentAudienceMachineCredential(
   environmentId: string,
   credentialId: string,
 ): Promise<DeploymentAudienceResult> {
+  const safeCredentialId = requireNonBlank(credentialId, "deployment audience credential id")
   return postJson(
     profile,
-    `${deploymentAudiencePath(projectId, environmentId)}/machine-credentials/${requirePathSegment(credentialId, "credential id")}/revoke`,
+    `${deploymentAudiencePath(projectId, environmentId)}/machine-credentials/${encodeURIComponent(safeCredentialId)}/revoke`,
     { accountId: profile.accountId },
   )
 }
@@ -496,6 +506,9 @@ export async function listDeploymentCredentialProfiles(
     "/deployment-credentials",
     { accountId: profile.accountId },
   )
+  if (!Array.isArray(result.profiles)) {
+    throw new Error("deployed workflow request returned malformed credential profiles")
+  }
   return {
     profiles: result.profiles.map(withoutCredentialEnrollmentSetupDetails),
     setupAccess: result.setupAccess === "available" ? "available" : "restricted",
@@ -506,9 +519,10 @@ export async function getDeploymentCredentialEnrollment(
   profile: RelayCloudProfile,
   profileId: string,
 ): Promise<DeploymentCredentialEnrollmentResult> {
+  const safeProfileId = requireNonBlank(profileId, "deployment credential profile id")
   return getJson(
     profile,
-    `/deployment-credentials/${requirePathSegment(profileId, "profile id")}/enrollment`,
+    `/deployment-credentials/${encodeURIComponent(safeProfileId)}/enrollment`,
     { accountId: profile.accountId },
   )
 }
@@ -532,7 +546,7 @@ export async function armDeploymentCredentialCallbackChannel(
   const { profileId, ...body } = input
   return postJson(
     profile,
-    `/deployment-credentials/${requirePathSegment(profileId, "profile id")}/enrollment/callback-channel/arm`,
+    `/deployment-credentials/${encodeURIComponent(requireNonBlank(profileId, "deployment credential profile id"))}/enrollment/callback-channel/arm`,
     body,
   )
 }
@@ -545,8 +559,14 @@ export async function waitForDeploymentCredentialEnrollment(
     readonly maxAttempts?: number
   } = {},
 ): Promise<DeploymentCredentialEnrollmentResult> {
-  const intervalMs = Number.isFinite(options.intervalMs) ? Math.max(0, options.intervalMs!) : 1_000
-  const maxAttempts = Number.isFinite(options.maxAttempts) ? Math.max(1, Math.floor(options.maxAttempts!)) : 6
+  const rawInterval = options.intervalMs
+  const intervalMs = typeof rawInterval === "number" && Number.isFinite(rawInterval)
+    ? Math.max(0, Math.trunc(rawInterval))
+    : 1_000
+  const rawAttempts = options.maxAttempts
+  const maxAttempts = typeof rawAttempts === "number" && Number.isFinite(rawAttempts)
+    ? Math.max(1, Math.trunc(rawAttempts))
+    : 6
   let latest: DeploymentCredentialEnrollmentResult = { enrollment: null }
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     latest = await getDeploymentCredentialEnrollment(profile, profileId)
@@ -588,10 +608,11 @@ export async function requestDeploymentCredentialOperation(
     readonly waitForEnrollmentDetails?: boolean
   } = {},
 ): Promise<DeploymentCredentialProfileResult> {
+  const safeProfileId = requireNonBlank(profileId, "deployment credential profile id")
   const routeOperation = operation === "retry" ? "setup" : operation
   const result = await postJson<DeploymentCredentialProfileResult>(
     profile,
-    `/deployment-credentials/${requirePathSegment(profileId, "profile id")}/${routeOperation}`,
+    `/deployment-credentials/${encodeURIComponent(safeProfileId)}/${routeOperation}`,
     { accountId: profile.accountId },
   )
   if (operation !== "rotate" && operation !== "retry") return result
@@ -747,10 +768,11 @@ export async function operateDeploymentEnvironmentDomain(
     readonly operation: "verify" | "canonical" | "remove"
   },
 ): Promise<DeploymentEnvironmentDomainsResult> {
+  const safeDomainId = requireNonBlank(input.domainId, "deployment domain id")
   return postJson(
     profile,
     `${deploymentDomainsPath(input.projectId, input.environmentId)}`
-      + `/${requirePathSegment(input.domainId, "domain id")}/${input.operation}`,
+      + `/${encodeURIComponent(safeDomainId)}/${input.operation}`,
     { accountId: profile.accountId },
   )
 }
@@ -764,15 +786,16 @@ function deploymentAudiencePath(projectId: string, environmentId: string): strin
 }
 
 function deploymentEnvironmentPath(projectId: string, environmentId: string): string {
-  return `/deployment-projects/${requirePathSegment(projectId, "project id")}`
-    + `/environments/${requirePathSegment(environmentId, "environment id")}`
+  const safeProjectId = requireNonBlank(projectId, "deployment project id")
+  const safeEnvironmentId = requireNonBlank(environmentId, "deployment environment id")
+  return `/deployment-projects/${encodeURIComponent(safeProjectId)}`
+    + `/environments/${encodeURIComponent(safeEnvironmentId)}`
 }
 
-function requirePathSegment(value: string, label: string): string {
-  if (typeof value !== "string" || !value.trim()) {
-    throw new Error(`deployed workflow ${label} must not be empty`)
-  }
-  return encodeURIComponent(value)
+function requireNonBlank(value: string, label: string): string {
+  const trimmed = typeof value === "string" ? value.trim() : ""
+  if (!trimmed) throw new Error(`${label} is required`)
+  return trimmed
 }
 
 async function getJson<TResponse>(
