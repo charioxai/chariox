@@ -370,3 +370,66 @@ test("non-loopback HTTP and credential-bearing targets are rejected; non-HTTP st
   assert.equal(signWebBotAuthRequest({ method: "GET", url: "chrome-extension://extension-id/page" }, signer), null);
   signer.destroy();
 });
+
+test("Row 1449: activate() does not install a retired/replaced signer after Fetch.enable and attachTab() does not resurrect cleared sessions", async () => {
+  const sent = [];
+  let releaseEnable;
+  let releaseDisable;
+  const connection = {
+    isOpen: () => true,
+    async send(method, params, sessionId) {
+      sent.push({ method, params, sessionId });
+      if (method === "Fetch.enable" && releaseEnable) {
+        const wait = releaseEnable;
+        releaseEnable = null;
+        await wait;
+      }
+      if (method === "Fetch.disable" && releaseDisable) {
+        const wait = releaseDisable;
+        releaseDisable = null;
+        await wait;
+      }
+      return {};
+    },
+  };
+  const browser = new BrowserCdpClient({ connectionFactory: async () => connection });
+  browser.connection = connection;
+
+  // Case 1: signer disabled/retired while Fetch.enable is in flight must not be installed in bySession,
+  // and paused requests on that session must still be continued unsigned (not hung).
+  await browser.webBotAuth.configureTab("tab-race-1", signerInput());
+  let resolveEnable;
+  releaseEnable = new Promise((resolve) => { resolveEnable = resolve; });
+  const attaching = browser.webBotAuth.attachTab("tab-race-1", "sess-race-1");
+  await new Promise((r) => setImmediate(r));
+  await browser.webBotAuth.configureTab("tab-race-1", null);
+  resolveEnable();
+  await attaching;
+  assert.equal(browser.webBotAuth.bySession.has("sess-race-1"), false, "retired signer must not be installed after Fetch.enable");
+  assert.equal(browser.webBotAuth.unsignedSessions.has("sess-race-1"), true, "session with enabled Fetch must stay tracked as unsigned until Fetch.disable");
+
+  // Case 2: signer rotated while Fetch.enable is in flight installs the active replacement signer, not the destroyed old one.
+  await browser.webBotAuth.configureTab("tab-race-2", signerInput());
+  let resolveEnable2;
+  releaseEnable = new Promise((resolve) => { resolveEnable2 = resolve; });
+  const attaching2 = browser.webBotAuth.attachTab("tab-race-2", "sess-race-2");
+  await new Promise((r) => setImmediate(r));
+  await browser.webBotAuth.configureTab("tab-race-2", signerInput());
+  const replacement = browser.webBotAuth.byTab.get("tab-race-2");
+  resolveEnable2();
+  await attaching2;
+  assert.equal(browser.webBotAuth.bySession.get("sess-race-2"), replacement, "rotated signer must not be overwritten by destroyed predecessor");
+
+  // Case 3: attachTab() awaiting Fetch.disable on previousSession must not resurrect sessionByTab if cleared or re-attached concurrently.
+  await browser.webBotAuth.configureTab("tab-race-3", signerInput());
+  await browser.webBotAuth.attachTab("tab-race-3", "sess-old");
+  let resolveDisable;
+  releaseDisable = new Promise((resolve) => { resolveDisable = resolve; });
+  const reattaching = browser.webBotAuth.attachTab("tab-race-3", "sess-stale");
+  await new Promise((r) => setImmediate(r));
+  await browser.webBotAuth.clearTab("tab-race-3");
+  resolveDisable();
+  await reattaching;
+  assert.equal(browser.webBotAuth.sessionByTab.has("tab-race-3"), false, "stale attachTab must not resurrect cleared tab session");
+  await browser.webBotAuth.clearAll();
+});
