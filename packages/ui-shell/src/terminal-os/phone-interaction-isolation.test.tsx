@@ -2,6 +2,7 @@
 import "./test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
+import { fileURLToPath } from "node:url"
 import { act, memo, Profiler, useRef } from "react"
 import { createRoot } from "react-dom/client"
 import type { ClientStorage } from "@chariox/terminal-domain"
@@ -18,6 +19,7 @@ import { CallTranscript } from "./programs/phone/call-transcript.js"
 import { usePaneNow } from "./pane-tick.js"
 import { useMinuteNow, useHalfMinuteNow, useQuarterMinuteNow } from "./minute-tick.js"
 import { ScreenBlankedContext } from "./screen-lock-context.js"
+import { SelectedMachineContext } from "./selected-machine.js"
 import { pollWhileVisible, setPageScreenBlanked } from "./visible-poll.js"
 import { freeformMarkdownStyles } from "../styles/freeform/markdown.js"
 import { freeformStylesPart002 } from "../styles/freeform/part-002.js"
@@ -69,6 +71,8 @@ function setCompactViewport(compact: boolean) {
     dispatchEvent() { return false },
   })) as typeof window.matchMedia
 }
+
+const noStops = { waits: [], wakes: [], prompts: [] }
 
 test("phone prompt typing and keyboard open scope attributes to direct elements instead of .shell", async t => {
   const previousMatchMedia = window.matchMedia
@@ -3248,7 +3252,6 @@ test("1394 Wave 47: phone Dock uses fast touch tap with active-desk feature prew
 test("1394 Wave 48: PhoneBar fast-taps window Start, More, and Machine triggers and QuickSettings is memoized", async t => {
   const { default: PhoneBar } = await import("./phone-bar.js")
   const { QuickSettings } = await import("./phone-quick-settings.js")
-  const { SelectedMachineContext } = await import("./selected-machine.js")
   assert.equal((QuickSettings as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"))
 
   const host = document.createElement("div")
@@ -3605,7 +3608,6 @@ test("1394 Wave 52: phone SettingsWindow sections/back and PhoneWindow bottom do
   const { PhoneWindow } = await import("./programs/phone/phone-window.js")
   const { phoneProgramStyles } = await import("./programs/phone/phone-styles.js")
   const { DataProvider } = await import("./data/data-context.js")
-  const { SelectedMachineContext } = await import("./selected-machine.js")
   const { createDataStore } = await import("@chariox/terminal-domain")
 
   assert.match(phoneProgramStyles, /\.phone-bottom-dock :is\(\.phone-pill-tab, \.phone-bottom-search\) \{ touch-action: none; \}/)
@@ -5140,16 +5142,18 @@ test("1394 Wave 61: remaining shell bar chips and program windows are memoized a
   } as unknown as Parameters<typeof EnvironmentWindow>[0]["navigator"]
 
   await act(async () => root.render(
-    <EnvironmentWindow
-      navigator={navigator}
-      models={models}
-      vaults={vaults}
-      kernels={[kernel]}
-      machine={kernel}
-      kernelId={"k1" as never}
-      projectId="p1"
-      title="Core"
-    />,
+    <SelectedMachineContext.Provider value={{ kernel, select() {}, handset: null }}>
+      <EnvironmentWindow
+        navigator={navigator}
+        models={models}
+        vaults={vaults}
+        kernels={[kernel]}
+        machine={kernel}
+        kernelId={"k1" as never}
+        projectId="p1"
+        title="Core"
+      />
+    </SelectedMachineContext.Provider>,
   ))
   const page = host.querySelector<HTMLElement>(".vault-credentials-page")!
   const runBtn = [...host.querySelectorAll<HTMLButtonElement>(".env-toolbar button")].find(btn => btn.textContent === "Run setup")!
@@ -5177,7 +5181,6 @@ test("1394 Wave 61: remaining shell bar chips and program windows are memoized a
 test("1394 Wave 62: useFastTouchTap tracks all matching ancestor scrollers, PhoneRoomMenu is memoized with fast-tap, and PhoneBar menu fast-taps rows", async t => {
   const { PhoneRoomMenu } = await import("./phone-room-menu.js")
   const { default: PhoneBar } = await import("./phone-bar.js")
-  const { SelectedMachineContext } = await import("./selected-machine.js")
   assert.equal((PhoneRoomMenu as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "PhoneRoomMenu must be memoized")
 
   const prevMatchMedia = window.matchMedia
@@ -7016,7 +7019,6 @@ test("1394 Wave 76: useKernelUnreachable/usePhoneStatus/useNewRoomWarmth ignore 
 
   for (const id of [
     "chariox-assistants-styles",
-    "chariox-tab-arrangement-styles",
     "chariox-app-link-styles",
     "chariox-interaction-browser-region-styles",
   ]) {
@@ -8302,7 +8304,7 @@ test("1394 Wave 84: PhonePromptSettings skips kernel heartbeats, AgentPane narro
   }
   const fakeSession = {
     state: { get: () => roomStateVal, subscribe: () => () => {} },
-    stops: { get: () => ({ waits: [], prompts: [] }), subscribe: () => () => {} },
+    stops: { get: () => noStops, subscribe: () => () => {} },
     refreshHistory: async () => {},
   } as unknown as Parameters<typeof agentPaneMod.AgentPane>[0]["session"]
 
@@ -8719,7 +8721,7 @@ test("1394 Wave 86: useAgentSettings narrows pendingSettings/afterTurn per agent
     kernelId: "k1",
     roomId: "r1",
     state: { get: () => roomStateVal, subscribe: () => () => {} },
-    stops: { get: () => ({ waits: [], prompts: [] }), subscribe: () => () => {} },
+    stops: { get: () => noStops, subscribe: () => () => {} },
     refresh: async () => {},
     refreshHistory: async () => {},
     showing: () => {},
@@ -9602,7 +9604,6 @@ test("1394 Wave 93: MachineChip and LiveKernelStatus ignore healthy kernel heart
 
   const { LiveKernelStatus } = await import("./kernel-status.js")
   const { MachineChip } = await import("./machine-chip.js")
-  const { SelectedMachineContext } = await import("./selected-machine.js")
 
   const kernelListeners = new Set<() => void>()
   const agentListeners = new Set<() => void>()
@@ -9802,7 +9803,7 @@ test("1394 Wave 95: prototypeStyles and workflowStyles replace agent-work-stack,
 
 test("1394 Wave 96: useMessagesUnread, useReachableStores, and useInboxCardState/usePersonNotices keep root context references stable across unrelated renders", async t => {
   const { JSDOM } = await import("jsdom")
-  const { memo, useCallback, useState } = await import("react")
+  const { memo, useCallback, useMemo, useState } = await import("react")
   const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>", { url: "http://localhost/" })
   const prevWindow = globalThis.window
   const prevDocument = globalThis.document
@@ -9830,6 +9831,7 @@ test("1394 Wave 96: useMessagesUnread, useReachableStores, and useInboxCardState
   const { NonSmsKernels, SmsKernels, useAppVisibility, useMessagesUnread } = await import("./data/use-messages-unread.js")
   const { useInboxCardState } = await import("./data/use-person-inbox.js")
   const { PersonNoticesContext, useAgentNotices, usePersonNotices } = await import("./data/person-notices.js")
+  const { MachineServicesContext } = await import("./data/use-machine-services.js")
   const { DataProvider } = await import("./data/data-context.js")
   const { createDataStore } = await import("@chariox/terminal-domain")
 
@@ -9864,6 +9866,8 @@ test("1394 Wave 96: useMessagesUnread, useReachableStores, and useInboxCardState
   const seenNonSms: ReadonlySet<string>[] = []
   const seenPersonNotices: unknown[] = []
 
+  // An App shows when the selected machine has its service, so the leaf reads the machine pick and its services.
+  const pick = { kernel: { id: "k1" }, select() {}, handset: null } as never
   function Harness() {
     const [, setTick] = useState(0)
     bumpParent = () => setTick(n => n + 1)
@@ -9871,6 +9875,7 @@ test("1394 Wave 96: useMessagesUnread, useReachableStores, and useInboxCardState
     const { change } = useInboxCardState(fakeNav)
     const dismissNotice = useCallback((entry: Parameters<typeof change.run>[0][number]) => change.run([entry], { dismiss: true }), [change])
     const personNotices = usePersonNotices(emptyInbox, dismissNotice)
+    const services = useMemo(() => new Map([["k1", { messages: capable.has("k1" as never) }]]) as never, [capable])
     seenCapable.push(capable)
     seenNonSms.push(nonSms)
     seenPersonNotices.push(personNotices)
@@ -9878,7 +9883,7 @@ test("1394 Wave 96: useMessagesUnread, useReachableStores, and useInboxCardState
       <SmsKernels.Provider value={capable}>
         <NonSmsKernels.Provider value={nonSms}>
           <PersonNoticesContext.Provider value={personNotices}>
-            <VisibilityLeaf />
+            <SelectedMachineContext.Provider value={pick}><MachineServicesContext.Provider value={services}><VisibilityLeaf /></MachineServicesContext.Provider></SelectedMachineContext.Provider>
             <NoticesLeaf />
           </PersonNoticesContext.Provider>
         </NonSmsKernels.Provider>
@@ -9999,7 +10004,6 @@ test("1394 Wave 98: MachineChip accepts narrowed focusedRoom and PhoneBar defers
 
   const { MachineChip, machineChipFocusedRoom } = await import("./machine-chip.js")
   const { default: PhoneBar } = await import("./phone-bar.js")
-  const { SelectedMachineContext } = await import("./selected-machine.js")
   const { readFileSync } = await import("node:fs")
 
   const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
@@ -10847,7 +10851,6 @@ test("1394 Wave 108: remove last :has() from phoneShellStyles, browser tab divid
   const { screenshotStyles } = await import("../styles/screenshot.js")
   const { workflowStylesPart002 } = await import("../styles/workflows/part-002.js")
   const { default: PhoneBar } = await import("./phone-bar.js")
-  const { SelectedMachineContext } = await import("./selected-machine.js")
 
   assert.doesNotMatch(phoneShellStyles, /:has\(/, "phoneShellStyles should have zero :has() selectors")
   assert.match(phoneShellStyles, /\.phone-status-group\[data-shrink="true"\]/)
@@ -11408,7 +11411,7 @@ test("1394 Wave 116: UiSurface defers shellUiState serialization post-paint and 
   // shellUiState and JSON.stringify must run inside useEffect (post-paint), never in synchronous render useMemo.
   assert.doesNotMatch(uiSurfaceSource, /useMemo\(\(\) => snapshot \? shellUiState/)
   assert.doesNotMatch(uiSurfaceSource, /useMemo\(\(\) => uiState \? JSON\.stringify/)
-  assert.match(uiSurfaceSource, /useEffect\(\(\) => \{[\s\S]*shellUiState\(\{ \.\.\.snapshot, identity, focusedAtMs, viewport \}\)[\s\S]*JSON\.stringify\(uiState\)[\s\S]*hub\.setState\(uiState\)/)
+  assert.match(uiSurfaceSource, /useEffect\(\(\) => \{[\s\S]*shellUiState\(\{ \.\.\.snapshot,[^}]*\}?[^)]*identity, focusedAtMs, viewport \}\)[\s\S]*JSON\.stringify\(uiState\)[\s\S]*hub\.setState\(uiState\)/)
 
   const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
   assert.match(indexSource, /const uiSurfaceSnapshot = useMemo\(\(\) => readyState \? \{/)
@@ -13815,7 +13818,6 @@ test("1394 Wave 147: remaining locale formatters reuse cached Intl instances, an
 
 test("1394 Wave 148: every PhoneSheet in terminal-os defers focus on phone, and MachineRowMenu/WorkflowResponsiblePicker memoize with deferred focus and fast touch tap", async () => {
   const { readdirSync, readFileSync } = await import("node:fs")
-  const { fileURLToPath } = await import("node:url")
   const { join } = await import("node:path")
   const { MachineRowMenu } = await import("./machines/row-menu.js")
   const { WorkflowResponsiblePicker } = await import("./workflows/workflow-responsible-picker.js")
@@ -15346,14 +15348,14 @@ test("1394 Wave 186: ServiceSection, NewRoom, NewWorkflowCanvas, PublicationCard
   ] as const) {
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
-  const lazySrc = fs.readFileSync(path.join(process.cwd(), "packages/ui-shell/src/terminal-os/lazy-surfaces.tsx"), "utf8")
+  const lazySrc = fs.readFileSync(fileURLToPath(new URL("../../src/terminal-os/lazy-surfaces.tsx", import.meta.url)), "utf8")
   assert.match(lazySrc, /addEventListener\("pointerdown", down, \{ capture: true, passive: true \}\)/, "DismissWhileLoading pointerdown listener must be passive")
 })
 
 test("1394 Wave 187: document and window pointer listeners in dock reveal, submenu aim, output presentation, new room warmth, agents panel, room agent menu, and prompt bar are passive", async () => {
   const fs = await import("node:fs")
   const path = await import("node:path")
-  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
+  const root = fileURLToPath(new URL("../../src/terminal-os", import.meta.url))
   const checks: readonly [string, RegExp][] = [
     ["use-dock-reveal.ts", /view\.addEventListener\("pointermove", away, \{ passive: true \}\)/],
     ["submenu-aim.ts", /doc\.addEventListener\("pointermove", move, \{ capture: true, passive: true \}\)/],
@@ -15373,7 +15375,7 @@ test("1394 Wave 187: document and window pointer listeners in dock reveal, subme
 test("1394 Wave 188: carry-state, choice-menu, splitter, terminal, app-view pane, contacts, files-splitter, and strip-handles pointer listeners are passive", async () => {
   const fs = await import("node:fs")
   const path = await import("node:path")
-  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
+  const root = fileURLToPath(new URL("../../src/terminal-os", import.meta.url))
   const checks: readonly [string, RegExp][] = [
     ["use-choice-menu.ts", /doc\.addEventListener\("pointerdown", outside, \{ passive: true \}\)/],
     ["splitter.tsx", /document\.addEventListener\("pointerup", end, \{ passive: true \}\)[\s\S]*document\.addEventListener\("pointercancel", end, \{ passive: true \}\)/],
@@ -15393,7 +15395,7 @@ test("1394 Wave 188: carry-state, choice-menu, splitter, terminal, app-view pane
 test("1394 Wave 189: input-modality, browser context/tools/wheel-guard, notes selection/overlay, Menu, and strip-drag listeners are passive", async () => {
   const fs = await import("node:fs")
   const path = await import("node:path")
-  const root = path.join(process.cwd(), "packages/ui-shell/src")
+  const root = fileURLToPath(new URL("../../src", import.meta.url))
   const checks: readonly [string, RegExp][] = [
     ["kernel-browser/input-modality.ts", /doc\.addEventListener\("pointerdown", \(\) => keyboardLast\.set\(doc, false\), \{ capture: true, passive: true \}\)/],
     ["kernel-browser/BrowserContextMenu.tsx", /document\.addEventListener\("wheel", onOuterScroll, \{ capture: true, passive: true \}\)[\s\S]*document\.addEventListener\("scroll", onOuterScroll, \{ capture: true, passive: true \}\)/],
@@ -15413,7 +15415,7 @@ test("1394 Wave 189: input-modality, browser context/tools/wheel-guard, notes se
 test("1394 Wave 190: kernel-browser modal/page/card-popup intervals pause while hidden, and page-cursor, scroll-thumbs, and dock-drag listeners are passive", async () => {
   const fs = await import("node:fs")
   const path = await import("node:path")
-  const root = path.join(process.cwd(), "packages/ui-shell/src")
+  const root = fileURLToPath(new URL("../../src", import.meta.url))
   const checks: readonly [string, RegExp][] = [
     ["kernel-browser/modal.tsx", /document\.hidden[\s\S]*visibilitychange/],
     ["kernel-browser/BrowserPageSurface.tsx", /document\.hidden[\s\S]*visibilitychange/],

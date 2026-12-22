@@ -308,7 +308,7 @@ export function mountNotesOverlay(deps: {
   const stopSurfaceUpdates = subscribeNoteSurfaces(() => { wakeFrames(); ensurePoll() })
   const stopControllerUpdates = controller.subscribe(ensurePoll)
   const stopComposerUpdates = noteComposer.subscribe(ensurePoll)
-  wakeFrames()
+  if (document.getElementsByTagName("iframe").length > 0) wakeFrames()
   wake()
   void poll()
   return () => {

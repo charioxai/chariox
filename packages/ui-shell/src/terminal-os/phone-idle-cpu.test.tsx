@@ -102,7 +102,7 @@ test("row 1433: hidden phone dock, hidden retained AppViews, inert surfaces, and
   for (const required of [
     '.desktop[data-desk-active="false"]',
     ".desktop-home[inert]",
-    ".shell[inert]",
+    '.shell[data-shell-locked="true"]',
     "[hidden]",
     "[inert]",
     '.shell[data-phone-window="true"] > .dock',

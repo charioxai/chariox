@@ -51,7 +51,7 @@ function workflowScope(doc: Document, state: ShellState, windowId?: string): HTM
 
 export interface UiSurfaceProps {
   readonly host: HTMLElement
-  readonly navigator: Pick<Navigator, "openViewLink">
+  readonly navigator: Pick<Navigator, "openViewLink" | "roomNotice">
   readonly outline: readonly OutlineKernel[]
   /** False in a pop-out and before the shell knows its person. */
   readonly enabled: boolean
@@ -69,9 +69,12 @@ export interface UiSurfaceProps {
 export const UiSurface = memo(function UiSurface({ host, navigator, outline, enabled, context, snapshot, presence, onSurfaceOpened, panelShows }: UiSurfaceProps): null {
   const view = host.ownerDocument.defaultView!
   const latest = useRef<ShellUiContext | null>(null)
+  // The Room notice shows only when no other notice does, as ShellToasts draws them.
+  const roomNotice = useStore(navigator.roomNotice)
   useLayoutEffect(() => {
     latest.current = context ? {
       ...context,
+      notice: context.notice ?? (roomNotice ? { dismiss: () => navigator.roomNotice.update(() => null) } : null),
       reload: () => { setTimeout(() => view.location.reload(), 50) },
       rebindShortcut: (action, binding) => context.rebindRef?.current?.(action, binding) ?? { rebound: false, reason: "Shortcuts are not ready yet." },
       carry: context.carryRef?.current ?? null,
@@ -204,11 +207,11 @@ export const UiSurface = memo(function UiSurface({ host, navigator, outline, ena
       return
     }
     if (view.document.hidden) return
-    const uiState = shellUiState({ ...snapshot, panel: { ...snapshot.panel, shows }, browsers: browserChrome.browsers, browserRegions: browserChrome.regions, identity, focusedAtMs, viewport })
+    const uiState = shellUiState({ ...snapshot, notice: snapshot.notice ?? roomNotice, panel: { ...snapshot.panel, shows }, browsers: browserChrome.browsers, browserRegions: browserChrome.regions, identity, focusedAtMs, viewport })
     const stateKey = JSON.stringify(uiState)
     if (lastPublishedRef.current?.hub === hub && lastPublishedRef.current.stateKey === stateKey) return
     lastPublishedRef.current = { hub, stateKey }
     hub.setState(uiState)
-  }, [hub, snapshot, shows, browserChrome, identity, focusedAtMs, viewport, visibleRev, view])
+  }, [hub, snapshot, roomNotice, shows, browserChrome, identity, focusedAtMs, viewport, visibleRev, view])
   return null
 })

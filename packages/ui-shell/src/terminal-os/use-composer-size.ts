@@ -157,7 +157,8 @@ export function useComposerSize(
                 ? Math.min(Math.max(minHeight, measuredScrollHeight), autoMaximum)
                 : Math.min(prevHeight, autoMaximum)
             } else {
-              element.style.height = "0px"
+              // The field is never lower than minHeight, so measuring from there gives the same height as from zero.
+              element.style.height = `${minHeight}px`
               measuredScrollHeight = element.scrollHeight
               height = Math.min(Math.max(minHeight, measuredScrollHeight), autoMaximum)
             }

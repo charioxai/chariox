@@ -2416,7 +2416,7 @@ test("active Agent Call row-2 Take over and Hang up buttons lock to identical 68
     )
   })
 
-  const css = [...host.querySelectorAll("style")].map(el => el.textContent ?? "").join("\n")
+  const css = [...document.querySelectorAll("style")].map(el => el.textContent ?? "").join("\n")
   // conversationMaterial's 56px incoming-choice rule must not match .phone-conversation-actions
   // (otherwise late-mounted IncomingCallSurface/PhoneWindow styles shrink Take over from 68px to 56px).
   assert.match(

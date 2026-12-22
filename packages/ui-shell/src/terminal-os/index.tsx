@@ -749,11 +749,9 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   }, [])
   const rebindRef = useRef<((action: Parameters<typeof useShortcuts>[0]["handlers"] extends never ? never : import("@chariox/terminal-os-model").ShortcutAction, binding: string) => Rebind) | null>(null)
   const carryRef = useRef<CarryControls | null>(null)
-  // Automation reads the shown notice here; ShellToasts draws it and the Undo of a Room delete.
-  const roomNotice = useStore(navigator.roomNotice)
-  const notice = announcement?.message ?? roomNotice ?? null
-  const shownNotice = download?.name ?? shellNotice?.message ?? notice
-  const dismissToast = download ? () => dismissDownload(download.key) : shellNotice ? () => setShellNoticeQueue(queue => queue.slice(1)) : announcement ? () => recordAnnouncement(null) : roomNotice ? () => navigator.roomNotice.update(() => null) : undefined
+  // Automation reads the shown notice; UiSurface adds the Room notice, so a Room notice does not render the shell root.
+  const shownNotice = download?.name ?? shellNotice?.message ?? announcement?.message ?? null
+  const dismissToast = download ? () => dismissDownload(download.key) : shellNotice ? () => setShellNoticeQueue(queue => queue.slice(1)) : announcement ? () => recordAnnouncement(null) : undefined
   const [uiPresence] = useState(() => createStore(noPresence))
   // The Apps an agent may open by name (`app.open_installed`): the machines' own lists, the ones the Apps launcher shows.
   const readyState = session.status === "ready" ? session.state : null
