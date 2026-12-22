@@ -121,6 +121,8 @@ where
     inbox::spawn_inbox_delivery(server.clone());
     inbox::spawn_delivery_sweep(server.clone());
     let listener = TcpListener::bind(address).await?;
+    // The bound address, not the configured one: port 0 asks the system for a free port.
+    let address = listener.local_addr()?;
     eprintln!(
         "{}",
         serde_json::json!({

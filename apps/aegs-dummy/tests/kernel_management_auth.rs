@@ -1,9 +1,12 @@
 //! The real dummy AEGS on loopback: a kernel manages its connections by signing each request
 //! with its identity key and naming its secret owner id. No token, no Cloud.
 
-use std::net::TcpListener;
+use std::io::{BufRead, BufReader};
+use std::net::SocketAddr;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chariox_event_protocol::kernel_identity::{
@@ -19,6 +22,8 @@ struct Aegs {
     child: Child,
     port: u16,
     dir: std::path::PathBuf,
+    /// Reads the service's log to its end, so a full pipe never blocks the service.
+    log: Option<JoinHandle<String>>,
 }
 
 impl Aegs {
@@ -26,45 +31,76 @@ impl Aegs {
         Self::start_with(&[])
     }
 
+    /// Starts the service on a port it picks itself and returns once it reports that port, which
+    /// it does when it listens. How long its database takes to open does not matter; a service
+    /// that ends before that fails the test with its exit status and log.
     fn start_with(env: &[(&str, String)]) -> Self {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let dir = std::env::temp_dir().join(format!("aegs-kernel-auth-{port}"));
+        static STARTED: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "aegs-kernel-auth-{}-{}",
+            std::process::id(),
+            STARTED.fetch_add(1, Ordering::Relaxed)
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_chariox-aegs-dummy"));
         command
-            .env("CHARIOX_AEGS_ADDR", format!("127.0.0.1:{port}"))
+            .env("CHARIOX_AEGS_ADDR", "127.0.0.1:0")
             .env("CHARIOX_AEGS_DATABASE_PATH", dir.join("aegs.db"))
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         for (name, value) in env {
             command.env(name, value);
         }
-        let aegs = Self {
-            child: command.spawn().expect("the dummy AEGS starts"),
-            port,
-            dir,
-        };
-        for _ in 0..100 {
-            if ureq::get(&format!("http://127.0.0.1:{port}/healthz"))
-                .call()
-                .is_ok()
-            {
-                return aegs;
+        let mut child = command.spawn().expect("the dummy AEGS starts");
+        let stderr = BufReader::new(child.stderr.take().unwrap());
+        let (listening, port) = mpsc::channel();
+        let log = std::thread::spawn(move || {
+            let mut log = String::new();
+            for line in stderr.lines().map_while(Result::ok) {
+                if let Some(port) = listening_port(&line) {
+                    let _ = listening.send(port);
+                }
+                log.push_str(&line);
+                log.push('\n');
             }
-            std::thread::sleep(Duration::from_millis(50));
+            log
+        });
+        let mut aegs = Self {
+            child,
+            port: 0,
+            dir,
+            log: Some(log),
+        };
+        // The sender is dropped when the service closes its log, that is when it ends.
+        match port.recv() {
+            Ok(port) => aegs.port = port,
+            Err(_) => panic!(
+                "the dummy AEGS ended before it listened: {}",
+                aegs.child.wait().unwrap()
+            ),
         }
-        panic!("the dummy AEGS did not become healthy");
+        aegs
     }
+}
+
+/// The port in the service's `starting` event, which it writes once it listens.
+fn listening_port(line: &str) -> Option<u16> {
+    let event: Value = serde_json::from_str(line).ok()?;
+    if event["event"] != "starting" {
+        return None;
+    }
+    let address: SocketAddr = event["address"].as_str()?.parse().ok()?;
+    Some(address.port())
 }
 
 impl Drop for Aegs {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let log = self.log.take().and_then(|log| log.join().ok());
+        if std::thread::panicking() {
+            eprintln!("dummy AEGS log:\n{}", log.unwrap_or_default());
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
