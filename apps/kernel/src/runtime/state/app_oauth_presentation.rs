@@ -321,20 +321,20 @@ impl KernelRuntimeState {
                 let mut watch_rx = flow_rx.clone();
                 let card = async {
                     match self
-                    .await_oauth_consent_region(&spec, &card_id, &tab_id, &mut flow_rx)
-                    .await
-                {
-                    Ok(region) => {
-                        self.present_oauth_consent_card(
-                            &spec,
-                            &card_id,
-                            &tab_id,
-                            region,
-                            &mut flow_rx,
-                        )
+                        .await_oauth_consent_region(&spec, &card_id, &tab_id, &mut flow_rx)
                         .await
-                    }
-                    Err(state) => state,
+                    {
+                        Ok(region) => {
+                            self.present_oauth_consent_card(
+                                &spec,
+                                &card_id,
+                                &tab_id,
+                                region,
+                                &mut flow_rx,
+                            )
+                            .await
+                        }
+                        Err(state) => state,
                     }
                 };
                 let state = tokio::select! {

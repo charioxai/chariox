@@ -861,7 +861,9 @@ fn create_session_persists_and_reuses_provider_launch_defaults_from_user_config(
         ))
         .expect("session create should succeed")
     {
-        LocalDaemonResponse::SessionCreated { agent: Some(agent), .. } => agent,
+        LocalDaemonResponse::SessionCreated {
+            agent: Some(agent), ..
+        } => agent,
         other => panic!("unexpected response: {other:?}"),
     };
     assert_eq!(first_agent.provider(), "dev-stub");
@@ -885,7 +887,9 @@ fn create_session_persists_and_reuses_provider_launch_defaults_from_user_config(
         ))
         .expect("second session create should succeed")
     {
-        LocalDaemonResponse::SessionCreated { agent: Some(agent), .. } => agent,
+        LocalDaemonResponse::SessionCreated {
+            agent: Some(agent), ..
+        } => agent,
         other => panic!("unexpected response: {other:?}"),
     };
     assert_eq!(

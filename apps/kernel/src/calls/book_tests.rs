@@ -1138,7 +1138,6 @@ async fn hangup_is_idempotent_when_modem_rejects_already_terminated_call_and_pro
     assert!(service.open_calls().is_empty());
 }
 
-
 #[tokio::test]
 async fn row_1289_decline_refuses_to_claim_ended_when_modem_keeps_ringing() {
     let phone = Phone::new("calls-book-1289-stuck").await;

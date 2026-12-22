@@ -385,7 +385,9 @@ impl KernelRuntimeState {
         arguments: Value,
     ) -> Result<RuntimeToolResult, DaemonError> {
         let turn = self.ui_turn(auth_token)?;
-        Ok(self.ui_tool_with_turn(Some(auth_token), &turn, name, arguments).await)
+        Ok(self
+            .ui_tool_with_turn(Some(auth_token), &turn, name, arguments)
+            .await)
     }
 
     pub(crate) async fn ui_room_command(
@@ -420,7 +422,8 @@ impl KernelRuntimeState {
         }
         .to_owned();
         let target = logged_target(&arguments);
-        let result = if let Some(auth_token) = auth_token.filter(|_| opens_a_page(name, &arguments)) {
+        let result = if let Some(auth_token) = auth_token.filter(|_| opens_a_page(name, &arguments))
+        {
             self.open_page_for_person(auth_token, turn, arguments).await
         } else {
             self.run_ui_tool(turn, name, arguments).await

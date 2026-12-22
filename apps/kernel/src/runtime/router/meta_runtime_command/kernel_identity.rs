@@ -116,7 +116,11 @@ mod tests {
         let mut config = crate::DaemonConfig::for_tests();
         config.room_agent_tools = true;
         let harness = LocalRouterTestHarness::with_config(config);
-        let LocalDaemonResponse::SessionCreated { session, agent: Some(agent), .. } = harness
+        let LocalDaemonResponse::SessionCreated {
+            session,
+            agent: Some(agent),
+            ..
+        } = harness
             .dispatch(LocalDaemonRequest::CreateSession(
                 harness.fixture_session_request("kernel-status-cpu"),
             ))

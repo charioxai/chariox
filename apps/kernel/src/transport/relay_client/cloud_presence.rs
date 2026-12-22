@@ -66,7 +66,7 @@ impl DirectPresence {
                 state.screens += 1;
                 if !state.online && state.screens == 1 {
                     state.reason = "direct screen connected".into();
-                state.delay = Duration::ZERO;
+                    state.delay = Duration::ZERO;
                     return true;
                 }
                 false
@@ -83,7 +83,7 @@ impl Drop for ActiveScreen {
                 state.screens -= 1;
                 if !state.online && state.screens == 0 {
                     state.reason = "last direct screen disconnected".into();
-                state.delay = Duration::ZERO;
+                    state.delay = Duration::ZERO;
                     return true;
                 }
                 false
@@ -217,7 +217,9 @@ where
                 }
                 _ = tokio::time::sleep(intent.delay) => false,
             };
-            if replaced { continue; }
+            if replaced {
+                continue;
+            }
         }
         let mut attempt = 0_u32;
         while publish_once(&publish, &intent, attempt).await.is_err() {

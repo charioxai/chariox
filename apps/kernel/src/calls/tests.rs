@@ -1203,7 +1203,6 @@ fn row_1281_policy_persists_per_agent_prompt_additions_and_validates_bounds() {
     );
 }
 
-
 #[tokio::test]
 async fn row_1289_mmcli_decline_verifies_termination_and_retries_if_still_ringing() {
     use std::os::unix::fs::PermissionsExt as _;

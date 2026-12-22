@@ -1071,7 +1071,10 @@ async fn claude_assistant_loads_ui_invoke_and_app_tools_upfront_without_tool_sea
         .as_str()
         .expect("Claude Assistant must receive assistant server instructions");
     assert!(instructions.contains("chariox.ui_invoke"), "{instructions}");
-    assert!(instructions.contains("chariox.tools.find"), "{instructions}");
+    assert!(
+        instructions.contains("chariox.tools.find"),
+        "{instructions}"
+    );
     assert!(
         !instructions.contains("chariox.agents.run"),
         "Assistant server instructions must not advertise Room-agent delegation upfront: {instructions}"
@@ -1767,7 +1770,10 @@ async fn claude_assistant_tool_loading_setting_switches_between_upfront_and_on_d
     let instructions = init_on_demand["result"]["instructions"]
         .as_str()
         .expect("on_demand Claude Assistant must receive instructions");
-    assert!(instructions.contains("chariox.tools.find"), "{instructions}");
+    assert!(
+        instructions.contains("chariox.tools.find"),
+        "{instructions}"
+    );
     assert!(
         !instructions.contains("already loaded"),
         "on_demand instructions must not claim everyday tools are already loaded: {instructions}"
