@@ -4,7 +4,7 @@ import { overlayParent } from "./overlay-parent.js"
 import { excludeCaptureNode } from "../screenshot/capture-exclusions.js"
 import { isNoteResizeGesture, isSelectionGesture, type GestureEvent } from "./selection-gesture.js"
 import { multidomainEnabled } from "../platform/multidomain-feature.js"
-import { useEffect, useLayoutEffect, useReducer, useRef, useState } from "react"
+import { memo, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
 import { flushSync } from "react-dom"
 import { IconArrowUp, IconMessagePlus } from "@tabler/icons-react"
@@ -88,7 +88,7 @@ function NoteComposer({ request }: { request: NoteComposerRequest }) {
   </section>
 }
 
-export function NotesOverlay({ controller, surface, attach, report }: { controller: NotesController; surface: () => NoteSurface | null; attach(note: PromptNote): Promise<void>; report?(message: string): void }) {
+export const NotesOverlay = memo(function NotesOverlay({ controller, surface, attach, report }: { controller: NotesController; surface: () => NoteSurface | null; attach(note: PromptNote): Promise<void>; report?(message: string): void }) {
   const [, refresh] = useReducer(n => n + 1, 0), fromSelection = useRef<NoteComposerRequest | null>(null)
   useEffect(() => controller.subscribe(refresh), [controller])
   useEffect(() => noteComposer.subscribe(refresh), [])
@@ -109,7 +109,7 @@ export function NotesOverlay({ controller, surface, attach, report }: { controll
     <NoteBubble controller={controller} surface={target} onOpen={anchor => void open(anchor)} />
     {request ? <NoteComposer key={request.quote + request.anchor.x + request.anchor.y + request.comment} request={request} /> : null}
   </>
-}
+})
 
 export function mountNotesOverlay(deps: {
   client(): UserAppKernelClient | null; binding(): string

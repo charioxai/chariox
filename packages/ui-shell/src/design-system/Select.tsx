@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { type ReactElement, type SelectHTMLAttributes } from "react"
+import { memo, type ReactElement, type SelectHTMLAttributes } from "react"
 
 export type SelectProps = SelectHTMLAttributes<HTMLSelectElement> & {
   readonly wrapperClassName?: string
 }
 
-export function Select({ className, wrapperClassName, children, ...rest }: SelectProps): ReactElement {
+export const Select = memo(function Select({ className, wrapperClassName, children, ...rest }: SelectProps): ReactElement {
   return (
     <div className={wrapperClassName ? `ds-select ${wrapperClassName}` : "ds-select"}>
       <select
@@ -18,4 +18,4 @@ export function Select({ className, wrapperClassName, children, ...rest }: Selec
       <span className="ds-select-caret" aria-hidden="true" />
     </div>
   )
-}
+})

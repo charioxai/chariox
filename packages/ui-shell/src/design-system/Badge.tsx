@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { type HTMLAttributes, type ReactElement, type ReactNode } from "react"
+import { memo, type HTMLAttributes, type ReactElement, type ReactNode } from "react"
 
 export type BadgeTone = "working" | "ready" | "idle" | "done" | "error" | "warning" | "warn" | "collaborator" | "unknown" | "neutral"
 
@@ -10,7 +10,7 @@ export type BadgeProps = HTMLAttributes<HTMLSpanElement> & {
   readonly children: ReactNode
 }
 
-export function Badge({
+export const Badge = memo(function Badge({
   tone = "neutral",
   animated = false,
   children,
@@ -27,4 +27,4 @@ export function Badge({
       {children}
     </span>
   )
-}
+})

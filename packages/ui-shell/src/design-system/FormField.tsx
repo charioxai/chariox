@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { type HTMLAttributes, type ReactElement, type ReactNode, useId, Children, cloneElement, isValidElement } from "react"
+import { memo, type HTMLAttributes, type ReactElement, type ReactNode, useId, Children, cloneElement, isValidElement } from "react"
 
 export type FormFieldProps = Omit<HTMLAttributes<HTMLDivElement>, "children"> & {
   readonly label: ReactNode
@@ -10,7 +10,7 @@ export type FormFieldProps = Omit<HTMLAttributes<HTMLDivElement>, "children"> & 
   readonly children: ReactElement
 }
 
-export function FormField({
+export const FormField = memo(function FormField({
   label,
   description,
   error,
@@ -53,4 +53,4 @@ export function FormField({
       )}
     </div>
   )
-}
+})

@@ -15458,3 +15458,30 @@ test("1394 Wave 191: kernel-browser surfaces memoize and useAgentPointer pauses 
   const pointerSrc = fs.readFileSync(path.join(process.cwd(), "packages/ui-shell/src/kernel-browser/AgentPointer.tsx"), "utf8")
   assert.match(pointerSrc, /document\.addEventListener\("visibilitychange", onVisibility\)/, "useAgentPointer must pause polling while hidden")
 })
+
+test("1394 Wave 192: design-system Button, Badge, ScrollArea, Select, FormField, Skeleton, Tooltip, AgentPointerMark, and NotesOverlay memoize", async () => {
+  const { Button } = await import("../design-system/Button.js")
+  const { Badge } = await import("../design-system/Badge.js")
+  const { ScrollArea } = await import("../design-system/ScrollArea.js")
+  const { Select } = await import("../design-system/Select.js")
+  const { FormField } = await import("../design-system/FormField.js")
+  const { Skeleton } = await import("../design-system/Skeleton.js")
+  const { Tooltip } = await import("../design-system/Tooltip.js")
+  const { AgentPointerMark } = await import("../ui/agent-pointer-mark.js")
+  const { NotesOverlay } = await import("../notes/overlay.js")
+
+  for (const [name, comp] of [
+    ["Button", Button],
+    ["Badge", Badge],
+    ["ScrollArea", ScrollArea],
+    ["Select", Select],
+    ["FormField", FormField],
+    ["Skeleton", Skeleton],
+    ["Skeleton.Text", Skeleton.Text],
+    ["Tooltip", Tooltip],
+    ["AgentPointerMark", AgentPointerMark],
+    ["NotesOverlay", NotesOverlay],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+})

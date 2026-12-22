@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // An agent's pointer: an arrow and the agent's name in its Actor colour (`--actor-<colour>`), with its tip at `left`/`top`.
 // The kernel browser draws it over a page; the shell draws it over the screen while an agent uses the person's UI.
+import { memo } from "react"
 import { IconPointerFilled } from "@tabler/icons-react"
 
-export function AgentPointerMark({ name, color, dimmed = false, left, top, nodeRef }: {
+export const AgentPointerMark = memo(function AgentPointerMark({ name, color, dimmed = false, left, top, nodeRef }: {
   readonly name: string
   readonly color: string
   readonly dimmed?: boolean
@@ -16,4 +17,4 @@ export function AgentPointerMark({ name, color, dimmed = false, left, top, nodeR
     <IconPointerFilled aria-hidden="true" />
     <span>{name}</span>
   </div>
-}
+})

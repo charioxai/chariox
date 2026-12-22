@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { type HTMLAttributes, type ReactElement, type ReactNode } from "react"
+import { memo, type HTMLAttributes, type ReactElement, type ReactNode } from "react"
 
 export type TooltipSide = "top" | "bottom" | "left" | "right"
 
@@ -11,7 +11,7 @@ export type TooltipProps = HTMLAttributes<HTMLSpanElement> & {
   readonly children: ReactNode
 }
 
-export function Tooltip({
+export const Tooltip = memo(function Tooltip({
   label,
   side = "top",
   trigger = "hover-focus",
@@ -30,4 +30,4 @@ export function Tooltip({
       <span className="ds-tooltip" role="tooltip">{label}</span>
     </span>
   )
-}
+})
