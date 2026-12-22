@@ -17,6 +17,24 @@
     "license": "MPL-2.0",
     "wheel_flavor": "gpl",
     "bundled_license_notes": "Official wheels include libx264 under GPL-2.0-or-later and FFmpeg under LGPL-2.1-or-later. See the pinned source LICENSES.md.",
+    "bundled_sources": {
+      "x264": {
+        "version": "core 165, branch stable",
+        "revision": "b35605ace3ddf7c1a5d67a2eb553f034aef41d55",
+        "license": "GPL-2.0-or-later",
+        "url": "https://code.videolan.org/videolan/x264/-/archive/b35605ace3ddf7c1a5d67a2eb553f034aef41d55/x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55.tar.bz2",
+        "sha256": "6eeb82934e69fd51e043bd8c5b0d152839638d1ce7aa4eea65a3fedcf83ff224",
+        "size": 848719
+      },
+      "ffmpeg": {
+        "version": "8.1, tag n8.1",
+        "revision": "9047fa1b084f76b1b4d065af2d743df1b40dfb56",
+        "license": "LGPL-2.1-or-later",
+        "url": "https://ffmpeg.org/releases/ffmpeg-8.1.tar.xz",
+        "sha256": "b072aed6871998cce9b36e7774033105ca29e33632be5b6347f3206898e0756a",
+        "size": 11702216
+      }
+    },
     "source": {
       "url": "https://github.com/selkies-project/pixelflux/archive/6974a8c16a14dc0040d5ed937d633a6ceb4c926d.tar.gz",
       "filename": "pixelflux.tar.gz",

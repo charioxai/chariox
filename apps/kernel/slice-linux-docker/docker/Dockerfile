@@ -474,6 +474,8 @@ RUN chmod +x /opt/chariox-slice/browser-cdp.mjs \
 
 # The licence texts of what is compiled into the binaries above.
 COPY LICENSE THIRD_PARTY_LICENSES.md /usr/share/doc/chariox/
+# And of Selkies, pixelflux and pcmflux with the libraries their packages contain.
+COPY scripts/licensing/native/selkies.md scripts/licensing/native/x264.md scripts/licensing/native/ffmpeg.md /usr/share/doc/chariox-selkies/
 
 ARG CHARIOX_RELAY_PEER_PROTOCOL_VERSION=unknown
 ARG CHARIOX_RUNTIME_SOURCE_REVISION=unknown
