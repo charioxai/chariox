@@ -172,7 +172,11 @@ export function AgentsPanel({ navigator, agents, assistants = noAssistants, assi
     // The selected agent is in view when the panel opens; skip DOM query/reflow when nothing is selected,
     // and defer past first paint on phone so opening the Start sheet never forces synchronous layout (Row 1394).
     if (!selected) return
-    const revealSelected = () => { listRef.current?.querySelector<HTMLElement>(".agents-row.active")?.scrollIntoView({ block: "nearest" }) }
+    const revealSelected = () => {
+      const list = listRef.current
+      if (!list || list.ownerDocument.visibilityState === "hidden" || list.closest("[hidden], [aria-hidden='true'], [data-phone-off-desk='true'], [data-phone-retained-hidden='true']")) return
+      list.querySelector<HTMLElement>(".agents-row.active")?.scrollIntoView({ block: "nearest" })
+    }
     const view = listRef.current?.ownerDocument.defaultView
     if (place.phone && typeof view?.requestAnimationFrame === "function") {
       const frame = view.requestAnimationFrame(revealSelected)
@@ -356,6 +360,7 @@ export function AgentsPanel({ navigator, agents, assistants = noAssistants, assi
             onToggleHidden={() => setHiddenOpen(value => !value)}
             query={query}
             selected={selected}
+            now={waitClock}
             rowMenu={rowMenu}
             agentUsage={agentUsage}
             favoriteRooms={favoriteRooms}
@@ -483,7 +488,7 @@ const agentDotOf = (row: PersonAgentRow) => row.unreachable ? "unreachable" as c
 
 /** Expanded Agents list rendered through the shared sortable DataTable (Row 535). */
 function ExpandedAgentsTable({
-  columns, sections, show, group, collapsedStatuses, onToggleStatus, sort, onSortChange, hiddenOpen, onToggleHidden, query, selected, rowMenu, agentUsage,
+  columns, sections, show, group, collapsedStatuses, onToggleStatus, sort, onSortChange, hiddenOpen, onToggleHidden, query, selected, now, rowMenu, agentUsage,
   favoriteRooms, pinnedProjects, openRoom, openProject, toggleFavorite, toggleProjectPin, onRoomMenu, onRowMenu, onOpen,
 }: {
   readonly columns: readonly DataTableColumn<AgentsPanelRow>[]
@@ -498,6 +503,7 @@ function ExpandedAgentsTable({
   readonly onToggleHidden: () => void
   readonly query: string
   readonly selected: string | null
+  readonly now: number
   readonly rowMenu: { readonly row: PersonAgentRow; readonly anchor: HTMLElement } | null
   readonly agentUsage: Readonly<Record<string, AgentListUsage>>
   readonly favoriteRooms: readonly string[]
@@ -568,7 +574,7 @@ function ExpandedAgentsTable({
               <td>
                 <button type="button" className={`inner-list-row nav-row nav-row-compact room-agent-row agents-row${active ? " active" : ""}`} data-agent={key} data-status={dot} aria-pressed={active} onClick={() => onOpen(row, null)}>
                   <span className="room-agent-content agents-cell-agent">
-                    <span className="room-agent-primary" data-active-dot={dot !== "idle" ? "true" : undefined}><strong data-tooltip={row.name} data-tooltip-overflow>{row.name}</strong><span className="room-agent-state" data-has-time={dot === "idle" && settled !== null && Date.now() - settled >= 60_000 ? "true" : undefined}>{dot !== "idle" || settled === null || Date.now() - settled < 60_000 ? null : <time dateTime={new Date(settled).toISOString()} aria-label={`Updated ${formatElapsed(settled)} ago`}>{formatElapsed(settled)}</time>}<AgentDot status={dot} /></span></span>
+                    <span className="room-agent-primary" data-active-dot={dot !== "idle" ? "true" : undefined}><strong data-tooltip={row.name} data-tooltip-overflow>{row.name}</strong><span className="room-agent-state" data-has-time={dot === "idle" && settled !== null && now - settled >= 60_000 ? "true" : undefined}>{dot !== "idle" || settled === null || now - settled < 60_000 ? null : <time dateTime={new Date(settled).toISOString()} aria-label={`Updated ${formatElapsed(settled, now)} ago`}>{formatElapsed(settled, now)}</time>}<AgentDot status={dot} /></span></span>
                     <span className="room-agent-secondary" data-empty={!row.worktree && !hasProviderIcon(row.provider) ? "true" : undefined}>
                       {row.worktree ? <span className="room-agent-worktree"><Icon name={row.worktree.kind === "branch" ? "branch" : "folder"} /><span>{row.worktree.label}</span></span> : <span />}
                       <span className="room-agent-provider" role="img" aria-label={row.provider}><ProviderIcon provider={row.provider} /></span>

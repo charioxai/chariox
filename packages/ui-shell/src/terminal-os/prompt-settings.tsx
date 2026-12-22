@@ -120,23 +120,40 @@ function DesktopPromptSettings({ navigator, agent, kernelName, route, workspaceL
   useLayoutEffect(() => {
     const row = root.current, content = full.current, view = row?.ownerDocument.defaultView
     if (!row || !content || !view) return
-    const sync = () => {
-      if (row.ownerDocument.hidden || row.closest("[hidden]")) return
-      const rowWidth = row.clientWidth
-      const contentWidth = content.offsetWidth
-      if (rowWidth <= 0 || contentWidth <= 0) return
-      const narrow = Math.ceil(contentWidth) > Math.floor(rowWidth)
+    const isHidden = () => row.ownerDocument.hidden || row.closest("[hidden], [aria-hidden='true'], [data-phone-off-desk='true'], [data-phone-retained-hidden='true']") !== null
+    let rowWidth = 0
+    let contentWidth = 0
+    const apply = (nextRowWidth: number, nextContentWidth: number) => {
+      if (nextRowWidth <= 0 || nextContentWidth <= 0) return
+      const narrow = Math.ceil(nextContentWidth) > Math.floor(nextRowWidth)
       setCollapsed(narrow)
     }
+    const sync = () => {
+      if (isHidden()) return
+      rowWidth = row.clientWidth
+      contentWidth = content.offsetWidth
+      apply(rowWidth, contentWidth)
+    }
     if (typeof view.ResizeObserver !== "function") { sync(); return }
-    const resize = new view.ResizeObserver(sync)
+    const resize = new view.ResizeObserver(entries => {
+      if (isHidden()) return
+      for (const entry of entries) {
+        if (entry.target === row) rowWidth = entry.contentRect.width
+        else if (entry.target === content) contentWidth = entry.contentRect.width
+      }
+      const nextRowWidth = rowWidth > 0 ? rowWidth : row.clientWidth
+      const nextContentWidth = contentWidth > 0 ? contentWidth : content.offsetWidth
+      rowWidth = nextRowWidth
+      contentWidth = nextContentWidth
+      apply(nextRowWidth, nextContentWidth)
+    })
     resize.observe(row); resize.observe(content)
     return () => resize.disconnect()
   }, [])
   useLayoutEffect(() => {
     const row = root.current, content = full.current, view = row?.ownerDocument.defaultView
     if (!row || !content || !view || typeof view.ResizeObserver === "function") return
-    if (row.ownerDocument.hidden || row.closest("[hidden]")) return
+    if (row.ownerDocument.hidden || row.closest("[hidden], [aria-hidden='true'], [data-phone-off-desk='true'], [data-phone-retained-hidden='true']")) return
     const rowWidth = row.clientWidth
     const contentWidth = content.offsetWidth
     if (rowWidth <= 0 || contentWidth <= 0) return

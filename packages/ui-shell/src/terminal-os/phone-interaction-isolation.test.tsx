@@ -14737,3 +14737,29 @@ test("1394 Wave 161: WorkflowFlow/WorkflowSurface/WorkflowRows, CustomizeTree/Cu
   const customizeSrc = readFileSync(new URL("../../src/terminal-os/appearance/customize.tsx", import.meta.url), "utf8")
   assert.match(customizeSrc, /visibilityState === "hidden"/, "CustomizePage picked-token scrollIntoView must skip hidden pages")
 })
+
+test("1394 Wave 162: Clock/AssistantsWindow/SettingsKernelInventory share hidden-pausing minute tick, PromptSettings reads ResizeObserver contentRect, and AgentsPanel guards hidden reveal", async () => {
+  const { readFileSync } = await import("node:fs")
+  const { Clock } = await import("./calendar-clock.js")
+  const { SettingsKernelLastSeen } = await import("./settings-kernel-inventory.js")
+
+  assert.equal((Clock as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "Clock must be memoized")
+  assert.equal((SettingsKernelLastSeen as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "SettingsKernelLastSeen must be memoized")
+
+  const clockSrc = readFileSync(new URL("../../src/terminal-os/calendar-clock.tsx", import.meta.url), "utf8")
+  assert.match(clockSrc, /useMinuteNow/, "Clock must use shared hidden-pausing useMinuteNow tick")
+  assert.doesNotMatch(clockSrc, /setTimeout/, "Clock must not run its own unpaused setTimeout")
+
+  const promptSrc = readFileSync(new URL("../../src/terminal-os/prompt-settings.tsx", import.meta.url), "utf8")
+  assert.match(promptSrc, /entry\.contentRect\.width/, "PromptSettings ResizeObserver must read entry.contentRect.width before fallback layout reads")
+
+  const agentsSrc = readFileSync(new URL("../../src/terminal-os/agents-panel/agents-panel.tsx", import.meta.url), "utf8")
+  assert.match(agentsSrc, /data-phone-off-desk='true'/, "AgentsPanel revealSelected must skip hidden/off-desk lists")
+
+  const assistantsSrc = readFileSync(new URL("../../src/terminal-os/assistants/assistants-window.tsx", import.meta.url), "utf8")
+  assert.match(assistantsSrc, /useMinuteNow/, "AssistantsWindow must use shared minute tick instead of per-row Date.now()")
+  assert.doesNotMatch(assistantsSrc, /Date\.now\(\)/, "AssistantsWindow must not call Date.now() per row")
+
+  const inventorySrc = readFileSync(new URL("../../src/terminal-os/settings-kernel-inventory.tsx", import.meta.url), "utf8")
+  assert.match(inventorySrc, /useMinuteNow/, "SettingsKernelInventory must use shared minute tick for SettingsKernelLastSeen")
+})

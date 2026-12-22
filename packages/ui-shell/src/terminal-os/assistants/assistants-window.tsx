@@ -11,6 +11,7 @@ import { widthFromDrag, type WindowTab } from "@chariox/terminal-os-model"
 import { AgentDot } from "../agent-pane.js"
 import { Icon } from "../icon.js"
 import { LiveKernelStatus } from "../kernel-status.js"
+import { useMinuteNow } from "../minute-tick.js"
 import { OptionChooser } from "../option-chooser.js"
 import { ProviderIcon } from "../provider-icon.js"
 import { panelResizeKey, usePanelResize } from "../use-panel-resize.js"
@@ -82,6 +83,7 @@ export const AssistantsWindow = memo(function AssistantsWindow({
     () => filterAssistants(assistants, { machineId: activeMachineFilter, query: "" }),
     [assistants, activeMachineFilter],
   )
+  const minuteNow = useMinuteNow(panelVisible && visibleAssistants.length > 0)
 
   // Row 1135: the window shows the assistant the person chose. A chosen one that its machine no longer lists is removed (the
   // Prompt bar says so too); nothing takes its place. Opened without a choice, it shows the default and records that choice.
@@ -214,9 +216,9 @@ export const AssistantsWindow = memo(function AssistantsWindow({
                           <span className="assistant-window-row-name">{row.name}</span>
                           {row.is_default ? <small className="assistant-window-row-default">Default</small> : null}
                           <span className="assistant-window-row-state">
-                            {dot !== "idle" || settled === null || Date.now() - settled < 60_000
+                            {dot !== "idle" || settled === null || minuteNow - settled < 60_000
                               ? null
-                              : <time dateTime={new Date(settled).toISOString()} aria-label={`Updated ${formatElapsed(settled)} ago`}>{formatElapsed(settled)}</time>}
+                              : <time dateTime={new Date(settled).toISOString()} aria-label={`Updated ${formatElapsed(settled, minuteNow)} ago`}>{formatElapsed(settled, minuteNow)}</time>}
                             <AgentDot status={dot} />
                           </span>
                         </span>
