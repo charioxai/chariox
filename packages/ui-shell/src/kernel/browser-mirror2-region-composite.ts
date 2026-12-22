@@ -62,7 +62,7 @@ const createsFixedContainingBlock = (style: CSSStyleDeclaration): boolean =>
  */
 export function ancestorClipRect(element: Element, owner: Document): RegionClipBounds | undefined {
   // Collect document origins in root mirror viewport coordinates and clip by any crossed child iframes.
-  const docs: Array<{ doc: Document; frame?: HTMLElement; dx: number; dy: number }> = []
+  const docs: Array<{ doc: Document; frame?: HTMLElement; rect?: DOMRect; style?: CSSStyleDeclaration; padLeft?: number; padTop?: number; dx: number; dy: number }> = []
   let curDoc: Document | null = element.ownerDocument
   for (let hop = 0; curDoc && hop < DEPTH; hop++) {
     const view: (Window & typeof globalThis) | null = curDoc.defaultView
@@ -75,7 +75,7 @@ export function ancestorClipRect(element: Element, owner: Document): RegionClipB
     const style = frame.ownerDocument.defaultView?.getComputedStyle?.(frame)
     const padLeft = parseFloat(style?.paddingLeft ?? '') || 0
     const padTop = parseFloat(style?.paddingTop ?? '') || 0
-    docs.push({ doc: curDoc, frame, dx: b.x + (frame.clientLeft || 0) + padLeft, dy: b.y + (frame.clientTop || 0) + padTop })
+    docs.push({ doc: curDoc, frame, rect: b, style, padLeft, padTop, dx: b.x + (frame.clientLeft || 0) + padLeft, dy: b.y + (frame.clientTop || 0) + padTop })
     curDoc = frame.ownerDocument
   }
   const origins = new Map<Document, { x: number; y: number }>()
@@ -89,13 +89,13 @@ export function ancestorClipRect(element: Element, owner: Document): RegionClipB
   let left = -Infinity, top = -Infinity, right = Infinity, bottom = Infinity
   let hasClip = false
   for (const entry of docs) {
-    if (!entry.frame) continue
+    if (!entry.frame || !entry.rect) continue
     const frame = entry.frame
     const parentOrigin = origins.get(frame.ownerDocument) ?? { x: 0, y: 0 }
-    const b = frame.getBoundingClientRect()
-    const style = frame.ownerDocument.defaultView?.getComputedStyle?.(frame)
-    const padLeft = parseFloat(style?.paddingLeft ?? '') || 0
-    const padTop = parseFloat(style?.paddingTop ?? '') || 0
+    const b = entry.rect
+    const style = entry.style
+    const padLeft = entry.padLeft ?? 0
+    const padTop = entry.padTop ?? 0
     const padRight = parseFloat(style?.paddingRight ?? '') || 0
     const padBottom = parseFloat(style?.paddingBottom ?? '') || 0
     const fSx = frame.offsetWidth > 0 ? b.width / frame.offsetWidth : 1
@@ -178,6 +178,5 @@ export function compositedSize(element: HTMLElement, layout: readonly [number, n
     const frame: Element | null | undefined = view?.frameElement
     at = at.assignedSlot ?? at.parentElement ?? (root?.nodeType === 11 ? root.host ?? null : null) ?? (frame && frame.ownerDocument !== owner ? frame : null)
   }
-  const root = rootRect(element, owner)
-  return composited ? [Math.ceil(root.width), Math.ceil(root.height)] : undefined
+  return composited ? [Math.ceil(r.width), Math.ceil(r.height)] : undefined
 }
