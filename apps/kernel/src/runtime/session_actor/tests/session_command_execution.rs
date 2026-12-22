@@ -981,6 +981,102 @@ async fn alias_session_uses_owned_runtime_state_without_app_lock() {
 }
 
 #[tokio::test]
+async fn row_462_room_rename_survives_restart_without_other_session_writes() {
+    let mut config = DaemonConfig::for_tests();
+    config.daemon_id = "daemon-row-462".to_string();
+
+    let (session_id, first_alias) = {
+        let app = Arc::new(Mutex::new(
+            DaemonApp::bootstrap(config.clone()).expect("first boot"),
+        ));
+        let (session_id, terminal_stream) = {
+            let mut app_locked = app.lock().await;
+            let (session, _agent) = crate::app::KernelSessionService::new(&mut app_locked)
+                .create_session(
+                    CreateSessionRequest::new("workspace", "worktree").with_alias("first-name"),
+                )
+                .expect("session created");
+            (session.id().to_string(), app_locked.terminal_stream_store())
+        };
+        let session_projection = SessionStateProjectionStore::default();
+        let runtime = SessionRuntime::with_queue_limit_and_focus_projection(
+            owned_runtime_state(&app).await,
+            1,
+            FocusedAgentProjection::default(),
+            session_projection,
+            AgentRuntimeProjectionStore::default(),
+            terminal_stream,
+        );
+        let request = LocalDaemonRequest::AliasSession(AliasSessionRequest {
+            session_id: session_id.clone(),
+            alias: "n1".to_string(),
+        });
+        let command = KernelCommand::from_local_request("row-462-rename-1", None, None, &request);
+        let response = runtime
+            .dispatch_session_command(command, request)
+            .await
+            .expect("rename succeeds");
+        let LocalDaemonResponse::SessionAliased { session } = response else {
+            panic!("expected SessionAliased");
+        };
+        (session_id, session.alias().map(str::to_string))
+    };
+    assert_eq!(first_alias.as_deref(), Some("n1"));
+
+    // Restart from SQLite journal with no snapshot or other session writes in between.
+    let restarted = Arc::new(Mutex::new(
+        crate::test_support::bootstrap_after_test_owner_exit(config.clone()).await,
+    ));
+    let restored_alias = restarted
+        .lock()
+        .await
+        .sessions()
+        .get_session(&session_id)
+        .expect("session restored after first restart")
+        .alias()
+        .map(str::to_string);
+    assert_eq!(
+        restored_alias.as_deref(),
+        Some("n1"),
+        "Room rename must survive restart"
+    );
+
+    // A second rename also survives another restart.
+    {
+        let terminal_stream = restarted.lock().await.terminal_stream_store();
+        let runtime = SessionRuntime::with_queue_limit_and_focus_projection(
+            owned_runtime_state(&restarted).await,
+            1,
+            FocusedAgentProjection::default(),
+            SessionStateProjectionStore::default(),
+            AgentRuntimeProjectionStore::default(),
+            terminal_stream,
+        );
+        let request = LocalDaemonRequest::AliasSession(AliasSessionRequest {
+            session_id: session_id.clone(),
+            alias: "n2".to_string(),
+        });
+        let command = KernelCommand::from_local_request("row-462-rename-2", None, None, &request);
+        runtime
+            .dispatch_session_command(command, request)
+            .await
+            .expect("second rename succeeds");
+    }
+    drop(restarted);
+
+    let restarted_again = crate::test_support::bootstrap_after_test_owner_exit(config).await;
+    assert_eq!(
+        restarted_again
+            .sessions()
+            .get_session(&session_id)
+            .expect("session restored after second restart")
+            .alias(),
+        Some("n2"),
+        "subsequent Room rename must also survive restart"
+    );
+}
+
+#[tokio::test]
 async fn attach_and_detach_use_owned_runtime_state_without_app_lock() {
     let app = Arc::new(Mutex::new(
         DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot"),

@@ -372,8 +372,21 @@ impl KernelRuntimeOwnedState {
         session_id: &str,
         alias: String,
     ) -> Result<crate::session::RuntimeSession, DaemonError> {
-        SessionStateOwner::new(self.session_store.clone())
+        self.durable_state_store.require_writer_healthy()?;
+        let previous = self.session_store.get_session(session_id)?;
+        let updated = SessionStateOwner::new(self.session_store.clone())
             .assign_session_alias(session_id, alias)?;
+        if let Err(error) = self.durable_state_store.append_event(
+            "session.updated",
+            Some(updated.id().to_string()),
+            serde_json::json!({
+                "session": &updated,
+                "reason": "alias_session",
+            }),
+        ) {
+            self.session_store.restore_session(previous);
+            return Err(error);
+        }
         self.session_snapshot(session_id)
     }
 
