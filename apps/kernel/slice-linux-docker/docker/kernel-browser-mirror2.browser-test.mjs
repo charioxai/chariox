@@ -766,6 +766,43 @@ for (const device_scale_factor of [1, 2]) test(`MP-10: the still of a closed roo
   assert.equal(await evaluate("window.clicked === 1"), true, "a click on the still reaches the closed content");
 }, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
 
+// Row 1449 (datadoghq.com): cropped Page.captureScreenshot stills must offset viewport boxes by scrollX/scrollY so
+// both fixed closed-shadow overlays and scrolled-into-view opaque tiles capture their real pixels instead of blank/wrong areas.
+const scrolledClosedFixture = '<style>html,body{margin:0;width:2400px;height:3600px;background:rgb(16,32,48)}</style><div style="height:2400px"></div><div id="flow" style="position:absolute;left:280px;top:1380px;width:200px;height:100px"></div><div id="h" style="position:fixed;z-index:9"></div><script>document.querySelector("#h").attachShadow({mode:"closed"}).innerHTML=\'<div style="position:fixed;left:100px;top:400px;width:300px;height:120px;background:rgb(255,0,0)"><b style="display:block;width:40px;height:20px;background:rgb(0,0,255)"></b></div>\';document.querySelector("#flow").attachShadow({mode:"closed"}).innerHTML=\'<div style="width:200px;height:100px;background:rgb(17,170,68)"></div>\';</script>';
+test("Row 1449: scrolled fixed and below-the-fold closed-shadow stills capture real viewport pixels at DPR2", () => mirrored(scrolledClosedFixture, async ({ subscribe, evaluate }) => {
+  await evaluate("window.scrollTo(220.5, 1200.5); true");
+  await settle(150);
+  const { next } = await subscribe({ device_scale_factor: 2 });
+  const ids = new Map();
+  const stills = new Map();
+  const collectIds = rows => {
+    let cid = 0;
+    for (const row of rows ?? []) {
+      cid += row[0];
+      if (row[4]?.reason === "closed_shadow" && (row[3]?.id === "h" || row[3]?.id === "flow")) ids.set(row[3].id, `n${cid}`);
+    }
+  };
+  for (let i = 0; i < 8 && stills.size < 2; i++) {
+    const packet = await next(1100);
+    collectIds(packet.nodes);
+    for (const op of packet.ops ?? []) if (op.op === "children") collectIds(op.nodes);
+    for (const t of packet.tiles ?? []) stills.set(t.node_id, t);
+  }
+  const fixedStill = stills.get(ids.get("h"));
+  const flowStill = stills.get(ids.get("flow"));
+  assert(fixedStill, "fixed closed-shadow still reaches the viewer while scrolled");
+  assert(flowStill, "below-the-fold closed-shadow still reaches the viewer after scrolling into view");
+  const sample = (still, fx, fy) => {
+    const p = decodePng(still.data_base64, 2);
+    const x = Math.min(p.width - 1, Math.max(0, Math.round(fx * (p.width - 1))));
+    const y = Math.min(p.height - 1, Math.max(0, Math.round(fy * (p.height - 1))));
+    return [...p.pixels.subarray((y * p.width + x) * 4, (y * p.width + x) * 4 + 3)];
+  };
+  assert.deepEqual(sample(fixedStill, 0.5, 0.5), [255, 0, 0], "scrolled fixed closed-shadow still has red pixels, not document y=400 background");
+  assert.deepEqual(sample(fixedStill, 0.05, 0.05), [0, 0, 255], "scrolled fixed closed-shadow inner badge has blue pixels");
+  assert.deepEqual(sample(flowStill, 0.5, 0.5), [17, 170, 68], "scrolled below-the-fold closed-shadow still has green pixels");
+}, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+
 test("MP-08/MP-10/MP-11: user keys follow a page-created editor before its mirror packet arrives", () => mirrored(
   '<input id="a"><p id="x">page</p>', async ({ next, evaluate, input }) => {
     const snapshot = await next();

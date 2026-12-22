@@ -57,7 +57,13 @@ test('Row 1097: top-level navigation cancels an orphaned Page.captureScreenshot 
  const socket = {
   readyState: 1,
   addEventListener(type, fn) { const set = listeners.get(type) ?? new Set(); set.add(fn); listeners.set(type, set); },
-  send(raw) { sent.push(JSON.parse(raw)); },
+  send(raw) {
+   const msg = JSON.parse(raw);
+   sent.push(msg);
+   if (msg.method === 'Page.getLayoutMetrics') {
+    queueMicrotask(() => emit({ id: msg.id, result: { cssVisualViewport: { pageX: 0, pageY: 0 } } }));
+   }
+  },
   close() { this.readyState = 3; },
  };
  const emit = (msg) => { for (const fn of listeners.get('message') ?? []) fn({ data: JSON.stringify(msg) }); };
@@ -101,4 +107,31 @@ test('Row 1097: top-level navigation cancels an orphaned Page.captureScreenshot 
  assert.equal(result.document_id, 'doc-2');
  assert.equal(result.width, 100);
  await connection.close();
+});
+
+test('Row 1449: cropped viewport screenshots add cssVisualViewport pageX/pageY for CDP Page.captureScreenshot', async () => {
+ const cdpCalls = [];
+ const tab = { tab_id: 'tab', target_id: 'target', document_id: 'doc' };
+ const connection = {
+  send: async (method, params) => {
+   cdpCalls.push({ method, params });
+   if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { pageX: 125.5, pageY: 1200 } };
+   if (method === 'Page.captureScreenshot') return { data: pngHeader(600, 240) };
+   assert.fail('unexpected CDP ' + method);
+  },
+ };
+ const frame = { connection, sessionId: 's', frame: { id: 'top', loaderId: 'doc' } };
+ const browser = { connection, currentPageFrame: () => frame, fillTargets: new Map(), inputCapture: { run: async (_c, _s, read) => read() } };
+ const host = {
+  browser, generation: 1, scales: new Map([['tab', 2]]), layouts: new Map([['tab', { width: 768, height: 842 }]]),
+  viewport: () => ({ device_scale_factor: 2 }), protection: { unknown: false, values: [], targets: [] },
+  compositors: new Map(), sampleLane: () => ({ run: (_kind, read) => read() }), timing: () => {},
+ };
+ const clip = { x: 5, y: 441, width: 300, height: 120, scale: 1 };
+ const shot = await KernelBrowserHost.prototype.screenshot.call(host, tab, clip, false);
+ assert.equal(shot.width, 600);
+ assert.equal(shot.height, 240);
+ assert.deepEqual(clip, { x: 5, y: 441, width: 300, height: 120, scale: 1 }, 'caller viewport clip is not mutated');
+ assert.deepEqual(cdpCalls.map(c => c.method), ['Page.getLayoutMetrics', 'Page.captureScreenshot']);
+ assert.deepEqual(cdpCalls[1].params.clip, { x: 130.5, y: 1641, width: 300, height: 120, scale: 1 });
 });
