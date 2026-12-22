@@ -10563,7 +10563,7 @@ test("1394 Wave 104: sameOutlineKernelChoices tracks shared/stale and root kerne
   const indexSource = readFileSync(new URL("../../src/terminal-os/index.tsx", import.meta.url), "utf8")
   assert.match(indexSource, /useActiveAgentCalls\(navigator, kernelChoicesOutline, cards, announce\)/)
   assert.match(indexSource, /useMessagesUnread\(navigator, kernelChoicesOutline\)/)
-  assert.match(indexSource, /useReachableStores\(navigator, kernelChoicesOutline\)/)
+  assert.match(indexSource, /useReachableStores\(navigator, kernelChoicesOutline, storage, shellPrincipal\)/)
   assert.match(indexSource, /useComponentUpdates\(navigator, kernelChoicesOutline, storage\)/)
 })
 
