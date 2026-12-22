@@ -7,6 +7,16 @@ import { isPaneKey, leavePageByPaneKey, pageKeyExit } from "./page-key-exit.js"
 import { isPhoneKeyboardActive, notifyBrowserKeyboardTap, registerBrowserKeyboardTarget, subscribePhoneKeyboardActive, type BrowserKeyboardTarget } from "./phone-keyboard-sink.js"
 import type { KernelBrowserInput } from "../kernel/kernel-types-kernel-browser.js"
 
+const MAC_PLATFORM = /Mac|iPhone|iPad/
+
+// AltGr (Windows/Linux) and macOS Option + printable key compose characters through beforeinput/input;
+// preventing keydown would suppress text entry and dispatch a modifier chord that inserts no text.
+function isAltCharacterInput(event: KeyboardEvent, platform: string): boolean {
+  if (event.key === " " || !/^[^\p{C}]$/u.test(event.key)) return false
+  if (event.getModifierState?.("AltGraph") && !event.metaKey) return true
+  return MAC_PLATFORM.test(platform) && event.altKey && !event.ctrlKey && !event.metaKey
+}
+
 // handover observes only this owned sink's focus/IME state.
 const canvasInputs = new WeakMap<HTMLCanvasElement, () => {focused:boolean;composing:boolean}>()
 export function browserCanvasInputState(canvas:HTMLCanvasElement):{focused:boolean;composing:boolean} {return canvasInputs.get(canvas)?.()??{focused:canvas.ownerDocument?.activeElement===canvas,composing:false}}
@@ -47,7 +57,9 @@ export function bindBrowserCanvasInput(canvas: HTMLCanvasElement, send: (input: 
       // Enter commits the native IME candidate, without also submitting the page.
       event.preventDefault(); composing = false; text(composition); composition = ""; sink.value = ""; return
     }
-    if (event.isComposing || composing) return
+    if (event.isComposing || composing || event.key === "Process" || event.keyCode === 229) return
+    const platform = canvas.ownerDocument.defaultView?.navigator.platform ?? globalThis.window?.navigator.platform ?? ""
+    if (isAltCharacterInput(event, platform)) return
     const modifiers = (event.altKey?1:0) | (event.ctrlKey?2:0) | (event.metaKey?4:0) | (event.shiftKey?8:0)
     // Route Space through the key path so non-editable pages scroll on Space/Shift+Space while editable fields still insert a space.
     const key = event.key === " " ? "Space" : event.key
