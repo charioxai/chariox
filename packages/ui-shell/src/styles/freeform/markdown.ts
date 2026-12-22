@@ -24,8 +24,8 @@ export const freeformMarkdownStyles = `
 .freeform-markdown h5,
 .freeform-markdown h6 { font-size: 1em; color: color-mix(in srgb, var(--text) 82%, var(--muted)); }
 .freeform-markdown > :is(h1, h2, h3, h4, h5, h6) + * {margin-top: 0.35em;}
-.freeform-markdown ul,
-.freeform-markdown ol {margin: 0;padding-left: 1.5em;}
+.freeform-markdown ul {margin: 0;padding-left: 1.5em;}
+.freeform-markdown ol {margin: 0;padding-left: 2.75em;}
 .freeform-markdown li + li {margin-top: 0.15em;}
 .freeform-markdown li > ul,
 .freeform-markdown li > ol {margin-top: 0.15em;}
