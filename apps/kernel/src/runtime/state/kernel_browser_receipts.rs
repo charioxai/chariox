@@ -93,7 +93,11 @@ impl KernelRuntimeState {
     #[cfg(test)]
     pub(crate) fn install_kernel_browser_fixture(&self, user: &str, root: &std::path::Path) {
         self.install_unstarted_kernel_browser_fixture(user, root);
-        // MP-11: fixture setup explicitly starts.
+        self.start_kernel_browser_fixture(user);
+    }
+    // MP-11: fixture setup explicitly starts.
+    #[cfg(test)]
+    fn start_kernel_browser_fixture(&self, user: &str) {
         self.owned
             .kernel_browser_host
             .protected_request(
@@ -165,6 +169,7 @@ done
                 root,
                 std::time::Duration::from_secs(30),
             );
+        self.start_kernel_browser_fixture(user);
     }
     #[cfg(test)]
     pub(crate) fn kernel_browser_fixture_actors(&self, user: &str) -> serde_json::Value {
