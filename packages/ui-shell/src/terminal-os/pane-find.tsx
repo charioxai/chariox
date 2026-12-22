@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react"
+import { useHeadStyle } from "./head-style.js"
 import { Icon } from "./icon.js"
 import { completePane, PANE_NAVIGATE } from "./use-pane-scroll.js"
 
@@ -28,6 +29,12 @@ export function findInTranscript(root: HTMLElement, words: string): Range[] {
   return ranges
 }
 
+// Added at the first search: with these rules in the page, the browser gives every element a style of its own for each highlight.
+const paneFindStyles = `
+.terminal-os ::highlight(pane-find) { background-color: var(--accent-soft); }
+.terminal-os ::highlight(pane-find-current) { background-color: color-mix(in srgb, var(--accent) 45%, var(--accent-soft)); }
+`
+
 // The page has one highlight registry, so every pane's matches are painted through one pair of highlights.
 const painted = new Map<object, { readonly ranges: readonly Range[]; readonly current: Range | undefined }>()
 function paint(view: Window, owner: object, found: { readonly ranges: readonly Range[]; readonly current: Range | undefined } | null) {
@@ -46,6 +53,7 @@ const emptyFound: Found = { ranges: [], current: -1, reveal: false }
 
 /** Find in thread: the field in the pane's header; Enter and Shift+Enter step through the matches, Esc closes it. */
 export const PaneFind = memo(function PaneFind({ scroll, request, initialQuery, querySeq, stepRequest, close }: { readonly scroll: RefObject<HTMLElement | null>; readonly request: number; readonly initialQuery?: string; readonly querySeq?: number; readonly stepRequest?: { readonly seq: number; readonly by: 1 | -1 } | null; readonly close: () => void }) {
+  useHeadStyle("pane-find", paneFindStyles)
   const input = useRef<HTMLInputElement>(null)
   const owner = useRef({})
   const [words, setWords] = useState(initialQuery ?? "")

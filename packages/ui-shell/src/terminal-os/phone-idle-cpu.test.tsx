@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import "./test-dom.js"
 import assert from "node:assert/strict"
+import { readdir, readFile } from "node:fs/promises"
 import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 
 import { stylesheet } from "../styles.js"
+import { endlessAnimations, hiddenAnimationStyles } from "./hidden-animation-styles.js"
 import { KernelStatus } from "./kernel-status.js"
 import { lockScreenStyles } from "./lock-screen-styles.js"
 import { paneStyles } from "./pane-styles.js"
@@ -96,10 +98,7 @@ test("row 1433: ap-shimmer and freeform-title-shimmer use compositor-only opacit
 })
 
 test("row 1433: hidden phone dock, hidden retained AppViews, and inert surfaces all pause descendant animations", () => {
-  const pauseRule = /\.terminal-os\s+:is\(([^)]*(?:\([^)]*\)[^)]*)*)\)\s*\*,\s*[\s\S]*?animation-play-state:\s*paused\s*!important;/.exec(terminalOsStyles)
-  assert.ok(pauseRule, "terminalOsStyles has a paused-animation rule")
-  const selectors = pauseRule[1]
-  for (const required of [
+  const areas = [
     '.desktop[data-desk-active="false"]',
     ".desktop-home[inert]",
     "[hidden]",
@@ -107,12 +106,25 @@ test("row 1433: hidden phone dock, hidden retained AppViews, and inert surfaces 
     '.shell[data-phone-window="true"] > .dock',
     '.shell[data-phone-switcher="true"] > .desktop',
     '.shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)',
-  ]) {
-    assert.ok(
-      selectors.includes(required),
-      `paused-animation selector must cover ${required} so hidden/off-screen animations cannot burn CPU`,
-    )
+  ]
+  assert.ok(terminalOsStyles.includes(hiddenAnimationStyles.trim()), "the shell's stylesheet carries the pause rule")
+  assert.match(hiddenAnimationStyles, /\{ animation-play-state: paused !important; \}\s*$/)
+  for (const element of endlessAnimations) {
+    assert.ok(hiddenAnimationStyles.includes(`.terminal-os :is(${areas.join(", ")}) ${element}`), `${element} rests in every hidden area`)
   }
+})
+
+test("every animation that never ends is named in the pause rule, and no rule there matches every element", async () => {
+  const dist = new URL("../", import.meta.url)
+  const files = (await readdir(dist, { recursive: true })).filter(file => file.endsWith(".js") && !file.endsWith(".test.js"))
+  const endless = (await Promise.all(files.map(async file => [...(await readFile(new URL(file, dist), "utf8")).matchAll(/([^{};`]+)\{[^{}]*animation:[^;{}]*\sinfinite\b/g)]
+    .flatMap(match => match[1]!.replace(/\/\*[\s\S]*?\*\//g, "").split(/,(?![^(]*\))/).map(selector => selector.trim().replace(/\s+/g, " ")))))).flat()
+    // The page before the shell is there; it has no hidden areas yet.
+    .filter(selector => !selector.startsWith("html[data-terminal-boot"))
+  assert.ok(endless.length >= endlessAnimations.length - 2, `found ${endless.length} endless animations in the styles`)
+  const plain = (selector: string) => selector.replace(/\[[^\]]*\]/g, "").replace(/\.is-indeterminate/g, "")
+  for (const selector of endless) assert.ok(endlessAnimations.some(element => plain(selector).endsWith(element)), `add "${selector}" to endlessAnimations in hidden-animation-styles.ts`)
+  for (const element of endlessAnimations) assert.doesNotMatch(element, /(?:^|\s|>)(?:\*|:is\([^)]*\))$/, `${element} must end in a class or an element name`)
 })
 
 test("row 1433: phone stylesheet steps live shimmer, spinners, and pulses at low discrete cadence and disables lock-screen blur", () => {

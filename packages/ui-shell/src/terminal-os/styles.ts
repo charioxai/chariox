@@ -12,6 +12,7 @@ import { prototypeStyles } from "./prototype-styles.js"
 import { roomViewStyles } from "./room-view-styles.js"
 import { agentsPanelStyles } from "./agents-panel/agents-panel-styles.js"
 import { buttonStyles } from "./button-styles.js"
+import { hiddenAnimationStyles } from "./hidden-animation-styles.js"
 
 // What the prototype leaves to its script: the tiles' gaps, the Room canvas grid, the Prompt box's
 // extra control, and the native scrollbars every scroll area hides (a region capture refuses one).
@@ -202,10 +203,7 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .desktop[data-desk-active] { z-index: 0; }
 .terminal-os .desktop[data-desk-active="true"] { z-index: 1; }
 .terminal-os .desktop[data-desk-active="false"] { will-change: opacity; pointer-events: none; }
-.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)),
-.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *,
-.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *::before,
-.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *::after { animation-play-state: paused !important; }
+${hiddenAnimationStyles.trim()}
 @keyframes m-sw-a { from { opacity: 0.78; } }
 @keyframes m-sw-b { from { opacity: 0.78; } }
 .terminal-os .window-layer[data-machine-switch="a"] { animation: m-sw-a calc(150 * var(--ms)) ease-out; }
@@ -246,8 +244,6 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .pane-find input { min-width: 0; width: 0; flex: 1 1 0; }
 .terminal-os .pane-find .icon { flex: 0 0 auto; width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); }
 .terminal-os .pane-find-count { flex: 0 0 auto; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.terminal-os ::highlight(pane-find) { background-color: var(--accent-soft); }
-.terminal-os ::highlight(pane-find-current) { background-color: color-mix(in srgb, var(--accent) 45%, var(--accent-soft)); }
 .terminal-os .window-tab-main > .agent-dot { margin-left: 2px; }
 .terminal-os .window-tab.split-visible { border-bottom: 2px solid var(--accent); }
 .terminal-os .window-tab-arrangement-slot { position: relative; display: inline-flex; }

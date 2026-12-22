@@ -41,6 +41,7 @@ import { terminalOsStyles } from "./styles.js"
 import { prototypeStyles } from "./prototype-styles.js"
 import { lockScreenStyles } from "./lock-screen-styles.js"
 import { uninstallAppConfirmStyles } from "./uninstall-app-confirm-styles.js"
+import { PaneFind } from "./pane-find.js"
 import { paneStripStyles } from "./pane-strip-styles.js"
 import { phoneMaterial } from "./phone-material.js"
 import { phoneTerminalStyles } from "./phone-terminal-styles.js"
@@ -479,6 +480,22 @@ test("shell and phone stylesheets avoid global universal sibling, inert, and inh
 
   // Hover/focus-within rules on room-agent-item avoid universal `> *` descendant wildcards.
   assert.doesNotMatch(paneStripStyles, /room-agent-state\s*>\s*\*/)
+})
+
+test("the search highlight joins the page at the first search, not before", async t => {
+  // A ::highlight rule matches every element, so with it in the page each element gets a highlight style as well.
+  assert.doesNotMatch(terminalOsStyles, /::highlight/)
+  const sheets = () => [...document.head.querySelectorAll("style")].filter(style => style.textContent?.includes("::highlight(pane-find)")).length
+  assert.equal(sheets(), 0)
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+  await act(async () => root.render(<PaneFind scroll={{ current: null }} request={1} close={() => {}} />))
+  assert.equal(sheets(), 1)
 })
 
 test("phone prompt expand from minHeight skips 0px height shrink thrash", async t => {
