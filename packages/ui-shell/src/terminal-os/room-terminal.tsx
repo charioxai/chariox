@@ -88,7 +88,7 @@ export default function RoomTerminal({ host, kernelId, roomId, agents, selectedA
   return <TerminalTabs offlineLine={offlineLine} visible={visible} list={list} clientRef={clientRef} roomId={roomId} agents={agents} selectedAgent={selectedAgent} machineOf={machineOf} />
 }
 
-function TerminalTabs({ offlineLine, visible, list, clientRef, roomId, agents, selectedAgent, machineOf }: { readonly offlineLine: string | null; readonly visible: boolean; readonly list: RoomTerminalList; readonly clientRef: { readonly current: RoomBrowserClient | null }; readonly roomId: string | null; readonly agents: readonly RoomAgent[]; readonly selectedAgent: string | null; readonly machineOf: (agentId: string) => RoomMachine | null }) {
+const TerminalTabs = memo(function TerminalTabs({ offlineLine, visible, list, clientRef, roomId, agents, selectedAgent, machineOf }: { readonly offlineLine: string | null; readonly visible: boolean; readonly list: RoomTerminalList; readonly clientRef: { readonly current: RoomBrowserClient | null }; readonly roomId: string | null; readonly agents: readonly RoomAgent[]; readonly selectedAgent: string | null; readonly machineOf: (agentId: string) => RoomMachine | null }) {
   const state = useSyncExternalStore(list.subscribe.bind(list), () => list.state)
   const [chosen, setChosen] = useState<string | null>(null)
   const phone = useCompact()
@@ -196,10 +196,10 @@ function TerminalTabs({ offlineLine, visible, list, clientRef, roomId, agents, s
       <span className="work-actions">{canOpen ? <button type="button" className="work-icon-action" data-terminal-new aria-label="New terminal" data-tooltip="New terminal" data-tooltip-placement="top" disabled={!canOpenHere} onClick={openTerminal}><Icon name="plus" /></button> : null}</span>
     </article></section> : null}
   </section>
-}
+})
 
 /** One terminal's screen. It stays mounted, laid out at the view's size but not painted, while another tab shows: switching back never redraws from nothing, and rows drawn while it was away are never cut off by a later fit. */
-function TerminalScreen({ terminal, roomId, clientRef, tabs, shown, phone }: { readonly phone: boolean; readonly terminal: RoomTerminalSummary; readonly roomId: string | null; readonly clientRef: { readonly current: RoomBrowserClient | null }; readonly tabs: RoomTerminalList; readonly shown: boolean }) {
+const TerminalScreen = memo(function TerminalScreen({ terminal, roomId, clientRef, tabs, shown, phone }: { readonly phone: boolean; readonly terminal: RoomTerminalSummary; readonly roomId: string | null; readonly clientRef: { readonly current: RoomBrowserClient | null }; readonly tabs: RoomTerminalList; readonly shown: boolean }) {
   // The emulator measures the box it opens in, so that box carries no padding of its own: the screen's inset is the surface's offset.
   const surface = useRef<HTMLDivElement>(null)
   const emulator = useRef<RoomTerminalEmulator | null>(null)
@@ -331,7 +331,7 @@ function TerminalScreen({ terminal, roomId, clientRef, tabs, shown, phone }: { r
   return <div className="agent-terminal terminal-screen" data-room-terminal-screen={terminal.terminal_id} role="log" aria-label={`${terminal.title} terminal`} hidden={!shown}><div ref={surface} className="room-terminal-surface" />
     {phone && shown && terminal.status.state === "running" && <PhoneTerminalKeys ctrl={ctrl} toggle={() => { arm(!control.current); emulator.current?.focus() }} pressKey={text => { arm(false); input(new TextEncoder().encode(text)); emulator.current?.focus() }} />}
   </div>
-}
+})
 
 interface KernelTerminalPool {
   readonly kernelId: KernelId

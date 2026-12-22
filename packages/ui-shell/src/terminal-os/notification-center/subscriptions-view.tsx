@@ -59,11 +59,11 @@ const identity = (name: string, detail: string) => <div className="machines-iden
 
 /** Pause, test, move and remove; Change subscriber turns the menu into the other agents of the subscription's Room. A subscription that
  *  follows a workflow's responsible agent is changed on the workflow, so it has neither. */
-function RowMenu({ entry, row, who, actions, test }: { readonly entry: SubscriptionEntry; readonly row: NotificationSubscriptionRow; readonly who: string; readonly actions: Actions; readonly test: () => void }) {
+const RowMenu = memo(function RowMenu({ entry, row, who, actions, test }: { readonly entry: SubscriptionEntry; readonly row: NotificationSubscriptionRow; readonly who: string; readonly actions: Actions; readonly test: () => void }) {
   return <MachineRowMenu label={`Actions for ${who}`}>{close => <RowChoices entry={entry} row={row} actions={actions} test={test} close={close} />}</MachineRowMenu>
-}
+})
 
-function RowChoices({ entry, row, actions, test, close }: { readonly entry: SubscriptionEntry; readonly row: NotificationSubscriptionRow; readonly actions: Actions; readonly test: () => void; readonly close: () => void }) {
+const RowChoices = memo(function RowChoices({ entry, row, actions, test, close }: { readonly entry: SubscriptionEntry; readonly row: NotificationSubscriptionRow; readonly actions: Actions; readonly test: () => void; readonly close: () => void }) {
   const [moving, setMoving] = useState(false)
   const choice = (action: string, label: string, run: () => void) => <button key={action} type="button" role="menuitem" className="agent-option-choice" data-action={action} onClick={run}>{label}</button>
   if (moving) {
@@ -78,7 +78,7 @@ function RowChoices({ entry, row, actions, test, close }: { readonly entry: Subs
     ...(row.target.kind === "agent" && !row.responsibleFor ? [choice("change", "Change subscriber", () => setMoving(true))] : []),
     ...(row.responsibleFor ? [] : [choice("remove", "Remove", () => { close(); void actions.remove.run(entry, row) })]),
   ]
-}
+})
 
 export const SubscriptionsView = memo(function SubscriptionsView({ navigator, entries, kernels, actions, selected, select, openTurn }: {
   readonly navigator: Navigator; readonly entries: readonly SubscriptionEntry[]; readonly kernels: readonly OutlineKernel[]; readonly actions: Actions
@@ -130,7 +130,7 @@ export const SubscriptionsView = memo(function SubscriptionsView({ navigator, en
   </div>
 })
 
-function Inspector({ entry, words, now, tested, trace, close, test, pause, setMode, openTurn }: {
+const Inspector = memo(function Inspector({ entry, words, now, tested, trace, close, test, pause, setMode, openTurn }: {
   readonly entry: SubscriptionEntry; readonly words: ReturnType<typeof rowWords>; readonly now: number; readonly tested: string | null; readonly trace: readonly NotificationTraceLine[]
   readonly close: () => void; readonly test: (() => void) | null; readonly pause: (() => void) | null; readonly setMode: ((mode: NotificationSubscriptionMode) => void) | null; readonly openTurn: (entry: SubscriptionEntry, turn: NotificationTraceTurn) => void
 }) {
@@ -155,4 +155,4 @@ function Inspector({ entry, words, now, tested, trace, close, test, pause, setMo
       {row && test && pause ? <div className="workflow-settings-actions"><button type="button" className="button-secondary" data-action="test" onClick={test}>Test</button><button type="button" className="button-secondary" data-action="pause" onClick={pause}>{row.paused ? "Resume" : "Pause"}</button></div> : null}
     </div></div>
   </ServiceInspector>
-}
+})
