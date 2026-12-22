@@ -244,14 +244,23 @@ pub(super) fn accept(
     if pending >= MAX_PENDING as i64 {
         return Err(OutboxError::Full);
     }
-    if count >= MAX_RECEIPTS as i64
-        || bytes < 0
+    // Settled receipts hold no body, so releasing them never frees body bytes.
+    if bytes < 0
         || bytes
             .checked_add((payload.len() + invocation.len()) as i64)
             .ok_or(OutboxError::Limit)?
             > MAX_RETAINED_PAYLOAD_BYTES as i64
     {
         return Err(OutboxError::Limit);
+    }
+    if count >= MAX_RECEIPTS as i64 {
+        maintenance::release_settled(
+            tx,
+            &automation.owner,
+            automation.installation_id(),
+            count - MAX_RECEIPTS as i64 + 1,
+            occurrence.occurred_at_ms,
+        )?;
     }
     let id: String = tx.query_row(
         "SELECT 'app_receipt_' || lower(hex(randomblob(16)))",
