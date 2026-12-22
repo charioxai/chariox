@@ -115,7 +115,7 @@ const STILL_PACKET_BYTES = 512 * 1024;
 // Protocol 489: resource bytes travel in slices (base64 characters, a multiple
 // of 4) of at most a packet budget; during recent input keep resource slices under
 // BULK_PACKET_BYTES (24 KB) so clicks/keys never queue behind a large image slice.
-const INPUT_PACKET_BYTES = 24 * 1024, MIN_SLICE = 16 * 1024;
+const INPUT_PACKET_BYTES = 24 * 1024, MIN_SLICE = 16 * 1024, JUMBO_FONT_BASE64 = 2 * RESOURCE_PACKET_BYTES;
 // Protocol 489: a body from this size travels deflated in the subscription's
 // context (sync flush per packet, a fresh context per reset); smaller ones
 // (echoes) stay plain and outside the context.
@@ -1636,6 +1636,7 @@ export class Mirror2 {
     const out = [];
     // Active (loaded/loading) fonts precede images; unloaded preloaded @font-face entries follow images
     // so unused italic/weight preloads never stall required fonts or visible above-the-fold images.
+    // A jumbo font (over two quiet packets even after subsetting, e.g. Google Symbols) follows the images too.
     const activeFontsBySlot = new Map();
     const isDue = entry => entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.state === 'waiting' && entry.triedAt !== counts;
     if (!kind || kind === 'font') {
@@ -1658,18 +1659,19 @@ export class Mirror2 {
     }
     const hasActiveFonts = activeFontsBySlot.size > 0;
     const passes = kind === 'font'
-      ? (hasActiveFonts ? ['active-font', 'deferred-font'] : ['font'])
+      ? (hasActiveFonts ? ['active-font', 'jumbo-font', 'deferred-font'] : ['font', 'jumbo-font'])
       : kind
         ? [kind]
         : hasActiveFonts
-          ? ['active-font', null, 'deferred-font']
-          : ['font', null];
+          ? ['active-font', null, 'jumbo-font', 'deferred-font']
+          : ['font', null, 'jumbo-font'];
     const room = () => this.packetBytes(stream) - out.reduce((n, r) => n + r.data_base64.length, 0);
     const dueFor = (slot, pass) => {
       const active = activeFontsBySlot.get(slot);
       const matchPass = entry => {
-        if (pass === 'font') return entry.kind === 'font';
-        if (pass === 'active-font') return entry.kind === 'font' && (!active || active.has(entry.key));
+        if (pass === 'font') return entry.kind === 'font' && !entry.jumbo;
+        if (pass === 'active-font') return entry.kind === 'font' && !entry.jumbo && (!active || active.has(entry.key));
+        if (pass === 'jumbo-font') return entry.kind === 'font' && Boolean(entry.jumbo) && (!active || active.has(entry.key));
         if (pass === 'deferred-font') return entry.kind === 'font' && Boolean(active && !active.has(entry.key));
         if (pass === null) return entry.kind !== 'font';
         return entry.kind === pass;
@@ -1689,7 +1691,7 @@ export class Mirror2 {
         const remaining = room();
         if (remaining <= 0) return out;
         const due = dueFor(slot, pass);
-        if (due.length) out.push(...await this.materializeWorld(worlds.get(slot), due, slot, remaining, stream, viewportOnly));
+        if (due.length) out.push(...await this.materializeWorld(worlds.get(slot), due, slot, remaining, stream, { viewportOnly, deferJumbo: pass === 'font' || pass === 'active-font' }));
       }
     }
     return out;
@@ -1719,10 +1721,11 @@ export class Mirror2 {
   async resourceBody(world, url, maxBytes = RESOURCE_BYTES) {
     return this.host.browser?.responseBodies?.read(world, url, maxBytes) ?? null;
   }
-  async materializeWorld(world, due, slot, budget, stream, viewportOnly = false) {
+  async materializeWorld(world, due, slot, budget, stream, { viewportOnly = false, deferJumbo = false } = {}) {
     // Top-document element images: near the view first; the rest wait.
-    const fontsFirst = (a, b) => Number(b.kind === 'font') - Number(a.kind === 'font');
-    due = [...due].sort(fontsFirst);
+    // Un-subsettable jumbo fonts (> 2 quiet packets after subsetting, e.g. Google Symbols) yield behind normal fonts and near images.
+    const fontRank = entry => entry.kind !== 'font' ? 0 : entry.jumbo ? -1 : 1;
+    due = [...due].sort((a, b) => fontRank(b) - fontRank(a));
     let near = null, moving = false, stamp = null;
     const stampKey = viewportOnly ? 'shownStamp' : 'nearStamp';
     if (!slot && stream && due.some(entry => entry.kind !== 'font')) {
@@ -1736,9 +1739,9 @@ export class Mirror2 {
       // Before the rest of the page's images, only what the screen shows (an image in a frame that is itself off screen does not).
       near = new Map(sized(viewportOnly ? view.near.filter(([, , , area]) => area !== 0) : view.near));
       const order = [...near.keys()], hidden = viewportOnly ? [] : (view.hidden ?? []).filter(([key]) => !near.has(key));
-      // In the observer's order: fonts, near images that show, CSS images, then near images that paint nothing.
+      // Fonts, then in the observer's order near images that show, CSS images, near images that paint nothing; jumbo fonts last.
       const rank = new Map([...order, null, ...hidden.map(([key]) => key)].map((key, i) => [key, i]));
-      const rankOf = entry => entry.kind === 'font' ? -1 : rank.get(entry.key) ?? (viewportOnly || elements.has(entry.key) ? Infinity : rank.get(null));
+      const rankOf = entry => entry.kind === 'font' ? (entry.jumbo ? rank.size : -1) : rank.get(entry.key) ?? (viewportOnly || elements.has(entry.key) ? Infinity : rank.get(null));
       due = due.filter(entry => rankOf(entry) < Infinity).sort((a, b) => rankOf(a) - rankOf(b));
       for (const [key, size] of sized(hidden)) near.set(key, size);
       moving = Date.now() - stream.movedAt < SETTLE_MS;
@@ -1755,7 +1758,15 @@ export class Mirror2 {
       tree = new Map(); const collect = node => { for (const r of node.resources ?? []) tree.set(r.url, node.frame.id); for (const child of node.childFrames ?? []) collect(child); }; collect(frameTree);
       return tree;
     };
-    const out = []; let bytes = 0;
+    const out = [], deferredJumbo = []; let bytes = 0, stale = false;
+    const emitSlice = entry => {
+      // Within the budget whole; otherwise the next slice (offset/total in base64 characters).
+      const data = entry.resource.data_base64, offset = entry.offset ?? 0, room = budget - bytes;
+      let end = data.length;
+      if (end - offset > room) { if (room < MIN_SLICE) return; end = offset + Math.floor(room / 4) * 4; }
+      bytes += end - offset; entry.offset = end; entry.sent = end === data.length; if (entry.sent) entry.sentAt = stream.issued + 1; // this packet's sequence (packets are serial)
+      out.push(!offset && entry.sent ? entry.resource : { ...entry.resource, data_base64: data.slice(offset, end), offset, total: data.length });
+    };
     const targetId = stream ? this.host.tabs?.get?.(stream.tab_id)?.target_id : null;
     // documentIdsByTarget tracks each target's top-level document; a child frame's own
     // loaderId differs from its tab's document_id, so child slots check the tab document,
@@ -1767,12 +1778,12 @@ export class Mirror2 {
       if (bytes >= budget) break;
       if (targetId && expectedDoc) {
         const live = this.host.browser?.documentIdsByTarget?.get?.(targetId);
-        if (live && live !== expectedDoc) break;
+        if (live && live !== expectedDoc) { stale = true; break; }
       }
-      if (slot && stream?.frameSlots && stream.frameSlots.get(slot)?.child !== world) break;
+      if (slot && stream?.frameSlots && stream.frameSlots.get(slot)?.child !== world) { stale = true; break; }
       if (oopifTarget && expectedOopifDoc) {
         const liveChild = this.host.browser?.documentIdsByTarget?.get?.(oopifTarget);
-        if (liveChild && liveChild !== expectedOopifDoc) break;
+        if (liveChild && liveChild !== expectedOopifDoc) { stale = true; break; }
       }
       entry.triedAt = stream?.loadedCount;
       if (entry.state !== 'ok') {
@@ -1844,13 +1855,15 @@ export class Mirror2 {
         out.push({ key: entry.key, resource_id: entry.resource.resource_id, mime_type: entry.resource.mime_type, data_base64: '', retained: true });
         continue;
       }
-      // Within the budget whole; otherwise the next slice (offset/total in base64 characters).
-      const data = entry.resource.data_base64, offset = entry.offset ?? 0, room = budget - bytes;
-      let end = data.length;
-      if (end - offset > room) { if (room < MIN_SLICE) continue; end = offset + Math.floor(room / 4) * 4; }
-      bytes += end - offset; entry.offset = end; entry.sent = end === data.length; if (entry.sent) entry.sentAt = stream.issued + 1; // this packet's sequence (packets are serial)
-      out.push(!offset && entry.sent ? entry.resource : { ...entry.resource, data_base64: data.slice(offset, end), offset, total: data.length });
+      // Defer un-subsettable jumbo fonts on first materialization so smaller fonts and visible near images finish first.
+      if (entry.kind === 'font' && entry.resource.data_base64.length > JUMBO_FONT_BASE64 && !entry.jumbo) {
+        entry.jumbo = true;
+        if (!deferJumbo) deferredJumbo.push(entry);
+        continue;
+      }
+      emitSlice(entry);
     }
+    if (!stale) for (const entry of deferredJumbo) { if (bytes >= budget) break; emitSlice(entry); }
     return out;
   }
   // MP-10 first-visit bytes: a large face travels as the glyphs the page can show. A face the subsetter does not read
