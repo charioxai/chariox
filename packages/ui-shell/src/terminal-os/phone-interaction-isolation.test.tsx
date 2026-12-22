@@ -3457,6 +3457,88 @@ test("1394 Wave 49: phone AgentsPanelSlot fast-taps Back, rows, section toggles,
   assert.equal(rowClicks, 1)
 })
 
+test("row 1577: phone agents panel keeps each agent row's options trigger visible, tappable, and fast-tapped without hiding status", async t => {
+  const { AgentsPanelSlot } = await import("./agents-panel-slot.js")
+  assert.match(
+    phoneShellStyles,
+    /\.agents-panel\[data-phone-start-panel\]\s+\.agents-row\s*~\s*\.room-agent-menu-trigger\s*\{[^}]*opacity:\s*1;[^}]*pointer-events:\s*auto;/,
+    "phone Start agents panel must show each row's three-dots options trigger without hover",
+  )
+  assert.match(
+    phoneShellStyles,
+    /\.agents-panel\[data-phone-start-panel\]\s+\.agents-row\s*~\s*\.room-agent-menu-trigger\s*\{[^}]*width:\s*var\(--touch-target\);[^}]*height:\s*var\(--touch-target\);/,
+    "phone Start agents panel options trigger must use the full touch target size",
+  )
+  assert.match(
+    phoneShellStyles,
+    /\.agents-panel\[data-phone-start-panel\]\s+\.room-agent-item:is\(:hover,\s*:focus-within,\s*\.menu-open\)\s+\.room-agent-state\s*\{\s*visibility:\s*visible;\s*\}/,
+    "phone Start agents panel keeps status dot/time visible beside the dedicated options trigger column",
+  )
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+
+  let menuClicks = 0
+  let rowClicks = 0
+  const panel = {
+    open: true,
+    preferences: { width: "compact" as const, pinned: false },
+    beside: false,
+    toggle() {},
+    setOpen() {},
+    controls: { phone: {}, width: "compact" as const, pinned: false, setWidth() {}, setPinned() {}, close() {} },
+  }
+  await act(async () => root.render(
+    <AgentsPanelSlot compact panel={panel} start={() => null}>
+      {() => (
+        <div className="agents-panel-body">
+          <div className="agents-list">
+            <div className="room-agent-item agents-item">
+              <button type="button" className="agents-row" onClick={() => { rowClicks += 1 }}>Planner</button>
+              <button type="button" className="room-agent-menu-trigger" aria-label="Options for Planner" onClick={event => { event.stopPropagation(); menuClicks += 1 }}>⋮</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </AgentsPanelSlot>,
+  ))
+
+  const list = host.querySelector<HTMLElement>(".agents-list")!
+  const trigger = host.querySelector<HTMLButtonElement>(".room-agent-menu-trigger")!
+  const fireTouch = (target: HTMLElement, type: string, x: number, y: number, idNum: number) => {
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    const listTouches = [{ clientX: x, clientY: y, identifier: idNum }]
+    Object.assign(ev, { touches: type === "touchend" ? [] : listTouches, changedTouches: listTouches })
+    target.dispatchEvent(ev)
+    return ev.defaultPrevented
+  }
+
+  // Scrolling .agents-list cancels fast touch tap on the options trigger.
+  let listScrollTop = 0
+  Object.defineProperty(list, "scrollTop", { configurable: true, get: () => listScrollTop, set: v => { listScrollTop = v } })
+  await act(async () => {
+    fireTouch(trigger, "touchstart", 380, 200, 51)
+    listScrollTop = 28
+    fireTouch(trigger, "touchend", 380, 200, 51)
+  })
+  assert.equal(menuClicks, 0, "scrolling .agents-list must cancel fast touch tap on options trigger")
+
+  // Clean tap fires the options menu trigger directly without opening the row.
+  let prevented = false
+  await act(async () => {
+    fireTouch(trigger, "touchstart", 380, 200, 52)
+    prevented = fireTouch(trigger, "touchend", 380, 200, 52)
+  })
+  assert.equal(prevented, true, "options trigger must suppress delayed compatibility click on clean touchend")
+  assert.equal(menuClicks, 1)
+  assert.equal(rowClicks, 0)
+})
+
 test("1394 Wave 50: empty locateAudibleSources, useAgentsPanel state, and NotificationBanners stay referentially stable across shell rerenders", async t => {
   const { locateAudibleSources } = await import("./browser-audio.js")
   const { useAgentsPanel } = await import("./agents-panel-slot.js")

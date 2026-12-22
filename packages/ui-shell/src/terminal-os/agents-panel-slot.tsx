@@ -80,7 +80,7 @@ export const AgentsPanelSlot = memo(function AgentsPanelSlot({ panel, start, com
 }) {
   const slot = useRef<HTMLElement>(null)
   const { open, controls } = panel
-  useFastTouchTap(slot, Boolean(compact && open), "[data-start-back], .agents-row, .agents-section-toggle, .agents-new-room", ".agents-list")
+  useFastTouchTap(slot, Boolean(compact && open), "[data-start-back], .agents-row, .room-agent-menu-trigger, .agents-section-toggle, .agents-new-room", ".agents-list")
   useEffect(() => {
     const element = slot.current, doc = element?.ownerDocument
     if (!open || controls.pinned || !element || !doc) return
