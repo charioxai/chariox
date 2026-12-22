@@ -142,5 +142,17 @@ class Replies(unittest.TestCase):
         instance.arm(8,0x01004e16)
         self.assertFalse(instance.received.is_set());self.assertEqual(instance.code,8)
 
+    def test_truncated_xkb_key_types_and_zero_keysym_return_false_without_raising(self):
+        # present & 1 (key types) with data[15]=1 but no key-type payload after byte 40
+        # previously sliced empty bytes and raised uncaught ValueError on unpacking.
+        truncated_types=bytearray(40)
+        truncated_types[0]=1;truncated_types[15]=1;truncated_types[17]=8;truncated_types[20]=1
+        struct.pack_into('<I',truncated_types,4,(len(truncated_types)-32)//4)
+        struct.pack_into('<H',truncated_types,12,3)
+        self.assertFalse(fence.keymap_contains(bytes(truncated_types),'<',(False,0,0),8,0x01004e16))
+        self.assertFalse(fence.keymap_contains(xkb({8:[0]}),'<',(False,0,0),8,0))
+        self.assertFalse(fence.keymap_contains(xkb({8:[0x01004e16]}),'<',(False,0,0),True,0x01004e16))
+        self.assertFalse(fence.keymap_contains('not-bytes','<',(False,0,0),8,0x01004e16))
+
 
 if __name__=='__main__':unittest.main()
