@@ -172,11 +172,11 @@ function TerminalTabs({ offlineLine, visible, list, clientRef, roomId, agents, s
       <button type="button" className="phone-terminal-chooser" data-phone-service-menu aria-label="Terminals" onClick={() => setChoosing(true)}><Icon name="code" /><span data-phone-service-subtitle>{active?.title ?? "Terminals"}</span></button>
       <button type="button" hidden disabled={!back} data-phone-service-back onClick={back}>Back</button>
       <button type="button" hidden disabled={!forward} data-phone-service-forward onClick={forward}>Forward</button>
-      {choosing && visible && <Overlay label="Terminals" className="phone-terminal-sessions short-sheet" onClose={() => setChoosing(false)}>{sessions}</Overlay>}
+      {choosing && visible && <Overlay label="Terminals" className="phone-terminal-sessions short-sheet" deferFocus="after-transition" onClose={() => setChoosing(false)}>{sessions}</Overlay>}
     </> : sessions}
     <div ref={screens} className="room-terminal-screens">
       {terminals.map(terminal => <TerminalScreen key={terminal.terminal_id} terminal={terminal} roomId={roomId} clientRef={clientRef} tabs={list} phone={phone} shown={visible && terminal.terminal_id === active?.terminal_id} />)}
-      {phone && asked && visible ? <Overlay label={`Close ${asked.title}`} className="phone-terminal-confirm" onClose={dismiss}>{confirm}</Overlay> : confirm}
+      {phone && asked && visible ? <Overlay label={`Close ${asked.title}`} className="phone-terminal-confirm" deferFocus="after-transition" onClose={dismiss}>{confirm}</Overlay> : confirm}
     </div>
     {refusals.length > 0 ? <section className="agent-work-stack" aria-label="Terminal refused">{refusals.map(text => <article key={text} className="agent-work-item">
       <span className="work-kind">Refused</span><span className="work-copy" data-terminal-refusal data-tooltip={text} data-tooltip-overflow="span"><span>{text}</span></span>
@@ -500,11 +500,11 @@ export const MachineTerminal = memo(function MachineTerminal({ navigator, host, 
       <button type="button" className="phone-terminal-chooser" data-phone-service-menu aria-label="Terminals" onClick={() => setChoosing(true)}><Icon name="code" /><span data-phone-service-subtitle>{active?.terminal.title ?? "Terminals"}</span></button>
       <button type="button" hidden disabled={!back} data-phone-service-back onClick={back}>Back</button>
       <button type="button" hidden disabled={!forward} data-phone-service-forward onClick={forward}>Forward</button>
-      {choosing && visible && <Overlay label="Terminals" className="phone-terminal-sessions short-sheet" onClose={() => setChoosing(false)}>{sessions}</Overlay>}
+      {choosing && visible && <Overlay label="Terminals" className="phone-terminal-sessions short-sheet" deferFocus="after-transition" onClose={() => setChoosing(false)}>{sessions}</Overlay>}
     </> : sessions}
     <div ref={screens} className="room-terminal-screens">
       {entries.map(entry => entry.pool ? <TerminalScreen key={entry.key} terminal={entry.terminal} roomId={null} clientRef={entry.pool.clientRef} tabs={entry.pool.list} phone={phone} shown={visible && entry.key === active?.key} /> : null)}
-      {phone && asked && visible ? <Overlay label={`Close ${asked.terminal.title}`} className="phone-terminal-confirm" onClose={dismiss}>{confirm}</Overlay> : confirm}
+      {phone && asked && visible ? <Overlay label={`Close ${asked.terminal.title}`} className="phone-terminal-confirm" deferFocus="after-transition" onClose={dismiss}>{confirm}</Overlay> : confirm}
     </div>
     {refusals.length > 0 ? <section className="agent-work-stack" aria-label="Terminal refused">{refusals.map(text => <article key={text} className="agent-work-item">
       <span className="work-kind">Refused</span><span className="work-copy" data-terminal-refusal data-tooltip={text} data-tooltip-overflow="span"><span>{text}</span></span>

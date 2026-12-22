@@ -29,7 +29,7 @@ export default function WorkflowPhonePicker({nodes, edges, choose, close}: {
       label: `${labelsById.get(edge.source) ?? edge.source} → ${labelsById.get(edge.target) ?? edge.target}`,
     })
   }
-  return <Overlay className="phone-workflow-picker short-sheet" label="Select by name" onClose={close}>
+  return <Overlay className="phone-workflow-picker short-sheet" label="Select by name" deferFocus="after-transition" onClose={close}>
     {targets.map(target => <button key={`${target.type}\u0000${target.id}`} type="button" className="nav-row" data-phone-graph-target={target.id} onClick={event => {
       event.currentTarget.focus({preventScroll: true})
       choose(target)

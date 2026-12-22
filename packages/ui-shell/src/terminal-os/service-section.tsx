@@ -13,6 +13,6 @@ export function ServiceSection({label, children, initiallyOpen = false}: {label:
       event.currentTarget.focus({preventScroll: true})
       setVisit("open")
     }}>{label}</button>
-    {visit !== "new" && <Overlay className="phone-service-section workflow-settings" label={label} open={visit === "open"} onClose={() => setVisit("closed")}>{children}</Overlay>}
+    {visit !== "new" && <Overlay className="phone-service-section workflow-settings" label={label} open={visit === "open"} deferFocus="after-transition" onClose={() => setVisit("closed")}>{children}</Overlay>}
   </>
 }

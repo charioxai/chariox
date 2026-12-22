@@ -13980,3 +13980,86 @@ test("1394 Wave 148: every PhoneSheet in terminal-os defers focus on phone, and 
     window.cancelAnimationFrame = prevCAF
   }
 })
+
+test("1394 Wave 149: phone-only Overlay screens defer focus off Frame 1 in ServiceSection, WorkflowPhonePicker, WorkflowMemberPicker, SourcesPane, RoomTerminal, and MachineTree", async () => {
+  const { readFileSync } = await import("node:fs")
+  const { ServiceSection } = await import("./service-section.js")
+  const { default: WorkflowPhonePicker } = await import("./workflows/workflow-phone-picker.js")
+
+  for (const rel of [
+    "service-section.tsx",
+    "notification-center/sources-pane.tsx",
+    "workflows/workflow-member-picker.tsx",
+    "workflows/workflow-phone-picker.tsx",
+    "room-terminal.tsx",
+    "machines/machine-tree.tsx",
+  ]) {
+    const src = readFileSync(new URL(`../../src/terminal-os/${rel}`, import.meta.url), "utf8")
+    assert.match(src, /<Overlay\b[^>]*deferFocus=/, `${rel} must pass deferFocus to its phone Overlay`)
+  }
+
+  const prevMatchMedia = window.matchMedia
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+  const rafs: FrameRequestCallback[] = []
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => { rafs.push(cb); return rafs.length }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  host.innerHTML = `<div class="shell"><button type="button" class="outside-focus">Outside</button><div class="mount"></div></div>`
+  document.body.appendChild(host)
+  const shellEl = host.querySelector<HTMLElement>(".shell")!
+  const outside = host.querySelector<HTMLButtonElement>(".outside-focus")!
+  const mount = host.querySelector<HTMLElement>(".mount")!
+  const root = createRoot(mount)
+
+  try {
+    // 1) ServiceSection defers phone Overlay focus off Frame 1 when opened.
+    await act(async () => {
+      root.render(
+        <ServiceSection label="Advanced">
+          <button type="button" data-service-inner>Inner action</button>
+        </ServiceSection>,
+      )
+    })
+    const openBtn = mount.querySelector<HTMLButtonElement>(".phone-service-row")!
+    outside.focus()
+    await act(async () => { openBtn.click() })
+    const sectionDialog = shellEl.querySelector<HTMLElement>('[role="dialog"][aria-label="Advanced"]')!
+    assert.ok(sectionDialog, "ServiceSection phone Overlay must render")
+    assert.equal(sectionDialog.contains(document.activeElement), false, "ServiceSection must defer phone Overlay focus off Frame 1")
+
+    // 2) WorkflowPhonePicker defers phone Overlay focus off Frame 1 on mount.
+    outside.focus()
+    await act(async () => {
+      root.render(
+        <WorkflowPhonePicker
+          nodes={[{ id: "n1", position: { x: 0, y: 0 }, data: { label: "Planner", inspectorType: "node" } } as unknown as Parameters<typeof WorkflowPhonePicker>[0]["nodes"][number]]}
+          edges={[]}
+          choose={() => {}}
+          close={() => {}}
+        />,
+      )
+    })
+    const pickerDialog = shellEl.querySelector<HTMLElement>('[role="dialog"][aria-label="Select by name"]')!
+    assert.ok(pickerDialog, "WorkflowPhonePicker phone Overlay must render")
+    assert.equal(pickerDialog.contains(document.activeElement), false, "WorkflowPhonePicker must defer phone Overlay focus off Frame 1")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+    window.matchMedia = prevMatchMedia
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+  }
+})

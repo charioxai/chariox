@@ -26,6 +26,6 @@ export function WorkflowMemberPicker({ session, workflow, controller, run, added
     <button type="button" className="inner-list-row nav-row" disabled={busy} onClick={() => add(() => controller.addAgentNode(workflow.id))}><Icon name="plus" /><span>Create agent</span></button>
     {available.map(agent => <button key={agent.id} type="button" className="inner-list-row nav-row" disabled={busy} aria-label={`Add ${agentDisplayName(agent)} from Room`} onClick={() => add(() => controller.design({ kind: "node_add", workflow_id: workflow.id, node: { id: crypto.randomUUID(), agent_id: agent.id, label: agentDisplayName(agent) } }))}><Icon name="agent" /><span>{agentDisplayName(agent)}</span><small>From Room</small></button>)}
   </>
-  return phone ? <Overlay label="Add to workflow" className="phone-workflow-picker" onClose={added}>{choices}</Overlay>
+  return phone ? <Overlay label="Add to workflow" className="phone-workflow-picker" deferFocus="after-transition" onClose={added}>{choices}</Overlay>
     : <div ref={menu} role="menu" className="workflow-member-picker" aria-label="Add to workflow">{choices}</div>
 }

@@ -39,5 +39,5 @@ export function SourcesPane({ navigator, outline, notify, view, show }: { readon
     : view.kind === "build" ? <SourceBuild key={`${view.building.kernelId}/${view.building.sessionId}`} navigator={navigator} outline={outline} inventory={inventory} building={view.building} change={sources.run} done={list} notify={notify} />
     : null
   const table = <SourcesTable outline={outline} inventory={inventory} change={sources.run} pause={pause.run} remove={remove.run} open={(row, fix) => void open(row, fix)} notify={notify} />
-  return phone ? <>{table}{detail && <Overlay label={view.kind === "prompt" ? "New source" : "Change source"} className="phone-source-screen workflow-settings" onClose={list}>{detail}</Overlay>}</> : detail ?? table
+  return phone ? <>{table}{detail && <Overlay label={view.kind === "prompt" ? "New source" : "Change source"} className="phone-source-screen workflow-settings" deferFocus="after-transition" onClose={list}>{detail}</Overlay>}</> : detail ?? table
 }
