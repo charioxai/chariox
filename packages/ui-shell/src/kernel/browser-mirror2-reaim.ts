@@ -13,7 +13,59 @@ const ATTRS = ['id', 'name', 'type', 'role', 'aria-label', 'placeholder', 'for',
 const INTERACTIVE = 'a,button,input,select,textarea,summary,label,[role=button],[role=link],[role=tab],[role=menuitem],[role=option],[tabindex]'
 const CONTROLS = new Set(['input', 'textarea', 'select', 'option', 'button'])
 const WHITESPACE_RUN = /\s+/g
-const text = (element: Element): string => (element.textContent ?? '').replace(WHITESPACE_RUN, ' ').trim().slice(0, 80)
+const SKIP_TEXT_TAG = new Set(['style', 'script', 'template'])
+function collectComposedText(node: Node, out: { text: string; space: boolean }, depth: number): void {
+  if (depth > 32 || out.text.length >= 80) return
+  if (node.nodeType === 3) {
+    const raw = node.nodeValue ?? ''
+    for (let i = 0; i < raw.length && out.text.length < 80; i++) {
+      const ch = raw[i]!
+      if (/\s/.test(ch)) {
+        if (out.text.length > 0) out.space = true
+      } else {
+        if (out.space) {
+          out.text += ' '
+          out.space = false
+          if (out.text.length >= 80) break
+        }
+        out.text += ch
+      }
+    }
+    return
+  }
+  if (node.nodeType !== 1 && node.nodeType !== 11) return
+  const el = node.nodeType === 1 ? (node as Element) : null
+  if (el && SKIP_TEXT_TAG.has(el.localName)) return
+  let children: ArrayLike<Node>
+  if (el && el.localName === 'slot' && typeof (el as HTMLSlotElement).assignedNodes === 'function') {
+    const assigned = (el as HTMLSlotElement).assignedNodes({ flatten: true })
+    children = assigned.length ? assigned : el.childNodes
+  } else if (el?.shadowRoot) {
+    children = el.shadowRoot.childNodes
+  } else {
+    children = node.childNodes
+  }
+  for (let i = 0; i < children.length && out.text.length < 80; i++) {
+    collectComposedText(children[i]!, out, depth + 1)
+  }
+}
+const text = (element: Element): string => {
+  if (!element.childNodes?.length && !element.shadowRoot && element.localName !== 'slot') {
+    return (element.textContent ?? '').replace(WHITESPACE_RUN, ' ').trim().slice(0, 80)
+  }
+  const out = { text: '', space: false }
+  collectComposedText(element, out, 0)
+  return out.text
+}
+function frameGeometry(frame: HTMLIFrameElement): { left: number; top: number; scaleX: number; scaleY: number; insetX: number; insetY: number } {
+  const box = frame.getBoundingClientRect()
+  const scaleX = frame.offsetWidth && box.width ? box.width / frame.offsetWidth : 1
+  const scaleY = frame.offsetHeight && box.height ? box.height / frame.offsetHeight : 1
+  const style = frame.ownerDocument?.defaultView?.getComputedStyle?.(frame)
+  const insetX = (frame.clientLeft || 0) + (parseFloat(style?.paddingLeft ?? '') || 0)
+  const insetY = (frame.clientTop || 0) + (parseFloat(style?.paddingTop ?? '') || 0)
+  return { left: box.left, top: box.top, scaleX, scaleY, insetX, insetY }
+}
 function print(element: Element): Print {
   const attrs: Array<readonly [string, string | null]> = new Array(ATTRS.length)
   for (let i = 0; i < ATTRS.length; i++) {
@@ -62,10 +114,9 @@ function scopeAndCoords(element: Element, x: number, y: number, topDoc?: Documen
       const frame = (root as Document).defaultView?.frameElement as HTMLIFrameElement | null | undefined
       if (!frame) return { at: [px, py], scopes: [DETACHED_SCOPE] }
       scopes.push({ kind: 'frame', host: print(frame) })
-      const box = frame.getBoundingClientRect()
-      const scale = frame.offsetWidth ? box.width / frame.offsetWidth : 1
-      px = box.left + (px + frame.clientLeft) * scale
-      py = box.top + (py + frame.clientTop) * scale
+      const g = frameGeometry(frame)
+      px = g.left + (px + g.insetX) * g.scaleX
+      py = g.top + (py + g.insetY) * g.scaleY
       root = typeof frame.getRootNode === 'function' ? frame.getRootNode() : frame.ownerDocument
       continue
     }
@@ -90,16 +141,25 @@ function resolveScope(doc: Document, scopes: readonly ScopeStep[]): Document | S
   for (const step of scopes) {
     if (!step.host.tag) return null
     const candidates = elementsInRoot(current, step.host.tag)
-    let host: Element | null = null, count = 0
-    for (let i = 0; i < candidates.length && count < 2; i++) {
+    let attrHost: Element | null = null, attrCount = 0
+    let textHost: Element | null = null, textCount = 0
+    for (let i = 0; i < candidates.length; i++) {
       const el = candidates[i]!
       if (!sameAttrs(el, step.host)) continue
       let opens = false
       if (step.kind === 'shadow') opens = Boolean(el.shadowRoot)
       else try { opens = Boolean((el as HTMLIFrameElement).contentDocument) } catch { opens = false }
-      if (opens) { host = el; count++ }
+      if (!opens) continue
+      attrCount++
+      if (attrCount === 1) attrHost = el
+      if (step.host.text && textCount < 2 && text(el) === step.host.text) {
+        textCount++
+        if (textCount === 1) textHost = el
+      }
+      if (attrCount > 1 && (!step.host.text || textCount > 1)) break
     }
-    if (count !== 1 || !host) return null
+    const host = attrCount === 1 ? attrHost : textCount === 1 ? textHost : null
+    if (!host) return null
     const next: Document | ShadowRoot | null = step.kind === 'shadow' ? host.shadowRoot : (host as HTMLIFrameElement).contentDocument
     if (!next) return null
     current = next
@@ -121,10 +181,9 @@ function hitAtPoint(doc: Document, pointX: number, pointY: number): { hit: Eleme
       try { nested = (hit as HTMLIFrameElement).contentDocument } catch { nested = null }
       if (nested && typeof nested.elementFromPoint === 'function') {
         const frame = hit as HTMLIFrameElement
-        const box = frame.getBoundingClientRect()
-        const scale = frame.offsetWidth ? box.width / frame.offsetWidth : 1
-        x = (x - box.left) / scale - frame.clientLeft
-        y = (y - box.top) / scale - frame.clientTop
+        const g = frameGeometry(frame)
+        x = (x - g.left) / g.scaleX - g.insetX
+        y = (y - g.top) / g.scaleY - g.insetY
         curDoc = nested
         hit = curDoc.elementFromPoint(x, y)
         continue
