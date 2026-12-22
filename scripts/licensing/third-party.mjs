@@ -40,8 +40,18 @@ const desktop = [
 for (const { name, version, file } of desktop) {
   if (!storedText(file).includes(version)) throw new Error(`scripts/licensing/native/${file} does not cover ${name} ${version}; update it to the pinned sources`)
 }
+// Debian's packages carry their own copyright files in the image; its video libraries are named here too.
+const [, snapshot] = readFileSync(join(root, 'apps/kernel/slice-linux-docker/docker/Dockerfile'), 'utf8').match(/^LABEL io\.chariox\.debian-snapshot="(\w+)"$/m)
+if (!storedText('debian-video.md').includes(snapshot)) throw new Error(`scripts/licensing/native/debian-video.md does not cover the Debian snapshot ${snapshot}; update it from the packages in the image`)
+const debian = [
+  { name: 'x264 (libx264-164)', version: '2:0.164.3095+gitbaee400-3', licence: 'GPL-2.0-or-later', source: 'https://tracker.debian.org/pkg/x264' },
+  { name: 'x265 (libx265-199)', version: '3.5-2+b1', licence: 'GPL-2.0-or-later', source: 'https://tracker.debian.org/pkg/x265' },
+  { name: 'OpenH264 (libopenh264-7)', version: '2.3.1+dfsg-3+deb12u2', licence: 'BSD-2-Clause', source: 'https://tracker.debian.org/pkg/openh264' },
+  { name: 'FFmpeg (libavcodec59, libavutil57, libswresample4)', version: '7:5.1.8-0+deb12u1', licence: 'GPL-2.0-or-later', source: 'https://tracker.debian.org/pkg/ffmpeg' },
+].map(entry => ({ ...entry, name: `${entry.name}, Debian's build in the Linux desktop image`, file: 'debian-video.md' }))
 const native = [
   ...desktop,
+  ...debian,
   { name: 'Bun, the runtime inside chariox and chariox-setup', version: '1.4.2', licence: 'MIT, with LGPL-2.0 JavaScriptCore', source: 'https://github.com/oven-sh/bun/tree/bun-v1.4.2', file: 'bun.md' },
   { name: 'OpenH264, downloaded from Cisco on first use', version: '2.6.0', licence: 'BSD-2-Clause, with Cisco\'s AVC/H.264 conditions', source: 'https://www.openh264.org', file: 'openh264.txt' },
   { name: 'LobeHub icons, the Antigravity mark', version: '1.106.0', licence: 'MIT', source: 'https://github.com/lobehub/lobe-icons', file: 'lobe-icons.txt' },
