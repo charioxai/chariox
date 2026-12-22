@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Assembles, signs and verifies one versioned Chariox release bundle per platform
 // (docs/CHARIOX_DISTRIBUTION_PLAN.md). It runs on the CI builder and never runs
 // the artifacts.
@@ -274,7 +276,7 @@ export async function assemble(options) {
     for (const path of await files(local)) installer.push([join(local, path), `deploy/local-linux/${path}`]);
     installer.push([join(sourceRoot, 'deploy/release-bundle/install.sh'), 'install.sh']);
   }
-  installer.push([join(sourceRoot, 'LICENSE'), 'LICENSE']);
+  for (const name of ['LICENSE', 'THIRD_PARTY_LICENSES.md']) installer.push([join(sourceRoot, name), name]);
   const sliceContext = resolve(options.sliceBuildContext ?? fail('--slice-build-context is required'));
   for (const path of [SLICE_ROOTS, SLICE_PROVISIONER]) await regularFile(join(sliceContext, path), `the slice build context's ${path}`);
 

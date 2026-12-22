@@ -1,0 +1,101 @@
+#!/usr/bin/env node
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// Writes THIRD_PARTY_LICENSES.md, which every release package carries: the
+// licence texts of the Rust crates in each shipped binary, of the npm packages
+// behind the compiled CLI and the UI, and of the native code they link.
+//
+//   pnpm install --frozen-lockfile --force --ignore-scripts
+//   node scripts/licensing/third-party.mjs [--check]
+//
+// --force installs the optional packages of every platform, so every host
+// writes the same file.
+import { execFileSync } from 'node:child_process'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { licenceTexts, npmPackage, renderNotices } from './licence-texts.mjs'
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
+const output = join(root, 'THIRD_PARTY_LICENSES.md')
+const targets = ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'aarch64-apple-darwin']
+const shippedCrates = ['chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker']
+const shippedPackages = ['@chariox/cli', '@chariox/ui']
+const maxBuffer = 1 << 30
+
+const storedText = name => readFileSync(join(root, 'scripts/licensing/native', name), 'utf8').replace(/^<!-- SPDX-.* -->\n/gm, '').trim()
+// Published without their text in the crate; upstream's text is stored here.
+const upstreamTexts = { ittapi: 'ittapi.txt', 'ittapi-sys': 'ittapi.txt' }
+const native = [
+  { name: 'Bun, the runtime inside chariox and chariox-setup', version: '1.4.2', licence: 'MIT, with LGPL-2.0 JavaScriptCore', source: 'https://github.com/oven-sh/bun/tree/bun-v1.4.2', file: 'bun.md' },
+  { name: 'OpenH264, downloaded from Cisco on first use', version: '2.6.0', licence: 'BSD-2-Clause, with Cisco\'s AVC/H.264 conditions', source: 'https://www.openh264.org', file: 'openh264.txt' },
+  { name: 'Rust standard library', version: 'of the pinned toolchain', licence: 'MIT OR Apache-2.0', source: 'https://github.com/rust-lang/rust', file: 'rust-std.txt' },
+  { name: 'libwebp', version: 'of the build system', licence: 'BSD-3-Clause', source: 'https://github.com/webmproject/libwebp', file: 'libwebp.txt' },
+  { name: 'libyuv', version: 'of the build system', licence: 'BSD-3-Clause', source: 'https://chromium.googlesource.com/libyuv/libyuv', file: 'libyuv.txt' },
+].map(({ file, ...entry }) => ({ ...entry, authors: [], texts: [storedText(file)] }))
+
+function rustPackages() {
+  const found = new Map()
+  for (const target of targets) {
+    const metadata = JSON.parse(execFileSync('cargo', ['metadata', '--locked', '--all-features', '--format-version', '1', '--filter-platform', target], { cwd: root, maxBuffer }))
+    const packages = new Map(metadata.packages.map(entry => [entry.id, entry]))
+    const nodes = new Map(metadata.resolve.nodes.map(node => [node.id, node]))
+    const pending = metadata.packages.filter(entry => shippedCrates.includes(entry.name) && !entry.source).map(entry => entry.id)
+    if (pending.length !== shippedCrates.length) throw new Error('A shipped crate is missing from the Cargo workspace')
+    const seen = new Set()
+    while (pending.length) {
+      const id = pending.pop()
+      if (seen.has(id)) continue
+      seen.add(id)
+      for (const dependency of nodes.get(id).deps) if (dependency.dep_kinds.some(({ kind }) => kind === null)) pending.push(dependency.pkg)
+      const entry = packages.get(id)
+      const directory = dirname(entry.manifest_path)
+      // LICENSE covers first-party crates. patches/ holds upstream code.
+      if (!entry.source && !directory.startsWith(join(root, 'patches'))) continue
+      const upstream = upstreamTexts[entry.name]
+      found.set(`${entry.name} ${entry.version}`, {
+        name: entry.name, version: entry.version, licence: entry.license ?? 'see its text', authors: entry.authors,
+        source: entry.repository ?? `https://crates.io/crates/${entry.name}`, texts: upstream ? [storedText(upstream)] : licenceTexts(directory),
+      })
+    }
+  }
+  return [...found.values()]
+}
+
+function npmPackages() {
+  const filters = shippedPackages.flatMap(name => ['--filter', name])
+  const projects = JSON.parse(execFileSync('pnpm', [...filters, 'list', '--prod', '--depth', 'Infinity', '--json'], { cwd: root, maxBuffer }))
+  if (projects.length !== shippedPackages.length) throw new Error('A shipped npm project is missing from the pnpm workspace')
+  const found = new Map()
+  const visit = entry => {
+    for (const dependency of Object.values({ ...entry.dependencies, ...entry.optionalDependencies })) {
+      visit(dependency)
+      if (found.has(dependency.path) || !dependency.path.includes('node_modules')) continue
+      if (!existsSync(dependency.path)) throw new Error(`${dependency.path} is not installed; run pnpm install --frozen-lockfile --force --ignore-scripts`)
+      found.set(dependency.path, npmPackage(dependency.path))
+    }
+  }
+  projects.forEach(visit)
+  // Peer variants install one version at several paths.
+  return [...new Map([...found.values()].map(entry => [`${entry.name} ${entry.version}`, entry])).values()]
+}
+
+const text = renderNotices([
+  '<!-- SPDX-' + 'FileCopyrightText: Upstream authors named in each text -->',
+  '<!-- SPDX-' + 'License-Identifier: LicenseRef-Third-Party-Texts -->',
+  'Third-party software in Chariox',
+  '',
+  'LICENSE covers Chariox itself. Its source is https://github.com/charioxai/chariox,',
+  'at the commit the release manifest names. Chariox builds on the packages below.',
+  'Each keeps its own licence; the numbers point to the texts that follow the lists.',
+  'The display codec libraries carry their notices beside them, and built-in Apps',
+  'carry theirs inside the App package.',
+], [['Rust crates', rustPackages()], ['npm packages', npmPackages()], ['Native code', native]],
+name => readFileSync(join(root, 'LICENSES', `${name}.txt`), 'utf8'))
+
+if (!process.argv.includes('--check')) writeFileSync(output, text)
+else if (!existsSync(output) || readFileSync(output, 'utf8') !== text) {
+  console.error('THIRD_PARTY_LICENSES.md does not match the shipped dependencies. Run node scripts/licensing/third-party.mjs and commit the result.')
+  process.exit(1)
+}

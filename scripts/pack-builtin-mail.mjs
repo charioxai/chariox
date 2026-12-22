@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 /**
  * Builds, signs, and validates the built-in `com.chariox.mail` v2 package
  * (`com.chariox.mail.chariox-app` + `com.chariox.mail.publisher.json`) into a
@@ -20,6 +22,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { encodeView } from '../packages/app-view-host/bundle.mjs';
+import { npmPackages } from '../packages/app-sdk-tools/npm-notices.mjs';
+import { npmPackage, renderNotices } from './licensing/licence-texts.mjs';
 
 function argValue(flag) {
   const idx = process.argv.indexOf(flag);
@@ -304,7 +308,8 @@ async function buildBundleStage(stageDir) {
     await buildSelfContainedView(appSrc, esbuild),
   );
 
-  await esbuild.build({
+  const runtime = await esbuild.build({
+    metafile: true,
     entryPoints: [path.join(appSrc, 'runtime/index.mjs')],
     outfile: path.join(stageDir, 'runtime/index.mjs'),
     bundle: true,
@@ -321,6 +326,15 @@ async function buildBundleStage(stageDir) {
       js: 'import { createRequire as __charioxCreateRequire } from "node:module"; const require = __charioxCreateRequire(import.meta.url);',
     },
   });
+  // The bundle drops the licence comments of the npm packages it contains.
+  const packages = (await npmPackages(runtime.metafile.inputs)).map(entry => npmPackage(entry.directory));
+  const notices = renderNotices(
+    ['Third-party software in this App. Each package keeps its own licence;', 'the numbers point to the texts below, and each link leads to its source.'],
+    [['npm packages', packages]],
+    name => fs.readFileSync(path.join(repoRoot, 'LICENSES', `${name}.txt`), 'utf8'),
+  );
+  fs.writeFileSync(path.join(stageDir, 'THIRD_PARTY_LICENSES.md'), notices);
+  fs.copyFileSync(path.join(repoRoot, 'LICENSE'), path.join(stageDir, 'LICENSE'));
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

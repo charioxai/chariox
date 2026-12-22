@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Build a macOS package from release binaries and their slice context.
 // The WASM App worker ships and is signed beside the kernel. Only system
 // packaging/signing tools run during planning and assembly.
@@ -23,7 +25,7 @@ const SLICE_CONTEXT = 'share/chariox/slice-build-context';
 // Beside usr/local/bin, where a release kernel looks for it.
 export const CONTEXT_DIR = `usr/local/${SLICE_CONTEXT}`;
 const SLICE_PROVISIONER = 'apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh';
-// The context paths the manifest may hold (uninstall.sh checks the same): no
+// The context and App paths the manifests may hold (uninstall.sh checks the same): no
 // spaces, quotes or line breaks, and no . or .. component.
 const CONTEXT_PATH = /^\.?[A-Za-z0-9_+-][A-Za-z0-9._+-]*(\/\.?[A-Za-z0-9_+-][A-Za-z0-9._+-]*)*$/u;
 const BINARIES = new Map([['chariox-kernel', true], ['chariox', true], ['chariox-app-package', false],
@@ -184,7 +186,14 @@ export async function readBundle(input) {
   const builtinApps = (await lstat(builtinAppsDir).catch(() => null))?.isDirectory()
     ? (await bundleFiles(bundle, 'share/chariox/apps')).files
     : [];
-  return { bundle, binaries, context, builtinApps, archs, ignored: top.filter(name => !['bin', 'share'].includes(name)) };
+  for (const file of builtinApps) {
+    if (!CONTEXT_PATH.test(file.path)) throw new Error(`share/chariox/apps/ has a path the package cannot list: ${JSON.stringify(file.path)}`);
+    file.sha256 = await hashFile(file.source);
+  }
+  const notices = ['LICENSE', 'THIRD_PARTY_LICENSES.md'];
+  for (const name of notices)
+    if (!(await lstat(join(bundle, name)).catch(() => null))?.isFile()) throw new Error(`the bundle has no ${name}`);
+  return { bundle, binaries, context, builtinApps, archs, notices, ignored: top.filter(name => !['bin', 'share', ...notices].includes(name)) };
 }
 
 // Templates name host paths below @@ROOT@@, which is empty in the package.
@@ -237,9 +246,11 @@ export async function packagePlan(options) {
     content(`Library/LaunchDaemons/${ADMISSION_LABEL}.plist`, 0o644, await readFile(join(DEPLOY, `local-macos/${ADMISSION_LABEL}.plist`), 'utf8')),
     content(`${PACKAGE_DIR}/start-kernel.sh`, 0o555, await renderTemplate('start-kernel.sh', { ROOT: '' })),
     content(`${PACKAGE_DIR}/uninstall.sh`, 0o555, await renderTemplate('uninstall.sh', { ROOT: '' })),
-    content(`${PACKAGE_DIR}/bin.sha256`, 0o444, release.binaries.map(binary => `${binary.sha256}  /usr/local/bin/${binary.name}\n`).join('')),
+    content(`${PACKAGE_DIR}/bin.sha256`, 0o444, [...release.binaries.map(binary => `${binary.sha256}  /usr/local/bin/${binary.name}\n`),
+      ...release.builtinApps.map(file => `${file.sha256}  /usr/local/share/chariox/apps/${file.path}\n`)].join('')),
     content(`${PACKAGE_DIR}/slice-build-context.sha256`, 0o444, release.context.files.map(file => `${file.sha256}  /${CONTEXT_DIR}/${file.path}\n`).join('')),
     content(`Library/LaunchAgents/${AGENT_LABEL}.plist`, 0o644, await readFile(join(TEMPLATES, `${AGENT_LABEL}.plist`), 'utf8')),
+    ...release.notices.map(name => ({ path: `${PACKAGE_DIR}/${name}`, mode: 0o444, source: join(release.bundle, name) })),
     ...release.context.files.map(file => ({ path: `${CONTEXT_DIR}/${file.path}`, mode: file.mode, source: file.source })),
     ...release.builtinApps.map(file => ({ path: `usr/local/share/chariox/apps/${file.path}`, mode: 0o644, source: file.source })),
   ];

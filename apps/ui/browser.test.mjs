@@ -80,6 +80,8 @@ test("the standalone directory contains the hosts, styles, fonts and lazy render
   const css = await readFile(join(dir, styles), "utf8")
   const fonts = [...css.matchAll(/url\(\.\/([^)]+\.woff2)\)/g)]
   assert.ok(fonts.length)
+  for (const name of ["LICENSE", "THIRD_PARTY_LICENSES.md"])
+    assert.deepEqual(await readFile(join(import.meta.dirname, "dist", name)), await readFile(join(import.meta.dirname, "../..", name)))
   for (const [, file] of fonts) assert.ok(existsSync(join(dir, file)), file)
   assert.ok(bundle.includes("url(./assets/fonts/instrument-sans-latin."))
   assert.ok(!bundle.includes("url(/assets/"))

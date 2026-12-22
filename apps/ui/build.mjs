@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { mkdir, rm, writeFile } from "node:fs/promises"
+import { copyFile, mkdir, rm, writeFile } from "node:fs/promises"
 import { basename, join } from "node:path"
 import { build } from "esbuild"
 import { skinFirstPaintScript } from "@chariox/terminal-os-model"
@@ -10,6 +10,7 @@ const output = join(import.meta.dirname, "dist")
 const assets = join(output, "assets")
 await rm(output, { recursive: true, force: true })
 await mkdir(assets, { recursive: true })
+for (const name of ["LICENSE", "THIRD_PARTY_LICENSES.md"]) await copyFile(join(import.meta.dirname, "../..", name), join(output, name))
 const { define, stylesUrl } = await buildShellAssets(assets, { standalone: true })
 const result = await build({
   entryPoints: [join(import.meta.dirname, "src/main.ts")],

@@ -125,3 +125,9 @@ path = ["patches/mermaid-dagre.patch"]
 precedence = "closest"
 SPDX-FileCopyrightText = "Mermaid contributors as identified in the distribution"
 SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = ["THIRD_PARTY_LICENSES.md", "scripts/licensing/native/**"]
+precedence = "override"
+SPDX-FileCopyrightText = "Upstream authors named in each text"
+SPDX-License-Identifier = "LicenseRef-Third-Party-Texts"
