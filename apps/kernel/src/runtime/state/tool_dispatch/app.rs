@@ -20,29 +20,33 @@ pub(super) fn app_builtin_tool_specs_for_test() -> Vec<RuntimeToolSpec> {
 }
 
 impl KernelRuntimeState {
-    pub(super) fn app_runtime_tool_specs_for_auth_token(
+    pub(super) fn app_runtime_tool_catalog_for_auth_token(
         &self,
         auth_token: &str,
         occupied: &[RuntimeToolSpec],
         permit: Option<&tokio::sync::OwnedSemaphorePermit>,
-    ) -> Result<Vec<RuntimeToolSpec>, DaemonError> {
+    ) -> Result<(Vec<RuntimeToolSpec>, BTreeSet<String>), DaemonError> {
         let runs = self
             .owned
             .provider_store
             .get_runs_by_runtime_mcp_auth_token(auth_token);
         let [run] = runs.as_slice() else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), BTreeSet::new()));
         };
         let Ok(agent) = self.app_agent_for_provider_run(run) else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), BTreeSet::new()));
         };
+        let mut granted_names = BTreeSet::new();
         let mut specs = self
             .app_tools_for_agent(&agent, occupied, permit)?
             .into_iter()
-            .map(|tool| RuntimeToolSpec {
-                name: tool.tool_name,
-                description: tool.description,
-                input_schema: tool.input_schema,
+            .map(|tool| {
+                granted_names.insert(tool.tool_name.clone());
+                RuntimeToolSpec {
+                    name: tool.tool_name,
+                    description: tool.description,
+                    input_schema: tool.input_schema,
+                }
             })
             .collect::<Vec<_>>();
         if self.app_dev_push_available(&agent)?
@@ -50,7 +54,7 @@ impl KernelRuntimeState {
         {
             specs.push(dev_push::spec());
         }
-        Ok(specs)
+        Ok((specs, granted_names))
     }
 
     /// A listing served without the agent's Apps (App admission was busy):
@@ -228,7 +232,7 @@ impl KernelRuntimeState {
         let name = tool_name.to_owned();
         let (agent, tool, published_elsewhere) = tokio::task::spawn_blocking(move || {
             let agent = state.app_agent_for_provider_run(&run)?;
-            let base = state.runtime_tool_specs_without_apps_for_auth_token(&auth_token);
+            let (base, _) = state.runtime_tool_catalog_without_apps_for_auth_token(&auth_token);
             let published_elsewhere = base.iter().any(|tool| tool.name == name);
             let tool = state
                 .app_control()

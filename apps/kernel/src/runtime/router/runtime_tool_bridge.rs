@@ -438,12 +438,38 @@ impl CommandRouter {
         self.runtime_state.runtime_catalog_listing(auth_token)
     }
 
+    pub(crate) fn runtime_catalog_listing_with_granted(
+        &self,
+        auth_token: &str,
+    ) -> (
+        Vec<(String, String, serde_json::Value)>,
+        std::collections::BTreeSet<String>,
+    ) {
+        self.runtime_state
+            .runtime_catalog_listing_with_granted(auth_token)
+    }
+
     pub(crate) async fn runtime_tool_specs_for_auth_token_async(
         &self,
         auth_token: String,
     ) -> Result<Vec<crate::transport::runtime_tools::RuntimeToolSpec>, DaemonError> {
         self.runtime_state
             .runtime_tool_specs_for_auth_token_async(auth_token)
+            .await
+    }
+
+    pub(crate) async fn runtime_tool_catalog_for_auth_token_async(
+        &self,
+        auth_token: String,
+    ) -> Result<
+        (
+            Vec<crate::transport::runtime_tools::RuntimeToolSpec>,
+            std::collections::BTreeSet<String>,
+        ),
+        DaemonError,
+    > {
+        self.runtime_state
+            .runtime_tool_catalog_for_auth_token_async(auth_token)
             .await
     }
 

@@ -142,25 +142,31 @@ impl LeanListing {
     }
 
     /// The tools this run lists now, from the full authorised catalog.
-    pub(super) fn view(&self, token: &str, tools: Vec<RuntimeToolSpec>) -> Vec<RuntimeToolSpec> {
+    pub(super) fn view_with_granted(
+        &self,
+        token: &str,
+        tools: Vec<RuntimeToolSpec>,
+        granted: &BTreeSet<String>,
+    ) -> Vec<RuntimeToolSpec> {
         let mut view: Vec<RuntimeToolSpec> = tools
             .into_iter()
-            .filter(|tool| self.lists(token, &tool.name))
+            .filter(|tool| self.lists(token, &tool.name) || granted.contains(&tool.name))
             .collect();
         view.push(find_spec());
         view
     }
 
-    /// The same view of a `(name, description, schema)` listing.
-    pub(super) fn view_listing(
+    /// The same view of a `(name, description, schema)` listing, including
+    /// tools of granted Apps, scripts and connectors.
+    pub(super) fn view_listing_with_granted(
         &self,
         token: &str,
-        listing: Option<Vec<(String, String, Value)>>,
+        listing: Option<(Vec<(String, String, Value)>, BTreeSet<String>)>,
     ) -> Option<Vec<(String, String, Value)>> {
-        listing.map(|tools| {
+        listing.map(|(tools, granted)| {
             tools
                 .into_iter()
-                .filter(|tool| self.lists(token, &tool.0))
+                .filter(|tool| self.lists(token, &tool.0) || granted.contains(&tool.0))
                 .collect()
         })
     }
