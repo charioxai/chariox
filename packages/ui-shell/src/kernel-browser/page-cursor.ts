@@ -13,13 +13,18 @@ export function newestCursor(read: (x: number, y: number) => Promise<string>, sh
     try {
       while (waiting && !closed) {
         const at = waiting, gen = epoch; waiting = null
-        const cursor = await read(at.x, at.y).catch(() => null)
+        let cursor: string | null = null
+        try {
+          cursor = await read(at.x, at.y)
+        } catch {
+          cursor = null
+        }
         if (cursor && !waiting && !closed && gen === epoch) show(cursor)
       }
     } finally { reading = false }
   }
   return {
-    ask(x, y) { waiting = { x, y }; void pump() },
+    ask(x, y) { if (closed) return; waiting = { x, y }; void pump() },
     clear() { epoch++; waiting = null; if (!closed) show("") },
     close() { closed = true; epoch++; waiting = null },
   }
@@ -30,6 +35,7 @@ export function bindPageCursor(canvas: HTMLCanvasElement, read: (x: number, y: n
   const newest = newestCursor(read, cursor => { canvas.style.cursor = cursor })
   const move = (event: PointerEvent) => {
     if (event.pointerType === "touch" || !event.isTrusted) return
+    if (!event.isTrusted) return
     const page = viewport(), at = page ? browserInputPoint(canvas.getBoundingClientRect(), event.clientX, event.clientY, page) : null
     if (at) newest.ask(at.x, at.y)
     else newest.clear()
@@ -40,5 +46,12 @@ export function bindPageCursor(canvas: HTMLCanvasElement, read: (x: number, y: n
   }
   canvas.addEventListener("pointermove", move)
   canvas.addEventListener("pointerleave", leave)
-  return () => { newest.close(); canvas.removeEventListener("pointermove", move); canvas.removeEventListener("pointerleave", leave); canvas.style.cursor = "" }
+  canvas.addEventListener("pointercancel", leave)
+  return () => {
+    newest.close()
+    canvas.removeEventListener("pointermove", move)
+    canvas.removeEventListener("pointerleave", leave)
+    canvas.removeEventListener("pointercancel", leave)
+    canvas.style.cursor = ""
+  }
 }
