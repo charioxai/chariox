@@ -1,4 +1,5 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { constants } from "node:fs"
+import { mkdir, open, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
@@ -30,7 +31,9 @@ export function extractClaudeNativePromptAttachmentReferences(
     const raw = match[1] ?? match[2] ?? match[3] ?? ""
     const candidate = trimAttachmentToken(raw)
     if (!candidate) continue
-    const classified = classifyPromptAttachment(resolveClaudeAttachmentPath(candidate, cwd))
+    const resolvedPath = resolveClaudeAttachmentPath(candidate, cwd)
+    if (!resolvedPath) continue
+    const classified = classifyPromptAttachment(resolvedPath)
     if (!classified) continue
     const matched = match[0] ?? ""
     const leadingWhitespace = matched.startsWith("@") ? 0 : 1
@@ -114,8 +117,15 @@ function trimAttachmentToken(value: string): string {
   return value.trim().replace(/[),.;:!?]+$/g, "")
 }
 
-function resolveClaudeAttachmentPath(value: string, cwd: string): string {
-  if (value.startsWith("file://")) return fileURLToPath(value)
+function resolveClaudeAttachmentPath(value: string, cwd: string): string | null {
+  if (value.includes("\0")) return null
+  if (value.startsWith("file://")) {
+    try {
+      return fileURLToPath(value)
+    } catch {
+      return null
+    }
+  }
   if (value.startsWith("~/")) return path.join(homedir(), value.slice(2))
   return path.resolve(cwd, value)
 }
@@ -162,31 +172,54 @@ async function materializeClaudeAttachmentPath(
   return materialized
 }
 
+async function readBoundedAttachmentFile(filePath: string, maxBytes: number): Promise<Buffer | null> {
+  let handle
+  try {
+    handle = await open(filePath, constants.O_RDONLY | constants.O_NONBLOCK)
+  } catch {
+    return null
+  }
+  try {
+    const fileStat = await handle.stat()
+    if (!fileStat.isFile() || fileStat.size > maxBytes) return null
+    const bytes = await handle.readFile()
+    return bytes.byteLength <= maxBytes ? bytes : null
+  } catch {
+    return null
+  } finally {
+    await handle.close()
+  }
+}
+
 async function readClaudeTextAttachment(
   attachment: PromptAttachmentPart,
   attachmentPath: string | null,
 ): Promise<string | null> {
+  if (!isClaudeTextAttachment(attachment)) return null
   const bytes = attachment.contents_base64
     ? Buffer.from(attachment.contents_base64, "base64")
-    : attachmentPath && isClaudeTextAttachment(attachment)
-      ? await readFile(attachmentPath).catch(() => null)
+    : attachmentPath
+      ? await readBoundedAttachmentFile(attachmentPath, CLAUDE_ATTACHMENT_CONTEXT_BYTES)
       : null
-  if (!bytes || bytes.length > CLAUDE_ATTACHMENT_CONTEXT_BYTES || !isClaudeTextAttachment(attachment)) {
+  if (!bytes || bytes.length > CLAUDE_ATTACHMENT_CONTEXT_BYTES) {
     return null
   }
   return bytes.toString("utf8")
 }
 
 function isClaudeTextAttachment(attachment: PromptAttachmentPart): boolean {
-  if (attachment.mime.startsWith("text/")) return true
-  if (attachment.mime === "application/json" || attachment.mime.endsWith("+json")) return true
+  const mime = typeof attachment.mime === "string" ? attachment.mime : ""
+  if (mime.startsWith("text/")) return true
+  if (mime === "application/json" || mime.endsWith("+json")) return true
   const filename = attachment.filename?.toLowerCase() ?? ""
   return /\.(md|txt|json|jsonl|csv|ts|tsx|js|jsx|mjs|py|rs|go|java|rb|sh|zsh|yaml|yml|toml|xml|html|css|scss|sql|log)$/.test(filename)
 }
 
 function safeAttachmentFilename(filename: string | null | undefined, mime: string, index: number): string {
   const fallback = `attachment-${index + 1}${extensionForMime(mime)}`
-  const base = path.basename(filename || fallback).replace(/[^A-Za-z0-9._-]/g, "_")
+  const base = path.basename(filename || fallback)
+    .replace(/[^A-Za-z0-9._-]/g, "_")
+    .replace(/^[._-]+|[._-]+$/g, "")
   return `${index + 1}-${base || fallback}`
 }
 
