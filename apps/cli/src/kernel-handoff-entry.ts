@@ -19,18 +19,20 @@ export function interactionHandoff(interaction: RuntimeInteraction | null): Runt
 /** The panel's choices: the protected owner action first, then the kernel's
  * safe choices (Done in browser, Cancel). */
 export function handoffChoices(interaction: RuntimeInteraction): RuntimeInteractionChoice[] {
+  const existingChoices = Array.isArray(interaction.choices) ? interaction.choices : []
   const handoff = interactionHandoff(interaction)
-  if (!handoff) return interaction.choices
+  if (!handoff) return existingChoices
   const protectedChoice: RuntimeInteractionChoice = handoff.kind === "click"
     ? { id: HANDOFF_CLICK_CHOICE, label: `${handoffActionLabel(handoff)} as you`, reply: "" }
     : { id: HANDOFF_ENTER_CHOICE, label: `${handoffActionLabel(handoff)}…`, reply: "" }
-  return [protectedChoice, ...interaction.choices]
+  return [protectedChoice, ...existingChoices]
 }
 
 /** A Vault key derived from the target host; the owner opts in with Tab. */
 export function handoffVaultKey(handoff: RuntimeHandoff): string {
   const host = (() => { try { return new URL(handoff.target.origin).hostname } catch { return "site" } })()
-  return `${host.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "")}-handoff`
+  const slug = host.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "site"
+  return `${slug}-handoff`
 }
 
 export function createHandoffEntry(handoff: RuntimeHandoff) {
@@ -43,7 +45,7 @@ export function createHandoffEntry(handoff: RuntimeHandoff) {
     }),
     /** Typed text exactly as sent; refused whole when it holds control characters. */
     add(text: string): boolean {
-      if (!text || CONTROL_CHARACTERS.test(text) || Array.from(value + text).length > VALUE_MAX_LENGTH) return false
+      if (typeof text !== "string" || !text || CONTROL_CHARACTERS.test(text) || Array.from(value + text).length > VALUE_MAX_LENGTH) return false
       value += text
       return true
     },
@@ -61,7 +63,8 @@ export function createHandoffEntry(handoff: RuntimeHandoff) {
 }
 
 export function handoffKeyText(event: { name: string; sequence?: string; shift?: boolean }): string {
-  if (event.sequence && !CONTROL_CHARACTERS.test(event.sequence)) return event.sequence
+  if (typeof event.sequence === "string" && event.sequence && !CONTROL_CHARACTERS.test(event.sequence)) return event.sequence
+  if (typeof event.name !== "string") return ""
   if (event.name === "space") return " "
   if (Array.from(event.name).length !== 1 || CONTROL_CHARACTERS.test(event.name)) return ""
   return event.shift ? event.name.toLocaleUpperCase() : event.name

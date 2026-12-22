@@ -2,7 +2,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { createKernelApprovalController, type KernelApprovalKey } from "./kernel-approval-controller.js"
-import { createHandoffEntry, handoffKeyText, HANDOFF_ENTER_CHOICE } from "./kernel-handoff-entry.js"
+import { createHandoffEntry, handoffChoices, handoffKeyText, handoffVaultKey, HANDOFF_ENTER_CHOICE } from "./kernel-handoff-entry.js"
 import type { RuntimeInteraction, RuntimeSession } from "./cli-types.js"
 import type { RuntimeHandoff, HandoffResponseAction } from "@chariox/kernel-client/owner-handoff"
 const h: RuntimeHandoff = {kind:"secret",reason:"human_verification",agent_id:"agent",task_id:"task",obligation_id:"obligation",explanation:"Enter the missing value",target:{tab_id:"tab",generation:1,document_id:"doc",node_ref:"backend:1",origin:"https://github.com",path:"/login",label:"Password"},expires_at_ms:Date.now()+900_000,save_to_vault_offered:true}
@@ -92,4 +92,14 @@ test("a click hand-off is answered by Enter alone and an ordinary approval still
  controller.sync()
  assert.equal(controller.view().selected,null)
  controller.dispose()
+})
+
+test("handoffVaultKey, handoffChoices, add, and handoffKeyText guard empty hosts and malformed inputs", () => {
+  assert.equal(handoffVaultKey({ ...h, target: { ...h.target, origin: "file:///tmp/login" } }), "site-handoff")
+  assert.equal(handoffVaultKey({ ...h, target: { ...h.target, origin: "https://---/" } }), "site-handoff")
+  assert.equal(handoffChoices({ ...interaction, choices: null as unknown as RuntimeInteraction["choices"] }).length, 1)
+  const entry = createHandoffEntry(h)
+  assert.equal(entry.add(undefined as unknown as string), false)
+  assert.equal(entry.view().length, 0)
+  assert.equal(handoffKeyText({ name: null as unknown as string, sequence: 123 as unknown as string }), "")
 })
