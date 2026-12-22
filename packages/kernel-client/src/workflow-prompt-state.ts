@@ -45,17 +45,27 @@ export type WorkflowPromptSubmitDecision = {
   tone: "error" | "info"
 }
 
+function finiteTimestamp(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : Number.NEGATIVE_INFINITY
+}
+
 export function resolveActiveWorkflowRun<TRun extends WorkflowPromptRunLike>(
   workflowId: string,
   workflowRuns: readonly TRun[],
 ): TRun | null {
-  const matchingRuns = workflowRuns.filter((workflowRun) => workflowRun.workflow_id === workflowId)
+  if (!Array.isArray(workflowRuns)) {
+    return null
+  }
+  const matchingRuns = workflowRuns.filter((workflowRun) => workflowRun && workflowRun.workflow_id === workflowId)
   if (matchingRuns.length === 0) {
     return null
   }
   const nonTerminalRuns = matchingRuns.filter((workflowRun) => !isTerminalWorkflowRunStatus(workflowRun.status))
   const candidates = nonTerminalRuns.length > 0 ? nonTerminalRuns : []
-  return [...candidates].sort((left, right) => right.created_at_ms - left.created_at_ms)[0] ?? null
+  return [...candidates].sort((left, right) => {
+    const delta = finiteTimestamp(right.created_at_ms) - finiteTimestamp(left.created_at_ms)
+    return Number.isNaN(delta) ? 0 : delta
+  })[0] ?? null
 }
 
 export function deriveWorkflowPromptState<
@@ -70,19 +80,23 @@ export function deriveWorkflowPromptState<
   selectedWorkflowId: string | null
   selectedWorkflowNodeId: string | null
 }): WorkflowPromptState<TWorkflow, TRun, TAgent> {
-  const workflow = resolveSelectedWorkflow(options.workflows, options.selectedWorkflowId)
+  const safeWorkflows = Array.isArray(options.workflows) ? options.workflows : []
+  const safeRuns = Array.isArray(options.workflowRuns) ? options.workflowRuns : []
+  const safeAgents = Array.isArray(options.agents) ? options.agents : []
+  const workflow = resolveSelectedWorkflow(safeWorkflows, options.selectedWorkflowId)
   const selectedNodeId = resolveSelectedWorkflowNodeId(workflow, options.selectedWorkflowNodeId)
+  const nodes: readonly WorkflowPromptWorkflowNodeLike[] = Array.isArray(workflow?.nodes) ? workflow.nodes : []
   const selectedNode = selectedNodeId
-    ? workflow?.nodes?.find((node) => node.id === selectedNodeId) ?? null
+    ? nodes.find((node) => node.id === selectedNodeId) ?? null
     : null
   const selectedAgent = selectedNode
-    ? options.agents.find((agent) => agent.id === selectedNode.agent_id) ?? null
+    ? safeAgents.find((agent) => agent.id === selectedNode.agent_id) ?? null
     : null
 
   if (!options.workflowScreenActive) {
     return {
       workflow,
-      workflowRun: workflow ? resolveActiveWorkflowRun(workflow.id, options.workflowRuns) : null,
+      workflowRun: workflow ? resolveActiveWorkflowRun(workflow.id, safeRuns) : null,
       selectedNodeId,
       selectedAgent,
       enabled: false,
@@ -104,7 +118,7 @@ export function deriveWorkflowPromptState<
   if (!selectedNodeId || !selectedNode) {
     return {
       workflow,
-      workflowRun: resolveActiveWorkflowRun(workflow.id, options.workflowRuns),
+      workflowRun: resolveActiveWorkflowRun(workflow.id, safeRuns),
       selectedNodeId,
       selectedAgent: null,
       enabled: false,
@@ -115,7 +129,7 @@ export function deriveWorkflowPromptState<
   if (!selectedAgent) {
     return {
       workflow,
-      workflowRun: resolveActiveWorkflowRun(workflow.id, options.workflowRuns),
+      workflowRun: resolveActiveWorkflowRun(workflow.id, safeRuns),
       selectedNodeId,
       selectedAgent: null,
       enabled: false,
@@ -125,7 +139,7 @@ export function deriveWorkflowPromptState<
 
   return {
     workflow,
-    workflowRun: resolveActiveWorkflowRun(workflow.id, options.workflowRuns),
+    workflowRun: resolveActiveWorkflowRun(workflow.id, safeRuns),
     selectedNodeId,
     selectedAgent,
     enabled: true,
