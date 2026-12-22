@@ -64,15 +64,21 @@ impl DaemonConfig {
         profile.token_expires_at_ms = None;
         profile.kernel_removal_pending = removal == CloudKernelRemoval::Pending;
         profile.kernel_unlinked = removal == CloudKernelRemoval::Permanent;
-        if profile.kernel_unlinked {
+        let retired_directory = if profile.kernel_unlinked {
             profile.kernel_credential = None;
             profile.machine_credential = None;
             profile.cloud_session_token = None;
             profile.cloud_session_expires_at_ms = None;
             updated.cloud_store_url = None;
-        }
+            Some(crate::transport::relay_discovery::authorization::cloud_directory_key(&profile))
+        } else {
+            None
+        };
         updated.cloud_relay = Some(profile);
         updated.persist_kernel_cloud_state()?;
+        if let Some(directory) = retired_directory.as_deref() {
+            retire_shared_cloud_session(Some(directory))?;
+        }
         *self = updated;
         Ok(true)
     }
@@ -138,6 +144,10 @@ impl DaemonConfig {
                 updated.former_cloud_kernel_id = Some(kernel_id.to_owned());
             }
             updated.cloud_store_url = None;
+            if crate::runtime::cloud_relay_control::cloud_relay_transport_selected(self) {
+                updated.relay_url = None;
+                updated.relay_token = None;
+            }
         }
         let next_profile = profile.map(PersistedCloudRelayProfile::canonicalized);
         if next_profile.as_ref().map(|p| p.api_url.as_str())
@@ -160,8 +170,10 @@ impl DaemonConfig {
     ) -> Result<(), DaemonError> {
         let updated = self.with_cloud_relay_profile(profile);
         updated.validate()?;
+        let retired_directory =
+            retired_cloud_directory(self.cloud_relay.as_ref(), updated.cloud_relay.as_ref());
         updated.persist_kernel_cloud_state()?;
-        retire_shared_cloud_session()?;
+        retire_shared_cloud_session(retired_directory.as_deref())?;
         *self = updated;
         Ok(())
     }
@@ -180,16 +192,29 @@ impl DaemonConfig {
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
         updated.validate()?;
+        let retired_directory =
+            retired_cloud_directory(self.cloud_relay.as_ref(), updated.cloud_relay.as_ref());
         updated.persist_kernel_cloud_state()?;
-        retire_shared_cloud_session()?;
+        retire_shared_cloud_session(retired_directory.as_deref())?;
         *self = updated;
         Ok(())
     }
 }
 
-fn retire_shared_cloud_session() -> Result<(), DaemonError> {
+fn retired_cloud_directory(
+    previous: Option<&PersistedCloudRelayProfile>,
+    next: Option<&PersistedCloudRelayProfile>,
+) -> Option<String> {
+    let previous =
+        previous.map(crate::transport::relay_discovery::authorization::cloud_directory_key)?;
+    let next = next.map(crate::transport::relay_discovery::authorization::cloud_directory_key);
+    (next.as_deref() != Some(previous.as_str())).then_some(previous)
+}
+
+fn retire_shared_cloud_session(retired_directory: Option<&str>) -> Result<(), DaemonError> {
     // Keep a predecessor machine credential only as a pinned migration source
-    // for existing sibling kernels; never retain the human Cloud session.
+    // for existing sibling kernels; never retain the human Cloud session or
+    // machine names/directory addresses from a Cloud directory we signed out of.
     update_persisted_daemon_config("retire shared Cloud session", |persisted| {
         if let Some(legacy) = persisted.cloud_relay.as_mut() {
             legacy.cloud_session_token = None;
@@ -199,8 +224,17 @@ fn retire_shared_cloud_session() -> Result<(), DaemonError> {
             legacy.kernel_id = None;
         }
         persisted.relay_token = None;
+        if let Some(directory) = retired_directory {
+            persisted
+                .machines
+                .retain(|entry| entry.directory.as_deref() != Some(directory));
+        }
         Ok(())
-    })
+    })?;
+    if let Some(directory) = retired_directory {
+        crate::transport::relay_discovery::authorization::clear_cached_cloud_directory(directory);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -259,5 +293,76 @@ mod tests {
             !root.join("daemon/config.json").exists(),
             "daemon/config.json must not be created when validation fails"
         );
+    }
+
+    #[test]
+    fn row_1575_clearing_cloud_profile_drops_cloud_relay_token_and_directory_machines() {
+        crate::test_support::isolated_env_test!();
+        let _env = crate::env_lock::lock();
+        let root = crate::test_support::TestTempDir::new("row1575-clear-cloud-state");
+        std::env::set_var("CHARIOX_HOME", root.path());
+
+        let profile = PersistedCloudRelayProfile {
+            api_url: "https://cloud.example.test".into(),
+            relay_url: "wss://relay.example.test".into(),
+            account_id: "acct-1575".into(),
+            user_id: "user-1575".into(),
+            realm_id: "realm-1575".into(),
+            kernel_id: Some("kernel-1575".into()),
+            kernel_credential: Some("synthetic-kernel-grant".into()),
+            ..Default::default()
+        };
+        let directory =
+            crate::transport::relay_discovery::authorization::cloud_directory_key(&profile);
+
+        let mut config = DaemonConfig::new("kernel-1575", "machine-1575", "fixture");
+        config.user_config.state.path = Some(root.join("kernel/state.db").display().to_string());
+        config
+            .persist_cloud_relay_token(profile, "synthetic-five-minute-relay-token".into())
+            .unwrap();
+
+        DaemonConfig::update_machine_registry(|machines| {
+            machines.push(super::super::PersistedMachineRegistration {
+                machine_id: "cloud-mac-1".into(),
+                display_name: Some("Studio Mac".into()),
+                directory: Some(directory.clone()),
+                approved: true,
+                last_seen_ms: 1_000,
+                ..Default::default()
+            });
+            machines.push(super::super::PersistedMachineRegistration {
+                machine_id: "private-box-1".into(),
+                display_name: Some("Private Box".into()),
+                directory: None,
+                public_key_thumbprint: Some("a".repeat(64)),
+                paired_at_ms: Some(1_000),
+                approved: true,
+                last_seen_ms: 1_000,
+            });
+        })
+        .unwrap();
+
+        config.persist_cloud_relay_profile(None).unwrap();
+
+        assert_eq!(config.cloud_relay, None);
+        assert_eq!(config.relay_url, None);
+        assert_eq!(config.relay_token, None);
+
+        let mut reloaded = DaemonConfig::new("kernel-1575", "machine-1575", "fixture");
+        reloaded.user_config.state.path = Some(root.join("kernel/state.db").display().to_string());
+        reloaded.try_load_kernel_cloud_state(false).unwrap();
+        assert_eq!(reloaded.cloud_relay, None);
+        assert_eq!(reloaded.relay_url, None);
+        assert_eq!(reloaded.relay_token, None);
+
+        let remaining = DaemonConfig::machine_registry_entries();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].machine_id, "private-box-1");
+        assert_eq!(remaining[0].directory, None);
+        let raw_config = std::fs::read_to_string(root.join("daemon/config.json")).unwrap();
+        assert!(!raw_config.contains("Studio Mac"));
+        assert!(!raw_config.contains(&directory));
+        let raw_cloud = std::fs::read_to_string(root.join("kernel/cloud-relay.json")).unwrap();
+        assert!(!raw_cloud.contains("synthetic-five-minute-relay-token"));
     }
 }

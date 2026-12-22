@@ -183,6 +183,15 @@ struct LastAnswer {
 static LAST_VISIBLE_TARGETS: std::sync::Mutex<std::collections::BTreeMap<String, LastAnswer>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Drops any cached Cloud directory machine names and kernel visibility for `directory_key`
+/// after sign-out or permanent unlink.
+pub(crate) fn clear_cached_cloud_directory(directory_key: &str) {
+    LAST_VISIBLE_TARGETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(directory_key);
+}
+
 /// Canonical display names (`daemonId` -> trimmed `name`) Cloud assigns to non-revoked kernels.
 fn cloud_directory_names(
     directory: &serde_json::Value,

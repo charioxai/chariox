@@ -1200,3 +1200,104 @@ fn serve_cloud(
         observed
     })
 }
+
+#[test]
+fn row_1575_logout_clears_cloud_directory_machines_and_relay_token_while_keeping_private_pairings()
+{
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let temp = crate::test_support::TestTempDir::new("row1575-logout-cleanup");
+    std::env::set_var("CHARIOX_HOME", temp.path());
+    let mut config = DaemonConfig::for_tests();
+    config.daemon_id = "kernel-row1575".into();
+    config.host_machine_id = "machine-row1575".into();
+    config.user_config.state.path = Some(temp.path().join("a/state.db").to_string_lossy().into());
+
+    let profile = crate::config::PersistedCloudRelayProfile {
+        api_url: "http://127.0.0.1:1".into(),
+        relay_url: "wss://relay.example.test".into(),
+        account_id: "account-1575".into(),
+        user_id: "person-1575".into(),
+        realm_id: "realm-1575".into(),
+        machine_id: Some("machine-row1575".into()),
+        kernel_id: Some("kernel-row1575".into()),
+        kernel_credential: Some("synthetic-grant-1575".into()),
+        ..Default::default()
+    };
+    let directory = crate::transport::relay_discovery::authorization::cloud_directory_key(&profile);
+
+    let harness = LocalRouterTestHarness::with_config(config.clone());
+    let room = new_room(&harness, "row1575-room");
+    harness
+        .block_on(harness.runtime_state().configure_relay_with_cloud_profile(
+            Some("wss://relay.example.test".into()),
+            Some("synthetic-five-minute-token".into()),
+            Some(profile),
+            false,
+        ))
+        .unwrap();
+
+    let now_ms = crate::session::unix_epoch_ms();
+    DaemonConfig::update_machine_registry(|machines| {
+        machines.push(crate::config::PersistedMachineRegistration {
+            machine_id: "cloud-peer-1".into(),
+            display_name: Some("Alice Work Mac".into()),
+            directory: Some(directory.clone()),
+            approved: true,
+            last_seen_ms: now_ms,
+            ..Default::default()
+        });
+        machines.push(crate::config::PersistedMachineRegistration {
+            machine_id: "private-peer-1".into(),
+            display_name: Some("Local Lab Box".into()),
+            directory: None,
+            public_key_thumbprint: Some("b".repeat(64)),
+            paired_at_ms: Some(now_ms),
+            approved: true,
+            last_seen_ms: now_ms,
+        });
+    })
+    .unwrap();
+
+    harness
+        .dispatch_from_this_computer(LocalDaemonRequest::LogoutCloudRelay(
+            LogoutCloudRelayRequest {
+                revoke_client: false,
+                revoke_machine: false,
+            },
+        ))
+        .unwrap();
+
+    // Row 1575: Cloud directory machine names/addresses and 5-minute Cloud relay token are cleared.
+    let remaining = DaemonConfig::machine_registry_entries();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].machine_id, "private-peer-1");
+    assert_eq!(remaining[0].directory, None);
+    let raw_daemon_config = fs::read_to_string(temp.path().join("daemon/config.json")).unwrap();
+    assert!(!raw_daemon_config.contains("Alice Work Mac"));
+    assert!(!raw_daemon_config.contains(&directory));
+    assert!(!raw_daemon_config.contains("synthetic-five-minute-token"));
+
+    let raw_cloud_state = fs::read_to_string(temp.path().join("a/cloud-relay.json")).unwrap();
+    assert!(!raw_cloud_state.contains("synthetic-five-minute-token"));
+    harness.with_app(|app| {
+        assert_eq!(app.config().cloud_relay, None);
+        assert_eq!(app.config().relay_url, None);
+        assert_eq!(app.config().relay_token, None);
+        let inventory = app.remote_relay_inventory_projection_store().inventory();
+        assert!(
+            inventory
+                .machines
+                .iter()
+                .all(|m| m.machine_id != "cloud-peer-1")
+                && inventory
+                    .offline_machines
+                    .iter()
+                    .all(|m| m.machine_id != "cloud-peer-1"),
+            "signed-out Cloud directory machine must disappear from live inventory"
+        );
+    });
+
+    // Row 1128 invariant preserved: local Room stays usable after sign-out.
+    assert!(rooms_of_this_computer(&harness).contains(&room));
+}
