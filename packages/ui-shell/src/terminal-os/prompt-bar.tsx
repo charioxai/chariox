@@ -68,12 +68,12 @@ import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
 
 const LazyAgentUsageMenu = lazy(() => import("./agent-usage-menu.js"))
 const phonePromptLayoutChunk = deferredChunk("phone-prompt-layout", () => import("./phone-prompt-layout.js"))
-function PhonePromptLayoutSlot(props: import("./phone-field-dictation.js").PhoneFieldDictationProps) {
+const PhonePromptLayoutSlot = memo(function PhonePromptLayoutSlot(props: import("./phone-field-dictation.js").PhoneFieldDictationProps) {
   const state = useDeferredChunk(phonePromptLayoutChunk)
   if (state === "loading" || state === "failed") return null
   const PhonePromptLayout = state.default
   return <PhonePromptLayout {...props} />
-}
+})
 import { useStopTurn } from "./use-stop-turn.js"
 import { useStopConfirmation } from "./stop-confirmation.js"
 import { REMOVED_ASSISTANT_LINE, noRecipient, recipientLabel, recipientView, stepRecipient, type RecipientFocus, type RecipientLive, type RecipientState } from "./composer-recipient.js"

@@ -124,11 +124,11 @@ interface LockNotifItem {
   readonly target: LockScreenNotificationTarget
 }
 
-function LockCardGlyph({ kind }: { readonly kind?: LockScreenCardKind | LockNotificationKind }) {
+const LockCardGlyph = memo(function LockCardGlyph({ kind }: { readonly kind?: LockScreenCardKind | LockNotificationKind }) {
   if (kind === "message" || kind === "messages") return <IconMessage size={18} stroke={1.8} aria-hidden="true" />
   if (kind === "call" || kind === "missed_calls") return <IconPhone size={18} stroke={1.8} aria-hidden="true" />
   return <IconBell size={18} stroke={1.8} aria-hidden="true" />
-}
+})
 
 function redactedCardSubline(kind: LockScreenCardKind): string {
   if (kind === "message") return "New message · Unlock to view"

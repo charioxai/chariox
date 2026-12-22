@@ -28,12 +28,12 @@ const stateLabel: Record<AgentStatus, string> = {
   working: "Working", idle: "Idle", waiting: "Waiting for you", error: "Error", unread: "Unread reply", unreachable: "Offline",
 }
 
-function AssistantName({ assistant, showIdle = false }: { readonly assistant: Props["assistants"][number]; readonly showIdle?: boolean }) {
+const AssistantName = memo(function AssistantName({ assistant, showIdle = false }: { readonly assistant: Props["assistants"][number]; readonly showIdle?: boolean }) {
   return <span className="room-agent-primary assistant-name" data-active-dot={assistant.status !== "idle" ? "true" : undefined}>
     {(showIdle || assistant.status !== "idle") && <span className="room-agent-state"><AgentDot status={assistant.status} /></span>}
     <strong>{assistant.name}</strong>
   </span>
-}
+})
 
 const SwitchMenu = memo(function SwitchMenu({ anchor, hide, opensUp, assistants, selectedId, onSelect }: {
   readonly anchor: HTMLButtonElement
