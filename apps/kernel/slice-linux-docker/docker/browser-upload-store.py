@@ -33,7 +33,19 @@ def lock_quota(stream):
             time.sleep(min(0.02, remaining))
 
 
+def parse_proc_stat_fields(path):
+    text = Path(path).read_text()
+    end = text.rfind(") ")
+    if end < 0:
+        return None
+    return text[end + 2:].split()
+
+
 def process_state(owner):
+    if (not isinstance(owner, dict)
+            or not all(key in owner for key in ("boot", "namespace", "pid", "start"))
+            or type(owner["pid"]) is not int or owner["pid"] <= 0):
+        return "unknown"
     current = lifecycle.identity(os.getpid())
     if owner["boot"] != current["boot"]:
         return "dead"
@@ -45,15 +57,17 @@ def process_state(owner):
             return "dead"
         if observed != owner:
             return "unknown"
-        status = Path(f"/proc/{owner['pid']}/stat").read_text().rpartition(")")[2].split()[0]
-        return "dead" if status == "Z" else "alive"
+        fields = parse_proc_stat_fields(f"/proc/{owner['pid']}/stat")
+        if not fields:
+            return "dead"
+        return "dead" if fields[0] == "Z" else "alive"
     except (FileNotFoundError, ProcessLookupError):
         return "dead"
 
 
 def browser_owner(pid, port, pipe=False, uid=None):
     if pipe:
-        if not isinstance(pid, int) or pid <= 1:
+        if type(pid) is not int or pid <= 1:
             return None
         try:
             owner = lifecycle.identity(pid)
@@ -64,7 +78,10 @@ def browser_owner(pid, port, pipe=False, uid=None):
                 return None
             parent = pid
             for _ in range(32):
-                parent = int(Path(f"/proc/{parent}/stat").read_text().rpartition(")")[2].split()[1])
+                fields = parse_proc_stat_fields(f"/proc/{parent}/stat")
+                if not fields or len(fields) < 2 or not fields[1].isdecimal():
+                    return None
+                parent = int(fields[1])
                 if parent == os.getppid():
                     return {"pipe": owner}
                 if parent <= 1:
@@ -72,7 +89,7 @@ def browser_owner(pid, port, pipe=False, uid=None):
         except (FileNotFoundError, ProcessLookupError):
             pass
         return None
-    if not isinstance(pid, int) or pid < 1 or not isinstance(port, int) or not 0 < port < 65536:
+    if type(pid) is not int or pid < 1 or type(port) is not int or not 0 < port < 65536:
         return None
     # Match the actual local listening socket, not a PID reported by a proxy.
     sockets = set()
@@ -186,6 +203,8 @@ def prune_receipts(ledger):
 
 
 def transact(root, request):
+    if not isinstance(request, dict):
+        raise RuntimeError("invalid upload store request")
     root.mkdir(mode=0o700, exist_ok=True)
     info = root.lstat()
     browser_uid, browser_gid = request.get('browserUid'), request.get('browserGid')
@@ -221,7 +240,10 @@ def transact(root, request):
         if not isinstance(ledger, list) or len(ledger) > 128:
             raise RuntimeError("invalid upload ledger")
         for entry in ledger:
-            if not isinstance(entry, dict) or not re.fullmatch(r"[a-f0-9-]{36}", entry.get("id", "")) or not isinstance(entry.get("bytes"), int) or not 0 <= entry["bytes"] <= MAX_BYTES or not isinstance(entry.get("count"), int) or not 1 <= entry["count"] <= 20:
+            if (not isinstance(entry, dict) or not isinstance(entry.get("id"), str)
+                    or not re.fullmatch(r"[a-f0-9-]{36}", entry["id"])
+                    or type(entry.get("bytes")) is not int or not 0 <= entry["bytes"] <= MAX_BYTES
+                    or type(entry.get("count")) is not int or not 1 <= entry["count"] <= 20):
                 raise RuntimeError("invalid upload ledger entry")
         legacy = legacy_retirements(root)
         removable = [entry for entry in ledger if entry in legacy or
@@ -230,13 +252,21 @@ def transact(root, request):
         for entry in removable:
             shutil.rmtree(root / entry["id"], ignore_errors=False) if (root / entry["id"]).exists() else None
             ledger.remove(entry)
-        action = request["action"]
+        action = request.get("action")
         result = None
         if action == "reserve":
-            entry = request["entry"]
-            if not re.fullmatch(r"[a-f0-9-]{36}", entry["id"]) or not isinstance(entry["bytes"], int) or not 0 <= entry["bytes"] <= MAX_BYTES or not isinstance(entry["count"], int) or not 1 <= entry["count"] <= 20:
+            entry = request.get("entry")
+            maximum_bytes, maximum_files = request.get("maximumBytes"), request.get("maximumFiles")
+            if (not isinstance(entry, dict) or not isinstance(entry.get("id"), str)
+                    or not re.fullmatch(r"[a-f0-9-]{36}", entry["id"])
+                    or type(entry.get("bytes")) is not int or not 0 <= entry["bytes"] <= MAX_BYTES
+                    or type(entry.get("count")) is not int or not 1 <= entry["count"] <= 20
+                    or type(maximum_bytes) is not int or maximum_bytes < 0
+                    or type(maximum_files) is not int or maximum_files < 0):
                 raise RuntimeError("invalid upload reservation")
-            if len(ledger) >= 128 or sum(item["bytes"] for item in ledger) + entry["bytes"] > min(request["maximumBytes"], MAX_BYTES) or sum(item["count"] for item in ledger) + entry["count"] > min(request["maximumFiles"], MAX_FILES):
+            if any(item["id"] == entry["id"] for item in ledger):
+                raise RuntimeError("duplicate upload reservation")
+            if len(ledger) >= 128 or sum(item["bytes"] for item in ledger) + entry["bytes"] > min(maximum_bytes, MAX_BYTES) or sum(item["count"] for item in ledger) + entry["count"] > min(maximum_files, MAX_FILES):
                 raise RuntimeError("upload staging quota is full; browser retirement proof is required")
             lifetime = browser_owner(request.get("browserPid"), request.get("browserPort"), request.get("browserPipe") is True, browser_uid if shared else None)
             if lifetime is None:
@@ -244,7 +274,7 @@ def transact(root, request):
             entry.update(phase="preparing", owner=lifecycle.identity(os.getppid()), lifetime=lifetime)
             ledger.append(entry)
         elif action in ("expose", "discard"):
-            entry = next((item for item in ledger if item["id"] == request["id"]), None)
+            entry = next((item for item in ledger if item["id"] == request.get("id")), None)
             if entry is None or entry.get("owner") != lifecycle.identity(os.getppid()):
                 raise RuntimeError("upload reservation owner changed")
             if action == "expose":
