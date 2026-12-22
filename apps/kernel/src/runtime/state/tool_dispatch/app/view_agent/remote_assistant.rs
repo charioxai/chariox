@@ -335,7 +335,7 @@ pub(super) fn person_card(
             let shown = format_confirmation_input(input, None, None);
             frame.input = shown.clone();
             let (title, message, choices) = if let Some(parts) =
-                crate::runtime::client_app_view_confirm::mail_send_card_parts(&frame)
+                crate::runtime::client_app_view_confirm::mail_card_parts(&frame)
             {
                 parts
             } else {

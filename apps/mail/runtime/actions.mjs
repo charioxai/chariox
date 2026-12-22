@@ -1391,13 +1391,19 @@ export class MailActions {
     return { address, id, name: SIGN_IN_PROVIDERS[id], imap, smtp };
   }
 
+  #accountOf(address) {
+    const same = (account) => String(account.email || '').trim().toLowerCase() === address.toLowerCase();
+    return this.db.listAccounts().find(same);
+  }
+
   mailSignInPreview(input) {
     const { address, name, imap, smtp } = this.#signInOf(input);
+    const again = this.#accountOf(address) ? ' Mail already has this address; this renews its sign-in.' : '';
     return {
       rows: [
         { label: 'Address', value: address },
         { label: 'Mail servers', value: `${imap.host} and ${smtp.host}` },
-        { label: 'Next', value: `${name}'s own page opens, and you sign in there.` },
+        { label: 'Next', value: `${name}'s own page opens, and you sign in there.${again}` },
       ],
     };
   }
@@ -1406,8 +1412,7 @@ export class MailActions {
   async mailSignIn(input) {
     const { address, id, imap, smtp } = this.#signInOf(input);
     const known = this.db.listAccounts();
-    const same = (account) => String(account.email || '').trim().toLowerCase() === address.toLowerCase();
-    const kept = known.find(same);
+    const kept = this.#accountOf(address);
     const slug = (text) => text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+/, '').slice(0, 32).replace(/-+$/, '');
     const short = slug(address.split('@')[0]);
     const taken = !short || known.some((account) => account.id === short || account.vaultAccountLabel === short);

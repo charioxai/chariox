@@ -68,6 +68,10 @@ test('a second address with the same name gets an account of its own; signing in
     await settled();
     await actions.mailSignIn({ email: 'alice@example.org', provider: 'google' });
     await settled();
+    assert.equal(
+      actions.mailSignInPreview({ email: 'Alice@gmail.com' }).rows[2].value,
+      "Google's own page opens, and you sign in there. Mail already has this address; this renews its sign-in.",
+    );
     await actions.mailSignIn({ email: 'Alice@gmail.com' });
     await settled();
     assert.deepEqual(started.map((input) => input.account), ['alice', 'alice-example-org', 'alice']);

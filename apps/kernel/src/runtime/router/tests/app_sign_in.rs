@@ -2,8 +2,8 @@
 //! endpoint is a stand-in and every address, code and token here is made up.
 use super::*;
 use crate::runtime::app_oauth::{
-    OAuthError, OAuthTokenHttpClient, TokenHttpResponse, ENV_OAUTH_GOOGLE_CLIENT_ID,
-    TEST_TOKEN_ENDPOINT,
+    OAuthError, OAuthErrorCode, OAuthFlowSnapshot, OAuthFlowState, OAuthTokenHttpClient,
+    TokenHttpResponse, ENV_OAUTH_GOOGLE_CLIENT_ID, TEST_TOKEN_ENDPOINT,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -72,6 +72,11 @@ impl Machine {
     }
 
     fn with_app(capabilities: Value, built_in: bool) -> Self {
+        Self::set_up(capabilities, built_in, false)
+    }
+
+    /// `in_workflow`: the agent's turn is a workflow step, not a person's prompt.
+    fn set_up(capabilities: Value, built_in: bool, in_workflow: bool) -> Self {
         let root = std::env::temp_dir().join(format!(
             "chariox-app-sign-in-{:016x}",
             rand::random::<u64>()
@@ -118,6 +123,9 @@ impl Machine {
             "sign-in-model",
         );
         let token = run.runtime_mcp_auth_token().unwrap().to_owned();
+        if in_workflow {
+            start_workflow_step(&mut app, session.id(), agent.id());
+        }
         let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
         let browser = root.join("browser");
         std::fs::create_dir_all(&browser).unwrap();
@@ -160,17 +168,61 @@ impl Machine {
 
     /// An action in Mail the owner's agent runs with its general App function.
     async fn in_mail(&self, mail: &str, action: &str, input: Value) -> Value {
-        let result = self
-            .router
+        let result = self.ask_mail(mail, action, input).await;
+        assert!(result.ok, "{action}: {}", result.payload);
+        result.payload
+    }
+
+    async fn ask_mail(
+        &self,
+        mail: &str,
+        action: &str,
+        input: Value,
+    ) -> crate::transport::runtime_tools::RuntimeToolResult {
+        self.router
             .dispatch_authenticated_runtime_tool_call(
                 &self.agent,
                 "chariox_app_view_invoke",
                 json!({ "view": mail, "action": action, "input": input }),
             )
             .await
-            .unwrap();
-        assert!(result.ok, "{action}: {}", result.payload);
-        result.payload
+            .unwrap()
+    }
+
+    /// How the sign-in Mail was last asked for ended.
+    async fn sign_in_end(&self, mail: &str) -> Value {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                let now = self.in_mail(mail, "mail_sign_in_status", json!({})).await;
+                if now["signIns"][0]["status"] != "waiting_for_person" {
+                    return now["signIns"][0].clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .expect("the sign-in ends")
+    }
+
+    /// The agent asks Mail for a sign-in and the person confirms: the page that opens.
+    async fn confirmed_sign_in(&self, mail: &str, asked: &Value) -> OAuthFlowSnapshot {
+        let state = self.router.runtime_state();
+        let known = state.app_control().oauth_flows().flows_of(OWNER).len();
+        let (started, ()) =
+            tokio::join!(self.in_mail(mail, "mail_sign_in", asked.clone()), async {
+                let card = self.card("app_view_confirmation").await;
+                state
+                    .resolve_runtime_interaction(&self.room, card.id(), "confirm", None)
+                    .await
+                    .unwrap();
+            });
+        assert_eq!(started["status"], "waiting_for_person", "{started}");
+        let flows = state.app_control().oauth_flows().flows_of(OWNER);
+        assert_eq!(flows.len(), known + 1, "one page for one sign-in");
+        flows
+            .into_iter()
+            .find(|flow| flow.state == OAuthFlowState::AwaitingCallback)
+            .expect("the page waits for the person")
     }
 
     /// The person signs in on the provider's page: it calls back with a code.
@@ -263,6 +315,53 @@ impl Machine {
     }
 }
 
+/// Gives the agent a workflow's step as its running turn.
+fn start_workflow_step(app: &mut DaemonApp, room: &str, agent: &str) {
+    let workflow = app
+        .sessions_mut()
+        .create_workflow(room, Some("add-mail".into()))
+        .unwrap();
+    let node = app
+        .sessions_mut()
+        .add_workflow_node(room, workflow.id(), agent)
+        .unwrap();
+    let entry = app
+        .sessions_mut()
+        .create_workflow_endpoint(room, workflow.id(), node.id(), Some("entry".into()))
+        .unwrap();
+    let run = app
+        .sessions_mut()
+        .invoke_workflow_endpoint(room, workflow.id(), entry.id(), Some("add my mail".into()))
+        .unwrap();
+    let step = run.node_runs()[0].id().to_owned();
+    app.sessions_mut()
+        .prepare_workflow_turn(
+            room,
+            run.id(),
+            &step,
+            format!("workflow-ack:{step}"),
+            "add my mail".into(),
+            None,
+            None,
+        )
+        .unwrap();
+    let prompt = PromptQueueItem::new(
+        "workflow-step",
+        crate::scheduler::runtime::workflow_prompt_source_attachment_id(run.id()),
+        agent,
+        "add my mail",
+        PromptStatus::Queued,
+    )
+    .with_workflow_context(run.id(), &step);
+    let started = app
+        .prompt_owner_submit_prepared_prompt(room, prompt, false)
+        .unwrap();
+    let PromptSubmissionOutcome::Started { prompt } = started else {
+        panic!("the step runs")
+    };
+    assert_eq!(prompt.workflow_node_run_id(), Some(step.as_str()));
+}
+
 #[tokio::test]
 async fn a_sign_in_never_goes_to_a_server_its_starter_names() {
     let machine = Machine::new(json!({}));
@@ -304,7 +403,16 @@ fn start(machine: &Machine, account: &str, email: &str) -> Value {
 /// names the agent, the address and those servers, and afterwards nothing moves the sign-in.
 #[tokio::test]
 async fn an_agents_sign_in_uses_only_what_the_app_offers() {
-    let machine = Machine::new(letters());
+    only_what_the_app_offers(Machine::new(letters())).await;
+}
+
+/// The same whole way for an agent that works on a workflow's step.
+#[tokio::test]
+async fn a_workflow_agents_sign_in_uses_only_what_the_app_offers() {
+    only_what_the_app_offers(Machine::set_up(letters(), false, true)).await;
+}
+
+async fn only_what_the_app_offers(machine: Machine) {
     let own: std::collections::BTreeSet<String> = ["imap.letters.example", "smtp.letters.example"]
         .map(String::from)
         .into();
@@ -600,23 +708,12 @@ async fn an_agent_adds_an_account_to_the_real_mail_with_one_card() {
             "redirect_uri": flows[0].redirect_uri,
         }))
         .await;
-    let ended = tokio::time::timeout(std::time::Duration::from_secs(60), async {
-        loop {
-            let now = machine
-                .in_mail(&mail, "mail_sign_in_status", json!({}))
-                .await;
-            if now["signIns"][0]["status"] != "waiting_for_person" {
-                return now;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        }
-    })
-    .await
-    .expect("the sign-in ends");
-    assert_eq!(ended["signIns"][0]["status"], "connected", "{ended}");
+    let ended = machine.sign_in_end(&mail).await;
+    assert_eq!(ended["status"], "connected", "{ended}");
 
     let kept = machine.in_mail(&mail, "mail_accounts", json!({})).await;
-    assert!(kept.to_string().contains(address), "Mail keeps it: {kept}");
+    let once = kept.to_string().matches(address).count();
+    assert!(once > 0, "Mail keeps it: {kept}");
     let bound = machine.store.app_accounts(OWNER, &mail).unwrap();
     assert_eq!(bound.len(), 1);
     let servers: Vec<_> = bound[0]
@@ -633,6 +730,76 @@ async fn an_agent_adds_an_account_to_the_real_mail_with_one_card() {
     for text in [&started, &ended, &kept] {
         assert!(!text.to_string().contains("made-up"), "no token: {text}");
     }
+
+    // The person says no, or the card runs out: no page opens, and the agent hears which.
+    let asked = json!({"email": address, "provider": "google"});
+    for (cancel, code) in [
+        (true, "confirmation_declined"),
+        (false, "confirmation_expired"),
+    ] {
+        let (refused, ()) = tokio::join!(
+            machine.ask_mail(&mail, "mail_sign_in", asked.clone()),
+            async {
+                let card = machine.card("app_view_confirmation").await;
+                let text = serde_json::to_string(&card).unwrap();
+                assert!(text.contains("Mail already has this address"), "{text}");
+                if cancel {
+                    state
+                        .resolve_runtime_interaction(&machine.room, card.id(), "cancel", None)
+                        .await
+                        .unwrap();
+                } else {
+                    state
+                        .timeout_runtime_interaction(&machine.room, card.id())
+                        .await
+                        .unwrap();
+                }
+            }
+        );
+        assert!(!refused.ok);
+        assert_eq!(refused.payload["code"], code, "{}", refused.payload);
+        assert_eq!(control.oauth_flows().flows_of(OWNER).len(), 1);
+    }
+
+    // The provider's page runs out: a clear end, and the account Mail has stays as it was.
+    let page = machine.confirmed_sign_in(&mail, &asked).await;
+    control.oauth_flows().fail_flow(
+        OWNER,
+        &page.flow_id,
+        OAuthError::new(
+            OAuthErrorCode::CallbackTimeout,
+            Some("google"),
+            "too late",
+            true,
+        ),
+    );
+    let ended = machine.sign_in_end(&mail).await;
+    assert_eq!(ended["status"], "failed", "{ended}");
+    assert_eq!(ended["errorCode"], "callback_timeout");
+    assert!(ended["next"].as_str().unwrap().contains("mail_sign_in"));
+    assert_eq!(
+        machine.store.app_accounts(OWNER, &mail).unwrap()[0].vault_binding_id,
+        bound[0].vault_binding_id
+    );
+
+    // Mail restarts while the person signs in, for an address it has: still one account.
+    let page = machine.confirmed_sign_in(&mail, &asked).await;
+    let restarted = machine
+        .as_agent(json!({"ControlAppWorker":{"installation_id":mail,"action":"restart"}}))
+        .await
+        .unwrap();
+    assert!(restarted.get("AppRequestFailed").is_none(), "{restarted}");
+    machine
+        .person_signs_in(&json!({
+            "authorization_url": page.authorization_url,
+            "redirect_uri": page.redirect_uri,
+        }))
+        .await;
+    let ended = machine.sign_in_end(&mail).await;
+    assert_eq!(ended["status"], "connected", "{ended}");
+    let kept = machine.in_mail(&mail, "mail_accounts", json!({})).await;
+    assert_eq!(kept.to_string().matches(address).count(), once, "{kept}");
+    assert_eq!(machine.store.app_accounts(OWNER, &mail).unwrap().len(), 1);
     tokio::task::spawn_blocking(move || control.lifecycle().shutdown_blocking())
         .await
         .unwrap()
