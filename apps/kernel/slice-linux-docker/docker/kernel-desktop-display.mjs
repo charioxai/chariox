@@ -26,7 +26,8 @@ export class DesktopDisplay {
     return binding;
   }
   // One source serves every viewer. It loads OpenH264 only for an H.264 viewer, so a source without it is replaced when the
-  // first such viewer comes; one that is still starting serves its own viewers first.
+  // first such viewer comes, and a source with it is replaced once the owner has turned H.264 off. One that is still
+  // starting serves its own viewers first.
   async ensureSource(codec) {
     const off=this.host.h264===false,h264=!off&&(codec===H264||this.streams().some(stream=>stream.codec===H264));
     if(this.sourcePending&&(h264&&!this.sourcePendingH264||off&&this.sourcePendingH264))await settle(this.sourcePending);

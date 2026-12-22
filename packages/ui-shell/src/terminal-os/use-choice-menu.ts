@@ -2,13 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { flushSync } from "react-dom"
 import { useEffect, useLayoutEffect, type RefObject } from "react"
+import { PHONE_MAX_WIDTH } from "./ui-actions/ui-client-kind.js"
 
 /** The menus whose rows open a second level: the pane's options and the Room panel's agent details, as the prototype's `compact` choices. */
 export const submenuParents = ".agent-options-menu, .session-flyout-panel, .prompt-plus-menu"
 
 /** True when CSS owns fixed bottom-sheet geometry for this menu on a phone viewport. */
 function isPhoneSheetMenu(menu: HTMLElement, view: Window): boolean {
-  return menu.hasAttribute("data-phone-sheet") || (menu.matches(".provider-menu[role=menu]") && (view.matchMedia?.("(max-width: 700px)")?.matches ?? false))
+  return menu.hasAttribute("data-phone-sheet") || (menu.matches(".provider-menu[role=menu]") && (view.matchMedia?.(`(max-width: ${PHONE_MAX_WIDTH}px)`)?.matches ?? false))
 }
 
 /** The prototype's flyout, anchored to its control (its start edge, or its end edge with `alignEnd`) and flipped at the viewport edge; "above" always draws it over the control, and "beside" puts it at the side of the menu that holds the control. */

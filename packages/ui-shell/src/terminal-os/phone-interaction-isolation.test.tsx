@@ -16145,3 +16145,9 @@ test("1394 Wave 210: RoomTranscript streaming activity, tool, blob, prompt, fail
     assert.match(src, pattern, `room-transcript.tsx Wave 210 memoization ${pattern} must be present`)
   }
 })
+
+test("Row 1394: the resting phone prompt bar holds no graphics layer of its own", () => {
+  const rules = [...phonePromptStyles.matchAll(/([^{}]*\.prompt-bar[^{}]*)\{([^{}]*)\}/g)]
+  assert.ok(rules.some(([, selector, body]) => selector!.trim() === ".terminal-os .shell > .prompt-bar" && /transition: transform/.test(body!)), "the bar still slides")
+  for (const [, selector, body] of rules) assert.doesNotMatch(body!, /will-change/, selector)
+})
