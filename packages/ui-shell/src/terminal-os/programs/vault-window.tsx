@@ -25,10 +25,10 @@ import { useQuarterMinuteNow } from "../minute-tick.js"
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
 
 /** Counts the minutes left of a timed unlock; a change of the lease arrives from the kernel resource feed. */
-function VaultLease({ expiresAt, singleUse, unlockAtStart }: { readonly expiresAt: number | null; readonly singleUse: boolean; readonly unlockAtStart: boolean }) {
+const VaultLease = memo(function VaultLease({ expiresAt, singleUse, unlockAtStart }: { readonly expiresAt: number | null; readonly singleUse: boolean; readonly unlockAtStart: boolean }) {
   const now = useQuarterMinuteNow(expiresAt !== null)
   return <span className="vault-lease">· {vaultLeaseLabel(expiresAt, now, singleUse, unlockAtStart)}</span>
-}
+})
 
 /** The Vault of the selected machine; choosing another machine in the top bar shows that machine's Vault in place. `kernels` are the other machines that can lend a passphrase. */
 export const VaultWindow = memo(function VaultWindow({ vaults, kernel, kernels, directoryReady = true, deskActive, requestedUnlock = false }: { readonly requestedUnlock?: boolean; readonly directoryReady?: boolean; readonly vaults: ProviderAccountsRegistry; readonly kernel: OutlineKernel | null; readonly kernels: readonly OutlineKernel[]; readonly deskActive: boolean }) {

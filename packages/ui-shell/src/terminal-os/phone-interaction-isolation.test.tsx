@@ -15782,3 +15782,21 @@ test("1394 Wave 200: Settings Apps, Browser, Files viewer, Messages, and Skills 
     assert.match(src, pattern, `${rel} Wave 200 memoization must be present`)
   }
 })
+
+test("1394 Wave 201: Settings Accounts, VaultLease, Files PathField, AppConnectForm, and SudoStripe subcomponents memoize", async () => {
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
+  const checks: readonly [string, RegExp][] = [
+    ["settings-accounts.tsx", /const KernelAccounts = memo\(function KernelAccounts/],
+    ["settings-accounts.tsx", /const AccountRow = memo\(function AccountRow/],
+    ["programs/vault-window.tsx", /const VaultLease = memo\(function VaultLease/],
+    ["programs/files/files-path-bar.tsx", /const PathField = memo\(function PathField/],
+    ["programs/app-connect-card.tsx", /const AppConnectForm = memo\(function AppConnectForm/],
+    ["interaction-stripes.tsx", /const SudoStripe = memo\(function SudoStripe/],
+  ]
+  for (const [rel, pattern] of checks) {
+    const src = fs.readFileSync(path.join(root, rel), "utf8")
+    assert.match(src, pattern, `${rel} Wave 201 memoization must be present`)
+  }
+})
