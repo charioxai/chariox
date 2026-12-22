@@ -9,7 +9,6 @@ import { existsSync } from "node:fs"
 import test from "node:test"
 import { act } from "react"
 import { mount } from "./shell-test-support.js"
-import { phonePromptStyles } from "./phone-prompt-styles.js"
 import { terminalOsStyles } from "./styles.js"
 
 type Shell = Awaited<ReturnType<typeof mount>>
@@ -18,8 +17,8 @@ async function phoneRoom(t: import("node:test").TestContext, compact = true) {
   const shell = await mount(t, { compact })
   await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1026 }) })
   await shell.openRoom()
-  const sheets = () => [...shell.doc.querySelectorAll(".prompt-bar style")].map(style => style.textContent ?? "")
-  for (let tries = 0; compact && tries < 50 && !sheets().some(text => text.includes("--phone-prompt-bottom")); tries++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+  const sheets = () => [...shell.doc.querySelectorAll("head style")].map(style => style.textContent ?? "")
+  for (let tries = 0; compact && tries < 50 && !sheets().some(text => text.includes("--phone-prompt-reserve")); tries++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
   return shell
 }
 
@@ -54,7 +53,7 @@ const requireBrowser = process.env.REQUIRE_BROWSER_TESTS === "1" || process.env.
 const chromePath = [process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, process.env.CHROME_PATH, "/opt/google/chrome/chrome", "/usr/bin/google-chrome", "/usr/bin/chromium"]
   .find((candidate): candidate is string => Boolean(candidate && existsSync(candidate)))
 
-const page = (shell: Shell) => `<!doctype html><html data-theme="light"><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${terminalOsStyles}</style><style>${phonePromptStyles}</style></head>${shell.doc.body.outerHTML}</html>`
+const page = (shell: Shell) => `<!doctype html><html data-theme="light"><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${terminalOsStyles}</style>${[...shell.doc.head.querySelectorAll("style")].map(style => style.outerHTML).join("")}</head>${shell.doc.body.outerHTML}</html>`
 
 test("row 1070: on the phone's 432 px window, the typing prompt sits on the keyboard as two rows and reads at the phone scale; the desktop is unchanged", async t => {
   if (!chromePath) {
