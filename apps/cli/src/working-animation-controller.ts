@@ -20,11 +20,13 @@ export type WorkingAnimationController = {
 export function createWorkingAnimationController<TimerHandle>(
   deps: WorkingAnimationControllerDeps<TimerHandle>,
 ): WorkingAnimationController {
+  const intervalMs = Number.isFinite(deps.intervalMs) && deps.intervalMs > 0 ? deps.intervalMs : 120
   let timer: TimerHandle | null = null
+  let generation = 0
 
   let deadlineElapsedMs = 0
   const tick = () => {
-    deadlineElapsedMs += deps.intervalMs
+    deadlineElapsedMs += intervalMs
     const countdownDue = Boolean(deps.hasWaitingDeadline?.()) && deadlineElapsedMs >= 1000
     if (countdownDue) deadlineElapsedMs = 0
     deps.incrementFrame()
@@ -41,12 +43,20 @@ export function createWorkingAnimationController<TimerHandle>(
       if (timer !== null) {
         return
       }
-      timer = deps.scheduleInterval(tick, deps.intervalMs)
+      const activeGeneration = ++generation
+      timer = deps.scheduleInterval(() => {
+        if (activeGeneration !== generation) {
+          return
+        }
+        tick()
+      }, intervalMs)
     },
     stop() {
       if (timer === null) {
         return
       }
+      generation += 1
+      deadlineElapsedMs = 0
       deps.clearInterval(timer)
       timer = null
     },

@@ -30,8 +30,11 @@ export function createTranscriptRetentionController<TRenderable extends Transcri
     if (!deps.removeFromScrollbox(renderable.wrapper.id)) {
       return
     }
-    renderable.wrapper.destroyRecursively()
-    deps.renderables.delete(entryId)
+    try {
+      renderable.wrapper.destroyRecursively()
+    } finally {
+      deps.renderables.delete(entryId)
+    }
   }
 
   const enforce = () => {
