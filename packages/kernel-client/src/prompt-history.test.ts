@@ -7,6 +7,7 @@ import {
   extractPromptHistoryEntries,
   extractPromptInputHistoryEntries,
   isProgrammaticPromptContentEcho,
+  maxPromptInputHistorySequence,
   navigatePromptHistory,
   promptHistoryDirectionForKey,
   resolvePromptHistoryKeyNavigation,
@@ -346,4 +347,43 @@ test("resolvePromptHistoryKeyNavigation ignores next with no active navigation",
     navigationIndex: null,
     navigationDraft: null,
   }), "previous")
+})
+
+test("maxPromptInputHistorySequence and navigatePromptHistory guard non-finite or out-of-range inputs", () => {
+  assert.equal(maxPromptInputHistorySequence([
+    { sequence: 4, timestamp_ms: 4, session_id: "s", source_attachment_id: "c", kind: "prompt", text: "a" },
+    { sequence: Number.NaN, timestamp_ms: 5, session_id: "s", source_attachment_id: "c", kind: "prompt", text: "b" },
+    { sequence: Number.POSITIVE_INFINITY, timestamp_ms: 6, session_id: "s", source_attachment_id: "c", kind: "prompt", text: "c" },
+  ]), 4)
+  assert.deepEqual(
+    extractPromptInputHistoryEntries([
+      { sequence: Number.NaN, timestamp_ms: 1, session_id: "s", source_attachment_id: "c", kind: "prompt", text: "bad" },
+      { sequence: 2, timestamp_ms: 2, session_id: "s", source_attachment_id: "c", kind: "prompt", text: "second" },
+      { sequence: 1, timestamp_ms: 1, session_id: "s", source_attachment_id: "c", kind: "prompt", text: "first" },
+    ]),
+    ["first", "second", "bad"],
+  )
+  // Shrunk history with stale high index clamps safely to the last entry instead of returning empty text.
+  assert.deepEqual(navigatePromptHistory({
+    entries: ["one", "two"],
+    currentText: "stale",
+    navigationIndex: 5,
+    navigationDraft: "draft",
+    direction: "previous",
+  }), { text: "two", navigationIndex: 1, navigationDraft: "draft" })
+  // Negative or non-finite index recovers cleanly instead of indexing negative offsets.
+  assert.deepEqual(navigatePromptHistory({
+    entries: ["one", "two"],
+    currentText: "stale",
+    navigationIndex: -5,
+    navigationDraft: "draft",
+    direction: "next",
+  }), { text: "one", navigationIndex: 0, navigationDraft: "draft" })
+  assert.deepEqual(navigatePromptHistory({
+    entries: ["one", "two"],
+    currentText: "typing",
+    navigationIndex: Number.NaN,
+    navigationDraft: "draft",
+    direction: "next",
+  }), { text: "draft", navigationIndex: null, navigationDraft: null })
 })
