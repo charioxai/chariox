@@ -33,6 +33,8 @@ impl ProviderNativeInteractionBridge for AnsweringBridge {
         _session_id: &str,
         interaction: RuntimeInteraction,
     ) -> Result<crate::provider::ProviderNativeInteractionResolution, DaemonError> {
+        // The kernel's own check: it refuses a card without a registered type.
+        crate::runtime::state::InteractionSurface::native(&interaction)?;
         self.interactions.lock().unwrap().push(interaction);
         Ok(self.answer.clone())
     }
@@ -310,6 +312,8 @@ impl ProviderNativeInteractionBridge for ScriptedBridge {
         _session_id: &str,
         interaction: RuntimeInteraction,
     ) -> Result<crate::provider::ProviderNativeInteractionResolution, DaemonError> {
+        // The kernel's own check: it refuses a card without a registered type.
+        crate::runtime::state::InteractionSurface::native(&interaction)?;
         self.interactions.lock().unwrap().push(interaction);
         std::thread::sleep(self.pause);
         let (choice_id, reply) = self
