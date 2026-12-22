@@ -3,6 +3,8 @@
 //! Device screen lock (Row 1013 / plan 3c): Chariox PIN lock and Linux desktop shell lock
 //! observation. While locked, the kernel refuses agent inference and data requests from the
 //! device's own screen, including across browser reloads.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+use crate::device_interface::ScreenUse;
 use crate::error::DaemonError;
 use crate::local::{DevicePin, LockCommand, LockState};
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -54,9 +56,25 @@ struct LockRuntime {
     persisted: PersistedLockRecord,
     shell_locked: bool,
     screen_blanked: bool,
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    screen_use: ScreenUse,
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    call_active: bool,
     failed_attempts: u32,
     locked_until_ms: Option<u64>,
     locked_since_ms: Option<u64>,
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+impl LockRuntime {
+    /// Whether nobody uses the screen, so the auto-lock time runs. A screen whose use is unknown counts as unused: it
+    /// must lock rather than stay open. A machine without a kiosk session counts from its dark screen only; there the
+    /// app's own page counts the time without input.
+    fn unused(&self) -> bool {
+        !self.call_active
+            && (self.screen_blanked
+                || matches!(self.screen_use, ScreenUse::Idle { .. } | ScreenUse::Unknown))
+    }
 }
 
 struct LockInner {
@@ -81,6 +99,10 @@ impl LockController {
                 persisted,
                 shell_locked: false,
                 screen_blanked: false,
+                #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+                screen_use: ScreenUse::default(),
+                #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+                call_active: false,
                 failed_attempts: 0,
                 locked_until_ms: None,
                 locked_since_ms: initially_locked.then(crate::session::unix_epoch_ms),
@@ -216,10 +238,32 @@ impl LockController {
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    fn set_screen_use(&self, screen_use: ScreenUse) {
+        let known = &mut self.lock_runtime().screen_use;
+        // A kiosk session that ran here and whose file is gone cannot say that the screen is in use.
+        *known = match screen_use {
+            ScreenUse::NoKiosk if *known != ScreenUse::NoKiosk => ScreenUse::Unknown,
+            seen => seen,
+        };
+    }
+
+    /// An open phone call keeps the device from locking itself, however long it takes.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(crate) fn set_call_active(&self, active: bool) {
+        let changed = {
+            let mut guard = self.lock_runtime();
+            std::mem::replace(&mut guard.call_active, active) != active
+        };
+        if changed {
+            self.notify_state_change();
+        }
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) async fn lock_from_auto_timer(&self) -> bool {
         let to_save = {
             let mut guard = self.lock_runtime();
-            if !guard.screen_blanked || guard.persisted.chariox_locked {
+            if !guard.unused() || guard.persisted.chariox_locked {
                 return false;
             }
             guard.persisted.chariox_locked = true;
@@ -655,16 +699,43 @@ fn save_persisted(path: &Path, record: &PersistedLockRecord) -> Result<(), Daemo
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 pub(crate) fn reconcile_auto_lock_deadline(
-    blanked_since: Option<tokio::time::Instant>,
+    unused_since: Option<tokio::time::Instant>,
     is_locked: bool,
     auto_lock_secs: Option<u64>,
 ) -> Option<tokio::time::Instant> {
     if is_locked {
         return None;
     }
-    let since = blanked_since?;
+    let since = unused_since?;
     let secs = auto_lock_secs?;
     Some(since + std::time::Duration::from_secs(secs))
+}
+
+/// Since when nobody has used the unlocked screen. Every use, and every hold that ends, starts the full time again.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[derive(Default)]
+struct UnusedSince {
+    since: Option<tokio::time::Instant>,
+    screen_use: ScreenUse,
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+impl UnusedSince {
+    fn follow(&mut self, controller: &LockController) -> Option<tokio::time::Instant> {
+        let (unused, screen_use) = {
+            let guard = controller.lock_runtime();
+            let locked = guard.persisted.chariox_locked || guard.shell_locked;
+            (!locked && guard.unused(), guard.screen_use)
+        };
+        if !unused || screen_use != self.screen_use {
+            self.since = None;
+        }
+        self.screen_use = screen_use;
+        if unused {
+            self.since.get_or_insert_with(tokio::time::Instant::now);
+        }
+        self.since
+    }
 }
 
 // Only the Linux device module (`device/mod.rs`) has the buses this needs; see src/lib.rs.
@@ -673,7 +744,7 @@ pub(super) mod linux {
     use super::super::{
         display, log_debug, log_info, signals, uncached, Bus, DeviceEnvironment, Tell, LOGIND,
     };
-    use super::LockController;
+    use super::{LockController, ScreenUse};
     use std::path::Path;
     use zbus::zvariant::OwnedObjectPath;
     use zbus::Connection;
@@ -1139,10 +1210,16 @@ pub(super) mod linux {
     /// pack's lock program.
     async fn watch_screen_state(
         screen: std::sync::Arc<dyn crate::device_interface::Lock>,
+        runtime_dir: Option<&Path>,
         tell: &Tell,
     ) {
         if let Some(client) = screen.events() {
-            return watch_pack_screen_events(client, tell).await;
+            // The kiosk session still says whether the screen is in use.
+            tokio::join!(
+                watch_pack_screen_events(client, tell),
+                watch_kiosk_screen_state(runtime_dir, tell)
+            );
+            return;
         }
         let Some(file) = screen.watched_file() else {
             return;
@@ -1203,6 +1280,25 @@ pub(super) mod linux {
             std::future::pending::<()>().await;
         }
     }
+
+    /// Ends when the kiosk session `pid`, which last said the screen is in use, is gone: its file cannot say so.
+    async fn kiosk_session_ended(pid: Option<u32>) {
+        use std::os::fd::{FromRawFd as _, OwnedFd};
+        let Some(pid) = pid else {
+            return std::future::pending().await;
+        };
+        // SAFETY: pidfd_open takes a pid and flags, touches no memory, and returns a new descriptor or -1.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+        let Ok(raw @ 0..) = i32::try_from(raw) else {
+            return;
+        };
+        // SAFETY: the kernel just returned this descriptor to us and nobody else owns it.
+        let session = unsafe { OwnedFd::from_raw_fd(raw) };
+        if let Ok(session) = tokio::io::unix::AsyncFd::new(session) {
+            let _ = session.readable().await;
+        }
+    }
+
     pub(in crate::device) async fn watch_shell_lock(
         environment: &DeviceEnvironment,
         buses: &crate::device::BusPool,
@@ -1241,14 +1337,21 @@ pub(super) mod linux {
             display::follow(&environment.backlight_dir, &notify_backlight).await;
         };
         let kiosk_screen_watch = async move {
-            watch_screen_state(environment.screen_state(), &notify_kiosk_screen).await;
+            watch_screen_state(
+                environment.screen_state(),
+                environment.runtime_dir.as_deref(),
+                &notify_kiosk_screen,
+            )
+            .await;
         };
         let power_key_watch = watch_power_key(controller, power_tell, power_retry_rx);
         let sleep_watch = watch_prepare_for_sleep(environment, buses, controller, sleep_tell);
 
         let react = async move {
-            let mut blanked_since: Option<tokio::time::Instant> = None;
+            let mut unused_since = super::UnusedSince::default();
             let mut auto_lock_deadline: Option<tokio::time::Instant> = None;
+            let mut kiosk_in_use: Option<u32> = None;
+            let mut kiosk_ended: Option<u32> = None;
             let mut policy_rx = controller.subscribe_policy_changes();
             let mut initialized = false;
             loop {
@@ -1256,45 +1359,34 @@ pub(super) mod linux {
                 if !initialized {
                     initialized = true;
                 } else {
-                    match auto_lock_deadline {
-                        Some(deadline) => {
-                            tokio::select! {
-                                _ = tokio::time::sleep_until(deadline) => {
-                                    auto_lock_deadline = None;
-                                    if controller.lock_from_auto_timer().await {
-                                        tell.changed();
-                                    }
-                                    continue;
-                                }
-                                msg = rx.recv() => {
-                                    if msg.is_none() {
-                                        break;
-                                    }
-                                    power_retry_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
-                                }
-                                changed = policy_rx.changed() => {
-                                    if changed.is_err() {
-                                        break;
-                                    }
-                                    should_probe_hardware = false;
-                                }
-                            }
+                    let unused_long_enough = async move {
+                        match auto_lock_deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending().await,
                         }
-                        None => {
-                            tokio::select! {
-                                msg = rx.recv() => {
-                                    if msg.is_none() {
-                                        break;
-                                    }
-                                    power_retry_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
-                                }
-                                changed = policy_rx.changed() => {
-                                    if changed.is_err() {
-                                        break;
-                                    }
-                                    should_probe_hardware = false;
-                                }
+                    };
+                    tokio::select! {
+                        _ = unused_long_enough => {
+                            auto_lock_deadline = None;
+                            if controller.lock_from_auto_timer().await {
+                                tell.changed();
                             }
+                            continue;
+                        }
+                        _ = kiosk_session_ended(kiosk_in_use) => {
+                            kiosk_ended = kiosk_in_use.take();
+                        }
+                        msg = rx.recv() => {
+                            if msg.is_none() {
+                                break;
+                            }
+                            power_retry_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+                        }
+                        changed = policy_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                            should_probe_hardware = false;
                         }
                     }
                 }
@@ -1324,16 +1416,20 @@ pub(super) mod linux {
                         );
                         tell.changed();
                     }
-                    if screen_blanked {
-                        blanked_since.get_or_insert_with(tokio::time::Instant::now);
-                    } else {
-                        blanked_since = None;
-                    }
-                } else if !controller.snapshot().screen_blanked {
-                    blanked_since = None;
+                    let screen_use = crate::device_interface::KioskScreenFile::read_use(
+                        environment.runtime_dir.as_deref(),
+                    );
+                    kiosk_in_use = match screen_use {
+                        ScreenUse::InUse { pid, .. } if kiosk_ended != Some(pid) => Some(pid),
+                        _ => None,
+                    };
+                    controller.set_screen_use(match screen_use {
+                        ScreenUse::InUse { .. } if kiosk_in_use.is_none() => ScreenUse::Unknown,
+                        known => known,
+                    });
                 }
                 auto_lock_deadline = super::reconcile_auto_lock_deadline(
-                    blanked_since,
+                    unused_since.follow(controller),
                     controller.is_locked(),
                     controller.auto_lock_secs(),
                 );

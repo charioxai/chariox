@@ -720,6 +720,10 @@ impl DeviceServices {
         self.lock.subscribe_lock_changes()
     }
 
+    pub(crate) fn set_call_active(&self, active: bool) {
+        self.lock.set_call_active(active);
+    }
+
     #[cfg(test)]
     pub(crate) fn set_shell_lock_for_test(&self, locked: bool) {
         self.lock.set_shell_observation(Some(locked), None);

@@ -21,6 +21,8 @@ mod tests;
 
 pub use chariox_device_interface as wire;
 pub use chariox_device_interface::{Manifest, Service, ServiceSource};
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+pub use parts::ScreenUse;
 pub use parts::{
     Display, GenericDisplay, GenericPower, GenericSensors, KioskScreenFile, Lock, Power, Sensors,
     KIOSK_SCREEN_STATE_FILE,
