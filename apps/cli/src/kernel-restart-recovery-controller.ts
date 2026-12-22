@@ -28,9 +28,14 @@ export type KernelRestartRecoveryController = {
 export function createKernelRestartRecoveryController<TSession, TAttachment>(
   options: KernelRestartRecoveryControllerOptions<TSession, TAttachment>,
 ): KernelRestartRecoveryController {
-  const initialDelayMs = options.initialDelayMs ?? 250
-  const maxDelayMs = options.maxDelayMs ?? 5_000
+  const initialDelayMs = typeof options.initialDelayMs === "number" && Number.isFinite(options.initialDelayMs) && options.initialDelayMs >= 0
+    ? options.initialDelayMs
+    : 250
+  const maxDelayMs = typeof options.maxDelayMs === "number" && Number.isFinite(options.maxDelayMs) && options.maxDelayMs >= initialDelayMs
+    ? options.maxDelayMs
+    : Math.max(initialDelayMs, 5_000)
   let inFlight: Promise<void> | null = null
+  let inFlightSessionId: string | null = null
 
   const stillRecoveringSession = (sessionId: string) => (
     !options.isClosing()
@@ -40,18 +45,18 @@ export function createKernelRestartRecoveryController<TSession, TAttachment>(
 
   return {
     recover() {
-      if (inFlight) {
+      const sessionId = options.getSessionId()
+      if (inFlight && inFlightSessionId === sessionId) {
         return inFlight
       }
 
-      const sessionId = options.getSessionId()
       if (!options.isAttached() || !sessionId || !options.isDisconnected()) {
         return null
       }
 
       // MP-08/MP-10: healthy control traffic does not repair an event binding.
       // Once admitted, finish this session's repair unless it closes or changes.
-      inFlight = (async () => {
+      const run = (async () => {
         let delayMs = initialDelayMs
         while (stillRecoveringSession(sessionId)) {
           try {
@@ -62,6 +67,7 @@ export function createKernelRestartRecoveryController<TSession, TAttachment>(
             // Planned reloads transfer this attachment. Replace it only when
             // the kernel rejects the existing subscription, not on carrier loss.
             if (!await options.resumeAttachedSession()) {
+              if (!stillRecoveringSession(sessionId)) return
               const nextAttachment = await options.attachToSession(sessionId)
               if (!stillRecoveringSession(sessionId)) return
               options.applyAttachment(nextAttachment)
@@ -70,20 +76,28 @@ export function createKernelRestartRecoveryController<TSession, TAttachment>(
             options.applySession(options.projectSession(nextSession))
             options.resetKernelEventSubscription()
             await options.syncKernelEventSubscription()
+            if (!stillRecoveringSession(sessionId)) return
             await options.refreshAgentPanes()
+            if (!stillRecoveringSession(sessionId)) return
             options.clearLocalBusyStateForAuthoritativeIdle()
             options.onRecovered()
             return
           } catch (error) {
+            if (!stillRecoveringSession(sessionId)) return
             options.onAttemptFailed(sessionId, error)
             await options.sleep(delayMs)
             delayMs = Math.min(delayMs * 2, maxDelayMs)
           }
         }
       })().finally(() => {
-        inFlight = null
+        if (inFlight === run) {
+          inFlight = null
+          inFlightSessionId = null
+        }
       })
-      return inFlight
+      inFlight = run
+      inFlightSessionId = sessionId
+      return run
     },
     isInFlight() {
       return inFlight !== null
