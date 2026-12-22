@@ -625,7 +625,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // rendered a frame later (e.g. GitHub ref picker) travels with the click's focus in one packet.
     const PRESS_HOLD_MS = 12, CLICK_HOLD_MS = 50;
     const clickHoldMs = () => Math.max(0, Math.ceil(Math.max(pressedAt + PRESS_HOLD_MS, clickedAt + CLICK_HOLD_MS) - performance.now()));
-    const dirty = { children: new Set(), attrs: new Map(), text: new Set(), form: new Set(), state: new Set(), scroll: new Set(), replace: new Set(), sheets: new Set(), frames: new Set(), masks: new Set() };
+    // `sheets`: the style element or its load changed; `cssom`: CDP reported a rule edit, or the sheet for the first time.
+    const dirty = { children: new Set(), attrs: new Map(), text: new Set(), form: new Set(), state: new Set(), scroll: new Set(), replace: new Set(), sheets: new Set(), cssom: new Set(), frames: new Set(), masks: new Set() };
     let waiters = [];
     const wake = () => { const list = waiters; waiters = []; for (const resolve of list) resolve(true); };
     // While a snapshot continues, a record about a node it has not reached is moot (the walk reads that node
@@ -1698,12 +1699,13 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       record.tag = 'style'; record.attrs = {};
       const sheet = node.sheet, media = sheet ? sheet.media.mediaText : node.getAttribute('media'); record.css = '';
       if (media && media.length <= 4096) record.attrs.media = media;
+      let externalHref = null;
       if (sheet) {
         if (sheet.disabled) record.attrs.media = 'not all';
-        try { record.css = css(sheet, sheet.href ?? node.baseURI); } catch { if (sheet.href) pendingSheets.push({ id: record.id, url: sheet.href, top: topRoot(node) }); }
+        try { record.css = css(sheet, sheet.href ?? node.baseURI); } catch { if (sheet.href) { pendingSheets.push({ id: record.id, url: sheet.href, top: topRoot(node) }); externalHref = sheet.href; } }
       }
       if (record.css.length > CSS_BUDGET) throw new Error('mirror2:byte_budget');
-      styleNodes.set(record.id, { node, signature: sheet ? sheetSignature(sheet) : '', text: record.css, media: record.attrs.media ?? null, imports: imports(sheet) });
+      styleNodes.set(record.id, { node, signature: sheet ? sheetSignature(sheet) : '', text: record.css, media: record.attrs.media ?? null, imports: imports(sheet), externalHref });
       if (sheet && record.css) { const used = firstPaintCss(node, sheet, sheet.href ?? node.baseURI, record.css); if (used !== record.css) { fullSheets.set(record.id, record.css); record.css = used; } }
     };
     // One node of a walk: its record (null when it is not mirrored) and, in `walk.then`, what follows it (its children).
@@ -2451,10 +2453,18 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // them (sheetChanged); the cheap signature (rule count, disabled) still runs every drain.
       for (const [id, entry] of styleNodes) {
         const sheet = entry.node.sheet, signature = sheet ? sheetSignature(sheet) : '';
-        if (dirty.sheets.has(entry.node) || signature !== entry.signature) {
+        if (dirty.sheets.has(entry.node) || dirty.cssom.has(entry.node) || signature !== entry.signature) {
           let text = '', media = sheet ? sheet.media.mediaText : entry.node.getAttribute('media'); if (media && media.length > 4096) media = null;
-          // An unreadable sheet is re-read through CDP when it (re)loaded, not when only its disabled state changed.
-          if (sheet) { try { text = css(sheet, sheet.href ?? entry.node.baseURI); } catch { if (sheet.href && !sheet.disabled && (dirty.sheets.has(entry.node) || !entry.signature.startsWith('x:'))) pendingSheets.push({ id, url: sheet.href, top: topRoot(entry.node) }); text = entry.text; } if (sheet.disabled) media = 'not all'; }
+          // An unreadable sheet is re-read through CDP when it (re)loaded or its URL changed, not when CDP first reports it
+          // or only its disabled state changed. One that is disabled is read when it is turned on.
+          if (sheet) {
+            try { text = css(sheet, sheet.href ?? entry.node.baseURI); entry.externalHref = null; } catch {
+              if (dirty.sheets.has(entry.node)) entry.externalHref = null;
+              if (sheet.href && !sheet.disabled && entry.externalHref !== sheet.href) { pendingSheets.push({ id, url: sheet.href, top: topRoot(entry.node) }); entry.externalHref = sheet.href; }
+              text = entry.text;
+            }
+            if (sheet.disabled) media = 'not all';
+          } else entry.externalHref = null;
           entry.signature = signature; entry.imports = imports(sheet);
           if (text !== entry.text) { if (text.length > CSS_BUDGET) throw new Error('mirror2:byte_budget'); entry.text = text; ops.push({ op: 'css', id, css: text }); }
           // Effective media: the CSSOM media list and `sheet.disabled` change it without any mutation or event.
@@ -2468,7 +2478,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       for (const [id, last] of fragments) { const doc = nodes.get(id), now = doc ? fragmentOf(doc) : last; if (now !== last) { fragments.set(id, now); ops.push({ op: 'fragment', id, fragment: now }); } }
       const scrolled = dirty.scroll.size > 0;
-      const styleDirtied = dirty.attrs.size > 0 || dirty.children.size > 0 || dirty.sheets.size > 0 || dirty.replace.size > 0;
+      const styleDirtied = dirty.attrs.size > 0 || dirty.children.size > 0 || dirty.sheets.size > 0 || dirty.cssom.size > 0 || dirty.replace.size > 0;
       for (const key of Object.keys(dirty)) dirty[key].clear();
       // Echoes and page changes go alone for one credit; the continuation then resumes even on a busy page.
       // When an earlier large packet is still unacknowledged on the wire (`holdBulk`), hold continuation
@@ -3632,8 +3642,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     const sheetChanged = owner => {
       if (owner === 'adopted') adoptedDirty = true;
-      else if (owner === 'imports') { for (const entry of styleNodes.values()) if (entry.imports) dirty.sheets.add(entry.node); }
-      else { const id = owner && mirrored(owner); if (id && styleNodes.has(id)) dirty.sheets.add(owner); }
+      else if (owner === 'imports') { for (const entry of styleNodes.values()) if (entry.imports) dirty.cssom.add(entry.node); }
+      else { const id = owner && mirrored(owner); if (id && styleNodes.has(id)) dirty.cssom.add(owner); }
       wake(); return true;
     };
     // Credit long-poll: resolves on the next page change (or the bound).

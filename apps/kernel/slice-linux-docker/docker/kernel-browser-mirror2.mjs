@@ -1058,7 +1058,7 @@ export class Mirror2 {
         // A pruned sheet's full text follows on a quiet packet; a viewer that retains it gets it by reference now.
         const known = new Set(stream.knownSheets ?? []);
         stream.deferredSheets = [];
-        for (const op of sheetOps) if (op.full) { if (known.has(sheetDigest(op.full))) op.css = op.full; else stream.deferredSheets.push({ op: 'css', id: op.id, css: op.full }); delete op.full; }
+        for (const op of sheetOps) if (op.full) { if (known.has(sheetDigest(op.full))) op.css = op.full; else stream.deferredSheets.push({ op: 'css', id: op.id, css: op.full, prunedFull: true }); delete op.full; }
         // Deliver smaller pruned component stylesheets ahead of huge bundles so hydrated subtrees are styled first.
         stream.deferredSheets.sort((a, b) => a.css.length - b.css.length);
         stream.deferredAt = Date.now(); stream.fullPending = snap.full_pending ?? 0;
@@ -1116,7 +1116,7 @@ export class Mirror2 {
       const childOps = children.ops.filter(op => !(op.op === 'scroll' && stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)));
       return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...childOps]), childSheets: [...childSheets, ...(children.sheetOps ?? [])], resources: [...resources, ...children.resources], changed: [...delta.changed, ...children.changed] });
     };
-    let resources = [];
+    let resources = [], prunedOnly = false;
     const moveWatch = this.host.browser.whenDocumentMoves?.(tab.target_id, tab.document_id);
     try {
       source = await read();
@@ -1145,7 +1145,8 @@ export class Mirror2 {
       // Legacy viewers retain first-packet fonts; other resource bytes follow resourcesRide.
       const fontsAt = timestamp();
       if (!reset && !this.inputBurst(stream)) await this.refreshFonts(stream, world);
-      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.bulkReady(stream) && !this.sheetsDue(stream) && !this.inputBurst(stream) && this.resourcesRide(stream, source) ? await this.materialize(world, stream, null, source.loaded) : this.bulkReady(stream) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
+      prunedOnly = !reset && this.prunedSheetsOnly(stream, source);
+      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.bulkReady(stream) && !this.inputBurst(stream) && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || prunedOnly) ? await this.materialize(world, stream, null, source.loaded, prunedOnly) : this.bulkReady(stream) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
       if (reset) this.host.timing?.('mirror2_fonts', fontsAt);
       // Long poll: nothing to send yet -> wait for the page (or newly loaded bytes).
       // A navigation ends the wait at once (MP-08/MP-10): the next credit resets to the new document.
@@ -1212,7 +1213,7 @@ export class Mirror2 {
         for (const op of deltaSheets) {
           if (op.full) {
             if (known.has(sheetDigest(op.full))) op.css = op.full;
-            else newDeferred.push({ op: 'css', id: op.id, css: op.full });
+            else newDeferred.push({ op: 'css', id: op.id, css: op.full, prunedFull: true });
             delete op.full;
           }
         }
@@ -1225,7 +1226,7 @@ export class Mirror2 {
         const stylingDelta = this.hasStylingDomOps(source.ops);
         const prunedPending = stream.deferredSheets.length > 0 || stream.fullPending > 0;
         const sheetBudget = stylingDelta && !this.recentInput(stream) ? 4 * RESOURCE_PACKET_BYTES : this.packetBytes(stream);
-        if (this.sheetsDue(stream) || (stylingDelta && prunedPending)) {
+        if ((this.sheetsDue(stream) && !(prunedOnly && resources.length)) || (stylingDelta && prunedPending)) {
           sheets.push(...await this.dueSheets(world, stream, replaced, stylingDelta ? sheetBudget : undefined, stylingDelta));
         }
         sheets = this.sheetsWithinBudget(stream, sheets, stylingDelta ? sheetBudget : undefined, stylingDelta);
@@ -1556,6 +1557,24 @@ export class Mirror2 {
   packetBytes(stream) { return this.recentInput(stream) ? INPUT_PACKET_BYTES : RESOURCE_PACKET_BYTES; }
   bulkReady(stream) { return (stream.bulkSeq ?? 0) <= (stream.acked ?? 0); }
   sheetsDue(stream) { return (stream.deferredSheets?.length > 0 || stream.fullPending > 0 || Boolean(this.frames.hasPendingSheets?.(stream))) && !this.recentInput(stream) && this.bulkReady(stream); }
+  // Pruned first-paint full copies already have every active selector on the viewer; let ready
+  // fonts and in-viewport images complete handover before shipping unused full CSS rules.
+  // Any author-visible attribute or structural DOM op flushes prunedFull immediately so newly
+  // matching attribute/class/state selectors (e.g. a[href^="https:"]) apply in the same packet.
+  prunedSheetsOnly(stream, source) {
+    if (!this.sheetsDue(stream)) return false;
+    if (source?.sheets?.length || source?.childSheets?.length) return false;
+    if (source?.ops?.some(op => {
+      if (op.op === 'fonts' || op.op === 'text' || op.op === 'res' || op.op === 'scroll') return false;
+      if (op.op === 'attr' && op.name === 'chariox-density') return false;
+      return true;
+    })) return false;
+    if (this.frames.hasPendingSheets?.(stream)) return false;
+    if ((stream.deferredSheets ?? []).some(op => !op.prunedFull)) return false;
+    if ((stream.movedAt ?? 0) > (stream.deferredAt ?? 0)) return false;
+    if (Date.now() - (stream.deferredAt ?? 0) >= 1500) return false;
+    return true;
+  }
   recentInput(stream) { return Date.now() - (stream.inputAt ?? 0) < QUIET_MS; }
   // Short burst hold so user click/key echoes never queue behind background continuation or image backfill.
   inputBurst(stream) { return Date.now() - (stream.inputAt ?? 0) < 250; }
@@ -1635,7 +1654,7 @@ export class Mirror2 {
   // A URL a stylesheet merely mentions waits until the page loads it.
   // MP-08/MP-10: the drain just taken reports the main document's count; a separate evaluate would wait for a
   // busy page's next task before the long poll re-arms.
-  async materialize(main, stream, kind, drained) {
+  async materialize(main, stream, kind, drained, shownOnly = false) {
     const worlds = new Map([[0, main], ...[...stream.frameSlots].map(([slot, entry]) => [slot, entry.child])]);
     let counts = 0; for (const [slot, world] of worlds) counts += !slot && Number.isSafeInteger(drained) ? drained : await this.evaluate(world, `${world.ref}.loadedCount()`).catch(() => 0);
     // A waiting resource is retried once per load count, counted when it is actually attempted: a font-only credit, or a
@@ -1686,14 +1705,15 @@ export class Mirror2 {
       };
       return [...stream.resources.values()].filter(entry => (entry.slot ?? 0) === slot && matchPass(entry) && isDue(entry));
     };
-    for (const pass of passes) {
+    // Ahead of pruned CSS only what the screen shows goes: fonts in use and visible images, never jumbo or unused fonts.
+    for (const pass of shownOnly ? passes.slice(0, 2) : passes) {
       let steps = [...worlds.keys()].map(slot => ({ slot, viewportOnly: false }));
       const children = pass === null ? [...worlds.keys()].filter(slot => slot > 0 && dueFor(slot, pass).length > 0) : [];
-      if (children.length) {
-        const areas = await this.visibleFrameSlots(main, stream, children);
+      const areas = children.length ? await this.visibleFrameSlots(main, stream, children) : new Map();
+      if (pass === null && (shownOnly || areas.size)) {
         const visible = children.filter(slot => areas.has(slot)).sort((a, b) => areas.get(b) - areas.get(a) || a - b);
         // What the screen shows, the main document's own images then the child frames', precedes everything off screen.
-        if (visible.length) steps = [{ slot: 0, viewportOnly: true }, ...[...visible, 0, ...children.filter(slot => !areas.has(slot))].map(slot => ({ slot, viewportOnly: false }))];
+        steps = [{ slot: 0, viewportOnly: true }, ...(shownOnly ? visible : [...visible, 0, ...children.filter(slot => !areas.has(slot))]).map(slot => ({ slot, viewportOnly: false }))];
       }
       for (const { slot, viewportOnly } of steps) {
         const remaining = room();
