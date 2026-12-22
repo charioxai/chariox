@@ -380,7 +380,10 @@ test("PhoneKeypad hoists its stylesheet once to document.head instead of mountin
 test("usePaneNow and useMinuteNow pause their intervals while document.hidden is true", async t => {
   const prevSetInterval = globalThis.setInterval
   const prevClearInterval = globalThis.clearInterval
+  const prevSetTimeout = globalThis.setTimeout
+  const prevClearTimeout = globalThis.clearTimeout
   const activeIntervals = new Map<number, number>()
+  const activeTimeouts = new Map<number, number>()
   let nextId = 1
   globalThis.setInterval = ((_fn: () => void, ms?: number) => {
     const id = nextId++
@@ -390,6 +393,14 @@ test("usePaneNow and useMinuteNow pause their intervals while document.hidden is
   globalThis.clearInterval = ((id: ReturnType<typeof setInterval>) => {
     activeIntervals.delete(id as unknown as number)
   }) as typeof clearInterval
+  globalThis.setTimeout = ((_fn: () => void, ms?: number) => {
+    const id = nextId++
+    activeTimeouts.set(id, ms ?? 0)
+    return id as unknown as ReturnType<typeof setTimeout>
+  }) as typeof setTimeout
+  globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+    activeTimeouts.delete(id as unknown as number)
+  }) as typeof clearTimeout
 
   let hidden = false
   Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden })
@@ -402,6 +413,8 @@ test("usePaneNow and useMinuteNow pause their intervals while document.hidden is
     host.remove()
     globalThis.setInterval = prevSetInterval
     globalThis.clearInterval = prevClearInterval
+    globalThis.setTimeout = prevSetTimeout
+    globalThis.clearTimeout = prevClearTimeout
     Object.defineProperty(document, "hidden", { configurable: true, value: false })
   })
 
@@ -411,16 +424,23 @@ test("usePaneNow and useMinuteNow pause their intervals while document.hidden is
     return <span data-pane={paneNow} data-min={minNow} />
   }
 
+  const assertTicking = () => {
+    assert.deepEqual([...activeIntervals.values()], [1000])
+    assert.equal(activeTimeouts.size, 1, "the minute clock waits on one timer")
+    const [delay] = activeTimeouts.values()
+    assert.ok(delay! > 0 && delay! <= 60_000, "the minute clock waits no longer than the next minute boundary")
+  }
+
   await act(async () => root.render(<Harness />))
-  assert.deepEqual([...activeIntervals.values()].sort((a, b) => a - b), [1000, 60_000])
+  assertTicking()
 
   hidden = true
   await act(async () => { document.dispatchEvent(new window.Event("visibilitychange")) })
-  assert.equal(activeIntervals.size, 0, "hidden document must pause both 1s and 60s shared clock intervals")
+  assert.equal(activeIntervals.size + activeTimeouts.size, 0, "hidden document must pause both the 1s and 60s shared clocks")
 
   hidden = false
   await act(async () => { document.dispatchEvent(new window.Event("visibilitychange")) })
-  assert.deepEqual([...activeIntervals.values()].sort((a, b) => a - b), [1000, 60_000])
+  assertTicking()
 })
 
 test("shell and phone stylesheets avoid global universal sibling, inert, and inherited-hide invalidation traps", () => {
@@ -784,21 +804,21 @@ test("1365 Wave 15: useHalfMinuteNow pauses while hidden, compact Store avoids :
   assert.match(storeStyles, /\.store-window\[data-compact="true"\]\s*\.store-header\[data-has-left="true"\]\s*\.store-controls/)
   assert.match(phoneShellStyles, /\.agents-panel\[data-phone-start-panel\]\s*\.agents-item\s*\{[^}]*content-visibility\s*:\s*auto[^}]*contain-intrinsic-size\s*:/)
 
-  const prevSetInterval = globalThis.setInterval
-  const prevClearInterval = globalThis.clearInterval
+  const prevSetTimeout = globalThis.setTimeout
+  const prevClearTimeout = globalThis.clearTimeout
   const prevHiddenDesc = Object.getOwnPropertyDescriptor(document, "hidden")
   let hidden = false
   Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden })
   const handles = new Set<number>()
   let nextHandle = 1
-  globalThis.setInterval = ((() => {
+  globalThis.setTimeout = ((() => {
     const h = nextHandle++
     handles.add(h)
-    return h as unknown as ReturnType<typeof setInterval>
-  }) as unknown as typeof setInterval)
-  globalThis.clearInterval = ((h: unknown) => {
+    return h as unknown as ReturnType<typeof setTimeout>
+  }) as unknown as typeof setTimeout)
+  globalThis.clearTimeout = ((h: unknown) => {
     handles.delete(h as number)
-  }) as typeof clearInterval
+  }) as typeof clearTimeout
 
   const host = document.createElement("div")
   document.body.appendChild(host)
@@ -809,25 +829,25 @@ test("1365 Wave 15: useHalfMinuteNow pauses while hidden, compact Store avoids :
   }
   try {
     await act(async () => { root.render(<Harness ticking={true} />) })
-    assert.equal(handles.size, 1, "visible subscriber starts one 30s ticker interval")
+    assert.equal(handles.size, 1, "visible subscriber starts one 30s ticker timer")
 
     hidden = true
     await act(async () => { document.dispatchEvent(new window.Event("visibilitychange")) })
-    assert.equal(handles.size, 0, "hidden document clears the 30s ticker interval")
+    assert.equal(handles.size, 0, "hidden document clears the 30s ticker timer")
 
     hidden = false
     await act(async () => { document.dispatchEvent(new window.Event("visibilitychange")) })
-    assert.equal(handles.size, 1, "returning visible restores the 30s ticker interval")
+    assert.equal(handles.size, 1, "returning visible restores the 30s ticker timer")
 
     await act(async () => { root.render(<Harness ticking={false} />) })
-    assert.equal(handles.size, 0, "dropping active subscribers clears the 30s ticker interval")
+    assert.equal(handles.size, 0, "dropping active subscribers clears the 30s ticker timer")
   } finally {
     await act(async () => { root.unmount() })
     host.remove()
     if (prevHiddenDesc) Object.defineProperty(document, "hidden", prevHiddenDesc)
     else delete (document as unknown as Record<string, unknown>).hidden
-    globalThis.setInterval = prevSetInterval
-    globalThis.clearInterval = prevClearInterval
+    globalThis.setTimeout = prevSetTimeout
+    globalThis.clearTimeout = prevClearTimeout
   }
 })
 
@@ -978,6 +998,8 @@ test("1365 Wave 20 / Row 1362: hidden WindowView passes focused=false and tabAct
 test("1365 Wave 21 / Row 1484: usePaneNow and minute/half-minute/quarter-minute tickers pause while screenBlanked is true", async () => {
   const prevSetInterval = globalThis.setInterval
   const prevClearInterval = globalThis.clearInterval
+  const prevSetTimeout = globalThis.setTimeout
+  const prevClearTimeout = globalThis.clearTimeout
   const active = new Set<number>()
   let nextId = 1
   globalThis.setInterval = ((_fn: TimerHandler, _ms?: number) => {
@@ -988,6 +1010,8 @@ test("1365 Wave 21 / Row 1484: usePaneNow and minute/half-minute/quarter-minute 
   globalThis.clearInterval = ((token?: ReturnType<typeof setInterval>) => {
     active.delete(token as unknown as number)
   }) as unknown as typeof clearInterval
+  globalThis.setTimeout = globalThis.setInterval as unknown as typeof setTimeout
+  globalThis.clearTimeout = globalThis.clearInterval as unknown as typeof clearTimeout
 
   function Harness({ blanked }: { readonly blanked: boolean }) {
     return (
@@ -1009,18 +1033,20 @@ test("1365 Wave 21 / Row 1484: usePaneNow and minute/half-minute/quarter-minute 
   const root = createRoot(host)
   try {
     await act(async () => { root.render(<Harness blanked={false} />) })
-    assert.equal(active.size, 4, "awake screen runs all 4 shared UI clock intervals")
+    assert.equal(active.size, 4, "awake screen runs all 4 shared UI clocks")
 
     await act(async () => { root.render(<Harness blanked={true} />) })
-    assert.equal(active.size, 0, "blanked screen clears all 4 shared UI clock intervals")
+    assert.equal(active.size, 0, "blanked screen clears all 4 shared UI clocks")
 
     await act(async () => { root.render(<Harness blanked={false} />) })
-    assert.equal(active.size, 4, "waking screen restores all 4 shared UI clock intervals")
+    assert.equal(active.size, 4, "waking screen restores all 4 shared UI clocks")
   } finally {
     await act(async () => { root.unmount() })
     host.remove()
     globalThis.setInterval = prevSetInterval
     globalThis.clearInterval = prevClearInterval
+    globalThis.setTimeout = prevSetTimeout
+    globalThis.clearTimeout = prevClearTimeout
   }
 })
 
@@ -14762,4 +14788,61 @@ test("1394 Wave 162: Clock/AssistantsWindow/SettingsKernelInventory share hidden
 
   const inventorySrc = readFileSync(new URL("../../src/terminal-os/settings-kernel-inventory.tsx", import.meta.url), "utf8")
   assert.match(inventorySrc, /useMinuteNow/, "SettingsKernelInventory must use shared minute tick for SettingsKernelLastSeen")
+
+  // Behavioral check: shared useMinuteNow aligns Clock updates to wall-clock minute boundaries and pauses while hidden.
+  const origNow = Date.now
+  const origSetTimeout = globalThis.setTimeout
+  const origClearTimeout = globalThis.clearTimeout
+  const prevHiddenDesc = Object.getOwnPropertyDescriptor(document, "hidden")
+  let fakeNow = new Date(2026, 11, 22, 12, 34, 50, 0).getTime()
+  let docHidden = false
+  let nextTimerId = 1
+  const scheduled = new Map<number, { fn: () => void; delay: number }>()
+  Date.now = () => fakeNow
+  globalThis.setTimeout = ((fn: () => void, delay?: number) => {
+    const id = nextTimerId++
+    scheduled.set(id, { fn, delay: Number(delay ?? 0) })
+    return id as unknown as ReturnType<typeof setTimeout>
+  }) as typeof globalThis.setTimeout
+  globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+    scheduled.delete(id as unknown as number)
+  }) as typeof globalThis.clearTimeout
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => docHidden })
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  try {
+    await act(async () => { root.render(<Clock />) })
+    assert.equal(host.querySelector("time")?.textContent, "12:34")
+    const firstEntry = [...scheduled.entries()].find(([, item]) => item.delay === 10_000)
+    assert.ok(firstEntry, "Clock opened at 12:34:50 must schedule next tick in 10,000ms for 12:35:00 boundary")
+
+    // Fire the boundary tick at 12:35:00.
+    fakeNow += 10_000
+    scheduled.delete(firstEntry[0])
+    await act(async () => { firstEntry[1].fn() })
+    assert.equal(host.querySelector("time")?.textContent, "12:35")
+    assert.ok([...scheduled.values()].some(item => item.delay === 60_000), "At exact minute boundary next tick must schedule 60,000ms")
+
+    // Hide document: timer must be cleared.
+    docHidden = true
+    await act(async () => { document.dispatchEvent(new window.Event("visibilitychange")) })
+    assert.equal(scheduled.size, 0, "Hidden document must pause the shared minute ticker")
+
+    // Resume at 12:37:45: clock updates immediately to 12:37 and schedules 15,000ms for 12:38:00.
+    fakeNow = new Date(2026, 11, 22, 12, 37, 45, 0).getTime()
+    docHidden = false
+    await act(async () => { document.dispatchEvent(new window.Event("visibilitychange")) })
+    assert.equal(host.querySelector("time")?.textContent, "12:37")
+    assert.ok([...scheduled.values()].some(item => item.delay === 15_000), "Resuming at 12:37:45 must align next tick in 15,000ms for 12:38:00 boundary")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+    Date.now = origNow
+    globalThis.setTimeout = origSetTimeout
+    globalThis.clearTimeout = origClearTimeout
+    if (prevHiddenDesc) Object.defineProperty(document, "hidden", prevHiddenDesc)
+    else delete (document as unknown as Record<string, unknown>).hidden
+  }
 })
