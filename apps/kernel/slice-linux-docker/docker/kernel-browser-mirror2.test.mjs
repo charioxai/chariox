@@ -7413,3 +7413,46 @@ test('Row 1449: sanitizeMirrorCss classifies @font-face URLs as font across case
     ['/bg3.png', 'image'],
   ]);
 });
+
+test('Row 1449: materializeWorld delivers visible above-the-fold images ahead of off-screen near-viewport images', async () => {
+  const png = size => Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(size - 8, 9)]);
+  const bodies = {
+    'https://x/offscreen1.png': png(180_000),
+    'https://x/offscreen2.png': png(180_000),
+    'https://x/hero.png': png(100_000),
+    'https://x/bg.png': png(40_000),
+  };
+  const world = {
+    connection: {
+      send: async (method, params) => method === 'Page.getResourceTree'
+        ? { frameTree: { frame: { id: 'f' }, resources: Object.keys(bodies).map(url => ({ url })) } }
+        : { base64Encoded: true, content: bodies[params.url].toString('base64') },
+    },
+    sessionId: 's',
+    ref: 'm',
+    frame: { id: 'f' },
+  };
+  const mirror = new Mirror2({ host: {} });
+  mirror.evaluate = async (_w, expression) => {
+    if (expression.includes('nearImages')) {
+      return {
+        near: [['r3', 800, 450, 360000], ['r1', 600, 400, 0], ['r2', 600, 400, 0]],
+        all: ['r1', 'r2', 'r3'],
+      };
+    }
+    if (expression.includes('loadedCount')) return 4;
+    return ['r1', 'r2', 'r3', 'r4'];
+  };
+  const stream = { resources: new Map(), frameSlots: new Map(), movedAt: 0, inputAt: 0, issued: 1 };
+  mirror.register(stream, {
+    resources: [
+      { key: 'r1', url: 'https://x/offscreen1.png', kind: 'image' },
+      { key: 'r2', url: 'https://x/offscreen2.png', kind: 'image' },
+      { key: 'r3', url: 'https://x/hero.png', kind: 'image' },
+      { key: 'r4', url: 'https://x/bg.png', kind: 'image' },
+    ],
+  });
+  const firstPacket = await mirror.materialize(world, stream, null);
+  assert.equal(firstPacket[0]?.key, 'r3', `expected visible above-the-fold hero r3 first, got ${JSON.stringify(firstPacket.map(r => r.key))}`);
+  assert.equal(firstPacket[0]?.offset, undefined, 'expected visible hero r3 delivered whole in the first packet');
+});

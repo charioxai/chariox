@@ -7153,10 +7153,13 @@ test('Row 1449: observer nearImages separates visibility:hidden and opacity:0 im
   </style>
   <div class="hidden-menu"><img id="rollover" src="/rollover.svg"></div>
   <div class="zero-opacity"><img id="fade" src="/fade.svg"></div>
-  <main><img id="hero" src="/hero.svg"></main>`,
+  <main><img id="hero" src="/hero.svg"></main>
+  <iframe style="position:absolute;top:3000px;left:0;width:320px;height:220px;border:0" srcdoc="<body style='margin:0'><img id='framed' src='/framed.svg' style='display:block;width:300px;height:200px'></body>"></iframe>`,
   async ({ next, host, subscription_id }) => {
     const first = await next();
-    const byId = new Map(rows(first.nodes).filter(r => r.tag === 'img').map(r => [r.attrs?.id, r]));
+    const images = rows(first.nodes).filter(r => r.tag === 'img');
+    for (let i = 0; i < 10 && !images.some(r => r.attrs?.id === 'framed'); i++) images.push(...((await next(200)).ops ?? []).filter(op => op.op === 'children').flatMap(op => rows(op.nodes)).filter(r => r.tag === 'img'));
+    const byId = new Map(images.map(r => [r.attrs?.id, r]));
     const stream = host.mirror.streams.get(subscription_id);
     const view = await host.mirror.v2.evaluate(stream.world, `${stream.world.ref}.nearImages(800)`);
     const nearKeys = new Set(view.near.map(([k]) => k));
@@ -7166,11 +7169,16 @@ test('Row 1449: observer nearImages separates visibility:hidden and opacity:0 im
     assert.equal(nearKeys.has(byId.get('fade').res), false, 'opacity:0 ancestor image must not be in visible view.near');
     assert.equal(hiddenKeys.has(byId.get('rollover').res), true, 'visibility:hidden image must be tracked in view.hidden');
     assert.equal(hiddenKeys.has(byId.get('fade').res), true, 'opacity:0 image must be tracked in view.hidden');
+    const areaOf = id => view.near.find(([key]) => key === byId.get(id).res)?.[3];
+    assert.ok(areaOf('hero') > 0, 'an image on screen reports the area it shows');
+    assert.equal(areaOf('framed'), 0, 'an image at the top of a frame that is itself off screen shows nothing');
+    assert.equal(view.near[0][0], byId.get('hero').res, 'what the screen shows comes first');
   },
   {
     '/rollover.svg': { type: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><rect width="300" height="200" fill="#111"/></svg>' },
     '/fade.svg': { type: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><rect width="300" height="200" fill="#222"/></svg>' },
     '/hero.svg': { type: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><rect width="300" height="200" fill="#09f"/></svg>' },
+    '/framed.svg': { type: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200"><rect width="300" height="200" fill="#f90"/></svg>' },
   },
 ));
 
