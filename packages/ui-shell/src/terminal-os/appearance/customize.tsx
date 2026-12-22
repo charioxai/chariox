@@ -3,7 +3,7 @@
 // Settings' section list, and the chosen node's tokens as rows: label, token name, value, Reset. A colour opens the colour picker, a font
 // the font list drawn in each font, every other value turns into a field in place. Each change is written to the person document at once
 // and shows live; every reset leaves the one last-change row. Loaded on the first click of Customize.
-import { Fragment, useEffect, useMemo, useRef, useState, type ComponentType, type KeyboardEvent, type MutableRefObject } from "react"
+import { Fragment, memo, useEffect, useMemo, useRef, useState, type ComponentType, type KeyboardEvent, type MutableRefObject } from "react"
 import { useHeadStyle, warmHeadStyle } from "../head-style.js"
 import { personDocResource, type PersonDocRecord } from "@chariox/terminal-domain"
 import type { ThemeDocument, Token } from "@chariox/terminal-os-model"
@@ -47,7 +47,7 @@ function NodeIcon({ node }: { readonly node: CustomizeNode }) {
   return node.icon === "layers" ? <AppearanceIcon name="layers" /> : <Icon name={node.icon} />
 }
 
-export function CustomizeTree({ node, onNode, onBack, phone = false }: { readonly look: LookHost; readonly node: string; readonly onNode: (node: string) => void; readonly onBack: () => void; readonly phone?: boolean }) {
+export const CustomizeTree = memo(function CustomizeTree({ node, onNode, onBack, phone = false }: { readonly look: LookHost; readonly node: string; readonly onNode: (node: string) => void; readonly onBack: () => void; readonly phone?: boolean }) {
   useHeadStyle("appearance-customize", customizeStyles)
   const record = usePersonDoc()
   return <nav className="inner-panel-tabs" aria-label="Appearance" data-customize-tree>
@@ -59,7 +59,7 @@ export function CustomizeTree({ node, onNode, onBack, phone = false }: { readonl
       </div>
     })}
   </nav>
-}
+})
 
 /** Writes the active theme's overrides (null clears one) through the person-doc client. */
 const writeOverrides = (look: LookHost, values: Readonly<Record<string, string | null>>) =>
@@ -82,7 +82,7 @@ type Open = { readonly name: string; readonly kind: "colour" | "font"; readonly 
  * `Chooser` is the shell's choice list (option-chooser.tsx), handed in by Settings: imported here it would pull that module out of the
  * first load's shared chunk into one of its own.
  */
-export function CustomizePage({ look, node, onNode, Chooser, phone = false, PhoneBack }: { readonly look: LookHost; readonly node: string; readonly onNode: (node: string) => void; readonly Chooser: typeof OptionChooser; readonly phone?: boolean; readonly PhoneBack?: ComponentType<{ readonly onBack: () => void }> | undefined }) {
+export const CustomizePage = memo(function CustomizePage({ look, node, onNode, Chooser, phone = false, PhoneBack }: { readonly look: LookHost; readonly node: string; readonly onNode: (node: string) => void; readonly Chooser: typeof OptionChooser; readonly phone?: boolean; readonly PhoneBack?: ComponentType<{ readonly onBack: () => void }> | undefined }) {
   const record = usePersonDoc()
   const last = useLastChange(look)
   const [open, setOpen] = useState<Open | null>(null)
@@ -93,7 +93,12 @@ export function CustomizePage({ look, node, onNode, Chooser, phone = false, Phon
   // A part picked on the screen opens its row: scrolled to, its value focused.
   useEffect(() => {
     if (!picked) return
-    const value = page.current?.querySelector<HTMLElement>(`[data-token='${picked}'] [data-token-value]`)
+    const host = page.current
+    if (!host || host.ownerDocument.visibilityState === "hidden" || host.closest("[hidden], [aria-hidden='true'], [data-phone-off-desk='true'], [data-phone-retained-hidden='true']")) {
+      setPicked(null)
+      return
+    }
+    const value = host.querySelector<HTMLElement>(`[data-token='${picked}'] [data-token-value]`)
     value?.scrollIntoView({ block: "center" })
     value?.focus()
     setPicked(null)
@@ -101,10 +106,11 @@ export function CustomizePage({ look, node, onNode, Chooser, phone = false, Phon
   useHeadStyle("appearance-page", appearanceStyles)
   useHeadStyle("appearance-customize", customizeStyles)
   const painted = useMemo(() => record ? paintedTheme(record) : null, [record])
+  const allChanged = useMemo(() => record ? Object.keys(overridesOf(record)) : [], [record])
   const changed = useMemo(() => record ? changedIn(record, shownNode) : [], [record, shownNode])
   if (!record || !painted) return null
   const isBuiltIn = isBuiltInTheme(painted.id)
-  const resetNode = () => resetTokens(look, record, shownNode.id === "everything" ? Object.keys(overridesOf(record)) : changed, shownNode.id === "everything" ? "Reset everything" : `Reset ${shownNode.label}`)
+  const resetNode = () => resetTokens(look, record, shownNode.id === "everything" ? allChanged : changed, shownNode.id === "everything" ? "Reset everything" : `Reset ${shownNode.label}`)
   const pick = (token: Token) => { setPicking(false); onNode(nodeOf(token)); setPicked(token.name) }
   return (
     <div ref={page} className="settings-window workflow-settings appearance-page customize-page" data-customize-page>
@@ -112,7 +118,7 @@ export function CustomizePage({ look, node, onNode, Chooser, phone = false, Phon
       <div className="settings-kernel settings-kernel-management-row appearance-row customize-title" data-customize-title>
         <h3 className="settings-window-section kernel-choice-name">{shownNode.label}</h3>
         <span className="appearance-value"><button type="button" className="button-secondary customize-pick-button" data-action="pick-from-screen" aria-pressed={picking} onClick={() => setPicking(!picking)}>Pick from screen</button></span>
-        <span className="appearance-trail"><button type="button" className="button-secondary" data-action="reset-node" disabled={(shownNode.id === "everything" ? Object.keys(overridesOf(record)).length : changed.length) === 0} data-tooltip={shownNode.id === "everything" ? "Reset everything" : `Reset ${shownNode.label}`} onClick={resetNode}>Reset</button></span>
+        <span className="appearance-trail"><button type="button" className="button-secondary" data-action="reset-node" disabled={(shownNode.id === "everything" ? allChanged.length : changed.length) === 0} data-tooltip={shownNode.id === "everything" ? "Reset everything" : `Reset ${shownNode.label}`} onClick={resetNode}>Reset</button></span>
       </div>
       {isBuiltIn ? <SaveAsNewBar look={look} themeName={painted.name} /> : null}
       <LastChangeRow last={last} look={look} />
@@ -125,9 +131,9 @@ export function CustomizePage({ look, node, onNode, Chooser, phone = false, Phon
       {picking ? <PickFromScreen phone={phone} PhoneBack={PhoneBack} onPick={pick} onCancel={() => setPicking(false)} /> : null}
     </div>
   )
-}
+})
 
-function TokenRow({ Chooser, look, record, painted, token, label, shown, open, onOpen, phone, PhoneBack }: { readonly Chooser: typeof OptionChooser; readonly look: LookHost; readonly record: PersonDocRecord; readonly painted: ThemeDocument; readonly token: Token; readonly label: string; readonly shown: TokenShown; readonly open: Open | null; readonly onOpen: (open: Open | null) => void; readonly phone: boolean; readonly PhoneBack?: ComponentType<{ readonly onBack: () => void }> | undefined }) {
+const TokenRow = memo(function TokenRow({ Chooser, look, record, painted, token, label, shown, open, onOpen, phone, PhoneBack }: { readonly Chooser: typeof OptionChooser; readonly look: LookHost; readonly record: PersonDocRecord; readonly painted: ThemeDocument; readonly token: Token; readonly label: string; readonly shown: TokenShown; readonly open: Open | null; readonly onOpen: (open: Open | null) => void; readonly phone: boolean; readonly PhoneBack?: ComponentType<{ readonly onBack: () => void }> | undefined }) {
   const submitRef = useRef<(() => void) | null>(null)
   const write = (value: string) => { onOpen(null); void writeOverrides(look, { [token.name]: value }) }
   const text = shown.follows.length > 0 ? <small>{shown.follows.join(" + ")}</small> : <span>{token.type === "font" ? firstFamily(shown.value) : shown.value}</span>
@@ -147,7 +153,7 @@ function TokenRow({ Chooser, look, record, painted, token, label, shown, open, o
     {open?.kind === "colour" ? <ColourPicker anchor={open.anchor} theme={painted} value={shown.resolved} phone={phone} PhoneBack={PhoneBack} onPick={value => void writeOverrides(look, { [token.name]: value })} onClose={() => onOpen(null)} /> : null}
     {open?.kind === "font" ? <Chooser anchor={open.anchor} label={label} choices={fonts} selected={shown.value} renderLabel={choice => <span className="customize-font" style={{ "--ui-font": choice.value } as React.CSSProperties}>{choice.label}</span>} onClose={() => onOpen(null)} onChoose={write} /> : null}
   </>
-}
+})
 
 /** A value edited in place, in the value's own slot: Enter confirms a value of the token's type, Esc cancels only this field. */
 function TokenField({ token, label, initial, submitRef, onDone }: { readonly token: Token; readonly label: string; readonly initial: string; readonly submitRef: MutableRefObject<(() => void) | null>; readonly onDone: (value: string | null) => void }) {
@@ -170,7 +176,7 @@ function TokenField({ token, label, initial, submitRef, onDone }: { readonly tok
 }
 
 /** Inline bar for saving the active built-in theme (and its changes) as a new own theme while keeping the built-in clean. */
-function SaveAsNewBar({ look, themeName }: { readonly look: LookHost; readonly themeName: string }) {
+const SaveAsNewBar = memo(function SaveAsNewBar({ look, themeName }: { readonly look: LookHost; readonly themeName: string }) {
   const [open, setOpen] = useState(false)
   const [draft, setDraft] = useState("")
   const close = () => { setOpen(false); setDraft("") }
@@ -201,4 +207,4 @@ function SaveAsNewBar({ look, themeName }: { readonly look: LookHost; readonly t
       </>}
     </div>
   )
-}
+})

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { ServiceSection } from "../service-section.js"
 import { formatLocaleDateTime } from "../locale-format.js"
-import { useEffect, useRef, useState } from "react"
+import { memo, useEffect, useRef, useState } from "react"
 import { reportBackgroundReadError, reportUiError } from "../ui-error.js"
 import type { RuntimeSessionSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
 import { formatWorkflowConsolePayload, rebuildWorkflowCodeSourceRequest, removeWorkflowScheduleRequest, setWorkflowScheduleEnabledRequest, updateWorkflowCodeSourceFromWorkflowRequest } from "@chariox/terminal-domain"
@@ -19,9 +19,13 @@ function workflowCodeRebuildReason(error: unknown): string | null {
 }
 
 /** The run a stripe opened is brought into view once, when its card first appears. */
-const showMarked = (card: HTMLElement | null) => card?.scrollIntoView?.({ block: "nearest" })
+const showMarked = (card: HTMLElement | null) => {
+  if (!card) return
+  if (card.ownerDocument.visibilityState === "hidden" || card.closest("[hidden], [aria-hidden='true'], [data-phone-off-desk='true'], [data-phone-retained-hidden='true']")) return
+  card.scrollIntoView?.({ block: "nearest" })
+}
 
-export function WorkflowSurface({ markedRun = null, surface, session, workflow, controller, roomId, run }: { readonly markedRun?: string | null; readonly surface: string; readonly session: RuntimeSessionSummary; readonly workflow: RuntimeWorkflowSummary; readonly controller: WorkflowSession; readonly roomId: string; readonly run: (action: () => Promise<unknown>) => void }) {
+export const WorkflowSurface = memo(function WorkflowSurface({ markedRun = null, surface, session, workflow, controller, roomId, run }: { readonly markedRun?: string | null; readonly surface: string; readonly session: RuntimeSessionSummary; readonly workflow: RuntimeWorkflowSummary; readonly controller: WorkflowSession; readonly roomId: string; readonly run: (action: () => Promise<unknown>) => void }) {
   return <div className={`workflow-surface-page${surface === "code" ? " workflow-code-page" : ""}`}><header><small>{surface === "runs" ? "Execution history" : surface === "live" ? "Triggers and public views" : "Workflow as code"}</small><h3>{surface === "runs" ? "Runs" : surface === "live" ? "Live" : "Code"}</h3></header>
     {surface === "runs" ? <div className="workflow-run-list">{[...(session.workflow_runs ?? [])].filter(run => run.workflow_id === workflow.id).sort((a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0)).map(run => <ServiceSection key={run.id} initiallyOpen={run.id === markedRun} label={`${run.status ?? "Run"} · ${run.invocation_prompt || run.id}`}><article key={run.id} className={`workflow-run-card${run.id === markedRun ? " marked" : ""}`} data-workflow-run={run.id} ref={run.id === markedRun ? showMarked : undefined}><header><span><strong>{run.status}</strong><small>{run.invocation_source}</small></span><time>{run.created_at_ms ? formatLocaleDateTime(run.created_at_ms) : ""}</time></header><p>{run.invocation_prompt}</p><dl><div><dt>Entry point</dt><dd>{workflow.endpoints?.find(endpoint => endpoint.id === run.endpoint_id)?.alias || run.endpoint_id}</dd></div>{run.registry_source ? <div><dt>Catalog</dt><dd>{`${run.registry_source.entry_name}@${run.registry_source.version.slice(0, 12)}`}</dd></div> : null}<div><dt>Instance</dt><dd>{run.runtime_instance_id}</dd></div><div><dt>Queue</dt><dd>{run.queue_ref}</dd></div><div><dt>Revision</dt><dd>{run.workflow_revision}</dd></div></dl>{run.node_runs?.map(nodeRun => <pre key={nodeRun.id}>{typeof nodeRun.completion?.output?.message === "string" ? nodeRun.completion.output.message : nodeRun.completion?.output != null ? formatWorkflowConsolePayload(nodeRun.completion.output) : nodeRun.summary}</pre>)}{run.final_output != null ? <pre>{formatWorkflowConsolePayload(run.final_output)}</pre> : null}{run.failure_events?.map((failure, index) => <pre key={index}>{formatWorkflowConsolePayload(failure)}</pre>)}</article></ServiceSection>)}</div> : null}
     {surface === "live" ? <>
@@ -30,7 +34,7 @@ export function WorkflowSurface({ markedRun = null, surface, session, workflow, 
     </> : null}
     {surface === "code" ? <WorkflowCode key={workflow.id} workflow={workflow} controller={controller} roomId={roomId} run={run} /> : null}
   </div>
-}
+})
 
 function WorkflowCode({ workflow, controller, roomId, run }: { readonly workflow: RuntimeWorkflowSummary; readonly controller: WorkflowSession; readonly roomId: string; readonly run: (action: () => Promise<unknown>) => void }) {
   const [source, setSource] = useState("")

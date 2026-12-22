@@ -14709,3 +14709,31 @@ test("1394 Wave 160: AgentsPanel parts/first-paint and Appearance rows/icons mem
   const partsSrc = readFileSync(new URL("../../src/terminal-os/agents-panel/agents-panel-parts.tsx", import.meta.url), "utf8")
   assert.match(partsSrc, /useMinuteNow/, "AssistantsMenuSection must use shared useMinuteNow tick instead of inline Date.now()")
 })
+
+test("1394 Wave 161: WorkflowFlow/WorkflowSurface/WorkflowRows, CustomizeTree/CustomizePage, and MachineState memoize and guard hidden scrollIntoView/rAF", async () => {
+  const { readFileSync } = await import("node:fs")
+  const { WorkflowFlow } = await import("./workflows/workflow-flow.js")
+  const { WorkflowSurface } = await import("./workflows/workflow-surfaces.js")
+  const { RoomWorkflowRows, WorkflowNavRow } = await import("./workflows/workflow-rows.js")
+  const { CustomizeTree, CustomizePage } = await import("./appearance/customize.js")
+  const { MachineState } = await import("./machines/machine-list.js")
+
+  for (const [name, comp] of [
+    ["WorkflowFlow", WorkflowFlow],
+    ["WorkflowSurface", WorkflowSurface],
+    ["RoomWorkflowRows", RoomWorkflowRows],
+    ["WorkflowNavRow", WorkflowNavRow],
+    ["CustomizeTree", CustomizeTree],
+    ["CustomizePage", CustomizePage],
+    ["MachineState", MachineState],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+
+  const flowSrc = readFileSync(new URL("../../src/terminal-os/workflows/workflow-flow.tsx", import.meta.url), "utf8")
+  assert.match(flowSrc, /rememberFrame\.current !== null/, "WorkflowFlow must cancel pending rememberFitted rAF on unmount/reschedule")
+  const surfacesSrc = readFileSync(new URL("../../src/terminal-os/workflows/workflow-surfaces.tsx", import.meta.url), "utf8")
+  assert.match(surfacesSrc, /visibilityState === "hidden"/, "WorkflowSurface showMarked must skip hidden scrollIntoView")
+  const customizeSrc = readFileSync(new URL("../../src/terminal-os/appearance/customize.tsx", import.meta.url), "utf8")
+  assert.match(customizeSrc, /visibilityState === "hidden"/, "CustomizePage picked-token scrollIntoView must skip hidden pages")
+})

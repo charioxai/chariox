@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { memo } from "react"
 import { KernelStatusLine } from "../kernel-status.js"
 import { MachineRowMenu } from "./row-menu.js"
 import type { MachineRow } from "./machine-rows.js"
@@ -6,11 +7,11 @@ import type { MachineRow } from "./machine-rows.js"
 export const machineDetail = (row: MachineRow) =>
   row.node.children.length > 1 ? `Own · ${row.node.children.length} instances` : "Own"
 
-export function MachineState({ row, waiting }: { readonly row: MachineRow; readonly waiting: number }) {
+export const MachineState = memo(function MachineState({ row, waiting }: { readonly row: MachineRow; readonly waiting: number }) {
   if (!waiting) return <KernelStatusLine source={row.node} />
   return <span className="machines-status"><span className="kernel-status-dot waiting" role="img" aria-label="Waiting"/>
     <span>{row.node.state} · {waiting} waiting</span></span>
-}
+})
 
 export function RowMenu<Action extends string>({ label, actions, busy, onPick, labels }: {
   readonly label: string
