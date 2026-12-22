@@ -21,8 +21,9 @@ function composedParent(el: Element): Element | null {
 }
 
 function closestComposed(target: Element, selector: string): Element | null {
+  if (typeof target.matches !== 'function') return target.closest?.(selector) ?? null
   for (let el: Element | null = target, depth = 0; el && depth < 512; el = composedParent(el), depth++) {
-    if (el.matches?.(selector)) return el
+    if (el.matches(selector)) return el
   }
   return null
 }
