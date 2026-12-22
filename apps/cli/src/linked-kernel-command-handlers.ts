@@ -36,8 +36,8 @@ export async function handleLinkedKernelSlashCommand(
   const kernel = { joinKernelLink, listGatewayKernels, forgetGatewayKernel }
   try {
     if (args[0] === "add") await addLinkedKernel(deps, kernel, args.slice(1))
-    else if (args[0] === "linked") await listLinkedKernels(deps, kernel)
-    else await unlinkKernel(deps, kernel, args[1])
+    else if (args[0] === "linked") await listLinkedKernels(deps, kernel, args.slice(1))
+    else await unlinkKernel(deps, kernel, args.slice(1))
   } catch (error) {
     // The kernel's refusal already says what to do next; the transport wrapper around it is noise.
     const message = error instanceof LocalIpcError ? error.message.replace(/^kernel transport `[^`]*` failed: /, "") : error instanceof Error ? error.message : String(error)
@@ -69,8 +69,13 @@ async function addLinkedKernel(deps: LinkedKernelCommandHandlerDeps, kernel: Lin
   deps.flashFooter(`Paired with ${joined.name} (${joined.status})`, "info", "toast")
 }
 
-async function listLinkedKernels(deps: LinkedKernelCommandHandlerDeps, kernel: LinkedKernelGateway): Promise<void> {
-  const kernels = await kernel.listGatewayKernels()
+async function listLinkedKernels(deps: LinkedKernelCommandHandlerDeps, kernel: LinkedKernelGateway, extra: readonly string[]): Promise<void> {
+  if (extra.length > 0) {
+    deps.flashFooter("usage: /kernel linked", "error", "toast")
+    return
+  }
+  const rawKernels = await kernel.listGatewayKernels()
+  const kernels = Array.isArray(rawKernels) ? rawKernels : []
   if (kernels.length === 0) {
     deps.flashFooter("no linked kernels; pair one with /kernel add <link>", "info", "toast")
     return
@@ -78,8 +83,9 @@ async function listLinkedKernels(deps: LinkedKernelCommandHandlerDeps, kernel: L
   deps.flashFooter(kernels.map(entry => `${entry.name} ${entry.status} via=${entry.via}`).join("\n"), "info", "toast")
 }
 
-async function unlinkKernel(deps: LinkedKernelCommandHandlerDeps, kernel: LinkedKernelGateway, name: string | undefined): Promise<void> {
-  if (!name) {
+async function unlinkKernel(deps: LinkedKernelCommandHandlerDeps, kernel: LinkedKernelGateway, args: readonly string[]): Promise<void> {
+  const [name, ...extra] = args
+  if (!name || extra.length > 0) {
     deps.flashFooter("usage: /kernel unlink <name>", "error", "toast")
     return
   }

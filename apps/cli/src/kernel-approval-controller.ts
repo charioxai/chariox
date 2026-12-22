@@ -52,14 +52,16 @@ export function kernelApprovals(session: RuntimeSession, delegateSudoToPasskeyPo
 }
 
 function kernelApprovalInteractions(interactions: readonly RuntimeInteraction[], delegateSudoToPasskeyPopup = false): RuntimeInteraction[] {
-  return interactions.filter((item) =>
+  const safeInteractions = Array.isArray(interactions) ? interactions : []
+  const finiteMs = (value: number) => (typeof value === "number" && Number.isFinite(value) ? value : Number.MAX_SAFE_INTEGER)
+  return safeInteractions.filter((item) =>
     item.surface === "card" && runtimeCardClass(item.card_type) !== undefined
     && typeof item.kernel_operation_id === "string" && item.kernel_operation_id.trim().length > 0
     && !Object.hasOwn(item, "agent_id") && item.kind === "permission"
     && item.custom_choice == null && item.default_on_timeout == null
     && !(delegateSudoToPasskeyPopup && item.kernel_operation_id.startsWith("sudo:")
-      && item.choices.some(choice => choice.requires_passkey)),
-  ).sort((a, b) => a.requested_at_ms - b.requested_at_ms || a.id.localeCompare(b.id))
+      && Array.isArray(item.choices) && item.choices.some((choice: { requires_passkey?: boolean }) => Boolean(choice?.requires_passkey))),
+  ).sort((a, b) => finiteMs(a.requested_at_ms) - finiteMs(b.requested_at_ms) || String(a.id ?? "").localeCompare(String(b.id ?? "")))
 }
 
 export function appHostOperationId(interaction: RuntimeInteraction): string | undefined {
