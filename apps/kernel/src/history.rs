@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,7 +19,7 @@ mod compaction_boundary;
 pub(crate) use compaction_boundary::AgentCompactionOrigin;
 mod handoff_brief;
 pub(crate) mod leased_projection;
-mod model_usage;
+pub(crate) mod model_usage;
 mod operational_archive;
 mod operational_legacy_import;
 mod operational_query;
@@ -762,6 +762,10 @@ pub struct OperationalHistoryStore {
     max_size_bytes: u64,
     capture_enabled: Arc<AtomicBool>,
     writer: Arc<OperationalHistoryWriter>,
+    pending_model_usage: Arc<Mutex<VecDeque<model_usage::PendingModelUsageWrite>>>,
+    flushed_model_usage_alerts: Arc<Mutex<VecDeque<model_usage::PendingModelUsageWrite>>>,
+    #[cfg(test)]
+    fail_next_model_usage_writes: Arc<AtomicU64>,
 }
 
 #[cfg(test)]
@@ -917,6 +921,10 @@ impl OperationalHistoryStore {
             agent_history_loads: Arc::default(),
             max_size_bytes: max_size_bytes.clamp(1, OPERATIONAL_HISTORY_HARD_MAX_BYTES),
             capture_enabled: Arc::new(AtomicBool::new(true)),
+            pending_model_usage: Arc::default(),
+            flushed_model_usage_alerts: Arc::default(),
+            #[cfg(test)]
+            fail_next_model_usage_writes: Arc::default(),
             writer: Arc::new(OperationalHistoryWriter {
                 sender: Mutex::new(Some(writer_sender)),
                 worker: Mutex::new(Some(writer_worker)),

@@ -1572,6 +1572,21 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 .ok()
                 .map(|profile| profile.profile_id)
                 .or(raw_profile);
+            for flushed in self
+                .app
+                .operational_history_store()
+                .flush_pending_model_usage()
+            {
+                crate::runtime::usage_alerts::evaluate_turn_usage_alerts_from_app(
+                    self.app,
+                    &flushed.session_id,
+                    &flushed.agent_id,
+                    &flushed.provider,
+                    flushed.account_profile.as_deref(),
+                    &flushed.owner_user_id,
+                    flushed.recorded_at_ms,
+                );
+            }
             for completion in &matching_completions {
                 if completion.home_prompt_id.as_deref() == Some(prompt.id()) {
                     if let Err(error) = self
@@ -1588,7 +1603,29 @@ impl<'a> RemoteLeaseRuntime<'a> {
                             &completion.model_usage,
                         )
                     {
-                        tracing::warn!(session_id, agent_id, %error, "could not record leased model usage");
+                        self.app
+                            .operational_history_store()
+                            .queue_failed_model_usage(
+                                crate::history::model_usage::PendingModelUsageWrite {
+                                    session_id: session_id.to_string(),
+                                    agent_id: agent_id.to_string(),
+                                    prompt_id: prompt.id().to_string(),
+                                    run_id: projected_provider_run_id.clone(),
+                                    provider: adapter.to_string(),
+                                    account_provider: adapter.to_string(),
+                                    claude_session_id: None,
+                                    account_profile: account_profile.clone(),
+                                    owner_user_id: owner_user_id.clone(),
+                                    recorded_at_ms: completion.completed_at_ms,
+                                    usage: completion.model_usage.clone(),
+                                },
+                            );
+                        tracing::warn!(
+                            session_id,
+                            agent_id,
+                            %error,
+                            "could not record leased model usage; queued for retry"
+                        );
                     } else {
                         crate::runtime::usage_alerts::evaluate_turn_usage_alerts_from_app(
                             self.app,

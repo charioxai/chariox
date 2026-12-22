@@ -3259,3 +3259,142 @@ async fn fail_prompt_dispatch_with_opencode_stall_retires_running_provider_run()
         (crate::provider::TurnOutcomeKind::ProviderCrashed, true)
     );
 }
+
+#[tokio::test]
+async fn row_1513_failed_usage_write_retries_and_late_usage_after_settlement_is_recorded() {
+    let worktree = crate::test_support::TestWorktree::new("row1513-reliable-model-usage");
+    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+        .expect("daemon bootstrap should succeed");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session should be created");
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "client-row1513-usage",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("attachment should attach");
+    let run = insert_opencode_stall_test_run(
+        &mut app,
+        session.id(),
+        agent.id(),
+        "provider-run-row1513-usage",
+    );
+    let prompt_id = submit_opencode_stall_test_prompt(
+        &mut app,
+        session.id(),
+        attachment.id(),
+        agent.id(),
+        "explain usage",
+    );
+    app.mark_active_prompt_delivery(
+        session.id(),
+        agent.id(),
+        &prompt_id,
+        crate::session::DurablePromptDeliveryPhase::Delivered,
+        Some(run.id().to_string()),
+        None,
+    )
+    .expect("prompt delivery should be marked delivered");
+
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+
+    // 1. A failed usage write during an active turn is queued and retried on the next batch.
+    runtime
+        .owned
+        .operational_history_store
+        .fail_next_model_usage_writes(1);
+    let mut first_batch = crate::provider::ProviderPromptSignalBatch::default();
+    first_batch.model_usage = vec![crate::provider::ModelTurnUsage {
+        model: "gpt-5.4".into(),
+        tokens: crate::provider::ModelTokenCounts {
+            input_tokens: 300,
+            output_tokens: 30,
+            cached_input_tokens: 0,
+            cache_write_input_tokens: 0,
+        },
+    }];
+    runtime
+        .prepare_owned_structured_output_batch(session.id(), run.id(), first_batch)
+        .expect("failed usage write must not fail structured output preparation");
+    assert_eq!(
+        runtime
+            .owned
+            .operational_history_store
+            .pending_model_usage_count(),
+        1,
+        "failed model usage write must remain queued for retry"
+    );
+
+    // Next empty batch flushes the queued write cleanly.
+    runtime
+        .prepare_owned_structured_output_batch(
+            session.id(),
+            run.id(),
+            crate::provider::ProviderPromptSignalBatch::default(),
+        )
+        .expect("subsequent empty batch should succeed and retry queued usage");
+    assert_eq!(
+        runtime
+            .owned
+            .operational_history_store
+            .pending_model_usage_count(),
+        0
+    );
+    let stored = runtime
+        .owned
+        .operational_history_store
+        .turn_model_usage(session.id(), agent.id(), &prompt_id, run.id())
+        .expect("stored usage should be readable");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].tokens.input_tokens, 300);
+    assert_eq!(stored[0].tokens.output_tokens, 30);
+
+    // 2. Settle the active prompt so no prompt is active anymore.
+    let session_before = runtime
+        .owned
+        .session_snapshot(session.id())
+        .expect("session snapshot before settlement");
+    runtime
+        .owned
+        .prompt_state_owner
+        .complete_active_prompt_only(&session_before, agent.id())
+        .expect("prompt settlement should succeed");
+    let session_after = runtime
+        .owned
+        .session_snapshot(session.id())
+        .expect("session snapshot");
+    assert!(
+        runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent_snapshot(&session_after, agent.id())
+            .is_none(),
+        "precondition: prompt must already be settled"
+    );
+
+    // Late usage arriving after the turn settled is still attributed to the finished prompt.
+    let mut late_batch = crate::provider::ProviderPromptSignalBatch::default();
+    late_batch.model_usage = vec![crate::provider::ModelTurnUsage {
+        model: "gpt-5.4".into(),
+        tokens: crate::provider::ModelTokenCounts {
+            input_tokens: 750,
+            output_tokens: 85,
+            cached_input_tokens: 0,
+            cache_write_input_tokens: 0,
+        },
+    }];
+    runtime
+        .prepare_owned_structured_output_batch(session.id(), run.id(), late_batch)
+        .expect("late usage batch after settlement should succeed");
+    let updated = runtime
+        .owned
+        .operational_history_store
+        .turn_model_usage(session.id(), agent.id(), &prompt_id, run.id())
+        .expect("updated usage should be readable");
+    assert_eq!(updated.len(), 1);
+    assert_eq!(updated[0].tokens.input_tokens, 750);
+    assert_eq!(updated[0].tokens.output_tokens, 85);
+}

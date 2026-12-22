@@ -810,41 +810,93 @@ impl<'a> ProviderOutputPumpContext<'a> {
         let projected_provider_run = self
             .provider_store
             .preview_structured_output_metadata(provider_run_id, &poll_result)?;
+        let active_usage_prompt = if let Some(agent_id) = projected_provider_run.agent_instance_id()
+        {
+            self.app
+                .prompt_owner_active_prompt_for_agent(session_id, agent_id)?
+                .filter(|prompt| prompt.durable_delivery_provider_run_id() == Some(provider_run_id))
+                .map(|prompt| (agent_id, prompt))
+        } else {
+            None
+        };
+        if let Some((agent_id, prompt)) = active_usage_prompt.as_ref() {
+            self.pending_structured_output_records
+                .note_active_usage_prompt(provider_run_id, agent_id, prompt.id());
+        }
+        for flushed in self
+            .app
+            .operational_history_store()
+            .flush_pending_model_usage()
+        {
+            crate::runtime::usage_alerts::evaluate_turn_usage_alerts_from_app(
+                self.app,
+                &flushed.session_id,
+                &flushed.agent_id,
+                &flushed.provider,
+                flushed.account_profile.as_deref(),
+                &flushed.owner_user_id,
+                flushed.recorded_at_ms,
+            );
+        }
         if !poll_result.model_usage.is_empty() {
-            if let Some(agent_id) = projected_provider_run.agent_instance_id() {
-                let prompt = self
+            let usage_target = active_usage_prompt
+                .map(|(agent_id, prompt)| (agent_id.to_string(), prompt.id().to_string()))
+                .or_else(|| {
+                    let expected_agent = projected_provider_run.agent_instance_id()?;
+                    self.pending_structured_output_records
+                        .last_usage_prompt(provider_run_id)
+                        .filter(|(agent_id, _)| agent_id == expected_agent)
+                });
+            if let Some((agent_id, prompt_id)) = usage_target {
+                let recorded_at_ms = crate::session::unix_epoch_ms();
+                let account_profile = Some(projected_provider_run.account_profile());
+                if let Err(error) = self
                     .app
-                    .prompt_owner_active_prompt_for_agent(session_id, agent_id)?;
-                if let Some(prompt) = prompt.filter(|prompt| {
-                    prompt.durable_delivery_provider_run_id() == Some(provider_run_id)
-                }) {
-                    let recorded_at_ms = crate::session::unix_epoch_ms();
-                    if let Err(error) = self
-                        .app
+                    .operational_history_store()
+                    .save_model_usage_with_account(
+                        session_id,
+                        &agent_id,
+                        &prompt_id,
+                        provider_run_id,
+                        projected_provider_run.adapter_key(),
+                        account_profile,
+                        recorded_at_ms,
+                        &poll_result.model_usage,
+                    )
+                {
+                    self.app
                         .operational_history_store()
-                        .save_model_usage_with_account(
-                            session_id,
-                            agent_id,
-                            prompt.id(),
-                            provider_run_id,
-                            projected_provider_run.adapter_key(),
-                            Some(projected_provider_run.account_profile()),
-                            recorded_at_ms,
-                            &poll_result.model_usage,
-                        )
-                    {
-                        tracing::warn!(session_id, agent_id, %error, "could not record model usage");
-                    } else {
-                        crate::runtime::usage_alerts::evaluate_turn_usage_alerts_from_app(
-                            self.app,
-                            session_id,
-                            agent_id,
-                            projected_provider_run.adapter_key(),
-                            Some(projected_provider_run.account_profile()),
-                            projected_provider_run.owner_user_id(),
-                            recorded_at_ms,
+                        .queue_failed_model_usage(
+                            crate::history::model_usage::PendingModelUsageWrite {
+                                session_id: session_id.to_string(),
+                                agent_id: agent_id.clone(),
+                                prompt_id: prompt_id.clone(),
+                                run_id: provider_run_id.to_string(),
+                                provider: projected_provider_run.adapter_key().to_string(),
+                                account_provider: projected_provider_run.provider().to_string(),
+                                claude_session_id: None,
+                                account_profile: account_profile.map(str::to_string),
+                                owner_user_id: projected_provider_run.owner_user_id().to_string(),
+                                recorded_at_ms,
+                                usage: poll_result.model_usage.clone(),
+                            },
                         );
-                    }
+                    tracing::warn!(
+                        session_id,
+                        agent_id = %agent_id,
+                        %error,
+                        "could not record model usage; queued for retry"
+                    );
+                } else {
+                    crate::runtime::usage_alerts::evaluate_turn_usage_alerts_from_app(
+                        self.app,
+                        session_id,
+                        &agent_id,
+                        projected_provider_run.adapter_key(),
+                        account_profile,
+                        projected_provider_run.owner_user_id(),
+                        recorded_at_ms,
+                    );
                 }
             }
         }

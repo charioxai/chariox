@@ -62,6 +62,9 @@ pub struct CodexRuntimeState {
     pub(super) next_request_id: u64,
     pub(super) buffered_notifications: Vec<CodexNotification>,
     pub(super) active_turn_id: Option<String>,
+    /// Row 1513: the most recently finished turn (`turn_id`, `model`) on this thread, kept until
+    /// another turn starts so token usage arriving after `turn/completed` is still attributed to it.
+    pub(super) last_completed_turn: Option<(String, String)>,
     pub(super) usage_total: Option<crate::usage_accounting::Usage>,
     pub(super) usage_baseline: Option<crate::usage_accounting::Usage>,
     pub(crate) native_approval_origin: Option<crate::session::NativeInteractionOrigin>,
@@ -150,6 +153,7 @@ impl CodexRuntimeState {
             next_request_id,
             buffered_notifications: Vec::new(),
             active_turn_id: None,
+            last_completed_turn: None,
             usage_total: None,
             usage_baseline: None,
             native_approval_origin: None,

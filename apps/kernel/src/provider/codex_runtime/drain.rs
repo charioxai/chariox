@@ -132,6 +132,14 @@ pub fn drain_codex_events(
     } else {
         client
     };
+    let active_before_drain = state.active_turn_id.clone();
+    let model_for_drain = state
+        .selected_model
+        .clone()
+        .unwrap_or_else(|| run.model().to_string());
+    if state.active_turn_id.is_some() {
+        state.last_completed_turn = None;
+    }
     let mut chunks = Vec::new();
     let mut completions = Vec::new();
     let mut notices = Vec::new();
@@ -170,15 +178,35 @@ pub fn drain_codex_events(
             account_rate_limits.push(rate_limits);
             continue;
         }
+        let (usage_turn_id, usage_model) = if let Some(turn_id) = state.active_turn_id.as_deref() {
+            (
+                Some(turn_id),
+                state.selected_model.as_deref().unwrap_or(run.model()),
+            )
+        } else if let Some((turn_id, model)) = state.last_completed_turn.as_ref() {
+            (Some(turn_id.as_str()), model.as_str())
+        } else {
+            (None, run.model())
+        };
         if let Some(usage) = observe_turn_usage(
             &mut state.usage_tracker,
             &notification,
             &thread_id,
-            state.active_turn_id.as_deref(),
-            state.selected_model.as_deref().unwrap_or(run.model()),
+            usage_turn_id,
+            usage_model,
         ) {
             model_usage = Some(usage);
+            if state.active_turn_id.is_none() {
+                if let crate::provider::CodexNotification::TokenUsageUpdated {
+                    usage: token_usage,
+                    ..
+                } = &notification
+                {
+                    resolved_usage = Some(*token_usage);
+                }
+            }
         }
+        let active_before_notification = state.active_turn_id.clone();
         let stream_closed = matches!(
             notification,
             crate::provider::CodexNotification::StreamClosed { .. }
@@ -208,6 +236,11 @@ pub fn drain_codex_events(
             run.remote_extension_manifest(),
             run.working_directory().map(PathBuf::as_path),
         );
+        if state.active_turn_id.is_none() {
+            if let Some(finished_turn_id) = active_before_notification {
+                state.last_completed_turn = Some((finished_turn_id, model_for_drain.clone()));
+            }
+        }
         // A terminal error already ended this turn. A subsequent read can
         // fail on a closed socket and discard the error we just received.
         if stream_closed || (prompt_completed && terminal_failure.is_some()) {
@@ -319,6 +352,11 @@ pub fn drain_codex_events(
             &mut prompt_completed,
             &mut terminal_failure,
         );
+    }
+    if state.active_turn_id.is_none() {
+        if let Some(finished_turn_id) = active_before_drain {
+            state.last_completed_turn = Some((finished_turn_id, model_for_drain));
+        }
     }
 
     if state.active_turn_id.is_none() || prompt_completed || terminal_failure.is_some() {
@@ -671,6 +709,176 @@ mod tests {
         let later = drain_codex_events(&run, &mut state, None).unwrap();
         assert!(later.model_usage.is_empty());
         assert!(later.resolved_usage.is_none());
+        done_tx.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn row_1513_codex_usage_after_turn_completed_is_recorded_on_later_poll_and_ignores_other_turns()
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let (send_late_tx, send_late_rx) = mpsc::channel();
+        let (late_sent_tx, late_sent_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut socket = accept(stream).unwrap();
+            let tokens = |input: u64, output: u64| {
+                json!({
+                    "inputTokens": input,
+                    "outputTokens": output,
+                    "cachedInputTokens": 0,
+                    "reasoningOutputTokens": 0,
+                    "totalTokens": input + output
+                })
+            };
+            // Poll 1: Codex completes the turn before emitting its final token usage.
+            socket
+                .send(Message::Text(
+                    json!({
+                        "method": "turn/completed",
+                        "params": {
+                            "turn": {
+                                "id": "turn-1",
+                                "status": "completed",
+                                "items": [{"type": "agentMessage", "id": "reply-1", "text": "done"}]
+                            }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .unwrap();
+            send_late_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            // Poll 2: Late usage for turn-1 arrives after turn/completed, alongside noise from
+            // another turn and another thread that must be ignored.
+            for (thread_id, turn_id, total, last) in [
+                ("thread", "turn-1", tokens(1_000, 120), tokens(400, 50)),
+                ("thread", "turn-1", tokens(1_300, 150), tokens(300, 30)),
+                (
+                    "thread",
+                    "turn-other",
+                    tokens(9_000, 900),
+                    tokens(9_000, 900),
+                ),
+                (
+                    "other-thread",
+                    "turn-1",
+                    tokens(8_000, 800),
+                    tokens(8_000, 800),
+                ),
+            ] {
+                socket
+                    .send(Message::Text(
+                        json!({
+                            "method": "thread/tokenUsage/updated",
+                            "params": {
+                                "threadId": thread_id,
+                                "turnId": turn_id,
+                                "tokenUsage": {
+                                    "total": total,
+                                    "last": last,
+                                    "modelContextWindow": 128_000
+                                }
+                            }
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .unwrap();
+            }
+            late_sent_tx.send(()).unwrap();
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        let (socket, _) = connect(&endpoint).unwrap();
+        let run = RuntimeProviderRun::new(
+            "run",
+            &LaunchProviderRequest::new("session", "codex", "codex", "default", "gpt-5.4"),
+            ProviderLaunchResult {
+                endpoint_mode: AgentEndpointMode::Managed,
+                process_label: "late usage fixture".into(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: vec![],
+                pty_env: BTreeMap::new(),
+                pty_env_remove: vec![],
+                working_directory: None,
+                structured_endpoint: Some(endpoint.clone()),
+            },
+        );
+        let mut state = CodexRuntimeState::new(endpoint, "thread".into(), socket, 1);
+        state.ephemeral = true;
+        state.active_turn_id = Some("turn-1".into());
+        state.selected_model = Some("gpt-5.4".into());
+
+        // Drain until turn-1 completes with no usage yet.
+        let mut settled = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let poll = drain_codex_events(&run, &mut state, None).unwrap();
+            if poll.prompt_completed {
+                settled = Some(poll);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let settled = settled.expect("turn-1 should settle");
+        assert!(settled.model_usage.is_empty());
+        assert!(state.active_turn_id.is_none());
+
+        // Deliver late usage after the turn finished.
+        send_late_tx.send(()).unwrap();
+        late_sent_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut late_poll = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let poll = drain_codex_events(&run, &mut state, None).unwrap();
+            if !poll.model_usage.is_empty() {
+                late_poll = Some(poll);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let late_poll = late_poll.expect("late usage for finished turn-1 must not be dropped");
+        assert_eq!(late_poll.model_usage.len(), 1);
+        assert_eq!(late_poll.model_usage[0].model, "gpt-5.4");
+        assert_eq!(late_poll.model_usage[0].tokens.input_tokens, 700);
+        assert_eq!(late_poll.model_usage[0].tokens.output_tokens, 80);
+        assert_eq!(
+            late_poll.resolved_usage.and_then(|u| u.total_tokens),
+            Some(1_450)
+        );
+
+        // Once a new turn starts, late usage from turn-1 is no longer accepted.
+        state.active_turn_id = Some("turn-2".into());
+        state
+            .buffered_notifications
+            .push(crate::provider::CodexNotification::TokenUsageUpdated {
+                thread_id: "thread".into(),
+                turn_id: "turn-1".into(),
+                usage: crate::provider::ProviderRunTokenUsage {
+                    total_tokens: Some(2_000),
+                    ..Default::default()
+                },
+                counters: Some((
+                    crate::provider::ModelTokenCounts {
+                        input_tokens: 1_900,
+                        output_tokens: 200,
+                        cached_input_tokens: 0,
+                        cache_write_input_tokens: 0,
+                    },
+                    crate::provider::ModelTokenCounts {
+                        input_tokens: 600,
+                        output_tokens: 50,
+                        cached_input_tokens: 0,
+                        cache_write_input_tokens: 0,
+                    },
+                )),
+            });
+        let next_turn_poll = drain_codex_events(&run, &mut state, None).unwrap();
+        assert!(next_turn_poll.model_usage.is_empty());
+
         done_tx.send(()).unwrap();
         server.join().unwrap();
     }

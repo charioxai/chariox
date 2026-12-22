@@ -30,7 +30,14 @@ impl CodexUsageTracker {
         if thread_id != expected_thread || Some(turn_id.as_str()) != active_turn {
             return None;
         }
-        if self.latest == Some(*total) {
+        if self.turn_id == *turn_id
+            && self.latest.is_some_and(|prev| {
+                total.input_tokens <= prev.input_tokens
+                    && total.output_tokens <= prev.output_tokens
+                    && total.cached_input_tokens <= prev.cached_input_tokens
+                    && total.cache_write_input_tokens <= prev.cache_write_input_tokens
+            })
+        {
             return None;
         }
         if self.turn_id != *turn_id {

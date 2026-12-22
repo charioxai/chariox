@@ -261,6 +261,7 @@ pub fn submit_codex_prompt(
         envelope.steering,
     );
     if active_steering_turn_id.is_none() {
+        state.last_completed_turn = None;
         state.usage_baseline = state.usage_total;
         if model.is_some() {
             state.selected_model = model;

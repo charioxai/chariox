@@ -172,6 +172,7 @@ pub(super) fn continue_turn(state: &mut CodexRuntimeState, turn: AdoptedTurn) {
     // The turn's context goes out on its first quiet read when a compaction left it owed.
     state.running_turn_context_redelivery_due = turn.context_owed_after_compaction;
     state.turn_tracker.note_activity();
+    state.last_completed_turn = None;
     state.active_turn_id = Some(turn.turn_id);
     state.buffered_notifications = turn.buffered_notifications;
     state.text_items = turn.text_items;
