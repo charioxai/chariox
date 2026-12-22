@@ -539,9 +539,9 @@ export class BrowserMirror2Renderer {
     this.navigation = new Mirror2Navigation(container, () => { if (!this.disposed) { this.navigationPaint(); this.onEmptyPaint?.() } })
     const owner = container.ownerDocument
     owner.addEventListener('keydown', this.holdKeys, true)
-    owner.addEventListener('pointerdown', this.arrestWheelOnThumb, true)
-    owner.addEventListener('pointerup', this.releasePointer, true)
-    owner.addEventListener('pointercancel', this.releasePointer, true)
+    owner.addEventListener('pointerdown', this.arrestWheelOnThumb, { capture: true, passive: true })
+    owner.addEventListener('pointerup', this.releasePointer, { capture: true, passive: true })
+    owner.addEventListener('pointercancel', this.releasePointer, { capture: true, passive: true })
     owner.defaultView?.addEventListener('blur', this.releasePointer)
   }
   async ready(): Promise<void> {

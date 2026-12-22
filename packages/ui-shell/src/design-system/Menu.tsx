@@ -6,10 +6,12 @@ import {
   type ReactElement,
   type ReactNode,
   createContext,
+  memo,
   useCallback,
   useContext,
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
 } from "react"
@@ -37,7 +39,7 @@ export type MenuProps = HTMLAttributes<HTMLDivElement> & {
   readonly children: ReactNode
 }
 
-export function Menu({ children, className, ...rest }: MenuProps): ReactElement {
+const MenuBase = memo(function Menu({ children, className, ...rest }: MenuProps): ReactElement {
   const id = useId()
   const triggerId = `${id}-trigger`
   const menuId = `${id}-menu`
@@ -66,8 +68,10 @@ export function Menu({ children, className, ...rest }: MenuProps): ReactElement 
     return () => document.removeEventListener("keydown", handleKey)
   }, [open])
 
+  const ctx = useMemo(() => ({ open, setOpen, triggerId, menuId }), [open, triggerId, menuId])
+
   return (
-    <MenuContext.Provider value={{ open, setOpen, triggerId, menuId }}>
+    <MenuContext.Provider value={ctx}>
       <div
         ref={ref}
         className={className ? `ds-menu-host ${className}` : "ds-menu-host"}
@@ -77,7 +81,7 @@ export function Menu({ children, className, ...rest }: MenuProps): ReactElement 
       </div>
     </MenuContext.Provider>
   )
-}
+})
 
 // ─── Menu.Trigger ────────────────────────────────────────────────────────────
 
@@ -85,7 +89,7 @@ export type MenuTriggerProps = HTMLAttributes<HTMLButtonElement> & {
   readonly children: ReactNode
 }
 
-Menu.Trigger = function MenuTrigger({ children, className, ...rest }: MenuTriggerProps): ReactElement {
+const MenuTrigger = memo(function MenuTrigger({ children, className, ...rest }: MenuTriggerProps): ReactElement {
   const { open, setOpen, triggerId, menuId } = useMenuContext()
   return (
     <button
@@ -101,7 +105,7 @@ Menu.Trigger = function MenuTrigger({ children, className, ...rest }: MenuTrigge
       {children}
     </button>
   )
-}
+})
 
 // ─── Menu.Content ────────────────────────────────────────────────────────────
 
@@ -109,7 +113,7 @@ export type MenuContentProps = HTMLAttributes<HTMLDivElement> & {
   readonly children: ReactNode
 }
 
-Menu.Content = function MenuContent({ children, className, ...rest }: MenuContentProps): ReactElement | null {
+const MenuContent = memo(function MenuContent({ children, className, ...rest }: MenuContentProps): ReactElement | null {
   const { open, menuId, triggerId } = useMenuContext()
   const ref = useRef<HTMLDivElement>(null)
 
@@ -156,7 +160,7 @@ Menu.Content = function MenuContent({ children, className, ...rest }: MenuConten
       {children}
     </div>
   )
-}
+})
 
 // ─── Menu.Item ───────────────────────────────────────────────────────────────
 
@@ -166,7 +170,7 @@ export type MenuItemProps = HTMLAttributes<HTMLButtonElement> & {
   readonly disabled?: boolean
 }
 
-Menu.Item = function MenuItem({ onSelect, children, className, onClick, ...rest }: MenuItemProps): ReactElement {
+const MenuItem = memo(function MenuItem({ onSelect, children, className, onClick, ...rest }: MenuItemProps): ReactElement {
   const { setOpen } = useMenuContext()
   return (
     <button
@@ -184,11 +188,11 @@ Menu.Item = function MenuItem({ onSelect, children, className, onClick, ...rest 
       {children}
     </button>
   )
-}
+})
 
 // ─── Menu.Separator ──────────────────────────────────────────────────────────
 
-Menu.Separator = function MenuSeparator({ className, ...rest }: HTMLAttributes<HTMLHRElement>): ReactElement {
+const MenuSeparator = memo(function MenuSeparator({ className, ...rest }: HTMLAttributes<HTMLHRElement>): ReactElement {
   return (
     <hr
       className={className ? `ds-menu-separator ${className}` : "ds-menu-separator"}
@@ -196,6 +200,13 @@ Menu.Separator = function MenuSeparator({ className, ...rest }: HTMLAttributes<H
       {...rest}
     />
   )
-}
+})
+
+export const Menu = Object.assign(MenuBase, {
+  Trigger: MenuTrigger,
+  Content: MenuContent,
+  Item: MenuItem,
+  Separator: MenuSeparator,
+})
 
 export type { MenuTriggerProps as _MenuTriggerProps }

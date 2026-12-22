@@ -625,7 +625,7 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
       openForTarget({ kind: "field", field: doc.activeElement })
     }
 
-    doc.addEventListener("pointerdown", onPointerDownCapture, true)
+    doc.addEventListener("pointerdown", onPointerDownCapture, { capture: true, passive: true })
     doc.addEventListener("focusin", onFocusIn, true)
     doc.addEventListener("focusout", onFocusOut, true)
     doc.addEventListener("keydown", onKeyDown, true)

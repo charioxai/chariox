@@ -15546,3 +15546,31 @@ test("1394 Wave 195: screenshot overlay/region-overlay, notes overlay, call-laye
     assert.match(src, pattern, `${rel} Wave 195 guard must be present`)
   }
 })
+
+test("1394 Wave 196: phone keyboard, browser navigation/mirror/canvas pointer listeners are passive and Menu compound components memoize", async () => {
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+  const root = path.join(process.cwd(), "packages/ui-shell/src")
+  const checks: readonly [string, RegExp][] = [
+    ["terminal-os/phone-keyboard/keyboard-view.tsx", /doc\.addEventListener\("pointerdown", onPointerDownCapture, \{ capture: true, passive: true \}\)/],
+    ["kernel-browser/page-navigation.ts", /addEventListener\('pointerdown',this\.press,\{capture:true,passive:true\}\)/],
+    ["kernel-browser/page-navigation.ts", /addEventListener\('pointermove',this\.move,\{capture:true,passive:true\}\)/],
+    ["kernel/browser-mirror2.ts", /owner\.addEventListener\('pointerdown', this\.arrestWheelOnThumb, \{ capture: true, passive: true \}\)/],
+    ["kernel-browser/canvas-text-input.ts", /canvas\.addEventListener\("pointerdown", onCanvasPointerDown, \{ passive: true \}\)/],
+    ["design-system/Menu.tsx", /useMemo\(\(\) => \(\{ open, setOpen, triggerId, menuId \}\), \[open, triggerId, menuId\]\)/],
+  ]
+  for (const [rel, pattern] of checks) {
+    const src = fs.readFileSync(path.join(root, rel), "utf8")
+    assert.match(src, pattern, `${rel} Wave 196 optimization must be present`)
+  }
+  const { Menu } = await import("../design-system/Menu.js")
+  for (const [name, comp] of [
+    ["Menu", Menu],
+    ["Menu.Trigger", Menu.Trigger],
+    ["Menu.Content", Menu.Content],
+    ["Menu.Item", Menu.Item],
+    ["Menu.Separator", Menu.Separator],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+})
