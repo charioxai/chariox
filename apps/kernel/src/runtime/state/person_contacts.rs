@@ -183,7 +183,10 @@ impl KernelRuntimeState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if held.is_none() {
-            let stored = self.durable_state_store().person_contacts()?;
+            let store = self.durable_state_store();
+            // Also without a change the details of contacts deleted long ago go, at the latest with the next start.
+            store.change_person_contacts(Vec::new(), crate::session::unix_epoch_ms())?;
+            let stored = store.person_contacts()?;
             let records = stored
                 .records
                 .into_iter()

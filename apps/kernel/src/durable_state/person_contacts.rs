@@ -13,13 +13,19 @@ use crate::error::DaemonError;
 use crate::person_contacts::{ContactRecord, Details};
 use crate::person_doc::{next, observe, Stamp};
 
+/// So long after a contact was deleted its details stay stored.
+const KEEP_DELETED_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
 pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS person_contacts (
             id TEXT PRIMARY KEY,
             sequence INTEGER NOT NULL UNIQUE,
-            record_json TEXT NOT NULL
+            record_json TEXT NOT NULL,
+            deleted_ms INTEGER
         );
+        CREATE INDEX IF NOT EXISTS person_contacts_deleted ON person_contacts (deleted_ms)
+            WHERE deleted_ms IS NOT NULL;
         CREATE TABLE IF NOT EXISTS person_contacts_clock (
             only_row INTEGER PRIMARY KEY CHECK (only_row = 1),
             replica TEXT NOT NULL,
@@ -118,7 +124,8 @@ impl std::fmt::Debug for PersonContactsRequest {
 }
 
 impl DurableKernelStateStore {
-    /// Stores all of `changes` or none, in their order, and answers with the contacts that changed.
+    /// Stores all of `changes` or none, in their order, and answers with the contacts that changed. With them go
+    /// the details of contacts deleted long ago.
     pub(crate) fn change_person_contacts(
         &self,
         changes: Vec<ContactChange>,
@@ -219,6 +226,7 @@ pub(super) fn execute(connection: &mut Connection, request: PersonContactsReques
                 for change in changes {
                     changed.extend(writing.apply(change)?);
                 }
+                changed.extend(writing.forget_long_deleted()?);
                 writing.keep_clock()?;
                 transaction.commit()?;
                 Ok(changed)
@@ -321,7 +329,7 @@ impl<'a> Writing<'a> {
             }) => {
                 self.transaction.execute(
                     "INSERT OR REPLACE INTO person_contacts_exchange (only_row, copy, since_ms, ended) VALUES (1, ?1, ?2, ?3)",
-                    params![copy, i64::try_from(since_ms).unwrap_or(i64::MAX), ended],
+                    params![copy, whole(since_ms), ended],
                 )?;
                 Ok(None)
             }
@@ -333,6 +341,32 @@ impl<'a> Writing<'a> {
                 Ok(None)
             }
         }
+    }
+
+    /// A contact whose card is still in the address book waits: a change of the card may bring it back.
+    fn forget_long_deleted(&mut self) -> Result<Vec<ContactRecord>, StoreError> {
+        let before = whole(self.now_ms.saturating_sub(KEEP_DELETED_MS));
+        let ids = self
+            .transaction
+            .prepare(
+                "SELECT id FROM person_contacts WHERE deleted_ms <= ?1
+                 AND id NOT IN (SELECT contact_id FROM person_contacts_book_cards)",
+            )?
+            .query_map(params![before], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        let mut forgotten = Vec::new();
+        for id in ids {
+            let mut record = self.known(&id)?;
+            if record.forget_details() {
+                forgotten.push(self.store(record)?);
+            }
+            // Nothing is left to forget, so the next change does not look at it again.
+            self.transaction.execute(
+                "UPDATE person_contacts SET deleted_ms = NULL WHERE id = ?1",
+                params![id],
+            )?;
+        }
+        Ok(forgotten)
     }
 
     fn stamp(&mut self) -> Stamp {
@@ -360,21 +394,32 @@ impl<'a> Writing<'a> {
     fn store(&mut self, record: ContactRecord) -> Result<ContactRecord, StoreError> {
         self.sequence += 1;
         self.transaction.execute(
-            "INSERT INTO person_contacts (id, sequence, record_json) VALUES (?1, ?2, ?3)
-             ON CONFLICT(id) DO UPDATE SET sequence = excluded.sequence, record_json = excluded.record_json",
-            params![record.id(), self.sequence, write_record(&record)?],
+            "INSERT INTO person_contacts (id, sequence, record_json, deleted_ms) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET sequence = excluded.sequence, record_json = excluded.record_json,
+                 deleted_ms = CASE WHEN excluded.deleted_ms IS NULL THEN NULL
+                     ELSE COALESCE(deleted_ms, excluded.deleted_ms) END",
+            params![
+                record.id(),
+                self.sequence,
+                write_record(&record)?,
+                record.is_deleted().then(|| whole(self.now_ms)),
+            ],
         )?;
         Ok(record)
     }
 
     fn keep_clock(&self) -> Result<(), StoreError> {
-        let count = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
         self.transaction.execute(
             "UPDATE person_contacts_clock SET ms = ?1, n = ?2, sequence = ?3",
-            params![count(self.clock.ms), count(self.clock.n), self.sequence],
+            params![whole(self.clock.ms), whole(self.clock.n), self.sequence],
         )?;
         Ok(())
     }
+}
+
+/// A count as the database holds it.
+fn whole(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
 }
 
 fn write_record(record: &ContactRecord) -> Result<String, StoreError> {

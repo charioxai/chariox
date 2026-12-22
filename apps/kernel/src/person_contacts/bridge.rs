@@ -98,10 +98,11 @@ pub(crate) fn changes_from_book(
             continue;
         }
         let mut details = cards.details(&now.card);
-        // Written from here, and stopped before that was noted: the contact is there already.
+        // Written from here, and stopped before that was noted: the contact is there already. A card of a contact
+        // that was deleted here came back by the person's doing, so it is a contact of its own.
         let written_here = || {
             let (id, record) = records.get_key_value(&cards.contact_id(&now.card)?)?;
-            (!linked.contains(id.as_str())).then_some((id, record))
+            (!linked.contains(id.as_str()) && !record.is_deleted()).then_some((id, record))
         };
         let photo;
         let contact_id = if let Some(before) = before {

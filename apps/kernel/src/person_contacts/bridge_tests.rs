@@ -327,6 +327,54 @@ fn a_contact_deleted_by_the_phones_app_goes_unless_it_was_changed_here() {
 }
 
 #[test]
+fn a_card_that_comes_back_after_its_contact_was_deleted_is_a_contact_again() {
+    let mut phone = Phone::new();
+    phone.exchange(usize::MAX).unwrap();
+    let was = details_on_card(&card("Person A", &["TEL:+99 100 20001"]));
+    phone.change(vec![ContactChange::Create {
+        id: "made-here".into(),
+        details: was.clone(),
+    }]);
+    phone.exchange(usize::MAX).unwrap();
+    let written = phone.book.values().next().unwrap().clone();
+    phone.change(vec![ContactChange::Delete {
+        id: "made-here".into(),
+    }]);
+    phone.exchange(usize::MAX).unwrap();
+    assert!(phone.book.is_empty() && phone.names().is_empty());
+    // A backup of the phone brings it back, with the id it was written with.
+    phone.save(None, &written);
+    for _ in 0..2 {
+        phone.exchange(usize::MAX).unwrap();
+        assert_eq!(phone.names(), ["Person A"]);
+        assert_eq!(phone.names_in_book(), ["Person A"]);
+    }
+}
+
+#[test]
+fn a_deleted_contact_keeps_its_details_while_a_card_still_belongs_to_it() {
+    let mut phone = Phone::new();
+    let uid = phone.save(None, &card("Person A", &["TEL:+99 100 20001"]));
+    phone.exchange(usize::MAX).unwrap();
+    phone.change(vec![ContactChange::Delete {
+        id: "contact-00001".into(),
+    }]);
+    // The address book did not answer for a year; meanwhile the phone's own app changed the card.
+    let later = NOW + 365 * 24 * 60 * 60 * 1000;
+    let forgotten = phone.store.change_person_contacts(Vec::new(), later);
+    assert!(forgotten.unwrap().is_empty());
+    phone.save(
+        Some(&uid),
+        &card("Person A", &["TEL:+99 100 20001", "NOTE:a note"]),
+    );
+    phone.exchange(usize::MAX).unwrap();
+    let back = phone.records()["contact-00001"].details();
+    assert_eq!(phone.names(), ["Person A"]);
+    assert!(back.items == [number("+99 100 20001")] && back.note.is_some());
+    assert_eq!(phone.names_in_book(), ["Person A"]);
+}
+
+#[test]
 fn an_emptied_address_book_deletes_nothing() {
     let mut phone = Phone::new();
     for index in 0..40 {

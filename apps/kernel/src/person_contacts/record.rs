@@ -11,7 +11,8 @@ type Seen = BTreeMap<String, Stamp>;
 /// - of two writes to one field the later one stays;
 /// - numbers, addresses and the like are joined, and one is taken out only by a writer that had seen it;
 /// - a delete takes the contact away only if it had seen every write to it. The contact's details stay in the
-///   record, so a write it had not seen brings the whole contact back.
+///   record for a while, so a write it had not seen brings the whole contact back. Later the record is the least
+///   there is (`forget_details`): the copy that holds such a write holds the whole contact too.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ContactRecord {
@@ -73,8 +74,8 @@ impl<T: Clone + PartialEq> Field<T> {
 }
 
 impl ContactRecord {
-    pub(crate) fn new(id: String, details: &Details, stamp: &Stamp) -> Self {
-        let mut record = Self {
+    fn empty(id: String) -> Self {
+        Self {
             id,
             name: Field::default(),
             organization: Field::default(),
@@ -85,7 +86,11 @@ impl ContactRecord {
             items: BTreeMap::new(),
             written: Seen::new(),
             deleted: Seen::new(),
-        };
+        }
+    }
+
+    pub(crate) fn new(id: String, details: &Details, stamp: &Stamp) -> Self {
+        let mut record = Self::empty(id);
         record.write(&Details::default(), details, stamp);
         record.written.insert(stamp.r.clone(), stamp.clone());
         record
@@ -217,6 +222,20 @@ impl ContactRecord {
         let written = self.written.clone();
         join_seen(&mut self.deleted, &written);
         was_there
+    }
+
+    /// Leaves of a deleted contact only what the delete had seen. Without writes of its own the record takes in all
+    /// of any other copy, and stays deleted unless that copy holds a write the delete had not seen. Answers whether
+    /// there was anything to forget.
+    pub(crate) fn forget_details(&mut self) -> bool {
+        if !self.is_deleted() || self.written.is_empty() {
+            return false;
+        }
+        *self = Self {
+            deleted: std::mem::take(&mut self.deleted),
+            ..Self::empty(std::mem::take(&mut self.id))
+        };
+        true
     }
 
     /// Takes in another copy of the same contact. Answers whether this copy changed.

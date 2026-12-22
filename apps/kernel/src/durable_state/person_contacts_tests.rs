@@ -54,10 +54,30 @@ impl Store {
     }
 
     fn change(&self, changes: Vec<ContactChange>) -> Result<Vec<ContactRecord>, DaemonError> {
+        self.change_at(NOW, changes)
+    }
+
+    fn change_at(
+        &self,
+        now_ms: u64,
+        changes: Vec<ContactChange>,
+    ) -> Result<Vec<ContactRecord>, DaemonError> {
         self.store
             .as_ref()
             .unwrap()
-            .change_person_contacts(changes, NOW)
+            .change_person_contacts(changes, now_ms)
+    }
+
+    /// Everything the contacts table holds, as text.
+    fn stored_text(&self) -> String {
+        rusqlite::Connection::open(self.dir.path().join("kernel.db"))
+            .unwrap()
+            .query_row(
+                "SELECT group_concat(record_json) FROM person_contacts",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
     }
 
     fn all(&self) -> StoredContacts {
@@ -170,6 +190,69 @@ fn two_stores_that_exchange_their_contacts_hold_the_same() {
     let (one, other) = (one.all().records, other.all().records);
     assert!(one == other);
     assert!(!one[0].is_deleted() && one[0].details().note.is_some());
+}
+
+#[test]
+fn a_deleted_contact_keeps_its_details_for_thirty_days_and_no_longer() {
+    let store = Store::new();
+    let kept = details("Person B", "+99 100 20002");
+    store
+        .change(vec![
+            create("a", details("Person A", "+99 100 20001")),
+            create("b", kept.clone()),
+            ContactChange::Delete { id: "a".into() },
+        ])
+        .unwrap();
+    let last = NOW + KEEP_DELETED_MS - 1;
+    assert!(store.change_at(last, Vec::new()).unwrap().is_empty());
+    assert!(store.stored_text().contains("Person A"));
+    let forgotten = store.change_at(last + 1, Vec::new()).unwrap();
+    assert_eq!(forgotten.len(), 1);
+    let text = store.stored_text();
+    assert!(!text.contains("Person A") && !text.contains("20001"));
+    let records = store.all().records;
+    assert!(records[0].is_deleted() && !records[1].is_deleted());
+    assert!(records[1].details() == kept);
+    // Once is enough.
+    let sequence = store.all().sequence;
+    assert!(store.change_at(last + 2, Vec::new()).unwrap().is_empty());
+    assert_eq!(store.all().sequence, sequence);
+}
+
+#[test]
+fn an_edit_that_arrives_after_the_details_are_forgotten_brings_the_whole_contact_back() {
+    let (one, other) = (Store::new(), Store::new());
+    let a = details("Person A", "+99 100 20001");
+    let made = one.change(vec![create("a", a.clone())]).unwrap();
+    other
+        .change(made.iter().cloned().map(ContactChange::Merge).collect())
+        .unwrap();
+    let mut noted = a.clone();
+    noted.note = Some("a note".into());
+    let edited = other
+        .change(vec![ContactChange::Write {
+            id: "a".into(),
+            was: a,
+            now: noted.clone(),
+        }])
+        .unwrap();
+    one.change(vec![ContactChange::Delete { id: "a".into() }])
+        .unwrap();
+    let forgotten = one.change_at(NOW + KEEP_DELETED_MS, Vec::new()).unwrap();
+    // The copy from before the edit does not bring it back.
+    one.change(made.into_iter().map(ContactChange::Merge).collect())
+        .unwrap();
+    assert!(one.all().records[0].is_deleted());
+    one.change_at(NOW + 2 * KEEP_DELETED_MS, Vec::new())
+        .unwrap();
+    one.change(edited.into_iter().map(ContactChange::Merge).collect())
+        .unwrap();
+    other
+        .change(forgotten.into_iter().map(ContactChange::Merge).collect())
+        .unwrap();
+    let (one, other) = (one.all().records, other.all().records);
+    assert!(one == other);
+    assert!(!one[0].is_deleted() && one[0].details() == noted);
 }
 
 #[test]
