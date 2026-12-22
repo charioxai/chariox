@@ -2396,6 +2396,23 @@ mod launcher_pause_tests {
             .next()
             .unwrap()
     }
+
+    /// A stop signal is delivered after `kill` returns: the process stops when it next runs.
+    fn wait_until_stopped(pid: u32) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let state = process_state(pid);
+            if state == 'T' {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "process {pid} was not stopped, its state is {state}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     use super::super::pressure_tests::{domain, pool, settle, Workload};
     use super::*;
 
@@ -2428,7 +2445,7 @@ mod launcher_pause_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         super::super::admit(&tree, &watched);
-        assert_eq!(process_state(launcher), 'T');
+        wait_until_stopped(launcher);
         settle(1);
         let samples = tree.sample().unwrap();
         watched.lock().unwrap().commands = tree
@@ -2452,7 +2469,7 @@ mod launcher_pause_tests {
         let mut admission = Ledger::new(None);
         admission.register(&watched, 512 * MIB);
         super::super::admit(&tree, &watched);
-        assert_eq!(process_state(first), 'T');
+        wait_until_stopped(first);
         watched
             .lock()
             .unwrap()

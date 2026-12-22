@@ -226,6 +226,30 @@ mod tests {
         );
     }
 
+    /// Before Linux 6.13 change times move with the clock tick: a second change within the tick
+    /// of the first keeps its ctime. Returns once a change made now gets a later one than `file`.
+    #[cfg(unix)]
+    fn wait_for_later_change_time(file: &Path) {
+        use std::os::unix::fs::MetadataExt;
+        let changed = |path: &Path| {
+            let metadata = fs::metadata(path).unwrap();
+            (metadata.ctime(), metadata.ctime_nsec())
+        };
+        let probe = file.with_extension("ctime-probe");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            fs::write(&probe, b"probe").unwrap();
+            if changed(&probe) > changed(file) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the file system gave out no later change time"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     // MP-08/MP-10/MP-11: source capture still rejects ctime-only mutations.
     #[cfg(unix)]
     #[test]
@@ -250,6 +274,7 @@ mod tests {
         let root = TestRoot::new();
         let source = root.0.join("source");
         fs::write(&source, vec![1; 128 * 1024]).unwrap();
+        wait_for_later_change_time(&source);
         let mut opened = open_regular(&source).unwrap();
         let before = opened.metadata().unwrap();
         let mut output = MutatingOutput {
