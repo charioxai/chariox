@@ -16,7 +16,8 @@ mod vcard_tests;
 
 pub(crate) use book_cards::{details_on_card, sha256_of, BookCards};
 pub(crate) use bridge::{
-    changes_from_book, changes_to_book, BookStep, CardNow, Cards, CardsGone, ManyCardsGone,
+    changes_from_book, changes_to_book, known_from_before, BookStep, CardNow, Cards, CardsGone,
+    ManyCardsGone,
 };
 pub(crate) use details::{Details, Item};
 pub(crate) use joined::{people, People, Person};

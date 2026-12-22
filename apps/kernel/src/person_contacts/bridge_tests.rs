@@ -136,6 +136,23 @@ impl Phone {
         Ok(true)
     }
 
+    /// The take-over after the address book was put back, and the exchanges after it.
+    fn take_over_again(&mut self) {
+        let known = self.store.person_contacts_book_cards().unwrap();
+        let book: Vec<CardNow> = self
+            .book
+            .iter()
+            .map(|(uid, card)| CardNow {
+                uid: uid.clone(),
+                card: card.clone(),
+            })
+            .collect();
+        let (_, forget) = known_from_before(known, &book, &self.records());
+        self.change(forget);
+        self.exchange(usize::MAX).unwrap();
+        self.exchange(usize::MAX).unwrap();
+    }
+
     fn agree(&self, uid: String, contact_id: String) -> ContactChange {
         let card = self.book[&uid].clone();
         let photo = super::vcard::Card::parse(&card)
@@ -469,16 +486,105 @@ fn the_way_back_restores_every_card_and_a_second_take_over_doubles_none() {
     };
     assert!(as_it_was(&phone.book) == as_it_was(&before));
 
-    phone.change(vec![ContactChange::EndExchange]);
+    let agreed = phone.store.person_contacts_book_cards().unwrap();
+    let links = book_copy::links_back(&copy, &agreed, &phone.records());
+    phone.change(vec![ContactChange::EndExchange(links)]);
+
+    // While the address book is by itself both sides change, and nothing of that is a word about the other.
     let restored = phone.book.clone();
-    phone.exchange(usize::MAX).unwrap();
-    phone.exchange(usize::MAX).unwrap();
-    // The 48 untouched ones are known again. The changed and the deleted one come back beside what is here now.
-    assert_eq!(phone.names().len(), 51);
-    assert_eq!(phone.book.len(), 51);
+    let uid = |number: u32| format!("pas-id-{number:05}");
+    phone.edit("contact-00003", |c| c.name = "Changed later".into());
+    let noted = phone.book[&uid(3)].replace("END:VCARD", "NOTE:there\r\nEND:VCARD");
+    phone.save(Some(&uid(3)), &noted);
+    phone.book.remove(&uid(4));
+    phone.change(vec![ContactChange::Delete {
+        id: "contact-00005".into(),
+    }]);
+
+    phone.take_over_again();
+    // Each of the fifty is there once on both sides, with what both sides changed.
+    let numbers = |cards: Vec<Details>| {
+        let mut numbers: Vec<String> = cards
+            .iter()
+            .flat_map(|details| &details.items)
+            .filter_map(|item| match item {
+                Item::Phone(phone) => Some(phone.number.clone()),
+                _ => None,
+            })
+            .collect();
+        numbers.sort();
+        numbers
+    };
+    let all: Vec<String> = (0..50).map(|index| format!("+99 100 {index:05}")).collect();
+    let records = phone.records();
+    let here = records.values().filter(|record| !record.is_deleted());
+    assert_eq!(numbers(here.map(ContactRecord::details).collect()), all);
+    let there = phone.book.values();
+    assert_eq!(
+        numbers(there.map(|card| details_on_card(card)).collect()),
+        all
+    );
+    assert_eq!(details_on_card(&phone.book[&uid(1)]).name, "Changed");
+    let both = details_on_card(&phone.book[&uid(3)]);
+    assert!(both == records["contact-00003"].details());
+    assert_eq!(
+        (both.name.as_str(), both.note.as_deref()),
+        ("Changed later", Some("there"))
+    );
+    assert!(records["contact-00005"].is_deleted());
+    // The untouched cards were not written.
+    let touched = [uid(1), uid(3), uid(4)];
     assert!(restored
         .iter()
+        .filter(|(uid, _)| !touched.contains(uid))
         .all(|(uid, card)| phone.book.get(uid) == Some(card)));
+}
+
+#[test]
+fn a_photo_changed_here_is_not_undone_by_putting_the_address_book_back() {
+    let mut phone = Phone::new();
+    let (first, first_bytes, first_line) = photo(1);
+    let (second, second_bytes, _) = photo(2);
+    phone.photos.insert(first, first_bytes);
+    phone.photos.insert(second.clone(), second_bytes.clone());
+    let tel = "TEL:+99 100 20001";
+    let uid = phone.save(None, &card("Person A", &[tel, &first_line]));
+    let plain = phone.save(None, &card("Person B", &["TEL:+99 100 20002"]));
+    let now = |phone: &Phone| -> Vec<CardNow> {
+        let cards = phone.book.iter().map(|(uid, card)| CardNow {
+            uid: uid.clone(),
+            card: card.clone(),
+        });
+        cards.collect()
+    };
+    let dir = TestTempDir::new("contacts-copy");
+    let copy = book_copy::keep(dir.path(), "before", &now(&phone)).unwrap();
+    let copy = book_copy::read(&copy).unwrap();
+    phone.exchange(usize::MAX).unwrap();
+    phone.edit("contact-00001", |c| c.photo = Some(second.clone()));
+    phone.exchange(usize::MAX).unwrap();
+    for step in book_copy::steps_back(&copy, &now(&phone)) {
+        let BookStep::Change { uid, card, .. } = step else {
+            panic!("only the photo differs");
+        };
+        phone.save(Some(&uid), &card);
+    }
+    let agreed = phone.store.person_contacts_book_cards().unwrap();
+    let links = book_copy::links_back(&copy, &agreed, &phone.records());
+    phone.change(vec![ContactChange::EndExchange(links)]);
+    // The phone's app saves the card with its old photo once more.
+    let renamed = phone.book[&uid].replace("FN:Person A", "FN:Person C");
+    phone.save(Some(&uid), &renamed);
+
+    phone.take_over_again();
+    let details = phone.records()["contact-00001"].details();
+    assert_eq!(
+        (details.name.as_str(), details.photo),
+        ("Person C", Some(second))
+    );
+    let photo = |uid: &str| vcard::Card::parse(&phone.book[uid]).photo_bytes();
+    assert_eq!((photo(&uid), photo(&plain)), (Some(second_bytes), None));
+    assert_eq!(phone.names().len(), 2);
 }
 
 /// A made-up photo and its line on a card.

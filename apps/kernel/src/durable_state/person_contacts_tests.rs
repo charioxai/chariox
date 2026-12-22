@@ -220,6 +220,31 @@ fn a_deleted_contact_keeps_its_details_for_thirty_days_and_no_longer() {
 }
 
 #[test]
+fn a_deleted_contact_waits_for_its_card_only_while_the_address_book_is_followed() {
+    let store = Store::new();
+    store
+        .change(vec![
+            create("a", details("Person A", "+99 100 20001")),
+            ContactChange::BeginExchange(BookExchange {
+                copy: "before".into(),
+                since_ms: NOW,
+                ended: false,
+            }),
+            card("book-1", "a"),
+            ContactChange::Delete { id: "a".into() },
+        ])
+        .unwrap();
+    let later = NOW + KEEP_DELETED_MS;
+    assert!(store.change_at(later, Vec::new()).unwrap().is_empty());
+    // Put back, the link stays for a later take-over, but not longer than the details.
+    let link = store.cards();
+    let end = ContactChange::EndExchange(link);
+    assert_eq!(store.change_at(later, vec![end]).unwrap().len(), 1);
+    assert!(store.cards().is_empty());
+    assert!(!store.stored_text().contains("Person A"));
+}
+
+#[test]
 fn an_edit_that_arrives_after_the_details_are_forgotten_brings_the_whole_contact_back() {
     let (one, other) = (Store::new(), Store::new());
     let a = details("Person A", "+99 100 20001");

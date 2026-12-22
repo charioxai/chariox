@@ -58,6 +58,27 @@ pub(crate) enum CardsGone {
     AddAgain,
 }
 
+/// At a take-over: the cards known from an earlier one that still hold, and the forgetting of the others. A card that
+/// went, or whose contact was deleted, while the address book was by itself says nothing about the other side.
+pub(crate) fn known_from_before(
+    known: Vec<BookCard>,
+    book: &[CardNow],
+    records: &BTreeMap<String, ContactRecord>,
+) -> (Vec<BookCard>, Vec<ContactChange>) {
+    let present: BTreeSet<&str> = book.iter().map(|card| card.uid.as_str()).collect();
+    let (hold, gone): (Vec<_>, Vec<_>) = known.into_iter().partition(|card| {
+        present.contains(card.uid.as_str())
+            && records
+                .get(&card.contact_id)
+                .is_some_and(|record| !record.is_deleted())
+    });
+    let forget = gone
+        .into_iter()
+        .map(|card| ContactChange::ForgetCard { uid: card.uid })
+        .collect();
+    (hold, forget)
+}
+
 /// The address book's changes since the last agreement, as changes to the store. `new_id` names a contact that is
 /// new here.
 pub(crate) fn changes_from_book(

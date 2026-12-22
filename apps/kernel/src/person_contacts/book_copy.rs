@@ -1,7 +1,8 @@
 //! The private copy of the phone's address book, made before the first take-over, and the steps that put the address
 //! book back as the copy has it.
 use super::vcard::{is_same_card, read_photo_file, Card};
-use super::{BookStep, CardNow};
+use super::{BookStep, CardNow, ContactRecord};
+use crate::durable_state::person_contacts::BookCard;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -119,6 +120,39 @@ fn read_stored(path: &Path) -> std::io::Result<Vec<StoredCard>> {
     std::fs::File::open(path)?.read_to_end(&mut text)?;
     // The reader's own message could quote a card.
     serde_json::from_slice(&text).map_err(|_| std::io::Error::other(DAMAGED))
+}
+
+/// The cards of the copy that are contacts here, as they are put back. A later take-over knows by them who is who,
+/// however much either side changed since.
+pub(crate) fn links_back(
+    copy: &[KeptCard],
+    agreed: &[BookCard],
+    records: &BTreeMap<String, ContactRecord>,
+) -> Vec<BookCard> {
+    let contacts: BTreeMap<&str, &str> = agreed
+        .iter()
+        .map(|card| (card.uid.as_str(), card.contact_id.as_str()))
+        .collect();
+    copy.iter()
+        .filter_map(|card| {
+            let contact_id = *contacts.get(card.uid.as_str())?;
+            let contact = records
+                .get(contact_id)
+                .filter(|record| !record.is_deleted())?;
+            // A contact without a photo may never have had the card's, and the card must keep it then.
+            let photo = contact
+                .details()
+                .photo
+                .and_then(|_| Card::parse(&card.whole()).photo_bytes())
+                .map(|photo| super::book_cards::sha256_of(&photo));
+            Some(BookCard {
+                uid: card.uid.clone(),
+                contact_id: contact_id.to_owned(),
+                card: card.card.clone(),
+                photo,
+            })
+        })
+        .collect()
 }
 
 /// What makes the address book hold the copy's cards and no others. A card that is gone gets a new uid from the

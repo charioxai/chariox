@@ -80,7 +80,8 @@ pub(crate) enum ContactChange {
     /// The address book was taken over: from now on both sides exchange their changes.
     BeginExchange(BookExchange),
     /// The address book is by itself again, and stays so until the person says otherwise. The contacts here stay.
-    EndExchange,
+    /// The address book is by itself again. The cards say which contact each belongs to, for a later take-over.
+    EndExchange(Vec<BookCard>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -333,24 +334,31 @@ impl<'a> Writing<'a> {
                 )?;
                 Ok(None)
             }
-            ContactChange::EndExchange => {
+            ContactChange::EndExchange(cards) => {
                 self.transaction
                     .execute("UPDATE person_contacts_exchange SET ended = 1", [])?;
                 self.transaction
                     .execute("DELETE FROM person_contacts_book_cards", [])?;
+                for card in cards {
+                    self.apply(ContactChange::AgreeOnCard(card))?;
+                }
                 Ok(None)
             }
         }
     }
 
-    /// A contact whose card is still in the address book waits: a change of the card may bring it back.
+    /// While the address book is followed, a contact whose card is still in it waits: a change of the card may bring
+    /// it back.
     fn forget_long_deleted(&mut self) -> Result<Vec<ContactRecord>, StoreError> {
         let before = whole(self.now_ms.saturating_sub(KEEP_DELETED_MS));
         let ids = self
             .transaction
             .prepare(
                 "SELECT id FROM person_contacts WHERE deleted_ms <= ?1
-                 AND id NOT IN (SELECT contact_id FROM person_contacts_book_cards)",
+                 AND NOT EXISTS (
+                     SELECT 1 FROM person_contacts_book_cards AS card, person_contacts_exchange AS exchange
+                     WHERE card.contact_id = person_contacts.id AND exchange.ended = 0
+                 )",
             )?
             .query_map(params![before], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<String>>>()?;
@@ -360,6 +368,10 @@ impl<'a> Writing<'a> {
             if record.forget_details() {
                 forgotten.push(self.store(record)?);
             }
+            self.transaction.execute(
+                "DELETE FROM person_contacts_book_cards WHERE contact_id = ?1",
+                params![id],
+            )?;
             // Nothing is left to forget, so the next change does not look at it again.
             self.transaction.execute(
                 "UPDATE person_contacts SET deleted_ms = NULL WHERE id = ?1",

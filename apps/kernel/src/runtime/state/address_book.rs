@@ -10,8 +10,8 @@ use crate::durable_state::person_contacts::{BookExchange, ContactChange};
 use crate::error::DaemonError;
 use crate::local::ContactBookState;
 use crate::person_contacts::{
-    book_copy, changes_from_book, changes_to_book, sha256_of, vcard, BookCards, CardNow, CardsGone,
-    ManyCardsGone,
+    book_copy, changes_from_book, changes_to_book, known_from_before, sha256_of, vcard, BookCards,
+    CardNow, CardsGone, ManyCardsGone,
 };
 
 use super::KernelRuntimeState;
@@ -138,7 +138,7 @@ impl KernelRuntimeState {
             ended: false,
         });
         let cards = self.keep_photos(cards).await?;
-        self.take_in(&cards, CardsGone::AskWhenMany, vec![begin])
+        self.take_in(&cards, CardsGone::AskWhenMany, Some(begin))
             .map(|_| ())
     }
 
@@ -179,10 +179,11 @@ impl KernelRuntimeState {
             }
             now = self.owned.device.address_book_cards().await?;
         }
-        self.durable_state_store().change_person_contacts(
-            vec![ContactChange::EndExchange],
-            crate::session::unix_epoch_ms(),
-        )?;
+        self.change_contact_records(|records| {
+            let agreed = self.durable_state_store().person_contacts_book_cards()?;
+            let links = book_copy::links_back(&copy, &agreed, records);
+            Ok(vec![ContactChange::EndExchange(links)])
+        })?;
         self.set_address_book_now(Now::Idle);
         self.person_contacts_moved();
         Ok(())
@@ -288,7 +289,7 @@ impl KernelRuntimeState {
     async fn exchange(&self, when_gone: CardsGone) -> Result<usize, DaemonError> {
         let book = self.owned.device.address_book_cards().await?;
         let book = self.keep_photos(book).await?;
-        if let Err(gone) = self.take_in(&book, when_gone, Vec::new())? {
+        if let Err(gone) = self.take_in(&book, when_gone, None)? {
             self.set_address_book_now(Now::ManyGone(gone));
             return Ok(0);
         }
@@ -311,18 +312,25 @@ impl KernelRuntimeState {
             .await
     }
 
-    /// Stores what the address book changed, together with `first`; nothing when many cards are gone.
+    /// Stores what the address book changed, together with the `begin` of a take-over; nothing when many cards are
+    /// gone.
     fn take_in(
         &self,
         book: &[CardNow],
         when_gone: CardsGone,
-        first: Vec<ContactChange>,
+        begin: Option<ContactChange>,
     ) -> Result<Result<(), ManyCardsGone>, DaemonError> {
         let mut result = Ok(());
         self.change_contact_records(|records| {
-            let agreed = self.durable_state_store().person_contacts_book_cards()?;
+            let mut agreed = self.durable_state_store().person_contacts_book_cards()?;
             let new_id = || uuid::Uuid::new_v4().to_string();
-            let mut changes = first;
+            let mut changes = Vec::new();
+            if let Some(begin) = begin {
+                let (hold, forget) = known_from_before(agreed, book, records);
+                agreed = hold;
+                changes.push(begin);
+                changes.extend(forget);
+            }
             match changes_from_book(
                 &BookCards(&|sha256| self.contact_photo(sha256)),
                 book,
