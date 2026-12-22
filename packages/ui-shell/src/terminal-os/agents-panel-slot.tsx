@@ -109,7 +109,7 @@ export const AgentsPanelSlot = memo(function AgentsPanelSlot({ panel, start, com
   )
 })
 
-function PhoneAgentsBack({ onBack }: { readonly onBack: () => void }) {
+const PhoneAgentsBack = memo(function PhoneAgentsBack({ onBack }: { readonly onBack: () => void }) {
   usePhoneScreenBack(onBack)
   return null
-}
+})

@@ -15890,3 +15890,24 @@ test("1394 Wave 205: Pane markdown/link/table/math, CheckedFileReference, Pendin
     assert.match(src, pattern, `${rel} Wave 205 memoization must be present`)
   }
 })
+
+test("1394 Wave 206: Room slots, SoundPanel sliders/groups, DeviceSettings fallbacks, and PhoneAgentsBack memoize", async () => {
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
+  const checks: readonly [string, RegExp][] = [
+    ["room-window.tsx", /const RoomBrowserSlot = memo\(function RoomBrowserSlot/],
+    ["room-window.tsx", /const OfflineRoomTerminal = memo\(function OfflineRoomTerminal/],
+    ["room-window.tsx", /const RoomTerminalSlot = memo\(function RoomTerminalSlot/],
+    ["device-settings/sound-panel.tsx", /const VolumeSlider = memo\(function VolumeSlider/],
+    ["device-settings/sound-panel.tsx", /const SoundGroup = memo\(function SoundGroup/],
+    ["device-settings/sound-panel.tsx", /const RingerGroup = memo\(function RingerGroup/],
+    ["device-settings/device-settings-page.tsx", /const AreaUnavailable = memo\(function AreaUnavailable/],
+    ["device-settings/device-settings-page.tsx", /const WifiServiceFallback = memo\(function WifiServiceFallback/],
+    ["agents-panel-slot.tsx", /const PhoneAgentsBack = memo\(function PhoneAgentsBack/],
+  ]
+  for (const [rel, pattern] of checks) {
+    const src = fs.readFileSync(path.join(root, rel), "utf8")
+    assert.match(src, pattern, `${rel} Wave 206 memoization must be present`)
+  }
+})

@@ -13,7 +13,7 @@ import { useSoundArea, type DeviceSettingsHost } from "../data/use-device-settin
 import { SettingsRow } from "../settings-row.js"
 import { useApplyDeviceSettingToAll } from "./use-apply-device-setting.js"
 
-function VolumeSlider({
+const VolumeSlider = memo(function VolumeSlider({
   id,
   label,
   value,
@@ -71,9 +71,9 @@ function VolumeSlider({
       {after}
     </div>
   )
-}
+})
 
-function SoundGroup({
+const SoundGroup = memo(function SoundGroup({
   title,
   target,
   devices,
@@ -156,9 +156,9 @@ function SoundGroup({
       </div>
     </>
   )
-}
+})
 
-function RingerGroup({
+const RingerGroup = memo(function RingerGroup({
   ringer,
   busy,
   onVolume,
@@ -210,7 +210,7 @@ function RingerGroup({
       </div>
     </>
   )
-}
+})
 
 export const SoundPanel = memo(function SoundPanel({
   navigator,

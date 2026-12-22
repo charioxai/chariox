@@ -73,15 +73,15 @@ import type { WorkflowActions } from "./workflows/workflow-workbench.js"
 type RoomBrowserProps = ComponentProps<typeof import("./room-browser.js")["default"]>
 type RoomTerminalProps = ComponentProps<typeof import("./room-terminal.js")["default"]>
 
-function RoomBrowserSlot(props: RoomBrowserProps) {
+const RoomBrowserSlot = memo(function RoomBrowserSlot(props: RoomBrowserProps) {
   const state = useDeferredChunk(roomBrowserChunk)
   if (state === "loading") return <LoadingMark />
   if (state === "failed") return <div className="workflow-settings"><ChunkLoadFailed message="This view did not load." /></div>
   const RoomBrowser = state.default
   return <RoomBrowser {...props} />
-}
+})
 
-function OfflineRoomTerminal({ terminalLine }: { readonly terminalLine: string | null }) {
+const OfflineRoomTerminal = memo(function OfflineRoomTerminal({ terminalLine }: { readonly terminalLine: string | null }) {
   const ref = useRef<HTMLElement>(null)
   useRoomLayoutTerminal(ref)
   return (
@@ -89,15 +89,15 @@ function OfflineRoomTerminal({ terminalLine }: { readonly terminalLine: string |
       {terminalLine ? <section className="agent-work-stack" aria-label="Terminal unavailable"><article className="agent-work-item"><span className="work-kind">Offline</span><span className="work-copy" data-terminal-unreachable><span>{terminalLine}</span></span></article></section> : null}
     </section>
   )
-}
+})
 
-function RoomTerminalSlot(props: RoomTerminalProps) {
+const RoomTerminalSlot = memo(function RoomTerminalSlot(props: RoomTerminalProps) {
   const state = useDeferredChunk(roomTerminalChunk)
   if (state === "loading") return null
   if (state === "failed") return <div className="workflow-settings"><ChunkLoadFailed message="This view did not load." /></div>
   const RoomTerminal = state.default
   return <RoomTerminal {...props} />
-}
+})
 // The open Room's snapshot serves only a Delete confirmation, so its store loads after the Room paints; one shared import keeps publishes and clears in order.
 let openRoomSnapshot: Promise<typeof import("./open-room-snapshot.js")> | undefined
 const withOpenRoomSnapshot = (use: (module: typeof import("./open-room-snapshot.js")) => void) => { void (openRoomSnapshot ??= import("./open-room-snapshot.js")).then(use).catch(error => reportUiError("room.open-snapshot", error)) }
