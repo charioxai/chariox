@@ -6,10 +6,12 @@ import importlib.machinery
 import importlib.util
 import os
 import pathlib
+import shutil
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -633,6 +635,39 @@ class SensorProxyIntegrationTests(unittest.TestCase):
         self.assertIn("would: install /usr/local/libexec/chariox/chariox-ssc-proximity", res.stdout)
         self.assertIn("would: install /etc/systemd/system/chariox-ssc-proximity.service", res.stdout)
         self.assertIn("would: install /etc/dbus-1/system.d/50-chariox-ssc-proximity.conf", res.stdout)
+        self.assertIn("would: re-enable chariox-ssc-proximity.service", res.stdout)
+
+    @unittest.skipUnless(shutil.which("systemd-analyze"), "needs systemd-analyze")
+    def test_unit_starts_at_boot_after_mobian_hexagonrpcd_without_an_ordering_cycle(self) -> None:
+        # Mobian's hexagonrpcd.service: After=multi-user.target, WantedBy=default.target (graphical).
+        # The bridge waits for it, so systemd's real boot transaction must keep the bridge's start job.
+        unit = (REPO_ONEPLUS6 / "bundle" / "sensors" / "chariox-ssc-proximity.service").read_text()
+        wanted_by = [line.split("=", 1)[1].strip() for line in unit.splitlines() if line.startswith("WantedBy=")]
+        self.assertEqual(len(wanted_by), 1, unit)
+        with tempfile.TemporaryDirectory() as units:
+            root = pathlib.Path(units)
+            (root / "hexagonrpcd.service").write_text(
+                "[Unit]\nAfter=multi-user.target\nBefore=shutdown.target\n[Service]\nExecStart=/bin/true\n"
+            )
+            runnable = "\n".join(
+                "ExecStart=/bin/true" if line.startswith("ExecStart=") else line
+                for line in unit.splitlines()
+                if not line.startswith("ConditionPathExists=")
+            )
+            (root / "chariox-ssc-proximity.service").write_text(runnable + "\n")
+            for target, service in ((wanted_by[0], "chariox-ssc-proximity.service"), ("graphical.target", "hexagonrpcd.service")):
+                wants = root / f"{target}.wants"
+                wants.mkdir(exist_ok=True)
+                (wants / service).symlink_to(root / service)
+            res = subprocess.run(
+                ["systemd-analyze", "verify", "--man=no", "graphical.target"],
+                capture_output=True,
+                text=True,
+                check=False,
+                env={**os.environ, "SYSTEMD_UNIT_PATH": f"{root}:"},
+            )
+        self.assertNotIn("ordering cycle", res.stdout + res.stderr)
+        self.assertNotIn("chariox-ssc-proximity.service/start deleted", res.stdout + res.stderr)
 
 
 if __name__ == "__main__":

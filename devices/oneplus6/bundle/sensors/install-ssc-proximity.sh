@@ -12,6 +12,7 @@ unit=chariox-ssc-proximity.service
 bin=/usr/local/libexec/chariox/chariox-ssc-proximity
 dbus_conf=/etc/dbus-1/system.d/50-chariox-ssc-proximity.conf
 changed=0
+unit_changed=0
 dbus_changed=0
 for dest in "$bin" "/etc/systemd/system/$unit" "$dbus_conf"; do
   src="$here/${dest##*/}"
@@ -20,6 +21,7 @@ for dest in "$bin" "/etc/systemd/system/$unit" "$dbus_conf"; do
     act "install $dest" install -D -m "$mode" "$src" "$dest"
     changed=1
     [[ $dest == "$dbus_conf" ]] && dbus_changed=1
+    [[ $dest == "/etc/systemd/system/$unit" ]] && unit_changed=1
   fi
 done
 if (( dbus_changed )) && [[ -d /run/systemd/system ]]; then
@@ -38,7 +40,10 @@ if [[ -e /dev/fastrpc-sdsp && -f /usr/lib/systemd/system/hexagonrpcd.service ]];
     ok "hexagonrpcd.service is running"
   fi
 fi
-if ! systemctl is-enabled --quiet "$unit" 2>/dev/null; then
+# A changed unit may name another install target: re-enable so no old .wants link stays.
+if (( unit_changed )); then
+  act "re-enable $unit" systemctl reenable "$unit"
+elif ! systemctl is-enabled --quiet "$unit" 2>/dev/null; then
   act "enable $unit" systemctl enable "$unit"
 fi
 if [[ ! -e /dev/fastrpc-sdsp ]]; then

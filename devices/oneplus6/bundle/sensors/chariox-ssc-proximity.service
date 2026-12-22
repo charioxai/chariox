@@ -18,4 +18,6 @@ PrivateTmp=yes
 MemoryMax=32M
 
 [Install]
-WantedBy=multi-user.target
+# Mobian orders hexagonrpcd.service after multi-user.target, so a unit that waits for it
+# cannot be part of multi-user.target: systemd would drop it at boot to break the cycle.
+WantedBy=graphical.target
