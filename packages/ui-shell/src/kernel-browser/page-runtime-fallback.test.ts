@@ -408,3 +408,39 @@ test("row 1667: the document the person sees is the copy's, and the video's once
   assert.equal(renderer.seenDocument!(), "seen-video")
   const closing = runtime.close(); for (const resolve of frames) resolve(false); await closing
 })
+
+test("Row 1448: a display that answers at once without a frame never keeps the page's turn and is asked less and less often", async () => {
+  const { container, canvas } = fakeSurface()
+  let reads = 0
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 },
+      container,
+      canvas,
+      onMode() {},
+      onError: assert.fail,
+      onMirror() {},
+    },
+    {
+      mirror: async () => assert.fail("v2 required"),
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+        setTimeout(() => h.packet({ wire: 2, sequence: 1, fallback: "byte_budget" }), 0)
+        return { renderer: { frame: {}, painted: false }, close: async () => {} }
+      }) as any,
+      display: async () => ({
+        viewport: null,
+        documentId: undefined,
+        // Without a pause this would hold the event loop for good; the limit lets the test fail instead of hang.
+        next: async () => { if (++reads > 5000) throw Error("read without a pause"); return false },
+        close: async () => {},
+        input: async () => ({}),
+      }) as any,
+    } as any,
+  )
+  try {
+    await new Promise(resolve => setTimeout(resolve, 400))
+    assert.ok(reads > 1, `asks again before the first frame, got ${reads}`)
+    assert.ok(reads <= 12, `asks with growing pauses, got ${reads}`)
+  } finally { await runtime.close() }
+})

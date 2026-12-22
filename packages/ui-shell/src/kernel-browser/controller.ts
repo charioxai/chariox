@@ -617,6 +617,9 @@ export class KernelBrowserController {
     if (!deliberate && (this.busy || this.current?.tab.tab_id !== tabId)) return
     if (!this.tabs.some(tab => tab.tab_id === tabId)) return
     if (!deliberate) this.noteForegroundInput()
+    // A single-tab browser whose only tab is already active never needs a passive pointerdown show_tab refresh
+    // that races ahead of the user's click on the same kernel link.
+    if (!deliberate && this.activeTabId === tabId && this.tabs.length <= 1) return
     void claimForeground(this.bandClient(), tabId, this.generation, deliberate)
   }
   /** The Tab this Browser shows now, as claimTab. Ignored while an open/close is in flight so the outgoing tab cannot reclaim foreground. */
