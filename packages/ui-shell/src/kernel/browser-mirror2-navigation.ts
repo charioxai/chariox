@@ -19,17 +19,30 @@ function hasNonEmptyTextChild(element: Element): boolean {
   return false
 }
 
-function hasOpaqueZeroAncestor(element: Element, view: Window): boolean {
-  let current: Element | null = element
-  for (let depth = 0; depth < 128 && current; depth += 1) {
-    const next: Element | null = current.assignedSlot
-      ?? current.parentElement
-      ?? (current.parentNode?.nodeType === 11 ? (current.parentNode as ShadowRoot).host : null)
-    if (!next) return false
-    if (Number(view.getComputedStyle(next).opacity) === 0) return true
-    current = next
-  }
+function composedParent(node: Node): Element | null {
+  return (node as Element).assignedSlot ?? node.parentElement
+    ?? (node.parentNode?.nodeType === 11 ? (node.parentNode as ShadowRoot).host : null)
+}
+
+function composedContains(ancestor: Element, target: Element): boolean {
+  for (let at: Element | null = target, depth = 0; at && depth < 512; at = composedParent(at), depth++) if (at === ancestor) return true
   return false
+}
+
+function inTransparentAncestor(element: Element, view: Window): boolean {
+  for (let at = composedParent(element), depth = 0; at && depth < 512; at = composedParent(at), depth++) if (Number(view.getComputedStyle(at).opacity) === 0) return true
+  return false
+}
+
+// The page's elements at a viewport point, outermost first: a shadow host, then what its open shadow root shows there.
+function elementsAt(doc: Document, x: number, y: number): Element[] {
+  const found: Element[] = []
+  let hit = doc.elementFromPoint(x, y)
+  while (hit && hit !== doc.body && hit !== doc.documentElement && hit !== found.at(-1) && found.length < 16) {
+    found.push(hit)
+    hit = hit.shadowRoot?.elementFromPoint(x, y) ?? null
+  }
+  return found
 }
 
 export function hasVisibleMirrorContent(doc: Document): boolean {
@@ -43,10 +56,9 @@ export function hasVisibleMirrorContent(doc: Document): boolean {
     if (style.visibility !== 'visible' || style.display === 'none' || Number(style.opacity) === 0) return false
     const x = Math.max(0, Math.min(view.innerWidth - 1, (Math.max(0, rect.left) + Math.min(view.innerWidth, rect.right)) / 2))
     const y = Math.max(0, Math.min(view.innerHeight - 1, (Math.max(0, rect.top) + Math.min(view.innerHeight, rect.bottom)) / 2))
-    if (hasOpaqueZeroAncestor(element, view)) return false
-    const root = element.getRootNode() as Document | ShadowRoot
-    const hit = 'elementFromPoint' in root ? root.elementFromPoint(x, y) : doc.elementFromPoint(x, y)
-    return !!hit && (element === hit || element.contains(hit))
+    if (inTransparentAncestor(element, view)) return false
+    const hit = elementsAt(doc, x, y).at(-1)
+    return !!hit && composedContains(element, hit)
   }
   const content = (element: Element): boolean => {
     const style = view.getComputedStyle(element)
@@ -79,20 +91,13 @@ export function hasVisibleMirrorContent(doc: Document): boolean {
     const py = Math.min(SAMPLE_Y[yi]!, view.innerHeight - 1)
     for (let xi = 0; xi < SAMPLE_X.length; xi += 1) {
       const px = Math.min(SAMPLE_X[xi]!, view.innerWidth - 1)
-      let element = doc.elementFromPoint(px, py)
-      for (let depth = 0; depth < 16 && element; depth += 1) {
-        if (element === doc.body || element === doc.documentElement) break
+      for (const element of elementsAt(doc, px, py)) {
         if (content(element)) return true
-        let count = 0
         const children = element.childNodes
-        for (let ci = 0; ci < children.length; ci += 1) {
-          if (++count > 32) break
+        for (let ci = 0; ci < Math.min(children.length, 32); ci += 1) {
           const child = children[ci]!
           if (child.nodeType === 3 && text(child)) return true
         }
-        const inner = element.shadowRoot?.elementFromPoint(px, py) ?? null
-        if (!inner || inner === element || inner.getRootNode() !== element.shadowRoot) break
-        element = inner
       }
     }
   }
@@ -107,17 +112,12 @@ export function mirrorContentCoverage(doc: Document): number {
   let hits = 0
   for (let row = 0; row < 10; row++) for (let column = 0; column < 16; column++) {
     const x = (column + 0.5) * view.innerWidth / 16, y = (row + 0.5) * view.innerHeight / 10
-    let element = doc.elementFromPoint(x, y)
-    for (let depth = 0; depth < 16 && element; depth += 1) {
-      if (element === doc.body || element === doc.documentElement) break
+    for (const element of elementsAt(doc, x, y)) {
       const style = view.getComputedStyle(element)
-      if (style.display === 'none' || Number(style.opacity) === 0 || hasOpaqueZeroAncestor(element, view)) break
+      if (Number(style.opacity) === 0 || inTransparentAncestor(element, view)) break
       if (style.visibility === 'visible' && (CONTENT_TAGS.has(element.localName) || style.backgroundImage !== 'none'
         || style.backgroundColor !== 'rgba(0, 0, 0, 0)' && style.backgroundColor !== 'rgb(255, 255, 255)'
         || hasNonEmptyTextChild(element))) { hits++; break }
-      const inner = element.shadowRoot?.elementFromPoint(x, y) ?? null
-      if (!inner || inner === element || inner.getRootNode() !== element.shadowRoot) break
-      element = inner
     }
   }
   return hits / 160
