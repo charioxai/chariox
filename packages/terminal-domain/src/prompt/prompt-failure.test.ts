@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
+import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { startKernelDeviceLock } from "../device/kernel-lock.js"
 import { connectivityLabel } from "../navigator/kernels-store.js"
 import { parseKernelAccessGrants, startKernelAccessGrants } from "../passkeys/kernel-access-grants.js"

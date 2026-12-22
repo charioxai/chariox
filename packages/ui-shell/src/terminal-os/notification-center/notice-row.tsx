@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { ShellLink } from "../shell-link.js"
-import { runtimeCardClass, runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
+import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
+import { runtimeCardClass } from "@chariox/kernel-client/runtime-card-types"
 // A for-your-information or App notification card (OSS docs/NOTIFICATION_CENTER_PLAN.md sections 5.1 & 17).
 import { useRef, useState, memo, useMemo, type ReactNode } from "react"
 import type { PersonInboxNotice } from "@chariox/terminal-domain"

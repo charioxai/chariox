@@ -5,7 +5,7 @@
 // everywhere. It opens by itself because a run is waiting, and closing it only
 // hides it: the agent pane keeps a stripe that brings it back.
 import { memo, useEffect, useRef, useState } from "react"
-import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
+import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 
 import { kernelSudoWindowFieldsMinimumProtocolVersion, sudoCardContent } from "@chariox/terminal-domain"
 import { exceedsVaultSecretLimit, isPaymentCardInteraction } from "@chariox/terminal-domain/passkeys/passkey-prompts"

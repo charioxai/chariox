@@ -118,6 +118,7 @@
     "./context-transfer-types": "./dist/context-transfer-types.js",
     "./ipc-control-plane-requests": "./dist/ipc-control-plane-requests.js",
     "./runtime-card-types": "./dist/runtime-card-types.js",
+    "./runtime-card-copy": "./dist/runtime-card-copy.js",
     "./notes": "./dist/notes.js",
     "./kernel-browser": "./dist/kernel-types-kernel-browser.js",
     "./run-command": "./dist/ipc-run-command-requests.js",
