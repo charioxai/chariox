@@ -52,7 +52,7 @@ test('MP-10 M2: MirrorCssEvents.flush batches owner-node marks concurrently and 
     listener({ sessionId: 'S', method: 'CSS.styleSheetAdded', params: { header: { styleSheetId: `sh-${i}`, frameId: 'F', ownerNode: i } } });
     listener({ sessionId: 'S', method: 'CSS.styleSheetChanged', params: { styleSheetId: `sh-${i}` } });
   }
-  await new Promise(r => setTimeout(r, 80));
+  for (let i = 0; i < 200 && !calls.some(c => c.method === 'Runtime.releaseObjectGroup'); i++) await new Promise(r => setTimeout(r, 10));
   css.release('s1');
 
   assert.equal(marked.length, 19, 'all 19 surviving owners should be marked despite one throwing');
@@ -88,4 +88,53 @@ test('MP-10 M2: MirrorCssEvents.flush stops remaining batches when session is re
 
   assert.ok(resolveCount <= 8, `stopped flush must not start later batches, got ${resolveCount} resolves`);
   assert.equal(calls.filter(c => c.method === 'Runtime.releaseObjectGroup').length, 1, 'must still release objectGroup for batch-1 resolved objects');
+});
+
+test('MP-10 Row 1449: constructed and regular owner-node sheet add/remove wake observer while ignoring non-regular sheets', async () => {
+  let listener;
+  const calls = [];
+  const connection = {
+    subscribe(fn) { listener = fn; return () => {}; },
+    async send(method, params) {
+      calls.push({ method, params });
+      if (method === 'DOM.resolveNode') return { object: { objectId: `obj-${params.backendNodeId}` } };
+      return {};
+    },
+  };
+  const css = new MirrorCssEvents();
+  try {
+    await css.watch({ connection, sessionId: 'S', contextId: 7 }, 'F', 's1');
+    calls.length = 0;
+
+    // 1. Adopting a pre-populated CSSStyleSheet emits styleSheetAdded (constructed: true).
+    listener({ sessionId: 'S', method: 'CSS.styleSheetAdded', params: { header: { styleSheetId: 'c1', frameId: 'F', isConstructed: true, origin: 'regular' } } });
+    await new Promise(r => setTimeout(r, 20));
+    assert(calls.some(c => c.method === 'Runtime.evaluate' && c.params.contextId === 7 && c.params.expression.includes('sheetChanged("adopted")')), 'constructed styleSheetAdded wakes adopted');
+
+    // 2. Removing the constructed stylesheet emits styleSheetRemoved and still wakes adopted.
+    calls.length = 0;
+    listener({ sessionId: 'S', method: 'CSS.styleSheetRemoved', params: { styleSheetId: 'c1' } });
+    await new Promise(r => setTimeout(r, 20));
+    assert(calls.some(c => c.method === 'Runtime.evaluate' && c.params.contextId === 7 && c.params.expression.includes('sheetChanged("adopted")')), 'constructed styleSheetRemoved wakes adopted');
+
+    // 3. Regular owner-node sheet add/remove (sheet.disabled = false / true) resolves ownerNode.
+    calls.length = 0;
+    listener({ sessionId: 'S', method: 'CSS.styleSheetAdded', params: { header: { styleSheetId: 'n1', frameId: 'F', ownerNode: 42, isConstructed: false, origin: 'regular' } } });
+    await new Promise(r => setTimeout(r, 20));
+    assert(calls.some(c => c.method === 'DOM.resolveNode' && c.params.backendNodeId === 42 && c.params.executionContextId === 7), 'regular owner styleSheetAdded resolves ownerNode');
+
+    calls.length = 0;
+    listener({ sessionId: 'S', method: 'CSS.styleSheetRemoved', params: { styleSheetId: 'n1' } });
+    await new Promise(r => setTimeout(r, 20));
+    assert(calls.some(c => c.method === 'DOM.resolveNode' && c.params.backendNodeId === 42 && c.params.executionContextId === 7), 'regular owner styleSheetRemoved resolves ownerNode');
+
+    // 4. User-agent / inspector sheets must not wake the observer.
+    calls.length = 0;
+    listener({ sessionId: 'S', method: 'CSS.styleSheetAdded', params: { header: { styleSheetId: 'ua1', frameId: 'F', ownerNode: 99, isConstructed: false, origin: 'user-agent' } } });
+    listener({ sessionId: 'S', method: 'CSS.styleSheetRemoved', params: { styleSheetId: 'ua1' } });
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(calls.length, 0, 'user-agent sheets must not trigger observer wake calls');
+  } finally {
+    css.release('s1');
+  }
 });

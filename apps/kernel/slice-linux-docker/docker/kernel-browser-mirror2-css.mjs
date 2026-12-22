@@ -3,8 +3,9 @@
 // agent reports them as styleSheetChanged. A changed sheet marks its owner node
 // (constructed sheets: the adopted lists; imported sheets: sheets with imports)
 // in every observer instance of its frame's isolated world, which wakes the
-// waiting credit. Disabled toggles and media lists stay with the per-drain
-// signature (Chrome reports `disabled` as removal, media edits not at all).
+// waiting credit. A disabled toggle or an adopted-list edit arrives as a sheet
+// added or removed; media lists stay with the per-drain signature (Chrome does
+// not report them).
 import { randomUUID } from 'node:crypto';
 const MARK = 'function(){return globalThis.__charioxMirror2?.sheetChanged(this) ?? false}';
 const FLUSH_BATCH = 8;
@@ -17,7 +18,7 @@ export class MirrorCssEvents {
     let entry = this.sessions.get(world.sessionId);
     if (entry?.connection !== world.connection) {
       entry?.stop();
-      entry = { connection: world.connection, sessionId: world.sessionId, worlds: new Map(), headers: new Map(), changed: new Set(), streams: new Set(), timer: null };
+      entry = { connection: world.connection, sessionId: world.sessionId, worlds: new Map(), headers: new Map(), changed: new Map(), streams: new Set(), timer: null };
       const off = world.connection.subscribe(message => this.event(entry, message));
       entry.stop = () => { entry.stopped = true; off(); clearTimeout(entry.timer); if (this.sessions.get(entry.sessionId) === entry) this.sessions.delete(entry.sessionId); };
       this.sessions.set(world.sessionId, entry);
@@ -33,7 +34,7 @@ export class MirrorCssEvents {
         entry.enabled = true;
         // Re-read initial owners: a CSSOM edit between snapshot and activation
         // must not be lost merely because it preceded styleSheetChanged events.
-        for (const id of entry.headers.keys()) entry.changed.add(id);
+        for (const [id, header] of entry.headers) entry.changed.set(id, header);
         await this.flush(entry);
       } catch (error) { entry.stop(); throw error; }
     })();
@@ -47,24 +48,25 @@ export class MirrorCssEvents {
       for (const method of ['CSS.disable', 'DOM.disable']) entry.connection.send(method, {}, entry.sessionId).catch(() => {});
     }
   }
+  mark(entry, id, header) {
+    entry.changed.set(id, header);
+    if (entry.enabled) entry.timer ??= setTimeout(() => { entry.timer = null; void this.flush(entry); }, 0);
+  }
   event(entry, message) {
     if (message.sessionId !== entry.sessionId) return;
-    const { method, params } = message;
-    if (method === 'CSS.styleSheetAdded') {
-      const header = params?.header; if (!header?.styleSheetId) return;
-      entry.headers.set(header.styleSheetId, { frameId: header.frameId, owner: header.ownerNode, constructed: header.isConstructed === true });
+    const { method, params } = message, added = method === 'CSS.styleSheetAdded' ? params?.header : null;
+    if (added?.styleSheetId) {
+      entry.headers.set(added.styleSheetId, { frameId: added.frameId, owner: added.ownerNode, constructed: added.isConstructed === true, origin: added.origin ?? 'regular' });
       if (entry.headers.size > 20000) entry.headers.delete(entry.headers.keys().next().value);
-      // Imported stylesheets finish loading asynchronously after their importer was already mirrored
-      // and arrive via styleSheetAdded (with no ownerNode) rather than styleSheetChanged.
-      if (entry.enabled && header.origin === 'regular' && header.isConstructed !== true && !Number.isSafeInteger(header.ownerNode)) {
-        entry.changed.add(header.styleSheetId);
-        entry.timer ??= setTimeout(() => { entry.timer = null; void this.flush(entry); }, 0);
-      }
-    } else if (method === 'CSS.styleSheetRemoved') entry.headers.delete(params?.styleSheetId);
-    else if (method === 'CSS.styleSheetChanged' && entry.headers.has(params?.styleSheetId)) {
-      entry.changed.add(params.styleSheetId);
-      entry.timer ??= setTimeout(() => { entry.timer = null; void this.flush(entry); }, 0);
     }
+    const id = added?.styleSheetId ?? params?.styleSheetId, header = entry.headers.get(id);
+    if (!header) return;
+    // Adopting a filled sheet, `sheet.disabled` and an import that loads late only add or remove a sheet: no mutation
+    // record and no change event. The browser's own sheets do that too and are not the page's.
+    const pageSheet = header.constructed || header.origin === 'regular';
+    if (method === 'CSS.styleSheetChanged') this.mark(entry, id, header);
+    else if (method === 'CSS.styleSheetAdded') { if (entry.enabled && pageSheet) this.mark(entry, id, header); } // watch() reads the initial ones
+    else if (method === 'CSS.styleSheetRemoved') { entry.headers.delete(id); if (pageSheet) this.mark(entry, id, header); }
   }
   // Coalesced per task: each changed owner is marked once per world. A frame without its own world (a
   // same-origin child document, observed by an ancestor's world) is marked in every world of the session:
@@ -72,8 +74,7 @@ export class MirrorCssEvents {
   async flush(entry) {
     if (entry.stopped) { entry.changed.clear(); return; }
     const marks = new Map();
-    for (const id of entry.changed) {
-      const header = entry.headers.get(id); if (!header) continue;
+    for (const header of entry.changed.values()) {
       const contexts = entry.worlds.has(header.frameId) ? [entry.worlds.get(header.frameId)] : new Set(entry.worlds.values());
       for (const contextId of contexts) {
         if (!marks.has(contextId)) marks.set(contextId, new Set());
