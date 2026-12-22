@@ -18,7 +18,6 @@ use zeroize::Zeroizing;
 
 const PIN_MIN_LEN: usize = 4;
 const PIN_MAX_LEN: usize = 12;
-const DEFAULT_AUTO_LOCK_SECS: u64 = 300;
 const MIN_AUTO_LOCK_SECS: u64 = 15;
 const MAX_AUTO_LOCK_SECS: u64 = 86_400;
 const MAX_RECORDED_SCREEN_THUMBPRINTS: usize = 64;
@@ -406,13 +405,9 @@ impl LockController {
                 let (new_salt_b64, new_hash_b64) = hash_pin_async(new_pin).await?;
                 let to_save = {
                     let mut guard = self.lock_runtime();
-                    let was_configured = guard.persisted.pin_configured();
                     guard.persisted.pin_salt_b64 = Some(new_salt_b64);
                     guard.persisted.pin_hash_b64 = Some(new_hash_b64);
                     guard.persisted.pin_length = Some(new_pin_len);
-                    if !was_configured && guard.persisted.auto_lock_secs.is_none() {
-                        guard.persisted.auto_lock_secs = Some(DEFAULT_AUTO_LOCK_SECS);
-                    }
                     guard.failed_attempts = 0;
                     guard.locked_until_ms = None;
                     guard.persisted.clone()

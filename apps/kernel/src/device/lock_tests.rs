@@ -116,7 +116,8 @@ async fn pin_lifecycle_backoff_persistence_and_redaction() {
         .unwrap();
     assert!(configured.pin_configured);
     assert!(!configured.locked);
-    assert_eq!(configured.auto_lock_secs, Some(300));
+    // The phone locks by itself only when the person has chosen a time.
+    assert_eq!(configured.auto_lock_secs, None);
 
     // Disk file must hold a hash, never the raw PIN, with mode 0600.
     let saved = std::fs::read_to_string(&state_path).unwrap();
@@ -820,6 +821,18 @@ async fn set_auto_lock_notifies_policy_watchers_and_reconciles_armed_deadlines()
         .changed()
         .await
         .expect("SetPin notifies policy watcher");
+    controller
+        .run_command(
+            LockCommand::SetAutoLock { seconds: Some(300) },
+            None,
+            async { false },
+        )
+        .await
+        .unwrap();
+    policy_rx
+        .changed()
+        .await
+        .expect("SetAutoLock notifies policy watcher");
 
     let blanked_since = tokio::time::Instant::now();
     let initial_deadline = crate::device::lock::reconcile_auto_lock_deadline(
@@ -830,7 +843,7 @@ async fn set_auto_lock_notifies_policy_watchers_and_reconciles_armed_deadlines()
     assert_eq!(
         initial_deadline,
         Some(blanked_since + std::time::Duration::from_secs(300)),
-        "default 300s auto-lock arms from blanked_since"
+        "a 300s auto-lock arms from blanked_since"
     );
 
     // Shortening timeout notifies watchers and moves the armed deadline earlier.
