@@ -612,3 +612,31 @@ fn browser_mirror2_media_playing_1015_shape_is_pinned() {
         assert_eq!(serde_json::to_value(typed).unwrap(), wire);
     }
 }
+
+#[test]
+fn browser_mirror2_continued_build_1051_shape_is_pinned() {
+    // Local 1051 (relay peer 469): a mirror v2 `children` op says whether it continues the first build, whose records
+    // list every animation their elements still have, or shows something the page added since.
+    let bytes = include_bytes!("browser-mirror2-continued-build-1051.json");
+    assert_eq!(
+        format!("{:x}", sha2::Sha256::digest(bytes)),
+        "ff21cdba7bfce9b99b50c66ad5b5d5c685dd18f49568621f699d1a4db9272760"
+    );
+    let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
+    assert_eq!(
+        fixture["peer_protocol"],
+        crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION
+    );
+    let subscribe: LocalDaemonRequest =
+        serde_json::from_value(fixture["subscribe"].clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(subscribe).unwrap(),
+        fixture["subscribe"]
+    );
+    for name in ["first_build_continues", "page_adds_a_node"] {
+        let wire = serde_json::json!({"KernelBrowser": {"result": fixture[name]}});
+        let typed: LocalDaemonResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(typed).unwrap(), wire);
+    }
+}
