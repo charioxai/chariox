@@ -15175,3 +15175,24 @@ test("1394 Wave 177: TextPane, TextView, DelayedLoadingMark, FilesDragHint, AppC
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
 })
+
+test("1394 Wave 178: VoiceCallsSettings, SourcePrompt/SourceBuild, PickFromScreen, ColourPicker, FilesSyncPanel, and RoomExtensions memoize", async () => {
+  const { VoiceCallsSettings } = await import("./voice-calls-settings.js")
+  const { SourcePrompt, SourceBuild } = await import("./notification-center/source-create.js")
+  const { PickFromScreen } = await import("./appearance/pick-from-screen.js")
+  const { ColourPicker } = await import("./appearance/colour-picker.js")
+  const { FilesSyncPanel } = await import("./programs/files/files-sync.js")
+  const { RoomExtensions } = await import("./room-extensions.js")
+
+  for (const [name, comp] of [
+    ["VoiceCallsSettings", VoiceCallsSettings],
+    ["SourcePrompt", SourcePrompt],
+    ["SourceBuild", SourceBuild],
+    ["PickFromScreen", PickFromScreen],
+    ["ColourPicker", ColourPicker],
+    ["FilesSyncPanel", FilesSyncPanel],
+    ["RoomExtensions", RoomExtensions],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+})

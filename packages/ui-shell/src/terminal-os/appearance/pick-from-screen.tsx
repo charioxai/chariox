@@ -2,7 +2,7 @@
 // Pick from screen (row 928 + phone B3a): while picking, the Settings window steps aside so the person can outline and pick any part of the UI
 // underneath on desktop or phone. Completing the pick on click (while the pick layer still owns the viewport) consumes touch tap clicks
 // before Settings restores, preventing tap-through; Esc or Cancel on phone brings Settings back unchanged.
-import { useEffect, useLayoutEffect, useRef, useState, type ComponentType, type MouseEvent, type PointerEvent } from "react"
+import { memo, useEffect, useLayoutEffect, useRef, useState, type ComponentType, type MouseEvent, type PointerEvent } from "react"
 import { createPortal } from "react-dom"
 import { lookKit, type Token } from "@chariox/terminal-os-model"
 
@@ -45,7 +45,7 @@ function partAt(under: Element | undefined): Found | null {
   return null
 }
 
-export function PickFromScreen({ phone: phoneProp = false, PhoneBack, onPick, onCancel }: { readonly phone?: boolean; readonly PhoneBack?: ComponentType<{ readonly onBack: () => void }> | undefined; readonly onPick: (token: Token) => void; readonly onCancel: () => void }) {
+export const PickFromScreen = memo(function PickFromScreen({ phone: phoneProp = false, PhoneBack, onPick, onCancel }: { readonly phone?: boolean; readonly PhoneBack?: ComponentType<{ readonly onBack: () => void }> | undefined; readonly onPick: (token: Token) => void; readonly onCancel: () => void }) {
   const layer = useRef<HTMLDivElement>(null)
   const [found, setFound] = useState<Found | null>(null)
   const [root, setRoot] = useState<HTMLElement | null>(null)
@@ -114,4 +114,4 @@ export function PickFromScreen({ phone: phoneProp = false, PhoneBack, onPick, on
       </div> : null}
     </>, root) : null}
   </>
-}
+})

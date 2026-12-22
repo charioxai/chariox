@@ -4,7 +4,7 @@ import { ServiceSection } from "../service-section.js"
 // writes the watcher with the chariox.watcher tools; the left side is that conversation, the right
 // side the watcher it made: its sentence, what it reads now and its dry run. Nothing runs on a schedule
 // and nothing is delivered until Turn on.
-import { useEffect, useState, useSyncExternalStore } from "react"
+import { memo, useEffect, useState, useSyncExternalStore } from "react"
 import type { WatcherSummary } from "@chariox/kernel-client/notifications"
 import { launchOf, resolveNewRoom, type AgentRef, type Navigator, type OutlineKernel, type RoomSession } from "@chariox/terminal-domain"
 import { sourceKernels, type SourcesInventory } from "../data/use-notification-sources.js"
@@ -46,7 +46,7 @@ export type Building = AgentRef & { readonly watcherId?: string; readonly repair
 
 const noopSubscribe = () => () => {}
 
-export function SourcePrompt({ navigator, outline, start, cancel }: { readonly navigator: Navigator; readonly outline: readonly OutlineKernel[]; readonly start: (building: Building) => void; readonly cancel: () => void }) {
+export const SourcePrompt = memo(function SourcePrompt({ navigator, outline, start, cancel }: { readonly navigator: Navigator; readonly outline: readonly OutlineKernel[]; readonly start: (building: Building) => void; readonly cancel: () => void }) {
   useProviderRegistry()
   const kernels = sourceKernels(outline)
   const [chosen, setChosen] = useState<string | null>(null)
@@ -82,7 +82,7 @@ export function SourcePrompt({ navigator, outline, start, cancel }: { readonly n
     <div className="center-examples">{sourceExamples.map(([icon, title, prompt]) => <button type="button" key={title} className="center-example" data-example={title} onClick={() => setText(prompt)}><Icon name={icon} /><strong>{title}</strong><small>{prompt}</small></button>)}</div>
     <button type="button" className="button-secondary" data-action="create-cancel" onClick={cancel}>Back to sources</button>
   </div>
-}
+})
 
 /** The newest watcher the conversation made. */
 export function builtWatcher(inventory: SourcesInventory | null, building: Building): WatcherSummary | null {
@@ -97,7 +97,7 @@ export function hearers(outline: readonly OutlineKernel[], building: Building): 
     .flatMap(entry => entry.agents.map(agent => ({ roomId: entry.room.id, agentId: agent.id, name: agent.name, where: `${entry.room.title} · ${kernelName(outline, kernel!.id)}` })))
 }
 
-export function SourceBuild({ navigator, outline, inventory, building, change: changeSources, done, notify }: { readonly navigator: Navigator; readonly outline: readonly OutlineKernel[]; readonly inventory: SourcesInventory | null; readonly building: Building; readonly change: SourcesChange; readonly done: () => void; readonly notify: (message: string) => void }) {
+export const SourceBuild = memo(function SourceBuild({ navigator, outline, inventory, building, change: changeSources, done, notify }: { readonly navigator: Navigator; readonly outline: readonly OutlineKernel[]; readonly inventory: SourcesInventory | null; readonly building: Building; readonly change: SourcesChange; readonly done: () => void; readonly notify: (message: string) => void }) {
   const [session, setSession] = useState<RoomSession | null>(null)
   useEffect(() => {
     const room = navigator.openRoom(building.kernelId, building.sessionId)
@@ -160,9 +160,9 @@ export function SourceBuild({ navigator, outline, inventory, building, change: c
         <div className="workflow-settings-actions">{leave}</div></div>}
     </section></ServiceSection>
   </div>
-}
+})
 
-function BuilderTalk({ session, agentId }: { readonly session: RoomSession; readonly agentId: string }) {
+const BuilderTalk = memo(function BuilderTalk({ session, agentId }: { readonly session: RoomSession; readonly agentId: string }) {
   const transcript = useSyncExternalStore(session.state.subscribe, () => session.state.get().transcripts[agentId])
   return <div className="agent-terminal">{transcript ? <RoomTranscript agentId={agentId} transcript={transcript} session={session} /> : <p className="pane-transcript-progress">Working…</p>}</div>
-}
+})

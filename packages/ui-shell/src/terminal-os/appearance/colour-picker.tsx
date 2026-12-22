@@ -2,7 +2,7 @@
 // The colour picker inside the shell's field popover: a saturation and brightness field,
 // a hue strip, the value as a field (Enter takes a colour of any form the token takes) and the theme's ten colours. A drag shows the colour
 // on the field and is written when the pointer is let go; a swatch and Enter write at once.
-import { useRef, useState, type ComponentType, type KeyboardEvent, type PointerEvent } from "react"
+import { memo, useRef, useState, type ComponentType, type KeyboardEvent, type PointerEvent } from "react"
 import { createPortal } from "react-dom"
 import { lookKit, type ThemeDocument } from "@chariox/terminal-os-model"
 import { tokenValueFits } from "@chariox/terminal-os-model/dist/tokens/token-value.js"
@@ -39,7 +39,7 @@ const fraction = (event: PointerEvent<HTMLElement>) => {
   return { x: clamp(rect.width ? (event.clientX - rect.left) / rect.width : 0), y: clamp(rect.height ? (event.clientY - rect.top) / rect.height : 0) }
 }
 
-export function ColourPicker({ anchor, theme, value, phone = false, PhoneBack, onPick, onClose }: { readonly anchor: HTMLElement; readonly theme: ThemeDocument; readonly value: string; readonly phone?: boolean; readonly PhoneBack?: ComponentType<{ readonly onBack: () => void }> | undefined; readonly onPick: (value: string) => void; readonly onClose: () => void }) {
+export const ColourPicker = memo(function ColourPicker({ anchor, theme, value, phone = false, PhoneBack, onPick, onClose }: { readonly anchor: HTMLElement; readonly theme: ThemeDocument; readonly value: string; readonly phone?: boolean; readonly PhoneBack?: ComponentType<{ readonly onBack: () => void }> | undefined; readonly onPick: (value: string) => void; readonly onClose: () => void }) {
   const panel = useRef<HTMLDivElement>(null)
   const [hsv, setHsv] = useState<Hsv>(() => hexToHsv(value) ?? { h: 0, s: 0, v: 1 })
   const [draft, setDraft] = useState(value)
@@ -85,4 +85,4 @@ export function ColourPicker({ anchor, theme, value, phone = false, PhoneBack, o
       </div>
     </div>
   </>, host)
-}
+})

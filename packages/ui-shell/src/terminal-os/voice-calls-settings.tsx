@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Phone calls policy & modem status inside Settings -> Voice.
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react"
+import { memo, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import { type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { formatDialNumber } from "@chariox/terminal-domain/phone"
 import {
@@ -21,6 +21,8 @@ import { Icon } from "./icon.js"
 import { reportUiError } from "./ui-error.js"
 
 const DEFAULT_QUIET_HOURS: QuietHours = { start_hour: 22, start_minute: 0, end_hour: 7, end_minute: 0 }
+const INBOUND_RULE_OPTIONS = inboundRules.map(rule => ({ value: rule.id, label: rule.label }))
+const MAX_CALL_DURATION_OPTIONS = [5, 10, 30, 60].map(minutes => ({ value: String(minutes * 60), label: `${minutes} min` }))
 
 function plainCallSaveError(error: unknown): string {
   if (error instanceof CallServiceError) {
@@ -46,7 +48,7 @@ function parseTime(value: string): { readonly hour: number; readonly minute: num
   return { hour: Number(match[1]), minute: Number(match[2]) }
 }
 
-export function VoiceCallsSettings({ calls, voiceNavigator, kernel }: {
+export const VoiceCallsSettings = memo(function VoiceCallsSettings({ calls, voiceNavigator, kernel }: {
   readonly calls?: KernelCalls | undefined
   readonly voiceNavigator?: Pick<Navigator, "openViewLink"> | undefined
   readonly kernel: OutlineKernel
@@ -54,9 +56,9 @@ export function VoiceCallsSettings({ calls, voiceNavigator, kernel }: {
   const resolved = useMemo(() => calls ?? (voiceNavigator ? kernelCallsFor(voiceNavigator) : undefined), [calls, voiceNavigator])
   if (!resolved) return null
   return <VoiceCallsSettingsInner key={kernel.id} calls={resolved} kernel={kernel} />
-}
+})
 
-function VoiceCallsSettingsInner({ calls, kernel }: {
+const VoiceCallsSettingsInner = memo(function VoiceCallsSettingsInner({ calls, kernel }: {
   readonly calls: KernelCalls
   readonly kernel: OutlineKernel
 }) {
@@ -218,7 +220,7 @@ function VoiceCallsSettingsInner({ calls, kernel }: {
           label="Inbound calls"
           value={policy.inbound_rule}
           disabled={busy}
-          options={inboundRules.map(rule => ({ value: rule.id, label: rule.label }))}
+          options={INBOUND_RULE_OPTIONS}
           change={value => { void savePolicy({ ...policy, inbound_rule: value as InboundRule }) }}
         />
       </div>
@@ -288,7 +290,7 @@ function VoiceCallsSettingsInner({ calls, kernel }: {
       ) : null}
 
       <ChoiceRow label="Max call duration" value={String(policy.max_call_duration_secs)}
-        options={[5, 10, 30, 60].map(minutes => ({ value: String(minutes * 60), label: `${minutes} min` }))}
+        options={MAX_CALL_DURATION_OPTIONS}
         placeholder={policy.max_call_duration_secs % 60 === 0 ? `${policy.max_call_duration_secs / 60} min` : `${policy.max_call_duration_secs} s`}
         disabled={busy} change={value => void savePolicy({ ...policy, max_call_duration_secs: Number(value) })} />
 
@@ -323,9 +325,9 @@ function VoiceCallsSettingsInner({ calls, kernel }: {
       />
     </div>
   )
-}
+})
 
-function NumberListEditor({ kind, title, placeholder, numbers, busy, onAdd, onRemove }: {
+const NumberListEditor = memo(function NumberListEditor({ kind, title, placeholder, numbers, busy, onAdd, onRemove }: {
   readonly kind: "allowlist" | "blocklist"
   readonly title: string
   readonly placeholder: string
@@ -397,4 +399,4 @@ function NumberListEditor({ kind, title, placeholder, numbers, busy, onAdd, onRe
       ) : null}
     </div>
   )
-}
+})
