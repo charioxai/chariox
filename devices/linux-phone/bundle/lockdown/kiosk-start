@@ -166,8 +166,10 @@ def _retry_delay_secs(failures):
 
 def _refresh_local_ui_url(current_url, *, home=None, runner=subprocess.run):
     """Arm a fresh single-use local-UI launch on the phone's kernel on retry, and learn its current port.
+    Also leaves the Cloud address kiosk-session fell back to while the kernel was still starting (row 1532).
     The URL carries no secret: every process can read the browser's command line."""
-    if not _is_loopback_http_url(current_url):
+    ui_dir = os.environ.get("CHARIOX_KERNEL_UI_DIR") or "/usr/local/share/chariox/web-ui"
+    if not _is_loopback_http_url(current_url) and not os.path.isfile(os.path.join(ui_dir, "index.html")):
         return current_url
     base_home = home if home is not None else os.environ.get("HOME", "")
     ticket_bin = None
@@ -418,14 +420,13 @@ def start(command):
     recovery = Gtk.Button(label="Return to Chariox", halign=Gtk.Align.CENTER)
 
     def refresh_url_if_needed():
-        nonlocal url, needs_ticket_refresh, launched_kernel
+        nonlocal url, needs_ticket_refresh, endpoint, launched_kernel
         if not needs_ticket_refresh:
             return
         needs_ticket_refresh = False
-        if not _is_loopback_http_url(url):
-            return
         fresh = _refresh_local_ui_url(url)
-        if endpoint:
+        if _is_loopback_http_url(fresh):
+            endpoint = _local_ui_endpoint_path()
             launched_kernel = _endpoint_identity(endpoint)
         if fresh != url:
             url = fresh

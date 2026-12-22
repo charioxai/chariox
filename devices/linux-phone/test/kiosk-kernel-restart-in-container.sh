@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Row 1478: the installed kiosk follows a restarted kernel to its new local-UI port (no network in the container).
+# Rows 1478 and 1532: the installed kiosk finds a late or restarted kernel (no network in the container).
+# Usage: kiosk-kernel-restart-in-container.sh late|restart
 set -euo pipefail
 bash /src/lockdown.sh --profile product --user mobian --app-url 'https://app.example.test/terminal?ui=os' --headless >/dev/null
 install -d -m 755 /usr/local/share/chariox/web-ui
@@ -16,4 +17,4 @@ chmod 755 /home/mobian/.local/bin/chariox-kernel
 chown -R mobian /home/mobian/.local
 export XDG_RUNTIME_DIR=/run/kiosk WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 WLR_HEADLESS_OUTPUTS=1
 cd /home/mobian
-runuser -u mobian -- dbus-run-session -- python3 /src/test/kiosk-kernel-restart.py
+runuser -u mobian -- dbus-run-session -- python3 /src/test/kiosk-kernel-restart.py "$1"
