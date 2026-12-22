@@ -828,7 +828,14 @@ pub(super) fn run() -> Result<(), String> {
         };
         // The codec's last row: the reference of its next delta.
         let mut last: Option<(String, u64)> = None;
+        let mut force_key_encoder: Option<String> = None;
         while let Ok((mut q, lease, queued, route)) = codec_rx.recv() {
+            if locked_direct(&codec_direct).take_stalled()
+                || force_key_encoder.as_deref() == Some(q.encoder.as_str())
+            {
+                q.reset = json!(true);
+                force_key_encoder = None;
+            }
             if matches!(route, Route::Lease(_))
                 && locked_direct(&codec_direct)
                     .needs_key(last.as_ref().filter(|(e, _)| *e == q.encoder).map(|l| l.1))
@@ -861,6 +868,7 @@ pub(super) fn run() -> Result<(), String> {
                             let mut direct = locked_direct(&codec_direct);
                             if !direct.send(generation, &value, epoch()) {
                                 direct.discard(&value);
+                                force_key_encoder = Some(q.encoder.clone());
                             }
                             Ok(())
                         }

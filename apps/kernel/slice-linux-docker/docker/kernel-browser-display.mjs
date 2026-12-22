@@ -346,7 +346,17 @@ export class DisplayStream {
     if(!this.leased)return 0;
     this.endLease();this.leased=false;this.streak=0;
     if(!Number.isSafeInteger(afterSequence)||afterSequence<=this.sequence)return 0;
-    const frames=afterSequence-this.sequence;this.sequence=afterSequence;this.regionSource?.dropStale?.();this.invalidate(true,'lease');return frames;
+    const frames=afterSequence-this.sequence;this.sequence=afterSequence;
+    if(!this.producer?.holdsVideo)this.regionSource?.dropStale?.();
+    // Keep the continuous H.264 reference chain across a clean direct-lease end on an unprotected Tab display;
+    // worker.rs automatically forces an IDR if any leased frame was discarded or stalled.
+    if(this.tabDisplay&&this.dependencies&&this.previous&&this.compositorMasks==='[]'&&this.producer){
+      if(Number.isSafeInteger(this.encoder?.chainSequence))this.encoder.chainSequence+=frames;
+      this.keyReason=undefined;
+      this.refiner?.invalidate();
+      this.exact=false;this.compositorSerial=null;this.compositorCommittedSerial=null;this.repair=null;this.repairSerial=null;
+    }else this.invalidate(true,'lease');
+    return frames;
   }
   endLease(){if(this.leased||this.leaseTimer)this.keyReason='lease_end';clearInterval(this.leaseTimer);this.leaseTimer=null;this.encoder?.nativeRetireState?.(this.encoder.nativeSession);}
   // `reencode` false: the frame in hand is itself an independent key, so the producer's chain already restarts with it.
@@ -566,9 +576,13 @@ export class DisplayStream {
     // when no encoded frame is discarded (same DPB as the live viewer VideoDecoder).
     if (this.tabDisplay && !watch && this.dependencies && this.previous && this.compositorMasks === '[]' && this.producer && !this.producer.holdsVideo) {
       this.producer.dropPending(); this.refiner?.invalidate();
+      this.exact = false; this.compositorSerial = null; this.compositorCommittedSerial = null;
     } else this.invalidate(true,'park');
     this.regionSource?.park?.(this.parked);
-    if (!this.parked) { for (const wake of this.unparkWaiters ?? []) wake(); this.unparkWaiters = null; }
+    if (!this.parked) {
+      if (this.tabDisplay) this.keyAt = performance.now();
+      for (const wake of this.unparkWaiters ?? []) wake(); this.unparkWaiters = null;
+    }
   }
   waitUnparked(ms, signal) {
     if (!this.parked || signal?.aborted) return Promise.resolve();

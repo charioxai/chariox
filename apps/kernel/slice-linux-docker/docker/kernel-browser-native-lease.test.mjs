@@ -176,3 +176,28 @@ test('L3 only sustained motion is offered a lease; a lease end starts the count 
   defaults.adoptLease(sequence);clock+=16;await frame();assert.equal(offered,2,'the end of a lease restarts the count');
  }finally{await defaults.close()}
 });
+
+test('L3 unprotected Tab display keeps continuous H.264 chain across clean adoptLease without forcing an IDR',async()=>{
+ const {s}=stream();let invalidated=0,droppedStale=0;
+ s.tabDisplay=true;s.compositorMasks='[]';
+ s.encoder.chainSequence=9;
+ s.producer={holdsVideo:true,invalidate(){invalidated++},dropPending(){},async close(){}};
+ s.regionSource={dropStale(){droppedStale++}};
+ try{
+  const first=await s.frame(source(offer([]),true,true),'d',0);
+  assert.ok(first[directLease](),'lease granted');
+  // Worker sent leased frames 2..6 cleanly (5 frames); adoptLease advances encoder.chainSequence by 5 (9 -> 14)
+  // so PortableEncoder.nativeEncode accepts the post-lease delta without native_chain_gap.
+  const next=await s.frame(source(null,true,false),'d',6);
+  assert.ok(next,'delta frame after clean Tab lease end must ship without being discarded for an IDR');
+  assert.equal(next.sequence,7);
+  assert.equal(next.key,false);
+  assert.equal(s.encoder.chainSequence,14,'encoder.chainSequence must advance by leased frames count');
+  assert.equal(invalidated,0,'producer must not be invalidated for a 26 KB lease IDR');
+  assert.equal(droppedStale,0,'fresh post-unpark sample in producer must not be dropped by adoptLease');
+  // Unparking a Tab display refreshes keyAt so nativePatchable keeps video chain during settling instead of auto_retired IDR.
+  s.producer.holdsVideo=false;s.keyAt=0;
+  s.park(true);s.park(false);
+  assert.ok(s.keyAt>0,'unparking Tab display refreshes keyAt for settling window');
+ }finally{await s.close()}
+});

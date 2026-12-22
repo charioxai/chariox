@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 /// Frames sent and not yet delivered (the kernel queues at most four).
 const IN_FLIGHT: u64 = 2;
 /// No damage this long ends a lease, so Node's refiner repairs the frame.
-const QUIET: Duration = Duration::from_millis(120);
+const QUIET: Duration = Duration::from_millis(600);
 /// A sent frame the kernel never takes ends the lease.
 const STALL: Duration = Duration::from_secs(1);
 
@@ -51,6 +51,8 @@ pub(super) struct Direct {
     root: PathBuf,
     /// Lease generations that ended; the main loop tells Node, then reads back for it.
     pub(super) ended: Vec<u64>,
+    /// True when a lease ended with an undelivered frame (STALL), so the next encode forces an IDR.
+    stalled: bool,
 }
 
 impl Direct {
@@ -65,6 +67,7 @@ impl Direct {
             incoming: Vec::new(),
             root,
             ended: Vec::new(),
+            stalled: false,
         }
     }
 
@@ -184,11 +187,20 @@ impl Direct {
             return false;
         };
         let waiting = lease.sent - lease.delivered;
-        if (waiting == 0 && idle > QUIET) || (waiting > 0 && lease.since.elapsed() > STALL) {
+        if waiting > 0 && lease.since.elapsed() > STALL {
+            self.stalled = true;
+            self.end();
+            return false;
+        }
+        if waiting == 0 && idle > QUIET {
             self.end();
             return false;
         }
         waiting >= IN_FLIGHT
+    }
+
+    pub(super) fn take_stalled(&mut self) -> bool {
+        std::mem::take(&mut self.stalled)
     }
 
     /// The first leased delta must follow the packet the client holds.
@@ -477,5 +489,28 @@ mod tests {
             )
             .is_err());
         unsafe { libc::close(write) };
+    }
+
+    #[test]
+    fn quiet_end_preserves_chain_while_stall_marks_reset_needed() {
+        let (mut direct, write, _kernel) = leased();
+        assert!(direct.send(2, &encoded(41, 40), 1.));
+        direct.lease.as_mut().unwrap().delivered = 1;
+        assert!(!direct.hold(QUIET + Duration::from_millis(1)));
+        assert!(direct.lease.is_none());
+        assert!(!direct.take_stalled(), "clean QUIET end leaves DPB intact");
+        unsafe { libc::close(write) };
+
+        let (mut direct, write2, _kernel2) = leased();
+        assert!(direct.send(2, &encoded(41, 40), 1.));
+        direct.lease.as_mut().unwrap().since = Instant::now() - STALL - Duration::from_millis(1);
+        assert!(!direct.hold(Duration::ZERO));
+        assert!(direct.lease.is_none());
+        assert!(
+            direct.take_stalled(),
+            "undelivered STALL end must force next IDR"
+        );
+        assert!(!direct.take_stalled());
+        unsafe { libc::close(write2) };
     }
 }
