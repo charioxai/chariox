@@ -140,7 +140,7 @@ fn sharing(contacts: &[Contact]) -> BTreeSet<(usize, usize)> {
 }
 
 /// What two items that reach the same person have in common however they are written.
-fn ending(item: &Item) -> Option<String> {
+pub(super) fn ending(item: &Item) -> Option<String> {
     match item {
         Item::Phone(phone) => {
             let digits: String = phone.number.chars().filter(char::is_ascii_digit).collect();

@@ -111,7 +111,7 @@ pub(crate) fn changes_from_book(
     for card in gone {
         // Whoever deleted the card had not seen a change that was still to go there: the contact stays, and its
         // card is added again.
-        let had_seen_all = stored.get(card.contact_id.as_str()).is_none_or(|record| {
+        let had_seen_all = stored.get(card.contact_id.as_str()).is_some_and(|record| {
             on_a_card(&record.details()) == on_a_card(&cards.details(&card.card))
         });
         if had_seen_all {

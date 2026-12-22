@@ -1,0 +1,102 @@
+//! The contacts as they are read: kept in memory and made anew after a change, so a caller's name, a list or a search
+//! waits neither for the store nor for the phone's address book.
+use super::details::Item;
+use super::joined::{ending, people, People, Person};
+use super::record::ContactRecord;
+use crate::device::same_phone_number;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) struct ShownContacts {
+    /// By name; those without a name come last.
+    people: Vec<Person>,
+    maybe_one: BTreeSet<(String, String)>,
+    /// Where in `people` a number is, by the digits every way of writing it ends with.
+    by_number: BTreeMap<String, Vec<usize>>,
+    by_id: BTreeMap<String, usize>,
+    /// The store's sequence this was made from.
+    pub(crate) sequence: u64,
+}
+
+impl std::fmt::Debug for ShownContacts {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ShownContacts")
+            .field("people", &self.people.len())
+            .field("sequence", &self.sequence)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ShownContacts {
+    pub(crate) fn new(records: &[ContactRecord], sequence: u64) -> Self {
+        let People {
+            mut people,
+            maybe_one,
+        } = people(records);
+        people.sort_by_cached_key(|person| {
+            let name = person.details.name.to_lowercase();
+            (name.is_empty(), name, person.ids[0].clone())
+        });
+        let mut by_number = BTreeMap::<String, Vec<usize>>::new();
+        let mut by_id = BTreeMap::new();
+        for (index, person) in people.iter().enumerate() {
+            for item in &person.details.items {
+                if let (Item::Phone(_), Some(ending)) = (item, ending(item)) {
+                    let known = by_number.entry(ending).or_default();
+                    if known.last() != Some(&index) {
+                        known.push(index);
+                    }
+                }
+            }
+            by_id.extend(person.ids.iter().map(|id| (id.clone(), index)));
+        }
+        Self {
+            people,
+            maybe_one,
+            by_number,
+            by_id,
+            sequence,
+        }
+    }
+
+    pub(crate) fn people(&self) -> &[Person] {
+        &self.people
+    }
+
+    /// Two people, by the ids they are known by, who may be one: offered to the person, never joined here.
+    pub(crate) fn maybe_one(&self) -> impl Iterator<Item = (&Person, &Person)> {
+        self.maybe_one
+            .iter()
+            .filter_map(|(one, other)| Some((self.with_id(one)?, self.with_id(other)?)))
+    }
+
+    /// The person this contact is shown as, also by the id of a contact that was joined with another.
+    pub(crate) fn with_id(&self, id: &str) -> Option<&Person> {
+        self.by_id.get(id).map(|index| &self.people[*index])
+    }
+
+    /// Everyone who has this number, by name. More than one when people share it.
+    pub(crate) fn with_number(&self, number: &str) -> Vec<&Person> {
+        let has_number = |person: &&Person| {
+            person.details.items.iter().any(
+                |item| matches!(item, Item::Phone(phone) if same_phone_number(&phone.number, number)),
+            )
+        };
+        let asked = Item::Phone(crate::local::ContactPhone {
+            number: number.to_owned(),
+            label: None,
+        });
+        match ending(&asked) {
+            Some(ending) => self
+                .by_number
+                .get(&ending)
+                .into_iter()
+                .flatten()
+                .map(|index| &self.people[*index])
+                .filter(has_number)
+                .collect(),
+            // A short number, such as a service's.
+            None => self.people.iter().filter(has_number).collect(),
+        }
+    }
+}
