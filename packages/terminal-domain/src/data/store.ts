@@ -145,6 +145,20 @@ export function createDataStore(options: DataStoreOptions): DataStore {
     entries.set(addressKey(record.kernel, record.resource, record.params), entryOf(record.resource, record.kernel as KernelId | null, record.params, data, resource.partialWhenRemembered ? null : record.revision, record.fetchedAt, record.confirmedAt, false))
     return true
   }
+  /**
+   * A record a sibling tab wrote. What this page confirmed itself stays confirmed here: its own feed or read keeps it current and, holding
+   * the same revision, would not answer again (row 1225: the first tab's Inbox waited for its machines forever). A newer copy is shown; an
+   * older one, or the partial copy of a resource whose remembered value leaves out live parts, does not replace what this page heard.
+   */
+  const adoptExternal = (record: StoredRecord): boolean => {
+    const key = addressKey(record.kernel, record.resource, record.params)
+    const held = entries.get(key)
+    if (!held?.confirmedHere) return adopt(record)
+    if (byName.get(record.resource)?.partialWhenRemembered || record.confirmedAt <= held.confirmedAt || !adopt(record)) return false
+    const taken = entries.get(key)!
+    entries.set(key, entryOf(taken.resource, taken.kernel, taken.params, taken.data, taken.revision, taken.fetchedAt, taken.confirmedAt, true))
+    return true
+  }
   const decoded = (resource: AnyResource) => resource.windowDecoder?.loaded() ?? true
   /** Starts loading a window resource's decoder; once it is in, the records remembered for it are read and the writes that waited are applied. */
   const decode = (resource: AnyResource, decoder: WindowDecoder) => {
@@ -249,7 +263,7 @@ export function createDataStore(options: DataStoreOptions): DataStore {
       const key = addressKey(address.kernel, address.resource, address.params)
       const stored = await persistence.read(address).catch(() => undefined)
       if (closed || retired || generation !== token || principal !== owner) return
-      if (stored) { if (adopt(stored)) changed = true } else {
+      if (stored) { if (adoptExternal(stored)) changed = true } else {
         deferredRemembered.get(address.resource)?.delete(key)
         if (entries.delete(key)) changed = true
       }
