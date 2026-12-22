@@ -21,13 +21,14 @@ export async function validatePublicationRequirements(
   client: KernelLookupClient,
   workspaceId?: string,
 ) {
-  if (requirements.schema_version === 1) {
-    return validateLegacyRequirements(requirements, client, workspaceId)
+  const record = objectRecord(requirements, "publication requirements")
+  if (record.schema_version === 1) {
+    return validateLegacyRequirements(requirements as Extract<WorkflowPublicationRequirements, { schema_version: 1 }>, client, workspaceId)
   }
-  if (requirements.schema_version === 2) {
-    return validateExactExtensionRequirements(requirements, client, workspaceId)
+  if (record.schema_version === 2) {
+    return validateExactExtensionRequirements(requirements as Extract<WorkflowPublicationRequirements, { schema_version: 2 }>, client, workspaceId)
   }
-  throw new Error(`unsupported publication requirements schema_version ${(requirements as { schema_version: unknown }).schema_version}`)
+  throw new Error(`unsupported publication requirements schema_version ${record.schema_version}`)
 }
 
 async function validateLegacyRequirements(
@@ -35,12 +36,17 @@ async function validateLegacyRequirements(
   client: KernelLookupClient,
   workspaceId?: string,
 ) {
+  const mcps = optionalRequirementArray(requirements.mcps, "publication requirements mcps")
+  const skills = optionalRequirementArray(requirements.skills, "publication requirements skills")
+  const scripts = optionalRequirementArray(requirements.scripts, "publication requirements scripts")
+  const connectors = optionalRequirementArray(requirements.connectors, "publication requirements connectors")
+  const credentials = optionalRequirementArray(requirements.credentials, "publication requirements credentials")
   const missing = [
-    ...await missingNamedRequirements("mcp", requirements.mcps, () => listKernelNames(client, listMcpServersRequest(workspaceId), "McpServersListed", "mcps")),
-    ...await missingNamedRequirements("skill", requirements.skills, noInstalledSkillExtensions),
-    ...await missingNamedRequirements("script", requirements.scripts, () => listKernelNames(client, listScriptsRequest(workspaceId), "ScriptsListed", "scripts")),
-    ...await missingNamedRequirements("connector", requirements.connectors, () => listKernelNames(client, listConnectorsRequest(), "ConnectorsListed", "connectors")),
-    ...await missingNamedRequirements("credential", requirements.credentials, () => listKernelNames(client, listCredentialsRequest(), "CredentialsListed", "credentials")),
+    ...await missingNamedRequirements("mcp", mcps, () => listKernelNames(client, listMcpServersRequest(workspaceId), "McpServersListed", "mcps"), "publication requirements mcps"),
+    ...await missingNamedRequirements("skill", skills, noInstalledSkillExtensions, "publication requirements skills"),
+    ...await missingNamedRequirements("script", scripts, () => listKernelNames(client, listScriptsRequest(workspaceId), "ScriptsListed", "scripts"), "publication requirements scripts"),
+    ...await missingNamedRequirements("connector", connectors, () => listKernelNames(client, listConnectorsRequest(), "ConnectorsListed", "connectors"), "publication requirements connectors"),
+    ...await missingNamedRequirements("credential", credentials, () => listKernelNames(client, listCredentialsRequest(), "CredentialsListed", "credentials"), "publication requirements credentials"),
   ]
   if (missing.length > 0) {
     throw new Error(`publication requirements are missing: ${missing.join(", ")}`)
@@ -110,6 +116,11 @@ function requireArray(value: unknown, label: string): unknown[] {
   return value
 }
 
+function optionalRequirementArray(value: unknown, label: string): readonly { name?: unknown }[] | undefined {
+  if (value === undefined) return undefined
+  return requireArray(value, label) as readonly { name?: unknown }[]
+}
+
 function requireExactKeys(record: Record<string, unknown>, keys: readonly string[], label: string) {
   const expected = new Set(keys)
   if (Object.keys(record).some((key) => !expected.has(key)) || Object.keys(record).length !== expected.size) {
@@ -141,8 +152,9 @@ async function missingNamedRequirements(
   kind: string,
   requirements: readonly { name?: unknown }[] | undefined,
   loadAvailable: () => Promise<Set<string>>,
+  label = `publication requirements ${kind}`,
 ) {
-  const required = uniqueNames(requirements)
+  const required = uniqueNames(requirements, label)
   if (required.length === 0) return []
   const available = await loadAvailable()
   return required
@@ -157,6 +169,16 @@ async function listKernelNames(
   field: string,
 ) {
   const response = await client.send(request)
+  if (!response || typeof response !== "object" || Array.isArray(response)) {
+    throw new Error(`publication requirements kernel lookup failed (${variant}): invalid response`)
+  }
+  if (Object.hasOwn(response, "Error")) {
+    const errorPayload = response.Error
+    const detail = errorPayload && typeof errorPayload === "object" && typeof (errorPayload as { message?: unknown }).message === "string"
+      ? (errorPayload as { message: string }).message
+      : String(errorPayload)
+    throw new Error(`publication requirements kernel lookup failed (${variant}): ${detail}`)
+  }
   const payload = response[variant] as Record<string, unknown> | undefined
   const items = Array.isArray(payload?.[field]) ? payload[field] as unknown[] : []
   return new Set(items.flatMap((item) => itemNames(item)))
@@ -170,10 +192,12 @@ function itemNames(item: unknown) {
     .map((value) => value.trim())
 }
 
-function uniqueNames(requirements: readonly { name?: unknown }[] | undefined) {
+function uniqueNames(requirements: readonly { name?: unknown }[] | undefined, label: string) {
   const seen = new Set<string>()
   const names: string[] = []
-  for (const requirement of requirements ?? []) {
+  const entries = requirements ?? []
+  for (let index = 0; index < entries.length; index += 1) {
+    const requirement = objectRecord(entries[index], `${label}[${index}]`)
     const name = typeof requirement.name === "string" ? requirement.name.trim() : ""
     if (!name || seen.has(name)) continue
     seen.add(name)
