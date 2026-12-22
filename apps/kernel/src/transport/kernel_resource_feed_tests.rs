@@ -2143,7 +2143,7 @@ mod device {
                 can_reply: true,
                 direction: crate::local::SmsDirection::Inbound,
                 state: crate::local::SmsDeliveryState::Received,
-                body: "Secret gate code 9988".into(),
+                body: "Secret gate code zqvxkplm".into(),
                 timestamp_ms: crate::session::unix_epoch_ms(),
                 read_at_ms: None,
                 sent_by: crate::local::SmsSenderKind::Peer,
@@ -2162,7 +2162,7 @@ mod device {
                 "thread-1",
                 "sms-msg-1",
                 "Mom",
-                "Secret gate code 9988",
+                "Secret gate code zqvxkplm",
             )
             .await
             .unwrap();
@@ -2170,7 +2170,7 @@ mod device {
         let sms_json = sms_body.to_string();
         assert!(
             !sms_json.contains("Mom")
-                && !sms_json.contains("9988")
+                && !sms_json.contains("zqvxkplm")
                 && !sms_json.contains("thread-1")
                 && !sms_json.contains(crate::session::DEFAULT_LOCAL_USER_ID),
             "locked screen feed must never leak private SMS sender, body, owner, or thread id: {sms_json}"
