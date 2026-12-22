@@ -2680,16 +2680,26 @@ export class BrowserMirror2Renderer {
   }
   // An image with a source but no bytes here yet (in flight, or a lazy image the page has not loaded) shows an empty
   // image of no intrinsic size, laid out like the kernel's pending image: without a src Chromium draws its alt text.
+  // An image already displaying a resolved resource keeps it on screen until the replacement key's bytes arrive,
+  // matching Chromium's current-request retention and avoiding a 0x0 collapse/CLS flash during DPR or src upgrades.
   private image(id: string, element: Element, key: string | null): void {
     const url = key ? this.resources.get(key) ?? null : null
     // A candidate at another density (`chariox-density`, the kernel's pick for this viewer) keeps that intrinsic size.
     if (element.localName === 'img') {
       const density = Number(this.records.get(id)?.attrs?.['chariox-density'] ?? 1), srcset = url && density !== 1 ? `${url} ${density}x` : null
-      if (srcset) element.setAttribute('srcset', srcset); else element.removeAttribute('srcset')
-      if (!srcset && (url || key)) element.setAttribute('src', url ?? PENDING_IMAGE); else element.removeAttribute('src')
+      const painted = element.hasAttribute('srcset') || (element.hasAttribute('src') && element.getAttribute('src') !== PENDING_IMAGE)
+      if (url || !key || !painted) {
+        if (srcset) element.setAttribute('srcset', srcset); else element.removeAttribute('srcset')
+        if (!srcset && (url || key)) element.setAttribute('src', url ?? PENDING_IMAGE); else element.removeAttribute('src')
+      }
     }
-    else if (element.localName === 'use') { const file = url && key ? this.sprite(key) : null; if (file) element.setAttribute('href', `${file}${this.records.get(id)?.attrs?.href ?? ''}`); else element.removeAttribute('href') }
-    else if (element.namespaceURI === NS.svg) { if (url) element.setAttribute('href', url); else element.removeAttribute('href') }
+    else if (element.localName === 'use') {
+      if (!key || url) {
+        const file = url && key ? this.sprite(key) : null
+        if (file) element.setAttribute('href', `${file}${this.records.get(id)?.attrs?.href ?? ''}`); else element.removeAttribute('href')
+      }
+    }
+    else if (element.namespaceURI === NS.svg) { if (url) element.setAttribute('href', url); else if (!key) element.removeAttribute('href') }
     const record = this.records.get(id); if (record) { if (key) record.res = key; else delete record.res }
     if (record?.kind === 'tile' && element.localName === 'video') this.tilePoster(record, element as HTMLElement)
   }
