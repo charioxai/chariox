@@ -111,3 +111,34 @@ test("progress does not refresh another lane or a stalled response", async t => 
   t.mock.timers.tick(20)
   await controlRejected
 })
+
+test("KernelPendingRequestRegistry guards duplicate IDs, stale handles, invalid timeouts, and >32-bit delays", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000 })
+  const registry = new KernelPendingRequestRegistry(1_000)
+
+  assert.throws(() => registry.register("", "control"), /non-empty/)
+  assert.throws(() => registry.register("bad-neg", "control", -1), /timeoutMs/)
+  assert.throws(() => registry.register("bad-nan", "control", Number.NaN), /timeoutMs/)
+  assert.throws(() => registry.register("bad-max", "control", 10, Number.NaN), /maximumWaitMs/)
+
+  const first = registry.register<string>("dup-id", "control", 1_000)
+  assert.throws(() => registry.register("dup-id", "control", 1_000), /duplicate/)
+  registry.take("dup-id")?.resolve("first")
+  assert.equal(await first.promise, "first")
+
+  const second = registry.register<string>("dup-id", "control", 1_000)
+  first.setRelayDecryptResponse(() => "stale")
+  first.reject(new LocalIpcError("stale", "stale", "write_failed", true))
+  const secondPending = registry.take("dup-id")
+  assert.equal(secondPending?.relayDecryptResponse, null)
+  secondPending?.resolve("second")
+  assert.equal(await second.promise, "second")
+
+  const longDelay = 2_147_483_647 + 5_000
+  const longRequest = registry.register<string>("long-wait", "control", longDelay)
+  const longRejected = assert.rejects(longRequest.promise, /timed out/)
+  t.mock.timers.tick(10_000)
+  assert.equal(registry.hasPending("control"), true)
+  t.mock.timers.tick(longDelay - 10_000)
+  await longRejected
+})
