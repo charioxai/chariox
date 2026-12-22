@@ -69,7 +69,7 @@ test("tracker#401: one finger moves a zoomed page to its edges and never past th
 })
 
 test("tracker#401: a double tap zooms to the text column and back, and stays two presses on a button", async t => {
-  const { tap, state, painted, button, wait } = phone(t)
+  const { tap, pinch, state, painted, button, wait } = phone(t)
   tap([100, 400]); assert.equal(tap([102, 400]).defaultPrevented, true); await painted()
   const { x, scale } = state()
   assert.ok(scale > 2.2 && Math.abs(x + 100 * scale - 200) < .01, "the column fills the width, in the middle")
@@ -79,6 +79,10 @@ test("tracker#401: a double tap zooms to the text column and back, and stays two
   assert.equal(state().scale, 1)
   wait(1000); tap([100, 400]); wait(1000); tap([100, 400]); await painted()
   assert.equal(state().scale, 1, "two slow taps are no double tap")
+  await pinch(50, 100)
+  const zoomed = state()
+  wait(1000); tap([100, 400], button); assert.equal(tap([100, 400], button).defaultPrevented, false); await painted()
+  assert.deepEqual(state(), zoomed, "a button keeps both its presses on a zoomed page too")
 })
 
 test("tracker#401: a second finger outside the page makes no pinch", async t => {

@@ -12,6 +12,18 @@ const calendar = {
 } as unknown as NonNullable<ComponentProps<typeof Clock>["calendar"]>
 
 test.afterEach(cleanup)
+// First: later tests find the month already loaded.
+test("a press elsewhere while the month loads closes it, so it never opens after that", async () => {
+  render(<Clock calendar={calendar} />)
+  const clock = screen.getByRole("button", { name: /Calendar/ })
+  fireEvent.click(clock)
+  assert.ok(!screen.queryByRole("dialog"), "the month is still loading")
+  assert.equal(clock.getAttribute("aria-expanded"), "true")
+  fireEvent.pointerDown(document.body)
+  assert.equal(clock.getAttribute("aria-expanded"), "false")
+  await act(async () => { await import("./calendar-popover.js"); await new Promise(resolve => setTimeout(resolve, 0)) })
+  assert.ok(!screen.queryByRole("dialog"))
+})
 test("the month is loaded when the pointer reaches the clock, so the click opens it at once", async () => {
   render(<Clock calendar={calendar} />)
   const clock = screen.getByRole("button", { name: /Calendar/ })
