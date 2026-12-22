@@ -21,7 +21,7 @@ export class MirrorCssEvents {
       entry = { connection: world.connection, sessionId: world.sessionId, worlds: new Map(), headers: new Map(), changed: new Map(), streams: new Set(), timer: null };
       const off = world.connection.subscribe(message => this.event(entry, message));
       entry.stop = () => { entry.stopped = true; off(); clearTimeout(entry.timer); if (this.sessions.get(entry.sessionId) === entry) this.sessions.delete(entry.sessionId); };
-      this.sessions.set(world.sessionId, entry);
+      this.sessions.set(entry.sessionId, entry);
     }
     entry.worlds.set(frameId, world.contextId); entry.streams.add(streamId);
     entry.ready ??= (async () => {

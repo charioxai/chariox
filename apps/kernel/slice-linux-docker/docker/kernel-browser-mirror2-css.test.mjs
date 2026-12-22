@@ -138,3 +138,100 @@ test('MP-10 Row 1449: constructed and regular owner-node sheet add/remove wake o
     css.release('s1');
   }
 });
+
+function makeFakeConnection() {
+  const listeners = new Set();
+  const calls = [];
+  let failCallFunction = false;
+  return {
+    calls,
+    setFailCallFunction(value) { failCallFunction = value; },
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    emit(message) {
+      for (const fn of [...listeners]) fn(message);
+    },
+    async send(method, params, sessionId) {
+      calls.push({ method, params, sessionId });
+      if (method === "DOM.resolveNode") return { object: { objectId: `obj-${params.backendNodeId}` } };
+      if (method === "Runtime.callFunctionOn" && failCallFunction) throw new Error("context gone");
+      return {};
+    },
+  };
+}
+
+// The flush runs in its own task: wait for the calls it makes.
+const flushed = async (connection, count) => { for (let i = 0; i < 200 && connection.calls.length < count; i++) await new Promise((resolve) => setTimeout(resolve, 5)); };
+
+test("MirrorCssEvents marks adopted sheets on styleSheetAdded and styleSheetRemoved after enable", async () => {
+  const connection = makeFakeConnection();
+  const css = new MirrorCssEvents();
+  await css.watch({ connection, sessionId: "s1", contextId: 11 }, "frame-1", "stream-1");
+  connection.calls.length = 0;
+
+  // Adopting a pre-populated CSSStyleSheet emits only styleSheetAdded (isConstructed: true).
+  connection.emit({
+    sessionId: "s1",
+    method: "CSS.styleSheetAdded",
+    params: { header: { styleSheetId: "cs-1", frameId: "frame-1", isConstructed: true } },
+  });
+  await flushed(connection, 1);
+  assert.deepEqual(
+    connection.calls.filter((c) => c.method === "Runtime.evaluate").map((c) => c.params.expression),
+    ['globalThis.__charioxMirror2?.sheetChanged("adopted")'],
+  );
+
+  connection.calls.length = 0;
+  // Removing the adopted sheet emits only styleSheetRemoved.
+  connection.emit({
+    sessionId: "s1",
+    method: "CSS.styleSheetRemoved",
+    params: { styleSheetId: "cs-1" },
+  });
+  await flushed(connection, 1);
+  assert.deepEqual(
+    connection.calls.filter((c) => c.method === "Runtime.evaluate").map((c) => c.params.expression),
+    ['globalThis.__charioxMirror2?.sheetChanged("adopted")'],
+  );
+
+  css.release("stream-1");
+});
+
+test("MirrorCssEvents marks owner node when sheet.disabled toggles via styleSheetRemoved/Added and releases object on failure", async () => {
+  const connection = makeFakeConnection();
+  const css = new MirrorCssEvents();
+  await css.watch({ connection, sessionId: "s1", contextId: 11 }, "frame-1", "stream-1");
+  connection.calls.length = 0;
+
+  // Enabling or dynamically adding a stylesheet with ownerNode marks that backend node.
+  connection.emit({
+    sessionId: "s1",
+    method: "CSS.styleSheetAdded",
+    params: { header: { styleSheetId: "sh-1", frameId: "frame-1", ownerNode: 42, isConstructed: false } },
+  });
+  await flushed(connection, 3);
+  assert.deepEqual(
+    connection.calls.map((c) => c.method),
+    ["DOM.resolveNode", "Runtime.callFunctionOn", "Runtime.releaseObjectGroup"],
+  );
+  assert.equal(connection.calls[0].params.backendNodeId, 42);
+
+  // Disabling the sheet emits styleSheetRemoved; even if Runtime.callFunctionOn fails, the node is still released.
+  connection.calls.length = 0;
+  connection.setFailCallFunction(true);
+  connection.emit({
+    sessionId: "s1",
+    method: "CSS.styleSheetRemoved",
+    params: { styleSheetId: "sh-1" },
+  });
+  await flushed(connection, 3);
+  assert.deepEqual(
+    connection.calls.map((c) => c.method),
+    ["DOM.resolveNode", "Runtime.callFunctionOn", "Runtime.releaseObjectGroup"],
+  );
+  assert.equal(connection.calls[2].params.objectGroup, connection.calls[0].params.objectGroup);
+
+  css.release("stream-1");
+});
