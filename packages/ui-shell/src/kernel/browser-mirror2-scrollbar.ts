@@ -118,7 +118,8 @@ function scanGutterSheets(doc: Document, ownSheet: CSSStyleSheet): SheetScan {
   const mediaQueries = new Set<string>()
   const skinRules: SheetScan['skinRules'] = []
   const state: CollectState = { view: doc.defaultView, hasStableRule: false, hasHideRule: false, hasSkinRule: false, hasUnparseable: false, skinRules, gutterSelectors, gutterVarSelectors, displaySelectors, displayVarSelectors, bgSelectors, bgVarSelectors, varSelectors, mediaQueries }
-  for (const sheet of [...doc.styleSheets, ...doc.adoptedStyleSheets]) {
+  for (const sheets of [doc.styleSheets, doc.adoptedStyleSheets]) for (let i = 0; i < sheets.length; i += 1) {
+    const sheet = sheets[i]!
     if (sheet !== ownSheet) collect(sheet, selectors, null, state, { sheets: [sheet], media: limitingMedia(sheet.media), supports: [], unknown: false })
   }
   const result: SheetScan = {
