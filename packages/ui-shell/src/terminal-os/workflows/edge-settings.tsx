@@ -2,7 +2,7 @@
 import { ServiceSection } from "../service-section.js"
 import { DetailsMenu } from "../details-menu.js"
 import { workflowEdgeHandoffHistory } from "../../react/workflows/workflow-model.js"
-import { useState } from "react"
+import { memo, useState } from "react"
 import { invokeWorkflowEndpointRequest } from "@chariox/terminal-domain"
 import type { RuntimeSessionSummary, RuntimeWorkflowEdgeSummary, RuntimeWorkflowEndpointSummary, RuntimeWorkflowNodeSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
 import { Icon } from "../icon.js"
@@ -11,7 +11,7 @@ import type { WorkflowSession } from "./workflow-session.js"
 
 type Action = (action: () => Promise<unknown>) => void
 
-export function EdgeSettings({ workflow, edge, session, controller, run }: { readonly workflow: RuntimeWorkflowSummary; readonly edge: RuntimeWorkflowEdgeSummary; readonly session: RuntimeSessionSummary; readonly controller: WorkflowSession; readonly run: Action }) {
+export const EdgeSettings = memo(function EdgeSettings({ workflow, edge, session, controller, run }: { readonly workflow: RuntimeWorkflowSummary; readonly edge: RuntimeWorkflowEdgeSummary; readonly session: RuntimeSessionSummary; readonly controller: WorkflowSession; readonly run: Action }) {
   const [confirming, setConfirming] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const label = (id: string | null | undefined) => workflow.nodes?.find(node => node.id === id)?.public_label || id || ""
@@ -24,4 +24,4 @@ export function EdgeSettings({ workflow, edge, session, controller, run }: { rea
     <div className="workflow-node-delete">{confirming ? <><p>Remove this edge? Both connected nodes and their agents stay in the workflow.</p><div className="workflow-node-field-actions"><button type="button" className="button-secondary" onClick={() => setConfirming(false)}>Cancel</button><button type="button" className="button-danger" data-solid="true" data-danger="true" onClick={() => run(async () => { await controller.design({ kind: "edge_remove", workflow_id: workflow.id, edge_id: edge.id }) })}>Remove edge</button></div></> : <button type="button" className="button-danger" data-danger="true" onClick={() => setConfirming(true)}><Icon name="trash" /><span>Remove edge</span></button>}</div>
     <p className="workflow-settings-notice" role="status" hidden={!notice}>{notice}</p>
   </div>
-}
+})

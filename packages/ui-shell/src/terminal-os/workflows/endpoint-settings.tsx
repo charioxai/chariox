@@ -2,7 +2,7 @@
 import { ServiceSection } from "../service-section.js"
 import type { NotificationSource } from "@chariox/terminal-domain"
 import { DetailsMenu } from "../details-menu.js"
-import { useEffect, useState } from "react"
+import { memo, useEffect, useState } from "react"
 import { invokeWorkflowEndpointRequest } from "@chariox/terminal-domain"
 import type { RuntimeSessionSummary, RuntimeWorkflowEdgeSummary, RuntimeWorkflowEndpointSummary, RuntimeWorkflowNodeSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
 import { EndpointTrigger, formatEndpointDateTime } from "./endpoint-trigger.js"
@@ -13,7 +13,7 @@ import type { WorkflowSession } from "./workflow-session.js"
 
 type Action = (action: () => Promise<unknown>) => void
 
-export function EndpointSettings({ workflow, endpoint, session, roomId, controller, run, sourceLocation }: { readonly workflow: RuntimeWorkflowSummary; readonly endpoint: RuntimeWorkflowEndpointSummary; readonly session: RuntimeSessionSummary; readonly roomId: string; readonly controller: WorkflowSession; readonly run: Action; readonly sourceLocation?: (source: NotificationSource) => string }) {
+export const EndpointSettings = memo(function EndpointSettings({ workflow, endpoint, session, roomId, controller, run, sourceLocation }: { readonly workflow: RuntimeWorkflowSummary; readonly endpoint: RuntimeWorkflowEndpointSummary; readonly session: RuntimeSessionSummary; readonly roomId: string; readonly controller: WorkflowSession; readonly run: Action; readonly sourceLocation?: (source: NotificationSource) => string }) {
   const [alias, setAlias] = useState(endpoint.alias || endpoint.id)
   const [prompt, setPrompt] = useState("")
   const [queue, setQueue] = useState<string | null>(null)
@@ -33,4 +33,4 @@ export function EndpointSettings({ workflow, endpoint, session, roomId, controll
     <ServiceSection label="Trigger"><EndpointTrigger session={session} workflow={workflow} endpoint={endpoint} queueRef={selectedQueue} controller={controller} run={run} sourceLocation={sourceLocation} /></ServiceSection>
     <div className="workflow-node-delete">{confirming ? <><p>Delete this entry point? The connected agent stays in the workflow.</p><div className="workflow-node-field-actions"><button type="button" className="button-secondary" onClick={() => setConfirming(false)}>Cancel</button><button type="button" className="button-danger" data-solid="true" data-danger="true" onClick={() => run(async () => { await controller.design({ kind: "endpoint_remove", workflow_id: workflow.id, endpoint_id: endpoint.id }) })}>Delete endpoint</button></div></> : <button type="button" className="button-danger" data-danger="true" onClick={() => setConfirming(true)}><Icon name="trash" /><span>Delete endpoint</span></button>}</div>
   </div>
-}
+})

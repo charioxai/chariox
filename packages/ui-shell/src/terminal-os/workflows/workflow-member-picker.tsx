@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useRef, useState } from "react"
+import { memo, useEffect, useRef, useState } from "react"
 import { agentDisplayName } from "@chariox/terminal-domain"
 import type { RuntimeSessionSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
 import { useCompact } from "../use-compact.js"
@@ -9,7 +9,7 @@ import { Icon } from "../icon.js"
 import type { WorkflowSession } from "./workflow-session.js"
 
 /** The prototype's member picker creates in the Room, then adds the acknowledged agent. */
-export function WorkflowMemberPicker({ session, workflow, controller, run, added, trigger }: { readonly session: RuntimeSessionSummary; readonly workflow: RuntimeWorkflowSummary; readonly controller: WorkflowSession; readonly run: (action: () => Promise<unknown>) => void; readonly trigger: HTMLElement; readonly added: () => void }) {
+export const WorkflowMemberPicker = memo(function WorkflowMemberPicker({ session, workflow, controller, run, added, trigger }: { readonly session: RuntimeSessionSummary; readonly workflow: RuntimeWorkflowSummary; readonly controller: WorkflowSession; readonly run: (action: () => Promise<unknown>) => void; readonly trigger: HTMLElement; readonly added: () => void }) {
   const menu = useRef<HTMLDivElement>(null)
   const phone = useCompact()
   useMenuKeys(phone ? null : trigger, menu, added)
@@ -28,4 +28,4 @@ export function WorkflowMemberPicker({ session, workflow, controller, run, added
   </>
   return phone ? <Overlay label="Add to workflow" className="phone-workflow-picker" deferFocus="after-transition" onClose={added}>{choices}</Overlay>
     : <div ref={menu} role="menu" className="workflow-member-picker" aria-label="Add to workflow">{choices}</div>
-}
+})

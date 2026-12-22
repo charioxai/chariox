@@ -2,7 +2,7 @@
 import { DetailsMenu } from "../details-menu.js"
 import { reportUiError } from "../ui-error.js"
 // Port of workflow-schema-ui.js: the prototype's Existing / New / Import controls.
-import { useMemo, useState } from "react"
+import { memo, useMemo, useState } from "react"
 import type { RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
 import { parseWorkflowSchemaJsonc } from "../../workflows/schema-jsonc.js"
 import { validateWorkflowPayloadDraft7, validateWorkflowSchemaDraft7 } from "../../workflows/workflow-schema-validation.js"
@@ -19,7 +19,7 @@ const schemaTemplate = `{
   "additionalProperties": false
 }`
 
-export function SchemaControl({ workflow, label, assigned, controller, assign, notify }: {
+export const SchemaControl = memo(function SchemaControl({ workflow, label, assigned, controller, assign, notify }: {
   readonly workflow: RuntimeWorkflowSummary; readonly label: string; readonly assigned: string | null | undefined; readonly controller: WorkflowSession; readonly assign: (id: string | null) => Promise<void>; readonly notify: (notice: string | null) => void
 }) {
   const [mode, setMode] = useState("existing")
@@ -109,7 +109,7 @@ export function SchemaControl({ workflow, label, assigned, controller, assign, n
     }}><Icon name="play" /></button></div> : null}
     {testResult ? <p className="workflow-settings-muted" role="status">{testResult}</p> : null}
   </section>
-}
+})
 
 function sampleValue(schema: unknown, depth = 0): unknown {
   if (!schema || typeof schema !== "object" || depth > 20) return null

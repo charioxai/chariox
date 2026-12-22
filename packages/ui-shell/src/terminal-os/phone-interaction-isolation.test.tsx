@@ -15339,3 +15339,27 @@ test("1394 Wave 184: SystemBar, WifiSettingsPage, ShortcutHelp, VaultNewSecret, 
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
 })
+
+test("1394 Wave 185: EdgeSettings, ExitNotifications, WorkflowQueues, EndpointSettings, EndpointNotifications, WorkflowMemberPicker, SchemaControl, and ExitSettings memoize", async () => {
+  const { EdgeSettings } = await import("./workflows/edge-settings.js")
+  const { ExitNotifications } = await import("./workflows/exit-notifications.js")
+  const { WorkflowQueues } = await import("./workflows/workflow-queues.js")
+  const { EndpointSettings } = await import("./workflows/endpoint-settings.js")
+  const { EndpointNotifications } = await import("./workflows/endpoint-notifications.js")
+  const { WorkflowMemberPicker } = await import("./workflows/workflow-member-picker.js")
+  const { SchemaControl } = await import("./workflows/schema-control.js")
+  const { ExitSettings } = await import("./workflows/exit-settings.js")
+
+  for (const [name, comp] of [
+    ["EdgeSettings", EdgeSettings],
+    ["ExitNotifications", ExitNotifications],
+    ["WorkflowQueues", WorkflowQueues],
+    ["EndpointSettings", EndpointSettings],
+    ["EndpointNotifications", EndpointNotifications],
+    ["WorkflowMemberPicker", WorkflowMemberPicker],
+    ["SchemaControl", SchemaControl],
+    ["ExitSettings", ExitSettings],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+})
