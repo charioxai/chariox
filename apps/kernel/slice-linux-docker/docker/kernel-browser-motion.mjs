@@ -97,6 +97,7 @@ export class MotionEncoder {
      const raw=sample.raw;let exact;
      // MP-10: a busy native queue skips this sample; the key stays requested.
      try{exact=await raw.nativeExact({encoder:this.encoder.nativeSession,regions:raw[displayMaskRegions]??[],patch:false});}catch(error){if(!error?.busy)throw error;continue;}
+     if(this.closed||!this.valid()||revision!==this.revision)continue;
      png=exact.data_base64;
      // MP-08/MP-10/MP-11: the native exact contract includes indexed PNGs
      // and prepared repair tiles; never send it through the RGBA-only decoder.
@@ -153,7 +154,7 @@ export class MotionEncoder {
  invalidate(reoffer=true,cause='invalidated'){this.revision++;this.keyed(cause);for(const frame of this.frames)this.encoder.discard?.(frame.encoded);this.frames=[];this.pending?.raw?.release?.();this.pending=null;if(reoffer){this.lastSerial=-1;if(!this.closed)this.offer(this.source.sample())}else this.lastSerial=Math.max(this.lastSerial,this.source.sample()?.serial??-1);}
  // Diagnostics: the first reason a key was asked for since the last one shipped (display_key timing label).
  keyed(cause){this.key=true;this.keyCause??=cause;}
- async close(){if(this.closed)return;this.closed=true;clearTimeout(this.paceTimer);this.paceTimer=null;this.wakeReady();this.off?.();this.invalidate();await this.active;}
+ close(){if(this.closing)return this.closing;this.closed=true;clearTimeout(this.paceTimer);this.paceTimer=null;this.wakeReady();this.off?.();this.invalidate(false);return this.closing=(async()=>{await this.active;})();}
 }
 
 // MD-DISPLAY-02/04: credit pressure, not a bandwidth estimator. Never exceed
