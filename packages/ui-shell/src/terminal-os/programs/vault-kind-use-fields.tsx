@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { memo } from "react"
 import type { VaultUseError, VaultUseFields } from "@chariox/terminal-domain"
 
 export const vaultKinds = ["Password", "API key", "2FA code", "Command secret", "File secret", "Payment card"] as const
@@ -6,7 +7,7 @@ export const vaultKinds = ["Password", "API key", "2FA code", "Command secret", 
 export const editableVaultKinds = ["Password", "API key", "Command secret", "File secret"] as const
 
 /** Kind and Use of one entry: each Use field has its own label and its own error beside it. */
-export function VaultKindUseFields({ kinds, kind, onKind, use, onUse, errors, disabled, autoFocus }: {
+export const VaultKindUseFields = memo(function VaultKindUseFields({ kinds, kind, onKind, use, onUse, errors, disabled, autoFocus }: {
   readonly kinds: readonly string[]; readonly kind: string; readonly onKind: (kind: string) => void
   readonly use: VaultUseFields; readonly onUse: (use: VaultUseFields) => void
   readonly errors: readonly VaultUseError[]; readonly disabled: boolean; readonly autoFocus?: boolean
@@ -19,4 +20,4 @@ export function VaultKindUseFields({ kinds, kind, onKind, use, onUse, errors, di
       <label>{kind === "Command secret" ? "Service site" : kind === "File secret" ? "File path" : "Site"}<input className="ui-input" aria-label={kind === "Command secret" ? "Service site" : "Use"} required maxLength={2048} aria-invalid={errors.some(error => error.field === "usage")} value={use.usage} disabled={disabled} onChange={event => onUse({ ...use, usage: event.currentTarget.value })} />{refusal("usage")}</label>
     </>}
   </>
-}
+})

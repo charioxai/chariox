@@ -4,7 +4,7 @@
 // windows no longer fit the bar they collapse into the prototype's
 // "Open windows" menu.
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
-import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
+import { Fragment, memo, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import type { TopBarExtensionItem, TopBarSlotContext } from "./extensions.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
@@ -65,7 +65,7 @@ function useOpenRoomActivities(navigator: Navigator, desk: Desk | null): OpenRoo
   return useSyncExternalStore(subscribe, getSnapshot)
 }
 
-export function SystemBar({ clock, status, isPoppedOut = () => false, navigator, storage, principal, kernels: outline, desk, onReveal, onClose, onDesks, onShortcuts, deskOverviewOpen, topBarAutoHide, onToggleTopBar, headersHidden, onToggleHeaders, fullscreen, onToggleFullscreen, dockHidden, onToggleDock, updateBadge, windowAudio, hiddenDeskAudio = false, topBarRight, topBarSlotContext }: {
+export const SystemBar = memo(function SystemBar({ clock, status, isPoppedOut = () => false, navigator, storage, principal, kernels: outline, desk, onReveal, onClose, onDesks, onShortcuts, deskOverviewOpen, topBarAutoHide, onToggleTopBar, headersHidden, onToggleHeaders, fullscreen, onToggleFullscreen, dockHidden, onToggleDock, updateBadge, windowAudio, hiddenDeskAudio = false, topBarRight, topBarSlotContext }: {
   /** Row 989: the waiting Software Update count of a machine, shown on its row of the machine menu. */
   readonly updateBadge?: ((id: KernelId) => number) | undefined
   /** Row 1264: whether a window on this desk is playing browser audio, with mute action. */
@@ -213,4 +213,4 @@ export function SystemBar({ clock, status, isPoppedOut = () => false, navigator,
       </div>
     </header>
   )
-}
+})

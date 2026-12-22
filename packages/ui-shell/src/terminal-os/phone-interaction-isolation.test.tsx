@@ -15316,3 +15316,26 @@ test("1394 Wave 183: PhoneBattery, Overlay, OwnerViewIndicator, CarryLayer/Carri
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
 })
+
+test("1394 Wave 184: SystemBar, WifiSettingsPage, ShortcutHelp, VaultNewSecret, VaultKindUseFields, ReviewPanel/DetailPanel, and PlaceholderView memoize", async () => {
+  const { SystemBar } = await import("./system-bar.js")
+  const { WifiSettingsPage } = await import("./wifi-settings.js")
+  const { ShortcutHelp } = await import("./shortcut-help.js")
+  const { VaultNewSecret } = await import("./programs/vault-new-secret.js")
+  const { VaultKindUseFields } = await import("./programs/vault-kind-use-fields.js")
+  const { ReviewPanel, DetailPanel } = await import("./programs/skills-review.js")
+  const { PlaceholderView } = await import("./programs/program-window.js")
+
+  for (const [name, comp] of [
+    ["SystemBar", SystemBar],
+    ["WifiSettingsPage", WifiSettingsPage],
+    ["ShortcutHelp", ShortcutHelp],
+    ["VaultNewSecret", VaultNewSecret],
+    ["VaultKindUseFields", VaultKindUseFields],
+    ["ReviewPanel", ReviewPanel],
+    ["DetailPanel", DetailPanel],
+    ["PlaceholderView", PlaceholderView],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+})

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The two panels that ask nothing of the catalog: what a staged change will do (confirmed here), and one skill's content.
+import { memo } from "react"
 import { providerLabel, type SkillCatalogView, type SkillLoadRecord } from "@chariox/terminal-domain"
 
 import type { SkillDetailView, SkillReview } from "../data/use-skills.js"
@@ -9,7 +10,7 @@ import { deliveryText, describeAction, loadedText } from "./skills-text.js"
 
 const expiry = (expiresAtMs: number) => formatLocaleShortTime(expiresAtMs)
 
-export function ReviewPanel({ review, busy, confirm, cancel }: { readonly review: SkillReview; readonly busy: boolean; readonly confirm: () => void; readonly cancel: () => void }) {
+export const ReviewPanel = memo(function ReviewPanel({ review, busy, confirm, cancel }: { readonly review: SkillReview; readonly busy: boolean; readonly confirm: () => void; readonly cancel: () => void }) {
   const { mutation, preview } = review
   return <section className="skills-panel" aria-label="Review the change" data-skills-review>
     <ul className="skills-actions">{mutation.actions.map((action, index) => <li key={index}>{describeAction(action)}</li>)}</ul>
@@ -21,9 +22,9 @@ export function ReviewPanel({ review, busy, confirm, cancel }: { readonly review
       <button type="button" className="button-secondary" onClick={cancel}>Cancel</button>
     </span>
   </section>
-}
+})
 
-export function DetailPanel({ detail, catalog, loads, close, importNative }: { readonly detail: SkillDetailView; readonly catalog: SkillCatalogView | null; readonly loads: readonly SkillLoadRecord[]; readonly close: () => void; readonly importNative: () => void }) {
+export const DetailPanel = memo(function DetailPanel({ detail, catalog, loads, close, importNative }: { readonly detail: SkillDetailView; readonly catalog: SkillCatalogView | null; readonly loads: readonly SkillLoadRecord[]; readonly close: () => void; readonly importNative: () => void }) {
   useProviderRegistry()
   if (detail.kind === "provider") {
     const { details } = detail
@@ -52,4 +53,4 @@ export function DetailPanel({ detail, catalog, loads, close, importNative }: { r
     <ul className="skills-files" aria-label="Files">{skill.files.map(file => <li key={file.path}>{file.path}<small>{file.bytes} B</small></li>)}</ul>
     <span className="skills-form-actions"><button type="button" className="button-secondary" onClick={close}>Close</button></span>
   </section>
-}
+})

@@ -2,7 +2,7 @@
 // The content of a program window tab. The prototype draws every program that has no
 // content yet as one placeholder window; a program only replaces it once the owner has
 // approved its design (see PROPOSALS.md).
-import type { HTMLAttributes, ReactNode } from "react"
+import { memo, type HTMLAttributes, type ReactNode } from "react"
 
 import type { WindowTab } from "@chariox/terminal-os-model"
 
@@ -19,7 +19,7 @@ export function renderProgramTab(tab: WindowTab): ReactNode | null {
 }
 
 /** The prototype's placeholder window; `line` replaces its "Placeholder" text with a state of the program, and an empty one draws none. */
-export function PlaceholderView({ icon, iconNode, title, line = "Placeholder", children, className, ...attributes }: { readonly icon: string; readonly iconNode?: ReactNode; readonly title: string; readonly line?: string } & HTMLAttributes<HTMLDivElement>) {
+export const PlaceholderView = memo(function PlaceholderView({ icon, iconNode, title, line = "Placeholder", children, className, ...attributes }: { readonly icon: string; readonly iconNode?: ReactNode; readonly title: string; readonly line?: string } & HTMLAttributes<HTMLDivElement>) {
   return (
     <div className={className ? `feature-view placeholder-view ${className}` : "feature-view placeholder-view"} {...attributes}>
       {iconNode ?? <Icon name={icon} />}
@@ -28,4 +28,4 @@ export function PlaceholderView({ icon, iconNode, title, line = "Placeholder", c
       {children}
     </div>
   )
-}
+})

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The shortcut list: what each key does, and the person's own bindings.
-import { useState } from "react"
+import { memo, useState } from "react"
 import { reportUiError } from "./ui-error.js"
 
 import { formatShortcut, shortcutFromKey, shortcutLabels, type ShortcutAction } from "@chariox/terminal-os-model"
@@ -10,7 +10,7 @@ import { Overlay } from "./overlay.js"
 import { useKeyPlatform } from "./key-platform.js"
 import type { Rebind, Shortcuts } from "./use-shortcuts.js"
 
-export function ShortcutHelp({ shortcuts, onCapture, onClose }: {
+export const ShortcutHelp = memo(function ShortcutHelp({ shortcuts, onCapture, onClose }: {
   readonly shortcuts: Shortcuts
   /** While a new binding is being captured the shell's own shortcuts are off. */
   readonly onCapture: (capturing: boolean) => void
@@ -51,4 +51,4 @@ export function ShortcutHelp({ shortcuts, onCapture, onClose }: {
       <p className="shortcut-help">Select a key binding, then press the replacement. Shortcut preferences belong to the user, not a Room or Desk.</p>
     </Overlay>
   )
-}
+})
