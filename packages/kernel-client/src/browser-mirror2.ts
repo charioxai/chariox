@@ -688,6 +688,7 @@ export class BrowserMirror2Renderer {
         if (url && !srcset) element.setAttribute('src', url); else element.removeAttribute('src')
       }
     }
+    else if (element.localName === 'input' && (element as HTMLInputElement).type === 'image') { if (url) element.setAttribute('src', url); else element.removeAttribute('src') }
     else if (element.localName === 'use') {
       if (!key || url) {
         const file = url && key ? this.sprite(key) : null
