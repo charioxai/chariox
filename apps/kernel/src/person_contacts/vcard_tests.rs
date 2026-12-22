@@ -366,7 +366,7 @@ fn text_of_every_alphabet_is_written_whole_and_reads_back() {
                 address: "王小明@example.org".into(),
                 label: Some(crate::local::ContactEmailLabel::Home),
             }),
-            Item::Alias("One, Two".into()),
+            Item::Alias("Nuñi; Ω".into()),
         ],
         ..Details::default()
     };

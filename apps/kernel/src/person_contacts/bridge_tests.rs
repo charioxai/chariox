@@ -541,6 +541,31 @@ fn the_way_back_restores_every_card_and_a_second_take_over_doubles_none() {
 }
 
 #[test]
+fn another_name_with_a_comma_stays_whole_here_and_is_written_once() {
+    let mut phone = Phone::new();
+    let uid = phone.save(None, &card("Person A", &["TEL:+99 100 20001"]));
+    phone.exchange(usize::MAX).unwrap();
+    let alias = Item::Alias("One, Two".into());
+    phone.edit("contact-00001", |c| c.items.push(alias.clone()));
+    phone.exchange(usize::MAX).unwrap();
+    let written = phone.book.clone();
+    assert!(written[&uid].contains("NICKNAME:One\\, Two\r\n"));
+    phone.exchange(usize::MAX).unwrap();
+    assert!(phone.book == written, "written again");
+    // The address book cannot tell it from two names. The phone's own change leaves it as it is here.
+    let renamed = written[&uid].replace("FN:Person A", "FN:Person B");
+    phone.save(Some(&uid), &renamed);
+    phone.exchange(usize::MAX).unwrap();
+    let details = phone.records()["contact-00001"].details();
+    assert_eq!(details.name, "Person B");
+    let aliases = details
+        .items
+        .iter()
+        .filter(|item| matches!(item, Item::Alias(_)));
+    assert!(aliases.eq([&alias]));
+}
+
+#[test]
 fn a_photo_changed_here_is_not_undone_by_putting_the_address_book_back() {
     let mut phone = Phone::new();
     let (first, first_bytes, first_line) = photo(1);
