@@ -24,6 +24,8 @@ const NAMES = {
   mail_undo: 'Undo a change',
   mail_connect_caldav: 'Connect the calendar of a mail account',
   mail_account_register: 'Add or change a mail account',
+  mail_sign_in: 'Add a mail account with a sign-in you do yourself',
+  mail_sign_in_status: 'See how a sign-in ended',
   mail_open_add_account: 'Open the form for a new mail account',
   mail_account_remove: 'Remove a mail account',
   mail_outbox_reconcile: 'Send or take back messages in the Outbox',

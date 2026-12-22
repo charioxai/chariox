@@ -486,6 +486,27 @@
       }
     },
     {
+      "name": "mail_sign_in",
+      "description": "Add a mail account by the provider's own sign-in: the person confirms one card and signs in on the provider's page. Name the provider only for an address at a company's own domain",
+      "effect": "person_confirmed",
+      "confirmationView": "mail_sign_in_preview",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["email"],
+        "properties": {
+          "email": { "type": "string", "minLength": 3, "maxLength": 254 },
+          "provider": { "type": "string", "enum": ["google", "microsoft", "yahoo", "aol"] }
+        }
+      }
+    },
+    {
+      "name": "mail_sign_in_status",
+      "description": "How the sign-ins asked for with mail_sign_in ended",
+      "effect": "read",
+      "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
+    },
+    {
       "name": "mail_open_add_account",
       "description": "Open Mail's Settings > Add Account with this email address filled in and its servers discovered; the person signs in themselves",
       "effect": "write",

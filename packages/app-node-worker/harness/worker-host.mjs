@@ -1653,6 +1653,16 @@ const tcp = Object.freeze({
     requireContract12('tcp');
     return brokerCall('tcp.connect_calendar', input);
   },
+  /** Starts one of the App's own sign-ins, inside an action the person confirmed. */
+  async startSignIn({ signIn, account, email }) {
+    requireContract12('tcp');
+    return brokerCall('tcp.start_sign_in', { signIn, account, email });
+  },
+  /** Answers when the sign-in ends, or after about 20 s with `waiting`. Outlives the call that started it. */
+  async signInResult(flowId) {
+    requireContract12('tcp');
+    return brokerCallDetached('tcp.sign_in_result', { flowId }).promise;
+  },
   async disconnectCalendar(account, expected) {
     requireContract12('tcp');
     return brokerCall('tcp.disconnect_calendar', { account, expected });
@@ -2018,6 +2028,7 @@ const VIRTUAL_MODULES_1_2 = {
     prop: 'tcp',
     exports: [
       'BrokerSocket', 'connect', 'upgradeTls', 'bindAccount', 'calendarAccounts', 'connectCalendar', 'disconnectCalendar',
+      'startSignIn', 'signInResult',
       'write', 'read', 'close', 'createConnection', 'connectTls',
     ],
   },

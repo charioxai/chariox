@@ -156,11 +156,18 @@ enum OAuthRegionObservation {
     },
 }
 
+/// Who asked for a sign-in.
+pub(super) enum SignInAsker {
+    Person,
+    Agent(String),
+    /// An agent, and the person already said yes to exactly this sign-in on a card of its own.
+    Confirmed,
+}
+
 pub(super) struct AppOAuthPresentationSpec {
     pub(super) owner: String,
     pub(super) origin_client: Option<UiClient>,
-    /// The agent that asked for the sign-in; `None` when the person did.
-    pub(super) asking_agent: Option<String>,
+    pub(super) asker: SignInAsker,
     pub(super) session_id: String,
     pub(super) installation_id: String,
     pub(super) app_id: Option<String>,
@@ -674,6 +681,9 @@ impl KernelRuntimeState {
         spec: &AppOAuthPresentationSpec,
         flow_rx: &mut FlowReceiver,
     ) {
+        if matches!(spec.asker, SignInAsker::Confirmed) {
+            return self.connect_signed_in_account(spec).await;
+        }
         self.app_control().oauth_flows().set_binding_outcome(
             &spec.owner,
             &spec.flow_id,
@@ -695,7 +705,10 @@ impl KernelRuntimeState {
             &spec.email,
             !calendar && is_mail_oauth(spec.app_id.as_deref(), &spec.tcp_endpoints),
             &spec.tcp_endpoints,
-            spec.asking_agent.as_deref(),
+            match &spec.asker {
+                SignInAsker::Agent(name) => Some(name),
+                SignInAsker::Person | SignInAsker::Confirmed => None,
+            },
         );
         let bind_interaction = RuntimeInteraction::for_kernel_operation(
             bind_card_id.clone(),
@@ -774,6 +787,10 @@ impl KernelRuntimeState {
             return;
         }
 
+        self.connect_signed_in_account(spec).await;
+    }
+
+    async fn connect_signed_in_account(&self, spec: &AppOAuthPresentationSpec) {
         let grant_request = LocalDaemonRequest::GrantAppAccount(GrantAppAccountRequest {
             installation_id: spec.installation_id.clone(),
             account: spec.account.clone(),
@@ -1151,7 +1168,7 @@ mod tests {
             app_id: Some("com.chariox.mail".into()),
             app_display_name: "Mail".into(),
             provider_id: "google".into(),
-            asking_agent: None,
+            asker: SignInAsker::Person,
             email: "miguel@gmail.com".into(),
             flow_id: "oauth-r1379".into(),
             authorization_url: "https://accounts.google.com/o/oauth2/v2/auth".into(),

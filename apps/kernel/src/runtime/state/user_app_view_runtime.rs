@@ -864,7 +864,12 @@ impl KernelRuntimeState {
                     present_in_session_id: parsed.session_id,
                 };
                 match self
-                    .start_app_oauth_flow(owner.to_owned(), origin_client, None, &request)
+                    .start_app_oauth_flow(
+                        owner.to_owned(),
+                        origin_client,
+                        super::app_oauth_presentation::SignInAsker::Person,
+                        &request,
+                    )
                     .await
                 {
                     LocalDaemonResponse::AppOAuthFlow(summary) => serde_json::to_value(summary)

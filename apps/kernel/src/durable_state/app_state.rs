@@ -413,15 +413,22 @@ pub(crate) fn fixture_staged_inbox_installation(store: &DurableKernelStateStore,
     stage_fixture_release(store, &bytes, publisher);
 }
 
-/// An active `installed` App of `owner` that may open mail connections, with extra capabilities.
+/// An active `installed` App of `owner` that may open mail connections, with extra capabilities;
+/// `built_in`: signed by a publisher this kernel pinned itself.
 #[cfg(test)]
 pub(crate) fn fixture_mail_client_installation(
     store: &DurableKernelStateStore,
     owner: &str,
     extra_capabilities: serde_json::Value,
+    built_in: bool,
 ) {
     let package = tests::mail_client_package(extra_capabilities);
-    tests::catalog_for_owner(store, owner, package.clone());
+    let authority = if built_in {
+        crate::durable_state::app_publishers::BUILTIN_PIN_AUTHORITY
+    } else {
+        "kernel-fixture"
+    };
+    tests::catalog_for_owner_as(store, owner, package.clone(), authority);
     stage_fixture_release(store, &package.0, package.1);
 }
 

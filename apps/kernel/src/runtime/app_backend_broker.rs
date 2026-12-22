@@ -375,9 +375,10 @@ impl Broker for BackendBroker {
                         message: "Open Mail and try again.".into(),
                         retryable: Some(true),
                     })?;
-                    authorize_calendar_setup(
+                    authorize_confirmed_setup(
                         &request.callers,
                         host.state.app_control().approved_operations(),
+                        "Confirm the CalDAV server in Mail.",
                     )?;
                     host.state
                         .mail_calendar_host(
@@ -391,6 +392,34 @@ impl Broker for BackendBroker {
                             message: error.message,
                             retryable: Some(false),
                         })
+                }
+                "tcp.start_sign_in" | "tcp.sign_in_result" => {
+                    let host = delegate.routing_host.get().ok_or_else(|| RemoteError {
+                        code: "CONNECTION_UNAVAILABLE".into(),
+                        message: "Open the App and try again.".into(),
+                        retryable: Some(true),
+                    })?;
+                    let (owner, installation) =
+                        (delegate.publish_owner, delegate.publish_installation);
+                    if request.method == "tcp.start_sign_in" {
+                        let by_agent = authorize_confirmed_setup(
+                            &request.callers,
+                            host.state.app_control().approved_operations(),
+                            "Confirm the sign-in first.",
+                        )?;
+                        host.state
+                            .start_sign_in_for_app(owner, installation, by_agent, request.params)
+                            .await
+                    } else {
+                        host.state
+                            .sign_in_result_for_app(&owner, &installation, request.params)
+                            .await
+                    }
+                    .map_err(|error| RemoteError {
+                        code: error.code,
+                        message: error.message,
+                        retryable: Some(false),
+                    })
                 }
                 name if name.starts_with("tcp.") || name.starts_with("dns.") => {
                     delegate.tcp.dispatch(request).await
@@ -672,16 +701,19 @@ pub(crate) fn fixture_http(
     Ok(Arc::new(broker))
 }
 
-fn authorize_calendar_setup(
+/// A setup only the person starts, or an agent whose action the person confirmed (then its id).
+fn authorize_confirmed_setup(
     callers: &[serde_json::Value],
     approved: &super::app_approved_operations::ApprovedOperations,
-) -> Result<(), RemoteError> {
+    refusal: &str,
+) -> Result<Option<String>, RemoteError> {
     use super::state::Acting;
     match Acting::of(callers, approved) {
-        Ok(Acting::Person | Acting::Approved(_)) => Ok(()),
+        Ok(Acting::Person) => Ok(None),
+        Ok(Acting::Approved(agent)) => Ok(Some(agent)),
         _ => Err(RemoteError {
             code: "APPROVAL_REQUIRED".into(),
-            message: "Confirm the CalDAV server in Mail.".into(),
+            message: refusal.into(),
             retryable: Some(false),
         }),
     }
@@ -692,14 +724,17 @@ fn calendar_setup_accepts_only_live_approved_operations_or_the_person() {
     let approved = super::app_approved_operations::ApprovedOperations::default();
     let person = serde_json::json!({"kind":"human","id":"owner"});
     let agent = serde_json::json!({"kind":"agent","id":"assistant","operation_id":"setup"});
-    authorize_calendar_setup(std::slice::from_ref(&person), &approved).unwrap();
+    let authorize =
+        |callers: &[serde_json::Value]| authorize_confirmed_setup(callers, &approved, "no");
+    assert_eq!(authorize(std::slice::from_ref(&person)).unwrap(), None);
     let guard = approved.approve("setup");
-    authorize_calendar_setup(std::slice::from_ref(&agent), &approved).unwrap();
+    assert_eq!(
+        authorize(std::slice::from_ref(&agent)).unwrap().as_deref(),
+        Some("assistant")
+    );
     drop(guard);
     assert_eq!(
-        authorize_calendar_setup(&[person, agent], &approved)
-            .unwrap_err()
-            .code,
+        authorize(&[person, agent]).unwrap_err().code,
         "APPROVAL_REQUIRED"
     );
 }

@@ -67,6 +67,10 @@ impl Drop for Machine {
 
 impl Machine {
     fn new(capabilities: Value) -> Self {
+        Self::with_app(capabilities, false)
+    }
+
+    fn with_app(capabilities: Value, built_in: bool) -> Self {
         let root = std::env::temp_dir().join(format!(
             "chariox-app-sign-in-{:016x}",
             rand::random::<u64>()
@@ -96,6 +100,7 @@ impl Machine {
             &store,
             OWNER,
             capabilities,
+            built_in,
         );
         let (session, agent) = crate::app::KernelSessionService::new(&mut app)
             .create_session(CreateSessionRequest::new(
@@ -378,4 +383,54 @@ async fn an_agents_sign_in_uses_only_what_the_app_offers() {
         .await
         .unwrap();
     assert_eq!(other["AppRequestFailed"]["code"], "conflict", "{other}");
+}
+
+/// The built-in Mail's own confirmed action: its card was the one card, so signing in connects the
+/// account at once. An App the person installed wrote its card itself, so the kernel's follows.
+#[tokio::test]
+async fn a_confirmed_sign_in_of_a_built_in_app_needs_no_second_card() {
+    for built_in in [true, false] {
+        let machine = Machine::with_app(letters(), built_in);
+        let state = machine.router.runtime_state();
+        let asked = json!({"signIn":"google","account":"alice","email":"alice@example.test"});
+        let started = state
+            .start_sign_in_for_app(
+                OWNER.into(),
+                "installed".into(),
+                Some("asker".into()),
+                asked,
+            )
+            .await
+            .unwrap();
+        let id = started["flowId"].as_str().unwrap();
+        let flow = state
+            .app_control()
+            .oauth_flows()
+            .get_flow(OWNER, id)
+            .unwrap();
+        let page =
+            json!({"authorization_url":flow.authorization_url,"redirect_uri":flow.redirect_uri});
+        machine.person_signs_in(&page).await;
+        if !built_in {
+            let card = machine.connect_card().await;
+            assert!(
+                machine.accounts().is_empty(),
+                "nothing is connected before the card"
+            );
+            machine.agent_allows(card.id()).await;
+        }
+        let ended = state
+            .sign_in_result_for_app(OWNER, "installed", started.clone())
+            .await
+            .unwrap();
+        assert_eq!(ended["status"], "connected", "{ended}");
+        assert_eq!(ended["bindingId"], machine.accounts()[0].vault_binding_id);
+        assert!(
+            state
+                .sign_in_result_for_app(OWNER, "another-app", started)
+                .await
+                .is_err(),
+            "another App learns nothing about it"
+        );
+    }
 }

@@ -89,6 +89,9 @@ export default {
     mail_connect_caldav: (input) => actions.mailConnectCalDav(input),
     mail_accounts: () => actions.mailAccounts(),
     mail_account_register: (input) => actions.mailAccountRegister(input),
+    mail_sign_in_preview: (input) => actions.mailSignInPreview(input),
+    mail_sign_in: (input) => actions.mailSignIn(input),
+    mail_sign_in_status: () => actions.mailSignInStatus(),
     mail_open_add_account: (input) => actions.mailOpenAddAccount(input),
     mail_account_remove: async (input) => {
       const account = db.getAccount(input.accountId);

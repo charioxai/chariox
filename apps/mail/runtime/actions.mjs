@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { discoverMailConfig } from './autoconfig.mjs';
-import { ISPDB_PROVIDERS } from './ispdb-snapshot.mjs';
+import { ISPDB_PROVIDERS, lookupIspdbByDomain } from './ispdb-snapshot.mjs';
 import { agentActionName } from '../ui/components/agent-action-names.mjs';
 import { syncWhole } from './sync-engine.mjs';
 import { classifyMailAuthError, mailSetupPlan } from './oauth-setup.mjs';
@@ -52,6 +52,17 @@ function assertSupportedPort(port, role) {
   }
 }
 
+// The providers whose own page Mail signs in on (`capabilities.signIn` in app.json).
+const SIGN_IN_PROVIDERS = Object.freeze({ google: 'Google', microsoft: 'Microsoft', yahoo: 'Yahoo', aol: 'AOL' });
+const MAX_SIGN_INS_KEPT = 8;
+const SIGN_IN_LOOKS_LOST = 5;
+
+const isAddress = (text) => text.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(text);
+
+function actionError(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+
 export class MailActions {
   constructor({ db, tcp, sync, outbox, dns, fetchFn, notifications = null, log, uiActions }) {
     this.db = db;
@@ -67,6 +78,8 @@ export class MailActions {
     this.changeLog = [];
     // Active agent-prepared draft to show visibly in Mail's Compose modal until sent or discarded.
     this.activeComposeDraft = null;
+    // The last sign-ins an agent asked for, by address: how each stands.
+    this.signIns = new Map();
   }
 
   #clearMailNotifications(messageIds) {
@@ -1360,13 +1373,97 @@ export class MailActions {
    */
   mailOpenAddAccount({ email } = {}) {
     const address = typeof email === 'string' ? email.trim() : '';
-    if (address.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)) {
-      const err = new Error('mail_open_add_account needs one email address');
-      err.code = 'INVALID_INPUT';
-      throw err;
-    }
+    if (!isAddress(address)) throw actionError('INVALID_INPUT', 'mail_open_add_account needs one email address');
     this.recordChange('open_add_account', { email: address });
     return { ok: true, email: address };
+  }
+
+  #signInOf({ email, provider } = {}) {
+    const address = typeof email === 'string' ? email.trim() : '';
+    if (!isAddress(address)) throw actionError('INVALID_INPUT', 'mail_sign_in needs one email address');
+    const id = provider || lookupIspdbByDomain(address.split('@')[1])?.providerId;
+    if (!Object.hasOwn(SIGN_IN_PROVIDERS, id ?? '')) {
+      throw actionError(
+        'PROVIDER_UNKNOWN',
+        'Mail cannot tell who hosts this address. Name the provider (google, microsoft, yahoo or aol), or use mail_setup_discover.',
+      );
+    }
+    const { imap, smtp } = ISPDB_PROVIDERS[id];
+    return { address, id, name: SIGN_IN_PROVIDERS[id], imap, smtp };
+  }
+
+  mailSignInPreview(input) {
+    const { address, name, imap, smtp } = this.#signInOf(input);
+    return {
+      rows: [
+        { label: 'Address', value: address },
+        { label: 'Mail servers', value: `${imap.host} and ${smtp.host}` },
+        { label: 'Next', value: `${name}'s own page opens, and you sign in there.` },
+      ],
+    };
+  }
+
+  /** Runs only after the person confirmed the card. The sign-in itself is theirs, on the provider's page. */
+  async mailSignIn(input) {
+    const { address, id, imap, smtp } = this.#signInOf(input);
+    const known = this.db.listAccounts();
+    const same = (account) => String(account.email || '').trim().toLowerCase() === address.toLowerCase();
+    const kept = known.find(same);
+    const slug = (text) => text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+/, '').slice(0, 32).replace(/-+$/, '');
+    const short = slug(address.split('@')[0]);
+    const taken = !short || known.some((account) => account.id === short || account.vaultAccountLabel === short);
+    const account = kept?.vaultAccountLabel || (taken ? slug(address) : short);
+    const { flowId } = await this.tcp.startSignIn({ signIn: id, account, email: address });
+    const entry = { email: address, status: 'waiting_for_person', errorCode: null };
+    this.signIns.delete(address);
+    this.signIns.set(address, entry);
+    if (this.signIns.size > MAX_SIGN_INS_KEPT) this.signIns.delete(this.signIns.keys().next().value);
+    this.#finishSignIn(flowId, entry, {
+      id: kept?.id ?? account,
+      email: address,
+      displayName: kept?.displayName ?? '',
+      color: kept?.color,
+      authKind: 'oauth2',
+      vaultAccountLabel: account,
+      providerId: id,
+      imap: { ...imap, username: address },
+      smtp: { ...smtp, username: address },
+    });
+    return { ...entry, account, next: 'The person signs in on the provider\'s page. mail_sign_in_status says how it ended.' };
+  }
+
+  /** Waits for the end of a sign-in and saves the account, whether or not Mail's window is open. */
+  async #finishSignIn(flowId, entry, account) {
+    let lost = 0;
+    let result = { status: 'waiting' };
+    while (result.status === 'waiting') {
+      try {
+        result = await this.tcp.signInResult(flowId);
+        lost = 0;
+      } catch (err) {
+        lost += 1;
+        if (err?.code === 'NOT_FOUND' || lost >= SIGN_IN_LOOKS_LOST) {
+          result = { status: 'failed', errorCode: 'lost' };
+        } else {
+          await new Promise((resolve) => setTimeout(resolve, 1_000));
+        }
+      }
+    }
+    try {
+      if (result.status === 'connected') {
+        await this.mailAccountRegister({ ...account, vaultBindingId: result.bindingId });
+      }
+      entry.status = result.status;
+      entry.errorCode = result.errorCode ?? null;
+    } catch (err) {
+      entry.status = 'failed';
+      entry.errorCode = 'not_saved';
+      this.log?.write?.('warn', 'saving a signed-in account failed', JSON.stringify({ error: err?.message ?? String(err) }));
+    }
+  }
+
+  mailSignInStatus() {
+    return { signIns: [...this.signIns.values()].map((entry) => ({ ...entry })) };
   }
 
   async mailSetupPlan({ email, preferredRoute = null, authError = null, providerId = null } = {}) {

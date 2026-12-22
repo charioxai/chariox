@@ -1,6 +1,9 @@
 //! Caller-scoped App worker control and automation configuration.
 //! Room collaborators configure only targets they control, under the Room's App owner.
-use super::{app_automation_owned_state::ConfigureAppAutomation, KernelRuntimeState};
+use super::{
+    app_automation_owned_state::ConfigureAppAutomation, app_oauth_presentation::SignInAsker,
+    KernelRuntimeState,
+};
 use crate::{
     durable_state::app_worker_lifecycle::{StartGate, WorkerPhase, WorkerStatus},
     local::{
@@ -212,10 +215,12 @@ impl KernelRuntimeState {
                 Err(code) => return Some(failed(code)),
             };
             let origin_client = crate::runtime::ui_surface::person_client(&command.caller);
-            let asking_agent = self.asking_agent(&command.caller);
+            let asker = match self.asking_agent(&command.caller) {
+                Some(agent) => SignInAsker::Agent(agent),
+                None => SignInAsker::Person,
+            };
             return Some(
-                Box::pin(self.start_app_oauth_flow(owner, origin_client, asking_agent, request))
-                    .await,
+                Box::pin(self.start_app_oauth_flow(owner, origin_client, asker, request)).await,
             );
         }
         if let LocalDaemonRequest::GetAppOAuthStatus(request) = request {
@@ -924,7 +929,7 @@ impl KernelRuntimeState {
         &self,
         owner: String,
         origin_client: Option<crate::runtime::ui_surface::UiClient>,
-        asking_agent: Option<String>,
+        asker: SignInAsker,
         request: &crate::local::StartAppOAuthRequest,
     ) -> LocalDaemonResponse {
         let caps = match self
@@ -1056,7 +1061,7 @@ impl KernelRuntimeState {
                     super::app_oauth_presentation::AppOAuthPresentationSpec {
                         owner,
                         origin_client,
-                        asking_agent,
+                        asker,
                         session_id,
                         installation_id: request.installation_id.clone(),
                         app_id,
@@ -1089,6 +1094,105 @@ impl KernelRuntimeState {
                 bound_account: None,
             }),
         }
+    }
+
+    /// A sign-in the App's own backend starts, inside an action the person confirmed. The card of
+    /// a built-in App already named the address and the servers, so no second one follows; any
+    /// other App wrote its card itself, and the kernel asks with its own.
+    pub(crate) async fn start_sign_in_for_app(
+        &self,
+        owner: String,
+        installation: String,
+        by_agent: Option<String>,
+        input: serde_json::Value,
+    ) -> Result<serde_json::Value, crate::local::AppViewChannelError> {
+        use super::app_view_runtime::view_error;
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields, rename_all = "camelCase")]
+        struct Input {
+            sign_in: String,
+            account: String,
+            email: String,
+        }
+        let Ok(input) = serde_json::from_value::<Input>(input) else {
+            return Err(view_error(
+                "INVALID_INPUT",
+                "Name a sign-in, an account and its address.",
+            ));
+        };
+        let store = self.owned.durable_state_store.clone();
+        let (of, app) = (owner.clone(), installation.clone());
+        let built_in =
+            tokio::task::spawn_blocking(move || store.app_installation_is_kernel_pinned(&of, &app))
+                .await
+                .is_ok_and(|pinned| pinned.unwrap_or(false));
+        let asker = match by_agent {
+            Some(_) if built_in => SignInAsker::Confirmed,
+            Some(agent) => SignInAsker::Agent(self.agent_notice_name(&agent)),
+            None => SignInAsker::Person,
+        };
+        let request = crate::local::StartAppOAuthRequest {
+            installation_id: installation,
+            sign_in: input.sign_in,
+            account: input.account,
+            email: input.email,
+            present_in_session_id: None,
+        };
+        match Box::pin(self.start_app_oauth_flow(owner, None, asker, &request)).await {
+            LocalDaemonResponse::AppOAuthFlow(flow) if flow.error_code.is_none() => {
+                Ok(serde_json::json!({ "flowId": flow.flow_id }))
+            }
+            LocalDaemonResponse::AppOAuthFlow(flow) => Err(view_error(
+                flow.error_code.as_deref().unwrap_or("provider_error"),
+                flow.error_message
+                    .as_deref()
+                    .unwrap_or("The sign-in did not start."),
+            )),
+            LocalDaemonResponse::AppRequestFailed {
+                code: AppRequestErrorCode::Conflict,
+            } => Err(view_error(
+                "ACCOUNT_IN_USE",
+                "This account name already belongs to another address.",
+            )),
+            _ => Err(view_error("SIGN_IN_REFUSED", "The sign-in did not start.")),
+        }
+    }
+
+    /// Where a sign-in of this App stands: answers when it ends, or after a while with `waiting`.
+    pub(crate) async fn sign_in_result_for_app(
+        &self,
+        owner: &str,
+        installation: &str,
+        input: serde_json::Value,
+    ) -> Result<serde_json::Value, crate::local::AppViewChannelError> {
+        use crate::local::AppOAuthBindingStatus as Binding;
+        use crate::runtime::app_oauth::OAuthFlowState;
+        let unknown = || super::app_view_runtime::view_error("NOT_FOUND", "No such sign-in.");
+        let mut flow = input["flowId"]
+            .as_str()
+            .and_then(|id| self.app_control().oauth_flows().subscribe_flow(owner, id))
+            .filter(|flow| flow.borrow().installation_id == installation)
+            .ok_or_else(unknown)?;
+        let ended = |flow: &crate::runtime::app_oauth::OAuthFlowSnapshot| {
+            flow.state == OAuthFlowState::Failed
+                || matches!(
+                    flow.binding_status,
+                    Some(Binding::Bound | Binding::Denied | Binding::Failed)
+                )
+        };
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(20), flow.wait_for(ended)).await;
+        let flow = flow.borrow().clone();
+        Ok(match (&flow.bound_account, ended(&flow)) {
+            (Some(account), _) => serde_json::json!({
+                "status": "connected", "bindingId": account.vault_binding_id,
+            }),
+            (None, true) => serde_json::json!({
+                "status": "failed",
+                "errorCode": flow.error_code.unwrap_or_else(|| "not_connected".into()),
+            }),
+            (None, false) => serde_json::json!({ "status": "waiting" }),
+        })
     }
 
     async fn resolve_oauth_app_identity(

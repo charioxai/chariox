@@ -69,13 +69,30 @@ pub(super) fn catalog_for_owner(
     owner: &str,
     package_bytes: (Vec<u8>, TrustedPublisher),
 ) -> Arc<EventCatalog> {
+    catalog_for_owner_as(
+        store,
+        owner,
+        package_bytes,
+        &decision("enroll").authority_ref,
+    )
+}
+/// As `catalog_for_owner`, for a publisher trusted on `authority`.
+pub(super) fn catalog_for_owner_as(
+    store: &DurableKernelStateStore,
+    owner: &str,
+    package_bytes: (Vec<u8>, TrustedPublisher),
+    authority: &str,
+) -> Arc<EventCatalog> {
     store
         .mutate_app_publisher(
             owner,
             AppPublisherMutation::Enroll {
                 publisher: publisher(),
                 expected_revision: 0,
-                decision: decision("enroll"),
+                decision: TrustDecision {
+                    authority_ref: authority.into(),
+                    ..decision("enroll")
+                },
                 now_ms: 1,
             },
         )
