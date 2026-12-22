@@ -12,6 +12,12 @@ import stat
 import time
 
 
+def folder_owners():
+    # A root kernel gives the desktop's folder to its dedicated graphical uid (as native-accessibility owned_uids).
+    uid = os.environ.get('CHARIOX_OWNED_DESKTOP_UID', '')
+    return {0, int(uid)} if os.getuid() == 0 and uid.isdecimal() and int(uid) > 0 else {os.getuid()}
+
+
 def store_path():
     root = os.environ.get('XDG_RUNTIME_DIR')
     if not root:
@@ -28,7 +34,7 @@ def store_path():
             return None
         Path(root).mkdir(mode=0o700, parents=True, exist_ok=True)
     metadata = Path(root).lstat()
-    if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+    if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid not in folder_owners() or metadata.st_mode & 0o077:
         raise ValueError('private native fill registration required')
     display = hashlib.sha256(os.environ.get('DISPLAY','').encode()).hexdigest()[:16]
     return Path(root) / ('chariox-vault-fill-targets-' + display + '.json')
