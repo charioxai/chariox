@@ -319,19 +319,19 @@ async fn the_deadline_tick_leaves_the_beat_a_kernel_start_resumes_from() {
 #[tokio::test]
 async fn a_limit_shorter_than_a_beat_still_ends_after_a_crash() {
     let (worker, leased) = worker_with_leased_agent();
-    let deadline_ms = crate::session::unix_epoch_ms() + 20_000;
+    let deadline_ms = crate::session::unix_epoch_ms() + 2_000;
     worker
         .set_relay_leased_agent_deadline(&leased.id, Some(deadline_ms))
         .await
         .unwrap();
     let store = &worker.owned.durable_state_store;
     let beat_ms = store.last_deadline_clock_beat_ms();
-    worker.tick_agent_deadlines(beat_ms + 10_000).await.unwrap();
+    worker.tick_agent_deadlines(beat_ms + 1_000).await.unwrap();
     assert_eq!(store.last_deadline_clock_beat_ms(), beat_ms);
     store
         .agent_lifecycle(
             crate::durable_state::agent_lifecycle::Operation::ResumeDeadlines {
-                now: beat_ms + 15_000,
+                now: beat_ms + 1_500,
             },
         )
         .unwrap();
@@ -343,10 +343,17 @@ async fn a_limit_shorter_than_a_beat_still_ends_after_a_crash() {
     };
     let resumed = get();
     assert_eq!(resumed.state, AgentDeadlineState::Armed);
-    assert_eq!(resumed.deadline_ms, deadline_ms + 15_000);
+    assert_eq!(resumed.deadline_ms, deadline_ms + 1_500);
+    // The stop is recorded with the real clock, so the limit has to pass for real.
+    let left_ms = resumed
+        .deadline_ms
+        .saturating_sub(crate::session::unix_epoch_ms());
+    tokio::time::sleep(std::time::Duration::from_millis(left_ms + 50)).await;
     worker
         .tick_agent_deadlines(resumed.deadline_ms + 1)
         .await
         .unwrap();
-    assert_eq!(get().state, AgentDeadlineState::Reached);
+    let ended = get();
+    assert_eq!(ended.state, AgentDeadlineState::Reached);
+    assert!(ended.stopped_at_ms.is_some(), "{ended:?}");
 }
