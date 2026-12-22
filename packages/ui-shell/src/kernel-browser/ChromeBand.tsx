@@ -115,8 +115,8 @@ export function ChromeBand({ client, tabId, generation, deviceScaleFactor, windo
         })
     }
     const send = (input: KernelBrowserInput, notify = true) => {
-      if (notify) sent.current?.(input)
       if (!display || !ready || outbox.pending) {
+        if (notify) sent.current?.(input)
         if (input.kind === "scroll") {
           const aim = display?.viewport ?? lastViewport.current
           if (aim) wheelHold.push(input, aim)
@@ -126,6 +126,8 @@ export function ChromeBand({ client, tabId, generation, deviceScaleFactor, windo
         if (!outbox.push(input, aimOf(lastViewport.current))) inputError.current(browserInputWaiting(lastFailure))
         return
       }
+      if (!outbox.acceptLive(input)) return
+      if (notify) sent.current?.(input)
       deliver(input)
     }
     // Keys typed while a navigation swaps documents wait here; they go through `send` (in order) once the viewer reports the new document live.
