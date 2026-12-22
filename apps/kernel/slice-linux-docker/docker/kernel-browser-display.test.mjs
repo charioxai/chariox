@@ -66,6 +66,34 @@ test('MD-DISPLAY native crop tile bounds preserve all crossed tile edges', () =>
   assert.ok(cropped.every(tile=>tile.width<=32&&tile.height<=32));
   assert.deepEqual(dirtyTiles(current,current,region),[]);
 });
+test('MD-DISPLAY dirtyTiles clamps negative regions, skips empty/negative spans, and validates readRegion buffers', async () => {
+  const { nativeDamageTiles } = await import('./kernel-browser-tiles.mjs');
+  const previous = { width: 128, height: 128, pixels: Buffer.alloc(128 * 128 * 4, 255) };
+  const current = { ...previous, pixels: Buffer.alloc(128 * 128 * 4, 0) };
+
+  // Negative region origin must clamp to (0, 0) instead of producing negative tile coordinates or wrapping Buffer.subarray.
+  const negTiles = dirtyTiles(previous, current, { x: -10, y: -6, width: 20, height: 18 });
+  assert.equal(negTiles.length, 1);
+  assert.equal(negTiles[0].x, 0);
+  assert.equal(negTiles[0].y, 0);
+
+  // Zero-width, negative-width, offscreen, and non-finite regions must return no tiles (not round down left < right).
+  for (const empty of [
+    { x: 50, y: 50, width: 0, height: 10 },
+    { x: 50, y: 50, width: -1, height: 10 },
+    { x: 50, y: 50, width: 10, height: 0 },
+    { x: -50, y: 0, width: 10, height: 10 },
+    { x: 128, y: 0, width: 10, height: 10 },
+    { x: NaN, y: 0, width: 10, height: 10 },
+  ]) {
+    assert.deepEqual(dirtyTiles(previous, current, empty), [], `empty/invalid region ${JSON.stringify(empty)}`);
+  }
+
+  // nativeDamageTiles must fail explicitly when readRegion returns null or a short buffer instead of emitting corrupt tiles.
+  const baseRaw = { width: 64, height: 64, length: 64 * 64 * 4, format: 'bgr0', damage: [0, 0, 8, 8] };
+  assert.throws(() => nativeDamageTiles({ ...baseRaw, readRegion: () => null }), /native damage read bound/);
+  assert.throws(() => nativeDamageTiles({ ...baseRaw, readRegion: () => Buffer.alloc(16) }), /native damage read bound/);
+});
 test('MD-DISPLAY async encoder launch failure rejects into cleanup', async () => {
   const original = process.env.CHARIOX_BROWSER_DISPLAY_PYTHON;
   process.env.CHARIOX_BROWSER_DISPLAY_PYTHON = '/nonexistent/md-display-python';
