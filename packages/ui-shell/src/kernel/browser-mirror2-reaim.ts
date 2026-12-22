@@ -181,14 +181,13 @@ export function reaim(doc: Document, aim: Aim, pointed: boolean): Aimed | Droppe
   const { hit, x: hitX, y: hitY } = hitAtPoint(doc, pointX, pointY)
   if (!hit) return 'nohit'
   const rootOf = (el: Element): Node | null => (typeof el.getRootNode === 'function' ? el.getRootNode() : (el.ownerDocument ?? doc))
-  if (rootOf(hit) !== targetRoot) return exactCount > 1 ? 'ambiguous' : 'kin'
   // What is there now must be what was aimed at: the same interactive ancestor (or itself); and none where the old target had none.
   const kin = closestInteractive(hit)
   if (aim.anchor ? !kin || !sameAttrs(kin, aim.anchor) : kin) return exactCount > 1 ? 'ambiguous' : 'kin'
   if (aim.anchor && text(kin!).slice(0, 24) !== aim.anchor.text.slice(0, 24)) return 'text'
-  // The element itself: the aimed tag and attributes on the way up from what is under the point (else that element).
+  // The element itself: the aimed tag and attributes in targetRoot on the way up from what is under the point (else that element).
   let target: Element = hit
-  for (let up: Element | null = hit, n = 0; up && n < 12; up = flatParent(up), n++) if (sameAttrs(up, aim)) { target = up; break }
+  for (let up: Element | null = hit, n = 0; up && n < 64; up = flatParent(up), n++) if (rootOf(up) === targetRoot && sameAttrs(up, aim)) { target = up; break }
   if (rootOf(target) !== targetRoot) return exactCount > 1 ? 'ambiguous' : 'kin'
   if (!pointed) return { element: target }
   const box = target.getBoundingClientRect()
