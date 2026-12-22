@@ -257,6 +257,27 @@ test("MP-08/MP-10 a pause while the band is still gone does not release the keys
   assert.equal(outbox.pending, false)
 })
 
+test("MP-08/MP-10 a second loss of the band restarts the pause of a dropped click", () => {
+  let now = 0
+  const outbox = new BandKeyOutbox({ now: () => now, maxAgeMs: 15_000, max: 8 })
+  outbox.push({ kind: "click", x: 5, y: 5 }, "1280x87")
+  assert.deepEqual(outbox.drain("1100x60"), [], "the click is dropped and the band is back")
+  now = 100
+  outbox.away()
+  now = 1200
+  outbox.push({ kind: "text", text: "word" })
+  assert.deepEqual(outbox.drain("1100x60"), [], "typed after a pause the person made without seeing the band")
+  now = 2100
+  assert.equal(outbox.pending, true, "the pause counts from the second return")
+  now = 2200
+  assert.equal(outbox.pending, false)
+  outbox.push({ kind: "click", x: 5, y: 5 }, "1100x60")
+  outbox.drain("1280x87")
+  for (now = 2700; now < 17_200; now += 500) { outbox.away(); outbox.drain("1280x87"); assert.equal(outbox.pending, true, `at ${now} ms`) }
+  now = 17_201
+  assert.equal(outbox.pending, false, "a band that keeps failing still blocks no longer than the age bound")
+})
+
 test("MP-08/MP-10 typing without a pause is blocked no longer than the age bound", () => {
   let now = 0, blocked = 0
   const outbox = new BandKeyOutbox({ now: () => now, maxAgeMs: 15_000, max: 8 })
