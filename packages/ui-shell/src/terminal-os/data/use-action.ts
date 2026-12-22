@@ -133,6 +133,7 @@ export function useOptimisticMultiResourceAction<T, P, A extends readonly unknow
     readonly itemKey?: (...args: A) => string
     readonly predict: (previous: T | undefined, ...args: A) => T | undefined
     readonly send: (...args: A) => Promise<T | void>
+    readonly reflected?: (confirmed: T | undefined, ...args: A) => boolean
     readonly failureMessage?: string | ((...args: A) => string)
     readonly failureDetails?: (previous: T | undefined, ...args: A) => RollbackNoticeDetails | undefined
     readonly notify?: ActionFailureNotifier
@@ -150,7 +151,7 @@ export function useOptimisticMultiResourceAction<T, P, A extends readonly unknow
       const controller = controllerOf(store, recordKey(target.kernel, options.resource, target.params))
       const itemKey = options.itemKey?.(...args)
       try {
-        await controller.run({ store, resource: options.resource, kernel: target.kernel, params: target.params, ...(itemKey !== undefined ? { itemKey } : {}), predict: options.predict, send: options.send }, ...args)
+        await controller.run({ store, resource: options.resource, kernel: target.kernel, params: target.params, ...(itemKey !== undefined ? { itemKey } : {}), predict: options.predict, send: options.send, ...(options.reflected ? { reflected: options.reflected } : {}) }, ...args)
         return true
       } catch (error) {
         reportUiError(name, error)

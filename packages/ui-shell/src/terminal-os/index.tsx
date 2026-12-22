@@ -154,7 +154,7 @@ import { newWorkflow, workflowRoomReady, type WorkflowRoom } from "./workflows/n
 import { useStartupTarget } from "./use-startup-target.js"
 import { Overlay as InviteOverlay } from "./overlay.js"
 import type { InviteHost } from "./startup-target.js"
-import { AppsLauncher, DeskOverview, LazyOwnerViewIndicator, LocalUiContinuity, prefetchLazySurfaces, RoomWindow, RoomWindows, ShortcutHelp, WorkflowWindows } from "./lazy-surfaces.js"
+import { AppsLauncher, DeskOverview, IncomingCallSurface, LazyOwnerViewIndicator, LocalUiContinuity, prefetchLazySurfaces, RoomWindow, RoomWindows, ShortcutHelp, WorkflowWindows } from "./lazy-surfaces.js"
 
 
 export type TerminalOsOptions = {
@@ -195,8 +195,6 @@ export type TerminalOsOptions = {
   /** Optional assistants controller override (used until Row 1134's kernel resource lands). */
   readonly assistants?: AssistantsController
 }
-
-const LazyIncomingCallSurface = lazy(() => withWindowDecoders(import("./programs/phone/incoming-call-surface.js")).then(module => ({ default: module.IncomingCallSurface })))
 
 export function startTerminalOs(document: Document, options: TerminalOsOptions): () => void {
   const app = document.getElementById("app")
@@ -1070,74 +1068,72 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
         ? (incomingCalls.some(entry => entry.kernel.id === enforcedLock.kernel.id) || activeAgentCalls.answered.some(entry => entry.kernel.id === enforcedLock.kernel.id))
         : (incomingCalls.length > 0 || activeAgentCalls.entries.length > 0 || activeAgentCalls.answered.length > 0 || claimedRemoteCall !== null)
       ) ? (
-        <Suspense fallback={null}>
-          <LazyIncomingCallSurface
-            entries={enforcedLock ? incomingCalls.filter(entry => entry.kernel.id === enforcedLock.kernel.id) : incomingCalls}
-            agentCalls={enforcedLock ? [] : activeAgentCalls.entries}
-            answered={enforcedLock ? activeAgentCalls.answered.filter(entry => entry.kernel.id === enforcedLock.kernel.id) : activeAgentCalls.answered}
-            remoteCalls={enforcedLock ? [] : activeAgentCalls.remoteCalls}
-            claimedRemoteCall={enforcedLock ? null : claimedRemoteCall}
-            onClearClaimedRemoteCall={() => setClaimedRemoteCall(null)}
-            device={device}
-            compact={compact}
-            locked={Boolean(enforcedLock)}
-            lockOwnedCallId={screenLocked ? lockEmergencyCall.callId : null}
-            lockPlacingEmergency={screenLocked && lockEmergencyCall.placing}
-            localKernelId={localKernelId}
-            pendingKeys={answeringCalls}
-            pendingAgentCallKeys={activeAgentCalls.pending}
-            navigator={navigator}
-            dictationRecorder={dictation}
-            onOpenDictationSettings={openDictationSettings}
-            onAnswer={(entry, choiceId, onThisDevice) => {
-              setAnsweringCalls(current => new Set(current).add(entry.key))
-              const remoteCallId = !onThisDevice && choiceId === "answer" && entry.card.kind === "needs_you"
-                ? /^call-ring-(.+)$/.exec(entry.card.interaction.id.trim())?.[1]?.trim() ?? null
-                : null
-              if (remoteCallId) setClaimedRemoteCall({ kernelId: entry.kernel.id, callId: remoteCallId })
-              void inboxAnswer.run(entry, choiceId).then(answered => {
-                setAnsweringCalls(current => { const next = new Set(current); next.delete(entry.key); return next })
-                if (!answered && remoteCallId) {
-                  setClaimedRemoteCall(current => current && current.callId === remoteCallId ? null : current)
-                }
-              })
-            }}
-            onGuideIncoming={async (entry, text) => {
-              setAnsweringCalls(current => new Set(current).add(entry.key))
-              try {
-                await inboxAnswer.run(entry, "agent_answers", text)
-              } finally {
-                setAnsweringCalls(current => { const next = new Set(current); next.delete(entry.key); return next })
+        <IncomingCallSurface
+          entries={enforcedLock ? incomingCalls.filter(entry => entry.kernel.id === enforcedLock.kernel.id) : incomingCalls}
+          agentCalls={enforcedLock ? [] : activeAgentCalls.entries}
+          answered={enforcedLock ? activeAgentCalls.answered.filter(entry => entry.kernel.id === enforcedLock.kernel.id) : activeAgentCalls.answered}
+          remoteCalls={enforcedLock ? [] : activeAgentCalls.remoteCalls}
+          claimedRemoteCall={enforcedLock ? null : claimedRemoteCall}
+          onClearClaimedRemoteCall={() => setClaimedRemoteCall(null)}
+          device={device}
+          compact={compact}
+          locked={Boolean(enforcedLock)}
+          lockOwnedCallId={screenLocked ? lockEmergencyCall.callId : null}
+          lockPlacingEmergency={screenLocked && lockEmergencyCall.placing}
+          localKernelId={localKernelId}
+          pendingKeys={answeringCalls}
+          pendingAgentCallKeys={activeAgentCalls.pending}
+          navigator={navigator}
+          dictationRecorder={dictation}
+          onOpenDictationSettings={openDictationSettings}
+          onAnswer={(entry, choiceId, onThisDevice) => {
+            setAnsweringCalls(current => new Set(current).add(entry.key))
+            const remoteCallId = !onThisDevice && choiceId === "answer" && entry.card.kind === "needs_you"
+              ? /^call-ring-(.+)$/.exec(entry.card.interaction.id.trim())?.[1]?.trim() ?? null
+              : null
+            if (remoteCallId) setClaimedRemoteCall({ kernelId: entry.kernel.id, callId: remoteCallId })
+            void inboxAnswer.run(entry, choiceId).then(answered => {
+              setAnsweringCalls(current => { const next = new Set(current); next.delete(entry.key); return next })
+              if (!answered && remoteCallId) {
+                setClaimedRemoteCall(current => current && current.callId === remoteCallId ? null : current)
               }
-            }}
-            onAgentCallAction={(entry, action, onThisDevice) => {
-              const remoteTakeOver = !onThisDevice && action === "take_over"
-              if (remoteTakeOver) setClaimedRemoteCall({ kernelId: entry.kernel.id, callId: entry.call.call_id })
-              void activeAgentCalls.run(
-                entry,
-                action,
-                remoteTakeOver
-                  ? call => {
-                    if (call.audio_owner?.kind === "remote") {
-                      setClaimedRemoteCall({ kernelId: entry.kernel.id, callId: call.call_id, streamId: call.audio_owner.stream_id })
-                    }
+            })
+          }}
+          onGuideIncoming={async (entry, text) => {
+            setAnsweringCalls(current => new Set(current).add(entry.key))
+            try {
+              await inboxAnswer.run(entry, "agent_answers", text)
+            } finally {
+              setAnsweringCalls(current => { const next = new Set(current); next.delete(entry.key); return next })
+            }
+          }}
+          onAgentCallAction={(entry, action, onThisDevice) => {
+            const remoteTakeOver = !onThisDevice && action === "take_over"
+            if (remoteTakeOver) setClaimedRemoteCall({ kernelId: entry.kernel.id, callId: entry.call.call_id })
+            void activeAgentCalls.run(
+              entry,
+              action,
+              remoteTakeOver
+                ? call => {
+                  if (call.audio_owner?.kind === "remote") {
+                    setClaimedRemoteCall({ kernelId: entry.kernel.id, callId: call.call_id, streamId: call.audio_owner.stream_id })
                   }
-                  : undefined,
-              ).then(ok => {
-                if (!ok && remoteTakeOver) {
-                  setClaimedRemoteCall(current => current && current.callId === entry.call.call_id ? null : current)
                 }
-              })
-            }}
-            onAgentCallAudioRoute={(entry, muted, speaker) => {
-              void activeAgentCalls.setAudioRoute(entry, muted, speaker)
-            }}
-            onGuideAgentCall={async (entry, text) => {
-              const ok = await activeAgentCalls.guide(entry.kernel.id, entry.call.call_id, text)
-              if (!ok) throw new Error("Could not send guidance to the call agent.")
-            }}
-          />
-        </Suspense>
+                : undefined,
+            ).then(ok => {
+              if (!ok && remoteTakeOver) {
+                setClaimedRemoteCall(current => current && current.callId === entry.call.call_id ? null : current)
+              }
+            })
+          }}
+          onAgentCallAudioRoute={(entry, muted, speaker) => {
+            void activeAgentCalls.setAudioRoute(entry, muted, speaker)
+          }}
+          onGuideAgentCall={async (entry, text) => {
+            const ok = await activeAgentCalls.guide(entry.kernel.id, entry.call.call_id, text)
+            if (!ok) throw new Error("Could not send guidance to the call agent.")
+          }}
+        />
       ) : null
 
   const [topBarMenuCount, setTopBarMenuCount] = useState(0)

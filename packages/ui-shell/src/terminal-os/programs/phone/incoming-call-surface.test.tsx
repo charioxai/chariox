@@ -111,6 +111,84 @@ test("row 1038 on the ringing phone itself an incoming_call renders full-screen 
   assert.ok(shell.doc.querySelector("[data-incoming-call-fullscreen]") === null, "answering closes the incoming-call screen")
 })
 
+test("row 1546 the first call on a page shows its screen without React's wait after a Suspense fallback, and a late name changes only the caller", async t => {
+  const phoneKernel = new FakeKernel(id("phone-1"))
+  const entries: KernelEntry[] = [
+    { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+  ]
+  const shell = await mount(t, { kernels: [phoneKernel], entries, compact: true })
+  await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1037 }) })
+  await settle()
+  const screen = () => shell.doc.querySelector<HTMLElement>("[data-incoming-call-fullscreen='call-ring-c1']")
+  assert.ok(!screen())
+
+  // act() draws at once what the browser would hold back, so the timed part runs as in the browser.
+  const environment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+  environment.IS_REACT_ACT_ENVIRONMENT = false
+  t.after(() => { environment.IS_REACT_ACT_ENVIRONMENT = true })
+  const from = performance.now()
+  phoneKernel.kernelAccessInteractions = [incomingCallInteraction("c1", "+491705550101")]
+  void phoneKernel.pushResources([{ resource: "person_inbox", params: {}, known_revision: null }])
+  while (!screen() && performance.now() - from < 2000) await new Promise(resolve => setTimeout(resolve, 5))
+  const waited = performance.now() - from
+  environment.IS_REACT_ACT_ENVIRONMENT = true
+  assert.ok(screen(), "the call screen is up")
+  assert.ok(waited < 250, `the call screen took ${Math.round(waited)} ms`)
+
+  const before = screen()!
+  const answer = before.querySelector<HTMLButtonElement>("[data-choice-id='answer']")!
+  const buttons = before.querySelector("[data-incoming-call-actions]")!.innerHTML
+  answer.focus()
+  phoneKernel.kernelAccessInteractions = [incomingCallInteraction("c1", "+491705550101", "Anna")]
+  await act(async () => { await phoneKernel.pushResources([{ resource: "person_inbox", params: {}, known_revision: null }]) })
+  await settle()
+  assert.equal(headingLines(before)[0], "Anna")
+  assert.ok(screen() === before, "the same screen, not a new one")
+  assert.ok(before.querySelector("[data-choice-id='answer']") === answer)
+  assert.equal(before.querySelector("[data-incoming-call-actions]")!.innerHTML, buttons)
+  assert.ok(shell.doc.activeElement === answer, "the focus stays")
+})
+
+test("row 1546 a card answered just as the caller's name arrives does not come back, and one raised again does", async t => {
+  const phoneKernel = new FakeKernel(id("phone-1"))
+  const entries: KernelEntry[] = [
+    { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+  ]
+  phoneKernel.kernelAccessInteractions = [incomingCallInteraction("c1", "+491705550101")]
+  const shell = await mount(t, { kernels: [phoneKernel], entries, compact: true })
+  await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1037 }) })
+  await settle()
+  const screen = () => shell.doc.querySelector("[data-incoming-call-fullscreen='call-ring-c1']")
+  const push = () => act(async () => { await phoneKernel.pushResources([{ resource: "person_inbox", params: {}, known_revision: null }]) })
+  let confirm = () => {}
+  const confirmed = new Promise<void>(resolve => { confirm = resolve })
+  const send = phoneKernel.send.bind(phoneKernel)
+  phoneKernel.send = (async (request: KernelRequest) => {
+    if (!("RespondToInteraction" in request)) return send(request)
+    await confirmed
+    return { KernelAccessDecisionResponded: null }
+  }) as typeof phoneKernel.send
+
+  await shell.click("[data-incoming-call-fullscreen='call-ring-c1'] [data-choice-id='decline']")
+  assert.ok(!screen(), "the card leaves at the tap")
+  phoneKernel.kernelAccessInteractions = [incomingCallInteraction("c1", "+491705550101", "Anna")]
+  await push()
+  assert.ok(!screen(), "the name does not bring it back before the machine confirms")
+  await act(async () => { confirm() })
+  await settle()
+  assert.ok(!screen(), "nor after")
+  phoneKernel.kernelAccessInteractions = [incomingCallInteraction("c1", "+491705550101", "Anna B.")]
+  await push()
+  assert.ok(!screen(), "nor when a record read before the answer arrives after it")
+
+  phoneKernel.kernelAccessInteractions = []
+  await push()
+  assert.ok(!screen())
+  phoneKernel.kernelAccessInteractions = [{ ...incomingCallInteraction("c1", "+491705550101", "Anna"), message: "Could not decline", requested_at_ms: Date.UTC(2026, 11, 11, 14, 16) }]
+  await push()
+  assert.ok(screen(), "a call that could not be declined rings on")
+})
+
 test("row 1038 on another device an incoming_call renders the Notification Centre banner with machine name (never model) and closes when declined", async t => {
   const phoneKernel = new FakeKernel(id("phone-1"))
   const entries: KernelEntry[] = [

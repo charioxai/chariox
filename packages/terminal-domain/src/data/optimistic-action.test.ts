@@ -226,6 +226,54 @@ const cardsResource = defineResource<readonly string[], undefined>({
   merge: mergeValue,
 })
 
+test("Row 1546 a record read before the change does not end the prediction, before or after the answer; one that carries it or a second does", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const store = createDataStore({ principal: "p", persistence: null })
+  store.put(setting, kernel, undefined, "ask", { revision: "r1" })
+  const controller = createOptimisticResourceController()
+  const shown = () => { const view = store.view(setting, kernel, undefined); return view.state === "data" ? view.data : undefined }
+  const run = (value: string) => {
+    let answer!: () => void
+    const done = controller.run({
+      store, resource: setting, kernel, params: undefined,
+      predict: (_previous: string | undefined, next: string) => next,
+      send: () => new Promise<void>(resolve => { answer = resolve }),
+      reflected: (confirmed: string | undefined, next: string) => confirmed === next,
+    }, value)
+    return async () => { answer(); await done }
+  }
+  const first = run("automatic")
+  store.put(setting, kernel, undefined, "ask, with other words", { revision: "r2" })
+  await first()
+  assert.equal(shown(), "automatic", "arrived before the answer")
+  store.put(setting, kernel, undefined, "ask, with more words", { revision: "r2b" })
+  assert.equal(shown(), "automatic", "arrived after the answer, still read before the change")
+  store.put(setting, kernel, undefined, "automatic", { revision: "r2c" })
+  store.put(setting, kernel, undefined, "changed elsewhere", { revision: "r2d" })
+  assert.equal(shown(), "changed elsewhere", "the change had arrived")
+
+  const refused = run("always")
+  await refused()
+  store.put(setting, kernel, undefined, "refused after all", { revision: "r3" })
+  assert.equal(shown(), "always")
+  t.mock.timers.tick(1000)
+  assert.equal(shown(), "refused after all", "the machine's word counts in the end")
+
+  const quiet = run("later")
+  await quiet()
+  t.mock.timers.tick(1000)
+  assert.equal(shown(), "later", "no record, nothing to go back to")
+  store.put(setting, kernel, undefined, "refused late", { revision: "r3b" })
+  assert.equal(shown(), "refused late")
+
+  const second = run("never")
+  store.put(setting, kernel, undefined, "never", { revision: "r4" })
+  await second()
+  store.put(setting, kernel, undefined, "ask", { revision: "r5" })
+  assert.equal(shown(), "ask", "an arrived change ended the prediction with the answer")
+  store.close()
+})
+
 test("Row 670 independent rows on the same machine keep pending predictions when another row fails or settles first", async () => {
   const store = createDataStore({ principal: "p", persistence: null })
   store.put(cardsResource, kernel, undefined, ["card-a", "card-b", "card-c"])
