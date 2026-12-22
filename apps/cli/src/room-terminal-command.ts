@@ -11,6 +11,7 @@ import type { RoomTerminalSummary } from "@chariox/kernel-client/kernel-types"
 import { withProtocolMinimum } from "./protocol-minimum-diagnostic.js"
 import {
   attachRoomTerminal,
+  normalizeTerminalDimension,
   type TerminalAttachInput,
   type TerminalAttachOutput,
   type TerminalSend,
@@ -32,10 +33,14 @@ export function parseRoomTerminalCommand(args: readonly string[]): RoomTerminalC
   if (first === "list" && rest.length === 0) return { kind: "list" }
   if (first === "new") {
     const title = rest.join(" ")
-    return rest.length && title.trim() ? { kind: "new", title } : { kind: "new" }
+    return title.trim() ? { kind: "new", title } : { kind: "new" }
   }
-  if (first === "close") return rest.length === 1 && rest[0]!.trim() ? { kind: "close", selector: rest[0]! } : ROOM_TERMINAL_USAGE
-  return args.length === 1 && first.trim() ? { kind: "attach", selector: first } : ROOM_TERMINAL_USAGE
+  if (first === "close") {
+    const selector = rest.length === 1 ? rest[0]!.trim() : ""
+    return selector ? { kind: "close", selector } : ROOM_TERMINAL_USAGE
+  }
+  const selector = args.length === 1 ? first.trim() : ""
+  return selector ? { kind: "attach", selector } : ROOM_TERMINAL_USAGE
 }
 
 /** A machine the list could not ask: the agent that runs there and what to do. Its terminals may exist and are not listed. */
@@ -67,16 +72,16 @@ async function listTerminals(send: TerminalSend, target: RoomTerminalTarget) {
   return { terminals: listed.terminals, unavailable: listed.unavailable ?? [] }
 }
 
-function sanitizeDimension(value: number | undefined, fallback: number): number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 1 ? Math.floor(value) : fallback
-}
-
 function pick(terminals: readonly RoomTerminalSummary[], selector: string, unavailable: readonly UnavailableTerminals[] = []): RoomTerminalSummary {
-  if (!selector.trim()) {
+  const normalized = selector.trim()
+  if (!normalized) {
     throw new Error(`No terminal "${selector}" in this Room. Run \`terminal list\`.${unavailable.length ? `\nNot listed (it may be there):\n${notAsked(unavailable)}` : ""}`)
   }
-  const index = /^\d+$/.test(selector) && Number(selector) >= 1 ? terminals[Number(selector) - 1] : undefined
-  const matches = index ? [index] : terminals.filter(terminal => terminal.terminal_id.startsWith(selector))
+  const parsedIndex = /^\d+$/.test(normalized) ? Number(normalized) : Number.NaN
+  const index = Number.isSafeInteger(parsedIndex) && parsedIndex >= 1 && parsedIndex <= terminals.length
+    ? terminals[parsedIndex - 1]
+    : undefined
+  const matches = index ? [index] : terminals.filter(terminal => terminal.terminal_id.startsWith(normalized))
   if (matches.length === 1) return matches[0]!
   throw new Error(matches.length === 0
     ? `No terminal "${selector}" in this Room. Run \`terminal list\`.${unavailable.length ? `\nNot listed (it may be there):\n${notAsked(unavailable)}` : ""}`
@@ -96,7 +101,7 @@ export type RoomTerminalCommandDeps = {
 /** Run one `terminal` command; the returned text is what to tell the user afterwards. */
 export async function runRoomTerminalCommand(deps: RoomTerminalCommandDeps, command: RoomTerminalCommand): Promise<string> {
   const { send, target, output } = deps
-  const size = { cols: sanitizeDimension(output.columns, 80), rows: sanitizeDimension(output.rows, 24) }
+  const size = { cols: normalizeTerminalDimension(output.columns, 80), rows: normalizeTerminalDimension(output.rows, 24) }
   if (command.kind === "list") {
     const listed = await listTerminals(send, target)
     return formatRoomTerminals(listed.terminals, listed.unavailable)

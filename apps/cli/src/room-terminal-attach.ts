@@ -95,7 +95,7 @@ function sanitizeTerminalTitle(text: string): string {
   return out
 }
 
-function normalizeTerminalDimension(value: number | undefined, fallback: number): number {
+export function normalizeTerminalDimension(value: number | undefined, fallback: number): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback
   const whole = Math.floor(value)
   return whole >= 1 ? whole : fallback
@@ -236,7 +236,10 @@ export async function attachRoomTerminal(options: {
     input.resume()
     options.signal?.addEventListener("abort", onAbort)
     output.write("\x1b[?1049h")
-    if (options.signal?.aborted) return { reason: "detached" }
+    if (options.signal?.aborted) {
+      finish({ reason: "detached" })
+      return { reason: "detached" }
+    }
     await untilDelivered(() => send(resizeRoomTerminalRequest(hostedTarget, terminalId, size())))
     let offset = await untilDelivered(resync)
     if (offset === undefined) return state.end ?? { reason: "detached" }
