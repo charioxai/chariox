@@ -2822,7 +2822,21 @@ impl KernelRuntimeState {
 #[cfg(test)]
 impl KernelRuntimeState {
     pub(crate) async fn sweep_agent_lifecycle_for_test(&self) -> Result<(), DaemonError> {
-        self.sweep_agent_lifecycle().await
+        // Hold the same single-flight gate as scheduled sweeps so a background
+        // schedule_agent_lifecycle_sweep() never overlaps this pass or clobbers sweep_step.
+        let mut run = self.lifecycle_sweeps.acquire_for_test().await;
+        let result = self.sweep_agent_lifecycle().await;
+        let asked_again = run.asked_again();
+        if asked_again {
+            // Release back to Idle before scheduling the coalesced follow-up sweep.
+            drop(run);
+            self.schedule_agent_lifecycle_sweep();
+        }
+        result
+    }
+
+    pub(crate) async fn wait_for_lifecycle_sweeps_idle(&self) {
+        self.lifecycle_sweeps.wait_idle().await;
     }
 
     pub(crate) async fn sweep_agent_lifecycle_at_for_test(

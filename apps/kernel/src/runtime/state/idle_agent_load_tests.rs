@@ -171,6 +171,10 @@ async fn thirty_working_and_three_hundred_idle_agents_keep_commands_quick_and_th
         swept_agents().difference(&expected).count()
     );
     assert_eq!(store.agent_tasks_to_sweep().unwrap().len(), WORKING);
+    // Drain background publication deliveries and any sweep they scheduled before starting
+    // the held supervision pass, so the held pass owns the task walk cleanly.
+    runtime.task_work_settled().await;
+    runtime.wait_for_lifecycle_sweeps_idle().await;
 
     // A pass is held in its task walk while the commands run: four working tasks do not settle.
     let temp = crate::test_support::TestTempDir::new("idle-agent-load");
@@ -193,13 +197,25 @@ async fn thirty_working_and_three_hundred_idle_agents_keep_commands_quick_and_th
                 .current()
                 .is_some_and(|(step, _)| step.starts_with("task "))
     };
+    let in_held_task = || {
+        !sweep.is_finished()
+            && runtime
+                .owned
+                .agent_wakes
+                .sweep_step
+                .current()
+                .is_some_and(|(step, _)| {
+                    step.starts_with("task ")
+                        && working[HELD].iter().any(|agent| step.ends_with(agent))
+                })
+    };
     let entered = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-        while !in_task_walk() {
+        while !in_held_task() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await;
-    assert!(entered.is_ok(), "the sweep pass reached its task walk");
+    assert!(entered.is_ok(), "the sweep pass reached a held task");
     // A steer into a working agent's turn.
     let (steered, steered_prompt, _) = &active[1];
     let started = std::time::Instant::now();
