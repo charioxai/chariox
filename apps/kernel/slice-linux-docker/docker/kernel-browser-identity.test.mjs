@@ -42,3 +42,12 @@ test('MP-08/10/11 the expected headless User-Agent follows the platform the laun
   for (const platform of ['linux', 'darwin']) assert.equal(headlessIdentityArguments(platform, 155)[0], `--user-agent=${headlessUserAgent(platform, 155)}`, 'the launch argument and the expectation come from one place');
   assert.throws(() => headlessUserAgent('win32', 155), /no headed identity/);
 });
+
+test('row 1449: browserMajor and headlessUserAgent reject zero, non-integer, and non-string values', () => {
+  for (const bad of [null, undefined, 155, 'Chromium 0.0.0.0', 'Chromium 9999999999999999999.0.0.0']) {
+    assert.throws(() => browserMajor(bad), /cannot read the browser version/, String(bad));
+  }
+  for (const badMajor of [0, -1, NaN, Infinity, 155.5, '155', undefined, null]) {
+    assert.throws(() => headlessUserAgent('linux', badMajor), /invalid browser major/, String(badMajor));
+  }
+});
