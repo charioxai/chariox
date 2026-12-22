@@ -54,7 +54,8 @@ import { subAgentPath } from "./sub-agent-path.js"
 import { useSubAgentTrees, useSubAgentTreesRead } from "./sub-agent-trees.js"
 import { useRoomAudit } from "./use-room-audit.js"
 import { useSubAgentFeed } from "./use-sub-agent-feed.js"
-import { useFilteredStore, useStore } from "./use-store.js"
+import { useRoomState } from "./use-room-state.js"
+import { useFilteredStore } from "./use-store.js"
 import { shownOnKernel, unreachableNotice, useKernelUnreachable } from "./kernel-unreachable.js"
 import { terminalLinkLine } from "./room-terminal-link-line.js"
 import { workflowViewports } from "./workflows/workflow-viewports.js"
@@ -189,7 +190,7 @@ function useRoomKernels(navigator: Navigator, kernelId: KernelId, remoteKernelId
 
 const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernelId, roomId, live, tab, deskActive, focused, onTarget, onClose, onRenamed, roomBrowser, files, views, storage, principal, rememberedPrincipal }: { /** A page another window asked this Room to show: the Room opens its Browser on it and reports the request taken. */ readonly favorite?: RoomFavorite; readonly files?: FilesRegistryApi; readonly storage: ClientStorage | null; readonly principal: string | null; readonly rememberedPrincipal: string | null; readonly onClose: () => void; readonly onRenamed: (title: string) => void; readonly navigator: Navigator; readonly preparedWorkflows?: WorkflowSession; readonly session: RoomSession; readonly kernelId: KernelId; readonly roomId: string; readonly live: boolean; readonly tab: WindowTab; readonly deskActive: boolean; readonly focused: boolean; readonly onTarget: (agentId: string | null) => void; readonly roomBrowser: RoomBrowserHost | undefined; readonly views: RoomViewActions}) {
   const viewports = useMemo(() => workflowViewports(storage, principal), [storage, principal])
-  const state = useStore(session.state)
+  const state = useRoomState(session)
   // The kernel says whether this viewer owns the Room and refuses the owner's views to anyone else. Until it has answered they are not offered, so a collaborator whose Room is still loading is never shown them.
   // The Terminal travels over the shell's browser host, so a shell composed without one (the standalone self-hosted shell) does not offer it.
   const viewerOwnsRoom = state.viewerOwnsRoom

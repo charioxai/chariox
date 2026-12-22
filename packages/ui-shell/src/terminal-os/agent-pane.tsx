@@ -31,7 +31,8 @@ import { usePaneScroll } from "./use-pane-scroll.js"
 import { RoomSetupRows } from "./room-setup.js"
 import { usePanePlace } from "./use-pane-place.js"
 import { useOutputPresentation } from "./use-output-presentation.js"
-import { useFilteredStore, useStore } from "./use-store.js"
+import { useRoomState } from "./use-room-state.js"
+import { useFilteredStore } from "./use-store.js"
 import { createStore } from "@chariox/terminal-domain"
 import { usePasskeyHub } from "./passkey-context.js"
 import { useCancelCreatingMachine } from "./creating-machine-context.js"
@@ -130,7 +131,7 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
     },
   }), [navigator, kernelId, roomId, agent.id, agent.mode])
   const closeFind = () => { setFinding(0); const back = findFrom.current?.isConnected ? findFrom.current : scroll.current; back?.focus({ preventScroll: true }) }
-  const room = useStore(session.state)
+  const room = useRoomState(session)
   const retryRoom = useAction("room.retry", () => session.refresh())
   // A sub-agent's card shows in its room agent's pane and in its own read-only pane; the first answer in either closes it.
   const subAgentPane = subAgent !== undefined
