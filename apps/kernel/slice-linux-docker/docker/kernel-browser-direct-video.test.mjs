@@ -851,7 +851,7 @@ test('Mac direct video accepts the first hardware keyframe after a five-second c
   assert.equal(frames[0].crop.acceleration, 'prefer-hardware');
 });
 
-test('Mac capture delivers presented frames even when Chrome coalesces video callbacks', async t => {
+for (const platform of ['darwin', 'linux']) test(`${platform} capture delivers presented frames even when Chrome coalesces video callbacks`, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let total = 1, dropped = 0;
   const h = makeHarness({ videoOverrides: {
@@ -861,7 +861,7 @@ test('Mac capture delivers presented frames even when Chrome coalesces video cal
   const cap = new DirectVideoCapture({
     connection: h.connection, sessionId: 'mac', executionContextId: 7, worldRef: '__world',
     tab: { tab_id: 'tab', document_id: 'doc' }, regionId: 'n7', width: 818, height: 460,
-    bitrate: 4_000_000, allowed: () => true, now: () => 1_700_000_000_000, platform: 'darwin',
+    bitrate: 4_000_000, allowed: () => true, now: () => 1_700_000_000_000, platform,
   });
   t.after(() => cap.close());
   const frames = [];
