@@ -19,7 +19,9 @@ const limit = 2 * 1024 * 1024
 
 /** The window and tab a Room's view was shown in. */
 type Place = { readonly windowId: string | null; readonly tabId: string | null }
-type Preview = { html: string; rect: { x: number; y: number; width: number; height: number } } & (
+type Rect = { x: number; y: number; width: number; height: number }
+/** `frame`: where the window the view was in stood. */
+type Preview = { html: string; rect: Rect; frame?: Rect | null } & (
   | { kind: "agent"; kernel: string; room: string; agent: string } & Place
   | { kind: "room"; kernel: string; room: string } & Place
   | { kind: "browser"; kernel: string; room: string; part: "page" | "chrome"; documentId: string } & Place
@@ -30,11 +32,8 @@ type PagePreview = { principal: string; epoch: string; path: string; shell: stri
 const state = pageRuntimeState("os-view-first-paint", () => ({ overlays: new Map<Preview, HTMLElement>(), started: false }))
 const invalidate = () => { forget(); try { sessionStorage.removeItem(storageKey) } catch { /* storage may be disabled in private contexts */ } }
 /** A pane read back from storage is trusted only when every field the paint reads is there. */
-const wellFormed = (p: Preview): boolean => !!p && typeof p.html === "string" && !!p.rect
-  && typeof p.rect.x === "number" && Number.isFinite(p.rect.x)
-  && typeof p.rect.y === "number" && Number.isFinite(p.rect.y)
-  && typeof p.rect.width === "number" && Number.isFinite(p.rect.width) && p.rect.width > 0
-  && typeof p.rect.height === "number" && Number.isFinite(p.rect.height) && p.rect.height > 0
+const isRect = (r: Rect | null | undefined): boolean => !!r && [r.x, r.y, r.width, r.height].every(value => typeof value === "number" && Number.isFinite(value)) && r.width > 0 && r.height > 0
+const wellFormed = (p: Preview): boolean => !!p && typeof p.html === "string" && isRect(p.rect) && (p.frame == null || isRect(p.frame))
   && ("window" in p ? isCachedViewKind(p.kind) && (typeof p.window === "string" || p.window === null)
     : typeof p.kernel === "string" && typeof p.room === "string" && (typeof p.windowId === "string" || p.windowId === null) && (typeof p.tabId === "string" || p.tabId === null) && (p.kind === "room" || p.kind === "agent" && typeof p.agent === "string" || p.kind === "browser" && (p.part === "page" || p.part === "chrome") && typeof p.documentId === "string" || p.kind === "workflow" && typeof p.workflow === "string"))
 const syncPresence = () => document.documentElement.toggleAttribute("data-os-view-cached", state.overlays.size > 0)
@@ -50,12 +49,16 @@ const identity = (e: Element) => {
 const tabPlaces = "[data-tab-panel], [data-tab-subwindow]"
 const tabOf = (e: Element | null | undefined) => { const tab = e?.closest<HTMLElement>(tabPlaces); return tab?.dataset.tabPanel ?? tab?.dataset.tabSubwindow ?? null }
 const placeOf = (e: Element): Place => ({ windowId: e.closest<HTMLElement>("[data-window-id]")?.dataset.windowId ?? null, tabId: tabOf(e) })
+const rectOf = (e: Element): Rect => { const { x, y, width, height } = e.getBoundingClientRect(); return { x, y, width, height } }
+/** Where a view and its window stand. */
+const standing = (e: Element) => { const frame = e.closest("[data-window-id]"); return { rect: rectOf(e), frame: frame && rectOf(frame) } }
+const frameOf = (windowId: string | null) => windowId === null ? null : document.querySelector<HTMLElement>(`[data-window-id="${CSS.escape(windowId)}"]`)
 const shellDrawn = () => { for (const root of document.querySelectorAll("[data-terminal-os]")) if (visible(root)) return true; return false }
 /** The drawn shell no longer shows the window or tab a view was in: it was closed, or put behind another. The shell draws with every open
  * window's frame, so a Room that is only slow to load still has its place. */
 const placeGone = ({ windowId, tabId }: Place): boolean => {
   if (!shellDrawn()) return false
-  const frame = windowId === null ? null : document.querySelector<HTMLElement>(`[data-window-id="${CSS.escape(windowId)}"]`)
+  const frame = frameOf(windowId)
   if (!frame || !visible(frame)) return true
   if (tabId === null) return false
   for (const tab of frame.querySelectorAll<HTMLElement>(tabPlaces)) if (tabOf(tab) === tabId) return !visible(tab)
@@ -171,11 +174,24 @@ export function startOsViewCache(document: Document): void {
   let browserQuiet = true
   // A private cached view is not an observation surface for Notes or model-bound captures.
   void import("../screenshot/capture-exclusions.js").then(({ excludeCaptureNode }) => { for (const overlay of state.overlays.values()) excludeCaptureNode(overlay) })
+  /** The pictures whose window has stood where it stood when they were taken: until then the shell is still placing it. */
+  const placed = new WeakSet<Preview>()
+  /** Moves a picture along with its window. False once the window changed size: the picture no longer fits it. */
+  const follows = (pane: Preview, overlay: HTMLElement): boolean => {
+    const was = pane.frame, frame = was && frameOf("window" in pane ? pane.window : pane.windowId)
+    if (!frame || !visible(frame)) return true
+    const now = rectOf(frame), x = now.x - was.x, y = now.y - was.y
+    const fits = Math.abs(now.width - was.width) < 1 && Math.abs(now.height - was.height) < 1
+    if (!placed.has(pane)) { if (fits && Math.abs(x) < 1 && Math.abs(y) < 1) placed.add(pane); return true }
+    if (fits) Object.assign(overlay.style, { left: `${pane.rect.x + x}px`, top: `${pane.rect.y + y}px` })
+    return fits
+  }
   const retire = () => {
     if (!valid()) { forget(); return }
     for (const [pane, overlay] of state.overlays) {
+      if (!follows(pane, overlay)) { overlay.remove(); state.overlays.delete(pane); syncPresence(); continue }
       if ("window" in pane) {
-        const frame = pane.window === null ? null : document.querySelector<HTMLElement>(`[data-window-id="${CSS.escape(pane.window)}"]`)
+        const frame = frameOf(pane.window)
         const live = (frame ?? document).querySelector<HTMLElement>(`[data-cached-window="${pane.kind}"]`)
         // The shell's chrome has no window: it is replaced once it is drawn, and dropped if it is hidden or absent once the shell mounts.
         const gone = pane.window === null
@@ -194,7 +210,7 @@ export function startOsViewCache(document: Document): void {
       }
       if (placeGone(pane)) { overlay.remove(); state.overlays.delete(pane); syncPresence(); continue }
       if (pane.kind === "workflow") {
-        const frame = pane.windowId === null ? null : document.querySelector<HTMLElement>(`[data-window-id="${CSS.escape(pane.windowId)}"]`)
+        const frame = frameOf(pane.windowId)
         const room = (frame?.matches("[data-room-window]") ? frame : frame?.querySelector<HTMLElement>("[data-room-window]")) ?? hostsOf(pane, "[data-room-window]")[0]
         const roomSettled = room?.dataset.roomPhase !== undefined && room.dataset.roomPhase !== "loading"
         const scope = frame ?? room
@@ -332,8 +348,7 @@ export function startOsViewCache(document: Document): void {
         if (!view || warm && busy(view)) continue
         const html = await copy(view, undefined, yieldNow, limit)
         if (sliced && stale()) return
-        const r = view.getBoundingClientRect()
-        if (html !== null) panes.push({ window: view.dataset.windowId ?? null, kind, html, rect: { x: r.x, y: r.y, width: r.width, height: r.height } })
+        if (html !== null) panes.push({ window: view.dataset.windowId ?? null, kind, html, ...standing(view) })
       }
       for (const output of document.querySelectorAll<HTMLElement>('[data-room-phase="ready"] [data-room-pane] .agent-terminal')) {
         if (!visible(output)) continue
@@ -342,8 +357,7 @@ export function startOsViewCache(document: Document): void {
         const html = await copy(output, undefined, yieldNow)
         if (sliced && stale()) return
         if (html === null) continue
-        const r = output.getBoundingClientRect()
-        panes.push({ ...id, ...placeOf(output), kind: "agent", agent, html, rect: { x: r.x, y: r.y, width: r.width, height: r.height } })
+        panes.push({ ...id, ...placeOf(output), kind: "agent", agent, html, ...standing(output) })
       }
       for (const workbench of document.querySelectorAll<HTMLElement>('[data-room-phase="ready"] [data-workflow-workbench][data-workflow-ready="true"]')) {
         if (!visible(workbench)) continue
@@ -352,8 +366,7 @@ export function startOsViewCache(document: Document): void {
         const html = await copy(workbench, undefined, yieldNow)
         if (sliced && stale()) return
         if (html === null) continue
-        const r = workbench.getBoundingClientRect()
-        panes.push({ ...id, ...placeOf(workbench), kind: "workflow", workflow, html, rect: { x: r.x, y: r.y, width: r.width, height: r.height } })
+        panes.push({ ...id, ...placeOf(workbench), kind: "workflow", workflow, html, ...standing(workbench) })
       }
       const cachedHeaders = new Set<HTMLElement>()
       for (const room of document.querySelectorAll<HTMLElement>('[data-room-phase="ready"]')) {
@@ -365,8 +378,8 @@ export function startOsViewCache(document: Document): void {
           if (!visible(element) || warm && busy(element)) continue
           const html = await copy(element, undefined, yieldNow)
           if (sliced && stale()) return
-          const r = element.getBoundingClientRect(), agent = element.closest<HTMLElement>("[data-room-pane]")?.dataset.roomPane
-          if (html !== null) panes.push({ ...id, ...place, ...(agent ? { kind: "agent" as const, agent } : { kind: "room" as const }), html, rect: { x: r.x, y: r.y, width: r.width, height: r.height } })
+          const agent = element.closest<HTMLElement>("[data-room-pane]")?.dataset.roomPane
+          if (html !== null) panes.push({ ...id, ...place, ...(agent ? { kind: "agent" as const, agent } : { kind: "room" as const }), html, ...standing(element) })
         }
       }
       // A warm pass ends here: Browser pictures are captured when the view is stored, and a warm pass stores nothing.
@@ -395,21 +408,20 @@ export function startOsViewCache(document: Document): void {
           rememberBrowserPicture({ tab_id: surface.source.tab_id, generation: surface.source.generation, document_id: documentId, url: address ?? "" }, image, id.kernel)
           while (images.size > 6) images.delete(images.keys().next().value!)
         }
-        const r = element.getBoundingClientRect(), place = placeOf(element)
-        panes.push({ ...id, ...place, kind: "browser", part: "page", documentId, html: `<img alt="" src="${image}" style="display:block;width:100%;height:100%">`, rect: { x: r.x, y: r.y, width: r.width, height: r.height } })
+        const place = placeOf(element)
+        panes.push({ ...id, ...place, kind: "browser", part: "page", documentId, html: `<img alt="" src="${image}" style="display:block;width:100%;height:100%">`, ...standing(element) })
         // The cached address and tab strip belong to the same painted document as its pixels.
         const window = element.closest(".kernel-browser-window")
         for (const chrome of window?.querySelectorAll<HTMLElement>(".kernel-browser-toolbar, .kernel-browser-tabstrip") ?? []) {
           if (!visible(chrome)) continue
           const html = await copy(chrome, address, yieldNow)
           if (sliced && stale()) return
-          const b = chrome.getBoundingClientRect()
-          if (html !== null) panes.push({ ...id, ...place, kind: "browser", part: "chrome", documentId, html, rect: { x: b.x, y: b.y, width: b.width, height: b.height } })
+          if (html !== null) panes.push({ ...id, ...place, kind: "browser", part: "chrome", documentId, html, ...standing(chrome) })
         }
         for (const band of window?.querySelectorAll<HTMLCanvasElement>("canvas.kernel-browser-band") ?? []) {
           if (!visible(band)) continue
-          const b = band.getBoundingClientRect(), image = band.toDataURL("image/jpeg", 0.8)
-          panes.push({ ...id, ...place, kind: "browser", part: "chrome", documentId, html: `<img alt="" src="${image}" style="display:block;width:100%;height:100%">`, rect: { x: b.x, y: b.y, width: b.width, height: b.height } })
+          const image = band.toDataURL("image/jpeg", 0.8)
+          panes.push({ ...id, ...place, kind: "browser", part: "chrome", documentId, html: `<img alt="" src="${image}" style="display:block;width:100%;height:100%">`, ...standing(band) })
         }
       }
       // A rejected or pending Browser capture must retain the last complete view.
