@@ -158,3 +158,42 @@ test("request reports when the focused agent has no work to stop", async () => {
   assert.equal(await controller.request(), false)
   assert.equal(idle, 1)
 })
+
+test("request ignores stale cancellation completion or failure after reset or Room switch", async () => {
+  let rejectFirst!: (error: Error) => void
+  let resolveSecond!: () => void
+  let attempt = 0
+  let sessionId = "room-1"
+  const requested: Array<string | null> = []
+  const failed: unknown[] = []
+
+  const controller = createPromptStopController({
+    getAttachment: () => ({ id: "att-1" }),
+    getActivePrompt: () => ({ target_agent_id: `agent-${attempt}` }),
+    getSessionId: () => sessionId,
+    getFallbackStreamingAgentId: () => null,
+    cancelActivePrompt: () => {
+      attempt += 1
+      if (attempt === 1) {
+        return new Promise<void>((_, reject) => { rejectFirst = reject })
+      }
+      return new Promise<void>((resolve) => { resolveSecond = resolve })
+    },
+    onCancellationRequested: (id) => requested.push(id),
+    onCancellationFailed: (err) => failed.push(err),
+  })
+
+  const first = controller.request()
+  controller.reset()
+  sessionId = "room-2"
+  const second = controller.request()
+
+  rejectFirst(new Error("stale failure"))
+  assert.equal(await first, false)
+  assert.equal(controller.isInFlight(), true)
+  assert.deepEqual(failed, [])
+
+  resolveSecond()
+  assert.equal(await second, true)
+  assert.deepEqual(requested, ["agent-1"])
+})

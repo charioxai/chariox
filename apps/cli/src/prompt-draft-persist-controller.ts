@@ -23,8 +23,14 @@ export function createPromptDraftPersistController<TimerHandle>(
 ): PromptDraftPersistController {
   let pendingTimer: TimerHandle | undefined
   let pendingRequest: PromptDraftPersistRequest | null = null
+  let timerGeneration = 0
+  let inFlightPersist: Promise<void> | null = null
+  const safeDelayMs = typeof options.delayMs === "number" && Number.isFinite(options.delayMs) && options.delayMs >= 0
+    ? options.delayMs
+    : 0
 
   const clearPendingTimer = () => {
+    timerGeneration += 1
     if (pendingTimer === undefined) {
       return
     }
@@ -39,14 +45,29 @@ export function createPromptDraftPersistController<TimerHandle>(
   }
 
   const persist = async (request: PromptDraftPersistRequest) => {
-    await options.persistPromptDraft(request)
+    const run = (async () => {
+      await options.persistPromptDraft(request)
+    })()
+    const tracked = run.then(() => undefined, () => undefined)
+    inFlightPersist = tracked
+    try {
+      await run
+    } finally {
+      if (inFlightPersist === tracked) {
+        inFlightPersist = null
+      }
+    }
   }
 
   return {
     schedule(sessionId, promptDraft) {
       pendingRequest = { sessionId, promptDraft }
       clearPendingTimer()
+      const generation = timerGeneration
       pendingTimer = options.scheduleTimer(() => {
+        if (generation !== timerGeneration) {
+          return
+        }
         pendingTimer = undefined
         const request = takePendingRequest()
         if (!request) {
@@ -55,15 +76,18 @@ export function createPromptDraftPersistController<TimerHandle>(
         void persist(request).catch((error) => {
           options.onPersistError?.(error, request)
         })
-      }, options.delayMs)
+      }, safeDelayMs)
     },
     async flush() {
       clearPendingTimer()
       const request = takePendingRequest()
-      if (!request) {
+      if (request) {
+        await persist(request)
         return
       }
-      await persist(request)
+      if (inFlightPersist) {
+        await inFlightPersist
+      }
     },
     clearTimer() {
       clearPendingTimer()
