@@ -65,8 +65,6 @@ const createsFixedContainingBlock = (style: CSSStyleDeclaration): boolean =>
   || (style.backdropFilter !== undefined && style.backdropFilter !== '' && style.backdropFilter !== 'none')
   || /\b(?:paint|layout|strict|content)\b/.test(style.contain ?? '')
   || style.contentVisibility === 'auto' || style.contentVisibility === 'hidden'
-  || /\b(?:transform|translate|rotate|scale|filter|backdrop-filter|perspective)\b/.test(style.willChange ?? '')
-  || style.contentVisibility === 'auto' || style.contentVisibility === 'hidden'
   || /(?:^|[\s,])(?:transform|translate|rotate|scale|filter|perspective|backdrop-filter|contain)(?=$|[\s,])/.test(style.willChange ?? '')
 
 /**
