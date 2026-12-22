@@ -158,10 +158,10 @@ test('Row 1452: release-bundle assemble rejects a Linux ELF exceeding the GLIBC 
     await put(join(executables, 'lib/chariox/display-codecs', name), /\.so(?:\.\d+)*$/.test(name) ? createMinimalLinuxElfFixture(arch, 'codec', name) : `CODEC-${name}\n`, 0o644);
   }
   const source = join(root, 'source-root');
-  for (const name of ['install-browser-dependencies.sh', 'install-root.sh', 'install-user.sh', 'start-kernel.sh']) {
+  for (const name of ['install-browser-dependencies.sh', 'install-root.sh', 'install-user.sh', 'start-kernel.sh', 'provision-docker-admission-locks.py']) {
     await put(join(source, 'deploy/local-linux', name), '#!/bin/sh\n', 0o755);
   }
-  for (const name of ['chariox-kernel.service', 'chariox-app-bwrap.apparmor']) {
+  for (const name of ['chariox-kernel.service', 'chariox-app-bwrap.apparmor', 'kernel-browser-chromium.lock.json', 'chariox-docker-admission-locks.service']) {
     await put(join(source, 'deploy/local-linux', name), name);
   }
   await mkdir(join(source, 'deploy/release-bundle'), { recursive: true });

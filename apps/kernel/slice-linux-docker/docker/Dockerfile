@@ -59,6 +59,7 @@ COPY deploy/runtime-release deploy/runtime-release
 COPY deploy/local-linux deploy/local-linux
 COPY examples/workflow-code examples/workflow-code
 COPY packages/aegs-sdk packages/aegs-sdk
+COPY packages/device-interface packages/device-interface
 COPY packages/event-protocol packages/event-protocol
 COPY packages/kernel-release-tests packages/kernel-release-tests
 COPY packages/app-package packages/app-package

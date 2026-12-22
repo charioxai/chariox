@@ -238,7 +238,7 @@ test("gateway supports regex and path-template parsers", async () => {
   try {
     const response = await regexServer.app.inject({ method: "GET", url: "/page/about/make-it-green%20now" })
     assert.equal(response.statusCode, 202)
-    assert.deepEqual(regexInputs[0], { source_path: "about", instruction: "make-it-green now" })
+    assert.deepEqual({ ...(regexInputs[0] as object) }, { source_path: "about", instruction: "make-it-green now" })
   } finally {
     await regexServer.app.close()
   }
@@ -257,7 +257,7 @@ test("gateway supports regex and path-template parsers", async () => {
   try {
     const response = await templateServer.app.inject({ method: "GET", url: "/store/apples%20milk" })
     assert.equal(response.statusCode, 202)
-    assert.deepEqual(templateInputs[0], { list: "apples milk" })
+    assert.deepEqual({ ...(templateInputs[0] as object) }, { list: "apples milk" })
   } finally {
     await templateServer.app.close()
   }

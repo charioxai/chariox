@@ -12,6 +12,7 @@ deploy/runtime-release
 deploy/local-linux
 examples/workflow-code
 packages/aegs-sdk
+packages/device-interface
 packages/event-protocol
 packages/kernel-release-tests
 packages/kernel-client/src/default-control-plane.ts

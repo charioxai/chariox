@@ -73,6 +73,7 @@ COPY packages/app-node-worker packages/app-node-worker
 COPY packages/app-sdk-rust packages/app-sdk-rust
 COPY packages/app-sdk-tools packages/app-sdk-tools
 COPY deploy/runtime-release/extract-release.py deploy/runtime-release/extract-release.py
+COPY packages/device-interface packages/device-interface
 COPY packages/event-protocol packages/event-protocol
 COPY packages/kernel-release-tests packages/kernel-release-tests
 RUN CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS}" cargo build --locked --manifest-path apps/kernel/Cargo.toml --release --bin chariox-kernel \

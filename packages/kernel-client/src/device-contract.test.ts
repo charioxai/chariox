@@ -17,7 +17,7 @@ test("the public device areas follow DeviceArea::ALL in order, including lock", 
   const names = [...all[2]!.matchAll(/DeviceArea::(\w+)/g)].map(match => match[1]!.toLowerCase())
   const lock: DeviceArea = "lock"
   assert.equal(names.length, Number(all[1]))
-  assert.equal(names.length, 11)
+  assert.equal(names.length, 12)
   assert.ok(deviceAreas.includes(lock))
   assert.deepEqual(deviceAreas, names)
   const status: DeviceRequest = { Device: { command: { op: "lock", action: "status" } } }

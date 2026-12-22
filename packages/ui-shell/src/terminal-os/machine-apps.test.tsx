@@ -5,6 +5,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 
+import { phoneStatusResource } from "@chariox/terminal-domain"
 import { FakeKernel, id, mount } from "./shell-test-support.js"
 
 // Every installed App with an active release and a view is a tile of the Desktop/Phone home grid and Apps launcher,
@@ -161,7 +162,7 @@ test("N5 the Apps tile lists the built-in apps and the machine's installed Apps;
   await ready(shell)
   assert.equal(shell.doc.querySelectorAll("[data-dock-kept] [data-dock-item]")[1]?.getAttribute("data-dock-item"), "apps", "Apps is kept, after the Desktop")
   await shell.click("[data-dock-item='apps']")
-  assert.deepEqual(launcher(shell), ["room", "phone", "contacts", "workflows", "files", "vault", "terminal", "notifications", "machines", "browser", "settings", "app:inst-todo"])
+  assert.deepEqual(launcher(shell), ["room", "contacts", "workflows", "files", "vault", "terminal", "notifications", "machines", "browser", "settings", "app:inst-todo"])
   assert.ok(shell.doc.activeElement === shell.doc.querySelector("[aria-label='Search apps']"), "the search field has focus")
   installed = [todo, installation("inst-board", "com.chariox.board", release("Planning board"), { display_name: "Planning board" })]
   await act(async () => { await shell.kernel.pushResources() })
@@ -186,6 +187,9 @@ test("N5 the Apps search narrows by name as the person types, and a tile opens i
   await shell.click("[data-launcher-builtin='machines']")
   await settle()
   assert.ok(shell.text("[data-window-id] .window-title").includes("Machines"), "a built-in tile opens its window")
+  await act(async () => {
+    shell.data.put(phoneStatusResource, shell.kernel.kernelId, undefined, { voice_capable: true, open_calls: [], missed_count: 0 })
+  })
   await shell.click("[data-dock-item='apps']")
   await shell.click("[data-launcher-builtin='phone']")
   await settle()
@@ -285,7 +289,7 @@ test("row 1163: headless Apps never appear on Desktop or in the Apps launcher, a
 
   // Desktop home shows system Apps first, then view Apps (same order as Apps launcher), with displayName / humanized fallback and custom or Chariox fallback icon.
   const desktopOrder = [...shell.doc.querySelectorAll<HTMLElement>(".desktop-icon-grid .desktop-app-tile")].map(tile => tile.dataset.desktopBuiltin ?? `app:${tile.dataset.desktopApp}`)
-  assert.deepEqual(desktopOrder, ["room", "phone", "messages", "contacts", "workflows", "files", "vault", "terminal", "notifications", "machines", "browser", "settings", "app:inst-todo", "app:inst-notes"])
+  assert.deepEqual(desktopOrder, ["room", "contacts", "workflows", "files", "vault", "terminal", "notifications", "machines", "browser", "settings", "app:inst-todo", "app:inst-notes"])
   assert.deepEqual(tiles(shell).map(tile => tile.getAttribute("data-desktop-app")), ["inst-todo", "inst-notes"])
   assert.deepEqual(tiles(shell).map(tile => tile.querySelector(".desktop-tile-caption")?.textContent), ["Todo", "Quick Notes"])
   assert.ok(shell.doc.querySelector("[data-desktop-app='inst-bg']") === null, "headless App has no Desktop tile")
@@ -342,7 +346,7 @@ test("row 1163: phone home grid puts system Apps before installed Apps, excludes
   ])
   await ready(shell)
   const phoneOrder = [...shell.doc.querySelectorAll<HTMLElement>(".desktop-icon-grid .desktop-app-tile")].map(tile => tile.dataset.desktopBuiltin ?? `app:${tile.dataset.desktopApp}`)
-  assert.deepEqual(phoneOrder, ["room", "phone", "messages", "contacts", "workflows", "files", "vault", "terminal", "notifications", "machines", "browser", "settings", "app:inst-todo", "app:inst-notes"])
+  assert.deepEqual(phoneOrder, ["room", "contacts", "workflows", "files", "vault", "terminal", "notifications", "machines", "browser", "settings", "app:inst-todo", "app:inst-notes"])
   assert.deepEqual(tiles(shell).map(tile => tile.getAttribute("data-desktop-app")), ["inst-todo", "inst-notes"])
   assert.deepEqual(tiles(shell).map(tile => tile.querySelector(".desktop-tile-caption")?.textContent), ["Todo", "Quick Notes"])
   assert.ok(shell.doc.querySelector("[data-desktop-app='inst-bg']") === null, "headless App does not appear on phone home")

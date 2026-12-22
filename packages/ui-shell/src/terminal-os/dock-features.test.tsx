@@ -6,6 +6,7 @@ import test from "node:test"
 import { act } from "react"
 
 import { activeDesk, initialShellState, loadShellState, moveWindowTab, openWindow, tabsForFrame } from "@chariox/terminal-os-model"
+import { phoneStatusResource } from "@chariox/terminal-domain"
 import { resolvedPersonDoc } from "@chariox/terminal-domain/dist/person-doc/person-doc-copy.js"
 import { memoryStorage, mount } from "./shell-test-support.js"
 import { revealDelayMs } from "./use-dock-reveal.js"
@@ -33,8 +34,8 @@ const contextMenu = async (shell: Shell, selector: string) => {
 
 test("A1 a new person's dock keeps the everyday apps in order, with Settings and Start at its foot, and no Sidebar", async t => {
   const shell = await start(t)
-  assert.deepEqual(kept(shell), ["desktop", "apps", "room", "phone", "workflows", "files", "vault", "terminal", "browser", "notifications"])
-  assert.deepEqual(shell.text("[data-dock-kept] [data-dock-item]").length, 10)
+  assert.deepEqual(kept(shell), ["desktop", "apps", "room", "workflows", "files", "vault", "terminal", "browser", "notifications"])
+  assert.deepEqual(shell.text("[data-dock-kept] [data-dock-item]").length, 9)
   assert.deepEqual([...shell.doc.querySelectorAll<HTMLElement>(".dock-bottom [data-dock-item], .dock-bottom [data-dock-start]")].map(tile => tile.dataset.dockItem ?? "start"), ["settings", "start"])
   assert.ok(shell.doc.querySelector(".sidebar, #primary-sidebar, [data-feature]") === null, "the Sidebar is gone")
   assert.ok(shell.doc.querySelector(".system-bar > .system-dock-slot [data-action='toggle-dock']"), "the dock toggle is the top bar's first item")
@@ -43,7 +44,7 @@ test("A1 a new person's dock keeps the everyday apps in order, with Settings and
 test("A1 the built-in apps are Desktop tiles, Settings opens directly from the dock, and the Cloud account menu opens from the top bar", async t => {
   const shell = await start(t)
   assert.deepEqual([...shell.doc.querySelectorAll<HTMLElement>("[data-desktop-builtin]")].map(tile => tile.dataset.desktopBuiltin),
-    ["room", "phone", "messages", "contacts", "workflows", "files", "vault", "terminal", "notifications", "machines", "browser", "settings"])
+    ["room", "contacts", "workflows", "files", "vault", "terminal", "notifications", "machines", "browser", "settings"])
   assert.ok(shell.doc.querySelector("[data-action='open-new-room'], .desktop-new-room-tile") === null, "no Create new Room tile: the Rooms tile starts Rooms")
   assert.ok(!shell.doc.querySelector("[data-action='account-menu']"), "no hosted menu on local desktop")
   await shell.click("[data-dock-item='settings']")
@@ -105,10 +106,11 @@ test("A3 a Desktop tile dragged onto the dock opens a gap and lands there; dragg
   assert.deepEqual(kept(shell).slice(0, 4), ["desktop", "apps", "room", "machines"])
   assert.ok(shell.doc.querySelector("[data-dock-drag-ghost]") === null)
   assert.ok(shell.doc.querySelector(".terminal-os.dock-drag") === null, "dock-drag clears on drop")
-  // Between Terminal (resting centre 496) and Browser (550): where the tiles rest when the drag begins decides, whatever the gaps do meanwhile.
-  await drag("[data-dock-item='machines']", [[30, 300], [30, 523]])
-  assert.equal(kept(shell).indexOf("machines"), 8, "moved along the dock")
-  assert.deepEqual(kept(shell).slice(7, 10), ["terminal", "machines", "browser"], "the hidden Messages tile does not shift the drop")
+  // Between Terminal (resting centre 442) and Browser (496): where the tiles rest when the drag begins decides, whatever the gaps do meanwhile.
+  await drag("[data-dock-item='machines']", [[30, 300], [30, 469]])
+  assert.equal(kept(shell).indexOf("machines"), 7, "moved along the dock")
+  assert.deepEqual(kept(shell).slice(6, 9), ["terminal", "machines", "browser"], "hidden machine-service tiles do not shift the drop")
+  assert.ok((await desktopLayout(storage)).dock.apps.phone, "a drag keeps Phone for machines with a voice modem")
   assert.ok((await desktopLayout(storage)).dock.apps.messages, "a drag keeps Messages for machines with SMS")
   await drag("[data-dock-item='machines']", [[300, 480], [400, 480]])
   assert.ok(!kept(shell).includes("machines"), "dragged off the dock it is removed")
@@ -620,6 +622,9 @@ for (const idle of [0, 1]) {
 
 test("Phone opens directly from the dock and shows its open mark", async t => {
   const shell = await start(t)
+  await act(async () => {
+    shell.data.put(phoneStatusResource, shell.kernel.kernelId, undefined, { voice_capable: true, open_calls: [], missed_count: 0 })
+  })
   assert.ok(shell.doc.querySelector("[data-dock-item='phone']"), "Phone is in the dock")
   await shell.click("[data-dock-item='phone']")
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })

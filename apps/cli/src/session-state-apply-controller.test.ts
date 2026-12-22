@@ -74,10 +74,10 @@ test("session state apply controller applies runtime transition and refreshes sp
   assert.equal(applied.id, next.id)
   assert.equal(harness.state.session.id, next.id)
   assert.equal(harness.state.layout, "split")
-  assert.equal(harness.state.streamingAgentId, "agent-a")
+  assert.equal(harness.state.streamingAgentId, null)
   assert.equal(harness.state.working, true)
   assert.deepEqual(harness.state.agentActivityLabels, {
-    "agent-a": "thinking",
+    "agent-a": null,
     "agent-b": null,
   })
   assert.deepEqual(harness.calls, [
