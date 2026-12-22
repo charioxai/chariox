@@ -196,9 +196,13 @@ export function sliceProviderAuthCoverage(slice: SliceRecordLike): SliceProvider
 
 export function formatSliceProviderList(providers: readonly string[], limit = 3): string {
   const names = sliceProviderNames(providers)
-  const visible = names.slice(0, limit).join(", ")
-  const suffix = names.length > limit ? `, +${names.length - limit} more` : ""
-  return `${visible}${suffix}`
+  const safeLimit = Number.isFinite(limit) ? Math.max(0, Math.floor(limit)) : 3
+  const visible = names.slice(0, safeLimit).join(", ")
+  const remaining = names.length - safeLimit
+  if (remaining <= 0) {
+    return visible
+  }
+  return visible ? `${visible}, +${remaining} more` : `+${remaining} more`
 }
 
 export function sliceAuthNeedsAttention(state: string): boolean {
