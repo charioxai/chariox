@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useState } from "react"
+import { memo, useState } from "react"
 import type { RoomInteraction } from "@chariox/terminal-domain"
 import type { InteractionActions } from "./interaction-stripes.js"
 
 /** The operation keeps its existing answer path; only its presentation moves out of cards. */
-export function OperationStatusLines({ statuses, actions, disabled }: { readonly statuses: readonly RoomInteraction[]; readonly actions: InteractionActions; readonly disabled: boolean }) {
+export const OperationStatusLines = memo(function OperationStatusLines({ statuses, actions, disabled }: { readonly statuses: readonly RoomInteraction[]; readonly actions: InteractionActions; readonly disabled: boolean }) {
   return <>{statuses.map(status => <OperationStatusLine key={status.id} status={status} actions={actions} disabled={disabled} />)}</>
-}
+})
 
-function OperationStatusLine({ status, actions, disabled }: { readonly status: RoomInteraction; readonly actions: InteractionActions; readonly disabled: boolean }) {
+const OperationStatusLine = memo(function OperationStatusLine({ status, actions, disabled }: { readonly status: RoomInteraction; readonly actions: InteractionActions; readonly disabled: boolean }) {
   const [reply, setReply] = useState("")
   const [sending, setSending] = useState(false)
   const [failed, setFailed] = useState(false)
@@ -26,4 +26,4 @@ function OperationStatusLine({ status, actions, disabled }: { readonly status: R
     </form> : null}
     {failed ? <span role="status">Could not send. Try again.</span> : null}
   </div>
-}
+})

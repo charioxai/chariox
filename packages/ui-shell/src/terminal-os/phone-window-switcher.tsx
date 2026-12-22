@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react"
+import { memo, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react"
 import type { PersonAgentTotals } from "@chariox/terminal-domain"
 import { activeTabForFrame, visibleDeskWindows, type Desk, type WindowTab } from "@chariox/terminal-os-model"
 import { Icon } from "./icon.js"
@@ -54,10 +54,12 @@ function PhoneWindowSwitcherActiveEffects({ surface, track, desk, hasOpenPhoneWi
   return null
 }
 
-export function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow, dismiss, start, totals, status, prewarm = false }: {
+export type PhoneWindowSwitcherProps = {
   desk: Desk; name: string; onDesk: () => void; onChoose: (id: string, tab: string) => void; closeWindow: (id: string) => void
   dismiss: () => void; start: () => void; totals: PersonAgentTotals; status: (tab: WindowTab) => string | undefined; prewarm?: boolean
-}) {
+}
+
+export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow, dismiss, start, totals, status, prewarm = false }: PhoneWindowSwitcherProps) {
   const surface = useRef<HTMLDivElement>(null)
   const track = useRef<HTMLDivElement>(null)
   const windows = visibleDeskWindows(desk)
@@ -279,4 +281,4 @@ export function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow,
     </div>
     {!prewarm && <PhoneWindowSwitcherActiveEffects surface={surface} track={track} desk={desk} hasOpenPhoneWindow={hasOpenPhoneWindow} dismiss={dismiss} closeWindow={closeWindow} onDeskRef={onDeskRef} swallowed={swallowed} />}
   </Overlay>
-}
+})

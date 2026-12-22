@@ -15003,3 +15003,30 @@ test("1394 Wave 170: dock menus, VariantChooser, SkillPickerMenu, RoomTaskHistor
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
 })
+
+test("1394 Wave 171: PhoneWindowSwitcher, PhoneSwitcherWithRooms, SettingsRow, Tooltip, UiSurface chunk, PasskeyPopup, and OperationStatusLines memoize", async () => {
+  const { readFileSync } = await import("node:fs")
+  const { PhoneWindowSwitcher } = await import("./phone-window-switcher.js")
+  const { PhoneSwitcherWithRooms } = await import("./phone-bar.js")
+  const { SettingsRow } = await import("./settings-row.js")
+  const { Tooltip } = await import("./tooltip.js")
+  const { UiSurface } = await import("./data/ui-surface-chunk.js")
+  const { ShellPasskeyPopup, ChunkedPasskeyPopup } = await import("./passkey-popup-chunk.js")
+  const { OperationStatusLines } = await import("./operation-status-lines.js")
+
+  for (const [name, comp] of [
+    ["PhoneWindowSwitcher", PhoneWindowSwitcher],
+    ["PhoneSwitcherWithRooms", PhoneSwitcherWithRooms],
+    ["SettingsRow", SettingsRow],
+    ["Tooltip", Tooltip],
+    ["UiSurface (chunk)", UiSurface],
+    ["ShellPasskeyPopup", ShellPasskeyPopup],
+    ["ChunkedPasskeyPopup", ChunkedPasskeyPopup],
+    ["OperationStatusLines", OperationStatusLines],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+
+  const tooltipSrc = readFileSync(new URL("../../src/terminal-os/tooltip.tsx", import.meta.url), "utf8")
+  assert.match(tooltipSrc, /addEventListener\("pointerdown", hide, \{ passive: true \}\)/, "Tooltip pointerdown listener must be passive")
+})

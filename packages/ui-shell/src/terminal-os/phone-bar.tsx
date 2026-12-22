@@ -6,7 +6,7 @@ import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import { lazy, memo, Suspense, useCallback, useEffect, Fragment, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { activeTabForFrame, tabsForFrame, visibleDeskWindows, type Desk, type WindowFrame, type WindowTab } from "@chariox/terminal-os-model"
 import { PhoneRoomMenu, type RoomMenuVisit } from "./phone-room-menu.js"
-import { PhoneWindowSwitcher } from "./phone-window-switcher.js"
+import { PhoneWindowSwitcher, type PhoneWindowSwitcherProps } from "./phone-window-switcher.js"
 import { usePhoneNavigation } from "./use-phone-navigation.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { featureId } from "./programs/open-program.js"
@@ -203,7 +203,7 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
 const noRoomTabStatus = (_tab: WindowTab): string | undefined => undefined
 
 /** Subscribes to `roomsStore` only when the desk shows a Room tab while the phone window switcher is prewarming or open. */
-export function PhoneSwitcherWithRooms({ rooms, roomsStore, ...props }: Omit<Parameters<typeof PhoneWindowSwitcher>[0], "status"> & { readonly rooms?: RoomsState; readonly roomsStore?: Store<RoomsState> }) {
+export const PhoneSwitcherWithRooms = memo(function PhoneSwitcherWithRooms({ rooms, roomsStore, ...props }: Omit<PhoneWindowSwitcherProps, "status"> & { readonly rooms?: RoomsState; readonly roomsStore?: Store<RoomsState> }) {
   const hasRoomTab = visibleDeskWindows(props.desk).some(win => activeTabForFrame(win).kind === "room")
   const liveRooms = useSyncExternalStore(
     hasRoomTab && roomsStore ? roomsStore.subscribe : noopSubscribe,
@@ -214,7 +214,7 @@ export function PhoneSwitcherWithRooms({ rooms, roomsStore, ...props }: Omit<Par
     [hasRoomTab, liveRooms],
   )
   return <PhoneWindowSwitcher {...props} status={hasRoomTab ? status : noRoomTabStatus} />
-}
+})
 
 export default PhoneBar
 

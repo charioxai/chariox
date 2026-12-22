@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react"
+import { memo, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react"
 import { createStore, type PasskeyPopupState } from "@chariox/terminal-domain"
 import { ChunkLoadFailed } from "./chunk-load-failed.js"
 import { withWindowDecoders } from "./data/window-decoders.js"
@@ -15,7 +15,7 @@ const noopSubscribe = () => () => {}
 const getEmptyPasskeyState = () => emptyPasskeyState
 
 /** Subscribes to passkey state inside the popup leaf so the root shell avoids re-rendering on countdown ticks or reconnect listings. */
-export function ShellPasskeyPopup({ machineName }: { readonly machineName?: (kernelId: string) => string | undefined }) {
+export const ShellPasskeyPopup = memo(function ShellPasskeyPopup({ machineName }: { readonly machineName?: (kernelId: string) => string | undefined }) {
   const hub = usePasskeyHub()
   const store = hub?.state
   const state = useSyncExternalStore(
@@ -23,7 +23,7 @@ export function ShellPasskeyPopup({ machineName }: { readonly machineName?: (ker
     store ? store.get : getEmptyPasskeyState,
   )
   return <ChunkedPasskeyPopup state={state} machineName={machineName} />
-}
+})
 
 /** Subscribes only to the sorted set of waiting `${origin}\n${sessionId}` keys, ignoring countdown ticks and listed churn. */
 export function useWaitingAssistantSessions(): ReadonlySet<string> {
@@ -46,7 +46,7 @@ export function useWaitingAssistantSessions(): ReadonlySet<string> {
 }
 
 /** The passkey popup, its code loaded with the first prompt or failed install it shows: most pages never show one. */
-export function ChunkedPasskeyPopup({ state, machineName }: { readonly state: PasskeyPopupState; readonly machineName?: (kernelId: string) => string | undefined }) {
+export const ChunkedPasskeyPopup = memo(function ChunkedPasskeyPopup({ state, machineName }: { readonly state: PasskeyPopupState; readonly machineName?: (kernelId: string) => string | undefined }) {
   const hub = usePasskeyHub()
   const store = hub?.installFailures ?? noInstallFailures
   const getFailureCount = useCallback(() => store.get().length, [store])
@@ -57,7 +57,7 @@ export function ChunkedPasskeyPopup({ state, machineName }: { readonly state: Pa
   // An App install waits for its owner and has no stripe to reopen it, so its failure stays until the reload, as the install popup does.
   const install = installFailureCount > 0 || state.entries.some(entry => entry.prompt.kind === "app_install")
   return <LoadedPasskeyPopup state={state} asking={asking} install={install} machineName={machineName} />
-}
+})
 
 /**
  * `asking`: what the popup asks now. A popup whose code failed to load says so with a reload, since a run waits on its answer and the
