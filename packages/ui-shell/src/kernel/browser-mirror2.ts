@@ -524,6 +524,13 @@ export class BrowserMirror2Renderer {
   private deferred = new Map<Node, [number, number]>() // latest kernel position per scroller that arrived while that scroller scrolled
   private deferredRoot: [number, number] | null = null
   private lastKernelRootScroll: [number, number] | null = null
+  // The kernel records a packet when a credit asks for it. One asked for before the answer to the viewer's newest page scroll
+  // may show where the page stood before that scroll: its position is outdated, however late it is applied.
+  private rootScrollExpected = 0 // the newest page scroll queued or sent (its queue serial); 0: none, or the kernel refused it
+  rootScrollIncluded = 0 // the newest one answered: a packet asked for from now on includes it
+  private outdatedRoot = false // the last packet's position was outdated and differs from the copy's
+  private positionAskedFor = 0
+  onPositionDue: (() => void) | undefined // the kernel's position after the viewer's newest scroll is still unknown: ask for it
   private deferredFlushTimer: ReturnType<typeof setTimeout> | undefined
   private atRestAnchor: { base: [number, number]; timer: ReturnType<typeof setTimeout> } | null = null
   private scrollCooldownSuppressed = false // after a click/key handoff: the in-flight scroll_to answer ends viewer ownership at once
@@ -1018,6 +1025,7 @@ export class BrowserMirror2Renderer {
     if (['click', 'focus', 'blur'].includes(action.kind)) this.clearFocusHold()
     const target = 'node_id' in action && action.node_id ? this.dom.get(action.node_id) : undefined
     this.queue.push({ action, epoch, serial: ++this.enqueued, resetSerial: this.resetSerial, ...(region ? { region } : {}), ...(localEchoId ? { localEchoId } : {}), ...(onReply ? { onReply } : {}), ...(pickedHoldId ? { pickedHoldId } : {}), ...(optionHoldId ? { optionHoldId } : {}), ...(checkedEchoIds?.length ? { checkedEchoIds } : {}), ...(target?.nodeType === 1 && ['click', 'focus', 'blur', 'set', 'text'].includes(action.kind) ? { aim: aimOf(target as Element, action.kind === 'click' ? this.pressed : undefined, this.doc) } : {}) }); this.pressed = undefined; if (!pointerOnly(action)) this.pendingInputs++
+    if (action.kind === 'scroll_to' && action.node_id === null) this.rootScrollExpected = this.enqueued
     this.queueWake?.(); void this.pump()
   }
   private editingHostOf(node: Node | null | undefined): HTMLElement | null {
@@ -1316,6 +1324,10 @@ export class BrowserMirror2Renderer {
             }
             this.inputReplies.delete(replied); this.moveReplies.delete(replied); this.focusOutcomes.delete(replied); this.rootScrollReplies.delete(next)
             const scrollDone = this.scrollReplies.delete(next)
+            if (next.action.kind === 'scroll_to' && next.action.node_id === null) {
+              if (!echoFailed) this.rootScrollIncluded = Math.max(this.rootScrollIncluded, next.serial)
+              else if (next.serial === this.rootScrollExpected) this.rootScrollExpected = 0 // it never arrives: the kernel's position counts
+            }
             if (scrollDone && next.epoch.document_id === this.documentId && this.scrollCooldownSuppressed) {
               if (!this.scrollPendingForDoc()) { this.clearScrollOwnership(); this.flushDeferredScrolls() }
             } else if (scrollDone && next.epoch.document_id === this.documentId) {
@@ -2066,20 +2078,21 @@ export class BrowserMirror2Renderer {
   }
   private scheduleDeferredScrollFlush(): void {
     this.clearDeferredScrollFlush()
-    if (this.disposed || this.navigation.holding || (!this.deferred.size && !this.deferredRoot)) return
+    if (this.disposed || this.navigation.holding || (!this.deferred.size && !this.deferredRoot && !this.positionDue())) return
     const now = performance.now()
     let minWait = Infinity
     for (const element of this.deferred.keys()) {
       const doc = (element as Node).nodeType === 9 ? element as unknown as Document : element === element.ownerDocument?.documentElement ? element.ownerDocument : null
       minWait = Math.min(minWait, this.targetScrollRemainingMs(doc ?? element, now))
     }
-    if (this.deferredRoot && this.doc) minWait = Math.min(minWait, this.targetScrollRemainingMs(this.doc, now))
+    if ((this.deferredRoot || this.positionDue()) && this.doc) minWait = Math.min(minWait, this.targetScrollRemainingMs(this.doc, now))
     if (!Number.isFinite(minWait)) return
     this.deferredFlushTimer = setTimeout(() => {
       this.deferredFlushTimer = undefined
       this.flushDeferredScrolls()
     }, Math.max(16, Math.ceil(minWait) + 10))
   }
+  private positionDue(): boolean { return this.outdatedRoot && this.rootScrollIncluded >= this.rootScrollExpected && this.positionAskedFor !== this.rootScrollExpected }
   private flushDeferredScrolls(): void {
     if (this.disposed || this.applying || this.navigation.holding || !this.doc) return
     const view = this.frame.contentWindow
@@ -2093,6 +2106,7 @@ export class BrowserMirror2Renderer {
         view.scrollTo({ left: x, top: y, behavior: 'instant' as ScrollBehavior })
         this.applied.set(this.doc, [view.scrollX, view.scrollY])
       }
+      if (this.positionDue() && !this.targetScrolling(this.doc)) { this.positionAskedFor = this.rootScrollExpected; this.onPositionDue?.() }
     } finally { this.applying = false }
     this.scheduleDeferredScrollFlush()
   }
@@ -3511,7 +3525,8 @@ export class BrowserMirror2Renderer {
   }
   knownSheets(): string[] { return this.sheetCache.digests() }
   knownFonts(): string[] { return this.fontCache.digests() }
-  async apply(wire: Mirror2Packet): Promise<void> {
+  // `includedScroll`: the newest page scroll of the viewer answered when this packet was asked for (`rootScrollIncluded`).
+  async apply(wire: Mirror2Packet, includedScroll?: number): Promise<void> {
     const started = performance.now()
     // attribute reset long tasks before slicing the work.
     // Numeric phases contain no document, source text or resource identities.
@@ -3600,7 +3615,9 @@ export class BrowserMirror2Renderer {
       const hasDomLayoutOps = !packet.reset && (packet.ops ?? []).some(op => op.op === 'children' || op.op === 'attr' || op.op === 'css' || op.op === 'adopted' || op.op === 'size' || op.op === 'text')
       const hasLayoutOps = hasDomLayoutOps || (!packet.reset && complete.length > 0)
       const canAnchorAtRest = this.currentSettled && packet.snapshot_complete !== false && hasDomLayoutOps
-      const scrollAnchors = !this.navigation.holding && (this.targetScrolling(this.doc) ? hasLayoutOps : canAnchorAtRest) ? this.pickScrollAnchors(this.doc, packet.ops) : []
+      if (packet.reset) this.rootScrollExpected = 0 // a rebuilt page starts at the kernel's position; a scroll still under way is sent again below
+      const outdatedScroll = includedScroll !== undefined && includedScroll < this.rootScrollExpected
+      const scrollAnchors = !this.navigation.holding && (outdatedScroll || this.targetScrolling(this.doc) ? hasLayoutOps : canAnchorAtRest) ? this.pickScrollAnchors(this.doc, packet.ops) : []
       for (const op of packet.ops ?? []) this.op(op, scrolls)
       mark('apply_ops')
       if (!packet.reset && complete.length > 0) {
@@ -3649,7 +3666,7 @@ export class BrowserMirror2Renderer {
       // hidden native preparation keeps the latest
       // scroller positions, without laying out the growing tree per packet.
       const prevKernelRoot = this.lastKernelRootScroll
-      this.lastKernelRootScroll = [packet.scroll[0]!, packet.scroll[1]!]
+      if (!outdatedScroll) this.lastKernelRootScroll = [packet.scroll[0]!, packet.scroll[1]!]
       if (!this.navigation.holding || packet.snapshot_complete === true || packet.snapshot_viewport_complete === true) {
         const force = packet.reset === true
         this.applyDeferredScrolls(force)
@@ -3672,7 +3689,7 @@ export class BrowserMirror2Renderer {
           }
           return true
         }
-        if (force || !this.targetScrolling(this.doc)) {
+        if (force || !outdatedScroll && !this.targetScrolling(this.doc)) {
           this.deferredRoot = null
           if (force || rootScroll || kernelRootChanged) this.clearAtRestAnchor()
           const holdBase = this.atRestAnchor?.base
@@ -3690,10 +3707,11 @@ export class BrowserMirror2Renderer {
         } else {
           this.clearAtRestAnchor()
           if (applyScrollAnchor(true)) this.deferredRoot = null
-          else if (kernelRootChanged && !this.targetScrollPending(this.doc)) {
+          else if (kernelRootChanged && !outdatedScroll && !this.targetScrollPending(this.doc)) {
             this.deferredRoot = [position[0]!, position[1]!]
           }
         }
+        this.outdatedRoot = outdatedScroll && (Math.abs(view.scrollX - packet.scroll[0]!) >= 1 || Math.abs(view.scrollY - packet.scroll[1]!) >= 1)
         this.scheduleDeferredScrollFlush()
       }
       mark('apply_scroll')
@@ -4055,7 +4073,7 @@ function mirrorTransportAction(action:Mirror2Input):Mirror2Action|null {
   const key = action.key === 'k' ? 'Ctrl+K' : action.key === 'Enter' ? 'Ctrl+Enter' : action.modifiers & 8 ? 'Ctrl+Shift+Z' : 'Ctrl+Z'
   return { kind: 'key', key }
 }
-type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'holdPendingTyping' | 'pin' | 'resolve' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'releaseTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'pasteText' | 'deleteSelection' | 'selectAll'>>
+type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'holdPendingTyping' | 'pin' | 'resolve' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'rootScrollIncluded' | 'onPositionDue' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'releaseTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'pasteText' | 'deleteSelection' | 'selectAll'>>
 // A failure streak that outlives this with no packet is terminal (the runtime then
 // shows protected video and retries later); shorter streaks back off.
 const FAILING_MS = 15_000
@@ -4074,6 +4092,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
   // Up to eight credits while the page or the viewer is active (four once packets are big), one when idle (one heartbeat per wait).
   let closed = false, inflight = 0, applied = 0, sentAck = 0, needAckThrough = 0, wantReset = true, resetOutstanding = false, wantResend = false, resendOutstanding = false, activeAt = -Infinity, gapSince = 0, failures = 0, failingSince = 0, failGeneration = 0
   const buffered = new Map<number, Mirror2WirePacket>()
+  const included = new Map<number, number>() // by packet sequence: the viewer's newest page scroll answered when it was asked for
   // The credits in flight follow the size of recent replies: all `credits` while they are small, the floor once they are big.
   let typical = 0
   // Row 486: a hidden (warm) view keeps one long poll instead of a window: the kernel admits 64 pending controller replies
@@ -4140,6 +4159,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
   if (supportsPointerCursor(transport.protocolVersion)) renderer.frameCursor = async (x, y) => String(((await request({ op: 'pointer_cursor', tab_id: binding.tab_id, generation: binding.generation, x, y })) as { cursor?: unknown }).cursor)
   if (handlers.regions) renderer.bindRegions?.(subscription_id, handlers.regions, (id, action) => handlers.regionInput?.(id, action) ?? false)
   renderer.onInputDropped = why => handlers.diagnostic?.('mirror_input_dropped', `input_${why}`, renderer.sequence ?? 0)
+  renderer.onPositionDue = () => { if (!closed && applied > 0) credit(true) }
   renderer.onTiming = sample => { if (sample.stage === 'mirror_navigation_paint') releasePriority(); handlers.timing?.(sample) }
   try { await readyPromise } catch (error) { releasePriority(); releaseRetention(); renderer.close(); await request({ op: 'mirror_close', subscription_id, generation: binding.generation }).catch(() => {}); throw error }
   // Notify consumers when the empty-page timer presents the last applied
@@ -4162,13 +4182,14 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
         // ordinary reset. Hold it before any prefix reaches the visible view.
         if (next.reset && handlers.prepareReset?.(next) === true) renderer.holdForHandover?.()
         await handlers.beforeApply?.(next)
-        await renderer.apply(next)
+        await renderer.apply(next, included.get(next.sequence))
       }
       // Only an applied packet ends a failure streak (a reply that cannot be applied does not).
       base = next; failures = 0; failingSince = 0
       if (next.fallback && next.fallback !== 'navigation_preview' || renderer.painted === undefined) releasePriority()
       if (next.reset || next.fallback === 'navigation_preview' || next.ops?.length || next.resources.length || next.tiles.length) activeAt = performance.now()
       applied = next.sequence
+      for (const seq of included.keys()) if (seq <= applied) included.delete(seq)
       if (next.fallback !== 'navigation_preview' && (wireBytes(wire) >= BULK_ACK_BYTES || next.snapshot_complete === false)) {
         needAckThrough = Math.max(needAckThrough, applied)
       }
@@ -4201,7 +4222,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
   const retired = (error: unknown): boolean => error instanceof Error && /MD-2: (?:browser operation failed: |host browser operation failed; refresh state or check host browser readiness \()Error stale_document_reference\b/.test(error.message)
   const fatal = (error: unknown): boolean => error instanceof Error && /(invalid|unsafe|foreign|executable|active|protected|mirror resource digest|mirror packet bounds)/.test(error.message)
   const idle = (): boolean => performance.now() - activeAt > (!base || base.snapshot_complete === true ? IDLE_AFTER_MS : INCOMPLETE_SNAPSHOT_IDLE_AFTER_MS)
-  const credit = (): void => {
+  const credit = (position = false): void => {
     const reset = wantReset && !resetOutstanding, resend = !reset && wantResend && !resendOutstanding && applied > 0, generation = failGeneration
     if (reset) resetOutstanding = true
     if (resend) { resendOutstanding = true; wantResend = false }
@@ -4212,7 +4233,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
     // The kernel starts a queued credit's wait when its predecessor is answered: the oldest is overdue a wait after that.
     // A quiet page with nothing else in flight parks its one credit for the idle wait: one heartbeat per wait,
     // and the kernel answers it the moment the page changes.
-    const wait = !reset && !resend && !wantReset && !wantResend && applied > 0 && inflight === 1 && buffered.size === 0 && idle() ? idleWaitMs ?? 5 * waitMs : waitMs
+    const flush = position && !reset && !resend, wait = flush ? 0 : !reset && !resend && !wantReset && !wantResend && applied > 0 && inflight === 1 && buffered.size === 0 && idle() ? idleWaitMs ?? 5 * waitMs : waitMs
     const entry = { reset, wait, oldestAt: outstanding.length ? 0 : performance.now() }; outstanding.push(entry)
     // The kernel reads the list only for a reset: it comes with each reset credit and again once it changed (until a credit with it is answered).
     const sheets = renderer.knownSheets?.() ?? [], signature = sheets.join(), listSheets = sheets.length > 0 && (reset || !applied || signature !== answeredSheets)
@@ -4222,7 +4243,9 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
     setTimeout(overdue, wait + LOST_MS)
     const afterSequence = reset ? 0 : applied
     if (afterSequence > sentAck) sentAck = afterSequence
-    request({ op: 'mirror_next', subscription_id, generation: binding.generation, after_sequence: afterSequence, drift_nodes: [], ...(listSheets ? { known_sheets: sheets } : {}), ...(listFonts ? { known_fonts: fonts } : {}), wait_ms: wait, ...(resend ? { resend: true } : {}) })
+    // A resend can return an older packet from history: it includes no scroll for certain.
+    const includes = resend ? 0 : renderer.rootScrollIncluded
+    request({ op: 'mirror_next', subscription_id, generation: binding.generation, after_sequence: afterSequence, drift_nodes: [], ...(listSheets ? { known_sheets: sheets } : {}), ...(listFonts ? { known_fonts: fonts } : {}), wait_ms: wait, ...(resend ? { resend: true } : {}), ...(flush ? { flush: true } : {}) })
       .then(async (packet: Mirror2WirePacket) => {
         if (closed) return
         answered = true
@@ -4232,7 +4255,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
         if (packet.reset) resetOutstanding = false
         typical += (wireBytes(packet) - typical) / 4
         // A replayed or late copy of an applied packet is not a gap.
-        if (packet.sequence > applied) buffered.set(packet.sequence, packet)
+        if (packet.sequence > applied) { buffered.set(packet.sequence, packet); if (includes !== undefined && !included.has(packet.sequence)) included.set(packet.sequence, includes) }
         await drain()
       })
       .catch(error => {
@@ -4292,9 +4315,10 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
     // input receipts; unlike resend it never reuses an old observer packet.
     async synchronize(): Promise<Mirror2Packet> {
       if (closed) throw Error('mirror closed')
+      const includes = renderer.rootScrollIncluded
       const wire = await request({op:'mirror_next',subscription_id,generation:binding.generation,after_sequence:applied,drift_nodes:[],wait_ms:0,flush:true}) as Mirror2WirePacket
       if (!wire || wire.wire !== 2 || !Number.isSafeInteger(wire.sequence) || wire.sequence <= 0) throw Error('foreign mirror packet')
-      if (wire.sequence > applied) buffered.set(wire.sequence,wire)
+      if (wire.sequence > applied) { buffered.set(wire.sequence,wire); if (includes !== undefined) included.set(wire.sequence,includes) }
       await drain()
       const deadline = performance.now()+8000
       while (!closed && applied < wire.sequence && performance.now()<deadline) await new Promise(resolve=>setTimeout(resolve,10))
