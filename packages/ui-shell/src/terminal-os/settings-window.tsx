@@ -106,7 +106,7 @@ const deviceSectionLooks: Readonly<Record<DeviceSettingsSection, { readonly labe
   bluetooth: { label: "Bluetooth", icon: "branch" },
   sound: { label: "Sound", icon: "mic" },
   display: { label: "Display", icon: "eye" },
-  location: { label: "Location", icon: "globe" },
+  location: { label: "Location", icon: "location" },
   power: { label: "Power", icon: "bolt" },
   about: { label: "About", icon: "info" },
 }
