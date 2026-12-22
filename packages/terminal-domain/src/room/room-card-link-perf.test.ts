@@ -21,7 +21,7 @@ test("followLinkedRoomCard locates interactions and tracks rooms without find/fi
     agent_activity: {},
   }), "room-1")
   const sessionState = createStore<RoomState>({
-    refreshing: false, phase: "ready", title: "Room", setup: [], ownerUserId: null, collaborators: null,
+    refreshing: false, phase: "ready", title: "Room", setup: [], viewerOwnsRoom: false, collaborators: null,
     agents: snapshot.agents, interactions: snapshot.interactions, decisions: snapshot.decisions,
     sudoWindows: [], transcripts: {}, error: null,
   } as RoomState)

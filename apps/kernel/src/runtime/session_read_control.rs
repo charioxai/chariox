@@ -61,11 +61,13 @@ pub(crate) fn projected_session_state_response(
     session.apply_projected_agent_activity(&agent_activity);
     // Return unredacted session state here; `dispatch_pre_lane` applies the single
     // authoritative `redact_response_for_user` pass so sub-agent processes and jobs
-    // are filtered against the full agent roster before sub-agents are stripped.
+    // are filtered against the full agent roster before sub-agents are stripped. It also
+    // says whether the caller owns the Room.
     let processes = runtime_state.session_agent_processes(&session);
     let jobs = runtime_state.session_jobs(session.id());
     Ok(LocalDaemonResponse::SessionState {
         room_workflows,
+        viewer_owns_room: false,
         agent_activity,
         agent_activity_revision,
         processes,

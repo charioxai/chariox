@@ -182,6 +182,7 @@ impl KernelRuntimeState {
             .notify_terminal_projection_change(session.id());
         let snapshot = self.owned.session_snapshot(session.id())?;
         Ok(Some(LocalDaemonResponse::SessionState {
+            viewer_owns_room: false,
             room_workflows: crate::runtime::projection::RoomWorkflowInventory::project(
                 &snapshot,
                 crate::session::DEFAULT_LOCAL_USER_ID,

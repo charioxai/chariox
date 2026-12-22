@@ -220,7 +220,7 @@ export function createStubAssistantSession(
     phase: "ready",
     title: assistant.name,
     setup: [],
-    ownerUserId: null,
+    viewerOwnsRoom: false,
     collaborators: [],
     agents: [agent],
     interactions: [],
