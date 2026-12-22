@@ -1260,6 +1260,15 @@ test("Row 1472: stalled Store package download (store_download_timeout) shows a 
   )
   assert.match(unavailableMsg, /isn't reachable/i, "store_unavailable keeps reachability copy")
 
+  const signInMsg = plainStoreErrorMessage(
+    new Error("local transport `store_auth_required` failed: Store address https://store.private.test asks for a sign-in; this machine cannot read it (code=local_transport_error retryable=false)"),
+    "read",
+  )
+  assert.match(signInMsg, /https:\/\/store\.private\.test/, "names the Store address")
+  assert.match(signInMsg, /asks for a sign-in/i, "states that the Store address asks for a sign-in")
+  assert.match(signInMsg, /this machine can't read it/i, "states that this machine cannot read it")
+  assert.doesNotMatch(signInMsg, /verified|try again later|store_auth_required|local transport|code=|retryable=/i)
+
   const shell = await mount(t)
   const original = shell.kernel.send.bind(shell.kernel)
   shell.kernel.send = async <T,>(request: Record<string, unknown>) => {

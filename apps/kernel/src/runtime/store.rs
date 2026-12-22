@@ -720,6 +720,80 @@ fn cached_key_is_trusted(entry: &CachedCatalog, trusted: &[TrustedPublisher]) ->
     })
 }
 
+fn store_auth_required_error(store_url: &str) -> DaemonError {
+    store_error(
+        "store_auth_required",
+        format!("Store address {store_url} asks for a sign-in; this machine cannot read it"),
+    )
+}
+
+fn redirect_location_asks_for_sign_in(location: &str) -> bool {
+    let lower = location.to_ascii_lowercase();
+    [
+        "cloudflareaccess.com",
+        "/cdn-cgi/access",
+        "/login",
+        "/signin",
+        "/sign-in",
+        "/auth/",
+        "/oauth",
+        "/sso",
+        "/authorize",
+        "auth0.com",
+        "okta.com",
+        "accounts.google.com",
+        "login.microsoftonline.com",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn html_body_asks_for_sign_in(content_type: Option<&str>, body: &[u8]) -> bool {
+    let preview_len = body.len().min(4096);
+    let preview = String::from_utf8_lossy(&body[..preview_len]).to_ascii_lowercase();
+    let looks_html = content_type.is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"))
+        || preview.trim_start().starts_with("<!doctype html")
+        || preview.trim_start().starts_with("<html");
+    if !looks_html {
+        return false;
+    }
+    [
+        "sign in",
+        "signin",
+        "log in",
+        "login",
+        "cloudflare access",
+        "cdn-cgi/access",
+        "authenticate",
+        "type=\"password\"",
+        "type='password'",
+    ]
+    .iter()
+    .any(|marker| preview.contains(marker))
+}
+
+fn classify_store_http_response(
+    status: u16,
+    location: Option<&str>,
+    www_authenticate: Option<&str>,
+    store_url: &str,
+    label: &str,
+) -> Option<DaemonError> {
+    if matches!(status, 401 | 403 | 407) || www_authenticate.is_some() {
+        return Some(store_auth_required_error(store_url));
+    }
+    if (300..=399).contains(&status) && status != 304 {
+        if location.is_some_and(redirect_location_asks_for_sign_in) {
+            return Some(store_auth_required_error(store_url));
+        }
+        return Some(store_error(
+            "store_unavailable",
+            format!("{label} returned HTTP {status}"),
+        ));
+    }
+    None
+}
+
 async fn fetch_verified_catalog(
     registry: StoreRegistry,
 ) -> Result<(String, SignedCatalogV1, TrustedPublisher), DaemonError> {
@@ -767,7 +841,16 @@ async fn fetch_verified_catalog(
         let cat_res = match req.call() {
             Ok(res) => res,
             Err(ureq::Error::Status(304, _)) => return Ok(FetchOutcome::NotModified),
-            Err(ureq::Error::Status(code, _)) => {
+            Err(ureq::Error::Status(code, res)) => {
+                if let Some(auth_err) = classify_store_http_response(
+                    code,
+                    res.header("location"),
+                    res.header("www-authenticate"),
+                    &fetch_url,
+                    "Store catalog",
+                ) {
+                    return Err(auth_err);
+                }
                 return Err(store_error(
                     "store_unavailable",
                     format!("Store catalog returned HTTP {code}"),
@@ -783,13 +866,35 @@ async fn fetch_verified_catalog(
         if cat_res.status() == 304 {
             return Ok(FetchOutcome::NotModified);
         }
+        if let Some(status_err) = classify_store_http_response(
+            cat_res.status(),
+            cat_res.header("location"),
+            cat_res.header("www-authenticate"),
+            &fetch_url,
+            "Store catalog",
+        ) {
+            return Err(status_err);
+        }
+        let cat_content_type = cat_res.header("content-type").map(str::to_owned);
         let etag = cat_res.header("etag").map(str::to_owned);
         let catalog_bytes = read_bounded_bytes(cat_res, MAX_CATALOG_BYTES, "Store catalog")?;
+        if html_body_asks_for_sign_in(cat_content_type.as_deref(), &catalog_bytes) {
+            return Err(store_auth_required_error(&fetch_url));
+        }
 
         let sig_endpoint = format!("{fetch_url}/v1/catalog.sig");
         let sig_res = match agent.get(&sig_endpoint).call() {
             Ok(res) => res,
-            Err(ureq::Error::Status(code, _)) => {
+            Err(ureq::Error::Status(code, res)) => {
+                if let Some(auth_err) = classify_store_http_response(
+                    code,
+                    res.header("location"),
+                    res.header("www-authenticate"),
+                    &fetch_url,
+                    "Store catalog signature",
+                ) {
+                    return Err(auth_err);
+                }
                 return Err(store_error(
                     "store_signature_missing",
                     format!("Store catalog signature returned HTTP {code}"),
@@ -802,7 +907,20 @@ async fn fetch_verified_catalog(
                 ));
             }
         };
+        if let Some(status_err) = classify_store_http_response(
+            sig_res.status(),
+            sig_res.header("location"),
+            sig_res.header("www-authenticate"),
+            &fetch_url,
+            "Store catalog signature",
+        ) {
+            return Err(status_err);
+        }
+        let sig_content_type = sig_res.header("content-type").map(str::to_owned);
         let sig_bytes = read_bounded_bytes(sig_res, 1024, "Store catalog signature")?;
+        if html_body_asks_for_sign_in(sig_content_type.as_deref(), &sig_bytes) {
+            return Err(store_auth_required_error(&fetch_url));
+        }
         let sig_text = String::from_utf8(sig_bytes)
             .map_err(|_| store_error("store_signature_invalid", "Store signature is not UTF-8"))?;
         Ok(FetchOutcome::Fresh {
@@ -2522,6 +2640,88 @@ mod tests {
                 Some(val) => unsafe { std::env::set_var(key, val) },
                 None => unsafe { std::env::remove_var(key) },
             }
+        }
+    }
+
+    #[test]
+    fn row_1541_store_address_asking_for_sign_in_reports_store_auth_required() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let _env_guard = crate::env_lock::lock();
+        let saved = std::env::var("CHARIOX_STORE_URL").ok();
+        unsafe { std::env::remove_var("CHARIOX_STORE_URL") };
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let html_body = "<!DOCTYPE html><html><head><title>Sign in</title></head><body>Cloudflare Access</body></html>";
+        let html_response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html_body}",
+            html_body.len()
+        );
+        let cases: Vec<(&str, String)> = vec![
+            (
+                "cloudflare_access_302",
+                "HTTP/1.1 302 Found\r\nLocation: https://team.cloudflareaccess.com/cdn-cgi/access/login/store.example.test?kid=abc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+            ),
+            (
+                "http_401",
+                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+            ),
+            ("html_sign_in_page", html_response),
+        ];
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for (label, response) in cases {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server_thread = std::thread::spawn(move || {
+                    if let Ok((mut stream, _)) = listener.accept() {
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                                break;
+                            }
+                        }
+                        let _ = stream.write_all(response.as_bytes());
+                    }
+                });
+                let store_url = format!("http://{addr}");
+                let store_cfg = UserStoreConfig {
+                    url: Some(store_url.clone()),
+                    publisher_id: None,
+                    key_id: None,
+                    public_key_base64: None,
+                };
+                let err = fetch_verified_catalog(resolve_store(&store_cfg).unwrap().unwrap())
+                    .await
+                    .expect_err("sign-in gated Store must fail");
+                let _ = server_thread.join();
+                assert!(
+                    matches!(
+                        err,
+                        DaemonError::LocalTransport {
+                            operation: "store_auth_required",
+                            ref message,
+                        } if message.contains(&store_url) && message.contains("asks for a sign-in")
+                    ),
+                    "{label}: expected store_auth_required naming {store_url}, got: {err:?}"
+                );
+            }
+        });
+
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        match saved {
+            Some(val) => unsafe { std::env::set_var("CHARIOX_STORE_URL", val) },
+            None => unsafe { std::env::remove_var("CHARIOX_STORE_URL") },
         }
     }
 }
