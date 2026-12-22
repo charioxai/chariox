@@ -166,6 +166,19 @@ impl AuthoritySet {
                 atoms.insert("tcp-start-tls".into());
             }
         }
+        for sign_in in &capabilities.sign_in {
+            let name = format!("{} {} {}", sign_in.id, sign_in.provider, sign_in.credential);
+            for scope in &sign_in.scopes {
+                atoms.insert(format!("sign-in-right:{name} {scope}"));
+            }
+            for endpoint in &sign_in.endpoints {
+                let tls = if endpoint.starttls { " starttls" } else { "" };
+                atoms.insert(format!(
+                    "sign-in-server:{name} {}:{}{tls}",
+                    endpoint.host, endpoint.port
+                ));
+            }
+        }
         for capability in &capabilities.voice {
             atoms.insert(format!("voice:{}", word(capability)));
         }
@@ -309,6 +322,35 @@ mod harness_authority_tests {
             approval_requirement(Some(&base_auth), &widened_scope_auth),
             ApprovalRequirement::Prompt {
                 added: vec!["harnesses-scope:approved_folders".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn another_server_or_right_of_a_sign_in_requires_owner_approval() {
+        let of = |scopes: &[&str], hosts: &[&str]| {
+            let endpoints: Vec<_> = hosts
+                .iter()
+                .map(|host| serde_json::json!({"host": host, "port": 993}))
+                .collect();
+            let capabilities: Capabilities = serde_json::from_value(serde_json::json!({
+                "signIn": [{"id": "google", "provider": "google", "credential": "mail-account",
+                    "scopes": scopes, "endpoints": endpoints}]
+            }))
+            .unwrap();
+            AuthoritySet::of(&capabilities, &[])
+        };
+        let approved = of(&["mail"], &["imap.gmail.com"]);
+        assert_eq!(
+            approval_requirement(
+                Some(&approved),
+                &of(&["mail", "calendar"], &["imap.gmail.com", "smtp.gmail.com"])
+            ),
+            ApprovalRequirement::Prompt {
+                added: vec![
+                    "sign-in-right:google google mail-account calendar".into(),
+                    "sign-in-server:google google mail-account smtp.gmail.com:993".into(),
+                ],
             }
         );
     }

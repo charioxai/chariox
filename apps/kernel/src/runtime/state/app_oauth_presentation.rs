@@ -6,8 +6,8 @@
 use super::runtime_vault_unlock_state::CloseInteractionOnDrop;
 use super::KernelRuntimeState;
 use crate::local::{
-    AppAccountAuthKind, AppAccountEndpoint, AppOAuthBindOnComplete, AppOAuthBindingStatus,
-    GrantAppAccountRequest, LocalDaemonRequest, LocalDaemonResponse, UiActionAgent,
+    AppAccountAuthKind, AppAccountEndpoint, AppOAuthBindingStatus, GrantAppAccountRequest,
+    LocalDaemonRequest, LocalDaemonResponse, UiActionAgent,
 };
 use crate::runtime::app_oauth::{
     OAuthError, OAuthErrorCode, OAuthFlowSnapshot, OAuthFlowState, OAuthVaultFlowStore,
@@ -159,17 +159,20 @@ enum OAuthRegionObservation {
 pub(super) struct AppOAuthPresentationSpec {
     pub(super) owner: String,
     pub(super) origin_client: Option<UiClient>,
+    /// The agent that asked for the sign-in; `None` when the person did.
+    pub(super) asking_agent: Option<String>,
     pub(super) session_id: String,
     pub(super) installation_id: String,
     pub(super) app_id: Option<String>,
     pub(super) app_display_name: String,
     pub(super) provider_id: String,
-    pub(super) login_hint: Option<String>,
+    pub(super) email: String,
     pub(super) flow_id: String,
     pub(super) authorization_url: String,
     pub(super) vault_credential_id: String,
     pub(super) tcp_endpoints: Vec<AppAccountEndpoint>,
-    pub(super) bind_on_complete: Option<AppOAuthBindOnComplete>,
+    pub(super) account: String,
+    pub(super) credential: String,
     pub(super) pre_existing_credential: bool,
     pub(super) vault_store: Arc<dyn OAuthVaultFlowStore>,
 }
@@ -206,8 +209,10 @@ fn is_mail_oauth(app_id: Option<&str>, endpoints: &[AppAccountEndpoint]) -> bool
 fn format_oauth_binding_card(
     app_display_name: &str,
     provider_label: &str,
-    login_hint: Option<&str>,
+    email: &str,
     is_mail: bool,
+    endpoints: &[AppAccountEndpoint],
+    asking_agent: Option<&str>,
 ) -> (String, String) {
     let app_name = if app_display_name.trim().is_empty() {
         "this app"
@@ -215,15 +220,26 @@ fn format_oauth_binding_card(
         app_display_name.trim()
     };
     let title = format!("Connect {provider_label} to {app_name}");
-    let account_phrase = match login_hint.map(str::trim).filter(|hint| !hint.is_empty()) {
-        Some(email) => format!("your {provider_label} account {email}"),
-        None => format!("your {provider_label} account"),
+    let question = format!(
+        "{app_name} use your {provider_label} account {email}{}?",
+        if is_mail { " for email" } else { "" }
+    );
+    let question = match asking_agent {
+        Some(agent) => format!("{agent} asks: let {question}"),
+        None => format!("Let {question}"),
     };
-    let body = if is_mail {
-        format!("Let {app_name} use {account_phrase} for email?")
-    } else {
-        format!("Let {app_name} use {account_phrase}?")
+    let mut servers: Vec<&str> = Vec::new();
+    for endpoint in endpoints {
+        if !servers.contains(&endpoint.host.as_str()) {
+            servers.push(&endpoint.host);
+        }
+    }
+    let servers = match servers.split_last() {
+        Some((last, [])) => (*last).to_owned(),
+        Some((last, others)) => format!("{} and {last}", others.join(", ")),
+        None => String::new(),
     };
+    let body = format!("{question} The sign-in is used only with {servers}.");
     (title, body)
 }
 
@@ -359,10 +375,7 @@ impl KernelRuntimeState {
         }
 
         if final_state == OAuthFlowState::Completed {
-            if let Some(bind) = spec.bind_on_complete.clone() {
-                self.run_oauth_binding_handoff(&spec, bind, &mut flow_rx)
-                    .await;
-            }
+            self.run_oauth_binding_handoff(&spec, &mut flow_rx).await;
         }
     }
 
@@ -659,7 +672,6 @@ impl KernelRuntimeState {
     async fn run_oauth_binding_handoff(
         &self,
         spec: &AppOAuthPresentationSpec,
-        bind: AppOAuthBindOnComplete,
         flow_rx: &mut FlowReceiver,
     ) {
         self.app_control().oauth_flows().set_binding_outcome(
@@ -671,7 +683,7 @@ impl KernelRuntimeState {
 
         let bind_card_id = format!("app-oauth-bind-{}", spec.flow_id);
         let provider_label = provider_display_name(&spec.provider_id);
-        let calendar = bind.credential == "mail-calendar"
+        let calendar = spec.credential == "mail-calendar"
             && spec.app_id.as_deref() == Some(crate::local::BUILTIN_MAIL_APP_ID);
         let (bind_title, bind_body) = format_oauth_binding_card(
             if calendar {
@@ -680,8 +692,10 @@ impl KernelRuntimeState {
                 &spec.app_display_name
             },
             &provider_label,
-            spec.login_hint.as_deref(),
+            &spec.email,
             !calendar && is_mail_oauth(spec.app_id.as_deref(), &spec.tcp_endpoints),
+            &spec.tcp_endpoints,
+            spec.asking_agent.as_deref(),
         );
         let bind_interaction = RuntimeInteraction::for_kernel_operation(
             bind_card_id.clone(),
@@ -760,13 +774,12 @@ impl KernelRuntimeState {
             return;
         }
 
-        let account_name = bind.account.clone();
         let grant_request = LocalDaemonRequest::GrantAppAccount(GrantAppAccountRequest {
             installation_id: spec.installation_id.clone(),
-            account: bind.account,
-            credential: bind.credential,
+            account: spec.account.clone(),
+            credential: spec.credential.clone(),
             vault_credential_id: spec.vault_credential_id.clone(),
-            allow: bind.allow,
+            allow: chariox_app_package::RouteSafety::Write,
             auth_kind: Some(AppAccountAuthKind::Oauth2),
             tcp_endpoints: spec.tcp_endpoints.clone(),
         });
@@ -780,7 +793,7 @@ impl KernelRuntimeState {
             .await
         {
             Ok(LocalDaemonResponse::AppAccounts { accounts, .. }) => {
-                let bound = accounts.into_iter().find(|a| a.account == account_name);
+                let bound = accounts.into_iter().find(|a| a.account == spec.account);
                 self.app_control().oauth_flows().set_binding_outcome(
                     &spec.owner,
                     &spec.flow_id,
@@ -1072,21 +1085,34 @@ mod tests {
         let (title, body) = format_oauth_binding_card(
             "Mail",
             "Google",
-            Some("miguel@gmail.com"),
+            "miguel@gmail.com",
             is_mail_oauth(Some("com.chariox.mail"), &mail_endpoints),
+            &mail_endpoints,
+            None,
         );
         assert_eq!(title, "Connect Google to Mail");
         assert_eq!(
             body,
-            "Let Mail use your Google account miguel@gmail.com for email?"
+            "Let Mail use your Google account miguel@gmail.com for email? \
+             The sign-in is used only with imap.gmail.com and smtp.gmail.com."
         );
         assert!(!body.contains("auth_kind"));
-        assert!(!body.contains("imap.gmail.com"));
         assert!(!body.contains("993"));
         assert!(!body.contains("phone-9-1"));
 
-        let (_, no_hint) = format_oauth_binding_card("Mail", "Google", None, true);
-        assert_eq!(no_hint, "Let Mail use your Google account for email?");
+        let (_, asked) = format_oauth_binding_card(
+            "Mail",
+            "Google",
+            "miguel@gmail.com",
+            true,
+            &mail_endpoints[..1],
+            Some("Scout"),
+        );
+        assert_eq!(
+            asked,
+            "Scout asks: let Mail use your Google account miguel@gmail.com for email? \
+             The sign-in is used only with imap.gmail.com."
+        );
 
         assert_eq!(friendly_app_name_from_id("com.chariox.mail"), "Mail");
     }
@@ -1125,12 +1151,14 @@ mod tests {
             app_id: Some("com.chariox.mail".into()),
             app_display_name: "Mail".into(),
             provider_id: "google".into(),
-            login_hint: Some("miguel@gmail.com".into()),
+            asking_agent: None,
+            email: "miguel@gmail.com".into(),
             flow_id: "oauth-r1379".into(),
             authorization_url: "https://accounts.google.com/o/oauth2/v2/auth".into(),
             vault_credential_id: "mail-oauth-google".into(),
             tcp_endpoints: vec![],
-            bind_on_complete: None,
+            account: "miguel".into(),
+            credential: "mail-account".into(),
             pre_existing_credential: false,
             vault_store: Arc::new(NoopVaultStore),
         }

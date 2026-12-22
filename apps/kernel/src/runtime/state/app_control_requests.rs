@@ -212,7 +212,11 @@ impl KernelRuntimeState {
                 Err(code) => return Some(failed(code)),
             };
             let origin_client = crate::runtime::ui_surface::person_client(&command.caller);
-            return Some(Box::pin(self.start_app_oauth_flow(owner, origin_client, request)).await);
+            let asking_agent = self.asking_agent(&command.caller);
+            return Some(
+                Box::pin(self.start_app_oauth_flow(owner, origin_client, asking_agent, request))
+                    .await,
+            );
         }
         if let LocalDaemonRequest::GetAppOAuthStatus(request) = request {
             let owner = match crate::runtime::app_control::owner(command) {
@@ -913,10 +917,14 @@ impl KernelRuntimeState {
         Ok(LocalDaemonResponse::AppWorker { worker })
     }
 
+    /// The one way a sign-in of an App starts, whoever asks: the person in the App, one of their
+    /// agents, the command line or another of their machines. The caller picks one of the
+    /// sign-ins the App's signed package offers and says for which account; nothing else.
     pub(super) async fn start_app_oauth_flow(
         &self,
         owner: String,
         origin_client: Option<crate::runtime::ui_surface::UiClient>,
+        asking_agent: Option<String>,
         request: &crate::local::StartAppOAuthRequest,
     ) -> LocalDaemonResponse {
         let caps = match self
@@ -926,22 +934,30 @@ impl KernelRuntimeState {
             Ok(caps) => caps,
             Err(code) => return failed(code),
         };
-        let Some(tcp) = caps.tcp.as_ref() else {
+        let Some(sign_in) = caps
+            .sign_in
+            .into_iter()
+            .find(|sign_in| sign_in.id == request.sign_in)
+        else {
             return failed(AppRequestErrorCode::InvalidRequest);
         };
-        if request.tcp_endpoints.is_empty()
-            || !request.tcp_endpoints.iter().all(|ep| {
-                let host = ep.host.trim();
-                !host.is_empty()
-                    && host.len() <= 253
-                    && !host.chars().any(|ch| ch.is_control() || ch.is_whitespace())
-                    && tcp.allowed_ports.contains(&ep.port)
-            })
+        let email = request.email.trim();
+        let credential_id = format!(
+            "{}{}-{}-{}",
+            crate::credential::SIGN_IN_PREFIX,
+            request.installation_id,
+            sign_in.provider,
+            request.account
+        );
+        if !super::app_account_runtime::account_name(&request.account)
+            || !mail_address(email)
+            || credential_id.len() > 128
         {
             return failed(AppRequestErrorCode::InvalidRequest);
         }
-        if let Some(session_id) = request.present_in_session_id.as_deref() {
-            if !session_id.is_empty() {
+        let session_id = match request.present_in_session_id.as_deref() {
+            Some("") => String::new(),
+            Some(session_id) => {
                 let Ok(session) = self.owned.session_store.get_session(session_id) else {
                     return failed(AppRequestErrorCode::NotFound);
                 };
@@ -950,44 +966,53 @@ impl KernelRuntimeState {
                 {
                     return failed(AppRequestErrorCode::InvalidRequest);
                 }
+                session_id.to_owned()
             }
+            None => self.oauth_presentation_session(&owner),
+        };
+        // An account keeps its address: a sign-in as somebody else needs a name of its own.
+        let store = self.owned.durable_state_store.clone();
+        let (of, installation, account) = (
+            owner.clone(),
+            request.installation_id.clone(),
+            request.account.clone(),
+        );
+        let bound =
+            tokio::task::spawn_blocking(move || store.app_account(&of, &installation, &account))
+                .await;
+        let Ok(Ok(bound)) = bound else {
+            return failed(AppRequestErrorCode::StorageUnavailable);
+        };
+        let entries = crate::credential::load_user_credentials().unwrap_or_default();
+        let kept = entries.iter().find(|entry| entry.id == credential_id);
+        let another_address = |entry: &crate::config::UserCredentialConfig| {
+            matches!(&entry.injection, crate::config::UserCredentialInjectionConfig::Basic { username }
+                if username.contains('@') && !username.eq_ignore_ascii_case(email))
+        };
+        if kept.is_some_and(|entry| {
+            crate::runtime::app_oauth::oauth_credential_slot_conflicts(entry, &sign_in.provider)
+        }) || entries
+            .iter()
+            .filter(|entry| {
+                entry.id == credential_id
+                    || bound
+                        .as_ref()
+                        .is_some_and(|bound| bound.vault_credential_id == entry.id)
+            })
+            .any(another_address)
+        {
+            return failed(AppRequestErrorCode::Conflict);
         }
-        if let Some(bind) = request.bind_on_complete.as_ref() {
-            if request.present_in_session_id.is_none() {
-                return failed(AppRequestErrorCode::InvalidRequest);
-            }
-            let account = bind.account.as_str();
-            let valid_account = !account.is_empty()
-                && account.len() <= 32
-                && account
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-            let valid_cred = !bind.credential.trim().is_empty() && bind.credential.len() <= 64;
-            if !valid_account || !valid_cred {
-                return failed(AppRequestErrorCode::InvalidRequest);
-            }
-        }
-        let requested_cred_id = request.vault_credential_id.trim();
-        let normalized_provider = request.provider_id.trim().to_ascii_lowercase();
-        let mut pre_existing_credential = false;
-        if let Ok(existing_creds) = crate::credential::load_user_credentials() {
-            if let Some(existing) = existing_creds.iter().find(|c| c.id == requested_cred_id) {
-                pre_existing_credential = true;
-                if crate::runtime::app_oauth::oauth_credential_slot_conflicts(
-                    existing,
-                    &normalized_provider,
-                ) {
-                    return failed(AppRequestErrorCode::Conflict);
-                }
-            }
-        }
-        let mut allowed_hosts = Vec::new();
-        for ep in &request.tcp_endpoints {
-            let host = ep.host.trim().to_ascii_lowercase();
-            if !allowed_hosts.contains(&host) {
-                allowed_hosts.push(host);
-            }
-        }
+        let pre_existing_credential = kept.is_some();
+        let tcp_endpoints: Vec<_> = sign_in
+            .endpoints
+            .iter()
+            .map(|endpoint| crate::local::AppAccountEndpoint {
+                host: endpoint.host.clone(),
+                port: endpoint.port,
+                starttls: endpoint.starttls,
+            })
+            .collect();
         let vault_config = self
             .owned
             .config_projection
@@ -999,11 +1024,16 @@ impl KernelRuntimeState {
         let params = crate::runtime::app_oauth::StartOAuthFlowParams {
             owner: owner.clone(),
             installation_id: request.installation_id.clone(),
-            provider_id: request.provider_id.clone(),
-            vault_credential_id: request.vault_credential_id.clone(),
-            scopes: request.scopes.clone(),
-            allowed_hosts,
-            login_hint: request.login_hint.clone(),
+            provider_id: sign_in.provider.clone(),
+            vault_credential_id: credential_id.clone(),
+            scopes: sign_in.scopes,
+            allowed_hosts: tcp_endpoints
+                .iter()
+                .map(|endpoint| endpoint.host.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            login_hint: Some(email.to_owned()),
             callback_timeout: None,
         };
         match self
@@ -1017,36 +1047,36 @@ impl KernelRuntimeState {
             .await
         {
             Ok(snap) => {
-                if let Some(session_id) = request.present_in_session_id.clone() {
-                    let (app_id, app_display_name) = self
-                        .resolve_oauth_app_identity(&owner, &request.installation_id)
-                        .await;
-                    self.spawn_app_oauth_presentation(
-                        super::app_oauth_presentation::AppOAuthPresentationSpec {
-                            owner,
-                            origin_client,
-                            session_id,
-                            installation_id: request.installation_id.clone(),
-                            app_id,
-                            app_display_name,
-                            provider_id: snap.provider_id.clone(),
-                            login_hint: request.login_hint.clone(),
-                            flow_id: snap.flow_id.clone(),
-                            authorization_url: snap.authorization_url.clone(),
-                            vault_credential_id: requested_cred_id.to_owned(),
-                            tcp_endpoints: request.tcp_endpoints.clone(),
-                            bind_on_complete: request.bind_on_complete.clone(),
-                            pre_existing_credential,
-                            vault_store,
-                        },
-                    );
-                }
+                let (app_id, app_display_name) = self
+                    .resolve_oauth_app_identity(&owner, &request.installation_id)
+                    .await;
+                self.spawn_app_oauth_presentation(
+                    super::app_oauth_presentation::AppOAuthPresentationSpec {
+                        owner,
+                        origin_client,
+                        asking_agent,
+                        session_id,
+                        installation_id: request.installation_id.clone(),
+                        app_id,
+                        app_display_name,
+                        provider_id: snap.provider_id.clone(),
+                        email: email.to_owned(),
+                        flow_id: snap.flow_id.clone(),
+                        authorization_url: snap.authorization_url.clone(),
+                        vault_credential_id: credential_id,
+                        tcp_endpoints,
+                        account: request.account.clone(),
+                        credential: sign_in.credential,
+                        pre_existing_credential,
+                        vault_store,
+                    },
+                );
                 LocalDaemonResponse::AppOAuthFlow(map_oauth_flow_summary(snap))
             }
             Err(err) => LocalDaemonResponse::AppOAuthFlow(crate::local::AppOAuthFlowSummary {
                 flow_id: String::new(),
                 installation_id: request.installation_id.clone(),
-                provider_id: request.provider_id.clone(),
+                provider_id: sign_in.provider,
                 status: crate::local::AppOAuthFlowStatus::Failed,
                 authorization_url: String::new(),
                 redirect_uri: String::new(),
@@ -1091,6 +1121,15 @@ impl KernelRuntimeState {
             None => (None, "this app".to_owned()),
         }
     }
+}
+
+/// One address, as a provider's sign-in page takes it.
+fn mail_address(text: &str) -> bool {
+    text.len() <= 254
+        && !text.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        && text.split_once('@').is_some_and(|(name, domain)| {
+            !name.is_empty() && !domain.is_empty() && !domain.contains('@')
+        })
 }
 
 struct KernelVaultOAuthFlowStore {
@@ -1225,13 +1264,16 @@ impl crate::runtime::app_oauth::OAuthVaultFlowStore for KernelVaultOAuthFlowStor
                 ..Default::default()
             }),
         };
-        service
-            .upsert_vault_backed_credential_with_secret(
-                &registry,
-                config,
-                serialized.as_str(),
-                true,
-            )
+        registry
+            .store_sign_in(config.clone())
+            .and_then(|_| {
+                service.upsert_vault_backed_credential_with_secret(
+                    &registry,
+                    config,
+                    serialized.as_str(),
+                    true,
+                )
+            })
             .map(|_| ())
             .map_err(|e| {
                 let msg = e.to_string();
@@ -1258,7 +1300,7 @@ impl crate::runtime::app_oauth::OAuthVaultFlowStore for KernelVaultOAuthFlowStor
         };
         if let crate::config::UserCredentialSourceConfig::Vault { key } = removed.source {
             let shared = registry
-                .other_handle_using_vault_key(credential_id, &key)
+                .other_handle_using_vault_key(&key, credential_id)
                 .ok()
                 .flatten()
                 .is_some();

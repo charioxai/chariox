@@ -836,18 +836,11 @@ impl KernelRuntimeState {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
         struct ViewStartOAuthInput {
-            provider_id: String,
-            vault_credential_id: String,
-            #[serde(default)]
-            scopes: Vec<String>,
-            #[serde(default)]
-            tcp_endpoints: Vec<crate::local::AppAccountEndpoint>,
-            #[serde(default)]
-            login_hint: Option<String>,
+            sign_in: String,
+            account: String,
+            email: String,
             #[serde(default)]
             session_id: Option<String>,
-            #[serde(default)]
-            bind_on_complete: Option<crate::local::AppOAuthBindOnComplete>,
         }
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -863,21 +856,15 @@ impl KernelRuntimeState {
                         "Invalid OAuth start parameters",
                     )
                 })?;
-                let session_id = parsed
-                    .session_id
-                    .unwrap_or_else(|| self.oauth_presentation_session(owner));
                 let request = crate::local::StartAppOAuthRequest {
                     installation_id: installation_id.to_owned(),
-                    provider_id: parsed.provider_id,
-                    vault_credential_id: parsed.vault_credential_id,
-                    scopes: parsed.scopes,
-                    tcp_endpoints: parsed.tcp_endpoints,
-                    login_hint: parsed.login_hint,
-                    present_in_session_id: Some(session_id),
-                    bind_on_complete: parsed.bind_on_complete,
+                    sign_in: parsed.sign_in,
+                    account: parsed.account,
+                    email: parsed.email,
+                    present_in_session_id: parsed.session_id,
                 };
                 match self
-                    .start_app_oauth_flow(owner.to_owned(), origin_client, &request)
+                    .start_app_oauth_flow(owner.to_owned(), origin_client, None, &request)
                     .await
                 {
                     LocalDaemonResponse::AppOAuthFlow(summary) => serde_json::to_value(summary)

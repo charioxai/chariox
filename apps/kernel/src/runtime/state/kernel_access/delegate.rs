@@ -28,7 +28,23 @@ impl KernelRuntimeState {
             .interaction_answerer
             .as_ref()
             .filter(|answerer| answers_for_person(answerer))?;
-        let name = match self.access_grant_summary(&answerer.caller_id) {
+        Some(self.outside_agent_name(answerer))
+    }
+
+    /// The agent behind a request, by the name the person knows; `None` when the request comes
+    /// from the person's own client.
+    pub(in crate::runtime::state) fn asking_agent(&self, caller: &KernelCaller) -> Option<String> {
+        if !answers_for_person(caller) {
+            return None;
+        }
+        Some(match self.reach_for_id(&caller.caller_id) {
+            Some(reach) => self.agent_notice_name(&reach.agent_id),
+            None => self.outside_agent_name(caller),
+        })
+    }
+
+    fn outside_agent_name(&self, caller: &KernelCaller) -> String {
+        match self.access_grant_summary(&caller.caller_id) {
             Some(grant) => crate::runtime::kernel_access::requester::harness_name(
                 grant.holder_harness.as_deref(),
             )
@@ -37,10 +53,9 @@ impl KernelRuntimeState {
                 str::to_owned,
             ),
             None => self
-                .gateway_origin(&answerer.caller_id)
+                .gateway_origin(&caller.caller_id)
                 .map_or_else(|| "An external agent".to_owned(), |origin| origin.harness),
-        };
-        Some(name)
+        }
     }
 
     /// Why only the person answers the open decision `interaction`, by the rule its answer

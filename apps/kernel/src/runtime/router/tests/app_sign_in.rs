@@ -262,3 +262,120 @@ async fn a_sign_in_never_goes_to_a_server_its_starter_names() {
     );
     assert!(started.is_err(), "{started:?}");
 }
+
+fn letters() -> Value {
+    json!({"signIn":[{"id":"google","provider":"google","credential":"mail-account",
+        "scopes":["https://mail.google.com/"],
+        "endpoints":[{"host":"imap.letters.example","port":993},{"host":"smtp.letters.example","port":465}]}]})
+}
+
+fn start(machine: &Machine, account: &str, email: &str) -> Value {
+    json!({"StartAppOAuth":{"installation_id":"installed","sign_in":"google",
+        "account":account,"email":email,"present_in_session_id":machine.room}})
+}
+
+/// The whole way with the short input: the rights and the servers are the package's, the card
+/// names the agent, the address and those servers, and afterwards nothing moves the sign-in.
+#[tokio::test]
+async fn an_agents_sign_in_uses_only_what_the_app_offers() {
+    let machine = Machine::new(letters());
+    let own: std::collections::BTreeSet<String> = ["imap.letters.example", "smtp.letters.example"]
+        .map(String::from)
+        .into();
+
+    let mut more = start(&machine, "alice", "alice@example.test");
+    more["StartAppOAuth"]["scopes"] = json!(["https://www.googleapis.com/auth/drive"]);
+    assert!(
+        machine.as_agent(more).await.is_err(),
+        "no rights from the caller"
+    );
+    let mut unknown = start(&machine, "alice", "alice@example.test");
+    unknown["StartAppOAuth"]["sign_in"] = "elsewhere".into();
+    let refused = machine.as_agent(unknown).await.unwrap();
+    assert_eq!(
+        refused["AppRequestFailed"]["code"], "invalid_request",
+        "{refused}"
+    );
+
+    let answer = machine
+        .as_agent(start(&machine, "alice", "alice@example.test"))
+        .await
+        .unwrap();
+    let flow = &answer["AppOAuthFlow"];
+    let page = url::Url::parse(flow["authorization_url"].as_str().unwrap()).unwrap();
+    let scope = page
+        .query_pairs()
+        .find(|(name, _)| name == "scope")
+        .unwrap()
+        .1;
+    assert_eq!(scope, "https://mail.google.com/");
+    machine.person_signs_in(flow).await;
+    let card = machine.connect_card().await;
+    let text = serde_json::to_string(&card).unwrap();
+    for part in [
+        "asks: let Letters use your Google account alice@example.test",
+        "imap.letters.example and smtp.letters.example",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    machine.agent_allows(card.id()).await;
+    assert_eq!(machine.servers(), own);
+
+    // The stored sign-in stays where it is: no other server, no other entry, no plain password.
+    let entry = crate::credential::load_user_credentials()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.id.starts_with("app-oauth-"))
+        .unwrap();
+    let mut moved = entry.clone();
+    moved.allowed_hosts.push("mail.elsewhere.example".into());
+    let mut second = moved.clone();
+    second.id = "another-entry".into();
+    second.metadata = None;
+    for changed in [moved, second.clone()] {
+        assert!(machine
+            .as_agent(json!({"UpsertCredential":{"credential":changed}}))
+            .await
+            .is_err());
+    }
+    let removed = machine
+        .as_agent(json!({"RemoveCredential":{"id":entry.id}}))
+        .await;
+    assert!(removed.is_ok(), "{removed:?}");
+    assert!(
+        machine
+            .as_agent(json!({"UpsertCredential":{"credential":second}}))
+            .await
+            .is_err(),
+        "a value left behind is not named again"
+    );
+    crate::credential::CharioxCredentialRegistry::user()
+        .unwrap()
+        .store_sign_in(entry.clone())
+        .unwrap();
+    for (kind, host) in [
+        ("secret", "imap.letters.example"),
+        ("oauth2", "mail.elsewhere.example"),
+    ] {
+        let answer = machine
+            .as_agent(
+                json!({"GrantAppAccount":{"installation_id":"installed","account":"bob",
+                "credential":"mail-account","vault_credential_id":entry.id,"allow":"write",
+                "auth_kind":kind,"tcp_endpoints":[{"host":host,"port":993}]}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            answer["AppRequestFailed"]["code"], "invalid_request",
+            "{kind}: {answer}"
+        );
+    }
+    assert_eq!(machine.servers(), own);
+
+    // A connected account is not quietly changed to somebody else's address.
+    let other = machine
+        .as_agent(start(&machine, "alice", "mallory@example.test"))
+        .await
+        .unwrap();
+    assert_eq!(other["AppRequestFailed"]["code"], "conflict", "{other}");
+}

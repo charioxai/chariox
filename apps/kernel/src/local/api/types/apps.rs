@@ -532,41 +532,25 @@ pub struct InspectAppConfirmationInputRequest {
     pub limit: Option<u32>,
 }
 
-/// Optional owner-approved `GrantAppAccount` handoff run once an interactive
-/// OAuth flow finishes storing tokens in Chariox Vault.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AppOAuthBindOnComplete {
-    pub account: String,
-    pub credential: String,
-    pub allow: chariox_app_package::RouteSafety,
-}
-
-/// Starts a generic kernel-owned RFC 8252 loopback OAuth 2.0 PKCE (`S256`) flow
-/// for an App installation and stores the exchanged refresh/access tokens
-/// directly into Chariox Vault under `vault_credential_id`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Starts one of the sign-ins the App's signed package offers (`capabilities.signIn`): a
+/// kernel-owned RFC 8252 loopback OAuth 2.0 PKCE (`S256`) flow whose tokens go into Chariox
+/// Vault. The provider, the rights and the servers come from the package alone, and the kernel
+/// names the Vault entry, so every caller brings the same short input. An `app_binding_permission`
+/// card then asks to connect the account and names those servers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StartAppOAuthRequest {
     pub installation_id: String,
-    pub provider_id: String,
-    pub vault_credential_id: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub scopes: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tcp_endpoints: Vec<AppAccountEndpoint>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub login_hint: Option<String>,
-    /// When set, the kernel opens `authorization_url` in its browser and raises a
-    /// live Cancel-only `popup_browser_region` card in this session (`""` = kernel
-    /// Notification Center), closing both the card and temporary tab on settlement.
+    /// The id of the sign-in in the App's package, for example `google`.
+    pub sign_in: String,
+    /// The App's name for the account, for example `work`.
+    pub account: String,
+    /// The address to sign in as.
+    pub email: String,
+    /// The Room whose people see the sign-in cards (`""` = Notification Center). Absent: the
+    /// owner's most recent Room.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub present_in_session_id: Option<String>,
-    /// When set alongside `present_in_session_id`, completion raises an
-    /// `app_binding_permission` card (`Allow` / `Deny`) to bind the new Vault
-    /// credential via `GrantAppAccount` (`auth_kind: oauth2`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bind_on_complete: Option<AppOAuthBindOnComplete>,
 }
 
 /// Polls the sanitized status of an interactive kernel-owned OAuth 2.0 PKCE flow.

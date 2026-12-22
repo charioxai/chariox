@@ -13,6 +13,21 @@ use crate::mcp::validate_registry_name;
 enum UseChange {
     Refused,
     Allowed,
+    /// The finished sign-in of an App writes its own entry.
+    SignIn,
+}
+
+/// Starts the id and the Vault key of every entry an App's provider sign-in makes.
+pub(crate) const SIGN_IN_PREFIX: &str = "app-oauth-";
+
+/// Whether an App's provider sign-in made this entry.
+pub(crate) fn made_by_sign_in(credential: &UserCredentialConfig) -> bool {
+    credential.id.starts_with(SIGN_IN_PREFIX)
+        || credential
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.created_by_kind.as_deref())
+            == Some("app_oauth")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +95,14 @@ impl CharioxCredentialRegistry {
         self.write(credential, UseChange::Allowed)
     }
 
+    /// The entry of a finished App sign-in, bound to the servers the App's package names.
+    pub(crate) fn store_sign_in(
+        &self,
+        credential: UserCredentialConfig,
+    ) -> Result<(UserCredentialConfig, PathBuf), DaemonError> {
+        self.write(credential, UseChange::SignIn)
+    }
+
     fn write(
         &self,
         credential: UserCredentialConfig,
@@ -125,7 +148,38 @@ impl CharioxCredentialRegistry {
         change: UseChange,
     ) -> Result<(), DaemonError> {
         validate_credential_registration(credential)?;
-        if let Some(previous) = self.get(&credential.id)? {
+        let previous = self.get(&credential.id)?;
+        // What a provider sign-in stored stays with the servers and the use that sign-in gave it:
+        // no other write changes them or names its value under another entry.
+        let declared = |credential: &UserCredentialConfig| {
+            credential.metadata.as_ref().map(|metadata| {
+                (
+                    metadata.created_by_kind.clone(),
+                    metadata.provider.clone(),
+                    metadata.use_binding.clone(),
+                )
+            })
+        };
+        let of_sign_in = made_by_sign_in(credential)
+            || previous.as_ref().is_some_and(made_by_sign_in)
+            || matches!(&credential.source, UserCredentialSourceConfig::Vault { key }
+                if key.trim().starts_with(SIGN_IN_PREFIX));
+        if of_sign_in
+            && change != UseChange::SignIn
+            && !previous.as_ref().is_some_and(|previous| {
+                previous.source == credential.source
+                    && previous.allowed_hosts == credential.allowed_hosts
+                    && previous.allowed_uses == credential.allowed_uses
+                    && previous.injection == credential.injection
+                    && declared(previous) == declared(credential)
+            })
+        {
+            return Err(DaemonError::LocalTransport {
+                operation: "credential.upsert",
+                message: "this Vault entry belongs to an App's sign-in; sign in again in the App or remove the entry".into(),
+            });
+        }
+        if let Some(previous) = previous {
             let binding = previous
                 .metadata
                 .as_ref()

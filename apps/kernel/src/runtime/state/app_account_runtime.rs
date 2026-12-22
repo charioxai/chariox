@@ -13,7 +13,7 @@ use crate::local::{
 };
 use chariox_app_package::Capabilities;
 
-fn account_name(name: &str) -> bool {
+pub(super) fn account_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 32
         && name
@@ -35,6 +35,14 @@ fn map_auth_kind_out(kind: AccountAuthKind) -> AppAccountAuthKind {
         AccountAuthKind::Secret => AppAccountAuthKind::Secret,
         AccountAuthKind::Oauth2 => AppAccountAuthKind::Oauth2,
     }
+}
+
+/// The Vault entry of a provider sign-in is connected as one, never as a plain password or key.
+fn only_with_oauth2(made_by_sign_in: bool) -> Result<(), AppRequestErrorCode> {
+    if made_by_sign_in {
+        return Err(AppRequestErrorCode::InvalidRequest);
+    }
+    Ok(())
 }
 
 fn valid_endpoint(ep: &AppAccountEndpoint, allowed_ports: &[u16]) -> bool {
@@ -181,9 +189,10 @@ impl KernelRuntimeState {
                                         &request.vault_credential_id,
                                         &destination.origin,
                                     )
-                                    .map(|_| ())
+                                    .map(crate::credential::made_by_sign_in)
                             })
-                            .map_err(|_| AppRequestErrorCode::InvalidRequest)?;
+                            .map_err(|_| AppRequestErrorCode::InvalidRequest)
+                            .and_then(only_with_oauth2)?;
                         AccountBinding::http(
                             request.account.clone(),
                             request.credential,
@@ -206,6 +215,21 @@ impl KernelRuntimeState {
                         {
                             return Err(AppRequestErrorCode::InvalidRequest);
                         }
+                        // A provider sign-in goes only where the signed package says.
+                        if auth_kind == AccountAuthKind::Oauth2
+                            && !caps.sign_in.iter().any(|sign_in| {
+                                sign_in.credential == request.credential
+                                    && request.tcp_endpoints.iter().all(|asked| {
+                                        sign_in.endpoints.iter().any(|offered| {
+                                            offered.host.eq_ignore_ascii_case(asked.host.trim())
+                                                && offered.port == asked.port
+                                                && offered.starttls == asked.starttls
+                                        })
+                                    })
+                            })
+                        {
+                            return Err(AppRequestErrorCode::InvalidRequest);
+                        }
                         let all_endpoints: Vec<(String, u16)> = request
                             .tcp_endpoints
                             .iter()
@@ -218,9 +242,13 @@ impl KernelRuntimeState {
                                         &request.vault_credential_id,
                                         &all_endpoints,
                                     )
-                                    .map(|_| ())
+                                    .map(crate::credential::made_by_sign_in)
                             })
-                            .map_err(|_| AppRequestErrorCode::InvalidRequest)?;
+                            .map_err(|_| AppRequestErrorCode::InvalidRequest)
+                            .and_then(|sign_in| match auth_kind {
+                                AccountAuthKind::Oauth2 => Ok(()),
+                                _ => only_with_oauth2(sign_in),
+                            })?;
                         AccountBinding {
                             account: request.account.clone(),
                             credential: request.credential,
