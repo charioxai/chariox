@@ -1732,10 +1732,15 @@ export class Mirror2 {
       stamp = `${stream.pageScroll}|${stream.scrollEpoch ?? 0}|${stream.issued}|${stream.loadedCount}|${stream.resources.size}|${Date.now() - stream.movedAt < SETTLE_MS}`;
       if (stamp === stream[stampKey]) return [];
       const view = await this.evaluate(world, `${world.ref}.nearImages(${margin})`);
-      if (viewportOnly) view.near = view.near.filter(([, , , area]) => area !== 0); // inside a frame that is itself off screen
-      const nearRank = new Map(view.near.map(([key], i) => [key, i]));
-      near = new Map(view.near.map(([key, width, height]) => [key, [width, height]])); const elements = new Set(view.all);
-      due = due.filter(entry => near.has(entry.key) || (viewportOnly ? entry.kind === 'font' : !elements.has(entry.key))).sort((a, b) => fontsFirst(a, b) || (nearRank.get(a.key) ?? view.near.length) - (nearRank.get(b.key) ?? view.near.length));
+      const elements = new Set(view.all), sized = list => list.map(([key, width, height]) => [key, [width, height]]);
+      // Before the rest of the page's images, only what the screen shows (an image in a frame that is itself off screen does not).
+      near = new Map(sized(viewportOnly ? view.near.filter(([, , , area]) => area !== 0) : view.near));
+      const order = [...near.keys()], hidden = viewportOnly ? [] : (view.hidden ?? []).filter(([key]) => !near.has(key));
+      // In the observer's order: fonts, near images that show, CSS images, then near images that paint nothing.
+      const rank = new Map([...order, null, ...hidden.map(([key]) => key)].map((key, i) => [key, i]));
+      const rankOf = entry => entry.kind === 'font' ? -1 : rank.get(entry.key) ?? (viewportOnly || elements.has(entry.key) ? Infinity : rank.get(null));
+      due = due.filter(entry => rankOf(entry) < Infinity).sort((a, b) => rankOf(a) - rankOf(b));
+      for (const [key, size] of sized(hidden)) near.set(key, size);
       moving = Date.now() - stream.movedAt < SETTLE_MS;
     }
     if (!due.length) { if (stamp) stream[stampKey] = stamp; return []; }

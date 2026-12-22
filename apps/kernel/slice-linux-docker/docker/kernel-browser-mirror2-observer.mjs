@@ -3597,9 +3597,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     // MP-10 wheel bytes: images (by element) near the viewport as [key, CSS width, CSS height, shown area], in the order
     // their bytes should travel: the largest shown area first, then the nearest to the view. Element images elsewhere
-    // (`all` minus `near`) wait until the view comes near them.
+    // (`all` minus `near`) wait until the view comes near them. Near images that paint nothing (visibility:hidden or
+    // opacity:0, e.g. rollover menus) are listed apart (`hidden`), so they never take packet budget ahead of what shows.
     const nearImages = margin => {
-      const near = new Map(), all = [], sharedDefKeys = new Set();
+      const near = new Map(), hidden = new Map(), all = [], sharedDefKeys = new Set();
       for (const [id, key] of resOf) {
         const node = nodes.get(id); if (!node?.isConnected) continue;
         const defRect = svgDefRect(node);
@@ -3609,12 +3610,14 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (!(r.width > 0 && r.height > 0 && r.bottom > -margin && r.top < view.innerHeight + margin && r.right > -margin && r.left < view.innerWidth + margin)) continue;
         const width = Math.ceil(r.width), height = Math.ceil(r.height), area = shownArea(r, view);
         const distance = Math.max(0, -r.bottom, r.top - view.innerHeight) + Math.max(0, -r.right, r.left - view.innerWidth);
-        const prev = near.get(key);
-        if (!prev) near.set(key, { width, height, area, distance });
+        const list = invisible(node) ? hidden : near, prev = list.get(key);
+        if (!prev) list.set(key, { width, height, area, distance });
         else { prev.width = Math.max(prev.width, width); prev.height = Math.max(prev.height, height); prev.area = Math.max(prev.area, area); prev.distance = Math.min(prev.distance, distance); }
       }
+      const ordered = list => [...list].sort(([, a], [, b]) => b.area - a.area || a.distance - b.distance).map(([key, { width, height, area }]) => [key, width, height, area]);
       return {
-        near: [...near].sort(([, a], [, b]) => b.area - a.area || a.distance - b.distance).map(([key, { width, height, area }]) => [key, width, height, area]),
+        near: ordered(near),
+        hidden: ordered(hidden),
         all: sharedDefKeys.size ? all.filter(key => !sharedDefKeys.has(key)) : all,
       };
     };
