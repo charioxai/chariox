@@ -2078,6 +2078,7 @@ async fn the_exchange_adds_changes_and_removes_cards_and_leaves_one_that_moved_o
         contact_id: name.to_owned(),
         before: before.to_owned(),
         card: held(name).card.replace("FN:Person", "FN:Changed"),
+        photo: None,
     };
     let mut agreed = Vec::new();
     machine
@@ -2094,6 +2095,7 @@ async fn the_exchange_adds_changes_and_removes_cards_and_leaves_one_that_moved_o
                 BookStep::Add {
                     contact_id: "new".into(),
                     card: card(&["FN:Person N"]),
+                    photo: None,
                 },
             ],
             |change| {

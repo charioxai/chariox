@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use crate::durable_state::person_contacts::ContactChange;
 use crate::error::DaemonError;
-use crate::person_contacts::{BookCards, CardNow, Cards as _, ContactRecord, ShownContacts};
+use crate::person_contacts::{details_on_card, CardNow, ContactRecord, ShownContacts};
 use crate::person_doc::Stamp;
 
 use super::address_book::address_book_is_absent;
@@ -229,7 +229,7 @@ fn records_of_cards(cards: &[CardNow]) -> impl Iterator<Item = ContactRecord> + 
         };
         ContactRecord::new(
             format!("card-{}", card.uid),
-            &BookCards.details(&card.card),
+            &details_on_card(&card.card),
             &stamp,
         )
     })

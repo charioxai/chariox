@@ -42,10 +42,17 @@ impl KernelRuntimeState {
         Arc::clone(&self.owned.person_doc.assets)
     }
 
-    /// The asset sweep at `now`: keeps every file a live entry refers to and
+    /// The asset sweep at `now`: keeps every file a live entry or a contact refers to and
     /// deletes the ones none has referred to for 30 days. Answers the deleted hashes.
     pub(crate) fn sweep_person_assets(&self, now: SystemTime) -> Result<Vec<String>, DaemonError> {
-        let referenced = self.durable_state_store().person_doc_referenced_assets()?;
+        let mut referenced = self.durable_state_store().person_doc_referenced_assets()?;
+        referenced.extend(self.with_contact_records(|records| {
+            records
+                .values()
+                .filter(|record| !record.is_deleted())
+                .filter_map(|record| record.details().photo)
+                .collect::<Vec<_>>()
+        })?);
         self.owned.person_doc.assets.sweep(&referenced, now)
     }
 

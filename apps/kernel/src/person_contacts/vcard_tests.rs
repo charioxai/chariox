@@ -231,7 +231,7 @@ fn photo_validation_rejects_svg_non_images_uris_and_oversized_payloads() {
     assert_eq!(uri.photo_data_url(), None);
 
     let mut oversized = vec![0xFF, 0xD8, 0xFF, 0xE0];
-    oversized.resize(256 * 1024 + 1, 0x42);
+    oversized.resize(MAX_PHOTO_BYTES + 1, 0x42);
     let oversized_b64 = base64::engine::general_purpose::STANDARD.encode(&oversized);
     let too_big = Card::parse(&format!(
         "BEGIN:VCARD\r\nPHOTO;ENCODING=b;TYPE=JPEG:{oversized_b64}\r\nEND:VCARD"
@@ -239,7 +239,7 @@ fn photo_validation_rejects_svg_non_images_uris_and_oversized_payloads() {
     assert_eq!(too_big.photo_data_url(), None);
 
     let mut at_limit = vec![0xFF, 0xD8, 0xFF, 0xE0];
-    at_limit.resize(256 * 1024, 0x42);
+    at_limit.resize(MAX_PHOTO_BYTES, 0x42);
     let at_limit_b64 = base64::engine::general_purpose::STANDARD.encode(&at_limit);
     let ok = Card::parse(&format!(
         "BEGIN:VCARD\r\nPHOTO;ENCODING=b;TYPE=JPEG:{at_limit_b64}\r\nEND:VCARD"

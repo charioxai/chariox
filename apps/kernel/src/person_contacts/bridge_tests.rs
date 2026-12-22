@@ -13,6 +13,8 @@ struct Phone {
     _dir: TestTempDir,
     store: DurableKernelStateStore,
     book: BTreeMap<String, String>,
+    /// The photos this machine keeps.
+    photos: BTreeMap<String, Vec<u8>>,
     /// Uids and times the address book gave out.
     given: u32,
     ids: u32,
@@ -26,6 +28,7 @@ impl Phone {
             _dir: dir,
             store,
             book: BTreeMap::new(),
+            photos: BTreeMap::new(),
             given: 0,
             ids: 0,
         }
@@ -78,7 +81,10 @@ impl Phone {
         let agreed = self.store.person_contacts_book_cards().unwrap();
         let records = self.records();
         let mut ids = self.ids;
-        let changes = changes_from_book(&BookCards, &book, &agreed, &records, when_gone, || {
+        let photos = self.photos.clone();
+        let photo = |sha256: &str| photos.get(sha256).cloned();
+        let cards = BookCards(&photo);
+        let changes = changes_from_book(&cards, &book, &agreed, &records, when_gone, || {
             ids += 1;
             format!("contact-{ids:05}")
         })?;
@@ -94,12 +100,14 @@ impl Phone {
         self.change(changes);
         let agreed = self.store.person_contacts_book_cards().unwrap();
         let records = self.records();
-        for step in changes_to_book(&BookCards, &agreed, &records) {
+        for step in changes_to_book(&cards, &agreed, &records) {
             if !go_on() {
                 return Ok(false);
             }
             let noted = match step {
-                BookStep::Add { contact_id, card } => {
+                BookStep::Add {
+                    contact_id, card, ..
+                } => {
                     let uid = self.save(None, &card);
                     self.agree(uid, contact_id)
                 }
@@ -108,6 +116,7 @@ impl Phone {
                     contact_id,
                     before,
                     card,
+                    ..
                 } => {
                     assert!(self.book[&uid] == before);
                     self.save(Some(&uid), &card);
@@ -129,10 +138,15 @@ impl Phone {
 
     fn agree(&self, uid: String, contact_id: String) -> ContactChange {
         let card = self.book[&uid].clone();
+        let photo = super::vcard::Card::parse(&card)
+            .photo_bytes()
+            .map(|photo| sha256_of(&photo))
+            .filter(|sha256| self.photos.contains_key(sha256));
         ContactChange::AgreeOnCard(crate::durable_state::person_contacts::BookCard {
             uid,
             contact_id,
             card,
+            photo,
         })
     }
 
@@ -175,7 +189,7 @@ impl Phone {
         let mut names: Vec<String> = self
             .book
             .values()
-            .map(|card| BookCards.details(card).name)
+            .map(|card| details_on_card(card).name)
             .collect();
         names.sort();
         names
@@ -417,4 +431,117 @@ fn the_way_back_restores_every_card_and_a_second_take_over_doubles_none() {
     assert!(restored
         .iter()
         .all(|(uid, card)| phone.book.get(uid) == Some(card)));
+}
+
+/// A made-up photo and its line on a card.
+fn photo(byte: u8) -> (String, Vec<u8>, String) {
+    use base64::Engine as _;
+    let mut bytes = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    bytes.resize(400, byte);
+    let text = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    (
+        sha256_of(&bytes),
+        bytes,
+        format!("PHOTO;ENCODING=b;TYPE=JPEG:{text}"),
+    )
+}
+
+#[test]
+fn a_photo_goes_both_ways_and_one_that_is_not_here_costs_nothing() {
+    let mut phone = Phone::new();
+    let (first, first_bytes, first_line) = photo(1);
+    let (second, second_bytes, _) = photo(2);
+    let (missing, missing_bytes, _) = photo(3);
+    phone.photos.insert(first.clone(), first_bytes.clone());
+    phone.photos.insert(second.clone(), second_bytes.clone());
+    let uid = phone.save(None, &card("Person A", &["TEL:+99 100 20001", &first_line]));
+    let before = phone.book.clone();
+    phone.exchange(usize::MAX).unwrap();
+    phone.exchange(usize::MAX).unwrap();
+    assert!(phone.book == before, "the address book changed");
+    let details = |phone: &Phone| phone.records()["contact-00001"].details();
+    let on_card = |phone: &Phone| vcard::Card::parse(&phone.book[&uid]).photo_bytes();
+    assert_eq!(details(&phone).photo, Some(first.clone()));
+
+    // Another photo from here.
+    phone.edit("contact-00001", |c| c.photo = Some(second.clone()));
+    phone.exchange(usize::MAX).unwrap();
+    assert_eq!(on_card(&phone), Some(second_bytes.clone()));
+
+    // One whose file has not come yet: the card stays as it is, also when the phone's app then changes the name.
+    phone.edit("contact-00001", |c| c.photo = Some(missing.clone()));
+    let before = phone.book.clone();
+    phone.exchange(usize::MAX).unwrap();
+    assert!(phone.book == before, "the address book changed");
+    let renamed = phone.book[&uid].replace("FN:Person A", "FN:Person B");
+    phone.save(Some(&uid), &renamed);
+    phone.exchange(usize::MAX).unwrap();
+    assert_eq!(details(&phone).name, "Person B");
+    assert_eq!(details(&phone).photo, Some(missing.clone()));
+    phone.photos.insert(missing, missing_bytes.clone());
+    phone.exchange(usize::MAX).unwrap();
+    assert_eq!(on_card(&phone), Some(missing_bytes));
+
+    // Taken off here, it is off the card too.
+    phone.edit("contact-00001", |c| c.photo = None);
+    phone.exchange(usize::MAX).unwrap();
+    assert_eq!(on_card(&phone), None);
+}
+
+#[test]
+fn a_photo_the_address_book_keeps_in_a_file_is_read_and_comes_back_after_the_file_is_gone() {
+    let dir = TestTempDir::new("contacts-photo-file");
+    let photos = dir.path().join("evolution/addressbook/system/photos");
+    std::fs::create_dir_all(&photos).unwrap();
+    let (_, bytes, _) = photo(1);
+    let in_file = |path: &std::path::Path| {
+        let uri = url::Url::from_file_path(path).unwrap();
+        card("Person A", &["UID:a", &format!("PHOTO;VALUE=uri:{uri}")])
+    };
+    let own = photos.join("pas-id-1.image%2Fjpeg");
+    std::fs::write(&own, &bytes).unwrap();
+    let elsewhere = dir.path().join("private.jpg");
+    std::fs::write(&elsewhere, &bytes).unwrap();
+    assert_eq!(
+        vcard::Card::parse(&in_file(&own)).photo_bytes(),
+        Some(bytes.clone())
+    );
+    assert_eq!(
+        vcard::Card::parse(&in_file(&elsewhere)).photo_bytes(),
+        None,
+        "a card made this machine read a file of its choice"
+    );
+
+    let now = [CardNow {
+        uid: "a".into(),
+        card: in_file(&own),
+    }];
+    let copy = book_copy::keep(&dir.path().join("copies"), "before", &now).unwrap();
+    let copy = book_copy::read(&copy).unwrap();
+    assert!(book_copy::steps_back(&copy, &now).is_empty());
+    std::fs::remove_file(&own).unwrap();
+    let steps = book_copy::steps_back(&copy, &[]);
+    let [BookStep::Add { card, .. }] = steps.as_slice() else {
+        panic!("one card to add");
+    };
+    assert_eq!(vcard::Card::parse(card).photo_bytes(), Some(bytes));
+}
+
+#[test]
+fn a_contact_keeps_its_photo_when_the_card_has_one_that_cannot_be_read_here() {
+    let mut phone = Phone::new();
+    let (sha256, bytes, line) = photo(1);
+    phone.photos.insert(sha256.clone(), bytes);
+    let uid = phone.save(None, &card("Person A", &[&line]));
+    phone.exchange(usize::MAX).unwrap();
+    // The address book moved the photo into a file that this machine may not read.
+    let gone = "PHOTO;VALUE=uri:file:///nowhere/evolution/addressbook/system/photos/a.jpg";
+    phone.save(Some(&uid), &card("Person A", &[gone]));
+    let before = phone.book.clone();
+    for _ in 0..2 {
+        phone.exchange(usize::MAX).unwrap();
+        assert!(phone.book == before, "the address book changed");
+        let details = phone.records()["contact-00001"].details();
+        assert_eq!(details.photo, Some(sha256.clone()));
+    }
 }

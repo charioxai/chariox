@@ -30,6 +30,7 @@ fn card(uid: &str, contact_id: &str) -> ContactChange {
         uid: uid.into(),
         contact_id: contact_id.into(),
         card: "BEGIN:VCARD\r\nEND:VCARD".into(),
+        photo: None,
     })
 }
 

@@ -54,7 +54,11 @@ impl DeviceServices {
                 // Agreed is the card as written here and not as read afterwards, so a change made right after it is
                 // seen as a change.
                 match step {
-                    BookStep::Add { contact_id, card } => {
+                    BookStep::Add {
+                        contact_id,
+                        card,
+                        photo,
+                    } => {
                         let uids = book
                             .create_contacts(&[card.as_str()], NO_FLAGS)
                             .await
@@ -65,6 +69,7 @@ impl DeviceServices {
                                 uid,
                                 contact_id,
                                 card,
+                                photo,
                             }))?;
                         }
                     }
@@ -73,6 +78,7 @@ impl DeviceServices {
                         contact_id,
                         before,
                         card,
+                        photo,
                     } => {
                         if is_still(uid.clone(), before).await? {
                             book.modify_contacts(&[card.as_str()], NO_FLAGS)
@@ -82,6 +88,7 @@ impl DeviceServices {
                                 uid,
                                 contact_id,
                                 card,
+                                photo,
                             }))?;
                         }
                     }

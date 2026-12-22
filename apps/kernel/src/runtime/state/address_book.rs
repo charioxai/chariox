@@ -10,7 +10,8 @@ use crate::durable_state::person_contacts::{BookExchange, ContactChange};
 use crate::error::DaemonError;
 use crate::local::{ContactBookState, DeviceArea};
 use crate::person_contacts::{
-    book_copy, changes_from_book, changes_to_book, BookCards, CardNow, CardsGone, ManyCardsGone,
+    book_copy, changes_from_book, changes_to_book, sha256_of, vcard, BookCards, CardNow, CardsGone,
+    ManyCardsGone,
 };
 
 use super::KernelRuntimeState;
@@ -134,6 +135,7 @@ impl KernelRuntimeState {
             since_ms,
             ended: false,
         });
+        let cards = self.keep_photos(cards).await?;
         self.take_in(&cards, CardsGone::AskWhenMany, vec![begin])
             .map(|_| ())
     }
@@ -259,14 +261,20 @@ impl KernelRuntimeState {
     /// The address book's changes in, then the store's out.
     async fn exchange(&self, when_gone: CardsGone) -> Result<(), DaemonError> {
         let book = self.owned.device.address_book_cards().await?;
+        let book = self.keep_photos(book).await?;
         if let Err(gone) = self.take_in(&book, when_gone, Vec::new())? {
             self.set_address_book_now(Now::ManyGone(gone));
             return Ok(());
         }
         self.set_address_book_now(Now::Idle);
         let agreed = self.durable_state_store().person_contacts_book_cards()?;
-        let steps =
-            self.with_contact_records(|records| changes_to_book(&BookCards, &agreed, records))?;
+        let steps = self.with_contact_records(|records| {
+            changes_to_book(
+                &BookCards(&|sha256| self.contact_photo(sha256)),
+                &agreed,
+                records,
+            )
+        })?;
         self.owned
             .device
             .address_book_steps(steps, |change| {
@@ -289,7 +297,14 @@ impl KernelRuntimeState {
             let agreed = self.durable_state_store().person_contacts_book_cards()?;
             let new_id = || uuid::Uuid::new_v4().to_string();
             let mut changes = first;
-            match changes_from_book(&BookCards, book, &agreed, records, when_gone, new_id) {
+            match changes_from_book(
+                &BookCards(&|sha256| self.contact_photo(sha256)),
+                book,
+                &agreed,
+                records,
+                when_gone,
+                new_id,
+            ) {
                 Ok(from_book) => changes.extend(from_book),
                 Err(gone) => {
                     result = Err(gone);
@@ -299,6 +314,50 @@ impl KernelRuntimeState {
             Ok(changes)
         })?;
         Ok(result)
+    }
+
+    /// Keeps the photos of the cards that changed, before a contact names them.
+    async fn keep_photos(&self, book: Vec<CardNow>) -> Result<Vec<CardNow>, DaemonError> {
+        let state = self.clone();
+        let kept = tokio::task::spawn_blocking(move || {
+            let agreed = state.durable_state_store().person_contacts_book_cards()?;
+            let known: std::collections::BTreeMap<&str, &str> = agreed
+                .iter()
+                .map(|card| (card.uid.as_str(), card.card.as_str()))
+                .collect();
+            let assets = state.person_assets();
+            for card in &book {
+                if known.get(card.uid.as_str()) == Some(&card.card.as_str()) {
+                    continue;
+                }
+                let Some(photo) = vcard::Card::parse(&card.card).photo_bytes() else {
+                    continue;
+                };
+                match assets.store_validated_batch(&[(sha256_of(&photo), photo)]) {
+                    // The contact comes without this photo, and the card keeps it.
+                    Err(error) if code(&error) == crate::person_assets::FULL => {
+                        warn("there is no room for a contact's photo", &error);
+                    }
+                    kept => kept?,
+                }
+            }
+            Ok(book)
+        });
+        kept.await.map_err(|_| {
+            refusal(
+                "contacts_photos_failed",
+                "The photos of the phone's address book could not be kept. It is tried again.",
+            )
+        })?
+    }
+
+    fn contact_photo(&self, sha256: &str) -> Option<Vec<u8>> {
+        let assets = self.person_assets();
+        let size = assets.read(sha256, 0).ok()?.size;
+        (size <= vcard::MAX_PHOTO_BYTES as u64)
+            .then(|| assets.read_all(sha256).ok())
+            .flatten()
+            .filter(|photo| vcard::is_photo(photo))
     }
 
     fn keep_copy(&self, name: &str, cards: &[CardNow]) -> Result<PathBuf, DaemonError> {

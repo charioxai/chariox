@@ -416,3 +416,34 @@ async fn the_sweep_keeps_referenced_files_and_deletes_files_unreferenced_for_30_
     );
     assert_eq!(stored_files(&config), Vec::<std::path::PathBuf>::new());
 }
+
+#[tokio::test]
+async fn the_sweep_keeps_the_photo_of_a_contact_until_the_contact_is_deleted() {
+    let router = router(DaemonConfig::for_tests());
+    let state = router.runtime_state();
+    let photo = file(300, 6);
+    upload(&router, &photo).await;
+    let change = |change| {
+        state.change_person_contacts(|_| Ok(vec![change])).unwrap();
+    };
+    change(
+        crate::durable_state::person_contacts::ContactChange::Create {
+            id: "one".into(),
+            details: crate::person_contacts::Details {
+                name: "Person A".into(),
+                photo: Some(sha256(&photo)),
+                ..Default::default()
+            },
+        },
+    );
+    let now = SystemTime::now();
+    assert_eq!(
+        state.sweep_person_assets(now + 31 * DAY).unwrap(),
+        Vec::<String>::new()
+    );
+    change(crate::durable_state::person_contacts::ContactChange::Delete { id: "one".into() });
+    assert_eq!(
+        state.sweep_person_assets(now + 62 * DAY).unwrap(),
+        vec![sha256(&photo)]
+    );
+}

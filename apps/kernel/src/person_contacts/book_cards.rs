@@ -2,28 +2,51 @@
 use super::vcard::{Card, Fields};
 use super::{Cards, Details, Item};
 
-pub(crate) struct BookCards;
+/// Cards with the photos this machine keeps: the photo's bytes for its sha256.
+pub(crate) struct BookCards<'a>(pub(crate) &'a dyn Fn(&str) -> Option<Vec<u8>>);
 
-impl Cards for BookCards {
+/// What a card says, without its photo.
+pub(crate) fn details_on_card(card: &str) -> Details {
+    let card = Card::parse(card);
+    let fields = card.fields();
+    let phones = fields.phones.into_iter().map(Item::Phone);
+    let emails = fields.emails.into_iter().map(Item::Email);
+    let aliases = card.aliases().into_iter().map(Item::Alias);
+    let lines = card.other_lines().into_iter().map(Item::CardLine);
+    Details {
+        name: fields.name,
+        organization: fields.organization,
+        note: fields.note,
+        photo: None,
+        favorite: fields.favorite,
+        is_me: fields.is_me,
+        items: phones.chain(emails).chain(aliases).chain(lines).collect(),
+    }
+}
+
+impl Cards for BookCards<'_> {
     fn details(&self, card: &str) -> Details {
-        let card = Card::parse(card);
-        let fields = card.fields();
-        let phones = fields.phones.into_iter().map(Item::Phone);
-        let emails = fields.emails.into_iter().map(Item::Email);
-        let aliases = card.aliases().into_iter().map(Item::Alias);
-        let lines = card.other_lines().into_iter().map(Item::CardLine);
-        Details {
-            name: fields.name,
-            organization: fields.organization,
-            note: fields.note,
-            photo: None,
-            favorite: fields.favorite,
-            is_me: fields.is_me,
-            items: phones.chain(emails).chain(aliases).chain(lines).collect(),
-        }
+        details_on_card(card)
     }
 
-    fn with_details(&self, card: Option<&str>, details: &Details, contact_id: &str) -> String {
+    fn photo(&self, card: &str, before: Option<&str>) -> Option<String> {
+        let card = Card::parse(card);
+        if !card.has_photo_line() {
+            return None;
+        }
+        card.photo_bytes()
+            .map(|photo| sha256_of(&photo))
+            .filter(|sha256| (self.0)(sha256).is_some())
+            .or_else(|| before.map(str::to_owned))
+    }
+
+    fn with_details(
+        &self,
+        card: Option<&str>,
+        details: &Details,
+        contact_id: &str,
+        with_photo: bool,
+    ) -> String {
         let mut fields = Fields {
             name: details.name.clone(),
             phones: Vec::new(),
@@ -59,10 +82,26 @@ impl Cards for BookCards {
         };
         written.set_aliases(&aliases);
         written.set_other_lines(&lines);
+        if with_photo {
+            match &details.photo {
+                None => written.set_photo(None),
+                // One that is not here yet waits for the exchange after it came.
+                Some(sha256) => {
+                    if let Some(bytes) = (self.0)(sha256) {
+                        written.set_photo(Some(&bytes));
+                    }
+                }
+            }
+        }
         written.to_text()
     }
 
     fn contact_id(&self, card: &str) -> Option<String> {
         Card::parse(card).chariox_id()
     }
+}
+
+pub(crate) fn sha256_of(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
 }

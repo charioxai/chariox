@@ -1,6 +1,8 @@
 //! The private copy of the phone's address book, made before the first take-over, and the steps that put the address
 //! book back as the copy has it.
+use super::vcard::{read_photo_file, Card};
 use super::{BookStep, CardNow};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
@@ -11,6 +13,32 @@ use std::path::{Path, PathBuf};
 struct StoredCard {
     uid: String,
     card: String,
+    /// The photo in base64 when it is in a file of the address book's, which deletes the file with the card's photo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    photo: Option<String>,
+}
+
+/// Larger than a photo any app saves; also one that is too large for the contacts here is in the copy.
+const MAX_KEPT_PHOTO_BYTES: usize = 64 * 1024 * 1024;
+const BASE64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+
+/// A card of the copy with the photo that was in a file.
+pub(crate) struct KeptCard {
+    pub(crate) uid: String,
+    pub(crate) card: String,
+    photo: Option<Vec<u8>>,
+}
+
+impl KeptCard {
+    /// The card as the address book takes it: with its photo on it.
+    fn whole(&self) -> String {
+        let Some(photo) = &self.photo else {
+            return self.card.clone();
+        };
+        let mut card = Card::parse(&self.card);
+        card.set_photo(Some(photo));
+        card.to_text()
+    }
 }
 
 /// Writes the copy whole and durably, or not at all; one that is there is never written over.
@@ -22,11 +50,24 @@ pub(crate) fn keep(directory: &Path, name: &str, cards: &[CardNow]) -> std::io::
     }
     let stored: Vec<StoredCard> = cards
         .iter()
-        .map(|card| StoredCard {
-            uid: card.uid.clone(),
-            card: card.card.clone(),
+        .map(|card| {
+            // A photo whose file is gone is on no card any more; one that cannot be read stops the take-over.
+            let photo = Card::parse(&card.card)
+                .photo_file()
+                .map(|file| match read_photo_file(&file, MAX_KEPT_PHOTO_BYTES) {
+                    Ok(bytes) => Ok(Some(BASE64.encode(bytes))),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(error) => Err(error),
+                })
+                .transpose()?
+                .flatten();
+            Ok(StoredCard {
+                uid: card.uid.clone(),
+                card: card.card.clone(),
+                photo,
+            })
         })
-        .collect();
+        .collect::<std::io::Result<_>>()?;
     let writing = directory.join(format!("{name}.part"));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -39,10 +80,12 @@ pub(crate) fn keep(directory: &Path, name: &str, cards: &[CardNow]) -> std::io::
     std::fs::rename(&writing, &path)?;
     std::fs::File::open(directory)?.sync_all()?;
     // Read back, so that a take-over never starts on a copy that does not hold every card.
-    let same = read(&path)?
+    let same = read_stored(&path)?
         .iter()
-        .map(|card| (&card.uid, &card.card))
-        .eq(cards.iter().map(|card| (&card.uid, &card.card)));
+        .map(|card| (&card.uid, &card.card, &card.photo))
+        .eq(stored
+            .iter()
+            .map(|card| (&card.uid, &card.card, &card.photo)));
     if !same {
         return Err(std::io::Error::other(
             "the copy does not read as it was written",
@@ -51,24 +94,36 @@ pub(crate) fn keep(directory: &Path, name: &str, cards: &[CardNow]) -> std::io::
     Ok(path)
 }
 
-pub(crate) fn read(path: &Path) -> std::io::Result<Vec<CardNow>> {
+pub(crate) fn read(path: &Path) -> std::io::Result<Vec<KeptCard>> {
+    let damaged = |_| std::io::Error::other(DAMAGED);
+    read_stored(path)?
+        .into_iter()
+        .map(|card| {
+            Ok(KeptCard {
+                uid: card.uid,
+                card: card.card,
+                photo: card
+                    .photo
+                    .map(|photo| BASE64.decode(photo))
+                    .transpose()
+                    .map_err(damaged)?,
+            })
+        })
+        .collect()
+}
+
+const DAMAGED: &str = "the copy of the address book is damaged";
+
+fn read_stored(path: &Path) -> std::io::Result<Vec<StoredCard>> {
     let mut text = Vec::new();
     std::fs::File::open(path)?.read_to_end(&mut text)?;
     // The reader's own message could quote a card.
-    let stored: Vec<StoredCard> = serde_json::from_slice(&text)
-        .map_err(|_| std::io::Error::other("the copy of the address book is damaged"))?;
-    Ok(stored
-        .into_iter()
-        .map(|card| CardNow {
-            uid: card.uid,
-            card: card.card,
-        })
-        .collect())
+    serde_json::from_slice(&text).map_err(|_| std::io::Error::other(DAMAGED))
 }
 
 /// What makes the address book hold the copy's cards and no others. A card that is gone gets a new uid from the
 /// address book; everything else in it is as it was.
-pub(crate) fn steps_back(copy: &[CardNow], now: &[CardNow]) -> Vec<BookStep> {
+pub(crate) fn steps_back(copy: &[KeptCard], now: &[CardNow]) -> Vec<BookStep> {
     let mut left: BTreeMap<&str, &str> = now
         .iter()
         .map(|card| (card.uid.as_str(), card.card.as_str()))
@@ -81,11 +136,13 @@ pub(crate) fn steps_back(copy: &[CardNow], now: &[CardNow]) -> Vec<BookStep> {
                 uid: card.uid.clone(),
                 contact_id: String::new(),
                 before: held.to_owned(),
-                card: card.card.clone(),
+                card: card.whole(),
+                photo: None,
             }),
             None => steps.push(BookStep::Add {
                 contact_id: String::new(),
-                card: card.card.clone(),
+                card: card.whole(),
+                photo: None,
             }),
         }
     }

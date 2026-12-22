@@ -30,7 +30,8 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS person_contacts_book_cards (
             uid TEXT PRIMARY KEY,
             contact_id TEXT NOT NULL UNIQUE,
-            card TEXT NOT NULL
+            card TEXT NOT NULL,
+            photo TEXT
         );
         CREATE TABLE IF NOT EXISTS person_contacts_exchange (
             only_row INTEGER PRIMARY KEY CHECK (only_row = 1),
@@ -92,6 +93,8 @@ pub(crate) struct BookCard {
     pub(crate) uid: String,
     pub(crate) contact_id: String,
     pub(crate) card: String,
+    /// The sha256 of the card's photo.
+    pub(crate) photo: Option<String>,
 }
 
 /// Every contact of this copy, deleted ones too.
@@ -185,13 +188,14 @@ impl DurableKernelStateStore {
         let read = || -> rusqlite::Result<Vec<BookCard>> {
             connection
                 .prepare(
-                    "SELECT uid, contact_id, card FROM person_contacts_book_cards ORDER BY uid",
+                    "SELECT uid, contact_id, card, photo FROM person_contacts_book_cards ORDER BY uid",
                 )?
                 .query_map([], |row| {
                     Ok(BookCard {
                         uid: row.get(0)?,
                         contact_id: row.get(1)?,
                         card: row.get(2)?,
+                        photo: row.get(3)?,
                     })
                 })?
                 .collect()
@@ -295,10 +299,11 @@ impl<'a> Writing<'a> {
                 uid,
                 contact_id,
                 card,
+                photo,
             }) => {
                 self.transaction.execute(
-                    "INSERT OR REPLACE INTO person_contacts_book_cards (uid, contact_id, card) VALUES (?1, ?2, ?3)",
-                    params![uid, contact_id, card],
+                    "INSERT OR REPLACE INTO person_contacts_book_cards (uid, contact_id, card, photo) VALUES (?1, ?2, ?3, ?4)",
+                    params![uid, contact_id, card, photo],
                 )?;
                 Ok(None)
             }

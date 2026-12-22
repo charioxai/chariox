@@ -7,11 +7,13 @@ use base64::alphabet::STANDARD as BASE64_STANDARD_ALPHABET;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use base64::Engine as _;
 use std::collections::HashMap;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 
-/// Maximum decoded size of an inline contact photo (256 KiB).
-const MAX_PHOTO_BYTES: usize = 256 * 1024;
-/// Upper bound on stripped base64 characters before decoding (256 KiB encodes to 349,528 chars).
-const MAX_PHOTO_B64_CHARS: usize = 350_000;
+/// The largest photo a card is read or written with.
+pub(crate) const MAX_PHOTO_BYTES: usize = 2 * 1024 * 1024;
+/// `MAX_PHOTO_BYTES` as base64, padding included.
+const MAX_PHOTO_B64_CHARS: usize = MAX_PHOTO_BYTES.div_ceil(3) * 4;
 
 const BASE64_LENIENT: GeneralPurpose = GeneralPurpose::new(
     &BASE64_STANDARD_ALPHABET,
@@ -675,8 +677,11 @@ impl Card {
     /// Extracts validated inline base64 photo as `data:image/<subtype>;base64,<clean_b64>`.
     pub(crate) fn photo_data_url(&self) -> Option<String> {
         self.named("PHOTO").find_map(|line| {
-            let (subtype, clean_b64) = parse_inline_photo(line)?;
-            Some(format!("data:image/{subtype};base64,{clean_b64}"))
+            let (subtype, bytes) = inline_photo(line)?;
+            Some(format!(
+                "data:image/{subtype};base64,{}",
+                base64_text(&bytes)
+            ))
         })
     }
 
@@ -684,10 +689,29 @@ impl Card {
     /// valid inline photo.
     pub(crate) fn normalized_photo_line(&self) -> Option<Line> {
         self.named("PHOTO").find_map(|line| {
-            let (subtype, clean_b64) = parse_inline_photo(line)?;
-            let head = format!("PHOTO;ENCODING=b;TYPE={}", subtype.to_ascii_uppercase());
-            Some(Line::structured(&head, &clean_b64))
+            let (_, bytes) = inline_photo(line)?;
+            Some(photo_line(&bytes))
         })
+    }
+
+    /// The photo's bytes, from the card or from the file evolution-data-server moved them to.
+    pub(crate) fn photo_bytes(&self) -> Option<Vec<u8>> {
+        self.named("PHOTO").find_map(|line| {
+            inline_photo(line).map(|(_, bytes)| bytes).or_else(|| {
+                let bytes = read_photo_file(&photo_file(line)?, MAX_PHOTO_BYTES).ok()?;
+                is_photo(&bytes).then_some(bytes)
+            })
+        })
+    }
+
+    /// The photo that is in a file beside the address book and not on the card.
+    pub(crate) fn photo_file(&self) -> Option<PathBuf> {
+        self.named("PHOTO").find_map(photo_file)
+    }
+
+    /// Puts this photo on the card, or takes the card's off.
+    pub(crate) fn set_photo(&mut self, photo: Option<&[u8]>) {
+        self.replace("PHOTO", photo.map(photo_line));
     }
 
     /// Whether this card already carries any non-empty `PHOTO` line (inline or URI).
@@ -912,7 +936,45 @@ fn sniff_image_subtype(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn parse_inline_photo(line: &Line) -> Option<(&'static str, String)> {
+fn base64_text(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Whether a card with these bytes as its photo reads them again.
+pub(crate) fn is_photo(bytes: &[u8]) -> bool {
+    bytes.len() <= MAX_PHOTO_BYTES && sniff_image_subtype(bytes).is_some()
+}
+
+fn photo_line(bytes: &[u8]) -> Line {
+    let head = match sniff_image_subtype(bytes) {
+        Some(subtype) => format!("PHOTO;ENCODING=b;TYPE={}", subtype.to_ascii_uppercase()),
+        None => "PHOTO;ENCODING=b".to_owned(),
+    };
+    Line::structured(&head, &base64_text(bytes))
+}
+
+/// evolution-data-server takes a photo off the card it is given, keeps it in its own directory and leaves the file's
+/// address on the card. No other file is read: a card can come from anyone.
+fn photo_file(line: &Line) -> Option<PathBuf> {
+    let path = url::Url::parse(&line.text()).ok()?.to_file_path().ok()?;
+    let is_its_own = path
+        .components()
+        .zip(path.components().skip(1))
+        .any(|(one, next)| one.as_os_str() == "evolution" && next.as_os_str() == "addressbook");
+    is_its_own.then_some(path)
+}
+
+pub(crate) fn read_photo_file(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
+    let file = crate::blob_store::open_regular(path)?;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(std::io::Error::from(std::io::ErrorKind::FileTooLarge));
+    }
+    Ok(bytes)
+}
+
+fn inline_photo(line: &Line) -> Option<(&'static str, Vec<u8>)> {
     let raw_value = line.value.trim();
     if raw_value.is_empty() {
         return None;
@@ -965,8 +1027,7 @@ fn parse_inline_photo(line: &Line) -> Option<(&'static str, String)> {
     // If declared subtype was valid and matches or differs, prefer actual magic bytes so the
     // data URL always matches the image payload.
     let _ = declared_subtype;
-    let clean_b64 = base64::engine::general_purpose::STANDARD.encode(&decoded);
-    Some((sniffed, clean_b64))
+    Some((sniffed, decoded))
 }
 
 fn decode_hex_nibble(byte: u8) -> Option<u8> {

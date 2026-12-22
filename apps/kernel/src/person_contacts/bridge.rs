@@ -15,9 +15,20 @@ const MANY_GONE: usize = 10;
 
 /// How a card reads and is written; the address book's format stays with the address book.
 pub(crate) trait Cards {
+    /// Without the photo, which takes reading a file.
     fn details(&self, card: &str) -> Details;
-    /// `card`, or a new one, holding `details`; what else the card says stays as it is.
-    fn with_details(&self, card: Option<&str>, details: &Details, contact_id: &str) -> String;
+    /// The sha256 of the card's photo. For a photo that cannot be read here it is `before`, the one agreed on, so
+    /// no contact loses its photo over that.
+    fn photo(&self, card: &str, before: Option<&str>) -> Option<String>;
+    /// `card`, or a new one, holding `details`; what else the card says stays as it is. The photo is written only
+    /// `with_photo`, and a photo that is not on this machine is left out.
+    fn with_details(
+        &self,
+        card: Option<&str>,
+        details: &Details,
+        contact_id: &str,
+        with_photo: bool,
+    ) -> String;
     /// The contact a card was made for here, when it says so.
     fn contact_id(&self, card: &str) -> Option<String>;
 }
@@ -82,42 +93,67 @@ pub(crate) fn changes_from_book(
 
     let mut changes = Vec::new();
     for now in book {
-        let details = || cards.details(&now.card);
         let before = by_uid.get(now.uid.as_str());
         if before.is_some_and(|before| before.card == now.card) {
             continue;
         }
+        let mut details = cards.details(&now.card);
         // Written from here, and stopped before that was noted: the contact is there already.
         let written_here = || {
             let (id, record) = records.get_key_value(&cards.contact_id(&now.card)?)?;
             (!linked.contains(id.as_str())).then_some((id, record))
         };
+        let photo;
         let contact_id = if let Some(before) = before {
+            details.photo = cards.photo(&now.card, before.photo.as_deref());
+            photo = details.photo.clone();
             changes.push(ContactChange::Write {
                 id: before.contact_id.clone(),
-                was: cards.details(&before.card),
-                now: details(),
+                was: Details {
+                    photo: before.photo.clone(),
+                    ..cards.details(&before.card)
+                },
+                now: details,
             });
             before.contact_id.clone()
         } else if let Some((id, record)) = written_here() {
             linked.insert(id);
             // As it was written from here, so only what the phone's apps changed since then counts.
-            let written = cards.with_details(None, &record.details(), id);
+            let written = cards.with_details(None, &record.details(), id, true);
+            let was = Details {
+                photo: cards.photo(&written, None),
+                ..cards.details(&written)
+            };
+            details.photo = cards.photo(&now.card, was.photo.as_deref());
+            photo = details.photo.clone();
             changes.push(ContactChange::Write {
                 id: id.clone(),
-                was: cards.details(&written),
-                now: details(),
+                was,
+                now: details,
             });
             id.clone()
-        } else if let Some(id) = same_here.take(&details()) {
+        } else if let Some(id) = same_here.take(&details) {
             // Taken over before, or arrived from another machine: the same contact, not a second one.
             linked.insert(id);
+            photo = cards.photo(&now.card, None);
+            if records[id].details().photo.is_none() && photo.is_some() {
+                changes.push(ContactChange::Write {
+                    id: id.to_owned(),
+                    was: Details::default(),
+                    now: Details {
+                        photo: photo.clone(),
+                        ..Details::default()
+                    },
+                });
+            }
             id.to_owned()
         } else {
             let id = new_id();
+            details.photo = cards.photo(&now.card, None);
+            photo = details.photo.clone();
             changes.push(ContactChange::Create {
                 id: id.clone(),
-                details: details(),
+                details,
             });
             id
         };
@@ -125,14 +161,15 @@ pub(crate) fn changes_from_book(
             uid: now.uid.clone(),
             contact_id,
             card: now.card.clone(),
+            photo,
         }));
     }
     for card in gone {
         // Whoever deleted the card had not seen a change that was still to go there: the contact stays, and its
         // card is added again.
-        let had_seen_all = records.get(&card.contact_id).is_some_and(|record| {
-            on_a_card(&record.details()) == on_a_card(&cards.details(&card.card))
-        });
+        let had_seen_all = records
+            .get(&card.contact_id)
+            .is_some_and(|record| card_to_write(cards, record, card).is_none());
         if had_seen_all && when_gone != CardsGone::AddAgain {
             changes.push(ContactChange::Delete {
                 id: card.contact_id.clone(),
@@ -145,12 +182,25 @@ pub(crate) fn changes_from_book(
     Ok(changes)
 }
 
-/// One step in the address book, then what both agreed on after it.
+/// The card as it must read to say what the contact says; `None` when it says so already, however it says it.
+fn card_to_write(cards: &impl Cards, record: &ContactRecord, held: &BookCard) -> Option<String> {
+    let details = record.details();
+    let with_photo = details.photo != held.photo;
+    if !with_photo && on_a_card(&details) == on_a_card(&cards.details(&held.card)) {
+        return None;
+    }
+    let card = cards.with_details(Some(&held.card), &details, record.id(), with_photo);
+    // The same still when all that differs is a photo that cannot be written.
+    (card != held.card.trim_end()).then_some(card)
+}
+
+/// One step in the address book, then what both agreed on after it: the card and its photo.
 #[derive(PartialEq, Eq)]
 pub(crate) enum BookStep {
     Add {
         contact_id: String,
         card: String,
+        photo: Option<String>,
     },
     /// Only while the address book still holds `before`: a card the phone's apps changed meanwhile is read first.
     Change {
@@ -158,6 +208,7 @@ pub(crate) enum BookStep {
         contact_id: String,
         before: String,
         card: String,
+        photo: Option<String>,
     },
     Remove {
         uid: String,
@@ -186,20 +237,22 @@ pub(crate) fn changes_to_book(
                     uid: held.uid.clone(),
                     before: held.card.clone(),
                 }),
-                (None, false) => Some(BookStep::Add {
-                    contact_id: record.id().to_owned(),
-                    card: cards.with_details(None, &record.details(), record.id()),
-                }),
+                (None, false) => {
+                    let card = cards.with_details(None, &record.details(), record.id(), true);
+                    Some(BookStep::Add {
+                        contact_id: record.id().to_owned(),
+                        photo: cards.photo(&card, None),
+                        card,
+                    })
+                }
                 (Some(held), false) => {
-                    let details = record.details();
-                    // A card that says the same is left alone, however it says it.
-                    (on_a_card(&details) != on_a_card(&cards.details(&held.card))).then(|| {
-                        BookStep::Change {
-                            uid: held.uid.clone(),
-                            contact_id: record.id().to_owned(),
-                            before: held.card.clone(),
-                            card: cards.with_details(Some(&held.card), &details, record.id()),
-                        }
+                    let card = card_to_write(cards, record, held)?;
+                    Some(BookStep::Change {
+                        uid: held.uid.clone(),
+                        contact_id: record.id().to_owned(),
+                        before: held.card.clone(),
+                        photo: cards.photo(&card, held.photo.as_deref()),
+                        card,
                     })
                 }
             }

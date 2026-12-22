@@ -13,7 +13,7 @@ pub(crate) mod vcard;
 #[cfg(test)]
 mod vcard_tests;
 
-pub(crate) use book_cards::BookCards;
+pub(crate) use book_cards::{details_on_card, sha256_of, BookCards};
 pub(crate) use bridge::{
     changes_from_book, changes_to_book, BookStep, CardNow, Cards, CardsGone, ManyCardsGone,
 };
