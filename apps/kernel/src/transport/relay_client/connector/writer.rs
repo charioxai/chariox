@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use chariox_relay::protocol::RelayEnvelope;
@@ -6,6 +5,7 @@ use futures_util::{Sink, SinkExt};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::super::reply_notes::ReplyNotes;
+use super::super::RelayClosing;
 use crate::transport::relay_upload::{Lane as UploadLane, Uploads};
 
 const RELAY_LARGE_FRAME_LOG_BYTES: usize = 256 * 1024;
@@ -40,7 +40,7 @@ pub(super) async fn send_relay_envelope_frame<S>(
     lane: &'static str,
     binary_events: bool,
     binary_peer: bool,
-    closing: &AtomicBool,
+    closing: &RelayClosing,
     notes: &ReplyNotes,
     uploads: Option<(&mut Uploads, UploadLane)>,
 ) -> bool
@@ -49,7 +49,7 @@ where
 {
     // MP-08/MP-10/MP-11: skip coalesced and queued stale stream events while
     // preserving every bulk reply. Keep no sender inside its own writer task.
-    if !super::super::relay_envelope_should_write(&envelope, closing.load(Ordering::Acquire)) {
+    if !super::super::relay_envelope_should_write(&envelope, closing.closing()) {
         return true;
     }
     let kind = relay_envelope_kind(&envelope);
@@ -149,7 +149,8 @@ fn relay_envelope_kind(envelope: &RelayEnvelope) -> &'static str {
 // uploads (`upload_receipt_rx` is Some), a lane sends a large message one
 // chunk at a time while the window allows and takes no other message until
 // it is done, so each lane stays FIFO and the priority lane passes event bulk
-// between any two chunks.
+// between any two chunks. A stopping kernel's last Close ends the writer once
+// it is written, so it is the last frame the relay reads on the connection.
 #[allow(
     clippy::too_many_arguments,
     reason = "each lane, the closing flag and the reply notes are separate inputs of the one writer task"
@@ -164,7 +165,7 @@ pub(super) async fn run_relay_writer<S>(
     binary_events: bool,
     binary_requests: bool,
     binary_peer: bool,
-    closing: std::sync::Arc<AtomicBool>,
+    closing: std::sync::Arc<RelayClosing>,
     notes: std::sync::Arc<ReplyNotes>,
 ) where
     S: Sink<Message> + Unpin,
@@ -207,7 +208,10 @@ pub(super) async fn run_relay_writer<S>(
             }
             envelope = priority_outgoing_rx.recv(), if take_priority => {
                 match envelope {
-                    Some(envelope) => if !send_relay_envelope_frame(&mut writer, envelope, "priority", binary_events, binary_peer, &closing, &notes, chunked.then_some((&mut uploads, UploadLane::Priority))).await { break; },
+                    Some(envelope) => {
+                        let last = closing.ends_with(&envelope);
+                        if !send_relay_envelope_frame(&mut writer, envelope, "priority", binary_events, binary_peer, &closing, &notes, chunked.then_some((&mut uploads, UploadLane::Priority))).await || last { break; }
+                    }
                     None => priority_open = false,
                 }
             }
@@ -289,7 +293,7 @@ mod tests {
                 false,
                 false,
                 false,
-                Arc::new(AtomicBool::new(false)),
+                Arc::default(),
                 Arc::default(),
             );
             assert!(
@@ -349,7 +353,7 @@ mod tests {
             false,
             false,
             false,
-            Arc::new(AtomicBool::new(false)),
+            Arc::default(),
             Arc::default(),
         ));
         let mut relay = chariox_relay::frame_transport::FrameReceiver::default();
@@ -449,7 +453,7 @@ mod tests {
             false,
             false,
             false,
-            Arc::new(AtomicBool::new(false)),
+            Arc::default(),
             Arc::default(),
         ));
         let mut relay = chariox_relay::frame_transport::FrameReceiver::default();
@@ -504,7 +508,7 @@ mod tests {
             false,
             false,
             false,
-            Arc::new(AtomicBool::new(false)),
+            Arc::default(),
             Arc::default(),
         ));
         let Some(Message::Text(text)) = wire.recv().await else {
@@ -542,7 +546,7 @@ mod tests {
                 "event",
                 false,
                 false,
-                &AtomicBool::new(false),
+                &RelayClosing::default(),
                 &notes,
                 None
             )
