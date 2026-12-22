@@ -20,7 +20,8 @@ export function validateSandboxReport(text, browser, renderers) {
   requireCheck(typeof text === "string" && Buffer.byteLength(text) <= 65536, "invalid sandbox diagnostic text");
   requireCheck(/PID namespaces\s+Yes/.test(text) && /Network namespaces\s+Yes/.test(text), "Chromium namespace sandbox is unavailable");
   requireCheck(/Seccomp-BPF sandbox\s+Yes/.test(text), "Chromium Seccomp-BPF sandbox is unavailable");
-  const validUid = process => Number.isSafeInteger(process.uid) && process.uid > 0
+  const validUid = process => Boolean(process && typeof process === "object")
+    && Number.isSafeInteger(process.uid) && process.uid > 0
     && Array.isArray(process.uids) && process.uids.length === 4 && process.uids.every(uid => uid === process.uid);
   const validNamespaces = process => /^pid:\[\d+\]$/.test(process.pidNamespace)
     && /^net:\[\d+\]$/.test(process.netNamespace);
@@ -84,7 +85,7 @@ async function boundedText(path, limit = 65536) {
 export async function namespaceLink(path, inspect = readlink) {
   try { return { value: await inspect(path), restricted: false }; }
   catch (error) {
-    if (["EACCES", "EPERM"].includes(error.code)) return { value: null, restricted: true };
+    if (["EACCES", "EPERM"].includes(error?.code)) return { value: null, restricted: true };
     throw error;
   }
 }
@@ -108,7 +109,7 @@ async function processInfo(pid, includeCommand = false) {
 }
 
 export async function boundedResponseJson(response, limit = 16384) {
-  requireCheck(response.body && Number.isSafeInteger(limit) && limit > 0 && limit <= 65536,
+  requireCheck(response && typeof response === "object" && response.body && Number.isSafeInteger(limit) && limit > 0 && limit <= 65536,
     "invalid debugger response");
   const reader = response.body.getReader();
   const chunks = [];
@@ -117,11 +118,16 @@ export async function boundedResponseJson(response, limit = 16384) {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
+      requireCheck(value instanceof Uint8Array, "invalid debugger response");
       used += value.byteLength;
       requireCheck(used <= limit, "oversized debugger response");
       chunks.push(value);
     }
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, used)));
+    try {
+      return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, used)));
+    } catch {
+      throw new ProbeCheckError("invalid debugger response");
+    }
   } finally {
     await reader.cancel().catch(() => {});
     reader.releaseLock();
@@ -166,8 +172,11 @@ export async function withSandboxText(inspect) {
   const response = await fetch("http://127.0.0.1:9222/json/version", { signal: AbortSignal.timeout(3000) });
   requireCheck(response.ok, "Chromium debugger is unavailable");
   const version = await boundedResponseJson(response);
-  const endpoint = new URL(version.webSocketDebuggerUrl);
-  requireCheck(endpoint.protocol === "ws:" && endpoint.hostname === "127.0.0.1" && endpoint.port === "9222", "unexpected debugger endpoint");
+  requireCheck(version && typeof version === "object" && typeof version.webSocketDebuggerUrl === "string", "unexpected debugger endpoint");
+  let endpoint;
+  try { endpoint = new URL(version.webSocketDebuggerUrl); }
+  catch { throw new ProbeCheckError("unexpected debugger endpoint"); }
+  requireCheck(endpoint.protocol === "ws:" && endpoint.hostname === "127.0.0.1" && endpoint.port === "9222" && !endpoint.username && !endpoint.password, "unexpected debugger endpoint");
   const socket = new WebSocket(endpoint);
   let sequence = 0;
   let targetId;
@@ -179,6 +188,7 @@ export async function withSandboxText(inspect) {
     if (typeof event.data !== "string" || Buffer.byteLength(event.data) > 65536) { socket.close(); rejectAll(); return; }
     try {
       const message = JSON.parse(event.data);
+      if (!message || typeof message !== "object") { socket.close(); rejectAll(); return; }
       const call = pending.get(message.id);
       if (call) message.error ? call.reject(new ProbeCheckError("debugger request failed")) : call.resolve(message.result);
     } catch { socket.close(); rejectAll(); }
