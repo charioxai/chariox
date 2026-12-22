@@ -454,3 +454,67 @@ function entry(
     ...overrides,
   }
 }
+
+test("deferred bootstrap does not let a failed stale prompt-history or composer flight clear a newer flight", async () => {
+  let rejectFirstPrompt!: (error: Error) => void
+  let resolveSecondPrompt!: (value: { sessionId: string; entries: string[] }) => void
+  let promptCalls = 0
+  let rejectFirstComposer!: (error: Error) => void
+  let resolveSecondComposer!: (value: Awaited<ReturnType<NonNullable<BootstrapDeferredState["loadComposer"]>>>) => void
+  let composerCalls = 0
+  let scope = "scope-1"
+
+  const harness = bootstrapHarness({
+    attachmentSessionId: "session-1",
+    attachmentId: "att-1",
+    deferred: {
+      composerScopeKey: () => scope,
+      loadPromptInputHistory: () => {
+        promptCalls += 1
+        if (promptCalls === 1) {
+          return new Promise((_, reject) => { rejectFirstPrompt = reject })
+        }
+        return new Promise((resolve) => { resolveSecondPrompt = resolve })
+      },
+      loadComposer: () => {
+        composerCalls += 1
+        if (composerCalls === 1) {
+          return new Promise((_, reject) => { rejectFirstComposer = reject })
+        }
+        return new Promise((resolve) => { resolveSecondComposer = resolve })
+      },
+    },
+  })
+
+  const p1 = harness.controller.hydratePromptInputHistory()
+  harness.attachmentSessionId = "session-2"
+  const p2 = harness.controller.hydratePromptInputHistory()
+  rejectFirstPrompt(new Error("stale prompt fail"))
+  await p1
+  // Re-calling must reuse p2 instead of starting a 3rd call!
+  const p2Dup = harness.controller.hydratePromptInputHistory()
+  assert.equal(p2Dup, p2)
+  assert.equal(promptCalls, 2)
+  resolveSecondPrompt({ sessionId: "session-2", entries: ["fresh"] })
+  await p2
+  assert.deepEqual(harness.promptHistoryEntries, ["fresh"])
+
+  const c1 = harness.controller.hydrateComposer()
+  scope = "scope-2"
+  const c2 = harness.controller.hydrateComposer()
+  rejectFirstComposer(new Error("stale composer fail"))
+  await c1
+  const c2Dup = harness.controller.hydrateComposer()
+  assert.equal(c2Dup, c2)
+  assert.equal(composerCalls, 2)
+  const catalog = { all: [], connected: [], default: {} } as ProviderCatalog
+  resolveSecondComposer({
+    sessionId: "session-2",
+    providerCatalog: catalog,
+    providerCommandCatalogs: {} as ProviderCommandCatalogs,
+    terminalCommandCatalog: { revision: "r2", nodes: [] },
+    promptHistoryEntries: [],
+  })
+  await c2
+  assert.equal(harness.providerCatalog, catalog)
+})

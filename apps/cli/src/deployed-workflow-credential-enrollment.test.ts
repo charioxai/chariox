@@ -502,3 +502,49 @@ function jsonResponse(value: unknown, status = 200): Response {
     headers: { "content-type": "application/json" },
   })
 }
+
+test("armClaudeCredentialEnrollment rejects missing binding fields, NaN now, and normalizes NaN retry delay", async () => {
+  const incomplete = { ...binding() } as Record<string, unknown>
+  delete incomplete.accountId
+  await assert.rejects(
+    () => armClaudeCredentialEnrollment({
+      sendKernelRequest: async () => { throw new Error("should not call kernel") },
+      armCloudCallbackChannel: async () => { throw new Error("should not call cloud") },
+      now: () => Date.parse("2026-07-15T12:00:00.000Z"),
+    }, incomplete as unknown as ClaudeCredentialEnrollmentBinding),
+    /binding accountId is missing/,
+  )
+
+  const expired = binding({ enrollmentExpiresAt: "2020-01-01T00:00:00.000Z" })
+  await assert.rejects(
+    () => armClaudeCredentialEnrollment({
+      sendKernelRequest: async () => { throw new Error("should not call kernel") },
+      armCloudCallbackChannel: async () => { throw new Error("should not call cloud") },
+      now: () => Number.NaN,
+    }, expired),
+    /expiry is invalid/,
+  )
+
+  const valid = binding({ enrollmentExpiresAt: "2026-07-15T12:30:00.000Z" })
+  let cloudAttempts = 0
+  await armClaudeCredentialEnrollment({
+    sendKernelRequest: async () => ({
+      DeploymentCredentialEnrollmentArmed: {
+        enrollment_id: valid.enrollmentId,
+        profile_id: valid.profileId,
+        target_version: valid.targetVersion,
+        session_id: valid.sessionId,
+        agent_id: valid.agentId,
+        expires_at_ms: Date.parse("2026-07-15T12:30:00.000Z"),
+      },
+    }),
+    armCloudCallbackChannel: async () => {
+      cloudAttempts += 1
+      if (cloudAttempts === 1) throw new Error("transient")
+      return callbackArmResult(valid)
+    },
+    now: () => Date.parse("2026-07-15T12:02:00.000Z"),
+    cloudRetryDelayMs: Number.NaN,
+  }, valid)
+  assert.equal(cloudAttempts, 2)
+})

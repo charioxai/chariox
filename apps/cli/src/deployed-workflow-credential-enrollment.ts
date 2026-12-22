@@ -57,7 +57,8 @@ export async function armClaudeCredentialEnrollment(
   deps: ClaudeCredentialEnrollmentArmDeps,
   binding: ClaudeCredentialEnrollmentBinding,
 ): Promise<void> {
-  const now = deps.now?.() ?? Date.now()
+  const rawNow = deps.now?.() ?? Date.now()
+  const now = typeof rawNow === "number" && Number.isFinite(rawNow) ? rawNow : Date.now()
   validateBinding(binding, now)
   const kernelRequest = armDeploymentCredentialEnrollmentRequest(
     binding.sessionId,
@@ -101,7 +102,9 @@ async function armCloudWithRetry(
   } catch (error) {
     firstError = error
   }
-  const delayMs = Math.max(0, deps.cloudRetryDelayMs ?? 150)
+  const delayMs = typeof deps.cloudRetryDelayMs === "number" && Number.isFinite(deps.cloudRetryDelayMs)
+    ? Math.min(30_000, Math.max(0, deps.cloudRetryDelayMs))
+    : 150
   if (delayMs > 0) await delay(delayMs)
   try {
     return await deps.armCloudCallbackChannel(binding)
@@ -122,7 +125,7 @@ function requireExactKernelArm(
   binding: ClaudeCredentialEnrollmentBinding,
   now: number,
 ): void {
-  const armed = objectRecord(response.DeploymentCredentialEnrollmentArmed)
+  const armed = objectRecord(objectRecord(response)?.DeploymentCredentialEnrollmentArmed)
   if (!armed) {
     throw new Error(
       `kernel protocol ${CLAUDE_CREDENTIAL_ENROLLMENT_PROTOCOL_VERSION} did not return DeploymentCredentialEnrollmentArmed`,
@@ -138,7 +141,7 @@ function requireExactKernelArm(
   }
   for (const [field, value] of Object.entries(expected)) {
     if (field === "expires_at_ms") continue
-    if (armed[field] !== value) {
+    if (!Object.prototype.hasOwnProperty.call(armed, field) || armed[field] !== value) {
       throw new Error(`kernel returned a mismatched credential enrollment arm (${field})`)
     }
   }
@@ -152,7 +155,7 @@ function requireExactCloudArm(
   binding: ClaudeCredentialEnrollmentBinding,
   now: number,
 ): void {
-  const channel = objectRecord(response?.channel)
+  const channel = objectRecord(objectRecord(response)?.channel)
   if (!channel || channel.status !== "armed") {
     throw new Error("Cloud did not return an armed credential callback channel")
   }
@@ -167,12 +170,12 @@ function requireExactCloudArm(
     agentId: binding.agentId,
   }
   for (const [field, value] of Object.entries(expected)) {
-    if (channel[field] !== value) {
+    if (!Object.prototype.hasOwnProperty.call(channel, field) || channel[field] !== value) {
       throw new Error(`Cloud returned a mismatched credential callback channel (${field})`)
     }
   }
-  const armedAt = parseAbsoluteInstantMsOrNull(String(channel.armedAt ?? ""))
-  const expiresAt = parseAbsoluteInstantMsOrNull(String(channel.expiresAt ?? ""))
+  const armedAt = typeof channel.armedAt === "string" ? parseAbsoluteInstantMsOrNull(channel.armedAt) : null
+  const expiresAt = typeof channel.expiresAt === "string" ? parseAbsoluteInstantMsOrNull(channel.expiresAt) : null
   const enrollmentExpiresAt = parseAbsoluteInstantMsOrNull(binding.enrollmentExpiresAt)
   if (
     armedAt === null
@@ -186,9 +189,24 @@ function requireExactCloudArm(
   }
 }
 
+const REQUIRED_BINDING_STRING_FIELDS: ReadonlyArray<Exclude<keyof ClaudeCredentialEnrollmentBinding, "targetVersion">> = [
+  "accountId",
+  "enrollmentId",
+  "profileId",
+  "enrollmentExpiresAt",
+  "realmId",
+  "kernelTarget",
+  "sessionId",
+  "attachmentId",
+  "agentId",
+]
+
 function validateBinding(binding: ClaudeCredentialEnrollmentBinding, now: number): void {
-  for (const [field, value] of Object.entries(binding)) {
-    if (field === "targetVersion") continue
+  if (!objectRecord(binding)) {
+    throw new Error("credential enrollment binding is missing")
+  }
+  for (const field of REQUIRED_BINDING_STRING_FIELDS) {
+    const value = binding[field]
     if (typeof value !== "string" || !value.trim()) {
       throw new Error(`credential enrollment binding ${field} is missing`)
     }
@@ -196,9 +214,8 @@ function validateBinding(binding: ClaudeCredentialEnrollmentBinding, now: number
   if (!Number.isSafeInteger(binding.targetVersion) || binding.targetVersion < 1) {
     throw new Error("credential enrollment target version is invalid")
   }
-  if (
-    (parseAbsoluteInstantMsOrNull(binding.enrollmentExpiresAt) ?? 0) <= now
-  ) {
+  const expiresAt = parseAbsoluteInstantMsOrNull(binding.enrollmentExpiresAt)
+  if (expiresAt === null || expiresAt <= now) {
     throw new Error("credential enrollment expiry is invalid")
   }
 }
