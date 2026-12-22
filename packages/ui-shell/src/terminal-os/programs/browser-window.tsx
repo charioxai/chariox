@@ -14,13 +14,13 @@ import type { ShowRequest } from "./open-program.js"
 
 type RoomBrowserProps = ComponentProps<typeof import("../room-browser.js")["default"]>
 
-function RoomBrowserSlot(props: RoomBrowserProps) {
+const RoomBrowserSlot = memo(function RoomBrowserSlot(props: RoomBrowserProps) {
   const state = useDeferredChunk(roomBrowserChunk)
   if (state === "loading") return <LoadingMark />
   if (state === "failed") return <div className="workflow-settings"><ChunkLoadFailed message="This view did not load." /></div>
   const RoomBrowser = state.default
   return <RoomBrowser {...props} />
-}
+})
 
 type BrowserWindowProps = { readonly navigator: Navigator; readonly host: RoomBrowserHost | undefined; readonly shell: ShellState; readonly title: string; readonly focused: boolean; readonly visible?: boolean; readonly compact?: boolean; readonly show: ShowRequest | null; readonly shown: (nonce: number) => void; readonly onNewRoom: () => void }
 
@@ -30,7 +30,7 @@ export const BrowserWindow = memo(function BrowserWindow({ kernelId, ...props }:
   return <MachineBrowser key={kernelId} kernelId={kernelId} {...props} />
 })
 
-function MachineBrowser({ navigator, host, kernelId, title, focused, visible = true, compact, show, shown }: BrowserWindowProps & { readonly kernelId: KernelId }) {
+const MachineBrowser = memo(function MachineBrowser({ navigator, host, kernelId, title, focused, visible = true, compact, show, shown }: BrowserWindowProps & { readonly kernelId: KernelId }) {
   // The request sits in the shell state, which is copied at every edit: the Browser sees one request, not one per copy.
   const request = useMemo(
     () => show,
@@ -40,4 +40,4 @@ function MachineBrowser({ navigator, host, kernelId, title, focused, visible = t
   return <section className="workspace-surface workspace-browser" data-browser-window data-browser-kernel={kernelId} data-browser-owner="person">
     <RoomBrowserSlot host={host} navigator={navigator} kernelId={kernelId} roomId={null} ownerScope="person" name={title} agents={[]} focused={focused} visible={visible} suspendWhenHidden={compact} showTab={request} onShown={shown} />
   </section>
-}
+})

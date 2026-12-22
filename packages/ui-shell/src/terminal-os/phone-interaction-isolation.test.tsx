@@ -15675,3 +15675,27 @@ test("1394 Wave 199: TerminalTabs/TerminalScreen, PhoneModelSheet WorkspaceSubVi
     assert.match(src, pattern, `${rel} Wave 199 memoization must be present`)
   }
 })
+
+test("1394 Wave 200: Settings Apps, Browser, Files viewer, Messages, and Skills list subcomponents memoize", async () => {
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
+  const checks: readonly [string, RegExp][] = [
+    ["settings-apps.tsx", /const InstalledAppRow = memo\(function InstalledAppRow/],
+    ["settings-apps.tsx", /const KernelInstalledApps = memo\(function KernelInstalledApps/],
+    ["programs/browser-window.tsx", /const RoomBrowserSlot = memo\(function RoomBrowserSlot/],
+    ["programs/browser-window.tsx", /const MachineBrowser = memo\(function MachineBrowser/],
+    ["programs/files/file-viewer.tsx", /const FileCard = memo\(function FileCard/],
+    ["programs/files/file-viewer.tsx", /const Content = memo\(function Content/],
+    ["programs/files/file-viewer.tsx", /const OpenedFileView = memo\(function OpenedFileView/],
+    ["programs/messages/messages-window.tsx", /const KernelMessagesWindow = memo\(function KernelMessagesWindow/],
+    ["programs/skills-list.tsx", /const StateSelect = memo\(function StateSelect/],
+    ["programs/skills-list.tsx", /const SkillRow = memo\(function SkillRow/],
+    ["programs/skills-list.tsx", /const GroupHead = memo\(function GroupHead/],
+    ["programs/skills-list.tsx", /const NativeRow = memo\(function NativeRow/],
+  ]
+  for (const [rel, pattern] of checks) {
+    const src = fs.readFileSync(path.join(root, rel), "utf8")
+    assert.match(src, pattern, `${rel} Wave 200 memoization must be present`)
+  }
+})

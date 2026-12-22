@@ -49,15 +49,15 @@ type Presented = OpenedFile & { readonly shownPath: string; readonly firstPage?:
 type Failure = { readonly path: string; readonly reason: "missing" | "kind" | "read"; readonly words: string; readonly bodyFormat?: FileFormat["kind"] | undefined }
 type Presentation = { readonly file: Presented; readonly failure?: never } | { readonly failure: Failure; readonly file?: never }
 
-function FileCard({ info, name, type, download, onState }: { readonly info: FileInfo; readonly name: string; readonly type: string; readonly download: FileViewerProps["download"] | null; readonly onState: (state: ViewState) => void }) {
+const FileCard = memo(function FileCard({ info, name, type, download, onState }: { readonly info: FileInfo; readonly name: string; readonly type: string; readonly download: FileViewerProps["download"] | null; readonly onState: (state: ViewState) => void }) {
   useReportState(onState, "ready")
   return <PlaceholderView className="files-viewer-card" icon="paperclip" title={name} line="">
     <dl><div><dt>Size</dt><dd>{byteLabel(info.size)}</dd></div><div><dt>Type</dt><dd>{type}</dd></div><div><dt>Modified</dt><dd>{dateLabel(info.modifiedMs)}</dd></div></dl>
     <button type="button" className="button-inverted" data-files-viewer-download disabled={!download} onClick={() => download?.({ path: info.path, name, size: info.size })}>Download</button>
   </PlaceholderView>
-}
+})
 
-function Content({ files, path, opened, line, download, onState, hidden }: { readonly hidden: boolean; readonly files: KernelFiles; readonly path: string; readonly opened: Presented; readonly line: ShownLine | null; readonly download: FileViewerProps["download"] | null; readonly onState: (state: ViewState) => void }) {
+const Content = memo(function Content({ files, path, opened, line, download, onState, hidden }: { readonly hidden: boolean; readonly files: KernelFiles; readonly path: string; readonly opened: Presented; readonly line: ShownLine | null; readonly download: FileViewerProps["download"] | null; readonly onState: (state: ViewState) => void }) {
   const format = previewFormat(opened), name = nameOf(path), { info } = opened
   if (opened.media) {
     const { format, refreshing, ready, failed } = opened.media
@@ -71,12 +71,12 @@ function Content({ files, path, opened, line, download, onState, hidden }: { rea
     case "markdown": return <MarkdownView files={files} path={path} info={info} firstPage={opened.firstPage} name={name} line={line} onState={onState} />
     case "binary": return <FileCard info={info} name={name} type={format.type} download={download} onState={onState} />
   }
-}
+})
 
 /** The words for a file that cannot be opened, as the person reads them: the kernel's reason without its internal codes. */
 const reasonOf = (error: unknown): string => messageOf(error).replace(/\s*\((?:code|retryable)=[^)]*\)/g, "").trim()
 
-function OpenedFileView({ files, path, detect, line, download, request, onTarget, confirmRow }: Required<FileViewerProps>) {
+const OpenedFileView = memo(function OpenedFileView({ files, path, detect, line, download, request, onTarget, confirmRow }: Required<FileViewerProps>) {
   // The data layer remembers what a file is, so a file seen before draws at once; a file never seen is read, and until it is ready
   // the last one that opened stays, so a quick open never blinks.
   const remembered = useResource(filesFileResource, files.kernelId, { path })
@@ -240,7 +240,7 @@ function OpenedFileView({ files, path, detect, line, download, request, onTarget
     {showing && content(showing, false)}
     {candidate && content(candidate, !!showing || !!failed)}
   </div>
-}
+})
 
 export const FileViewer = memo(function FileViewer({ files, path, detect = detectFormat, line = null, download, request = 0, onTarget = null, confirmRow = false }: FileViewerProps) {
   // The same path on another machine starts over; another path on this machine keeps the file shown until the new one is ready.

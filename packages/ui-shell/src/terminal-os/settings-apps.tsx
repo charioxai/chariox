@@ -29,7 +29,7 @@ function browserStateLabel(state: "restarting" | "restarted" | undefined): strin
   return "Running"
 }
 
-function InstalledAppRow({ kernel, app, openApp, onUninstallApp }: {
+const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, openApp, onUninstallApp }: {
   readonly kernel: OutlineKernel
   readonly app: AppInstallationRecord
   readonly openApp?: (kernelId: KernelId, app: RoomApp) => void
@@ -80,9 +80,9 @@ function InstalledAppRow({ kernel, app, openApp, onUninstallApp }: {
       ) : null}
     </div>
   )
-}
+})
 
-function KernelInstalledApps({ kernel, navigator, openApp, onUninstallApp }: {
+const KernelInstalledApps = memo(function KernelInstalledApps({ kernel, navigator, openApp, onUninstallApp }: {
   readonly kernel: OutlineKernel
   readonly navigator?: Navigator
   readonly openApp?: (kernelId: KernelId, app: RoomApp) => void
@@ -105,7 +105,7 @@ function KernelInstalledApps({ kernel, navigator, openApp, onUninstallApp }: {
       ))}
     </>
   )
-}
+})
 
 export const AppsSettings = memo(function AppsSettings({ kernels, host, navigator, openApp, onUninstallApp }: {
   readonly kernels: readonly OutlineKernel[]
