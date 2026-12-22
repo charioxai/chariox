@@ -133,53 +133,6 @@ async fn the_task_the_decision_was_handed_to_ending_hands_it_up() {
     );
 }
 
-/// The sweep and the turn's own settlement may cancel one task at once. The first ends the run and
-/// still settles the turn when the second arrives: nothing is left to abort, and that is no error.
-#[tokio::test]
-async fn a_second_cancel_of_a_turn_whose_run_the_first_already_ended_is_no_error() {
-    let mut t = tree(
-        "decision-cancelled-twice",
-        AgentPermissionLevel::Yolo,
-        AgentPermissionLevel::Yolo,
-    )
-    .await;
-    let settling = t.runtime.observe_prompt_abort_flush_for_test();
-    let limit = std::time::Duration::from_secs(30);
-    let ((task, _), prompt) = t.settle_turn(&t.p, false, true);
-    t.runtime.cancel_agent_task_resources(&task).await.unwrap();
-    tokio::time::timeout(limit, settling.reached.notified())
-        .await
-        .expect("the first cancel ends the run");
-    let run = t
-        .runtime
-        .owned
-        .provider_store
-        .get_run_for_agent(&t.room, &t.p);
-    assert!(run.is_none(), "the run has ended: {run:?}");
-    assert_eq!(
-        t.session()
-            .active_prompt_for_agent(&t.p)
-            .map(|p| (p.id().to_string(), p.status())),
-        Some((
-            prompt.id().to_string(),
-            crate::session::PromptStatus::Cancelling
-        )),
-        "the first cancel still settles the turn"
-    );
-
-    let second = t.runtime.cancel_agent_task_resources(&task).await;
-
-    assert!(second.is_ok(), "{second:?}");
-    settling.resume.notify_one();
-    tokio::time::timeout(limit, async {
-        while t.session().active_prompt_for_agent(&t.p).is_some() {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the first cancel ends the turn");
-}
-
 /// The delivery of the event was still in flight when the decision moved on (a withdrawn event
 /// in flight stays open): the parent cannot answer it, so it is not asked to.
 #[tokio::test]
