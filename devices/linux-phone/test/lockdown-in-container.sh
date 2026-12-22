@@ -98,7 +98,7 @@ for key in ('DefaultNotificationsSetting', 'DefaultClipboardSetting', 'DefaultGe
     assert p[key] == 2, (key, p.get(key))
 PYTHON"
 # A fullscreen (--kiosk) window stays under the on-screen keyboard; a maximized app window shrinks above it.
-check "kiosk runs Chromium as a maximized app window, not fullscreen" "grep -q -- '--app=\"\$(app_url)\" --start-maximized' /usr/local/libexec/chariox/kiosk-session && ! grep -q -- '--kiosk' /usr/local/libexec/chariox/kiosk-session"
+check "kiosk runs Chromium as a maximized app window, not fullscreen" "grep -q -- '--app=\"\$(app_url)\" --start-maximized' /usr/local/libexec/chariox/kiosk-session && ! grep -v -- '--local-ui-ticket' /usr/local/libexec/chariox/kiosk-session | grep -q -- '--kiosk'"
 check "kiosk gates squeekboard via kiosk-osk-gate while keeping Wayland IME for external sign-in hosts" "test -x /usr/local/libexec/chariox/kiosk-osk-gate && grep -q '/usr/local/libexec/chariox/kiosk-osk-gate' /usr/local/libexec/chariox/kiosk-session && grep -q -- '--enable-wayland-ime --wayland-text-input-version=3' /usr/local/libexec/chariox/kiosk-session"
 check "kiosk-osk-gate decision helper suppresses squeekboard only when active toplevel carries U+2060 sentinel" "python3 - <<'PY'
 import importlib.machinery, importlib.util

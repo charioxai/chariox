@@ -25,6 +25,7 @@ export const carryStyles = `
   transform: translateZ(0);
   transition: left calc(var(--desk-slide-duration) / 6) linear, top calc(var(--desk-slide-duration) / 6) linear, box-shadow calc(var(--desk-slide-duration) / 2) ease;
   pointer-events: auto;
+  cursor: var(--cursor-pointer);
 }
 
 .terminal-os .carry-token::before {
@@ -79,6 +80,7 @@ export const carryStyles = `
   color: var(--muted);
   opacity: 0;
   transition: opacity calc(var(--desk-slide-duration) / 2) ease;
+  cursor: var(--cursor-pointer);
 }
 .terminal-os .carry-token-close .icon { width: var(--density-gap); height: var(--density-gap); }
 .terminal-os .carry-token:hover .carry-token-close, .terminal-os .carry-token:focus-within .carry-token-close { opacity: 1; }

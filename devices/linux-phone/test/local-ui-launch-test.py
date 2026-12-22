@@ -7,9 +7,9 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
-REPO = Path(__file__).resolve().parents[3]
-KIOSK_SESSION = REPO / "devices/oneplus6/bundle/lockdown/kiosk-session"
-KIOSK_START = REPO / "devices/oneplus6/bundle/lockdown/kiosk-start"
+PHONE = Path(__file__).resolve().parents[1]
+KIOSK_SESSION = PHONE / "bundle/lockdown/kiosk-session"
+KIOSK_START = PHONE / "bundle/lockdown/kiosk-start"
 
 
 def extract_app_url(env: dict[str, str]) -> str:
@@ -196,7 +196,7 @@ def test_kiosk_start_follows_restarted_kernel():
 
 
 def test_lockdown_url_allowlist_has_no_invalid_port_wildcard():
-    lockdown = (REPO / "devices/oneplus6/lockdown.sh").read_text()
+    lockdown = (PHONE / "lockdown.sh").read_text()
     assert 'policy["URLAllowlist"] = [site, "http://127.0.0.1", "ws://127.0.0.1", *sign_in, *extra]' in lockdown
     assert 'policy["URLAllowlist"] = [site, "http://127.0.0.1:*"' not in lockdown
     assert 'app_origin = [f"{app.scheme}://{app.netloc}", "http://127.0.0.1:*"]' in lockdown
