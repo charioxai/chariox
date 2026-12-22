@@ -100,7 +100,8 @@ export function createProcessLogger(processKind: string, component = "logging"):
   cleanupLogDir(logDir)
 
   const level = configuredLogLevel()
-  const logPath = path.join(logDir, `${Date.now()}-${processKind}-${process.pid}.ndjson`)
+  const safeKind = sanitizeProcessKind(processKind)
+  const logPath = path.join(logDir, `${Date.now()}-${safeKind}-${process.pid}.ndjson`)
   const sink: LogSink = {
     processKind,
     pid: process.pid,
@@ -149,14 +150,17 @@ export function readAllLogRecords(logDir = defaultLogDir()): LogRecord[] {
         continue
       }
       try {
-        records.push(JSON.parse(line) as LogRecord)
+        const parsed = JSON.parse(line) as unknown
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          records.push(parsed as LogRecord)
+        }
       } catch {
         // Skip partial or malformed NDJSON lines written concurrently.
         continue
       }
     }
   }
-  return records.sort((left, right) => left.timestamp_ms - right.timestamp_ms)
+  return records.sort(compareLogRecords)
 }
 
 export function listLogFiles(logDir = defaultLogDir()) {
@@ -171,7 +175,7 @@ export function listLogFiles(logDir = defaultLogDir()) {
 }
 
 export function formatLogRecord(record: LogRecord) {
-  const timestamp = new Date(record.timestamp_ms).toISOString()
+  const timestamp = formatLogTimestamp(record.timestamp_ms)
   const scope = [
     record.process_kind,
     record.component,
@@ -182,7 +186,8 @@ export function formatLogRecord(record: LogRecord) {
     .filter(Boolean)
     .join(" ")
 
-  return `[${timestamp}] ${record.level.toUpperCase()} ${scope} ${record.message}`
+  const level = typeof record.level === "string" ? record.level.toUpperCase() : "INFO"
+  return `[${timestamp}] ${level} ${scope} ${record.message}`
 }
 
 export function readLogTail(logDir: string, offsets: Map<string, number>) {
@@ -195,7 +200,9 @@ export function readLogTail(logDir: string, offsets: Map<string, number>) {
       continue
     }
     const currentSize = contents.length
-    const nextOffset = previousOffset > currentSize ? 0 : previousOffset
+    const nextOffset = !Number.isFinite(previousOffset) || previousOffset < 0 || previousOffset > currentSize
+      ? 0
+      : Math.floor(previousOffset)
     const nextContents = contents.subarray(nextOffset).toString("utf8")
     offsets.set(filePath, currentSize)
 
@@ -204,7 +211,10 @@ export function readLogTail(logDir: string, offsets: Map<string, number>) {
         continue
       }
       try {
-        records.push(JSON.parse(line) as LogRecord)
+        const parsed = JSON.parse(line) as unknown
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          records.push(parsed as LogRecord)
+        }
       } catch {
         // Skip partial or malformed NDJSON lines written concurrently.
         continue
@@ -212,7 +222,7 @@ export function readLogTail(logDir: string, offsets: Map<string, number>) {
     }
   }
 
-  return records.sort((left, right) => left.timestamp_ms - right.timestamp_ms)
+  return records.sort(compareLogRecords)
 }
 
 export function seedLogOffsets(logDir = defaultLogDir()) {
@@ -297,4 +307,30 @@ function safeReadBytes(filePath: string) {
   } catch {
     return null
   }
+}
+
+function sanitizeProcessKind(processKind: string): string {
+  const cleaned = String(processKind ?? "")
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/^\.+|\.+$/g, "")
+    .replace(/^-+|-+$/g, "")
+  return cleaned || "process"
+}
+
+function formatLogTimestamp(timestampMs: number): string {
+  if (typeof timestampMs !== "number" || !Number.isFinite(timestampMs)) {
+    return "invalid-time"
+  }
+  const date = new Date(timestampMs)
+  return Number.isNaN(date.getTime()) ? "invalid-time" : date.toISOString()
+}
+
+function compareLogRecords(left: LogRecord, right: LogRecord): number {
+  const leftTs = typeof left.timestamp_ms === "number" && Number.isFinite(left.timestamp_ms)
+    ? left.timestamp_ms
+    : Number.MAX_SAFE_INTEGER
+  const rightTs = typeof right.timestamp_ms === "number" && Number.isFinite(right.timestamp_ms)
+    ? right.timestamp_ms
+    : Number.MAX_SAFE_INTEGER
+  return leftTs - rightTs
 }
