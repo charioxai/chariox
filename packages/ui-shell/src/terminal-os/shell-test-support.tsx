@@ -133,6 +133,7 @@ export class FakeKernel implements KernelLink {
   assistantToolLoading: "upfront" | "on_demand" | null = null
   roomAgentToolLoading: "upfront" | "on_demand" | null = null
   supportsToolLoading = true
+  browserH264 = true
   userConfigRefusal: string | null = null
   /** The usage-limit stop the kernel keeps on the first agent, as its record carries it. */
   usageLimitStop: Record<string, unknown> | null = null
@@ -429,6 +430,7 @@ export class FakeKernel implements KernelLink {
       const { path, value } = request.SetUserConfigValue as { path: string; value: string }
       if (this.userConfigRefusal) throw new Error(this.userConfigRefusal)
       if (path === "agents.usage_limit_resume") this.usageLimitResume = value as "ask" | "automatic"
+      if (path === "browser.h264") this.browserH264 = value === "true"
       if (path === "agents.assistant_tool_loading") this.assistantToolLoading = value as "upfront" | "on_demand"
       if (path === "agents.room_agent_tool_loading") this.roomAgentToolLoading = value as "upfront" | "on_demand"
       return { UserConfigUpdated: { path } } as T
@@ -445,7 +447,7 @@ export class FakeKernel implements KernelLink {
         },
       } as T
     }
-    if ("GetUserConfig" in request) { await this.configGate; return { UserConfig: { config: { agents: { ...(this.usageLimitResume ? { usage_limit_resume: this.usageLimitResume } : {}), ...(this.assistantToolLoading ? { assistant_tool_loading: this.assistantToolLoading } : {}), ...(this.roomAgentToolLoading ? { room_agent_tool_loading: this.roomAgentToolLoading } : {}) }, providers: this.userConfig ? { default: this.userConfig.provider, model: this.userConfig.model, effort: this.userConfig.effort } : {} } } } as T }
+    if ("GetUserConfig" in request) { await this.configGate; return { UserConfig: { config: { browser: { h264: this.browserH264 }, agents: { ...(this.usageLimitResume ? { usage_limit_resume: this.usageLimitResume } : {}), ...(this.assistantToolLoading ? { assistant_tool_loading: this.assistantToolLoading } : {}), ...(this.roomAgentToolLoading ? { room_agent_tool_loading: this.roomAgentToolLoading } : {}) }, providers: this.userConfig ? { default: this.userConfig.provider, model: this.userConfig.model, effort: this.userConfig.effort } : {} } } } as T }
     // Only the usage-limit decision is answered; other settings changes keep the refusal the tests of the Prompt bar rely on.
     if ("UpdateAgentConfig" in request && (request.UpdateAgentConfig as { usage_limit?: unknown }).usage_limit) {
       const value = request.UpdateAgentConfig as { session_id: string; agent_id: string; usage_limit: { action: string } }

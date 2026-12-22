@@ -647,6 +647,8 @@ pub struct CharioxUserConfig {
     #[serde(default)]
     pub web_bot_auth: UserWebBotAuthConfig,
     #[serde(default)]
+    pub browser: UserBrowserConfig,
+    #[serde(default)]
     pub agents: UserAgentsConfig,
     #[serde(default)]
     pub store: UserStoreConfig,
@@ -670,6 +672,7 @@ impl Default for CharioxUserConfig {
             workflow: UserWorkflowConfig::default(),
             credential_vault: UserCredentialVaultConfig::default(),
             web_bot_auth: UserWebBotAuthConfig::default(),
+            browser: UserBrowserConfig::default(),
             agents: UserAgentsConfig::default(),
             store: UserStoreConfig::default(),
         }
@@ -702,6 +705,25 @@ impl UserWebBotAuthConfig {
             crate::web_bot_auth::validate_origin(origin)?;
         }
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserBrowserConfig {
+    /// Off: Browser and screen video use VP8, and this kernel neither downloads nor uses Cisco's OpenH264.
+    #[serde(default = "h264_by_default")]
+    pub h264: bool,
+}
+
+fn h264_by_default() -> bool {
+    true
+}
+
+impl Default for UserBrowserConfig {
+    fn default() -> Self {
+        Self {
+            h264: h264_by_default(),
+        }
     }
 }
 

@@ -2109,7 +2109,7 @@ export class Mirror2 {
     // Row 448: the refresh is done even when its leases carry the pixels. Left due, it ended every long poll at once:
     // a static full-page canvas answered each credit with an empty packet (~1300 a second) and its leases churned.
     // Only regions with a positive own box can open a region video lease; a 0x0 closed_shadow host paints via its ink still alone.
-    if (this.host.chromium?.display && regionOverBudget(boxes.filter(b => b.box[2] > 0 && b.box[3] > 0), viewport)) {
+    if (this.host.h264 !== false && this.host.chromium?.display && regionOverBudget(boxes.filter(b => b.box[2] > 0 && b.box[3] > 0), viewport)) {
       boxes = boxes.filter(b => !(b.box[2] > 0 && b.box[3] > 0));
       if (!boxes.length) return [];
     }
@@ -2146,7 +2146,7 @@ export class Mirror2 {
     if (!shots.length) return out;
     // Do not block initial reset DOM delivery on a slow CDP viewport screenshot crop when a live display is present;
     // capture the crop on the immediately following credit once the page copy is already painted.
-    if (reset && this.host.chromium?.display) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
+    if (reset && this.host.h264 !== false && this.host.chromium?.display) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
     if (budget <= 0) return out;
     boxes = shots;
     // A closed root's still covers what its content paints (ink), placed relative to its host's box.

@@ -5,6 +5,8 @@ import {UserDomainRefusal} from './kernel-browser-refusal.mjs';
 // (32 local browser sessions, 32 WebRTC peers). A lower bound refuses every viewer past it, and the refusal reads as a
 // retired document, so those viewers resubscribe for ever without video (TR-19).
 export const maxDisplays=32;
+// Page region video: H.264 first, the hardware can encode it. VP8 serves a viewer or a machine without H.264.
+export const regionCodecs=['avc1.420033','vp8'];
 const pending=new WeakMap();
 export async function reserveDisplay(host,start){
  if(!host||typeof host.displays?.size!=='number'||typeof start!=='function')throw new TypeError('invalid display reservation');

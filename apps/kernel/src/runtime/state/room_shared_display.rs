@@ -39,6 +39,15 @@ struct WorkerLease {
     viewport: crate::session::CanonicalViewport,
     used: Instant,
 }
+impl RoomDisplayLeases {
+    /// Every viewer opens a new display; its worker retires the old one when no frame is asked for.
+    pub(super) fn end_home(&self) {
+        self.home
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+    }
+}
 fn error() -> DaemonError {
     DaemonError::LocalTransport {
         operation: "Room shared display",
@@ -100,7 +109,7 @@ impl KernelRuntimeState {
         let session = request.session_id.as_deref().ok_or_else(error)?;
         let attachment = request.attachment_id.as_deref().ok_or_else(error)?;
         let viewer = request.viewer_public_key.as_deref().ok_or_else(error)?;
-        let offer = request.shared_display.ok_or_else(error)?;
+        let mut offer = request.shared_display.ok_or_else(error)?;
         if offer.codecs.is_empty()
             || offer.codecs.len() > 8
             || offer.codecs.iter().any(|codec| codec.len() > 64)
@@ -113,6 +122,7 @@ impl KernelRuntimeState {
         {
             return Err(error());
         }
+        self.admit_room_display_codecs(&mut offer.codecs)?;
 
         if let Some(hint) = &offer.resume_hint {
             let lease = self.home_display_lease(hint)?;
@@ -263,6 +273,7 @@ impl KernelRuntimeState {
             used: Instant::now(),
         };
         let endpoint = self.room_display_endpoint(&slice, &lease)?;
+        let lease_codec = lease.binding.codec.clone();
         let mut leases = self
             .owned
             .room_display_leases
@@ -274,7 +285,7 @@ impl KernelRuntimeState {
                 .try_lock()
                 .map_or(true, |lease| lease.used.elapsed() < Duration::from_secs(60))
         });
-        if leases.len() >= 32 {
+        if leases.len() >= 32 || !self.admits_codec(&lease_codec) {
             return Err(error());
         }
         leases.insert(id, Arc::new(Mutex::new(lease)));

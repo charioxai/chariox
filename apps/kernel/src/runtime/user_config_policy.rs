@@ -95,6 +95,17 @@ pub(crate) async fn user_config_mutation_effects(
         }]);
     }
 
+    if path == "browser.h264" {
+        runtime_state.apply_browser_h264().await?;
+        return Ok(vec![UserConfigMutationEffect {
+            kind: "runtime_config".to_string(),
+            path: path.to_string(),
+            message: "video codec updated for this running kernel and its open browsers"
+                .to_string(),
+            provider_reload: None,
+        }]);
+    }
+
     if path == "agents.usage_limit_resume" {
         return Ok(vec![UserConfigMutationEffect {
             kind: "runtime_config".to_string(),

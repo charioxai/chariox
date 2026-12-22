@@ -7,6 +7,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { NativePipe, NativeRaster } from './kernel-browser-native-pipe.mjs';
+import { prepareNativeCodecEnvironment } from './kernel-browser-native-codec.mjs';
 import { NativeWorkerControl, nativeWorkerResource } from './kernel-browser-native-worker.mjs';
 import { SharedRasterPool } from './kernel-browser-shared-raster.mjs';
 import { safeChildPid } from './kernel-browser-display.mjs';
@@ -54,8 +55,8 @@ class OwnerFeed {
   close() { this.latest?.raw.release?.();this.latest=null;this.listeners.clear(); }
 }
 export class DesktopSource {
-  constructor(binding, policy, { native = nativeDesktopWorker(), timing = () => {} } = {}) {
-    this.binding=binding;this.policy=policy;this.native=native;this.timing=timing;this.listeners=new Set();this.closed=false;this.closing=null;this.latest=null;this.pending=[];this.stepStarted=null;this.verifiedStep=null;this.owner=new OwnerFeed(this);
+  constructor(binding, policy, { native = nativeDesktopWorker(), h264 = true, timing = () => {} } = {}) {
+    this.binding=binding;this.policy=policy;this.native=native;this.h264=h264;this.timing=timing;this.listeners=new Set();this.closed=false;this.closing=null;this.latest=null;this.pending=[];this.stepStarted=null;this.verifiedStep=null;this.owner=new OwnerFeed(this);
     // MP-08/MP-11: kernel-browser windows are revealed only under a stable,
     // presented CDP measurement that is re-verified after each frame's capture.
     this.gate=new ProtectionGate(async()=>{
@@ -117,10 +118,12 @@ export class DesktopSource {
   // between two equal protection snapshots taken before and after it.
   async startNative() {
     const {width,height}=this.binding;
+    const environment=this.h264?await prepareNativeCodecEnvironment({worker:this.native.executable,
+      environment:{...this.binding.environment,CHARIOX_BROWSER_DISPLAY_CODEC_ROOT:process.env.CHARIOX_BROWSER_DISPLAY_CODEC_ROOT}}):this.binding.environment;
     this.current=await this.scope();
     this.poolRoot=await mkdtemp(path.join(this.native.root,'raster-'));
     this.spawnOracle();
-    const child=spawn(this.native.executable,['--display-native-worker'],{env:this.binding.environment,stdio:['pipe','pipe','ignore']});this.child=child;
+    const child=spawn(this.native.executable,['--display-native-worker'],{env:environment,stdio:['pipe','pipe','ignore']});this.child=child;
     const fail=()=>{void this.close().catch(()=>{});};
     child.on('error',fail);child.on('exit',fail);child.stdin.on('error',fail);safeChildPid(child);
     this.worker=new NativeWorkerControl(child);
@@ -140,7 +143,7 @@ export class DesktopSource {
       this.ownerFrame(raw);this.next?.release();this.next=raw;void this.protect();
     });
     child.stdout.on('data',bytes=>{try{pipe.push(bytes);}catch{fail();}});
-    child.stdin.write(JSON.stringify({pid:process.pid,width,height,pool:this.poolRoot,desktop:true})+'\n');
+    child.stdin.write(JSON.stringify({pid:process.pid,width,height,pool:this.poolRoot,desktop:true,h264:this.h264})+'\n');
   }
   spawnOracle() {
     const oracle=spawn(python(),['-u',helper('./kernel-desktop-protection.py')],{env:this.binding.environment,stdio:['pipe','pipe','ignore']});this.oracle=oracle;

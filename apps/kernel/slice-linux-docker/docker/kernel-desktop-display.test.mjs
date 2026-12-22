@@ -219,7 +219,7 @@ test('MP-08/MP-10 an unwatched desktop display pauses the shared source and a ca
   const display=new DesktopDisplay(host,{createSource:async()=>{sources++;const source={closed:false,sample:()=>null,valid:()=>!source.closed,close:async()=>{closed++;source.closed=true}};return source},
    createProducer:()=>({waitReady:async()=>{},take:()=>null,feedback(){},invalidate(){},close:async()=>{producersClosed++}})});
   const real=Object.create(KernelBrowserHost.prototype);
-  Object.assign(real,{generation:1,protection:host.protection,streams:new Map(),displays:host.displays,armDisplayExpiry(){},start:async()=>{},desktopDisplay:display});
+  Object.assign(real,{generation:1,protection:host.protection,streams:new Map(),tabs:new Map(),displays:host.displays,armDisplayExpiry(){},start:async()=>{},desktopDisplay:display});
   real.displaySessions=new DisplaySessions(real);
   const first=await display.subscribe(command,'a'),second=await display.subscribe(command,'b');
   const capture=(subscription,scope)=>display.request({op:'screenshot',display_subscription_id:subscription.subscription_id,generation:1,after_sequence:0,push:{reset:true,congested:false}},scope);

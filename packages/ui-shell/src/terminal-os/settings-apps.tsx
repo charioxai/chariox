@@ -4,7 +4,7 @@
 // and the selected machine's browser restart & signed-in sites controls in one uniform row layout.
 import { memo, useEffect, useRef, useState } from "react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
-import { appDisplayName, isSystemAppId, kernelSupportsBrowserRestart, kernelSupportsBrowserSignedInSites, type AppInstallationRecord, type KernelId, type Navigator, type OutlineKernel, type RoomApp } from "@chariox/terminal-domain"
+import { appDisplayName, isSystemAppId, kernelSupportsBrowserH264, kernelSupportsBrowserRestart, kernelSupportsBrowserSignedInSites, type AppInstallationRecord, type KernelBrowserH264, type KernelId, type Navigator, type OutlineKernel, type RoomApp } from "@chariox/terminal-domain"
 import { appInstallationsResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { useAppAgentPermissions } from "./data/use-app-agent-permissions.js"
@@ -14,6 +14,7 @@ import { InstalledAppIcon } from "./dock.js"
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { useSelectedMachine } from "./selected-machine.js"
+import { useBrowserH264 } from "./data/use-browser-h264.js"
 import { useBrowserRestart } from "./data/use-browser-restart.js"
 import { useBrowserSignedInSites } from "./data/use-browser-signed-in-sites.js"
 import { useSettingsCommands } from "./ui-actions/settings-commands.js"
@@ -143,6 +144,23 @@ const KernelInstalledApps = memo(function KernelInstalledApps({ kernel, navigato
   )
 })
 
+/** Which video codec the machine's browser and screens may use. The kernel owns the choice, so every client shows the same one. */
+const BrowserVideoSetting = memo(function BrowserVideoSetting({ kernel, service }: { readonly kernel: OutlineKernel; readonly service: KernelBrowserH264 }) {
+  const { value, run } = useBrowserH264(service, kernel.id)
+  return (
+    <div data-settings-browser-video={kernel.id}>
+      <div className="notification-exit-switch device-switch-row">
+        <label>
+          <span className="settings-kernel-name">H.264 video</span>
+          <input type="checkbox" className="device-switch" role="switch" data-setting="browser-h264" aria-label={`H.264 video on ${kernel.name}`} checked={value ?? false} disabled={value === null} onChange={event => { void run(event.currentTarget.checked).catch(() => {}) }} />
+        </label>
+      </div>
+      <p className="settings-accounts-note">OpenH264 Video Codec provided by Cisco Systems, Inc.</p>
+      <p className="settings-accounts-note">Turning this off also stops hardware H.264, so video can use more of this machine’s processor.</p>
+    </div>
+  )
+})
+
 export const AppsSettings = memo(function AppsSettings({ kernels, host, navigator, openApp, onUninstallApp }: {
   readonly kernels: readonly OutlineKernel[]
   readonly host: RoomBrowserHost | undefined
@@ -214,6 +232,7 @@ export const AppsSettings = memo(function AppsSettings({ kernels, host, navigato
               </div>
             )
           })}
+        {navigator ? selectedKernels.filter(kernelSupportsBrowserH264).map(kernel => <BrowserVideoSetting key={`video:${kernel.id}`} kernel={kernel} service={navigator.browserH264} />) : null}
       </div>
     </div>
   )

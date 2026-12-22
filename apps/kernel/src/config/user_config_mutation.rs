@@ -171,6 +171,7 @@ impl CharioxUserConfig {
                     false,
                 )?)
             }
+            "browser.h264" => self.browser.h264 = parse_config_bool("browser.h264", &value)?,
             "agents.usage_limit_resume" => {
                 self.agents.usage_limit_resume = Some(super::UsageLimitResume::parse(
                     "agents.usage_limit_resume",
@@ -628,6 +629,7 @@ impl CharioxUserConfig {
             "agents.offload_default_policy" => self.agents.offload_default_policy = None,
             "agents.offload_without_asking" => self.agents.offload_without_asking = None,
             "agents.offload_daily_cap_micros" => self.agents.offload_daily_cap_micros = None,
+            "browser.h264" => self.browser = super::UserBrowserConfig::default(),
             "agents.usage_limit_resume" => self.agents.usage_limit_resume = None,
             "agents.assistant_tool_loading" => self.agents.assistant_tool_loading = None,
             "agents.room_agent_tool_loading" => self.agents.room_agent_tool_loading = None,

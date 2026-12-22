@@ -1131,6 +1131,16 @@ headless CLI accepts `chariox agent settings [set] <agent> [--session ROOM]`. It
 `GetAgentSettings {session_id?, agent}` to read settings by ID, reference or alias, including
 for a sub-agent. An ambiguous name requires a Room or agent ID.
 
+The user setting `browser.h264` (`true` by default; `SetUserConfigValue`, read back in `GetUserConfig` as
+`config.browser.h264`) says whether Browser and screen video may be H.264, the codec that can use the OpenH264 Video
+Codec provided by Cisco Systems, Inc. Off, the kernel takes `avc1.420033` out of every `display_subscribe` offer and
+picks VP8 (or VP9) from what is left: it neither downloads nor loads OpenH264, and uses no hardware H.264. A Tab crop
+(`tab_display`) is H.264 only and is refused with `tab_video_h264_off`; the page mirror goes on, with its videos in VP8,
+and `chrome_window` is null, so a client draws its own toolbar. A Room's screen runs in its slice, whose kernel does not
+know the setting: the home kernel removes H.264 from the offer it forwards. A change ends the running streams with the
+same `display_retired` refusal as a navigation, and each viewer subscribes again. A Computer screen in VP8 needs PyAV
+on the machine; without it the refusal says to turn the setting on or install the library.
+
 When a turn ends with the usage-limit outcome, the kernel records `AgentInstance.usage_limit_stop`
 `{prompt_id, provider, account_profile, account_label, stopped_at_ms, resumes_at_ms?, refused?,
 state}` with `state` one of `asking`, `armed {at_ms}`, `resuming {since_ms, sent}` or `declined`. The reset

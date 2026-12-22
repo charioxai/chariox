@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { Mirror2Packet } from '../kernel/browser-mirror2.js'
-import { regionNeverBinds } from '../kernel/browser-mirror2-regions.js'
+import { regionNeverBinds, tabVideoIsOff } from '../kernel/browser-mirror2-regions.js'
 import type { KernelBrowserInput } from '../kernel/kernel-types-kernel-browser.js'
 import type { BrowserViewport } from './input.js'
 import { browserCanvasInputState } from './canvas-text-input.js'
@@ -320,7 +320,8 @@ export class BrowserNavigationTransition {
    if(!this.showing)this.previewFailed=true
    const code=(error as {code?:unknown})?.code
    if(regionNeverBinds(error))this.displayless=true
-   const refused=this.displayless||isBrowserUnavailableError(error)||typeof code==='string'&&code.startsWith('user_domain_')&&code!=='user_domain_stale_reference'
+   // Off is a setting, not what this browser is: the next navigation asks again.
+   const refused=this.displayless||tabVideoIsOff(error)||isBrowserUnavailableError(error)||typeof code==='string'&&code.startsWith('user_domain_')&&code!=='user_domain_stale_reference'
    // A preview that is on screen is never abandoned: with no source it would stay frozen on its last frame.
    if(!this.closed&&this.active&&!refused&&(this.attempts<3||this.showing)&&serial===this.serial){
     await new Promise<void>(resolve=>{const timer=setTimeout(()=>{this.nativeRetry=undefined;resolve()},250*2**(Math.min(this.attempts,4)-1));this.nativeRetry={timer,resolve}})

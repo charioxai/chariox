@@ -56,6 +56,7 @@ const fixtures: Readonly<Record<string, unknown>> = {
   "agents.usage_limit_resume": "automatic",
   "agents.assistant_tool_loading": "on_demand",
   "agents.room_agent_tool_loading": "upfront",
+  "browser.video_codec": false,
   "notification.sources": { watchers: [{ watcher_id: "w1", source_id: "watcher_w1", manifest: { name: "Price", sentence: "Tells you when it drops.", api_key: secret }, health: { state: "ok" }, token: secret }], subscriptions: [{ subscription_id: "s1", source_id: "watcher_w1", target_kind: "agent", authorization: secret }] },
   "kernel_access.grants": [{ grantId: "access-1", holderPid: 42, holderExecutable: "/opt/agy", holderHarness: "antigravity", term: "until_holder_exits", expiresAtMs: null, covered: [{ pid: 99, start: 123, executable: "/usr/bin/dash", token: secret }], api_key: secret }],
   "vault.status": { status: { path: secret, unlocked: true, expires_at_ms: Date.now() + 60_000, passphrase: secret }, unlock: { durations: [{ kind: "once" }], default: { kind: "once" } } },
