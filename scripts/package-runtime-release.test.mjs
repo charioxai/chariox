@@ -22,11 +22,13 @@ async function createFixture(root) {
   await mkdir(source, { recursive: true })
   await mkdir(builtinApps, { recursive: true })
   await writeFile(join(source, 'README.md'), 'synthetic boot release source\n')
+  await writeFile(join(source, 'LICENSE'), 'synthetic licence\n')
+  await writeFile(join(source, 'THIRD_PARTY_LICENSES.md'), 'synthetic notices\n')
   const git = (args) => execFileSync('git', ['-C', source, ...args], { encoding: 'utf8' }).trim()
   git(['init'])
   git(['config', 'user.name', 'Test'])
   git(['config', 'user.email', 'test@example.invalid'])
-  git(['add', 'README.md'])
+  git(['add', 'README.md', 'LICENSE', 'THIRD_PARTY_LICENSES.md'])
   git(['commit', '-m', 'init'])
 
   // Ephemeral in-memory Ed25519 test key only; never an owner or release key.

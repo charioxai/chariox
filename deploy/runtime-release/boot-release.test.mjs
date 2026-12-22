@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { createMinimalLinuxElfFixture } from '../../scripts/lib/linux-elf-fixture.mjs'
 
 const sha = bytes => `sha256:${createHash('sha256').update(bytes).digest('hex')}`
 const names = ['chariox-kernel', 'chariox-managed-bootstrap', 'chariox-managed-bootstrap.service', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-app-node-worker', 'libavcodec.so.61', 'libavutil.so.59', 'libva.so.2', 'libva-drm.so.2', 'libdrm.so.2', 'COPYING.LGPLv2.1', 'COPYING.VAAPI-MIT', 'FFMPEG-NOTICE.txt', 'com.chariox.mail.chariox-app', 'com.chariox.mail.publisher.json', 'chariox-build-attestation', 'chariox-build-attestation-signature', 'chariox-builder-public-key', 'chariox-enrollment-observer', 'LICENSE', 'THIRD_PARTY_LICENSES.md']
@@ -74,9 +75,12 @@ test('a packaged release installs the licence and the notices of its own source 
   await put('source/LICENSE', 'the licence of this commit\n')
   await put('source/THIRD_PARTY_LICENSES.md', 'the notices of this commit\n')
   for (const args of [['init', '-q'], ['add', '.'], ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'source']]) execFileSync('git', ['-C', join(root, 'source'), ...args])
+  // The packager checks that every binary is a portable Linux ELF file.
+  const elf = new Map([...['kernel', 'bootstrap', 'app-package', 'worker', 'node-worker', 'relay'].map(name => [name, 'executable']),
+    ...['avcodec', 'avutil', 'libva', 'libva-drm', 'libdrm'].map(name => [name, 'codec'])])
   const inputs = []
   for (const name of ['kernel', 'bootstrap', 'enrollment-observer', 'bootstrap-unit', 'app-package', 'worker', 'node-worker', 'relay', 'avcodec', 'avutil', 'libva', 'libva-drm', 'libdrm', 'ffmpeg-license', 'vaapi-license', 'ffmpeg-notice'])
-    inputs.push(`--${name}`, await put(`inputs/${name}`, `test-${name}\n`))
+    inputs.push(`--${name}`, await put(`inputs/${name}`, elf.has(name) ? createMinimalLinuxElfFixture('linux-x64', elf.get(name), `test-${name}`) : `test-${name}\n`))
   for (const name of ['com.chariox.mail.chariox-app', 'com.chariox.mail.publisher.json']) await put(`apps/${name}`, name)
   const { digest } = JSON.parse(execFileSync(process.execPath, [fileURLToPath(new URL('../../scripts/package-runtime-release.mjs', import.meta.url)), ...inputs,
     '--builtin-apps-dir', join(root, 'apps'), '--signing-key', await put('signing-key.pem', privateKey.export({ type: 'pkcs8', format: 'pem' })),
