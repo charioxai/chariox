@@ -34,7 +34,7 @@ const filesHeadStyles = `${inventoryTableStyles}${filesStyles}${phoneFilesStyles
 warmHeadStyle("files-browser", filesHeadStyles)
 import { sameRow, type FilesAction, type FilesState, type FilesView } from "./files-state.js"
 import { FilesLayouts, FilesToolbar } from "./files-toolbar.js"
-import { FilesPathBar } from "./files-path-bar.js"
+import { FilesPathBar, FilesPathPlace } from "./files-path-bar.js"
 import { activeFolderSync, FilesSyncPanel } from "./files-sync.js"
 import { FilesTransferList, runningProgress, transferRows } from "./files-transfers.js"
 import { defaultSplit, FilesSplitter } from "./files-splitter.js"
@@ -149,6 +149,9 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
   const current = (folder === null ? undefined : reads.get(folder)) ?? pendingFolder
   // The cached rows can belong to any of the columns or the expanded folders in the tree.
   const drawn = folder !== null ? paths.every(path => !folderLoading(reads.get(path)!)) : startRefusal !== null
+  // The first picture of a machine's folders comes whole: one mark until every column is read, never a mark in each of them, and the path with them.
+  const pictured = useRef<string | null>(null)
+  if (folder !== null && drawn) pictured.current = kernel.id
   useEffect(() => {
     if (!request?.view || request.nonce !== state.request || !current.listing) return
     const entries = root.current?.querySelectorAll<HTMLElement>("[data-files-entry][aria-selected=true]")
@@ -430,7 +433,7 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
         <div className="files-viewer-pane">{viewer}</div>
       </div>
     </div>
-    : state.mode === "columns" ? <FilesColumns chain={columns} reads={reads} active={machine.active} context={context} viewer={viewer} />
+    : state.mode === "columns" ? pictured.current !== kernel.id ? <LoadingMark /> : <FilesColumns chain={columns} reads={reads} active={machine.active} context={context} viewer={viewer} />
     : <div ref={splitHost} className="files-split" style={viewer ? { "--files-list-share": `${listShare * 100}%` } as CSSProperties : undefined}>
       <div className="files-split-list">{state.mode === "list" ? <FilesList current={current} context={context} /> : <FilesIcons current={current} context={context} />}</div>
       {viewer ? <><FilesSplitter host={splitHost} ratio={listShare} change={setDragged} commit={ratio => { split?.set(ratio); setDragged(null) }} /><div className="files-viewer-pane">{viewer}</div></> : null}
@@ -460,7 +463,7 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
     </Overlay>}
     <input ref={upload} type="file" multiple hidden data-files-upload-input onChange={event => { uploadFiles([...(event.target.files ?? [])]); event.target.value = "" }} />
     <>
-      {!phone && folder ? <FilesPathBar folder={folder} go={go} drag={drag} typing={typingPath} setTyping={typing => { setTypingPath(typing); if (!typing) { typedAttempt.current++; actions.dismiss() } }} goTo={typed => void goToTyped.run(typed, ++typedAttempt.current)} refocus={() => root.current?.focus()} /> : null}
+      {phone ? null : folder && (drawn || pictured.current === kernel.id) ? <FilesPathBar folder={folder} go={go} drag={drag} typing={typingPath} setTyping={typing => { setTypingPath(typing); if (!typing) { typedAttempt.current++; actions.dismiss() } }} goTo={typed => void goToTyped.run(typed, ++typedAttempt.current)} refocus={() => root.current?.focus()} /> : <FilesPathPlace />}
       <div className="files-body" data-files-drop={folder !== null && drag.over === folder ? "" : undefined} {...drag.target(null)}
         onContextMenu={event => {
           if (event.defaultPrevented || !machine) return

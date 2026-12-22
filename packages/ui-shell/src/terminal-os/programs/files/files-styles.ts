@@ -26,6 +26,7 @@ export const filesStyles = `
 .terminal-os .files-path { display: flex; flex: 0 0 auto; align-items: center; padding: var(--density-pad-block) calc(var(--density-gap) * 1.5); border-bottom: var(--rule); overflow-x: auto; white-space: nowrap; color: var(--muted); scrollbar-width: none; }
 .terminal-os .files-path > * { flex: 0 0 auto; display: inline-flex; align-items: center; }
 .terminal-os .files-path-segment { flex: 0 0 auto; min-width: calc(var(--px) * 24); min-height: calc(var(--px) * 24); padding: calc(var(--density-pad-block) / 2) var(--density-pad-block); border: 0; border-radius: var(--density-radius); background: transparent; color: inherit; font: inherit; cursor: var(--cursor-pointer); }
+.terminal-os .files-path[data-files-path-place] > * { visibility: hidden; }
 .terminal-os .files-path-segment:hover, .terminal-os .files-path-segment[aria-current] { color: var(--ink); }
 .terminal-os .files-path-segment:hover { background: var(--surface-hover); }
 .terminal-os .files-path > .files-path-field { flex: 1 1 auto; }

@@ -68,6 +68,9 @@ export const dockStyles = `
 .terminal-os .dock-audio-badge > .icon { width: calc(var(--px) * 11); height: calc(var(--px) * 11); }
 .terminal-os .desktop-builtin-tile > .app-tile-badge { top: 0; left: calc(50% + 27px); outline: 2px solid var(--desktop); }
 .terminal-os .apps-launcher-sheet { width: min(640px, 100%); }
+/* One size whatever the search finds and however many Apps arrive: the tiles scroll inside. A phone sheet has its own height. */
+.terminal-os .apps-launcher-sheet:not([data-phone-sheet]) { display: grid; grid-template-rows: auto minmax(0, 1fr); height: min(calc(var(--px) * 440), 100%); overflow: hidden; }
+.terminal-os .apps-launcher-sheet:not([data-phone-sheet]) > .apps-launcher-grid { align-content: start; overflow: auto; }
 .terminal-os .apps-launcher-sheet > .command-search > .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); }
 .terminal-os .apps-launcher-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); grid-auto-rows: auto; row-gap: calc(var(--density-gap) + var(--density-pad-block) * 1.5); justify-content: center; padding: var(--density-gap) calc(var(--density-gap) * 2) calc(var(--density-gap) * 2); }
 .terminal-os .apps-launcher-grid .desktop-tile { width: 100%; height: auto; grid-template-columns: minmax(0, 1fr); grid-template-rows: calc(var(--density-gap) * 9.5) auto; gap: calc(var(--density-pad-block) * 1.5); }

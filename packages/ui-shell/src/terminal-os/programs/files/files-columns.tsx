@@ -3,7 +3,7 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode, type RefObject } from "react"
 
 import { Icon } from "../../icon.js"
-import { LoadingMark } from "../../loading-mark.js"
+import { DelayedLoadingMark } from "./delayed-loading-mark.js"
 import { entryProps, EntryGlyph, type EntryContext } from "./files-entry.js"
 import { parentOf } from "./files-paths.js"
 import { folderLoading, type FolderRead } from "./use-folders.js"
@@ -42,7 +42,7 @@ const Column = memo(function Column({ path, trail, read, contextRef }: { readonl
   }), [context.selected, context.cut, context.drag.dragging, context.drag.over, context.drag.hint, contextRef])
   return <div className="files-column" role="listbox" aria-multiselectable="true" aria-label={path} data-files-column={path} tabIndex={0}>
     {listing?.entries.map(entry => <div key={entry.path} role="option" className={`files-row${trail === entry.path ? " trail" : ""}`} {...entryProps(entry, delegating, order)}><EntryGlyph entry={entry} /><span className="files-name">{entry.name}</span>{entry.kind === "directory" ? <Icon name="chevron" className="files-chevron" /> : null}</div>)}
-    {folderLoading(read) ? <LoadingMark /> : null}
+    {folderLoading(read) ? <DelayedLoadingMark /> : null}
     {refusal && !listing ? <p className="files-refusal" role="alert">{refusal}</p> : null}
   </div>
 })
