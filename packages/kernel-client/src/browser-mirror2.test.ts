@@ -7,6 +7,7 @@ import { runInNewContext } from 'node:vm'
 import { validateMirror2Packet, validateMirror2Record, validateMirror2Css, mirror2SandboxCsp, decodeMirror2Records, resolveMirror2Sheets } from './browser-mirror2-security.js'
 import { Mirror2Inflater, browserMirror2MinimumProtocolVersion, attachBrowserMirror2, BrowserMirror2Renderer, kernelScriptingCss, kernelScriptingMedia, mirror2TileMime } from './browser-mirror2.js'
 import { Mirror2Navigation } from './browser-mirror2-navigation.js'
+import { mirror2RenderedFontReady } from './browser-mirror2-fonts.js'
 import { RelayFrameReceiver } from './relay-frame-transport.js'
 import type { Mirror2Packet, Mirror2Record } from './browser-mirror2-types.js'
 
@@ -959,4 +960,33 @@ test('MP-11 resolveMirror2Sheets and validateMirror2Packet fail closed with MP-1
  assert.throws(() => validateMirror2Packet({ ...base(tree()), selection: [] as any }, new Map()), /MP-11: unsafe mirror selection/)
  assert.throws(() => validateMirror2Record({ id: 'n3', parent: 'n2', kind: 'element', tag: 'div', attrs: null as any }), /MP-11: unsafe mirror attribute/)
  assert.throws(() => validateMirror2Record({ id: 'n3', parent: 'n2', kind: 'element', tag: 'input', form: null as any }), /MP-11: unsafe mirror form/)
+})
+
+test('MP-08/MP-10/MP-11 mirror2RenderedFontReady unquotes CSS pseudo content, skips whitespace clearfixes, and handles undefined input values', () => {
+ const checked: Array<[string, string]> = []
+ const makeElement = (localName: string, opts: { before?: string; after?: string; value?: unknown; placeholder?: unknown } = {}) => {
+  const doc: any = {
+   fonts: { check(font: string, text: string) { checked.push([font, text]); return !text.includes('"') } },
+   defaultView: {
+    getComputedStyle(_el: unknown, pseudo?: string) {
+     if (pseudo === '::before' && opts.before !== undefined) return { visibility: 'visible', opacity: '1', font: '16px SubsetIcon', content: opts.before }
+     if (pseudo === '::after' && opts.after !== undefined) return { visibility: 'visible', opacity: '1', font: '16px SubsetIcon', content: opts.after }
+     return { visibility: 'visible', opacity: '1', font: '16px SubsetIcon', content: 'none' }
+    },
+   },
+  }
+  return { localName, ownerDocument: doc, childNodes: [], value: opts.value, placeholder: opts.placeholder } as unknown as Element
+ }
+ const style = { visibility: 'visible', opacity: '1', font: '16px Body' } as unknown as CSSStyleDeclaration
+ // Clearfix ::after { content: " " } and escaped newline ::after { content: "\a" } must not query font readiness for quotes
+ assert.equal(mirror2RenderedFontReady(makeElement('div', { after: '" "' }), style), true)
+ assert.equal(mirror2RenderedFontReady(makeElement('div', { after: '"\\a"' }), style), true)
+ assert.deepEqual(checked, [])
+ // Quoted pseudo content with CSS Level 3 alt text checks only the unquoted visual text
+ assert.equal(mirror2RenderedFontReady(makeElement('span', { before: '"★" / "Star"' }), style), true)
+ assert.deepEqual(checked, [['16px SubsetIcon', '★']])
+ checked.length = 0
+ // Empty input with undefined value/placeholder must not synthesize "undefined"
+ assert.equal(mirror2RenderedFontReady(makeElement('input', { value: undefined, placeholder: undefined }), style), true)
+ assert.deepEqual(checked, [])
 })
