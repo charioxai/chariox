@@ -413,9 +413,33 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // GATE-bytes: a first paint carries only the style rules some node under the sheet's root matches now
     // (state pseudo-classes and pseudo-elements ignored; an unparseable selector is kept); every other rule
     // (@font-face, @keyframes, ...) stays. The kernel asks for the full text once the page is quiet.
-    const DYNAMIC = /::?(?:before|after|marker|placeholder|selection|first-line|first-letter|backdrop|file-selector-button|-webkit-[\w-]+|-moz-[\w-]+)|:(?:hover|active|focus-visible|focus-within|focus|visited|target)(?![\w-])/g;
+    const DYNAMIC = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\\.|(::?(?:before|after|marker|placeholder|selection|first-line|first-letter|backdrop|file-selector-button|-webkit-[\w-]+|-moz-[\w-]+)|:(?:hover|active|focus-visible|focus-within|focus|visited|target))(?![\w-])/g;
     // Top-level pieces of a selector, split where `at` says (commas, or combinators for the rightmost compound).
-    const split = (text, at) => { const out = []; let depth = 0, start = 0; for (let i = 0; i < text.length; i++) { const c = text[i]; if (c === '\\') i++; else if (c === '(' || c === '[') depth++; else if (c === ')' || c === ']') depth--; else if (!depth && at(c)) { out.push(text.slice(start, i)); start = i + 1; } } out.push(text.slice(start)); return out; };
+    const split = (text, at) => {
+      const out = []; let depth = 0, quote = '', start = 0;
+      for (let i = 0; i < text.length; i++) {
+        const c = text[i];
+        if (quote) { if (c === '\\') i++; else if (c === quote) quote = ''; continue; }
+        if (depth && (c === '"' || c === "'")) { quote = c; continue; }
+        if (c === '\\') {
+          let j = i + 1;
+          while (j < text.length && j < i + 7 && /[0-9a-fA-F]/.test(text[j])) j++;
+          if (j > i + 1) {
+            if (text[j] === '\r' && text[j + 1] === '\n') j += 2;
+            else if (j < text.length && (text[j] === ' ' || text[j] === '\t' || text[j] === '\n' || text[j] === '\r' || text[j] === '\f')) j++;
+            i = j - 1;
+          } else {
+            i++;
+          }
+          continue;
+        }
+        if (c === '(' || c === '[') depth++;
+        else if (c === ')' || c === ']') depth = Math.max(0, depth - 1);
+        else if (!depth && at(c)) { out.push(text.slice(start, i)); start = i + 1; }
+      }
+      out.push(text.slice(start));
+      return out;
+    };
     // The document's classes, ids and tags (per root, until the next mutation) reject most unused selectors
     // without a query: a member whose rightmost compound names one the document lacks cannot match. The index also
     // lists the elements per class, id and tag, so a member is checked against the few elements its rightmost compound
@@ -434,13 +458,38 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const candidates = member => {
         const last = split(member, c => c === ' ' || c === '>' || c === '+' || c === '~').at(-1);
         if (/\\[0-9a-fA-F]|\|/.test(last) || document.compatMode === 'BackCompat') return null;
-        let flat = '', depth = 0; for (const c of last) { if (c === '(' || c === '[') depth++; else if (c === ')' || c === ']') { depth--; continue; } if (!depth) flat += c; }
-        const name = token => token.replace(/\\(.)/g, '$1'), tag = /^[a-zA-Z][\w-]*/.exec(flat)?.[0];
-        let best = null;
+        let flat = '', depth = 0, quote = '';
+        for (let i = 0; i < last.length; i++) {
+          const c = last[i];
+          if (quote) { if (c === '\\') i++; else if (c === quote) quote = ''; continue; }
+          if (depth && (c === '"' || c === "'")) { quote = c; continue; }
+          if (c === '\\') { if (!depth) flat += last.slice(i, i + 2); i++; continue; }
+          if (c === '(' || c === '[') { depth++; continue; }
+          if (c === ')' || c === ']') { depth = Math.max(0, depth - 1); continue; }
+          if (!depth) flat += c;
+        }
+        // Scan flat compound tokens left-to-right so escaped `\#` inside a class (e.g. `.bg-\[\#fff\]`)
+        // or `\.` inside an id (e.g. `#a\.b`) is consumed as part of that token, never re-matched.
+        const name = token => token.replace(/\\(.)/g, '$1');
+        let best = null, pos = 0;
         const narrow = list => { if (!list) return false; if (!best || list.length < best.length) best = list; return true; };
-        if (tag && !narrow(tags.get(tag.toLowerCase()))) return [];
-        for (const [, token] of flat.matchAll(/\.((?:[\w-]|\\.)+)/g)) if (!narrow(classes.get(name(token)))) return [];
-        for (const [, token] of flat.matchAll(/#((?:[\w-]|\\.)+)/g)) if (!narrow(ids.get(name(token)))) return [];
+        const tag = /^(?:[a-zA-Z][\w-]*)(?![\\\u0080-\uffff])/.exec(flat)?.[0];
+        if (tag) { if (!narrow(tags.get(tag.toLowerCase()))) return []; pos = tag.length; }
+        const ident = /(?:[\w\u0080-\uffff-]|\\.)+/y;
+        while (pos < flat.length) {
+          const ch = flat[pos];
+          if (ch === '.' || ch === '#') {
+            ident.lastIndex = pos + 1;
+            const m = ident.exec(flat);
+            if (!m) return null;
+            if (!narrow((ch === '.' ? classes : ids).get(name(m[0])))) return [];
+            pos = ident.lastIndex;
+          } else if (ch === '\\') {
+            pos += 2;
+          } else {
+            pos++;
+          }
+        }
         return best;
       };
       // `:scope` and pseudo-elements mean something else to Element.matches than to a document query. A long list
@@ -451,7 +500,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       };
       const matches = selector => {
         // A cross-origin sheet is pruned after the sanitizer: its href values and `:target` read as the page wrote them.
-        const plain = selector.replace(/\[(\s*)chariox-(href|src)(?=\s*[~|^$*]?=)/gi, '[$1$2').replace(/\[chariox-target\]/g, '').replace(DYNAMIC, '');
+        const plain = selector.replace(/\[(\s*)chariox-(href|src)(?=\s*[~|^$*]?=)/gi, '[$1$2').replace(/\[chariox-target\]/g, '').replace(DYNAMIC, (m, dyn) => (dyn ? '' : m));
         if (!plain.trim() || /(^|,)\s*(,|$)/.test(plain)) return true;
         try { return split(plain, c => c === ',').some(member => used(member.trim())); } catch { return true; }
       };

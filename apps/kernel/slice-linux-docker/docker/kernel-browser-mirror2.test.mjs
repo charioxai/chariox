@@ -5075,3 +5075,101 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     clearInterval(service.expiry);
   }
 });
+
+test('observer usedSelectors preserves Tailwind arbitrary-value, escaped-hash, hex-escape, quoted-attr, and Unicode selectors', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  const mkEl = (tag, classNames = [], id = '', attrs = {}) => {
+    const classSet = new Set(classNames);
+    const el = {
+      nodeType: 1,
+      namespaceURI: 'http://www.w3.org/1999/xhtml',
+      localName: tag,
+      nodeName: tag.toUpperCase(),
+      id,
+      classList: [...classNames],
+      attributes: Object.entries(attrs).map(([name, value]) => ({ name, value })),
+      childNodes: [],
+      parentNode: null,
+      parentElement: null,
+      isConnected: true,
+      hasAttribute: n => (n === 'id' ? Boolean(id) : n in attrs),
+      getAttribute: n => (n === 'id' ? id : attrs[n] ?? null),
+      getRootNode: () => doc,
+      getBoundingClientRect: () => ({ x: 0, y: 0, left: 0, top: 0, right: 10, bottom: 10, width: 10, height: 10 }),
+      matches: sel => {
+        if (sel === '.top-\\[186px\\]') return classSet.has('top-[186px]');
+        if (sel === '.h-\\(--height\\)') return classSet.has('h-(--height)');
+        if (sel === '.bg-\\[\\#fff\\]') return classSet.has('bg-[#fff]');
+        if (sel === '.top-\\[1\\.25rem\\]') return classSet.has('top-[1.25rem]');
+        if (sel === '.\\32 xl\\:flex') return classSet.has('2xl:flex');
+        if (sel === '[data-x="a>b]c"].ok') return attrs['data-x'] === 'a>b]c' && classSet.has('ok');
+        if (sel === '.café') return classSet.has('café');
+        if (sel === '#id\\.dot') return id === 'id.dot';
+        if (sel === '.sm\\:hover\\:text-white') return classSet.has('sm:hover:text-white');
+        if (sel === '.dark\\:before\\:bg-black') return classSet.has('dark:before:bg-black');
+        if (sel === '[data-x=":hover"].ok') return attrs['data-x'] === ':hover' && classSet.has('ok');
+        return false;
+      },
+    };
+    return el;
+  };
+  const html = mkEl('html'), head = mkEl('head'), body = mkEl('body');
+  html.childNodes.push(head, body); head.parentNode = head.parentElement = html; body.parentNode = body.parentElement = html;
+  const target = mkEl('div', ['top-[186px]', 'h-(--height)', 'bg-[#fff]', 'top-[1.25rem]', '2xl:flex', 'ok', 'café', 'sm:hover:text-white', 'dark:before:bg-black'], 'id.dot', { 'data-x': 'a>b]c' });
+  const hoverAttr = mkEl('span', ['ok'], '', { 'data-x': ':hover' });
+  body.childNodes.push(target, hoverAttr); target.parentNode = target.parentElement = body; hoverAttr.parentNode = hoverAttr.parentElement = body;
+  const all = [html, head, body, target, hoverAttr];
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    getRootNode: () => doc,
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => null,
+    getElementsByTagName: () => all,
+    querySelectorAll: () => all,
+    querySelector: sel => all.find(el => el.matches(sel)) ?? null,
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc;
+  for (const n of all) n.ownerDocument = doc;
+  class FakeObserver { observe() {} disconnect() {} takeRecords() { return []; } }
+  const win = {
+    document: doc, MutationObserver: FakeObserver, PerformanceObserver: FakeObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    CSSStyleSheet: class { constructor() { this.cssRules = []; } replaceSync(t) { this.cssRules = [{ cssText: t }]; } },
+    CSSLayerStatementRule: class {}, ShadowRoot: class {},
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', position: 'static', fontFamily: 'sans-serif' }),
+    addEventListener() {}, removeEventListener() {}, URL, setTimeout: () => 1, clearTimeout() {},
+  };
+  const ctx = vm.createContext(win);
+  const realWin = vm.runInContext('this.window = this; this.top = this; this.globalThis = this; this', ctx);
+  doc.defaultView = realWin;
+  vm.runInContext(mirror2ObserverExpression('s-css-prune'), ctx);
+  const obs = realWin.__charioxMirror2.get('s-css-prune');
+  try {
+    const snap = obs.snapshot([]);
+    const rootId = snap.nodes[0].id;
+    const selectors = [
+      '.top-\\[186px\\]',
+      '.h-\\(--height\\)',
+      '.bg-\\[\\#fff\\]',
+      '.top-\\[1\\.25rem\\]',
+      '.\\32 xl\\:flex',
+      '[data-x="a>b]c"].ok',
+      '.café',
+      '#id\\.dot',
+      '.sm\\:hover\\:text-white:hover',
+      '.dark\\:before\\:bg-black::before',
+      '[data-x=":hover"].ok',
+      '.missing-unused-class',
+    ];
+    const mask = obs.usedSelectors(rootId, selectors);
+    assert.equal(mask, '111111111110', 'all 11 used escaped/Unicode/variant selectors must be kept and the unused selector pruned');
+  } finally {
+    obs.dispose();
+  }
+});
