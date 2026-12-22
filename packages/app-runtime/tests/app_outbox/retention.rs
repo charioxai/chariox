@@ -285,3 +285,107 @@ fn final_failed_queue_attempt_is_counted_without_reactivating_receipt() {
     )
     .is_err());
 }
+
+/// Copies `source` into `copies` compact bodiless receipts in `state`, each with
+/// its own identity, occurring at `occurred_at`.
+fn seed_receipts(db: &Connection, source: &str, copies: usize, state: &str, occurred_at: u64) {
+    db.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
+        INSERT INTO app_outbox(owner_id,installation_id,receipt_id,automation_id,event_version,occurrence_id,event_name,schema_digest,content_digest,automation_revision,accepted_generation,payload_json,accepted_at_ms,expires_at_ms,state,revision,attempts,next_attempt_at_ms,occurred_at_ms,schedule_revision)
+        SELECT owner_id,installation_id,'seeded-'||i,automation_id,event_version,'seeded-'||i,event_name,schema_digest,content_digest,automation_revision,accepted_generation,NULL,accepted_at_ms,expires_at_ms,?3,1,0,next_attempt_at_ms,?4,schedule_revision FROM app_outbox,n WHERE receipt_id=?2",
+        params![copies as i64, source, state, occurred_at as i64]).unwrap();
+}
+
+fn receipts(db: &Connection) -> usize {
+    db.query_row("SELECT count(*) FROM app_outbox", [], |row| {
+        row.get::<_, i64>(0)
+    })
+    .unwrap() as usize
+}
+
+#[test]
+fn a_ceiling_of_settled_receipts_releases_the_oldest_and_its_replay_stays_too_old() {
+    let directory = Database::new();
+    let mut db = directory.open();
+    let (_, _, catalog) = setup(&mut db);
+    let authority = automation(&mut db, &catalog);
+    let first = at("first", 100);
+    let mut tx = db.transaction().unwrap();
+    let receipt = AppOutbox::apply_in(&mut tx, &authority, std::slice::from_ref(&first), 1000)
+        .unwrap()
+        .remove(0);
+    AppOutbox::settle_in(
+        &tx,
+        &catalog,
+        "owner",
+        &receipt.receipt_id,
+        1,
+        ReceiptState::Failed,
+        1000,
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    seed_receipts(&db, &receipt.receipt_id, MAX_RECEIPTS - 1, "delivered", 200);
+    assert_eq!(receipts(&db), MAX_RECEIPTS);
+
+    let mut tx = db.transaction().unwrap();
+    let next = AppOutbox::apply_in(&mut tx, &authority, &[at("next", 300)], 1000)
+        .unwrap()
+        .remove(0);
+    assert_eq!(next.state, ReceiptState::Accepted);
+    assert_eq!(
+        AppOutbox::apply_in(&mut tx, &authority, &[at("next", 300)], 1000).unwrap(),
+        vec![next]
+    );
+    tx.commit().unwrap();
+    assert_eq!(receipts(&db), MAX_RECEIPTS);
+    let first_kept: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM app_outbox WHERE receipt_id=?1)",
+            [&receipt.receipt_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!first_kept, "the oldest settled receipt makes room");
+
+    drop(db);
+    let mut db = directory.open();
+    let mut tx = db.transaction().unwrap();
+    assert_eq!(
+        AppOutbox::maintain_in(&mut tx, "owner", "installed", 1000)
+            .unwrap()
+            .minimum_occurred_at_ms,
+        101
+    );
+    assert!(matches!(
+        AppOutbox::apply_in(&mut tx, &authority, &[first], 1000),
+        Err(OutboxError::TooOld)
+    ));
+}
+
+#[test]
+fn a_ceiling_held_by_receipts_in_flight_still_refuses_new_events() {
+    let directory = Database::new();
+    let mut db = directory.open();
+    let (_, _, catalog) = setup(&mut db);
+    let authority = automation(&mut db, &catalog);
+    let mut tx = db.transaction().unwrap();
+    let waiting = AppOutbox::apply_in(&mut tx, &authority, &[at("waiting", 100)], 1000)
+        .unwrap()
+        .remove(0);
+    tx.commit().unwrap();
+    seed_receipts(&db, &waiting.receipt_id, MAX_RECEIPTS - 1, "queued", 100);
+
+    let mut tx = db.transaction().unwrap();
+    assert!(matches!(
+        AppOutbox::apply_in(&mut tx, &authority, &[at("next", 300)], 1000),
+        Err(OutboxError::Limit)
+    ));
+    assert_eq!(
+        AppOutbox::maintain_in(&mut tx, "owner", "installed", 1000)
+            .unwrap()
+            .minimum_occurred_at_ms,
+        0
+    );
+    drop(tx);
+    assert_eq!(receipts(&db), MAX_RECEIPTS);
+}

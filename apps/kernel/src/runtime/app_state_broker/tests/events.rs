@@ -4,7 +4,7 @@ use crate::durable_state::{
     app_publishers::AppPublisherMutation, app_state::fixture_event_catalog,
 };
 use chariox_app_runtime::{
-    app_outbox::{AppOutbox, Receipt, ReceiptState, VerifiedAutomation},
+    app_outbox::{AppOutbox, Receipt, ReceiptState, VerifiedAutomation, MAX_RECEIPTS},
     publisher_trust::TrustDecision,
 };
 use rusqlite::Connection;
@@ -396,6 +396,46 @@ async fn automations_report_own_state_and_latest_receipt_without_targets() {
     assert_eq!(listed["automations"][0]["lastReceipt"], latest);
     assert_eq!(listed["automations"][0].as_object().unwrap().len(), 5);
     assert!(listed["automations"][1]["lastReceipt"].is_null());
+    peer.close();
+    timeout(WAIT, task.join()).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn an_app_whose_outbox_is_full_of_settled_events_keeps_emitting() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let catalog = fixture_event_catalog(&store);
+    automations(&store, &catalog);
+    let (peer, mut worker, task) = start(&store, catalog, "alice", Arc::new(Semaphore::new(8)));
+    send(
+        &mut worker,
+        "first",
+        "events.emit",
+        occurrence("auto-a", "first"),
+    )
+    .await;
+    let first = receive(&mut worker).await.unwrap();
+    // Thousands of earlier events, all delivered a minute ago: the App's outbox
+    // holds the whole receipt ceiling and none of it is waiting.
+    let a_minute_ago = crate::session::unix_epoch_ms() - 60_000;
+    Connection::open(store.path()).unwrap().execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
+         INSERT INTO app_outbox(owner_id,installation_id,receipt_id,automation_id,event_version,occurrence_id,event_name,schema_digest,content_digest,automation_revision,accepted_generation,payload_json,accepted_at_ms,expires_at_ms,state,revision,attempts,next_attempt_at_ms,occurred_at_ms,schedule_revision)
+         SELECT owner_id,installation_id,'delivered-'||i,automation_id,event_version,'delivered-'||i,event_name,schema_digest,content_digest,automation_revision,accepted_generation,NULL,accepted_at_ms,expires_at_ms,'delivered',2,1,next_attempt_at_ms,?3,schedule_revision FROM app_outbox,n WHERE receipt_id=?2",
+        rusqlite::params![(MAX_RECEIPTS - 1) as i64, first["receiptId"].as_str().unwrap(), a_minute_ago as i64],
+    ).unwrap();
+    assert_eq!(count(&store), MAX_RECEIPTS as i64);
+
+    send(
+        &mut worker,
+        "next",
+        "events.emit",
+        occurrence("auto-a", "next"),
+    )
+    .await;
+    let next = receive(&mut worker).await.unwrap();
+    assert_eq!(next["state"], "accepted");
+    assert_eq!(count(&store), MAX_RECEIPTS as i64);
     peer.close();
     timeout(WAIT, task.join()).await.unwrap().unwrap();
 }
