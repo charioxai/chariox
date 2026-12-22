@@ -48,7 +48,7 @@ check "gettys masked" "for u in getty@tty1 getty@tty6 serial-getty@ttyMSM0; do [
 check "logind keeps no VT" "grep -q '^NAutoVTs=0' /etc/systemd/logind.conf.d/chariox-lockdown.conf && grep -q '^ReserveVT=0' /etc/systemd/logind.conf.d/chariox-lockdown.conf"
 check "logind ignores short power press and keeps long-press poweroff" "grep -q '^HandlePowerKey=ignore' /etc/systemd/logind.conf.d/chariox-lockdown.conf && grep -q '^HandlePowerKeyLongPress=poweroff' /etc/systemd/logind.conf.d/chariox-lockdown.conf"
 check "kiosk screen controller installed" "[ -f /usr/local/libexec/chariox/kiosk_screen.py ] && [ \"\$(stat -c %a /usr/local/libexec/chariox/kiosk_screen.py)\" = 644 ]"
-check "kiosk unit enabled, runs phoc as mobian" "[ -L /etc/systemd/system/graphical.target.wants/chariox-kiosk.service ] && grep -q '^User=mobian' /etc/systemd/system/chariox-kiosk.service && grep -q '^ExecStart=/usr/bin/phoc' /etc/systemd/system/chariox-kiosk.service"
+check "kiosk unit enabled, runs phoc as mobian" "[ -L /etc/systemd/system/graphical.target.wants/chariox-kiosk.service ] && grep -q '^User=mobian' /etc/systemd/system/chariox-kiosk.service && grep -q '^ExecStart=/usr/bin/env DBUS_SESSION_BUS_ADDRESS=disabled: /usr/bin/phoc ' /etc/systemd/system/chariox-kiosk.service"
 check "kiosk unit verifies (systemd-analyze)" "systemd-analyze verify /etc/systemd/system/chariox-kiosk.service > /tmp/verify.txt 2>&1"
 check "boots to graphical.target" "[ \"\$(systemctl get-default)\" = graphical.target ]"
 check "Chromium policy managed" "python3 -m json.tool /etc/chromium/policies/managed/chariox.json >/dev/null"
