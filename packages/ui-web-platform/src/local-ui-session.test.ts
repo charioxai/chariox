@@ -11,6 +11,7 @@ import {
   type LocalUiHistoryLike,
   type LocalUiLocationLike,
 } from "./local-ui-session.js"
+import { roomBrowserHost } from "./room-browser-host.js"
 import {
   createRelayKeypair,
   decryptRelayPayload,
@@ -330,4 +331,44 @@ test("the local connection supplies one direct machine and no hosted identity", 
   ])
   assert.equal(connection.linkCarriers.snapshot()[0]?.carrier, "direct")
   assert.deepEqual(requests, [location.origin + "/v1/local-ui/session"])
+})
+
+test("row 1374: the local page's Browser connects straight to this device's kernel and asks no other site", async t => {
+  const kernelKeys = await createRelayKeypair()
+  const location = new URL("http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1")
+  const fetched: string[] = []
+  const sockets: FakeLocalSocket[] = []
+  t.mock.method(globalThis, "fetch", async (input: string) => {
+    fetched.push(input)
+    return Response.json({
+      kernel_id: "kernel-phone-1",
+      daemon_public_key: kernelKeys.publicKeyBase64,
+      endpoint_epoch: "epoch-1",
+      ws_url: "ws://127.0.0.1:44123/v1/browser",
+      ws_nonce: `nonce-${fetched.length}`,
+      cloud_origin: null,
+    })
+  })
+  class LoopbackSocket extends FakeLocalSocket {
+    constructor(url: string) {
+      super(url)
+      sockets.push(this)
+      queueMicrotask(() => this.emitMessage(JSON.stringify({ kind: "local_challenge", kernel_id: "kernel-phone-1", endpoint_epoch: "epoch-1", challenge: `chal-${sockets.length}` })))
+    }
+  }
+  const before = globalThis.WebSocket
+  globalThis.WebSocket = LoopbackSocket as unknown as typeof WebSocket
+  try {
+    const { openKernelLink, display, localKernelId } = await connectLocalUi({ defaultView: { location } } as unknown as Document)
+    const link = roomBrowserHost({ open: openKernelLink, display }).open(localKernelId)
+    link.client.catch(() => {})
+    const proofs = () => sockets.flatMap(socket => socket.sent).filter(frame => JSON.parse(frame).kind === "local_connect")
+    for (let wait = 0; wait < 80 && proofs().length === 0; wait++) await new Promise(resolve => setTimeout(resolve, 10))
+    assert.ok(proofs().length > 0, "the Browser's link proves its key to the local kernel")
+    assert.ok(sockets.every(socket => socket.url === "ws://127.0.0.1:44123/v1/browser"), sockets.map(socket => socket.url).join(", "))
+    assert.ok(fetched.every(url => url.startsWith("http://127.0.0.1:44123/v1/local-ui/")), fetched.join(", "))
+    await link.close()
+  } finally {
+    globalThis.WebSocket = before
+  }
 })

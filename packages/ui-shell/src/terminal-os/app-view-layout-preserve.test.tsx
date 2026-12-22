@@ -32,11 +32,14 @@ test("Row 1444: phone and app-view CSS hide inactive App views with visibility:h
   assert.match(appViewStyles, /\.window-frame\[data-has-app-view\]\[hidden\]\s*\{[^}]*visibility:\s*hidden/)
   assert.match(appViewStyles, /\.window-body\[data-app-view-panel\]\[hidden\][\s\S]*visibility:\s*hidden/)
   assert.match(appViewStyles, /\.tab-subwindow\[data-app-view-panel\]\[hidden\][\s\S]*visibility:\s*hidden/)
+  assert.match(appViewStyles, /\.tab-subwindow-column\[data-app-view-panel\]\[hidden\][\s\S]*visibility:\s*hidden/)
+  assert.match(appViewStyles, /\[data-put-away-tab\]\[data-app-view-panel\]\[hidden\][\s\S]*visibility:\s*hidden/)
+  assert.match(appViewStyles, /\.app-view-loading-overlay\s*\{[^}]*color-mix\(in srgb,\s*var\(--panel\)\s*99%,\s*transparent\)/, "a fully opaque overlay would let Chromium throttle the App before its first paint")
 })
 
 test("Row 1444: hidden phone App-view frame and inactive App-view tab omit display:none", () => {
-  const sheetsTab: WindowTab = { id: "tab-sheets", kind: "app-view", title: "Sheets", kernelId: "phone-a", installationId: "inst-sheets", appId: "chariox.sheets" }
-  const mailTab: WindowTab = { id: "tab-mail", kind: "app-view", title: "Mail", kernelId: "phone-a", installationId: "inst-mail", appId: "chariox.mail" }
+  const sheetsTab: WindowTab = { id: "tab-sheets", kind: "app-view", title: "Sheets", kernel: "phone-a", installationId: "inst-sheets", appId: "chariox.sheets" }
+  const mailTab: WindowTab = { id: "tab-mail", kind: "app-view", title: "Mail", kernel: "phone-a", installationId: "inst-mail", appId: "chariox.mail" }
   const baseProps = {
     phone: true,
     activeMachineId: "phone-a",
@@ -78,13 +81,14 @@ test("Row 1444: hidden phone App-view frame and inactive App-view tab omit displ
 })
 
 test("Row 1444: desktop split-tab put-away App view preserves layout instead of collapsing to display:none", () => {
-  const sheetsTab: WindowTab = { id: "tab-sheets", kind: "app-view", title: "Sheets", kernelId: "machine-a", installationId: "inst-sheets", appId: "chariox.sheets" }
-  const notesTab: WindowTab = { id: "tab-notes", kind: "blank", title: "Notes", kernelId: "machine-b" }
+  const sheetsTab: WindowTab = { id: "tab-sheets", kind: "app-view", title: "Sheets", kernel: "machine-a", installationId: "inst-sheets", appId: "chariox.sheets" }
+  const mailTab: WindowTab = { id: "tab-mail", kind: "app-view", title: "Mail", kernel: "machine-a", installationId: "inst-mail", appId: "chariox.mail" }
+  const notesTab: WindowTab = { id: "tab-notes", kind: "blank", title: "Notes", kernel: "machine-b" }
   const frame: WindowFrame = {
     id: "win-split",
     kind: "blank",
     title: "Notes",
-    tabs: [sheetsTab, notesTab],
+    tabs: [sheetsTab, notesTab, mailTab],
     activeTabId: "tab-notes",
     tabArrangement: { preset: "2-vertical", left: 1, right: 1, slots: ["tab-sheets", "tab-notes"] },
   }
@@ -109,9 +113,43 @@ test("Row 1444: desktop split-tab put-away App view preserves layout instead of 
 
   const sheetsSubwindow = container.querySelector<HTMLElement>("section.tab-subwindow[aria-label='Sheets']")
   assert.ok(sheetsSubwindow, "put-away split Sheets subwindow stays mounted")
+  assert.equal(sheetsSubwindow.hidden, true, "Sheets belongs to the other machine, so it is put away")
   assert.equal(sheetsSubwindow.hasAttribute("data-app-view-panel"), true, "split Sheets subwindow marks data-app-view-panel")
   assert.notEqual(sheetsSubwindow.style.display, "none", "put-away split Sheets subwindow must not set display:none")
   const col = sheetsSubwindow.closest<HTMLElement>(".tab-subwindow-column")
   assert.ok(col, "split column present")
+  assert.equal(col.hidden, true, "the column that holds only put-away Sheets is hidden")
   assert.notEqual(col.style.display, "none", "split column holding put-away Sheets must not set display:none")
+
+  const mail = container.querySelector<HTMLElement>("[data-put-away-tab='tab-mail']")
+  assert.ok(mail, "a put-away App outside the split stays mounted")
+  assert.equal(mail.hidden, true)
+  assert.equal(mail.hasAttribute("data-app-view-panel"), true)
+  assert.notEqual(mail.style.display, "none", "a put-away App outside the split must not set display:none")
+})
+
+test("Row 1444: a hidden window without an App still uses display:none", () => {
+  const frame: WindowFrame = { id: "win-blank", kind: "blank", title: "Notes", tabs: [{ id: "tab-blank", kind: "blank", title: "Notes" }], activeTabId: "tab-blank" }
+  // The phone hides such a window in its stylesheet, the desktop on the element.
+  const { container } = render(
+    <WindowView
+      phone={false}
+      hidden
+      activeMachineId="machine-a"
+      frame={frame}
+      placed={{ id: "win-blank", rect: { x: 0, y: 0, w: 1, h: 1 }, z: 2 }}
+      deskActive
+      focused={false}
+      actions={makeActions()}
+      renderTab={tab => <div data-rendered={tab.id}>{String(tab.title)}</div>}
+      tabStatus={() => null}
+      tabLabel={tab => String(tab.title)}
+      beginSwap={() => {}}
+      tabDrag={{ view: null, begin: () => {}, consumeClick: () => false }}
+    />,
+  )
+  const section = container.querySelector<HTMLElement>("[data-window-id='win-blank']")
+  assert.ok(section)
+  assert.equal(section.hasAttribute("data-has-app-view"), false)
+  assert.equal(section.style.display, "none")
 })

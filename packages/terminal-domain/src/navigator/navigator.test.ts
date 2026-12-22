@@ -1970,3 +1970,26 @@ test("row 1430: dictation retires a reconnecting shared link and opens a fresh o
   assert.equal(first.closed, true)
   await navigator.close()
 })
+
+test("navigator.close cancels pending bounded-send timers so uncompleted reads do not leak after shutdown", async () => {
+  let scheduled = 0, cancelled = 0
+  const directory = new FakeDirectory()
+  directory.entries = [entry("k1")]
+  let link!: FakeLink
+  const navigator = startNavigator({
+    directory,
+    openKernelLink: id => { link = new FakeLink(id); return link },
+    schedule: () => {
+      scheduled++
+      let active = true
+      return () => { if (active) { active = false; cancelled++ } }
+    },
+  })
+  await settle()
+  link.answer = () => new Promise(() => {})
+  ready(link)
+  await settle()
+  assert.ok(scheduled > 0, "reads that wait for the kernel armed their timers")
+  await navigator.close()
+  assert.equal(cancelled, scheduled, "closing the Navigator cancels every pending timer")
+})
