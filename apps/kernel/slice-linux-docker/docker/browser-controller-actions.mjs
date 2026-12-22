@@ -284,10 +284,19 @@ export function actionabilityFunction() {
   ) {
     return { state: "not_visible" };
   }
+  const composedParent = (node) => node?.assignedSlot ?? node?.parentElement ?? node?.getRootNode?.()?.host ?? null;
+  let inertAncestor = false;
+  for (let cur = this, depth = 0; cur && depth < 512; cur = composedParent(cur), depth++) {
+    if (cur.hasAttribute?.("inert") || cur.matches?.("[inert]")) {
+      inertAncestor = true;
+      break;
+    }
+  }
   if (
     this.disabled ||
     this.matches?.(":disabled") ||
     this.closest?.("[inert]") ||
+    inertAncestor ||
     this.getAttribute?.("aria-disabled") === "true"
   ) {
     return { state: "disabled" };
@@ -301,10 +310,11 @@ export function actionabilityFunction() {
     hitTarget = nestedTarget;
   }
   let hitInsideTarget = hitTarget === this || this.contains?.(hitTarget);
-  let hitRoot = hitTarget?.getRootNode?.();
-  while (!hitInsideTarget && hitRoot?.host) {
-    hitInsideTarget = hitRoot.host === this || this.contains?.(hitRoot.host);
-    hitRoot = hitRoot.host.getRootNode?.();
+  for (let cur = hitTarget, depth = 0; !hitInsideTarget && cur && depth < 512; cur = composedParent(cur), depth++) {
+    if (cur === this || this.contains?.(cur)) {
+      hitInsideTarget = true;
+      break;
+    }
   }
   if (!hitTarget || !hitInsideTarget) {
     return { state: "obscured" };
