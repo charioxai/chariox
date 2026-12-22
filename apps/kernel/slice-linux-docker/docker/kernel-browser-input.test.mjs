@@ -227,8 +227,14 @@ test('MP-08/MP-10 viewer keys route to the owned display only for a focused page
       [['keyDown',' ','Space',8,32,' '],['keyUp',' ','Space',8,32,undefined]],
     );
   }
+  assert.deepEqual(await run({key:'Shift+Enter'}),{result:'ok',keys:[[0xff0d,true]],dispatched:1,cdp:0},'Shift+Enter keeps its Shift: a chat page breaks the line instead of sending');
+  {
+    const {result,cdp,sent}=await run({key:'Shift+Enter',focused:false,raw:true});
+    assert.deepEqual([result,cdp],['ok',2]);
+    assert.deepEqual(sent.filter(x=>x.method==='Input.dispatchKeyEvent').map(x=>[x.params.type,x.params.key,x.params.modifiers,x.params.text]),[['keyDown','Enter',8,'\r'],['keyUp','Enter',8,undefined]]);
+  }
   assert.deepEqual(await run({key:'Shift+ArrowLeft'}),{result:'ok',keys:[[0xff51,true]],dispatched:1,cdp:0},'MP-08: review #941-2 Shift extends the selection');
-  for (const key of ['Shift+Enter','Shift+Backspace','Shift+a','Ctrl+ArrowLeft','Shift+Shift+Home','Ctrl+a','Ctrl+Shift+Backspace','Ctrl+Ctrl+Delete']) assert.equal((await run({key})).result,'MD-2: unsupported key',key);
+  for (const key of ['Shift+Backspace','Shift+a','Ctrl+ArrowLeft','Shift+Shift+Home','Ctrl+a','Ctrl+Shift+Backspace','Ctrl+Ctrl+Delete']) assert.equal((await run({key})).result,'MD-2: unsupported key',key);
   for (const key of ['Ctrl+Backspace','Ctrl+Delete']) {
     const {result,keys,cdp,sent}=await run({key,raw:true});
     assert.deepEqual([result,keys,cdp],['ok',[],2],`MP-08: review #320-2 ${key} deletes a word through CDP (XTest presses no Ctrl)`);
