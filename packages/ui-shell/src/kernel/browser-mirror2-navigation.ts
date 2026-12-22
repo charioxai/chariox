@@ -151,6 +151,7 @@ export class Mirror2Navigation {
   private filled = false
   private filledAt = 0
   private deferred = false
+  private waiting: HTMLIFrameElement | undefined // the page that is shown once its fonts are here
   private held: HTMLIFrameElement | undefined
   private history = new Map<string, HistoryEntry>()
   private historyFrames = new WeakSet<HTMLIFrameElement>()
@@ -163,7 +164,8 @@ export class Mirror2Navigation {
   private sparseTimer: ReturnType<typeof setTimeout> | undefined
   private cancelEmpty(): void { clearTimeout(this.emptyTimer); this.emptyTimer = undefined }
   private cancelSparse(): void { clearTimeout(this.sparseTimer); this.sparseTimer = undefined }
-  constructor(private container: HTMLElement, private onEmptyPaint?: () => void) { [this.frame, this.loaded, this.mode] = this.create('no-quirks') }
+  /** `onLatePaint`: the page was shown after `present` returned. `fonts`: the wait for the fonts of the page about to be shown. */
+  constructor(private container: HTMLElement, private onLatePaint?: () => void, private fonts?: (doc: Document) => Promise<void> | undefined) { [this.frame, this.loaded, this.mode] = this.create('no-quirks') }
   private revokeUrls(urls: Iterable<string>): void {
     for (const url of urls) if (url.startsWith('blob:')) URL.revokeObjectURL(url)
   }
@@ -405,7 +407,7 @@ export class Mirror2Navigation {
         const frame = this.frame
         this.emptyTimer = setTimeout(() => {
           this.emptyTimer = undefined
-          if (this.frame === frame && frame.contentDocument?.body) { this.reveal(); this.onEmptyPaint?.() }
+          if (this.frame === frame && frame.contentDocument?.body) this.reveal(true)
         }, 2000)
       }
       return
@@ -417,7 +419,7 @@ export class Mirror2Navigation {
         const frame = this.frame
         this.sparseTimer = setTimeout(() => {
           this.sparseTimer = undefined
-          if (this.frame === frame && !this.painted && frame.contentDocument && hasVisibleMirrorContent(frame.contentDocument)) { this.reveal(); this.onEmptyPaint?.() }
+          if (this.frame === frame && !this.painted && frame.contentDocument && hasVisibleMirrorContent(frame.contentDocument)) this.reveal(true)
         }, SPARSE_HOLD_MS)
       }
       return
@@ -439,10 +441,19 @@ export class Mirror2Navigation {
   // The previous page is on screen, inert, while the next one has not painted.
   get replacing(): boolean { return !this.painted && !!this.held }
   hold(): void { this.deferred = true }
-  release(): void { this.deferred = false; if (this.readyToPresent) this.reveal() }
-  private reveal(): void {
+  release(): void { this.deferred = false; if (this.readyToPresent) this.show() }
+  private reveal(late = false): void {
     this.readyToPresent = true
-    if (this.deferred) return
+    if (this.deferred || this.waiting === this.frame) return
+    const frame = this.frame, fonts = this.fonts?.(frame.contentDocument!)
+    if (!fonts) { this.show(); if (late) this.onLatePaint?.(); return }
+    this.waiting = frame
+    void fonts.then(() => {
+      this.waiting = undefined
+      if (this.frame === frame && !this.painted && !this.deferred && frame.contentDocument) { this.show(); this.onLatePaint?.() }
+    })
+  }
+  private show(): void {
     this.cancelEmpty(); this.cancelSparse()
     this.frame.removeAttribute('data-mirror-history-parked')
     this.frame.removeAttribute('aria-hidden')
