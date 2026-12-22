@@ -229,3 +229,45 @@ fn an_undeliverable_event_tells_the_owner() {
         .message
         .starts_with("An event for automation automation was not delivered"));
 }
+
+#[test]
+fn a_sweep_visits_only_installations_with_a_receipt_it_can_change() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let now = crate::session::unix_epoch_ms();
+    let page = |store: &DurableKernelStateStore, now| {
+        store.app_event_installations_page(None, 8, now).unwrap()
+    };
+    let installed = vec![(
+        "local".to_owned(),
+        fixture.catalog.installation_id().to_owned(),
+    )];
+    assert!(page(&store, now).is_empty(), "an App without receipts");
+    drop(store);
+
+    let (store, _sessions, _session, receipt) = setup(&fixture);
+    assert_eq!(page(&store, now), installed, "a receipt that can expire");
+    store
+        .maintain_app_events(
+            AppEventMaintenanceOperation::Classify {
+                owner: "local".into(),
+                catalog: fixture.catalog.clone(),
+                receipt,
+                classification: AppEventClassification::Failed,
+            },
+            budget(),
+        )
+        .unwrap();
+    assert!(page(&store, now).is_empty(), "a finished receipt");
+    let month = chariox_app_runtime::app_outbox::MAX_OCCURRENCE_AGE_MS;
+    assert_eq!(
+        page(&store, now + month + 60_000),
+        installed,
+        "a finished receipt old enough to delete"
+    );
+    drop(store);
+
+    let fixture = Fixture::new();
+    let (store, ..) = queued_fixture(&fixture);
+    assert_eq!(page(&store, now), installed, "a queued receipt to recover");
+}

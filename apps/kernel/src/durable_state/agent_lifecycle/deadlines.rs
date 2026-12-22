@@ -259,7 +259,7 @@ impl DurableKernelStateStore {
     pub(crate) fn stopped_deadline_agents(&self, room: &str) -> Result<Vec<String>, DaemonError> {
         let db = self.lock_connection("agent.deadline")?;
         let mut query = db
-            .prepare(
+            .prepare_cached(
                 "SELECT agent_id FROM agent_deadlines
                  WHERE room_id = ?1 AND json_extract(payload, '$.stopped_at_ms') IS NOT NULL",
             )

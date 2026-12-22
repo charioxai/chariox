@@ -242,7 +242,7 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
     Ok(())
 }
 fn ids(db: &Connection, query: &str, p: impl rusqlite::Params) -> Result<Vec<String>> {
-    let mut q = db.prepare(query).map_err(sql)?;
+    let mut q = db.prepare_cached(query).map_err(sql)?;
     let rows = q.query_map(p, |r| r.get(0)).map_err(sql)?;
     rows.collect::<std::result::Result<Vec<_>, _>>()
         .map_err(sql)

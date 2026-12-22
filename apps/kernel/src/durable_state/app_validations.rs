@@ -270,7 +270,7 @@ impl DurableKernelStateStore {
             .lock_connection("durable_state.app_validations_pending")
             .map_err(|_| "STORAGE_UNAVAILABLE")?;
         let mut statement = connection
-            .prepare(&format!(
+            .prepare_cached(&format!(
                 "SELECT {COLUMNS} FROM (
                    SELECT *, row_number() OVER (
                      PARTITION BY owner_id, installation_id ORDER BY updated_ms, operation_id) AS rank

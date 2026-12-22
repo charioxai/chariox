@@ -598,7 +598,7 @@ impl DurableKernelStateStore {
     pub(crate) fn watchers(&self, owner: Option<&str>) -> Result<Vec<WatcherRecord>, DaemonError> {
         let db = self.lock_connection("notification.watchers.list")?;
         let mut query = db
-            .prepare("SELECT payload_json FROM notification_watchers WHERE ?1 IS NULL OR owner_id=?1 ORDER BY watcher_id")
+            .prepare_cached("SELECT payload_json FROM notification_watchers WHERE ?1 IS NULL OR owner_id=?1 ORDER BY watcher_id")
             .map_err(sql)?;
         let rows = query
             .query_map([owner], |r| r.get::<_, String>(0))

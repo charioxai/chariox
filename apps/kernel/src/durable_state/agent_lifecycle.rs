@@ -1046,7 +1046,7 @@ impl DurableKernelStateStore {
         // Unfinished tasks and unreadable ones (state NULL, so decoding quarantines them), plus the
         // most recent `finished` done or cancelled ones, each found through the (room, state) index.
         let mut q = db
-            .prepare(
+            .prepare_cached(
                 "SELECT task_id,room_id,agent_id,prompt_id,payload FROM agent_tasks WHERE rowid IN (\
                  SELECT rowid FROM agent_tasks WHERE room_id=?1 AND state IN ('working','waiting','blocked') \
                  UNION ALL SELECT rowid FROM agent_tasks WHERE room_id=?1 AND state IS NULL \
@@ -1277,7 +1277,7 @@ impl DurableKernelStateStore {
         agent: Option<&str>,
     ) -> Result<Vec<InboxEvent>, DaemonError> {
         let db = self.lock_connection("agent.lifecycle.queued_messages")?;
-        let mut q = db.prepare(&format!("SELECT sequence,agent_id,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND (?2 IS NULL OR agent_id=?2) AND {OPEN_INBOX_PREDICATE} AND json_valid(payload) AND {QUEUED_MESSAGE} AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence) ORDER BY sequence LIMIT {INBOX_PAGE}")).map_err(sql)?;
+        let mut q = db.prepare_cached(&format!("SELECT sequence,agent_id,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND (?2 IS NULL OR agent_id=?2) AND {OPEN_INBOX_PREDICATE} AND json_valid(payload) AND {QUEUED_MESSAGE} AND NOT EXISTS(SELECT 1 FROM agent_inbox_shown s WHERE s.sequence=agent_inbox.sequence) ORDER BY sequence LIMIT {INBOX_PAGE}")).map_err(sql)?;
         let rows = q
             .query_map(params![room, agent], |r| {
                 Ok((

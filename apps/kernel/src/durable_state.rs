@@ -831,6 +831,8 @@ impl DurableKernelStateStore {
                 operation: "durable_state.read_only",
                 message: error.to_string(),
             })?;
+        // The maintenance passes repeat more statements than the default 16; an evicted one is compiled again each time.
+        connection.set_prepared_statement_cache_capacity(64);
         Ok(Self {
             path,
             connection: Arc::new(Mutex::new(connection)),
