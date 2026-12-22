@@ -38,17 +38,47 @@ export const paddingOrigin = (element: HTMLElement): [number, number] => {
   return [parseFloat(style?.borderLeftWidth ?? '') || 0, parseFloat(style?.borderTopWidth ?? '') || 0]
 }
 
+type SavedStyle = { value: string; priority: string }
+const savedOverflow = new WeakMap<HTMLElement, SavedStyle>()
+const savedPosition = new WeakMap<HTMLElement, SavedStyle>()
+
+const isOwnOverride = (style: CSSStyleDeclaration, prop: string, value: string) =>
+  style.getPropertyValue(prop) === value && style.getPropertyPriority(prop) === 'important'
+
+const overrideStyle = (element: HTMLElement, prop: string, value: string, saved: WeakMap<HTMLElement, SavedStyle>) => {
+  if (!isOwnOverride(element.style, prop, value)) {
+    saved.set(element, { value: element.style.getPropertyValue(prop), priority: element.style.getPropertyPriority(prop) })
+  }
+  element.style.setProperty(prop, value, 'important')
+}
+
+const restoreStyle = (element: HTMLElement, prop: string, ownValue: string, saved: WeakMap<HTMLElement, SavedStyle>): boolean => {
+  const prior = saved.get(element)
+  if (!prior) return false
+  saved.delete(element)
+  if (!isOwnOverride(element.style, prop, ownValue)) return false
+  if (prior.value) element.style.setProperty(prop, prior.value, prior.priority)
+  else element.style.removeProperty(prop)
+  return true
+}
+
 export const isTileInk = (node: Node) => (node as Element).hasAttribute?.(INK) === true
 
 /** Draws the still at its place relative to the element, or removes the drawing (no url). */
 export function paintTileInk(element: HTMLElement, tile: TileBox, url: string | null): void {
   let ink = Array.from(element.children).find(isTileInk) as HTMLElement | undefined
   const cssUrl = safeTileBox(tile) ? safeCssImageUrl(url) : null
-  if (!cssUrl) { ink?.remove(); return }
+  if (!cssUrl) {
+    ink?.remove()
+    restoreStyle(element, 'overflow', 'visible', savedOverflow)
+    restoreStyle(element, 'position', 'relative', savedPosition)
+    return
+  }
   if (!ink) { ink = element.ownerDocument.createElement('div'); ink.setAttribute(INK, ''); element.append(ink) }
   const host = element.style, view = element.ownerDocument.defaultView
-  host.setProperty('overflow', 'visible', 'important'); host.removeProperty('background-image')
-  if (view?.getComputedStyle(element).position === 'static') host.setProperty('position', 'relative', 'important')
+  overrideStyle(element, 'overflow', 'visible', savedOverflow)
+  host.removeProperty('background-image')
+  if (view?.getComputedStyle(element).position === 'static') overrideStyle(element, 'position', 'relative', savedPosition)
   const style = ink.style, [left, top] = paddingOrigin(element)
   for (const [name, value] of Object.entries({ all: 'initial', position: 'absolute', display: 'block', left: `${tile.x - left}px`, top: `${tile.y - top}px`, width: `${tile.width}px`, height: `${tile.height}px`,
     'background-image': `url("${cssUrl}")`, 'background-repeat': 'no-repeat', 'background-size': '100% 100%' })) style.setProperty(name, value, 'important')
