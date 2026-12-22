@@ -330,7 +330,8 @@ impl KernelRuntimeState {
                 .collect();
             let assets = state.person_assets();
             for card in &book {
-                if known.get(card.uid.as_str()) == Some(&card.card.as_str()) {
+                let before = known.get(card.uid.as_str());
+                if before.is_some_and(|before| vcard::is_same_card(before, &card.card)) {
                     continue;
                 }
                 let Some(photo) = vcard::Card::parse(&card.card).photo_bytes() else {

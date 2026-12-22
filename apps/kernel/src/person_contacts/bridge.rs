@@ -5,6 +5,7 @@
 //! First the address book's changes come in (`changes_from_book`), then what the store has more goes out
 //! (`changes_to_book`).
 use super::record::keyed;
+use super::vcard::is_same_card;
 use super::{ContactRecord, Details, Item};
 use crate::durable_state::person_contacts::{BookCard, ContactChange};
 use std::collections::{BTreeMap, BTreeSet};
@@ -94,7 +95,7 @@ pub(crate) fn changes_from_book(
     let mut changes = Vec::new();
     for now in book {
         let before = by_uid.get(now.uid.as_str());
-        if before.is_some_and(|before| before.card == now.card) {
+        if before.is_some_and(|before| is_same_card(&before.card, &now.card)) {
             continue;
         }
         let mut details = cards.details(&now.card);

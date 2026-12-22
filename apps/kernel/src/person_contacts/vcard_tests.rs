@@ -1,5 +1,5 @@
 //! Cards as other apps write them: what Chariox reads of them and what a change leaves alone.
-use super::vcard::{Card, Fields, MAX_PHOTO_BYTES};
+use super::vcard::{is_same_card, Card, Fields, MAX_PHOTO_BYTES};
 use crate::local::{ContactPhone, ContactPhoneLabel};
 
 fn fields(name: &str, numbers: &[&str]) -> Fields {
@@ -17,6 +17,49 @@ fn fields(name: &str, numbers: &[&str]) -> Fields {
         organization: None,
         favorite: false,
         is_me: false,
+    }
+}
+
+#[test]
+fn a_card_is_the_same_however_the_address_book_writes_it_down() {
+    let street = "Street of the long name number 100";
+    let whole = [
+        "BEGIN:VCARD",
+        "VERSION:3.0",
+        "UID:a",
+        "FN:Person A",
+        "TEL;TYPE=HOME;X-EVOLUTION-E164=100,\"+99\":+99 100",
+        &format!("ADR;TYPE=HOME;LABEL=\"a;b\":;;{street};Town of the long name;;12345;Nowhere"),
+        "END:VCARD",
+    ]
+    .join("\r\n");
+    let anew = [
+        "BEGIN:VCARD",
+        "VERSION:3.0",
+        &format!("ADR;LABEL=\"a;b\";TYPE=HOME:;;{street};Town of"),
+        "  the long name;;12345;Nowhere",
+        "FN:Person A",
+        "TEL;TYPE=HOME:+99 100",
+        "UID:a",
+        "END:VCARD",
+    ]
+    .join("\r\n");
+    assert!(is_same_card(&whole, &anew));
+    assert_eq!(
+        Card::parse(&whole).other_lines(),
+        Card::parse(&anew).other_lines()
+    );
+    // It keeps the line it holds, and takes no second one.
+    let mut held = Card::parse(&anew);
+    held.set_other_lines(&Card::parse(&whole).other_lines());
+    assert_eq!(held.to_text().trim_end(), anew);
+    for (from, to) in [
+        ("+99 100", "+99 101"),
+        ("TYPE=HOME", "TYPE=WORK"),
+        ("Town", "City"),
+        ("FN:Person A", "FN:Person B"),
+    ] {
+        assert!(!is_same_card(&whole, &anew.replacen(from, to, 1)), "{to}");
     }
 }
 

@@ -8,6 +8,7 @@ use super::{error_name, log_debug, log_warn, refusal_name, timed_out, uncached, 
 use super::{Bus, DeviceServices};
 use crate::durable_state::person_contacts::{BookCard, ContactChange};
 use crate::error::DaemonError;
+use crate::person_contacts::vcard::{is_same_card, Card};
 use crate::person_contacts::{BookStep, CardNow};
 use futures_util::stream::{select, BoxStream};
 use futures_util::StreamExt as _;
@@ -234,7 +235,7 @@ impl DeviceServices {
         Ok(cards?
             .into_iter()
             .filter_map(|card| {
-                let uid = crate::person_contacts::vcard::Card::parse(&card).id()?;
+                let uid = Card::parse(&card).id()?;
                 Some(CardNow { uid, card })
             })
             .collect())
@@ -262,7 +263,7 @@ impl DeviceServices {
                     let book = &book;
                     async move {
                         match book.get_contact(&uid).await {
-                            Ok(card) => Ok(card == before),
+                            Ok(card) => Ok(is_same_card(&card, &before)),
                             Err(error) if is_contact_not_found(&error) => Ok(false),
                             Err(error) => Err(refused(error)),
                         }

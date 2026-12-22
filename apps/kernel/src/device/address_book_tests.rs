@@ -142,6 +142,28 @@ fn uid_of(card: &str) -> Option<&str> {
     card.lines().find_map(|line| line.strip_prefix("UID:"))
 }
 
+/// A card asked for by its uid is not written as in the list: its uid comes first, and the parameters of a line come
+/// in another order.
+fn read_alone(card: &str) -> String {
+    let (uid, others): (Vec<&str>, Vec<&str>) = card
+        .split("\r\n")
+        .partition(|line| line.starts_with("UID:"));
+    let others = others.into_iter().map(|line| match line.split_once(':') {
+        Some((head, value)) => {
+            let mut parameters = head.split(';');
+            let name = parameters.next().unwrap_or_default();
+            let mut others: Vec<&str> = parameters.collect();
+            others.reverse();
+            others.insert(0, name);
+            format!("{}:{value}", others.join(";"))
+        }
+        None => line.to_owned(),
+    });
+    let mut lines: Vec<String> = others.collect();
+    lines.splice(1..1, uid.into_iter().map(str::to_owned));
+    lines.join("\r\n")
+}
+
 #[zbus::interface(name = "org.gnome.evolution.dataserver.AddressBook")]
 impl Book {
     fn open(&self) -> Vec<String> {
@@ -165,7 +187,7 @@ impl Book {
     fn get_contact(&self, uid: &str) -> Result<String, EdsError> {
         let world = self.called(format!("GetContact {uid}"))?;
         let card = world.cards.iter().find(|(id, _)| id == uid);
-        card.map(|(_, card)| card.clone())
+        card.map(|(_, card)| read_alone(card))
             .ok_or_else(|| EdsError::ContactNotFound(format!("Contact “{uid}” not found")))
     }
 
@@ -400,7 +422,11 @@ async fn the_exchange_adds_changes_and_removes_cards_and_leaves_one_that_moved_o
 
     let machine = phone().await;
     machine.seed(&[
-        card(&["UID:a", "FN:Person A"]),
+        card(&[
+            "UID:a",
+            "FN:Person A",
+            "TEL;TYPE=HOME;X-EVOLUTION-E164=100,\"+99\":+99 100",
+        ]),
         card(&["UID:b", "FN:Person B"]),
         card(&["UID:c", "FN:Person C"]),
     ]);

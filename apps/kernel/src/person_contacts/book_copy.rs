@@ -1,6 +1,6 @@
 //! The private copy of the phone's address book, made before the first take-over, and the steps that put the address
 //! book back as the copy has it.
-use super::vcard::{read_photo_file, Card};
+use super::vcard::{is_same_card, read_photo_file, Card};
 use super::{BookStep, CardNow};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -131,7 +131,7 @@ pub(crate) fn steps_back(copy: &[KeptCard], now: &[CardNow]) -> Vec<BookStep> {
     let mut steps = Vec::new();
     for card in copy {
         match left.remove(card.uid.as_str()) {
-            Some(held) if held == card.card => {}
+            Some(held) if is_same_card(held, &card.card) => {}
             Some(held) => steps.push(BookStep::Change {
                 uid: card.uid.clone(),
                 contact_id: String::new(),

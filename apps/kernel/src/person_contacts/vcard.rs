@@ -135,6 +135,21 @@ impl Line {
         }
     }
 
+    /// The line in one settled form, whoever wrote it last: the address book folds a long line anew, changes the order
+    /// of its parameters from one read to the next and notes on a number how it reads it.
+    fn settled(&self) -> String {
+        let reads = self.text.replace("\r\n ", "").replace("\r\n\t", "");
+        let Some(colon) = find_unquoted(&reads, ':').filter(|_| !reads.contains('\n')) else {
+            return self.text.clone();
+        };
+        let mut parameters = split_unquoted(&reads[..colon], ';');
+        let name = parameters.remove(0);
+        parameters.retain(|parameter| !parameter.starts_with("X-EVOLUTION-E164="));
+        parameters.sort_unstable();
+        parameters.insert(0, name);
+        fold(&format!("{}{}", parameters.join(";"), &reads[colon..]))
+    }
+
     /// A line Chariox writes: `head` is the name with its parameters, `text` the plain value.
     fn written(head: &str, text: &str) -> Self {
         Self::structured(head, &escape(text))
@@ -538,20 +553,20 @@ impl Card {
         }
     }
 
-    /// The lines Chariox reads nothing from, as they came: an address, a birthday, what another app added. Not
+    /// The lines Chariox reads nothing from, each in its settled form: an address, a birthday, what another app added. Not
     /// among them is what the address book itself writes on every card, and the photo.
     pub(crate) fn other_lines(&self) -> Vec<String> {
         self.lines
             .iter()
             .filter(|line| is_other(line))
-            .map(|line| line.text.clone())
+            .map(Line::settled)
             .collect()
     }
 
     /// Makes the card hold these other lines; one it holds already stays in its place.
     pub(crate) fn set_other_lines(&mut self, wanted: &[String]) {
         self.lines
-            .retain(|line| !is_other(line) || wanted.contains(&line.text));
+            .retain(|line| !is_other(line) || wanted.contains(&line.settled()));
         let held = self.other_lines();
         for text in wanted.iter().filter(|text| !held.contains(text)) {
             self.lines.extend(Card::parse(text).lines);
@@ -804,6 +819,17 @@ impl Card {
         self.lines.retain(|line| line.name != name);
         self.lines.splice(place..place, lines);
     }
+}
+
+/// Whether two texts are one card as the address book holds it: the order of the lines and the form they are written
+/// in say nothing.
+pub(crate) fn is_same_card(one: &str, other: &str) -> bool {
+    let settled = |text: &str| {
+        let mut lines: Vec<String> = Card::parse(text).lines.iter().map(Line::settled).collect();
+        lines.sort_unstable();
+        lines
+    };
+    one == other || settled(one) == settled(other)
 }
 
 const CHARIOX_ID: &str = "X-CHARIOX-ID";
