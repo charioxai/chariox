@@ -204,7 +204,10 @@ async fn row1514_a_stop_during_the_start_ends_the_run_and_its_prompt_never_runs(
         .unwrap();
     hold.release();
 
-    let refused = submission.await.unwrap().map(|submission| submission.outcome);
+    let refused = submission
+        .await
+        .unwrap()
+        .map(|submission| submission.outcome);
     assert!(
         matches!(refused, Err(DaemonError::InvalidProviderRunState { .. })),
         "the stopped start is reported to its sender: {refused:?}"
