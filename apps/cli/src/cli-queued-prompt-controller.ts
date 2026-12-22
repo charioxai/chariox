@@ -38,17 +38,26 @@ export type CliQueuedPromptControllerDeps = Record<string, any> & {
   updateSessionChrome: AnyFn
 }
 
+function hasOwn<T extends object>(record: T | null | undefined, key: PropertyKey): boolean {
+  return Boolean(record) && Object.prototype.hasOwnProperty.call(record, key)
+}
+
 export function createCliQueuedPromptController(deps: CliQueuedPromptControllerDeps) {
   const [selectedQueuedPromptIdsByAgent, setSelectedQueuedPromptIdsByAgent] =
     createSignal<Record<string, string>>({})
   const [queuedPromptStatusOverridesByAgent, setQueuedPromptStatusOverridesByAgent] =
     createSignal<Record<string, Record<string, QueuedPromptStripStatusOverride>>>({})
+  const inFlightActions = new Set<string>()
 
   function syncQueuedPromptsForSession(session: RuntimeSession) {
     let changed = false
     const byAgent = syncQueuedPromptEntriesByAgent<TranscriptEntry>(deps.agentPaneEntries(), session)
-    for (const agent of session.agents) {
-      const active = syncActivePromptTranscriptEntriesForAgent<TranscriptEntry>(byAgent.entriesByAgent[agent.id] ?? [], session, agent.id)
+    const agents = Array.isArray(session?.agents) ? session.agents : []
+    for (const agent of agents) {
+      const existingEntries = hasOwn(byAgent.entriesByAgent, agent.id)
+        ? (byAgent.entriesByAgent[agent.id] ?? [])
+        : []
+      const active = syncActivePromptTranscriptEntriesForAgent<TranscriptEntry>(existingEntries, session, agent.id)
       if (active.changed) {
         byAgent.changed = true
         byAgent.entriesByAgent[agent.id] = active.entries
@@ -107,30 +116,45 @@ export function createCliQueuedPromptController(deps: CliQueuedPromptControllerD
       deps.flashFooter("No session attached.", "error")
       return
     }
+    const sessionId = deps.sessionState().id
+    const actionKey = `${sessionId}:${queuedPrompt.agentId}:${queuedPrompt.promptId}`
+    if (inFlightActions.has(actionKey)) {
+      return
+    }
+    inFlightActions.add(actionKey)
+    const bindingStillCurrent = () => deps.sessionState()?.id === sessionId
+      && deps.attachmentState()?.id === attachment.id
 
     void (async () => {
       // Let the request reach the socket before rebuilding a long queue's layout.
-      const pendingLayout = setTimeout(() => updateQueuedPromptEntryStatus(
-        queuedPrompt.agentId,
-        queuedPrompt.promptId,
-        action === "steer" ? "steering" : "cancelling",
-      ), 0)
+      const pendingLayout = setTimeout(() => {
+        if (!bindingStillCurrent()) return
+        updateQueuedPromptEntryStatus(
+          queuedPrompt.agentId,
+          queuedPrompt.promptId,
+          action === "steer" ? "steering" : "cancelling",
+        )
+      }, 0)
       try {
         const payload = action === "steer"
           ? await steerQueuedPrompt(
             deps.client,
-            deps.sessionState().id,
+            sessionId,
             attachment.id,
             queuedPrompt.agentId,
             queuedPrompt.promptId,
           )
           : await cancelQueuedPrompt(
             deps.client,
-            deps.sessionState().id,
+            sessionId,
             attachment.id,
             queuedPrompt.agentId,
             queuedPrompt.promptId,
           )
+        if (!bindingStillCurrent()) {
+          updateQueuedPromptStatusOverride(queuedPrompt.agentId, queuedPrompt.promptId, "queued")
+          return
+        }
         if (action === "steer") {
           deps.appendSteeredPrompt(entry.text, queuedPrompt.agentId, {
             promptId: payload.prompt.id,
@@ -141,9 +165,21 @@ export function createCliQueuedPromptController(deps: CliQueuedPromptControllerD
         updateQueuedPromptStatusOverride(queuedPrompt.agentId, queuedPrompt.promptId, "queued")
         deps.updateSessionChrome()
       } catch (error) {
-        updateQueuedPromptEntryStatus(queuedPrompt.agentId, queuedPrompt.promptId, "queued")
+        if (!bindingStillCurrent()) {
+          updateQueuedPromptStatusOverride(queuedPrompt.agentId, queuedPrompt.promptId, "queued")
+          return
+        }
+        updateQueuedPromptEntryStatus(
+          queuedPrompt.agentId,
+          queuedPrompt.promptId,
+          "queued",
+          queuedPrompt,
+        )
         deps.flashFooter(deps.formatError(error), "error")
-      } finally { clearTimeout(pendingLayout) }
+      } finally {
+        clearTimeout(pendingLayout)
+        inFlightActions.delete(actionKey)
+      }
     })()
   }
 
@@ -152,9 +188,11 @@ export function createCliQueuedPromptController(deps: CliQueuedPromptControllerD
   }
 
   function queuedPromptStripItemsForAgentId(agentId: string | null | undefined): QueuedPromptStripItem[] {
+    const paneEntries = deps.agentPaneEntries()
+    const entries = agentId && hasOwn(paneEntries, agentId) ? (paneEntries[agentId] ?? []) : []
     return queuedPromptStripItemsForAgent(
       deps.sessionState(),
-      agentId ? (deps.agentPaneEntries()[agentId] ?? []) : [],
+      entries,
       agentId,
       queuedPromptStatusOverridesForAgent(agentId),
     )
@@ -164,9 +202,10 @@ export function createCliQueuedPromptController(deps: CliQueuedPromptControllerD
     if (!agentId) {
       return -1
     }
+    const selectedByAgent = selectedQueuedPromptIdsByAgent()
     return selectedQueuedPromptIndex(
       queuedPromptStripItemsForAgentId(agentId),
-      selectedQueuedPromptIdsByAgent()[agentId],
+      hasOwn(selectedByAgent, agentId) ? selectedByAgent[agentId] : undefined,
     )
   }
 
@@ -217,12 +256,14 @@ export function createCliQueuedPromptController(deps: CliQueuedPromptControllerD
       return false
     }
     const items = queuedPromptStripItemsForAgentId(agentId)
-    const selectedIndex = selectedQueuedPromptIndex(items, selectedQueuedPromptIdsByAgent()[agentId])
+    const selectedByAgent = selectedQueuedPromptIdsByAgent()
+    const currentSelectedId = hasOwn(selectedByAgent, agentId) ? selectedByAgent[agentId] : undefined
+    const selectedIndex = selectedQueuedPromptIndex(items, currentSelectedId)
     const item = selectedIndex >= 0 ? items[selectedIndex] : undefined
     if (!item) {
       return false
     }
-    if (selectedQueuedPromptIdsByAgent()[agentId] !== item.promptId) {
+    if (currentSelectedId !== item.promptId) {
       setSelectedQueuedPromptIdsByAgent((current) => ({
         ...current,
         [agentId]: item.promptId,
@@ -235,12 +276,16 @@ export function createCliQueuedPromptController(deps: CliQueuedPromptControllerD
   }
 
   function queuedPromptStatusOverridesForAgent(agentId: string | null | undefined): QueuedPromptStripStatusOverride[] {
-    return agentId ? Object.values(queuedPromptStatusOverridesByAgent()[agentId] ?? {}) : []
+    if (!agentId) return []
+    const allOverrides = queuedPromptStatusOverridesByAgent()
+    return hasOwn(allOverrides, agentId) ? Object.values(allOverrides[agentId] ?? {}) : []
   }
 
   function selectQueuedPromptByDelta(agentId: string, delta: number): boolean {
     const items = queuedPromptStripItemsForAgentId(agentId)
-    const nextPromptId = nextQueuedPromptSelectionId(items, selectedQueuedPromptIdsByAgent()[agentId], delta)
+    const selectedByAgent = selectedQueuedPromptIdsByAgent()
+    const currentSelectedId = hasOwn(selectedByAgent, agentId) ? selectedByAgent[agentId] : undefined
+    const nextPromptId = nextQueuedPromptSelectionId(items, currentSelectedId, delta)
     if (!nextPromptId) {
       return false
     }
@@ -257,11 +302,29 @@ export function createCliQueuedPromptController(deps: CliQueuedPromptControllerD
     agentId: string,
     promptId: string,
     status: "queued" | "steering" | "cancelling",
+    restoreFrom?: NonNullable<TranscriptEntry["queuedPrompt"]>,
   ) {
     updateQueuedPromptStatusOverride(agentId, promptId, status)
     const updateEntries = (currentEntries: TranscriptEntry[]) => currentEntries.map((candidate) => {
       if (candidate.queuedPrompt?.agentId !== agentId || candidate.queuedPrompt.promptId !== promptId) {
         return candidate
+      }
+      if (status === "queued") {
+        const steerDisabled = restoreFrom ? restoreFrom.steerDisabled : candidate.queuedPrompt.steerDisabled
+        return {
+          ...candidate,
+          queuedPrompt: {
+            ...candidate.queuedPrompt,
+            status: "queued",
+            steerDisabled,
+            canSteer: restoreFrom ? restoreFrom.canSteer : !steerDisabled,
+            canCancel: restoreFrom ? restoreFrom.canCancel : true,
+            steerDisabledReason: restoreFrom
+              ? restoreFrom.steerDisabledReason
+              : (steerDisabled ? candidate.queuedPrompt.steerDisabledReason : undefined),
+            cancelDisabledReason: restoreFrom ? restoreFrom.cancelDisabledReason : undefined,
+          },
+        }
       }
       return {
         ...candidate,
@@ -294,7 +357,8 @@ export function createCliQueuedPromptController(deps: CliQueuedPromptControllerD
   ) {
     setQueuedPromptStatusOverridesByAgent((current) => {
       const next = { ...current }
-      const agentOverrides = { ...(next[agentId] ?? {}) }
+      const existingForAgent = hasOwn(next, agentId) ? next[agentId] : undefined
+      const agentOverrides = { ...(existingForAgent ?? {}) }
       if (status === "queued") {
         delete agentOverrides[promptId]
       } else {

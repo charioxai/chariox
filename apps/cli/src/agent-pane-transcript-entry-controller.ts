@@ -36,7 +36,8 @@ export function createAgentPaneTranscriptEntryController(
     if (!agentId) {
       return
     }
-    deps.setAgentPanePreview(agentId, formatTranscriptPreview([...previewEntries]))
+    const safeEntries = Array.isArray(previewEntries) ? [...previewEntries] : []
+    deps.setAgentPanePreview(agentId, formatTranscriptPreview(safeEntries))
   }
 
   const appendPreview = (agentId: string | null | undefined, line: string) => {
@@ -47,14 +48,20 @@ export function createAgentPaneTranscriptEntryController(
     if (!normalized) {
       return
     }
-    deps.updateAgentPanePreviews((current) => ({
-      ...current,
-      [agentId]: appendPreviewLine(current[agentId] ?? "", normalized),
-    }))
+    deps.updateAgentPanePreviews((current) => {
+      const existing = Object.prototype.hasOwnProperty.call(current, agentId)
+        ? (current[agentId] ?? "")
+        : ""
+      return {
+        ...current,
+        [agentId]: appendPreviewLine(existing, normalized),
+      }
+    })
   }
 
   const hasTrailingUserPrompt = (agentId: string, text: string, promptId?: string | null) => {
-    return transcriptHasTrailingUserPrompt(deps.currentAgentPaneEntries(agentId), text, promptId)
+    const entries = deps.currentAgentPaneEntries(agentId)
+    return transcriptHasTrailingUserPrompt(Array.isArray(entries) ? entries : [], text, promptId)
   }
 
   const appendEntry = (
@@ -62,7 +69,8 @@ export function createAgentPaneTranscriptEntryController(
     entry: Omit<TranscriptEntry, "id">,
     turnIds = deps.collapsedTurnIdsForAgent(agentId),
   ) => {
-    const currentEntries = deps.currentAgentPaneEntries(agentId).map((item) => ({ ...item }))
+    const rawEntries = deps.currentAgentPaneEntries(agentId)
+    const currentEntries = (Array.isArray(rawEntries) ? rawEntries : []).map((item) => ({ ...item }))
     const previousEntry = currentEntries.at(-1)
     if (shouldSkipConsecutiveTranscriptEntry(previousEntry, entry)) {
       return
@@ -84,5 +92,6 @@ export function createAgentPaneTranscriptEntryController(
 }
 
 function normalizePreviewLine(line: string) {
+  if (typeof line !== "string") return ""
   return line.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim()
 }
