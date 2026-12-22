@@ -51,7 +51,7 @@ throw new Error("unexpected Docker operation: " + JSON.stringify(args));
   }
 }
 
-test("provider sandbox compatibility fails before runtime startup when its isolation probe fails", async () => {
+async function runProvisionerWithProbeStatus(probeStatus) {
   const root = await mkdtemp(join(tmpdir(), "chariox-provider-sandbox-probe-"))
   try {
     const dockerLog = join(root, "docker.jsonl")
@@ -89,7 +89,7 @@ if (args[0] === "exec" && args.includes("python3")) {
   console.log(JSON.stringify({ disposition: "clear", profileProcessCount: 0 }));
   process.exit(0);
 }
-if (args[0] === "exec" && args.includes("bwrap")) process.exit(41);
+if (args[0] === "exec" && args.includes("bwrap")) process.exit(${probeStatus});
 if (args[0] === "exec") process.exit(0);
 throw new Error("unexpected Docker operation: " + JSON.stringify(args));
 `, { mode: 0o700 })
@@ -112,24 +112,38 @@ throw new Error("unexpected Docker operation: " + JSON.stringify(args));
       },
     })
 
-    assert.notEqual(result.status, 0)
-    assert.match(result.stderr, /provider sandbox compatibility probe failed/)
     const calls = (await readFile(dockerLog, "utf8")).trim().split("\n").map(JSON.parse)
     const probe = calls.find((args) => args[0] === "exec" && args.includes("bwrap"))
     assert.ok(probe)
-    assert.ok(probe.includes("setpriv"))
-    assert.ok(probe.includes("--no-new-privs"))
-    assert.ok(probe.includes("--unshare-user"))
-    assert.ok(probe.includes("--disable-userns"), "probe must exercise the provider launch namespace restriction")
-    assert.ok(probe.includes("--cap-drop"), "probe must exercise provider capability dropping")
-    assert.ok(probe.includes("--ro-bind"))
-    assert.equal(
-      calls.some((args) => args.at(-1) === "/opt/chariox-slice/start-runtime.sh"),
-      false,
-      "the worker runtime must not start after a failed isolation probe",
-    )
+    const runtimeStarted = calls.some((args) => args.at(-1) === "/opt/chariox-slice/start-runtime.sh")
+    return { result, probe, runtimeStarted }
   } finally {
     await rm(root, { recursive: true, force: true })
+  }
+}
+
+test("provider sandbox compatibility fails before runtime startup when its isolation probe fails", async () => {
+  const { result, probe, runtimeStarted } = await runProvisionerWithProbeStatus(41)
+  assert.notEqual(result.status, 0)
+  assert.match(result.stderr, /provider sandbox compatibility probe failed with status 41; the selected Docker security boundary/)
+  assert.ok(probe.includes("setpriv"))
+  assert.ok(probe.includes("--no-new-privs"))
+  assert.ok(probe.includes("--unshare-user"))
+  assert.ok(probe.includes("--disable-userns"), "probe must exercise the provider launch namespace restriction")
+  assert.ok(probe.includes("--cap-drop"), "probe must exercise provider capability dropping")
+  assert.ok(probe.includes("--ro-bind"))
+  // docker exec's starter exits at once; with this option the kernel then kills bwrap at random.
+  assert.ok(!probe.includes("--die-with-parent"), "probe must not depend on docker exec's short-lived starter")
+  assert.equal(runtimeStarted, false, "the worker runtime must not start after a failed isolation probe")
+})
+
+test("a killed or slow isolation probe does not blame the Docker security boundary", async () => {
+  for (const [status, reason] of [[137, /stopped by signal 9 before it finished/], [124, /did not finish within 30 seconds/]]) {
+    const { result, runtimeStarted } = await runProvisionerWithProbeStatus(status)
+    assert.notEqual(result.status, 0)
+    assert.match(result.stderr, reason)
+    assert.doesNotMatch(result.stderr, /security boundary/)
+    assert.equal(runtimeStarted, false)
   }
 })
 
