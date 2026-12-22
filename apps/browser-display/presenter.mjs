@@ -59,7 +59,7 @@ export async function supportedCodecs() {
 }
 export class BrowserDisplayPresenter {
   constructor(canvas, binding, onTiming = () => {}, warmDecoder = null, videoOptions = {}) {
-    this.canvas = canvas; this.binding = binding; this.sequence = 0; this.documentId = null;
+    this.canvas = canvas; this.binding = binding; this.sequence = 0; this.documentId = null; this.videoSequence = null;
     this.busy = false; this.closed = false;
     this.onTiming = onTiming;
     // MP-08/MP-10/MP-11: request the low-latency compositor path before the
@@ -71,30 +71,46 @@ export class BrowserDisplayPresenter {
     else if(globalThis.Worker&&globalThis.VideoDecoder){try{this.workerDecoder=new WorkerVideoDecoder();}catch{/* Codec admission/presentation owns worker failures. */}}
   }
   getWorkerDecoder(){if(!this.workerDecoder||this.workerDecoder.closed)this.workerDecoder=new WorkerVideoDecoder();return this.workerDecoder;}
-  validate(frame,sequence) {
-    if (frame.subscription_id !== this.binding.subscription_id || frame.generation !== this.binding.generation || frame.tab_id !== this.binding.tab_id || frame.sequence <= sequence) return false;
+  resolveBinding(frame,sequence,binding=this.binding) {
+    if (frame.subscription_id !== binding.subscription_id || frame.generation !== binding.generation || frame.tab_id !== binding.tab_id || frame.sequence <= sequence) return null;
     // Row 487: the kernel rebound this visible page to the resized window: the same binding at a later window epoch and
-    // its new size (validated like a subscribe reply's region). Input names the new epoch from here on.
-    const rebound = reboundBinding(this.binding, frame);
-    if (rebound) this.binding = rebound;
-    if (!Number.isSafeInteger(frame.sequence) || ![1, 2].includes(frame.device_scale_factor) || frame.width !== frame.css_width * frame.device_scale_factor || frame.height !== frame.css_height * frame.device_scale_factor || !displayGeometryMatches(this.binding,frame) || typeof frame.document_id !== 'string' || !frame.document_id || frame.document_id.length > 256) throw new Error('MD-DISPLAY: invalid geometry/binding');
-    return true;
+    // its new size (validated like a subscribe reply's region). Keep `this.binding` unchanged until the frame commits.
+    const next = reboundBinding(binding, frame) ?? binding;
+    if (!Number.isSafeInteger(frame.sequence) || ![1, 2].includes(frame.device_scale_factor) || frame.width !== frame.css_width * frame.device_scale_factor || frame.height !== frame.css_height * frame.device_scale_factor || !displayGeometryMatches(next,frame) || typeof frame.document_id !== 'string' || !frame.document_id || frame.document_id.length > 256) throw new Error('MD-DISPLAY: invalid geometry/binding');
+    return next;
+  }
+  validate(frame,sequence) {
+    return this.resolveBinding(frame,sequence) !== null;
+  }
+  resetDecodeState(clearVideo=false) {
+    if (clearVideo) this.videoSequence = null;
+    this.decodeSequence = this.sequence;
+    this.decodeDocumentId = this.documentId;
+    this.decodeBinding = this.binding;
+    this.decodeVideoSequence = this.videoSequence;
   }
   prepareVideo(frame) {
     if(this.prepared.has(frame))return;
     const prepare=async()=>{
-      if(this.closed||!this.validate(frame,this.decodeSequence??this.sequence))throw Error('MD-DISPLAY: rejected video binding');
+      const nextBinding=this.resolveBinding(frame,this.decodeSequence??this.sequence,this.decodeBinding??this.binding);
+      if(this.closed||!nextBinding)throw Error('MD-DISPLAY: rejected video binding');
       if(!validMoves(frame))throw Error('MD-DISPLAY: move geometry');
       if(frame.kind!=='video'||!videoCodecs.includes(frame.codec)||typeof frame.key!=='boolean')throw Error('MD-DISPLAY: unsupported frame');
-      const sequence=this.decodeSequence??this.sequence,documentId=this.decodeDocumentId??this.documentId;
-      if(!frame.key&&(this.videoSequence===null||sequence!==frame.sequence-1||!this.binding.tab_display&&documentId!==frame.document_id))throw Error('MD-DISPLAY: video base lost; subscribe afresh');
-      this.decodeSequence=frame.sequence;this.decodeDocumentId=frame.document_id;
+      const sequence=this.decodeSequence??this.sequence,documentId=this.decodeDocumentId??this.documentId,videoSequence=this.decodeVideoSequence??this.videoSequence;
+      if(!frame.key&&(videoSequence===null||sequence!==frame.sequence-1||!nextBinding.tab_display&&documentId!==frame.document_id))throw Error('MD-DISPLAY: video base lost; subscribe afresh');
+      this.decodeSequence=frame.sequence;this.decodeDocumentId=frame.document_id;this.decodeBinding=nextBinding;this.decodeVideoSequence=frame.sequence;
       if(!globalThis.Worker)return null;
       this.prediction?.restore();
       const decoder=this.getWorkerDecoder();this.videoSink.setup(decoder);
-      const payload=bytes(frame.data),receivedAt=frame[Symbol.for('chariox.display.receivedAt')];
-      if(Number.isFinite(receivedAt))this.onTiming('client_receive',receivedAt,{sequence:frame.sequence,receivedAt,decodeSubmittedAt:performance.timeOrigin+performance.now()});
-      const result=await decoder.decode(frame,payload,8,true,this.videoSink.externalSink);
+      let result;
+      try{
+        const payload=bytes(frame.data),receivedAt=frame[Symbol.for('chariox.display.receivedAt')];
+        if(Number.isFinite(receivedAt))this.onTiming('client_receive',receivedAt,{sequence:frame.sequence,receivedAt,decodeSubmittedAt:performance.timeOrigin+performance.now()});
+        result=await decoder.decode(frame,payload,8,true,this.videoSink.externalSink);
+      }catch(error){
+        if(this.decodeSequence===frame.sequence)this.resetDecodeState();
+        throw error;
+      }
       if(this.closed){result.image?.close();throw Error('MD-DISPLAY: presenter closed');}
       try{
         // MP-08/MP-10/MP-11: an opaque consumer copies this detached canvas
@@ -102,7 +118,11 @@ export class BrowserDisplayPresenter {
         if(this.canvas.isConnected===false)this.deferredVideo.set(frame,{decodedAt:result.decodedAt,...(result.writtenAt!==undefined?{writtenAt:result.writtenAt}:{}),...(result.timestamp!==undefined?{timestamp:result.timestamp}:{})});
         else await this.commitVideo(result,frame);
         return result.image;
-      }catch(error){result.image?.close();throw error;}
+      }catch(error){
+        result.image?.close();
+        if(this.decodeSequence===frame.sequence)this.resetDecodeState();
+        throw error;
+      }
     };
     const output=prepare();output.catch(()=>{});this.prepared.set(frame,output);
   }
@@ -117,7 +137,8 @@ export class BrowserDisplayPresenter {
   async present(frame) {
     if (this.closed) {this.prepared.get(frame)?.then(image=>image?.close(),()=>{});return false;}
     if (this.busy) throw new Error('MD-DISPLAY: await presentation before granting next credit');
-    if (!this.validate(frame,this.sequence)) return false;
+    const nextBinding = this.resolveBinding(frame,this.sequence,this.binding);
+    if (!nextBinding) return false;
     if (['tiles','stripes'].includes(frame.kind) && !independentStripeCover(frame) && (frame.base_sequence !== this.sequence || frame.document_id !== this.documentId)) throw new Error('MD-DISPLAY: repair base lost; subscribe afresh');
     if (!validMoves(frame)) throw new Error('MD-DISPLAY: move geometry');
     this.prediction?.restore();
@@ -169,7 +190,7 @@ export class BrowserDisplayPresenter {
           this.decoder.configure({ codec:frame.codec, codedWidth:frame.width, codedHeight:frame.height, optimizeForLatency:true, ...(frame.codec.startsWith('avc1.')?{colorSpace:{primaries:'bt709',transfer:'bt709',matrix:'smpte170m',fullRange:false}}:{}) });
           this.videoSequence = null;
         }
-        if (!frame.key && (this.videoSequence === null || this.sequence !== frame.sequence-1 || !this.binding.tab_display && this.documentId !== frame.document_id)) throw Error('MD-DISPLAY: video base lost; subscribe afresh');
+        if (!frame.key && (this.videoSequence === null || this.sequence !== frame.sequence-1 || !nextBinding.tab_display && this.documentId !== frame.document_id)) { this.discardPrepared(frame); throw Error('MD-DISPLAY: video base lost; subscribe afresh'); }
         let output, timer;
         try {
           output = globalThis.Worker ? await this.prepared.get(frame) : await new Promise((resolve,reject) => {
@@ -178,7 +199,10 @@ export class BrowserDisplayPresenter {
             this.decoder.decode(new EncodedVideoChunk({type:frame.key?'key':'delta',timestamp:frame.sequence*33333,data:bytes(frame.data)}));
           });
           if (output && !((output.displayWidth === frame.width && output.displayHeight === frame.height) || (output.displayWidth === frame.css_width && output.displayHeight === frame.css_height) || (frame.css_width===1920 && frame.css_height===1080 && output.displayWidth===1280 && output.displayHeight===720))) throw Error('MD-DISPLAY: decoded geometry');
-          videoFrame=output;output=null;this.videoSequence=frame.sequence;
+          videoFrame=output;output=null;
+        } catch (error) {
+          this.resetDecodeState(true);
+          throw error;
         } finally { clearTimeout(timer); this.decoded=null; output?.close(); }
       } else throw new Error('MD-DISPLAY: unsupported frame');
       if (this.closed) return false;
@@ -219,8 +243,10 @@ export class BrowserDisplayPresenter {
         }
         else if(!isVideoFrame){this.videoSink.overlay(frame);this.canvas.getContext('2d').drawImage(back, 0, 0);}
       }
+      this.binding = nextBinding;
       this.sequence = frame.sequence; this.documentId = frame.document_id;
-      if(!isVideoFrame){this.decodeSequence=frame.sequence;this.decodeDocumentId=frame.document_id;}
+      if(isVideoFrame)this.videoSequence=frame.sequence;
+      else this.resetDecodeState();
       if(!globalThis.Worker||!isVideoFrame)this.onTiming('client_present', presented);
       return true;
     } finally { for(const row of stripes??[])row.output.close();videoFrame?.close();for(const bitmap of bitmaps)bitmap?.close(); this.busy = false; }

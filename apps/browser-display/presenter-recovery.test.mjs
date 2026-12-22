@@ -74,3 +74,47 @@ for(const [independent,size,count,expected] of [[true,1,12,[9,10,11,12]],[false,
   assert.equal(stream.error,null);
  }finally{await stream?.close();BrowserDisplayPresenter.prototype.present=previous}
 });
+
+test('resize_rebind failure or invalid geometry does not mutate presenter.binding before commit',async()=>{
+ const binding={subscription_id:'s',generation:1,tab_id:'t',source_kind:'region',binding_id:'r',document_id:'d',sequence:1,device_scale_factor:1,css_width:320,css_height:200,resize_rebind:true};
+ const canvas={width:320,height:200,style:{},getContext:()=>({clearRect(){},drawImage(){}})};
+ const prior={Worker:globalThis.Worker,OffscreenCanvas:globalThis.OffscreenCanvas,createImageBitmap:globalThis.createImageBitmap};
+ globalThis.Worker=class{};
+ globalThis.OffscreenCanvas=class{constructor(w,h){this.width=w;this.height=h}getContext(){return {drawImage(){}}}};
+ globalThis.createImageBitmap=async()=>({width:320,height:200,close(){}});
+ const presenter=new BrowserDisplayPresenter(canvas,{...binding});
+ try{
+  assert.throws(()=>presenter.validate({subscription_id:'s',generation:1,tab_id:'t',document_id:'',sequence:1,binding_sequence:2,kind:'png',css_width:400,css_height:240,width:400,height:240,device_scale_factor:1},0),/geometry\/binding/);
+  assert.deepEqual([presenter.binding.sequence,presenter.binding.css_width,presenter.binding.css_height],[1,320,200]);
+  await presenter.present({subscription_id:'s',generation:1,tab_id:'t',document_id:'d',sequence:1,kind:'png',css_width:320,css_height:200,width:320,height:200,device_scale_factor:1,data:new Uint8Array([1])});
+  presenter.getWorkerDecoder=()=>({closed:false,setSink(){},decode:async()=>{throw Error('MD-DISPLAY: worker decode failed')}});
+  await assert.rejects(presenter.present({subscription_id:'s',generation:1,tab_id:'t',document_id:'d',sequence:2,binding_sequence:2,kind:'video',codec:'vp8',key:true,css_width:400,css_height:240,width:400,height:240,device_scale_factor:1,data:new Uint8Array([1])}),/worker decode failed/);
+  assert.deepEqual([presenter.binding.sequence,presenter.binding.css_width,presenter.binding.css_height],[1,320,200]);
+  assert.equal(await presenter.present({subscription_id:'s',generation:1,tab_id:'t',document_id:'d',sequence:3,kind:'png',css_width:320,css_height:200,width:320,height:200,device_scale_factor:1,data:new Uint8Array([1])}),true);
+ }finally{presenter.close();Object.assign(globalThis,prior)}
+});
+
+test('video delta without prior video key or after worker decode failure rejects as video base lost before worker dispatch',async()=>{
+ const binding={subscription_id:'s',generation:1,tab_id:'t',source_kind:'region',binding_id:'r',document_id:'d',sequence:1,device_scale_factor:1,css_width:320,css_height:200,resize_rebind:true};
+ const canvas={width:320,height:200,style:{},getContext:()=>({clearRect(){},drawImage(){}})};
+ const prior={Worker:globalThis.Worker,OffscreenCanvas:globalThis.OffscreenCanvas,createImageBitmap:globalThis.createImageBitmap};
+ globalThis.Worker=class{};
+ globalThis.OffscreenCanvas=class{constructor(w,h){this.width=w;this.height=h}getContext(){return {drawImage(){}}}};
+ globalThis.createImageBitmap=async()=>({width:320,height:200,close(){}});
+ const presenter=new BrowserDisplayPresenter(canvas,{...binding});
+ let workerCalls=0,failDecode=false;
+ presenter.getWorkerDecoder=()=>({closed:false,setSink(){},decode:async frame=>{workerCalls++;if(failDecode)throw Error('MD-DISPLAY: worker decode failed');return {image:{displayWidth:frame.width,displayHeight:frame.height,close(){},clone(){return this}},decodedAt:1}}});
+ try{
+  await presenter.present({subscription_id:'s',generation:1,tab_id:'t',document_id:'d',sequence:1,kind:'png',css_width:320,css_height:200,width:320,height:200,device_scale_factor:1,data:new Uint8Array([1])});
+  await assert.rejects(presenter.present({subscription_id:'s',generation:1,tab_id:'t',document_id:'d',sequence:2,kind:'video',codec:'vp8',key:false,css_width:320,css_height:200,width:320,height:200,device_scale_factor:1,data:new Uint8Array([1])}),/video base lost/);
+  assert.equal(workerCalls,0);
+  // Key succeeds, next delta fails decode -> videoSequence resets to null so post-recovery delta rejects without dispatching.
+  assert.equal(await presenter.present({subscription_id:'s',generation:1,tab_id:'t',document_id:'d',sequence:3,kind:'video',codec:'vp8',key:true,css_width:320,css_height:200,width:320,height:200,device_scale_factor:1,data:new Uint8Array([1])}),true);
+  failDecode=true;
+  await assert.rejects(presenter.present({subscription_id:'s',generation:1,tab_id:'t',document_id:'d',sequence:4,kind:'video',codec:'vp8',key:false,css_width:320,css_height:200,width:320,height:200,device_scale_factor:1,data:new Uint8Array([1])}),/worker decode failed/);
+  await presenter.present({subscription_id:'s',generation:1,tab_id:'t',document_id:'d',sequence:5,kind:'png',css_width:320,css_height:200,width:320,height:200,device_scale_factor:1,data:new Uint8Array([1])});
+  const before=workerCalls;
+  await assert.rejects(presenter.present({subscription_id:'s',generation:1,tab_id:'t',document_id:'d',sequence:6,kind:'video',codec:'vp8',key:false,css_width:320,css_height:200,width:320,height:200,device_scale_factor:1,data:new Uint8Array([1])}),/video base lost/);
+  assert.equal(workerCalls,before);
+ }finally{presenter.close();Object.assign(globalThis,prior)}
+});
