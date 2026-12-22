@@ -5,7 +5,7 @@ import {chromeBandHeight} from './kernel-browser-geometry.mjs';
 // protected reference must match the negotiated physical capture exactly.
 export async function fitNativeViewport({connection,windowId,sessionId,width,height,hostScale=1,measure,wait=delay}) {
  if(![width,height].every(n=>Number.isSafeInteger(n)&&n>0)||![1,2].includes(hostScale))throw Error('native viewport geometry invalid');
- const initial={width:width/hostScale,height:height/hostScale+chromeBandHeight},bounds={...initial};
+ const initial={width:Math.max(1,Math.round(width/hostScale)),height:Math.max(1,Math.round(height/hostScale+chromeBandHeight))},bounds={...initial};
  for(let attempt=0;attempt<4;attempt++){
   let settled=false;
   for(let n=0;n<50;n++){
@@ -18,12 +18,12 @@ export async function fitNativeViewport({connection,windowId,sessionId,width,hei
   await connection.send('Page.bringToFront',{},sessionId);
   await wait(100);
   const actual=await measure();
+  if(!actual||![actual.width,actual.height].every(n=>Number.isSafeInteger(n)&&n>0))break;
   if(actual.width===width&&actual.height===height)return;
-  if(![actual.width,actual.height].every(n=>Number.isSafeInteger(n)&&n>0))break;
   const next={width:Math.round(bounds.width+(width-actual.width)/hostScale),height:Math.round(bounds.height+(height-actual.height)/hostScale)};
   // Decorations are a small, bounded correction, never a substitute for
   // proving the surface. Large or oscillating mismatches refuse capture.
-  if(Math.abs(next.width-initial.width)>64||Math.abs(next.height-initial.height)>128)break;
+  if(next.width<1||next.height<1||Math.abs(next.width-initial.width)>64||Math.abs(next.height-initial.height)>128)break;
   Object.assign(bounds,next);
  }
  throw Error('native viewport geometry differed');
