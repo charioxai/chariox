@@ -2004,7 +2004,13 @@ mod tests {
         let mut app =
             crate::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
         let (room, agent) = crate::app::KernelSessionService::new(&mut app)
-            .create_session(worktree.session_request())
+            // A delivered wake starts the agent's provider, and the test's runtime
+            // waits for that start when it ends: the stand-in starts at once.
+            .create_session(
+                worktree
+                    .session_request()
+                    .with_agent_defaults(crate::session::SessionAgentDefaults::new("dev-stub")),
+            )
             .unwrap();
         let now = crate::session::unix_epoch_ms();
         let store = app.durable_state_store();
