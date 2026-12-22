@@ -424,3 +424,14 @@ test("Enter on a partial subcommand of the typed command still picks it", () => 
 
   assert.equal(harness.controller.handleKey(handledKey("return").event), true)
 })
+
+test("moveSelection wraps large negative deltas into valid bounds and ignores non-finite deltas", () => {
+  const harness = createHarness("/")
+  harness.controller.sync("/")
+  const count = harness.controller.items().length
+  assert.ok(count >= 2)
+  harness.controller.moveSelection(-count * 3 - 1)
+  assert.equal(harness.controller.selectedIndex(), count - 1)
+  harness.controller.moveSelection(Number.NaN)
+  assert.equal(harness.controller.selectedIndex(), count - 1)
+})
