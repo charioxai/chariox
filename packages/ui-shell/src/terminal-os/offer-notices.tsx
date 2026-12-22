@@ -5,11 +5,11 @@ import { runtimeCardClass } from "@chariox/kernel-client/runtime-card-types"
 import { memo, useContext, useEffect, useMemo } from "react"
 import type { OfferNotice } from "./app-offers.js"
 
-function FileLink({ notice }: { readonly notice: Extract<OfferNotice, { kind: "file" }> }) {
+const FileLink = memo(function FileLink({ notice }: { readonly notice: Extract<OfferNotice, { kind: "file" }> }) {
   const url = useMemo(() => URL.createObjectURL(new Blob([Uint8Array.from(atob(notice.contentsBase64), char => char.charCodeAt(0))])), [notice])
   useEffect(() => () => URL.revokeObjectURL(url), [url])
   return <ShellLink className="work-icon-action work-choice primary" data-action="save-offered-file" href={url} download={notice.name}>Save {notice.name}</ShellLink>
-}
+})
 
 export const OfferNotices = memo(function OfferNotices({ notices, onDismiss, copy }: { readonly notices: readonly OfferNotice[]; readonly onDismiss: (id: string) => void; readonly copy: (text: string) => void }) {
   const kioskLink = useContext(KioskLinkContext)

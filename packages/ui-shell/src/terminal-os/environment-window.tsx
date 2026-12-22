@@ -64,7 +64,7 @@ export const EnvironmentWindow = memo(function EnvironmentWindow({ navigator, mo
   </div>
 })
 
-function EnvironmentPage({ navigator, typed, setTyped, machine, machines, model, vaults, peers, preferred, projectId, projectName }: {
+const EnvironmentPage = memo(function EnvironmentPage({ navigator, typed, setTyped, machine, machines, model, vaults, peers, preferred, projectId, projectName }: {
   readonly navigator: Navigator
   /** Typed text not yet in the record, by machine and field. */
   readonly typed: ReadonlyMap<string, EditedText>
@@ -208,17 +208,17 @@ function EnvironmentPage({ navigator, typed, setTyped, machine, machines, model,
     </section>}
     {vaultPopup}
   </>
-}
+})
 
 const projectChoices = (["off", "when_busy", "always_heavy"] as const).map(value => ({ value, label: offloadPolicyLabel(value) }))
 
-function ProjectRemoteJobPolicy({ navigator, kernelId, roomId }: { readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string }) {
+const ProjectRemoteJobPolicy = memo(function ProjectRemoteJobPolicy({ navigator, kernelId, roomId }: { readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string }) {
   const setting = useRemoteJobPolicy(navigator, kernelId, { sessionId: roomId, project: true })
   if (!setting.available || !setting.value) return null
   return <EnvironmentSection label="Remote jobs"><ChoiceRow label="For every Room in this project" value={setting.value.effective_policy} options={projectChoices} disabled={false} change={next => { void setting.run(next as OffloadPolicy) }} /></EnvironmentSection>
-}
+})
 
-function MachineToolbar({ connected, stateText, running, updating, stoppable, updatable, update, runnable, run, stop }: {
+const MachineToolbar = memo(function MachineToolbar({ connected, stateText, running, updating, stoppable, updatable, update, runnable, run, stop }: {
   readonly connected: boolean
   readonly stateText: string
   readonly running: boolean
@@ -241,4 +241,4 @@ function MachineToolbar({ connected, stateText, running, updating, stoppable, up
       {running ? null : <button type="button" className="button-inverted" disabled={!runnable} onClick={run}>Run setup</button>}
     </div>
   </div>
-}
+})

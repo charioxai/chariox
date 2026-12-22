@@ -20,7 +20,7 @@ const dragStartDistance = 4
 const dropTargets = "[data-tab-arrangement-slot], [data-tab-arrangement-tray]"
 const CUSTOM_SIDES = ["left", "right"] as const
 
-function GlyphView({ glyph }: { readonly glyph: ArrangementGlyph }) {
+const GlyphView = memo(function GlyphView({ glyph }: { readonly glyph: ArrangementGlyph }) {
   if (glyph.kind === "freeform") return <span className="arrangement-glyph freeform" aria-hidden="true"><i /><i /><i /></span>
   if (glyph.kind === "custom") return <span className="arrangement-glyph custom" aria-hidden="true"><i /><i /><i /><i className="arrangement-glyph-add" /></span>
   return (
@@ -28,7 +28,7 @@ function GlyphView({ glyph }: { readonly glyph: ArrangementGlyph }) {
       {glyph.columns.map((rows, column) => <span key={column} style={{ "--rows": rows } as React.CSSProperties}>{Array.from({ length: rows }, (_, row) => <i key={row} />)}</span>)}
     </span>
   )
-}
+})
 
 type Over = number | "tray" | null
 

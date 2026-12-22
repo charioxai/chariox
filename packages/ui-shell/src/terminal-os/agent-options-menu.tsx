@@ -13,7 +13,7 @@ import { useCompact } from "./use-compact.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
 
 /** Beside its trigger when there is room, else on the other side; on the shell itself because a pane clips what overflows it. */
-function OptionsMenuFrame({ name, trigger, onClose, onPointerEnter, children }: { readonly name: string; readonly trigger: HTMLElement; readonly onClose: () => void; readonly onPointerEnter?: () => void; readonly children: ReactNode }) {
+const OptionsMenuFrame = memo(function OptionsMenuFrame({ name, trigger, onClose, onPointerEnter, children }: { readonly name: string; readonly trigger: HTMLElement; readonly onClose: () => void; readonly onPointerEnter?: () => void; readonly children: ReactNode }) {
   const menu = useRef<HTMLDivElement | null>(null)
   const compact = useCompact()
   useChoiceMenu(trigger, menu, onClose)
@@ -23,7 +23,7 @@ function OptionsMenuFrame({ name, trigger, onClose, onPointerEnter, children }: 
     <div ref={menu} data-carried-options={trigger.closest(".carry-panel") ? true : undefined} className="provider-menu agent-options-menu agent-row-options-menu" role="menu" aria-label={`${name} options`} onPointerEnter={onPointerEnter}>{children}</div>,
     host,
   )
-}
+})
 
 export const AgentOptionsMenuBody = memo(function AgentOptionsMenuBody({ agent, transcripts, trigger, onClose, ready = true, navigator, target }: { readonly ready?: boolean; readonly navigator: Navigator; readonly target: AgentRef; readonly agent: Pick<RoomAgent, "name" | "provider"> & Partial<RoomAgent>; readonly transcripts?: Readonly<Record<string, RoomTranscript>>; readonly trigger: HTMLElement; readonly onClose: () => void }) {
   const controls = useAgentSettings(navigator, target, ready)

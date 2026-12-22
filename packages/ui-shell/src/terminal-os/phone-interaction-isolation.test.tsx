@@ -15853,3 +15853,28 @@ test("1394 Wave 207: Settings pages, Accounts dialogs, and PasskeyPopup internal
     assert.match(src, pattern, `${rel} Wave 207 memoization must be present`)
   }
 })
+
+test("1394 Wave 208: ConnectedRoom, ConnectedAssistantThread, Environment, Machines, Activity, Options, Layout, Arrangement, and Offer subtrees memoize", async () => {
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
+  const checks: readonly [string, RegExp][] = [
+    ["room-window.tsx", /const ConnectedRoom = memo\(function ConnectedRoom/],
+    ["room-window.tsx", /const RoomSubAgentTreeHost = memo\(function RoomSubAgentTreeHost/],
+    ["assistants/assistant-thread.tsx", /const ConnectedAssistantThread = memo\(function ConnectedAssistantThread/],
+    ["environment-window.tsx", /const EnvironmentPage = memo\(function EnvironmentPage/],
+    ["environment-window.tsx", /const ProjectRemoteJobPolicy = memo\(function ProjectRemoteJobPolicy/],
+    ["environment-window.tsx", /const MachineToolbar = memo\(function MachineToolbar/],
+    ["machines/machines-window.tsx", /const KernelsQuestion = memo\(function KernelsQuestion/],
+    ["room-contents-flyout.tsx", /const RoomAgentDetails = memo\(function RoomAgentDetails/],
+    ["pane-activity.tsx", /const RemoveX = memo\(function RemoveX/],
+    ["agent-options-menu.tsx", /const OptionsMenuFrame = memo\(function OptionsMenuFrame/],
+    ["room-view-layout.tsx", /const Row = memo\(function Row/],
+    ["tab-arrangement-popover.tsx", /const GlyphView = memo\(function GlyphView/],
+    ["offer-notices.tsx", /const FileLink = memo\(function FileLink/],
+  ]
+  for (const [rel, pattern] of checks) {
+    const src = fs.readFileSync(path.join(root, rel), "utf8")
+    assert.match(src, pattern, `${rel} Wave 208 memoization must be present`)
+  }
+})

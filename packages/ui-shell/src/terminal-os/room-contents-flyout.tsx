@@ -145,7 +145,7 @@ export const RoomContentsFlyout = memo(function RoomContentsFlyout({ navigator, 
 })
 
 /** Keyed by the agent's full identity by its caller: moving the pointer from one agent straight onto another must not carry an armed Archive/Delete over to the new agent. The prototype's third branch reuses the same settings as an agent pane. */
-function RoomAgentDetails({ navigator, agent, onConfirmDelete, close, roomOpen }: { readonly roomOpen: boolean; readonly navigator: Navigator; readonly agent: AgentSummary; readonly onConfirmDelete: (agent: AgentSummary) => void; readonly close: () => void }) {
+const RoomAgentDetails = memo(function RoomAgentDetails({ navigator, agent, onConfirmDelete, close, roomOpen }: { readonly roomOpen: boolean; readonly navigator: Navigator; readonly agent: AgentSummary; readonly onConfirmDelete: (agent: AgentSummary) => void; readonly close: () => void }) {
   useProviderRegistry()
   const target = { kernelId: agent.kernelId, sessionId: agent.roomId, agentId: agent.id }
   const settings = useAgentSettings(navigator, target)
@@ -169,4 +169,4 @@ function RoomAgentDetails({ navigator, agent, onConfirmDelete, close, roomOpen }
     </div> : null}
     <AgentChoices settings={settings} />
   </>
-}
+})

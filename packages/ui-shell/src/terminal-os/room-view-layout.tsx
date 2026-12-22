@@ -291,9 +291,9 @@ export const RoomViewLayout = memo(function RoomViewLayout({ tab, views, content
 })
 
 /** A tile with the separator above it, when another tile is above. */
-function Row({ first, children }: { readonly first: boolean; readonly children: ReactNode }) {
+const Row = memo(function Row({ first, children }: { readonly first: boolean; readonly children: ReactNode }) {
   return <>{first ? null : <Separator type="rows" />}{children}</>
-}
+})
 
 function windowOf(layout: ReturnType<typeof roomLayoutOf>): RoomWindow {
   return { kind: layout.main === "workflow" ? "workflow" : "room", secondaryViewGroups: layout.groups.map(group => ({ ids: [...group.ids], active: group.active })) }
