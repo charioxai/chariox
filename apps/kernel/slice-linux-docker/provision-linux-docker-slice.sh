@@ -1,4 +1,7 @@
 #!/bin/bash -p
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
 set -Eeuo pipefail
 
 # MP-08/MP-11: image production and slice execution use one configured engine.
