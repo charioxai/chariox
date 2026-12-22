@@ -27,7 +27,21 @@ const maxBuffer = 1 << 30
 const storedText = name => readFileSync(join(root, 'scripts/licensing/native', name), 'utf8').replace(/^<!-- SPDX-.* -->\n/gm, '').trim()
 // Published without their text in the crate; upstream's text is stored here.
 const upstreamTexts = { ittapi: 'ittapi.txt', 'ittapi-sys': 'ittapi.txt' }
+// The Linux desktop image installs these; its lock file pins them.
+const { selkies, pixelflux, pcmflux } = JSON.parse(readFileSync(join(root, 'apps/kernel/slice-linux-docker/selkies.lock.json'), 'utf8'))
+const [x264, ffmpeg] = ['x264', 'ffmpeg'].map(name => pixelflux.bundled_sources[name])
+const desktop = [
+  { name: 'Selkies, in the Linux desktop image', version: `commit ${selkies.revision}`, licence: selkies.license, source: 'https://github.com/selkies-project/selkies', file: 'selkies.md' },
+  { name: 'pixelflux, in the Linux desktop image', version: `${pixelflux.version}, commit ${pixelflux.revision}`, licence: pixelflux.license, source: 'https://github.com/selkies-project/pixelflux', file: 'selkies.md' },
+  { name: 'pcmflux, in the Linux desktop image', version: `${pcmflux.version}, commit ${pcmflux.revision}`, licence: pcmflux.license, source: 'https://github.com/selkies-project/pcmflux', file: 'selkies.md' },
+  { name: 'x264, in pixelflux', version: `${x264.version}, commit ${x264.revision}`, licence: x264.license, source: 'https://code.videolan.org/videolan/x264', file: 'x264.md' },
+  { name: 'FFmpeg libraries, in pixelflux', version: `${ffmpeg.version}, commit ${ffmpeg.revision}`, licence: ffmpeg.license, source: 'https://ffmpeg.org', file: 'ffmpeg.md' },
+]
+for (const { name, version, file } of desktop) {
+  if (!storedText(file).includes(version)) throw new Error(`scripts/licensing/native/${file} does not cover ${name} ${version}; update it to the pinned sources`)
+}
 const native = [
+  ...desktop,
   { name: 'Bun, the runtime inside chariox and chariox-setup', version: '1.4.2', licence: 'MIT, with LGPL-2.0 JavaScriptCore', source: 'https://github.com/oven-sh/bun/tree/bun-v1.4.2', file: 'bun.md' },
   { name: 'OpenH264, downloaded from Cisco on first use', version: '2.6.0', licence: 'BSD-2-Clause, with Cisco\'s AVC/H.264 conditions', source: 'https://www.openh264.org', file: 'openh264.txt' },
   { name: 'Rust standard library', version: 'of the pinned toolchain', licence: 'MIT OR Apache-2.0', source: 'https://github.com/rust-lang/rust', file: 'rust-std.txt' },

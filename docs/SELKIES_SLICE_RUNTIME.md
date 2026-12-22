@@ -1,3 +1,5 @@
+<!-- SPDX-FileCopyrightText: Chariox contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # Selkies slice runtime
 
 ## Pinned upstream inputs
@@ -75,11 +77,17 @@ The exact native dependency inventories are in
 [pixelflux LICENSES.md](https://github.com/selkies-project/pixelflux/blob/6974a8c16a14dc0040d5ed937d633a6ceb4c926d/LICENSES.md)
 and
 [pcmflux LICENSES.md](https://github.com/selkies-project/pcmflux/blob/a8fac8d8ea89117a1c2480bdbefbb3b8b717d956/LICENSES.md).
-The image must retain upstream notices and source references. Public rollout
-also requires a complete corresponding-source and notice bundle for the
-distributed native libraries, including x264. A green functional test is not
-evidence that this distribution requirement is complete. No proprietary GPU
-driver is bundled or required for software mode.
+The notices and licence texts of all of them are in `scripts/licensing/native/`
+(`selkies.md`, `x264.md`, `ffmpeg.md`). The image has these files in
+`/usr/share/doc/chariox-selkies/`, and `THIRD_PARTY_LICENSES.md` contains them.
+When the lock changes, `node scripts/licensing/third-party.mjs` fails until the
+texts name the new commits. `bundled_sources` in the lock names the exact x264
+and FFmpeg sources inside the pinned pixelflux wheels.
+
+Public rollout also requires the corresponding source of the distributed native
+libraries, including x264. A green functional test is not evidence that this
+distribution requirement is complete. No proprietary GPU driver is bundled or
+required for software mode.
 
 ## Integration boundary
 
