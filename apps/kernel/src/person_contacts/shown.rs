@@ -118,6 +118,16 @@ impl ShownContacts {
         }
     }
 
+    /// Everyone who has this address, by name.
+    pub(crate) fn with_email(&self, address: &str) -> Vec<&Person> {
+        let address = address.trim();
+        let has_address = |item: &Item| matches!(item, Item::Email(email) if email.address.trim().eq_ignore_ascii_case(address));
+        self.people
+            .iter()
+            .filter(|person| person.details.items.iter().any(has_address))
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn of_test_contacts(contacts: Vec<(&str, crate::local::ContactDetails)>) -> Self {
         let records: Vec<ContactRecord> = contacts

@@ -34,7 +34,7 @@ function assertSupportedPort(port, role) {
 }
 
 export class MailActions {
-  constructor({ db, tcp, sync, outbox, dns, fetchFn, notifications = null, log, uiActions }) {
+  constructor({ db, tcp, sync, outbox, dns, fetchFn, notifications = null, log, uiActions, contacts = null }) {
     this.db = db;
     this.tcp = tcp;
     this.sync = sync;
@@ -44,6 +44,7 @@ export class MailActions {
     this.notifications = notifications;
     this.log = log;
     this.uiActions = uiActions ?? [];
+    this.contacts = contacts;
     this.changeSeq = 0;
     this.changeLog = [];
     // Active agent-prepared draft to show visibly in Mail's Compose modal until sent or discarded.
@@ -62,6 +63,21 @@ export class MailActions {
     if (this.changeLog.length > 128) {
       this.changeLog.splice(0, this.changeLog.length - 128);
     }
+  }
+
+  /** Each address of the people a search in the person's contacts finds. Mail works without contacts. */
+  async mailPeople({ query } = {}) {
+    let people = [];
+    try {
+      people = (await this.contacts?.search(String(query ?? ''), 20)) ?? [];
+    } catch (err) {
+      // The code only: a message could name whom the person looked for.
+      this.log?.write('debug', 'contacts search failed', JSON.stringify({ code: err?.code ?? 'UNKNOWN' }));
+    }
+    return {
+      people: people.flatMap((person) =>
+        person.emails.map((email) => ({ name: person.name, address: email.address }))),
+    };
   }
 
   // ---- Reserved AV3 backend-served view tools ----

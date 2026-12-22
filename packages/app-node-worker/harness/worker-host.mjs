@@ -1893,6 +1893,19 @@ const deviceCamera = Object.freeze({
   },
 });
 
+// The person's contacts, read only (`capabilities.contacts: "read"`).
+const contacts = Object.freeze({
+  async search(query, limit) {
+    return (await brokerCall('contacts.search', { query: String(query ?? ''), limit })).people;
+  },
+  async get(id) {
+    return (await brokerCall('contacts.get', { id: String(id ?? '') })).person ?? null;
+  },
+  async lookup({ email, number } = {}) {
+    return (await brokerCall('contacts.lookup', { email, number })).people;
+  },
+});
+
 const agents = Object.freeze({
   async list() {
     const res = await brokerCall('agents.list', {});
@@ -1940,6 +1953,7 @@ const broker = Object.freeze({
   tcp,
   dns,
   deviceCamera,
+  contacts,
   fetch: brokeredFetch,
 });
 
@@ -2029,6 +2043,7 @@ const VIRTUAL_MODULES_1_2 = {
     prop: 'deviceCamera',
     exports: ['call', 'previewFrame', 'readMediaPreview', 'waitChange'],
   },
+  'chariox:app/contacts@1.2.0': { prop: 'contacts', exports: ['search', 'get', 'lookup'] },
 };
 
 function virtualModuleSource(specifier) {

@@ -169,6 +169,9 @@ impl AuthoritySet {
         for capability in &capabilities.voice {
             atoms.insert(format!("voice:{}", word(capability)));
         }
+        if let Some(contacts) = &capabilities.contacts {
+            atoms.insert(format!("contacts:{}", word(contacts)));
+        }
         for action in actions {
             for route in &action.effect_routes {
                 let key = format!(
@@ -255,6 +258,30 @@ pub fn commit_gate(
         Ok(())
     } else {
         Err(CommitRefusal::AuthorityChanged { added })
+    }
+}
+
+#[cfg(test)]
+mod contacts_authority_tests {
+    use super::*;
+    use chariox_app_package::{Capabilities, ContactsAccess};
+
+    #[test]
+    fn an_update_that_wants_to_read_contacts_asks_the_owner() {
+        let before = AuthoritySet::of(&Capabilities::default(), &[]);
+        let after = AuthoritySet::of(
+            &Capabilities {
+                contacts: Some(ContactsAccess::Read),
+                ..Capabilities::default()
+            },
+            &[],
+        );
+        assert_eq!(
+            approval_requirement(Some(&before), &after),
+            ApprovalRequirement::Prompt {
+                added: vec!["contacts:read".into()],
+            }
+        );
     }
 }
 

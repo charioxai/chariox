@@ -62,6 +62,19 @@
       }
     },
     {
+      "name": "mail_people",
+      "description": "People from the person's contacts whose name or address matches, for the recipients of a mail",
+      "effect": "read",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["query"],
+        "properties": {
+          "query": { "type": "string", "maxLength": 256 }
+        }
+      }
+    },
+    {
       "name": "mail_search",
       "description": "Search cached mail locally (FTS5) and optionally on IMAP server",
       "effect": "read",

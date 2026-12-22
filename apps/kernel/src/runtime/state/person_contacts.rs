@@ -59,6 +59,13 @@ impl KernelRuntimeState {
         }
     }
 
+    pub(crate) fn is_owner_of_this_machine(&self, user_id: &str) -> bool {
+        let config = self.owned.config_projection.snapshot();
+        self.owned
+            .config_projection
+            .is_kernel_owner(&config.daemon_id, user_id)
+    }
+
     /// The contacts for a caller's or a sender's name; `None` when they cannot be read.
     pub(crate) async fn contacts_for_names(&self) -> Option<Arc<ShownContacts>> {
         #[cfg(test)]

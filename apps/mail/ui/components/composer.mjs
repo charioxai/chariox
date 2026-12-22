@@ -146,6 +146,41 @@ export function createComposerController({
   const ccField = createChipField(ccWrapEl, ccInputEl, correspondentDatalistEl?.id, markDirty);
   const bccField = createChipField(bccWrapEl, bccInputEl, correspondentDatalistEl?.id, markDirty);
 
+  // Addresses of received mail, and before them the people of the person's contacts that match what is typed.
+  let correspondents = [];
+  let suggestTimer = null;
+  let suggestedFor = 0;
+
+  function showSuggestions(people = []) {
+    if (!correspondentDatalistEl) return;
+    const named = new Map(people.map((person) => [person.address.toLowerCase(), person]));
+    const others = correspondents.filter((address) => !named.has(address.toLowerCase()));
+    correspondentDatalistEl.replaceChildren(
+      ...[...named.values(), ...others.map((address) => ({ address }))].slice(0, 100).map(({ name, address }) => {
+        const opt = document.createElement('option');
+        opt.value = address;
+        if (name) opt.label = name;
+        return opt;
+      }),
+    );
+  }
+
+  function suggestPeople(event) {
+    const query = event.target.value.trim();
+    const asked = ++suggestedFor;
+    clearTimeout(suggestTimer);
+    if (!query) {
+      showSuggestions();
+      return;
+    }
+    suggestTimer = setTimeout(async () => {
+      const found = await Promise.resolve(callBackend('mail_people', { query })).catch(() => null);
+      // An answer to what was typed before is late.
+      if (asked === suggestedFor) showSuggestions(found?.people);
+    }, 150);
+  }
+  for (const input of [toInputEl, ccInputEl, bccInputEl]) input?.addEventListener('input', suggestPeople);
+
   function markDirty() {
     dirty = true;
     if (autosaveStatusEl) autosaveStatusEl.textContent = 'Unsaved changes';
@@ -535,13 +570,8 @@ export function createComposerController({
           if (addr) emails.add(addr);
         }
       }
-      correspondentDatalistEl.replaceChildren(
-        ...[...emails].sort().slice(0, 100).map((addr) => {
-          const opt = document.createElement('option');
-          opt.value = addr;
-          return opt;
-        }),
-      );
+      correspondents = [...emails].sort();
+      showSuggestions();
     }
   }
 

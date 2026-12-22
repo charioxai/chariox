@@ -34,6 +34,7 @@
   "events": "schemas/events.json",
   "uiActions": "schemas/ui-actions.json",
   "capabilities": {
+    "contacts": "read",
     "tcp": {
       "allowedPorts": [143, 443, 465, 587, 993, 2525],
       "allowDynamicHosts": true,
@@ -57,6 +58,7 @@
     "mail_draft_get",
     "mail_folders",
     "mail_outbox_reconcile_preview",
+    "mail_people",
     "mail_preferences_preview",
     "mail_read",
     "mail_rules_list",

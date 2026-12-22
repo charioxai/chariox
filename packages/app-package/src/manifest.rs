@@ -171,6 +171,17 @@ pub struct Capabilities {
     /// Access to this machine's kernel Camera device service (built-in Camera App).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device_camera: bool,
+    /// The person's contacts, which the App reads through the kernel and never changes. Omitted when absent, so
+    /// older manifests stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contacts: Option<ContactsAccess>,
+}
+
+/// What an App may do with the person's contacts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContactsAccess {
+    Read,
 }
 
 /// Orthogonal voice capabilities a provider can advertise and an App can require.
@@ -1009,6 +1020,9 @@ impl Manifest {
         if !self.capabilities.voice.is_empty() {
             return Err(invalid("voice needs a v2 App"));
         }
+        if self.capabilities.contacts.is_some() {
+            return Err(invalid("contacts needs a v2 App"));
+        }
         if let Some(migrations) = &self.migrations {
             migrations.validate(limits, javascript_path)?;
         }
@@ -1731,6 +1745,26 @@ mod voice_capability_tests {
     fn an_app_without_voice_keeps_its_manifest_bytes() {
         let json = serde_json::to_string(&Capabilities::default()).unwrap();
         assert!(!json.contains("voice"), "{json}");
+    }
+
+    #[test]
+    fn contacts_can_only_be_read_and_only_by_a_v2_app() {
+        let json = serde_json::to_string(&Capabilities::default()).unwrap();
+        assert!(!json.contains("contacts"), "{json}");
+        let read: Capabilities =
+            serde_json::from_value(serde_json::json!({ "contacts": "read" })).unwrap();
+        assert_eq!(read.contacts, Some(ContactsAccess::Read));
+        for more in ["write", "readwrite", ""] {
+            let more = serde_json::json!({ "contacts": more });
+            assert!(serde_json::from_value::<Capabilities>(more).is_err());
+        }
+        let mut manifest = v1_manifest(Vec::new());
+        manifest.capabilities = read;
+        let error = manifest.validate(&Limits::default()).unwrap_err();
+        assert!(
+            error.message.contains("contacts needs a v2 App"),
+            "{error:?}"
+        );
     }
 }
 

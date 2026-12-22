@@ -183,6 +183,11 @@ fn build(
                 && package.signer().publisher_id == "com.chariox",
             routing_host.clone(),
         ),
+        contacts: super::app_contacts_broker::AppContactsBroker::new(
+            package.manifest().capabilities.contacts,
+            owner.clone(),
+            routing_host.clone(),
+        ),
         state: AppStorageBroker::new(
             store.clone(),
             owner.clone(),
@@ -297,6 +302,7 @@ struct BackendBroker {
     agents: super::app_agents_broker::AppAgentsBroker,
     workspace: super::app_workspace_broker::AppWorkspaceBroker,
     device_camera: super::app_device_camera_broker::AppDeviceCameraBroker,
+    contacts: super::app_contacts_broker::AppContactsBroker,
     publish_store: DurableKernelStateStore,
     publish_owner: String,
     publish_installation: String,
@@ -414,6 +420,7 @@ impl Broker for BackendBroker {
                 name if name.starts_with("workspace.") => {
                     delegate.workspace.dispatch(request).await
                 }
+                name if name.starts_with("contacts.") => delegate.contacts.dispatch(request).await,
                 "device.camera" => delegate.device_camera.dispatch(request).await,
                 "host.pick_file"
                 | "host.pick_file_status"

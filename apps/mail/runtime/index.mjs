@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import contacts from 'chariox:app/contacts@1.2.0';
 import dns from 'chariox:app/dns@1.2.0';
 import events from 'chariox:app/events@1.0.0';
 import log from 'chariox:app/log@1.0.0';
@@ -53,6 +54,7 @@ actions = new MailActions({
   notifications,
   log,
   uiActions,
+  contacts,
 });
 
 rules = createStandingRulesEngine({
@@ -94,6 +96,7 @@ export default {
     },
     mail_folders: (input) => actions.mailFolders(input),
     mail_sync: (input) => actions.mailSync(input),
+    mail_people: (input) => actions.mailPeople(input),
     mail_search: (input) => actions.mailSearch(input),
     mail_read: (input) => actions.mailRead(input),
     mail_attachment_stage: (input) => actions.mailAttachmentStage(input),
