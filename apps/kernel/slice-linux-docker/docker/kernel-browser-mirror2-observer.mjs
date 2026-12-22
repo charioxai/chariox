@@ -262,9 +262,44 @@ export function sanitizeMirrorCss(text, base, resource) {
   // Custom properties and var()-bearing declarations keep their source tokens,
   // so every url() spelling occurs; image-set() strings are URLs too.
   if (/image-set\(/i.test(out)) out = out.replace(/((?:-webkit-)?image-set\()([^()]*(?:\([^()]*\)[^()]*)*)\)/gi, (_, open, body) => `${open}${imageSetUrls(body)})`);
+  // Every @font-face block of a sheet, in any letter case, past comments and strings: from its "{" to its end, and the body between.
+  const fontFaceBlocks = text => {
+    if (!/@font-face/i.test(text)) return [];
+    const blocks = [];
+    let quote = '';
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (c === '\\') { i++; continue; }
+      if (quote) { if (c === quote || c === '\n') quote = ''; continue; }
+      if (c === '"' || c === "'") { quote = c; continue; }
+      if (c === '/' && text[i + 1] === '*') { const end = text.indexOf('*/', i + 2); i = end < 0 ? text.length : end + 1; continue; }
+      if (c === '@' && /^@font-face(?![\w-])/i.test(text.slice(i, i + 11))) {
+        let j = i + 10;
+        while (j < text.length) {
+          if (/\s/.test(text[j])) { j++; continue; }
+          if (text[j] === '/' && text[j + 1] === '*') { const end = text.indexOf('*/', j + 2); j = end < 0 ? text.length : end + 2; continue; }
+          break;
+        }
+        if (text[j] !== '{') { i = j - 1; continue; }
+        const start = j;
+        let depth = 1, q = '';
+        for (j++; j < text.length && depth > 0; j++) {
+          const ch = text[j];
+          if (ch === '\\') { j++; continue; }
+          if (q) { if (ch === q || ch === '\n') q = ''; continue; }
+          if (ch === '"' || ch === "'") { q = ch; continue; }
+          if (ch === '/' && text[j + 1] === '*') { const end = text.indexOf('*/', j + 2); j = end < 0 ? text.length : end + 1; continue; }
+          if (ch === '{') depth++; else if (ch === '}') depth--;
+        }
+        blocks.push({ start, end: j, body: text.slice(start + 1, depth ? j : j - 1) });
+        i = j - 1;
+      }
+    }
+    return blocks;
+  };
   // Legacy @font-face data: fallbacks (e.g. WOFF1/TTF/EOT after an unconditional WOFF2 data: source)
   // bypass Resource Timing and waste WAN packets on bytes Chromium never decodes.
-  if (/url\(/i.test(out) && /@font-face/i.test(out) && /data:/i.test(out) && /woff2/i.test(out)) {
+  if (/url\(/i.test(out) && /data:/i.test(out) && /woff2/i.test(out)) {
     const splitTop = (text, sep) => {
       const parts = []; let start = 0, depth = 0;
       for (let i = 0; i < text.length; i++) {
@@ -295,8 +330,8 @@ export function sanitizeMirrorCss(text, base, resource) {
       if (fmt) return (fmt[1] ?? fmt[2] ?? fmt[3] ?? '').toLowerCase() === 'woff2';
       return /^data:(?:font\/woff2|application\/(?:x-)?font-woff2)(?:[;,]|$)/i.test(info.val);
     };
-    out = out.replace(/(@font-face\s*\{)([^}]*)(\})/gi, (_, open, body, close) => {
-      if (!/data:/i.test(body) || !/woff2/i.test(body)) return open + body + close;
+    const pruneFallbacks = body => {
+      if (!/data:/i.test(body) || !/woff2/i.test(body)) return body;
       const decls = splitTop(body, ';').map(raw => {
         const m = /^(\s*(?:\/\*[\s\S]*?\*\/\s*)*src\s*:)([\s\S]*)$/i.exec(raw);
         if (!m) return { raw, isSrc: false, important: false, hasWoff2: false, allData: false };
@@ -322,8 +357,11 @@ export function sanitizeMirrorCss(text, base, resource) {
         if (d.allData && ((!d.important && laterWoff2) || (d.important && laterImportant))) { decls[i] = null; continue; }
         if (d.hasWoff2) { laterWoff2 = true; if (d.important) laterImportant = true; }
       }
-      return `${open}${decls.filter(Boolean).map(d => d.raw).join(';')}${close}`;
-    });
+      return decls.filter(Boolean).map(d => d.raw).join(';');
+    };
+    let at = 0, pruned = '';
+    for (const { start, body } of fontFaceBlocks(out)) { pruned += out.slice(at, start + 1) + pruneFallbacks(body); at = start + 1 + body.length; }
+    out = pruned + out.slice(at);
   }
   const fontFaceDescriptor = body => {
     const prop = name => {
@@ -340,7 +378,7 @@ export function sanitizeMirrorCss(text, base, resource) {
       unicodeRange: prop('unicode-range') || 'U+0-10FFFF',
     };
   };
-  const urls = /url\(/i.test(out), fontFaces = !urls ? [] : [...out.matchAll(/@font-face\s*\{([^}]*)\}/gi)].map(match => [match.index, match.index + match[0].length, fontFaceDescriptor(match[1])]);
+  const urls = /url\(/i.test(out), fontFaces = urls ? fontFaceBlocks(out).map(({ start, end, body }) => [start, end, fontFaceDescriptor(body)]) : [];
   const unescape = value => value.replace(/\\(?:([0-9a-fA-F]{1,6})\s?|([\s\S]))/g, (_, hex, char) => hex ? String.fromCodePoint(Math.min(parseInt(hex, 16), 0x10ffff) || 0xfffd) : char);
   if (urls) out = out.replace(/url\(\s*(?:"((?:[^"\\]|\\[\s\S])*)"|'((?:[^'\\]|\\[\s\S])*)'|((?:[^)\s"'\\]|\\[0-9a-fA-F]{1,6}\s?|\\[^\n])*))\s*\)/gi, (_, double, single, bare, at) => {
     const value = unescape(double ?? single ?? bare ?? '');
