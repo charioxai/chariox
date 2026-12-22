@@ -14,6 +14,7 @@ const maxArchiveBytes = 64 * 1024 * 1024
 const maxFileBytes = 64 * 1024 * 1024
 const maxFileCount = 2_048
 const maxUncompressedBytes = 128 * 1024 * 1024
+const maxDirectoryDepth = 64
 
 interface PackageFile {
   readonly path: string
@@ -77,7 +78,7 @@ export async function preparePublicationReleasePackage(
 async function packageFiles(root: string): Promise<PackageFile[]> {
   const files: PackageFile[] = []
   const budget = { bytes: 0 }
-  await collectPackageFiles(resolve(root), resolve(root), files, budget)
+  await collectPackageFiles(resolve(root), resolve(root), files, budget, 0)
   if (files.length === 0) throw new Error("publication package does not contain files")
   if (!files.some((file) => file.path === "deployment-contract.json")) {
     throw new Error("publication package is missing deployment-contract.json")
@@ -90,12 +91,16 @@ async function collectPackageFiles(
   directory: string,
   files: PackageFile[],
   budget: { bytes: number },
+  depth: number,
 ): Promise<void> {
+  if (depth > maxDirectoryDepth) {
+    throw new Error(`publication package directory depth exceeds ${maxDirectoryDepth}`)
+  }
   const entries = await readdir(directory, { withFileTypes: true })
   for (const entry of entries) {
     const absolutePath = join(directory, entry.name)
     if (entry.isDirectory()) {
-      await collectPackageFiles(root, absolutePath, files, budget)
+      await collectPackageFiles(root, absolutePath, files, budget, depth + 1)
       continue
     }
     const relPath = packagePath(root, absolutePath)
@@ -189,18 +194,25 @@ function safeFilename(value: string): string {
   return normalized || "publication-package"
 }
 
+function ownValue(record: Record<string, unknown> | null, key: string): unknown {
+  return record && Object.hasOwn(record, key) ? record[key] : undefined
+}
+
 function requestsPersistentPatch(value: unknown): boolean {
   const config = objectRecord(value)
   if (!config) return false
-  const persistentPatch = config.persistent_patch ?? config.persistentPatch
-  if (persistentPatch === true || objectRecord(persistentPatch)?.enabled === true) return true
-  if (!Array.isArray(config.routes)) return false
-  return config.routes.some((candidate) => {
-    const manipulation = objectRecord(objectRecord(candidate)?.manipulation)
-    return manipulation?.level === "persistent_patch"
-      || manipulation?.level === "persistentPatch"
-      || manipulation?.scope === "persistent"
-      || manipulation?.scope === "deployment"
+  const persistentPatch = ownValue(config, "persistent_patch") ?? ownValue(config, "persistentPatch")
+  if (persistentPatch === true || ownValue(objectRecord(persistentPatch), "enabled") === true) return true
+  const routes = ownValue(config, "routes")
+  if (!Array.isArray(routes)) return false
+  return routes.some((candidate) => {
+    const manipulation = objectRecord(ownValue(objectRecord(candidate), "manipulation"))
+    const level = ownValue(manipulation, "level")
+    const scope = ownValue(manipulation, "scope")
+    return level === "persistent_patch"
+      || level === "persistentPatch"
+      || scope === "persistent"
+      || scope === "deployment"
   })
 }
 
