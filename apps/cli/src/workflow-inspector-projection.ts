@@ -128,7 +128,9 @@ function buildTraceInspector(
   const selectedAgent = selectedNode
     ? input.session.agents.find((entry) => entry.id === selectedNode.agent_id) ?? null
     : null
-  const entries = selectedAgent ? input.agentPaneEntries[selectedAgent.id] ?? [] : []
+  const entries = selectedAgent && Object.prototype.hasOwnProperty.call(input.agentPaneEntries, selectedAgent.id)
+    ? input.agentPaneEntries[selectedAgent.id] ?? []
+    : []
   return {
     title: "Workflow Trace",
     mode: "trace",
@@ -172,7 +174,7 @@ function buildRuntimeSummary(input: WorkflowInspectorProjectionInput): WorkflowI
   ]
   const nodeRuns = workflowRun?.node_runs ?? []
   const selectedNodeRun = selectedNode
-    ? [...nodeRuns].filter((entry) => entry.node_id === selectedNode.id).sort((left, right) => right.created_at_ms - left.created_at_ms)[0] ?? null
+    ? [...nodeRuns].filter((entry) => entry.node_id === selectedNode.id).sort((left, right) => finiteMs(right.created_at_ms) - finiteMs(left.created_at_ms))[0] ?? null
     : null
   const failureEvents = workflowRun?.failure_events ?? []
   const selectedNodeFailures = selectedNodeRun
@@ -180,7 +182,7 @@ function buildRuntimeSummary(input: WorkflowInspectorProjectionInput): WorkflowI
     : []
   const workflowSchedules = sessionWorkflowSchedules(input.session)
     .filter((entry) => entry.workflow_id === workflow.id)
-    .sort((left, right) => left.next_run_at_ms - right.next_run_at_ms)
+    .sort((left, right) => finiteMs(left.next_run_at_ms, Number.POSITIVE_INFINITY) - finiteMs(right.next_run_at_ms, Number.POSITIVE_INFINITY))
   const lines: string[] = []
   lines.push(`Schedules: ${workflowSchedules.length}`)
   if (workflowSchedules.length > 0) {
@@ -191,7 +193,7 @@ function buildRuntimeSummary(input: WorkflowInspectorProjectionInput): WorkflowI
         ? `every=${schedule.trigger.every_seconds}s`
         : `cron=${schedule.trigger.expression} tz=${schedule.trigger.timezone}`
       lines.push(`- ${schedule.id} endpoint=${schedule.endpoint_id} ${trigger} overlap=${schedule.overlap_policy} enabled=${String(schedule.enabled)}`)
-      lines.push(`  next: ${new Date(schedule.next_run_at_ms).toISOString()}`)
+      lines.push(`  next: ${formatIsoTimestamp(schedule.next_run_at_ms)}`)
       if (schedule.last_status) {
         lines.push(`  last: ${schedule.last_status}`)
       }
@@ -226,7 +228,7 @@ function buildRuntimeSummary(input: WorkflowInspectorProjectionInput): WorkflowI
         lines.push("")
         lines.push("Runtime tool calls")
         for (const call of runtimeToolCalls.slice(-10)) {
-          lines.push(`- ${call.tool_name} @ ${new Date(call.timestamp_ms).toISOString()} ok=${String(call.ok)}`)
+          lines.push(`- ${call.tool_name} @ ${formatIsoTimestamp(call.timestamp_ms)} ok=${String(call.ok)}`)
           lines.push(`  args: ${call.arguments_json}`)
           if (call.result_json) {
             lines.push(`  result: ${call.result_json}`)
@@ -239,7 +241,7 @@ function buildRuntimeSummary(input: WorkflowInspectorProjectionInput): WorkflowI
     lines.push("")
     lines.push("Selected node failure events")
     for (const failure of selectedNodeFailures) {
-      lines.push(`- ${String(failure.kind).toLowerCase()} @ ${new Date(failure.timestamp_ms).toISOString()}`)
+      lines.push(`- ${String(failure.kind).toLowerCase()} @ ${formatIsoTimestamp(failure.timestamp_ms)}`)
       lines.push(`  ${failure.message}`)
       if (failure.edge_ids.length > 0) {
         lines.push(`  edges: ${failure.edge_ids.join(", ")}`)
@@ -249,7 +251,7 @@ function buildRuntimeSummary(input: WorkflowInspectorProjectionInput): WorkflowI
     lines.push("")
     lines.push("Recent workflow failure events")
     for (const failure of failureEvents.slice(-5).reverse()) {
-      lines.push(`- ${String(failure.kind).toLowerCase()} @ ${new Date(failure.timestamp_ms).toISOString()}`)
+      lines.push(`- ${String(failure.kind).toLowerCase()} @ ${formatIsoTimestamp(failure.timestamp_ms)}`)
       lines.push(`  ${failure.message}`)
     }
   } else {
@@ -294,8 +296,19 @@ function resolveLatestWorkflowRun(workflowId: string, workflowRuns: WorkflowRun[
   return resolveActiveWorkflowRun(workflowId, workflowRuns)
     ?? [...workflowRuns]
       .filter((entry) => entry.workflow_id === workflowId)
-      .sort((left, right) => right.created_at_ms - left.created_at_ms)[0]
+      .sort((left, right) => finiteMs(right.created_at_ms) - finiteMs(left.created_at_ms))[0]
     ?? null
+}
+
+function finiteMs(value: unknown, fallback = Number.NEGATIVE_INFINITY): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback
+}
+
+function formatIsoTimestamp(ms: unknown): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || Math.abs(ms) > 8_640_000_000_000_000) {
+    return "unknown-time"
+  }
+  return new Date(ms).toISOString()
 }
 
 function resolveSelectedComponent(

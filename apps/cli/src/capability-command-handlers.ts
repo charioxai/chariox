@@ -80,7 +80,7 @@ export type CapabilityCommandHandlerDeps = {
 
 export const parseMcpInstallConfig = (args: string[]): CharioxMcpServerConfig | null => {
   const name = args[1]
-  if (!name) return null
+  if (!name?.trim() || name.startsWith("--")) return null
   let command: string | null = null
   let url: string | null = null
   const mcpArgs: string[] = []
@@ -89,19 +89,19 @@ export const parseMcpInstallConfig = (args: string[]): CharioxMcpServerConfig | 
   for (let index = 2; index < args.length; index += 1) {
     const arg = args[index]
     const next = args[index + 1]
-    if (arg === "--command" && next) {
+    if (arg === "--command" && next && !next.startsWith("--")) {
       command = next
       index += 1
     } else if (arg === "--arg" && next) {
       mcpArgs.push(next)
       index += 1
-    } else if (arg === "--env" && next) {
+    } else if (arg === "--env" && next && !next.startsWith("--")) {
       envVars.push(next)
       index += 1
-    } else if (arg === "--url" && next) {
+    } else if (arg === "--url" && next && !next.startsWith("--")) {
       url = next
       index += 1
-    } else if (arg === "--bearer-token-env-var" && next) {
+    } else if (arg === "--bearer-token-env-var" && next && !next.startsWith("--")) {
       bearerTokenEnvVar = next
       index += 1
     } else {
@@ -579,8 +579,16 @@ export async function handleConnectorSlashCommand(
     const credential = readOption(command.args, "--credential")
     const allow = readOption(command.args, "--allow")
     if (!name || !operation || !deps.testConnector) return deps.flashFooter("usage: /connector test <name> <operation> [--credential <id>] [--allow read|write|destructive] --input '<json>'", "error")
-    const input = JSON.parse(inputText) as Record<string, unknown>
-    const execution = await deps.testConnector(name, operation, input, credential, allow)
+    let parsedInput: unknown
+    try {
+      parsedInput = JSON.parse(inputText)
+    } catch {
+      return deps.flashFooter("--input must be a valid JSON object", "error")
+    }
+    if (!parsedInput || typeof parsedInput !== "object" || Array.isArray(parsedInput)) {
+      return deps.flashFooter("--input must be a valid JSON object", "error")
+    }
+    const execution = await deps.testConnector(name, operation, parsedInput as Record<string, unknown>, credential, allow)
     deps.appendNotice(JSON.stringify(execution, null, 2))
     deps.flashFooter(`tested connector ${name}.${operation}`, "info")
     return
@@ -641,7 +649,12 @@ export async function handleExtensionSlashCommand(
   }
   if (action === "audit") {
     if (!kind || !deps.listHomeExtensionAudit) return deps.flashFooter("usage: /extension audit <agent-ref> [--limit <count>]", "error")
-    const events = await deps.listHomeExtensionAudit(kind, readNumberOption(command.args, "--limit"))
+    const hasLimitFlag = command.args.includes("--limit")
+    const limit = readNumberOption(command.args, "--limit")
+    if (hasLimitFlag && limit === null) {
+      return deps.flashFooter("usage: /extension audit <agent-ref> [--limit <count>]", "error")
+    }
+    const events = await deps.listHomeExtensionAudit(kind, limit)
     deps.appendNotice(formatHomeExtensionAuditEvents(events))
     deps.flashFooter(`home extension audit for ${kind}: ${events.length} event${events.length === 1 ? "" : "s"}`, "info")
     return
@@ -702,9 +715,9 @@ export async function handleExtensionSlashCommand(
 
 function readNumberOption(args: string[], flag: string): number | null {
   const value = readOption(args, flag)
-  if (!value) return null
-  const parsed = Number(value)
-  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : null
+  if (!value || !/^\d+$/.test(value)) return null
+  const parsed = Number.parseInt(value, 10)
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null
 }
 
 function formatMcpSummary(mcp: CharioxMcpServerConfig): string {

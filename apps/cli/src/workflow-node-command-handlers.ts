@@ -82,7 +82,11 @@ export async function handleWorkflowAddAllNodesCommand(
   context: Pick<WorkflowNodeCommandContext, "workflowRefOrSelected">,
   args: readonly string[],
 ): Promise<void> {
-  const explicitWorkflowRef = args.length >= 4 ? args[2] : null
+  if (args.length > 4) {
+    deps.flashFooter("usage: /workflow add node [workflow-ref] all", "error")
+    return
+  }
+  const explicitWorkflowRef = args.length === 4 ? args[2] : null
   const workflowRef = context.workflowRefOrSelected(explicitWorkflowRef)
   const target = explicitWorkflowRef ? args[3] : args[2]
   if (!workflowRef || target !== "all") {
@@ -172,10 +176,14 @@ async function handleWorkflowNodeAddCommand(
 ): Promise<void> {
   const waitForAllInputs = args.includes("--wait-for-all-inputs")
   const positionalArgs = args.filter((arg) => arg !== "--wait-for-all-inputs")
-  const explicitWorkflowRef = positionalArgs.length >= 4 ? positionalArgs[2] : null
+  if (positionalArgs.length > 4) {
+    deps.flashFooter("usage: /workflow node add [workflow-ref] <agent-id|all> [--wait-for-all-inputs]", "error")
+    return
+  }
+  const explicitWorkflowRef = positionalArgs.length === 4 ? positionalArgs[2] : null
   const workflowRef = context.workflowRefOrSelected(explicitWorkflowRef)
   const agentRef = explicitWorkflowRef ? positionalArgs[3] : positionalArgs[2]
-  if (!workflowRef || !agentRef) {
+  if (!workflowRef || !agentRef?.trim()) {
     deps.flashFooter("usage: /workflow node add [workflow-ref] <agent-id|all> [--wait-for-all-inputs]", "error")
     return
   }
@@ -210,10 +218,14 @@ async function handleWorkflowNodeRemoveCommand(
   context: Pick<WorkflowNodeCommandContext, "workflowRefOrSelected">,
   args: readonly string[],
 ): Promise<void> {
-  const explicitWorkflowRef = args.length >= 4 ? args[2] : null
+  if (args.length > 4) {
+    deps.flashFooter("usage: /workflow node remove [workflow-ref] <node-id>", "error")
+    return
+  }
+  const explicitWorkflowRef = args.length === 4 ? args[2] : null
   const workflowRef = context.workflowRefOrSelected(explicitWorkflowRef)
   const nodeId = explicitWorkflowRef ? args[3] : args[2]
-  if (!workflowRef || !nodeId) {
+  if (!workflowRef || !nodeId?.trim()) {
     deps.flashFooter("usage: /workflow node remove [workflow-ref] <node-id>", "error")
     return
   }
@@ -231,11 +243,15 @@ async function handleWorkflowNodeBooleanSettingCommand(
   setter: WorkflowNodeCommandDeps["setWorkflowNodeCanCompleteRun"],
   resultKey: "can_complete_workflow_run" | "can_emit_intermediate_run_output" | "wait_for_all_inputs",
 ): Promise<void> {
-  const explicitWorkflowRef = args.length >= 5 ? args[2] : null
+  if (args.length > 5) {
+    deps.flashFooter(`usage: /workflow node ${action} [workflow-ref] <node-id> <true|false>`, "error")
+    return
+  }
+  const explicitWorkflowRef = args.length === 5 ? args[2] : null
   const workflowRef = context.workflowRefOrSelected(explicitWorkflowRef)
   const nodeId = explicitWorkflowRef ? args[3] : args[2]
   const value = (explicitWorkflowRef ? args[4] : args[3])?.trim().toLowerCase()
-  if (!workflowRef || !nodeId || (value !== "true" && value !== "false")) {
+  if (!workflowRef || !nodeId?.trim() || (value !== "true" && value !== "false")) {
     deps.flashFooter(`usage: /workflow node ${action} [workflow-ref] <node-id> <true|false>`, "error")
     return
   }
@@ -257,11 +273,15 @@ async function handleWorkflowNodeSchemaCommand(
   context: Pick<WorkflowNodeCommandContext, "workflowRefOrSelected">,
   args: readonly string[],
 ): Promise<void> {
-  const explicitWorkflowRef = args.length >= 5 ? args[2] : null
+  if (args.length > 5) {
+    deps.flashFooter("usage: /workflow node intermediate-output-schema [workflow-ref] <node-id> <schema-ref|none>", "error")
+    return
+  }
+  const explicitWorkflowRef = args.length === 5 ? args[2] : null
   const workflowRef = context.workflowRefOrSelected(explicitWorkflowRef)
   const nodeId = explicitWorkflowRef ? args[3] : args[2]
   const value = explicitWorkflowRef ? args[4] : args[3]
-  if (!workflowRef || !nodeId || value === undefined) {
+  if (!workflowRef || !nodeId?.trim() || !value?.trim()) {
     deps.flashFooter("usage: /workflow node intermediate-output-schema [workflow-ref] <node-id> <schema-ref|none>", "error")
     return
   }
@@ -284,11 +304,15 @@ async function handleWorkflowNodeMaxTurnsCommand(
   context: Pick<WorkflowNodeCommandContext, "workflowRefOrSelected">,
   args: readonly string[],
 ): Promise<void> {
-  const explicitWorkflowRef = args.length >= 5 ? args[2] : null
+  if (args.length > 5) {
+    deps.flashFooter("usage: /workflow node max-turns [workflow-ref] <node-id> <count|none>", "error")
+    return
+  }
+  const explicitWorkflowRef = args.length === 5 ? args[2] : null
   const workflowRef = context.workflowRefOrSelected(explicitWorkflowRef)
   const nodeId = explicitWorkflowRef ? args[3] : args[2]
   const value = (explicitWorkflowRef ? args[4] : args[3])?.trim().toLowerCase()
-  if (!workflowRef || !nodeId || !value) {
+  if (!workflowRef || !nodeId?.trim() || !value) {
     deps.flashFooter("usage: /workflow node max-turns [workflow-ref] <node-id> <count|none>", "error")
     return
   }
@@ -314,8 +338,11 @@ function parseMaxTurns(value: string): number | null | undefined {
   if (value === "none") {
     return null
   }
+  if (!/^\d+$/.test(value)) {
+    return undefined
+  }
   const parsed = Number.parseInt(value, 10)
-  if (!Number.isFinite(parsed) || parsed <= 0) {
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
     return undefined
   }
   return parsed
@@ -326,10 +353,14 @@ async function handleWorkflowNodeExtensionsCommand(
   context: Pick<WorkflowNodeCommandContext, "workflowRefOrSelected">,
   args: readonly string[],
 ): Promise<void> {
-  const explicitWorkflowRef = args.length >= 4 ? args[2] : null
+  if (args.length > 4) {
+    deps.flashFooter("usage: /workflow node extensions [workflow-ref] <node-id>", "error")
+    return
+  }
+  const explicitWorkflowRef = args.length === 4 ? args[2] : null
   const workflowRef = context.workflowRefOrSelected(explicitWorkflowRef)
   const nodeId = explicitWorkflowRef ? args[3] : args[2]
-  if (!workflowRef || !nodeId) {
+  if (!workflowRef || !nodeId?.trim()) {
     deps.flashFooter("usage: /workflow node extensions [workflow-ref] <node-id>", "error")
     return
   }
@@ -443,7 +474,9 @@ function applyUpdatedAgent(deps: WorkflowNodeCommandDeps, updated: AgentInstance
 
 function readOption(args: readonly string[], name: string): string | null {
   const index = args.indexOf(name)
-  return index >= 0 ? args[index + 1] ?? null : null
+  if (index < 0) return null
+  const value = args[index + 1]
+  return value && !value.startsWith("--") ? value : null
 }
 
 function isExtensionKind(value: unknown): value is "mcp" | "script" | "connector" | "app" {
@@ -454,7 +487,9 @@ async function addAllRemainingWorkflowNodes(
   deps: WorkflowNodeCommandDeps,
   workflowRef: string,
 ): Promise<void> {
+  const sessionId = deps.sessionState().id
   const resolved = await deps.resolveWorkflow(workflowRef)
+  if (deps.sessionState().id !== sessionId) return
   deps.upsertWorkflowDefinition(resolved.workflow)
 
   const existingAgentIds = new Set((resolved.workflow.nodes ?? []).map((node) => node.agent_id))
@@ -468,6 +503,7 @@ async function addAllRemainingWorkflowNodes(
   let latestWorkflow = resolved.workflow
   for (const agent of agentsToAdd) {
     const payload = await deps.addWorkflowNode(latestWorkflow.id, agent.id)
+    if (deps.sessionState().id !== sessionId) return
     latestWorkflow = payload.workflow
     deps.applySessionState(payload.session)
     deps.upsertWorkflowDefinition(payload.workflow)
