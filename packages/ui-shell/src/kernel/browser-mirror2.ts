@@ -1466,10 +1466,10 @@ export class BrowserMirror2Renderer {
     if (!anchorNode?.isConnected || !active.contains(anchorNode)) return null
     const anchorEl = anchorNode.nodeType === 1 ? anchorNode as Element : anchorNode.parentElement
     if (!isEditableElement(anchorEl)) return null
-    for (let cur: Node | null = anchorEl, depth = 0; cur && depth < 512; depth++) {
+    for (let cur: Node | null = anchorNode, depth = 0; cur && depth < 512; depth++) {
       const id = this.ids.get(cur)
       if (id && this.records.get(id)?.kind === 'mask') return null
-      cur = cur.parentNode ?? (cur.nodeType === 11 ? (cur as ShadowRoot).host : null)
+      cur = (cur as Element | Text).assignedSlot ?? cur.parentNode ?? (cur.nodeType === 11 ? (cur as ShadowRoot).host : null)
     }
     if (anchorNode.nodeType === 3) {
       const id = this.ids.get(anchorNode)
@@ -1542,9 +1542,34 @@ export class BrowserMirror2Renderer {
     if (!root) return null
     const texts: Array<{ id: string; node: Text }> = []
     let state: 0 | 1 | 2 = 0
+    const isMirroredHost = (node: Node): node is Element =>
+      node.nodeType === 1 && !!(node as Element).shadowRoot && this.ids.has((node as Element).shadowRoot!)
+    let partialHost: Element | null = null, includedHostChildren: Set<Node> | null = null, excludedHostChildren: Set<Node> | null = null
+    if (isMirroredHost(range.startContainer) && range.startContainer === range.endContainer) {
+      const len = range.startContainer.childNodes.length
+      if (range.startOffset > 0 || range.endOffset < len) {
+        partialHost = range.startContainer
+        includedHostChildren = new Set(Array.from(partialHost.childNodes).slice(range.startOffset, range.endOffset))
+      }
+    } else {
+      if (isMirroredHost(range.startContainer) && range.startOffset > 0 && range.startOffset < range.startContainer.childNodes.length) {
+        partialHost = range.startContainer
+        includedHostChildren = new Set(Array.from(partialHost.childNodes).slice(range.startOffset))
+      }
+      if (isMirroredHost(range.endContainer) && range.endOffset > 0 && range.endOffset < range.endContainer.childNodes.length) {
+        excludedHostChildren = new Set(Array.from(range.endContainer.childNodes).slice(range.endOffset))
+      }
+    }
     const visit = (node: Node, depth: number): void => {
       if (state === 2 || depth > 512) return
       if (node === doc.head && !doc.head.contains(range.startContainer) && !doc.head.contains(range.endContainer)) return
+      if (excludedHostChildren?.has(node)) return
+      if (state === 0 && includedHostChildren?.has(node)) {
+        state = 1
+        visit(node, depth)
+        if (state < 2) state = 0
+        return
+      }
       if (node.nodeType === 3) {
         const text = node as Text
         const isStart = text === range.startContainer, isEnd = text === range.endContainer
@@ -1565,7 +1590,23 @@ export class BrowserMirror2Renderer {
       const isStart = node === range.startContainer, isEnd = node === range.endContainer
       if (isEnd && range.endOffset === 0) { state = 2; return }
       const shadow = node.nodeType === 1 ? (node as Element).shadowRoot : null
-      if (shadow && this.ids.has(shadow)) visit(shadow, depth + 1)
+      if (shadow && this.ids.has(shadow)) {
+        if (isStart && range.startOffset === 0 && node !== partialHost) state = 1
+        visit(shadow, depth + 1)
+        if (isStart && state === 0) state = 1
+        if (isEnd) state = 2
+        return
+      }
+      if (node.nodeType === 1 && (node as Element).localName === 'slot') {
+        const assigned = (node as HTMLSlotElement).assignedNodes?.()
+        if (assigned && assigned.length) {
+          if (isStart && range.startOffset === 0) state = 1
+          for (let i = 0; i < assigned.length && state < 2; i++) visit(assigned[i]!, depth + 1)
+          if (isStart && range.startOffset > 0) state = 1
+          if (isEnd) state = 2
+          return
+        }
+      }
       const children = node.childNodes
       for (let i = 0; i < children.length && state < 2; i++) {
         if (isStart && i === range.startOffset) state = 1
@@ -1596,7 +1637,7 @@ export class BrowserMirror2Renderer {
       const id = this.ids.get(cur)
       if (id && this.records.get(id)?.kind === 'mask') return true
       if (cur.nodeType === 1 && (cur as Element).localName === 'input' && ((cur as HTMLInputElement).type || '').toLowerCase() === 'password') return true
-      cur = cur.parentNode ?? (cur as ShadowRoot).host
+      cur = (cur as Element | Text).assignedSlot ?? cur.parentNode ?? (cur.nodeType === 11 ? (cur as ShadowRoot).host ?? null : null)
     }
     return false
   }
@@ -1611,9 +1652,10 @@ export class BrowserMirror2Renderer {
       if (record.kind !== 'mask') continue
       let node: Node | null = this.dom.get(id) ?? null
       if (!node || !node.isConnected) continue
-      for (let depth = 0; node && node.getRootNode() !== root && depth < 64; depth++) {
-        const nodeRoot = node.getRootNode()
-        node = nodeRoot.nodeType === 11 ? (nodeRoot as ShadowRoot).host : null
+      for (let depth = 0; node && node.getRootNode() !== root && depth < 512; depth++) {
+        node = (node as Element | Text).assignedSlot
+          ?? node.parentNode
+          ?? (node.nodeType === 11 ? (node as ShadowRoot).host ?? null : null)
       }
       if (!node || node.getRootNode() !== root) continue
       try { if (range.intersectsNode(node)) return true } catch { /* detached or cross-root */ }
