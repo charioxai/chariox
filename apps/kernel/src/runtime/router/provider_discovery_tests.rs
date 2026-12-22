@@ -375,7 +375,10 @@ fn row1435_failed_and_known_catalog_snapshots_do_not_request_discovery_or_redund
         OWNER,
         &Default::default(),
     );
-    let revision = crate::provider::provider_catalog_executables_revision(None);
+    let revision = crate::runtime::provider_catalog_control::provider_catalog_revision(
+        harness.runtime_state().provider_account_profile_registry(),
+        &Default::default(),
+    );
     let first = projection
         .warmed_at(&key, &revision)
         .expect("first warm-up");

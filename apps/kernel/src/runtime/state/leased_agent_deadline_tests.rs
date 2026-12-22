@@ -294,9 +294,11 @@ async fn the_deadline_tick_leaves_the_beat_a_kernel_start_resumes_from() {
         .set_relay_leased_agent_deadline(&leased.id, Some(deadline_ms))
         .await
         .unwrap();
-    let tick_ms = crate::session::unix_epoch_ms();
-    worker.tick_agent_deadlines(tick_ms).await.unwrap();
     let store = &worker.owned.durable_state_store;
+    // Setting the deadline left a beat too: the tick writes its own once a beat is due again.
+    let tick_ms = store.last_deadline_clock_beat_ms()
+        + super::agent_deadline_runtime::DEADLINE_CLOCK_BEAT_INTERVAL_MS;
+    worker.tick_agent_deadlines(tick_ms).await.unwrap();
     store
         .agent_lifecycle(
             crate::durable_state::agent_lifecycle::Operation::ResumeDeadlines {

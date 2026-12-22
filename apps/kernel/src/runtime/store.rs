@@ -2259,7 +2259,8 @@ mod tests {
             "public_key_base64": base64::engine::general_purpose::STANDARD.encode(release.as_bytes()),
         }).to_string()).unwrap();
         let public = resolve_store(&UserStoreConfig::default()).unwrap().unwrap();
-        assert_eq!(public.url, "https://chariox.com/store");
+        assert_eq!(public.url, UserStoreConfig::public_url().unwrap());
+        assert!(public.url.ends_with("/store"));
         assert_eq!(public.trusted.len(), 1);
         assert_eq!(public.trusted[0].public_key, release);
         assert_eq!(resolve_store(&config).unwrap().unwrap().trusted.len(), 1);

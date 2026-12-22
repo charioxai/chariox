@@ -865,6 +865,21 @@ async fn locked_device_lock_cards_expose_non_pii_origin_label_without_leaking_pr
     };
     let assistant_session_id = assistant.thread.session_id.clone();
     let assistant_agent_id = assistant.thread.agent_id.clone();
+    // Creating an Assistant starts its provider in the background; a start with other settings
+    // is refused until that one has finished.
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !app
+            .lock()
+            .await
+            .providers()
+            .get_run_for_agent(&assistant_session_id, &assistant_agent_id)
+            .is_some_and(|run| run.state() == crate::provider::ProviderRunState::Running)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the Assistant's early provider start should finish");
     let assistant_auth = {
         let mut locked = app.lock().await;
         let run = launch_test_provider(
