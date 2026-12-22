@@ -130,13 +130,12 @@ function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { r
       ...pathsTo(row.node, matches).map(path => ({ row, path })),
     ])
     const byId = find(row => row.id === target || row.node.id === target, node => node.id === target || node.kernelId === target)
-    const byName = byId.length > 0 ? byId : find(row => same(row.name), node => same(node.label))
-    // A machine and the kernel on it may share a name: the outermost row is the one meant.
-    const depth = Math.min(...byName.map(found => found.path.length))
-    const found = byName.filter(match => match.path.length === depth)
+    const matches = byId.length > 0 ? byId : find(row => same(row.name), node => same(node.label))
+    // A machine often shares its name with its own kernel: then the machine is meant. Any other shared name is refused.
+    const found = matches.filter(({ row, path }) => !(path.length === 2 && path[1]!.kind === "kernel" && matches.some(other => other.row === row && other.path.length === 1)))
     if (!found[0]) return { code: "node_not_found", message: `No machine or tree row "${target}".` }
-    if (found.length > 1) return { code: "node_ambiguous", message: `${found.length} rows are named "${target}"; use one of these ids: ${found.map(match => depth === 1 ? match.row.id : match.path[depth - 1]!.id).join(", ")}.` }
-    const { row, path } = found[0], node = path[depth - 1]!, name = depth === 1 ? row.name : node.label
+    if (found.length > 1) return { code: "node_ambiguous", message: `${found.length} rows are named "${target}"; use one of these ids: ${found.map(match => match.path.length === 1 ? match.row.id : match.path.at(-1)!.id).join(", ")}.` }
+    const { row, path } = found[0], depth = path.length, node = path[depth - 1]!, name = depth === 1 ? row.name : node.label
     if (phone) {
       // On a phone a row opens as its own page, one per level.
       setPhonePath(before => {
