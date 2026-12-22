@@ -1722,32 +1722,41 @@ fn p1_kernel_refuses_person_only_actions_and_carries_the_rest_to_the_screen() {
             .unwrap();
         world.person_prompts("relay-client-7").await;
 
-        // Every approval, grant, invite, review-confirm, and deletion action is absent from the
-        // catalogue and refused in the kernel before anything reaches the screen.
-        for (action, input) in [
+        // Person-only actions (Vault unlock, payments, passkeys) and undeclared controls stay
+        // refused in the kernel before anything reaches the screen.
+        for (action, input, expected_code) in [
+            ("vault.unlock", json!({}), "person_only"),
+            ("payment.approve", json!({}), "person_only"),
+            ("passkey.approve", json!({}), "person_only"),
             (
                 "interaction.answer",
                 json!({"room": world.room, "interaction": "perm-1", "choice": "allow"}),
+                "unknown_action",
             ),
             (
                 "room.extensions",
                 json!({"room": world.room, "agent": world.agent, "kind": "mcp", "name": "github", "granted": true}),
+                "unknown_action",
             ),
-            ("room.delete", json!({"room": "second-room"})),
             (
                 "room.agent_delete",
                 json!({"room": "second-room", "agent": "agent-2"}),
+                "unknown_action",
             ),
-            ("room.invite", json!({"room": world.room, "level": "full"})),
-            ("skills.review", json!({"action": "confirm"})),
-            ("kernel.remove", json!({"machine": "b3"})),
             (
-                "settings.kernel",
-                json!({"action": "confirm_remove", "machine": "b3"}),
+                "room.invite",
+                json!({"room": world.room, "level": "full"}),
+                "unknown_action",
+            ),
+            (
+                "skills.review",
+                json!({"action": "confirm"}),
+                "unknown_action",
             ),
             (
                 "kernel.copy",
                 json!({"action": "answer_review", "choice": "approve"}),
+                "unknown_action",
             ),
         ] {
             let (ok, payload) = world
@@ -1760,7 +1769,7 @@ fn p1_kernel_refuses_person_only_actions_and_carries_the_rest_to_the_screen() {
                 )
                 .await;
             assert!(!ok, "{action} must be refused in ui batch: {payload}");
-            assert_eq!(payload["code"], "unknown_action", "{action}: {payload}");
+            assert_eq!(payload["code"], expected_code, "{action}: {payload}");
             assert_eq!(
                 payload["steps"][0]["outcome"], "not_run",
                 "{action}: {payload}"
@@ -1773,7 +1782,7 @@ fn p1_kernel_refuses_person_only_actions_and_carries_the_rest_to_the_screen() {
                 )
                 .await;
             assert!(!ok, "{action} must be refused in ui_invoke: {payload}");
-            assert_eq!(payload["code"], "unknown_action", "{action}: {payload}");
+            assert_eq!(payload["code"], expected_code, "{action}: {payload}");
         }
 
         assert!(
@@ -1810,6 +1819,68 @@ fn p1_kernel_refuses_person_only_actions_and_carries_the_rest_to_the_screen() {
         );
         let ((ok, payload), action) = tokio::join!(other_open, screen);
         assert!(ok && action == "room.open", "{payload}");
+    });
+}
+
+#[test]
+fn row_456_cloud_account_room_delete_and_kernel_remove_are_carried_to_the_screen() {
+    run_in_large_stack(async {
+        let world = world();
+        let client = owners_client("relay-client-456");
+        let surfaces = world.router.runtime_state().ui_surfaces().clone();
+        let mut mine = surfaces.open_stream("sub-456", &client, "key-456").unwrap();
+        let registrations: Vec<_> = catalogue()
+            .iter()
+            .filter(|action| {
+                matches!(
+                    action.name.as_str(),
+                    "account.sign_in"
+                        | "account.cancel_sign_in"
+                        | "account.sign_out"
+                        | "room.delete"
+                        | "room.undo_delete"
+                        | "kernel.remove"
+                        | "kernel.undo_remove"
+                        | "settings.kernel"
+                )
+            })
+            .cloned()
+            .collect();
+        surfaces
+            .register(
+                &client,
+                RegisterUiSurfaceRequest {
+                    subscription_request_id: "sub-456".into(),
+                    name: "Mac · Chrome".into(),
+                    kind: UiSurfaceKind::Desktop,
+                    registrations,
+                    state: json!({"focused_at_ms": 1}),
+                },
+            )
+            .unwrap();
+        world.person_prompts("relay-client-456").await;
+
+        for (action, input) in [
+            ("account.sign_in", json!({})),
+            ("account.cancel_sign_in", json!({})),
+            ("account.sign_out", json!({})),
+            ("room.delete", json!({"room": "second-room"})),
+            ("room.undo_delete", json!({"room": "second-room"})),
+            ("kernel.remove", json!({"machine": "b3"})),
+            ("kernel.undo_remove", json!({"machine": "b3"})),
+            (
+                "settings.kernel",
+                json!({"action": "remove", "machine": "b3", "confirm": true}),
+            ),
+        ] {
+            let invoke = world.tool(
+                "chariox.ui_invoke",
+                json!({"action": action, "input": input}),
+            );
+            let screen = world.answers(&mut mine, "relay-client-456", Ok(json!({"done": action})));
+            let ((ok, payload), seen) = tokio::join!(invoke, screen);
+            assert!(ok && seen == action, "{action} must be carried: {payload}");
+        }
     });
 }
 

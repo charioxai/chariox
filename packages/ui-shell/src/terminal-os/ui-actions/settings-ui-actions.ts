@@ -159,13 +159,27 @@ export async function runSettingsUiAction(context: SettingsUiContext, action: st
       return result.detail ?? { kind: "addMachine" }
     }
 
+    case "account.sign_in":
+    case "account.cancel_sign_in":
+    case "account.sign_out": {
+      const what = action.slice("account.".length) as "sign_in" | "cancel_sign_in" | "sign_out"
+      const mounted = await dispatch(context, "[data-cloud-account]", { kind: "cloudAccount", action: what })
+      if (mounted.ok) return mounted.detail ?? { action: what }
+      if (!notOnScreenYet(mounted)) fail(mounted.code, mounted.message)
+      context.openSettings("machines")
+      const result = await dispatchToOpened(context, "[data-cloud-account]", { kind: "cloudAccount", action: what })
+      if (!result.ok) fail(result.code, result.message)
+      return result.detail ?? { action: what }
+    }
+
     case "settings.kernel": {
       const what = required(input, "action") as "remove" | "confirm_remove" | "cancel_remove" | "undo_remove" | "retry"
       const machine = text(input, "machine")
+      const confirm = input.confirm === true
       const kernel = machine !== undefined ? kernelNamed(context, machine) : undefined
-      const mounted = await dispatch(context, "[data-settings-window], [data-settings-kernel-inventory]", { kind: "kernel", action: what, ...(kernel ? { kernelId: kernel.id } : {}) })
+      const mounted = await dispatch(context, "[data-settings-window], [data-settings-kernel-inventory]", { kind: "kernel", action: what, ...(kernel ? { kernelId: kernel.id } : {}), ...(confirm ? { confirm: true } : {}) })
       if (mounted.ok) return mounted.detail ?? { action: what, ...(kernel ? { machine: kernel.name } : {}) }
-      if (what === "remove" && input.confirm === true && kernel && context.navigator.forgetKernel) {
+      if (what === "remove" && confirm && kernel && context.navigator.forgetKernel) {
         const result = await context.navigator.forgetKernel(kernel.id)
         if (!result.changed) fail("kernel_remove_failed", result.reason)
         return { action: "remove", machine: kernel.name, removed: true }
@@ -467,6 +481,9 @@ async function resolveSubscriptionKernel(context: SettingsUiContext, explicit: O
 /** The shell control id for the pointer & ring for S6 actions, or null if not an S6 action. */
 export function settingsUiControl(action: string, _input: Input, focusedWindowId: string | null = null): string | null {
   switch (action) {
+    case "account.sign_in":
+    case "account.cancel_sign_in":
+    case "account.sign_out":
     case "settings.theme":
     case "settings.add_machine":
     case "settings.kernel":

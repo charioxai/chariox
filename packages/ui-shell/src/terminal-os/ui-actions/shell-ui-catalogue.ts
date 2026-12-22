@@ -4283,6 +4283,153 @@ export const shellUiDeclarations = [
       "additionalProperties": false
     },
     "effect": "write"
+  },
+  {
+    "name": "account.sign_in",
+    "description": "Start signing this device in to Chariox Cloud from Settings -> Machines and return the approval code and URL for the person's browser session.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "account.cancel_sign_in",
+    "description": "Cancel an in-progress Chariox Cloud sign-in on this device's page.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "account.sign_out",
+    "description": "Sign this device out of Chariox Cloud directly without a second confirmation dialog.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.delete",
+    "description": "Delete a Room with its Undo toast. room is the Room's id or title; machine narrows it when two machines share a title.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "room"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "room.undo_delete",
+    "description": "Undo a Room delete during its Undo window. room and machine narrow it when several deletes are pending.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "room": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "kernel.remove",
+    "description": "Remove or unlink a machine from this account or paired list. machine is its id or name.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "machine"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "kernel.undo_remove",
+    "description": "Undo a pending machine removal within its Undo window in the Machines window. machine is its id or name when several are listed.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "effect": "write"
+  },
+  {
+    "name": "settings.kernel",
+    "description": "Remove, confirm, cancel, undo, or retry a machine removal in Settings -> Machines. Pass confirm: true with action: remove to remove immediately without a second prompt.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "remove",
+            "confirm_remove",
+            "cancel_remove",
+            "undo_remove",
+            "retry"
+          ]
+        },
+        "machine": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "confirm": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "effect": "write"
   }
 ] as const
 
@@ -4298,15 +4445,10 @@ export const personOnlyControlNames = [
   "kernel.copy",
   "environment.proposal",
   "environment.entry",
-  "room.delete",
-  "room.undo_delete",
   "room.archive",
   "room.restore",
   "room.agent_delete",
   "agent.undo_delete",
-  "kernel.remove",
-  "kernel.undo_remove",
-  "settings.kernel",
   "kernel.restart",
   "settings.restart_browser",
   "agent.setting",

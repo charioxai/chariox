@@ -108,7 +108,7 @@ fn the_shell_catalogue_parses_with_unique_names() {
         .iter()
         .map(|action| action.name.as_str())
         .collect();
-    assert_eq!(catalogue().len(), 156);
+    assert_eq!(catalogue().len(), 164);
     assert_eq!(
         names.len(),
         catalogue().len(),
@@ -153,49 +153,22 @@ fn the_shell_catalogue_is_the_full_first_pass_without_person_only_actions() {
         "browser.forward",
         "browser.reload",
         "browser.view",
-    ] {
-        assert!(names.contains(name), "{name} is in the catalogue");
-    }
-    let person_only = [
-        "prompt.",
-        "vault.unlock",
-        "vault.reveal",
-        "vault.copy",
-        "vault.fill",
-        "passkey.",
-        "payment.",
-        "card.",
-        "account.",
-        "sign_out",
-        "app_view.",
-        "interaction.answer",
-        "room.extensions",
-        "room.invite",
-        "room.sudo",
+        // Row #456: Cloud sign-in/out, Room deletion, and machine removal are open to agents.
+        "account.sign_in",
+        "account.cancel_sign_in",
+        "account.sign_out",
         "room.delete",
         "room.undo_delete",
-        "room.archive",
-        "room.restore",
-        "room.agent_delete",
-        "agent.undo_delete",
-        "agent.setting",
-        "agent.usage_limit",
-        "room.remote_jobs",
-        "skills.review",
-        "skills.manage",
-        "kernel.copy",
         "kernel.remove",
         "kernel.undo_remove",
-        "kernel.restart",
         "settings.kernel",
-        "settings.restart_browser",
-        "environment.proposal",
-        "environment.entry",
-        "machine.rent",
-        "machine.action",
-        "machine.process",
-        "notifications.start_machine",
-    ];
+    ] {
+        assert!(names.contains(name), "{name} is in the catalogue");
+        assert!(
+            !is_person_only_ui_action(name),
+            "{name} must not be person-only"
+        );
+    }
     for action in catalogue() {
         assert_eq!(
             action.effect,
@@ -211,9 +184,20 @@ fn the_shell_catalogue_is_the_full_first_pass_without_person_only_actions() {
             );
         }
         assert!(
-            !person_only.iter().any(|out| action.name.starts_with(out)),
+            !is_person_only_ui_action(&action.name),
             "{} stays the person's",
             action.name
+        );
+    }
+    for stays_person_only in [
+        "vault.unlock",
+        "vault.reveal",
+        "payment.approve",
+        "passkey.approve",
+    ] {
+        assert!(
+            is_person_only_ui_action(stays_person_only),
+            "{stays_person_only} stays person-only"
         );
     }
     let room_open = declared("room.open");

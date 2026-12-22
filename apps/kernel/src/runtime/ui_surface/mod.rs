@@ -41,6 +41,29 @@ const ORIGIN_LIMIT: usize = 4096;
 /// Turns of the Assistant whose Browser outcome is remembered; the oldest go first.
 const BROWSER_SHOWN_LIMIT: usize = 256;
 
+/// Rule of 12-22 (row #456): only payments, accepting external agents/approvals, and
+/// unlocking/reading the Vault stay person-only (plus raw prompt input and embedded App views,
+/// which have their own agent tools). Cloud account sign-in/out, deleting a Room, and removing a
+/// machine are open to agents.
+pub(crate) const PERSON_ONLY_UI_ACTION_PREFIXES: &[&str] = &[
+    "prompt.",
+    "vault.unlock",
+    "vault.reveal",
+    "vault.copy",
+    "vault.fill",
+    "passkey.",
+    "payment.",
+    "card.",
+    "app_view.",
+    "machine.rent",
+];
+
+pub(crate) fn is_person_only_ui_action(name: &str) -> bool {
+    PERSON_ONLY_UI_ACTION_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
 /// The shell actions agents may run, compiled in. Clients register a subset; the kernel refuses any other.
 pub(crate) fn catalogue() -> &'static [UiActionDeclaration] {
     static CATALOGUE: OnceLock<Vec<UiActionDeclaration>> = OnceLock::new();

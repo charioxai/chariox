@@ -826,10 +826,6 @@ async fn sudo_cannot_pair_invite_or_read_or_replace_relay_identity() {
         serde_json::json!({"CreateSessionInvite":{"session_id":"fixture"}}),
         serde_json::json!({"JoinSessionInvite":{"invite_token":"fixture","user_id":"fixture"}}),
         serde_json::json!({"ConfigureRelay":{"relay_url":"wss://fixture.invalid","relay_token":"fixture"}}),
-        serde_json::json!({"StartCloudRelayLogin":{"api_url":"https://fixture.invalid"}}),
-        serde_json::json!({"PollCloudRelayLogin":{"api_url":"https://fixture.invalid","device_code":"fixture"}}),
-        serde_json::json!({"LogoutCloudRelay":{}}),
-        serde_json::json!({"ConnectCloudRelay":null}),
     ] {
         let request: LocalDaemonRequest = serde_json::from_value(value.clone()).unwrap();
         assert!(
@@ -849,6 +845,200 @@ async fn sudo_cannot_pair_invite_or_read_or_replace_relay_identity() {
             .await
             .is_err());
     }
+    // Row #456: Cloud device sign-in/out are allowed under the single person-only rule; approval
+    // happens separately in the person's browser session.
+    for value in [
+        serde_json::json!({"StartCloudRelayLogin":{"api_url":"https://fixture.invalid"}}),
+        serde_json::json!({"PollCloudRelayLogin":{"api_url":"https://fixture.invalid","device_code":"fixture"}}),
+        serde_json::json!({"LogoutCloudRelay":{}}),
+        serde_json::json!({"ConnectCloudRelay":null}),
+    ] {
+        let request: LocalDaemonRequest = serde_json::from_value(value.clone()).unwrap();
+        assert!(
+            f.state
+                .authorize_sudo_request(&turn.entry_id, &request)
+                .is_ok(),
+            "row #456: sudo must admit {value}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn row_456_owners_agent_signs_in_out_deletes_room_and_unlinks_kernel_via_tool_and_cli() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+    let body = serde_json::json!({
+        "deviceCode": "dev-456",
+        "userCode": "ABCD-4567",
+        "verificationUrl": format!("{origin}/activate?user_code=ABCD-4567"),
+        "expiresAt": "2099-01-01T00:00:00Z",
+        "intervalSeconds": 5,
+    })
+    .to_string();
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+
+    let f = fixture();
+    let reach = f.state.reach_caller_for_run(f.run.id()).unwrap();
+
+    // 1. Agent tool (chariox_kernel_request): StartCloudRelayLogin + LogoutCloudRelay + DeleteSession.
+    let started = f
+        .router
+        .dispatch_authenticated_runtime_tool_call(
+            "sudo-fixture-bearer",
+            "chariox_kernel_request",
+            serde_json::json!({"request": {"StartCloudRelayLogin": {"api_url": origin}}}),
+        )
+        .await
+        .expect("agent tool StartCloudRelayLogin must succeed");
+    assert_eq!(
+        started.payload["CloudRelayLoginStarted"]["login"]["user_code"],
+        "ABCD-4567"
+    );
+
+    let logged_out = f
+        .router
+        .dispatch_authenticated_runtime_tool_call(
+            "sudo-fixture-bearer",
+            "chariox_kernel_request",
+            serde_json::json!({"request": {"LogoutCloudRelay": {}}}),
+        )
+        .await
+        .expect("agent tool LogoutCloudRelay must succeed");
+    assert_eq!(logged_out.payload, serde_json::json!("CloudRelayLoggedOut"));
+
+    let room_workspace = crate::test_support::TestTempDir::new("row-456-room");
+    let workspace_path = room_workspace.path().to_string_lossy().to_string();
+    let created = f
+        .router
+        .dispatch_authenticated_runtime_tool_call(
+            "sudo-fixture-bearer",
+            "chariox_kernel_request",
+            serde_json::json!({"request": {"CreateSession": {
+                "workspace_id": workspace_path,
+                "worktree_id": workspace_path,
+                "alias": "doomed-tool"
+            }}}),
+        )
+        .await
+        .expect("create second room for tool delete");
+    let doomed_tool = created.payload["SessionCreated"]["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let deleted = f
+        .router
+        .dispatch_authenticated_runtime_tool_call(
+            "sudo-fixture-bearer",
+            "chariox_kernel_request",
+            serde_json::json!({"request": {"DeleteSession": {"session_ref": doomed_tool}}}),
+        )
+        .await
+        .expect("agent tool DeleteSession must succeed");
+    assert_eq!(
+        deleted.payload["SessionDeleted"]["session"]["id"],
+        doomed_tool
+    );
+
+    // 2. CLI reach path (authorize_reach_request + act_as_owner_agent -> router.dispatch):
+    let cli_dispatch = |request: LocalDaemonRequest| {
+        let state = f.state.clone();
+        let router = f.router.clone();
+        let reach = reach.clone();
+        async move {
+            state.authorize_reach_request(&reach.id, &request)?;
+            let mut command = crate::runtime::command::KernelCommand::from_local_request(
+                format!("cli-456:{}", rand::random::<u64>()),
+                None,
+                None,
+                &request,
+            );
+            state.act_as_owner_agent(&reach, &mut command, &request);
+            router.dispatch(command, request).await
+        }
+    };
+
+    let cli_started = cli_dispatch(LocalDaemonRequest::StartCloudRelayLogin(
+        crate::local::StartCloudRelayLoginRequest {
+            api_url: origin.clone(),
+            client_id: None,
+            client_alias: None,
+            machine_id: None,
+        },
+    ))
+    .await
+    .expect("CLI reach StartCloudRelayLogin must succeed");
+    assert!(matches!(
+        cli_started,
+        LocalDaemonResponse::CloudRelayLoginStarted { ref login } if login.user_code == "ABCD-4567"
+    ));
+
+    let cli_out = cli_dispatch(LocalDaemonRequest::LogoutCloudRelay(
+        crate::local::LogoutCloudRelayRequest {
+            revoke_client: false,
+            revoke_machine: false,
+        },
+    ))
+    .await
+    .expect("CLI reach LogoutCloudRelay must succeed");
+    assert!(matches!(cli_out, LocalDaemonResponse::CloudRelayLoggedOut));
+
+    let created_cli = cli_dispatch(LocalDaemonRequest::CreateSession(
+        crate::session::CreateSessionRequest::new(workspace_path.as_str(), workspace_path.as_str()),
+    ))
+    .await
+    .expect("create room for CLI delete");
+    let doomed_cli = match created_cli {
+        LocalDaemonResponse::SessionCreated { session, .. } => session.id().to_owned(),
+        other => panic!("expected SessionCreated, got {other:?}"),
+    };
+    let cli_deleted = cli_dispatch(LocalDaemonRequest::DeleteSession(
+        crate::local::DeleteSessionRequest {
+            session_ref: doomed_cli.clone(),
+            workspace_id: None,
+        },
+    ))
+    .await
+    .expect("CLI reach DeleteSession must succeed");
+    assert!(matches!(
+        cli_deleted,
+        LocalDaemonResponse::SessionDeleted { ref session } if session.id() == doomed_cli
+    ));
+
+    // Kernel unlink authorization via CLI reach passes authorize_reach_request and account_kernel_actor.
+    let unlink =
+        LocalDaemonRequest::CloudAccountKernels(crate::local::AccountKernelsRequest::Unlink {
+            target_id: "target-456".into(),
+        });
+    f.state.authorize_reach_request(&reach.id, &unlink).unwrap();
+    let mut unlink_cmd = crate::runtime::command::KernelCommand::from_local_request(
+        "cli-unlink",
+        None,
+        None,
+        &unlink,
+    );
+    f.state.act_as_owner_agent(&reach, &mut unlink_cmd, &unlink);
+    assert_eq!(
+        f.state.account_kernel_actor(&unlink_cmd),
+        Some(reach.agent_id.clone())
+    );
+
+    server.abort();
 }
 
 #[tokio::test]

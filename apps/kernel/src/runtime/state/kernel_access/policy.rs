@@ -516,9 +516,13 @@ pub(crate) fn is_agent_messages_write(request: &LocalDaemonRequest) -> bool {
     )
 }
 
-/// Request shapes a grant holder never sends, locally or through the gateway:
-/// credentials, pairing, relay and Cloud identity, remote admission, protected
-/// configuration. It reads no state, so the origin and the target call the same function.
+/// Request shapes a grant holder or agent never sends, locally or through the gateway:
+/// Vault unlock/secrets, passkeys, external-agent admission, pairing/relay-token issuance,
+/// and spend/protected configuration. Cloud device sign-in/out (`StartCloudRelayLogin`,
+/// `PollCloudRelayLogin`, `LogoutCloudRelay`, `ConnectCloudRelay`), Room deletion, and kernel
+/// removal are open to the owner's agents (row #456); Cloud approval stays in the person's
+/// browser session. It reads no state, so the origin, target, reach, and sudo paths share this
+/// single rule.
 pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
     carries_passkey(request)
         || matches!(
@@ -566,10 +570,6 @@ pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
                 | LocalDaemonRequest::IssueRelayClientToken(_)
                 | LocalDaemonRequest::JoinSessionInvite(_)
                 | LocalDaemonRequest::ConfigureRelay(_)
-                | LocalDaemonRequest::StartCloudRelayLogin(_)
-                | LocalDaemonRequest::PollCloudRelayLogin(_)
-                | LocalDaemonRequest::LogoutCloudRelay(_)
-                | LocalDaemonRequest::ConnectCloudRelay(_)
                 | LocalDaemonRequest::IssueCloudRelayClientToken(_)
                 | LocalDaemonRequest::ResolveKernelClientConnection(_)
         )

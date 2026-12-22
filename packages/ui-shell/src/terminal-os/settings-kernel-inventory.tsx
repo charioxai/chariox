@@ -70,13 +70,19 @@ export const SettingsKernelInventory = memo(function SettingsKernelInventory({ k
     const listener = (event: Event) => {
       const envelope = (event as CustomEvent<SettingsCommandEnvelope>).detail
       if (envelope.command.kind !== "kernel") return
-      const { action, kernelId } = envelope.command
+      const { action, kernelId, confirm } = envelope.command
       if (action === "remove" && remove) {
         const target = kernels.find(kernel => kernel.id === kernelId)
         if (!target) return
         envelope.handled = true
-        requestRemove(target)
-        envelope.detail = { action, machine: target.name }
+        if (confirm) {
+          setConfirmation(null)
+          envelope.detail = { action, machine: target.name, removed: true }
+          envelope.pending = removal.run(target).then(() => undefined)
+        } else {
+          requestRemove(target)
+          envelope.detail = { action, machine: target.name }
+        }
       } else if (action === "confirm_remove" && confirmation) {
         envelope.handled = true
         const target = confirmation.kernel
