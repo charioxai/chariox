@@ -555,7 +555,7 @@ async fn a_blocked_question_stored_before_the_work_rename_stays_one_card_after_a
             .owned
             .session_store
             .restore_session(serde_json::from_value(stored.clone()).unwrap());
-        t.runtime.owned.pending_interactions.write().clear();
+        t.lose_reply_channels();
     };
     let cards = || {
         t.session()
@@ -723,7 +723,7 @@ async fn a_parents_notice_stored_before_the_work_rename_answers_the_one_card_aft
         .owned
         .session_store
         .restore_session(serde_json::from_value(stored).unwrap());
-    t.runtime.owned.pending_interactions.write().clear();
+    t.lose_reply_channels();
     t.runtime
         .ensure_task_owner_interaction(task.clone())
         .await
