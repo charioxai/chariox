@@ -16,7 +16,10 @@ export async function resolveCodexNativePermissionResponse(
 }
 
 export function codexNativePermissionChoice(message: CodexJsonRpcMessage): string | null {
-  const result = message.result && typeof message.result === "object" ? message.result : null
+  if (!message || typeof message !== "object" || Array.isArray(message)) return null
+  const result = message.result && typeof message.result === "object" && !Array.isArray(message.result)
+    ? message.result
+    : null
   const decision = typeof result?.decision === "string" ? result.decision.toLowerCase() : ""
   const action = typeof result?.action === "string" ? result.action.toLowerCase() : ""
   const combined = `${decision} ${action}`
@@ -29,7 +32,7 @@ export function codexNativePermissionChoice(message: CodexJsonRpcMessage): strin
   if (combined.includes("accept") || combined.includes("allow")) {
     return "allow_once"
   }
-  if (result && "permissions" in result) {
+  if (result && Object.hasOwn(result, "permissions")) {
     return "allow_once"
   }
   return null
