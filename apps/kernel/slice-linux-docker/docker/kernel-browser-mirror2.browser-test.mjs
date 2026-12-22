@@ -9,6 +9,7 @@ import { mkdtemp, rm, readFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { KernelBrowserHost } from "./kernel-browser-host.mjs";
+import { hostViewport } from "./kernel-browser-geometry.mjs";
 import { HostChromium } from "./kernel-browser-process.mjs";
 import { hostFailureMessage } from "./kernel-browser-error-label.mjs";
 import { encodePng } from "./kernel-browser-pixels.mjs";
@@ -41,6 +42,8 @@ async function mirrored(html, run, routes = {}, initialOptions = {}, environment
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const apps = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "apps-")); // a managed-policy browser requires a WASM App storage root outside its temporary directory
   const host = new KernelBrowserHost(root, { appStorageRoot: apps, chromium: new HostChromium(root, { appStorageRoot: apps, environment }) });
+  // People see a Linux page on the owned desktop, at 1x. Headless has no desktop and would open it at 2x.
+  if (process.platform === "linux") { host.chromium.scale = 1; host.viewport = () => hostViewport(false); }
   try {
     const opened = await host.request({ op: "open", url: `http://127.0.0.1:${server.address().port}/` });
     const evaluate = async expression => {
