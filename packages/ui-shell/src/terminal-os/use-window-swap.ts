@@ -20,9 +20,10 @@ export function useWindowSwap(desk: Desk, actions: { readonly swapWindows: (firs
     let ghost: HTMLElement | null = null, target: HTMLElement | null = null, targetHeader: HTMLElement | null = null
     let cachedTiling = latest.current.desk.tiling
     let candidates: { readonly frame: HTMLElement; readonly header: HTMLElement | null; readonly rect: DOMRect }[] | null = null
+    const scrollOptions = { capture: true, passive: true } as const
     const invalidateCandidates = () => { candidates = null }
     view.addEventListener("resize", invalidateCandidates)
-    doc.addEventListener("scroll", invalidateCandidates, true)
+    doc.addEventListener("scroll", invalidateCandidates, scrollOptions)
     const readCandidates = () => {
       const tiling = latest.current.desk.tiling
       if (candidates && cachedTiling === tiling) return candidates
@@ -62,7 +63,7 @@ export function useWindowSwap(desk: Desk, actions: { readonly swapWindows: (firs
     }
     const finish = (ended: { readonly type: string }) => {
       view.removeEventListener("resize", invalidateCandidates)
-      doc.removeEventListener("scroll", invalidateCandidates, true)
+      doc.removeEventListener("scroll", invalidateCandidates, scrollOptions)
       const targetId = target?.dataset.windowId
       clearTarget(); ghost?.remove(); cancel.current = null
       if (ended.type !== "pointerup" || !targetId) return

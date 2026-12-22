@@ -79,13 +79,14 @@ export function useTabDrag(desk: Desk, actions: TabDragActions, active: boolean)
     const doc = button.ownerDocument
     const headerPlaceholderKey = (candidate: TabDrop | null) =>
       candidate?.type === "header" ? `${candidate.frameId}\u0000${candidate.beforeTabId ?? ""}` : ""
+    const scrollOptions = { capture: true, passive: true } as const
     const invalidateScene = () => { cachedScene = null }
     const stopInvalidation = () => {
       view.removeEventListener("resize", invalidateScene)
-      doc.removeEventListener("scroll", invalidateScene, true)
+      doc.removeEventListener("scroll", invalidateScene, scrollOptions)
     }
     view.addEventListener("resize", invalidateScene)
-    doc.addEventListener("scroll", invalidateScene, true)
+    doc.addEventListener("scroll", invalidateScene, scrollOptions)
     latest.current.actions.focusWindow(frameId)
     const move = (moveEvent: PointerEvent) => {
       if (!dragging && Math.hypot(moveEvent.clientX - start.x, moveEvent.clientY - start.y) < dragStartDistance) return

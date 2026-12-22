@@ -94,9 +94,10 @@ export function useStripDrag(strip: RoomStrip): (event: ReactPointerEvent<HTMLEl
       edgeDirection = last.x < rect.left + edgeWidth && last.x >= rect.left ? -1 : last.x > rect.right - edgeWidth && last.x <= rect.right ? 1 : 0
       place(rect)
     }
+    const scrollOptions = { capture: true, passive: true } as const
     const finish = () => {
       win.removeEventListener("pointermove", move); win.removeEventListener("pointerup", up); win.removeEventListener("pointercancel", finish)
-      win.removeEventListener("resize", invalidateRect); doc.removeEventListener("scroll", invalidateRect, true)
+      win.removeEventListener("resize", invalidateRect); doc.removeEventListener("scroll", invalidateRect, scrollOptions)
       win.cancelAnimationFrame(frame)
       wrap.classList.remove("dragging-src")
       ghost?.remove(); marker?.remove(); doc.body.style.cursor = ""
@@ -110,6 +111,6 @@ export function useStripDrag(strip: RoomStrip): (event: ReactPointerEvent<HTMLEl
       latest.current.focusPane(pane)
     }
     win.addEventListener("pointermove", move); win.addEventListener("pointerup", up); win.addEventListener("pointercancel", finish)
-    win.addEventListener("resize", invalidateRect); doc.addEventListener("scroll", invalidateRect, true)
+    win.addEventListener("resize", invalidateRect); doc.addEventListener("scroll", invalidateRect, scrollOptions)
   }, [])
 }

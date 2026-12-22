@@ -13420,3 +13420,122 @@ test("1394 Wave 143: PhoneTerminalKeys skips full-viewport getBoundingClientRect
     Object.defineProperty(window, "visualViewport", { configurable: true, value: prevVV })
   }
 })
+
+test("1394 Wave 144: ActionMenu, FilesContextMenu, and FilesConflictPopup are memoized, defer phone sheet focus, and fast-tap options", async () => {
+  const { ActionMenu } = await import("./programs/skills-menu.js")
+  const { FilesContextMenu, FilesConflictPopup, FilesPanel } = await import("./programs/files/files-popups.js")
+  assert.equal((ActionMenu as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "ActionMenu must be memoized")
+  assert.equal((FilesContextMenu as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "FilesContextMenu must be memoized")
+  assert.equal((FilesConflictPopup as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "FilesConflictPopup must be memoized")
+  assert.equal((FilesPanel as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "FilesPanel must be memoized")
+
+  const prevMatchMedia = window.matchMedia
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  const fireTouch = (target: EventTarget, type: string, x: number, y: number, id = 1) => {
+    const touch = { identifier: id, clientX: x, clientY: y, target }
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    Object.defineProperty(ev, "touches", { value: type === "touchend" ? [] : [touch] })
+    Object.defineProperty(ev, "changedTouches", { value: [touch] })
+    return !target.dispatchEvent(ev)
+  }
+
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  host.innerHTML = `<div class="shell"><button type="button" class="anchor">Anchor</button></div>`
+  document.body.appendChild(host)
+  const shellEl = host.querySelector<HTMLElement>(".shell")!
+  const anchor = shellEl.querySelector<HTMLButtonElement>(".anchor")!
+  const mount = document.createElement("div")
+  shellEl.appendChild(mount)
+  const root = createRoot(mount)
+
+  try {
+    // 1) ActionMenu: compact phone fast-taps menuitem synchronously on touchend.
+    let skillChosen = 0
+    await act(async () => {
+      root.render(
+        <ActionMenu
+          label="Skill actions"
+          groups={[[{ label: "Install", choose: () => { skillChosen += 1 } }]]}
+        />,
+      )
+    })
+    const trigger = mount.querySelector<HTMLButtonElement>('button[aria-label="Skill actions"]')!
+    await act(async () => { trigger.click() })
+    const installBtn = shellEl.querySelector<HTMLButtonElement>('.skills-menu [role="menuitem"]')!
+    assert.ok(installBtn, "ActionMenu menuitem must render")
+    let prevented = false
+    await act(async () => {
+      fireTouch(installBtn, "touchstart", 120, 300, 1441)
+      prevented = fireTouch(installBtn, "touchend", 120, 300, 1441)
+    })
+    assert.equal(prevented, true, "ActionMenu item must fast-tap on compact phone")
+    assert.equal(skillChosen, 1)
+
+    // 2) FilesContextMenu: compact phone fast-taps menuitem synchronously on touchend after anchor mounts.
+    let ran = 0
+    let closed = 0
+    await act(async () => {
+      root.render(
+        <FilesContextMenu
+          host={shellEl}
+          at={{ x: 40, y: 80 }}
+          label="Entry actions"
+          items={[{ id: "rename", label: "Rename", run: () => { ran += 1 } }]}
+          close={() => { closed += 1 }}
+        />,
+      )
+    })
+    const renameBtn = shellEl.querySelector<HTMLButtonElement>('[data-files-menu="rename"]')!
+    assert.ok(renameBtn, "FilesContextMenu button must render")
+    await act(async () => {
+      fireTouch(renameBtn, "touchstart", 120, 300, 1442)
+      prevented = fireTouch(renameBtn, "touchend", 120, 300, 1442)
+    })
+    assert.equal(prevented, true, "FilesContextMenu item must fast-tap on compact phone")
+    assert.equal(ran, 1)
+    assert.equal(closed, 1)
+
+    // 3) FilesConflictPopup: compact phone fast-taps Apply-to-all checkbox and conflict choice.
+    const picks: Array<{ choice: string; all: boolean }> = []
+    await act(async () => {
+      root.render(
+        <FilesConflictPopup
+          anchor={anchor}
+          name="notes.txt"
+          several={true}
+          choose={(choice, all) => picks.push({ choice, all })}
+          close={() => {}}
+        />,
+      )
+    })
+    const allBtn = shellEl.querySelector<HTMLButtonElement>("[data-files-conflict-all]")!
+    const keepBtn = shellEl.querySelector<HTMLButtonElement>('[data-files-conflict="keep_both"]')!
+    assert.ok(allBtn && keepBtn, "FilesConflictPopup buttons must render")
+    await act(async () => {
+      fireTouch(allBtn, "touchstart", 120, 340, 1443)
+      prevented = fireTouch(allBtn, "touchend", 120, 340, 1443)
+    })
+    assert.equal(prevented, true, "FilesConflictPopup Apply-to-all must fast-tap on compact phone")
+    await act(async () => {
+      fireTouch(keepBtn, "touchstart", 120, 300, 1444)
+      prevented = fireTouch(keepBtn, "touchend", 120, 300, 1444)
+    })
+    assert.equal(prevented, true, "FilesConflictPopup choice must fast-tap on compact phone")
+    assert.deepEqual(picks, [{ choice: "keep_both", all: true }])
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+    window.matchMedia = prevMatchMedia
+  }
+})
