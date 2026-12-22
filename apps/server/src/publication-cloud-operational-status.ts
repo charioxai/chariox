@@ -14,6 +14,7 @@ export async function readConnectedPublicationOperationalStatus(
       collectConnectedPublicationStatus(client, publication),
       new Promise<Record<string, unknown>>((resolve) => {
         timer = setTimeout(() => resolve({}), 5_000)
+        timer.unref?.()
       }),
     ])
   } catch {
@@ -48,8 +49,12 @@ async function collectConnectedPublicationStatus(
   }
 }
 
+function own(obj: Record<string, unknown> | null, key: string): unknown {
+  return obj && Object.hasOwn(obj, key) ? obj[key] : undefined
+}
+
 function runTime(value: unknown): number {
-  const time = record(value)?.created_at_ms
+  const time = own(record(value), "created_at_ms")
   return typeof time === "number" && Number.isFinite(time) ? time : 0
 }
 
@@ -58,23 +63,27 @@ function runTime(value: unknown): number {
 export function publicationCloudOperationalFields(value: unknown): Record<string, unknown> {
   const status = record(value)
   if (!status) return {}
-  const queueDepth = status.queue_depth
+  const queueDepth = own(status, "queue_depth")
+  const recentRuns = own(status, "recent_runs")
   return {
     ...(typeof queueDepth === "number" && Number.isFinite(queueDepth) && queueDepth >= 0
       ? { queueDepth }
       : {}),
-    ...(Array.isArray(status.recent_runs) ? {
-      runs: status.recent_runs.flatMap((value) => {
+    ...(Array.isArray(recentRuns) ? {
+      runs: recentRuns.flatMap((value) => {
         const run = record(value)
-        if (!run || typeof run.id !== "string" || !run.id.trim()) return []
-        const invocation = record(run.publication_invocation)
+        const id = own(run, "id")
+        if (!run || typeof id !== "string" || !id.trim()) return []
+        const runStatus = own(run, "status")
+        const invocation = record(own(run, "publication_invocation"))
+        const invocationId = own(invocation, "invocation_id")
         return [{
-          id: run.id,
-          ...(typeof run.status === "string" ? { status: run.status } : {}),
+          id,
+          ...(typeof runStatus === "string" ? { status: runStatus } : {}),
           ...timestamp(run, "created_at_ms"),
           ...timestamp(run, "completed_at_ms"),
-          ...(typeof invocation?.invocation_id === "string" ? {
-            publication_invocation: { invocation_id: invocation.invocation_id },
+          ...(typeof invocationId === "string" ? {
+            publication_invocation: { invocation_id: invocationId },
           } : {}),
         }]
       }),
@@ -89,6 +98,6 @@ function record(value: unknown): Record<string, unknown> | null {
 }
 
 function timestamp(run: Record<string, unknown>, key: string): Record<string, number> {
-  const value = run[key]
+  const value = own(run, key)
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? { [key]: value } : {}
 }
