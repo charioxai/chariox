@@ -56,4 +56,7 @@ test("the person_doc resource is read with its preview checked", () => {
   assert.throws(() => readPersonDocResource({ sequence: 1 }), /preview/)
   assert.throws(() => readPersonDocResource({ sequence: 1, preview: { tokens: { accent: 1 }, seconds: 2, ends_at_ms: 3, by: "a" } }), /tokens/)
   assert.throws(() => readPersonDocResource({ sequence: "1", preview: null }), /sequence/)
+  assert.throws(() => readPersonDocResource([]), /object/)
+  assert.throws(() => readPersonDocResource({ sequence: 1, preview: [] }), /preview/)
+  assert.throws(() => readPersonDocSynced([]), /object/)
 })

@@ -34,11 +34,18 @@ export function personDocStampKey(stamp: PersonDocStamp): string {
   return `${stamp.ms}.${stamp.n}.${stamp.r}`
 }
 
+function normalizeWallMs(nowMs: number): number {
+  return Number.isFinite(nowMs) && nowMs >= 0
+    ? Math.min(Number.MAX_SAFE_INTEGER, Math.floor(nowMs))
+    : 0
+}
+
 // The stamp for this copy's next write; it is later than every stamp the
 // clock has issued or observed, even when the wall clock went back.
 export function nextPersonDocStamp(clock: PersonDocStamp, nowMs: number): PersonDocStamp {
-  return nowMs > clock.ms
-    ? { ms: nowMs, n: 0, r: clock.r }
+  const wallMs = normalizeWallMs(nowMs)
+  return wallMs > clock.ms
+    ? { ms: wallMs, n: 0, r: clock.r }
     : { ms: clock.ms, n: clock.n + 1, r: clock.r }
 }
 
@@ -49,7 +56,8 @@ export function observePersonDocStamp(
   remote: PersonDocStamp,
   nowMs: number,
 ): PersonDocStamp {
-  const ms = Math.max(clock.ms, remote.ms, nowMs)
+  const wallMs = normalizeWallMs(nowMs)
+  const ms = Math.max(clock.ms, remote.ms, wallMs)
   const n = ms === clock.ms && ms === remote.ms
     ? Math.max(clock.n, remote.n) + 1
     : ms === clock.ms
