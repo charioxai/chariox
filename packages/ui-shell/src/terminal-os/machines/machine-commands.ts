@@ -148,7 +148,7 @@ export function runMachinesTabCommand(envelope: MachineCommandEnvelope, doc: Doc
   attachMachinePending(envelope, (async () => {
     if (window.shown() !== tab) window.select(tab)
     for (let turn = 0; turn < 20 && window.shown() !== tab; turn++) await new Promise(resolve => setTimeout(resolve, 50))
-    if (window.shown() !== tab) return failMachineEnvelope(envelope, "tab_not_shown", "The tab has not changed: Rent a machine is open and first asks what to do with the new machine. The tab opens once that question is answered.")
+    if (window.shown() !== tab) return failMachineEnvelope(envelope, "tab_not_shown", "The tab has not changed: another window is open and asks a question first. The tab opens once it is answered.")
     mergeMachineDetail(envelope, { tab })
     if (!forTable) return
     const result = await sendMachineCommand(doc, rest)
