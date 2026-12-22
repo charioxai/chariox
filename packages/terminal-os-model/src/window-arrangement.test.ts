@@ -6,6 +6,7 @@ import test from "node:test"
 import { tileLeaves } from "./desktop-tiling.js"
 import { activeDesk, addDesk, focusWindow, addWindowTab, initialShellState, openWindow, selectWindowTab, switchDesk, type ShellState } from "./shell-state.js"
 import {
+  closeOtherMachineWindows,
   closeRoomWindows,
   closeWindowTab,
   desktopLayout,
@@ -29,6 +30,7 @@ import {
   toggleWindowMaximized,
   visibleWindowOrder,
 } from "./window-arrangement.js"
+import { switchShellMachine } from "./machine-windows.js"
 import { activeTabForFrame, tabsForFrame } from "./window-tabs.js"
 
 function withWindows(titles: string[], kernels: string[] = []): ShellState {
@@ -198,6 +200,28 @@ test("closing a Room's windows takes its tabs from every Desk and leaves the oth
   assert.deepEqual(titles(second), [])
   assert.equal(closeRoomWindows(closed, "k1", "a").desks.length, closed.desks.length)
   assert.deepEqual(closeRoomWindows(state, "k2", "a"), state, "another kernel's Room of the same id is not touched")
+})
+
+test("closing the other machines' windows takes them from every Desk, put away or maximized, and leaves this machine's", () => {
+  const room = (kernel: string, roomId: string) => ({ id: "", title: `${kernel} ${roomId}`, kind: "room", kernel, roomId })
+  let state = openWindow(initialShellState(), room("k1", "a"))
+  state = addWindowTab(state, "window-1", room("k2", "a"))
+  state = openWindow(state, { id: "", title: "Settings", kind: "feature", feature: { id: "settings" } })
+  state = switchShellMachine(state, "k2")
+  state = openWindow(state, { id: "", title: "k2 Files", kind: "feature", feature: { id: "files" }, kernel: "k2" })
+  const first = state.activeDeskId
+  state = switchDesk(addDesk(state), addDesk(state).desks.at(-1)!.id)
+  state = openWindow(state, room("k2", "b"))
+  state = toggleWindowMaximized(state, activeDesk(state).windows[0]!.id)
+  const second = state.activeDeskId
+  const closed = closeOtherMachineWindows(switchDesk(state, first), "k1")
+  const titles = (deskId: string) => closed.desks.find(desk => desk.id === deskId)!.windows.flatMap(frame => tabsForFrame(frame).map(tab => tab.title))
+  assert.equal(closed.activeDeskId, first)
+  assert.deepEqual(titles(first), ["k1 a", "Settings"])
+  assert.deepEqual(titles(second), [])
+  assert.deepEqual(closed.desks.map(desk => desk.activeMachineId), closed.desks.map(() => "k1"))
+  assert.equal(JSON.stringify(closed).includes("k2"), false, "nothing of the other machine stays saved")
+  assert.equal(closeOtherMachineWindows(closed, "k1"), closed)
 })
 
 test("keyboard tab selection walks the window's tabs", () => {
