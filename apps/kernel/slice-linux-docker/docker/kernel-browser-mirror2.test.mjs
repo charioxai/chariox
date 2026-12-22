@@ -1029,7 +1029,6 @@ test('MP-10: mirror world attributes target, observer installation and CSS setup
   assert.ok(marks.every(([, at]) => Number.isFinite(at)));
 });
 
-
 test('MP-10: an older credit base does not resend a 700 KB packet still in transit', () => {
   const stream = { issued: 2 }, service = { host: {}, streams: new Map([['s', stream]]), require() {} }, mirror = new Mirror2(service);
   mirror.remember(stream, 2, { wire: 2, sequence: 2, packet_base64: 'a'.repeat(700_000) }, false);
@@ -1038,7 +1037,6 @@ test('MP-10: an older credit base does not resend a 700 KB packet still in trans
   assert.equal(mirror.lost(stream, command, 'scope'), null);
   assert.equal(mirror.lost(stream, { ...command, resend: true }, 'scope', true), stream.history.get(2).wire, 'explicit recovery still returns the original packet');
 });
-
 
 test('MP-10: CSS activation does not block the first mirror world', async () => {
   const mirror = new Mirror2({ host: {} });
@@ -1050,7 +1048,6 @@ test('MP-10: CSS activation does not block the first mirror world', async () => 
     assert.equal(await Promise.race([mirror.watchCss(world, 'f', 'stream').then(() => true), new Promise(resolve => setTimeout(() => resolve(false), 50))]), true);
   } finally { finish(); }
 });
-
 
 test('MP-10: a current event-bound frame avoids duplicate cold target/frame queries', async () => {
  const frame={id:'f',loaderId:'doc'},connection={send:async(method)=>{assert.equal(method,'Runtime.evaluate');return{result:{value:true}}}};
@@ -3279,7 +3276,6 @@ test('row 1100: elementPixels uses synchronous toDataURL instead of idle-queued 
   obs.dispose();
 });
 
-
 test('MP-08/MP-10 hidden preload <img> sharing a URL with CSS background-image must not block CSS sprite materialization', async () => {
   const vm = await import('node:vm');
   const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
@@ -3368,7 +3364,6 @@ test('MP-08/MP-10 hidden preload <img> sharing a URL with CSS background-image m
   obs.dispose();
 });
 
-
 test('observer allows HTML and SVG style nodes up to the 16 MiB CSS budget while keeping 1 MiB cap for non-style nodes', async () => {
   const vm = await import('node:vm');
   const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
@@ -3447,7 +3442,6 @@ test('observer allows HTML and SVG style nodes up to the 16 MiB CSS budget while
   assert.throws(() => runSnapshot({ cssBytes: 16 * 1024 * 1024 + 1024 }), /mirror2:byte_budget/, 'style > 16 MiB CSS budget must still throw mirror2:byte_budget');
   assert.throws(() => runSnapshot({ textBytes: 1024 * 1024 + 64 }), /mirror2:byte_budget/, 'non-style text node > 1 MiB must still throw mirror2:byte_budget');
 });
-
 
 test('observer preloads @media resolution/DPR CSS background images for DPR 2 viewers (inline and cross-origin sheets)', async () => {
   const vm = await import('node:vm');
@@ -3574,7 +3568,6 @@ test('observer preloads @media resolution/DPR CSS background images for DPR 2 vi
   dpr1.obs.dispose();
 });
 
-
 test('hover/cosmetic attribute churn does not refuse click or scroll while semantic attr changes and morphs still refuse', async () => {
   const policy = { targets: [] };
   const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.com/' };
@@ -3688,7 +3681,6 @@ test('hover/cosmetic attribute churn does not refuse click or scroll while seman
     'morphed node must still refuse stale scroll',
   );
 });
-
 
 test('observer mirrors in-effect WAAPI Animation computed styles on snapshot, update, finish, and cancel', async () => {
   const vm = await import('node:vm');
@@ -3941,15 +3933,6 @@ test('row 1106: mirror2 detects subtree non-passive wheel listeners, emits chari
   const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
 
   // 1. Verify observer DENY_ATTR strips untrusted page-supplied chariox-wheel attribute.
-
-test('Row 1320: font stacks re-scan timer keeps armed long poll parked when absent fonts are unchanged and wakes when absent fonts change', async () => {
-  const vm = await import('node:vm');
-  const { installMirror2 } = await import('./kernel-browser-mirror2-observer.mjs');
-  const observers = [], timers = [];
-  let now = 1000;
-  let currentAbsent = [];
-  class FakeMutationObserver { constructor(cb) { this.cb = cb; observers.push(this); } observe() {} disconnect() {} }
-  class FakePerformanceObserver { observe() {} disconnect() {} }
   const mkEl = (tag, attrs = {}) => {
     const map = new Map(Object.entries(attrs));
     const el = {
@@ -5085,6 +5068,20 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
   }
 });
 
+test('Row 1320: font stacks re-scan timer keeps armed long poll parked when absent fonts are unchanged and wakes when absent fonts change', async () => {
+  const vm = await import('node:vm');
+  const { installMirror2 } = await import('./kernel-browser-mirror2-observer.mjs');
+  const observers = [], timers = [];
+  let now = 1000;
+  let currentAbsent = [];
+  class FakeMutationObserver { constructor(cb) { this.cb = cb; observers.push(this); } observe() {} disconnect() {} }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const mkEl = (tag, attrs = {}) => {
+    const map = new Map(Object.entries(attrs));
+    const el = {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+      attributes: [...map.entries()].map(([name, value]) => ({ name, value })),
       style: { cssText: '' },
       getAttribute: n => map.get(n) ?? null,
       hasAttribute: n => map.has(n),
@@ -5169,6 +5166,8 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
   // Clean up wait3 via dispose.
   obs.dispose();
   await wait3;
+});
+
 test('Row 1319: Mirror2 holds focus-only click deltas on both initial drain and long-poll wake, and skips hold on synchronous ops', async () => {
   const { inflateRawSync } = await import('node:zlib');
   const decode = p => p.encoding === 'deflate' ? JSON.parse(inflateRawSync(Buffer.from(p.packet_base64, 'base64')).toString('utf8')) : p;

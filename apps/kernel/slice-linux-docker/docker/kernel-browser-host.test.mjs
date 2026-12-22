@@ -6817,6 +6817,8 @@ test("host.secret fill and capture wake a frozen background tab directly without
   assert.equal(host.frozenTargets.has(bgTarget), false);
   assert.equal(host.mediaPausedTargets.has(bgTarget), false);
   assert.equal(host.tabUnwatchedAt.has(bgTab.tab_id), false);
+}));
+
 test("row 1462: agent open and navigate report DNS, connection, and HTTP load failures while human open stays fire-and-forget", () => using(async ({ host, connection, pages }) => {
   const realCdp = new BrowserCdpClient({ connectionFactory: async () => connection });
   host.browserFactory = () => realCdp;
