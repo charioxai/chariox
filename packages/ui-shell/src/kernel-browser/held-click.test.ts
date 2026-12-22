@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import assert from "node:assert/strict"
+import test from "node:test"
+import { JSDOM } from "jsdom"
+import { captureHeldClick, heldClickState, replayHeldClick } from "./held-click.js"
+
+function rect(left: number, top: number, width: number, height: number): DOMRect {
+  return { left, top, width, height, right: left + width, bottom: top + height, x: left, y: top, toJSON: () => ({}) } as DOMRect
+}
+
+function makeFrame(hostDoc: Document, pageDom: JSDOM, inert: boolean): HTMLIFrameElement {
+  const frame = hostDoc.createElement("iframe")
+  frame.inert = inert
+  frame.style.visibility = "visible"
+  Object.defineProperty(frame, "contentDocument", { configurable: true, get: () => pageDom.window.document })
+  Object.defineProperty(frame, "offsetWidth", { configurable: true, value: 400 })
+  Object.defineProperty(frame, "offsetHeight", { configurable: true, value: 300 })
+  frame.getBoundingClientRect = () => rect(0, 0, 400, 300)
+  Object.defineProperty(pageDom.window, "innerWidth", { configurable: true, value: 400 })
+  Object.defineProperty(pageDom.window, "innerHeight", { configurable: true, value: 300 })
+  return frame
+}
+
+test("captureHeldClick and replayHeldClick pierce open Shadow DOM and find shifted shadow targets", () => {
+  const hostDom = new JSDOM("<!doctype html><html><body><div id='host'></div></body></html>")
+  const host = hostDom.window.document.getElementById("host")!
+
+  const buildPage = (btnTop: number) => {
+    const dom = new JSDOM("<!doctype html><html><body></body></html>")
+    const doc = dom.window.document
+    const comp = doc.createElement("my-nav")
+    doc.body.append(comp)
+    const sr = comp.attachShadow({ mode: "open" })
+    const btn = doc.createElement("button")
+    btn.id = "save-btn"
+    btn.textContent = "Save"
+    btn.getBoundingClientRect = () => rect(80, btnTop, 100, 40)
+    let clicked = false
+    btn.addEventListener("click", () => { clicked = true })
+    sr.append(btn)
+    const other = doc.createElement("div")
+    other.textContent = "Header"
+    sr.append(other)
+    ;(doc as unknown as { elementFromPoint: (x: number, y: number) => Element | null }).elementFromPoint = () => comp
+    ;(sr as unknown as { elementFromPoint: (x: number, y: number) => Element | null }).elementFromPoint = (_x, y) =>
+      y >= btnTop && y < btnTop + 40 ? btn : other
+    return { dom, btn, isClicked: () => clicked }
+  }
+
+  try {
+    const oldPage = buildPage(40)
+    const oldFrame = makeFrame(hostDom.window.document, oldPage.dom, true)
+    host.append(oldFrame)
+    const held = captureHeldClick(host, new hostDom.window.MouseEvent("click", { button: 0, clientX: 120, clientY: 60 }), 100)
+    assert.ok(held)
+    assert.equal(held.tag, "button")
+    assert.equal(held.id, "save-btn")
+    assert.equal(held.text, "Save")
+
+    // Shifted down to y=140 in the new document: must still find the unique shadow button and click it.
+    const newPage = buildPage(140)
+    const newFrame = makeFrame(hostDom.window.document, newPage.dom, false)
+    assert.match(heldClickState(newFrame, held), /under=other;same=1/)
+    assert.equal(replayHeldClick(newFrame, held, 150), true)
+    assert.equal(newPage.isClicked(), true)
+    oldPage.dom.window.close()
+    newPage.dom.window.close()
+  } finally {
+    hostDom.window.close()
+  }
+})
+
+test("slotted interactive target resolves shadow button and distinguishes swapped slotted labels", () => {
+  const hostDom = new JSDOM("<!doctype html><html><body><div id='host'></div></body></html>")
+  const host = hostDom.window.document.getElementById("host")!
+
+  const buildSlottedPage = (labelText: string) => {
+    const dom = new JSDOM("<!doctype html><html><body></body></html>")
+    const doc = dom.window.document
+    const comp = doc.createElement("fancy-btn")
+    const span = doc.createElement("span")
+    span.textContent = labelText
+    comp.append(span)
+    doc.body.append(comp)
+    const sr = comp.attachShadow({ mode: "open" })
+    const btn = doc.createElement("button")
+    btn.getBoundingClientRect = () => rect(50, 50, 120, 40)
+    const slot = doc.createElement("slot")
+    btn.append(slot)
+    sr.append(btn)
+    Object.defineProperty(span, "assignedSlot", { configurable: true, get: () => slot })
+    ;(slot as unknown as { assignedNodes: () => Node[] }).assignedNodes = () => [span]
+    let clicked = false
+    btn.addEventListener("click", () => { clicked = true })
+    ;(doc as unknown as { elementFromPoint: () => Element | null }).elementFromPoint = () => span
+    return { dom, btn, isClicked: () => clicked }
+  }
+
+  try {
+    const oldPage = buildSlottedPage("Save")
+    const oldFrame = makeFrame(hostDom.window.document, oldPage.dom, true)
+    host.append(oldFrame)
+    const held = captureHeldClick(host, new hostDom.window.MouseEvent("click", { button: 0, clientX: 90, clientY: 70 }), 100)
+    assert.ok(held)
+    assert.equal(held.tag, "button")
+    assert.equal(held.text, "Save")
+
+    // If the button at the same coordinates now holds "Cancel", replay must refuse it.
+    const swappedPage = buildSlottedPage("Cancel")
+    const swappedFrame = makeFrame(hostDom.window.document, swappedPage.dom, false)
+    assert.equal(replayHeldClick(swappedFrame, held, 150), false)
+    assert.equal(swappedPage.isClicked(), false)
+
+    // Matching "Save" button replays cleanly.
+    const matchingPage = buildSlottedPage("Save")
+    const matchingFrame = makeFrame(hostDom.window.document, matchingPage.dom, false)
+    assert.equal(replayHeldClick(matchingFrame, held, 150), true)
+    assert.equal(matchingPage.isClicked(), true)
+
+    oldPage.dom.window.close()
+    swappedPage.dom.window.close()
+    matchingPage.dom.window.close()
+  } finally {
+    hostDom.window.close()
+  }
+})
