@@ -279,7 +279,30 @@ export function startBrowserPage(options: {
     let replacementPacket: Mirror2Packet | undefined
     let replacementReady = false, replacementChecking = false
     let replacementTimer: ReturnType<typeof setTimeout> | undefined
-    let warmTimer: ReturnType<typeof setTimeout> | undefined, warmed = false
+    let warmTimer: ReturnType<typeof setTimeout> | undefined, warmed = false, snapshotComplete = false, preloaded = false
+    const preloadDisplayOnce = () => {
+      if (preloaded || !watched.value || options.videoFallback === false) return
+      preloaded = true
+      adapters.preloadDisplay?.(options.canvas.ownerDocument)
+    }
+    const scheduleWarm = () => {
+      if (warmed || !snapshotComplete || !watched.value || options.videoFallback === false || (options.client.localDaemonProtocolVersion ?? 0) < 720) return
+      warmed = true
+      warmTimer = setTimeout(() => {
+        warmTimer = undefined
+        if (active && current && watched.value && !transition?.active && displayReady?.value !== false) ensureTransition().warm()
+        else if (!watched.value) warmed = false
+      }, 200)
+    }
+    const unwatchWarm = watched.subscribe(value => {
+      if (!active || !current) return
+      if (value) {
+        if (!first) preloadDisplayOnce()
+        scheduleWarm()
+      } else if (warmTimer !== undefined) {
+        clearTimeout(warmTimer); warmTimer = undefined; warmed = false
+      }
+    })
     const considerReplacement = async () => {
       if (!active || !current || replacementChecking || !heldMirror || !mirror2 || !replacementPacket) return
       const candidate = mirror2, packet = replacementPacket
@@ -331,8 +354,8 @@ export function startBrowserPage(options: {
       // ring), or else its document, takes the keys. Focus anywhere else (the composer, another pane, a text field) stays.
       // A copy still held for its navigation's handover cannot take focus yet: the handover gives it (page-navigation.ts).
       if(first&&!mirror2?.renderer.frame?.inert){const chrome=browserChromeFocus(options.canvas);if(chrome){chrome.blur();if(packet.focused)mirror2?.renderer.setInteractive?.(true,true);else mirror2?.renderer.frame?.focus()}}
-      if(first){first=false;parked=false;probe.noteAnswer();if(!typingWaiting)probe.stop();if(options.videoFallback!==false)adapters.preloadDisplay?.(options.canvas.ownerDocument);diagnostic("mirror_first_paint","painted",{wire:2,sequence:packet.sequence,detail:`layout=${appliedLayout.layout_width??0}x${appliedLayout.layout_height??0};css=${packet.css_width}x${packet.css_height}`});if(recovering){recovering=false;options.onError("")};if(options.prefetch&&!watched.value){clearTimeout(hideTimer);hideTimer=setTimeout(()=>{hideTimer=undefined;restartMirror?.(UNWATCHED)},Math.min(options.hideGraceMs??10_000,1_000))}}
-      if(!warmed&&packet.snapshot_complete&&options.videoFallback!==false&&(options.client.localDaemonProtocolVersion??0)>=720){warmed=true;warmTimer=setTimeout(()=>{warmTimer=undefined;if(active&&current&&!transition?.active&&displayReady?.value!==false)ensureTransition().warm()},200)}
+      if(first){first=false;parked=false;probe.noteAnswer();if(!typingWaiting)probe.stop();preloadDisplayOnce();diagnostic("mirror_first_paint","painted",{wire:2,sequence:packet.sequence,detail:`layout=${appliedLayout.layout_width??0}x${appliedLayout.layout_height??0};css=${packet.css_width}x${packet.css_height}`});if(recovering){recovering=false;options.onError("")};if(options.prefetch&&!watched.value){clearTimeout(hideTimer);hideTimer=setTimeout(()=>{hideTimer=undefined;restartMirror?.(UNWATCHED)},Math.min(options.hideGraceMs??10_000,1_000))}}
+      if(packet.snapshot_complete){snapshotComplete=true;scheduleWarm()}
       mirrorViewport=transition?.mirrorViewport(packet)??{width:packet.css_width,height:packet.css_height}
       mirrorPixels={width:mirrorViewport.width*packet.device_scale_factor,height:mirrorViewport.height*packet.device_scale_factor}
       if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.hidden=true
@@ -410,7 +433,7 @@ export function startBrowserPage(options: {
       if(active)diagnostic("mirror_ended",failure,{wire:2})
     } catch(error) {failure=error;if(active)diagnostic("mirror_attach_error",error,{wire:2})} finally {
       current=false;restartMirror=undefined;previewHistory=undefined;cancelHistory=undefined;previewHistoryEpoch=undefined;epoch=undefined
-      clearTimeout(replacementTimer);clearTimeout(warmTimer);warmTimer=undefined
+      clearTimeout(replacementTimer);clearTimeout(warmTimer);warmTimer=undefined;unwatchWarm()
       // Stop local painting in order, then wait once for all remote releases. Serial
       // unsubscribe round trips would leave the last mirror frame frozen throughout.
       const closing=[transition?.close(),regions?.close(active&&kernelFallback&&!first)]
