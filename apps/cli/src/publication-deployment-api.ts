@@ -1,7 +1,7 @@
 import { cloudControlFetch } from "./cloud-control-auth.js"
 import { execFile } from "node:child_process"
-import { readFile, mkdtemp, rm, stat } from "node:fs/promises"
-import { dirname, join, resolve } from "node:path"
+import { readFile, mkdtemp, realpath, rm, stat } from "node:fs/promises"
+import { dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { tmpdir } from "node:os"
 import { pathToFileURL } from "node:url"
 import {
@@ -188,7 +188,16 @@ export async function readPublicationPackageMetadata(packagePath: string): Promi
   const pathStat = await stat(resolved)
   const packageRoot = pathStat.isDirectory() ? resolved : dirname(resolved)
   const publicationPath = pathStat.isDirectory() ? resolve(packageRoot, "publication.json") : resolved
-  const publicationPackage = JSON.parse(await readFile(publicationPath, "utf8")) as {
+  let parsedPublication: unknown
+  try {
+    parsedPublication = JSON.parse(await readFile(publicationPath, "utf8"))
+  } catch (error) {
+    throw new Error(`publication package metadata is invalid JSON: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  if (!parsedPublication || typeof parsedPublication !== "object" || Array.isArray(parsedPublication)) {
+    throw new Error("publication package metadata must be a JSON object")
+  }
+  const publicationPackage = parsedPublication as {
     package_version?: number
     publication_id?: string
     alias?: string | null
@@ -203,9 +212,23 @@ export async function readPublicationPackageMetadata(packagePath: string): Promi
     deployment_contract?: { path?: string; schema_version?: number }
   }
   const deploymentContractPath = workflowPublicationDeploymentContractPath(publicationPackage)
-  const deploymentContractValue = deploymentContractPath
-    ? JSON.parse(await readFile(resolve(packageRoot, deploymentContractPath), "utf8")) as unknown
-    : undefined
+  let deploymentContractValue: unknown = undefined
+  if (deploymentContractPath) {
+    const resolvedContractPath = resolve(packageRoot, deploymentContractPath)
+    const lexicalRel = relative(packageRoot, resolvedContractPath)
+    if (!lexicalRel || lexicalRel.startsWith("..") || isAbsolute(lexicalRel)) {
+      throw new Error("deployment contract path must stay inside the package root")
+    }
+    const [realPackageRoot, realContractPath] = await Promise.all([
+      realpath(packageRoot),
+      realpath(resolvedContractPath),
+    ])
+    const realRel = relative(realPackageRoot, realContractPath)
+    if (!realRel || realRel.startsWith("..") || isAbsolute(realRel)) {
+      throw new Error("deployment contract path must stay inside the package root")
+    }
+    deploymentContractValue = JSON.parse(await readFile(realContractPath, "utf8")) as unknown
+  }
   const deploymentContract = resolveWorkflowPublicationDeploymentContract(
     publicationPackage,
     deploymentContractValue,
@@ -262,7 +285,9 @@ async function publicationPackageDigest(packageRoot: string): Promise<string> {
   const { readdir } = await import("node:fs/promises")
   const hash = createHash("sha256")
   const files = await readdir(packageRoot, { recursive: true, withFileTypes: true })
-  for (const file of files.filter((entry) => entry.isFile()).sort((a, b) => a.name.localeCompare(b.name))) {
+  for (const file of files
+    .filter((entry) => entry.isFile())
+    .sort((a, b) => resolve(a.parentPath, a.name).localeCompare(resolve(b.parentPath, b.name)))) {
     const path = resolve(file.parentPath, file.name)
     hash.update(path.slice(packageRoot.length))
     hash.update(await readFile(path))

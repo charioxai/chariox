@@ -70,6 +70,8 @@ export type CliAutomationSnapshot = {
 
 export type CliAutomationServer = NetServer
 
+const MAX_AUTOMATION_LINE_BYTES = 1024 * 1024
+
 type StartCliAutomationServerOptions = {
   socketPath: string
   handleRequest: (request: CliAutomationRequest) => Promise<unknown> | unknown
@@ -117,10 +119,21 @@ export async function startCliAutomationServer({
     }
   })
   const server = createServer((socket) => {
+    socket.on("error", () => {})
     socket.setEncoding("utf8")
     let buffer = ""
     socket.on("data", (chunk) => {
       buffer += chunk
+      if (Buffer.byteLength(buffer, "utf8") > MAX_AUTOMATION_LINE_BYTES) {
+        buffer = ""
+        sendAutomationResponse(socket, {
+          id: null,
+          ok: false,
+          error: `automation request exceeds maximum line size of ${MAX_AUTOMATION_LINE_BYTES} bytes`,
+        })
+        socket.destroy()
+        return
+      }
       while (buffer.includes("\n")) {
         const newlineIndex = buffer.indexOf("\n")
         const line = buffer.slice(0, newlineIndex).trim()
@@ -154,9 +167,9 @@ function dispatchAutomationLine(
   handleRequest: (request: CliAutomationRequest) => Promise<unknown> | unknown,
   formatError: (error: unknown) => string,
 ): void {
-  let request: CliAutomationRequest
+  let parsed: unknown
   try {
-    request = JSON.parse(line) as CliAutomationRequest
+    parsed = JSON.parse(line)
   } catch (error) {
     sendAutomationResponse(socket, {
       id: null,
@@ -165,6 +178,15 @@ function dispatchAutomationLine(
     })
     return
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    sendAutomationResponse(socket, {
+      id: null,
+      ok: false,
+      error: "automation request must be a JSON object",
+    })
+    return
+  }
+  const request = parsed as CliAutomationRequest
   const id = typeof request.id === "string" || typeof request.id === "number" ? request.id : null
   void Promise.resolve(handleRequest(request))
     .then((data) => sendAutomationResponse(socket, { id, ok: true, data }))
@@ -172,5 +194,6 @@ function dispatchAutomationLine(
 }
 
 function sendAutomationResponse(socket: NetSocket, response: CliAutomationResponse): void {
+  if (socket.destroyed || !socket.writable) return
   socket.write(`${JSON.stringify(response)}\n`)
 }
