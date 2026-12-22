@@ -108,7 +108,7 @@ function useTopLayerPopover(
   }, [home, panelRef, host])
 }
 
-export function CallBanners({ children }: { readonly children: ReactNode }) {
+export const CallBanners = memo(function CallBanners({ children }: { readonly children: ReactNode }) {
   const home = useRef<HTMLDivElement>(null)
   const ref = useRef<HTMLDivElement>(null)
   const [host] = useState(() => document.createElement("div"))
@@ -117,7 +117,7 @@ export function CallBanners({ children }: { readonly children: ReactNode }) {
     <div ref={home} style={{ display: "contents" }} />
     {createPortal(<div ref={ref} popover="manual" className="center-view incoming-call-banners" role="region" aria-label="Active calls" data-incoming-call-banners>{children}</div>, host)}
   </>
-}
+})
 
 // Row 1275: reserves a dedicated shell grid strip above the Desk while mounting the interactive
 // compact call bar in a top-layer manual popover so Mute, Speaker, Hang up, and Expand remain

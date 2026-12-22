@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useRef, useState } from "react"
+import { memo, useRef, useState } from "react"
 import { DictationMenu } from "../../dictation-menu.js"
 import { Icon } from "../../icon.js"
 import { Overlay } from "../../overlay.js"
 import { useCompact } from "../../use-compact.js"
 
-export function ThreadActions({ name, disabled, remove }: {
+export const ThreadActions = memo(function ThreadActions({ name, disabled, remove }: {
   readonly name: string
   readonly disabled: boolean
   readonly remove: () => void
@@ -33,4 +33,4 @@ export function ThreadActions({ name, disabled, remove }: {
       </div>
     </Overlay>}
   </>
-}
+})

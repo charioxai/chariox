@@ -98,7 +98,10 @@ export function MachineTable<Row extends TableRow, Offline extends OfflineRow & 
   }, [focus, rows, onFocusApplied, phone])
   useEffect(() => {
     if (!scrollToFocus) return
-    table.current?.querySelector('[data-focused="true"]')?.scrollIntoView?.({block: "nearest"})
+    const el = table.current
+    if (el && !el.ownerDocument.hidden && !el.closest("[hidden]")) {
+      el.querySelector('[data-focused="true"]')?.scrollIntoView?.({block: "nearest"})
+    }
     setScrollToFocus(false)
   }, [scrollToFocus])
   const [killAll, setKillAll] = useState<MachineNode | null>(null)

@@ -14663,3 +14663,23 @@ test("1394 Wave 158: ContactAvatar, SubscriptionsView, SourcesTable, CenterCallB
   const terminalSrc = readFileSync(new URL("../../src/terminal-os/room-terminal.tsx", import.meta.url), "utf8")
   assert.match(terminalSrc, /strip\.ownerDocument\.hidden \|\| strip\.closest\("\[hidden\]"\)/, "RoomTerminal active tab scrollIntoView must skip hidden strips")
 })
+
+test("1394 Wave 159: FilesPathBar, FilesKernelPicker, FileViewer, ThreadActions, MessagesRulesPanel, and CallBanners memoize and MachineTree skips hidden scrollIntoView", async () => {
+  const { readFileSync } = await import("node:fs")
+  const { FilesPathBar } = await import("./programs/files/files-path-bar.js")
+  const { FilesKernelPicker } = await import("./programs/files/files-kernel-picker.js")
+  const { FileViewer } = await import("./programs/files/file-viewer.js")
+  const { ThreadActions } = await import("./programs/messages/thread-actions.js")
+  const { MessagesRulesPanel } = await import("./programs/messages/messages-rules-panel.js")
+  const { CallBanners } = await import("./programs/phone/call-layer.js")
+
+  assert.equal((FilesPathBar as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "FilesPathBar must be memoized")
+  assert.equal((FilesKernelPicker as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "FilesKernelPicker must be memoized")
+  assert.equal((FileViewer as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "FileViewer must be memoized")
+  assert.equal((ThreadActions as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "ThreadActions must be memoized")
+  assert.equal((MessagesRulesPanel as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "MessagesRulesPanel must be memoized")
+  assert.equal((CallBanners as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "CallBanners must be memoized")
+
+  const treeSrc = readFileSync(new URL("../../src/terminal-os/machines/machine-tree.tsx", import.meta.url), "utf8")
+  assert.match(treeSrc, /!el\.ownerDocument\.hidden && !el\.closest\("\[hidden\]"\)/, "MachineTree scrollIntoView must skip hidden tables")
+})
