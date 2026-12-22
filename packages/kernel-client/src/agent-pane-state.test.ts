@@ -768,3 +768,40 @@ test("refreshAgentPaneState preserves loaded history blob content across refresh
   )
   assert.equal(result.visibleEntries[1]?.historyBlobLoaded, true)
 })
+
+test("agent pane state guards prototype agent ids, comma-bearing agent ids, and empty pagination loops", async () => {
+  assert.deepEqual(selectCurrentAgentPaneEntries({
+    agentId: "toString",
+    visibleAgentId: "agent-a",
+    visibleEntries: [],
+    paneEntriesByAgent: {},
+  }), [])
+  assert.equal(shouldRefreshAgentPanesForSessionChange({
+    previousAgents: [{ id: "a,b" }],
+    nextAgents: [{ id: "a" }, { id: "b" }],
+    splitAgentResponseMode: true,
+    currentFocusedAgentId: null,
+    nextFocusedAgentId: null,
+  }), true)
+
+  let pages = 0
+  const result = await refreshAgentPaneState({
+    session: { agents: [{ id: "toString" }], focused_agent_id: "toString" },
+    hasTurnWorkForAgent: () => false,
+    collapsedTurnIdsByAgent: {},
+    currentPaneEntriesByAgent: { toString: [{ role: "user", text: "1" }, { role: "assistant", text: "2" }] },
+    resolveVisibleAgentId: () => "toString",
+    loadHistoryPage: async (_agentId, cursor) => {
+      pages += 1
+      if (cursor === null) return { entries: [{ role: "user", text: "1" }], nextCursor: "p2" }
+      return { entries: [], nextCursor: `p${pages + 1}` }
+    },
+    hydrateEntries: (entries) => entries.map((e) => ({ ...e })),
+    collapseHistoricalTurns: (entries) => entries,
+    applyCollapsedTurns: (entries) => entries,
+    reindexEntries: (entries) => entries,
+    formatPreview: () => "",
+  })
+  assert.equal(pages, 2)
+  assert.equal(result.visibleCursor, null)
+})

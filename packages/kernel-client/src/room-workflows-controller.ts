@@ -45,8 +45,8 @@ export class RoomWorkflowsPaneController {
  close(): void { if (this.record) { this.record.dismissed = true; this.deps.saveDismissed(this.record.key, true) }; this.focused = false; this.deps.changed() }
  open(): void { if (this.record) { this.record.dismissed = false; this.deps.saveDismissed(this.record.key, false) }; this.focused = true; this.screenActive = true; this.deps.changed() }
  focus(value: boolean): void { this.focused = value; this.screenActive = value; this.deps.changed() }
- select(index: number): void { const row = this.rows[index]; if (row && this.record) this.record.selectedKey = row.key; this.deps.changed() }
- cycle(delta: number): void { const rows = this.rows; if (!rows.length) return; const index = rows.findIndex(row => row.key === this.record?.selectedKey); this.select((Math.max(index, 0) + delta + rows.length) % rows.length) }
+ select(index: number): void { if (!Number.isInteger(index) || index < 0 || index >= this.rows.length) return; const row = this.rows[index]; if (row && this.record) this.record.selectedKey = row.key; this.deps.changed() }
+ cycle(delta: number): void { const rows = this.rows; if (!rows.length || !Number.isFinite(delta)) return; const index = rows.findIndex(row => row.key === this.record?.selectedKey); const step = Math.trunc(delta); this.select((((Math.max(index, 0) + step) % rows.length) + rows.length) % rows.length) }
  draft(text: string): void { if (this.record) this.record.draft = text; this.deps.changed() }
  targets(action: RoomWorkflowRunAction): string[] { return this.selected ? roomWorkflowRunTargets(this.selected.workflow, action) : [] }
  private report(record: RoomWorkflowPaneRecord, guard: string, message: string): void {
@@ -69,9 +69,9 @@ export class RoomWorkflowsPaneController {
    if (!record.fresh) await this.resync(record)
    const current = record.inventory.workflows.find(workflow => workflow.workflow_id === row.workflow.workflow_id)?.endpoints.find(endpoint => endpoint.endpoint_id === row.endpoint.endpoint_id)
    if (!current?.can_start) throw new Error(current?.start_disabled_reason ?? "The selected entry point cannot start")
-   const response = await this.deps.send<{ WorkflowRunInvoked?: { workflow_run: { id: string } }; WorkflowPromptEnqueued?: { queued_prompt: { id: string } } }>(invokeWorkflowEndpointRequest(record.inventory.session_id, row.workflow.workflow_id, row.endpoint.endpoint_id, prompt))
-   if (response.WorkflowRunInvoked?.workflow_run.id) { if (record.lastGuard !== "busy") record.message = `Started run ${response.WorkflowRunInvoked.workflow_run.id}` }
-   else if (response.WorkflowPromptEnqueued?.queued_prompt.id) { if (record.lastGuard !== "busy") record.message = `Queued request ${response.WorkflowPromptEnqueued.queued_prompt.id}` }
+   const response = await this.deps.send<{ WorkflowRunInvoked?: { workflow_run?: { id?: string } }; WorkflowPromptEnqueued?: { queued_prompt?: { id?: string } } }>(invokeWorkflowEndpointRequest(record.inventory.session_id, row.workflow.workflow_id, row.endpoint.endpoint_id, prompt))
+   if (response?.WorkflowRunInvoked?.workflow_run?.id) { if (record.lastGuard !== "busy") record.message = `Started run ${response.WorkflowRunInvoked.workflow_run.id}` }
+   else if (response?.WorkflowPromptEnqueued?.queued_prompt?.id) { if (record.lastGuard !== "busy") record.message = `Queued request ${response.WorkflowPromptEnqueued.queued_prompt.id}` }
    else throw new Error("Kernel did not confirm whether the request started or queued")
    if (record.draft === prompt) record.draft = ""
   } catch (error) { record.message = error instanceof Error ? error.message : "Start failed" }
@@ -96,8 +96,8 @@ export class RoomWorkflowsPaneController {
    const request = controlRoomWorkflowRunsRequest(record.inventory.session_id, row.workflow.workflow_id, action, ids)
    record.lastGuard ??= "ready"; this.deps.trace?.("sending")
    const response = await this.deps.send<{ RoomWorkflowRunsControlled?: RoomWorkflowRunsControlled }>(request)
-   const result = response.RoomWorkflowRunsControlled
-   if (!result || result.inventory.session_id !== record.inventory.session_id || result.inventory.home_kernel_id !== record.inventory.home_kernel_id) throw new Error("Kernel did not confirm the captured run outcomes")
+   const result = response?.RoomWorkflowRunsControlled
+   if (!result || result.inventory?.session_id !== record.inventory.session_id || result.inventory?.home_kernel_id !== record.inventory.home_kernel_id || !Array.isArray(result.results)) throw new Error("Kernel did not confirm the captured run outcomes")
    if (record.lastGuard !== "busy") record.message = result.results.map(result => `${result.run_id}: ${result.outcome}${result.error ? ` — ${result.error}` : ""}`).join("\n")
   } catch (error) { this.report(record, "send-or-refresh-failed", error instanceof Error ? error.message : "Control failed") }
   finally { record.busy = false; this.deps.changed() }
