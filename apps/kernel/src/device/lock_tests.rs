@@ -1984,3 +1984,222 @@ async fn row_1524_the_kernels_calls_hold_the_auto_lock_until_the_call_or_its_mod
     auto_lock(true, "the modem went away in the call").await;
     events.abort();
 }
+
+/// Row 1431: on a phone the pack's manifest names who tells the kernel that the screen is off. A lock without a PIN
+/// and the kiosk's screen state file must both reach the state the lock screen follows.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinless_lock_and_kiosk_screen_state_are_served_with_the_phone_packs_manifest() {
+    async fn lock_state(
+        services: &DeviceServices,
+        command: LockCommand,
+    ) -> crate::local::LockState {
+        match services.handle(DeviceCommand::Lock(command)).await {
+            Ok(DeviceResult::Lock { lock }) => lock,
+            other => panic!("expected lock state: {other:?}"),
+        }
+    }
+
+    let temp = TestTempDir::new("device-lock-phone-pack");
+    let manifests = temp.path().join("devices");
+    let runtime_dir = temp.path().join("runtime");
+    std::fs::create_dir_all(&manifests).unwrap();
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    std::fs::write(
+        manifests.join("oneplus6.json"),
+        include_str!("../../../../packages/device-interface/fixtures/reference-phone.json"),
+    )
+    .unwrap();
+    let devices = crate::device_interface::DeviceRegistry::load(&manifests);
+    let environment = DeviceEnvironment {
+        runtime_dir: Some(runtime_dir.clone()),
+        devices: Arc::new(devices),
+        ..DeviceEnvironment::without_buses(temp.path())
+    };
+    let lock_file = environment.lock_state_path.clone();
+    let services = DeviceServices::new(environment);
+    let mut watch = services.follow(Followed::Area(DeviceArea::Lock));
+
+    let locked = lock_state(&services, LockCommand::Lock).await;
+    assert!(locked.locked && locked.chariox_locked && !locked.pin_configured);
+    // The kiosk's cover follows this file.
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&lock_file).unwrap()).unwrap();
+    assert_eq!(saved["chariox_locked"], true);
+    assert!(saved.get("pin_hash_b64").is_none_or(|hash| hash.is_null()));
+
+    // The kiosk turns the display off, then on again: followers of the lock area hear of both.
+    for blanked in [true, false] {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            std::fs::write(
+                runtime_dir.join("chariox-kiosk-screen.json"),
+                format!(
+                    r#"{{"screen_blanked":{blanked},"pid":{}}}"#,
+                    std::process::id()
+                ),
+            )
+            .unwrap();
+            let told = tokio::time::timeout(Duration::from_millis(500), watch.changed())
+                .await
+                .is_ok();
+            if told && services.lock.snapshot().screen_blanked == blanked {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the lock area never followed screen_blanked={blanked}"
+            );
+        }
+        let state = lock_state(&services, LockCommand::Status).await;
+        assert_eq!(state.screen_blanked, blanked);
+        assert!(state.locked, "the screen state alone never unlocks");
+    }
+
+    let unlocked = lock_state(
+        &services,
+        LockCommand::Unlock {
+            pin: DevicePin::new(""),
+        },
+    )
+    .await;
+    assert!(!unlocked.locked && !unlocked.chariox_locked && !unlocked.pin_configured);
+}
+
+/// A device pack whose own lock program (a socket, not the kiosk's file) says whether the screen is off.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+struct LockProgram {
+    services: DeviceServices,
+    watch: PanelWatch,
+    running: crate::device_interface::wire::fake::RunningFakePack,
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+impl LockProgram {
+    async fn start(dir: &std::path::Path) -> Self {
+        use crate::device_interface::{wire::fake::FakePack, DeviceRegistry, Service};
+        let running = FakePack::serving(&[Service::Lock]).listen(dir).unwrap();
+        // A kiosk file that says the opposite: the pack's program must win.
+        std::fs::write(
+            dir.join("chariox-kiosk-screen.json"),
+            format!(
+                r#"{{"screen_blanked":true,"pid":{},"in_use":true,"uses":1}}"#,
+                std::process::id()
+            ),
+        )
+        .unwrap();
+        let services = DeviceServices::new(DeviceEnvironment {
+            runtime_dir: Some(dir.to_path_buf()),
+            devices: Arc::new(DeviceRegistry::empty().with_manifest(running.manifest.clone())),
+            ..DeviceEnvironment::without_buses(dir)
+        });
+        let watch = services.follow(Followed::Area(DeviceArea::Lock));
+        Self {
+            services,
+            watch,
+            running,
+        }
+    }
+
+    /// One event of the program, sent once, must reach the state that followers of the lock area read.
+    async fn screen_turns(&mut self, blanked: bool) {
+        self.running.pack.set_blanked(blanked);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while self.services.lock.snapshot().screen_blanked != blanked {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the lock area never followed blanked={blanked} from the pack's program"
+            );
+            let _ = tokio::time::timeout(Duration::from_millis(200), self.watch.changed()).await;
+        }
+    }
+
+    async fn run(&self, command: LockCommand) -> crate::local::LockState {
+        match self.services.handle(DeviceCommand::Lock(command)).await {
+            Ok(DeviceResult::Lock { lock }) => lock,
+            other => panic!("expected lock state: {other:?}"),
+        }
+    }
+}
+
+/// The kernel reads the program's events on a blocking thread that ends only when the program hangs up, so the test's
+/// runtime must not wait for it.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+fn with_lock_program<F: std::future::Future<Output = ()>>(test: F) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(test);
+    runtime.shutdown_background();
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[test]
+fn pinless_lock_and_wake_follow_the_packs_lock_program() {
+    with_lock_program(async {
+        let temp = TestTempDir::new("device-lock-pack-program");
+        let mut phone = LockProgram::start(temp.path()).await;
+        let before = phone.run(LockCommand::Status).await;
+        assert!(!before.locked && !before.screen_blanked);
+
+        let locked = phone.run(LockCommand::Lock).await;
+        assert!(locked.locked && locked.chariox_locked && !locked.pin_configured);
+        phone.screen_turns(true).await;
+        let dark = phone.run(LockCommand::Status).await;
+        assert!(dark.locked && dark.screen_blanked);
+
+        phone.screen_turns(false).await;
+        let woken = phone.run(LockCommand::Status).await;
+        assert!(
+            woken.locked && !woken.screen_blanked,
+            "a wake shows the lock"
+        );
+
+        let unlocked = phone
+            .run(LockCommand::Unlock {
+                pin: DevicePin::new(""),
+            })
+            .await;
+        assert!(!unlocked.locked && !unlocked.chariox_locked && !unlocked.pin_configured);
+    });
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[test]
+fn pinless_auto_lock_counts_from_the_moment_the_packs_program_turns_the_screen_off() {
+    with_lock_program(async {
+        let temp = TestTempDir::new("device-lock-pack-program-auto");
+        let mut phone = LockProgram::start(temp.path()).await;
+        let set = phone
+            .run(LockCommand::SetAutoLock { seconds: Some(60) })
+            .await;
+        assert!(!set.pin_configured && set.auto_lock_secs == Some(60));
+        let mut lock_changes = phone.services.subscribe_lock_changes();
+
+        // The screen is on and the kiosk's file says it is in use.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(120)).await;
+        tokio::time::resume();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!phone.services.is_locked());
+
+        phone.screen_turns(true).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(40)).await;
+        tokio::time::resume();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!phone.services.is_locked(), "40 s dark is less than 60 s");
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(21)).await;
+        tokio::time::resume();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            lock_changes.wait_for(|locked| *locked),
+        )
+        .await
+        .expect("locks once the screen was off for the chosen time")
+        .unwrap();
+    });
+}
