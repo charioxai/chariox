@@ -18,9 +18,7 @@ struct Cloud {
 }
 
 impl Cloud {
-    async fn start(kernel: &Kernel) -> Self {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
+    fn start(listener: tokio::net::TcpListener, origin: String, kernel: &Kernel) -> Self {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let config = kernel.direct.router.relay_config_snapshot();
         let started = json!({
@@ -187,10 +185,10 @@ struct Device {
 
 impl Device {
     async fn unlinked() -> Self {
-        let kernel = Kernel::new();
-        kernel.clear_cloud_pairing();
-        let cloud = Cloud::start(&kernel).await;
-        kernel.update_config(|config| config.cloud_sign_in_origin = Some(cloud.origin.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let kernel = Kernel::never_linked(origin.clone());
+        let cloud = Cloud::start(listener, origin, &kernel);
         let ui = make_ui_dir();
         let endpoint = tempfile::tempdir().unwrap();
         let handle = kernel
@@ -212,6 +210,7 @@ impl Device {
 
 #[test]
 fn a_local_page_signs_in_only_while_no_account_is_linked() {
+    crate::test_support::isolated_env_test!();
     large_stack(async {
         let device = Device::unlinked().await;
         let cloud = &device.cloud;
@@ -241,7 +240,8 @@ fn a_local_page_signs_in_only_while_no_account_is_linked() {
         assert_eq!(cloud.requests(), asked, "a refusal never reaches Cloud");
 
         // Signed out: the device can sign in again.
-        device.kernel.clear_cloud_pairing();
+        let state = device.kernel.direct.router.runtime_state();
+        state.persist_cloud_relay_profile(None).await.unwrap();
         let mut signed_out = Page::open(&device.handle).await;
         signed_out.ask(cloud.start_request()).await.unwrap();
     });
