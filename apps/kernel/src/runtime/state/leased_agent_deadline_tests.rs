@@ -295,7 +295,8 @@ async fn the_deadline_tick_leaves_the_beat_a_kernel_start_resumes_from() {
         .await
         .unwrap();
     let store = &worker.owned.durable_state_store;
-    // Setting the deadline left a beat too: the tick writes its own once a beat is due again.
+    // Setting the deadline left a beat too. The tick adds one only every 30 s, so that an idle
+    // kernel with a limit armed does not write to its store every second.
     let tick_ms = store.last_deadline_clock_beat_ms()
         + super::agent_deadline_runtime::DEADLINE_CLOCK_BEAT_INTERVAL_MS;
     worker.tick_agent_deadlines(tick_ms).await.unwrap();
@@ -311,4 +312,41 @@ async fn the_deadline_tick_leaves_the_beat_a_kernel_start_resumes_from() {
         .unwrap()
         .unwrap();
     assert_eq!(resumed.deadline_ms, deadline_ms + 120_000);
+}
+
+/// A limit shorter than the time between two beats still stops its agent after a crash: the last
+/// beat is the one the limit was set with, so the agent gets at most those few seconds again.
+#[tokio::test]
+async fn a_limit_shorter_than_a_beat_still_ends_after_a_crash() {
+    let (worker, leased) = worker_with_leased_agent();
+    let deadline_ms = crate::session::unix_epoch_ms() + 20_000;
+    worker
+        .set_relay_leased_agent_deadline(&leased.id, Some(deadline_ms))
+        .await
+        .unwrap();
+    let store = &worker.owned.durable_state_store;
+    let beat_ms = store.last_deadline_clock_beat_ms();
+    worker.tick_agent_deadlines(beat_ms + 10_000).await.unwrap();
+    assert_eq!(store.last_deadline_clock_beat_ms(), beat_ms);
+    store
+        .agent_lifecycle(
+            crate::durable_state::agent_lifecycle::Operation::ResumeDeadlines {
+                now: beat_ms + 15_000,
+            },
+        )
+        .unwrap();
+    let get = || {
+        store
+            .agent_deadline(&leased.backing_session_id, &leased.backing_agent_id)
+            .unwrap()
+            .unwrap()
+    };
+    let resumed = get();
+    assert_eq!(resumed.state, AgentDeadlineState::Armed);
+    assert_eq!(resumed.deadline_ms, deadline_ms + 15_000);
+    worker
+        .tick_agent_deadlines(resumed.deadline_ms + 1)
+        .await
+        .unwrap();
+    assert_eq!(get().state, AgentDeadlineState::Reached);
 }
