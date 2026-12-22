@@ -257,7 +257,7 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
     {head && prompt && !hideSystemPrompt ? <UserPrompt turnStart system={turn.system_prompt === true} entry={{ ...prompt, attachments: prompt.attachments?.filter(attachment => attachment.kind !== "image") }} /> : null}
     {/* The person's pictures sit under their own prompt, each in its final box from the first frame: loading, then the picture. */}
     {head && !hideSystemPrompt && prompt?.attachments?.some(attachment => attachment.kind === "image") ? <div className="ap-prompt-images">{prompt.attachments.filter(attachment => attachment.kind === "image").map(attachment => <PaneImage key={attachment.id} src={attachment.previewUrl ?? undefined} caption={attachment.filename} showCaption={false} />)}</div> : null}
-    {head && !hideSystemPrompt ? <PaneTurnInfo turn={turn} onEdit={prompt && turn.system_prompt !== true && turn.lifecycle !== "open" ? () => recallPrompt({ kernelId: session.kernelId, sessionId: session.roomId, agentId }, prompt.text, prompt.attachments?.filter(attachment => attachment.kind === "image") ?? []) : undefined} /> : null}
+    {head && !hideSystemPrompt ? <PaneTurnInfo turn={turn} steered={prompt?.promptRole === "steering"} onEdit={prompt && turn.system_prompt !== true && turn.lifecycle !== "open" ? () => recallPrompt({ kernelId: session.kernelId, sessionId: session.roomId, agentId }, prompt.text, prompt.attachments?.filter(attachment => attachment.kind === "image") ?? []) : undefined} /> : null}
     <PaneStreamingContext.Provider value={turn.lifecycle === "open"}>{drawnParts.map(part => {
       const first = partIndex(part)
       const final = part.kind === "single" && part.item.item.kind === "entry" && part.item.item.entry.key === finalKey
@@ -412,7 +412,7 @@ function ToolCall({ id, item, source, time, working, agentId, session, transcrip
   // A loaded thought with nothing under its heading is that title alone: no chevron, nothing that opens to the same words.
   if (source.thought !== undefined && source.thoughtBody === "" && (!blob || loaded)) return <ActivityRow title={title} hint={source.hint} status={status} />
   // A loaded call that holds nothing to show is its title alone: no chevron that opens to nothing.
-  if (source.thought === undefined && source.toolText !== undefined && (!blob || loaded) && !toolHasContent(source.toolText)) return <ActivityRow title={title} hint={source.hint} status={status} />
+  if (source.thought === undefined && source.toolText !== undefined && (!blob || loaded) && !toolHasContent(source.toolText)) return <ActivityRow title={title} hint={source.hint} status={status} time={time} />
   if (source.background?.wait) {
     if (suppressLiveWait && status === "running") return null
     return <StoppableWait title={title} hint={source.hint} status={status} background={source.background} session={session} />
@@ -544,7 +544,7 @@ function isHiddenKernelWakePrompt(turn: SessionHistoryOutlineTurn, rawText: stri
 function UserPrompt({ entry, system = false, turnStart = false }: { readonly entry: TerminalOutputEntry; readonly system?: boolean; readonly turnStart?: boolean }) {
   const [expanded, setExpanded] = useState(false)
   const library = useMarkdownLibrary()
-  const steered = !turnStart && entry.promptRole === "steering"
+  const steered = entry.promptRole === "steering"
   const note = (entry.sourceText ?? entry.text).trim() === noteOnlyPrompt && entry.attachments?.some(attachment => attachment.kind === "note")
   const shown = note ? { ...entry, text: "", sourceText: "" } : entry
   const plain = !system && !entry.attachments?.length && promptHasCode(entry.text)

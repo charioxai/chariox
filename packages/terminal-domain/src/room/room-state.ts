@@ -19,11 +19,20 @@ export function agentDisplayName(agent: { readonly id: string; readonly alias?: 
   return agent.alias?.trim() || agent.agent_ref?.trim() || agent.id
 }
 
+export interface RoomGoalControl {
+  readonly id: string
+  readonly revision: number
+  readonly state: string
+  readonly paused: boolean
+  readonly reason?: string
+}
 export interface RoomBanner {
   readonly id: string
   readonly label: string
   readonly text: string
   readonly outcome?: "Stopped"
+  /** Set on an unfinished `/goal` stripe: kernel id, revision, state and block reason for owner controls. */
+  readonly goal?: RoomGoalControl
   /** Set on an agent trigger: the id the kernel turns it off, on and deletes it by. */
   readonly triggerId?: string
   readonly triggerEnabled?: boolean
@@ -437,14 +446,17 @@ const OPEN_ENDED_MS = Date.UTC(9999, 0, 1)
 function agentBanners(session: Record<string, unknown>, agent: Record<string, unknown>, activity: Record<string, unknown> | null, prompt: Record<string, unknown> | null): RoomBanner[] {
   const banners: RoomBanner[] = []
   const add = (id: unknown, label: string, content: unknown) => { if (text(content)) banners.push({ id: String(id), label, text: text(content) }) }
-  for (const queued of records(prompt?.queued_prompts)) {
-    const control = record(record(activity?.queued_prompt_controls)?.[text(queued.id)])
-    const launchWait = text(queued.launch_wait)
-    if (text(queued.prompt) && text(queued.id)) banners.push({
-      id: `queue:${queued.id}`, label: "Queued", text: text(queued.prompt), queuedPromptId: text(queued.id),
-      ...(launchWait ? { launchWait } : {}),
-      canSteer: control?.can_steer === true, canCancel: control ? control.can_cancel === true : true,
-    })
+  const activityClearedQueue = activity !== null && typeof activity.queued_prompt_count === "number" && activity.queued_prompt_count === 0 && "queued_prompt_controls" in activity
+  if (!activityClearedQueue) {
+    for (const queued of records(prompt?.queued_prompts)) {
+      const control = record(record(activity?.queued_prompt_controls)?.[text(queued.id)])
+      const launchWait = text(queued.launch_wait)
+      if (text(queued.prompt) && text(queued.id)) banners.push({
+        id: `queue:${queued.id}`, label: "Queued", text: text(queued.prompt), queuedPromptId: text(queued.id),
+        ...(launchWait ? { launchWait } : {}),
+        canSteer: control?.can_steer === true, canCancel: control ? control.can_cancel === true : true,
+      })
+    }
   }
   for (const trigger of records(session.agent_triggers)) {
     const source = record(trigger.source)
@@ -472,7 +484,25 @@ function agentBanners(session: Record<string, unknown>, agent: Record<string, un
     }
     const goal = record(task.goal)
     // The kernel says completed for finished work; the person's goal row keeps DONE.
-    if (goal) add(`goal:${goal.id}`, `/goal · ${goal.paused ? "PAUSED" : task.state === "completed" ? "DONE" : text(task.state).toUpperCase()}`, goal.objective)
+    if (goal) {
+      const goalId = text(goal.id)
+      const objective = text(goal.objective)
+      const state = text(task.state)
+      const paused = goal.paused === true
+      const reason = text(task.reason)
+      const revision = typeof task.revision === "number" && Number.isSafeInteger(task.revision) && task.revision >= 0 ? task.revision : undefined
+      if (goalId && objective) {
+        banners.push({
+          id: `goal:${goalId}`,
+          label: `/goal · ${paused ? "PAUSED" : state === "completed" ? "DONE" : state.toUpperCase()}`,
+          text: objective,
+          ...(state === "blocked" && reason ? { need: reason } : {}),
+          ...(revision !== undefined
+            ? { goal: { id: goalId, revision, state, paused, ...(reason ? { reason } : {}) } }
+            : {}),
+        })
+      }
+    }
   }
   // A wake the agent armed (a timer, a watched process or terminal) shows while it is armed, a timer with its time left.
   // A wake its waiting task already shows is that row; there is no client request to cancel a wake, so the row has no delete.

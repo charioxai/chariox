@@ -525,7 +525,9 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
       roomViews.syncVisibility(kernelId, roomId)
       return
     }
-    return roomViews.acquireVisible(kernelId, roomId)
+    const release = roomViews.acquireVisible(kernelId, roomId)
+    session.showing(true)
+    return release
   }, [roomViews, session, kernelId, roomId, deskActive])
   const agentFollow = useRef<ReturnType<RoomSession["followAgents"]> | null>(null)
   useEffect(() => {
@@ -639,7 +641,7 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
                 )
                 const agent = shownDisplay.find(candidate => candidate.id === id)!
                 return (
-                  <AgentPane openWorkflowRun={views.run} interactionBrowser={interactionBrowser} deskActive={deskActive} creation={creating} tab={tab} key={agent.id} onHide={hide ? () => hide(agent) : undefined} navigator={navigator} kernelId={kernelId} roomId={roomId} agent={agent} mentions={roomAgents} onMention={reveal} decisions={decisions[agent.id] ?? []} subAgents={subAgentsOf(agent.id)} showPage={showPage} transcript={state.transcripts[agent.id]} session={session} audit={audit[agent.id] ?? []} active={agent.id === selected}
+                  <AgentPane openWorkflowRun={views.run} interactionBrowser={interactionBrowser} deskActive={deskActive} creation={creating} tab={tab} key={agent.id} onHide={hide ? () => hide(agent) : undefined} navigator={navigator} kernelId={kernelId} roomId={roomId} agent={agent} mentions={roomAgents} onMention={reveal} decisions={decisions[agent.id] ?? []} subAgents={subAgentsOf(agent.id)} showPage={showPage} transcript={state.transcripts[agent.id]} session={session} audit={audit[agent.id] ?? []} active={agent.id === selected} canControlGoal={viewerOwnsRoom}
                   focused={focused && state.phase === "ready"} refreshing={state.refreshing} ready={state.phase === "ready"} onFocus={() => { chooseAgent(agent.id); if (unseen.has(agent.id)) setUnseen(previous => new Set([...previous].filter(id => id !== agent.id))) }} holdDone={unseen.has(agent.id)} />
                 )
               }} />

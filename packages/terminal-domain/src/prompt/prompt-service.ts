@@ -51,6 +51,8 @@ export interface PendingUserPrompt {
   /** When the person sent it. */
   readonly sentAtMs: number
   readonly promptId?: string
+  /** Room state read order when the kernel accepted/queued this row; fresher state without `promptId` prunes stale queued rows immediately. */
+  readonly answeredRoomReadOrder?: number
 }
 /** The longest an accepted prompt stays on screen without its turn appearing in the Room's history. */
 export const acceptedRowLifetimeMs = 15_000
@@ -217,7 +219,10 @@ export interface PromptService {
   /** `dispatched` is called as the prompt leaves for the kernel: from then on the kernel may have it. */
   /** `selections` are the skills the person picked for `$name` references; a prompt with a `$name` or a selection goes through the kernel's Skills service. */
   submit(target: PromptTarget, prompt: string, attachments: readonly PromptAttachment[], dispatched?: () => void, selections?: readonly SkillSelection[]): Promise<void>
-  pauseGoal(agent: AgentRef): Promise<void>
+  pauseGoal(agent: AgentRef, goal?: { readonly id: string; readonly revision: number }): Promise<void>
+  resumeGoal(agent: AgentRef, goal: { readonly id: string; readonly revision: number }): Promise<void>
+  editGoal(agent: AgentRef, goal: { readonly id: string; readonly revision: number }, objective: string): Promise<void>
+  cancelGoal(agent: AgentRef, goal: { readonly id: string; readonly revision: number }): Promise<void>
   /**
    * Asks the kernel to stop the agent's running turn, or with none running, what the agent waits on, within the `scope` the person approved; resolves once the kernel has taken the request.
    * `startedNext` says the agent went on to a queued prompt; `cancelledPromptId` names the prompt being cancelled, null when no turn ran. Rejects with `StopUnconfirmed` when a turn's Stop
@@ -725,6 +730,18 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
       const queued = records(record(record(session.prompt_states)?.[row.agent.agentId])?.queued_prompts).find(item => item.id === row.promptId)
       if (row.kind === "edit" ? !queued || queued.prompt === row.prompt : !queued) queueChanges.update(rows => rows.filter(candidate => candidate !== row))
     }
+    // A locally held queued prompt is pruned immediately once a fresher Room state reports it is no longer queued.
+    if (pending.get().some(row => row.state === "queued" && row.promptId !== undefined && row.agent.kernelId === kernelId && row.agent.sessionId === roomId)) {
+      const activityMap = record(record(state.SessionState)?.agent_activity)
+      pending.update(rows => rows.filter(row => {
+        if (row.state !== "queued" || row.promptId === undefined || row.agent.kernelId !== kernelId || row.agent.sessionId !== roomId) return true
+        if (row.answeredRoomReadOrder === undefined || held.stateReadOrder <= row.answeredRoomReadOrder) return true
+        const agentActivity = record(activityMap?.[row.agent.agentId])
+        if (agentActivity && typeof agentActivity.queued_prompt_count === "number" && agentActivity.queued_prompt_count === 0) return false
+        const queued = records(record(record(session.prompt_states)?.[row.agent.agentId])?.queued_prompts)
+        return queued.some(item => text(item.id) === row.promptId)
+      }))
+    }
     // A delete the kernel took ends once the Room's state no longer lists the agent.
     for (const row of pendingDeletes.get()) if (row.sent && row.agent.kernelId === kernelId && row.agent.sessionId === roomId && !records(session.agents).some(value => value.id === row.agent.agentId)) dropDelete(row.agent)
     // The turn that settings were taken during is over: they apply now.
@@ -924,14 +941,33 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
     }),
     dismissFailure: (agent, action) => failures.update(rows => rows.some(row => sameFailureSlot(row, agent, action)) ? rows.filter(row => !sameFailureSlot(row, agent, action)) : rows),
     creationIssues,
-    pauseGoal: agent => use(agent.kernelId, async link => {
-      const state = await session(link, agent.sessionId)
-      const tasks = records(state.agent_work).filter(work => isActiveGoal(work, agent))
-      if (tasks.length !== 1) throw new Error(tasks.length ? "This agent has more than one active goal. Choose a goal in the Room before pausing it." : "This agent has no active goal to pause.")
-      const task = tasks[0]!, id = text(record(task.goal)?.id), revision = task.revision
-      if (!id || /\s/.test(id) || typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) throw new Error("The machine did not return this goal’s id and revision. Refresh the Room before pausing it.")
-      await service.submit({ kind: "agent", source: "explicit", agent }, `/goal pause ${id} ${revision}`, [])
-    }),
+    pauseGoal: (agent, goal) => goal
+      ? (async () => {
+          const ref = validateGoalRef(goal, "pausing")
+          await service.submit({ kind: "agent", source: "explicit", agent }, `/goal pause ${ref.id} ${ref.revision}`, [])
+        })()
+      : use(agent.kernelId, async link => {
+          const state = await session(link, agent.sessionId)
+          const tasks = records(state.agent_work).filter(work => isActiveGoal(work, agent))
+          if (tasks.length !== 1) throw new Error(tasks.length ? "This agent has more than one active goal. Choose a goal in the Room before pausing it." : "This agent has no active goal to pause.")
+          const task = tasks[0]!, id = text(record(task.goal)?.id), revision = task.revision
+          if (!id || /\s/.test(id) || typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) throw new Error("The machine did not return this goal’s id and revision. Refresh the Room before pausing it.")
+          await service.submit({ kind: "agent", source: "explicit", agent }, `/goal pause ${id} ${revision}`, [])
+        }),
+    resumeGoal: async (agent, goal) => {
+      const ref = validateGoalRef(goal, "resuming")
+      await service.submit({ kind: "agent", source: "explicit", agent }, `/goal resume ${ref.id} ${ref.revision}`, [])
+    },
+    editGoal: async (agent, goal, objective) => {
+      const ref = validateGoalRef(goal, "editing")
+      const next = objective.trim()
+      if (!next) throw new Error("Enter a goal objective before saving.")
+      await service.submit({ kind: "agent", source: "explicit", agent }, `/goal edit ${ref.id} ${ref.revision} ${next}`, [])
+    },
+    cancelGoal: async (agent, goal) => {
+      const ref = validateGoalRef(goal, "cancelling")
+      await service.submit({ kind: "agent", source: "explicit", agent }, `/goal cancel ${ref.id} ${ref.revision}`, [])
+    },
     stop: (agent, scope) => use(agent.kernelId, link => attached(link, agent.sessionId, async attachmentId => {
       const { active, ends } = await stopStanding(link, agent)
       // From protocol 1024 the kernel checks the approved list itself as it cancels, which closes the gap between this read and the Stop.
@@ -1018,7 +1054,8 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
             // The person's own words stay on screen until the Room shows them (the started turn, or the queue entry), so the prompt never vanishes in between.
             if ((started || queued) && text(acceptedPrompt?.id)) {
               keepAccepted = true
-              pending.update(rows => rows.map(row => row.id === localId ? { ...row, state: started ? "accepted" : "queued", promptId: text(acceptedPrompt?.id) } : row))
+              const answeredRoomReadOrder = currentRoomStateReadOrder()
+              pending.update(rows => rows.map(row => row.id === localId ? { ...row, state: started ? "accepted" : "queued", promptId: text(acceptedPrompt?.id), answeredRoomReadOrder } : row))
               const expiry = setTimeout(() => { expiries.delete(expiry); pending.update(rows => rows.filter(row => row.id !== localId)) }, acceptedRowLifetimeMs)
               expiry.unref?.()
               expiries.add(expiry)
@@ -1072,7 +1109,11 @@ export function startPromptService(open: (kernelId: KernelId) => KernelLink, roo
       pending.update(rows => rows.some(row => row.promptId === promptId) ? rows.filter(row => row.promptId !== promptId) : rows)
     }),
     shown: ids => pending.update(rows => rows.some(row => ids.includes(row.id)) ? rows.filter(row => !ids.includes(row.id)) : rows),
-    sendQueued: (agent, promptId) => changeQueue(agent, promptId, "steer", () => queueCommand(agent, "SteerQueuedPrompt", promptId)),
+    sendQueued: (agent, promptId) => changeQueue(agent, promptId, "steer", async () => {
+      const outcome = await queueCommand(agent, "SteerQueuedPrompt", promptId)
+      if (outcome !== "queued") pending.update(rows => rows.some(row => row.promptId === promptId) ? rows.filter(row => row.promptId !== promptId) : rows)
+      return outcome
+    }),
     async close() {
       for (const cancel of deleteTimers.values()) cancel()
       deleteTimers.clear()
@@ -1107,6 +1148,13 @@ let sequence = 0
 /** The agent's goal work that still runs: a paused, completed or cancelled goal is not paused again and does not count as active. */
 const isActiveGoal = (work: Record<string, unknown>, agent: AgentRef) =>
   work.agent_id === agent.agentId && ["working", "waiting", "blocked"].includes(text(work.state)) && record(work.goal) !== null && record(work.goal)?.paused !== true
+function validateGoalRef(goal: { readonly id: string; readonly revision: number }, action: string): { readonly id: string; readonly revision: number } {
+  const id = goal.id.trim()
+  if (!id || /\s/.test(id) || typeof goal.revision !== "number" || !Number.isSafeInteger(goal.revision) || goal.revision < 0) {
+    throw new Error(`The machine did not return this goal’s id and revision. Refresh the Room before ${action} it.`)
+  }
+  return { id, revision: goal.revision }
+}
 const sameAgent = (left: AgentRef, right: AgentRef) => left.kernelId === right.kernelId && left.sessionId === right.sessionId && left.agentId === right.agentId
 const sameFailureSlot = (row: PromptFailure, agent: AgentRef, action?: PromptFailure["action"]) => sameAgent(row.agent, agent) && (action === undefined || row.action === action)
 

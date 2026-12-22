@@ -237,6 +237,32 @@ test("WT-07 pausing a goal skips the agent's completed goal the machine lists ne
   assert.equal((h.requests.find(request => "SubmitPrompt" in request)?.SubmitPrompt as { prompt: string }).prompt, "/goal pause goal:a 7")
   await h.service.close()
 })
+test("Row 1477 resumeGoal, editGoal, and cancelGoal send canonical goal id and revision without asking for raw IDs", async () => {
+  const h = harness()
+  h.snapshot({ session: { id: "r", agents: [{ id: "a" }], agent_work: [{ agent_id: "a", revision: 9, state: "blocked", reason: "Provider overloaded", goal: { id: "goal:work-1", objective: "Ship L21.1", paused: false } }] } })
+  h.answer({ AgentWorkUpdated: { session_id: "r" } })
+  await h.service.resumeGoal(agent, { id: "goal:work-1", revision: 9 })
+  h.answer({ AgentWorkUpdated: { session_id: "r" } })
+  await h.service.editGoal(agent, { id: "goal:work-1", revision: 10 }, "  Ship L21.1 with tests  ")
+  h.answer({ AgentWorkUpdated: { session_id: "r" } })
+  await h.service.cancelGoal(agent, { id: "goal:work-1", revision: 11 })
+  const prompts = h.requests
+    .filter(request => "SubmitPrompt" in request)
+    .map(request => {
+      const p = request.SubmitPrompt as { target_agent_id: string; prompt: string }
+      return { target_agent_id: p.target_agent_id, prompt: p.prompt }
+    })
+  assert.deepEqual(prompts, [
+    { target_agent_id: "a", prompt: "/goal resume goal:work-1 9" },
+    { target_agent_id: "a", prompt: "/goal edit goal:work-1 10 Ship L21.1 with tests" },
+    { target_agent_id: "a", prompt: "/goal cancel goal:work-1 11" },
+  ])
+  await assert.rejects(
+    h.service.editGoal(agent, { id: "goal:work-1", revision: 11 }, "   "),
+    /objective/i,
+  )
+  await h.service.close()
+})
 test("UX-REQUEST-STORM configuration comes from the Room an open view holds and keeps current, and asks the machine only when none is open", async () => {
   const h = harness()
   const state = (model: string) => ({ session: { id: "r", agents: [{ id: "a", provider: "codex", model, effort: "low", execution_mode_override: "plan", permission_level_override: "yolo" }] } })

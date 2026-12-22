@@ -1261,7 +1261,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       const key = createdKey(kernelId, roomId)
       // A window opened again within the grace time takes back the session its last window left: still attached, still watched.
       const parked = lingering.get(key)
-      if (parked && !closed) { lingering.delete(key); parked.cancel(); return parked.room }
+      if (parked && !closed) { lingering.delete(key); parked.cancel(); parked.room.showing(true); return parked.room }
       const listing = (): RoomListing | null => {
         const summary = roomsOf(rooms.get(), kernelId).rooms.find(room => room.id === roomId)
         const made = created.get(createdKey(kernelId, roomId))
