@@ -18,7 +18,7 @@ export type LocalUiAccountState =
 
 export interface LocalUiAccount {
   readonly state: Pick<Store<LocalUiAccountState>, "get" | "subscribe">
-  /** Asks the kernel once which account is linked. */
+  /** Asks the kernel which account is linked, as soon as it can be reached. */
   read(): Promise<void>
   signIn(): Promise<void>
   cancel(): void
@@ -33,6 +33,10 @@ export function localUiAccount(deps: {
   readonly cloudOrigin: string
   /** A request to this device's own kernel. */
   readonly request: (request: Record<string, unknown>) => Promise<unknown>
+  /** Resolves once the link to that kernel is up, however long that takes. */
+  readonly linkUp: () => Promise<void>
+  /** The same for something the person asked for: rejects with the words to show when the kernel is out of reach. */
+  readonly ready: () => Promise<void>
   /**
    * The account changed: opens the page, and every other open one, anew. A connection keeps the identity it was opened with, so an
    * account counts from the next one, and a page that stayed would keep its connections to the account's other machines.
@@ -81,6 +85,7 @@ export function localUiAccount(deps: {
     state,
     async read() {
       const mine = attempt
+      await deps.linkUp()
       let profile: CloudRelayProfile | null = null
       // A kernel without an account refuses the question.
       try { profile = (await answer<{ profile?: CloudRelayProfile | null }>(cloudRelayStatusRequest(), "CloudRelayStatus")).profile ?? null } catch { /* no account */ }
@@ -93,6 +98,12 @@ export function localUiAccount(deps: {
       if (state.get().phase !== "signed-out") return
       const mine = ++attempt
       set({ phase: "starting" })
+      try { await deps.ready() } catch (error) {
+        if (attempt !== mine) return
+        attempt++
+        return set({ phase: "signed-out", problem: error instanceof Error ? error.message : String(error) })
+      }
+      if (attempt !== mine) return
       try {
         const { login } = await answer<{ login: CloudRelayLoginStart }>(startCloudRelayLoginRequest(deps.cloudOrigin, {}), "CloudRelayLoginStarted")
         if (attempt !== mine) return

@@ -3,7 +3,7 @@
 import { createSelfHostedControlPlane, storedKernelsKey, type StoredKernel } from "@chariox/control-plane-none"
 import { DEFAULT_CONTROL_PLANE_URL } from "@chariox/kernel-client/default-control-plane"
 import { browserRelayKeyStore } from "@chariox/kernel-transport/browser-relay-identity"
-import { createDataStore, personDocResource, startNavigator, type ClientStorage } from "@chariox/terminal-domain"
+import { createDataStore, personDocResource, startNavigator, whenKernelReady, type ClientStorage } from "@chariox/terminal-domain"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { closeOtherMachineWindows, loadShellState, lookKit, saveShellState, type ShellState } from "@chariox/terminal-os-model"
 import { startTerminalOs } from "@chariox/ui-shell"
@@ -57,6 +57,12 @@ function deviceAccount(view: Window, storage: ClientStorage, principal: string, 
   return localUiAccount({
     cloudOrigin,
     request: request => navigator.requestKernel(kernelId, request),
+    linkUp: () => new Promise(resolve => {
+      const up = () => navigator.kernels.get().byId[kernelId]?.link?.state === "ready"
+      if (up()) return resolve()
+      const stop = navigator.kernels.subscribe(() => { if (up()) { stop(); resolve() } })
+    }),
+    ready: () => whenKernelReady(navigator.kernels, kernelId),
     changed: account => {
       pages.postMessage(account)
       // The page comes back to Settings, also from the approval page in Browser.
@@ -100,7 +106,7 @@ export async function mount(document: Document, local: Awaited<ReturnType<typeof
     extensions: {
       settings: { subsections: [{
         id: "connect-account", targetSection: "machines", placement: "after-list",
-        render: context => account && local ? <CloudAccount account={account} kernels={context.kernels} localKernelId={local.localKernelId} /> : <a className="nav-row nav-row-primary" href={accountUrl.href} target="_blank" rel="noopener noreferrer">Connect an account</a>,
+        render: () => account ? <CloudAccount account={account} /> : <a className="nav-row nav-row-primary" href={accountUrl.href} target="_blank" rel="noopener noreferrer">Connect an account</a>,
       }] },
     },
   })

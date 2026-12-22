@@ -1,12 +1,10 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings → Machines: the Cloud account of the device this page belongs to. An agent cannot reach these controls: none is a UI action.
-import type { SettingsSlotContext } from "./extensions.js"
 import { Icon } from "./icon.js"
 import { ensureSettingsAccountsStyles } from "./settings-accounts-styles.js"
 import { ShellLink } from "./shell-link.js"
 import { useStore } from "./use-store.js"
-import type { KernelId } from "@chariox/terminal-domain"
 import type { LocalUiAccount } from "@chariox/ui-web-platform/local-ui-account"
 import { memo, useEffect, useState } from "react"
 
@@ -17,18 +15,17 @@ const Waiting = ({ text, hint }: { readonly text: string; readonly hint?: string
   </div>
 )
 
-export const CloudAccount = memo(function CloudAccount({ account, kernels, localKernelId }: { readonly account: LocalUiAccount; readonly kernels: SettingsSlotContext["kernels"]; readonly localKernelId: KernelId }) {
+export const CloudAccount = memo(function CloudAccount({ account }: { readonly account: LocalUiAccount }) {
   ensureSettingsAccountsStyles()
   const state = useStore(account.state)
-  const connected = kernels.some(kernel => kernel.id === localKernelId && kernel.connectivity.state === "connected")
   const [asking, setAsking] = useState(false)
-  useEffect(() => { if (connected) void account.read() }, [account, connected])
+  useEffect(() => { void account.read() }, [account])
   return (
     <section className="settings-account-group" aria-label="Account" data-cloud-account={state.phase}>
       <h3 className="settings-window-section">Account</h3>
       {state.phase === "signed-out" ? <>
         {state.problem ? <p role="alert">{state.problem}</p> : <p className="settings-accounts-note">Connect an account to use your other machines here. This device keeps working on its own.</p>}
-        <button type="button" className="nav-row nav-row-primary" data-action="connect-account" disabled={!connected} onClick={() => { void account.signIn() }}><Icon name="plus" /><span>Connect an account</span></button>
+        <button type="button" className="nav-row nav-row-primary" data-action="connect-account" onClick={() => { void account.signIn() }}><Icon name="plus" /><span>Connect an account</span></button>
       </> : null}
       {state.phase === "starting" ? <Waiting text="Getting a code…" /> : null}
       {state.phase === "waiting" ? <>
