@@ -8,7 +8,9 @@ export const staleMirrorInput = (error: unknown): boolean =>
   (error as { code?: unknown } | null)?.code === 'user_domain_stale_reference' || /\bMP-11: stale mirror input epoch\b/.test(String((error as Error | null)?.message ?? ''))
 
 type Print = { tag: string; text: string; attrs: ReadonlyArray<readonly [string, string | null]> }
-type ScopeStep = { kind: 'frame' | 'shadow'; host: Print }
+/** `known` is what told the host from the others when the person aimed: its attributes, only its text, or nothing. Of two
+ * like cards one can be gone by now, and the one left is not the one aimed at. */
+type ScopeStep = { kind: 'frame' | 'shadow'; host: Print; known: 'attrs' | 'text' | null }
 export type Aim = Print & { at: readonly [number, number]; anchor: Print | null; scopes: readonly ScopeStep[] }
 const ATTRS = ['id', 'name', 'type', 'role', 'aria-label', 'placeholder', 'for', 'title', 'alt'] as const
 const INTERACTIVE = 'a,button,input,select,textarea,summary,label,[role=button],[role=link],[role=tab],[role=menuitem],[role=option],[tabindex]'
@@ -48,7 +50,7 @@ function sameAttrs(element: Element, from: Print): boolean {
   }
   return true
 }
-const DETACHED_SCOPE: ScopeStep = { kind: 'frame', host: { tag: '', text: '', attrs: [] } }
+const DETACHED_SCOPE: ScopeStep = { kind: 'frame', host: { tag: '', text: '', attrs: [] }, known: null }
 const flatParent = (element: Element): Element | null =>
   element.assignedSlot ?? element.parentElement ?? (typeof element.getRootNode === 'function' ? ((element.getRootNode() as ShadowRoot | null)?.host ?? null) : null)
 
@@ -84,14 +86,14 @@ function scopeAndCoords(element: Element, x: number, y: number, topDoc?: Documen
     if (root.nodeType === 11) {
       const host: Element | undefined = (root as ShadowRoot).host
       if (!host) return { at: [px, py], scopes: [DETACHED_SCOPE] }
-      scopes.push({ kind: 'shadow', host: print(host) })
+      scopes.push(scopeStep('shadow', host))
       root = typeof host.getRootNode === 'function' ? host.getRootNode() : host.ownerDocument
       continue
     }
     if (root.nodeType === 9) {
       const frame = (root as Document).defaultView?.frameElement as HTMLIFrameElement | null | undefined
       if (!frame) return { at: [px, py], scopes: [DETACHED_SCOPE] }
-      scopes.push({ kind: 'frame', host: print(frame) })
+      scopes.push(scopeStep('frame', frame))
       const g = frameGeometry(frame)
       px = g.left + (px + g.insetX) * g.scaleX
       py = g.top + (py + g.insetY) * g.scaleY
@@ -114,26 +116,39 @@ function elementsInRoot(root: Document | ShadowRoot, tag: string): ArrayLike<Ele
   return out
 }
 
+function opensScope(element: Element, kind: ScopeStep['kind']): boolean {
+  if (kind === 'shadow') return Boolean(element.shadowRoot)
+  try { return Boolean((element as HTMLIFrameElement).contentDocument) } catch { return false }
+}
+
+function scopeStep(kind: ScopeStep['kind'], element: Element): ScopeStep {
+  const host = print(element), root = typeof element.getRootNode === 'function' ? element.getRootNode() : element.ownerDocument
+  const like = elementsInRoot(root as Document | ShadowRoot, host.tag)
+  let known: ScopeStep['known'] = 'attrs'
+  for (let i = 0; i < like.length && known; i++) {
+    const other = like[i]!
+    if (other === element || !sameAttrs(other, host) || !opensScope(other, kind)) continue
+    known = host.text && text(other) !== host.text ? 'text' : null
+  }
+  return { kind, host, known }
+}
+
 function resolveScope(doc: Document, scopes: readonly ScopeStep[]): Document | ShadowRoot | null {
   let current: Document | ShadowRoot = doc
-  for (const step of scopes) {
-    if (!step.host.tag) return null
-    const candidates = elementsInRoot(current, step.host.tag)
-    // The only host with these attributes, whatever it says now; among several, the only one with the same text.
+  for (const { kind, host: from, known } of scopes) {
+    if (!known) return null
+    const candidates = elementsInRoot(current, from.tag)
+    // A host known by its attributes may say something else now; among several, the only one with the same text.
     let host: Element | null = null, count = 0, textHost: Element | null = null, textCount = 0
     for (let i = 0; i < candidates.length && textCount < 2; i++) {
       const el = candidates[i]!
-      if (!sameAttrs(el, step.host)) continue
-      let opens = false
-      if (step.kind === 'shadow') opens = Boolean(el.shadowRoot)
-      else try { opens = Boolean((el as HTMLIFrameElement).contentDocument) } catch { opens = false }
-      if (!opens) continue
+      if (!sameAttrs(el, from) || !opensScope(el, kind)) continue
       host = el; count++
-      if (step.host.text && text(el) === step.host.text) { textHost = el; textCount++ }
+      if (from.text && text(el) === from.text) { textHost = el; textCount++ }
     }
-    if (count !== 1) host = textCount === 1 ? textHost : null
+    if (known === 'text' || count !== 1) host = textCount === 1 ? textHost : null
     if (!host) return null
-    const next: Document | ShadowRoot | null = step.kind === 'shadow' ? host.shadowRoot : (host as HTMLIFrameElement).contentDocument
+    const next: Document | ShadowRoot | null = kind === 'shadow' ? host.shadowRoot : (host as HTMLIFrameElement).contentDocument
     if (!next) return null
     current = next
   }

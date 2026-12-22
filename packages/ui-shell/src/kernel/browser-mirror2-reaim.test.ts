@@ -113,3 +113,23 @@ test('reaim accounts for iframe padding and separate X/Y scale in scopeAndCoords
   assert.equal((aimed as { x?: number }).x, 10)
   assert.equal((aimed as { y?: number }).y, 10)
 })
+
+// Two cards that look alike to the attributes: the one clicked is gone when the click arrives.
+for (const [names, likeness] of [[['Alice', 'Bob'], 'only the text'], [['Card', 'Card'], 'nothing']] as const) test(`reaim never moves a click to the card left over when ${likeness} told the two apart`, () => {
+  const dom = new JSDOM('<!doctype html><body></body>'), doc = dom.window.document
+  const card = (name: string): { host: HTMLElement; link: HTMLElement } => {
+    const host = doc.createElement('ui-card'), shadow = host.attachShadow({ mode: 'open' })
+    shadow.innerHTML = `<p>${name}</p><a role="link">Follow</a>`
+    return { host, link: shadow.querySelector('a')! }
+  }
+  const [first, second] = [card(names[0]), card(names[1])]
+  doc.body.append(first.host, second.host)
+  const aim = aimOf(first.link, [10, 10], doc)
+  doc.elementFromPoint = () => second.host
+  if (names[0] !== names[1]) assert.equal((reaim(doc, aim, false) as { element: Element }).element, first.link, 'both there: the text tells them apart')
+  first.link.remove()
+  assert.equal(typeof reaim(doc, aim, true), 'string', 'the link is gone from its card')
+  first.host.remove()
+  assert.equal(reaim(doc, aim, true), 'gone', 'the card is gone')
+  dom.window.close()
+})
