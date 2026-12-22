@@ -4,7 +4,7 @@ import { useRef, useState } from "react"
 import { looksLikeApiKey, paymentCardValue, suggestsApiKey, vaultUseErrors, type NewVaultSecret, type VaultChange } from "@chariox/terminal-domain/vault"
 import { VaultKindUseFields, vaultKinds } from "./vault-kind-use-fields.js"
 
-export function VaultNewSecret({ busy, connected, save, cancel }: { readonly busy: boolean; readonly connected: boolean; readonly save: (secret: NewVaultSecret) => Promise<VaultChange>; readonly cancel: () => void }) {
+export function VaultNewSecret({ busy, connected = true, save, cancel }: { readonly busy: boolean; readonly connected?: boolean; readonly save: (secret: NewVaultSecret) => Promise<VaultChange>; readonly cancel: () => void }) {
   const value = useRef<HTMLInputElement>(null)
   // Card fields are uncontrolled, so a typed number lives only in its masked input.
   const card = { number: useRef<HTMLInputElement>(null), expiry: useRef<HTMLInputElement>(null), securityCode: useRef<HTMLInputElement>(null), nameOnCard: useRef<HTMLInputElement>(null) }

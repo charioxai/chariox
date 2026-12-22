@@ -121,6 +121,7 @@ export class VaultEntriesModel {
   }
 
   async activity(id: string): Promise<readonly VaultActivity[]> {
+    await this.port.whenReady?.()
     const result = ownerVaultResult(await this.port.send(ownerVaultRequest({ action: "activity", id })), "activity")
     if (result.id !== id || !Array.isArray(result.events)) throw Error("Unconfirmed Activity")
     const rawEvents = result.events
@@ -136,7 +137,8 @@ export class VaultEntriesModel {
   /** The caller owns this short-lived value; it never enters shared state. A failure says what the person can do next, never the wording of the transport. */
   async reveal(id: string): Promise<{ readonly ok: true; readonly value: string } | VaultRevealFailure> {
     try {
-        const result = ownerVaultResult(await this.port.send(ownerVaultRequest({ action: "reveal", id })), "revealed")
+      await this.port.whenReady?.()
+      const result = ownerVaultResult(await this.port.send(ownerVaultRequest({ action: "reveal", id })), "revealed")
       if (result.id !== id || typeof result.value !== "string") throw Error("Unconfirmed reveal")
       return { ok: true, value: result.value }
     } catch (error) {
@@ -152,7 +154,11 @@ export class VaultEntriesModel {
     if (this.state.get().busy) return { ok: false, message: "Another Vault change is still running." }
     this.revision++
     this.state.update(state => ({ ...state, busy: id }))
-    try { await action(); return { ok: true } }
+    try {
+      try { await this.port.whenReady?.() } catch (error) { return { ok: false, message: error instanceof Error ? error.message : String(error) } }
+      await action()
+      return { ok: true }
+    }
     catch (error) { return { ok: false, message: failure(error) } }
     finally { this.revision++; if (!this.closed) this.state.update(state => ({ ...state, busy: null })) }
   }

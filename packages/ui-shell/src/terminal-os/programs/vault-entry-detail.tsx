@@ -16,7 +16,7 @@ const activityColumns: readonly DataTableColumn<VaultActivity>[] = [
   { key: "event", label: "Event", width: "62%", sort: { value: event => event.event } },
 ]
 
-export function VaultEntryDetail({ entry, model, kernel, busy, connected, onLocked, initialAction = "details" }: { readonly onLocked: () => void; readonly entry: VaultEntry; readonly model: VaultEntriesModel; readonly kernel: OutlineKernel; readonly busy: boolean; readonly connected: boolean; readonly initialAction?: VaultEntryAction }) {
+export function VaultEntryDetail({ entry, model, kernel, busy, connected = true, onLocked, initialAction = "details" }: { readonly onLocked: () => void; readonly entry: VaultEntry; readonly model: VaultEntriesModel; readonly kernel: OutlineKernel; readonly busy: boolean; readonly connected?: boolean; readonly initialAction?: VaultEntryAction }) {
   const [editing, setEditing] = useState(initialAction === "replace"), [deleting, setDeleting] = useState(initialAction === "delete")
   const [changingUse, setChangingUse] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
