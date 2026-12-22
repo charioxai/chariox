@@ -363,6 +363,9 @@ fn local_request_payload(request: &LocalDaemonRequest) -> Value {
             };
             serde_json::json!({ "Device": { "command": command } })
         }
+        LocalDaemonRequest::PersonContacts(request) => serde_json::json!({
+            "PersonContacts": { "command": request.command.without_contact() }
+        }),
         // SMS bodies, phone numbers and rules belong to the person: redact them from command
         // records and receipt fingerprints so no message text or phone number hits logs or disk.
         LocalDaemonRequest::Messages(crate::local::MessagesRequest { command }) => {

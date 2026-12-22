@@ -429,6 +429,44 @@ impl Kernel {
 }
 
 #[tokio::test]
+async fn the_person_contacts_resource_moves_with_a_contact_and_says_nothing_of_it() {
+    let kernel = Kernel::new();
+    let (inbox, mut events) = kernel.feed();
+    let refused = submit_watch_set(&inbox, vec![watch("person_contacts", None)], owner())
+        .await
+        .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    let (_, body) = next_change(&mut events).await;
+    assert_eq!(body["snapshot"]["data"], json!({ "sequence": 0 }));
+
+    let details = crate::local::ContactDetails {
+        name: "Anna".into(),
+        ..Default::default()
+    };
+    kernel
+        .router
+        .runtime_state()
+        .change_person_contacts(|_| {
+            Ok(vec![
+                crate::durable_state::person_contacts::ContactChange::Create {
+                    id: "a".into(),
+                    details: details.into(),
+                },
+            ])
+        })
+        .unwrap();
+    let (_, body) = next_change(&mut events).await;
+    assert_eq!(body["snapshot"]["data"], json!({ "sequence": 1 }));
+
+    let (inbox, _events) = kernel.feed();
+    let refused = submit_watch_set(&inbox, vec![watch("person_contacts", None)], collaborator())
+        .await
+        .unwrap();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0].code, "not_owner");
+}
+
+#[tokio::test]
 async fn the_person_doc_resource_is_the_kernel_sequence_and_moves_only_with_a_new_entry() {
     let kernel = Kernel::new();
     let (inbox, mut events) = kernel.feed();
@@ -3063,6 +3101,7 @@ fn feed_resource_read_request(resource: &FeedResource) -> Option<LocalDaemonRequ
         FeedResource::PersonInbox => {
             Some(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
         }
+        FeedResource::PersonContacts => Some(first_contact_request()),
         FeedResource::PersonDoc => Some(LocalDaemonRequest::SyncPersonDoc(SyncPersonDocRequest {
             after: u64::MAX,
             entries: Vec::new(),
@@ -3152,6 +3191,7 @@ fn all_feed_resources_and_local_read_commands_never_signal_resource_changes() {
         FeedResource::OwnerView,
         FeedResource::PersonInbox,
         FeedResource::PersonDoc,
+        FeedResource::PersonContacts,
         FeedResource::MachineRoomResources {
             session_id: "session-audit".into(),
         },

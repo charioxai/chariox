@@ -177,6 +177,8 @@ enum FeedResource {
     /// The owner's person document: the kernel's sequence, so a client syncs when it moves,
     /// and the appearance preview an agent shows on this kernel's open clients.
     PersonDoc,
+    /// The person's contacts: the store's sequence and none of their data.
+    PersonContacts,
     MachineRoomResources {
         session_id: String,
     },
@@ -236,6 +238,7 @@ impl FeedResource {
             }
             "person_inbox" => allow_only(&[]).map(|()| Self::PersonInbox),
             "person_doc" => allow_only(&[]).map(|()| Self::PersonDoc),
+            "person_contacts" => allow_only(&[]).map(|()| Self::PersonContacts),
             "calls" => allow_only(&[]).map(|()| Self::Calls),
             "folder_syncs" => allow_only(&[]).map(|()| Self::FolderSyncs),
             "machine_room_resources" => {
@@ -468,6 +471,7 @@ impl Feed {
                 | FeedResource::AppInstallations { .. }
                 | FeedResource::ArchivedRooms => true,
                 FeedResource::PersonDoc
+                | FeedResource::PersonContacts
                 | FeedResource::PersonInbox
                 | FeedResource::PaneFeed { .. }
                 | FeedResource::OwnerView
@@ -723,6 +727,12 @@ impl Feed {
                     "sequence": synced["sequence"],
                     "preview": self.router.person_doc_preview(),
                 }))
+            }
+            FeedResource::PersonContacts => {
+                // The request makes the owner check; what it answers stays here.
+                self.read_request(first_contact_request()).await?;
+                let shown = self.router.runtime_state().person_contacts()?;
+                Ok(serde_json::json!({ "sequence": shown.sequence }))
             }
             FeedResource::Calls => {
                 let locked = self.is_locked_screen();
@@ -1097,6 +1107,7 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
     let mut person_doc_seen = sessions.person_doc_change_sequence();
     let call_runtime = sessions.runtime_state();
     let mut calls_seen = call_runtime.calls().changes().sequence();
+    let mut contacts_seen = call_runtime.person_contacts_change_sequence();
     let provider_accounts = call_runtime.provider_account_profile_registry().clone();
     let mut provider_accounts_seen = provider_accounts.auth_revision();
     let mut feed = Feed {
@@ -1303,6 +1314,10 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                 person_doc_seen = sessions.person_doc_change_sequence();
                 feed.refresh_resources(vec![FeedResource::PersonDoc]).await
             }
+            () = call_runtime.wait_for_person_contacts_change_after(contacts_seen), if feed.watched.contains_key(&FeedResource::PersonContacts) => {
+                contacts_seen = call_runtime.person_contacts_change_sequence();
+                feed.refresh_resources(vec![FeedResource::PersonContacts]).await
+            }
             () = call_runtime.calls().changes().wait_for_change_after(calls_seen), if feed.watched.contains_key(&FeedResource::Calls) || (feed.is_locked_screen() && feed.is_watching_lock()) => {
                 calls_seen = call_runtime.calls().changes().sequence();
                 let mut to_refresh = Vec::new();
@@ -1408,6 +1423,16 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
             }
         }
     }
+}
+
+fn first_contact_request() -> LocalDaemonRequest {
+    LocalDaemonRequest::PersonContacts(crate::local::PersonContactsRequest {
+        command: crate::local::PersonContactsCommand::List {
+            query: None,
+            limit: Some(1),
+            offset: None,
+        },
+    })
 }
 
 #[cfg(test)]

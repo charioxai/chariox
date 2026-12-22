@@ -40,6 +40,7 @@ mod local_page_sign_in;
 pub(crate) mod local_ui_state;
 mod managed_context_bridge;
 mod pane_feed;
+mod person_contacts;
 pub(crate) mod person_doc;
 mod session_view;
 pub(crate) use managed_context_bridge::{
@@ -143,6 +144,7 @@ mod tests {
     mod metaagent_task_owner;
     mod native_interaction_owner;
     mod person_assets;
+    mod person_contacts;
     mod person_doc;
     mod prompt_input_history_owner;
     mod provider_run_read_owner;

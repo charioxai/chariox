@@ -11,7 +11,7 @@ mod shown;
 pub(crate) use bridge::{
     changes_from_book, changes_to_book, BookStep, CardNow, Cards, ManyCardsGone,
 };
-pub(crate) use details::{ContactHandle, Details, Item};
+pub(crate) use details::{Details, Item};
 pub(crate) use joined::{people, People, Person};
 pub(crate) use record::ContactRecord;
 pub(crate) use shown::ShownContacts;

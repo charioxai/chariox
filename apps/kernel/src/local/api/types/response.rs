@@ -420,6 +420,10 @@ pub enum LocalDaemonResponse {
         /// The agents whose notices arrive read on this kernel, so an agent can unmute them.
         mutes: Vec<PersonInboxOrigin>,
     },
+    /// Local 1052: what a contacts command found or left.
+    PersonContacts {
+        contacts: PersonContactsResult,
+    },
     /// The kernel's person document entries after the request's `after`, less the ones it brought, and
     /// the kernel's newest sequence: the caller's next `after`. Local 1031: `missing` lists, sorted, the
     /// sha256 of each file the kernel's document refers to that it does not hold; a client uploads those

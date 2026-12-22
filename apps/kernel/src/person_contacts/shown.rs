@@ -28,7 +28,10 @@ impl std::fmt::Debug for ShownContacts {
 }
 
 impl ShownContacts {
-    pub(crate) fn new(records: &[ContactRecord], sequence: u64) -> Self {
+    pub(crate) fn new<'a>(
+        records: impl IntoIterator<Item = &'a ContactRecord>,
+        sequence: u64,
+    ) -> Self {
         let People {
             mut people,
             maybe_one,
@@ -99,4 +102,39 @@ impl ShownContacts {
             None => self.people.iter().filter(has_number).collect(),
         }
     }
+
+    /// The people a search finds, by name; everyone for an empty one.
+    pub(crate) fn matching<'a>(&'a self, query: &str) -> Vec<&'a Person> {
+        let text = query.trim().to_lowercase();
+        let is_number = text.chars().any(|character| character.is_ascii_digit())
+            && text
+                .chars()
+                .all(|character| character.is_ascii_digit() || " -()./+".contains(character));
+        let digits = digits(&text);
+        self.people
+            .iter()
+            .filter(|person| {
+                let details = &person.details;
+                let holds = |value: &str| value.to_lowercase().contains(&text);
+                text.is_empty()
+                    || holds(&details.name)
+                    || details.organization.as_deref().is_some_and(holds)
+                    || details.items.iter().any(|item| match item {
+                        Item::Phone(phone) => {
+                            is_number
+                                && (same_phone_number(&phone.number, &text)
+                                    || self::digits(&phone.number).contains(&digits))
+                        }
+                        Item::Email(email) => holds(&email.address),
+                        Item::Alias(alias) => holds(alias),
+                        Item::Handle(handle) => holds(&handle.value),
+                        Item::CardLine(_) | Item::NotSameAs(_) => false,
+                    })
+            })
+            .collect()
+    }
+}
+
+fn digits(number: &str) -> String {
+    number.chars().filter(char::is_ascii_digit).collect()
 }

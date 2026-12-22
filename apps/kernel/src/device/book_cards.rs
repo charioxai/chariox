@@ -41,8 +41,8 @@ impl Cards for BookCards {
                 Item::Email(email) => fields.emails.push(email.clone()),
                 Item::Alias(alias) => aliases.push(alias.clone()),
                 Item::CardLine(line) => lines.push(line.clone()),
-                // The phone's apps have no place for what an App knows a contact by.
-                Item::Handle(_) => {}
+                // The phone's apps have no place for these.
+                Item::Handle(_) | Item::NotSameAs(_) => {}
             }
         }
         let mut written = match card {

@@ -1002,6 +1002,7 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::OwnerView(_)
         | LocalDaemonRequest::GetPersonInbox(_)
         | LocalDaemonRequest::ListInboxCards(_)
+        | LocalDaemonRequest::PersonContacts(_)
         | LocalDaemonRequest::SyncPersonDoc(_)
         | LocalDaemonRequest::ReadPersonAsset(_)
         | LocalDaemonRequest::WritePersonAsset(_)

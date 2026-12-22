@@ -52,11 +52,13 @@ pub use api::{
     UpdateNotificationSubscriptionRequest,
 };
 pub use api::{
-    LocalUiDesk, LocalUiPromptAttachment, LocalUiPromptDraft, LocalUiStatePayload,
+    LocalUiDesk, LocalUiPromptAttachment, LocalUiPromptDraft, LocalUiStatePayload, MaybeOneContact,
+    PersonContact, PersonContactsCommand, PersonContactsRequest, PersonContactsResult,
     ReadLocalUiStateRequest, ReadPersonAssetRequest, SaveLocalUiStateRequest, SyncPersonDocRequest,
     WritePersonAssetRequest, LOCAL_UI_STATE_MAX_ATTACHMENT_BYTES, LOCAL_UI_STATE_MAX_DESKS,
     LOCAL_UI_STATE_MAX_DRAFTS, LOCAL_UI_STATE_MAX_TEXT_BYTES, LOCAL_UI_STATE_MAX_TOTAL_BYTES,
     PERSON_ASSETS_MAX_TOTAL_BYTES, PERSON_ASSET_CHUNK_BYTES, PERSON_ASSET_MAX_BYTES,
+    PERSON_CONTACTS_LIST_LIMIT, PERSON_CONTACTS_LIST_LIMIT_MAX,
 };
 pub use api::{
     OwnerViewBrowser, OwnerViewLatency, OwnerViewPane, OwnerViewPaneTotals, OwnerViewPath,
@@ -354,16 +356,16 @@ pub use api::{
     BluetoothDevice, BluetoothDeviceKind, BluetoothState, CameraActivity, CameraAgentPolicy,
     CameraCaptureMode, CameraCommand, CameraDevice, CameraFacing, CameraFlashMode, CameraMediaItem,
     CameraMediaKind, CameraPolicy, CameraPreviewFrame, CameraResolution, CameraResult,
-    CameraSettings, CameraState, Contact, ContactEmail, ContactEmailLabel, ContactImportAction,
-    ContactImportPreviewItem, ContactPhone, ContactPhoneLabel, ContactSummary, ContactsCommand,
-    ContactsResult, DeviceArea, DeviceAreaStatus, DeviceAvailability, DeviceCommand, DeviceRequest,
-    DeviceResult, DisplayCommand, DisplayState, LocationCommand, LocationPoint, LocationResult,
-    LocationSource, LocationTrack, MobileAccessTechnology, MobileCommand, MobileRegistration,
-    MobileState, NotChargingReason, NotificationsCommand, NotificationsState, PowerCommand,
-    PowerState, RingerState, SimPin, SimPuk, SimState, SoundCommand, SoundDevice, SoundState,
-    SoundTarget, WifiCommand, WifiNetwork, WifiSecurity, WifiState, BLUETOOTH_LINK_WAIT,
-    BLUETOOTH_PAIR_ANSWER_WAIT, CAMERA_CAPTURE_WAIT, CONTACTS_LIST_LIMIT, CONTACTS_LIST_LIMIT_MAX,
-    WIFI_JOIN_WAIT, WIFI_PASSWORD_WAIT,
+    CameraSettings, CameraState, Contact, ContactDetails, ContactEmail, ContactEmailLabel,
+    ContactHandle, ContactImportAction, ContactImportPreviewItem, ContactPhone, ContactPhoneLabel,
+    ContactSummary, ContactsCommand, ContactsResult, DeviceArea, DeviceAreaStatus,
+    DeviceAvailability, DeviceCommand, DeviceRequest, DeviceResult, DisplayCommand, DisplayState,
+    LocationCommand, LocationPoint, LocationResult, LocationSource, LocationTrack,
+    MobileAccessTechnology, MobileCommand, MobileRegistration, MobileState, NotChargingReason,
+    NotificationsCommand, NotificationsState, PowerCommand, PowerState, RingerState, SimPin,
+    SimPuk, SimState, SoundCommand, SoundDevice, SoundState, SoundTarget, WifiCommand, WifiNetwork,
+    WifiSecurity, WifiState, BLUETOOTH_LINK_WAIT, BLUETOOTH_PAIR_ANSWER_WAIT, CAMERA_CAPTURE_WAIT,
+    CONTACTS_LIST_LIMIT, CONTACTS_LIST_LIMIT_MAX, WIFI_JOIN_WAIT, WIFI_PASSWORD_WAIT,
 };
 pub use api::{
     AppConfirmationFrame, AppInstallPresentation, AppInstallPromptOperation, NEVER_EXPIRES_MS,

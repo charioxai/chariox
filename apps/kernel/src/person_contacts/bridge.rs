@@ -194,13 +194,13 @@ fn on_a_card(details: &Details) -> Details {
     let mut items: Vec<Item> = keyed(&details.items)
         .into_iter()
         .map(|(_, item)| item.clone())
-        .filter(|item| !matches!(item, Item::Handle(_)))
+        .filter(|item| !matches!(item, Item::Handle(_) | Item::NotSameAs(_)))
         .collect();
     items.sort_by_key(|item| match item {
         Item::Phone(_) => 0,
         Item::Email(_) => 1,
         Item::Alias(_) => 2,
-        Item::CardLine(_) | Item::Handle(_) => 3,
+        Item::CardLine(_) | Item::Handle(_) | Item::NotSameAs(_) => 3,
     });
     Details {
         photo: None,

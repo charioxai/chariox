@@ -49,7 +49,9 @@ pub(crate) fn people<'a>(records: impl IntoIterator<Item = &'a ContactRecord>) -
     contacts.sort_by(|left, right| left.record.id().cmp(right.record.id()));
 
     let mut groups = Groups::new(contacts.len());
-    let pairs = sharing(&contacts);
+    let told_apart = told_apart(&contacts);
+    let mut pairs = sharing(&contacts);
+    pairs.retain(|pair| !told_apart.contains(pair));
     for &(one, other) in &pairs {
         if contacts[one].name == contacts[other].name {
             groups.join(one, other);
@@ -84,6 +86,7 @@ pub(crate) fn people<'a>(records: impl IntoIterator<Item = &'a ContactRecord>) -
     }
     let maybe_one = in_doubt
         .into_iter()
+        .filter(|&(one, other)| !told_apart.contains(&(one.min(other), one.max(other))))
         .map(|(one, other)| (groups.first(one), groups.first(other)))
         .filter(|(one, other)| one != other)
         .map(|(one, other)| {
@@ -119,6 +122,26 @@ struct Contact<'a> {
     name: String,
 }
 
+/// The pairs the person said are two people.
+fn told_apart(contacts: &[Contact]) -> BTreeSet<(usize, usize)> {
+    let by_id: BTreeMap<&str, usize> = contacts
+        .iter()
+        .enumerate()
+        .map(|(index, contact)| (contact.record.id(), index))
+        .collect();
+    let mut pairs = BTreeSet::new();
+    for (index, contact) in contacts.iter().enumerate() {
+        for item in &contact.details.items {
+            if let Item::NotSameAs(id) = item {
+                if let Some(&other) = by_id.get(id.as_str()) {
+                    pairs.insert((index.min(other), index.max(other)));
+                }
+            }
+        }
+    }
+    pairs
+}
+
 /// The pairs of contacts that share a number or an address.
 fn sharing(contacts: &[Contact]) -> BTreeSet<(usize, usize)> {
     let mut by_ending = BTreeMap::<String, Vec<(usize, &Item)>>::new();
@@ -149,7 +172,7 @@ pub(super) fn ending(item: &Item) -> Option<String> {
             Some(digits[start..].to_owned())
         }
         Item::Email(_) => Some(item.key()),
-        Item::Alias(_) | Item::Handle(_) | Item::CardLine(_) => None,
+        Item::Alias(_) | Item::Handle(_) | Item::CardLine(_) | Item::NotSameAs(_) => None,
     }
 }
 

@@ -656,6 +656,11 @@ impl CommandRouter {
                     self.kernel_gateway.own_name(),
                 )
             }),
+            LocalDaemonRequest::PersonContacts(request) => {
+                boxed_handler(
+                    || async move { self.person_contacts(&command, request.command).await },
+                )
+            }
             LocalDaemonRequest::SyncPersonDoc(request) => {
                 boxed_handler(|| async move { self.sync_person_doc(&command, request) })
             }

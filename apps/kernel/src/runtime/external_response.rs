@@ -458,6 +458,7 @@ response_policies! {
         PaneFeed,
         PersonInbox,
         InboxCards,
+        PersonContacts,
         PersonDocSynced,
         LocalUiStateSnapshot,
         LocalUiStateSaved,

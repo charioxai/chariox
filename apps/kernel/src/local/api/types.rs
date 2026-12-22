@@ -56,6 +56,7 @@ mod outside_events;
 mod own_machine_enrollment;
 mod owner_view;
 mod pane_feed;
+mod person_contacts;
 mod person_doc;
 mod person_inbox;
 mod project_environment;
@@ -133,6 +134,7 @@ pub use outside_events::*;
 pub use own_machine_enrollment::*;
 pub use owner_view::*;
 pub use pane_feed::*;
+pub use person_contacts::*;
 pub use person_doc::*;
 pub use person_inbox::*;
 pub use project_environment::*;
@@ -926,4 +928,6 @@ pub use workspace::*;
 /// - o#3152/o#3145 (rows 883/908): C1 Shell UI catalogue (156 actions; `app.open` takes any built-in app, service or installed App).
 /// - o#3515 (row 1449): optional `continued` on the mirror v2 `children` op (a later part of the first build).
 /// - o#3533 (row 1503): the user config key `browser.h264` (`CharioxUserConfig.browser`), whether Browser and screen video may be H.264.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1051;
+/// Local 1052 (row 1482, relay peer unchanged): one contact store per person. `PersonContacts` -> `PersonContacts` and the
+/// `person_contacts` resource.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1052;

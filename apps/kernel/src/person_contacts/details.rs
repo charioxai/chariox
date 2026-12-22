@@ -1,5 +1,5 @@
 use crate::device::same_phone_number;
-use crate::local::{ContactEmail, ContactPhone};
+use crate::local::{ContactDetails, ContactEmail, ContactHandle, ContactPhone};
 use serde::{Deserialize, Serialize};
 
 /// A contact as a person or an address book states it, without its history.
@@ -27,6 +27,48 @@ impl std::fmt::Debug for Details {
     }
 }
 
+impl From<ContactDetails> for Details {
+    fn from(contact: ContactDetails) -> Self {
+        let phones = contact.phones.into_iter().map(Item::Phone);
+        let emails = contact.emails.into_iter().map(Item::Email);
+        let aliases = contact.aliases.into_iter().map(Item::Alias);
+        let handles = contact.handles.into_iter().map(Item::Handle);
+        Self {
+            name: contact.name,
+            organization: contact.organization,
+            note: contact.note,
+            photo: contact.photo,
+            favorite: contact.favorite,
+            is_me: contact.is_me,
+            items: phones.chain(emails).chain(aliases).chain(handles).collect(),
+        }
+    }
+}
+
+impl From<&Details> for ContactDetails {
+    fn from(details: &Details) -> Self {
+        let mut contact = Self {
+            name: details.name.clone(),
+            organization: details.organization.clone(),
+            note: details.note.clone(),
+            photo: details.photo.clone(),
+            favorite: details.favorite,
+            is_me: details.is_me,
+            ..Self::default()
+        };
+        for item in &details.items {
+            match item {
+                Item::Phone(phone) => contact.phones.push(phone.clone()),
+                Item::Email(email) => contact.emails.push(email.clone()),
+                Item::Alias(alias) => contact.aliases.push(alias.clone()),
+                Item::Handle(handle) => contact.handles.push(handle.clone()),
+                Item::CardLine(_) | Item::NotSameAs(_) => {}
+            }
+        }
+        contact
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Item {
@@ -37,14 +79,8 @@ pub(crate) enum Item {
     Handle(ContactHandle),
     /// A line of the contact's card that Chariox does not read, kept as it came.
     CardLine(String),
-}
-
-/// What an App's service knows the contact by.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ContactHandle {
-    pub(crate) namespace: String,
-    pub(crate) value: String,
+    /// The person said that the contact with this id is somebody else.
+    NotSameAs(String),
 }
 
 impl Item {
@@ -56,6 +92,7 @@ impl Item {
             Self::Alias(alias) => format!("alias:{}", alias.trim().to_lowercase()),
             Self::Handle(handle) => format!("handle:{}:{}", handle.namespace, handle.value),
             Self::CardLine(line) => format!("line:{line}"),
+            Self::NotSameAs(id) => format!("not:{id}"),
         }
     }
 
