@@ -4,7 +4,7 @@
 // which travels only in the end-to-end encrypted answer. Any other card is found in the Room that holds it
 // and answered there, so the owner can answer a card a sub-agent raised at any depth from its link.
 // Nothing here draws an error: a link that cannot be used, for whatever reason, is the one calm card.
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { createRoot } from "react-dom/client"
 import { flushSync } from "react-dom"
 
@@ -62,7 +62,7 @@ export function startSecretPage(document: Document, options: SecretPageOptions):
 
 type Sending = "idle" | "sending" | "done" | "failed"
 
-function SecretPage({ navigator, kernelId, interactionId }: SecretPageOptions) {
+const SecretPage = memo(function SecretPage({ navigator, kernelId, interactionId }: SecretPageOptions) {
   const hub = useMemo<PasskeyHub>(() => createPasskeyHub({ openLink: navigator.openViewLink }), [navigator])
   useEffect(() => hub.retain(kernelId), [hub, kernelId])
   const popups = useStore(hub.state)
@@ -148,7 +148,7 @@ function SecretPage({ navigator, kernelId, interactionId }: SecretPageOptions) {
       </form>
     </Card>
   )
-}
+})
 
 /** The card the link names in the Rooms of its kernel that ask for the person: null while they are read, "absent" when none holds it. */
 function useLinkedRoomCard(navigator: Navigator, kernelId: KernelId, interactionId: string): LinkedRoomCard | "absent" | null {
@@ -158,7 +158,7 @@ function useLinkedRoomCard(navigator: Navigator, kernelId: KernelId, interaction
 }
 
 /** A Room card answered from its link, drawn as its Room draws it, as the Room shows it now. */
-function RoomCard({ linked, answer }: { readonly linked: LinkedRoomCard; readonly answer: (linked: LinkedRoomCard, choiceId: string, reply?: string) => Promise<void> }) {
+const RoomCard = memo(function RoomCard({ linked, answer }: { readonly linked: LinkedRoomCard; readonly answer: (linked: LinkedRoomCard, choiceId: string, reply?: string) => Promise<void> }) {
   const actions = useMemo<InteractionActions>(() => ({
     answer: (_card, choiceId, reply) => answer(linked, choiceId, reply),
     sudo: async () => { throw new Error("A sudo window is changed in its Room.") },
@@ -166,11 +166,11 @@ function RoomCard({ linked, answer }: { readonly linked: LinkedRoomCard; readonl
     passkey: () => false,
   }), [linked, answer])
   return <Card label={linked.card.title || "Agent needs your action"}><InteractionCards roomId={linked.room.roomId} interactions={[linked.card]} actions={actions} /></Card>
-}
+})
 
-function Card({ label, children, quiet = false }: { readonly label: string; readonly children: React.ReactNode; readonly quiet?: boolean }) {
+const Card = memo(function Card({ label, children, quiet = false }: { readonly label: string; readonly children: React.ReactNode; readonly quiet?: boolean }) {
   // A card with nothing to type in has nothing to focus: the dialog gives its focus back rather than draw a ring.
   useEffect(() => { if (quiet) (document.activeElement as HTMLElement | null)?.blur() }, [quiet])
   // Escape and a click outside close nothing here: the page is the popup.
   return <Overlay label={label} className="app-popup passkey-popup" layer="app-popup-layer" dismissible={false} onClose={() => {}}><div className="app-popup-body">{children}</div></Overlay>
-}
+})

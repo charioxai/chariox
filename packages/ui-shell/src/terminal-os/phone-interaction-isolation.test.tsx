@@ -15739,3 +15739,21 @@ test("1394 Wave 202: Files Switch, WorkflowCode/NoticeLine/Parameter/WorkflowWor
   const { default: WorkflowWorkbench } = await import("./workflows/workflow-workbench.js")
   assert.equal((WorkflowWorkbench as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "WorkflowWorkbench must be memoized")
 })
+
+test("1394 Wave 203: IncomingCallSurface and SecretPage subcomponents memoize", async () => {
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
+  const checks: readonly [string, RegExp][] = [
+    ["programs/phone/incoming-call-surface.tsx", /const CallGuidanceComposer = memo\(function CallGuidanceComposer/],
+    ["programs/phone/incoming-call-surface.tsx", /const AgentTranscript = memo\(function AgentTranscript/],
+    ["programs/phone/incoming-call-surface.tsx", /const ActiveAgentCallScreen = memo\(function ActiveAgentCallScreen/],
+    ["secret-page.tsx", /const SecretPage = memo\(function SecretPage/],
+    ["secret-page.tsx", /const RoomCard = memo\(function RoomCard/],
+    ["secret-page.tsx", /const Card = memo\(function Card/],
+  ]
+  for (const [rel, pattern] of checks) {
+    const src = fs.readFileSync(path.join(root, rel), "utf8")
+    assert.match(src, pattern, `${rel} Wave 203 memoization must be present`)
+  }
+})
