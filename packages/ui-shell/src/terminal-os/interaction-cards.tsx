@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
-import { runtimeCardClass } from "@chariox/kernel-client/runtime-card-types"
+import { runtimeCardClass, runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
 // What a provider run waits on the person for, a permission prompt or a question, as a card in the agent's
 // transcript under the work it asks about. The kernel owns each one, so every client of the Room (and the TUI)
 // sees the same card and the first answer closes it.

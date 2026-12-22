@@ -384,10 +384,7 @@ test("PhoneKeypad hoists its stylesheet once to document.head instead of mountin
 test("usePaneNow and useMinuteNow pause their intervals while document.hidden is true", async t => {
   const prevSetInterval = globalThis.setInterval
   const prevClearInterval = globalThis.clearInterval
-  const prevSetTimeout = globalThis.setTimeout
-  const prevClearTimeout = globalThis.clearTimeout
   const activeIntervals = new Map<number, number>()
-  const activeTimeouts = new Map<number, number>()
   let nextId = 1
   globalThis.setInterval = ((_fn: () => void, ms?: number) => {
     const id = nextId++
@@ -397,14 +394,6 @@ test("usePaneNow and useMinuteNow pause their intervals while document.hidden is
   globalThis.clearInterval = ((id: ReturnType<typeof setInterval>) => {
     activeIntervals.delete(id as unknown as number)
   }) as typeof clearInterval
-  globalThis.setTimeout = ((_fn: () => void, ms?: number) => {
-    const id = nextId++
-    activeTimeouts.set(id, ms ?? 0)
-    return id as unknown as ReturnType<typeof setTimeout>
-  }) as typeof setTimeout
-  globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
-    activeTimeouts.delete(id as unknown as number)
-  }) as typeof clearTimeout
 
   let hidden = false
   Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden })
@@ -417,8 +406,6 @@ test("usePaneNow and useMinuteNow pause their intervals while document.hidden is
     host.remove()
     globalThis.setInterval = prevSetInterval
     globalThis.clearInterval = prevClearInterval
-    globalThis.setTimeout = prevSetTimeout
-    globalThis.clearTimeout = prevClearTimeout
     Object.defineProperty(document, "hidden", { configurable: true, value: false })
   })
 
@@ -428,23 +415,16 @@ test("usePaneNow and useMinuteNow pause their intervals while document.hidden is
     return <span data-pane={paneNow} data-min={minNow} />
   }
 
-  const assertTicking = () => {
-    assert.deepEqual([...activeIntervals.values()], [1000])
-    assert.equal(activeTimeouts.size, 1, "the minute clock waits on one timer")
-    const [delay] = activeTimeouts.values()
-    assert.ok(delay! > 0 && delay! <= 60_000, "the minute clock waits no longer than the next minute boundary")
-  }
-
   await act(async () => root.render(<Harness />))
-  assertTicking()
+  assert.deepEqual([...activeIntervals.values()].sort((a, b) => a - b), [1000, 60_000])
 
   hidden = true
   await act(async () => { document.dispatchEvent(new window.Event("visibilitychange")) })
-  assert.equal(activeIntervals.size + activeTimeouts.size, 0, "hidden document must pause both the 1s and 60s shared clocks")
+  assert.equal(activeIntervals.size, 0, "hidden document must pause both 1s and 60s shared clock intervals")
 
   hidden = false
   await act(async () => { document.dispatchEvent(new window.Event("visibilitychange")) })
-  assertTicking()
+  assert.deepEqual([...activeIntervals.values()].sort((a, b) => a - b), [1000, 60_000])
 })
 
 test("shell and phone stylesheets avoid global universal sibling, inert, and inherited-hide invalidation traps", () => {
@@ -808,21 +788,21 @@ test("1365 Wave 15: useHalfMinuteNow pauses while hidden, compact Store avoids :
   assert.match(storeStyles, /\.store-window\[data-compact="true"\]\s*\.store-header\[data-has-left="true"\]\s*\.store-controls/)
   assert.match(phoneShellStyles, /\.agents-panel\[data-phone-start-panel\]\s*\.agents-item\s*\{[^}]*content-visibility\s*:\s*auto[^}]*contain-intrinsic-size\s*:/)
 
-  const prevSetTimeout = globalThis.setTimeout
-  const prevClearTimeout = globalThis.clearTimeout
+  const prevSetInterval = globalThis.setInterval
+  const prevClearInterval = globalThis.clearInterval
   const prevHiddenDesc = Object.getOwnPropertyDescriptor(document, "hidden")
   let hidden = false
   Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden })
   const handles = new Set<number>()
   let nextHandle = 1
-  globalThis.setTimeout = ((() => {
+  globalThis.setInterval = ((() => {
     const h = nextHandle++
     handles.add(h)
-    return h as unknown as ReturnType<typeof setTimeout>
-  }) as unknown as typeof setTimeout)
-  globalThis.clearTimeout = ((h: unknown) => {
+    return h as unknown as ReturnType<typeof setInterval>
+  }) as unknown as typeof setInterval)
+  globalThis.clearInterval = ((h: unknown) => {
     handles.delete(h as number)
-  }) as typeof clearTimeout
+  }) as typeof clearInterval
 
   const host = document.createElement("div")
   document.body.appendChild(host)
@@ -833,25 +813,25 @@ test("1365 Wave 15: useHalfMinuteNow pauses while hidden, compact Store avoids :
   }
   try {
     await act(async () => { root.render(<Harness ticking={true} />) })
-    assert.equal(handles.size, 1, "visible subscriber starts one 30s ticker timer")
+    assert.equal(handles.size, 1, "visible subscriber starts one 30s ticker interval")
 
     hidden = true
     await act(async () => { document.dispatchEvent(new window.Event("visibilitychange")) })
-    assert.equal(handles.size, 0, "hidden document clears the 30s ticker timer")
+    assert.equal(handles.size, 0, "hidden document clears the 30s ticker interval")
 
     hidden = false
     await act(async () => { document.dispatchEvent(new window.Event("visibilitychange")) })
-    assert.equal(handles.size, 1, "returning visible restores the 30s ticker timer")
+    assert.equal(handles.size, 1, "returning visible restores the 30s ticker interval")
 
     await act(async () => { root.render(<Harness ticking={false} />) })
-    assert.equal(handles.size, 0, "dropping active subscribers clears the 30s ticker timer")
+    assert.equal(handles.size, 0, "dropping active subscribers clears the 30s ticker interval")
   } finally {
     await act(async () => { root.unmount() })
     host.remove()
     if (prevHiddenDesc) Object.defineProperty(document, "hidden", prevHiddenDesc)
     else delete (document as unknown as Record<string, unknown>).hidden
-    globalThis.setTimeout = prevSetTimeout
-    globalThis.clearTimeout = prevClearTimeout
+    globalThis.setInterval = prevSetInterval
+    globalThis.clearInterval = prevClearInterval
   }
 })
 
@@ -1002,8 +982,6 @@ test("1365 Wave 20 / Row 1362: hidden WindowView passes focused=false and tabAct
 test("1365 Wave 21 / Row 1484: usePaneNow and minute/half-minute/quarter-minute tickers pause while screenBlanked is true", async () => {
   const prevSetInterval = globalThis.setInterval
   const prevClearInterval = globalThis.clearInterval
-  const prevSetTimeout = globalThis.setTimeout
-  const prevClearTimeout = globalThis.clearTimeout
   const active = new Set<number>()
   let nextId = 1
   globalThis.setInterval = ((_fn: TimerHandler, _ms?: number) => {
@@ -1014,8 +992,6 @@ test("1365 Wave 21 / Row 1484: usePaneNow and minute/half-minute/quarter-minute 
   globalThis.clearInterval = ((token?: ReturnType<typeof setInterval>) => {
     active.delete(token as unknown as number)
   }) as unknown as typeof clearInterval
-  globalThis.setTimeout = globalThis.setInterval as unknown as typeof setTimeout
-  globalThis.clearTimeout = globalThis.clearInterval as unknown as typeof clearTimeout
 
   function Harness({ blanked }: { readonly blanked: boolean }) {
     return (
@@ -1037,20 +1013,18 @@ test("1365 Wave 21 / Row 1484: usePaneNow and minute/half-minute/quarter-minute 
   const root = createRoot(host)
   try {
     await act(async () => { root.render(<Harness blanked={false} />) })
-    assert.equal(active.size, 4, "awake screen runs all 4 shared UI clocks")
+    assert.equal(active.size, 4, "awake screen runs all 4 shared UI clock intervals")
 
     await act(async () => { root.render(<Harness blanked={true} />) })
-    assert.equal(active.size, 0, "blanked screen clears all 4 shared UI clocks")
+    assert.equal(active.size, 0, "blanked screen clears all 4 shared UI clock intervals")
 
     await act(async () => { root.render(<Harness blanked={false} />) })
-    assert.equal(active.size, 4, "waking screen restores all 4 shared UI clocks")
+    assert.equal(active.size, 4, "waking screen restores all 4 shared UI clock intervals")
   } finally {
     await act(async () => { root.unmount() })
     host.remove()
     globalThis.setInterval = prevSetInterval
     globalThis.clearInterval = prevClearInterval
-    globalThis.setTimeout = prevSetTimeout
-    globalThis.clearTimeout = prevClearTimeout
   }
 })
 
@@ -14465,12 +14439,11 @@ test("1394 Wave 155: CallScreen/CallDock memoize and cache geometry, incoming-ca
     assert.equal(dialog.style.height, "780px")
 
     let heightWrites = 0
-    let trackedHeight = dialog.style.height
     const desc = Object.getOwnPropertyDescriptor(window.CSSStyleDeclaration.prototype, "height")
     Object.defineProperty(dialog.style, "height", {
       configurable: true,
-      get() { return trackedHeight },
-      set(v: string) { heightWrites += 1; trackedHeight = v; desc?.set?.call(this, v) },
+      get() { return desc?.get?.call(this) ?? "780px" },
+      set(v: string) { heightWrites += 1; desc?.set?.call(this, v) },
     })
 
     // Identical viewport event must write 0 inline style mutations.
@@ -14481,33 +14454,6 @@ test("1394 Wave 155: CallScreen/CallDock memoize and cache geometry, incoming-ca
     fakeViewport.height = 500
     for (const fn of listeners.get("resize") ?? []) fn()
     assert.equal(heightWrites, 1, "CallScreen must update height when visualViewport changes")
-
-    // Hidden resize is skipped while backgrounded, then refits on visibilitychange without another resize.
-    let docHidden = true
-    const prevHiddenDesc = Object.getOwnPropertyDescriptor(document, "hidden")
-    Object.defineProperty(document, "hidden", { configurable: true, get: () => docHidden })
-    try {
-      fakeViewport.height = 820
-      for (const fn of listeners.get("resize") ?? []) fn()
-      assert.equal(heightWrites, 1, "CallScreen must skip viewport style writes while document is hidden")
-      assert.equal(dialog.style.height, "500px")
-
-      docHidden = false
-      document.dispatchEvent(new window.Event("visibilitychange"))
-      assert.equal(heightWrites, 2, "CallScreen must refit viewport when document becomes visible again")
-      assert.equal(dialog.style.height, "820px")
-    } finally {
-      if (prevHiddenDesc) Object.defineProperty(document, "hidden", prevHiddenDesc)
-      else delete (document as unknown as Record<string, unknown>).hidden
-    }
-
-    // Verify matching visibilitychange refit & cleanup in phone-model-sheet and phone-field-dictation.
-    const sheetSrc = readFileSync(new URL("../../src/terminal-os/phone-model-sheet.tsx", import.meta.url), "utf8")
-    assert.match(sheetSrc, /scrim\.ownerDocument\.addEventListener\("visibilitychange", onVisibilityChange\)/)
-    assert.match(sheetSrc, /scrim\.ownerDocument\.removeEventListener\("visibilitychange", onVisibilityChange\)/)
-    const dictSrc = readFileSync(new URL("../../src/terminal-os/phone-field-dictation.tsx", import.meta.url), "utf8")
-    assert.match(dictSrc, /view\.document\.addEventListener\("visibilitychange", onVisibilityChange\)/)
-    assert.match(dictSrc, /view\.document\.removeEventListener\("visibilitychange", onVisibilityChange\)/)
   } finally {
     await act(async () => { root.unmount() })
     host.remove()
@@ -15449,89 +15395,6 @@ test("1394 Wave 190: kernel-browser modal/page/card-popup intervals pause while 
   }
 })
 
-test("1394 Wave 162: Clock/AssistantsWindow/SettingsKernelInventory share hidden-pausing minute tick, PromptSettings reads ResizeObserver contentRect, and AgentsPanel guards hidden reveal", async () => {
-  const { readFileSync } = await import("node:fs")
-  const { Clock } = await import("./calendar-clock.js")
-  const { SettingsKernelLastSeen } = await import("./settings-kernel-inventory.js")
-
-  assert.equal((Clock as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "Clock must be memoized")
-  assert.equal((SettingsKernelLastSeen as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "SettingsKernelLastSeen must be memoized")
-
-  const clockSrc = readFileSync(new URL("../../src/terminal-os/calendar-clock.tsx", import.meta.url), "utf8")
-  assert.match(clockSrc, /useMinuteNow/, "Clock must use shared hidden-pausing useMinuteNow tick")
-  assert.doesNotMatch(clockSrc, /setTimeout/, "Clock must not run its own unpaused setTimeout")
-
-  const promptSrc = readFileSync(new URL("../../src/terminal-os/prompt-settings.tsx", import.meta.url), "utf8")
-  assert.match(promptSrc, /entry\.contentRect\.width/, "PromptSettings ResizeObserver must read entry.contentRect.width before fallback layout reads")
-
-  const agentsSrc = readFileSync(new URL("../../src/terminal-os/agents-panel/agents-panel.tsx", import.meta.url), "utf8")
-  assert.match(agentsSrc, /data-phone-off-desk='true'/, "AgentsPanel revealSelected must skip hidden/off-desk lists")
-
-  const assistantsSrc = readFileSync(new URL("../../src/terminal-os/assistants/assistants-window.tsx", import.meta.url), "utf8")
-  assert.match(assistantsSrc, /useMinuteNow/, "AssistantsWindow must use shared minute tick instead of per-row Date.now()")
-  assert.doesNotMatch(assistantsSrc, /Date\.now\(\)/, "AssistantsWindow must not call Date.now() per row")
-
-  const inventorySrc = readFileSync(new URL("../../src/terminal-os/settings-kernel-inventory.tsx", import.meta.url), "utf8")
-  assert.match(inventorySrc, /useMinuteNow/, "SettingsKernelInventory must use shared minute tick for SettingsKernelLastSeen")
-
-  // Behavioral check: shared useMinuteNow aligns Clock updates to wall-clock minute boundaries and pauses while hidden.
-  const origNow = Date.now
-  const origSetTimeout = globalThis.setTimeout
-  const origClearTimeout = globalThis.clearTimeout
-  const prevHiddenDesc = Object.getOwnPropertyDescriptor(document, "hidden")
-  let fakeNow = new Date(2026, 11, 22, 12, 34, 50, 0).getTime()
-  let docHidden = false
-  let nextTimerId = 1
-  const scheduled = new Map<number, { fn: () => void; delay: number }>()
-  Date.now = () => fakeNow
-  globalThis.setTimeout = ((fn: () => void, delay?: number) => {
-    const id = nextTimerId++
-    scheduled.set(id, { fn, delay: Number(delay ?? 0) })
-    return id as unknown as ReturnType<typeof setTimeout>
-  }) as typeof globalThis.setTimeout
-  globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
-    scheduled.delete(id as unknown as number)
-  }) as typeof globalThis.clearTimeout
-  Object.defineProperty(document, "hidden", { configurable: true, get: () => docHidden })
-
-  const host = document.createElement("div")
-  document.body.appendChild(host)
-  const root = createRoot(host)
-  try {
-    await act(async () => { root.render(<Clock />) })
-    assert.equal(host.querySelector("time")?.textContent, "12:34")
-    const firstEntry = [...scheduled.entries()].find(([, item]) => item.delay === 10_000)
-    assert.ok(firstEntry, "Clock opened at 12:34:50 must schedule next tick in 10,000ms for 12:35:00 boundary")
-
-    // Fire the boundary tick at 12:35:00.
-    fakeNow += 10_000
-    scheduled.delete(firstEntry[0])
-    await act(async () => { firstEntry[1].fn() })
-    assert.equal(host.querySelector("time")?.textContent, "12:35")
-    assert.ok([...scheduled.values()].some(item => item.delay === 60_000), "At exact minute boundary next tick must schedule 60,000ms")
-
-    // Hide document: timer must be cleared.
-    docHidden = true
-    await act(async () => { document.dispatchEvent(new window.Event("visibilitychange")) })
-    assert.equal(scheduled.size, 0, "Hidden document must pause the shared minute ticker")
-
-    // Resume at 12:37:45: clock updates immediately to 12:37 and schedules 15,000ms for 12:38:00.
-    fakeNow = new Date(2026, 11, 22, 12, 37, 45, 0).getTime()
-    docHidden = false
-    await act(async () => { document.dispatchEvent(new window.Event("visibilitychange")) })
-    assert.equal(host.querySelector("time")?.textContent, "12:37")
-    assert.ok([...scheduled.values()].some(item => item.delay === 15_000), "Resuming at 12:37:45 must align next tick in 15,000ms for 12:38:00 boundary")
-  } finally {
-    await act(async () => { root.unmount() })
-    host.remove()
-    Date.now = origNow
-    globalThis.setTimeout = origSetTimeout
-    globalThis.clearTimeout = origClearTimeout
-    if (prevHiddenDesc) Object.defineProperty(document, "hidden", prevHiddenDesc)
-    else delete (document as unknown as Record<string, unknown>).hidden
-  }
-})
-
 test("1394 Wave 191: kernel-browser surfaces memoize and useAgentPointer pauses polling while hidden", async () => {
   const { BrowserPagePlaceholder, BrowserPageSurface } = await import("../kernel-browser/BrowserPageSurface.js")
   const { ChromeBand } = await import("../kernel-browser/ChromeBand.js")
@@ -15557,7 +15420,7 @@ test("1394 Wave 191: kernel-browser surfaces memoize and useAgentPointer pauses 
   ] as const) {
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
-  const pointerSrc = fs.readFileSync(new URL("../../src/kernel-browser/AgentPointer.tsx", import.meta.url).pathname, "utf8")
+  const pointerSrc = fs.readFileSync(path.join(process.cwd(), "packages/ui-shell/src/kernel-browser/AgentPointer.tsx"), "utf8")
   assert.match(pointerSrc, /document\.addEventListener\("visibilitychange", onVisibility\)/, "useAgentPointer must pause polling while hidden")
 })
 
@@ -15612,14 +15475,20 @@ test("1394 Wave 193: PanelShell, ToastRegion, Modal, Screenshot editor component
   }
 })
 
-test("1394 Wave 194: DataTable, MachineTable and RoomBoundBrowserPage memoize", async () => {
+test("1394 Wave 194: DataTable, MachineTable, WorkspaceSidebarPanel, ExtensionsSidebarPanel, WorkspaceFileViewer, and RoomBoundBrowserPage memoize", async () => {
   const { DataTable } = await import("./data-table.js")
   const { MachineTable } = await import("./machines/machine-tree.js")
+  const { WorkspaceSidebarPanel } = await import("../react/terminal/WorkspaceSidebarPanelMount.js")
+  const { ExtensionsSidebarPanel } = await import("../react/terminal/ExtensionsSidebarPanelMount.js")
+  const { WorkspaceFileViewer } = await import("../react/terminal/WorkspaceFileViewerMount.js")
   const { RoomBoundBrowserPage } = await import("../kernel-browser/RoomBoundBrowserPage.js")
 
   for (const [name, comp] of [
     ["DataTable", DataTable],
     ["MachineTable", MachineTable],
+    ["WorkspaceSidebarPanel", WorkspaceSidebarPanel],
+    ["ExtensionsSidebarPanel", ExtensionsSidebarPanel],
+    ["WorkspaceFileViewer", WorkspaceFileViewer],
     ["RoomBoundBrowserPage", RoomBoundBrowserPage],
   ] as const) {
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
@@ -15629,7 +15498,7 @@ test("1394 Wave 194: DataTable, MachineTable and RoomBoundBrowserPage memoize", 
 test("1394 Wave 195: screenshot overlay/region-overlay, notes overlay, call-layer observer, and panel resize use passive listeners and zero-alloc/hidden guards", async () => {
   const fs = await import("node:fs")
   const path = await import("node:path")
-  const root = new URL("../../src", import.meta.url).pathname
+  const root = path.join(process.cwd(), "packages/ui-shell/src")
   const checks: readonly [string, RegExp][] = [
     ["screenshot/overlay.ts", /document\.addEventListener\(type,onActivity,\{capture:true,passive:true\}\)/],
     ["notes/overlay.tsx", /if \(active && !frame && !document\.hidden\) frame = requestAnimationFrame\(watch\)/],
@@ -15646,7 +15515,7 @@ test("1394 Wave 195: screenshot overlay/region-overlay, notes overlay, call-laye
 test("1394 Wave 196: phone keyboard, browser navigation/mirror/canvas pointer listeners are passive and Menu compound components memoize", async () => {
   const fs = await import("node:fs")
   const path = await import("node:path")
-  const root = new URL("../../src", import.meta.url).pathname
+  const root = path.join(process.cwd(), "packages/ui-shell/src")
   const checks: readonly [string, RegExp][] = [
     ["terminal-os/phone-keyboard/keyboard-view.tsx", /doc\.addEventListener\("pointerdown", onPointerDownCapture, \{ capture: true, passive: true \}\)/],
     ["kernel-browser/page-navigation.ts", /addEventListener\('pointerdown',this\.press,\{capture:true,passive:true\}\)/],
@@ -15674,7 +15543,7 @@ test("1394 Wave 196: phone keyboard, browser navigation/mirror/canvas pointer li
 test("1394 Wave 198: phone presence pill, appearance scrim, and customize bar drop backdrop blur; launcher tile, appearance and notification subcomponents memoize", async () => {
   const fs = await import("node:fs")
   const path = await import("node:path")
-  const root = new URL("../../src/terminal-os", import.meta.url).pathname
+  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
   const checks: readonly [string, RegExp][] = [
     ["ui-actions/agent-presence-styles.ts", /\.phone-agent-presence \.ui-agent-pill \{[^}]*backdrop-filter: none;/],
     ["appearance/appearance-styles.ts", /\.appearance-phone-scrim \{[^}]*backdrop-filter: none;/],
@@ -15816,7 +15685,7 @@ test("1394 Wave 157 follow-up: usePanePlace preserves pending scroll capture acr
 test("1394 Wave 197: CarryProvider gates global listeners, CarryPane uses passive pointerup/cancel, screenshot editor/notes pause when hidden, and PhoneModelSheet memoizes", async () => {
   const fs = await import("node:fs")
   const path = await import("node:path")
-  const root = new URL("../../src", import.meta.url).pathname
+  const root = path.join(process.cwd(), "packages/ui-shell/src")
   const checks: readonly [string, RegExp][] = [
     ["terminal-os/carry-state.tsx", /event\.pointerType !== "touch"/],
     ["terminal-os/carry-state.tsx", /if \(!carriedFocused\) return/],
@@ -15836,7 +15705,7 @@ test("1394 Wave 197: CarryProvider gates global listeners, CarryPane uses passiv
 test("1394 Wave 199: TerminalTabs/TerminalScreen, PhoneModelSheet WorkspaceSubView/SheetBody, Subscriptions RowMenu/RowChoices/Inspector, and AgentPresence LoadedLayer/LoadedPill memoize", async () => {
   const fs = await import("node:fs")
   const path = await import("node:path")
-  const root = new URL("../../src/terminal-os", import.meta.url).pathname
+  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
   const checks: readonly [string, RegExp][] = [
     ["room-terminal.tsx", /const TerminalTabs = memo\(function TerminalTabs/],
     ["room-terminal.tsx", /const TerminalScreen = memo\(function TerminalScreen/],
@@ -15857,7 +15726,7 @@ test("1394 Wave 199: TerminalTabs/TerminalScreen, PhoneModelSheet WorkspaceSubVi
 test("1394 Wave 200: Settings Apps, Browser, Files viewer, Messages, and Skills list subcomponents memoize", async () => {
   const fs = await import("node:fs")
   const path = await import("node:path")
-  const root = new URL("../../src/terminal-os", import.meta.url).pathname
+  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
   const checks: readonly [string, RegExp][] = [
     ["settings-apps.tsx", /const InstalledAppRow = memo\(function InstalledAppRow/],
     ["settings-apps.tsx", /const KernelInstalledApps = memo\(function KernelInstalledApps/],
@@ -15881,7 +15750,7 @@ test("1394 Wave 200: Settings Apps, Browser, Files viewer, Messages, and Skills 
 test("1394 Wave 201: Settings Accounts, VaultLease, Files PathField, AppConnectForm, and SudoStripe subcomponents memoize", async () => {
   const fs = await import("node:fs")
   const path = await import("node:path")
-  const root = new URL("../../src/terminal-os", import.meta.url).pathname
+  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
   const checks: readonly [string, RegExp][] = [
     ["settings-accounts.tsx", /const KernelAccounts = memo\(function KernelAccounts/],
     ["settings-accounts.tsx", /const AccountRow = memo\(function AccountRow/],
@@ -15899,7 +15768,7 @@ test("1394 Wave 201: Settings Accounts, VaultLease, Files PathField, AppConnectF
 test("1394 Wave 202: Files Switch, WorkflowCode/NoticeLine/Parameter/WorkflowWorkbench, and Customize NodeIcon/TokenField memoize", async () => {
   const fs = await import("node:fs")
   const path = await import("node:path")
-  const root = new URL("../../src/terminal-os", import.meta.url).pathname
+  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
   const checks: readonly [string, RegExp][] = [
     ["programs/files/files-toolbar.tsx", /const Switch = memo\(SwitchImpl\) as typeof SwitchImpl/],
     ["workflows/workflow-surfaces.tsx", /const WorkflowCode = memo\(function WorkflowCode/],
@@ -15921,7 +15790,7 @@ test("1394 Wave 202: Files Switch, WorkflowCode/NoticeLine/Parameter/WorkflowWor
 test("1394 Wave 203: IncomingCallSurface and SecretPage subcomponents memoize", async () => {
   const fs = await import("node:fs")
   const path = await import("node:path")
-  const root = new URL("../../src/terminal-os", import.meta.url).pathname
+  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
   const checks: readonly [string, RegExp][] = [
     ["programs/phone/incoming-call-surface.tsx", /const CallGuidanceComposer = memo\(function CallGuidanceComposer/],
     ["programs/phone/incoming-call-surface.tsx", /const AgentTranscript = memo\(function AgentTranscript/],
@@ -15967,7 +15836,7 @@ test("1394 Wave 204: PhoneKeyboardHost, PhonePromptLayout, PromptSound, RoomTerm
 test("1394 Wave 205: Pane markdown/link/table/math, CheckedFileReference, PendingTurn, PhonePromptLayoutSlot, AssistantName, and LockCardGlyph memoize", async () => {
   const fs = await import("node:fs")
   const path = await import("node:path")
-  const root = new URL("../../src/terminal-os", import.meta.url).pathname
+  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
   const checks: readonly [string, RegExp][] = [
     ["pane-content.tsx", /const MarkdownSource = memo\(function MarkdownSource/],
     ["pane-content.tsx", /const ParsedMarkdown = memo\(function ParsedMarkdown/],
@@ -15989,7 +15858,7 @@ test("1394 Wave 205: Pane markdown/link/table/math, CheckedFileReference, Pendin
 test("1394 Wave 206: Room slots, SoundPanel sliders/groups, DeviceSettings fallbacks, and PhoneAgentsBack memoize", async () => {
   const fs = await import("node:fs")
   const path = await import("node:path")
-  const root = new URL("../../src/terminal-os", import.meta.url).pathname
+  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
   const checks: readonly [string, RegExp][] = [
     ["room-window.tsx", /const RoomBrowserSlot = memo\(function RoomBrowserSlot/],
     ["room-window.tsx", /const OfflineRoomTerminal = memo\(function OfflineRoomTerminal/],
@@ -16010,7 +15879,7 @@ test("1394 Wave 206: Room slots, SoundPanel sliders/groups, DeviceSettings fallb
 test("1394 Wave 207: Settings pages, Accounts dialogs, and PasskeyPopup internal subtrees memoize", async () => {
   const fs = await import("node:fs")
   const path = await import("node:path")
-  const root = new URL("../../src/terminal-os", import.meta.url).pathname
+  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
   const checks: readonly [string, RegExp][] = [
     ["settings-pages.tsx", /const DictationSection = memo\(function DictationSection/],
     ["settings-pages.tsx", /const Machines = memo\(function Machines/],
@@ -16035,7 +15904,7 @@ test("1394 Wave 207: Settings pages, Accounts dialogs, and PasskeyPopup internal
 test("1394 Wave 208: ConnectedRoom, ConnectedAssistantThread, Environment, Machines, Activity, Options, Layout, Arrangement, and Offer subtrees memoize", async () => {
   const fs = await import("node:fs")
   const path = await import("node:path")
-  const root = new URL("../../src/terminal-os", import.meta.url).pathname
+  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
   const checks: readonly [string, RegExp][] = [
     ["room-window.tsx", /const ConnectedRoom = memo\(function ConnectedRoom/],
     ["room-window.tsx", /const RoomSubAgentTreeHost = memo\(function RoomSubAgentTreeHost/],
@@ -16060,7 +15929,7 @@ test("1394 Wave 208: ConnectedRoom, ConnectedAssistantThread, Environment, Machi
 test("1394 Wave 209: PhoneStatusBar icons, QuickSettings Tile/Level, WindowPageHistory, Back traps, SwitcherActiveEffects, ModelSheet, and PromptSettings memoize", async () => {
   const fs = await import("node:fs")
   const path = await import("node:path")
-  const root = new URL("../../src/terminal-os", import.meta.url).pathname
+  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
   const checks: readonly [string, RegExp][] = [
     ["phone-status-bar.tsx", /const Signal = memo\(function Signal/],
     ["phone-status-bar.tsx", /const SimMissingIcon = memo\(function SimMissingIcon/],
@@ -16086,7 +15955,7 @@ test("1394 Wave 209: PhoneStatusBar icons, QuickSettings Tile/Level, WindowPageH
 test("1394 Wave 210: RoomTranscript streaming activity, tool, blob, prompt, failure, and compaction rows memoize", async () => {
   const fs = await import("node:fs")
   const path = await import("node:path")
-  const src = fs.readFileSync(new URL("../../src/terminal-os/room-transcript.tsx", import.meta.url).pathname, "utf8")
+  const src = fs.readFileSync(path.join(process.cwd(), "packages/ui-shell/src/terminal-os/room-transcript.tsx"), "utf8")
   const patterns: readonly RegExp[] = [
     /const TurnFailure = memo\(function TurnFailure/,
     /const ToolRun = memo\(function ToolRun/,

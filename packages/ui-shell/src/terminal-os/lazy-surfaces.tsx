@@ -217,8 +217,3 @@ function LoadedPromptFailures({ sending, ...props }: PromptFailuresProps & { rea
   const state = useDeferredChunk(promptFailures)
   return state === "loading" ? null : state === "failed" ? (sending ? <ChunkLoadFailed message="This prompt was not sent." /> : null) : <state.PromptFailures {...props} />
 }
-
-type LocalUiContinuityProps = ComponentProps<typeof import("./data/use-local-ui-continuity.js")["LocalUiContinuity"]>
-const localUiContinuity = openedSurface("local-ui-continuity.load", () => import("./data/use-local-ui-continuity.js"), (module, props: LocalUiContinuityProps) => <module.LocalUiContinuity {...props} />, () => null)
-/** Keeps the Desk and drafts on the page's own machine; a page without one never loads it. */
-export const LocalUiContinuity = localUiContinuity.Surface

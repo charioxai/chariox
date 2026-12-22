@@ -5,8 +5,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 
-import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
-import { runtimeCardClass } from "@chariox/kernel-client/runtime-card-types"
+import { runtimeCardClass, runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
 import { FakeKernel, mount } from "./shell-test-support.js"
 
 const connected = { state: "ready", protocol: 1042 } as const

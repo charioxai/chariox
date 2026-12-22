@@ -5,11 +5,10 @@ import { useScreenBlanked } from "./screen-lock-context.js"
 
 const still = () => () => {}
 
-// Ticks on wall-clock multiples of the interval, so a clock face turns over with the minute rather than up to a minute late.
 function createVisibleTicker(intervalMs: number) {
   const listeners = new Set<() => void>()
   let now = Date.now()
-  let timer: ReturnType<typeof setTimeout> | undefined
+  let timer: ReturnType<typeof setInterval> | undefined
   let listeningVisibility = false
 
   function notify() {
@@ -19,16 +18,12 @@ function createVisibleTicker(intervalMs: number) {
 
   function startTimer() {
     if (timer || !listeners.size || (typeof document !== "undefined" && document.hidden)) return
-    timer = setTimeout(() => {
-      timer = undefined
-      notify()
-      startTimer()
-    }, intervalMs - (Date.now() % intervalMs))
+    timer = setInterval(notify, intervalMs)
   }
 
   function stopTimer() {
     if (!timer) return
-    clearTimeout(timer)
+    clearInterval(timer)
     timer = undefined
   }
 
@@ -73,7 +68,7 @@ function createVisibleTicker(intervalMs: number) {
   }
 }
 
-// One 60-second clock shared across Clock, notification rows, interaction cards, and inbox expiry; pauses while hidden or blanked.
+// One 60-second clock shared across notification rows, interaction cards, and inbox expiry; pauses while hidden or blanked.
 export const useMinuteNow = createVisibleTicker(60_000)
 
 // One 30-second clock shared across waiting-agent, provider-usage, and account age labels; pauses while hidden or blanked.

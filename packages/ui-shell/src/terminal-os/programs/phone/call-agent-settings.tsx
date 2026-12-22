@@ -8,7 +8,7 @@ import {
   type KernelId,
   type Navigator,
 } from "@chariox/terminal-domain"
-import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
+import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
 import { ChoiceRow } from "../../choice-row.js"
 import { formatEnUsInteger } from "../../locale-format.js"
 import {

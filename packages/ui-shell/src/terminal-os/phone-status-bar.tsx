@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { lazy, memo, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { IconMoon, IconPlane } from "@tabler/icons-react"
-import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
+import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
 import type { SimState } from "@chariox/kernel-client/device"
 import { Clock } from "./calendar-clock.js"
 import type { MachineAppEntry } from "./machine-apps.js"

@@ -27,20 +27,15 @@ export const CallScreen = memo(function CallScreen(props: ComponentProps<"dialog
       if (width !== lastWidth) { lastWidth = width; dialog.style.width = width }
       if (height !== lastHeight) { lastHeight = height; dialog.style.height = height }
     }
-    const onVisibilityChange = () => {
-      if (!dialog.ownerDocument.hidden) fit()
-    }
     fit()
     dialog.showModal()
     // Focus the conversation itself when the first action would end it.
     if (dialog.hasAttribute("data-agent-call-fullscreen")) dialog.focus({ preventScroll: true })
     viewport?.addEventListener("resize", fit)
     viewport?.addEventListener("scroll", fit, { passive: true })
-    dialog.ownerDocument.addEventListener("visibilitychange", onVisibilityChange)
     return () => {
       viewport?.removeEventListener("resize", fit)
       viewport?.removeEventListener("scroll", fit)
-      dialog.ownerDocument.removeEventListener("visibilitychange", onVisibilityChange)
       dialog.close()
     }
   }, [])

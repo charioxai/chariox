@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Person-only passkey stripes shown in an agent pane when no request card answers the prompt.
 // Kept separate from passkey-popup.tsx so the full passkey popup stays lazy-loaded.
-import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
+import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
 import type { PasskeyPopupEntry } from "@chariox/terminal-domain"
 
 /** What a passkey prompt asks, as its stripe names it. A sudo approval keeps the kernel's registered title, which says what it covers. */

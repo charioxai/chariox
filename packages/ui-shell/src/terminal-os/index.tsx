@@ -124,6 +124,7 @@ import { useDeviceAutoLock, useEnforcedDeviceLock, useEnforcedScreenBlanked } fr
 import { deviceKind, deviceKindKey, usePersonLayout } from "./person-layout.js"
 import { useFullscreen } from "./use-fullscreen.js"
 import { useShellState, type ShellSession } from "./use-shell-state.js"
+import { useLocalUiContinuity } from "./data/use-local-ui-continuity.js"
 import { useShortcuts, type Rebind } from "./use-shortcuts.js"
 import { KeyPlatformContext, browserKeyPlatform, useKeyPlatform } from "./key-platform.js"
 import { emptyProviderUsageAccounts, useOptionalProviderUsage, useProviderUsageAccounts, useProviderUsageSummaries, type ProviderUsageAccountsSlice, type ProviderUsageStateStore } from "./use-usage-reference.js"
@@ -154,7 +155,7 @@ import { newWorkflow, workflowRoomReady, type WorkflowRoom } from "./workflows/n
 import { useStartupTarget } from "./use-startup-target.js"
 import { Overlay as InviteOverlay } from "./overlay.js"
 import type { InviteHost } from "./startup-target.js"
-import { AppsLauncher, DeskOverview, LazyOwnerViewIndicator, LocalUiContinuity, prefetchLazySurfaces, RoomWindow, RoomWindows, ShortcutHelp, WorkflowWindows } from "./lazy-surfaces.js"
+import { AppsLauncher, DeskOverview, LazyOwnerViewIndicator, prefetchLazySurfaces, RoomWindow, RoomWindows, ShortcutHelp, WorkflowWindows } from "./lazy-surfaces.js"
 
 
 export type TerminalOsOptions = {
@@ -317,6 +318,15 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   const selectedMachine = useMemo(() => ({ kernel: rawSelectedMachine.kernel, select: selectMachine, handset }), [rawSelectedMachine.kernel, selectMachine, handset])
   const selectedUpdateKernel = selectedMachine.kernel?.id ?? null
   const continuityKernelId = localKernelId ?? (compact ? selectedUpdateKernel : null)
+  useLocalUiContinuity({
+    kernelId: continuityKernelId,
+    identity,
+    navigator,
+    storage,
+    session,
+    hostWindow: host.ownerDocument.defaultView,
+    hostDocument: host.ownerDocument,
+  })
   useLayoutEffect(() => {
     if (change && selectedUpdateKernel) change(current => switchShellMachine(current, selectedUpdateKernel))
   }, [change, selectedUpdateKernel])
@@ -1287,8 +1297,6 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
 
   return (
     <KioskWifiContext.Provider value={phone?.localWifi && phone.machine === localKernelId ? localKernelId : null}>
-    {continuityKernelId && <LocalUiContinuity kernelId={continuityKernelId} identity={identity} navigator={navigator} storage={storage} session={session}
-      hostWindow={host.ownerDocument.defaultView} hostDocument={host.ownerDocument} />}
     <LocalDeviceKernelContext.Provider value={localKernelId}>
     <KioskLinkContext.Provider value={kioskLink}>
     <ScreenLockedContext.Provider value={screenLocked}>

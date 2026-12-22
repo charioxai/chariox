@@ -34,7 +34,26 @@ import { applyLocalUiDesks, type ShellState } from "@chariox/terminal-os-model"
 
 import { useStore } from "../use-store.js"
 import type { ShellSession } from "../use-shell-state.js"
-import { emitHydratedPromptDrafts, subscribePromptDraftChanges, type DraftChangeListener } from "./prompt-draft-events.js"
+
+type DraftChangeListener = (principal: string, draftId: string, draft: PromptDraft) => void
+type HydratedDraftsListener = (principal: string, draftIds: readonly string[]) => void
+
+const draftChangeListeners = new Set<DraftChangeListener>()
+const hydratedDraftsListeners = new Set<HydratedDraftsListener>()
+
+export function notifyPromptDraftChanged(principal: string, draftId: string, draft: PromptDraft): void {
+  for (const listener of draftChangeListeners) listener(principal, draftId, draft)
+}
+
+export function subscribeHydratedPromptDrafts(listener: HydratedDraftsListener): () => void {
+  hydratedDraftsListeners.add(listener)
+  return () => { hydratedDraftsListeners.delete(listener) }
+}
+
+function emitHydratedPromptDrafts(principal: string, draftIds: readonly string[]): void {
+  if (draftIds.length === 0) return
+  for (const listener of hydratedDraftsListeners) listener(principal, draftIds)
+}
 
 function isEmptyDraft(draft: PromptDraft): boolean {
   return draft.text.length === 0 && draft.attachments.length === 0
@@ -302,7 +321,7 @@ export function useLocalUiContinuity({
       }
       scheduleFlush(empty)
     }
-    const stopDraftChanges = subscribePromptDraftChanges(onDraftChanged, draftId => readPromptDraft(storage, principal, draftId))
+    draftChangeListeners.add(onDraftChanged)
 
     const onPageHide = () => { scheduleFlush(true) }
     const onVisibilityChange = () => {
@@ -366,7 +385,7 @@ export function useLocalUiContinuity({
     return () => {
       active = false
       clearTimer()
-      stopDraftChanges()
+      draftChangeListeners.delete(onDraftChanged)
       hostWindow?.removeEventListener("pagehide", onPageHide)
       hostDocument?.removeEventListener("visibilitychange", onVisibilityChange)
     }
@@ -388,10 +407,4 @@ export function useLocalUiContinuity({
     userEditedDesksRef.current = true
     scheduleFlushRef.current(false)
   }, [deskSig])
-}
-
-/** The hook as a part of the shell: it loads only once the page has a machine to keep this for. */
-export function LocalUiContinuity(props: LocalUiContinuityOptions): null {
-  useLocalUiContinuity(props)
-  return null
 }

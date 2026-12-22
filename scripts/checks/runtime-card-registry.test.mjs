@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import check from './runtime-card-registry.mjs'
-import { runtimeCardCopySource, runtimeCardTypesSource } from '../lib/runtime-card-types.mjs'
+import { runtimeCardTypesSource } from '../lib/runtime-card-types.mjs'
 import { runInNewContext } from 'node:vm'
 
 test('rejects a raw card push outside the registry', () => {
@@ -92,7 +92,7 @@ test('direct card constructors and the native classifier also require registrati
 
 test('individual card copy projects from the same entry without changing its class or creating fallback copy', () => {
   const entry = { type: 'fixture_copy', class: 'live browser card', copy: { show_page: 'Synthetic show' } }
-  const source = runtimeCardCopySource([entry])
+  const source = runtimeCardTypesSource([entry])
   const start = source.indexOf('export const runtimeCardCopy =')
   assert.ok(start >= 0, 'the authoritative projection exports card copy')
   const copy = runInNewContext(source.slice(start).replace('export const runtimeCardCopy =', 'runtimeCardCopy ='))
@@ -100,23 +100,23 @@ test('individual card copy projects from the same entry without changing its cla
   assert.equal(Object.hasOwn(copy, 'unregistered'), false)
   assert.equal(Object.isFrozen(copy), true)
   assert.equal(Object.isFrozen(copy.fixture_copy), true)
-  assert.equal(runtimeCardTypesSource([entry]), runtimeCardTypesSource([{ type: entry.type, class: entry.class }]), 'its texts change nothing about its class')
+  assert.equal(source.slice(0, start), runtimeCardTypesSource([{ type: entry.type, class: entry.class }]).split('export const runtimeCardCopy =')[0])
 })
 
 test('the existing projection check rejects stale card copy while preserving exact type approval', () => {
   const entry = { type: 'fixture_copy', class: 'live browser card', copy: { show_page: 'Synthetic show' } }
-  const generated = 'packages/kernel-client/src/runtime-card-copy.ts', types = 'packages/kernel-client/src/runtime-card-types.ts'
+  const generated = 'packages/kernel-client/src/runtime-card-types.ts'
   const ctx = fixture([entry], [syntheticDecision(entry.type, entry.class)])
   ctx.root = true
-  ctx.files.push(generated, types)
-  const source = ctx.read, read = file => file === types ? runtimeCardTypesSource([entry]) : source(file), stale = runtimeCardCopySource([entry])
+  ctx.files.push(generated)
+  const read = ctx.read, stale = runtimeCardTypesSource([entry])
   ctx.read = file => file === generated ? stale : read(file)
   assert.deepEqual(check.scan(ctx), [])
   entry.copy.show_page = 'Synthetic changed'
   assert.ok(check.scan(ctx).some(f => f.file === generated && f.what.includes('projection')))
-  ctx.read = file => file === generated ? runtimeCardCopySource([entry]) : read(file)
+  ctx.read = file => file === generated ? runtimeCardTypesSource([entry]) : read(file)
   assert.deepEqual(check.scan(ctx), [])
-  ctx.read = file => file === generated ? runtimeCardCopySource([entry]) : file === decisionsFile ? '[]' : read(file)
+  ctx.read = file => file === generated ? runtimeCardTypesSource([entry]) : file === decisionsFile ? '[]' : read(file)
   assert.ok(check.scan(ctx).some(f => f.what.includes("Miguel decision")))
 })
 

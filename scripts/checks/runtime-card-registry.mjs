@@ -1,4 +1,4 @@
-import { runtimeCardCopySource, runtimeCardTypesSource } from '../lib/runtime-card-types.mjs'
+import { runtimeCardTypesSource } from '../lib/runtime-card-types.mjs'
 import { productionSource } from '../lib/rust-production-source.mjs'
 
 const root = 'apps/kernel/src/'
@@ -52,10 +52,8 @@ function registrations(ctx) {
     if (!approved) problem(typesFile, `card ${entry.type} class ${entry.class} needs that type's Miguel decision in ${decisionsFile}`)
   }
   if (ctx.root) {
-    for (const [generated, source] of [
-      ['packages/kernel-client/src/runtime-card-types.ts', runtimeCardTypesSource],
-      ['packages/kernel-client/src/runtime-card-copy.ts', runtimeCardCopySource],
-    ]) if (ctx.read(generated) !== source(entries)) problem(generated, 'regenerate the client projection from the authoritative card list')
+    const generated = 'packages/kernel-client/src/runtime-card-types.ts'
+    if (ctx.read(generated) !== runtimeCardTypesSource(entries)) problem(generated, 'regenerate the client projection from the authoritative card list')
   }
   return findings
 }

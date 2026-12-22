@@ -153,34 +153,3 @@ test("Row 1444: a hidden window without an App still uses display:none", () => {
   assert.equal(section.hasAttribute("data-has-app-view"), false)
   assert.equal(section.style.display, "none")
 })
-
-test("Row 1444: hiding a split window keeps the layout of an App tab that was never the selected one", () => {
-  const sheetsTab: WindowTab = { id: "tab-sheets", kind: "app-view", title: "Sheets", kernelId: "machine-a", installationId: "inst-sheets", appId: "chariox.sheets" }
-  const notesTab: WindowTab = { id: "tab-notes", kind: "blank", title: "Notes", kernelId: "machine-a" }
-  const stacked: WindowFrame = { id: "win-split", kind: "blank", title: "Notes", tabs: [sheetsTab, notesTab], activeTabId: "tab-notes" }
-  const split: WindowFrame = { ...stacked, tabArrangement: { preset: "2-vertical", left: 1, right: 1, slots: ["tab-sheets", "tab-notes"] } }
-  const props = {
-    phone: false,
-    activeMachineId: "machine-a",
-    placed: { id: "win-split", rect: { x: 0, y: 0, w: 1, h: 1 }, z: 1 },
-    deskActive: true,
-    actions: makeActions(),
-    renderTab: (tab: WindowTab) => <div data-rendered-app={tab.id}>{String(tab.title)}</div>,
-    tabStatus: () => null,
-    tabLabel: (tab: WindowTab) => String(tab.title),
-    beginSwap: () => {},
-    tabDrag: { view: null, begin: () => {}, consumeClick: () => false },
-  }
-  const { container, rerender, unmount } = render(<WindowView {...props} hidden={false} focused frame={split} />)
-  assert.ok(container.querySelector("[data-rendered-app='tab-sheets']"), "the split shows Sheets")
-  rerender(<WindowView {...props} hidden focused={false} frame={split} />)
-  const section = container.querySelector<HTMLElement>("[data-window-id='win-split']")!
-  assert.notEqual(section.style.display, "none", "the hidden split window must not collapse its App")
-  assert.equal(section.hasAttribute("data-has-app-view"), true)
-  assert.equal(section.style.zIndex, "-1", "it moves behind the visible windows")
-  unmount()
-
-  // Without the split, the App tab was never drawn: there is no layout to keep.
-  const plain = render(<WindowView {...props} hidden focused={false} frame={stacked} />)
-  assert.equal(plain.container.querySelector<HTMLElement>("[data-window-id='win-split']")!.style.display, "none")
-})

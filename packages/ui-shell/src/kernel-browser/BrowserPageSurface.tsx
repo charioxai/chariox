@@ -14,7 +14,6 @@ import { bindBrowserCanvasInput } from "./canvas-text-input.js"
 import { bindBrowserCanvasWheel } from "./canvas-wheel-input.js"
 import { bindPageGestures } from "./page-gestures.js"
 import { bindPageCursor } from "./page-cursor.js"
-import { bindPageZoom } from "./page-zoom.js"
 import { supportsBrowserChromePopups, supportsBrowserLiveResize, supportsPointerCursor } from "./mirror-policy.js"
 import { BrowserResize, type BrowserResizeCache } from "./browser-resize.js"
 import type { Mirror2Retention } from "../kernel/browser-mirror2-retention.js"
@@ -155,8 +154,6 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     screen.setAttribute("role","img");screen.setAttribute("aria-label","Browser video")
     parent.append(element,screen)
     const thumbs=createMirrorScrollThumbs(parent)
-    // A popup's crop is part of a page and stays as it is.
-    const zoom=fixedViewport?undefined:bindPageZoom(root);zoom?.attach()
     setMode(null)
     setFailure("")
     let active=true,painted=false,paintMode:BrowserPaintMode|undefined,frame: HTMLIFrameElement|undefined,releaseWheel:(()=>void)|undefined,releaseActivity:(()=>void)|undefined,selected:boolean|undefined
@@ -289,9 +286,9 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     seedMirrorFrameSize(root.getBoundingClientRect())
     runtime.current=startBrowserPage({client:view.client,binding:{tab_id:view.tab.tab_id,generation:view.generation,device_scale_factor:view.deviceScaleFactor},container:element,displayRoot:root,fixedViewport:!!fixedViewport,canvas:screen,watched:watch,displayReady,retention,prefetch:view.warming===true,initialMirrorSubscription,onMediaPlaying:notePlaying,onContextMenu:request=>{if(active)setContextMenu(request)},inputAllowed:()=>(currentRef.current||!!fixedViewport),
       // Protocol 482 renderers own wheel/selection handling inside the sandbox.
-      onMirror:(mirror,wire)=>{if(!active)return;releaseWheel?.();releaseWheel=undefined;frame=mirror.renderer.frame;thumbs.attach(frame);releaseActivity?.();const noteActivity=()=>{if(active)activity.current?.(latest.current)};releaseActivity=watchMirrorActivity(frame,noteActivity);zoom?.attach();mirror.renderer.activity=()=>{zoom?.attach();unlockRemoteBrowserAudio();noteActivity()};if(wire===1&&frame.contentDocument)releaseWheel=guardMirrorWheel(frame.contentDocument);frame.title="Browser page";lastPlacedViewport="";resize()},
+      onMirror:(mirror,wire)=>{if(!active)return;releaseWheel?.();releaseWheel=undefined;frame=mirror.renderer.frame;thumbs.attach(frame);releaseActivity?.();const noteActivity=()=>{if(active)activity.current?.(latest.current)};releaseActivity=watchMirrorActivity(frame,noteActivity);mirror.renderer.activity=()=>{unlockRemoteBrowserAudio();noteActivity()};if(wire===1&&frame.contentDocument)releaseWheel=guardMirrorWheel(frame.contentDocument);frame.title="Browser page";lastPlacedViewport="";resize()},
       // A navigation is page activity: the cached view (os-view-cache-page) never copies a page mid-navigation.
-      onNavigation:(phase,document)=>{if(active){setContextMenu(null);if(phase==="committed")zoom?.reset();root.dispatchEvent(new Event("chariox:browser-navigated",{bubbles:true}));onNavigation?.(phase,view,document)}},
+      onNavigation:(phase,document)=>{if(active){setContextMenu(null);root.dispatchEvent(new Event("chariox:browser-navigated",{bubbles:true}));onNavigation?.(phase,view,document)}},
       onMode:(value,preview)=>{if(active){const first=!painted,vpKey=viewportKey(),needsResize=first||value!==lastPlacedMode||vpKey!==lastPlacedViewport;paintMode=value;screen.hidden=value!=="video";if(value!==lastPlacedMode||first)thumbs.attach(value==="mirror"?frame:undefined);painted=value==="mirror"||value==="video";setMode(value);if(needsResize){lastPlacedMode=value;lastPlacedViewport=vpKey;resize()}onMode(value,view,preview??null);if(first&&painted)onPainted?.(view)
         const next=runtime.current?.hasSelection;if(next!==selected){selected=next;notifyNoteSelectionChanged()}
       }},onError:message=>{if(active){setFailure(message);onError(message,view)}},
@@ -309,7 +306,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     const onFollowVisibility=()=>{if(typeof document!=="undefined"&&document.hidden)stopFollow();else{follow();startFollow()}}
     if(typeof document!=="undefined")document.addEventListener("visibilitychange",onFollowVisibility)
     startFollow()
-    return ()=>{active=false;setContextMenu(null);unregisterHistoryPreview?.();clearResizeAck();thumbs.dispose();zoom?.dispose();reconcileSize.current=null;deactivateSize.current=null;refreshWatch.current=null;watch.close();resizer?.close();if(typeof document!=="undefined")document.removeEventListener("visibilitychange",onFollowVisibility);stopFollow();releaseInput();releaseCanvasWheel();releaseGestures();releaseCursor();releaseWheel?.();releaseActivity?.();observer.disconnect();unregister();unregisterNotes();element.remove();screen.remove();void(closePage?.()??runtime.current?.close());runtime.current=null}
+    return ()=>{active=false;setContextMenu(null);unregisterHistoryPreview?.();clearResizeAck();thumbs.dispose();reconcileSize.current=null;deactivateSize.current=null;refreshWatch.current=null;watch.close();resizer?.close();if(typeof document!=="undefined")document.removeEventListener("visibilitychange",onFollowVisibility);stopFollow();releaseInput();releaseCanvasWheel();releaseGestures();releaseCursor();releaseWheel?.();releaseActivity?.();observer.disconnect();unregister();unregisterNotes();element.remove();screen.remove();void(closePage?.()??runtime.current?.close());runtime.current=null}
   },[view.client,view.tab.tab_id,view.generation,view.attachmentRevision,view.deviceScaleFactor,fixedViewport?.width,fixedViewport?.height,displayReady,retention,resizeCache,followEpoch,registerHistoryPreview,onMode,onError,onPainted,onViewport,onNavigation])
   useLayoutEffect(()=>{if(!current||covered){setContextMenu(null);if(!current)deactivateSize.current?.()}},[current,covered])
   const wasInteractive=useRef(current&&!covered)
@@ -328,7 +325,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     {mode===null?picture?<img className="kernel-browser-page-picture" alt="" draggable={false} src={picture} ref={element=>{if(element)excludeCaptureNode(element)}} />:<BrowserPagePlaceholder role="status">Loading page…</BrowserPagePlaceholder>:null}
     {/* The registered surface stays interactive on every tab, including agent-opened tabs. */}
     <div ref={inputs} className="kernel-browser-page-inputs" />
-    {pointer&&placed?<div className="kernel-browser-page-pointer"><AgentPointer pointer={pointer} left={placed.left+pointer.x*placed.scale} top={placed.top+pointer.y*placed.scale} /></div>:null}
+    {pointer&&placed?<AgentPointer pointer={pointer} left={placed.left+pointer.x*placed.scale} top={placed.top+pointer.y*placed.scale} />:null}
     {contextMenu&&current?<BrowserContextMenu request={contextMenu} readOnly={false} actions={contextMenuActions} dismissDocuments={mirrorDocs} onRestoreFocus={()=>{if(currentRef.current)runtime.current?.focusPage()}} onCut={()=>runtime.current?.deleteSelection()} onPaste={(text,targetNodeId)=>runtime.current?.pasteText(text,targetNodeId)} onSelectAll={target=>runtime.current?.selectAll(target)} onError={message=>onError(message,view)} onClose={()=>setContextMenu(null)} />:null}
   </div>
 })
