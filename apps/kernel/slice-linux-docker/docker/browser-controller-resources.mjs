@@ -155,10 +155,24 @@ function isBrowserMainProcess(args) {
 }
 
 function profilePathFromArguments(args) {
-  const inline = args.find((arg) => arg.startsWith("--user-data-dir="));
-  if (inline) return inline.slice("--user-data-dir=".length);
-  const index = args.indexOf("--user-data-dir");
-  return index >= 0 ? args[index + 1] : null;
+  let profile = null;
+  for (let index = 1; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === "--") break;
+    if (arg.startsWith("--user-data-dir=")) {
+      const value = arg.slice("--user-data-dir=".length);
+      profile = value || null;
+    } else if (arg === "--user-data-dir") {
+      const next = args[index + 1];
+      if (typeof next === "string" && next && !next.startsWith("--")) {
+        profile = next;
+        index += 1;
+      } else {
+        profile = null;
+      }
+    }
+  }
+  return profile;
 }
 
 function profileIdentitySource({ profilePath, device, inode }) {
