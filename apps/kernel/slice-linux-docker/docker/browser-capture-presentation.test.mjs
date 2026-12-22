@@ -178,3 +178,24 @@ test('row 532: fenceScreenshotPresentation waits 5 animation frames before resto
  assert.equal(settled,true,'restoration should resolve on the 5th rAF');
  assert.equal(resolvedValue,true);
 });
+
+test('Row 1449: CapturePresentationFence.run preserves primary capture error when restore also fails while keeping fence armed',async()=>{
+ let clock=100;
+ const fence=new CapturePresentationFence(()=>clock);
+ let restoreAttempts=0;
+ await assert.rejects(
+  fence.run(
+   async()=>{ throw new Error('primary CDP disconnect'); },
+   async()=>{
+    restoreAttempts++;
+    if(restoreAttempts===1)throw new Error('secondary restore failure');
+    clock=150;
+   },
+  ),
+  /primary CDP disconnect/,
+ );
+ assert.equal(fence.stable(120),false,'fence must remain closed after failed restore');
+ await fence.recoverFailed();
+ assert.equal(restoreAttempts,2,'failed restore must remain armed for recoverFailed');
+ assert.equal(fence.stable(152),true,'fence reopens once recoverFailed succeeds');
+});
