@@ -27,7 +27,8 @@ export function collectPublicationTraceEvents(
   const events: PublicationTraceEvent[] = []
   const prompt = publicationPrompt(workflowRun)
   for (const nodeRun of workflowRun.node_runs ?? []) {
-    const levels = new Set(policy[nodeRun.node_id] ?? [])
+    const rawLevels = Object.hasOwn(policy, nodeRun.node_id) ? policy[nodeRun.node_id] : undefined
+    const levels = new Set(Array.isArray(rawLevels) ? rawLevels : [])
     if (levels.size === 0) continue
     if (prompt) {
       pushTraceEvent(events, state, publication, workflowRun, nodeRun, "user_prompt", {
@@ -103,7 +104,9 @@ export function collectPublicationTraceEvents(
   }
   events.sort((left, right) => {
     const levelOrder = traceLevelOrder(left.level) - traceLevelOrder(right.level)
-    return levelOrder || left.timestamp_ms - right.timestamp_ms
+    const leftTs = Number.isFinite(left.timestamp_ms) ? left.timestamp_ms : 0
+    const rightTs = Number.isFinite(right.timestamp_ms) ? right.timestamp_ms : 0
+    return levelOrder || leftTs - rightTs
   })
   for (const event of events) event.sequence = state.nextSequence++
   return events
@@ -155,7 +158,8 @@ function pushTraceEvent(
   const key = `${level}:${options.key}`
   if (state.traceKeys.has(key)) return
   state.traceKeys.add(key)
-  const nodeContext = publication.trace_context?.nodes[nodeRun.node_id]
+  const traceNodes = publication.trace_context?.nodes
+  const nodeContext = traceNodes && Object.hasOwn(traceNodes, nodeRun.node_id) ? traceNodes[nodeRun.node_id] : undefined
   events.push({
     workflow_run_id: workflowRun.id,
     workflow_node_run_id: nodeRun.id,
