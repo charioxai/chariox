@@ -46,12 +46,14 @@ const watchOverlayMovement = (element: Element, rootDoc: Document, owner: Docume
     coalesced()
   }
   const scrollTargets = new Set<EventTarget>([rootDoc])
+  const docTargets = new Set<Document>([rootDoc])
   const resizeViews = new Set<Window>()
   if (rootDoc.defaultView) resizeViews.add(rootDoc.defaultView)
   for (let at: Element | null = element, depth = 0; at && depth < 64; depth++) {
     const nodeDoc: Document | null = at.ownerDocument
     if (nodeDoc) {
       scrollTargets.add(nodeDoc)
+      docTargets.add(nodeDoc)
       if (nodeDoc.defaultView) resizeViews.add(nodeDoc.defaultView)
     }
     const root = at.getRootNode?.() as (Node & { host?: Element }) | undefined
@@ -68,26 +70,27 @@ const watchOverlayMovement = (element: Element, rootDoc: Document, owner: Docume
     cleanups.push(() => view.removeEventListener?.('resize', schedule))
   }
   if (observeResize) {
-    for (const type of ['load', 'transitionend', 'animationend'] as const) {
-      rootDoc.addEventListener?.(type, coalesced, { capture: true, passive: true })
-      cleanups.push(() => rootDoc.removeEventListener?.(type, coalesced, true))
+    for (const d of docTargets) {
+      for (const type of ['load', 'transitionend', 'animationend'] as const) {
+        d.addEventListener?.(type, coalesced, { capture: true, passive: true })
+        cleanups.push(() => d.removeEventListener?.(type, coalesced, true))
+      }
+      d.fonts?.addEventListener?.('loadingdone', coalesced)
+      cleanups.push(() => d.fonts?.removeEventListener?.('loadingdone', coalesced))
     }
-    rootDoc.fonts?.addEventListener?.('loadingdone', coalesced)
-    cleanups.push(() => rootDoc.fonts?.removeEventListener?.('loadingdone', coalesced))
     const RO = owner.defaultView?.ResizeObserver ?? globalThis.ResizeObserver
     if (typeof RO === 'function') {
       try {
         const ro = new RO(schedule)
         const targets = new Set<Element>([element])
         if (element.parentElement) targets.add(element.parentElement)
-        for (let slot = element.assignedSlot, depth = 0; slot && depth < 16; depth++) {
-          const nextSlot = slot.assignedSlot
-          if (nextSlot) { slot = nextSlot; continue }
+        for (let slot = element.assignedSlot, depth = 0; slot && depth < 16; slot = slot.assignedSlot, depth++) {
           if (slot.parentElement) targets.add(slot.parentElement)
-          break
         }
-        if (rootDoc.body) targets.add(rootDoc.body)
-        if (rootDoc.documentElement) targets.add(rootDoc.documentElement)
+        for (const d of docTargets) {
+          if (d.body) targets.add(d.body)
+          if (d.documentElement) targets.add(d.documentElement)
+        }
         for (const t of targets) { try { ro.observe(t) } catch { /* fake target */ } }
         cleanups.push(() => ro.disconnect())
       } catch { /* test fake element */ }
