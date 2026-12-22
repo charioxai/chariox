@@ -1,0 +1,97 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+// Row 1544: touches on the lock screen's notification cards, sent through the browser's own touch input, so its scrolling takes part.
+import assert from "node:assert/strict"
+import { existsSync } from "node:fs"
+import { join } from "node:path"
+import test from "node:test"
+import { build } from "esbuild"
+import { chromium } from "playwright-core"
+
+const executablePath = [process.env.CHROME_PATH, "/usr/bin/google-chrome", "/usr/bin/chromium", chromium.executablePath()].find(path => path && existsSync(path))
+const origin = "http://127.0.0.1:4173"
+
+const lockScreen = `
+import { createElement } from "react"
+import { createRoot } from "react-dom/client"
+import { DataProvider } from "@chariox/ui-shell/terminal-os/data/data-context"
+import DeviceLockScreen from "@chariox/ui-shell/terminal-os/lock-screen"
+const none = { state: "missing" }, holders = []
+const store = { view: () => none, holders: () => holders, subscribe: () => () => {} }
+const navigator = { watchKernelResource: () => () => {} }
+export function show(cardCount) {
+  const cards = Array.from({ length: cardCount }, (_, index) => ({ card_id: "card-" + index, kind: "message", title: "Messages", created_at_ms: 1_700_000_000_000 }))
+  const initialState = { pin_configured: true, locked: true, chariox_locked: true, shell_locked: false, screen_blanked: false, failed_attempts: 0, enforced_for_client: true, cards }
+  createRoot(document.querySelector(".shell")).render(createElement(DataProvider, { store }, createElement(DeviceLockScreen, { navigator, kernelId: "phone", machineName: "Phone", initialState, idleBlankMs: 600_000 })))
+}
+`
+
+async function openLockScreen(t, cardCount) {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) { t.skip("No local browser installed"); return null }
+  assert.ok(executablePath)
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  const page = await (await browser.newContext({ viewport: { width: 412, height: 800 }, isMobile: true, hasTouch: true })).newPage()
+  await page.route("**/*", route => route.fulfill({ contentType: "text/html", body: '<!doctype html><meta name="viewport" content="width=device-width"><style>:root { --px: 1px; --density-gap: 8px }</style><div class="terminal-os"><div class="shell"></div></div>' }))
+  await page.goto(origin)
+  const bundle = await build({ stdin: { contents: lockScreen, resolveDir: join(import.meta.dirname, "../../packages/ui-shell") }, bundle: true, write: false, format: "iife", globalName: "lock", platform: "browser", target: "es2022", define: { "import.meta.url": JSON.stringify(origin + "/client.js"), "process.env.NODE_ENV": '"production"' } })
+  await page.addScriptTag({ content: bundle.outputFiles[0].text })
+  await page.evaluate(count => globalThis.lock.show(count), cardCount)
+  await page.locator("[data-lock-cover]").waitFor()
+  const input = await page.context().newCDPSession(page)
+  const touch = (type, x, y) => input.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] })
+  return {
+    page,
+    stage: () => page.locator("[data-device-lock-screen]").getAttribute("data-lock-stage"),
+    scrolled: () => page.locator("[data-lock-notifications]").evaluate(list => list.scrollTop),
+    /** One finger from the middle of the element, moved by the given distance. */
+    async swipe(target, dx, dy) {
+      const box = await target.boundingBox()
+      const x = box.x + box.width / 2, y = box.y + box.height / 2
+      await touch("touchStart", x, y)
+      for (let step = 1; step <= 10; step++) { await touch("touchMove", x + dx * step / 10, y + dy * step / 10); await page.waitForTimeout(16) }
+      await touch("touchEnd")
+      await page.waitForTimeout(150)
+    },
+  }
+}
+
+test("a swipe up that starts on a notification card opens the lock screen", async t => {
+  for (const cards of [1, 3]) {
+    const lock = await openLockScreen(t, cards)
+    if (!lock) return
+    await lock.swipe(lock.page.locator(".device-lock-notif-card").first(), 0, -200)
+    assert.equal(await lock.stage(), "pin", `${cards} cards`)
+    assert.equal(await lock.page.getByText("Enter your PIN to open").count(), 0, "a swipe opens the phone, not the card")
+  }
+})
+
+test("a list of cards longer than the screen scrolls first, and opens the lock screen from its end", async t => {
+  const lock = await openLockScreen(t, 14)
+  if (!lock) return
+  const { page } = lock, cards = page.locator('[data-action="lock-open-notification"]')
+  await page.locator('[data-action="lock-expand-notifications"]').tap()
+  assert.equal(await cards.count(), 14)
+  await lock.swipe(cards.nth(4), 0, -150)
+  assert.equal(await lock.stage(), "cover")
+  assert.ok(await lock.scrolled() > 50, `scrolled by ${await lock.scrolled()}`)
+  await lock.swipe(cards.nth(6), 0, 150)
+  assert.equal(await lock.stage(), "cover", "a swipe down scrolls back")
+  await cards.last().scrollIntoViewIfNeeded()
+  await page.locator("[data-lock-notifications]").evaluate(list => { list.scrollTop = list.scrollHeight })
+  await lock.swipe(cards.last(), 0, -150)
+  assert.equal(await lock.stage(), "pin")
+})
+
+test("a tap on a card opens that card, and a sideways or short swipe does nothing", async t => {
+  const lock = await openLockScreen(t, 1)
+  if (!lock) return
+  const card = lock.page.locator('[data-action="lock-open-notification"]')
+  await lock.swipe(card, -150, 0)
+  await lock.swipe(card, 0, -30)
+  await lock.swipe(card, 0, 150)
+  assert.equal(await lock.stage(), "cover")
+  await card.tap()
+  assert.equal(await lock.stage(), "pin")
+  assert.equal(await lock.page.getByText("Enter your PIN to open").count(), 1)
+})

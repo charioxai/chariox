@@ -2,7 +2,7 @@
 // Full-screen iOS-style Chariox lock screen (Row 1013 + Row 1156).
 // Lazy-loaded only when a connected >= 1040 kernel reports `locked && enforced_for_client`.
 // PIN digits live only in component memory while mounted and are cleared immediately on submit/unlock.
-import { memo, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent } from "react"
+import { memo, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent, type TouchEvent } from "react"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import {
   IconBell,
@@ -556,11 +556,23 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
 
   const onCoverPointerUp = (event: PointerEvent<HTMLDivElement>) => {
     if (blanked || stage !== "cover" || shellOnlyLock) return
+    endSwipe(event.clientY)
+  }
+
+  const endSwipe = (endY: number) => {
     const startY = swipeStartYRef.current
     swipeStartYRef.current = null
-    if (startY !== null && startY - event.clientY >= SWIPE_UP_THRESHOLD_PX) {
+    if (startY !== null && startY - endY >= SWIPE_UP_THRESHOLD_PX) {
       openPinStage()
     }
+  }
+
+  // The browser takes an upward pan on the list as scrolling and cancels its pointer, even when the list is too short to
+  // scroll; its touch events still arrive. A list with more cards below scrolls instead of unlocking.
+  const onListTouchStart = (event: TouchEvent<HTMLDivElement>) => {
+    const list = event.currentTarget
+    const moreBelow = list.scrollHeight - list.clientHeight - list.scrollTop > 1
+    swipeStartYRef.current = event.touches.length === 1 && !moreBelow ? event.touches[0]!.clientY : null
   }
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -738,6 +750,8 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
               aria-label="Notifications"
               onPointerDown={event => { event.stopPropagation() }}
               onPointerUp={event => { event.stopPropagation() }}
+              onTouchStart={onListTouchStart}
+              onTouchEnd={event => { endSwipe(event.changedTouches[0]!.clientY) }}
             >
               {canExpandStack && !notificationsExpanded ? (
                 <div
