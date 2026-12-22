@@ -34,6 +34,8 @@ const SECRET_HOME_FOLDERS: &[&str] = &[
     "sessions",
     "kernels",
     "vault",
+    // Files of the kernel's own local page.
+    "private",
 ];
 
 /// Launch environment that names the agent's own folders.
