@@ -4377,7 +4377,7 @@ impl PromptStateOwner {
 
     /// The agent's next turn waits while the turn before it is held or its removal is being
     /// written: it starts after that turn's outcome is published, never before.
-    fn holds_ended_turn(&self, session_id: &str, agent_id: &str) -> bool {
+    pub(crate) fn holds_ended_turn(&self, session_id: &str, agent_id: &str) -> bool {
         let key = PromptStateKey::new(session_id, agent_id);
         self.removing_turns
             .lock()

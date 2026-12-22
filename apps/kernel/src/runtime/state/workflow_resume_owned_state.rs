@@ -300,6 +300,84 @@ mod tests {
         );
     }
 
+    /// The paused turn has left its agent, and its end has not stopped its step yet: a run
+    /// resumed now would be stopped by that end.
+    #[tokio::test]
+    async fn a_resume_waits_until_the_paused_turn_has_ended_its_step() {
+        let (runtime, session_id, _workflow_id, workflow_run_id, node_run_id, agent_id, _worktree) =
+            runtime_with_paused_workflow();
+        let owned = &runtime.owned;
+        let session = owned.session_store.get_session(&session_id).unwrap();
+        let prompt = crate::session::PromptQueueItem::new(
+            "paused-turn",
+            crate::scheduler::runtime::workflow_prompt_source_attachment_id(&workflow_run_id),
+            &agent_id,
+            "resume exactly once",
+            crate::session::PromptStatus::Running,
+        )
+        .with_workflow_context(&workflow_run_id, &node_run_id);
+        owned
+            .prompt_state_owner
+            .submit_prepared_prompt(&session, prompt, false)
+            .expect("the paused turn was running");
+        owned
+            .prompt_state_owner
+            .begin_turn_removal(
+                &session,
+                &agent_id,
+                Some("paused-turn"),
+                crate::runtime::prompt_state::TurnTake::Any,
+                |taken| crate::durable_prompt_state::EndedTurnSettlement {
+                    prompt: taken.clone(),
+                    provider_run_id: None,
+                    workflow_step: Some(crate::durable_prompt_state::EndedWorkflowStep::Stopped),
+                    failure: None,
+                    failed_thread: None,
+                    provider_termination: None,
+                },
+            )
+            .expect("the paused turn leaves its agent")
+            .commit();
+
+        let request = crate::local::ResumeWorkflowRunRequest {
+            session_id: session_id.clone(),
+            workflow_run_ref: workflow_run_id.clone(),
+        };
+        let mut resuming = tokio::spawn({
+            let runtime = runtime.clone();
+            async move { runtime.execute_workflow_resume_run_request(request).await.0 }
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut resuming)
+                .await
+                .is_err(),
+            "the resume waits for the paused turn's end"
+        );
+        assert_paused_run(
+            &owned.session_store.get_session(&session_id).unwrap(),
+            &workflow_run_id,
+            &node_run_id,
+        );
+
+        owned
+            .settle_ended_turn(&session_id, &agent_id, "paused-turn")
+            .expect("the paused turn's end is written")
+            .expect("the paused turn was held");
+        let resumed = tokio::time::timeout(std::time::Duration::from_secs(20), resuming)
+            .await
+            .expect("the resume goes on once the turn has ended")
+            .unwrap()
+            .expect("the workflow run resumes");
+        let crate::local::LocalDaemonResponse::WorkflowRunResumed { workflow_run, .. } = resumed
+        else {
+            panic!("unexpected workflow resume response: {resumed:?}");
+        };
+        assert!(!matches!(
+            workflow_run.status(),
+            crate::session::WorkflowRunStatus::Paused | crate::session::WorkflowRunStatus::Stopped
+        ));
+    }
+
     fn assert_paused_run(
         session: &crate::session::RuntimeSession,
         workflow_run_id: &str,

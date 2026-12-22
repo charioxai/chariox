@@ -718,12 +718,21 @@ impl KernelRuntimeState {
                 .agent_store
                 .get_session_agents(session_id)
                 .into_iter()
-                .filter_map(|agent| {
-                    self.owned
-                        .prompt_state_owner
+                .any(|agent| {
+                    let prompts = &self.owned.prompt_state_owner;
+                    prompts
                         .active_prompt_for_agent(&session, agent.id())
-                })
-                .any(|prompt| prompt.workflow_run_id() == Some(workflow_run_id.as_str()));
+                        .is_some_and(|prompt| {
+                            prompt.workflow_run_id() == Some(workflow_run_id.as_str())
+                        })
+                        // The turn leaves its agent before its end stops the step: resumed in
+                        // between, the run would be stopped by the turn it was paused with.
+                        || (workflow_run
+                            .node_runs()
+                            .iter()
+                            .any(|node_run| node_run.agent_id() == agent.id())
+                            && prompts.holds_ended_turn(session_id, agent.id()))
+                });
             if !settling {
                 return Ok(());
             }
