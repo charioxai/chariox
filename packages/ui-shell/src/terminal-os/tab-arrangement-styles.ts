@@ -52,11 +52,3 @@ export const tabArrangementStyles = `
 .terminal-os .arrangement-tray-empty { align-self: center; color: var(--muted); }
 .terminal-os .arrangement-footer { display: flex; justify-content: flex-end; gap: calc(var(--density-pad-block) * 1.5); padding: var(--density-pad-inline); border-top: var(--rule); background: var(--chrome); }
 `
-
-export function ensureTabArrangementStyles() {
-  if (typeof document === "undefined" || document.getElementById("chariox-tab-arrangement-styles")) return
-  const style = document.createElement("style")
-  style.id = "chariox-tab-arrangement-styles"
-  style.textContent = tabArrangementStyles
-  document.head.append(style)
-}

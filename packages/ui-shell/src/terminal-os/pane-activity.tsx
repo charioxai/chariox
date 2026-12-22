@@ -155,7 +155,7 @@ function pinnedWaitSentence(events: readonly RoomWaitEvent[], now: number): stri
 /** Row 1256: the one Waiting row IN the agent pane transcript, pinned to the bottom of `.agent-terminal`
  *  above all stripes and styled like a tool-call row. Clicking expands to list each independent wait with
  *  its own × to stop just that wait; the outer × confirms and stops ALL waits. */
-export function PinnedWaitRow({
+export const PinnedWaitRow = memo(function PinnedWaitRow({
   navigator,
   agent,
   events,
@@ -289,13 +289,14 @@ export function PinnedWaitRow({
       ) : null}
     </section>
   )
-}
+})
 
 /** A row's × asks first, in the shell's headerless popup (the one a window close with several tabs asks in): nothing is
  * cancelled until the person confirms; Esc, a click outside or the first button leaves everything running. */
-function CancelAllConfirmation({ label, action, question, keep, confirmLabel = "Stop all", onClose, onConfirm }: { readonly label: string; readonly action: string; readonly question: ReactNode; readonly keep: string; readonly confirmLabel?: string; readonly onClose: () => void; readonly onConfirm: () => void }) {
+export const CancelAllConfirmation = memo(function CancelAllConfirmation({ label, action, question, keep, confirmLabel = "Stop all", onClose, onConfirm }: { readonly label: string; readonly action: string; readonly question: ReactNode; readonly keep: string; readonly confirmLabel?: string; readonly onClose: () => void; readonly onConfirm: () => void }) {
+  const compact = useCompact()
   return (
-    <Overlay label={label} className="app-popup" layer="app-popup-layer" onClose={onClose}>
+    <Overlay label={label} className="app-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={onClose}>
       <div className="app-popup-body">
         <p>{question}</p>
         <div className="dialog-actions">
@@ -305,7 +306,7 @@ function CancelAllConfirmation({ label, action, question, keep, confirmLabel = "
       </div>
     </Overlay>
   )
-}
+})
 
 /** An x that asks first: removing a wait, or one event of it, ends it in the kernel. */
 function RemoveX({ question, reason, action, onConfirm }: { readonly question: string; readonly reason: string; readonly action: string; readonly onConfirm: () => void }) {

@@ -99,7 +99,7 @@ import { Clock } from "./calendar-clock.js"
 import { SystemBar } from "./system-bar.js"
 import { locateAudibleSources, muteAudibleSources, useAudibleBrowserTabs, type LocatedAudibleSource } from "./browser-audio.js"
 import { sameOutlineKernelChoices } from "./kernel-status.js"
-import { MachineChip, machineChipFocusedRoom, type MachineChipFocusedRoom } from "./machine-chip.js"
+import { MachineChip, machineChipFocusedRoom, machineChipInSettings, type MachineChipFocusedRoom } from "./machine-chip.js"
 import { AgentPresenceLayer, AgentPresencePill } from "./ui-actions/agent-presence-chunk.js"
 import { CameraInUsePill } from "./camera-indicator.js"
 import { noPresence } from "./ui-actions/ui-presence.js"
@@ -1182,7 +1182,8 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
     phoneFocusedRoomRef.current = nextPhoneFocusedRoom
   }
   const phoneFocusedRoom = phoneFocusedRoomRef.current
-  const phoneMachineChip = useMemo(() => <MachineChip compact navigator={navigator} kernels={kernelChoicesOutline} focusedRoom={phoneFocusedRoom} />, [navigator, kernelChoicesOutline, phoneFocusedRoom])
+  const phoneInSettings = compact && machineChipInSettings(desk)
+  const phoneMachineChip = useMemo(() => <MachineChip compact navigator={navigator} kernels={kernelChoicesOutline} focusedRoom={phoneFocusedRoom} inSettings={phoneInSettings} />, [navigator, kernelChoicesOutline, phoneFocusedRoom, phoneInSettings])
   const phoneUsagePill = useMemo(() => <ProviderUsage compact navigator={navigator} storage={storage} principal={shellPrincipal} />, [navigator, storage, shellPrincipal])
   const activeDeskIdForPhone = desk?.id
   const onPhoneChooseWindow = useCallback((id: string, tab: string) => { if (activeDeskIdForPhone) chooseOverviewWindow(activeDeskIdForPhone, id, tab) }, [activeDeskIdForPhone, chooseOverviewWindow])

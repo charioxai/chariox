@@ -9,6 +9,7 @@ import { Icon } from "../icon.js"
 import { LiveKernelStatus } from "../kernel-status.js"
 import { OptionChooser } from "../lazy-surfaces.js"
 import { useFastTouchTap } from "../use-fast-touch-tap.js"
+import { useStore } from "../use-store.js"
 import { ensureStoreStyles } from "./store-styles.js"
 
 ensureStoreStyles()

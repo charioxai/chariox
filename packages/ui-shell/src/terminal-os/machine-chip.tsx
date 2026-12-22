@@ -30,13 +30,18 @@ export type MachineChipFocusedRoom = {
 export function machineChipFocusedRoom(desk: Desk | null): MachineChipFocusedRoom | null {
   const focusedFrame = desk?.windows.find(frame => frame.id === desk.focusedWindowId && !frame.minimized)
   const focusedTab = focusedFrame ? activeTabForFrame(focusedFrame) : null
-  const inSettings = focusedTab !== null && windowKeyOf(focusedTab) === "settings"
   if (focusedTab?.kind !== "room" || typeof focusedTab.kernel !== "string" || typeof focusedTab.roomId !== "string") return null
   const selectedAgentId = focusedTab.promptAgentId === null || typeof focusedTab.promptAgentId === "string" ? focusedTab.promptAgentId : focusedTab.agentId
   return { kernelId: focusedTab.kernel as KernelId, roomId: focusedTab.roomId, agentId: typeof selectedAgentId === "string" ? selectedAgentId : null }
 }
 
-export const MachineChip = memo(function MachineChip({ navigator, kernels: outline, desk, focusedRoom, updateBadge, compact = false }: { readonly navigator: Navigator; readonly kernels: readonly OutlineKernel[]; readonly desk?: Desk | null; /** Pre-narrowed focused Room identity; when passed, MachineChip skips raw desk churn across non-Room transitions. */ readonly focusedRoom?: MachineChipFocusedRoom | null; /** How many updates wait on a machine (row 989): shown beside it in the menu. */ readonly updateBadge?: ((id: KernelId) => number) | undefined; readonly compact?: boolean }) {
+/** The focused window is Settings, where an outdated machine may be picked so it can be updated. */
+export function machineChipInSettings(desk: Desk | null): boolean {
+  const focusedFrame = desk?.windows.find(frame => frame.id === desk.focusedWindowId && !frame.minimized)
+  return focusedFrame !== undefined && windowKeyOf(activeTabForFrame(focusedFrame)) === "settings"
+}
+
+export const MachineChip = memo(function MachineChip({ navigator, kernels: outline, desk, focusedRoom, inSettings = machineChipInSettings(desk ?? null), updateBadge, compact = false }: { readonly navigator: Navigator; readonly kernels: readonly OutlineKernel[]; readonly desk?: Desk | null; readonly inSettings?: boolean; /** Pre-narrowed focused Room identity; when passed, MachineChip skips raw desk churn across non-Room transitions. */ readonly focusedRoom?: MachineChipFocusedRoom | null; /** How many updates wait on a machine (row 989): shown beside it in the menu. */ readonly updateBadge?: ((id: KernelId) => number) | undefined; readonly compact?: boolean }) {
   const { kernel: selected, select, handset } = useSelectedMachine()
   const connectivityCache = useRef<{ sig: string; value: KernelConnectivity | null }>({ sig: "", value: null })
   const selectedConnectivity = useSyncExternalStore(

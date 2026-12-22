@@ -9019,13 +9019,11 @@ test("1394 Wave 87: useAgentsSearch skips kernels/rooms/DataStore subscriptions 
   assert.equal(activeWatches, 0, "returning MachinesWindow to inactive must close all watchKernelResource feeds")
 })
 
-test("1394 Wave 88: NewRoomPromptSettings ignores unrelated kernel heartbeats and RoomWork WaitsStripe ignores unrelated session.stops churn", async t => {
+test("1394 Wave 88: NewRoomPromptSettings ignores unrelated kernel heartbeats", async t => {
   const { Profiler } = await import("react")
   const { NewRoomPromptSettings } = await import("./new-room-prompt-settings.js")
-  const { RoomWork } = await import("./room-work.js")
 
   const kernelListeners = new Set<() => void>()
-  const stopListeners = new Set<() => void>()
   let kernelsState = {
     order: ["k1", "k2"],
     byId: {
@@ -9033,7 +9031,6 @@ test("1394 Wave 88: NewRoomPromptSettings ignores unrelated kernel heartbeats an
       k2: { id: "k2", name: "BuildBox", link: { state: "ready", protocol: 9999 }, connectivity: { state: "connected" }, status: "connected", serviceTierSupported: false },
     },
   }
-  let stopsState: { readonly waits: readonly string[]; readonly wakes: readonly string[] } = { waits: [], wakes: [] }
   const k1Launch = {
     catalog: null,
     accountCatalogs: {},
@@ -9059,16 +9056,6 @@ test("1394 Wave 88: NewRoomPromptSettings ignores unrelated kernel heartbeats an
     warmLaunch: () => {},
   } as unknown as Parameters<typeof NewRoomPromptSettings>[0]["navigator"]
 
-  const fakeSession = {
-    kernelId: "k1",
-    roomId: "r1",
-    stops: {
-      get: () => stopsState,
-      subscribe: (fn: () => void) => { stopListeners.add(fn); return () => { stopListeners.delete(fn) } },
-    },
-    cancelWait: async () => ({ done: true }),
-  } as unknown as NonNullable<Parameters<typeof RoomWork>[0]["waits"]>["session"]
-
   const mountNode = document.createElement("div")
   document.body.appendChild(mountNode)
   const root = createRoot(mountNode)
@@ -9078,16 +9065,10 @@ test("1394 Wave 88: NewRoomPromptSettings ignores unrelated kernel heartbeats an
   })
 
   let newRoomCommits = 0
-  let workCommits = 0
   const selection = { kernel: "k1" as never, picks: {} }
   const change = () => {}
   const picked = () => {}
   const openNewRoom = () => {}
-  const workAgent = { kernelId: "k1" as never, sessionId: "r1", agentId: "a1" }
-  const emptyBanners: Parameters<typeof RoomWork>[0]["banners"] = []
-  const emptySudo: Parameters<typeof RoomWork>[0]["sudoWindows"] = []
-  const waitEvents = [{ taskId: "task-1", waitStartedAtMs: 1000, label: "Waiting on test" }] as unknown as NonNullable<Parameters<typeof RoomWork>[0]["waits"]>["events"]
-  const waits = { events: waitEvents, session: fakeSession }
 
   await act(async () => root.render(
     <>
@@ -9102,25 +9083,12 @@ test("1394 Wave 88: NewRoomPromptSettings ignores unrelated kernel heartbeats an
           phone={true}
         />
       </Profiler>
-      <Profiler id="room-work-waits" onRender={() => { workCommits += 1 }}>
-        <RoomWork
-          navigator={fakeNav}
-          agent={workAgent}
-          name="Primary"
-          banners={emptyBanners}
-          waits={waits}
-          sudoWindows={emptySudo}
-          readOnly={false}
-        />
-      </Profiler>
     </>,
   ))
 
   const baseNewRoom = newRoomCommits
-  const baseWork = workCommits
 
   // 1) Kernel heartbeat on k1 (same name & serviceTierSupported) + rename/status change on unrelated k2 must NOT re-render NewRoomPromptSettings.
-  //    And stopping an unrelated wait ("task-other@999") or wake ("wake-1") must NOT re-render RoomWork/WaitsStripe.
   await act(async () => {
     kernelsState = {
       order: ["k1", "k2"],
@@ -9130,14 +9098,10 @@ test("1394 Wave 88: NewRoomPromptSettings ignores unrelated kernel heartbeats an
       },
     }
     for (const fn of kernelListeners) fn()
-
-    stopsState = { waits: ["task-other@999"], wakes: ["wake-1"] }
-    for (const fn of stopListeners) fn()
   })
   assert.equal(newRoomCommits, baseNewRoom, "NewRoomPromptSettings must not commit on unrelated kernel heartbeats")
-  assert.equal(workCommits, baseWork, "RoomWork WaitsStripe must not commit on unrelated wait/wake stops")
 
-  // 2) Renaming selected kernel k1 MUST commit NewRoomPromptSettings; stopping task-1@1000 MUST commit RoomWork/WaitsStripe and hide the row.
+  // 2) Renaming selected kernel k1 MUST commit NewRoomPromptSettings.
   await act(async () => {
     kernelsState = {
       order: ["k1", "k2"],
@@ -9147,13 +9111,8 @@ test("1394 Wave 88: NewRoomPromptSettings ignores unrelated kernel heartbeats an
       },
     }
     for (const fn of kernelListeners) fn()
-
-    stopsState = { waits: ["task-other@999", "task-1@1000"], wakes: ["wake-1"] }
-    for (const fn of stopListeners) fn()
   })
   assert.ok(newRoomCommits > baseNewRoom, "NewRoomPromptSettings must commit when selected kernel name changes")
-  assert.ok(workCommits > baseWork, "RoomWork WaitsStripe must commit when its own wait is stopped")
-  assert.equal(mountNode.querySelector("[data-waits-stripe]"), null, "stopped wait stripe must hide immediately")
 })
 
 test("1394 Wave 89: ShellToasts, ShellPasskeyPopup, and useWaitingAssistantSessions isolate root shell from roomNotice, pendingRoomDeletes, and passkey churn", async t => {
@@ -14067,7 +14026,7 @@ test("1394 Wave 149: phone-only Overlay screens defer focus off Frame 1 in Servi
 test("1394 Wave 150: PaneImage/WorkspaceImage/SvgFigure memoize, and NoticeRow/PaneImage/RoomWork/DeleteAgentConfirm/UninstallAppConfirm/SubAgentsStripe defer compact phone Overlay focus", async () => {
   const { PaneImage, WorkspaceImage, SvgFigure } = await import("./pane-images.js")
   const { DeleteAgentConfirm } = await import("./delete-agent-confirm.js")
-  const { CancelAllConfirmation } = await import("./sub-agents-stripe.js")
+  const { CancelAllConfirmation } = await import("./pane-activity.js")
   assert.equal((PaneImage as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "PaneImage must be memoized")
   assert.equal((WorkspaceImage as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "WorkspaceImage must be memoized")
   assert.equal((SvgFigure as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "SvgFigure must be memoized")
@@ -14768,7 +14727,7 @@ test("1394 Wave 163: Dock tiles/badges, AgentDot, PaneTurnInfo/TurnClock, PaneAc
   const { AppTile, InstalledAppIcon, TileBadge } = await import("./dock.js")
   const { AgentDot } = await import("./agent-dot.js")
   const { TurnMeta, PaneTurnInfo, TurnClock } = await import("./pane-turn-info.js")
-  const { ActivityRow, WaitReasonLine, WaitLine, CallRow, CallRun } = await import("./pane-activity.js")
+  const { ActivityRow, PinnedWaitRow, WaitLine, CallRow, CallRun } = await import("./pane-activity.js")
   const { PaneMinimap, PaneModeButtons } = await import("./pane-footer.js")
 
   for (const [name, comp] of [
@@ -14780,7 +14739,7 @@ test("1394 Wave 163: Dock tiles/badges, AgentDot, PaneTurnInfo/TurnClock, PaneAc
     ["PaneTurnInfo", PaneTurnInfo],
     ["TurnClock", TurnClock],
     ["ActivityRow", ActivityRow],
-    ["WaitReasonLine", WaitReasonLine],
+    ["PinnedWaitRow", PinnedWaitRow],
     ["WaitLine", WaitLine],
     ["CallRow", CallRow],
     ["CallRun", CallRun],
@@ -15229,7 +15188,7 @@ test("1394 Wave 180: InteractionCards, PlanCard, FileReference/ReferenceText, Im
   const { ImageUnavailable } = await import("./pane-images.js")
   const { PromptFailures, SendFailure, LoggedPromptFailures } = await import("./prompt-failures.js")
   const { AppDeepLinkChip } = await import("./app-deep-links-ui.js")
-  const { CancelAllConfirmation } = await import("./sub-agents-stripe.js")
+  const { CancelAllConfirmation } = await import("./pane-activity.js")
 
   for (const [name, comp] of [
     ["ChooseFilesButton", ChooseFilesButton],

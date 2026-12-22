@@ -19,8 +19,6 @@ import { windowIcon } from "./window-title.js"
 
 installTabArrangementStyles(tabArrangementStyles)
 
-ensureTabArrangementStyles()
-
 const dragStartDistance = 4
 const dropTargets = "[data-tab-arrangement-slot], [data-tab-arrangement-tray]"
 const CUSTOM_SIDES = ["left", "right"] as const

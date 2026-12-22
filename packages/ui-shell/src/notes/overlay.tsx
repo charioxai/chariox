@@ -158,7 +158,7 @@ export function mountNotesOverlay(deps: {
   const stopControllerWatch = controller.subscribe(() => { if (controller.hasLiveState()) wake() })
   const stopComposerWatch = noteComposer.subscribe(() => { if (noteComposer.current) wake() })
   // The 1 s refresh runs only while a page that takes notes, or note state of the person, exists.
-  const needsPoll = () => hasNoteSurfaces() || hasOverlayWork()
+  const needsTracking = () => hasNoteSurfaces() || hasOverlayWork() || selectionLayer.hasActiveSelection()
   // A new press (also inside the mirrored page) ends a cancelled selection's dismissal: selecting the same text again shows the bubble again.
   const frames = new Map<Document, MutationObserver>(), pressed = (event: Event) => { if (event.isTrusted) controller.forgetDismissal() }
   const selectionCleared = (event: Event) => {
@@ -283,12 +283,12 @@ export function mountNotesOverlay(deps: {
   const disposeSelection = selectionLayer.mount(() => controller.composing)
   let polling = false
   const ensurePoll = () => {
-    if (!active || document.hidden || polling || timer !== undefined || !needsPoll()) return
+    if (!active || document.hidden || polling || timer !== undefined || !needsTracking()) return
     timer = setTimeout(() => void poll(), 1000)
   }
   const poll = async () => {
     timer = undefined
-    if (!active || document.hidden || polling || !needsPoll()) return
+    if (!active || document.hidden || polling || !needsTracking()) return
     polling = true
     try { await controller.refresh() } finally { polling = false }
     ensurePoll()
