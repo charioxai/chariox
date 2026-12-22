@@ -3,6 +3,74 @@
 // prior, inert frame stays until the continuation has something visible to paint.
 import { mirror2SandboxCsp } from './browser-mirror2-security.js'
 
+const CONTENT_TAGS = new Set(['input', 'textarea', 'select', 'button', 'img', 'svg', 'canvas', 'video', 'iframe'])
+
+function hasNonEmptyTextChild(element: Element): boolean {
+  const children = element.childNodes
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i]!
+    if (child.nodeType === 3 && child.textContent!.trim()) return true
+  }
+  return false
+}
+
+function flatParentElement(node: Node): Element | null {
+  if ('assignedSlot' in node && (node as Element).assignedSlot) return (node as Element).assignedSlot
+  if (node.parentElement) return node.parentElement
+  const parent = node.parentNode
+  return parent && parent.nodeType === 11 /* ShadowRoot */ ? (parent as ShadowRoot).host : null
+}
+
+function isFlatDescendant(ancestor: Element, node: Element | null): boolean {
+  if (!node) return false
+  if (ancestor === node || ancestor.contains?.(node)) return true
+  for (let at = flatParentElement(node), depth = 0; at && depth < 64; at = flatParentElement(at), depth += 1) {
+    if (at === ancestor || ancestor.contains?.(at)) return true
+  }
+  return false
+}
+
+function hasHiddenFlatAncestor(element: Element, view: Window): boolean {
+  for (let ancestor = flatParentElement(element), depth = 0; ancestor && depth < 64; ancestor = flatParentElement(ancestor), depth += 1) {
+    const style = view.getComputedStyle(ancestor)
+    if (style.display === 'none' || Number(style.opacity) === 0) return true
+  }
+  return false
+}
+
+function deepElementFromPoint(doc: Document, x: number, y: number): Element | null {
+  let hit = doc.elementFromPoint(x, y)
+  for (let depth = 0; hit?.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function' && depth < 16; depth += 1) {
+    const inner = hit.shadowRoot.elementFromPoint(x, y)
+    if (!inner || inner === hit) break
+    hit = inner
+  }
+  return hit
+}
+
+function isPaintedMirrorElement(element: Element, style: CSSStyleDeclaration): boolean {
+  return CONTENT_TAGS.has(element.localName)
+    || style.backgroundImage !== 'none'
+    || (style.backgroundColor !== 'rgba(0, 0, 0, 0)' && style.backgroundColor !== 'rgb(255, 255, 255)')
+    || hasNonEmptyTextChild(element)
+}
+
+function hitHasMirrorContent(doc: Document, view: Window, x: number, y: number): boolean {
+  let hit = doc.elementFromPoint(x, y)
+  for (let depth = 0; hit && depth <= 16; depth += 1) {
+    if (hit === doc.body || hit === doc.documentElement) return false
+    const style = view.getComputedStyle(hit)
+    if (style.display === 'none' || Number(style.opacity) === 0) return false
+    if (style.visibility === 'visible' && isPaintedMirrorElement(hit, style)) return !hasHiddenFlatAncestor(hit, view)
+    const shadow = hit.shadowRoot
+    if (!shadow || typeof shadow.elementFromPoint !== 'function') return false
+    const inner = shadow.elementFromPoint(x, y)
+    if (!inner || inner === hit) return false
+    hit = inner
+  }
+  return false
+}
+
 export function hasVisibleMirrorContent(doc: Document): boolean {
   if (!doc.body || !doc.defaultView) return false
   const view = doc.defaultView
@@ -12,17 +80,16 @@ export function hasVisibleMirrorContent(doc: Document): boolean {
     if (rect.width < 2 || rect.height < 2 || rect.right <= 0 || rect.bottom <= 0 || rect.left >= view.innerWidth || rect.top >= view.innerHeight) return false
     const style = view.getComputedStyle(element)
     if (style.visibility !== 'visible' || style.display === 'none' || Number(style.opacity) === 0) return false
+    if (hasHiddenFlatAncestor(element, view)) return false
     const x = Math.max(0, Math.min(view.innerWidth - 1, (Math.max(0, rect.left) + Math.min(view.innerWidth, rect.right)) / 2))
     const y = Math.max(0, Math.min(view.innerHeight - 1, (Math.max(0, rect.top) + Math.min(view.innerHeight, rect.bottom)) / 2))
-    for (let ancestor: Element | null = element.parentElement; ancestor; ancestor = ancestor.parentElement) if (Number(view.getComputedStyle(ancestor).opacity) === 0) return false
-    const root = element.getRootNode() as Document | ShadowRoot
-    const hit = 'elementFromPoint' in root ? root.elementFromPoint(x, y) : doc.elementFromPoint(x, y)
-    return !!hit && (element === hit || element.contains(hit))
+    const hit = deepElementFromPoint(doc, x, y)
+    return !!hit && isFlatDescendant(element, hit)
   }
   const content = (element: Element): boolean => {
     const style = view.getComputedStyle(element)
     const opaque = style.backgroundColor !== 'rgba(0, 0, 0, 0)' && style.backgroundColor !== 'rgb(255, 255, 255)'
-    return (['input', 'textarea', 'select', 'button', 'img', 'svg', 'canvas', 'video', 'iframe'].includes(element.localName)
+    return (CONTENT_TAGS.has(element.localName)
       || opaque || style.backgroundImage !== 'none' || element.scrollHeight > element.clientHeight || element.scrollWidth > element.clientWidth) && visible(element, element.getBoundingClientRect())
   }
   const text = (node: Node): boolean => {
@@ -47,7 +114,7 @@ export function hasVisibleMirrorContent(doc: Document): boolean {
   // Fragment/scroll restoration may put the visible content beyond that prefix.
   // Sample its viewport instead of walking an unbounded, already-continued tree.
   for (const y of [8, 24, 64, 160, 320, 600]) for (const x of [8, 64, 160, 320, 640, 960, 1200]) {
-    const element = doc.elementFromPoint(Math.min(x, view.innerWidth - 1), Math.min(y, view.innerHeight - 1))
+    const element = deepElementFromPoint(doc, Math.min(x, view.innerWidth - 1), Math.min(y, view.innerHeight - 1))
     if (!element || element === doc.body || element === doc.documentElement) continue
     if (content(element)) return true
     let count = 0
@@ -58,21 +125,23 @@ export function hasVisibleMirrorContent(doc: Document): boolean {
 
 // BROWSER-UX-09: the share of a 16x10 viewport grid that lands on content (text-bearing,
 // replaced or painted boxes). A continuation's lone "Skip to content" link covers ~nothing.
-export function mirrorContentCoverage(doc: Document): number {
+function measureMirrorContentCoverage(doc: Document, stopAtHits = 160): number {
   const view = doc.defaultView
   if (!doc.body || !view) return 0
   let hits = 0
   for (let row = 0; row < 10; row++) for (let column = 0; column < 16; column++) {
-    const element = doc.elementFromPoint((column + 0.5) * view.innerWidth / 16, (row + 0.5) * view.innerHeight / 10)
-    if (!element || element === doc.body || element === doc.documentElement) continue
-    const style = view.getComputedStyle(element)
-    if (['input', 'textarea', 'select', 'button', 'img', 'svg', 'canvas', 'video', 'iframe'].includes(element.localName) || style.backgroundImage !== 'none'
-      || style.backgroundColor !== 'rgba(0, 0, 0, 0)' && style.backgroundColor !== 'rgb(255, 255, 255)'
-      || [...element.childNodes].some(child => child.nodeType === 3 && child.textContent!.trim())) hits++
+    if (hitHasMirrorContent(doc, view, (column + 0.5) * view.innerWidth / 16, (row + 0.5) * view.innerHeight / 10)) {
+      hits++
+      if (hits >= stopAtHits) return hits / 160
+    }
   }
   return hits / 160
 }
-const MEANINGFUL_COVERAGE = 0.05, SPARSE_HOLD_MS = 2000
+
+export function mirrorContentCoverage(doc: Document): number {
+  return measureMirrorContentCoverage(doc)
+}
+const MEANINGFUL_COVERAGE = 0.05, MEANINGFUL_HITS = Math.ceil(MEANINGFUL_COVERAGE * 160), SPARSE_HOLD_MS = 2000
 
 export class Mirror2Navigation {
   frame: HTMLIFrameElement
@@ -141,7 +210,7 @@ export class Mirror2Navigation {
     }
     // An unfinished document holds the prior page until it covers some of the viewport;
     // a sparse page (or a slow continuation) still presents after a bounded wait.
-    if (!complete && mirrorContentCoverage(this.frame.contentDocument) < MEANINGFUL_COVERAGE) {
+    if (!complete && measureMirrorContentCoverage(this.frame.contentDocument, MEANINGFUL_HITS) < MEANINGFUL_COVERAGE) {
       if (this.sparseTimer === undefined) {
         const frame = this.frame
         this.sparseTimer = setTimeout(() => {
@@ -160,7 +229,7 @@ export class Mirror2Navigation {
     const doc = this.frame.contentDocument, view = doc?.defaultView, now = performance.now()
     if (!this.deferred || !doc || !view || now - this.filledAt < 250) return false
     this.filledAt = now
-    if ((doc.scrollingElement?.scrollHeight ?? 0) <= view.innerHeight || !hasVisibleMirrorContent(doc) || mirrorContentCoverage(doc) < MEANINGFUL_COVERAGE) return false
+    if ((doc.scrollingElement?.scrollHeight ?? 0) <= view.innerHeight || !hasVisibleMirrorContent(doc) || measureMirrorContentCoverage(doc, MEANINGFUL_HITS) < MEANINGFUL_COVERAGE) return false
     this.filled = true; this.reveal()
     return true
   }
