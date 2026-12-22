@@ -6,6 +6,7 @@ import { useEffect, useRef, useState } from "react"
 import { copyWording, type UnlockOutcome, type VaultUnlockDuration, type VaultUnlockOptions } from "@chariox/terminal-domain"
 
 import { Overlay } from "./overlay.js"
+import { useCompact } from "./use-compact.js"
 import { VaultUnlockForm } from "./vault-unlock-form.js"
 
 /** A machine with no Vault: `create` gives it one with a typed passphrase, and each source offers the passphrase of an open Vault on another machine. */
@@ -15,6 +16,7 @@ export interface VaultCreation {
 }
 
 export function VaultUnlockPopup({ machine, options, submit: unlock, onClose, creation }: { readonly machine: string; readonly options: VaultUnlockOptions; readonly submit: (passphrase: string, duration: VaultUnlockDuration) => Promise<UnlockOutcome>; readonly onClose: () => void; readonly creation?: VaultCreation }) {
+  const compact = useCompact()
   const dialog = creation ? copyWording.create.dialog : copyWording.unlock.dialog
   const label = copyWording.unlock.machineLabel(machine)
   const [busy, setBusy] = useState(false)
@@ -29,12 +31,12 @@ export function VaultUnlockPopup({ machine, options, submit: unlock, onClose, cr
     setNotice(outcome.message); setBusy(false)
   }
   const form = creation
-    ? <VaultUnlockForm label={copyWording.create.label(machine)} action={copyWording.create.action} busy={busy} notice={notice} create={{ confirm: copyWording.create.confirm, mismatch: copyWording.create.mismatch, onCreate: passphrase => void settle(creation.create(passphrase)) }}>
+    ? <VaultUnlockForm label={copyWording.create.label(machine)} action={copyWording.create.action} busy={busy} notice={notice} focus={!compact || notice !== null} create={{ confirm: copyWording.create.confirm, mismatch: copyWording.create.mismatch, onCreate: passphrase => void settle(creation.create(passphrase)) }}>
       {creation.sources.map(source => <button key={source.machine} type="button" className="button-secondary" data-vault-same-passphrase disabled={busy} onClick={() => void settle(source.use())}>{copyWording.create.samePassphrase(source.machine)}</button>)}
     </VaultUnlockForm>
-    : <VaultUnlockForm options={options} label={label} action={copyWording.panelUnlock.action} busy={busy} notice={notice} onUnlock={(passphrase, duration) => void settle(unlock(passphrase, duration))} />
+    : <VaultUnlockForm options={options} label={label} action={copyWording.panelUnlock.action} busy={busy} notice={notice} focus={!compact || notice !== null} onUnlock={(passphrase, duration) => void settle(unlock(passphrase, duration))} />
   return (
-    <Overlay label={dialog} className="app-popup work-editor-popup" layer="app-popup-layer" onClose={() => { dismissed.current = true; onClose() }}>
+    <Overlay label={dialog} className="app-popup work-editor-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => { dismissed.current = true; onClose() }}>
       <div className="app-popup-body">{form}</div>
     </Overlay>
   )

@@ -22,6 +22,7 @@ import { Overlay } from "./overlay.js"
 import { ProviderIcon } from "./provider-icon.js"
 import { ensureSettingsAccountsStyles } from "./settings-accounts-styles.js"
 import { reportUiError } from "./ui-error.js"
+import { useCompact } from "./use-compact.js"
 
 ensureSettingsAccountsStyles()
 
@@ -62,6 +63,7 @@ export const SubstitutesDialogContent = memo(function SubstitutesDialogContent({
   const [provider, setProvider] = useState<string>(recognizedBackendProviderId(config.provider) ?? "codex")
   const [accountProfile, setAccountProfile] = useState("default")
   const [model, setModel] = useState("")
+  const compact = useCompact()
   const [variant, setVariant] = useState("")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -162,7 +164,7 @@ export const SubstitutesDialogContent = memo(function SubstitutesDialogContent({
   }
 
   return (
-    <Overlay label="Fallback substitutes" className="app-popup settings-account-popup" layer="app-popup-layer" onClose={onClose} dismissible={!busy}>
+    <Overlay label="Fallback substitutes" className="app-popup settings-account-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={onClose} dismissible={!busy}>
       <div className="app-popup-body" data-substitutes-dialog>
         {list.length === 0 ? (
           <p className="settings-accounts-note" data-substitutes-empty>

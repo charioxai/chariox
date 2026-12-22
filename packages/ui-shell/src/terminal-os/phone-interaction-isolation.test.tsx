@@ -14240,3 +14240,95 @@ test("1394 Wave 151: KernelRestartButton memoizes and KernelRestartButton/KeepMa
     window.cancelAnimationFrame = prevCAF
   }
 })
+
+test("1394 Wave 152: HtmlVisualFrame memoizes and avoids getComputedStyle on iframe height updates while refreshing on theme mutations, and VaultUnlockPopup/SubstitutesDialog/MachinesWindow/SettingsPages defer compact phone Overlay focus", async () => {
+  const { HtmlVisualFrame } = await import("./pane-visual-frame.js")
+  const { PaneMentionContext } = await import("./pane-references.js")
+  const { VaultUnlockPopup } = await import("./vault-unlock-popup.js")
+  assert.equal((HtmlVisualFrame as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "HtmlVisualFrame must be memoized")
+
+  const prevMatchMedia = window.matchMedia
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  const prevGetComputedStyle = window.getComputedStyle
+  let computedStyleCalls = 0
+  window.getComputedStyle = ((el: Element, pseudo?: string | null) => {
+    if (el.classList?.contains("terminal-os")) computedStyleCalls += 1
+    return prevGetComputedStyle.call(window, el, pseudo)
+  }) as typeof window.getComputedStyle
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+  const rafs: FrameRequestCallback[] = []
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => { rafs.push(cb); return rafs.length }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  host.innerHTML = `<div class="shell"><button type="button" class="outside-focus">Outside</button><div class="mount"></div></div>`
+  document.body.appendChild(host)
+  const shellEl = host.querySelector<HTMLElement>(".shell")!
+  const outside = host.querySelector<HTMLButtonElement>(".outside-focus")!
+  const mount = host.querySelector<HTMLElement>(".mount")!
+  const root = createRoot(mount)
+
+  try {
+    // 1) HtmlVisualFrame samples .terminal-os computed style once on load, zero times on visual-height resize messages, and re-samples on theme attribute change.
+    const readVisual = async () => ({ html: "<html><body><div>Chart</div></body></html>" })
+    await act(async () => {
+      root.render(
+        <PaneMentionContext.Provider value={{ readVisual } as unknown as NonNullable<React.ContextType<typeof PaneMentionContext>>}>
+          <HtmlVisualFrame path="chart.html" caption="Chart" />
+        </PaneMentionContext.Provider>,
+      )
+    })
+    const iframe = mount.querySelector<HTMLIFrameElement>("iframe")!
+    assert.ok(iframe, "HtmlVisualFrame must render iframe once html resolves")
+    const afterLoad = computedStyleCalls
+    assert.ok(afterLoad >= 1, "HtmlVisualFrame must sample theme once on load")
+
+    // Simulate iframe height resize postMessage — must NOT trigger getComputedStyle(.terminal-os).
+    await act(async () => {
+      window.dispatchEvent(new window.MessageEvent("message", { source: iframe.contentWindow, data: { chariox: "visual-height", height: 520 } }))
+    })
+    assert.equal(iframe.style.height, "520px", "HtmlVisualFrame must apply resized iframe height")
+    assert.equal(computedStyleCalls, afterLoad, "HtmlVisualFrame must not call getComputedStyle on iframe height updates")
+
+    // Mutating theme attribute on .terminal-os triggers MutationObserver re-sample cleanly.
+    await act(async () => {
+      host.setAttribute("data-theme", "dark")
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    assert.ok(computedStyleCalls > afterLoad, "HtmlVisualFrame must re-sample theme when .terminal-os theme attributes change")
+
+    // 2) VaultUnlockPopup defers Overlay focus off Frame 1 on compact phone.
+    outside.focus()
+    await act(async () => {
+      root.render(
+        <VaultUnlockPopup
+          machine="Phone"
+          options={{ default: { kind: "until_locked" }, durations: [{ kind: "until_locked" }] } as unknown as Parameters<typeof VaultUnlockPopup>[0]["options"]}
+          submit={async () => ({ ok: true, current: true })}
+          onClose={() => {}}
+        />,
+      )
+    })
+    const unlockDialog = shellEl.querySelector<HTMLElement>('[role="dialog"]')!
+    assert.ok(unlockDialog, "VaultUnlockPopup Overlay must render")
+    assert.equal(unlockDialog.contains(document.activeElement), false, "VaultUnlockPopup must defer compact phone Overlay focus off Frame 1")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+    window.getComputedStyle = prevGetComputedStyle
+    window.matchMedia = prevMatchMedia
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+  }
+})

@@ -120,7 +120,7 @@ export const MachinesWindow = memo(function MachinesWindow({ navigator, outline,
       </div>
       <RemovedKernels navigator={navigator} notify={notify} />
       {confirm && (
-        <Overlay label="Confirm action" className="app-popup" layer="app-popup-layer" onClose={() => setConfirm(null)}>
+        <Overlay label="Confirm action" className="app-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => setConfirm(null)}>
           <div className="app-popup-body">
             {confirm.kind === "kernels" ? <KernelsQuestion confirm={confirm} /> : <p>{`Remove ${confirm.row.name}?`}</p>}
             <div className="dialog-actions">

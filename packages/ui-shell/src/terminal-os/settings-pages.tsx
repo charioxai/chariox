@@ -181,7 +181,7 @@ function Machines({ services, navigator, phone, updateKernelId }: { readonly ser
       ) : null}
       {beforeList.map(item => <Fragment key={item.id}>{item.render(slotContext)}</Fragment>)}
       {kernelSetup && <button type="button" className="nav-row nav-row-primary" data-action="add-this-machine" onClick={() => setAddingMachine(true)}><Icon name="plus" /><span>Add this machine</span></button>}
-      {addingMachine && kernelSetup && <Overlay label="Add this machine" className="app-popup" layer="app-popup-layer" onClose={closeEnrollment}>
+      {addingMachine && kernelSetup && <Overlay label="Add this machine" className="app-popup" layer="app-popup-layer" deferFocus={phone ? "after-transition" : false} onClose={closeEnrollment}>
         <div className="app-popup-body">
           <AddKernel setup={kernelSetup} onAdded={closeEnrollment} onCancel={closeEnrollment} />
         </div>
