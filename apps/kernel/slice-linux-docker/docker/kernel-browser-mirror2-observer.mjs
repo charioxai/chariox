@@ -2298,8 +2298,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // paints (ink), which its still covers.
     const opaqueBoxes = () => {
       const out = [];
-      for (const [id, node] of nodes) {
-        if (kindOf.get(id) !== 'tile' && !foreign.has(id) || !node.isConnected) continue;
+      for (const id of opaque) {
+        const node = nodes.get(id);
+        if (!node?.isConnected || kindOf.get(id) !== 'tile' && !foreign.has(id)) continue;
         if (fullscreenOccluded(node)) continue;
         const own = topBox(node), ink = closedInk(node, own), [x, y, width, height] = ink ?? own;
         const posterOnly = node.namespaceURI === HTML && node.localName === 'video' && node.readyState < 2 && !node.controls && Boolean(posterKey(node));
@@ -2612,7 +2613,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       if (node.namespaceURI === HTML && node.localName === 'canvas' && styleOf(node).pointerEvents === 'none') {
         const videos = [];
-        for (const [otherId] of nodes) {
+        for (const otherId of opaque) {
           if (otherId === id || kindOf.get(otherId) !== 'tile') continue;
           const other = nodes.get(otherId);
           if (!other || other.namespaceURI !== HTML || other.localName !== 'video') continue;
@@ -2624,7 +2625,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     const regionBoxes = () => {
       const out=[];
-      for(const [id] of nodes) if(kindOf.get(id)==='tile'||foreign.has(id)) {
+      for(const id of opaque) if(kindOf.get(id)==='tile'||foreign.has(id)) {
         const node = nodes.get(id);
         if (node && (blurredAmbientCanvas(node) || occludedByOpaqueElement(node))) continue;
         try{out.push(regionShape(id));}catch{} // disconnected/protected/fully clipped/invisible => no capability
