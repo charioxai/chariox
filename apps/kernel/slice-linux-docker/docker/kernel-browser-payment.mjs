@@ -9,9 +9,13 @@ import { topLevelNodeId, withLiveNode } from './kernel-browser-node-ref.mjs';
 export class PaymentActions {
   constructor(root) { this.root = root; this.tabs = new Map(); this.sent = new Set(); this.loaded = null; }
   async load() {
-    this.loaded ??= readFile(path.join(this.root, 'payment-submissions.jsonl'), 'utf8').then(text => {
-      for (const line of text.split('\n').filter(Boolean)) this.sent.add(JSON.parse(line));
-    }, error => { if (error.code !== 'ENOENT') throw error; });
+    if (!this.loaded) {
+      const loading = readFile(path.join(this.root, 'payment-submissions.jsonl'), 'utf8').then(text => {
+        for (const line of text.split('\n').filter(Boolean)) this.sent.add(JSON.parse(line));
+      }, error => { if (error.code !== 'ENOENT') throw error; });
+      this.loaded = loading;
+      loading.catch(() => { if (this.loaded === loading) this.loaded = null; });
+    }
     await this.loaded;
   }
   async reserve(id) {
@@ -25,8 +29,10 @@ export class PaymentActions {
     try { await directory.sync(); } finally { await directory.close(); }
   }
   register(tab, approval) {
+    let tabOrigin = null;
+    try { tabOrigin = new URL(tab?.url).origin; } catch { /* Invalid URL falls through to typed refusal. */ }
     if (!approval || typeof approval.id !== 'string' || typeof approval.origin !== 'string' ||
-        !Number.isSafeInteger(approval.expires_at_ms) || new URL(tab.url).origin !== approval.origin) {
+        !Number.isSafeInteger(approval.expires_at_ms) || tabOrigin !== approval.origin) {
       throw new AgentToolRefusal('payment_approval_required');
     }
     this.tabs.set(tab.tab_id, { ...approval });
@@ -58,8 +64,11 @@ export async function paymentInputTarget(browser, tab, input) {
     const resolved = await withLiveNode(() => connection.send('DOM.resolveNode', { backendNodeId: topLevelNodeId(input.target) }, sessionId));
     objectId = resolved.object?.objectId;
   } else {
+    if (input.kind === 'click' && (!Number.isFinite(input.x) || !Number.isFinite(input.y))) {
+      throw new AgentToolRefusal('payment_target_unavailable');
+    }
     const expression = input.kind === 'click'
-      ? `document.elementFromPoint(${Number(input.x)},${Number(input.y)})`
+      ? `document.elementFromPoint(${input.x},${input.y})`
       : 'document.activeElement';
     const resolved = await connection.send('Runtime.evaluate', { expression }, sessionId);
     objectId = resolved.result?.objectId;
