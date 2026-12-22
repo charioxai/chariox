@@ -545,5 +545,38 @@ class TraversalTest(unittest.TestCase):
         leaf.secret=False;leaf.getState=lambda:types.SimpleNamespace(contains=lambda flag:False)
         with self.assertRaises(ValueError):self.driver.input_target(processes,expected)
 
+    def test_alive_bounds_redaction_and_act_guards(self):
+        spec = importlib.util.spec_from_file_location('native_accessibility_fresh', pathlib.Path(__file__).with_name('native-accessibility.py'))
+        fresh = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fresh)
+        for bad_proc in [None, [], {}, {'pid': True, 'started': '1'}, {'pid': 0, 'started': '1'}, {'pid': -5, 'started': '1'}, {'pid': '1', 'started': '1'}, {'pid': 1, 'started': 123}]:
+            self.assertFalse(fresh.alive(bad_proc))
+        with self.assertRaises(ValueError):
+            self.driver.visible_table_children(Node('T', 'table'), [0, 0, 10])
+        with self.assertRaises(ValueError):
+            self.driver.visible_table_children(Node('T', 'table'), [True, 0, 10, 10])
+        self.assertIsNone(self.driver.native_frame_scale([True, 0, 10, 10], [0, 0, 10, 10], [0, 0, 10, 10]))
+        self.desktop = Node('Desktop', 'desktop', [Node('Editor', 'application', [Node('Hello', 'label')])])
+        tree = self.driver.snapshot([{'pid': 200, 'started': '1'}], values=['', None, 'secret'])
+        self.assertEqual(tree['nodes'][-1]['name'], 'Hello')
+        # act skips None desktop slots and raises ValueError (not AttributeError) when a child disappears.
+        btn = Node('Go', 'push button')
+        btn.queryAction = lambda: types.SimpleNamespace(nActions=1, getName=lambda i: 'press', doAction=lambda i: True)
+        app = Node('Editor', 'application', [btn])
+        self.desktop = Node('Desktop', 'desktop', [None, app])
+        processes = [{'pid': 200, 'started': '1'}]
+        tree = self.driver.snapshot(processes)
+        self.assertEqual(self.driver.act({'processes': processes, 'pid': 200, 'started': '1', 'path': [0],
+                                          'action': 'press', 'expected_tree_digest': self.driver.tree_digest(tree)}), {'applied': True})
+        real_get = app.getChildAtIndex
+        calls = {'n': 0}
+        def vanish(idx):
+            calls['n'] += 1
+            return None if calls['n'] > 1 else real_get(idx)
+        app.getChildAtIndex = vanish
+        with self.assertRaises(ValueError):
+            self.driver.act({'processes': processes, 'pid': 200, 'started': '1', 'path': [0],
+                             'action': 'press', 'expected_tree_digest': self.driver.tree_digest(tree)})
+
 
 if __name__ == '__main__': unittest.main()
