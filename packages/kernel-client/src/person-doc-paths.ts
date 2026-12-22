@@ -27,6 +27,8 @@ export type PersonDocTarget =
 const SEGMENT = /^[A-Za-z0-9_-]+$/
 
 export function personDocTarget(path: string, op: PersonDocOp): PersonDocTarget | null {
+  if (typeof path !== "string") return null
+  if (op !== "set" && op !== "add" && op !== "remove") return null
   const segments = path.split(".")
   if (!segments.every(segment => SEGMENT.test(segment))) return null
   const target = matchPath(segments)

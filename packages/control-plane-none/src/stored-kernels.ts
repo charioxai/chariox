@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { ClientStorageKey } from "@chariox/terminal-domain"
+import { isValidRelayUrl } from "./terminal-pairing-link.js"
 
 /**
  * A kernel this client reaches through a self-hosted relay. The relay token
@@ -28,8 +29,17 @@ export const storedKernelsKey: ClientStorageKey<readonly StoredKernel[]> = {
 }
 
 function isStoredKernel(value: unknown): value is StoredKernel {
-  const kernel = value as Record<string, unknown> | null
-  const admission = kernel?.admission as Record<string, unknown> | undefined
-  return Boolean(kernel) && ["kernelId", "displayName", "relayUrl", "relayToken", "terminalId"].every(name => typeof kernel![name] === "string" && kernel![name] !== "")
-    && Boolean(admission) && (admission!.state === "paired" || (admission!.state === "pairing" && typeof admission!.link === "string"))
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const kernel = value as Record<string, unknown>
+  const admission = kernel.admission
+  if (!admission || typeof admission !== "object" || Array.isArray(admission)) return false
+  const admissionRecord = admission as Record<string, unknown>
+  return ["kernelId", "displayName", "relayUrl", "relayToken", "terminalId"].every(
+    name => typeof kernel[name] === "string" && kernel[name].trim() !== "",
+  )
+    && isValidRelayUrl(kernel.relayUrl as string)
+    && (
+      admissionRecord.state === "paired"
+      || (admissionRecord.state === "pairing" && typeof admissionRecord.link === "string" && admissionRecord.link.trim() !== "")
+    )
 }

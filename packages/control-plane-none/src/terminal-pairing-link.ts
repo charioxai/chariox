@@ -26,32 +26,53 @@ export type TerminalPairingLinkParse =
   | { readonly ok: true; readonly link: TerminalPairingLink }
   | { readonly ok: false; readonly reason: string }
 
+export function isValidRelayUrl(relayUrl: string): boolean {
+  if (/[\s\u0000-\u001f\u007f]/.test(relayUrl)) return false
+  let parsed: URL
+  try {
+    parsed = new URL(relayUrl)
+  } catch {
+    return false
+  }
+  return (parsed.protocol === "ws:" || parsed.protocol === "wss:")
+    && parsed.hostname !== ""
+    && parsed.username === ""
+    && parsed.password === ""
+}
+
 export function parseTerminalPairingLink(text: string): TerminalPairingLinkParse {
   const link = text.trim()
   if (!link.startsWith(prefix)) {
     return { ok: false, reason: "This is not a terminal pairing link. Create a terminal pairing link on the machine and paste it whole." }
   }
+  const encoded = link.slice(prefix.length)
   let decoded: unknown
   try {
-    decoded = JSON.parse(new TextDecoder().decode(base64UrlBytes(link.slice(prefix.length))))
+    decoded = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(base64UrlBytes(encoded)))
   } catch {
     return { ok: false, reason: "The pairing link is damaged. Copy it again from the machine." }
   }
+  if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) {
+    return { ok: false, reason: "The pairing link is damaged. Copy it again from the machine." }
+  }
   const field = (name: string) => {
-    const value = (decoded as Record<string, unknown> | null)?.[name]
+    const value = (decoded as Record<string, unknown>)[name]
     return typeof value === "string" && value.trim() ? value.trim() : null
   }
   const relayUrl = field("relay_url"), relayToken = field("relay_token"), kernelId = field("target_daemon_id"), terminalId = field("terminal_id")
   if (!relayUrl || !relayToken || !kernelId || !terminalId) {
     return { ok: false, reason: "The pairing link is missing its relay, machine or terminal. Create a new link on the machine." }
   }
-  if (!/^wss?:\/\//.test(relayUrl)) {
+  if (!isValidRelayUrl(relayUrl)) {
     return { ok: false, reason: `The pairing link's relay is not a WebSocket address (${relayUrl}).` }
   }
   return { ok: true, link: { link, relayUrl, relayToken, kernelId, kernelAlias: field("target_daemon_alias"), terminalId } }
 }
 
 function base64UrlBytes(text: string): Uint8Array {
+  if (!/^[A-Za-z0-9_-]+={0,2}$/.test(text)) {
+    throw new Error("invalid base64url payload")
+  }
   const binary = atob(text.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(text.length / 4) * 4, "="))
   return Uint8Array.from(binary, character => character.charCodeAt(0))
 }

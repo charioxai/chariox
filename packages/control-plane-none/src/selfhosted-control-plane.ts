@@ -57,11 +57,14 @@ export function createSelfHostedControlPlane(storage: ClientStorage, nowMs: () =
         const kernelId = request.targetDaemonId
         const kernel = kernelId ? find(kernelId) : undefined
         if (!kernel) throw new Error(`No machine ${kernelId ?? "(none named)"} is added in this browser. Add it with its terminal pairing link.`)
-        if (kernel.relayToken === clientTokenPlaceholder) throw new Error(missingClientToken)
+        const relayToken = kernel.relayToken.trim()
+        if (!relayToken || relayToken === clientTokenPlaceholder) throw new Error(missingClientToken)
+        const now = nowMs()
+        if (!Number.isFinite(now)) throw new Error("self-hosted relay grant clock returned a non-finite timestamp")
         return {
           relayUrl: kernel.relayUrl,
-          relayToken: kernel.relayToken,
-          relayTokenExpiresAt: new Date(nowMs() + grantLifetimeMs).toISOString(),
+          relayToken,
+          relayTokenExpiresAt: new Date(now + grantLifetimeMs).toISOString(),
           target: { kernelRef: kernel.kernelId, daemonId: kernel.kernelId, status: "online" },
         }
       },
