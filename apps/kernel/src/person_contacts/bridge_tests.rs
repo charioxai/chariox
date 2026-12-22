@@ -443,7 +443,14 @@ fn the_way_back_restores_every_card_and_a_second_take_over_doubles_none() {
             .collect()
     };
     let dir = TestTempDir::new("contacts-copy");
+    // A stop in the middle of an earlier copy left this.
+    std::fs::write(dir.path().join("before-1.part"), "[{").unwrap();
     let copy = book_copy::keep(dir.path(), "before", &cards(&before)).unwrap();
+    let again = book_copy::keep(dir.path(), "before-2", &cards(&before)).unwrap();
+    assert_eq!(again, copy, "the same cards need no second copy");
+    let files = std::fs::read_dir(dir.path()).unwrap();
+    let files: Vec<_> = files.map(|file| file.unwrap().path()).collect();
+    assert_eq!(files, [copy.clone()]);
     assert!(
         book_copy::keep(dir.path(), "before", &[]).is_err(),
         "written over"

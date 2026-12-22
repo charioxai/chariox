@@ -10,7 +10,7 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 struct StoredCard {
     uid: String,
     card: String,
@@ -42,13 +42,10 @@ impl KeptCard {
     }
 }
 
-/// Writes the copy whole and durably, or not at all; one that is there is never written over.
+/// Writes the copy whole and durably, or not at all; one that is there is never written over. A copy of the same cards,
+/// left by a try that was stopped, serves again.
 pub(crate) fn keep(directory: &Path, name: &str, cards: &[CardNow]) -> std::io::Result<PathBuf> {
     crate::private_directory::create(directory)?;
-    let path = directory.join(format!("{name}.json"));
-    if path.exists() {
-        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
-    }
     let stored: Vec<StoredCard> = cards
         .iter()
         .map(|card| {
@@ -69,6 +66,26 @@ pub(crate) fn keep(directory: &Path, name: &str, cards: &[CardNow]) -> std::io::
             })
         })
         .collect::<std::io::Result<_>>()?;
+    let mut same = None;
+    for file in std::fs::read_dir(directory)? {
+        let file = file?.path();
+        match file.extension().and_then(|end| end.to_str()) {
+            // What a stop left half written holds contacts and is of no use.
+            Some("part") => std::fs::remove_file(file)?,
+            Some("json") if read_stored(&file).is_ok_and(|cards| cards == stored) => {
+                same = Some(file);
+            }
+            _ => {}
+        }
+    }
+    if let Some(same) = same {
+        std::fs::File::open(directory)?.sync_all()?;
+        return Ok(same);
+    }
+    let path = directory.join(format!("{name}.json"));
+    if path.exists() {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+    }
     let writing = directory.join(format!("{name}.part"));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -81,13 +98,7 @@ pub(crate) fn keep(directory: &Path, name: &str, cards: &[CardNow]) -> std::io::
     std::fs::rename(&writing, &path)?;
     std::fs::File::open(directory)?.sync_all()?;
     // Read back, so that a take-over never starts on a copy that does not hold every card.
-    let same = read_stored(&path)?
-        .iter()
-        .map(|card| (&card.uid, &card.card, &card.photo))
-        .eq(stored
-            .iter()
-            .map(|card| (&card.uid, &card.card, &card.photo)));
-    if !same {
+    if read_stored(&path)? != stored {
         return Err(std::io::Error::other(
             "the copy does not read as it was written",
         ));
