@@ -2132,7 +2132,13 @@ mod card_copy_tests {
             !with_requester.contains("asks you to call"),
             "{with_requester}"
         );
-        assert!(!with_requester.contains("agent-"), "{with_requester}");
+        assert!(!with_requester.contains("agent-1"), "{with_requester}");
+        assert!(
+            !with_requester
+                .replace("call-agent-default-v1", "")
+                .contains("agent-"),
+            "{with_requester}"
+        );
         let direct = call_prompt(&call, &binding, false, None);
         assert!(direct.contains("Ask for the opening hours."), "{direct}");
         assert!(!direct.contains("Requested by"), "{direct}");

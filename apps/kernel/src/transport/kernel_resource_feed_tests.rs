@@ -2397,6 +2397,7 @@ mod device {
             "kind": "message",
             "title": "New message",
             "body": "Unlock to view",
+            "origin_label": "Messages",
             "created_at_ms": created,
         }]);
         // Row 1156's counts come with it: a count, a kind and a time, never words.

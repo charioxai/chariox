@@ -468,9 +468,21 @@ impl<'a> Bluetooth<'a> {
                     "Bluetooth is off. Turn it on, then scan.".to_owned(),
                 ));
             }
-            // A running scan stays on the connection BlueZ knows it by; asking again gives it
-            // its full time again.
-            let bus = self.scan.bus().unwrap_or_else(|| self.bus.clone());
+            // A running scan stays on its own dedicated bus connection (never the pooled RPC
+            // connection in `BusPool`), so dropping the held connection when the scan stops or
+            // times out actually leaves the bus and makes BlueZ end discovery; asking again
+            // reuses that scanner connection and gives it its full time again.
+            let bus = match self.scan.bus() {
+                Some(bus) => bus,
+                None => self
+                    .environment
+                    .connect(super::Bus::System, self.environment.waits.call)
+                    .await
+                    .map_err(|message| DaemonError::MachineRequest {
+                        code: "device_bus_unavailable".into(),
+                        message,
+                    })?,
+            };
             let started = adapter(&bus, &objects.adapter)
                 .await?
                 .start_discovery()

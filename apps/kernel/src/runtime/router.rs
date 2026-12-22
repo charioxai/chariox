@@ -83,6 +83,7 @@ pub(crate) struct CommandRouter {
     _routing_host: Arc<crate::runtime::app_event_routing_broker::RoutingHost>,
     _native_interaction_bridge: Option<Arc<dyn crate::provider::ProviderNativeInteractionBridge>>,
     app: Arc<Mutex<DaemonApp>>,
+    kernel_started_at_ms: u64,
     runtime_state: KernelRuntimeState,
     /// Tools each lean provider run has loaded through `chariox.tools.find`.
     lean_loads: crate::transport::mcp_server::LeanLoads,

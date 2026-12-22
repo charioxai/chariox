@@ -773,7 +773,7 @@ impl CommandRouter {
             ),
             MachinesCommand::Identity => {
                 let config = self.config_projection.snapshot();
-                let started_at_ms = self.app.lock().await.started_at_ms();
+                let started_at_ms = self.kernel_started_at_ms;
                 let machine_alias = config.machine_name();
                 let daemon_id = config.daemon_id;
                 let machine_id = config.host_machine_id;

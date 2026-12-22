@@ -39,6 +39,7 @@ Static card action copy also lives on its individual JSON entry and is exported 
 | incoming_call | person action or answer |
 | call_hand_over | person action or answer |
 | app_binding_permission | person action or answer |
+| app_agent_prompt | person action or answer |
 | workspace_live_sync_permission | person action or answer |
 | extension_registration_permission | person action or answer |
 | skill_catalog_permission | person action or answer |

@@ -1657,6 +1657,10 @@ async fn row_1141_undo_forget_restores_machine_forgotten_on_another_kernel_and_r
     }
 
     // Minimal loopback Cloud API (/kernels/gateway-client + /relay/token) for kernel A's gateway.
+    let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_url = format!("ws://{}/", relay_listener.local_addr().unwrap());
+    let relay_aud = relay_url.clone();
+
     let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api_url = format!("http://{}", api_listener.local_addr().unwrap());
     let api_task = tokio::spawn(async move {
@@ -1664,6 +1668,7 @@ async fn row_1141_undo_forget_restores_machine_forgotten_on_another_kernel_and_r
             let Ok((mut socket, _)) = api_listener.accept().await else {
                 break;
             };
+            let relay_aud = relay_aud.clone();
             tokio::spawn(async move {
                 let mut bytes = Vec::new();
                 let header_end = loop {
@@ -1709,6 +1714,8 @@ async fn row_1141_undo_forget_restores_machine_forgotten_on_another_kernel_and_r
                         .unwrap_or_default();
                 let reply = if path == "/relay/token" {
                     let claims = serde_json::json!({
+                        "realm_id": "realm",
+                        "aud": relay_aud,
                         "public_key_thumbprint": body["publicKeyThumbprint"],
                         "exp": 4_102_444_800_u64,
                     });
@@ -1738,8 +1745,6 @@ async fn row_1141_undo_forget_restores_machine_forgotten_on_another_kernel_and_r
     let target_private_key = relay_crypto::generate_private_key_base64();
     let target_public_key =
         relay_crypto::public_key_from_private_key_base64(&target_private_key).unwrap();
-    let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let relay_url = format!("ws://{}", relay_listener.local_addr().unwrap());
     let relay_target = Arc::clone(&target_router);
     let relay_priv = target_private_key.clone();
     let relay_pub = target_public_key.clone();

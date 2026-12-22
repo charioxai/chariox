@@ -1212,7 +1212,11 @@ async fn row1256_wait_and_sub_agent_tools_stay_out_of_initial_catalog_and_load_o
         "chariox.agents.hide_sub_agents should be listed after chariox.tools.find: {opencode_names:?}"
     );
 
-    // 3. Spawning a sub-agent in the Room exposes chariox.agents.hide_sub_agents (deferred).
+    // 3. In upfront Room-agent mode (non-lean), spawning a sub-agent in the Room exposes
+    //    chariox.agents.hide_sub_agents (deferred).
+    set_user_config(&claude_router, "agents.room_agent_tool_loading", "upfront")
+        .await
+        .expect("setting Claude room_agent_tool_loading=upfront should succeed");
     let run = claude_router
         .runtime_mcp_provider_run(claude_token)
         .expect("claude run should exist");
@@ -1313,6 +1317,11 @@ async fn row1256_wait_and_sub_agent_tools_stay_out_of_initial_catalog_and_load_o
 async fn row1256_codex_mid_session_sub_agent_and_wait_arm_one_sticky_catalog_reload() {
     let codex_token = "row1256-codex-mid-session";
     let codex_router = provider_router("codex", "gpt-5.4", false, codex_token);
+    // Unified LeanListing (o#2530/o#2558) defaults Room agents to on_demand; switch to upfront
+    // to exercise non-lean dynamic conditional tool exposure and sticky reload arming.
+    set_user_config(&codex_router, "agents.room_agent_tool_loading", "upfront")
+        .await
+        .expect("setting Codex room_agent_tool_loading=upfront should succeed");
 
     let (_, initial) = listing(&codex_router, codex_token).await;
     let initial_names = listed_names(&initial);
