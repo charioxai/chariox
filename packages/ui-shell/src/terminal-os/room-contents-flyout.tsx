@@ -84,15 +84,16 @@ export function RoomContentsFlyout({ navigator, kernel, entry, anchor, openRoom,
     place()
     const resize = typeof view.ResizeObserver === "function" ? new view.ResizeObserver(place) : null
     for (const panel of [primary.current, secondary.current, tertiary.current]) if (panel) resize?.observe(panel)
+    const scrollOptions = { capture: true, passive: true } as const
     view.addEventListener("resize", place)
-    anchor.ownerDocument.addEventListener("scroll", place, true)
-    return () => { resize?.disconnect(); view.removeEventListener("resize", place); anchor.ownerDocument.removeEventListener("scroll", place, true) }
+    anchor.ownerDocument.addEventListener("scroll", place, scrollOptions)
+    return () => { resize?.disconnect(); view.removeEventListener("resize", place); anchor.ownerDocument.removeEventListener("scroll", place, scrollOptions) }
   }, [anchor, branch, collaborators, details])
   useEffect(() => {
     const hidden = () => { if (!anchor.isConnected || anchor.closest("[hidden]")) close() }
     const Observer = anchor.ownerDocument.defaultView!.MutationObserver
     const observer = new Observer(hidden)
-    observer.observe(anchor.closest("[data-window-id]") ?? anchor, { attributes: true, subtree: true, attributeFilter: ["hidden", "class"] })
+    observer.observe(anchor.closest("[data-window-id]") ?? anchor, { attributes: true, subtree: true, attributeFilter: ["hidden"] })
     return () => observer.disconnect()
   }, [anchor, close, action])
   useLayoutEffect(() => { if (focusOnOpen) primary.current?.querySelector<HTMLButtonElement>("[data-sidebar-flyout-group]")?.focus() }, [focusOnOpen])

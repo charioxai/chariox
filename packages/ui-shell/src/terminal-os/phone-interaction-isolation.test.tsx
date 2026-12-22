@@ -13318,3 +13318,105 @@ test("1394 Wave 142: RoomTerminal defers hidden theme/fit work until reveal and 
     shell.remove()
   }
 })
+
+test("1394 Wave 143: PhoneTerminalKeys skips full-viewport getBoundingClientRect, fits held/shrunk keyboards, and uses passive visualViewport scroll; CallScreen uses passive scroll", async () => {
+  const { PhoneTerminalKeys } = await import("./phone-terminal-keys.js")
+  const { CallScreen } = await import("./programs/phone/call-layer.js")
+  assert.equal((PhoneTerminalKeys as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "PhoneTerminalKeys must be memoized")
+
+  const prevVV = window.visualViewport
+  const prevInnerHeight = window.innerHeight
+  const prevShowModal = window.HTMLDialogElement.prototype.showModal
+  const prevClose = window.HTMLDialogElement.prototype.close
+  window.HTMLDialogElement.prototype.showModal = function () {}
+  window.HTMLDialogElement.prototype.close = function () {}
+
+  const listeners = new Map<string, Set<EventListener>>()
+  const scrollOptions: Array<boolean | AddEventListenerOptions | undefined> = []
+  const vvState = { offsetLeft: 0, offsetTop: 0, width: 412, height: 800 }
+  Object.defineProperty(window, "innerHeight", { configurable: true, value: 800 })
+  Object.defineProperty(window, "visualViewport", {
+    configurable: true,
+    value: {
+      get offsetLeft() { return vvState.offsetLeft },
+      get offsetTop() { return vvState.offsetTop },
+      get width() { return vvState.width },
+      get height() { return vvState.height },
+      addEventListener(type: string, fn: EventListener, opts?: boolean | AddEventListenerOptions) {
+        if (type === "scroll") scrollOptions.push(opts)
+        let set = listeners.get(type)
+        if (!set) { set = new Set(); listeners.set(type, set) }
+        set.add(fn)
+      },
+      removeEventListener(type: string, fn: EventListener) {
+        listeners.get(type)?.delete(fn)
+      },
+    },
+  })
+
+  const shell = document.createElement("div")
+  shell.className = "terminal-os"
+  const screen = document.createElement("div")
+  screen.className = "terminal-screen"
+  shell.appendChild(screen)
+  document.body.appendChild(shell)
+  const root = createRoot(screen)
+
+  let rectReads = 0
+  screen.getBoundingClientRect = () => {
+    rectReads += 1
+    return { top: 0, left: 0, right: 412, bottom: 800, width: 412, height: 800, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+  }
+
+  try {
+    await act(async () => {
+      root.render(<PhoneTerminalKeys ctrl={false} toggle={() => {}} pressKey={() => {}} />)
+    })
+    assert.equal(rectReads, 0, "unheld full-viewport PhoneTerminalKeys must skip mount getBoundingClientRect")
+    assert.equal(screen.style.getPropertyValue("--terminal-keyboard"), "", "unheld full-viewport PhoneTerminalKeys must not write 0px inline var")
+    assert.equal(
+      scrollOptions.some(opt => typeof opt === "object" && opt?.passive === true),
+      true,
+      "PhoneTerminalKeys visualViewport scroll listener must be passive",
+    )
+
+    // Shrinking visualViewport (resizes-visual) measures and sets --terminal-keyboard.
+    vvState.height = 500
+    for (const fn of listeners.get("resize") ?? []) fn(new window.Event("resize"))
+    assert.equal(rectReads, 1, "shrunk visualViewport must measure screen rect")
+    assert.equal(screen.style.getPropertyValue("--terminal-keyboard"), "300px")
+
+    // Held host under kiosk resizes-content (innerHeight === visualViewport.height === 500, host.style.height set).
+    shell.style.height = "800px"
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 500 })
+    for (const fn of listeners.get("resize") ?? []) fn(new window.Event("resize"))
+    assert.equal(screen.style.getPropertyValue("--terminal-keyboard"), "300px", "held host under resizes-content must preserve keyboard inset")
+
+    // Restoring full viewport clears --terminal-keyboard without extra layout read.
+    shell.style.removeProperty("height")
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 800 })
+    vvState.height = 800
+    const beforeRestore = rectReads
+    for (const fn of listeners.get("resize") ?? []) fn(new window.Event("resize"))
+    assert.equal(rectReads, beforeRestore, "restored full viewport must clear --terminal-keyboard without getBoundingClientRect")
+    assert.equal(screen.style.getPropertyValue("--terminal-keyboard"), "")
+
+    // CallScreen must also register visualViewport scroll passively.
+    scrollOptions.length = 0
+    await act(async () => {
+      root.render(<CallScreen aria-label="Call" />)
+    })
+    assert.equal(
+      scrollOptions.some(opt => typeof opt === "object" && opt?.passive === true),
+      true,
+      "CallScreen visualViewport scroll listener must be passive",
+    )
+  } finally {
+    await act(async () => { root.unmount() })
+    shell.remove()
+    window.HTMLDialogElement.prototype.showModal = prevShowModal
+    window.HTMLDialogElement.prototype.close = prevClose
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: prevInnerHeight })
+    Object.defineProperty(window, "visualViewport", { configurable: true, value: prevVV })
+  }
+})

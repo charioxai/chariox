@@ -148,7 +148,7 @@ export function usePhoneKeyboard(host: HTMLElement) {
     doc.addEventListener("focusin", focus)
     doc.addEventListener("focusout", blur)
     viewport.addEventListener("resize", onViewportEvent)
-    viewport.addEventListener("scroll", onViewportEvent)
+    viewport.addEventListener("scroll", onViewportEvent, { passive: true })
     view.addEventListener("resize", onViewportEvent)
     return () => {
       doc.removeEventListener("focusin", focus)

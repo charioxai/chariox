@@ -268,7 +268,7 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
     update()
     const raf = typeof view.requestAnimationFrame === "function" ? view.requestAnimationFrame(update) : 0
     viewport.addEventListener("resize", update)
-    viewport.addEventListener("scroll", update)
+    viewport.addEventListener("scroll", update, { passive: true })
     view.addEventListener("resize", update)
     return () => {
       if (raf && typeof view.cancelAnimationFrame === "function") view.cancelAnimationFrame(raf)

@@ -23,7 +23,7 @@ export function CallScreen(props: ComponentProps<"dialog">) {
     // Focus the conversation itself when the first action would end it.
     if (dialog.hasAttribute("data-agent-call-fullscreen")) dialog.focus({ preventScroll: true })
     viewport?.addEventListener("resize", fit)
-    viewport?.addEventListener("scroll", fit)
+    viewport?.addEventListener("scroll", fit, { passive: true })
     return () => {
       viewport?.removeEventListener("resize", fit)
       viewport?.removeEventListener("scroll", fit)

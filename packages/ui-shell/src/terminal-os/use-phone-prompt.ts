@@ -113,7 +113,7 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
     // Skip synchronous layout-forcing inset reads on initial focus when the in-app keyboard owns positioning.
     if (element.dataset.inappKeyboard !== "true") update(false)
     viewport.addEventListener("resize", onViewport)
-    viewport.addEventListener("scroll", onViewport)
+    viewport.addEventListener("scroll", onViewport, { passive: true })
     view.addEventListener("resize", onViewResize)
     return () => {
       if (dock) delete dock.dataset.phoneTyping
