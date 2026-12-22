@@ -508,6 +508,17 @@ jobs:
         env:
           RUST_MIN_STACK: 16777216
 
+      - name: Test root-only workspace cases
+        # The step above lists these as ignored, with the reason. The same
+        # packages are selected so that nothing is compiled again; only the
+        # test program itself runs as root.
+        if: ${{ !cancelled() && matrix.suite == 'workspace' && matrix.part == 'tests' }}
+        run: >-
+          cargo test --workspace --exclude chariox-kernel --locked
+          --test boot -- --ignored
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo
+
       - name: Native display worker
         if: ${{ !cancelled() && matrix.suite == 'display' }}
         # MP-08/MP-10/MP-11 (#933 review 8): the Linux kernel's XShm/x264
