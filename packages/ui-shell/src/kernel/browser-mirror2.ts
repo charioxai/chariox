@@ -11,6 +11,7 @@ import { rememberMirror2Range, restoreMirror2Range, selectionOverlaps } from './
 // deltas apply in place. No origin I/O: resources arrive as kernel bytes.
 import { validateMirror2Packet, decodeMirror2Packet, resolveMirror2Sheets, mirror2SandboxCsp, validMirror2Sprite } from './browser-mirror2-security.js'
 import { Mirror2RegionSlots } from './browser-mirror2-region-slots.js'
+import { mirror2AnimationClock, syncMirror2Animations } from './browser-mirror2-animations.js'
 import { newestCursor } from '../kernel-browser/page-cursor.js'
 import { browserHistoryEvent, historyShortcut } from '../kernel-browser/history-shortcut.js'
 import { browserTabShortcut, browserTabShortcutEvent } from '../kernel-browser/tab-strip-keys.js'
@@ -191,6 +192,7 @@ export class BrowserMirror2Renderer {
   private gutterViewport = '' // the page size (CSS px) the gutter was read at: a resize can switch the page's media rules
   private targeted = new WeakMap<Document, Element>() // per document, the element its fragment names (`:target`)
   private frameDocuments = new Set<string>() // frame document records (protocol 503: each has its own fragment)
+  private clocksUnread = 0; private clocksAt = 0 // animation clocks received and not yet applied, and when they came
   private shadowRoots = new Map<string, ShadowRoot>() // open shadow roots mirrored in this renderer
   private bound = new WeakSet<Document>() // a retired frame document is not kept alive by its binding
   /** Rows 497/489: called for the person's pointer or key in any document of this mirror. */
@@ -2595,6 +2597,7 @@ export class BrowserMirror2Renderer {
       if (name === 'style') this.setStyled(record.id, { kind: 'attr', raw: value, node: element, keys: [] })
       // The kernel opens and closes popovers (state ops): the viewer's copy never light-dismisses itself.
       else try { element.setAttribute(name, attrValue(element, name, value)) } catch { /* invalid names were refused by validation */ }
+      if (name === mirror2AnimationClock && value !== '[]') this.clocksUnread++
     }
     if (record.state) this.states.push(element)
     if (record.kind === 'element' && record.tag === 'style') this.setStyled(record.id, { kind: 'css', raw: record.css ?? '', node: element, keys: [] })
@@ -3197,6 +3200,7 @@ export class BrowserMirror2Renderer {
         for (const entry of this.styled.values()) if (entry.kind === 'css') entry.fontStyle?.attach()
       }
       mark('apply_fonts')
+      this.syncAnimations(packet)
       // Protocol 629: the kept boxes hold their place until the deferred subtrees are complete, then layout is the page's own.
       if (packet.snapshot_complete === true) this.releaseKept()
       this.navigation.present(packet.snapshot_complete === true || packet.snapshot_viewport_complete === true)
@@ -3241,6 +3245,15 @@ export class BrowserMirror2Renderer {
     this.regionSlots?.apply(packet)
     this.timed(packet.reset ? 'apply_reset' : 'apply_delta', started)
   }
+  // The page's CSS animations continue where the kernel saw them, before this copy is shown. A sheet that arrives later starts
+  // the animations it names then: their clocks have moved on by the time in between.
+  private syncAnimations(packet: Mirror2Packet): void {
+    const built = packet.reset || (packet.ops ?? []).some(op => op.op === 'children')
+    if (packet.reset || built && this.clocksUnread) this.clocksAt = performance.now()
+    if (!packet.reset && (!this.clocksUnread || !built && !(packet.ops ?? []).some(op => op.op === 'css'))) return
+    const frames = [...this.frameDocuments].map(id => this.dom.get(id)).filter((node): node is Document => node?.nodeType === 9)
+    this.clocksUnread -= syncMirror2Animations([this.doc!, ...frames, ...this.shadowRoots.values()], packet.reset === true, performance.now() - this.clocksAt)
+  }
   private reset(packet: Mirror2Packet, scrolls: Array<[Element, number, number]>): void {
     const doc = this.doc!
     this.composingId = null
@@ -3254,7 +3267,7 @@ export class BrowserMirror2Renderer {
     this.regionSlots?.reset()
     for (const url of this.tileUrls.values()) URL.revokeObjectURL(url)
     this.tileTurns.clear(); this.tileUnder.clear()
-    this.tileUrls.clear(); this.tileBoxes.clear(); this.clearTiles.clear(); this.dom.clear(); this.records.clear(); this.styled.clear(); this.kept.clear(); this.frameDocuments.clear(); this.shadowRoots.clear(); this.ids = new WeakMap(); this.counts = { tile: 0, mask: 0 }; this.currentProtected = false
+    this.tileUrls.clear(); this.tileBoxes.clear(); this.clearTiles.clear(); this.dom.clear(); this.records.clear(); this.styled.clear(); this.kept.clear(); this.frameDocuments.clear(); this.shadowRoots.clear(); this.ids = new WeakMap(); this.counts = { tile: 0, mask: 0 }; this.clocksUnread = 0; this.currentProtected = false
     this.fontRequirements.clear(); this.fontRequirementsVersion++
     const records = packet.nodes ?? [], frames: Array<{ frame: HTMLIFrameElement; id: string }> = []
     const root = records[0]!

@@ -951,6 +951,26 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       if (state.running && !waapiTimer) waapiTimer = setTimeout(() => { waapiTimer = 0; waapiDirty = true; wake(); }, 100);
     };
+    // A CSS animation starts over in the viewer's rebuilt page. Each record carries how far the page's own has run (ms), so
+    // the viewer moves its copy there instead of replaying a finished entrance. The root element always carries the attribute:
+    // an animation no element lists is over (it finished without a fill). Scroll-driven clocks are not times and stay out.
+    let clocks = new WeakMap();
+    const collectClocks = root => {
+      let running; try { running = root.getAnimations?.() ?? []; } catch { return; }
+      for (const animation of running) {
+        const target = animation.effect?.target;
+        if (typeof animation.animationName !== 'string' || !target) continue;
+        const known = clocks.get(target); if (!known) clocks.set(target, [animation]); else if (!known.includes(animation)) known.push(animation);
+      }
+    };
+    const stampClocks = (node, attrs) => {
+      const list = clocks.get(node); if (!list && node !== node.ownerDocument?.documentElement) return;
+      const times = (list ?? []).filter(animation => typeof animation.currentTime === 'number').map(animation => {
+        const pseudo = animation.effect?.pseudoElement, entry = [animation.animationName, Math.round(animation.currentTime)];
+        return pseudo ? [...entry, pseudo] : entry;
+      });
+      attrs['chariox-animations'] = JSON.stringify(times);
+    };
     const remember = (record, node) => { if (node.nodeType === 1 && formControl(node)) formNodes.set(record.id, node); if (node.localName === 'img') imageNodes.set(record.id, node); if (node.nodeType === 1 && ['input', 'select'].includes(node.localName)) controlShapes.set(record.id, controlShape(node)); nodes.set(record.id, node); parentOf.set(record.id, record.parent); kindOf.set(record.id, record.kind); if (record.kind !== 'mask') { const w = waapiByNode.get(node); if (w) sentWaapi.set(record.id, w); } if (record.kind === 'tile' || record.foreign) opaque.add(record.id); kids.set(record.id, []); if (record.parent && kids.has(record.parent)) kids.get(record.parent).push(record.id); };
     const opaqueRecord = (node, record, reason) => {
       const [width, height] = tileSize(node);
@@ -958,7 +978,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       record.tag = node.namespaceURI === HTML && !['object', 'embed', 'applet', 'frame', 'frameset', 'portal', 'fencedframe'].includes(node.localName) ? node.localName : 'div';
       shapes.set(record.id, { size: record.size, display: null });
       // MP-08/MP-11: opaque pixels still occupy the author's admitted DOM layout.
-      record.attrs = attributes(node, node.baseURI);
+      record.attrs = attributes(node, node.baseURI); stampClocks(node, record.attrs);
     };
     const maskRecord = (node, record) => {
       const element = node.nodeType === 1;
@@ -1097,7 +1117,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         spend(32 + (record.text?.length ?? 0)); remember(record, node); return record;
       }
       if (type === 9 || type === 11) {
-        record.kind = type === 9 ? 'document' : 'shadow';
+        record.kind = type === 9 ? 'document' : 'shadow'; collectClocks(node);
         const sheets = adopted(node); if (sheets.length) record.adopted = sheets;
         // Protocol 981: a frame document's own mode (the viewer builds frame documents in no-quirks mode unless told).
         if (type === 9) { const mode = documentMode(node); if (mode !== 'no-quirks') record.document_mode = mode; }
@@ -1125,7 +1145,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       if (ns === HTML && !/^[a-z][a-z0-9-]*$/.test(tag)) { record.tag = 'span'; } else record.tag = tag;
       if (ns === SVG) record.ns = 'svg'; else if (ns === MATH) record.ns = 'math';
-      record.attrs = attributes(node, base);
+      record.attrs = attributes(node, base); stampClocks(node, record.attrs);
       if (ns === HTML && tag === 'iframe') {
         let nested = null; try { nested = node.contentDocument; } catch {}
         // Cross-origin: the kernel mirrors it through the frame's own CDP session
@@ -1458,7 +1478,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       for (const key of Object.keys(dirty)) dirty[key].clear();
       // The producer fences the old epoch before calling snapshot. Reclaim the
       // local id range without walking the previous (possibly huge) document.
-      ids = new WeakMap(); serial = 0;
+      ids = new WeakMap(); clocks = new WeakMap(); serial = 0;
       reportedRequirements.clear(); absentKeys.clear(); absentOf.clear(); nodes.clear(); kids.clear(); parentOf.clear(); kindOf.clear(); resOf.clear(); cssKeys.clear(); formNodes.clear(); controlShapes.clear(); imageNodes.clear(); stateNodes.clear(); shapes.clear(); styleNodes.clear(); roots.clear(); pendingHosts.clear(); closedTodo.clear(); rootSignatures.clear(); foreign.clear(); opaque.clear(); fragments.clear();
       pendingSheets = []; fullSheets.clear(); hostIterator = null; budget = { nodes: 0, bytes: 0 };
       collectWaapi(true);
