@@ -631,7 +631,7 @@ impl DurableKernelStateStore {
     ) -> Result<Vec<AgentTaskExecution>, DaemonError> {
         self.read_tasks(
             "agent.lifecycle.cancelled_delegate_waits",
-            "room_id=?1 AND payload LIKE '%\"delegate\"%' AND payload LIKE '%\"cancelled\"%'",
+            "room_id=?1 AND obligated=1 AND payload LIKE '%\"delegate\"%' AND payload LIKE '%\"cancelled\"%'",
             [room],
         )
     }
