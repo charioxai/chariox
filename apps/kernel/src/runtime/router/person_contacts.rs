@@ -11,6 +11,8 @@ use crate::runtime::state::KernelRuntimeState;
 
 use super::CommandRouter;
 
+mod import;
+
 impl CommandRouter {
     pub(super) async fn person_contacts(
         &self,
@@ -101,6 +103,16 @@ async fn run(
             } else {
                 Ok(maybe_one(&shown))
             }
+        }
+        PersonContactsCommand::PreviewImport { vcard_text, path } => {
+            import::preview(state, vcard_text, path).await
+        }
+        PersonContactsCommand::ImportVcard { vcard_text, path } => {
+            import::import(state, vcard_text, path).await
+        }
+        PersonContactsCommand::UndoImport { batch_id } => import::undo(state, batch_id),
+        PersonContactsCommand::ExportVcard { ids, offset } => {
+            import::export(state, ids, offset).await
         }
         PersonContactsCommand::BookStatus => book(state),
         PersonContactsCommand::TakeBookOver => {

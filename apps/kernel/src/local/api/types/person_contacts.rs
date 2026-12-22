@@ -57,6 +57,33 @@ pub enum PersonContactsCommand {
         other: String,
         same: bool,
     },
+    /// What an import of this vCard 2.1, 3.0 or 4.0 text or file would do; changes nothing.
+    PreviewImport {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vcard_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    /// Adds the contacts of a vCard text or file. A card joins a contact only when both are one person for sure;
+    /// `maybe_one` names the pairs in doubt.
+    ImportVcard {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vcard_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    /// Takes back one of the latest imports. What was changed since stays.
+    UndoImport {
+        batch_id: String,
+    },
+    /// All contacts, or the named ones, as vCard text.
+    ExportVcard {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ids: Option<Vec<String>>,
+        /// Where the part before ended: its `next_offset`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u32>,
+    },
     /// How it stands with the phone's own address book on this machine.
     BookStatus,
     /// Takes every contact of the phone's address book over and keeps both the same from then on; a private copy of
@@ -109,6 +136,18 @@ impl PersonContactsCommand {
             Self::MaybeOne => serde_json::json!({ "action": "maybe_one" }),
             Self::AnswerMaybeOne { one, other, same } => serde_json::json!({
                 "action": "answer_maybe_one", "one": one, "other": other, "same": same,
+            }),
+            Self::PreviewImport { .. } => {
+                serde_json::json!({ "action": "preview_import", "source": "[redacted]" })
+            }
+            Self::ImportVcard { .. } => {
+                serde_json::json!({ "action": "import_vcard", "source": "[redacted]" })
+            }
+            Self::UndoImport { batch_id } => {
+                serde_json::json!({ "action": "undo_import", "batch_id": batch_id })
+            }
+            Self::ExportVcard { ids, offset } => serde_json::json!({
+                "action": "export_vcard", "ids_count": ids.as_ref().map(Vec::len), "offset": offset,
             }),
             Self::BookStatus => serde_json::json!({ "action": "book_status" }),
             Self::TakeBookOver => serde_json::json!({ "action": "take_book_over" }),
@@ -189,7 +228,7 @@ pub struct MaybeOneContact {
     pub other: PersonContact,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PersonContactsResult {
     /// The answer to `list` and `by_number`. `total` counts every match.
@@ -205,8 +244,58 @@ pub enum PersonContactsResult {
     Deleted { id: String },
     /// The answer to `maybe_one` and to an answer that keeps two apart: what is still open.
     MaybeOne { pairs: Vec<MaybeOneContact> },
+    /// The answer to `preview_import`: every card of the file with a name, a number or an address, in its order.
+    ImportPreview {
+        total_in_file: u32,
+        new_count: u32,
+        merge_count: u32,
+        unchanged_count: u32,
+        skipped_count: u32,
+        items: Vec<ContactImportPreviewItem>,
+    },
+    /// The answer to `import_vcard`; `undo_import` names it by its `batch_id`.
+    Imported {
+        batch_id: String,
+        total_in_file: u32,
+        created: u32,
+        merged: u32,
+        unchanged: u32,
+        skipped: u32,
+    },
+    /// The answer to `undo_import`. `kept` contacts of the import were changed since and stay.
+    ImportUndone {
+        batch_id: String,
+        removed: u32,
+        restored: u32,
+        kept: u32,
+    },
+    /// The answer to `export_vcard`: `count` contacts, and where the next part starts. The parts in their order are
+    /// the file.
+    Exported {
+        vcard_text: String,
+        count: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_offset: Option<u32>,
+    },
     /// The answer to the commands about the phone's address book.
     Book { book: ContactBookState },
+}
+
+impl fmt::Debug for PersonContactsResult {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (kind, count) = match self {
+            Self::List { total, .. } => ("List", *total as usize),
+            Self::Contact { .. } => ("Contact", 1),
+            Self::Deleted { .. } => ("Deleted", 1),
+            Self::MaybeOne { pairs } => ("MaybeOne", pairs.len()),
+            Self::ImportPreview { total_in_file, .. } => ("ImportPreview", *total_in_file as usize),
+            Self::Imported { created, .. } => ("Imported", *created as usize),
+            Self::ImportUndone { removed, .. } => ("ImportUndone", *removed as usize),
+            Self::Exported { count, .. } => ("Exported", *count as usize),
+            Self::Book { book } => return write!(formatter, "Book({book:?})"),
+        };
+        write!(formatter, "{kind}({count})")
+    }
 }
 
 /// The phone's own address book beside the contacts here.

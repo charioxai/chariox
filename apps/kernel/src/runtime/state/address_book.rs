@@ -351,7 +351,8 @@ impl KernelRuntimeState {
         })?
     }
 
-    fn contact_photo(&self, sha256: &str) -> Option<Vec<u8>> {
+    /// A photo as a card can hold it.
+    pub(crate) fn contact_photo(&self, sha256: &str) -> Option<Vec<u8>> {
         let assets = self.person_assets();
         let size = assets.read(sha256, 0).ok()?.size;
         (size <= vcard::MAX_PHOTO_BYTES as u64)

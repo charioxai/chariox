@@ -563,8 +563,8 @@ impl Card {
         self.value(CHARIOX_ID).map(Line::text)
     }
 
-    pub(crate) fn set_chariox_id(&mut self, id: &str) {
-        self.replace(CHARIOX_ID, Some(Line::written(CHARIOX_ID, id)));
+    pub(crate) fn set_chariox_id(&mut self, id: Option<&str>) {
+        self.replace(CHARIOX_ID, id.map(|id| Line::written(CHARIOX_ID, id)));
     }
 
     fn named(&self, name: &'static str) -> impl Iterator<Item = &Line> {
@@ -692,6 +692,12 @@ impl Card {
             let (_, bytes) = inline_photo(line)?;
             Some(photo_line(&bytes))
         })
+    }
+
+    /// The photo that is on the card itself.
+    pub(crate) fn photo_on_card(&self) -> Option<Vec<u8>> {
+        self.named("PHOTO")
+            .find_map(|line| inline_photo(line).map(|(_, bytes)| bytes))
     }
 
     /// The photo's bytes, from the card or from the file evolution-data-server moved them to.

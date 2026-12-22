@@ -219,6 +219,8 @@ async fn only_the_owner_reads_contacts_and_no_record_of_a_command_holds_one() {
         json!({ "action": "update", "id": "a", "was": person("Anna", &[]), "now": person("Anna", &["+99 100 20001"]) }),
         json!({ "action": "list", "query": "Anna" }),
         json!({ "action": "by_number", "number": "+99 100 20001" }),
+        json!({ "action": "import_vcard", "vcard_text": "FN:Anna\r\nTEL:+99 100 20001" }),
+        json!({ "action": "preview_import", "path": "/home/Anna/20001.vcf" }),
     ] {
         let request: LocalDaemonRequest =
             serde_json::from_value(json!({ "PersonContacts": { "command": command } })).unwrap();
@@ -226,4 +228,54 @@ async fn only_the_owner_reads_contacts_and_no_record_of_a_command_holds_one() {
         let told = format!("{request:?} {command:?}");
         assert!(!told.contains("Anna") && !told.contains("20001"), "{told}");
     }
+}
+
+#[tokio::test]
+async fn an_export_imported_on_another_machine_and_twice_is_the_same_contacts() {
+    let first = router(DaemonConfig::for_tests());
+    let mut details = person("Anna Example", &["+99 100 20001"]);
+    details["emails"] = json!([{ "address": "anna@example.org", "label": "work" }]);
+    details["aliases"] = json!(["Annie"]);
+    details["note"] = json!("a, b; c\nd");
+    let anna = create(&first, details).await;
+    create(&first, person("", &["+99 100 20002"])).await;
+    let export = json!({ "action": "export_vcard" });
+    let exported = send(&first, export.clone()).await;
+    assert_eq!(
+        (&exported["count"], exported.get("next_offset")),
+        (&json!(2), None)
+    );
+    let text = exported["vcard_text"].as_str().unwrap();
+    assert!(!text.contains(anna["id"].as_str().unwrap()), "{text}");
+
+    let second = router(DaemonConfig::for_tests());
+    let file = |action: &str| json!({ "action": action, "vcard_text": text });
+    let preview = send(&second, file("preview_import")).await;
+    assert_eq!(preview["new_count"], 2);
+    assert_eq!(preview["items"][0]["name"], "Anna Example");
+    assert!(names(&second, json!({ "action": "list" })).await.is_empty());
+
+    let imported = send(&second, file("import_vcard")).await;
+    assert_eq!(
+        (&imported["created"], &imported["merged"]),
+        (&json!(2), &json!(0))
+    );
+    let list = send(&second, json!({ "action": "list" })).await;
+    assert_eq!(list["contacts"][0]["details"], anna["details"]);
+    assert_eq!(send(&second, export).await["vcard_text"], text);
+    let again = send(&second, file("import_vcard")).await;
+    assert_eq!(
+        (&again["created"], &again["unchanged"]),
+        (&json!(0), &json!(2))
+    );
+
+    let undo = json!({ "action": "undo_import", "batch_id": imported["batch_id"] });
+    let undone = send(&second, undo.clone()).await;
+    assert_eq!(
+        (&undone["removed"], &undone["kept"]),
+        (&json!(2), &json!(0))
+    );
+    assert!(names(&second, json!({ "action": "list" })).await.is_empty());
+    let refused = send_as(&second, None, undo).await.unwrap_err();
+    assert_eq!(code(&refused), "contacts_import_not_found");
 }

@@ -209,7 +209,7 @@ fn one(members: &[&Contact]) -> Person {
 }
 
 /// Adds an item that is not there yet. Of one number written in two ways the one with its country code is kept.
-fn add(items: &mut Vec<Item>, item: &Item) {
+pub(super) fn add(items: &mut Vec<Item>, item: &Item) {
     let Some(held) = items.iter_mut().find(|held| held.same_as(item)) else {
         items.push(item.clone());
         return;

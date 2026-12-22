@@ -6,6 +6,7 @@ mod book_cards;
 pub(crate) mod book_copy;
 mod bridge;
 mod details;
+pub(crate) mod import;
 mod joined;
 mod record;
 mod shown;
@@ -24,6 +25,8 @@ pub(crate) use shown::ShownContacts;
 
 #[cfg(test)]
 mod bridge_tests;
+#[cfg(test)]
+mod import_tests;
 #[cfg(test)]
 mod shown_tests;
 #[cfg(test)]

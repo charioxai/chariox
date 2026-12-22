@@ -76,7 +76,7 @@ impl Cards for BookCards<'_> {
             }
             None => {
                 let mut card = Card::new(&fields);
-                card.set_chariox_id(contact_id);
+                card.set_chariox_id(Some(contact_id));
                 card
             }
         };
@@ -98,6 +98,15 @@ impl Cards for BookCards<'_> {
 
     fn contact_id(&self, card: &str) -> Option<String> {
         Card::parse(card).chariox_id()
+    }
+}
+
+impl BookCards<'_> {
+    /// The contact as a card for a file, which says nothing of where it was made.
+    pub(crate) fn exported(&self, details: &Details) -> String {
+        let mut card = Card::parse(&self.with_details(None, details, "", true));
+        card.set_chariox_id(None);
+        card.to_text()
     }
 }
 

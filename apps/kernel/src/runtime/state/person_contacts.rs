@@ -1,14 +1,18 @@
 //! This machine's contacts while it runs: read from memory, written through the store.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::durable_state::person_contacts::ContactChange;
 use crate::error::DaemonError;
+use crate::person_contacts::import::ImportUndo;
 use crate::person_contacts::{details_on_card, CardNow, ContactRecord, ShownContacts};
 use crate::person_doc::Stamp;
 
 use super::address_book::address_book_is_absent;
 use super::{KernelRuntimeState, RuntimeChangeSignal};
+
+/// This many imports can be undone.
+const IMPORTS_TO_UNDO: usize = 8;
 
 #[derive(Default)]
 pub(crate) struct PersonContactsLive {
@@ -18,6 +22,8 @@ pub(crate) struct PersonContactsLive {
     shown: RwLock<Option<Arc<ShownContacts>>>,
     /// Moves with every stored change: the `person_contacts` resource watches wake on it.
     changes: RuntimeChangeSignal,
+    /// The latest imports, for an undo. In memory only.
+    imports: Mutex<VecDeque<(String, ImportUndo)>>,
     #[cfg(test)]
     test_contacts: Mutex<Option<TestContacts>>,
 }
@@ -194,6 +200,45 @@ impl KernelRuntimeState {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&held.shown));
         result
+    }
+
+    /// Answers the id an undo names the import by.
+    pub(crate) fn remember_contact_import(&self, undo: ImportUndo) -> String {
+        let id = format!("imp-{}", uuid::Uuid::new_v4());
+        let mut imports = self.contact_imports();
+        imports.push_back((id.clone(), undo));
+        if imports.len() > IMPORTS_TO_UNDO {
+            imports.pop_front();
+        }
+        id
+    }
+
+    /// How many contacts were removed, restored and kept because they were changed since; `None` for an import that
+    /// is not known any more.
+    pub(crate) fn undo_contact_import(
+        &self,
+        id: &str,
+    ) -> Result<Option<(usize, usize, usize)>, DaemonError> {
+        let mut imports = self.contact_imports();
+        let Some(index) = imports.iter().position(|(known, _)| known == id) else {
+            return Ok(None);
+        };
+        let mut done = (0, 0, 0);
+        self.change_contact_records(|records| {
+            let plan = imports[index].1.plan(records);
+            done = (plan.removed, plan.restored, plan.kept);
+            Ok(plan.changes)
+        })?;
+        imports.remove(index);
+        Ok(Some(done))
+    }
+
+    fn contact_imports(&self) -> std::sync::MutexGuard<'_, VecDeque<(String, ImportUndo)>> {
+        self.owned
+            .person_contacts
+            .imports
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Wakes those who watch the contacts, also when only the state of the phone's address book moved.
