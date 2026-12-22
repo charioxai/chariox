@@ -71,6 +71,7 @@ import { RoomViewRegistryContext } from "./room-view-registry-context.js"
 import { RoomViewRegistry } from "./room-view-registry.js"
 import { useRoomDeskViews } from "./use-room-desk-views.js"
 import { appNavigationOf } from "./app-view-window-state.js"
+import { keepTerminalLinksOf } from "./kept-terminal-links.js"
 import { syncRoomBrowsers } from "./room-browser-chunk.js"
 import type { SettingsRequest, SettingsSection, SettingsServices } from "./settings-window.js"
 import { ChunkedWindow, loadSettingsWindow, SettingsChunkedWindow, useCloseShellRegistries, useIdleWindowsLoad, useShellFilesRegistry } from "./programs/program-windows-chunk.js"
@@ -1680,6 +1681,7 @@ const ReadyDesktop = memo(function ReadyDesktop({ directoryReady, rememberedPrin
   const carry = useCarryAgent()
   useEffect(() => syncRoomBrowsers(roomBrowser, state), [roomBrowser, state])
   useEffect(() => () => syncRoomBrowsers(roomBrowser), [roomBrowser])
+  useEffect(() => keepTerminalLinksOf(roomBrowser), [roomBrowser])
   const closeRoom = useCallback((kernelId: string, roomId: string) => change(current => closeRoomWindows(current, kernelId, roomId)), [change])
   // An Inbox card opens its Room on the agent it is about, when it is about one.
   const openInboxRoom = (entry: InboxEntry) => openRoom({ kernelId: entry.kernel.id, sessionId: entry.card.roomId, title: entry.roomTitle ?? "Room",

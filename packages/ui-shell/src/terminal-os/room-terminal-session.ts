@@ -35,7 +35,7 @@ export type RoomTerminalScreen = {
 }
 
 export type RoomTerminalSessionDeps = {
-  /** The current link to the kernel; rejects while there is none, and the session tries again. */
+  /** The current link to the kernel, as soon as there is one; when it rejects, the session tries again after a pause. */
   readonly client: () => Promise<RoomTerminalKernelClient>
   readonly target: RoomTerminalTarget
   readonly terminalId: string
@@ -164,6 +164,7 @@ export class RoomTerminalSession {
       if (!await this.whenVisible()) return
       try {
         const client = await this.deps.client()
+        if (this.stopped) return
         if (sync) {
           const rebuilt = await this.rebuild(client, sync)
           if (this.stopped || rebuilt === "ended") return
@@ -266,7 +267,9 @@ export class RoomTerminalSession {
   private async untilAnswered(operation: (client: RoomTerminalKernelClient) => Promise<void>): Promise<boolean> {
     for (let attempt = 0; !this.stopped; attempt += 1) {
       try {
-        await operation(await this.deps.client())
+        const client = await this.deps.client()
+        if (this.stopped) return true
+        await operation(client)
         return true
       } catch (error) {
         if (this.stopped) return true

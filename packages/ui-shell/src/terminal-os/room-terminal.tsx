@@ -29,8 +29,10 @@ import { useRoomTerminalCommands, type RoomTerminalResult } from "./room-termina
 import { useRoomLayoutTerminal } from "./room-view-layout.js"
 import { roomAgentLine } from "./room-agent-line.js"
 import { RoomRoute, type RoomMachine } from "./room-machine.js"
+import { keepTerminalLink, takeTerminalLink } from "./kept-terminal-links.js"
 import { holdRoomBrowserLink } from "./room-browser-link.js"
 import { loadRoomTerminalEmulator, type RoomTerminalEmulator } from "./room-terminal-emulator.js"
+import { TerminalMachineLink } from "./room-terminal-machine-link.js"
 import { RoomTerminalList, refusalText } from "./room-terminal-list.js"
 import { RoomTerminalSession } from "./room-terminal-session.js"
 import { useMenuKeys } from "./use-choice-menu.js"
@@ -69,18 +71,24 @@ const hideCursor = new TextEncoder().encode("\x1b[?25l")
 
 type Link = { readonly client: RoomBrowserClient | null }
 
+const holdTerminalLink = (host: RoomBrowserHost, kernelId: KernelId, onChange: (state: Link) => void) => {
+  const kept = takeTerminalLink(host, kernelId)
+  kept?.setOnChange(onChange)
+  return kept ?? holdRoomBrowserLink(host, kernelId, onChange)
+}
+
 /** The Room's Terminal view: the Room's terminals as tabs, the active one drawn by a terminal emulator. */
 const RoomTerminal = memo(function RoomTerminal({ host, kernelId, roomId, agents, selectedAgent, machineOf, visible = true, offlineLine = null }: { readonly host: RoomBrowserHost; readonly kernelId: KernelId; readonly roomId: string | null; readonly name: string; readonly agents: readonly RoomAgent[]; readonly selectedAgent: string | null; readonly machineOf: (agentId: string) => RoomMachine | null; readonly visible?: boolean; /** What the one shared link state says of an unreachable kernel; shown only while there is no terminal to show. */ readonly offlineLine?: string | null }) {
-  const clientRef = useRef<RoomBrowserClient | null>(null)
+  const [clientRef] = useState(() => new TerminalMachineLink())
   const visibleRef = useRef(visible)
   visibleRef.current = visible
   const [list, setList] = useState<RoomTerminalList | null>(null)
   useEffect(() => {
     const created = new RoomTerminalList({ client: () => clientRef.current, target: terminalTarget(roomId) })
-    const held = holdRoomBrowserLink(host, kernelId, (state: Link) => { clientRef.current = state.client; if (state.client && visibleRef.current) void created.refresh() })
+    const held = holdTerminalLink(host, kernelId, (state: Link) => { clientRef.current = state.client; if (state.client && visibleRef.current) void created.refresh() })
     setList(created)
     if (visibleRef.current) created.start()
-    return () => { held.close(); created.stop(); clientRef.current = null; setList(null) }
+    return () => { keepTerminalLink(host, kernelId, held); created.stop(); clientRef.current = null; setList(null) }
   }, [host, kernelId, roomId])
   useEffect(() => {
     if (!list) return
@@ -93,7 +101,7 @@ const RoomTerminal = memo(function RoomTerminal({ host, kernelId, roomId, agents
 
 export default RoomTerminal
 
-const TerminalTabs = memo(function TerminalTabs({ offlineLine, visible, list, clientRef, roomId, agents, selectedAgent, machineOf }: { readonly offlineLine: string | null; readonly visible: boolean; readonly list: RoomTerminalList; readonly clientRef: { readonly current: RoomBrowserClient | null }; readonly roomId: string | null; readonly agents: readonly RoomAgent[]; readonly selectedAgent: string | null; readonly machineOf: (agentId: string) => RoomMachine | null }) {
+const TerminalTabs = memo(function TerminalTabs({ offlineLine, visible, list, clientRef, roomId, agents, selectedAgent, machineOf }: { readonly offlineLine: string | null; readonly visible: boolean; readonly list: RoomTerminalList; readonly clientRef: TerminalMachineLink; readonly roomId: string | null; readonly agents: readonly RoomAgent[]; readonly selectedAgent: string | null; readonly machineOf: (agentId: string) => RoomMachine | null }) {
   const state = useSyncExternalStore(list.subscribe.bind(list), () => list.state)
   const [chosen, setChosen] = useState<string | null>(null)
   const phone = useCompact()
@@ -231,7 +239,7 @@ const TerminalTabs = memo(function TerminalTabs({ offlineLine, visible, list, cl
 })
 
 /** One terminal's screen. It stays mounted, laid out at the view's size but not painted, while another tab shows: switching back never redraws from nothing, and rows drawn while it was away are never cut off by a later fit. */
-const TerminalScreen = memo(function TerminalScreen({ terminal, roomId, clientRef, tabs, shown, phone }: { readonly phone: boolean; readonly terminal: RoomTerminalSummary; readonly roomId: string | null; readonly clientRef: { readonly current: RoomBrowserClient | null }; readonly tabs: RoomTerminalList; readonly shown: boolean }) {
+const TerminalScreen = memo(function TerminalScreen({ terminal, roomId, clientRef, tabs, shown, phone }: { readonly phone: boolean; readonly terminal: RoomTerminalSummary; readonly roomId: string | null; readonly clientRef: TerminalMachineLink; readonly tabs: RoomTerminalList; readonly shown: boolean }) {
   // The emulator measures the box it opens in, so that box carries no padding of its own: the screen's inset is the surface's offset.
   const surface = useRef<HTMLDivElement>(null)
   const emulator = useRef<RoomTerminalEmulator | null>(null)
@@ -303,7 +311,7 @@ const TerminalScreen = memo(function TerminalScreen({ terminal, roomId, clientRe
         }
       }
       session.current = new RoomTerminalSession({
-        client: async () => { const client = clientRef.current; if (!client) throw new Error("No machine link."); return client },
+        client: () => clientRef.ready(),
         target: roomId !== null && terminal.host_agent ? { sessionId: roomId, hostAgent: terminal.host_agent } : terminalTarget(roomId),
         terminalId: terminal.terminal_id, screen: made.screen,
         // An ended terminal shows what it last drew, without a cursor waiting for keys.
@@ -366,8 +374,9 @@ const TerminalScreen = memo(function TerminalScreen({ terminal, roomId, clientRe
 interface KernelTerminalPool {
   readonly kernelId: KernelId
   readonly list: RoomTerminalList
-  readonly clientRef: { current: RoomBrowserClient | null }
-  readonly close: () => void
+  readonly clientRef: TerminalMachineLink
+  /** `keep`: the window closed, and the machine's link waits a while for the next one. */
+  readonly close: (keep?: boolean) => void
 }
 
 const terminalMinProtocol = 1012
@@ -422,7 +431,7 @@ export const MachineTerminal = memo(function MachineTerminal({ navigator, host, 
     }
     for (const id of kernels.filter(usable).map(k => k.id)) {
       if (pools.current.has(id)) continue
-      const clientRef: { current: RoomBrowserClient | null } = { current: null }
+      const clientRef = new TerminalMachineLink()
       const list = new RoomTerminalList({
         client: () => clientRef.current,
         target: terminalTarget(null),
@@ -430,9 +439,9 @@ export const MachineTerminal = memo(function MachineTerminal({ navigator, host, 
         onTerminals: terminals => { navigator.data?.put(kernelTerminalsResource, id, undefined, terminals) },
       })
       const unsub = list.subscribe(() => bump(v => v + 1))
-      const held = holdRoomBrowserLink(host, id, (state: Link) => { clientRef.current = state.client; if (state.client && visibleRef.current) void list.refresh() })
+      const held = holdTerminalLink(host, id, (state: Link) => { clientRef.current = state.client; if (state.client && visibleRef.current) void list.refresh() })
       if (visibleRef.current) list.start()
-      pools.current.set(id, { kernelId: id, list, clientRef, close: () => { unsub(); held.close(); list.stop(); clientRef.current = null } })
+      pools.current.set(id, { kernelId: id, list, clientRef, close: (keep = false) => { unsub(); if (keep) keepTerminalLink(host, id, held); else held.close(); list.stop(); clientRef.current = null } })
     }
     bump(v => v + 1)
   }, [host, navigator, kernelIds, outdatedKey])
@@ -450,7 +459,7 @@ export const MachineTerminal = memo(function MachineTerminal({ navigator, host, 
       bump(v => v + 1)
     })
   }, [navigator])
-  useEffect(() => () => { for (const pool of pools.current.values()) pool.close(); pools.current.clear() }, [])
+  useEffect(() => () => { for (const pool of pools.current.values()) pool.close(true); pools.current.clear() }, [])
 
   // Only the selected machine's terminals are shown, falling back to remembered terminals before its pool attaches.
   const pool = selected ? pools.current.get(selected.id) : undefined
