@@ -1860,15 +1860,33 @@ impl AttestedReleaseFixture {
             ),
             ("FFMPEG-NOTICE.txt", b"FFmpeg 7.1.6 notice"),
         ];
-        let builtin_mail_archive: &[u8] = b"signed-mail-archive\n";
-        let builtin_mail_pin: &[u8] = b"{\"publisher_id\":\"com.chariox\",\"key_id\":\"k1\",\"public_key_base64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}\n";
+        let builtin_app_ids: &[&str] = match builtin_apps_case {
+            "boot-without-calendar" => &["mail"],
+            "boot-without-mail" => &["calendar"],
+            "boot-with-camera" => &["calendar", "camera", "mail"],
+            case if case.starts_with("boot-") => &["calendar", "mail"],
+            _ => &["mail"],
+        };
+        let builtin_app_pin: &[u8] = b"{\"publisher_id\":\"com.chariox\",\"key_id\":\"k1\",\"public_key_base64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}\n";
+        let builtin_app_files = builtin_app_ids
+            .iter()
+            .flat_map(|id| {
+                [
+                    (
+                        format!("com.chariox.{id}.chariox-app"),
+                        format!("signed-{id}-archive\n").into_bytes(),
+                    ),
+                    (
+                        format!("com.chariox.{id}.publisher.json"),
+                        builtin_app_pin.to_vec(),
+                    ),
+                ]
+            })
+            .collect::<Vec<_>>();
         let builtin_apps_digest = {
             let mut hash = Sha256::new();
             hash.update(format!("directory:1:.:{}:", 0o755_u32));
-            for (name, bytes) in [
-                ("com.chariox.mail.chariox-app", builtin_mail_archive),
-                ("com.chariox.mail.publisher.json", builtin_mail_pin),
-            ] {
+            for (name, bytes) in &builtin_app_files {
                 hash.update(format!(
                     "file:{}:{}:{}:{}:",
                     name.len(),
@@ -2037,20 +2055,20 @@ impl AttestedReleaseFixture {
         }
         match builtin_apps_case {
             "absent" => {}
-            "boot-pair" | "partial-boot-pair" => {
+            case if case.starts_with("boot-") => {
                 let artifacts = manifest["artifacts"]
                     .as_array_mut()
                     .expect("manifest artifact list");
-                artifacts.push(serde_json::json!({
-                    "name": "com.chariox.mail.chariox-app",
-                    "path": "/usr/local/share/chariox/apps/com.chariox.mail.chariox-app",
-                    "sha256": format!("sha256:{:x}", Sha256::digest(builtin_mail_archive)),
-                }));
-                if builtin_apps_case == "boot-pair" {
+                for (name, bytes) in &builtin_app_files {
+                    if case == "boot-without-calendar-pin"
+                        && name == "com.chariox.calendar.publisher.json"
+                    {
+                        continue;
+                    }
                     artifacts.push(serde_json::json!({
-                        "name": "com.chariox.mail.publisher.json",
-                        "path": "/usr/local/share/chariox/apps/com.chariox.mail.publisher.json",
-                        "sha256": format!("sha256:{:x}", Sha256::digest(builtin_mail_pin)),
+                        "name": name,
+                        "path": format!("/usr/local/share/chariox/apps/{name}"),
+                        "sha256": format!("sha256:{:x}", Sha256::digest(bytes)),
                     }));
                 }
             }
@@ -2122,10 +2140,7 @@ impl AttestedReleaseFixture {
             fs::create_dir_all(&apps_dir).expect("create release built-in apps dir");
             fs::set_permissions(&apps_dir, fs::Permissions::from_mode(0o755))
                 .expect("chmod built-in apps dir");
-            for (name, bytes) in [
-                ("com.chariox.mail.chariox-app", builtin_mail_archive),
-                ("com.chariox.mail.publisher.json", builtin_mail_pin),
-            ] {
+            for (name, bytes) in &builtin_app_files {
                 let path = apps_dir.join(name);
                 fs::write(&path, bytes).expect("write release built-in app file");
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
@@ -2723,9 +2738,28 @@ fn managed_release_evidence_verifies_display_codec_attestation() {
 fn managed_release_evidence_verifies_builtin_apps_and_refuses_absent_or_tampered() {
     for (case, expected_error) in [
         ("tree", None),
-        ("boot-pair", None),
-        ("absent", Some("missing required built-in Apps")),
-        ("partial-boot-pair", Some("missing required built-in Apps")),
+        ("boot-release", None),
+        ("absent", Some("must list exactly the built-in Apps")),
+        (
+            "boot-without-calendar",
+            Some("must list exactly the built-in Apps"),
+        ),
+        (
+            "boot-without-mail",
+            Some("must list exactly the built-in Apps"),
+        ),
+        (
+            "boot-without-calendar-pin",
+            Some("must list exactly the built-in Apps"),
+        ),
+        (
+            "boot-with-camera",
+            Some("must list exactly the built-in Apps"),
+        ),
+        (
+            "boot-tampered-calendar",
+            Some("com.chariox.calendar.chariox-app"),
+        ),
         (
             "missing-attestation",
             Some("source identity or target is invalid"),
@@ -2757,13 +2791,14 @@ fn managed_release_evidence_verifies_builtin_apps_and_refuses_absent_or_tampered
             &trusted_builder,
         )
         .expect("install independent builder pin");
-        if case == "tampered-mail" {
+        if let "tampered-mail" | "boot-tampered-calendar" = case {
             use std::os::unix::fs::PermissionsExt;
-            let mail = fixture
-                .release_root
-                .join("usr/local/share/chariox/apps/com.chariox.mail.chariox-app");
-            fs::write(&mail, b"tampered-mail\n").expect("tamper built-in mail");
-            fs::set_permissions(&mail, fs::Permissions::from_mode(0o644)).unwrap();
+            let id = case.rsplit('-').next().unwrap();
+            let archive = fixture.release_root.join(format!(
+                "usr/local/share/chariox/apps/com.chariox.{id}.chariox-app"
+            ));
+            fs::write(&archive, b"tampered-archive\n").expect("tamper built-in App");
+            fs::set_permissions(&archive, fs::Permissions::from_mode(0o644)).unwrap();
         }
         let result = super::release::verify_release_evidence(
             &fixture.config.manifest_path,
@@ -3122,16 +3157,18 @@ fn packaged_boot_release_passes_managed_bootstrap_evidence_verification() {
 
     let builtin_apps_input = root.join("builtin-apps-input");
     fs::create_dir_all(&builtin_apps_input).unwrap();
-    fs::write(
-        builtin_apps_input.join("com.chariox.mail.chariox-app"),
-        "signed-mail-archive\n",
+    for id in ["calendar", "mail"] {
+        fs::write(
+            builtin_apps_input.join(format!("com.chariox.{id}.chariox-app")),
+            format!("signed-{id}-archive\n"),
+        )
+        .unwrap();
+        fs::write(
+            builtin_apps_input.join(format!("com.chariox.{id}.publisher.json")),
+            "{\"publisher_id\":\"com.chariox\",\"key_id\":\"k1\",\"public_key_base64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}\n",
     )
     .unwrap();
-    fs::write(
-        builtin_apps_input.join("com.chariox.mail.publisher.json"),
-        "{\"publisher_id\":\"com.chariox\",\"key_id\":\"k1\",\"public_key_base64\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"}\n",
-    )
-    .unwrap();
+    }
 
     let packager = repo_root.join("scripts/package-runtime-release.mjs");
     let missing_builtin = Command::new("node")
