@@ -75,6 +75,8 @@ export async function mount(document: Document, local: Awaited<ReturnType<typeof
   const principal = await identity.principal()
   const remembered = await readRememberedRecords(principal)
   const data = createDataStore({ principal, persistence: indexedDbResourcePersistence(), remembered })
+  // What an earlier owner or an earlier local kernel left in this browser goes at each start (row 1570).
+  void data.settlePrincipal(principal)
   view.addEventListener("pagehide", () => { void data.flush() })
   const navigator = startNavigator({ directory, openKernelLink, data })
   const look = browserLook(view, async (show, preview) => {

@@ -9,6 +9,8 @@ import { createSelfHostedControlPlane, type StoredKernel } from "@chariox/contro
 import type { KernelId, KernelLink, KernelLinkStatus } from "@chariox/terminal-domain"
 import { browserClientStorage } from "@chariox/ui-web-platform/browser-client-storage"
 import type { browserKernelLinks } from "@chariox/ui-web-platform/browser-kernel-links"
+import { fakeIndexedDb } from "@chariox/ui-web-platform/fake-indexeddb.testing"
+import { indexedDbResourcePersistence, personDocDatabase } from "@chariox/ui-web-platform/indexeddb-resource-persistence"
 import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
 import { JSDOM } from "jsdom"
@@ -35,9 +37,9 @@ const noCarriers: readonly [] = []
 
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
 
-async function openPage(t: TestContext, kernel: KernelLink, { paired = false, desktopHost }: { readonly paired?: boolean; readonly desktopHost?: object } = {}) {
+async function openPage(t: TestContext, kernel: KernelLink, { paired = false, desktopHost, local = false, indexedDB }: { readonly paired?: boolean; readonly desktopHost?: object; readonly local?: boolean; readonly indexedDB?: IDBFactory } = {}) {
   const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', { pretendToBeVisual: true, url: "http://127.0.0.1:44123/terminal" })
-  const page = { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Node: dom.window.Node, MutationObserver: dom.window.MutationObserver, HTMLDialogElement: dom.window.HTMLDialogElement, IS_REACT_ACT_ENVIRONMENT: true, __charioxDesktopHost: desktopHost }
+  const page = { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Node: dom.window.Node, MutationObserver: dom.window.MutationObserver, HTMLDialogElement: dom.window.HTMLDialogElement, IS_REACT_ACT_ENVIRONMENT: true, __charioxDesktopHost: desktopHost, indexedDB }
   const before = Object.fromEntries(Object.keys(page).map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]))
   Object.assign(globalThis, page)
   Object.assign(dom.window, {
@@ -57,8 +59,14 @@ async function openPage(t: TestContext, kernel: KernelLink, { paired = false, de
     display: {},
     linkCarriers: { snapshot: () => noCarriers, subscribe: () => () => {}, setMode: async () => {} },
   })) as unknown as typeof browserKernelLinks
+  const session = local ? {
+    principal: "local-ui:kernel-1", accountOrigin: undefined, localKernelId: "kernel-1" as KernelId, openKernelLink: () => kernel, display: {},
+    identity: { ensureSession: async () => {}, principal: async () => "local-ui:kernel-1", lastPrincipal: () => "local-ui:kernel-1", generation: () => 1, userId: () => null },
+    directory: { list: async () => [{ kernelId: "kernel-1" as KernelId, displayName: "This device", issuer: "kernel", presence: "online" }], onChanged: () => () => {} },
+    linkCarriers: { snapshot: () => noCarriers, subscribe: () => () => {}, setMode: async () => {} },
+  } as unknown as Parameters<typeof mount>[1] : null
   let stop = () => {}
-  await act(async () => { stop = await mount(dom.window.document, null, openLinks) })
+  await act(async () => { stop = await mount(dom.window.document, session, openLinks) })
   t.after(async () => {
     await act(async () => { stop() })
     for (const [name, descriptor] of Object.entries(before)) {
@@ -197,4 +205,21 @@ test("the desktop app's own machine opens the shell at once, with its browser, a
   await page.click("[data-dock-item='browser']")
   await settle()
   assert.equal(page.doc.querySelector("[data-browser-window]")?.getAttribute("data-browser-kernel"), "kernel-1")
+})
+
+for (const local of [true, false]) test(`row 1570: ${local ? "the device's own page" : "the page of paired machines"} deletes what an earlier owner left in the browser and keeps its own`, async t => {
+  const own = local ? "local-ui:kernel-1" : "self-hosted"
+  const browser = fakeIndexedDb()
+  const record = (principal: string) => ({ principal, kernel: null, resource: "row-1570", params: "", data: [], revision: null, fetchedAt: 1, confirmedAt: 1, schema: 1 })
+  await indexedDbResourcePersistence(browser.factory, () => null).write([own, "local-ui:kernel-0"].map(principal => ({ kind: "put" as const, record: record(principal) })))
+  const people = personDocDatabase(browser.factory)
+  const saved = (await people.open()).transaction([people.store], "readwrite").objectStore(people.store).put({ principal: "local-ui:kernel-0" })
+  await new Promise(resolve => { saved.onsuccess = resolve })
+  const owners = (store?: string) => [...new Set([...browser.rows(store).values()].map(row => row.principal))]
+  assert.deepEqual([owners(), owners(people.store)], [[own, "local-ui:kernel-0"], ["local-ui:kernel-0"]])
+  await openPage(t, answeringKernel(async () => sessions), { local, paired: !local, indexedDB: browser.factory })
+  await settle()
+  assert.deepEqual(owners(), [own], "only the records of this page's owner are left")
+  assert.equal(owners(people.store).includes("local-ui:kernel-0"), false, "the earlier owner's settings are gone too")
+  assert.ok([...browser.rows().values()].some(row => row.resource === "row-1570"), "this page's own record is kept")
 })
