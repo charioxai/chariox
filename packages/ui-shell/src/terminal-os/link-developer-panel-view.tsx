@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useRef, useSyncExternalStore } from "react"
+import { memo, useEffect, useRef, useSyncExternalStore } from "react"
 import { Icon } from "./icon.js"
 import { carrierLabel, carrierModes, type LinkCarriers } from "./link-developer-tool.js"
 
 /** The prototype's right-side inspector, over the focused Room window. */
-export function LinkDeveloperTool({ carriers, kernelName, onClose }: { readonly carriers: LinkCarriers; readonly kernelName: (kernelId: string) => string; readonly onClose: () => void }) {
+export const LinkDeveloperTool = memo(function LinkDeveloperTool({ carriers, kernelName, onClose }: { readonly carriers: LinkCarriers; readonly kernelName: (kernelId: string) => string; readonly onClose: () => void }) {
   const links = useSyncExternalStore(carriers.subscribe, carriers.snapshot)
   const closeButton = useRef<HTMLButtonElement>(null)
   useEffect(() => closeButton.current?.focus(), [])
@@ -22,4 +22,4 @@ export function LinkDeveloperTool({ carriers, kernelName, onClose }: { readonly 
       </section>)}
     </div></div>
   </aside>
-}
+})

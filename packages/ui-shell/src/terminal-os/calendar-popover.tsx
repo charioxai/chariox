@@ -28,6 +28,7 @@ const monthYearFormat = new Intl.DateTimeFormat(undefined, { month: "long", year
 const fullDateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "full" })
 const shortTimeFormat = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" })
 const shortDate = (date: Date) => shortDateFormat.format(date)
+const WEEKDAYS = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] as const
 
 // All-day boundaries are UTC dates, while timed events follow local days, including across DST.
 function localTime(ms: number, allDay?: boolean) {
@@ -67,7 +68,7 @@ const Agenda = memo(function Agenda({ events, date }: { events: readonly Calenda
 })
 
 // Mount immediately after the clock button. The portal keeps the panel outside the status bar's clipped slots.
-export function CalendarPopover({ now, loadEvents, openCalendar, onDismiss }: Props) {
+export const CalendarPopover = memo(function CalendarPopover({ now, loadEvents, openCalendar, onDismiss }: Props) {
   const compact = useCompact()
   const marker = useRef<HTMLTemplateElement>(null)
   const panel = useRef<HTMLElement>(null)
@@ -129,7 +130,7 @@ export function CalendarPopover({ now, loadEvents, openCalendar, onDismiss }: Pr
           </div>
         </header>
         <div style={{ display: "grid", gridTemplateColumns: "repeat(7, minmax(0, 1fr))", textAlign: "center" }}>
-          {["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"].map(day => <small key={day}>{day}</small>)}
+          {WEEKDAYS.map(day => <small key={day}>{day}</small>)}
           {monthCells.map(cell => {
             const selected = date.getDate() === cell.index + 1
             const current = cell.time === todayMs
@@ -158,4 +159,4 @@ export function CalendarPopover({ now, loadEvents, openCalendar, onDismiss }: Pr
         </button>
       </section>, host)}
   </>
-}
+})

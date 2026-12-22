@@ -15196,3 +15196,29 @@ test("1394 Wave 178: VoiceCallsSettings, SourcePrompt/SourceBuild, PickFromScree
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
 })
+
+test("1394 Wave 179: Icon, ProviderIcon, Toast, BrowserAudioPill, CalendarPopover, PaneFind, ChunkLoadFailed, LinkDeveloperTool, and ShellLink memoize", async () => {
+  const { Icon } = await import("./icon.js")
+  const { ProviderIcon } = await import("./provider-icon.js")
+  const { Toast } = await import("./toast.js")
+  const { BrowserAudioPill } = await import("./browser-audio-indicator.js")
+  const { CalendarPopover } = await import("./calendar-popover.js")
+  const { PaneFind } = await import("./pane-find.js")
+  const { ChunkLoadFailed } = await import("./chunk-load-failed.js")
+  const { LinkDeveloperTool } = await import("./link-developer-panel-view.js")
+  const { ShellLink } = await import("./shell-link.js")
+
+  for (const [name, comp] of [
+    ["Icon", Icon],
+    ["ProviderIcon", ProviderIcon],
+    ["Toast", Toast],
+    ["BrowserAudioPill", BrowserAudioPill],
+    ["CalendarPopover", CalendarPopover],
+    ["PaneFind", PaneFind],
+    ["ChunkLoadFailed", ChunkLoadFailed],
+    ["LinkDeveloperTool", LinkDeveloperTool],
+    ["ShellLink", ShellLink],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+})

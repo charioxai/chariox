@@ -3,9 +3,11 @@
  * What a view whose code failed to load shows in its place. Chrome keeps a failed module import for the life of the page, and a
  * deploy can replace the chunk, so asking again on this page fails the same way: a reload is what loads it.
  */
-export function ChunkLoadFailed({ message, autoFocus = false }: { readonly message: string; readonly autoFocus?: boolean }) {
+import { memo } from "react"
+
+export const ChunkLoadFailed = memo(function ChunkLoadFailed({ message, autoFocus = false }: { readonly message: string; readonly autoFocus?: boolean }) {
   return <>
     <p role="alert" data-chunk-load-failed>{message}</p>
     <button type="button" className="button-inverted" data-action="reload-after-failed-chunk" autoFocus={autoFocus} onClick={event => event.currentTarget.ownerDocument.defaultView?.location.reload()}>Reload Chariox</button>
   </>
-}
+})
