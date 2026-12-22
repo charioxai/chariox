@@ -1443,10 +1443,12 @@ export class BrowserCdpClient {
     }
   }
 
-  async wait(rawRequest) {
+  async wait(rawRequest, { signal } = {}) {
+    assertNotCancelled(signal);
     const targetId = requiredIdentity(rawRequest?.target_id, "target_id");
     const documentId = requiredIdentity(rawRequest?.document_id, "document_id");
     const { connection, sessionId } = await this.resolvePageTarget(targetId);
+    assertNotCancelled(signal);
     try {
       return {
         browser_generation: this.browserGeneration,
@@ -1458,6 +1460,7 @@ export class BrowserCdpClient {
           kind: rawRequest?.kind,
           selector: rawRequest?.selector,
           timeoutMs: rawRequest?.timeout_ms,
+          signal,
         })),
       };
     } catch (error) {
