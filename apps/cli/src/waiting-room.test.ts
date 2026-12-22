@@ -5,38 +5,38 @@ import { roomListTimestampLabel } from "@chariox/kernel-client/room-list-activit
 import { kernelShapedCatalog } from "./kernel-shaped-catalog.fixture.js"
 
 import {
-  MAX_VISIBLE_WAITING_ROOM_SESSIONS,
-  createWaitingRoomState,
-  cycleWaitingRoomValue,
-  moveWaitingRoomFocus,
-  waitingRoomChoice,
-  waitingRoomRows,
+  MAX_VISIBLE_WAITING_ROOM_SESSIONS as MAX_VISIBLE_ROOM_LIST_SESSIONS,
+  createWaitingRoomState as createRoomListState,
+  cycleWaitingRoomValue as cycleRoomListValue,
+  moveWaitingRoomFocus as moveRoomListFocus,
+  waitingRoomChoice as roomListChoice,
+  waitingRoomRows as roomListRows,
 } from "./waiting-room.js"
-import { __setWaitingRoomWorktreeInventoryForTest } from "./waiting-room-worktrees.js"
+import { __setWaitingRoomWorktreeInventoryForTest as __setWorktreeInventoryForTest } from "./waiting-room-worktrees.js"
 import { registerKernelProviders, testProviderCatalog } from "./kernel-provider-registry.fixture.js"
 
 registerKernelProviders()
 
 test("MP-08/MP-10 cold inventory waits for the provider catalog before showing start values", () => {
   const catalog = testProviderCatalog({ source: "local_fallback" })
-  const state = createWaitingRoomState([], catalog, "codex", "default", "")
-  const rows = waitingRoomRows(state, [], catalog, { inventoryStatus: "ready", collaborationBackend: "cloud",
+  const state = createRoomListState([], catalog, "codex", "default", "")
+  const rows = roomListRows(state, [], catalog, { inventoryStatus: "ready", collaborationBackend: "cloud",
     relay: { configured: true, connected: true, daemon_id: "cold-kernel" }, kernels: [{
     kernel_id: "cold-kernel", machine_id: "cold-machine",
   }] })
   for (const id of ["new", "launch-machine", "launch-kernel", "provider", "model"]) {
     assert.match(rows.find(row => row.id === id)!.value, /^loading/)
   }
-  const empty = waitingRoomRows(state, [], catalog, { inventoryStatus: "ready", collaborationBackend: "cloud" })
+  const empty = roomListRows(state, [], catalog, { inventoryStatus: "ready", collaborationBackend: "cloud" })
   assert.doesNotMatch(empty.find(row => row.id === "launch-machine")!.value, /^loading/)
-  const detached = waitingRoomRows(state, [], catalog, { inventoryStatus: "ready", collaborationBackend: "cloud",
+  const detached = roomListRows(state, [], catalog, { inventoryStatus: "ready", collaborationBackend: "cloud",
     kernels: [{ kernel_id: "cold-kernel", machine_id: "cold-machine" }] })
   assert.equal(detached.find(row => row.id === "launch-kernel")!.selectable, true, "detached directory selection must remain reachable")
-  const localEmpty = waitingRoomRows(state, [], catalog, { inventoryStatus: "ready", collaborationBackend: "local" })
+  const localEmpty = roomListRows(state, [], catalog, { inventoryStatus: "ready", collaborationBackend: "local" })
   assert.doesNotMatch(localEmpty.find(row => row.id === "model")!.value, /^loading/, "completed local empty discovery must also settle")
 })
 
-test("waiting room cycles model and effort from provider catalog", () => {
+test("room list cycles model and effort from provider catalog", () => {
   const catalog = {
     ...testProviderCatalog(),
     all: [
@@ -59,61 +59,61 @@ test("waiting room cycles model and effort from provider catalog", () => {
     default: { codex: "gpt-5.4", opencode: "gpt-5.4" },
     connected: ["codex", "opencode"],
   }
-  let state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high")
-  state = moveWaitingRoomFocus(state, [], 3)
+  let state = createRoomListState([], catalog, "opencode", "opencode/gpt-5.4", "high")
+  state = moveRoomListFocus(state, [], 3)
   // Providers come in the kernel's order (antigravity, claude, codex, opencode): Codex is one step back from OpenCode.
-  state = cycleWaitingRoomValue(state, [], catalog, -1)
-  assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "provider")?.value, "Codex")
-  assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "model")?.value, "GPT-5.4")
-  state = cycleWaitingRoomValue(state, [], catalog, 1)
-  assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "provider")?.value, "OpenCode")
-  state = moveWaitingRoomFocus(state, [], 2)
-  state = cycleWaitingRoomValue(state, [], catalog, 1)
-  assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "model")?.value, "GPT-5 mini")
-  state = moveWaitingRoomFocus(state, [], 1)
-  state = cycleWaitingRoomValue(state, [], catalog, 1)
-  assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "effort")?.value, "Low")
+  state = cycleRoomListValue(state, [], catalog, -1)
+  assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "provider")?.value, "Codex")
+  assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "model")?.value, "GPT-5.4")
+  state = cycleRoomListValue(state, [], catalog, 1)
+  assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "provider")?.value, "OpenCode")
+  state = moveRoomListFocus(state, [], 2)
+  state = cycleRoomListValue(state, [], catalog, 1)
+  assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "model")?.value, "GPT-5 mini")
+  state = moveRoomListFocus(state, [], 1)
+  state = cycleRoomListValue(state, [], catalog, 1)
+  assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "effort")?.value, "Low")
 })
 
-test("waiting room cycles Claude modes as provider backends", () => {
+test("room list cycles Claude modes as provider backends", () => {
   const catalog = kernelShapedCatalog()
-  let state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high")
+  let state = createRoomListState([], catalog, "opencode", "opencode/gpt-5.4", "high")
 
-  state = moveWaitingRoomFocus(state, [], 3)
-  state = cycleWaitingRoomValue(state, [], catalog, -1)
-  assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "provider")?.value, "Codex")
+  state = moveRoomListFocus(state, [], 3)
+  state = cycleRoomListValue(state, [], catalog, -1)
+  assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "provider")?.value, "Codex")
 
-  state = cycleWaitingRoomValue(state, [], catalog, -1)
-  assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "provider")?.value, "Claude interactive")
-  assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "model")?.value, "Sonnet 5.5")
+  state = cycleRoomListValue(state, [], catalog, -1)
+  assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "provider")?.value, "Claude interactive")
+  assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "model")?.value, "Sonnet 5.5")
 
-  state = cycleWaitingRoomValue(state, [], catalog, -1)
-  assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "provider")?.value, "Claude")
-  assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "model")?.value, "Sonnet 5.5")
+  state = cycleRoomListValue(state, [], catalog, -1)
+  assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "provider")?.value, "Claude")
+  assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "model")?.value, "Sonnet 5.5")
 
-  state = moveWaitingRoomFocus(state, [], 3)
-  state = cycleWaitingRoomValue(state, [], catalog, 1)
-  state = cycleWaitingRoomValue(state, [], catalog, 1)
-  assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "effort")?.value, "Max")
+  state = moveRoomListFocus(state, [], 3)
+  state = cycleRoomListValue(state, [], catalog, 1)
+  state = cycleRoomListValue(state, [], catalog, 1)
+  assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "effort")?.value, "Max")
 })
 
 
-test("waiting room cycles selectable themes", () => {
+test("room list cycles selectable themes", () => {
   const catalog = testProviderCatalog()
-  let state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high", "sober")
+  let state = createRoomListState([], catalog, "opencode", "opencode/gpt-5.4", "high", "sober")
 
-  assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "theme")?.value, "Sober")
+  assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "theme")?.value, "Sober")
 
-  state = moveWaitingRoomFocus(state, [], -1)
+  state = moveRoomListFocus(state, [], -1)
   assert.equal(state.focus, "theme")
 
-  state = cycleWaitingRoomValue(state, [], catalog, 1)
+  state = cycleRoomListValue(state, [], catalog, 1)
   assert.equal(state.themeId, "matrix")
-  assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "theme")?.value, "Matrix")
+  assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "theme")?.value, "Matrix")
 })
 
-test("waiting room cycles existing worktrees and the create-worktree option", () => {
-  __setWaitingRoomWorktreeInventoryForTest({
+test("room list cycles existing worktrees and the create-worktree option", () => {
+  __setWorktreeInventoryForTest({
     workspacePath: "/workspace",
     currentWorktreePath: "/workspace",
     options: [
@@ -143,23 +143,23 @@ test("waiting room cycles existing worktrees and the create-worktree option", ()
 
   try {
     const catalog = testProviderCatalog()
-    let state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high")
+    let state = createRoomListState([], catalog, "opencode", "opencode/gpt-5.4", "high")
 
-    state = moveWaitingRoomFocus(state, [], 8)
+    state = moveRoomListFocus(state, [], 8)
     assert.equal(state.focus, "worktree")
-    assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "worktree")?.value, "main")
+    assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "worktree")?.value, "main")
 
-    state = cycleWaitingRoomValue(state, [], catalog, 1)
-    assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "worktree")?.value, "feature/login")
+    state = cycleRoomListValue(state, [], catalog, 1)
+    assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "worktree")?.value, "feature/login")
 
-    state = cycleWaitingRoomValue(state, [], catalog, 1)
-    assert.equal(waitingRoomRows(state, [], catalog).find((row) => row.id === "worktree")?.value, "Create worktree")
+    state = cycleRoomListValue(state, [], catalog, 1)
+    assert.equal(roomListRows(state, [], catalog).find((row) => row.id === "worktree")?.value, "Create worktree")
   } finally {
-    __setWaitingRoomWorktreeInventoryForTest(null)
+    __setWorktreeInventoryForTest(null)
   }
 })
 
-test("waiting room cycles slices for new sessions", () => {
+test("room list cycles slices for new sessions", () => {
   const catalog = testProviderCatalog()
   const slices = [{
     id: "slice-1",
@@ -178,29 +178,29 @@ test("waiting room cycles slices for new sessions", () => {
     created_at_ms: 0,
     updated_at_ms: 0,
   }]
-  let state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high")
+  let state = createRoomListState([], catalog, "opencode", "opencode/gpt-5.4", "high")
 
-  state = moveWaitingRoomFocus(state, [], 10, { slices })
+  state = moveRoomListFocus(state, [], 10, { slices })
   assert.equal(state.focus, "slice")
-  assert.equal(waitingRoomRows(state, [], catalog, { slices }).find((row) => row.id === "slice")?.value, "off")
+  assert.equal(roomListRows(state, [], catalog, { slices }).find((row) => row.id === "slice")?.value, "off")
 
-  state = cycleWaitingRoomValue(state, [], catalog, 1, undefined, { slices })
-  assert.deepEqual(waitingRoomChoice(state, [], catalog, { slices }).sliceCreate, { displayMode: "headless" })
-  assert.equal(waitingRoomRows(state, [], catalog, { slices }).find((row) => row.id === "slice")?.value, "new headless")
+  state = cycleRoomListValue(state, [], catalog, 1, undefined, { slices })
+  assert.deepEqual(roomListChoice(state, [], catalog, { slices }).sliceCreate, { displayMode: "headless" })
+  assert.equal(roomListRows(state, [], catalog, { slices }).find((row) => row.id === "slice")?.value, "new headless")
 
-  state = cycleWaitingRoomValue(state, [], catalog, 1, undefined, { slices })
-  assert.deepEqual(waitingRoomChoice(state, [], catalog, { slices }).sliceCreate, { displayMode: "headed" })
-  assert.equal(waitingRoomRows(state, [], catalog, { slices }).find((row) => row.id === "slice")?.value, "new headed")
+  state = cycleRoomListValue(state, [], catalog, 1, undefined, { slices })
+  assert.deepEqual(roomListChoice(state, [], catalog, { slices }).sliceCreate, { displayMode: "headed" })
+  assert.equal(roomListRows(state, [], catalog, { slices }).find((row) => row.id === "slice")?.value, "new headed")
 
-  state = cycleWaitingRoomValue(state, [], catalog, 1, undefined, { slices })
-  assert.equal(waitingRoomChoice(state, [], catalog, { slices }).sliceRef, "slice-1")
-  assert.equal(waitingRoomRows(state, [], catalog, { slices }).find((row) => row.id === "slice")?.value, "linux-dev (running, headless, 0 agents, auth missing codex)")
+  state = cycleRoomListValue(state, [], catalog, 1, undefined, { slices })
+  assert.equal(roomListChoice(state, [], catalog, { slices }).sliceRef, "slice-1")
+  assert.equal(roomListRows(state, [], catalog, { slices }).find((row) => row.id === "slice")?.value, "linux-dev (running, headless, 0 agents, auth missing codex)")
 })
 
-test("waiting room renders indented sections and only previews the last two active sessions", () => {
+test("room list renders indented sections and only previews the last two active sessions", () => {
   const catalog = testProviderCatalog()
   const baseCreatedAt = Date.UTC(2026, 3, 6, 10, 0)
-  const sessions = Array.from({ length: MAX_VISIBLE_WAITING_ROOM_SESSIONS + 3 }, (_, index) => ({
+  const sessions = Array.from({ length: MAX_VISIBLE_ROOM_LIST_SESSIONS + 3 }, (_, index) => ({
     id: `session-${index + 1}`,
     alias: index === 0 ? "alpha" : null,
     workspace_id: "/workspace",
@@ -211,10 +211,10 @@ test("waiting room renders indented sections and only previews the last two acti
     connected_cli_count: 0,
   }))
 
-  let state = createWaitingRoomState(sessions, catalog, "opencode", "opencode/gpt-5.4", "high")
-  state = moveWaitingRoomFocus(state, sessions, 11)
+  let state = createRoomListState(sessions, catalog, "opencode", "opencode/gpt-5.4", "high")
+  state = moveRoomListFocus(state, sessions, 11)
 
-  const firstWindow = waitingRoomRows(state, sessions, catalog)
+  const firstWindow = roomListRows(state, sessions, catalog)
   assert.equal(firstWindow[1]?.id, "launch-machine")
   assert.equal(firstWindow[1]?.indent, 1)
   assert.equal(firstWindow[2]?.id, "launch-kernel")
@@ -250,14 +250,14 @@ test("waiting room renders indented sections and only previews the last two acti
       roomListTimestampLabel(Date.UTC(2026, 3, 6, 10, 4)),
     ],
   )
-  assert.equal(firstWindow.filter((row) => row.id.startsWith("session:")).length, MAX_VISIBLE_WAITING_ROOM_SESSIONS)
+  assert.equal(firstWindow.filter((row) => row.id.startsWith("session:")).length, MAX_VISIBLE_ROOM_LIST_SESSIONS)
   assert.equal(firstWindow.some((row) => row.id === "session:session-3"), false)
 
-  for (let step = 0; step < MAX_VISIBLE_WAITING_ROOM_SESSIONS; step += 1) {
-    state = moveWaitingRoomFocus(state, sessions, 1)
+  for (let step = 0; step < MAX_VISIBLE_ROOM_LIST_SESSIONS; step += 1) {
+    state = moveRoomListFocus(state, sessions, 1)
   }
 
-  const scrolledWindow = waitingRoomRows(state, sessions, catalog)
+  const scrolledWindow = roomListRows(state, sessions, catalog)
   assert.equal(scrolledWindow.find((row) => row.focused)?.title, "session-4")
   assert.deepEqual(scrolledWindow.filter((row) => row.id.startsWith("session:")).map((row) => row.title), [
     "session-5",
@@ -265,7 +265,7 @@ test("waiting room renders indented sections and only previews the last two acti
   ])
 })
 
-test("waiting room renders session rows with alias text", () => {
+test("room list renders session rows with alias text", () => {
   const catalog = testProviderCatalog()
   const sessions = [{
     id: "session-1",
@@ -278,14 +278,14 @@ test("waiting room renders session rows with alias text", () => {
     connected_cli_count: 0,
   }]
 
-  const state = createWaitingRoomState(sessions, catalog, "opencode", "opencode/gpt-5.4", "high")
-  const rows = waitingRoomRows(state, sessions, catalog)
+  const state = createRoomListState(sessions, catalog, "opencode", "opencode/gpt-5.4", "high")
+  const rows = roomListRows(state, sessions, catalog)
   const aliasedSessionRow = rows.find((row) => row.id === "session:session-1")
 
   assert.equal(aliasedSessionRow?.title, "session-1 (frontend)")
 })
 
-test("waiting room marks sessions with public activity as working", () => {
+test("room list marks sessions with public activity as working", () => {
   const catalog = testProviderCatalog()
   const sessions = [{
     id: "session-1",
@@ -305,8 +305,8 @@ test("waiting room marks sessions with public activity as working", () => {
     },
   }]
 
-  const state = createWaitingRoomState(sessions, catalog, "opencode", "opencode/gpt-5.4", "high")
-  const rows = waitingRoomRows(state, sessions, catalog)
+  const state = createRoomListState(sessions, catalog, "opencode", "opencode/gpt-5.4", "high")
+  const rows = roomListRows(state, sessions, catalog)
   const activeSessionRow = rows.find((row) => row.id === "session:session-1")
 
   assert.equal(activeSessionRow?.title, "* session-1 (frontend)")
@@ -314,10 +314,10 @@ test("waiting room marks sessions with public activity as working", () => {
   assert.equal(activeSessionRow?.columns?.[0]?.trim(), "Working")
 })
 
-test("waiting room places join below start configuration and makes cloud relay login selectable", () => {
+test("room list places join below start configuration and makes cloud relay login selectable", () => {
   const catalog = testProviderCatalog()
-  let state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high")
-  const rows = waitingRoomRows(state, [], catalog, {
+  let state = createRoomListState([], catalog, "opencode", "opencode/gpt-5.4", "high")
+  const rows = roomListRows(state, [], catalog, {
     relay: {
       configured: false,
       connected: false,
@@ -341,9 +341,9 @@ test("waiting room places join below start configuration and makes cloud relay l
   assert.equal(rows.at(-1)?.id, "theme")
   assert.equal(rows.at(-1)?.indent, 0)
 
-  state = moveWaitingRoomFocus(state, [], 11)
+  state = moveRoomListFocus(state, [], 11)
   assert.equal(state.focus, "relay")
-  const relayRows = waitingRoomRows(state, [], catalog, {
+  const relayRows = roomListRows(state, [], catalog, {
     relay: {
       configured: false,
       connected: false,
@@ -355,7 +355,7 @@ test("waiting room places join below start configuration and makes cloud relay l
   assert.equal(relayConfigure?.selectable, true)
   assert.equal(relayConfigure?.focused, true)
 
-  const cloudNoticeRows = waitingRoomRows(state, [], catalog, {
+  const cloudNoticeRows = roomListRows(state, [], catalog, {
     cloudNotice: "Opening Chariox Cloud.\nurl=https://cloud.example/terminal?view=waiting",
     relay: {
       configured: false,
@@ -367,10 +367,10 @@ test("waiting room places join below start configuration and makes cloud relay l
   assert.equal(cloudNoticeRows.find((row) => row.id === "cloud-notice:1")?.value, "url=https://cloud.example/terminal?view=waiting")
 })
 
-test("waiting room shows loading rows before inventory arrives", () => {
+test("room list shows loading rows before inventory arrives", () => {
   const catalog = testProviderCatalog()
-  const state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high")
-  const rows = waitingRoomRows(state, [], catalog, {
+  const state = createRoomListState([], catalog, "opencode", "opencode/gpt-5.4", "high")
+  const rows = roomListRows(state, [], catalog, {
     inventoryStatus: "loading",
     loadingFrame: 2,
   })
@@ -383,8 +383,8 @@ test("waiting room shows loading rows before inventory arrives", () => {
 
 test("a failed first inventory attempt keeps placeholders while retrying", () => {
   const catalog = testProviderCatalog()
-  const state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high")
-  const rows = waitingRoomRows(state, [], catalog, {
+  const state = createRoomListState([], catalog, "opencode", "opencode/gpt-5.4", "high")
+  const rows = roomListRows(state, [], catalog, {
     inventoryStatus: "error",
     loadingFrame: 2,
   })
@@ -393,9 +393,9 @@ test("a failed first inventory attempt keeps placeholders while retrying", () =>
   assert.equal(rows.find(row => row.id === "machines-loading")?.value, "loading..")
 })
 
-test("waiting room shows relay kernels as selectable targets", () => {
+test("room list shows relay kernels as selectable targets", () => {
   const catalog = testProviderCatalog()
-  let state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high")
+  let state = createRoomListState([], catalog, "opencode", "opencode/gpt-5.4", "high")
   const remote = {
     relay: {
       configured: true,
@@ -424,10 +424,10 @@ test("waiting room shows relay kernels as selectable targets", () => {
     }],
   }
 
-  state = moveWaitingRoomFocus(state, [], 13, remote)
+  state = moveRoomListFocus(state, [], 13, remote)
   assert.equal(state.focus, "remote-kernel")
 
-  const rows = waitingRoomRows(state, [], catalog, remote)
+  const rows = roomListRows(state, [], catalog, remote)
   const kernelRow = rows.find((row) => row.id === "remote-kernel:kernel-1")
   assert.equal(kernelRow?.title, "builder-kernel @ builder")
   assert.equal(kernelRow?.value, "ready opencode,codex")
@@ -435,9 +435,9 @@ test("waiting room shows relay kernels as selectable targets", () => {
   assert.equal(kernelRow?.focused, true)
 })
 
-test("waiting room makes inactive machines and kernels selectable for deletion", () => {
+test("room list makes inactive machines and kernels selectable for deletion", () => {
   const catalog = testProviderCatalog()
-  let state = createWaitingRoomState([], catalog, "opencode", "opencode/gpt-5.4", "high")
+  let state = createRoomListState([], catalog, "opencode", "opencode/gpt-5.4", "high")
   const remote = {
     relay: {
       configured: true,
@@ -466,23 +466,23 @@ test("waiting room makes inactive machines and kernels selectable for deletion",
     }],
   }
 
-  state = moveWaitingRoomFocus(state, [], 12, remote)
+  state = moveRoomListFocus(state, [], 12, remote)
   assert.equal(state.focus, "machine")
-  let rows = waitingRoomRows(state, [], catalog, remote)
+  let rows = roomListRows(state, [], catalog, remote)
   const machineRow = rows.find((row) => row.id === "machine:machine-offline")
   assert.equal(machineRow?.selectable, true)
   assert.equal(machineRow?.focused, true)
 
-  state = moveWaitingRoomFocus(state, [], 1, remote)
+  state = moveRoomListFocus(state, [], 1, remote)
   assert.equal(state.focus, "remote-kernel")
-  rows = waitingRoomRows(state, [], catalog, remote)
+  rows = roomListRows(state, [], catalog, remote)
   const kernelRow = rows.find((row) => row.id === "remote-kernel:kernel-inactive")
   assert.equal(kernelRow?.value, "blocked opencode · next: run /machine kernels machine-offline; enable remote access on inactive-kernel or choose another kernel")
   assert.equal(kernelRow?.selectable, true)
   assert.equal(kernelRow?.focused, true)
 })
 
-test("waiting room keeps session metadata column widths stable across scroll windows", () => {
+test("room list keeps session metadata column widths stable across scroll windows", () => {
   const catalog = testProviderCatalog()
   const sessions = Array.from({ length: 12 }, (_, index) => ({
     id: `session-${index + 1}`,
@@ -495,20 +495,20 @@ test("waiting room keeps session metadata column widths stable across scroll win
     connected_cli_count: 0,
   }))
 
-  let state = createWaitingRoomState(sessions, catalog, "opencode", "opencode/gpt-5.4", "high")
-  state = moveWaitingRoomFocus(state, sessions, 4)
-  const firstWindow = waitingRoomRows(state, sessions, catalog)
+  let state = createRoomListState(sessions, catalog, "opencode", "opencode/gpt-5.4", "high")
+  state = moveRoomListFocus(state, sessions, 4)
+  const firstWindow = roomListRows(state, sessions, catalog)
   const scrolledWindowHeader = firstWindow.find((row) => row.id === "session-header")?.columns
   const firstWindowWidths = scrolledWindowHeader?.map((column) => column.length)
   assert.deepEqual(firstWindowWidths?.slice(0, 4), [12, 4, 4, 4])
   assert.ok((firstWindowWidths?.[4] ?? 0) >= 20, "activity should use the long status width baseline")
   assert.ok((firstWindowWidths?.[5] ?? 0) >= 20, "local timestamps may include a longer timezone label")
 
-  for (let step = 0; step < MAX_VISIBLE_WAITING_ROOM_SESSIONS; step += 1) {
-    state = moveWaitingRoomFocus(state, sessions, 1)
+  for (let step = 0; step < MAX_VISIBLE_ROOM_LIST_SESSIONS; step += 1) {
+    state = moveRoomListFocus(state, sessions, 1)
   }
 
-  const secondWindow = waitingRoomRows(state, sessions, catalog)
+  const secondWindow = roomListRows(state, sessions, catalog)
   const secondWindowHeader = secondWindow.find((row) => row.id === "session-header")?.columns
   const secondWindowWidths = secondWindowHeader?.map((column) => column.length)
   assert.deepEqual(secondWindowWidths, firstWindowWidths)
