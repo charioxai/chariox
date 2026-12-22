@@ -18,7 +18,16 @@ export interface OptimisticResourceActionOptions<T, P, A extends readonly unknow
   readonly predict: (previous: T | undefined, ...args: A) => T | undefined
   /** Return the authoritative value to store immediately, or `undefined` when the kernel's resource feed delivers it. */
   readonly send: (...args: A) => Promise<T | void>
+  /**
+   * Whether a record carries the change; absent, any record that arrives after the click counts as carrying it. One that does not may
+   * have been read before the change, also when it arrives after the machine's answer: the prediction then stays until a record that
+   * carries it, but at most `READ_BEFORE_MS` after that answer.
+   */
+  readonly reflected?: (confirmed: T | undefined, ...args: A) => boolean
 }
+
+/** How long after the machine's answer a record may still arrive that was read before the change. */
+const READ_BEFORE_MS = 1000
 
 /**
  * Shared client optimistic action controller (Row 670 / UI-OPTIMISTIC-01).
@@ -41,8 +50,12 @@ interface PendingMutation {
   readonly itemKey: string
   readonly apply: (base: unknown) => unknown
   settled: boolean
-  readonly beforeRevision: string | null
-  readonly beforeConfirmed: number | null
+  /** Whether a record carries the change; dropped `READ_BEFORE_MS` after the answer, when every record counts. */
+  reflected: ((confirmed: unknown) => boolean) | null
+  /** A record without the change arrived after the answer. */
+  overdue: boolean
+  beforeRevision: string | null
+  beforeConfirmed: number | null
   readonly startPutCount: number
 }
 
@@ -109,7 +122,8 @@ export function createOptimisticResourceController(): OptimisticResourceControll
       for (let i = pending.length - 1; i >= 0; i--) {
         const entry = pending[i]!
         if (entry.settled && (curRev !== entry.beforeRevision || curConfirmed !== entry.beforeConfirmed)) {
-          pending.splice(i, 1)
+          if (entry.reflected && !entry.reflected(store.confirmed(resource, kernel, params))) entry.overdue = true
+          else pending.splice(i, 1)
         }
       }
       recompose()
@@ -146,6 +160,8 @@ export function createOptimisticResourceController(): OptimisticResourceControll
         itemKey,
         apply: base => predict(base as Parameters<typeof predict>[0], ...args),
         settled: false,
+        reflected: options.reflected ? confirmed => options.reflected!(confirmed as Parameters<typeof predict>[0], ...args) : null,
+        overdue: false,
         beforeRevision,
         beforeConfirmed,
         startPutCount,
@@ -185,12 +201,18 @@ export function createOptimisticResourceController(): OptimisticResourceControll
           const curRev = store.revision(resource, kernel, params)
           const curConfirmed = store.confirmedAt(resource, kernel, params)
           const feedArrived = curRev !== beforeRevision || (curConfirmed !== beforeConfirmed && putCount === startPutCount)
-          if (feedArrived) {
+          if (feedArrived && (entry.reflected?.(store.confirmed(resource, kernel, params)) ?? true)) {
             removeToken(token)
             recompose()
           } else {
             entry.settled = true
+            entry.beforeRevision = curRev
+            entry.beforeConfirmed = curConfirmed
             ensureStoreSubscription()
+            if (entry.reflected) setTimeout(() => {
+              entry.reflected = null
+              if (entry.overdue && removeToken(token)) recompose()
+            }, READ_BEFORE_MS)
           }
         }
         return confirmed

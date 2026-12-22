@@ -13,6 +13,11 @@ export async function answerInboxCard(navigator: Navigator, entry: InboxEntry, c
   if (!response || typeof response !== "object" || !(acknowledgement in response)) throw new Error("The machine did not confirm the answer.")
 }
 
+/** The same question: one its machine raises again (a call it could not decline) or puts in other words (a refused passphrase) is new. */
+const sameQuestion = (card: PersonInbox["cards"][number], entry: InboxEntry) =>
+  card.kind === "needs_you" && entry.card.kind === "needs_you" && card.cardId === entry.card.cardId
+  && card.interaction.requestedAtMs === entry.card.interaction.requestedAtMs && card.interaction.message === entry.card.interaction.message
+
 /** Answers a card on its own machine: leaves the center at once and rolls back visibly if the machine refuses. */
 export function useInboxAnswer(navigator: Navigator) {
   return useOptimisticMultiResourceAction<PersonInbox, undefined, [InboxEntry, string, string?]>("inbox.answer", {
@@ -20,8 +25,10 @@ export function useInboxAnswer(navigator: Navigator) {
     target: entry => ({ kernel: entry.kernel.id, params: undefined }),
     itemKey: entry => `card:${entry.card.cardId}`,
     predict: (previous, entry) => previous && entry.card.kind === "needs_you"
-      ? { ...previous, cards: previous.cards.filter(card => card.cardId !== entry.card.cardId) }
+      ? { ...previous, cards: previous.cards.filter(card => !sameQuestion(card, entry)) }
       : undefined,
+    // A card that only got a new title at the tap (a caller's name) is still the answered one.
+    reflected: (confirmed, entry) => !confirmed?.cards.some(card => sameQuestion(card, entry)),
     send: (entry, choiceId, reply) => answerInboxCard(navigator, entry, choiceId, reply),
     failureMessage: "Couldn’t send your answer",
     failureDetails: (_previous, entry) => ({ machineName: entry.kernel.name }),

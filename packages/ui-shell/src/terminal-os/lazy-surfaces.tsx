@@ -7,6 +7,7 @@ import type { AgentRef, PromptService } from "@chariox/terminal-domain"
 import { memo, useEffect, useSyncExternalStore, type ComponentProps, type ReactNode } from "react"
 import { loadCarriedPane } from "./carry-layer.js"
 import { ChunkLoadFailed } from "./chunk-load-failed.js"
+import { withWindowDecoders } from "./data/window-decoders.js"
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
 import { loadMarkdownLibrary } from "./markdown-library-chunk.js"
 import { loadNotificationCenter } from "./notification-center/notification-center-chunk.js"
@@ -154,6 +155,10 @@ const kernelChooser = openedSurface("kernel-chooser.load", () => import("./kerne
 const optionChooser = openedSurface("option-chooser.load", () => import("./option-chooser.js"), (module, props: OptionChooserProps) => <module.OptionChooser {...props} />, props => failedOverlay(props.label, props.onClose), props => <DismissWhileLoading anchor={props.anchor} onClose={props.onClose} />)
 const ownerViewIndicator = openedSurface("owner-view-indicator.load", () => import("./owner-view-indicator.js"), (module, props: OwnerViewIndicatorProps) => <module.OwnerViewIndicator {...props} />, () => null)
 
+type IncomingCallSurfaceProps = ComponentProps<typeof import("./programs/phone/incoming-call-surface.js")["IncomingCallSurface"]>
+const incomingCallSurface = openedSurface("incoming-call-surface.load", () => withWindowDecoders(import("./programs/phone/incoming-call-surface.js")), (module, props: IncomingCallSurfaceProps) => <module.IncomingCallSurface {...props} />, () => <ChunkLoadFailed message="The call screen did not load." />)
+export const IncomingCallSurface = incomingCallSurface.Surface
+
 export const InteractionCards = interactionCards.Surface
 export const OfferNotices = offerNotices.Surface
 export const NoticeRow = noticeRow.Surface
@@ -167,7 +172,7 @@ export const LazyOwnerViewIndicator = ownerViewIndicator.Surface
 export const loadOwnerViewIndicator = ownerViewIndicator.load
 
 const roomSurfaceLoaders: readonly (() => Promise<unknown>)[] = [roomWork.load, interactionCards.load, offerNotices.load, usageLimitStripe.load, noticeRow.load, loadMarkdownLibrary]
-const prefetchLoaders: readonly (() => Promise<unknown>)[] = [interactionCards.load, offerNotices.load, usageLimitStripe.load, noticeRow.load, loadNotificationCenter, loadNotificationBanners, agentTriggerMenu.load, roomContentsFlyout.load, modelChooser.load, variantChooser.load, kernelChooser.load, optionChooser.load, ownerViewIndicator.load, deskOverview.load, paneFind.load, dictationMenu.load, tabArrangement.load, roomWindows.load, workflowWindows.load, shortcutHelp.load, loadCarriedPane, appsLauncher.load, roomWork.load, roomExtensions.load, filesRoomView.load, loadFilesBrowser, loadNewRoomDialog, roomAgentMenu.load, promptNotificationSourceMenu.load, loadPhoneModelSheet, skillPickerMenu.load, settingRefusalNotice.load, promptOptionsMenu.load]
+const prefetchLoaders: readonly (() => Promise<unknown>)[] = [interactionCards.load, offerNotices.load, usageLimitStripe.load, noticeRow.load, loadNotificationCenter, loadNotificationBanners, agentTriggerMenu.load, roomContentsFlyout.load, modelChooser.load, variantChooser.load, kernelChooser.load, optionChooser.load, ownerViewIndicator.load, deskOverview.load, paneFind.load, dictationMenu.load, tabArrangement.load, roomWindows.load, workflowWindows.load, shortcutHelp.load, loadCarriedPane, appsLauncher.load, roomWork.load, roomExtensions.load, filesRoomView.load, loadFilesBrowser, loadNewRoomDialog, roomAgentMenu.load, promptNotificationSourceMenu.load, loadPhoneModelSheet, skillPickerMenu.load, settingRefusalNotice.load, promptOptionsMenu.load, incomingCallSurface.load]
 let roomSurfacesPrefetched = false
 
 /** Starts the Room stripe and markdown chunks immediately when a Room opens or warms, so stripes never pop in behind history waiting for browser idle. */
