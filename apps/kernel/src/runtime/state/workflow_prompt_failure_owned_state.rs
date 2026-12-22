@@ -4597,23 +4597,13 @@ mod tests {
     // before it was still waiting for its settlement.
     #[tokio::test]
     async fn after_a_restart_the_next_turn_starts_once_and_only_after_the_ended_one_is_settled() {
+        // Never this machine's own tools: the next turn runs on the stand-in set below.
+        crate::test_support::isolated_env_test!();
+        std::env::set_var("CHARIOX_OPENCODE_BIN", "/nonexistent/no-opencode");
+        std::env::set_var("CHARIOX_CODEX_BIN", "/nonexistent/no-codex");
         let fixture = running_workflow_fixture("restart-queue-order").await;
         let session_id = fixture.session_id.clone();
         let agent_id = fixture.prompt.target_agent_id().to_string();
-        fixture
-            .runtime
-            .app
-            .lock()
-            .await
-            .agents
-            .set_agent_runtime_profile(
-                &agent_id,
-                "dev-stub",
-                Some("dev-stub".to_string()),
-                Some("default".to_string()),
-                crate::provider::ProviderResumeState::default(),
-            )
-            .expect("the agent runs on the stand-in provider");
         let (prompt_id, next_id, _) = step_dispatched_onto_gone_codex_thread(&fixture, true).await;
         let next_id = next_id.expect("a prompt waits behind the step");
         store_running_workflow(&fixture);
@@ -4629,6 +4619,21 @@ mod tests {
             .expect("the failure trigger clears");
 
         let fixture = restarted(fixture).await;
+        // The restart reads the stored agent, so the stand-in is set on the restarted kernel.
+        fixture
+            .runtime
+            .app
+            .lock()
+            .await
+            .agents
+            .set_agent_runtime_profile(
+                &agent_id,
+                "dev-stub",
+                Some("dev-stub".to_string()),
+                Some("default".to_string()),
+                crate::provider::ProviderResumeState::default(),
+            )
+            .expect("the agent runs on the stand-in provider");
         let owned = &fixture.runtime.owned;
         let agent_runs = || {
             owned
@@ -4667,19 +4672,30 @@ mod tests {
             "the next prompt still waits"
         );
 
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let start = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while active().is_none() {
                 fixture.runtime.reap_structured_prompt_jobs_and_dispatch();
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
-        .await
-        .expect("the settlement starts the queue");
+        .await;
+        assert!(
+            start.is_ok(),
+            "the settlement starts the queue: settled {}, runs {:?}, prompts {:?}",
+            settled(),
+            agent_runs(),
+            agent_prompt_ids(&fixture, &agent_id)
+        );
         assert!(settled(), "the ended turn was settled first");
         let started = active().expect("the next turn runs");
         assert_eq!(started.prompt(), "the next accepted prompt");
         let runs = agent_runs();
         assert_eq!(runs.len(), 1, "one provider run serves the next turn");
+        assert_eq!(
+            owned.provider_store.get_run(&runs[0]).unwrap().provider(),
+            "dev-stub",
+            "the next turn runs on the stand-in"
+        );
 
         let passes = tokio::time::Instant::now() + std::time::Duration::from_millis(300);
         while tokio::time::Instant::now() < passes {
