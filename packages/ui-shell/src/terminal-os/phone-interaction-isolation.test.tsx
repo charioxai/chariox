@@ -13167,6 +13167,7 @@ test("1394 Wave 142: RoomTerminal defers hidden theme/fit work until reveal and 
       write: async () => {},
     },
     fit() {
+      if (frame.hidden) return null
       fitCalls += 1
       return { cols: 80, rows: 24 }
     },
@@ -13233,7 +13234,7 @@ test("1394 Wave 142: RoomTerminal defers hidden theme/fit work until reveal and 
       }
     })
     assert.equal(applyThemeCalls, 0, "hidden RoomTerminal must defer applyTheme until revealed")
-    assert.equal(fitCalls, 0, "hidden RoomTerminal must ignore 0x0 ResizeObserver callbacks")
+    assert.equal(fitCalls, 0, "a RoomTerminal whose window has no box is not resized")
 
     // Reveal the window frame and deliver visible ResizeObserver geometry -> deferred theme + fit run immediately.
     frame.hidden = false

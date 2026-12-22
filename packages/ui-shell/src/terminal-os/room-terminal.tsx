@@ -293,14 +293,12 @@ const TerminalScreen = memo(function TerminalScreen({ terminal, roomId, clientRe
       element.ownerDocument.addEventListener("visibilitychange", syncVisibility)
       session.current.start()
       const view = element.ownerDocument.defaultView!
-      const sized = typeof view.ResizeObserver === "function" ? new view.ResizeObserver(entries => {
-        if (isHidden()) return
-        const rect = entries[entries.length - 1]?.contentRect
-        if (rect && (rect.width <= 0 || rect.height <= 0)) return
-        if (themeDirty.current) {
+      const sized = typeof view.ResizeObserver === "function" ? new view.ResizeObserver(() => {
+        if (themeDirty.current && !isHidden()) {
           themeDirty.current = false
           made.applyTheme()
         }
+        // A tab behind another follows the view's size too: its program keeps printing, and what it prints for an old width stays broken. A box without a size changes nothing.
         fit()
       }) : null
       sized?.observe(element)
