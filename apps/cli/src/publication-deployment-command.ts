@@ -13,12 +13,14 @@ import type { CloudControlProfile } from "./cloud-control-auth.js"
 
 export async function runPublicationDeploymentCommand(argv: readonly string[]): Promise<boolean> {
   if (argv[0] !== "publication") return false
-  const profile = await loadCloudClientControlProfile()
   const command = argv[1]
   if (command === "deploy") {
     const packagePath = argv[2]
-    if (!packagePath) throw new Error("usage: chariox publication deploy <package-dir|publication.json> --mode local-runtime|hosted-container")
+    if (!packagePath || !packagePath.trim() || packagePath.startsWith("--")) {
+      throw new Error("usage: chariox publication deploy <package-dir|publication.json> --mode local-runtime|hosted-container")
+    }
     const options = parseDeployOptions(argv.slice(3))
+    const profile = await loadCloudClientControlProfile()
     const deployment = await createPublicationDeploymentFromPackage({
       profile,
       packagePath,
@@ -34,26 +36,46 @@ export async function runPublicationDeploymentCommand(argv: readonly string[]): 
     return true
   }
   if (command === "deployments") {
-    await runDeploymentsCommand(profile, argv.slice(2))
+    await runDeploymentsCommand(argv.slice(2))
     return true
   }
   throw new Error("usage: chariox publication deploy|deployments")
 }
 
 async function runDeploymentsCommand(
-  profile: CloudControlProfile,
   argv: readonly string[],
 ): Promise<void> {
   const command = argv[0] ?? "list"
   if (command === "list") {
+    if (argv.length > 1) throw new Error("usage: chariox publication deployments list")
+    const profile = await loadCloudClientControlProfile()
     const deployments = await listPublicationDeployments(profile)
     for (const deployment of deployments) {
       process.stdout.write(formatPublicationDeploymentListRow(deployment) + "\n")
     }
     return
   }
+  if (!["show", "logs", "stop", "restart", "reupload"].includes(command)) {
+    throw new Error("usage: chariox publication deployments list|show|logs|stop|restart|reupload")
+  }
   const deploymentId = argv[1]
-  if (!deploymentId) throw new Error("usage: chariox publication deployments show|logs|stop|restart <deployment-id>; reupload <deployment-id> <package-dir|publication.json>")
+  if (!deploymentId || !deploymentId.trim()) {
+    throw new Error("usage: chariox publication deployments show|logs|stop|restart <deployment-id>; reupload <deployment-id> <package-dir|publication.json>")
+  }
+  if (command === "reupload") {
+    const packagePath = argv[2]
+    if (!packagePath || !packagePath.trim()) {
+      throw new Error("usage: chariox publication deployments reupload <deployment-id> <package-dir|publication.json>")
+    }
+    const profile = await loadCloudClientControlProfile()
+    const deployment = await reuploadPublicationDeploymentPackage({ profile, deploymentId, packagePath })
+    process.stdout.write([
+      `package reuploaded for ${deployment.id}`,
+      ...formatPublicationDeploymentSummary(deployment),
+    ].join("\n") + "\n")
+    return
+  }
+  const profile = await loadCloudClientControlProfile()
   if (command === "show") {
     process.stdout.write(JSON.stringify(await getPublicationDeployment(profile, deploymentId), null, 2) + "\n")
     return
@@ -65,22 +87,8 @@ async function runDeploymentsCommand(
     }
     return
   }
-  if (command === "stop" || command === "restart") {
-    await changePublicationDeployment(profile, deploymentId, command)
-    process.stdout.write(`${command} requested for ${deploymentId}\n`)
-    return
-  }
-  if (command === "reupload") {
-    const packagePath = argv[2]
-    if (!packagePath) throw new Error("usage: chariox publication deployments reupload <deployment-id> <package-dir|publication.json>")
-    const deployment = await reuploadPublicationDeploymentPackage({ profile, deploymentId, packagePath })
-    process.stdout.write([
-      `package reuploaded for ${deployment.id}`,
-      ...formatPublicationDeploymentSummary(deployment),
-    ].join("\n") + "\n")
-    return
-  }
-  throw new Error("usage: chariox publication deployments list|show|logs|stop|restart|reupload")
+  await changePublicationDeployment(profile, deploymentId, command as "stop" | "restart")
+  process.stdout.write(`${command} requested for ${deploymentId}\n`)
 }
 
 export function formatPublicationDeploymentListRow(deployment: PublicationDeploymentSummary): string {
@@ -129,14 +137,14 @@ function publicDeploymentWarning(): string {
 }
 
 function replicaSummary(deployment: PublicationDeploymentSummary): string {
-  const ready = typeof deployment.readyReplicaCount === "number" ? deployment.readyReplicaCount : null
-  const active = typeof deployment.activeReplicaCount === "number" ? deployment.activeReplicaCount : null
+  const ready = typeof deployment.readyReplicaCount === "number" && Number.isFinite(deployment.readyReplicaCount) ? deployment.readyReplicaCount : null
+  const active = typeof deployment.activeReplicaCount === "number" && Number.isFinite(deployment.activeReplicaCount) ? deployment.activeReplicaCount : null
   if (ready === null && active === null) return "unknown"
   return `${ready ?? "?"} ready/${active ?? "?"} active`
 }
 
 function queueSummary(deployment: PublicationDeploymentSummary): string {
-  return typeof deployment.queueDepth === "number" ? String(deployment.queueDepth) : "unknown"
+  return typeof deployment.queueDepth === "number" && Number.isFinite(deployment.queueDepth) ? String(deployment.queueDepth) : "unknown"
 }
 
 function errorSummary(deployment: PublicationDeploymentSummary): string {
@@ -157,14 +165,21 @@ function parseDeployOptions(argv: readonly string[]): {
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
     if (arg === "--mode") {
+      if (mode !== undefined) throw new Error("duplicate publication deploy option --mode")
       const value = argv[++index]
       if (value === "local-runtime" || value === "local_runtime") mode = "local_runtime"
       else if (value === "hosted-container" || value === "hosted_container") mode = "hosted_container"
       else throw new Error("--mode must be local-runtime or hosted-container")
     } else if (arg === "--slug") {
-      slug = argv[++index]
+      if (slug !== undefined) throw new Error("duplicate publication deploy option --slug")
+      const value = argv[++index]
+      if (!value || !value.trim() || value.startsWith("--")) throw new Error("--slug requires a non-empty value")
+      slug = value
     } else if (arg === "--credential-profile") {
-      credentialProfile = argv[++index]
+      if (credentialProfile !== undefined) throw new Error("duplicate publication deploy option --credential-profile")
+      const value = argv[++index]
+      if (!value || !value.trim() || value.startsWith("--")) throw new Error("--credential-profile requires a non-empty value")
+      credentialProfile = value
     } else if (arg === "--start") {
       start = true
     } else {
