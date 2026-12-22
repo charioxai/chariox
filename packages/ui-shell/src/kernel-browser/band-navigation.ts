@@ -42,7 +42,7 @@ export function useBandNavigation(paintMode: BrowserPaintMode | null, documentId
     if (!navigating) return
     const timer = setTimeout(() => setNavigating(false), BAND_NAVIGATION_FALLBACK_MS)
     return () => clearTimeout(timer)
-  }, [navigating])
+  }, [navigating, started])
   useEffect(() => {
     if (!navigating) return
     if (paintMode !== "mirror") left.current = true
@@ -51,12 +51,12 @@ export function useBandNavigation(paintMode: BrowserPaintMode | null, documentId
     const sent = submitted.current
     if (documentId !== undefined && documentId !== sent.documentId && sent.changedAt === null) sent.changedAt = modeReports
     if (sent.changedAt !== null && modeReports > sent.changedAt && (paintMode === "mirror" || paintMode === "video")) land()
-  }, [navigating, paintMode, documentId, modeReports, land])
+  }, [navigating, started, paintMode, documentId, modeReports, land])
   useEffect(() => {
     if (!navigating || url === undefined || url === submitted.current.url || documentId !== submitted.current.documentId) return
     const timer = setTimeout(() => setNavigating(false), BAND_SAME_DOCUMENT_MS)
     return () => clearTimeout(timer)
-  }, [navigating, url, documentId])
+  }, [navigating, started, url, documentId])
   return { navigating, started, starts, onInput, begin, cancel }
 }
 
