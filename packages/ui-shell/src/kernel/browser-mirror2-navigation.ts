@@ -102,11 +102,15 @@ export function hasVisibleMirrorContent(doc: Document): boolean {
 
 // BROWSER-UX-09: the share of a 16x10 viewport grid that lands on content (text-bearing,
 // replaced or painted boxes). A continuation's lone "Skip to content" link covers ~nothing.
-export function mirrorContentCoverage(doc: Document): number {
+const COVERAGE_POINTS = 160
+export function mirrorContentCoverage(doc: Document): number { return contentPoints(doc, COVERAGE_POINTS) / COVERAGE_POINTS }
+/** Grid points on content, counted up to `enough`: a decision needs no more hit tests than that. */
+function contentPoints(doc: Document, enough: number): number {
   const view = doc.defaultView
   if (!doc.body || !view) return 0
   let hits = 0
   for (let row = 0; row < 10; row++) for (let column = 0; column < 16; column++) {
+    if (hits >= enough) return hits
     const x = (column + 0.5) * view.innerWidth / 16, y = (row + 0.5) * view.innerHeight / 10
     for (const element of elementsAt(doc, x, y)) {
       const style = view.getComputedStyle(element)
@@ -116,9 +120,9 @@ export function mirrorContentCoverage(doc: Document): number {
         || !ownTexts(element).next().done)) { hits++; break }
     }
   }
-  return hits / 160
+  return hits
 }
-const MEANINGFUL_COVERAGE = 0.05, SPARSE_HOLD_MS = 2000
+const MEANINGFUL_POINTS = COVERAGE_POINTS * 0.05, SPARSE_HOLD_MS = 2000
 // An iframe srcdoc document is always no-quirks (HTML parsing, "initial" insertion mode), so a frame for a page in
 // another mode starts as about:blank and is written with a doctype that selects that mode.
 const MODE_DOCTYPE: Record<Exclude<Mirror2DocumentMode, 'no-quirks'>, string> = {
@@ -407,7 +411,7 @@ export class Mirror2Navigation {
     }
     // An unfinished document holds the prior page until it covers some of the viewport;
     // a sparse page (or a slow continuation) still presents after a bounded wait.
-    if (!complete && mirrorContentCoverage(this.frame.contentDocument) < MEANINGFUL_COVERAGE) {
+    if (!complete && contentPoints(this.frame.contentDocument, MEANINGFUL_POINTS) < MEANINGFUL_POINTS) {
       if (this.sparseTimer === undefined) {
         const frame = this.frame
         this.sparseTimer = setTimeout(() => {
@@ -426,7 +430,7 @@ export class Mirror2Navigation {
     const doc = this.frame.contentDocument, view = doc?.defaultView, now = performance.now()
     if (!this.deferred || !doc || !view || now - this.filledAt < 250) return false
     this.filledAt = now
-    if ((doc.scrollingElement?.scrollHeight ?? 0) <= view.innerHeight || !hasVisibleMirrorContent(doc) || mirrorContentCoverage(doc) < MEANINGFUL_COVERAGE) return false
+    if ((doc.scrollingElement?.scrollHeight ?? 0) <= view.innerHeight || !hasVisibleMirrorContent(doc) || contentPoints(doc, MEANINGFUL_POINTS) < MEANINGFUL_POINTS) return false
     this.filled = true; this.reveal()
     return true
   }
