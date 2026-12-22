@@ -2,6 +2,9 @@
 import type { KernelBrowserInput } from "../kernel/kernel-types-kernel-browser.js"
 import { STRIP_HEIGHT, type UnplacedClick } from "./band-gestures.js"
 
+/** A dropped click's keys end where the typing does: this long without a key, the next one is meant for what the person sees. */
+const QUIET_MS = 1000
+
 /** input taken while the band display reconnects waits here (bounded in count and age)
  * and goes out in order once it is back. A primary click waits with the band size it aimed at and only
  * briefly: it replays when the reconnected band has that size, else it is dropped together with the keys
@@ -9,50 +12,54 @@ import { STRIP_HEIGHT, type UnplacedClick } from "./band-gestures.js"
  * before the band's first frame waits the same way and is placed at that frame's size. */
 export class BandKeyOutbox {
   private held: { input: KernelBrowserInput | UnplacedClick; at: number; aim?: string }[] = []
-  /** Timestamp of an evicted click whose dependent keys must not reach the previous focus (bounded by maxAgeMs and cleared on drain). */
-  private lostAt: number | undefined
+  /** A click was dropped: keys typed for the focus it would have set must not reach the previous one. Ends with the next
+   * click, once typing pauses for QUIET_MS after the band is back (`quietSince`; before that the person sees no reason
+   * to stop), or maxAgeMs after the drop, so it never blocks the keyboard for good. */
+  private lost: { at: number; quietSince?: number } | undefined
   /** When and where each input was first taken: a refused delivery that comes back keeps its original deadline. */
   private readonly origins = new WeakMap<KernelBrowserInput, { at: number; aim?: string }>()
 
   constructor(private readonly options: { now(): number; maxAgeMs: number; max: number; pointerMaxAgeMs?: number }) {}
 
-  /** Input still waiting, or a click that is gone whose focus the next keys must not bypass until a new click sets one
-   * (an entry past the age bound stops counting, so a refusal that never clears cannot hold the band forever). */
+  /** Input still waiting, or a dropped click whose keys are still being typed (an entry past the age bound stops
+   * counting, so a refusal that never clears cannot hold the band forever). */
   get pending(): boolean {
     this.prune()
-    return this.held.length > 0 || this.lostAt !== undefined
+    return this.held.length > 0 || this.lost !== undefined
   }
 
-  clear(): void { this.held = []; this.lostAt = undefined }
+  clear(): void { this.held = []; this.lost = undefined }
 
   private evict(count: number): void {
     if (count <= 0) return
     const limit = Math.min(count, this.held.length)
     for (let i = 0; i < limit; i += 1) {
-      if (this.held[i]!.aim !== undefined) this.lostAt = this.held[i]!.at
+      if (this.held[i]!.aim !== undefined) this.lost = { at: this.options.now() }
     }
     this.held.splice(0, limit)
-    if (this.lostAt === undefined) return
+    if (!this.lost) return
     const next = this.held.findIndex(entry => entry.aim !== undefined)
     this.held.splice(0, next < 0 ? this.held.length : next)
-    if (next >= 0) this.lostAt = undefined
+    if (next >= 0) this.lost = undefined
   }
 
   private prune(): void {
-    const oldest = this.options.now() - this.options.maxAgeMs
-    if (this.lostAt !== undefined && this.lostAt < oldest) this.lostAt = undefined
-    if (this.held.length === 0) return
+    if (this.held.length === 0 && !this.lost) return
+    const now = this.options.now(), oldest = now - this.options.maxAgeMs
+    if (this.lost && (this.lost.at < oldest || now - (this.lost.quietSince ?? now) >= QUIET_MS)) this.lost = undefined
     const keep = this.held.findIndex(entry => entry.at >= oldest)
     this.evict(keep < 0 ? this.held.length : keep)
-    if (this.lostAt !== undefined && this.lostAt < oldest) this.lostAt = undefined
   }
 
   push(input: KernelBrowserInput, aim?: string): boolean {
     const click = input.kind === "click" && !input.button && aim !== undefined
     if (input.kind !== "text" && input.kind !== "key" && !click) return false
     this.prune()
-    if (click) this.lostAt = undefined
-    else if (this.lostAt !== undefined) return true // meant for a click that is gone
+    if (click) this.lost = undefined
+    else if (this.lost) { // meant for a click that is gone
+      if (this.lost.quietSince !== undefined) this.lost.quietSince = this.options.now()
+      return true
+    }
     const origin = this.origins.get(input) ?? { at: this.options.now(), aim: click ? aim : undefined }
     this.origins.set(input, origin)
     this.held.push({ input, ...origin })
@@ -63,7 +70,7 @@ export class BandKeyOutbox {
   /** A primary click with no band size yet (`aim` ""): the keys typed after it wait behind it. */
   place(click: UnplacedClick): void {
     this.prune()
-    this.lostAt = undefined
+    this.lost = undefined
     this.held.push({ input: click, at: this.options.now(), aim: "" })
     if (this.held.length > this.options.max) this.evict(this.held.length - this.options.max)
   }
@@ -71,16 +78,19 @@ export class BandKeyOutbox {
   drain(aim?: string): KernelBrowserInput[] {
     this.prune()
     const now = this.options.now(), out: KernelBrowserInput[] = []
-    let aimed = this.lostAt === undefined
+    let aimed = !this.lost
     for (const { input, at, aim: was } of this.held) {
       const target = typeof input === "function" ? placed(input, aim) : was === undefined ? input : reaim(input, was, aim)
-      if (was !== undefined) aimed = !!target && now - at <= (this.options.pointerMaxAgeMs ?? 2000)
+      if (was !== undefined) {
+        aimed = !!target && now - at <= (this.options.pointerMaxAgeMs ?? 2000)
+        this.lost = aimed ? undefined : { at: now }
+      }
       // A re-aimed click is a new object: if the band refuses it again it keeps the first click's deadline.
       if (target && target !== input) this.origins.set(target, { at, aim })
       if (aimed && target && now - at <= this.options.maxAgeMs) out.push(target)
     }
     this.held = []
-    this.lostAt = undefined
+    if (this.lost) this.lost.quietSince ??= now
     return out
   }
 }
