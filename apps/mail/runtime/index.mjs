@@ -155,6 +155,7 @@ export default {
           log.write('debug', 'startup catch-up sync failed', JSON.stringify({ accountId: acc.id, error: err?.message ?? String(err) }));
         });
       }
+      actions.resumeSignIns();
       outbox.startAutoReconcile();
       sync.startPeriodicPoll();
       return { started: true, accounts: accounts.length };
@@ -163,6 +164,7 @@ export default {
       return { status: 'ok', accounts: db.listAccounts().length };
     },
     async shutdown() {
+      actions.stopSignIns();
       outbox.stopScheduledTimer();
       outbox.stopAutoReconcile();
       sync.stopPeriodicPoll();

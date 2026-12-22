@@ -190,6 +190,15 @@ CREATE TABLE IF NOT EXISTS remote_image_allowlist (
   PRIMARY KEY (account_id, sender_address)
 );
 
+-- The last sign-ins an agent asked for, so one under way outlives a restart. Holds no secret.
+CREATE TABLE IF NOT EXISTS sign_ins (
+  flow_id TEXT PRIMARY KEY,
+  email TEXT NOT NULL,
+  status TEXT NOT NULL,
+  error_code TEXT,
+  account_json TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS preferences (
   key TEXT PRIMARY KEY,
   value_json TEXT NOT NULL
@@ -283,6 +292,34 @@ export class MailDatabase {
 
   close() {
     this.db.close();
+  }
+
+  /** Keeps a started sign-in in place of an earlier one for this address, and the newest `keep` in all. */
+  addSignIn({ flowId, email, account }, keep) {
+    this.db.prepare('DELETE FROM sign_ins WHERE email = ? COLLATE NOCASE').run(email);
+    this.db
+      .prepare("INSERT INTO sign_ins (flow_id, email, status, account_json) VALUES (?, ?, 'waiting_for_person', ?)")
+      .run(flowId, email, JSON.stringify(account));
+    this.db
+      .prepare('DELETE FROM sign_ins WHERE rowid NOT IN (SELECT rowid FROM sign_ins ORDER BY rowid DESC LIMIT ?)')
+      .run(keep);
+  }
+
+  endSignIn(flowId, status, errorCode = null) {
+    this.db.prepare('UPDATE sign_ins SET status = ?, error_code = ? WHERE flow_id = ?').run(status, errorCode, flowId);
+  }
+
+  listSignIns() {
+    return this.db
+      .prepare('SELECT * FROM sign_ins ORDER BY rowid')
+      .all()
+      .map((row) => ({
+        flowId: row.flow_id,
+        email: row.email,
+        status: row.status,
+        errorCode: row.error_code,
+        account: JSON.parse(row.account_json),
+      }));
   }
 
   getPreferences() {

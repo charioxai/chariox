@@ -78,8 +78,7 @@ export class MailActions {
     this.changeLog = [];
     // Active agent-prepared draft to show visibly in Mail's Compose modal until sent or discarded.
     this.activeComposeDraft = null;
-    // The last sign-ins an agent asked for, by address: how each stands.
-    this.signIns = new Map();
+    this.stopped = false;
   }
 
   #clearMailNotifications(messageIds) {
@@ -1414,11 +1413,7 @@ export class MailActions {
     const taken = !short || known.some((account) => account.id === short || account.vaultAccountLabel === short);
     const account = kept?.vaultAccountLabel || (taken ? slug(address) : short);
     const { flowId } = await this.tcp.startSignIn({ signIn: id, account, email: address });
-    const entry = { email: address, status: 'waiting_for_person', errorCode: null };
-    this.signIns.delete(address);
-    this.signIns.set(address, entry);
-    if (this.signIns.size > MAX_SIGN_INS_KEPT) this.signIns.delete(this.signIns.keys().next().value);
-    this.#finishSignIn(flowId, entry, {
+    const saved = {
       id: kept?.id ?? account,
       email: address,
       displayName: kept?.displayName ?? '',
@@ -1428,19 +1423,34 @@ export class MailActions {
       providerId: id,
       imap: { ...imap, username: address },
       smtp: { ...smtp, username: address },
-    });
-    return { ...entry, account, next: 'The person signs in on the provider\'s page. mail_sign_in_status says how it ended.' };
+    };
+    this.db.addSignIn({ flowId, email: address, account: saved }, MAX_SIGN_INS_KEPT);
+    this.#finishSignIn(flowId, saved);
+    return { email: address, status: 'waiting_for_person', errorCode: null, account, next: 'The person signs in on the provider\'s page. mail_sign_in_status says how it ended.' };
+  }
+
+  /** After a restart: takes up the sign-ins that were under way, so each still ends. */
+  resumeSignIns() {
+    for (const { flowId, status, account } of this.db.listSignIns()) {
+      if (status === 'waiting_for_person') this.#finishSignIn(flowId, account);
+    }
+  }
+
+  stopSignIns() {
+    this.stopped = true;
   }
 
   /** Waits for the end of a sign-in and saves the account, whether or not Mail's window is open. */
-  async #finishSignIn(flowId, entry, account) {
+  async #finishSignIn(flowId, account) {
     let lost = 0;
     let result = { status: 'waiting' };
     while (result.status === 'waiting') {
       try {
         result = await this.tcp.signInResult(flowId);
+        if (this.stopped) return;
         lost = 0;
       } catch (err) {
+        if (this.stopped) return;
         lost += 1;
         if (err?.code === 'NOT_FOUND' || lost >= SIGN_IN_LOOKS_LOST) {
           result = { status: 'failed', errorCode: 'lost' };
@@ -1453,17 +1463,22 @@ export class MailActions {
       if (result.status === 'connected') {
         await this.mailAccountRegister({ ...account, vaultBindingId: result.bindingId });
       }
-      entry.status = result.status;
-      entry.errorCode = result.errorCode ?? null;
+      this.db.endSignIn(flowId, result.status, result.errorCode);
     } catch (err) {
-      entry.status = 'failed';
-      entry.errorCode = 'not_saved';
+      this.db.endSignIn(flowId, 'failed', 'not_saved');
       this.log?.write?.('warn', 'saving a signed-in account failed', JSON.stringify({ error: err?.message ?? String(err) }));
     }
   }
 
   mailSignInStatus() {
-    return { signIns: [...this.signIns.values()].map((entry) => ({ ...entry })) };
+    return {
+      signIns: this.db.listSignIns().map(({ email, status, errorCode }) => ({
+        email,
+        status,
+        errorCode,
+        ...(status === 'failed' ? { next: 'This sign-in ended. Start again with mail_sign_in.' } : {}),
+      })),
+    };
   }
 
   async mailSetupPlan({ email, preferredRoute = null, authError = null, providerId = null } = {}) {

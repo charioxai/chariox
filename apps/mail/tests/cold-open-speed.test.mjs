@@ -233,7 +233,7 @@ test('Mail 0.1.4: switching folder or clearSelectionUi cancels stale Stage 2 inb
   });
 });
 
-test('Mail 0.1.4: pack-builtin-mail minifies UI JS, UI CSS, and worker runtime and bumps manifest/package to 0.1.4', () => {
+test('Mail 0.1.4: pack-builtin-mail minifies UI JS, UI CSS, and worker runtime and bumps manifest/package to 0.1.5', () => {
   const packSrc = fs.readFileSync(path.join(REPO_ROOT, 'scripts/pack-builtin-mail.mjs'), 'utf8');
   const appJson = JSON.parse(fs.readFileSync(path.join(MAIL_ROOT, 'app.json'), 'utf8'));
   const pkgJson = JSON.parse(fs.readFileSync(path.join(MAIL_ROOT, 'package.json'), 'utf8'));

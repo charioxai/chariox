@@ -16,17 +16,24 @@ async function withMail(results, body) {
     const tcp = {
       startSignIn: async (input) => {
         started.push(input);
-        return { flowId: 'flow-1' };
+        return { flowId: `flow-${started.length}` };
       },
       signInResult: async (flowId) => {
-        assert.equal(flowId, 'flow-1');
+        assert.equal(flowId, `flow-${started.length}`);
         const next = results.shift();
         if (next instanceof Error) throw next;
         return next;
       },
     };
-    const db = new MailDatabase(dir);
-    await body({ actions: new MailActions({ db, tcp }), db, started });
+    let db = new MailDatabase(dir);
+    const restart = () => {
+      db.close();
+      db = new MailDatabase(dir);
+      const actions = new MailActions({ db, tcp });
+      actions.resumeSignIns();
+      return { actions, db };
+    };
+    await body({ actions: new MailActions({ db, tcp }), db, started, restart });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -77,8 +84,30 @@ test('a refused or lost sign-in saves nothing and says so', async () => {
     await withMail([result], async ({ actions, db }) => {
       await actions.mailSignIn({ email: 'alice@gmail.com' });
       await settled();
-      assert.deepEqual(actions.mailSignInStatus().signIns, [{ email: 'alice@gmail.com', status: 'failed', errorCode }]);
+      assert.deepEqual(actions.mailSignInStatus().signIns, [
+        { email: 'alice@gmail.com', status: 'failed', errorCode, next: 'This sign-in ended. Start again with mail_sign_in.' },
+      ]);
       assert.deepEqual(db.listAccounts(), []);
+    });
+  }
+});
+
+test('a sign-in under way when Mail restarts still ends: connected, or ended with what to do next', async () => {
+  const underWay = () => new Promise(() => {});
+  const gone = Object.assign(new Error('No such sign-in.'), { code: 'NOT_FOUND' });
+  for (const [after, expected, accounts] of [
+    [{ status: 'connected', bindingId: 'vb-1' }, { status: 'connected', errorCode: null }, ['vb-1']],
+    [gone, { status: 'failed', errorCode: 'lost', next: 'This sign-in ended. Start again with mail_sign_in.' }, []],
+  ]) {
+    await withMail([underWay(), after], async ({ actions, restart }) => {
+      await actions.mailSignIn({ email: 'alice@gmail.com' });
+      const again = restart();
+      await settled();
+      assert.deepEqual(again.actions.mailSignInStatus().signIns, [{ email: 'alice@gmail.com', ...expected }]);
+      assert.deepEqual(again.db.listAccounts().map((account) => account.vaultBindingId), accounts);
+      // It has ended: another restart asks nothing more and tells the same.
+      const third = restart();
+      assert.deepEqual(third.actions.mailSignInStatus().signIns, [{ email: 'alice@gmail.com', ...expected }]);
     });
   }
 });
