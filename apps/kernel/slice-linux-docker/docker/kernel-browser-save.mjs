@@ -12,7 +12,7 @@ const READ_CHUNK = 1024 * 1024;
 
 // The URL a snapshot node shows: an image, media or link target, or a canvas rendered to PNG.
 function describeResource() {
-  const element = this.nodeType === 1 ? this : this.parentElement;
+  const element = this.nodeType === 1 ? this : (this.parentElement ?? this.parentNode?.host ?? null);
   if (!element) return null;
   if (element.localName === 'canvas') {
     try { return { canvas: true, url: element.toDataURL('image/png') }; } catch { return { canvas: true, url: null }; }
