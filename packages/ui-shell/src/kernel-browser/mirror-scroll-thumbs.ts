@@ -62,19 +62,23 @@ function negativeRange(style: CSSStyleDeclaration, axis: "x" | "y"): boolean {
 }
 
 const isScrollableOverflow = (overflow: string): boolean => overflow === "auto" || overflow === "scroll" || overflow === "overlay"
-// A body that scrolls on its own (the viewport's overflow is hidden) carries the page's bar.
+const hasOverflow = (m: ScrollMetrics): boolean => m.viewport > 0 && m.content > m.viewport + 1
+// A body that scrolls on its own (overflow did not propagate to the viewport) carries the page's bar.
 function bodyScroller(doc: Document, axis: "x" | "y"): Element | null {
-  const view = doc.defaultView, body = doc.body
-  if (!view || !body || body === doc.scrollingElement) return null
-  const style = view.getComputedStyle(body)
+  const view = doc.defaultView, html = doc.documentElement, body = doc.body
+  if (!view || !html || !body || body === doc.scrollingElement) return null
+  const htmlStyle = view.getComputedStyle(html), style = view.getComputedStyle(body)
+  if (style.display === "none" || style.display === "contents" || bodyPropagates(htmlStyle, style)) return null
   return isScrollableOverflow(axis === "x" ? style.overflowX : style.overflowY) ? body : null
 }
 
 function scrollerFor(doc: Document, axis: "x" | "y"): { el: Element; useWindow: boolean } | null {
   const root = doc.scrollingElement
-  if (root && viewportScrolls(doc, axis)) return { el: root, useWindow: true }
+  const viewportCanScroll = Boolean(root && viewportScrolls(doc, axis))
+  if (viewportCanScroll && hasOverflow(metricsOf(root!, axis))) return { el: root!, useWindow: true }
   const body = bodyScroller(doc, axis)
-  return body ? { el: body, useWindow: false } : null
+  if (body && (!viewportCanScroll || hasOverflow(metricsOf(body, axis)))) return { el: body, useWindow: false }
+  return viewportCanScroll ? { el: root!, useWindow: true } : null
 }
 
 const metricsOf = (el: Element, axis: "x" | "y", negative = false): ScrollMetrics =>
@@ -90,16 +94,25 @@ function bothMetrics(doc: Document): { x: ScrollMetrics | null; y: ScrollMetrics
   if (!root || !view || !html) return { x: null, y: null }
   const htmlStyle = view.getComputedStyle(html)
   const htmlX = htmlStyle.overflowX, htmlY = htmlStyle.overflowY
-  const bodyOwn = doc.body && isVisible(htmlX) && isVisible(htmlY) ? view.getComputedStyle(doc.body) : null
+  const bodyOwn = doc.body ? view.getComputedStyle(doc.body) : null
   const bodyStyle = bodyOwn && bodyPropagates(htmlStyle, bodyOwn) ? bodyOwn : null
   const rootStyle = root === html ? htmlStyle : view.getComputedStyle(root)
   const hidden = hiddenViewportScrollbars(doc)
   const widthNone = !doc.head?.querySelector("style[data-chariox-native-scrollbar]") && (htmlStyle.scrollbarWidth || htmlStyle.getPropertyValue?.("scrollbar-width")) === "none"
-  const x = !hidden.x && !widthNone && axisScrolls(htmlX, bodyStyle ? bodyStyle.overflowX : null) ? metricsOf(root, "x", negativeRange(rootStyle, "x")) : null
-  const y = !hidden.y && !widthNone && axisScrolls(htmlY, bodyStyle ? bodyStyle.overflowY : null) ? metricsOf(root, "y", negativeRange(rootStyle, "y")) : null
-  const bodyX = x ? null : bodyScroller(doc, "x"), bodyY = y ? null : bodyScroller(doc, "y")
-  const scrollerStyle = bodyX ?? bodyY ? view.getComputedStyle((bodyX ?? bodyY)!) : null
-  return { x: x ?? (bodyX ? metricsOf(bodyX, "x", negativeRange(scrollerStyle!, "x")) : null), y: y ?? (bodyY ? metricsOf(bodyY, "y", negativeRange(scrollerStyle!, "y")) : null) }
+  const vx = !hidden.x && !widthNone && axisScrolls(htmlX, bodyStyle ? bodyStyle.overflowX : null) ? metricsOf(root, "x", negativeRange(rootStyle, "x")) : null
+  const vy = !hidden.y && !widthNone && axisScrolls(htmlY, bodyStyle ? bodyStyle.overflowY : null) ? metricsOf(root, "y", negativeRange(rootStyle, "y")) : null
+  // When <body> propagated its overflow to the viewport it is not an independent scroll container.
+  const independentBody = doc.body && doc.body !== root && !bodyStyle && bodyOwn && bodyOwn.display !== "none" && bodyOwn.display !== "contents" ? bodyOwn : null
+  const bodyX = (!vx || !hasOverflow(vx)) && independentBody && isScrollableOverflow(independentBody.overflowX)
+    ? metricsOf(doc.body!, "x", negativeRange(independentBody, "x"))
+    : null
+  const bodyY = (!vy || !hasOverflow(vy)) && independentBody && isScrollableOverflow(independentBody.overflowY)
+    ? metricsOf(doc.body!, "y", negativeRange(independentBody, "y"))
+    : null
+  return {
+    x: vx && hasOverflow(vx) ? vx : (bodyX && (!vx || hasOverflow(bodyX)) ? bodyX : vx),
+    y: vy && hasOverflow(vy) ? vy : (bodyY && (!vy || hasOverflow(bodyY)) ? bodyY : vy),
+  }
 }
 
 export type MirrorScrollThumbs = {
@@ -205,10 +218,12 @@ export function createMirrorScrollThumbs(parent: HTMLElement): MirrorScrollThumb
     // Visible overlay thumbs sit in the host document above the mirror iframe with pointer-events: auto.
     // Forward wheel events landing on them into the mirrored document so hovering the bar never freezes scrolling.
     thumb.addEventListener("wheel", event => {
-      const page = frame?.contentDocument, view = page?.defaultView, target = page?.scrollingElement ?? page?.documentElement
-      if (!frame || !page || !view || !target || event.ctrlKey) return
+      const page = frame?.contentDocument, view = page?.defaultView, root = page?.scrollingElement ?? page?.documentElement
+      if (!frame || !page || !view || !root || event.ctrlKey) return
       event.preventDefault()
       if (dragging) return
+      const xScroller = scrollerFor(page, "x"), yScroller = scrollerFor(page, "y")
+      const dispatchTarget = (axis === "x" ? xScroller?.el ?? yScroller?.el : yScroller?.el ?? xScroller?.el) ?? root
       const rect = frame.getBoundingClientRect()
       const scaleX = rect.width > 0 && view.innerWidth > 0 ? rect.width / view.innerWidth : 1
       const scaleY = rect.height > 0 && view.innerHeight > 0 ? rect.height / view.innerHeight : 1
@@ -219,13 +234,23 @@ export function createMirrorScrollThumbs(parent: HTMLElement): MirrorScrollThumb
         deltaX: event.deltaX, deltaY: event.deltaY, deltaZ: event.deltaZ, deltaMode: event.deltaMode,
         ctrlKey: event.ctrlKey, shiftKey: event.shiftKey, altKey: event.altKey, metaKey: event.metaKey,
       })
-      target.dispatchEvent(forwarded)
+      dispatchTarget.dispatchEvent(forwarded)
       if (!forwarded.defaultPrevented) {
-        const unitX = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? target.clientWidth : 1
-        const unitY = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? target.clientHeight : 1
+        const unitX = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? (xScroller?.el ?? root).clientWidth : 1
+        const unitY = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? (yScroller?.el ?? root).clientHeight : 1
         const dx = event.shiftKey && !event.deltaX ? event.deltaY * unitY : event.deltaX * unitX
         const dy = event.shiftKey && !event.deltaX ? 0 : event.deltaY * unitY
-        if (dx || dy) view.scrollBy({ left: dx, top: dy, behavior: "instant" })
+        const scrollAxis = (scroller: { el: Element; useWindow: boolean }, left: number, top: number) => {
+          if (scroller.useWindow) view.scrollBy({ left, top, behavior: "instant" })
+          else if (typeof scroller.el.scrollBy === "function") scroller.el.scrollBy({ left, top, behavior: "instant" })
+          else { if (left) scroller.el.scrollLeft += left; if (top) scroller.el.scrollTop += top }
+        }
+        if (dx && dy && xScroller && yScroller && (xScroller.useWindow && yScroller.useWindow || !xScroller.useWindow && !yScroller.useWindow && xScroller.el === yScroller.el)) {
+          scrollAxis(xScroller, dx, dy)
+        } else {
+          if (dx && xScroller) scrollAxis(xScroller, dx, 0)
+          if (dy && yScroller) scrollAxis(yScroller, 0, dy)
+        }
       }
     }, { passive: false })
   }

@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import assert from "node:assert/strict"
+import test from "node:test"
+import { JSDOM } from "jsdom"
+import { createMirrorScrollThumbs } from "./mirror-scroll-thumbs.js"
+
+type BoxMetrics = { clientWidth?: number; clientHeight?: number; scrollWidth?: number; scrollHeight?: number; scrollLeft?: number; scrollTop?: number }
+
+function setBox(el: Element, box: BoxMetrics): void {
+  for (const [key, value] of Object.entries(box)) {
+    if (value === undefined) continue
+    if (key === "scrollLeft" || key === "scrollTop") {
+      let current = value
+      Object.defineProperty(el, key, { configurable: true, get: () => current, set: (next: number) => { current = next } })
+    } else {
+      Object.defineProperty(el, key, { configurable: true, value })
+    }
+  }
+}
+
+function setupHarness(options: {
+  htmlStyle: string
+  bodyStyle: string
+  htmlBox: BoxMetrics
+  bodyBox: BoxMetrics
+}) {
+  const hostDom = new JSDOM("<!doctype html><html><body><div id='host'></div></body></html>")
+  const pageDom = new JSDOM(`<!doctype html><html style="${options.htmlStyle}"><body style="${options.bodyStyle}"><div>content</div></body></html>`)
+  const hostDoc = hostDom.window.document
+  const pageDoc = pageDom.window.document
+  const pageWin = pageDom.window
+
+  Object.defineProperty(pageDoc, "scrollingElement", { configurable: true, get: () => pageDoc.documentElement })
+  setBox(pageDoc.documentElement, options.htmlBox)
+  setBox(pageDoc.body, options.bodyBox)
+
+  let winScrollX = 0, winScrollY = 0
+  pageWin.scrollBy = ((arg1?: number | ScrollToOptions, arg2?: number) => {
+    if (typeof arg1 === "object" && arg1) {
+      winScrollX += arg1.left ?? 0
+      winScrollY += arg1.top ?? 0
+    } else {
+      winScrollX += Number(arg1 ?? 0)
+      winScrollY += Number(arg2 ?? 0)
+    }
+  }) as typeof pageWin.scrollBy
+
+  const frame = hostDoc.createElement("iframe")
+  Object.defineProperty(frame, "contentDocument", { configurable: true, get: () => pageDoc })
+  frame.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 300, right: 400, bottom: 300, x: 0, y: 0, toJSON: () => ({}) })
+
+  const host = hostDoc.getElementById("host")!
+  const thumbs = createMirrorScrollThumbs(host)
+  thumbs.attach(frame)
+
+  const thumbX = host.querySelector<HTMLElement>('.kernel-browser-scroll-thumb[data-axis="x"]')!
+  const thumbY = host.querySelector<HTMLElement>('.kernel-browser-scroll-thumb[data-axis="y"]')!
+
+  const dispatchWheel = (thumb: HTMLElement, init: WheelEventInit) => {
+    const ev = new hostDom.window.WheelEvent("wheel", { bubbles: true, cancelable: true, ...init })
+    thumb.dispatchEvent(ev)
+  }
+
+  return {
+    thumbs,
+    thumbX,
+    thumbY,
+    pageDoc,
+    dispatchWheel,
+    getWinScroll: () => ({ x: winScrollX, y: winScrollY }),
+    dispose: () => { thumbs.dispose(); hostDom.window.close(); pageDom.window.close() },
+  }
+}
+
+test("propagated body overflow does not fabricate a thumb when viewport scrollbar is hidden", () => {
+  const h = setupHarness({
+    htmlStyle: "overflow-x: visible; overflow-y: visible; scrollbar-width: none",
+    bodyStyle: "overflow-y: auto",
+    htmlBox: { clientWidth: 400, clientHeight: 300, scrollWidth: 400, scrollHeight: 2000, scrollTop: 0, scrollLeft: 0 },
+    bodyBox: { clientWidth: 400, clientHeight: 300, scrollWidth: 400, scrollHeight: 2000, scrollTop: 0, scrollLeft: 0 },
+  })
+  try {
+    assert.equal(h.thumbY.hidden, true)
+    assert.equal(h.thumbX.hidden, true)
+  } finally {
+    h.dispose()
+  }
+})
+
+test("independent body scroller shows thumb when html does not overflow and forwards wheel to body", () => {
+  for (const htmlStyle of ["overflow-x: hidden; overflow-y: hidden", "overflow-x: hidden; overflow-y: visible", "overflow-x: visible; overflow-y: visible; contain: layout"]) {
+    const h = setupHarness({
+      htmlStyle,
+      bodyStyle: "overflow-y: auto; overflow-x: auto",
+      htmlBox: { clientWidth: 400, clientHeight: 300, scrollWidth: 400, scrollHeight: 300, scrollTop: 0, scrollLeft: 0 },
+      bodyBox: { clientWidth: 400, clientHeight: 300, scrollWidth: 1600, scrollHeight: 2000, scrollTop: 0, scrollLeft: 0 },
+    })
+    try {
+      assert.equal(h.thumbY.hidden, false, `expected visible Y thumb for html="${htmlStyle}"`)
+      assert.equal(h.thumbX.hidden, false, `expected visible X thumb for html="${htmlStyle}"`)
+      h.dispatchWheel(h.thumbY, { deltaY: 120 })
+      h.dispatchWheel(h.thumbX, { deltaX: 80 })
+      assert.equal(h.pageDoc.body.scrollTop, 120, `expected body.scrollTop to advance for html="${htmlStyle}"`)
+      assert.equal(h.pageDoc.body.scrollLeft, 80, `expected body.scrollLeft to advance for html="${htmlStyle}"`)
+      assert.deepEqual(h.getWinScroll(), { x: 0, y: 0 })
+    } finally {
+      h.dispose()
+    }
+  }
+})
+
+test("viewport remains scroller when html overflows despite non-propagating overflow-x:hidden", () => {
+  const h = setupHarness({
+    htmlStyle: "overflow-x: hidden; overflow-y: visible",
+    bodyStyle: "overflow-y: auto",
+    htmlBox: { clientWidth: 400, clientHeight: 300, scrollWidth: 400, scrollHeight: 2000, scrollTop: 0, scrollLeft: 0 },
+    bodyBox: { clientWidth: 400, clientHeight: 2000, scrollWidth: 400, scrollHeight: 2000, scrollTop: 0, scrollLeft: 0 },
+  })
+  try {
+    assert.equal(h.thumbY.hidden, false)
+    h.dispatchWheel(h.thumbY, { deltaY: 120 })
+    assert.equal(h.getWinScroll().y, 120)
+    assert.equal(h.pageDoc.body.scrollTop, 0)
+  } finally {
+    h.dispose()
+  }
+})
+
+test("display:none body does not expose a scroll thumb when viewport overflow is hidden", () => {
+  const h = setupHarness({
+    htmlStyle: "overflow-x: hidden; overflow-y: hidden",
+    bodyStyle: "display: none; overflow-y: auto",
+    htmlBox: { clientWidth: 400, clientHeight: 300, scrollWidth: 400, scrollHeight: 300, scrollTop: 0, scrollLeft: 0 },
+    bodyBox: { clientWidth: 0, clientHeight: 0, scrollWidth: 0, scrollHeight: 0, scrollTop: 0, scrollLeft: 0 },
+  })
+  try {
+    assert.equal(h.thumbY.hidden, true)
+  } finally {
+    h.dispose()
+  }
+})
