@@ -36,7 +36,7 @@ export const WorkflowSurface = memo(function WorkflowSurface({ markedRun = null,
   </div>
 })
 
-function WorkflowCode({ workflow, controller, roomId, run }: { readonly workflow: RuntimeWorkflowSummary; readonly controller: WorkflowSession; readonly roomId: string; readonly run: (action: () => Promise<unknown>) => void }) {
+const WorkflowCode = memo(function WorkflowCode({ workflow, controller, roomId, run }: { readonly workflow: RuntimeWorkflowSummary; readonly controller: WorkflowSession; readonly roomId: string; readonly run: (action: () => Promise<unknown>) => void }) {
   const [source, setSource] = useState("")
   const [notice, setNotice] = useState<string | null>(null)
   const mounted = useRef(true)
@@ -66,4 +66,4 @@ function WorkflowCode({ workflow, controller, roomId, run }: { readonly workflow
     <p className="workflow-settings-notice" role="status" hidden={!notice}>{notice}</p>
     <footer><button type="button" className="button-secondary button-compact" disabled={!code} onClick={rebuild}>Rebuild from source</button><button type="button" className="button-secondary button-compact" disabled={!code} onClick={() => run(() => controller.request(updateWorkflowCodeSourceFromWorkflowRequest(roomId, workflow.id, workflow.revision ?? 0)))}>Update code from workflow</button><button type="button" className="button-secondary button-compact" disabled={!source} onClick={() => run(() => globalThis.navigator.clipboard.writeText(source))}>Copy</button><button type="button" className="button-secondary button-compact" disabled={!source} onClick={() => { const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" })); const anchor = document.createElement("a"); anchor.href = url; anchor.download = `${workflow.alias || workflow.id}.js`; anchor.click(); setTimeout(() => URL.revokeObjectURL(url), 0) }}>Download</button></footer>
   </>
-}
+})

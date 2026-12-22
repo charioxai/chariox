@@ -113,8 +113,8 @@ export const NodeSettings = memo(function NodeSettings({ node, workflow, agent, 
   </div>
 })
 
-function NoticeLine({ line, stop }: { readonly line: string | null; readonly stop?: boolean }) {
+const NoticeLine = memo(function NoticeLine({ line, stop }: { readonly line: string | null; readonly stop?: boolean }) {
   return <p className="workflow-settings-notice" role="status" hidden={!line} data-stop-outcome={stop || undefined}>{line}</p>
-}
+})
 
-function Parameter({ label, value }: { readonly label: string; readonly value: string }) { return <><dt>{label}</dt><dd data-tooltip={value} data-tooltip-overflow="">{value}</dd></> }
+const Parameter = memo(function Parameter({ label, value }: { readonly label: string; readonly value: string }) { return <><dt>{label}</dt><dd data-tooltip={value} data-tooltip-overflow="">{value}</dd></> })

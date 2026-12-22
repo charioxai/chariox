@@ -7,11 +7,12 @@ import { Icon } from "../../icon.js"
 import type { FilesView, FinderMode } from "./files-state.js"
 import { syncPillLabel, syncToneClass } from "./files-sync.js"
 
-function Switch<T extends string>({ label, value, options, choose, attribute }: { readonly label: string; readonly value: T; readonly options: readonly { readonly id: T; readonly label: string }[]; readonly choose: (id: T) => void; readonly attribute: string }) {
+function SwitchImpl<T extends string>({ label, value, options, choose, attribute }: { readonly label: string; readonly value: T; readonly options: readonly { readonly id: T; readonly label: string }[]; readonly choose: (id: T) => void; readonly attribute: string }) {
   return <div className="files-switch" role="tablist" aria-label={label}>
     {options.map(option => <button key={option.id} type="button" role="tab" className={`window-tab${value === option.id ? " active" : ""}`} aria-selected={value === option.id} {...{ [attribute]: option.id }} onClick={() => choose(option.id)}>{option.label}</button>)}
   </div>
 }
+const Switch = memo(SwitchImpl) as typeof SwitchImpl
 
 export interface ToolbarProps {
   readonly phoneMenu?: ReactNode
