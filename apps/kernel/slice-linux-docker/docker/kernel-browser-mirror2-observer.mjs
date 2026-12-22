@@ -3568,9 +3568,6 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       return keys; };
     // Changes when the page loads something (an image may complete without a new entry).
     const loadedCount = () => { let complete = 0; for (const img of resourceImages()) if (img.complete) complete++; return timed.size + resourceEntries().length + complete; };
-    // MP-10 wheel bytes: images (by element) near the viewport, with their CSS
-    // size, ordered on-screen first then by distance to the viewport; element
-    // images elsewhere wait until the view comes near them.
     // SVG <image>/<use> inside non-rendered definition containers (<defs>, <pattern>,
     // <symbol>, <mask>, <marker>, <clipPath>) always have a 0x0 own rect; measure
     // their enclosing <svg> instead (or allow shared 0x0 def banks to stream once loaded).
@@ -3586,6 +3583,21 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return null;
     };
+    // The part of a box the viewer's screen shows, in CSS px², through every enclosing frame.
+    const shownArea = (r, view) => {
+      let left = r.left, top = r.top, right = r.right, bottom = r.bottom;
+      for (let at = view; ; at = at.parent) {
+        left = Math.max(left, 0); top = Math.max(top, 0); right = Math.min(right, at.innerWidth); bottom = Math.min(bottom, at.innerHeight);
+        if (!(right > left && bottom > top)) return 0;
+        const frame = at === window ? null : at.frameElement;
+        if (!frame) return Math.max(1, Math.round((right - left) * (bottom - top)));
+        const b = frame.getBoundingClientRect(), x = b.x + frame.clientLeft, y = b.y + frame.clientTop;
+        left += x; right += x; top += y; bottom += y;
+      }
+    };
+    // MP-10 wheel bytes: images (by element) near the viewport as [key, CSS width, CSS height, shown area], in the order
+    // their bytes should travel: the largest shown area first, then the nearest to the view. Element images elsewhere
+    // (`all` minus `near`) wait until the view comes near them.
     const nearImages = margin => {
       const near = new Map(), all = [], sharedDefKeys = new Set();
       for (const [id, key] of resOf) {
@@ -3594,14 +3606,17 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (defRect === null) { sharedDefKeys.add(key); continue; }
         if (!cssKeys.has(key)) all.push(key);
         const r = defRect ?? node.getBoundingClientRect(), view = node.ownerDocument.defaultView ?? window;
-        if (r.width > 0 && r.height > 0 && r.bottom > -margin && r.top < view.innerHeight + margin && r.right > -margin && r.left < view.innerWidth + margin) {
-          const visible = r.bottom > 0 && r.top < view.innerHeight && r.right > 0 && r.left < view.innerWidth;
-          const dist = visible ? -1 : (r.bottom <= 0 ? -r.bottom : r.top >= view.innerHeight ? r.top - view.innerHeight : 0) + (r.right <= 0 ? -r.right : r.left >= view.innerWidth ? r.left - view.innerWidth : 0);
-          const prev = near.get(key);
-          if (!prev || dist < prev[3]) near.set(key, [key, Math.ceil(r.width), Math.ceil(r.height), dist]);
-        }
+        if (!(r.width > 0 && r.height > 0 && r.bottom > -margin && r.top < view.innerHeight + margin && r.right > -margin && r.left < view.innerWidth + margin)) continue;
+        const width = Math.ceil(r.width), height = Math.ceil(r.height), area = shownArea(r, view);
+        const distance = Math.max(0, -r.bottom, r.top - view.innerHeight) + Math.max(0, -r.right, r.left - view.innerWidth);
+        const prev = near.get(key);
+        if (!prev) near.set(key, { width, height, area, distance });
+        else { prev.width = Math.max(prev.width, width); prev.height = Math.max(prev.height, height); prev.area = Math.max(prev.area, area); prev.distance = Math.min(prev.distance, distance); }
       }
-      return { near: [...near.values()].sort((a, b) => a[3] - b[3]).map(([key, width, height]) => [key, width, height]), all: sharedDefKeys.size ? all.filter(key => !sharedDefKeys.has(key)) : all };
+      return {
+        near: [...near].sort(([, a], [, b]) => b.area - a.area || a.distance - b.distance).map(([key, { width, height, area }]) => [key, width, height, area]),
+        all: sharedDefKeys.size ? all.filter(key => !sharedDefKeys.has(key)) : all,
+      };
     };
     // Protocol 501: an external sprite file as the viewer may use it: its SVG shapes, paint servers and styles
     // rebuilt element by element (no scripts, foreign content, images, links or animation; url() only to
