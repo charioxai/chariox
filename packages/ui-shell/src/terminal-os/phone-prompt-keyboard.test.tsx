@@ -9,6 +9,7 @@ import { existsSync } from "node:fs"
 import test from "node:test"
 import { act } from "react"
 import { mount } from "./shell-test-support.js"
+import { phonePromptStyles } from "./phone-prompt-styles.js"
 import { terminalOsStyles } from "./styles.js"
 
 type Shell = Awaited<ReturnType<typeof mount>>
@@ -53,7 +54,7 @@ const requireBrowser = process.env.REQUIRE_BROWSER_TESTS === "1" || process.env.
 const chromePath = [process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE, process.env.CHROME_PATH, "/opt/google/chrome/chrome", "/usr/bin/google-chrome", "/usr/bin/chromium"]
   .find((candidate): candidate is string => Boolean(candidate && existsSync(candidate)))
 
-const page = (shell: Shell) => `<!doctype html><html data-theme="light"><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${terminalOsStyles}</style></head>${shell.doc.body.outerHTML}</html>`
+const page = (shell: Shell) => `<!doctype html><html data-theme="light"><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${terminalOsStyles}</style><style>${phonePromptStyles}</style></head>${shell.doc.body.outerHTML}</html>`
 
 test("row 1070: on the phone's 432 px window, the typing prompt sits on the keyboard as two rows and reads at the phone scale; the desktop is unchanged", async t => {
   if (!chromePath) {
@@ -76,7 +77,7 @@ test("row 1070: on the phone's 432 px window, the typing prompt sits on the keyb
       const result = await tab.evaluate(() => {
         const box = (selector: string) => {
           const element = document.querySelector<HTMLElement>(selector)
-          if (!element || !element.checkVisibility()) return null
+          if (!element || !element.checkVisibility({ visibilityProperty: true })) return null
           const rect = element.getBoundingClientRect()
           return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, width: rect.width }
         }

@@ -164,6 +164,8 @@ test('Mirror2Navigation.present stops coverage grid early once meaningful hits a
   const container = {
     ownerDocument: { createElement: () => frame },
     append() {},
+    children: [],
+    toggleAttribute() {},
   } as unknown as HTMLElement
   const nav = new Mirror2Navigation(container)
   try {

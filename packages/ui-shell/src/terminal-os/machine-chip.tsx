@@ -72,7 +72,15 @@ export const MachineChip = memo(function MachineChip({ navigator, kernels: outli
   )
   const warningText = agentMachine && selected ? `${focusedAgentName ?? "This agent"} runs on ${agentMachine.name}, not ${selected.name}.\nSome features may be limited.` : undefined
   const thisPhone = useContext(LocalDeviceKernelContext)
-  const phoneStatus = compact && selected ? phoneConnectivityState(selectedConnectivity, selected.id === thisPhone) : null
+  // Row 1478: a drop because the phone itself has no network is not "this phone's kernel is away".
+  const linkNetworkOffline = useSyncExternalStore(
+    selected ? navigator.kernels.subscribe : noopSubscribe,
+    () => {
+      const link = selected ? navigator.kernels.get().byId[selected.id]?.link : undefined
+      return link?.state === "reconnecting" && link.networkOffline === true
+    },
+  )
+  const phoneStatus = compact && selected ? phoneConnectivityState(selectedConnectivity, selected.id === thisPhone, linkNetworkOffline || undefined) : null
   const chooserKernels = useMemo(() => {
     if (!chooser) return outline
     const byId = navigator.kernels.get().byId

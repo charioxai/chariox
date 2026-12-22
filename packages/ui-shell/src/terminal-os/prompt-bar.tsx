@@ -8,7 +8,7 @@ import { reportUiError } from "./ui-error.js"
 import { notifyPromptDraftChanged, subscribeHydratedPromptDrafts } from "./data/use-local-ui-continuity.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
-import { lazy, memo, startTransition, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject } from "react"
+import { lazy, memo, startTransition, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type Dispatch, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject, type SetStateAction } from "react"
 import type { VoicePlayer } from "@chariox/ui-web-platform/browser-voice-player"
 import type { LiveAudioDriver } from "./data/browser-live-audio.js"
 import { keyboardWasLast, watchInputModality } from "../kernel-browser/input-modality.js"
@@ -203,6 +203,11 @@ type PromptBarInnerProps = PromptBarProps & {
   readonly creatingKey: string
   readonly carriedKey: string
   readonly shellPersonPicks: number
+  /** The focused window's dragged-height key once any window has a dragged height, else "": plain window switches keep the composer as it is. */
+  readonly heightWindowKey: string
+  readonly deskWindowKey: { readonly current: string }
+  readonly manualHeights: ReadonlyMap<string, number>
+  readonly setManualHeights: Dispatch<SetStateAction<ReadonlyMap<string, number>>>
 }
 
 function samePromptBarInnerProps(prev: PromptBarInnerProps, next: PromptBarInnerProps): boolean {
@@ -212,6 +217,8 @@ function samePromptBarInnerProps(prev: PromptBarInnerProps, next: PromptBarInner
     && prev.creatingKey === next.creatingKey
     && prev.carriedKey === next.carriedKey
     && prev.shellPersonPicks === next.shellPersonPicks
+    && prev.heightWindowKey === next.heightWindowKey
+    && prev.manualHeights === next.manualHeights
     && prev.machineContributions === next.machineContributions
     && prev.assistants === next.assistants
     && prev.assistantFocus === next.assistantFocus
@@ -247,6 +254,10 @@ export function PromptBar(props: PromptBarProps) {
   const carriedKey = carried ? `${carried.kernelId}\0${carried.sessionId}\0${carried.agentId}` : ""
   const contextKey = promptStateSignature(props.state)
   const creatingKey = creatingRoomSignature(shellCreatingRoom(props.state))
+  const [manualHeights, setManualHeights] = useState<ReadonlyMap<string, number>>(() => new Map())
+  const windowKey = desk.focusedWindowId ? `window:${desk.id}:${desk.focusedWindowId}` : `desk:${desk.id}`
+  const deskWindowKey = useRef(windowKey)
+  deskWindowKey.current = windowKey
   return (
     <PromptBarInner
       {...props}
@@ -254,6 +265,10 @@ export function PromptBar(props: PromptBarProps) {
       creatingKey={creatingKey}
       carriedKey={carriedKey}
       shellPersonPicks={props.shellPerson.current.picks}
+      heightWindowKey={manualHeights.size > 0 ? windowKey : ""}
+      deskWindowKey={deskWindowKey}
+      manualHeights={manualHeights}
+      setManualHeights={setManualHeights}
     />
   )
 }
@@ -320,7 +335,7 @@ export function promptAgentsSignature(agents: ReturnType<Navigator["agents"]["ge
   return parts.join("\x1e")
 }
 
-const PromptBarInner = memo(function PromptBarInner({ machineContributions, assistants = [], assistantFocus, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, dictationRecorder, voicePlayer, voiceAudioDriver, openDictationSettings, openAccounts }: PromptBarInnerProps) {
+const PromptBarInner = memo(function PromptBarInner({ machineContributions, assistants = [], assistantFocus, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, dictationRecorder, voicePlayer, voiceAudioDriver, openDictationSettings, openAccounts, deskWindowKey, manualHeights, setManualHeights }: PromptBarInnerProps) {
   const [panel, setPanel] = useState<"newRoom" | "plus" | "dictation" | "usage" | null>(null)
   // The Room just created and its first agent are known before the Navigator lists them.
   const [opening, setOpening] = useState<(AgentRef & { readonly title: string }) | null>(null)
@@ -333,7 +348,6 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const prevSelectedMachine = useRef<KernelId | null>(selectedMachine)
   const [promptFocused, setPromptFocused] = useState(false)
   const composerId = useId()
-  const [manualHeights, setManualHeights] = useState<ReadonlyMap<string, number>>(() => new Map())
   const [resizingPrompt, setResizingPrompt] = useState(false)
   const drafts = useRef(new Map<string, PromptDraft>())
   const loading = useRef(new Set<string>())
@@ -441,16 +455,13 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const heldAssistant = recipientShown?.kind === "removed" || recipientShown?.kind === "pending" ? recipientShown : null
   const removedRoom = recipientShown?.kind === "shell" && recipientShown.gone
   const firstDefaultAssistantMode = recipientShown?.kind === "initialAssistant" && onEnsureDefaultAssistant !== undefined
-  const promptWindowKey = panel === "newRoom"
+  const promptWindowKeyNow = () => panel === "newRoom"
     ? "panel:newRoom"
-    : assistantFocus
-      ? `assistant:${assistantFocus.key}`
-      : desk.focusedWindowId
-        ? `window:${desk.id}:${desk.focusedWindowId}`
-        : `desk:${desk.id}`
-  const promptWindowKeyRef = useRef(promptWindowKey)
-  promptWindowKeyRef.current = promptWindowKey
-  const manualHeight = manualHeights.get(promptWindowKey) ?? null
+    : assistantFocus ? `assistant:${assistantFocus.key}` : deskWindowKey.current
+  // Read when used: the composer does not re-render for every window switch.
+  const promptWindowKeyRef = useRef(promptWindowKeyNow)
+  promptWindowKeyRef.current = promptWindowKeyNow
+  const manualHeight = manualHeights.get(promptWindowKeyNow()) ?? null
   const setPromptManualHeight = useCallback((key: string, nextHeight: number | null) => {
     setManualHeights(prev => {
       if (nextHeight === null) {
@@ -465,7 +476,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       return next
     })
   }, [])
-  const resetPromptHeight = useCallback((key = promptWindowKeyRef.current) => {
+  const resetPromptHeight = useCallback((key = promptWindowKeyRef.current()) => {
     setPromptManualHeight(key, null)
   }, [setPromptManualHeight])
   const resizeCleanupRef = useRef<(() => void) | null>(null)
@@ -1114,7 +1125,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     shouldFocusSubmitted: () => boolean = () => false,
     // Given: this is a first prompt holding its machine's line; it waits only for what was ahead of it there.
     firstAhead?: Promise<unknown>,
-    sourceWindowKey: string = promptWindowKeyRef.current,
+    sourceWindowKey: string = promptWindowKeyRef.current(),
   ) => {
     const key = submittedAssistant ? assistantDraftId(submittedAssistant) : promptDraftId(target)
     const edits = draftEdits.current.get(key) ?? 0
@@ -1329,7 +1340,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       }
     }
     if (!draft.text.trim() && draft.attachments.length === 0) return
-    const sourceWindowKey = promptWindowKeyRef.current
+    const sourceWindowKey = promptWindowKeyRef.current()
     const liveTarget = latest.current.target
     if (liveTarget.kind === "newRoom") {
       const currentRecipient = recipientState.current.recipient
@@ -1719,7 +1730,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     if (!element || !view) return
     event.preventDefault()
     event.stopPropagation()
-    const key = promptWindowKeyRef.current
+    const key = promptWindowKeyRef.current()
     const bounds = measureComposerDragBounds(element, phone.active, current.attachments.length > 0)
     const startHeight = Number.parseFloat(element.style.height) || element.getBoundingClientRect().height || bounds.lineHeight
     const startY = event.clientY
@@ -1749,7 +1760,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const onResizeKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     const element = input.current
     if (!element) return
-    const key = promptWindowKeyRef.current
+    const key = promptWindowKeyRef.current()
     const bounds = measureComposerDragBounds(element, phone.active, current.attachments.length > 0)
     const currentHeight = manualHeight ?? (Number.parseFloat(element.style.height) || bounds.lineHeight)
     let next: number | null | undefined
