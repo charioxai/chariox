@@ -190,7 +190,7 @@ test("Row 1347: BrowserAudioHub stops capture if sole viewer unsubscribes or tar
   const sub1Promise = hub1.subscribe({ tab_id: "tab-1", target_id: "target-a", generation: 1 });
   const sub1Id = [...hub1.subscriptions.keys()][0];
   assert.ok(sub1Id, "subscription registered while startCapture awaits");
-  assert.equal(await hub1.unsubscribe(sub1Id), true);
+  assert.deepEqual(await hub1.unsubscribe(sub1Id), { unsubscribed: true, tab_id: "tab-1" });
   assert.deepEqual(events1, ["start:target-a"], "must not call stopCapture before startCapture finishes");
   const staleErr = err => err?.code === "user_domain_stale_reference" && err?.race === "audio_subscription_closed";
   resolveStart1();
@@ -243,7 +243,7 @@ test("Row 1347: BrowserAudioHub stops capture if sole viewer unsubscribes or tar
   const empty = await hub3.next({ subscription_id: sub3b.subscription_id, wait_ms: 0 });
   assert.equal(empty.frames.length, 0, "non-opus frames must not be queued");
 
-  assert.equal(await hub3.unsubscribe(sub3b.subscription_id), true);
+  assert.deepEqual(await hub3.unsubscribe(sub3b.subscription_id), { unsubscribed: true, tab_id: "tab-3" });
   assert.deepEqual(stops3, ["target-c"], "capture stops once second viewer unsubscribes");
 });
 
