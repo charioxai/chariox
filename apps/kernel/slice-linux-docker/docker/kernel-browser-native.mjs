@@ -113,8 +113,7 @@ export class LinuxCapture {
  retireFrames(){
   this.nativeWorker?.retireState();
   if(this.latest||this.pending||this.publishingRaw)this.rejected('region_revision');
-  this.regionRevision++;this.regions.retire();this.latest?.raw.release?.();this.pending?.release?.();
-  this.latest=null;this.pending=null;this.changedAt=performance.now();this.wake(true);
+  this.regionRevision++;this.regions.retire();this.dropStale();this.changedAt=performance.now();this.wake(true);
  }
  // MP-08/MP-10/MP-11 (P1): a Tab display keeps this window binding across the Tab's documents, as Selkies keeps one
  // stream of one surface. Every pixel captured before the commit retires with the projection; the next readback is
@@ -123,10 +122,9 @@ export class LinuxCapture {
  // that paint (bounded): the new document's key then shows the new document.
  followDocument(documentId){
   this.tab={...this.tab,document_id:documentId};
-  const prevSample=sparseSample(this.latest?.raw?.pixels)??this.lastPublishedSample??null;
   clearTimeout(this.paintHold?.timer);clearTimeout(this.paintHold?.recheck);
-  const hold={document:documentId,at:performance.timeOrigin+performance.now(),prevSample};hold.timer=setTimeout(()=>this.endPaintHold(hold),PAINT_HOLD_MS);hold.timer.unref?.();this.paintHold=hold;
-  this.retireFrames();
+  const hold={document:documentId,at:performance.timeOrigin+performance.now(),prevSample:null};hold.timer=setTimeout(()=>this.endPaintHold(hold),PAINT_HOLD_MS);hold.timer.unref?.();this.paintHold=hold;
+  this.retireFrames();hold.prevSample=this.lastPublishedSample??null;
   this.timing('native_followed frame_navigated',performance.timeOrigin+performance.now());
   for(const fn of [...this.followers])fn(documentId);
  }
@@ -165,9 +163,13 @@ export class LinuxCapture {
   return true;
  }
  // Release cached pre-park / pre-lease samples so resuming never emits a seconds-old picture.
+ // A navigation compares the new document with the last published picture (followDocument). Only a picture that goes away
+ // needs its sample kept: reading every published raster back (8 MB at 1080p) held this loop 2-12 ms per picture.
  dropStale(){
-  this.latest?.raw.release?.();this.pending?.release?.();
-  this.latest=null;this.pending=null;
+  const raw=this.latest?.raw,pending=this.pending;this.latest=null;this.pending=null;
+  try{if(raw&&!this.parked)this.lastPublishedSample=sparseSample(raw.pixels)??this.lastPublishedSample;}
+  catch{this.lastPublishedSample=null;}
+  finally{raw?.release?.();pending?.release?.();}
  }
  // MP-08/MP-10 (P1): a parked Tab display reads nothing back; unparking reads the current picture at once.
  park(parked){
@@ -299,7 +301,6 @@ export class LinuxCapture {
    if(raw.identical!==true){this.motionStreak=performance.now()-this.changedAt<90?this.motionStreak+1:1;this.changedAt=performance.now();}
    this.timing('native_xshm_capture',raw.captured_ms); // includes bounded pipe delivery and source fence.
    this.latest?.raw.release?.();
-   this.lastPublishedSample=sparseSample(raw.pixels);
    this.latest={raw,revision,signature:raw.signature,data_base64:raw.signature,width:raw.width,height:raw.height,serial:raw.serial,captured_ms:raw.captured_ms,published_ms:performance.timeOrigin+performance.now(),motion:true,tab_id:this.tab.tab_id,document_id:this.tab.document_id};
    this.publishingRaw=null;
    this.timing.event?.('native_frame_published',{at:raw.captured_ms,source_kind:this.captureKind??0,width:raw.width,height:raw.height,serial:raw.serial});

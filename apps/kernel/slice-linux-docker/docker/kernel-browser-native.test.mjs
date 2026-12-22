@@ -572,3 +572,25 @@ test('MP-08/MP-10 paintHold does not publish unchanged pre-paint frames after 20
  source.pending=readback(3,'new',page(90),40);await source.publish();assert.equal(source.sample()?.serial,3);
  await source.close();
 });
+// Reading a published raster back whole (8 MB at 1080p) held Node's loop 2-12 ms per picture, most of the wait of the
+// first pictures after a page turned into video. Only a picture that goes away needs its sample for the next document.
+test('MP-08/MP-10 publishing never reads the whole raster back; a dropped picture still tells the next document apart',async()=>{
+ const {LinuxCapture}=await import('./kernel-browser-native.mjs');const {NativeRegionProtection}=await import('./kernel-browser-region-protection.mjs');
+ const connection={send:async method=>assert.fail('unexpected '+method)};
+ const source=new LinuxCapture({connection,sessionId:'s',tab:{target_id:'t',tab_id:'tab',document_id:'d1'},policy:{},allowed:()=>true,followsDocument:true});
+ source.valid=()=>!source.closed;source.attested=true;source.child={stdin:{destroyed:false,write:()=>{}}};
+ source.regions=new NativeRegionProtection(connection,'s',{policy:{targets:[],values:[]}});source.regions.measure=async()=>[];await source.regions.refresh();
+ let reads=0,released=0;
+ const page=fill=>{const pixels=Buffer.alloc(64*32*4,255);pixels.fill(fill,0,64*4*24);return pixels};
+ const readback=(serial,pixels)=>({width:64,height:32,length:64*32*4,get pixels(){reads++;if(!pixels)throw Error('retired raster');return pixels},release(){released++},serial,signature:'s'+serial,format:'bgr0',captured_ms:performance.timeOrigin+performance.now()});
+ for(let serial=1;serial<=3;serial++){source.pending=readback(serial,page(10));await source.publish();assert.equal(source.sample().serial,serial);}
+ assert.equal(reads,0,'publishing reads no raster');assert.equal(released,2);
+ source.dropStale();assert.equal(source.latest,null);assert.equal(reads,1);assert.equal(released,3);
+ source.onCdp({sessionId:'s',method:'Page.frameNavigated',params:{frame:{id:'f',loaderId:'d2'}}});assert.ok(source.paintHold);
+ await source.regions.refresh();await new Promise(resolve=>setTimeout(resolve,2));
+ source.pending=readback(4,page(200));await source.publish();
+ assert.equal(source.sample()?.serial,4,'the first readback that already shows the new document is published at once');
+ source.pending=readback(5,null);await source.publish();assert.equal(source.sample().serial,5);
+ source.retireFrames();assert.equal(source.latest,null,'a raster that cannot be read is dropped all the same');assert.equal(released,5);assert.equal(source.lastPublishedSample,null);
+ await source.close();
+});
