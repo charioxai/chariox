@@ -3530,24 +3530,23 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // and placeholders of fields, and the text pseudo-elements generate (an icon font's glyphs). Bounded: past the
     // budget the rest of the text is not read.
     const textCodePoints = () => {
-      const seen = new Set(), elements = [], seenDocs = new Set([document]); let budget = 2_000_000;
+      const seen = new Set(), elements = []; let budget = 2_000_000;
       const take = text => { if (typeof text !== 'string') return; budget -= text.length; for (const char of text) seen.add(char.codePointAt(0)); };
       const visit = (node, depth) => {
         if (depth > DEPTH || budget <= 0) return;
         if (node.nodeType === 3) { take(node.data); return; }
         if (node.nodeType === 1) {
           if (['script', 'style', 'noscript', 'template'].includes(node.localName)) return;
-          // A vault-filled field shows its placeholder again once it is emptied; its value is never read.
-          if (secretElement(node)) { take(node.placeholder); return; }
+          // A vault-filled field shows bullets, or its placeholder once it is emptied; its value is never read.
+          if (secretElement(node)) { seen.add(0x2022); take(node.placeholder); return; }
           if (elements.length < 6000) elements.push(node);
           if (node.localName === 'input' || node.localName === 'textarea') {
-            if (!(node.localName === 'input' && node.type === 'password')) take(node.value);
+            if (node.localName === 'input' && node.type === 'password') { if (node.value) seen.add(0x2022); }
+            else if (node.localName !== 'input' || (node.type !== 'hidden' && node.type !== 'file')) take(node.value);
             take(node.placeholder);
           }
           if (node.localName === 'iframe') {
-            let sub = null;
-            try { sub = node.contentDocument; } catch { sub = null; }
-            if (sub && !seenDocs.has(sub)) { seenDocs.add(sub); visit(sub, depth + 1); }
+            try { const childDoc = node.contentDocument; if (childDoc) visit(childDoc, depth + 1); } catch { /* cross-origin iframe */ }
           }
         }
         for (const child of node.childNodes) visit(child, depth + 1);
@@ -3555,10 +3554,11 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       };
       visit(document, 0);
       const deadline = performance.now() + 40;
-      for (let at = 0; at < elements.length; at++) {
+      for (let at = 0; at < elements.length && budget > 0; at++) {
         if ((at & 63) === 63 && performance.now() > deadline) break;
         const el = elements[at], view = el.ownerDocument?.defaultView ?? window;
-        for (const pseudo of ['::before', '::after']) { const content = view.getComputedStyle(el, pseudo).content; if (content !== 'none' && content !== 'normal') take(content); }
+        const pseudos = el.localName === 'li' || el.localName === 'summary' ? ['::before', '::after', '::marker'] : ['::before', '::after'];
+        for (const pseudo of pseudos) { const content = view.getComputedStyle(el, pseudo).content; if (content !== 'none' && content !== 'normal') take(content); }
       }
       return [...seen];
     };
