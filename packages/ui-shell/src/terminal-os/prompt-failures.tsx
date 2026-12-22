@@ -4,7 +4,7 @@
 import type { AgentRef, PromptFailure, PromptService } from "@chariox/terminal-domain"
 // Not in the package index: the index is on the first paint, and every file it reaches loads with it.
 import { promptFailureText, unauthenticatedProviderRefusal } from "@chariox/terminal-domain/dist/prompt/prompt-failure-text.js"
-import { useCallback, useContext, useEffect, useRef, useSyncExternalStore } from "react"
+import { memo, useCallback, useContext, useEffect, useRef, useSyncExternalStore } from "react"
 import { OpenAccountsContext } from "./pane-turn-info.js"
 import { reportUiError } from "./ui-error.js"
 
@@ -14,15 +14,15 @@ const sameAgent = (left: AgentRef, right: AgentRef) =>
   left.kernelId === right.kernelId && left.sessionId === right.sessionId && left.agentId === right.agentId
 
 /** Both of an agent's failure surfaces: the send notice and the log of every failed request. */
-export function PromptFailures(props: { readonly prompts: PromptService; readonly agent: AgentRef }) {
+export const PromptFailures = memo(function PromptFailures(props: { readonly prompts: PromptService; readonly agent: AgentRef }) {
   return <><LoggedPromptFailures {...props} /><SendFailure {...props} /></>
-}
+})
 
 /**
  * A prompt the kernel did not take, said where the person is looking, with the way to fix it when there is one.
  * Its draft is back in the Prompt bar; the notice goes once that draft is sent or cleared.
  */
-export function SendFailure({ prompts, agent }: { readonly prompts: PromptService; readonly agent: AgentRef }) {
+export const SendFailure = memo(function SendFailure({ prompts, agent }: { readonly prompts: PromptService; readonly agent: AgentRef }) {
   const openAccounts = useContext(OpenAccountsContext)
   const getFailure = useCallback(
     () => prompts.failures.get().find(failure => failure.action === "send" && sameAgent(failure.agent, agent)),
@@ -44,10 +44,10 @@ export function SendFailure({ prompts, agent }: { readonly prompts: PromptServic
     {toAccounts && openAccounts ? <div className="ap-actions"><button type="button" className="ap-btn primary" onClick={() => openAccounts(agent.kernelId)}>{action}</button></div> : null}
     {failure.cause.kind === "unsaved" && failure.retry ? <div className="ap-actions"><button type="button" className="ap-btn primary" data-send-retry onClick={failure.retry}>Try again</button></div> : null}
   </div>
-}
+})
 
 /** A request of this agent's that did not go through is logged; the pane itself says nothing of it. */
-export function LoggedPromptFailures({ prompts, agent }: { readonly prompts: PromptService; readonly agent: AgentRef }) {
+export const LoggedPromptFailures = memo(function LoggedPromptFailures({ prompts, agent }: { readonly prompts: PromptService; readonly agent: AgentRef }) {
   const cache = useRef<readonly PromptFailure[]>(EMPTY_FAILURES)
   const getAgentFailures = useCallback(() => {
     const all = prompts.failures.get()
@@ -70,4 +70,4 @@ export function LoggedPromptFailures({ prompts, agent }: { readonly prompts: Pro
     }
   }, [failures])
   return null
-}
+})

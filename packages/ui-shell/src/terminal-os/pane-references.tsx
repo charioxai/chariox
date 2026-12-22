@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { ShellLink } from "./shell-link.js"
-import { createContext, useContext, type ReactNode } from "react"
+import { createContext, memo, useContext, type ReactNode } from "react"
 import type { KernelFiles, RoomAgent, RoomSession } from "@chariox/terminal-domain"
 import type { AppLinkResolutionScope } from "./app-deep-links.js"
 import { useFileExistence } from "./data/use-file-existence.js"
@@ -48,14 +48,14 @@ function CheckedFileReference({ target, link, children }: { readonly target: Exc
   return useFileExistence(target.files, target.path) ? link : children
 }
 
-export function FileReference({ path, children }: { readonly path: string; readonly children: ReactNode }) {
+export const FileReference = memo(function FileReference({ path, children }: { readonly path: string; readonly children: ReactNode }) {
   const room = useContext(PaneMentionContext)
   const target = room?.locateFile?.(path)
   const open = room?.openFile
   if (!open || !target) return children
   const link = <ShellLink className="ap-path" href={`#file-${encodeURIComponent(path)}`} title="Open in Files" onClick={event => { event.preventDefault(); open(path) }}><Icon name="code" />{children}</ShellLink>
   return target === "known" ? link : <CheckedFileReference target={target} link={link}>{children}</CheckedFileReference>
-}
+})
 
 const FILE_REF_PATTERN = /(?<![\w:/])((?:\/|\.{1,2}\/)?(?:[\w@.-]+\/)+[\w@.-]+(?::[1-9]\d*(?::[1-9]\d*)?)?|[\w@.-]+\.[a-z0-9]+:[1-9]\d*(?::[1-9]\d*)?)/gi
 
@@ -84,7 +84,7 @@ function mentionMatcherFor(agents: MentionAgents): MentionMatcher {
   return matcher
 }
 
-function FileReferences({ text }: { readonly text: string }) {
+const FileReferences = memo(function FileReferences({ text }: { readonly text: string }) {
   const room = useContext(PaneMentionContext)
   const appLinks = useContext(PaneAppLinkContext)
   const renderFiles = (chunk: string, keyPrefix: string): ReactNode => {
@@ -103,9 +103,9 @@ function FileReferences({ text }: { readonly text: string }) {
   if (!appLinks || !text.includes("chariox-app://")) return renderFiles(text, "f")
   const scope = room?.kernelId || room?.roomId ? { kernelId: room.kernelId ?? null, roomId: room.roomId ?? null } : undefined
   return appLinks.renderBare(text, scope, renderFiles)
-}
+})
 
-export function ReferenceText({ text }: { readonly text: string }) {
+export const ReferenceText = memo(function ReferenceText({ text }: { readonly text: string }) {
   const room = useContext(PaneMentionContext)
   if (!room || !room.agents.length || !text.includes("@")) return <FileReferences text={text} />
   const matcher = mentionMatcherFor(room.agents)
@@ -123,4 +123,4 @@ export function ReferenceText({ text }: { readonly text: string }) {
   if (from === 0) return <FileReferences text={text} />
   content.push(<FileReferences key={`text-${from}`} text={text.slice(from)} />)
   return <>{content}</>
-}
+})

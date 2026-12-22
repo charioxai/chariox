@@ -87,12 +87,12 @@ export const WorkspaceImage = memo(function WorkspaceImage({ path, alternatives 
 })
 
 /** An image or page that cannot be shown says so where it would have been; why goes to the log, never on screen. */
-export function ImageUnavailable({ caption, kind = "Image", state = "unavailable" }: { readonly caption: string; readonly kind?: "Image" | "Visual"; readonly state?: "unavailable" | "too large" }) {
+export const ImageUnavailable = memo(function ImageUnavailable({ caption, kind = "Image", state = "unavailable" }: { readonly caption: string; readonly kind?: "Image" | "Visual"; readonly state?: "unavailable" | "too large" }) {
   return <span className="ap-image-unavailable" role="img" aria-label={`${kind} ${state}: ${caption}`}>
     <Icon name="eye-closed" />
     <span><b>{kind} {state}</b> · {caption}</span>
   </span>
-}
+})
 
 /** An ```svg block or a Mermaid diagram in a reply: drawn through an <img>, where an SVG cannot run scripts or load anything. */
 export const SvgFigure = memo(function SvgFigure({ source, caption, showCaption = true }: { readonly source: string; readonly caption: string; readonly showCaption?: boolean }) {

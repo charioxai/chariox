@@ -52,7 +52,7 @@ export const SubAgentsStripe = memo(function SubAgentsStripe({ navigator, room, 
 
 /** A row's × asks first, in the shell's headerless popup (the one a window close with several tabs asks in): nothing is
  * cancelled until the person confirms; Esc, a click outside or the first button leaves everything running. */
-export function CancelAllConfirmation({ label, action, question, keep, onClose, onConfirm }: { readonly label: string; readonly action: string; readonly question: ReactNode; readonly keep: string; readonly onClose: () => void; readonly onConfirm: () => void }) {
+export const CancelAllConfirmation = memo(function CancelAllConfirmation({ label, action, question, keep, onClose, onConfirm }: { readonly label: string; readonly action: string; readonly question: ReactNode; readonly keep: string; readonly onClose: () => void; readonly onConfirm: () => void }) {
   const compact = useCompact()
   return (
     <Overlay label={label} className="app-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={onClose}>
@@ -65,7 +65,7 @@ export function CancelAllConfirmation({ label, action, question, keep, onClose, 
       </div>
     </Overlay>
   )
-}
+})
 
 /** The stripe's ×: a Stop of exactly each turn the row counted, in the Room each sub-agent runs in; the kernel checks each
  * against the owner as for any Stop. A turn that ended before the click is not a failure: nothing of that sub-agent is cancelled. */
@@ -77,7 +77,7 @@ async function stopAll(navigator: Navigator, room: AgentRef, running: SubAgentSt
 /** The kernel's answer to a Stop whose turn is no longer current. */
 const turnAlreadyEnded = (error: unknown) => /no_active_prompt|no active prompt/i.test(`${(error as { code?: unknown })?.code ?? ""} ${(error as { message?: unknown })?.message ?? error}`)
 
-function SubAgentsCardHost({ navigator, room, tree, unreachable, onOpenSubAgent, onClose }: { readonly navigator: Navigator; readonly room: AgentRef; readonly tree: AgentTree; readonly unreachable: boolean; readonly onOpenSubAgent: (agentId: string) => void; readonly onClose: () => void }) {
+const SubAgentsCardHost = memo(function SubAgentsCardHost({ navigator, room, tree, unreachable, onOpenSubAgent, onClose }: { readonly navigator: Navigator; readonly room: AgentRef; readonly tree: AgentTree; readonly unreachable: boolean; readonly onOpenSubAgent: (agentId: string) => void; readonly onClose: () => void }) {
   const compact = useCompact()
   const chunk = useDeferredChunk(subAgentUiChunk)
   const ticking = tree.nodes.some(node => node.state !== "idle" && node.state !== "ended" && node.state !== "error" && node.state !== "time_limit_ended" && livenessNeedsClock(node.liveness))
@@ -109,4 +109,4 @@ function SubAgentsCardHost({ navigator, room, tree, unreachable, onOpenSubAgent,
       <chunk.SubAgentsCardBody navigator={navigator} room={room} rows={subAgentRows(tree, now)} unreachable={unreachable} open={id => { onOpenSubAgent(id); onClose() }} deps={deps} />
     </Overlay>
   )
-}
+})

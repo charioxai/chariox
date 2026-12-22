@@ -15222,3 +15222,30 @@ test("1394 Wave 179: Icon, ProviderIcon, Toast, BrowserAudioPill, CalendarPopove
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
 })
+
+test("1394 Wave 180: InteractionCards, PlanCard, FileReference/ReferenceText, ImageUnavailable, PromptFailures, AppDeepLinkChip, and CancelAllConfirmation memoize", async () => {
+  const { ChooseFilesButton, InlineReply, InteractionCards } = await import("./interaction-cards.js")
+  const { PlanCard } = await import("./pane-plan.js")
+  const { FileReference, ReferenceText } = await import("./pane-references.js")
+  const { ImageUnavailable } = await import("./pane-images.js")
+  const { PromptFailures, SendFailure, LoggedPromptFailures } = await import("./prompt-failures.js")
+  const { AppDeepLinkChip } = await import("./app-deep-links-ui.js")
+  const { CancelAllConfirmation } = await import("./sub-agents-stripe.js")
+
+  for (const [name, comp] of [
+    ["ChooseFilesButton", ChooseFilesButton],
+    ["InlineReply", InlineReply],
+    ["InteractionCards", InteractionCards],
+    ["PlanCard", PlanCard],
+    ["FileReference", FileReference],
+    ["ReferenceText", ReferenceText],
+    ["ImageUnavailable", ImageUnavailable],
+    ["PromptFailures", PromptFailures],
+    ["SendFailure", SendFailure],
+    ["LoggedPromptFailures", LoggedPromptFailures],
+    ["AppDeepLinkChip", AppDeepLinkChip],
+    ["CancelAllConfirmation", CancelAllConfirmation],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+})

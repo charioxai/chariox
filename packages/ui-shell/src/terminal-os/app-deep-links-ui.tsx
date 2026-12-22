@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { ShellLink } from "./shell-link.js"
-import type { ReactNode } from "react"
+import { memo, type ReactNode } from "react"
 import type { AppWindowMode, KernelId } from "@chariox/terminal-domain"
 import {
   matchAppDeepLink,
@@ -30,7 +30,7 @@ function ensureAppLinkStyles() {
 ensureAppLinkStyles()
 
 /** Styled inline chip for a matched App deep link (`chariox-app://` or manifest external HTTPS matcher). */
-export function AppDeepLinkChip({ match, label, onOpen }: { readonly match: MatchedAppDeepLink; readonly label?: string; readonly onOpen: (match: MatchedAppDeepLink) => void }) {
+export const AppDeepLinkChip = memo(function AppDeepLinkChip({ match, label, onOpen }: { readonly match: MatchedAppDeepLink; readonly label?: string; readonly onOpen: (match: MatchedAppDeepLink) => void }) {
   ensureAppLinkStyles()
   const display = label && label.trim() && label.trim() !== match.href ? label.trim() : match.title
   return (
@@ -47,7 +47,7 @@ export function AppDeepLinkChip({ match, label, onOpen }: { readonly match: Matc
       <span className="ap-app-link-title">{display}</span>
     </ShellLink>
   )
-}
+})
 
 export function createAppLinkRenderer(
   apps: readonly AppLinkDescriptor[],
