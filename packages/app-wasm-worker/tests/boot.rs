@@ -10,13 +10,12 @@ impl Drop for Scratch {
     }
 }
 
+/// CI runs it as root in the step "Test root-only workspace cases".
 #[test]
+#[ignore = "needs root: the boot installer trusts only a root-owned image key"]
 fn boot_installed_worker_opens_through_runtime() {
-    // The boot installer only trusts a root-owned image key, as on a real allocation.
-    if unsafe { libc::geteuid() } != 0 {
-        eprintln!("skipped: the boot installer requires root");
-        return;
-    }
+    // As on a real allocation.
+    assert_eq!(unsafe { libc::geteuid() }, 0, "run this test as root");
     let root = std::env::temp_dir().join(format!(
         "chariox-boot-worker-{}-{}",
         std::process::id(),
