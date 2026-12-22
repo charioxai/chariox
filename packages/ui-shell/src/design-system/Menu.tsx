@@ -52,7 +52,7 @@ export function Menu({ children, className, ...rest }: MenuProps): ReactElement 
         setOpen(false)
       }
     }
-    document.addEventListener("mousedown", handleClick)
+    document.addEventListener("mousedown", handleClick, { passive: true })
     return () => document.removeEventListener("mousedown", handleClick)
   }, [open])
 

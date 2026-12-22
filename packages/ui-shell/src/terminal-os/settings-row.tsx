@@ -3,9 +3,9 @@
 // Shared list-row primitive across Settings pages (row 1041 + row 989).
 // Uses the canonical `.status-row.settings-kernel` geometry with no per-row divider lines so
 // Mobile, Power, About, Sound, Bluetooth, and Software Update share one list-row style.
-import type { ReactNode } from "react"
+import { memo, type ReactNode } from "react"
 
-export function SettingsRow({
+export const SettingsRow = memo(function SettingsRow({
   label,
   detail,
   value,
@@ -38,4 +38,4 @@ export function SettingsRow({
       {action}
     </div>
   )
-}
+})

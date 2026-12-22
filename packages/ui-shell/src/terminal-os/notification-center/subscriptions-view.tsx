@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Notification center's Subscriptions tab (OSS docs/NOTIFICATION_CENTER_PLAN.md section 6): one row per subscription of the person's
 // machines, and the inspector that says why it exists, what it picked and what each recent event did.
-import { useEffect, useMemo, useRef, useState } from "react"
+import { useEffect, useMemo, useRef, useState, memo } from "react"
 import { type Navigator, type NotificationSubscriptionHealth, type NotificationSubscriptionMode, type NotificationSubscriptionRow, type NotificationTraceLine, type NotificationTraceTurn, type OutlineKernel } from "@chariox/terminal-domain"
 
 import { ActionControl } from "../action-control.js"
@@ -10,6 +10,7 @@ import { DataTable, type DataTableColumn } from "../data-table.js"
 import { testSubscription, useSubscriptionTrace, type SubscriptionEntry, type usePersonSubscriptions } from "../data/use-person-subscriptions.js"
 import { useMinuteNow } from "../minute-tick.js"
 import { ServiceInspector } from "../service-inspector.js"
+import { useCompact } from "../use-compact.js"
 import { Icon } from "../icon.js"
 import { MachineRowMenu } from "../machines/row-menu.js"
 import { reportUiError } from "../ui-error.js"
@@ -82,7 +83,7 @@ function RowChoices({ entry, row, actions, test, close }: { readonly entry: Subs
   ]
 }
 
-export function SubscriptionsView({ navigator, entries, kernels, actions, selected, select, openTurn }: {
+export const SubscriptionsView = memo(function SubscriptionsView({ navigator, entries, kernels, actions, selected, select, openTurn }: {
   readonly navigator: Navigator; readonly entries: readonly SubscriptionEntry[]; readonly kernels: readonly OutlineKernel[]; readonly actions: Actions
   readonly selected: string | null; readonly select: (key: string | null) => void; readonly openTurn: (entry: SubscriptionEntry, turn: NotificationTraceTurn) => void
 }) {
@@ -174,7 +175,8 @@ export function SubscriptionsView({ navigator, entries, kernels, actions, select
     { key: "health", label: "Health", width: "18%", sort: { value: entry => healthWords[rowWords(entry, kernels).health] } },
     { key: "actions", label: "Actions", srOnly: true, width: "calc(var(--px) * 34)" },
   ], [kernels])
-  return <div ref={root} className="center-split" role="tabpanel" data-subscriptions-view>
+  const phone = useCompact()
+  return <div ref={root} className="center-split" data-has-inspector={inspected && !phone ? "true" : undefined} role="tabpanel" data-subscriptions-view>
     <DataTable
       columns={subscriptionColumns}
       rows={entries}
@@ -198,7 +200,7 @@ export function SubscriptionsView({ navigator, entries, kernels, actions, select
     {inspected ? <Inspector entry={inspected} words={rowWords(inspected, kernels)} now={now} tested={tested.get(inspected.key) ?? null} trace={trace}
       close={() => select(null)} test={inspectedRow && inspected.connected ? () => void test(inspected, inspectedRow).catch(() => {}) : null} pause={inspectedRow && inspected.connected ? () => void actions.pause.run(inspected, inspectedRow) : null} setMode={inspectedRow && inspected.connected ? mode => void actions.mode.run(inspected, inspectedRow, mode) : null} openTurn={openTurn} /> : null}
   </div>
-}
+})
 
 function Inspector({ entry, words, now, tested, trace, close, test, pause, setMode, openTurn }: {
   readonly entry: SubscriptionEntry; readonly words: ReturnType<typeof rowWords>; readonly now: number; readonly tested: string | null; readonly trace: readonly NotificationTraceLine[]

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy user-triggered assistant actions (Row 1135) — deferred out of the cold-Room initial bundle.
 import { defaultCatalogBackendProvider, launchOf, plainFailureText, providerAccountProfilesForProvider, signedOutAccountWarning, type AssistantsController, type KernelId, type Navigator, type OutlineKernel, type PersonAssistantRow, type PromptDraft, type ProviderAccountProfile } from "@chariox/terminal-domain"
-import { tabsForFrame, type ShellState } from "@chariox/terminal-os-model"
+import { tabsForFrame, type Desk, type ShellState, type WindowFrame } from "@chariox/terminal-os-model"
 import { featureId } from "../programs/open-program.js"
 import type { EnsureDefaultAssistantInput } from "../prompt-bar.js"
 import { reportUiError } from "../ui-error.js"
@@ -137,15 +137,47 @@ export async function resolveAndEnsureDefaultAssistant(options: {
   })
 }
 
-/** Switches the single Assistants window tab to show another assistant's thread. */
+/** Switches the single Assistants window tab to show another assistant's thread with structural sharing (0 structuredClone). */
 export function selectTabAssistant(state: ShellState, windowId: string, tabId: string, assistantKey: string | null): ShellState {
-  const next = structuredClone(state)
-  const frame = next.desks.flatMap(desk => desk.windows).find(candidate => candidate.id === windowId)
-  const tab = frame ? tabsForFrame(frame).find(candidate => candidate.id === tabId) : undefined
-  if (!tab || featureId(tab) !== "assistants") return state
-  const { assistantKey: _prev, ...feature } = tab.feature as { assistantKey?: unknown }
-  tab.feature = assistantKey ? { ...feature, id: "assistants", assistantKey } : { ...feature, id: "assistants" }
-  return next
+  for (let deskIndex = 0; deskIndex < state.desks.length; deskIndex++) {
+    const desk = state.desks[deskIndex]!
+    const frameIndex = desk.windows.findIndex(candidate => candidate.id === windowId)
+    if (frameIndex === -1) continue
+    const frame = desk.windows[frameIndex]!
+    const normalizedKey = assistantKey || null
+    let nextFrame: WindowFrame
+    if (frame.tabs) {
+      const tabIndex = frame.tabs.findIndex(candidate => candidate.id === tabId)
+      if (tabIndex === -1) return state
+      const tab = frame.tabs[tabIndex]!
+      if (featureId(tab) !== "assistants") return state
+      const currentFeature = tab.feature as { assistantKey?: unknown }
+      if ((typeof currentFeature.assistantKey === "string" && currentFeature.assistantKey.length > 0 ? currentFeature.assistantKey : null) === normalizedKey) {
+        return state
+      }
+      const { assistantKey: _prev, ...feature } = currentFeature
+      const nextFeature = normalizedKey ? { ...feature, id: "assistants", assistantKey: normalizedKey } : { ...feature, id: "assistants" }
+      const tabs = [...frame.tabs]
+      tabs[tabIndex] = { ...tab, feature: nextFeature }
+      nextFrame = { ...frame, tabs }
+    } else {
+      const tab = tabsForFrame(frame).find(candidate => candidate.id === tabId)
+      if (!tab || featureId(tab) !== "assistants") return state
+      const currentFeature = tab.feature as { assistantKey?: unknown }
+      if ((typeof currentFeature.assistantKey === "string" && currentFeature.assistantKey.length > 0 ? currentFeature.assistantKey : null) === normalizedKey) {
+        return state
+      }
+      const { assistantKey: _prev, ...feature } = currentFeature
+      const nextFeature = normalizedKey ? { ...feature, id: "assistants", assistantKey: normalizedKey } : { ...feature, id: "assistants" }
+      nextFrame = { ...frame, feature: nextFeature }
+    }
+    const windows = [...desk.windows]
+    windows[frameIndex] = nextFrame
+    const desks = [...state.desks] as [Desk, ...Desk[]]
+    desks[deskIndex] = { ...desk, windows }
+    return { ...state, desks }
+  }
+  return state
 }
 
 /**

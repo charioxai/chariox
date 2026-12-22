@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Voice is a single Settings section holding both Dictation and Speech output.
 // Its controls reuse the window's existing ChoiceRow and the Work editor's key field.
-import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type RefObject } from "react"
+import { lazy, memo, Suspense, useEffect, useRef, useState, type FormEvent, type RefObject } from "react"
 import {
   type ClientStorage,
   type DictationProvider,
@@ -113,7 +113,7 @@ const formatSize = (bytes: number) => `${Math.round(bytes / 1_048_576)} MiB`
 
 const VoiceCallsSettings = lazy(() => import("./voice-calls-settings.js").then(m => ({ default: m.VoiceCallsSettings })))
 
-export function DictationSettings({ dictation, voice, voiceNavigator, storage, principal, vaults, kernels, focus }: {
+export const DictationSettings = memo(function DictationSettings({ dictation, voice, voiceNavigator, storage, principal, vaults, kernels, focus }: {
   readonly dictation: KernelDictation
   readonly voice?: KernelVoice | undefined
   readonly voiceNavigator?: Pick<Navigator, "openViewLink"> | undefined
@@ -158,11 +158,11 @@ export function DictationSettings({ dictation, voice, voiceNavigator, storage, p
       <p className="settings-accounts-note">Start talking to stop the reply.</p>
     </> : null}
   </div>
-}
+})
 
 export { DictationSettings as VoiceSettings }
 
-function KernelSettings({ root, dictation, vaults, kernel, focus }: { readonly root: RefObject<HTMLDivElement | null>; readonly dictation: KernelDictation; readonly vaults: ProviderAccountsRegistry; readonly kernel: OutlineKernel; readonly focus: boolean }) {
+const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, kernel, focus }: { readonly root: RefObject<HTMLDivElement | null>; readonly dictation: KernelDictation; readonly vaults: ProviderAccountsRegistry; readonly kernel: OutlineKernel; readonly focus: boolean }) {
   const kernelId = kernel.id
   const { status, unreadable, setStatus, pause, refresh } = useSpeechStatus(dictation, kernelId, "dictation.status")
   const [predictedService, setPredictedService] = useState<{ readonly configured: boolean; readonly service: DictationProvider | null } | null>(null)
@@ -288,9 +288,9 @@ function KernelSettings({ root, dictation, vaults, kernel, focus }: { readonly r
       </form> : null}
     {unlockPopup}
   </>
-}
+})
 
-function KernelVoiceSettings({ voice, vaults, kernel }: { readonly voice: KernelVoice; readonly vaults: ProviderAccountsRegistry; readonly kernel: OutlineKernel }) {
+const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, vaults, kernel }: { readonly voice: KernelVoice; readonly vaults: ProviderAccountsRegistry; readonly kernel: OutlineKernel }) {
   const kernelId = kernel.id
   const { status, unreadable, setStatus, pause, refresh } = useSpeechStatus(voice, kernelId, "voice.status")
   const [predictedService, setPredictedService] = useState<{ readonly configured: boolean; readonly service: VoiceProvider | null } | null>(null)
@@ -370,4 +370,4 @@ function KernelVoiceSettings({ voice, vaults, kernel }: { readonly voice: Kernel
       </form> : null}
     {unlockPopup}
   </>
-}
+})

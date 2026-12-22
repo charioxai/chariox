@@ -2,16 +2,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { PhoneSheet } from "./phone-sheet.js"
 import { AgentTriggerMenu, DictationBanner, DictationModelMenu, DictationWaveform, NewRoomPromptSettings, PromptNotificationSourceMenu } from "./lazy-surfaces.js"
-import { createWorktreeValue, kernelEntrySupportsServiceTier, kernelEntrySupportsUsageAlert, launchOf, notificationInventory, createNotificationAgentTrigger, kernelIsListed, listedKernelIds, shownKernelIds, promptFailureCause, readNewRoomPicks, rememberCreatedRoom, rememberPromptPicks, resolveNewRoom, type NewRoomPicks, type PromptFailureCause } from "@chariox/terminal-domain"
+import { createWorktreeValue, defaultKernel, kernelEntrySupportsServiceTier, kernelEntrySupportsUsageAlert, launchOf, notificationInventory, createNotificationAgentTrigger, kernelIsListed, listedKernelIds, shownKernelIds, promptFailureCause, readNewRoomPicks, rememberCreatedRoom, rememberPromptPicks, resolveNewRoom, type LaunchState, type NewRoomPicks, type PromptFailureCause } from "@chariox/terminal-domain"
 import { createPortal, flushSync } from "react-dom"
 import { reportUiError } from "./ui-error.js"
 import { notifyPromptDraftChanged, subscribeHydratedPromptDrafts } from "./data/use-local-ui-continuity.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
-import { lazy, memo, startTransition, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject } from "react"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
+import { lazy, memo, startTransition, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject } from "react"
 import type { VoicePlayer } from "@chariox/ui-web-platform/browser-voice-player"
 import type { LiveAudioDriver } from "./data/browser-live-audio.js"
 import { keyboardWasLast, watchInputModality } from "../kernel-browser/input-modality.js"
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
+
+const emptyLaunchState: LaunchState = { byKernel: {} }
 
 const PromptFileInput = memo(function PromptFileInput({ inputRef, onFiles }: {
   readonly inputRef: RefObject<HTMLInputElement | null>
@@ -76,7 +79,6 @@ function PhonePromptLayoutSlot(props: import("./phone-field-dictation.js").Phone
 }
 import { useStopTurn } from "./use-stop-turn.js"
 import { useStopConfirmation } from "./stop-confirmation.js"
-import { useStore } from "./use-store.js"
 import { REMOVED_ASSISTANT_LINE, noRecipient, recipientLabel, recipientView, stepRecipient, type RecipientFocus, type RecipientLive, type RecipientState } from "./composer-recipient.js"
 import { useKeyPlatform } from "./key-platform.js"
 import { useSelectedMachine } from "./selected-machine.js"
@@ -152,9 +154,173 @@ export interface EnsureDefaultAssistantInput {
   readonly effort?: string | null
 }
 
-export function PromptBar({ machineContributions, assistants = [], assistantFocus, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, dictationRecorder, voicePlayer, voiceAudioDriver, openDictationSettings, openAccounts }: { readonly machineContributions?: MachineContributions | undefined; readonly assistants?: readonly PersonAssistantRow[] | undefined; readonly assistantFocus?: { readonly key: string; readonly row: PersonAssistantRow | null } | null | undefined; readonly shellPerson: { readonly current: { readonly acting: boolean; readonly picks: number } }; readonly canEnsureDefaultAssistant?: boolean | undefined; readonly onEnsureDefaultAssistant?: ((draft: EnsureDefaultAssistantInput) => Promise<PersonAssistantRow | null>) | undefined; readonly onAssistantPromptSubmitted?: ((assistant: PersonAssistantRow) => void) | undefined; readonly selectedMachine?: KernelId | null | undefined; readonly onSelectMachine?: ((kernel: KernelId) => void) | undefined; readonly registerCancelMachine?: (cancel: ((creatingId: string) => Promise<boolean>) | null) => void; readonly openAccounts: (kernelId: KernelId) => void; readonly openDictationSettings: (kernelId: KernelId | null) => void; readonly creation: CreatingRooms; readonly dictationRecorder: DictationRecorder | undefined; readonly voicePlayer?: VoicePlayer | undefined; readonly voiceAudioDriver?: LiveAudioDriver | undefined; readonly capture: PromptCaptureHost | undefined; readonly notes: PromptNotesHost | undefined; readonly request: { readonly kind: "newRoom"; readonly sequence: number } | null; readonly navigator: Navigator; readonly state: ShellState; readonly storage: ClientStorage; readonly principal: string; readonly openRoom: (agent: AgentRef & { readonly title: string }) => Promise<void>; readonly notify: (message: string) => void }) {
-  const configurationChange = useStore(navigator.prompts.configurationChanges)
-  const agents = useStore(navigator.agents), rooms = useStore(navigator.rooms), kernels = useStore(navigator.kernels), launches = useStore(navigator.launch), directory = useStore(navigator.directoryPhase)
+const SENTINEL_REMEMBERED: AgentRef = { kernelId: "" as KernelId, sessionId: "", agentId: "" }
+
+export function promptStateSignature(state: ShellState): string {
+  const ctx = shellPromptContext(state, SENTINEL_REMEMBERED)
+  if (ctx.remembered === SENTINEL_REMEMBERED) return "browser"
+  const win = ctx.window
+  if (!win || win.kind === "program") return "desk"
+  if (win.kind === "workflow") return `workflow:${win.room.kernelId}:${win.room.sessionId}:${win.workflowId ?? ""}:${win.selectedNodeId ?? ""}`
+  return `room:${win.room.kernelId}:${win.room.sessionId}:${win.activeAgentId ?? ""}`
+}
+
+function creatingRoomSignature(pending: CreatingRoom | null): string {
+  if (!pending) return ""
+  return `${pending.id}\0${pending.progress ?? ""}\0${pending.failure ?? ""}\0${pending.machine ? JSON.stringify(pending.machine) : ""}`
+}
+
+type PromptBarProps = {
+  readonly machineContributions?: MachineContributions | undefined
+  readonly assistants?: readonly PersonAssistantRow[] | undefined
+  readonly assistantFocus?: { readonly key: string; readonly row: PersonAssistantRow | null } | null | undefined
+  readonly shellPerson: { readonly current: { readonly acting: boolean; readonly picks: number } }
+  readonly canEnsureDefaultAssistant?: boolean | undefined
+  readonly onEnsureDefaultAssistant?: ((draft: EnsureDefaultAssistantInput) => Promise<PersonAssistantRow | null>) | undefined
+  readonly onAssistantPromptSubmitted?: ((assistant: PersonAssistantRow) => void) | undefined
+  readonly selectedMachine?: KernelId | null | undefined
+  readonly onSelectMachine?: ((kernel: KernelId) => void) | undefined
+  readonly registerCancelMachine?: (cancel: ((creatingId: string) => Promise<boolean>) | null) => void
+  readonly openAccounts: (kernelId: KernelId) => void
+  readonly openDictationSettings: (kernelId: KernelId | null) => void
+  readonly creation: CreatingRooms
+  readonly dictationRecorder: DictationRecorder | undefined
+  readonly voicePlayer?: VoicePlayer | undefined
+  readonly voiceAudioDriver?: LiveAudioDriver | undefined
+  readonly capture: PromptCaptureHost | undefined
+  readonly notes: PromptNotesHost | undefined
+  readonly request: { readonly kind: "newRoom"; readonly sequence: number } | null
+  readonly navigator: Navigator
+  readonly state: ShellState
+  readonly storage: ClientStorage
+  readonly principal: string
+  readonly openRoom: (agent: AgentRef & { readonly title: string }) => Promise<void>
+  readonly notify: (message: string) => void
+}
+
+type PromptBarInnerProps = PromptBarProps & {
+  readonly contextKey: string
+  readonly creatingKey: string
+  readonly carriedKey: string
+  readonly shellPersonPicks: number
+}
+
+function samePromptBarInnerProps(prev: PromptBarInnerProps, next: PromptBarInnerProps): boolean {
+  // Skip re-rendering the full composer when only ShellState changed between Desk and non-Room/non-Browser
+  // program windows (e.g. Settings or Notifications), where resolved prompt target and carried state are unchanged.
+  return prev.contextKey === next.contextKey
+    && prev.creatingKey === next.creatingKey
+    && prev.carriedKey === next.carriedKey
+    && prev.shellPersonPicks === next.shellPersonPicks
+    && prev.machineContributions === next.machineContributions
+    && prev.assistants === next.assistants
+    && prev.assistantFocus === next.assistantFocus
+    && prev.shellPerson === next.shellPerson
+    && prev.canEnsureDefaultAssistant === next.canEnsureDefaultAssistant
+    && prev.onEnsureDefaultAssistant === next.onEnsureDefaultAssistant
+    && prev.onAssistantPromptSubmitted === next.onAssistantPromptSubmitted
+    && prev.selectedMachine === next.selectedMachine
+    && prev.onSelectMachine === next.onSelectMachine
+    && prev.registerCancelMachine === next.registerCancelMachine
+    && prev.openAccounts === next.openAccounts
+    && prev.openDictationSettings === next.openDictationSettings
+    && prev.creation === next.creation
+    && prev.dictationRecorder === next.dictationRecorder
+    && prev.voicePlayer === next.voicePlayer
+    && prev.voiceAudioDriver === next.voiceAudioDriver
+    && prev.capture === next.capture
+    && prev.notes === next.notes
+    && prev.request === next.request
+    && prev.navigator === next.navigator
+    && prev.storage === next.storage
+    && prev.principal === next.principal
+    && prev.openRoom === next.openRoom
+    && prev.notify === next.notify
+}
+
+export function PromptBar(props: PromptBarProps) {
+  const carry = useCarryAgent()
+  const compact = useCompact()
+  const desk = activeDesk(props.state)
+  const phoneHome = compact && !desk.windows.some(frame => frame.id === desk.focusedWindowId && !frame.minimized)
+  const carried = !phoneHome && carry?.carried?.focused ? carry.carried.target : null
+  const carriedKey = carried ? `${carried.kernelId}\0${carried.sessionId}\0${carried.agentId}` : ""
+  const contextKey = promptStateSignature(props.state)
+  const creatingKey = creatingRoomSignature(shellCreatingRoom(props.state))
+  return (
+    <PromptBarInner
+      {...props}
+      contextKey={contextKey}
+      creatingKey={creatingKey}
+      carriedKey={carriedKey}
+      shellPersonPicks={props.shellPerson.current.picks}
+    />
+  )
+}
+
+export interface PromptWatchedRoom {
+  readonly kernelId: KernelId
+  readonly sessionId: string
+}
+
+/** Narrow signature of kernel metadata/connectivity consumed by `PromptBarInner`, ignoring heartbeat ticks. */
+export function promptKernelsSignature(kernels: ReturnType<Navigator["kernels"]["get"]>): string {
+  const parts: string[] = [
+    listedKernelIds(kernels).join("\x1f"),
+    shownKernelIds(kernels).join("\x1f"),
+    defaultKernel(kernels) ?? "",
+  ]
+  for (const id of Object.keys(kernels.byId).sort()) {
+    const entry = kernels.byId[id as KernelId]
+    if (!entry) continue
+    const conn = kernelConnectivity(entry)
+    parts.push(
+      `${id}\x1f${entry.name}\x1f${kernelIsListed(entry) ? 1 : 0}\x1f${conn.state}\x1f${kernelEntrySupportsServiceTier(entry) ? 1 : 0}\x1f${kernelEntrySupportsUsageAlert(entry) ? 1 : 0}`,
+    )
+  }
+  return parts.join("\x1e")
+}
+
+/** Narrow signature of only the rooms watched by `PromptBarInner` (phase, existence, title, projectId). */
+export function promptRoomsSignature(rooms: ReturnType<Navigator["rooms"]["get"]>, watched: readonly PromptWatchedRoom[]): string {
+  if (watched.length === 0) return ""
+  const parts: string[] = []
+  for (let i = 0; i < watched.length; i++) {
+    const scope = watched[i]!
+    const listed = roomsOf(rooms, scope.kernelId)
+    const match = listed.rooms.find(candidate => candidate.id === scope.sessionId)
+    parts.push(
+      match
+        ? `${scope.kernelId}\x1f${scope.sessionId}\x1f${listed.phase.state}\x1f1\x1f${match.title}\x1f${match.projectId ?? ""}`
+        : `${scope.kernelId}\x1f${scope.sessionId}\x1f${listed.phase.state}\x1f0`,
+    )
+  }
+  return parts.join("\x1e")
+}
+
+/** Narrow signature of only the room agent slices watched by `PromptBarInner`. */
+export function promptAgentsSignature(agents: ReturnType<Navigator["agents"]["get"]>, watched: readonly PromptWatchedRoom[]): string {
+  if (watched.length === 0) return ""
+  const parts: string[] = []
+  for (let i = 0; i < watched.length; i++) {
+    const scope = watched[i]!
+    const list = agents[scope.kernelId]?.[scope.sessionId]
+    if (!list) {
+      parts.push(`${scope.kernelId}\x1f${scope.sessionId}\x1f-`)
+      continue
+    }
+    const items: string[] = []
+    for (let j = 0; j < list.length; j++) {
+      const a = list[j]!
+      const loc = a.location ? `${a.location.kind}:${a.location.label}` : ""
+      items.push(`${a.id}\x1d${a.hidden ? 1 : 0}\x1d${a.working ? 1 : 0}\x1d${a.name}\x1d${a.provider ?? ""}\x1d${loc}`)
+    }
+    parts.push(`${scope.kernelId}\x1f${scope.sessionId}\x1f${items.join("\x1c")}`)
+  }
+  return parts.join("\x1e")
+}
+
+const PromptBarInner = memo(function PromptBarInner({ machineContributions, assistants = [], assistantFocus, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, dictationRecorder, voicePlayer, voiceAudioDriver, openDictationSettings, openAccounts }: PromptBarInnerProps) {
   const [panel, setPanel] = useState<"newRoom" | "plus" | "dictation" | "usage" | null>(null)
   // The Room just created and its first agent are known before the Navigator lists them.
   const [opening, setOpening] = useState<(AgentRef & { readonly title: string }) | null>(null)
@@ -172,6 +338,11 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
   const drafts = useRef(new Map<string, PromptDraft>())
   const loading = useRef(new Set<string>())
   const dictationActiveRef = useRef(false)
+  const recipientState = useRef<RecipientState>({ ...noRecipient, fixed: false })
+  const directoryState = useSyncExternalStore(navigator.directoryPhase.subscribe, () => navigator.directoryPhase.get().state)
+  const directory = useMemo(() => ({ state: directoryState }), [directoryState])
+  const kernelsSig = useSyncExternalStore(navigator.kernels.subscribe, () => promptKernelsSignature(navigator.kernels.get()))
+  const kernels = useMemo(() => { void kernelsSig; return navigator.kernels.get() }, [navigator, kernelsSig])
   const supportsInitialAssistant = (canEnsureDefaultAssistant ?? (onEnsureDefaultAssistant !== undefined)) && onEnsureDefaultAssistant !== undefined
   const deskMachine = selectedMachine ?? listedKernelIds(kernels)[0] ?? null
   // The desk proposes the default assistant of its machine, never another machine's.
@@ -181,7 +352,32 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
   // behind it, so ignore stale remembered Room focus when this machine has or can ensure an Assistant. A phone's home has no carried agent either.
   const phoneHome = compact && !desk.windows.some(frame => frame.id === desk.focusedWindowId && !frame.minimized)
   const phoneBrowserUsesAssistant = compact && pending === null && (recipientLive.defaultOn(deskMachine) !== null || supportsInitialAssistant)
-  const resolvedTarget = resolvePromptTarget({ ...shellPromptContext(state, phoneBrowserUsesAssistant ? null : rememberedFocus), carried: !phoneHome && carry?.carried?.focused ? carry.carried.target : null }, roomAgentsOf)
+  const shellContext = shellPromptContext(state, phoneBrowserUsesAssistant ? null : rememberedFocus)
+  const carriedTarget = !phoneHome && carry?.carried?.focused ? carry.carried.target : null
+  const watchedRooms: PromptWatchedRoom[] = []
+  const addWatchedRoom = (kernelId: KernelId | null | undefined, sessionId: string | null | undefined) => {
+    if (!kernelId || !sessionId) return
+    if (!watchedRooms.some(item => item.kernelId === kernelId && item.sessionId === sessionId)) watchedRooms.push({ kernelId, sessionId })
+  }
+  if (shellContext.window?.kind === "room" || shellContext.window?.kind === "workflow") addWatchedRoom(shellContext.window.room.kernelId, shellContext.window.room.sessionId)
+  if (shellContext.remembered) addWatchedRoom(shellContext.remembered.kernelId, shellContext.remembered.sessionId)
+  if (carriedTarget) addWatchedRoom(carriedTarget.kernelId, carriedTarget.sessionId)
+  if (opening) addWatchedRoom(opening.kernelId, opening.sessionId)
+  const priorRecipient = recipientState.current.recipient
+  if (priorRecipient.kind === "shell" && priorRecipient.pin && (priorRecipient.pin.kind === "agent" || priorRecipient.pin.kind === "roomDefault")) {
+    addWatchedRoom(priorRecipient.pin.agent.kernelId, priorRecipient.pin.agent.sessionId)
+  } else if (priorRecipient.kind === "assistant") {
+    const priorRow = assistants.find(candidate => assistantKey(candidate) === priorRecipient.key)
+    addWatchedRoom(priorRow?.kernel_id, priorRow?.session_id)
+  }
+  if (assistantFocus?.row) addWatchedRoom(assistantFocus.row.kernel_id, assistantFocus.row.session_id)
+  const deskDefaultAssistant = recipientLive.defaultOn(deskMachine)
+  if (deskDefaultAssistant) addWatchedRoom(deskDefaultAssistant.kernel_id, deskDefaultAssistant.session_id)
+  const roomsSig = useSyncExternalStore(navigator.rooms.subscribe, () => promptRoomsSignature(navigator.rooms.get(), watchedRooms))
+  const rooms = useMemo(() => { void roomsSig; return navigator.rooms.get() }, [navigator, roomsSig])
+  const agentsSig = useSyncExternalStore(navigator.agents.subscribe, () => promptAgentsSignature(navigator.agents.get(), watchedRooms))
+  const agents = useMemo(() => { void agentsSig; return navigator.agents.get() }, [navigator, agentsSig])
+  const resolvedTarget = resolvePromptTarget({ ...shellContext, carried: carriedTarget }, roomAgentsOf)
   function roomAgentsOf(room: { readonly kernelId: KernelId; readonly sessionId: string }) {
     const listed = agents[room.kernelId]?.[room.sessionId]?.filter(agent => !agent.hidden).map(agent => agent.id)
     if (listed) return listed
@@ -212,7 +408,6 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
     return seenRooms.current.has(key) && listed.phase.state === "ready"
   }
   const inFront = `${recipientFocus.kind === "assistant" ? recipientFocus.key : recipientFocus.unfocusedDesk ? `desk:${deskMachine}` : promptDraftId(resolvedTarget)}/${pending?.id}`
-  const recipientState = useRef<RecipientState>({ ...noRecipient, fixed: false })
   const lastInFront = useRef<string | null>(null), holding = useRef(false), seenPicks = useRef(0), seenCreating = useRef(new Set<string>())
   if (!newRoomPanel) {
     const { recipient: before, fixed } = recipientState.current, last = lastInFront.current, person = shellPerson.current
@@ -353,6 +548,26 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
   const retry = retries[0] ?? null
   const [pendingNewRoomSend, setPendingNewRoomSend] = useState<{ readonly key: string; readonly edits: number } | null>(null)
   const providerRegistry = useProviderRegistry()
+  const footerLaunchKernel = useMemo(() => {
+    if (target.kind !== "newRoom") return null
+    const directoryReady = directory.state === "ready"
+    let listedIds: readonly KernelId[] | null = null
+    const listed = (id: KernelId | null) => {
+      if (id === null) return null
+      if (!directoryReady) return id
+      if (listedIds === null) listedIds = listedKernelIds(kernels)
+      return listedIds.includes(id) ? id : null
+    }
+    return listed(newRoomSelection.kernel) ?? listed(target.kernelId ?? selectedMachine) ?? defaultKernel(kernels)
+  }, [target.kind, target.kind === "newRoom" ? target.kernelId : null, directory.state, kernels, newRoomSelection.kernel, selectedMachine])
+  const footerKernelLaunch = useSyncExternalStore(
+    navigator.launch.subscribe,
+    () => (footerLaunchKernel ? launchOf(navigator.launch.get(), footerLaunchKernel) : null),
+  )
+  const launches = useMemo<LaunchState>(
+    () => (footerLaunchKernel && footerKernelLaunch ? { byKernel: { [footerLaunchKernel]: footerKernelLaunch } } : emptyLaunchState),
+    [footerLaunchKernel, footerKernelLaunch],
+  )
   const footerNewRoom = useMemo(
     () => target.kind === "newRoom" ? resolveFooterNewRoom({ kernels, launches, directoryReady: directory.state === "ready", selection: newRoomSelection, preferred: target.kernelId ?? selectedMachine, now: Date.now() }) : null,
     [target.kind, target.kind === "newRoom" ? target.kernelId : null, kernels, launches, directory.state, newRoomSelection, selectedMachine, providerRegistry],
@@ -393,15 +608,24 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
   const stopTurn = useStopTurn(navigator, agent)
   const [machineNote, setMachineNote] = useState<string | null>(null)
   // A turn this client's send just started runs from the kernel's answer, before the Room's agent list says the agent works.
-  const sent = useStore(navigator.prompts.pending)
-  const started = agent !== null && sent.some(row => row.state === "accepted" && row.agent.kernelId === agent.kernelId && row.agent.sessionId === agent.sessionId && row.agent.agentId === agent.agentId)
+  const started = useSyncExternalStore(
+    navigator.prompts.pending.subscribe,
+    () => agent !== null && navigator.prompts.pending.get().some(row => row.state === "accepted" && row.agent.kernelId === agent.kernelId && row.agent.sessionId === agent.sessionId && row.agent.agentId === agent.agentId),
+  )
   const working = listedAgent?.working === true || started
   const stopAsked = useStopConfirmation(storage, agent, agentDisplayName || "this agent", working, stopTurn.ends, stopTurn.stop)
   const stopSince = useRef<number | null>(null)
   const [, releaseStop] = useState(0)
   const node = target.kind === "workflowNode" ? target.node : null
   const nodeKey = node ? JSON.stringify([node.kernelId, node.sessionId, node.workflowId, node.nodeId]) : null
-  const nodeConfiguration = node && configurationChange?.kernelId === node.kernelId && configurationChange.sessionId === node.sessionId ? configurationChange : null
+  const nodeConfiguration = useSyncExternalStore(
+    navigator.prompts.configurationChanges.subscribe,
+    () => {
+      if (!node) return null
+      const current = navigator.prompts.configurationChanges.get()
+      return current?.kernelId === node.kernelId && current.sessionId === node.sessionId ? current : null
+    },
+  )
   const nodeRoomPhase = node ? roomsOf(rooms, node.kernelId).phase.state : null
   const [nodeLabel, setNodeLabel] = useState<{ readonly key: string; readonly name: string } | null>(null)
   useEffect(() => {
@@ -512,9 +736,9 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
       clearPointerRelease()
       pointerReleaseTimer.current = setTimeout(releasePromptPointer, 0)
     }
-    doc.addEventListener("pointerup", onPointerEnd, true)
-    doc.addEventListener("mouseup", onPointerEnd, true)
-    doc.addEventListener("pointercancel", onPointerEnd, true)
+    doc.addEventListener("pointerup", onPointerEnd, { capture: true, passive: true })
+    doc.addEventListener("mouseup", onPointerEnd, { capture: true, passive: true })
+    doc.addEventListener("pointercancel", onPointerEnd, { capture: true, passive: true })
     return () => {
       clearPointerRelease()
       doc.removeEventListener("pointerup", onPointerEnd, true)
@@ -533,6 +757,7 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
   useChoiceMenu(panel === "plus" && !triggerMenu ? plus.current : null, plusMenu, () => setPanel(null), null, "auto", plusOrigin !== "slash", false, plusOrigin === "slash" ? input.current : null)
   const fileInput = useRef<HTMLInputElement | null>(null)
   const phone = usePhonePrompt(storage, principal)
+  useFastTouchTap(plusMenu, phone.active && panel === "plus", 'button[role="menuitem"]:not(:disabled)', ".prompt-plus-menu")
   const focusWhenShown = useRef(false)
   const talkWhenShown = useRef(false)
   const startTalkRef = useRef<() => void>(() => {})
@@ -683,8 +908,26 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
   }
   useEffect(() => {
     if (!recovering.size) return
-    const retry = setInterval(() => { if (recovering.size) recoverDraft(id); else clearInterval(retry) }, 500)
-    return () => clearInterval(retry)
+    let retry: ReturnType<typeof setInterval> | undefined
+    const stop = () => {
+      if (!retry) return
+      clearInterval(retry)
+      retry = undefined
+    }
+    const start = () => {
+      if (retry || !recovering.size || (typeof document !== "undefined" && document.hidden)) return
+      retry = setInterval(() => { if (recovering.size) recoverDraft(id); else stop() }, 500)
+    }
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && document.hidden) stop()
+      else { if (recovering.size) recoverDraft(id); start() }
+    }
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility)
+    start()
+    return () => {
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility)
+      stop()
+    }
   }, [storage, principal, id, recovering])
   // A refusal belongs to the draft that was sent; with that draft gone there is nothing left to say.
   const draftEmpty = !current.text && current.attachments.length === 0
@@ -1523,7 +1766,8 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
     setPromptManualHeight(key, next === null ? null : Math.round(next))
   }
   const showResizeHandle = !phone.active || phoneExpanded
-  return <div ref={phone.bar} role="region" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setPendingNewRoomSend(null); setPanel(null); input.current?.focus() } }} data-prompt-bar data-composer-recipient={recipientShown ? recipientLabel(recipientShown) : "room"} data-dictating={dictation.phase !== "idle" ? "true" : undefined} data-draft-revision={revision} data-phone-expanded={compact ? String(phoneExpanded) : undefined} data-phone-folded={phone.active && phone.folded} data-phone-typing={phone.active && phone.focused} className="prompt-bar" aria-label="Prompt bar" {...cachedViewMarks("prompt-bar", true)}
+  const hasPromptSettings = target.kind === "newRoom" || Boolean(agent)
+  return <div ref={phone.bar} role="region" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setPendingNewRoomSend(null); setPanel(null); input.current?.focus() } }} data-prompt-bar data-has-prompt-settings={hasPromptSettings ? "true" : undefined} data-composer-recipient={recipientShown ? recipientLabel(recipientShown) : "room"} data-dictating={dictation.phase !== "idle" ? "true" : undefined} data-draft-revision={revision} data-phone-expanded={compact ? String(phoneExpanded) : undefined} data-phone-folded={phone.active && phone.folded} data-phone-typing={phone.active && phone.focused} className="prompt-bar" aria-label="Prompt bar" {...cachedViewMarks("prompt-bar", true)}
     onPointerDownCapture={event => {
       // Keep the keyboard and the tapped control in place until its click opens the picker or sends; mic taps collapse the phone keyboard.
       const targetEl = event.target as Element
@@ -1566,7 +1810,7 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
       <SkillChips chips={skills.chips} />
       {target.kind === "none" && (heldAssistant?.kind === "removed" || removedRoom) ? <p className="prompt-bar-note" role="status" data-recipient-removed>{target.reason}. Choose another.</p> : null}
       {storageUnavailable ? <p className="prompt-bar-note" role="status" data-prompt-unsaved-note>This browser does not allow saving, so drafts are lost if the page reloads.</p> : null}
-      <textarea id={composerId} ref={input} data-prompt-input data-dictation-partial={dictation.partialText ? "true" : undefined} className="prompt-composer" aria-label="Prompt" enterKeyHint={(!phone.active || activeAssistant !== null || firstDefaultAssistantMode || deskAssistantFallback) ? "send" : "enter"} readOnly={heldAssistant?.kind === "pending"} rows={1} placeholder={placeholder} onFocus={event => { touchRecipient(); phone.setFocused(true); setKeyboardFocus(keyboardWasLast(event.currentTarget.ownerDocument)) }} onBlur={() => { phone.setFocused(false); setKeyboardFocus(false) }} onPointerDown={() => setKeyboardFocus(false)} onInput={event => change(event.currentTarget.value, event.currentTarget.selectionStart)} onKeyUp={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }} onClick={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }}
+      <textarea id={composerId} ref={input} data-prompt-input data-composer-collapsed={compact && !phoneExpanded ? "true" : undefined} data-dictation-partial={dictation.partialText ? "true" : undefined} className="prompt-composer" aria-label="Prompt" enterKeyHint={(!phone.active || activeAssistant !== null || firstDefaultAssistantMode || deskAssistantFallback) ? "send" : "enter"} readOnly={heldAssistant?.kind === "pending"} rows={1} placeholder={placeholder} onFocus={event => { touchRecipient(); phone.setFocused(true); setKeyboardFocus(keyboardWasLast(event.currentTarget.ownerDocument)) }} onBlur={() => { phone.setFocused(false); setKeyboardFocus(false) }} onPointerDown={() => setKeyboardFocus(false)} onInput={event => change(event.currentTarget.value, event.currentTarget.selectionStart)} onKeyUp={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }} onClick={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }}
         onPaste={event => { const files = Array.from(event.clipboardData.files); if (files.length) { event.preventDefault(); void addFiles(files) } }}
         onKeyDown={event => {
           if ((!phone.active || event.key === "Escape") && skills.key(event)) return
@@ -1620,7 +1864,7 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
       })}</p>
     })()}
     {panel === "plus" ? createPortal(<div ref={plusMenu} className="provider-menu prompt-plus-menu" role="menu" aria-label="Add to the prompt">
-      <PhoneSheet opener={plus.current} back={() => setPanel(null)} />
+      <PhoneSheet opener={plus.current} back={() => setPanel(null)} deferFocus={phone.active} />
       {phone.active ? <button type="button" className="nav-row nav-row-primary" role="menuitem" data-action="hide-prompt" onClick={() => { setPanel(null); input.current?.blur(); phone.fold(true); phone.bar.current?.ownerDocument.defaultView?.requestAnimationFrame(() => phone.bar.current?.querySelector<HTMLButtonElement>(".phone-show-prompt")?.focus()) }}>Hide prompt</button> : null}
       <button type="button" className="nav-row nav-row-primary" role="menuitem" data-action="attach-file" disabled={loading.current.has(id)} onClick={() => { setPanel(null); fileInput.current?.click() }}><Icon name="paperclip" /><span>Add files</span></button>
       {capture ? <button type="button" className="nav-row nav-row-primary" role="menuitem" data-action="capture-region" onClick={event => { void captureRegion(event.nativeEvent) }}><Icon name="focus" /><span>Capture region</span></button> : null}
@@ -1681,4 +1925,4 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
       wanted={offerWanted} active={panel === "newRoom" || noMachines} refresh={offerRefresh}
       onOffer={setOffer} onChange={setLiveMachineRoom} sheet={sheet} close={() => setSheet(null)} /></Suspense> : null}
   </div>
-}
+}, samePromptBarInnerProps)

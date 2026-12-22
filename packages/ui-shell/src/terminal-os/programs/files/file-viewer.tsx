@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The viewer of the Files window: opens one file of a machine and shows it as what it is. The kernel reads and detects; this
 // only draws, and says the kernel's own words when a file cannot be opened.
-import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { detectFormat, filePathRefusal, filesFileResource, type FileFormat, type FileInfo, type KernelFiles, type OpenedFile, type TextPage } from "@chariox/terminal-domain/files"
 
 import { ActionControl } from "../../action-control.js"
@@ -244,7 +244,7 @@ function OpenedFileView({ files, path, detect, line, download, request, onTarget
   </div>
 }
 
-export function FileViewer({ files, path, detect = detectFormat, line = null, download, request = 0, onTarget = null, confirmRow = false }: FileViewerProps) {
+export const FileViewer = memo(function FileViewer({ files, path, detect = detectFormat, line = null, download, request = 0, onTarget = null, confirmRow = false }: FileViewerProps) {
   // The same path on another machine starts over; another path on this machine keeps the file shown until the new one is ready.
   return <OpenedFileView key={files.kernelId} files={files} path={path} detect={detect} line={line} download={download} request={request} onTarget={onTarget} confirmRow={confirmRow} />
-}
+})

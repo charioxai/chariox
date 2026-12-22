@@ -3,8 +3,9 @@
 // Universal phone text-field dictation pill (row 1360): lazy-loaded with PhonePromptLayout so it adds
 // 0 B to the initial bundle while giving any focused text field outside the Prompt bar / Messages compose
 // a glass-consistent Dictate mic pill with Listening/Stop/Transcribing, plain errors, and no keyboard popup.
-import { useEffect, useRef, useState } from "react"
+import { memo, useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
+import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import {
   insertDictatedWords,
   type DictationRecorder,
@@ -110,6 +111,7 @@ const fieldDictationStyles = `
 }
 .terminal-os .phone-field-dictation-pill .icon { width: calc(var(--px) * 18); height: calc(var(--px) * 18); }
 `
+warmHeadStyle("phone-field-dictation", fieldDictationStyles)
 
 const FALLBACK_NAVIGATOR = {
   openViewLink: () => () => {},
@@ -122,12 +124,13 @@ const FALLBACK_NAVIGATOR = {
   },
 } as unknown as Pick<Navigator, "dictation" | "openViewLink">
 
-export function PhoneFieldDictation({
+export const PhoneFieldDictation = memo(function PhoneFieldDictation({
   navigator,
   kernelId = null,
   dictationRecorder,
   openDictationSettings,
 }: PhoneFieldDictationProps) {
+  useHeadStyle("phone-field-dictation", fieldDictationStyles)
   const [focusedField, setFocusedField] = useState<EditableField | null>(null)
   const [viewportBottom, setViewportBottom] = useState<number | null>(null)
   const [problem, setProblem] = useState<string | null>(null)
@@ -262,20 +265,28 @@ export function PhoneFieldDictation({
     const view = focusedField?.ownerDocument?.defaultView ?? (typeof window !== "undefined" ? window : null)
     const viewport = view?.visualViewport
     if (!visible || !view || !viewport) { setViewportBottom(null); return }
+    let raf = 0
     const update = () => {
+      raf = 0
+      if (view.document.hidden) return
       const bottom = Math.round(viewport.offsetTop + viewport.height)
       setViewportBottom(bottom > 0 ? bottom : null)
     }
+    const schedule = () => {
+      if (view.document.hidden) return
+      if (typeof view.requestAnimationFrame !== "function") { update(); return }
+      if (!raf) raf = view.requestAnimationFrame(update)
+    }
     update()
-    const raf = typeof view.requestAnimationFrame === "function" ? view.requestAnimationFrame(update) : 0
-    viewport.addEventListener("resize", update)
-    viewport.addEventListener("scroll", update)
-    view.addEventListener("resize", update)
+    if (typeof view.requestAnimationFrame === "function") raf = view.requestAnimationFrame(update)
+    viewport.addEventListener("resize", schedule)
+    viewport.addEventListener("scroll", schedule, { passive: true })
+    view.addEventListener("resize", schedule)
     return () => {
       if (raf && typeof view.cancelAnimationFrame === "function") view.cancelAnimationFrame(raf)
-      viewport.removeEventListener("resize", update)
-      viewport.removeEventListener("scroll", update)
-      view.removeEventListener("resize", update)
+      viewport.removeEventListener("resize", schedule)
+      viewport.removeEventListener("scroll", schedule)
+      view.removeEventListener("resize", schedule)
       setViewportBottom(null)
     }
   }, [visible, focusedField])
@@ -318,7 +329,6 @@ export function PhoneFieldDictation({
       data-phone-field-dictation
       style={viewportBottom !== null ? { top: `calc(${viewportBottom}px - var(--phone-status-height, 0px))`, bottom: "auto", transform: "translateY(-100%)" } : undefined}
     >
-      <style>{fieldDictationStyles}</style>
       {dictation.phase !== "idle" ? (
         <DictationInlineControls
           phase={dictation.phase}
@@ -359,4 +369,4 @@ export function PhoneFieldDictation({
     </div>,
     shell,
   )
-}
+})

@@ -64,6 +64,7 @@ export interface MachinesWindowSlotProps {
   readonly outline: readonly OutlineKernel[]
   readonly notify: (message: string) => void
   readonly focus?: MachinesFocus | null
+  readonly active?: boolean
   readonly accountRegistry: ProviderAccountsRegistry
 }
 

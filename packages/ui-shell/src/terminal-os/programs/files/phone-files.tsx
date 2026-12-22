@@ -3,29 +3,59 @@
 import { byteLabel } from "./files-format.js"
 import { localDay } from "../../local-time.js"
 import { Icon } from "../../icon.js"
-import { useLayoutEffect, useRef, type ReactNode } from "react"
+import { memo, useLayoutEffect, useRef, type ReactNode } from "react"
 import { LoadingMark } from "../../loading-mark.js"
 import { ActionControl } from "../../action-control.js"
+import { useFastTouchTap } from "../../use-fast-touch-tap.js"
 import { useServiceHistory } from "../use-service-history.js"
 import type { EntryContext } from "./files-entry.js"
 import { EntryGlyph } from "./files-entry.js"
 import { folderLoading, type FolderRead } from "./use-folders.js"
 
 type Place = { folder: string; active: string | null }
+type ListingEntry = NonNullable<FolderRead["listing"]>["entries"][number]
 
-export function PhoneFiles({ folder, active, read, context, viewer, restore }: Place & {
+const PhoneFileRow = memo(function PhoneFileRow({ entry, selected, dimmed, open, menu }: {
+  readonly entry: ListingEntry
+  readonly selected: boolean
+  readonly dimmed: boolean
+  readonly open: (entry: ListingEntry) => void
+  readonly menu: (entry: ListingEntry, x: number, y: number) => void
+}) {
+  return <div className="phone-file-row">
+    <ActionControl action="files.entry"><button type="button" data-files-entry={entry.path} data-files-kind={entry.kind} aria-pressed={selected} aria-selected={selected} data-files-dimmed={dimmed ? "" : undefined} onClick={() => open(entry)}><EntryGlyph entry={entry} />
+      <span>{entry.name}</span>
+      {entry.kind === "file" ? <small>{byteLabel(entry.size)}</small> : entry.modifiedMs !== null && <small>{localDay(entry.modifiedMs)}</small>}
+    </button></ActionControl>
+    <ActionControl action="files.entry"><button type="button" aria-label={`Actions for ${entry.name}`} onClick={e => menu(entry, e.clientX, e.clientY)}><Icon name="more-vertical" /></button></ActionControl>
+  </div>
+})
+
+export const PhoneFiles = memo(function PhoneFiles({ folder, active, read, context, viewer, restore }: Place & {
   read: FolderRead; context: EntryContext; viewer: ReactNode; restore: (place: Place) => void
 }) {
   const positions = useRef(new Map<string, number>())
+  const appliedPlace = useRef<{ folder: string; active: string | null } | null>(null)
   const focusOnReturn = useRef<string | null>(null)
   const list = useRef<HTMLDivElement>(null)
+  // Only fast-tap entry open buttons; row menu buttons read pointer clientX/clientY to position their menu.
+  useFastTouchTap(list, !active, "button[data-files-entry]", ".phone-files-list")
   const { back, forward } = useServiceHistory({ folder, active }, (a, b) => a.folder === b.folder && a.active === b.active, place => {
     focusOnReturn.current = place.active ? null : active ?? folder
     restore(place)
   })
   useLayoutEffect(() => {
-    if (active || !list.current) return
-    list.current.scrollTop = positions.current.get(folder) ?? 0
+    if (active || !list.current) {
+      appliedPlace.current = { folder, active }
+      return
+    }
+    const prev = appliedPlace.current
+    appliedPlace.current = { folder, active }
+    const savedTop = positions.current.get(folder) ?? 0
+    // Skip writing scrollTop = 0 on initial cold mount or unchanged folder updates to avoid a pre-paint layout flush (Row 1394).
+    if (savedTop > 0 || (prev !== null && (prev.folder !== folder || prev.active !== null))) {
+      list.current.scrollTop = savedTop
+    }
     const path = focusOnReturn.current
     if (path) {
       const row = [...list.current.querySelectorAll<HTMLButtonElement>("[data-files-entry]")].find(button => button.dataset.filesEntry === path)
@@ -37,16 +67,10 @@ export function PhoneFiles({ folder, active, read, context, viewer, restore }: P
     <ActionControl action="files.navigate"><button hidden type="button" data-phone-service-back disabled={!back} onClick={back}>Back</button></ActionControl>
     <ActionControl action="files.navigate"><button hidden type="button" data-phone-service-forward disabled={!forward} onClick={forward}>Forward</button></ActionControl>
     <div hidden={!!active} className="phone-files-list" ref={list} onScroll={e => { if (!active) positions.current.set(folder, e.currentTarget.scrollTop) }}>
-      {read.listing?.entries.map(entry => <div key={entry.path} className="phone-file-row">
-        <ActionControl action="files.entry"><button type="button" data-files-entry={entry.path} data-files-kind={entry.kind} aria-pressed={context.selected.has(entry.path)} aria-selected={context.selected.has(entry.path)} data-files-dimmed={context.cut.has(entry.path) ? "" : undefined} onClick={() => context.open(entry)}><EntryGlyph entry={entry} />
-          <span>{entry.name}</span>
-          {entry.kind === "file" ? <small>{byteLabel(entry.size)}</small> : entry.modifiedMs !== null && <small>{localDay(entry.modifiedMs)}</small>}
-        </button></ActionControl>
-        <ActionControl action="files.entry"><button type="button" aria-label={`Actions for ${entry.name}`} onClick={e => context.menu(entry, e.clientX, e.clientY)}><Icon name="more-vertical" /></button></ActionControl>
-      </div>)}
+      {read.listing?.entries.map(entry => <PhoneFileRow key={entry.path} entry={entry} selected={context.selected.has(entry.path)} dimmed={context.cut.has(entry.path)} open={context.open} menu={context.menu} />)}
       {folderLoading(read) && <LoadingMark />}
       {!read.listing && read.refusal && <p role="alert">{read.refusal}</p>}
     </div>
     {active && <div className="files-viewer-pane">{viewer}</div>}
   </div>
-}
+})

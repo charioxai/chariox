@@ -5,7 +5,7 @@
 // windows no longer fit the bar they collapse into the prototype's
 // "Open windows" menu.
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
-import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
+import { Fragment, memo, useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import type { TopBarExtensionItem, TopBarSlotContext } from "./extensions.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
@@ -67,7 +67,7 @@ function useOpenRoomActivities(navigator: Navigator, desk: Desk | null): OpenRoo
   return useSyncExternalStore(subscribe, getSnapshot)
 }
 
-export function SystemBar({ clock, status, isPoppedOut = () => false, navigator, storage, principal, kernels: outline, desk, onReveal, onClose, onDesks, onShortcuts, deskOverviewOpen, topBarAutoHide, onToggleTopBar, headersHidden, onToggleHeaders, fullscreen, onToggleFullscreen, dockHidden, onToggleDock, updateBadge, windowAudio, hiddenDeskAudio = false, topBarRight, topBarSlotContext }: {
+export const SystemBar = memo(function SystemBar({ clock, status, isPoppedOut = () => false, navigator, storage, principal, kernels: outline, desk, onReveal, onClose, onDesks, onShortcuts, deskOverviewOpen, topBarAutoHide, onToggleTopBar, headersHidden, onToggleHeaders, fullscreen, onToggleFullscreen, dockHidden, onToggleDock, updateBadge, windowAudio, hiddenDeskAudio = false, topBarRight, topBarSlotContext }: {
   /** Row 989: the waiting Software Update count of a machine, shown on its row of the machine menu. */
   readonly updateBadge?: ((id: KernelId) => number) | undefined
   /** Row 1264: whether a window on this desk is playing browser audio, with mute action. */
@@ -142,9 +142,10 @@ export function SystemBar({ clock, status, isPoppedOut = () => false, navigator,
   const dockAction = dockHidden ? "Show dock" : "Hide dock"
   const close = (frame: WindowFrame) => { setMenuOpen(false); onClose(frame.id) }
   const reveal = (frame: WindowFrame) => { setMenuOpen(false); onReveal(frame.id) }
+  const [providerMenuOpen, setProviderMenuOpen] = useState(false)
   const visibleWindows = desk ? visibleDeskWindows(desk) : []
   return (
-    <header className="system-bar" aria-label="System bar" {...cachedViewMarks("system-bar", true)}>
+    <header className="system-bar" aria-label="System bar" data-provider-menu-open={providerMenuOpen ? "true" : undefined} {...cachedViewMarks("system-bar", true)}>
       <span className="system-dock-slot"><ActionControl action="dock.hide"><button type="button" className="bar-button" data-action="toggle-dock" data-tooltip-shortcut="toggleDock" data-tooltip={dockAction} data-tooltip-placement="bottom" aria-label={dockAction} aria-expanded={!dockHidden} onClick={onToggleDock}><Icon name="panel" /></button></ActionControl></span>
       <div ref={area} className={`system-window-area${collapsed ? " collapsed" : ""}${menuOpen ? " open" : ""}`}>
         <nav ref={strip} className="system-window-strip" aria-label="Open windows">
@@ -156,7 +157,7 @@ export function SystemBar({ clock, status, isPoppedOut = () => false, navigator,
             const activity = activities[frame.id] ?? null
             const audio = windowAudio?.(frame.id) ?? null
             return (
-              <div key={frame.id} className={`system-window-reference${focused ? " active" : ""}${poppedOut ? " popped-out" : frame.minimized ? " minimized" : ""}${audio?.playing ? " playing-audio" : ""}`} data-window-audio={audio?.playing ? "playing" : undefined}>
+              <div key={frame.id} className={`system-window-reference${focused ? " active" : ""}${poppedOut ? " popped-out" : frame.minimized ? " minimized" : ""}${audio?.playing ? " playing-audio" : ""}`} data-has-reveal="true" data-window-audio={audio?.playing ? "playing" : undefined}>
                 <ActionControl action="window.focus"><button type="button" className="system-window-reveal" data-action="reveal-window" data-reveal-window={frame.id} data-tooltip={poppedOut ? `${title}, open in browser tab` : title} data-tooltip-overflow="span" data-tooltip-icon-only data-tooltip-placement="bottom"
                   aria-label={`${poppedOut ? `${title}, open in browser tab` : frame.minimized ? `${title}, minimized` : title}${activity && activity !== "idle" ? `, ${activity.replace("-", " ")}` : ""}${audio?.playing ? ", playing audio" : ""}`} aria-current={focused ? "true" : undefined} onClick={() => reveal(frame)}>
                   <Icon name={windowIcon(tab)} />
@@ -198,7 +199,7 @@ export function SystemBar({ clock, status, isPoppedOut = () => false, navigator,
       <ActionControl action="desk.overview"><button type="button" className={`bar-button desks-button${deskOverviewOpen ? " active" : ""}${hiddenDeskAudio ? " has-audio" : ""}`} data-action="desk-overview" data-hidden-desk-audio={hiddenDeskAudio ? "true" : undefined} data-tooltip-shortcut="deskOverview" data-tooltip-placement="bottom" data-tooltip={hiddenDeskAudio ? "Desks · Audio playing on another desk" : "Desks"} aria-label={hiddenDeskAudio ? "Desks, audio playing on another desk" : "Desks"} aria-pressed={deskOverviewOpen} onClick={onDesks}><Icon name="desks" />{hiddenDeskAudio ? <span className="desks-audio-dot" aria-hidden="true" /> : null}</button></ActionControl>
       <span className="system-divider provider-divider" aria-hidden="true" />
       <div className="system-accounts">
-        <ProviderUsage navigator={navigator} storage={storage} principal={principal} />
+        <ProviderUsage navigator={navigator} storage={storage} principal={principal} onOpenChange={setProviderMenuOpen} />
         <span className="system-divider" aria-hidden="true" />
         <ActionControl action="bar.fixed"><button type="button" className={`bar-button topbar-pin${topBarAutoHide ? "" : " active pinned"}`} data-action="toggle-topbar" data-tooltip-shortcut="toggleTopBar" data-tooltip-placement="bottom" data-tooltip={topBarAction} aria-label={topBarAction} aria-pressed={!topBarAutoHide} onClick={onToggleTopBar}><Icon name="pin" /></button></ActionControl>
         <ActionControl action="headers.show"><button type="button" className={`bar-button${headersHidden ? " active" : ""}`} data-action="toggle-headers" data-tooltip-shortcut="toggleHeaders" data-tooltip-placement="bottom" data-tooltip={headersAction} aria-label={headersAction} aria-pressed={headersHidden} onClick={onToggleHeaders}><Icon name={headersHidden ? "eye" : "eye-closed"} /></button></ActionControl>
@@ -214,4 +215,4 @@ export function SystemBar({ clock, status, isPoppedOut = () => false, navigator,
       </div>
     </header>
   )
-}
+})

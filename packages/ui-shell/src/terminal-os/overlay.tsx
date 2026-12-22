@@ -3,7 +3,7 @@
 // A modal panel over the shell. It takes keyboard focus when it opens, keeps
 // Tab inside, closes on Escape, and gives focus back to what had it.
 import { PhoneSheet } from "./phone-sheet.js"
-import { useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react"
+import { memo, useEffect, useRef, type ComponentProps, type ComponentType, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 
 export const focusable = "button, [href], input, select, textarea, [tabindex]:not([tabindex='-1'])"
@@ -19,19 +19,20 @@ function outsideOpenerOf(active: HTMLElement | null): HTMLElement | null {
   return parentOverlay && overlayOutsideOpeners.has(parentOverlay) ? (overlayOutsideOpeners.get(parentOverlay) ?? null) : null
 }
 
-export function Overlay({ label, className, layer = "", host, open = true, dismissible = true, scoped = false, Sheet = PhoneSheet, onClose, children }: { readonly label: string; readonly className: string; readonly layer?: string; readonly open?: boolean; readonly dismissible?: boolean; readonly scoped?: boolean; readonly Sheet?: typeof PhoneSheet; readonly host?: HTMLElement; readonly onClose: () => void; readonly children: ReactNode }) {
+export const Overlay = memo(function Overlay({ label, className, layer = "", host, open = true, dismissible = true, scoped = false, deferFocus = false, prewarm = false, Sheet = PhoneSheet, onClose, children }: { readonly label: string; readonly className: string; readonly layer?: string; readonly open?: boolean; readonly dismissible?: boolean; readonly scoped?: boolean; readonly deferFocus?: boolean | "after-transition"; readonly prewarm?: boolean; readonly Sheet?: ComponentType<ComponentProps<typeof PhoneSheet>>; readonly host?: HTMLElement; readonly onClose: () => void; readonly children: ReactNode }) {
+  const active = open && !prewarm
   const panel = useRef<HTMLDivElement | null>(null)
   const opener = useRef(document.activeElement as HTMLElement | null)
   const outsideOpener = useRef(outsideOpenerOf(opener.current))
   const originStack = useRef(opener.current?.closest<HTMLElement>("[data-agent-work-stack]"))
-  const previousOpen = useRef(open)
-  if (open && !previousOpen.current) { opener.current = document.activeElement as HTMLElement | null; outsideOpener.current = outsideOpenerOf(opener.current) }
-  previousOpen.current = open
+  const previousActive = useRef(active)
+  if (active && !previousActive.current) { opener.current = document.activeElement as HTMLElement | null; outsideOpener.current = outsideOpenerOf(opener.current) }
+  previousActive.current = active
   const close = useRef(onClose)
   close.current = onClose
   // A provider can replace a focused startup control. Dismissal still belongs to its modal.
   const key = (event: KeyboardEvent | ReactKeyboardEvent) => {
-    if (event.defaultPrevented || !open || !panel.current || panel.current.closest("[inert]")) return
+    if (event.defaultPrevented || !active || !panel.current || panel.current.closest("[inert]")) return
     if (scoped) {
       if (!panel.current.contains(document.activeElement)) return
     } else {
@@ -49,31 +50,71 @@ export function Overlay({ label, className, layer = "", host, open = true, dismi
     else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus() }
   }
   useEffect(() => {
-    if (!open) return
+    if (!active) return
     const before = opener.current
     const outside = outsideOpener.current
     const dialog = panel.current
     if (dialog) overlayOutsideOpeners.set(dialog, outside ?? before)
-    const first = panel.current?.querySelector<HTMLElement>("[data-autofocus]") ?? panel.current?.querySelector<HTMLElement>(focusable)
-    if (!panel.current?.closest("[inert]") && !panel.current?.contains(document.activeElement)) (first ?? panel.current)?.focus({ preventScroll: true })
+    let focusFrame = 0
+    let focusTimer: ReturnType<typeof setTimeout> | null = null
+    let focusTransitionCleanup: (() => void) | null = null
+    const applyFocus = () => {
+      focusFrame = 0
+      if (!dialog?.isConnected) return
+      const first = dialog.querySelector<HTMLElement>("[data-autofocus]") ?? dialog.querySelector<HTMLElement>(focusable)
+      if (!dialog.closest("[inert]") && !dialog.contains(document.activeElement)) (first ?? dialog).focus({ preventScroll: true })
+    }
+    const view = dialog?.ownerDocument.defaultView
+    const overlayLayer = dialog?.parentElement
+    if (deferFocus === "after-transition" && typeof view?.requestAnimationFrame === "function" && overlayLayer && view.matchMedia?.("(prefers-reduced-motion: no-preference)")?.matches) {
+      let settled = false
+      const settle = () => {
+        if (settled) return
+        settled = true
+        focusTransitionCleanup?.()
+        focusTransitionCleanup = null
+        focusFrame = view.requestAnimationFrame(applyFocus)
+      }
+      const onEnd = (event: TransitionEvent) => { if (event.target === overlayLayer && event.propertyName === "opacity") settle() }
+      overlayLayer.addEventListener("transitionend", onEnd)
+      focusTimer = setTimeout(settle, 180)
+      focusTransitionCleanup = () => {
+        overlayLayer.removeEventListener("transitionend", onEnd)
+        if (focusTimer !== null) { clearTimeout(focusTimer); focusTimer = null }
+      }
+    } else if (deferFocus && typeof view?.requestAnimationFrame === "function") focusFrame = view.requestAnimationFrame(applyFocus)
+    else applyFocus()
     if (!scoped) document.addEventListener("keydown", key)
     return () => {
+      focusTransitionCleanup?.()
+      focusTransitionCleanup = null
+      if (focusTimer !== null) { clearTimeout(focusTimer); focusTimer = null }
+      if (focusFrame && typeof view?.cancelAnimationFrame === "function") view.cancelAnimationFrame(focusFrame)
       if (!scoped) document.removeEventListener("keydown", key)
       // A chosen window may already have taken focus during the same commit.
-      const active = document.activeElement
-      if (active && active !== document.body && !dialog?.contains(active)) return
+      const focused = document.activeElement
+      if (focused && focused !== document.body && !dialog?.contains(focused)) return
       // A nested overlay returns to the control that opened it; one that replaced its opener's overlay returns to where that came from.
       const target = before?.isConnected ? before : outside?.isConnected ? outside : originStack.current
-      if (!target?.closest("[inert]")) target?.focus({ preventScroll: true })
+      if (!target) return
+      if (deferFocus === "after-transition" && typeof view?.requestAnimationFrame === "function") {
+        view.requestAnimationFrame(() => {
+          const activeNow = document.activeElement
+          if (activeNow && activeNow !== document.body && !dialog?.contains(activeNow)) return
+          if (target.isConnected && !target.closest("[inert]")) target.focus({ preventScroll: true })
+        })
+      } else if (!target.closest("[inert]")) {
+        target.focus({ preventScroll: true })
+      }
     }
-  }, [open, scoped])
+  }, [active, scoped, deferFocus])
   return createPortal(
-    <div hidden={!open} className={`shell-overlay ${layer}`.trim()} onPointerDown={event => { if (event.target === event.currentTarget) onClose() }}>
-      <div ref={panel} tabIndex={-1} className={className} role="dialog" aria-modal={scoped ? undefined : (open || undefined)} aria-label={label} onKeyDown={key}>
-        {open && !scoped && className !== "phone-switcher" && <Sheet back={dismissible ? onClose : undefined} />}
+    <div hidden={!open} inert={prewarm || undefined} data-phone-prewarm={prewarm ? "true" : undefined} className={`shell-overlay ${layer}`.trim()} onPointerDown={event => { if (active && event.target === event.currentTarget) onClose() }}>
+      <div ref={panel} tabIndex={-1} className={className} role={prewarm ? undefined : "dialog"} aria-modal={scoped || prewarm ? undefined : (open || undefined)} aria-hidden={prewarm || undefined} aria-label={label} onKeyDown={key}>
+        {active && !scoped && className !== "phone-switcher" && <Sheet back={dismissible ? onClose : undefined} deferFocus={Boolean(deferFocus)} />}
         {children}
       </div>
     </div>,
     host ?? shellHost(),
   )
-}
+})

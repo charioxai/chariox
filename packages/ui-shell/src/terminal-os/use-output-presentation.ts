@@ -59,7 +59,7 @@ export function useOutputPresentation({ session, agentId, revision, unread, focu
     const observer = new view.IntersectionObserver(entries => { visible = entries.some(entry => entry.target === target && entry.isIntersecting); schedule() }, { threshold: 0 })
     observer.observe(target)
     doc.addEventListener("visibilitychange", schedule)
-    doc.addEventListener("pointerup", schedule)
+    doc.addEventListener("pointerup", schedule, { passive: true })
     doc.addEventListener("keyup", schedule)
     return stop
   }, [session, agentId, revision, unread, focused, refreshing, tail])

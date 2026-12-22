@@ -4,7 +4,7 @@
 // kernel sends it to every client of the person; the first answer closes it
 // everywhere. It opens by itself because a run is waiting, and closing it only
 // hides it: the agent pane keeps a stripe that brings it back.
-import { useEffect, useRef, useState } from "react"
+import { memo, useEffect, useRef, useState } from "react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
 
 import { kernelSudoWindowFieldsMinimumProtocolVersion, sudoCardContent } from "@chariox/terminal-domain"
@@ -46,7 +46,7 @@ const refusalText = (error: unknown): string => {
   return code ? refusals[code]! : "The machine did not confirm this answer. Try again."
 }
 
-export function PasskeyPopup({ state, machineName }: { readonly state: PasskeyPopupState; readonly machineName?: (kernelId: string) => string | undefined }) {
+export const PasskeyPopup = memo(function PasskeyPopup({ state, machineName }: { readonly state: PasskeyPopupState; readonly machineName?: (kernelId: string) => string | undefined }) {
   const hub = usePasskeyHub()
   const installFailures = useStore(hub?.installFailures ?? noInstallFailures)
   // A prompt the person closed stays closed until they ask for it or a new one arrives.
@@ -72,35 +72,6 @@ export function PasskeyPopup({ state, machineName }: { readonly state: PasskeyPo
   const entries = state.entries.filter(entry => entry.key !== settled)
   const open = entries.filter(entry => !hidden.has(entry.key))
   const entry = open.find(item => item.key === shown) ?? open[0]
-  const key = entry?.key
-  const needsVoiceCapabilities = Boolean(
-    entry
-    && entry.prompt.kind === "app_install"
-    && entry.prompt.appInstall
-    && entry.prompt.appInstall.operation !== "update"
-    && appInstallVoiceCapabilities(entry.prompt.appInstall).length > 0,
-  )
-  const entryOrigin = entry?.origin
-  const storeCatalogView = useOptionalResource(
-    storeCatalogResource,
-    entryOrigin ? (entryOrigin as KernelId) : null,
-    undefined,
-  )
-  const kernelsView = useOptionalResource(kernelsResource, null, undefined)
-  useEffect(() => { void entry?.loadContext?.() }, [key])
-  useEffect(() => {
-    if (!key || !needsVoiceCapabilities || !entryOrigin || !hub?.withKernelLink) return
-    let active = true
-    setVoiceProvidersByKey(previous => ({ ...previous, [key]: { status: "loading", providers: [] } }))
-    void hub.withKernelLink(entryOrigin as KernelId, queryKernelVoiceProviders).then(providers => {
-      if (!active) return
-      setVoiceProvidersByKey(previous => ({ ...previous, [key]: { status: "ready", providers } }))
-    }, () => {
-      if (!active) return
-      setVoiceProvidersByKey(previous => ({ ...previous, [key]: { status: "ready", providers: [] } }))
-    })
-    return () => { active = false }
-  }, [key, needsVoiceCapabilities, entryOrigin, hub])
   if (!entry) {
     const failure = installFailures[0]
     if (!failure) return null
@@ -118,9 +89,106 @@ export function PasskeyPopup({ state, machineName }: { readonly state: PasskeyPo
       </Overlay>
     )
   }
+  const hide = () => setHidden(previous => new Set(previous).add(entry.key))
+  return (
+    <PasskeyPopupActive
+      entry={entry}
+      open={open}
+      hub={hub}
+      settled={settled}
+      pending={pending}
+      overLimit={overLimit}
+      error={error}
+      voiceProvidersByKey={voiceProvidersByKey}
+      selectedVoiceByKey={selectedVoiceByKey}
+      answering={answering}
+      machineName={machineName}
+      onHide={hide}
+      onShown={setShown}
+      onSettled={setSettled}
+      setPending={setPending}
+      setOverLimit={setOverLimit}
+      setError={setError}
+      setVoiceProvidersByKey={setVoiceProvidersByKey}
+      setSelectedVoiceByKey={setSelectedVoiceByKey}
+    />
+  )
+})
+
+function PasskeyPopupActive({
+  entry,
+  open,
+  hub,
+  settled,
+  pending,
+  overLimit,
+  error,
+  voiceProvidersByKey,
+  selectedVoiceByKey,
+  answering,
+  machineName,
+  onHide,
+  onShown,
+  onSettled,
+  setPending,
+  setOverLimit,
+  setError,
+  setVoiceProvidersByKey,
+  setSelectedVoiceByKey,
+}: {
+  readonly entry: PasskeyPopupEntry
+  readonly open: readonly PasskeyPopupEntry[]
+  readonly hub: ReturnType<typeof usePasskeyHub>
+  readonly settled: string | null
+  readonly pending: boolean
+  readonly overLimit: string | null
+  readonly error: { readonly key: string; readonly text: string } | null
+  readonly voiceProvidersByKey: Readonly<Record<string, { readonly status: "loading" | "ready"; readonly providers: readonly VoiceCapabilityProvider[] }>>
+  readonly selectedVoiceByKey: Readonly<Record<string, string>>
+  readonly answering: { current: boolean }
+  readonly machineName?: (kernelId: string) => string | undefined
+  readonly onHide: () => void
+  readonly onShown: (key: string) => void
+  readonly onSettled: (key: string) => void
+  readonly setPending: (value: boolean) => void
+  readonly setOverLimit: (value: string | null) => void
+  readonly setError: (value: { readonly key: string; readonly text: string } | null) => void
+  readonly setVoiceProvidersByKey: (update: (previous: Readonly<Record<string, { readonly status: "loading" | "ready"; readonly providers: readonly VoiceCapabilityProvider[] }>>) => Readonly<Record<string, { readonly status: "loading" | "ready"; readonly providers: readonly VoiceCapabilityProvider[] }>>) => void
+  readonly setSelectedVoiceByKey: (update: (previous: Readonly<Record<string, string>>) => Readonly<Record<string, string>>) => void
+}) {
+  const key = entry.key
+  const needsVoiceCapabilities = Boolean(
+    entry.prompt.kind === "app_install"
+    && entry.prompt.appInstall
+    && entry.prompt.appInstall.operation !== "update"
+    && appInstallVoiceCapabilities(entry.prompt.appInstall).length > 0,
+  )
+  const entryOrigin = entry.origin
+  const storeCatalogView = useOptionalResource(
+    storeCatalogResource,
+    entry.prompt.kind === "app_install" && entryOrigin ? (entryOrigin as KernelId) : null,
+    undefined,
+  )
+  const kernelsView = useOptionalResource(kernelsResource, null, undefined)
+  useEffect(() => { void entry.loadContext?.() }, [key])
+  useEffect(() => {
+    if (!needsVoiceCapabilities || !entryOrigin || !hub?.withKernelLink) return
+    let active = true
+    setVoiceProvidersByKey(previous => ({ ...previous, [key]: { status: "loading", providers: [] } }))
+    void hub.withKernelLink(entryOrigin as KernelId, queryKernelVoiceProviders).then(providers => {
+      if (!active) return
+      setVoiceProvidersByKey(previous => ({ ...previous, [key]: { status: "ready", providers } }))
+    }, () => {
+      if (!active) return
+      setVoiceProvidersByKey(previous => ({ ...previous, [key]: { status: "ready", providers: [] } }))
+    })
+    return () => { active = false }
+  }, [key, needsVoiceCapabilities, entryOrigin, hub])
   const index = open.indexOf(entry)
   const prompt = entry.prompt
-  const hide = () => setHidden(previous => new Set(previous).add(entry.key))
+  const hide = onHide
+  const setShown = onShown
+  const setSettled = onSettled
   const voiceCapabilities = prompt.kind === "app_install" && prompt.appInstall && prompt.appInstall.operation !== "update"
     ? appInstallVoiceCapabilities(prompt.appInstall)
     : []

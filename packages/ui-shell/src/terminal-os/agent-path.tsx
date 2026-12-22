@@ -4,12 +4,13 @@
 // ancestor opens its own pane (including depth-2+ and finished parents); long names clip individually so no parent is
 // ever hidden behind a non-clickable ellipsis, while the whole path stays in the tooltip.
 import { ActionControl } from "./action-control.js"
+import { memo } from "react"
 import type { AgentPathStep } from "./sub-agent-path.js"
 
 const longest = 48
 const clip = (name: string, room: number) => name.length <= room ? name : `${name.slice(0, Math.ceil((room - 1) / 2))}…${name.slice(name.length - Math.floor((room - 1) / 2))}`
 
-export function AgentPath({ path, open }: { readonly path: readonly AgentPathStep[]; readonly open: (agentId: string) => void }) {
+export const AgentPath = memo(function AgentPath({ path, open }: { readonly path: readonly AgentPathStep[]; readonly open: (agentId: string) => void }) {
   const full = path.map(step => step.name).join(" > ")
   const current = path.at(-1)!
   const ancestors = path.slice(0, -1)
@@ -28,4 +29,4 @@ export function AgentPath({ path, open }: { readonly path: readonly AgentPathSte
       <span className="agent-path-current" aria-current="page">{clip(current.name, currentRoom)}</span>
     </strong>
   )
-}
+})

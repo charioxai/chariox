@@ -244,11 +244,13 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
     spaceDragOriginX: number | null
     didSpaceDrag: boolean
     didRepeatBackspace: boolean
+    committedOnDown: boolean
     accentShown: boolean
     longPressTimer: number | null
     repeatTimer: number | null
     repeatCount: number
   } | null>(null)
+  const dismissedOnDownRef = useRef<boolean>(false)
   const lastShiftTapRef = useRef<number>(0)
   const hardwareHiddenRef = useRef<boolean>(false)
   const visibleRef = useRef<boolean>(false)
@@ -357,11 +359,14 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
     if (!el || !modalHost) return
     if (visible && activeTarget) {
       try { el.showPopover?.() } catch { /* already open or unsupported */ }
+      modalHost.dataset.phoneKbdOpen = "true"
     } else {
       try { el.hidePopover?.() } catch { /* already closed or unsupported */ }
+      delete modalHost.dataset.phoneKbdOpen
     }
     return () => {
       try { el.hidePopover?.() } catch { /* ignore */ }
+      delete modalHost.dataset.phoneKbdOpen
     }
   }, [visible, activeTarget, modalHost])
 
@@ -439,8 +444,8 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
     const doc = targetEl.ownerDocument
     const Observer = doc.defaultView?.MutationObserver
     if (!Observer || !doc.body) return
-    // Observe the nearest containing subtree (e.g. .prompt-bar) instead of the entire document body.
-    const scopeRoot = targetEl.closest<HTMLElement>(".prompt-bar, dialog, .shell-overlay, .window-frame") ?? doc.body
+    // Observe direct childList along the focused target's ancestor chain instead of subtree: true on .window-frame/doc.body
+    // so streaming Room/terminal updates inside the window never wake the disconnect observer.
     const observer = new Observer(() => {
       if (!isTargetConnected(activeTarget)) {
         activeTargetRef.current = null
@@ -448,7 +453,9 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
         closeKeyboard(false)
       }
     })
-    observer.observe(scopeRoot, { childList: true, subtree: true })
+    for (let parent = targetEl.parentElement; parent; parent = parent.parentElement) {
+      observer.observe(parent, { childList: true })
+    }
     return () => observer.disconnect()
   }, [visible, activeTarget, closeKeyboard])
 
@@ -475,8 +482,20 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
     const TitleObserver = view.MutationObserver
     let titleObserver: MutationObserver | null = null
     if (TitleObserver && doc.head) {
-      titleObserver = new TitleObserver(() => ensureTitleSentinel())
-      titleObserver.observe(doc.head, { childList: true, subtree: true, characterData: true })
+      let observedTitle = doc.querySelector("title")
+      const observeTitle = () => {
+        if (!titleObserver || !doc.head) return
+        titleObserver.disconnect()
+        titleObserver.observe(doc.head, { childList: true })
+        observedTitle = doc.querySelector("title")
+        if (observedTitle) titleObserver.observe(observedTitle, { childList: true, characterData: true, subtree: true })
+      }
+      titleObserver = new TitleObserver(() => {
+        const currentTitle = doc.querySelector("title")
+        if (currentTitle !== observedTitle) observeTitle()
+        ensureTitleSentinel()
+      })
+      observeTitle()
     }
 
     const ownsMirrorFrame = (node: Node | null): boolean => {
@@ -939,7 +958,7 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
       cancelPointerTimers()
       activePointerRef.current = null
       clearPressedVisual()
-      if (!prev.accentShown && !prev.didSpaceDrag && !prev.didRepeatBackspace) {
+      if (!prev.accentShown && !prev.didSpaceDrag && !prev.didRepeatBackspace && !prev.committedOnDown) {
         executeTappedKey(prev.key, prev.alternatives)
       } else {
         setAccentPopup(null)
@@ -963,12 +982,24 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
       spaceDragOriginX: key.action === "space" ? event.clientX : null,
       didSpaceDrag: false,
       didRepeatBackspace: false,
+      committedOnDown: false,
       accentShown: false,
       longPressTimer: null as number | null,
       repeatTimer: null as number | null,
       repeatCount: 0,
     }
     activePointerRef.current = state
+
+    if (
+      key.action === "backspace"
+      || key.action === "shift"
+      || key.action === "mode-symbols"
+      || key.action === "mode-symbols2"
+      || key.action === "mode-alpha"
+    ) {
+      state.committedOnDown = true
+      executeKeyAction(key)
+    }
 
     if (key.action === "backspace" && view) {
       state.longPressTimer = view.setTimeout(() => {
@@ -1040,7 +1071,7 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
     cancelPointerTimers()
     activePointerRef.current = null
     // Read release geometry before removing the pressed style to avoid a synchronous style update.
-    const releasedHit = p.accentShown || p.didSpaceDrag || p.didRepeatBackspace
+    const releasedHit = p.accentShown || p.didSpaceDrag || p.didRepeatBackspace || p.committedOnDown
       ? null
       : resolveCurrentTap(event.clientX, event.clientY, readGridRect())
     clearPressedVisual()
@@ -1053,7 +1084,7 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
       return
     }
 
-    if (p.didSpaceDrag || p.didRepeatBackspace) return
+    if (p.didSpaceDrag || p.didRepeatBackspace || p.committedOnDown) return
 
     // Resolve at release coordinates (matches where the thumb settled, with offset + probability hit zones).
     if (releasedHit) executeTappedKey(releasedHit.key, releasedHit.alternatives)
@@ -1117,8 +1148,22 @@ export default function PhoneKeyboardHost({ enabled, initialLang, standalone = f
           data-action="kbd-dismiss"
           aria-label="Hide keyboard"
           tabIndex={visible ? undefined : -1}
-          onPointerDown={event => event.preventDefault()}
-          onClick={() => closeKeyboard(true)}
+          onPointerDown={event => {
+            event.preventDefault()
+            if (event.pointerType === "touch") {
+              dismissedOnDownRef.current = true
+              closeKeyboard(true)
+            } else {
+              dismissedOnDownRef.current = false
+            }
+          }}
+          onClick={() => {
+            if (dismissedOnDownRef.current) {
+              dismissedOnDownRef.current = false
+              return
+            }
+            closeKeyboard(true)
+          }}
         >
           <Icon name="down" />
         </button>

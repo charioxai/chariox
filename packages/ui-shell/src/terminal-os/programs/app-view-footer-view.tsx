@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Trusted Chariox App window footer: renders validated declarative JSON items from the App
 // alongside the Chariox-owned Agent Pane toggle, strictly outside the opaque srcdoc iframe.
-import { useRef, useState } from "react"
+import { memo, useRef, useState } from "react"
 import { DictationMenu } from "../dictation-menu.js"
 import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
@@ -10,7 +10,7 @@ import type { AppAgentPaneState } from "./app-view-agent-pane.js"
 import { isAgentPaneVisible } from "./app-view-agent-pane.js"
 import type { AppFooterActionEvent, AppFooterState } from "./app-view-footer.js"
 
-export function AppViewFooter({
+export const AppViewFooter = memo(function AppViewFooter({
   footer,
   agentPane,
   onAction,
@@ -130,4 +130,4 @@ export function AppViewFooter({
       </div>
     </footer>
   )
-}
+})

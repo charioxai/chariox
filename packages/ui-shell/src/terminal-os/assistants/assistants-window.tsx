@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // One Assistants window: left list of assistants, right single thread reusing Room's AgentPane directly.
 // Clicking any assistant switches the entire window to that assistant's thread (no multiple panels).
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react"
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import {
   assistantKey, assistantStatusDot, defaultAssistantOf, formatElapsed,
   type KernelId, type Navigator, type OutlineKernel, type PersonAssistantRow, type RoomSession,
@@ -11,14 +11,16 @@ import { filterAssistants, offeredAssistantMachines } from "@chariox/terminal-do
 import { widthFromDrag, type WindowTab } from "@chariox/terminal-os-model"
 import { AgentDot } from "../agent-pane.js"
 import { Icon } from "../icon.js"
-import { KernelStatusOf } from "../kernel-status.js"
+import { LiveKernelStatus } from "../kernel-status.js"
+import { useMinuteNow } from "../minute-tick.js"
 import { OptionChooser } from "../option-chooser.js"
 import { ProviderIcon } from "../provider-icon.js"
 import { panelResizeKey, usePanelResize } from "../use-panel-resize.js"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
-import { useStore } from "../use-store.js"
 import { AssistantThread } from "./assistant-thread.js"
 import { ensureAssistantsStyles } from "./assistants-styles.js"
+
+ensureAssistantsStyles()
 
 export interface AssistantsWindowProps {
   readonly tab: WindowTab
@@ -43,7 +45,7 @@ export interface AssistantsWindowProps {
 const defaultPanelWidth = 224
 const minPanelWidth = 156
 
-export function AssistantsWindow({
+export const AssistantsWindow = memo(function AssistantsWindow({
   tab, navigator, kernels, assistants, selectedKey, focused, deskActive = true, sidePanelOpen = false,
   onSelect, onCreate, onSetDefault, onRename, onDelete, sessionFor, roomBrowser, onOpenBrowserTab,
 }: AssistantsWindowProps) {
@@ -58,7 +60,6 @@ export function AssistantsWindow({
   const [renamingKey, setRenamingKey] = useState<string | null>(null)
   const [renameDraft, setRenameDraft] = useState("")
   const resizePanel = usePanelResize()
-  const kernelStates = useStore(navigator.kernels)
 
   useLayoutEffect(() => {
     ensureAssistantsStyles(shellRef.current?.ownerDocument)
@@ -83,6 +84,7 @@ export function AssistantsWindow({
     () => filterAssistants(assistants, { machineId: activeMachineFilter, query: "" }),
     [assistants, activeMachineFilter],
   )
+  const minuteNow = useMinuteNow(panelVisible && visibleAssistants.length > 0)
 
   // Row 1135: the window shows the assistant the person chose. A chosen one that its machine no longer lists is removed (the
   // Prompt bar says so too); nothing takes its place. Opened without a choice, it shows the default and records that choice.
@@ -215,9 +217,9 @@ export function AssistantsWindow({
                           <span className="assistant-window-row-name">{row.name}</span>
                           {row.is_default ? <small className="assistant-window-row-default">Default</small> : null}
                           <span className="assistant-window-row-state">
-                            {dot !== "idle" || settled === null || Date.now() - settled < 60_000
+                            {dot !== "idle" || settled === null || minuteNow - settled < 60_000
                               ? null
-                              : <time dateTime={new Date(settled).toISOString()} aria-label={`Updated ${formatElapsed(settled)} ago`}>{formatElapsed(settled)}</time>}
+                              : <time dateTime={new Date(settled).toISOString()} aria-label={`Updated ${formatElapsed(settled, minuteNow)} ago`}>{formatElapsed(settled, minuteNow)}</time>}
                             <AgentDot status={dot} />
                           </span>
                         </span>
@@ -315,8 +317,8 @@ export function AssistantsWindow({
                 )}
               </span>
               <span className="room-footer-field" data-assistant-footer-machine={selectedAssistant.kernel_id}>
-                <KernelStatusOf
-                  kernels={kernelStates}
+                <LiveKernelStatus
+                  kernelsStore={navigator.kernels}
                   id={selectedAssistant.kernel_id}
                   name={selectedKernel?.name ?? selectedAssistant.machine}
                 />
@@ -389,4 +391,4 @@ export function AssistantsWindow({
       </footer>
     </section>
   )
-}
+})

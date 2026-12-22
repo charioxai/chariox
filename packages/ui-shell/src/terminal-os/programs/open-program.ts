@@ -3,7 +3,7 @@
 // Programs are windows of the shell. Opening one a second time brings the open window forward instead of making another.
 // Machine programs (Files, Terminal, Browser, Vault) belong to the machine they opened on and are put away / restored on chip switches.
 import type { KernelId } from "@chariox/terminal-domain"
-import { activeDesk, focusWindow, openWindow, revealWindow, selectWindowTab, tabsForFrame, visibleDeskWindows, visibleTabsForFrame, type Desk, type ShellState, type WindowTab } from "@chariox/terminal-os-model"
+import { activeDesk, bringTabForward, openWindow, tabsForFrame, visibleDeskWindows, visibleTabsForFrame, type Desk, type ShellState, type WindowFrame, type WindowTab } from "@chariox/terminal-os-model"
 
 /** What a Browser window tab was asked to show: either an existing kernel tab (App view) or a web URL to open in a new tab (row 1374). `nonce` tells one request from the next. It is kept on that window's own tab, so it reaches that Browser only, in whichever document shows it. */
 export type ShowRequest =
@@ -52,79 +52,102 @@ export function programTab(launch: ProgramLaunch): WindowTab {
   return { id: "", title: program, kind: "feature", feature: { id: launch.programId }, ...(launch.kernelId ? { kernel: launch.kernelId } : {}) }
 }
 
-function cloneSingleDesk(state: ShellState, deskIndex: number): ShellState {
+/** Structurally shares untouched Desks, sibling WindowFrames, and sibling tabs (0 structuredClone calls). */
+function updateTabInDesk(
+  state: ShellState,
+  deskIndex: number,
+  windowId: string,
+  tabId: string,
+  update: (tab: WindowTab) => WindowTab,
+): ShellState {
+  const desk = state.desks[deskIndex]
+  if (!desk) return state
+  const frameIndex = desk.windows.findIndex(candidate => candidate.id === windowId)
+  if (frameIndex === -1) return state
+  const frame = desk.windows[frameIndex]!
+  let nextFrame: WindowFrame
+  if (frame.tabs) {
+    const tabIndex = frame.tabs.findIndex(candidate => candidate.id === tabId)
+    if (tabIndex === -1) return state
+    const currentTab = frame.tabs[tabIndex]!
+    const nextTab = update(currentTab)
+    if (nextTab === currentTab) return state
+    const tabs = [...frame.tabs]
+    tabs[tabIndex] = nextTab
+    nextFrame = { ...frame, tabs }
+  } else {
+    if (frame.id !== tabId) return state
+    const nextTab = update(frame)
+    if (nextTab === frame) return state
+    nextFrame = nextTab
+  }
+  const windows = [...desk.windows]
+  windows[frameIndex] = nextFrame
   const desks = [...state.desks] as [Desk, ...Desk[]]
-  desks[deskIndex] = structuredClone(state.desks[deskIndex]!)
+  desks[deskIndex] = { ...desk, windows }
   return { ...state, desks }
 }
 
-function cloneActiveDesk(state: ShellState): ShellState | null {
+function updateFocusedTab(state: ShellState, update: (tab: WindowTab) => WindowTab): ShellState {
   const activeIndex = state.desks.findIndex(desk => desk.id === state.activeDeskId)
-  return activeIndex === -1 ? null : cloneSingleDesk(state, activeIndex)
+  if (activeIndex === -1) return state
+  const desk = state.desks[activeIndex]!
+  const frame = desk.windows.find(candidate => candidate.id === desk.focusedWindowId)
+  if (!frame) return state
+  const tabId = frame.tabs
+    ? (frame.tabs.find(tab => tab.id === frame.activeTabId)?.id ?? frame.tabs[0]?.id)
+    : frame.id
+  if (!tabId) return state
+  return updateTabInDesk(state, activeIndex, frame.id, tabId, update)
 }
 
 export function openProgram(state: ShellState, launch: ProgramLaunch): ShellState {
   const opened = openProgramWindow(state, launch)
   if (launch.show) return withBrowserShow(opened, launch.show)
   if (launch.programId === "messages" && (launch.threadId || launch.peer)) {
-    const next = cloneActiveDesk(opened)
-    if (!next) return opened
-    const tab = focusedTab(next)
-    if (tab) {
-      if (launch.kernelId) tab.kernel = launch.kernelId
-      tab.feature = {
+    return updateFocusedTab(opened, tab => ({
+      ...tab,
+      ...(launch.kernelId ? { kernel: launch.kernelId } : {}),
+      feature: {
         ...(tab.feature as object),
         id: "messages",
         ...(launch.threadId ? { threadId: launch.threadId } : {}),
         ...(launch.peer ? { peer: launch.peer } : {}),
-      }
-    }
-    return next
+      },
+    }))
   }
   if (launch.programId === "phone" && launch.dialNumber) {
-    const next = cloneActiveDesk(opened)
-    if (!next) return opened
-    const tab = focusedTab(next)
-    if (tab) {
-      if (launch.kernelId) tab.kernel = launch.kernelId
-      tab.feature = { ...(tab.feature as object), id: "phone", dialNumber: launch.dialNumber }
-    }
-    return next
+    return updateFocusedTab(opened, tab => ({
+      ...tab,
+      ...(launch.kernelId ? { kernel: launch.kernelId } : {}),
+      feature: { ...(tab.feature as object), id: "phone", dialNumber: launch.dialNumber },
+    }))
   }
   if (launch.programId === "contacts" && launch.importPath) {
-    const next = cloneActiveDesk(opened)
-    if (!next) return opened
-    const tab = focusedTab(next)
-    if (tab) {
-      if (launch.kernelId) tab.kernel = launch.kernelId
-      tab.feature = { ...(tab.feature as object), id: "contacts", importPath: launch.importPath }
-    }
-    return next
+    return updateFocusedTab(opened, tab => ({
+      ...tab,
+      ...(launch.kernelId ? { kernel: launch.kernelId } : {}),
+      feature: { ...(tab.feature as object), id: "contacts", importPath: launch.importPath },
+    }))
   }
   if (launch.programId === "phone" && launch.phoneTab) {
-    const next = cloneActiveDesk(opened)
-    if (!next) return opened
-    const tab = focusedTab(next)
-    if (tab) {
-      if (launch.kernelId) tab.kernel = launch.kernelId
-      const prevNonce = phoneTabRequest(tab)?.nonce ?? 0
-      tab.feature = { ...(tab.feature as object), id: "phone", phoneTab: launch.phoneTab, phoneTabNonce: prevNonce + 1 }
-    }
-    return next
+    return updateFocusedTab(opened, tab => ({
+      ...tab,
+      ...(launch.kernelId ? { kernel: launch.kernelId } : {}),
+      feature: { ...(tab.feature as object), id: "phone", phoneTab: launch.phoneTab, phoneTabNonce: (phoneTabRequest(tab)?.nonce ?? 0) + 1 },
+    }))
   }
   if (launch.programId === "assistants" && launch.assistantKey) {
-    const next = cloneActiveDesk(opened)
-    if (!next) return opened
-    const tab = focusedTab(next)
-    if (tab) tab.feature = { ...(tab.feature as object), id: "assistants", assistantKey: launch.assistantKey }
-    return next
+    return updateFocusedTab(opened, tab => ({
+      ...tab,
+      feature: { ...(tab.feature as object), id: "assistants", assistantKey: launch.assistantKey },
+    }))
   }
   if (launch.programId !== "vault" || !launch.unlockVault) return opened
-  const next = cloneActiveDesk(opened)
-  if (!next) return opened
-  const tab = focusedTab(next)
-  if (tab) tab.feature = { id: "vault", unlockRequest: vaultUnlockRequest(tab) + 1 }
-  return next
+  return updateFocusedTab(opened, tab => ({
+    ...tab,
+    feature: { id: "vault", unlockRequest: vaultUnlockRequest(tab) + 1 },
+  }))
 }
 
 function openProgramWindow(state: ShellState, launch: ProgramLaunch): ShellState {
@@ -135,22 +158,11 @@ function openProgramWindow(state: ShellState, launch: ProgramLaunch): ShellState
       .map(tab => ({ windowId: frame.id, tabId: tab.id })),
   )[0]
   if (!existing) return openWindow(state, programTab(launch))
-  return focusWindow(selectWindowTab(revealWindow(state, existing.windowId), existing.windowId, existing.tabId), existing.windowId)
-}
-
-/** The window tab the Desk has in front: the one a launch just opened or brought forward. */
-function focusedTab(state: ShellState): WindowTab | null {
-  const desk = activeDesk(state), frame = desk.windows.find(candidate => candidate.id === desk.focusedWindowId)
-  const tabs = frame ? tabsForFrame(frame) : []
-  return tabs.find(tab => tab.id === (frame as { activeTabId?: string } | undefined)?.activeTabId) ?? tabs[0] ?? null
+  return bringTabForward(state, existing.windowId, existing.tabId)
 }
 
 function withBrowserShow(state: ShellState, show: ShowRequest): ShellState {
-  const activeIndex = state.desks.findIndex(desk => desk.id === state.activeDeskId)
-  if (activeIndex === -1) return state
-  const next = cloneSingleDesk(state, activeIndex), tab = focusedTab(next)
-  if (tab) tab.feature = { ...(tab.feature as object), show }
-  return next
+  return updateFocusedTab(state, tab => ({ ...tab, feature: { ...(tab.feature as object), show } }))
 }
 
 /** What a Browser window tab was asked to show. */
@@ -169,12 +181,10 @@ export function clearBrowserShow(state: ShellState, windowId: string, tabId: str
   const existingFrame = state.desks[deskIndex]!.windows.find(candidate => candidate.id === windowId)!
   const existingTab = tabsForFrame(existingFrame).find(candidate => candidate.id === tabId)
   if (!existingTab || browserShow(existingTab)?.nonce !== nonce) return state
-  const next = cloneSingleDesk(state, deskIndex)
-  const frame = next.desks[deskIndex]!.windows.find(candidate => candidate.id === windowId)!
-  const tab = tabsForFrame(frame).find(candidate => candidate.id === tabId)!
-  const { show: _handled, ...feature } = tab.feature as { show?: unknown }
-  tab.feature = feature
-  return next
+  return updateTabInDesk(state, deskIndex, windowId, tabId, tab => {
+    const { show: _handled, ...feature } = tab.feature as { show?: unknown }
+    return { ...tab, feature }
+  })
 }
 
 /** The Messages thread id a tab was asked to open directly, if any. */

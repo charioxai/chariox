@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy-loaded fallback substitutes dialog opened from the prompt footer (Row 722).
 // Reuses Overlay, room-setup-row pickers, and standard dialog action buttons; no dialog header/X (UI Rule 2).
-import { useEffect, useMemo, useState } from "react"
+import { memo, useEffect, useMemo, useState, useSyncExternalStore } from "react"
 import {
   formatBackendProviderLabel,
   hasLoadedProfileCatalog,
@@ -23,7 +23,9 @@ import { Overlay } from "./overlay.js"
 import { ProviderIcon } from "./provider-icon.js"
 import { ensureSettingsAccountsStyles } from "./settings-accounts-styles.js"
 import { reportUiError } from "./ui-error.js"
-import { useStore } from "./use-store.js"
+import { useCompact } from "./use-compact.js"
+
+ensureSettingsAccountsStyles()
 
 function accountDisplayName(
   launch: ReturnType<typeof launchOf>,
@@ -38,7 +40,7 @@ function accountDisplayName(
   return match?.label ?? accountProfile
 }
 
-export function SubstitutesDialogContent({
+export const SubstitutesDialogContent = memo(function SubstitutesDialogContent({
   navigator,
   agent,
   config,
@@ -51,8 +53,10 @@ export function SubstitutesDialogContent({
 }) {
   // The rows and pickers reuse the Accounts popup rules, which load with Settings → Accounts; this dialog loads them too.
   ensureSettingsAccountsStyles()
-  const launches = useStore(navigator.launch)
-  const launch = launchOf(launches, agent.kernelId)
+  const launch = useSyncExternalStore(
+    navigator.launch.subscribe,
+    () => launchOf(navigator.launch.get(), agent.kernelId),
+  )
   const [list, setList] = useState<readonly PromptAgentSubstitute[]>(config.substitutes ?? [])
   useEffect(() => { setList(config.substitutes ?? []) }, [config.substitutes])
 
@@ -60,6 +64,7 @@ export function SubstitutesDialogContent({
   const [provider, setProvider] = useState<string>(recognizedBackendProviderId(config.provider) ?? "codex")
   const [accountProfile, setAccountProfile] = useState("default")
   const [model, setModel] = useState("")
+  const compact = useCompact()
   const [variant, setVariant] = useState("")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -160,7 +165,7 @@ export function SubstitutesDialogContent({
   }
 
   return (
-    <Overlay label="Fallback substitutes" className="app-popup settings-account-popup" layer="app-popup-layer" onClose={onClose} dismissible={!busy}>
+    <Overlay label="Fallback substitutes" className="app-popup settings-account-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={onClose} dismissible={!busy}>
       <div className="app-popup-body" data-substitutes-dialog>
         {list.length === 0 ? (
           <p className="settings-accounts-note" data-substitutes-empty>
@@ -296,4 +301,4 @@ export function SubstitutesDialogContent({
       </div>
     </Overlay>
   )
-}
+})

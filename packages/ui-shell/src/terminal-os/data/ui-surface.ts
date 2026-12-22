@@ -3,7 +3,7 @@
 // Registers this tab as a UI surface on every connected kernel new enough for it, keeps each kernel's copy of its state current, and
 // carries out the calls agents send it (UI plan part C, C0). A pop-out is part of its opener's screen and registers nothing.
 // The shell loads it as its own chunk at mount (ui-surface-chunk.tsx), not in its first paint.
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import type { KernelId, Navigator, OutlineKernel, Store } from "@chariox/terminal-domain"
 import { activeDesk, activeTabForFrame, type ShellState } from "@chariox/terminal-os-model"
 // Imported from its own module, not the package index: only the UI surface's chunks load the hub.
@@ -66,7 +66,7 @@ export interface UiSurfaceProps {
 }
 
 /** Draws nothing: a component so that the shell can load it as its own chunk. */
-export function UiSurface({ host, navigator, outline, enabled, context, snapshot, presence, onSurfaceOpened, panelShows }: UiSurfaceProps): null {
+export const UiSurface = memo(function UiSurface({ host, navigator, outline, enabled, context, snapshot, presence, onSurfaceOpened, panelShows }: UiSurfaceProps): null {
   const view = host.ownerDocument.defaultView!
   const latest = useRef<ShellUiContext | null>(null)
   useLayoutEffect(() => {
@@ -151,24 +151,64 @@ export function UiSurface({ host, navigator, outline, enabled, context, snapshot
 
   const [focusedAtMs, setFocusedAtMs] = useState(() => view.document.hasFocus() ? Date.now() : 0)
   const [viewport, setViewport] = useState(() => ({ width: view.innerWidth, height: view.innerHeight, dpr: view.devicePixelRatio }))
+  const [visibleRev, setVisibleRev] = useState(0)
   useEffect(() => {
+    let resizeRaf: number | null = null
+    const flushResize = () => {
+      resizeRaf = null
+      if (view.document.hidden) return
+      setViewport(current => (
+        current.width === view.innerWidth && current.height === view.innerHeight && current.dpr === view.devicePixelRatio
+          ? current
+          : { width: view.innerWidth, height: view.innerHeight, dpr: view.devicePixelRatio }
+      ))
+    }
     const focused = () => setFocusedAtMs(Date.now())
-    const resized = () => setViewport(current => (
-      current.width === view.innerWidth && current.height === view.innerHeight && current.dpr === view.devicePixelRatio
-        ? current
-        : { width: view.innerWidth, height: view.innerHeight, dpr: view.devicePixelRatio }
-    ))
+    const resized = () => {
+      if (view.document.hidden) return
+      if (typeof view.requestAnimationFrame === "function") {
+        if (resizeRaf === null) resizeRaf = view.requestAnimationFrame(flushResize)
+      } else {
+        flushResize()
+      }
+    }
+    const onVisibility = () => {
+      if (view.document.hidden) {
+        if (resizeRaf !== null && typeof view.cancelAnimationFrame === "function") {
+          view.cancelAnimationFrame(resizeRaf)
+          resizeRaf = null
+        }
+        return
+      }
+      flushResize()
+      setVisibleRev(value => value + 1)
+    }
     view.addEventListener("focus", focused)
     view.addEventListener("resize", resized)
-    return () => { view.removeEventListener("focus", focused); view.removeEventListener("resize", resized) }
+    view.document.addEventListener("visibilitychange", onVisibility)
+    return () => {
+      view.removeEventListener("focus", focused)
+      view.removeEventListener("resize", resized)
+      view.document.removeEventListener("visibilitychange", onVisibility)
+      if (resizeRaf !== null && typeof view.cancelAnimationFrame === "function") view.cancelAnimationFrame(resizeRaf)
+    }
   }, [view])
 
   const shows = useStore(panelShows)
   const browserChrome = useSyncExternalStore(subscribeBrowserChrome, getBrowserChromeState, getBrowserChromeState)
-  const uiState = useMemo(() => snapshot ? shellUiState({ ...snapshot, panel: { ...snapshot.panel, shows }, browsers: browserChrome.browsers, browserRegions: browserChrome.regions, identity, focusedAtMs, viewport }) : null, [snapshot, shows, browserChrome, identity, focusedAtMs, viewport])
-  const stateKey = useMemo(() => uiState ? JSON.stringify(uiState) : null, [uiState])
-  const latestState = useRef(uiState)
-  latestState.current = uiState
-  useEffect(() => { if (stateKey && latestState.current) hub.setState(latestState.current) }, [hub, stateKey])
+  // Defer shellUiState assembly and JSON diffing to a post-paint effect so tap/transition renders never serialize state synchronously.
+  const lastPublishedRef = useRef<{ readonly hub: typeof hub; readonly stateKey: string } | null>(null)
+  useEffect(() => {
+    if (!snapshot) {
+      lastPublishedRef.current = null
+      return
+    }
+    if (view.document.hidden) return
+    const uiState = shellUiState({ ...snapshot, panel: { ...snapshot.panel, shows }, browsers: browserChrome.browsers, browserRegions: browserChrome.regions, identity, focusedAtMs, viewport })
+    const stateKey = JSON.stringify(uiState)
+    if (lastPublishedRef.current?.hub === hub && lastPublishedRef.current.stateKey === stateKey) return
+    lastPublishedRef.current = { hub, stateKey }
+    hub.setState(uiState)
+  }, [hub, snapshot, shows, browserChrome, identity, focusedAtMs, viewport, visibleRev, view])
   return null
-}
+})

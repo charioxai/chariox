@@ -65,13 +65,16 @@ const STORE_CSS = `
   flex-wrap: nowrap;
   padding: var(--density-gap) calc(var(--density-gap) * 1.5);
 }
+.store-window[data-compact="true"] .store-header :is([data-store-back], [data-store-machine-picker]) {
+  touch-action: none;
+}
 .store-window[data-compact="true"] .store-controls {
   flex-wrap: nowrap;
   width: 100%;
   min-width: 0;
   justify-content: space-between;
 }
-.store-window[data-compact="true"] .store-header:has(.store-header-left) .store-controls {
+.store-window[data-compact="true"] .store-header[data-has-left="true"] .store-controls {
   width: auto;
   justify-content: flex-end;
 }
@@ -172,6 +175,11 @@ const STORE_CSS = `
 }
 .store-window[data-compact="true"] .store-grid {
   grid-template-columns: minmax(0, 1fr);
+}
+.store-window[data-compact="true"] .store-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto calc(var(--px) * 76);
+  contain: layout style;
 }
 .store-card {
   display: grid;

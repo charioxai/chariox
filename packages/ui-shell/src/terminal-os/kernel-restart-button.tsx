@@ -1,13 +1,15 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Restart a kernel (row 551): the button and its confirmation, shared by every Machines list (Cloud inventory and the self-hosted paired rows).
-import { useState } from "react"
+import { memo, useState } from "react"
 import { kernelSupportsKernelRestart, type KernelId, type OutlineKernel } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
 import { useKernelRestart } from "./data/use-kernel-restart.js"
 import { Overlay } from "./overlay.js"
+import { useCompact } from "./use-compact.js"
 
-export function KernelRestartButton({ kernel, restart, settleMs }: { readonly kernel: Pick<OutlineKernel, "id" | "name" | "connectivity">; readonly restart: (id: KernelId) => Promise<void>; readonly settleMs?: number }) {
+export const KernelRestartButton = memo(function KernelRestartButton({ kernel, restart, settleMs }: { readonly kernel: Pick<OutlineKernel, "id" | "name" | "connectivity">; readonly restart: (id: KernelId) => Promise<void>; readonly settleMs?: number }) {
+  const compact = useCompact()
   const state = useKernelRestart([kernel], restart, settleMs)
   const [asking, setAsking] = useState(false)
   const busy = state.restarting.has(kernel.id)
@@ -16,7 +18,7 @@ export function KernelRestartButton({ kernel, restart, settleMs }: { readonly ke
   return <>
     <ActionControl action="kernel.restart"><button type="button" className="button-secondary" data-action="restart-kernel" data-restart={busy ? "restarting" : "idle"} disabled={busy} aria-label={`Restart ${kernel.name}`} onClick={() => setAsking(true)}>{busy ? "Restarting…" : "Restart"}</button></ActionControl>
     {notRestarted ? <small data-restart-outcome="not-restarted">Not restarted. It keeps running.</small> : null}
-    {asking ? <Overlay label="Confirm restart" className="app-popup" layer="app-popup-layer" onClose={() => setAsking(false)}>
+    {asking ? <Overlay label="Confirm restart" className="app-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => setAsking(false)}>
       <div className="app-popup-body">
         <p>Restart {kernel.name}? Its terminals and running agents carry on and its Vault keeps its unlock; open views reconnect.</p>
         <div className="dialog-actions">
@@ -26,4 +28,4 @@ export function KernelRestartButton({ kernel, restart, settleMs }: { readonly ke
       </div>
     </Overlay> : null}
   </>
-}
+})

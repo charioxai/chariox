@@ -5,7 +5,7 @@ import { useAppVisibility } from "./data/use-messages-unread.js"
 // that are not kept after a divider, and Settings and Start at its foot. A tile opens its app; its menu (right click) keeps or
 // removes it; tiles are dragged onto the dock, along it and off it. Hidden from the top bar, the dock slides in over the content
 // while the pointer rests at the left screen edge.
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from "react"
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from "react"
 import { createPortal } from "react-dom"
 
 import type { PersonAgentTotals } from "@chariox/terminal-domain"
@@ -13,7 +13,7 @@ import type { PersonAgentTotals } from "@chariox/terminal-domain"
 import { installedAppDockId, isSystemAppId, type MachineAppEntry } from "./machine-apps.js"
 import { ActionControl } from "./action-control.js"
 import { dockApp, removableFromDock, settingsApp, type DockApp } from "./dock-apps.js"
-import { loadRoomTerminal } from "./room-terminal-chunk.js"
+import { preloadPhoneFeatureChunk } from "./programs/program-windows-chunk.js"
 import type { DockDrag } from "./use-dock-drag.js"
 import { Icon } from "./icon.js"
 import { useCompact } from "./use-compact.js"
@@ -21,6 +21,7 @@ import { StartButton } from "./start-button.js"
 import { useMenuKeys } from "./use-choice-menu.js"
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
 import { useTileLongPress } from "./use-tile-long-press.js"
+import { prewarmHiddenPhoneFeature, useFastTouchTap } from "./use-fast-touch-tap.js"
 
 /** A tile's menu, opened at the pointer from the dock, Desktop, or Apps launcher. */
 export type DockMenu =
@@ -31,21 +32,21 @@ export const dockMenuId = (menu: DockMenu): string =>
   menu.kind === "installed" ? installedAppDockId(menu.app.kernelId, menu.app.installationId) : menu.app.id
 
 /** The app's artwork: the Desktop's own tile bubble with the app's icon. */
-export function AppTile({ app }: { readonly app: DockApp }) {
+export const AppTile = memo(function AppTile({ app }: { readonly app: DockApp }) {
   return <span className="desktop-icon-bubble desktop-app-icon" data-tile={app.id}><Icon name={app.icon} /></span>
-}
+})
 
 /** An installed Chariox App's tile artwork: its signed PNG/SVG icon, or the Chariox App fallback icon (never a letter monogram). */
-export function InstalledAppIcon({ icon, compact = false }: { readonly icon: string | null; readonly compact?: boolean }) {
+export const InstalledAppIcon = memo(function InstalledAppIcon({ icon, compact = false }: { readonly icon: string | null; readonly compact?: boolean }) {
   return <span className={`desktop-icon-bubble desktop-app-icon${compact ? " settings-app-icon" : ""}`} data-fallback-icon={icon ? undefined : "true"}>{icon ? <img src={icon} alt="" draggable={false} /> : <Icon name="chariox-app" />}</span>
-}
+})
 
 /** The count on an app's tile, Settings row, or machine picker row: a circle that grows into a pill; nothing at zero. */
-export function TileBadge({ count, inline = false }: { readonly count: number; readonly inline?: boolean }) {
+export const TileBadge = memo(function TileBadge({ count, inline = false }: { readonly count: number; readonly inline?: boolean }) {
   if (count <= 0) return null
   const shown = count > 99 ? "99+" : String(count)
   return <span className={`app-tile-badge${shown.length > 1 ? " pill" : ""}${inline ? " inline" : ""}`} data-tile-badge={count} aria-hidden="true">{shown}</span>
-}
+})
 
 /** The label of a tile with a count, so the count is read with the app's name. */
 export const tileLabel = (app: DockApp, count: number, playingAudio = false, shown = app.label) => {
@@ -55,7 +56,7 @@ export const tileLabel = (app: DockApp, count: number, playingAudio = false, sho
   return playingAudio ? `${base}, playing audio` : base
 }
 
-export function Dock({ list, element, kept, open, badges, audioApps, totals, panelOpen, drag, hidden, revealed, installedApps = [], onOpen, onOpenInstalled, onSettings, onStart, onMenu, beginDrag, onEnter, onLeave }: {
+export const Dock = memo(function Dock({ list, element, kept, open, badges, audioApps, totals, panelOpen, drag, hidden, revealed, installedApps = [], onOpen, onOpenInstalled, onSettings, onStart, onMenu, beginDrag, onEnter, onLeave }: {
   /** The kept tiles' list, where a dragged tile lands. */
   readonly list: RefObject<HTMLUListElement | null>
   readonly element: RefObject<HTMLElement | null>
@@ -98,9 +99,23 @@ export function Dock({ list, element, kept, open, badges, audioApps, totals, pan
   const transient = [...open].filter(id => !kept.includes(id) && id !== settingsApp.id && id !== drag?.app.id).flatMap(id => resolve(id) ?? []).filter(isVisible)
   const gapAt = drag?.overDock ? drag.index : -1
   const compact = useCompact()
+  const prewarmDockWindow = useCallback((target: HTMLElement) => {
+    if (target.hasAttribute("data-dock-app")) return
+    const feature = target.dataset.dockItem
+    if (!feature) return
+    preloadPhoneFeatureChunk(feature)
+    const shell = target.closest<HTMLElement>(".shell")
+    const desktop = shell?.querySelector<HTMLElement>(":scope > .desktop[data-desk-active='true']")
+      ?? shell?.querySelector<HTMLElement>(":scope > .desktop:not([data-desk-active='false'])")
+      ?? null
+    return prewarmHiddenPhoneFeature(desktop, feature)
+  }, [])
+  useFastTouchTap(element, compact, ".dock-tile", ".dock-list", prewarmDockWindow)
+  const handleOpenInstalled = useCallback((app: MachineAppEntry) => { onOpenInstalled?.(app) }, [onOpenInstalled])
+  const prefetchSettings = useCallback(() => { preloadPhoneFeatureChunk(settingsApp.id) }, [])
   const updates = badges[settingsApp.id] ?? 0
   const settings = <li className="dock-row">
-          <button type="button" className="dock-tile" data-dock-item="settings" data-open={open.has(settingsApp.id) ? "true" : undefined} aria-label={tileLabel(settingsApp, updates)} data-tooltip={settingsApp.label} data-tooltip-placement="right" onClick={onSettings}>
+          <button type="button" className="dock-tile" data-dock-item="settings" data-open={open.has(settingsApp.id) ? "true" : undefined} aria-label={tileLabel(settingsApp, updates)} data-tooltip={settingsApp.label} data-tooltip-placement="right" onPointerEnter={prefetchSettings} onFocus={prefetchSettings} onClick={onSettings}>
             <AppTile app={settingsApp} />
             <TileBadge count={updates} />
             {open.has(settingsApp.id) ? <span className="dock-open-mark" aria-hidden="true" /> : null}
@@ -111,12 +126,12 @@ export function Dock({ list, element, kept, open, badges, audioApps, totals, pan
       <ul ref={list} className="dock-list" data-dock-kept>
         {shown.map((entry, index) => entry.kind === "builtin"
           ? <DockTile key={entry.id} app={entry.app} badge={badges[entry.id] ?? 0} playingAudio={Boolean(audioApps?.has(entry.app.id))} open={open.has(entry.id)} gapBefore={gapAt === index} onOpen={onOpen} onMenu={onMenu} beginDrag={compact ? null : beginDrag} />
-          : <InstalledDockTile key={entry.id} dockId={entry.id} app={entry.app} open={open.has(entry.id)} gapBefore={gapAt === index} onOpen={app => onOpenInstalled?.(app)} onMenu={onMenu} />)}
+          : <InstalledDockTile key={entry.id} dockId={entry.id} app={entry.app} open={open.has(entry.id)} gapBefore={gapAt === index} onOpen={handleOpenInstalled} onMenu={onMenu} />)}
         <li className={`dock-drop-gap${gapAt === shown.length ? " open" : ""}`} aria-hidden="true" />
         {transient.length ? <li className="dock-divider" aria-hidden="true" /> : null}
         {transient.map(entry => entry.kind === "builtin"
           ? <DockTile key={entry.id} app={entry.app} badge={badges[entry.id] ?? 0} playingAudio={Boolean(audioApps?.has(entry.app.id))} open gapBefore={false} onOpen={onOpen} onMenu={onMenu} beginDrag={null} transient />
-          : <InstalledDockTile key={entry.id} dockId={entry.id} app={entry.app} open gapBefore={false} onOpen={app => onOpenInstalled?.(app)} onMenu={onMenu} transient />)}
+          : <InstalledDockTile key={entry.id} dockId={entry.id} app={entry.app} open gapBefore={false} onOpen={handleOpenInstalled} onMenu={onMenu} transient />)}
       </ul>
       <ul className="dock-list dock-bottom">
         {settings}
@@ -124,9 +139,9 @@ export function Dock({ list, element, kept, open, badges, audioApps, totals, pan
       </ul>
     </aside>
   )
-}
+})
 
-function InstalledDockTile({ dockId, app, open, gapBefore, onOpen, onMenu, transient = false }: {
+const InstalledDockTile = memo(function InstalledDockTile({ dockId, app, open, gapBefore, onOpen, onMenu, transient = false }: {
   readonly dockId: string
   readonly app: MachineAppEntry
   readonly open: boolean
@@ -152,9 +167,9 @@ function InstalledDockTile({ dockId, app, open, gapBefore, onOpen, onMenu, trans
       </button></ActionControl>
     </li>
   </>
-}
+})
 
-function DockTile({ app, badge, playingAudio = false, open, gapBefore, onOpen, onMenu, beginDrag, transient = false }: {
+const DockTile = memo(function DockTile({ app, badge, playingAudio = false, open, gapBefore, onOpen, onMenu, beginDrag, transient = false }: {
   readonly app: DockApp
   readonly badge: number
   readonly playingAudio?: boolean
@@ -170,7 +185,7 @@ function DockTile({ app, badge, playingAudio = false, open, gapBefore, onOpen, o
   const held = useRef(false)
   const cancel = () => { if (hold.current !== null) clearTimeout(hold.current); hold.current = null }
   useEffect(() => cancel, [])
-  const prefetch = () => { if (app.id === "terminal") void loadRoomTerminal().catch(() => {}) }
+  const prefetch = () => preloadPhoneFeatureChunk(app.id)
   return <>
     <li className={`dock-drop-gap${gapBefore ? " open" : ""}`} aria-hidden="true" />
     <li className={`dock-row${transient ? " transient" : ""}`}>
@@ -197,10 +212,10 @@ function DockTile({ app, badge, playingAudio = false, open, gapBefore, onOpen, o
       </button></ActionControl>
     </li>
   </>
-}
+})
 
 /** A tile's menu: Open (Show when open), Keep in dock / Remove from dock, and Delete for non-system installed Apps. */
-export function TileMenu({ menu, host, kept, removable, open, onOpen, onKeep, onRemove, onDelete, onClose, order, move }: {
+export const TileMenu = memo(function TileMenu({ menu, host, kept, removable, open, onOpen, onKeep, onRemove, onDelete, onClose, order, move }: {
   readonly order?: readonly string[]
   readonly move?: (id: string, index: number) => void
   readonly menu: DockMenu
@@ -236,6 +251,7 @@ export function TileMenu({ menu, host, kept, removable, open, onOpen, onKeep, on
     return () => { menu.anchor.removeAttribute("data-tile-menu-open") }
   }, [menu])
   useMenuKeys(menu.anchor, panel, onClose)
+  useFastTouchTap(panel, compact, 'button[role="menuitem"]:not(:disabled)', ".dock-tile-menu")
   const choose = (action: () => void) => () => { onClose(); action() }
   return createPortal(<div ref={panel} className="provider-menu agent-options-menu agent-row-options-menu dock-tile-menu" role="menu" aria-label={`${label} options`} style={place}>
     <div className="agent-option-list">
@@ -247,10 +263,10 @@ export function TileMenu({ menu, host, kept, removable, open, onOpen, onKeep, on
       {canDelete ? <button type="button" role="menuitem" className="agent-option-row agent-management-option" data-action="tile-delete" onClick={choose(onDelete)}><span>Uninstall</span><Icon name="trash" /></button> : null}
     </div>
   </div>, host)
-}
+})
 
 /** The tile under the pointer while it is dragged; a kept tile off the dock fades and says it will be removed. */
-export function DragGhost({ drag, host }: { readonly drag: DockDrag; readonly host: HTMLElement }) {
+export const DragGhost = memo(function DragGhost({ drag, host }: { readonly drag: DockDrag; readonly host: HTMLElement }) {
   useEffect(() => {
     host.classList.add("dock-drag")
     return () => host.classList.remove("dock-drag")
@@ -259,4 +275,4 @@ export function DragGhost({ drag, host }: { readonly drag: DockDrag; readonly ho
   return createPortal(<div className={`dock-drag-ghost${drag.overDock ? " over-dock" : ""}${removing ? " removing" : ""}`} style={{ transform: `translate(${drag.x}px, ${drag.y}px)` }} aria-hidden="true" data-dock-drag-ghost>
     <AppTile app={drag.app} />{removing ? <span className="app-tooltip visible dock-remove-label">Remove</span> : null}
   </div>, host)
-}
+})

@@ -3,7 +3,7 @@
 // The Room's Extensions view: pick one of the Room's agents and tick the MCPs, Scripts and
 // Connectors it may use, in the prototype's Node-extensions panel. Skills are not here:
 // they are used through `$` in the prompt.
-import { Fragment, useEffect, useMemo, useRef, useState } from "react"
+import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react"
 import { reportUiError } from "./ui-error.js"
 
 import { heldViewLink, type KernelId, type Navigator } from "@chariox/terminal-domain"
@@ -13,7 +13,7 @@ import { Icon } from "./icon.js"
 import { extensionGroups, extensionsChanged, startRoomExtensions, type RoomExtensionsSession } from "./room-extensions-session.js"
 import { useStore } from "./use-store.js"
 
-export function RoomExtensions({ navigator, kernelId, roomId, agentId, fixedAgent = false, onChanged }: { readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly agentId: string | null; readonly fixedAgent?: boolean; /** The kernel accepted a grant or revoke: the agents' audit has a new entry. */ readonly onChanged: () => void }) {
+export const RoomExtensions = memo(function RoomExtensions({ navigator, kernelId, roomId, agentId, fixedAgent = false, onChanged }: { readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly agentId: string | null; readonly fixedAgent?: boolean; /** The kernel accepted a grant or revoke: the agents' audit has a new entry. */ readonly onChanged: () => void }) {
   const [session, setSession] = useState<RoomExtensionsSession | null>(null)
   // The agent the person had in the prompt when the view opened; choosing another is the view's own business.
   const opening = useRef(agentId)
@@ -27,9 +27,9 @@ export function RoomExtensions({ navigator, kernelId, roomId, agentId, fixedAgen
     return () => { started.close(); void link.close() }
   }, [navigator, kernelId, roomId, fixedAgent, fixedId])
   return session ? <Panel session={session} fixedAgent={fixedAgent} /> : null
-}
+})
 
-function Panel({ session, fixedAgent }: { readonly session: RoomExtensionsSession; readonly fixedAgent: boolean }) {
+const Panel = memo(function Panel({ session, fixedAgent }: { readonly session: RoomExtensionsSession; readonly fixedAgent: boolean }) {
   const state = useStore(session.state)
   useEffect(() => { if (state.phase === "failed") reportUiError("room-extensions", state.reason) }, [state.phase, state.reason])
   useEffect(() => { if (state.notice?.phase === "failed") reportUiError("room-extensions.apply", state.notice.message) }, [state.notice])
@@ -83,4 +83,4 @@ function Panel({ session, fixedAgent }: { readonly session: RoomExtensionsSessio
       {state.notice?.phase === "ready" ? <p className="workflow-settings-notice" role="status">{state.notice.message}</p> : null}
     </div>
   )
-}
+})

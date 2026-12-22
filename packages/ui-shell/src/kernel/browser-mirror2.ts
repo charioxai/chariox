@@ -3242,7 +3242,7 @@ export class BrowserMirror2Renderer {
   private fontCache: Mirror2FontCache
   // hidden preparation never steals focus or emits input.
   setInteractive(enabled: boolean, focus = false): void {
-    this.interactive = enabled; this.frame.inert = !enabled
+    this.interactive = enabled; this.frame.inert = !enabled; this.navigation.syncBusyCursor()
     if (enabled && focus) {
       const target = this.focusHold ? this.focusHold.id : this.pendingInputs && this.focusSent !== null ? this.focusSent : this.kernelFocus
       this.takeFocus(target)
@@ -3546,6 +3546,7 @@ export class BrowserMirror2Renderer {
       mark('apply_present')
       this.navigationPaint()
       this.frame.inert = !this.interactive
+      this.navigation.syncBusyCursor()
       if (packet.document_id !== this.documentId) {
         this.documentAt = performance.now()
         this.previewUrl = undefined

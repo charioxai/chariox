@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { lazy, memo, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { IconMoon, IconPlane } from "@tabler/icons-react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
 import type { SimState } from "@chariox/kernel-client/device"
@@ -49,7 +49,7 @@ function Wifi({ strength }: { strength: number }) {
   </svg>
 }
 
-export default function PhoneStatusBar({ navigator, kernel, height, locked = false, onDesk, onSettings, onSimNotice, cards, calendar, openApp }: {
+export default memo(function PhoneStatusBar({ navigator, kernel, height, locked = false, onDesk, onSettings, onSimNotice, cards, calendar, openApp }: {
   calendar?: MachineAppEntry; openApp: (app: MachineAppEntry) => void
   navigator: Navigator; kernel: KernelId | null; height: number; locked?: boolean
   onDesk: () => void; onSettings: (section: QuickSettingsSection, kernel: KernelId) => void
@@ -72,7 +72,19 @@ export default function PhoneStatusBar({ navigator, kernel, height, locked = fal
   const bottom = useRef<HTMLDivElement>(null)
   const wokeOnPointerRef = useRef(false)
   useEdgeSwipe(bar, "top", () => { if (!locked) setOpened(kernel) })
-  useEdgeSwipe(bottom, "bottom", () => { if (!locked) onDesk() })
+  useEdgeSwipe(bottom, "bottom", () => { if (!locked) onDesk() }, () => {
+    if (locked) return null
+    const host = bar.current?.parentElement
+    const shell = host?.querySelector<HTMLElement>(":scope > .shell[data-phone-window='true']") ?? null
+    if (!shell) return null
+    const activeDesktop = shell.querySelector<HTMLElement>(":scope > .desktop[data-desk-active='true']")
+    return {
+      home: activeDesktop?.querySelector<HTMLElement>(":scope > .desktop-home") ?? null,
+      frame: activeDesktop?.querySelector<HTMLElement>(":scope > .window-layer > .window-frame:not([hidden])") ?? null,
+      controls: shell.querySelector<HTMLElement>(".phone-controls"),
+      dock: shell.querySelector<HTMLElement>(":scope > .dock"),
+    }
+  })
   useEffect(() => {
     if (locked && opened !== null) setOpened(null)
   }, [locked, opened])
@@ -94,7 +106,7 @@ export default function PhoneStatusBar({ navigator, kernel, height, locked = fal
     const viewport = host.ownerDocument.defaultView?.visualViewport
     let lastContentHeight = ""
     const resize = () => {
-      if (!viewport) return
+      if (!viewport || host.ownerDocument.hidden) return
       const view = host.ownerDocument.defaultView
       const next = view && Math.abs(viewport.height - view.innerHeight) < 1 ? "" : Math.max(0, viewport.height - height) + "px"
       if (next === lastContentHeight) return
@@ -156,7 +168,7 @@ export default function PhoneStatusBar({ navigator, kernel, height, locked = fal
       const active = doc.activeElement
       const focused = active && active.isConnected && "matches" in active && active.matches("input, textarea, [contenteditable='true']") ? active : null
       if (focused) {
-        edge.dataset.fieldFocused = "true"
+        if (edge.dataset.fieldFocused !== "true") edge.dataset.fieldFocused = "true"
         if (focused !== tracked) {
           stopTracking()
           tracked = focused
@@ -165,12 +177,15 @@ export default function PhoneStatusBar({ navigator, kernel, height, locked = fal
             observer = new ViewObserver(() => {
               if (!tracked?.isConnected) sync()
             })
-            observer.observe(doc.body, { childList: true, subtree: true })
+            // Observe direct childList only along the focused element's ancestor chain instead of subtree: true on doc.body.
+            for (let parent = focused.parentElement; parent; parent = parent.parentElement) {
+              observer.observe(parent, { childList: true })
+            }
           }
         }
       } else {
         stopTracking()
-        delete edge.dataset.fieldFocused
+        if (edge.dataset.fieldFocused !== undefined) delete edge.dataset.fieldFocused
       }
     }
     sync()
@@ -242,7 +257,14 @@ export default function PhoneStatusBar({ navigator, kernel, height, locked = fal
       }}
     >
       {statusBlanked ? null : (<>
-      <span className="phone-status-left">
+      <span
+        className="phone-status-left"
+        data-has-sim-badge={
+          mobile?.sim.state === "missing" || mobile?.sim.state === "pin_required" || mobile?.sim.state === "puk_required" || mobile?.sim.state === "carrier_locked"
+            ? "true"
+            : undefined
+        }
+      >
         {locked ? (
           mobile?.sim.state === "ready" && carrierDisplayName(mobile.operator) ? (
             <span className="phone-carrier-name" data-lock-carrier>{carrierDisplayName(mobile.operator)}</span>
@@ -343,4 +365,4 @@ export default function PhoneStatusBar({ navigator, kernel, height, locked = fal
         )} />
     ) : null}
   </>
-}
+})

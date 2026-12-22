@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Confirmations use the shell's notice. Failed background actions are logged elsewhere.
-import { useLayoutEffect, useRef, useState } from "react"
+import { memo, useLayoutEffect, useRef, useState } from "react"
 import type { DownloadAnnouncement } from "./download-announcement.js"
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 
-export function Toast({ message, onDismiss, download }: { readonly message: string | null; readonly onDismiss?: () => void; readonly download?: DownloadAnnouncement | undefined }) {
+export const Toast = memo(function Toast({ message, onDismiss, download }: { readonly message: string | null; readonly onDismiss?: () => void; readonly download?: DownloadAnnouncement | undefined }) {
   const [dismissed, setDismissed] = useState<string | null>(null)
   const toastRef = useRef<HTMLDivElement>(null)
   const visible = Boolean(message && dismissed !== message)
@@ -27,4 +27,4 @@ export function Toast({ message, onDismiss, download }: { readonly message: stri
     {download?.open ? <ActionControl action="notice.download"><button type="button" className="window-tab-action toast-open" onClick={download.open}>Open</button></ActionControl> : null}
     <ActionControl action="notice.dismiss"><button type="button" className="window-tab-action" aria-label="Dismiss notification" onClick={() => { setDismissed(message); onDismiss?.() }}><Icon name="close" /></button></ActionControl>
   </div>
-}
+})

@@ -4,11 +4,11 @@
 // (room-views.ts). The arrangement is client state kept on the window's tab; the Room's list of opened catalog
 // views is shared by every window of the same Room, on every Desk.
 import type { RoomBrowserBinding, RoomBrowserRegion } from "@chariox/terminal-domain"
-import { activeDesk, updatedActiveDesk, type Desk, type ShellState } from "./shell-state.js"
+import { updateActiveDeskTab, type Desk, type ShellState } from "./shell-state.js"
 import { tabsForFrame, type WindowFrame, type WindowTab } from "./window-tabs.js"
 import { bringTabForward, latestWindowTab } from "./window-arrangement.js"
 import { selectWindowPromptTarget } from "./prompt-context.js"
-import { isRoomTab, roomCatalogViews, roomOpenViews, roomSiblings, type RoomCatalogView } from "./room-catalog.js"
+import { isRoomTab, roomCatalogViews, roomOpenViews, type RoomCatalogView } from "./room-catalog.js"
 import {
   arrangeRoomViews, closeRoomView, dropRoomView, mainRoomView, resizeRoomViewPair, roomViewDropIntent, roomViewLayout, toggleSecondaryViewsFullScreen,
   type DropOptions, type RoomWindow, type ViewGroup,
@@ -122,21 +122,12 @@ function windowTab(state: ShellState, windowId: string, tabId: string): WindowTa
   return frame ? tabsForFrame(frame).find(tab => tab.id === tabId && isRoomTab(tab)) ?? null : null
 }
 
-/** Applies an edit to one window; the same state comes back when the edit does not apply. */
+/** Applies an edit to one window with structural sharing (0 structuredClone calls); the same state comes back when the edit does not apply. */
 function editWindow(state: ShellState, windowId: string, tabId: string, edit: (win: RoomWindow, tab: WindowTab) => boolean | void): ShellState {
-  const current = windowTab(state, windowId, tabId)
-  if (!current) return state
-  const draft = structuredClone(current)
-  if (!change(draft, win => edit(win, draft))) return state
-  return updatedActiveDesk(state, desk => {
-    const frameIndex = desk.windows.findIndex(frame => frame.id === windowId)
-    const frame = desk.windows[frameIndex]!
-    if (frame.tabs) {
-      const tabIndex = frame.tabs.findIndex(candidate => candidate.id === tabId)
-      frame.tabs[tabIndex] = draft
-    } else {
-      desk.windows[frameIndex] = draft as WindowFrame
-    }
+  return updateActiveDeskTab(state, windowId, tabId, current => {
+    if (!isRoomTab(current)) return null
+    const draft: WindowTab = { ...current }
+    return change(draft, win => edit(win, draft)) ? draft : null
   })
 }
 
@@ -149,10 +140,10 @@ export function selectRoomSubAgent(state: ShellState, windowId: string, tabId: s
   const current = windowTab(state, windowId, tabId)
   if (!current || !rememberedSubAgents(current).some(agent => agent.id === agentId)) return state
   if (current.focusedSubAgentId === agentId && roomLayoutOf(current).panelSection === subAgentsView) return state
-  return updatedActiveDesk(state, desk => {
-    const tab = tabsForFrame(desk.windows.find(frame => frame.id === windowId)!).find(candidate => candidate.id === tabId)!
-    tab.focusedSubAgentId = agentId
-    change(tab, win => { win.panelSection = subAgentsView })
+  return updateActiveDeskTab(state, windowId, tabId, tab => {
+    const draft: WindowTab = { ...tab, focusedSubAgentId: agentId }
+    change(draft, win => { win.panelSection = subAgentsView })
+    return draft
   })
 }
 
@@ -161,12 +152,13 @@ export function setRoomSubAgents(state: ShellState, windowId: string, tabId: str
   const current = windowTab(state, windowId, tabId)
   const before = rememberedSubAgents(current ?? { id: "" })
   if (!current || sameRememberedSubAgents(before, agents)) return state
-  return updatedActiveDesk(state, desk => {
-    const tab = tabsForFrame(desk.windows.find(frame => frame.id === windowId)!).find(candidate => candidate.id === tabId)!
-    if (agents.length > 0) tab.subAgents = agents.map(row => ({ ...row }))
-    else delete tab.subAgents
-    if (!agents.some(agent => agent.id === tab.focusedSubAgentId)) delete tab.focusedSubAgentId
-    change(tab, () => {})
+  return updateActiveDeskTab(state, windowId, tabId, tab => {
+    const draft: WindowTab = { ...tab }
+    if (agents.length > 0) draft.subAgents = agents.map(row => ({ ...row }))
+    else delete draft.subAgents
+    if (!agents.some(agent => agent.id === draft.focusedSubAgentId)) delete draft.focusedSubAgentId
+    change(draft, () => {})
+    return draft
   })
 }
 
@@ -178,29 +170,19 @@ export function selectRoomWorkflow(state: ShellState, windowId: string, tabId: s
   const layout = roomLayoutOf(current)
   const onScreen = view === layout.main || layout.groups.some(group => group.active === view)
   const shown = onScreen ? state : selectRoomView(state, windowId, tabId, view)
-  return updatedActiveDesk(shown, desk => {
-    const tab = tabsForFrame(desk.windows.find(frame => frame.id === windowId)!).find(candidate => candidate.id === tabId)!
-    tab.workflowId = workflowId
-    tab.selectedNodeId = null
-  })
+  return updateActiveDeskTab(shown, windowId, tabId, tab => ({ ...tab, workflowId, selectedNodeId: null }))
 }
 
 /** The workflow surface (Canvas, Runs, Live, Code) a window shows. A tab remembers it, so a stripe can address it and a reload keeps it. */
 export function setWorkflowSurface(state: ShellState, windowId: string, tabId: string, surface: string): ShellState {
   if (!windowTab(state, windowId, tabId)) return state
-  return updatedActiveDesk(state, desk => {
-    const tab = tabsForFrame(desk.windows.find(frame => frame.id === windowId)!).find(candidate => candidate.id === tabId)!
-    tab.workflowSurface = surface
-  })
+  return updateActiveDeskTab(state, windowId, tabId, tab => ({ ...tab, workflowSurface: surface }))
 }
 
 /** Opens one run of a workflow: its graph brought forward on the Runs surface, the run marked. */
 export function showWorkflowRun(state: ShellState, windowId: string, tabId: string, workflowId: string, runId: string): ShellState {
   const selected = setWorkflowSurface(selectRoomWorkflow(state, windowId, tabId, workflowId), windowId, tabId, "runs")
-  return updatedActiveDesk(selected, desk => {
-    const tab = tabsForFrame(desk.windows.find(frame => frame.id === windowId)!).find(candidate => candidate.id === tabId)!
-    tab.workflowRunId = runId
-  })
+  return updateActiveDeskTab(selected, windowId, tabId, tab => ({ ...tab, workflowRunId: runId }))
 }
 
 const roomTabOf = (kernel: string, roomId: string) => (tab: WindowTab) => tab.kind === "room" && tab.kernel === kernel && tab.roomId === roomId
@@ -218,25 +200,25 @@ export interface RoomBrowserPage { readonly tabId: string; readonly generation: 
 export function requestRoomBrowserPage(state: ShellState, kernel: string, roomId: string, page: RoomBrowserPage): ShellState {
   const shown = latestWindowTab(state, roomTabOf(kernel, roomId))
   if (!shown) return state
-  const asked = updatedActiveDesk(state, desk => {
-    tabsForFrame(desk.windows.find(candidate => candidate.id === shown.frame.id)!).find(candidate => candidate.id === shown.tab.id)!.browserPage = { ...page }
-  })
+  const asked = updateActiveDeskTab(state, shown.frame.id, shown.tab.id, tab => ({ ...tab, browserPage: { ...page } }))
   return bringTabForward(asked, shown.frame.id, shown.tab.id)
 }
 
 /** The window has revealed the conversation line (a search hit) it was asked to show. */
 export function takeRoomRevealHit(state: ShellState, windowId: string, tabId: string): ShellState {
   if (windowTab(state, windowId, tabId)?.revealHit === undefined) return state
-  return updatedActiveDesk(state, desk => {
-    delete tabsForFrame(desk.windows.find(frame => frame.id === windowId)!).find(candidate => candidate.id === tabId)!.revealHit
+  return updateActiveDeskTab(state, windowId, tabId, tab => {
+    const { revealHit: _taken, ...rest } = tab
+    return rest
   })
 }
 
 /** The window has taken the page it was asked to show. */
 export function takeRoomBrowserPage(state: ShellState, windowId: string, tabId: string): ShellState {
   if (!windowTab(state, windowId, tabId)?.browserPage) return state
-  return updatedActiveDesk(state, desk => {
-    delete tabsForFrame(desk.windows.find(frame => frame.id === windowId)!).find(candidate => candidate.id === tabId)!.browserPage
+  return updateActiveDeskTab(state, windowId, tabId, tab => {
+    const { browserPage: _taken, ...rest } = tab
+    return rest
   })
 }
 
@@ -244,13 +226,40 @@ function everywhere(state: ShellState, windowId: string, tabId: string, edit: (t
   const current = windowTab(state, windowId, tabId)
   if (!current) return state
   const sameRoom = (tab: WindowTab) => isRoomTab(tab) && tab.kernel === current.kernel && tab.roomId === current.roomId
-  const desks = state.desks.map(desk =>
-    desk.windows.some(frame => tabsForFrame(frame).some(sameRoom)) ? structuredClone(desk) : desk,
-  ) as [Desk, ...Desk[]]
-  const next: ShellState = { ...state, desks }
-  const home = windowTab(next, windowId, tabId)!
-  for (const sibling of roomSiblings(next, home)) edit(sibling, sibling === home)
-  return next
+  let desks: [Desk, ...Desk[]] | null = null
+  for (let d = 0; d < state.desks.length; d++) {
+    const desk = state.desks[d]!
+    const isActive = desk.id === state.activeDeskId
+    let windows: WindowFrame[] | null = null
+    for (let f = 0; f < desk.windows.length; f++) {
+      const frame = desk.windows[f]!
+      if (frame.tabs) {
+        let tabs: WindowTab[] | null = null
+        for (let t = 0; t < frame.tabs.length; t++) {
+          const tab = frame.tabs[t]!
+          if (!sameRoom(tab)) continue
+          const draft: WindowTab = { ...tab }
+          edit(draft, isActive && frame.id === windowId && tab.id === tabId)
+          if (!tabs) tabs = [...frame.tabs]
+          tabs[t] = draft
+        }
+        if (tabs) {
+          if (!windows) windows = [...desk.windows]
+          windows[f] = { ...frame, tabs }
+        }
+      } else if (sameRoom(frame)) {
+        const draft: WindowFrame = { ...frame }
+        edit(draft, isActive && frame.id === windowId && frame.id === tabId)
+        if (!windows) windows = [...desk.windows]
+        windows[f] = draft
+      }
+    }
+    if (windows) {
+      if (!desks) desks = [...state.desks] as [Desk, ...Desk[]]
+      desks[d] = { ...desk, windows }
+    }
+  }
+  return desks ? { ...state, desks } : state
 }
 
 /** Opens a catalog view in the Room and shows it in this window, beside the others as a tab; opening one that is open only shows it. */

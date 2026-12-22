@@ -95,6 +95,7 @@ export function usePhoneKeyboard(host: HTMLElement) {
     }
     const fit = () => {
       frame = 0
+      if (doc.hidden) return
       syncBaseline()
       if (inPrompt(doc.activeElement)) { release(); return }
       const active = typing()
@@ -109,7 +110,8 @@ export function usePhoneKeyboard(host: HTMLElement) {
       const currentShift = moved && surface === moved ? shifted : 0
       const box = active.getBoundingClientRect()
       const top = box.top + currentShift, bottom = box.bottom + currentShift + clearance
-      const status = parseFloat(view.getComputedStyle(host).getPropertyValue("--phone-status-height")) || 0
+      const inlineStatus = host.style.getPropertyValue("--phone-status-height").trim()
+      const status = parseFloat(inlineStatus || (host.dataset.phoneStatusBar === "true" ? view.getComputedStyle(host).getPropertyValue("--phone-status-height") : "")) || 0
       const minTop = Math.max(viewport.offsetTop, status)
       shifted = surface
         ? Math.max(0, Math.min(bottom - (viewport.offsetTop + viewport.height), top - minTop))
@@ -120,31 +122,43 @@ export function usePhoneKeyboard(host: HTMLElement) {
     }
     // After the shell has laid out the resize.
     const schedule = () => { if (!frame) frame = view.requestAnimationFrame(fit) }
+    const hasActiveState = () => Boolean(held || moved || tracked || frame || settle)
     const focus = () => {
-      if (inPrompt(doc.activeElement)) { release(); return }
-      if (typing() && settle) { view.clearTimeout(settle); settle = 0 }
+      if (inPrompt(doc.activeElement)) { if (hasActiveState()) release(); return }
+      const active = typing()
+      if (!active && !hasActiveState()) return
+      if (active && settle) { view.clearTimeout(settle); settle = 0 }
       schedule()
     }
     // Leaving a field releases the shell once the keyboard has closed, so the page does not reflow while it slides away; a
     // keyboard that never reports its close releases it after `settleMs` without overwriting the pre-keyboard height.
     const blur = (event: FocusEvent) => {
-      if (inPrompt(event.relatedTarget)) { release(); return }
+      if (inPrompt(event.relatedTarget)) { if (hasActiveState()) release(); return }
+      const target = event.target
+      const wasField = target instanceof view.HTMLElement && target.matches(field)
+      if (!hasActiveState() && !typing() && !wasField) return
       schedule()
       view.clearTimeout(settle)
       settle = view.setTimeout(() => { settle = 0; if (!typing()) release() }, settleMs)
     }
+    const onViewportEvent = () => {
+      if (doc.hidden) return
+      syncBaseline()
+      if (!hasActiveState() && !typing()) return
+      schedule()
+    }
     if (typing()) schedule()
     doc.addEventListener("focusin", focus)
     doc.addEventListener("focusout", blur)
-    viewport.addEventListener("resize", schedule)
-    viewport.addEventListener("scroll", schedule)
-    view.addEventListener("resize", schedule)
+    viewport.addEventListener("resize", onViewportEvent)
+    viewport.addEventListener("scroll", onViewportEvent, { passive: true })
+    view.addEventListener("resize", onViewportEvent)
     return () => {
       doc.removeEventListener("focusin", focus)
       doc.removeEventListener("focusout", blur)
-      viewport.removeEventListener("resize", schedule)
-      viewport.removeEventListener("scroll", schedule)
-      view.removeEventListener("resize", schedule)
+      viewport.removeEventListener("resize", onViewportEvent)
+      viewport.removeEventListener("scroll", onViewportEvent)
+      view.removeEventListener("resize", onViewportEvent)
       release()
     }
   }, [host, phone])

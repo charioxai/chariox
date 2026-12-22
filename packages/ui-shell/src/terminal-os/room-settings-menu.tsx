@@ -1,20 +1,23 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useRef, useState } from "react"
+import { memo, useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 
 import type { RoomChange } from "@chariox/terminal-domain"
 
 import { ActionControl } from "./action-control.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
+import { useCompact } from "./use-compact.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { Icon } from "./icon.js"
 import { RemoteJobPolicyOption } from "./remote-job-policy.js"
 import type { RoomFavorite, RoomRemoteJobs } from "./room-settings.js"
 
 const confirmWindowMs = 2200
 
-export function RoomSettingsMenuBody({ title, trigger, change, onClose, initialAction, favorite, remoteJobs, subject = "Room" }: { readonly favorite?: RoomFavorite; readonly remoteJobs?: RoomRemoteJobs; readonly subject?: "Room" | "Workflow"; readonly initialAction?: RoomChange["kind"]; readonly title: string; readonly trigger: HTMLElement; readonly change: (change: RoomChange) => Promise<boolean>; readonly onClose: () => void }) {
+export const RoomSettingsMenuBody = memo(function RoomSettingsMenuBody({ title, trigger, change, onClose, initialAction, favorite, remoteJobs, subject = "Room" }: { readonly favorite?: RoomFavorite; readonly remoteJobs?: RoomRemoteJobs; readonly subject?: "Room" | "Workflow"; readonly initialAction?: RoomChange["kind"]; readonly title: string; readonly trigger: HTMLElement; readonly change: (change: RoomChange) => Promise<boolean>; readonly onClose: () => void }) {
   const menu = useRef<HTMLDivElement | null>(null)
+  const compact = useCompact()
   const [editing, setEditing] = useState(initialAction === "rename")
   const [armed, setArmed] = useState<"archive" | "delete" | null>(initialAction === "archive" || initialAction === "delete" ? initialAction : null)
   const [busy, setBusy] = useState(false)
@@ -34,6 +37,7 @@ export function RoomSettingsMenuBody({ title, trigger, change, onClose, initialA
     return () => doc.removeEventListener("keydown", onKeyDown, true)
   }, [trigger, initialAction])
   useChoiceMenu(trigger, menu, onClose, editing)
+  useFastTouchTap(menu, compact, ".nav-row", ".room-window-settings-menu")
   useEffect(() => {
     if (!armed) return
     const timer = setTimeout(() => setArmed(null), confirmWindowMs)
@@ -65,4 +69,4 @@ export function RoomSettingsMenuBody({ title, trigger, change, onClose, initialA
     </div>,
     host,
   )
-}
+})

@@ -2,38 +2,56 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { ActionControl } from "./action-control.js"
 import { PhoneLocalButton } from "./phone-local-button.js"
-import { PhoneSheet } from "./phone-sheet.js"
+import { PhoneSheet, loadPhoneSheetControls } from "./phone-sheet.js"
+import { ensureHeadStyle, useHeadStyle, warmHeadStyle } from "./head-style.js"
+import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
-import { lazy, Suspense, useEffect, Fragment, useLayoutEffect, useRef, useState, type ReactNode } from "react"
-import { activeTabForFrame, tabsForFrame, type Desk, type WindowFrame, type WindowTab } from "@chariox/terminal-os-model"
+import { lazy, memo, Suspense, useCallback, useEffect, Fragment, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
+import { activeTabForFrame, tabsForFrame, visibleDeskWindows, type Desk, type WindowFrame, type WindowTab } from "@chariox/terminal-os-model"
 import { PhoneRoomMenu, type RoomMenuVisit } from "./phone-room-menu.js"
-import { PhoneWindowSwitcher } from "./phone-window-switcher.js"
+import { PhoneWindowSwitcher, type PhoneWindowSwitcherProps } from "./phone-window-switcher.js"
 import { usePhoneNavigation } from "./use-phone-navigation.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { featureId } from "./programs/open-program.js"
 import { windowTitle } from "./window-title.js"
 import { Icon } from "./icon.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { PhoneConnectivityPill } from "./kernel-status.js"
 import { useSelectedMachine } from "./selected-machine.js"
-import type { OutlineKernel, PersonAgentTotals, RoomsState } from "@chariox/terminal-domain"
+import type { OutlineKernel, PersonAgentTotals, RoomsState, Store } from "@chariox/terminal-domain"
 import { phoneShellStyles } from "./phone-shell-styles.js"
 import type { TopBarExtensionItem, TopBarSlotContext } from "./extensions.js"
 
 const PhoneKeyboardHost = lazy(() => import("./phone-keyboard/keyboard-view.js"))
+warmHeadStyle("phone-shell", phoneShellStyles)
 
-export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndicator, agentPresence, audioIndicator, totals, onDesk, onDesks, onChoose, onStart, onClose, onCloseTab, shortcuts, fullscreen, toggleFullscreen, outline, rooms, startOrigin, topBarRight, topBarSlotContext }: {
+const emptyRoomsState: RoomsState = {}
+const noopSubscribe = () => () => {}
+
+const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cameraIndicator, agentPresence, audioIndicator, totals, onDesk, onDesks, onChoose, onStart, onClose, onCloseTab, shortcuts, fullscreen, toggleFullscreen, outline, rooms, roomsStore, startOrigin, topBarRight, topBarSlotContext }: {
   desk: Desk | null; name: string; frame?: WindowFrame; usage: ReactNode; /** The machine chip, the one place that picks the machine. */ machine: ReactNode; cameraIndicator?: ReactNode; agentPresence?: ReactNode; audioIndicator?: ReactNode; totals: PersonAgentTotals
   onDesk: () => void; onDesks: () => void; onChoose: (id: string, tab: string) => void; onStart: () => void
   onCloseTab: (id: string, tab: string) => void; onClose: (id: string) => void; shortcuts: () => void; fullscreen: boolean; toggleFullscreen: () => void
   startOrigin?: { kernel: string; room?: string; project?: string }
-  outline?: readonly OutlineKernel[]; rooms: RoomsState
+  outline?: readonly OutlineKernel[]; rooms?: RoomsState; roomsStore?: Store<RoomsState>
   topBarRight?: readonly TopBarExtensionItem[]
   topBarSlotContext?: TopBarSlotContext
 }) {
   const { kernel: selectedMachine } = useSelectedMachine()
   const [menu, setMenu] = useState<"tabs" | "more" | "window" | null>(null)
-  const [switcher, setSwitcher] = useState(false)
+  const [switcherPhase, setSwitcherPhase] = useState<"closed" | "prewarm" | "open">("closed")
+  const switcher = switcherPhase === "open"
+  const setSwitcher = useCallback((open: boolean) => setSwitcherPhase(open ? "open" : "closed"), [])
   const switcherButton = useRef<HTMLButtonElement>(null)
+  const controlsRef = useRef<HTMLDivElement>(null)
+  const barRef = useRef<HTMLElement>(null)
+  const prewarmSwitcher = useCallback((target: HTMLElement) => {
+    if (target.dataset.action !== "window-switcher") return
+    setSwitcherPhase(current => current === "closed" ? "prewarm" : current)
+    return () => { setSwitcherPhase(current => current === "prewarm" ? "closed" : current) }
+  }, [])
+  useFastTouchTap(controlsRef, Boolean(frame), '[data-action="window-switcher"], [data-window-start], [data-phone-window-menu], .phone-more-trigger, [data-machine-chip]', undefined, prewarmSwitcher)
+  useFastTouchTap(barRef, !frame, '[data-action="window-switcher"], [data-action="desk-overview"], .bar-button[aria-label="More"], [data-machine-chip]', undefined, prewarmSwitcher)
   const returnToSwitcherButton = useRef(false)
   const gesture = useRef<number | null>(null)
   const navigation = usePhoneNavigation(frame, onChoose)
@@ -52,6 +70,7 @@ export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndi
   const folded = navigation.actions.length > 0
   // The machine list and the audio list open outside the menu; the menu stays while one is open, so the control that owns it stays mounted.
   useChoiceMenu(menu && !roomMenu ? trigger.current : null, panel, () => { if (!panel.current?.querySelector("[aria-haspopup][aria-expanded=true]")) setMenu(null) })
+  useFastTouchTap(panel, Boolean(menu && !roomMenu), "button.nav-row", ".phone-bar-menu")
   const toggle = (kind: NonNullable<typeof menu>, button: HTMLButtonElement) => {
     trigger.current = button
     setMenu(menu === kind ? null : kind)
@@ -60,30 +79,78 @@ export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndi
   const direct = !navigation.choices.some(choice => choice.tabId || choice.attribute === "data-room-panel") && navigation.choices.find(choice => choice.attribute === "data-phone-service-menu")
   const windowMenu = navigation.choices.length > 0 && !(folded && direct)
   const more = (icon: "menu" | "more-vertical") => <button className={`bar-button ${icon === "menu" ? "phone-fold-trigger" : "phone-more-trigger"}`} data-phone-window-menu={icon === "menu" ? "" : undefined} aria-label="More window actions" aria-haspopup="menu" aria-expanded={menu === "window"} onClick={e => toggle("window", e.currentTarget)}><Icon name={icon} /></button>
-  const status = (tab: WindowTab) => tab.kind === "room" ? rooms[String(tab.kernel)]?.rooms.find(room => room.id === tab.roomId)?.status : undefined
-  const dismissSwitcher = () => {
+  const dismissSwitcher = useCallback(() => {
     returnToSwitcherButton.current = true
     setSwitcher(false)
-  }
+  }, [setSwitcher])
+  const handleSwitcherDesk = useCallback(() => {
+    setSwitcher(false)
+    onDesk()
+  }, [setSwitcher, onDesk])
+  const handleSwitcherChoose = useCallback((id: string, tabId: string) => {
+    setSwitcher(false)
+    onChoose(id, tabId)
+  }, [setSwitcher, onChoose])
+  const handleSwitcherStart = useCallback(() => {
+    setSwitcher(false)
+    onStart()
+  }, [setSwitcher, onStart])
+  useHeadStyle("phone-shell", phoneShellStyles)
+  useEffect(() => {
+    // Pre-insert the phone sheet stylesheet and preload controls once at phone mount so the first + / sheet tap never
+    // injects a <style> tag or waits for a cold chunk mid-click.
+    ensureHeadStyle(document, "phone-work-sheet", phoneWorkSheetStyles)
+    void loadPhoneSheetControls().catch(() => {})
+  }, [])
   useLayoutEffect(() => {
     if (switcher || !returnToSwitcherButton.current) return
-    // The title becomes focusable when the switcher leaves the shell.
+    // The title becomes focusable when the switcher leaves the shell; defer focus to rAF so dismiss avoids synchronous layout (Row 1394).
     returnToSwitcherButton.current = false
-    switcherButton.current?.focus({ preventScroll: true })
+    const button = switcherButton.current
+    if (!button) return
+    const restore = () => {
+      if (button.isConnected && !button.closest("[inert]")) button.focus({ preventScroll: true })
+    }
+    const view = button.ownerDocument.defaultView
+    if (typeof view?.requestAnimationFrame === "function") {
+      const frame = view.requestAnimationFrame(restore)
+      return () => view.cancelAnimationFrame(frame)
+    }
+    restore()
   }, [switcher])
   const allWindows = <ActionControl action="window.focus"><button ref={switcherButton} type="button" className="bar-button" disabled={!desk} data-action="window-switcher" aria-label="All windows and Desk" aria-haspopup="dialog" onClick={() => setSwitcher(true)}><Icon name="cascade" /></button></ActionControl>
+  const statusGroupRef = useRef<HTMLDivElement>(null)
+  const hasStatusGroup = Boolean(frame) && !folded
+  useLayoutEffect(() => {
+    if (!hasStatusGroup) return
+    const group = statusGroupRef.current
+    if (!group) return
+    const sync = () => {
+      if (group.children.length >= 4 || group.querySelector(".machine-chip[data-connectivity-state]") !== null) {
+        if (group.dataset.shrink !== "true") group.dataset.shrink = "true"
+      } else if (group.dataset.shrink !== undefined) {
+        delete group.dataset.shrink
+      }
+    }
+    sync()
+    const Observer = group.ownerDocument.defaultView?.MutationObserver
+    if (typeof Observer !== "function") return
+    const observer = new Observer(sync)
+    observer.observe(group, { childList: true, attributes: true, subtree: true, attributeFilter: ["data-connectivity-state"] })
+    return () => observer.disconnect()
+  }, [hasStatusGroup])
   return <>
-    <style>{phoneShellStyles}</style>
     {agentPresence ? <div className="phone-agent-presence">{agentPresence}</div> : null}
     <PhoneConnectivityPill selected={selectedMachine} outline={outline} chipVisible={!(frame && folded)} />
     {localBack && <WindowPageHistory button={localBack} />}
-    {frame ? <div className="phone-controls" data-folded={folded || undefined} inert={switcher && !!desk} role="group" aria-label="Window navigation">
+    <div className="phone-bar-host" data-has-window-menu={frame && (windowMenu || folded) ? "true" : undefined} style={{ display: "contents" }}>
+    {frame ? <div ref={controlsRef} className="phone-controls" data-folded={folded || undefined} data-has-menu-trigger={windowMenu ? "true" : undefined} inert={switcher && !!desk} role="group" aria-label="Window navigation">
       {windowMenu && <PhoneLocalButton data-phone-local="window-menu" className="bar-button phone-menu-trigger" data-phone-window-menu aria-label="Window menu" aria-haspopup="menu" aria-expanded={menu === "tabs"} onClick={e => { if (direct) { e.currentTarget.focus(); direct.open() } else toggle("tabs", e.currentTarget) }}><Icon name="menu" /></PhoneLocalButton>}
       {folded && more(windowMenu ? "more-vertical" : "menu")}
       <ActionControl action="window.focus"><button ref={switcherButton} type="button" className="phone-window-title" data-action="window-switcher" aria-haspopup="dialog" aria-label={`${windowTitle(frame)}, all windows and Desk`} onClick={() => setSwitcher(true)}>
         <strong>{tab && featureId(tab) === "notifications" ? "Inbox" : windowTitle(frame)}</strong>
       </button></ActionControl>
-      {!folded && <div className="phone-status-group">
+      {!folded && <div ref={statusGroupRef} className="phone-status-group">
         {cameraIndicator}
         {audioIndicator}
         {machine}
@@ -94,7 +161,7 @@ export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndi
         onPointerDown={e => { gesture.current = e.clientX; e.currentTarget.setPointerCapture(e.pointerId) }}
         onPointerUp={e => { if (gesture.current !== null && gesture.current - e.clientX > 35) setSwitcher(true); gesture.current = null }}
         onPointerCancel={() => { gesture.current = null }} />
-    </div> : <header className="phone-bar" inert={switcher && !!desk} aria-label="System bar">
+    </div> : <header ref={barRef} className="phone-bar" inert={switcher && !!desk} aria-label="System bar">
       <ActionControl action="desk.overview"><button className="bar-button" data-action="desk-overview" aria-label={`Desks, ${name}`} onClick={onDesks}><Icon name="desks" /><span>{name}</span></button></ActionControl>
       {allWindows}{cameraIndicator}{audioIndicator}{machine}{usage}
       <PhoneLocalButton data-phone-local="desk-more" className="bar-button" aria-label="More" aria-haspopup="menu" aria-expanded={menu === "more"} onClick={e => toggle("more", e.currentTarget)}><Icon name="more-vertical" /></PhoneLocalButton>
@@ -102,9 +169,10 @@ export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndi
         ? topBarRight.map(item => <Fragment key={item.id}>{item.render(topBarSlotContext)}</Fragment>)
         : null}
     </header>}
+    </div>
     {roomMenu && frame && <PhoneRoomMenu closeTab={id => onCloseTab(frame.id, id)} visit={visit} choices={navigation.choices} close={() => setMenu(null)} />}
     {menu && !roomMenu && <div ref={panel} className="provider-menu phone-bar-menu" role="menu" aria-label={menu === "tabs" ? "Window menu" : "More"}>
-      {menu === "tabs" && <PhoneSheet back={() => setMenu(null)} opener={trigger.current} />}
+      {menu === "tabs" && <PhoneSheet back={() => setMenu(null)} opener={trigger.current} deferFocus />}
       {menu === "tabs" && frame ? navigation.choices.map(choice => {
         const props = { className: "nav-row", role: "menuitem" as const, "aria-current": choice.selected || undefined, onClick: () => choose(choice.open) }
         return <Fragment key={choice.id}>
@@ -139,14 +207,33 @@ export default function PhoneBar({ desk, name, frame, usage, machine, cameraIndi
         {document.fullscreenEnabled && <ActionControl action="shell.fullscreen"><button className="nav-row" role="menuitem" onClick={() => choose(toggleFullscreen)}>{fullscreen ? "Exit full screen" : "Enter full screen"}</button></ActionControl>}
       </>}
     </div>}
-    {switcher && desk && <PhoneWindowSwitcher desk={desk} name={name} dismiss={dismissSwitcher} onDesk={() => { setSwitcher(false); onDesk() }}
-      onChoose={(id, tab) => { setSwitcher(false); onChoose(id, tab) }} closeWindow={onClose} start={() => { setSwitcher(false); onStart() }} totals={totals} status={status} />}
+    {switcherPhase !== "closed" && desk && <PhoneSwitcherWithRooms prewarm={switcherPhase === "prewarm"} desk={desk} name={name} dismiss={dismissSwitcher} onDesk={handleSwitcherDesk}
+      onChoose={handleSwitcherChoose} closeWindow={onClose} start={handleSwitcherStart} totals={totals} rooms={rooms} roomsStore={roomsStore} />}
     <Suspense fallback={null}><PhoneKeyboardHost /></Suspense>
   </>
-}
+})
+
+const noRoomTabStatus = (_tab: WindowTab): string | undefined => undefined
+
+/** Subscribes to `roomsStore` only when the desk shows a Room tab while the phone window switcher is prewarming or open. */
+export const PhoneSwitcherWithRooms = memo(function PhoneSwitcherWithRooms({ rooms, roomsStore, ...props }: Omit<PhoneWindowSwitcherProps, "status"> & { readonly rooms?: RoomsState; readonly roomsStore?: Store<RoomsState> }) {
+  const hasRoomTab = visibleDeskWindows(props.desk).some(win => activeTabForFrame(win).kind === "room")
+  const liveRooms = useSyncExternalStore(
+    hasRoomTab && roomsStore ? roomsStore.subscribe : noopSubscribe,
+    () => (hasRoomTab ? (roomsStore ? roomsStore.get() : rooms ?? emptyRoomsState) : emptyRoomsState),
+  )
+  const status = useCallback(
+    (tab: WindowTab) => (hasRoomTab && tab.kind === "room" ? liveRooms[String(tab.kernel)]?.rooms.find(room => room.id === tab.roomId)?.status : undefined),
+    [hasRoomTab, liveRooms],
+  )
+  return <PhoneWindowSwitcher {...props} status={hasRoomTab ? status : noRoomTabStatus} />
+})
+
+export default PhoneBar
 
 function WindowPageHistory({ button }: { button: HTMLButtonElement }) {
   usePhoneScreenBack(() => button.click())
+  useHeadStyle("phone-shell", phoneShellStyles)
   useEffect(() => {
     const doc = button.ownerDocument
     const escape = (event: KeyboardEvent) => {

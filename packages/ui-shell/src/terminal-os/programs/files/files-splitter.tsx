@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The line between the Finder's list and its preview: drag it or use the arrow keys. Both sides keep a minimum width.
-import { useEffect, useState, type KeyboardEvent, type PointerEvent, type RefObject } from "react"
+import { memo, useEffect, useState, type KeyboardEvent, type PointerEvent, type RefObject } from "react"
 
 export const minPanePx = 240
 const keyStep = 0.05
@@ -14,20 +14,26 @@ export function clampSplit(ratio: number, width: number): { readonly ratio: numb
   return { ratio: Math.min(max, Math.max(min, ratio)), min, max }
 }
 
-export function FilesSplitter({ host, ratio, change, commit }: { readonly host: RefObject<HTMLElement | null>; readonly ratio: number; readonly change: (ratio: number) => void; readonly commit: (ratio: number) => void }) {
+export const FilesSplitter = memo(function FilesSplitter({ host, ratio, change, commit }: { readonly host: RefObject<HTMLElement | null>; readonly ratio: number; readonly change: (ratio: number) => void; readonly commit: (ratio: number) => void }) {
   const [width, setWidth] = useState(0)
   useEffect(() => {
     const element = host.current
     if (!element) return
-    const measure = () => setWidth(element.getBoundingClientRect().width)
-    measure()
-    if (typeof ResizeObserver === "undefined") return
+    const measure = () => {
+      if (element.closest("[hidden]")) return
+      const next = element.getBoundingClientRect().width
+      if (next > 0) setWidth(next)
+    }
+    if (typeof ResizeObserver === "undefined") {
+      measure()
+      return
+    }
     const observer = new ResizeObserver(entries => {
+      if (element.closest("[hidden]")) return
       const entry = entries[entries.length - 1]
       const box = entry?.borderBoxSize?.[0]
-      if (box) setWidth(box.inlineSize)
-      else if (entry?.contentRect) setWidth(entry.contentRect.width)
-      else measure()
+      const next = box ? box.inlineSize : entry?.contentRect ? entry.contentRect.width : element.getBoundingClientRect().width
+      if (next > 0) setWidth(next)
     })
     observer.observe(element)
     return () => observer.disconnect()
@@ -45,9 +51,9 @@ export function FilesSplitter({ host, ratio, change, commit }: { readonly host: 
       document.removeEventListener("pointercancel", end)
       commit(latest)
     }
-    document.addEventListener("pointermove", move)
-    document.addEventListener("pointerup", end)
-    document.addEventListener("pointercancel", end)
+    document.addEventListener("pointermove", move, { passive: true })
+    document.addEventListener("pointerup", end, { passive: true })
+    document.addEventListener("pointercancel", end, { passive: true })
   }
   const nudge = (event: KeyboardEvent) => {
     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return
@@ -61,4 +67,4 @@ export function FilesSplitter({ host, ratio, change, commit }: { readonly host: 
   }
   return <div role="separator" tabIndex={0} className="files-split-handle" data-files-split-handle aria-label="Resize list and preview" aria-orientation="vertical"
     aria-valuemin={Math.round(limits.min * 100)} aria-valuemax={Math.round(limits.max * 100)} aria-valuenow={Math.round(limits.ratio * 100)} onPointerDown={drag} onKeyDown={nudge} />
-}
+})

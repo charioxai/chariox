@@ -3,7 +3,7 @@
 // The first microphone click offers setup once for this kernel and device. Later changes belong in Settings.
 export { DictationBanner } from "./dictation-banner.js"
 export { DictationWaveform } from "./dictation-waveform.js"
-import { useEffect, useRef, useState } from "react"
+import { memo, useEffect, useRef, useState } from "react"
 import type { KernelDictation, KernelId } from "@chariox/terminal-domain"
 import { followDictationModel, type DictationModelView } from "@chariox/terminal-domain/dictation"
 
@@ -11,7 +11,7 @@ import { DictationMenu } from "./dictation-menu.js"
 
 import { reportUiError } from "./ui-error.js"
 
-export function DictationModelMenu({ dictation, kernelId, close, ready, chosen, settings, trigger }: { readonly trigger: HTMLElement; readonly dictation: KernelDictation; readonly kernelId: KernelId; readonly close: () => void; readonly ready: () => void; readonly chosen: () => void; readonly settings: () => void }) {
+export const DictationModelMenu = memo(function DictationModelMenu({ dictation, kernelId, close, ready, chosen, settings, trigger }: { readonly trigger: HTMLElement; readonly dictation: KernelDictation; readonly kernelId: KernelId; readonly close: () => void; readonly ready: () => void; readonly chosen: () => void; readonly settings: () => void }) {
   const [view, setView] = useState<DictationModelView>({ kind: "checking" })
   const [sizeBytes, setSizeBytes] = useState<number | null>(null)
   const size = useRef(0), downloading = useRef(false)
@@ -44,4 +44,4 @@ export function DictationModelMenu({ dictation, kernelId, close, ready, chosen, 
     </> : null}
     <button type="button" className="nav-row nav-row-primary" role="menuitem" data-action="close-dictation-model" onClick={close}><span>{view.kind === "downloading" ? "Hide" : "Not now"}</span></button>
   </DictationMenu>
-}
+})

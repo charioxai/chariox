@@ -19,8 +19,8 @@ export const settingsDeviceStyles = `
 .terminal-os .software-update-actions > .window-action { color: var(--muted); opacity: 1; }
 .terminal-os .apply-to-all-machines.software-update-inline-all { margin: 0; white-space: nowrap; }
 .terminal-os .software-update-error { color: var(--danger); line-height: 1.33; }
-.terminal-os .kernel-choice-name > small:has(> .software-update-error) { white-space: normal; overflow-wrap: anywhere; }
-.terminal-os .kernel-choice-name:has(> small > .software-update-error) { flex: 1 1 auto; }
+.terminal-os .software-update-row[data-update-has-error="true"] .kernel-choice-name > small { white-space: normal; overflow-wrap: anywhere; }
+.terminal-os .software-update-row[data-update-has-error="true"] .kernel-choice-name { flex: 1 1 auto; }
 .terminal-os .software-update-status { flex: 0 0 auto; color: var(--muted); white-space: nowrap; }
 .terminal-os .wifi-section-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); margin-top: var(--density-gap); }
 .terminal-os [data-wifi-settings] .nav-row-compact { min-height: var(--density-row); padding-inline: 0; border-radius: 0; border-bottom: var(--rule); }

@@ -4,7 +4,7 @@
 // the kernel's appearance tools check a theme (theme-check.ts); a file with any problem is not taken and each problem is named. A taken
 // theme becomes active at once: one of the person's own themes, or, for a file of a built-in theme (an Export of it), that theme with the
 // file's differences as the person's changes. Loaded on the first click of Import.
-import { useEffect, useRef, useState, type ComponentType, type KeyboardEvent } from "react"
+import { memo, useEffect, useRef, useState, type ComponentType, type KeyboardEvent } from "react"
 import { createPortal } from "react-dom"
 import type { PersonDocValue, PersonDocWrite, ResolvedPersonDoc } from "@chariox/terminal-domain"
 import { lookKit, type ServiceId, type ThemeDocument, type Token } from "@chariox/terminal-os-model"
@@ -79,7 +79,7 @@ export async function importThemeText(look: LookHost, source: string, text: stri
 const addressName = (address: string) => { try { return new URL(address).pathname.split("/").filter(Boolean).at(-1) ?? address } catch { return address } }
 
 /** The Import menu: File… and Web address (a field in place in the same row). */
-export function ImportMenu({ anchor, look, phone = false, PhoneBack, onClose, onOutcome }: { readonly anchor: HTMLElement; readonly look: LookHost; readonly phone?: boolean; readonly PhoneBack?: ComponentType<{ readonly onBack: () => void }> | undefined; readonly onClose: () => void; readonly onOutcome: (outcome: ImportOutcome) => void }) {
+export const ImportMenu = memo(function ImportMenu({ anchor, look, phone = false, PhoneBack, onClose, onOutcome }: { readonly anchor: HTMLElement; readonly look: LookHost; readonly phone?: boolean; readonly PhoneBack?: ComponentType<{ readonly onBack: () => void }> | undefined; readonly onClose: () => void; readonly onOutcome: (outcome: ImportOutcome) => void }) {
   const panel = useRef<HTMLDivElement>(null)
   const file = useRef<HTMLInputElement>(null)
   const [address, setAddress] = useState<string | null>(null)
@@ -123,12 +123,12 @@ export function ImportMenu({ anchor, look, phone = false, PhoneBack, onClose, on
       <input ref={file} type="file" accept=".chariox-theme,application/json" hidden data-import-file onChange={event => readFile(event.target.files?.[0])} />
     </div>
   </>, host)
-}
+})
 
 export type OwnThemeAction = "rename" | "duplicate" | "export" | "delete"
 
 /** Headerless overflow menu for an own theme card (row 929, UI rule 2: Esc & outside click dismiss). */
-export function OwnThemeMenu({ anchor, themeName, phone = false, PhoneBack, onClose, onAction }: { readonly anchor: HTMLElement; readonly themeName: string; readonly phone?: boolean; readonly PhoneBack?: ComponentType<{ readonly onBack: () => void }> | undefined; readonly onClose: () => void; readonly onAction: (action: OwnThemeAction) => void }) {
+export const OwnThemeMenu = memo(function OwnThemeMenu({ anchor, themeName, phone = false, PhoneBack, onClose, onAction }: { readonly anchor: HTMLElement; readonly themeName: string; readonly phone?: boolean; readonly PhoneBack?: ComponentType<{ readonly onBack: () => void }> | undefined; readonly onClose: () => void; readonly onAction: (action: OwnThemeAction) => void }) {
   const panel = useRef<HTMLDivElement>(null)
   useChoiceMenu(anchor, panel, onClose, true, "auto")
   const run = (action: OwnThemeAction) => { onClose(); onAction(action) }
@@ -147,4 +147,4 @@ export function OwnThemeMenu({ anchor, themeName, phone = false, PhoneBack, onCl
       </div>
     </div>
   </>, host)
-}
+})

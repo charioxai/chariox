@@ -1,24 +1,100 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The prototype's full setting line, folding into its provider menu when it no longer fits.
-import { KernelStatus } from "./kernel-status.js"
-import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { KernelStatus, useKernelRoster } from "./kernel-status.js"
+import { memo, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react"
 import { accessModeLabel, accessModeOf, agentMoveChoices, backendExecutionModeLabel, cancelMoveChoice, formatBackendProviderLabel, formatServiceTierLabel, retryMoveChoice, executionRouteView, launchOf, type KernelId, type AgentUsageSnapshot, type AgentRef, type Navigator, type PromptAgentConfiguration } from "@chariox/terminal-domain"
 import { accessModeIcon, AgentChoices, applicablePromptFields, hasNamedProvider, substitutesApplicable, useAgentSettings } from "./agent-settings.js"
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { OptionChooser, PromptOptionsMenu, SubstitutesDialog } from "./lazy-surfaces.js"
 import { PhoneModelSheet } from "./phone-model-sheet-lazy.js"
-import { useStore } from "./use-store.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { ProviderIcon } from "./provider-icon.js"
 import { reportUiError } from "./ui-error.js"
 import { PromptWorkspace } from "./prompt-workspace.js"
 
+type PromptSettingsProps = {
+  /** Machine status, beside its name. */
+  readonly machineNote?: string | null
+  readonly reported?: PromptAgentConfiguration
+  readonly navigator: Navigator
+  readonly agent: AgentRef
+  readonly route?: AgentUsageSnapshot["route"]
+  readonly kernelName: string
+  readonly workspaceLocation?: { readonly kind: "branch" | "directory"; readonly label: string }
+  readonly working: boolean
+  readonly phone?: boolean
+  readonly assistantMode?: boolean
+  readonly onPhoneSheetChange?: (open: boolean) => void
+}
+
 /** `reported`: the configuration of an agent the person only reads (a sub-agent's, from the kernel's tree): the same line, with nothing to change. */
-export const PromptSettings = memo(function PromptSettings({ navigator, agent, kernelName, route, workspaceLocation, working, reported, machineNote, phone = false, assistantMode = false, onPhoneSheetChange }: { /** Machine status, beside its name. */ readonly machineNote?: string | null; readonly reported?: PromptAgentConfiguration; readonly navigator: Navigator; readonly agent: AgentRef; readonly route?: AgentUsageSnapshot["route"]; readonly kernelName: string; readonly workspaceLocation?: { readonly kind: "branch" | "directory"; readonly label: string }; readonly working: boolean; readonly phone?: boolean; readonly assistantMode?: boolean; readonly onPhoneSheetChange?: (open: boolean) => void }) {
+export const PromptSettings = memo(function PromptSettings(props: PromptSettingsProps) {
+  if (props.phone && props.reported === undefined) return <PhonePromptSettings {...props} />
+  return <DesktopPromptSettings {...props} />
+})
+
+function PhonePromptSettings({ navigator, agent, kernelName, route, workspaceLocation, working, assistantMode = false, onPhoneSheetChange }: PromptSettingsProps) {
+  const settings = useAgentSettings(navigator, agent, true, undefined)
+  const [phoneSheetOpen, setPhoneSheetOpen] = useState(false)
+  const phoneTrigger = useRef<HTMLButtonElement>(null)
+  const onPhoneSheetChangeRef = useRef(onPhoneSheetChange)
+  onPhoneSheetChangeRef.current = onPhoneSheetChange
+  const setSheetOpen = (next: boolean) => { setPhoneSheetOpen(next); onPhoneSheetChangeRef.current?.(next) }
+  useEffect(() => () => onPhoneSheetChangeRef.current?.(false), [])
+  useEffect(() => {
+    if (!settings.config && phoneSheetOpen) setSheetOpen(false)
+  }, [settings.config, phoneSheetOpen])
+
+  const config = settings.config
+  const modelLabel = settings.label("model") ?? "Loading…"
+  const accessLabel = config ? accessModeLabel(accessModeOf(config.mode, config.permission)) : null
+  const effortSummary = config && hasNamedProvider(config.provider)
+    ? (config.effort || (config.serviceTier && config.serviceTier !== "standard" ? formatServiceTierLabel([], config.serviceTier) : null))
+    : null
+  const summary = assistantMode ? "" : [accessLabel, effortSummary].filter(Boolean).join(" / ")
+  const modeLabel = config && hasNamedProvider(config.provider) ? backendExecutionModeLabel(config.provider) : null
+  const ariaDetails = [modeLabel, summary].filter(Boolean).join(" · ")
+
+  return <span className="prompt-settings prompt-settings-phone" aria-label="Prompt configuration">
+    <button
+      type="button"
+      ref={phoneTrigger}
+      className="prompt-setting prompt-setting-model phone-model-trigger"
+      data-phone-model-trigger="true"
+      aria-haspopup="dialog"
+      aria-expanded={phoneSheetOpen && Boolean(config)}
+      aria-label={`Select model: ${modelLabel}${ariaDetails ? ` (${ariaDetails})` : ""}`}
+      disabled={!config}
+      onClick={() => { if (config) setSheetOpen(true) }}
+    >
+      {config && hasNamedProvider(config.provider) ? <ProviderIcon provider={config.provider} /> : null}
+      <span className="phone-model-trigger-name">{modelLabel}</span>
+      {modeLabel ? <small className="prompt-model-mode" data-execution-mode-badge>{modeLabel}</small> : null}
+      {summary ? <small className="phone-model-summary">{summary}</small> : null}
+    </button>
+    {phoneSheetOpen && config ? (
+      <PhoneModelSheet
+        mode="room"
+        host={phoneTrigger.current?.closest<HTMLElement>(".shell") ?? null}
+        navigator={navigator}
+        agent={agent}
+        settings={settings}
+        kernelName={kernelName}
+        route={route}
+        workspaceLocation={workspaceLocation}
+        working={working}
+        assistantMode={assistantMode}
+        onClose={() => setSheetOpen(false)}
+      />
+    ) : null}
+  </span>
+}
+
+function DesktopPromptSettings({ navigator, agent, kernelName, route, workspaceLocation, working, reported, machineNote, assistantMode = false }: PromptSettingsProps) {
   useProviderRegistry()
-  const kernels = useStore(navigator.kernels)
+  const kernels = useKernelRoster(navigator.kernels)
   const readOnly = reported !== undefined
   const settings = useAgentSettings(navigator, agent, !readOnly, reported)
   const executesOn = settings.config?.workerKernelId ?? null
@@ -42,15 +118,6 @@ export const PromptSettings = memo(function PromptSettings({ navigator, agent, k
   useEffect(() => {
     if (!canConfigureSubstitutes && substitutesOpen) setSubstitutesOpen(false)
   }, [canConfigureSubstitutes, substitutesOpen])
-  const [phoneSheetOpen, setPhoneSheetOpen] = useState(false)
-  const phoneTrigger = useRef<HTMLButtonElement>(null)
-  const onPhoneSheetChangeRef = useRef(onPhoneSheetChange)
-  onPhoneSheetChangeRef.current = onPhoneSheetChange
-  const setSheetOpen = (next: boolean) => { setPhoneSheetOpen(next); onPhoneSheetChangeRef.current?.(next) }
-  useEffect(() => () => onPhoneSheetChangeRef.current?.(false), [])
-  useEffect(() => {
-    if ((!phone || readOnly || !settings.config) && phoneSheetOpen) setSheetOpen(false)
-  }, [phone, readOnly, settings.config, phoneSheetOpen])
   const compactTrigger = useRef<HTMLButtonElement>(null)
   const closeMenu = () => setMenu(false)
   const [collapsed, setCollapsed] = useState(false)
@@ -58,18 +125,53 @@ export const PromptSettings = memo(function PromptSettings({ navigator, agent, k
   const root = useRef<HTMLSpanElement>(null)
   const full = useRef<HTMLSpanElement>(null)
   useLayoutEffect(() => {
-    if (phone && !readOnly) return
     const row = root.current, content = full.current, view = row?.ownerDocument.defaultView
     if (!row || !content || !view) return
-    const sync = () => { const narrow = Math.ceil(content.offsetWidth) > Math.floor(row.clientWidth); setCollapsed(narrow) }
+    const isHidden = () => row.ownerDocument.hidden || row.closest("[hidden], [aria-hidden='true'], [data-phone-off-desk='true'], [data-phone-retained-hidden='true']") !== null
+    let rowWidth = 0
+    let contentWidth = 0
+    const apply = (nextRowWidth: number, nextContentWidth: number) => {
+      if (nextRowWidth <= 0 || nextContentWidth <= 0) return
+      const narrow = Math.ceil(nextContentWidth) > Math.floor(nextRowWidth)
+      setCollapsed(narrow)
+    }
+    const sync = () => {
+      if (isHidden()) return
+      rowWidth = row.clientWidth
+      contentWidth = content.offsetWidth
+      apply(rowWidth, contentWidth)
+    }
     if (typeof view.ResizeObserver !== "function") { sync(); return }
-    const resize = new view.ResizeObserver(sync)
+    const resize = new view.ResizeObserver(entries => {
+      if (isHidden()) return
+      for (const entry of entries) {
+        if (entry.target === row) rowWidth = entry.contentRect.width
+        else if (entry.target === content) contentWidth = entry.contentRect.width
+      }
+      const nextRowWidth = rowWidth > 0 ? rowWidth : row.clientWidth
+      const nextContentWidth = contentWidth > 0 ? contentWidth : content.offsetWidth
+      rowWidth = nextRowWidth
+      contentWidth = nextContentWidth
+      apply(nextRowWidth, nextContentWidth)
+    })
     resize.observe(row); resize.observe(content)
     return () => resize.disconnect()
-  }, [settings.config, phone, readOnly])
+  }, [])
+  useLayoutEffect(() => {
+    const row = root.current, content = full.current, view = row?.ownerDocument.defaultView
+    if (!row || !content || !view || typeof view.ResizeObserver === "function") return
+    if (row.ownerDocument.hidden || row.closest("[hidden], [aria-hidden='true'], [data-phone-off-desk='true'], [data-phone-retained-hidden='true']")) return
+    const rowWidth = row.clientWidth
+    const contentWidth = content.offsetWidth
+    if (rowWidth <= 0 || contentWidth <= 0) return
+    setCollapsed(Math.ceil(contentWidth) > Math.floor(rowWidth))
+  }, [settings.config, readOnly])
   const kernel = <ActionControl action="agent.setting"><button type="button" className="prompt-setting prompt-setting-kernel" data-prompt-config-field="kernel" data-tooltip={`Machine: ${kernelName}`} aria-label={routeView.label} aria-haspopup={assistantMode ? undefined : "menu"} aria-expanded={assistantMode ? undefined : kernelMenu !== null} disabled={readOnly || assistantMode} onClick={event => { if (assistantMode) return; settings.close(); setKernelMenu(kernelMenu ? null : event.currentTarget) }}><>{routeView.targetReachable !== null ? <KernelStatus connectivity={kernels.byId[executionRoute?.target_kernel_id ?? agent.kernelId]?.connectivity ?? null} /> : null}<span>{routeView.target}</span>{machineNote ? <><Icon name="history" /><span className="prompt-machine-note">{machineNote}</span></> : null}{routeView.via ? <><span className="prompt-route-via">via</span><KernelStatus connectivity={executionRoute?.via_kernel_id ? kernels.byId[executionRoute.via_kernel_id]?.connectivity ?? null : null} /><span>{routeView.via}</span></> : null}</></button></ActionControl>
   // The workspace, and in a git repository the worktree too; the kernel moves an agent only between its turns.
-  const launch = launchOf(useStore(navigator.launch), agent.kernelId)
+  const launch = useSyncExternalStore(
+    navigator.launch.subscribe,
+    () => launchOf(navigator.launch.get(), agent.kernelId),
+  )
   const workspace = settings.config?.workspaceId ?? (workspaceLocation?.kind === "directory" ? workspaceLocation.label : null)
   const trees = workspace ? launch.workspaceWorktrees?.[workspace] : undefined
   const current = trees?.list.find(tree => tree.path === settings.config?.worktree)
@@ -79,52 +181,6 @@ export const PromptSettings = memo(function PromptSettings({ navigator, agent, k
     {workspace ? <PromptWorkspace navigator={navigator} agent={agent} workspace={workspace} disabled={working || !settings.config || readOnly} opened={() => { setKernelMenu(null); settings.close() }} /> : null}
     {branch ? <ActionControl action="agent.setting"><button type="button" className="prompt-setting prompt-setting-worktree" data-prompt-config-field="worktree" data-tooltip={`Worktree: ${branch}`} aria-label={`Worktree: ${branch}`} aria-haspopup="menu" aria-expanded={settings.open?.field === "worktree"} disabled={working || readOnly || !settings.config?.worktree} onClick={event => { setKernelMenu(null); settings.toggle("worktree", event.currentTarget) }}><Icon name="branch" /><span>{branch}</span></button></ActionControl> : null}
   </>
-
-  if (phone && !readOnly) {
-    const config = settings.config
-    const modelLabel = settings.label("model") ?? "Loading…"
-    const modeLabel = config && hasNamedProvider(config.provider) ? backendExecutionModeLabel(config.provider) : null
-    const accessLabel = config ? accessModeLabel(accessModeOf(config.mode, config.permission)) : null
-    const effortSummary = config && hasNamedProvider(config.provider)
-      ? (config.effort || (config.serviceTier && config.serviceTier !== "standard" ? formatServiceTierLabel([], config.serviceTier) : null))
-      : null
-    const summary = assistantMode ? "" : [accessLabel, effortSummary].filter(Boolean).join(" / ")
-    const ariaDetails = [modeLabel, summary].filter(Boolean).join(" · ")
-
-    return <span ref={root} className="prompt-settings prompt-settings-phone" aria-label="Prompt configuration">
-      <button
-        type="button"
-        ref={phoneTrigger}
-        className="prompt-setting prompt-setting-model phone-model-trigger"
-        data-phone-model-trigger="true"
-        aria-haspopup="dialog"
-        aria-expanded={phoneSheetOpen && Boolean(config)}
-        aria-label={`Select model: ${modelLabel}${ariaDetails ? ` (${ariaDetails})` : ""}`}
-        disabled={!config}
-        onClick={() => { if (config) setSheetOpen(true) }}
-      >
-        {config && hasNamedProvider(config.provider) ? <ProviderIcon provider={config.provider} /> : null}
-        <span className="phone-model-trigger-name">{modelLabel}</span>
-        {modeLabel ? <small className="prompt-model-mode" data-execution-mode-badge>{modeLabel}</small> : null}
-        {summary ? <small className="phone-model-summary">{summary}</small> : null}
-      </button>
-      {phoneSheetOpen && config ? (
-        <PhoneModelSheet
-          mode="room"
-          host={phoneTrigger.current?.closest<HTMLElement>(".shell") ?? null}
-          navigator={navigator}
-          agent={agent}
-          settings={settings}
-          kernelName={kernelName}
-          route={route}
-          workspaceLocation={workspaceLocation}
-          working={working}
-          assistantMode={assistantMode}
-          onClose={() => setSheetOpen(false)}
-        />
-      ) : null}
-    </span>
-  }
 
   return <span ref={root} className={`prompt-settings${compact ? " collapsed" : ""}`} aria-label="Prompt configuration">
     <span ref={full} className="prompt-settings-full">
@@ -186,4 +242,4 @@ export const PromptSettings = memo(function PromptSettings({ navigator, agent, k
     {substitutesOpen && canConfigureSubstitutes && settings.config ? <SubstitutesDialog navigator={navigator} agent={agent} config={settings.config} onClose={() => setSubstitutesOpen(false)} /> : null}
     <AgentChoices settings={settings} />
   </span>
-})
+}

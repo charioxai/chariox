@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useLayoutEffect, useRef } from "react"
+import { memo, useEffect, useLayoutEffect, useRef } from "react"
 import { ensureHeadStyle, warmHeadStyle } from "./head-style.js"
 import { createSheetDrag } from "./phone-sheet-drag.js"
 import { ActionControl } from "./action-control.js"
@@ -56,7 +56,7 @@ function coverBackground() {
 }
 
 /** The existing dialog or picker keeps its contents, actions and caller. Only the top sheet takes keyboard input. */
-export default function PhoneSheetControls({ back, opener }: { back?: (() => void) | undefined; opener?: HTMLElement | null }) {
+const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, deferFocus = false }: { back?: (() => void) | undefined; opener?: HTMLElement | null; deferFocus?: boolean | undefined }) {
   const grip = useRef<HTMLDivElement>(null)
   const scrimRef = useRef<HTMLDivElement | null>(null)
   const backRef = useRef(back)
@@ -73,13 +73,16 @@ export default function PhoneSheetControls({ back, opener }: { back?: (() => voi
     if (!sheet) return
     const doc = sheet.ownerDocument
     ensureHeadStyle(doc, "phone-work-sheet", phoneWorkSheetStyles)
-    const layer = sheet.matches("[aria-modal=true]") && sheet.parentElement?.matches(".shell-overlay") ? sheet.parentElement : sheet
+    const overlay = sheet.parentElement?.matches(".shell-overlay") ? sheet.parentElement : null
+    const modal = sheet.matches(".ds-modal-inner") ? sheet.closest<HTMLElement>("dialog.ds-modal") : null
+    const isShortSheet = Boolean(overlay && sheet.matches(".short-sheet, .phone-machine-detail"))
+    const layer = sheet.matches("[aria-modal=true]") && overlay ? overlay : sheet
     const viewport = doc.defaultView?.visualViewport
     // Rely on CSS fallback (calc(100dvh - var(--phone-status-height, 0px))) on Frame 1; sync visualViewport on rAF and resize/scroll
     // so opening a phone sheet never forces a synchronous UpdateLayoutTree + Layout flush before first paint.
     let lastTop = "", lastHeight = ""
     const resize = () => {
-      if (!viewport) return
+      if (!viewport || doc.hidden) return
       // Only mutate custom properties when visualViewport differs from the CSS 100dvh default (e.g. OS soft keyboard open),
       // avoiding redundant Frame-2 inline style invalidations in the middle of the slide-up animation.
       const nextTop = viewport.offsetTop > 0 ? viewport.offsetTop + "px" : ""
@@ -99,6 +102,25 @@ export default function PhoneSheetControls({ back, opener }: { back?: (() => voi
     sheets.push(sheet)
     coverBackground()
     sheet.dataset.phoneSheet = ""
+    const shell = sheet.closest<HTMLElement>(".shell")
+    let shellObserver: MutationObserver | null = null
+    if (shell && sheet.matches(".short-sheet, .provider-menu[role=menu]")) {
+      const syncWindowSheet = () => {
+        if (shell.dataset.phoneWindow === "true") sheet.dataset.phoneWindowSheet = "true"
+        else delete sheet.dataset.phoneWindowSheet
+      }
+      syncWindowSheet()
+      const MO = doc.defaultView?.MutationObserver
+      if (typeof MO === "function") {
+        shellObserver = new MO(syncWindowSheet)
+        shellObserver.observe(shell, { attributes: true, attributeFilter: ["data-phone-window"] })
+      }
+    }
+    if (overlay) {
+      overlay.dataset.hasPhoneSheet = "true"
+      if (isShortSheet) overlay.dataset.hasShortPhoneSheet = "true"
+    }
+    if (modal) modal.dataset.hasPhoneSheet = "true"
     // A nested picker may be a sibling portal. Its layer belongs above its caller's overlay.
     const level = sheets.length
     layer.style.setProperty("--phone-sheet-level", String(level))
@@ -118,7 +140,9 @@ export default function PhoneSheetControls({ back, opener }: { back?: (() => voi
         scrim.dataset.phoneMenuScrim = "true"
         scrim.addEventListener("click", event => { event.stopPropagation(); backRef.current?.() })
       }
-      sheet.parentElement.insertBefore(scrim, sheet)
+      // Append rather than insertBefore so Blink does not invalidate following .shell siblings;
+      // sheet z-index is strictly level+1 above scrim, preserving identical stacking order.
+      sheet.parentElement.appendChild(scrim)
     }
     scrimRef.current = scrim
     viewport?.addEventListener("resize", resize)
@@ -143,9 +167,16 @@ export default function PhoneSheetControls({ back, opener }: { back?: (() => voi
       scrimRef.current = null
       if (fitFrame) view?.cancelAnimationFrame(fitFrame)
       scrim?.remove()
+      shellObserver?.disconnect()
       sheets.splice(sheets.indexOf(sheet), 1)
       coverBackground()
       delete sheet.dataset.phoneSheet
+      delete sheet.dataset.phoneWindowSheet
+      if (overlay) {
+        delete overlay.dataset.hasPhoneSheet
+        if (isShortSheet) delete overlay.dataset.hasShortPhoneSheet
+      }
+      if (modal) delete modal.dataset.hasPhoneSheet
       layer.style.removeProperty("--phone-sheet-level")
       viewport?.removeEventListener("resize", resize)
       viewport?.removeEventListener("scroll", resize)
@@ -157,16 +188,25 @@ export default function PhoneSheetControls({ back, opener }: { back?: (() => voi
       if (target?.isConnected && !target.closest("[inert]")) target.focus({ preventScroll: true })
     }
   }, [opener])
-  // Defer initial sheet focus to a passive effect so mounting a phone sheet does not force synchronous UpdateLayoutTree + Layout inside click.
+  // Defer initial sheet focus to a passive effect (or rAF when deferFocus is set) so mounting a phone sheet does not force synchronous UpdateLayoutTree + Layout inside click.
   useEffect(() => {
     const sheet = grip.current?.parentElement
-    if (!sheet || sheets.at(-1) !== sheet || sheet.closest("[inert]")) return
-    const doc = sheet.ownerDocument
-    if (!sheet.contains(doc.activeElement)) {
-      ;(sheet.querySelector<HTMLElement>("[data-autofocus], [autofocus]") ?? sheet.querySelector<HTMLElement>(controls) ?? sheet).focus({ preventScroll: true })
+    if (!sheet) return
+    const applyFocus = () => {
+      if (!sheet.isConnected || sheets.at(-1) !== sheet || sheet.closest("[inert]")) return
+      const doc = sheet.ownerDocument
+      if (!sheet.contains(doc.activeElement)) {
+        ;(sheet.querySelector<HTMLElement>("[data-autofocus], [autofocus]") ?? sheet.querySelector<HTMLElement>(controls) ?? sheet).focus({ preventScroll: true })
+      }
     }
-  }, [opener])
-  return <div ref={grip} className="phone-sheet-controls"
+    const view = sheet.ownerDocument.defaultView
+    if (deferFocus && typeof view?.requestAnimationFrame === "function") {
+      const frame = view.requestAnimationFrame(applyFocus)
+      return () => view.cancelAnimationFrame(frame)
+    }
+    applyFocus()
+  }, [opener, deferFocus])
+  return <div ref={grip} className="phone-sheet-controls" data-has-back={back ? "true" : undefined}
       onPointerDown={dragRef.current.onPointerDown}
       onPointerMove={dragRef.current.onPointerMove}
       onPointerUp={dragRef.current.onPointerUp}
@@ -174,4 +214,5 @@ export default function PhoneSheetControls({ back, opener }: { back?: (() => voi
       onLostPointerCapture={dragRef.current.onLostPointerCapture}>
       {back && <ActionControl action="window.focus_previous"><button type="button" aria-label="Back" data-sheet-back onClick={back}><Icon name="chevron" />Back</button></ActionControl>}
     </div>
-}
+})
+export default PhoneSheetControls

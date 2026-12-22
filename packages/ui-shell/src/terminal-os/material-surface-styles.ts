@@ -41,7 +41,7 @@ ${shell} :is(.create-room-button,.prompt-setting,.agents-search,.command-search,
   border-radius: var(--button-curve);
   corner-shape: var(--cut, round);
 }
-${shell} .kernel-browser-page:has(.kernel-browser-page-placeholder),
+${shell} .kernel-browser-page[data-has-placeholder="true"],
 ${shell} .kernel-browser-page-placeholder { background: var(--body-glass); }
 ${shell} .window-header {
   background: var(--window-header-surface);

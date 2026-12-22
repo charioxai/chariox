@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useState, type ReactNode } from "react"
+import { memo, useState, type ReactNode } from "react"
 import { ActionControl } from "./action-control.js"
 import { Overlay } from "./overlay.js"
 import { useCompact } from "./use-compact.js"
 
 /** A phone detail keeps its mounted fields when the person goes back to the list. */
-export function ServiceSection({label, children, initiallyOpen = false}: {label: string; children: ReactNode; initiallyOpen?: boolean}) {
+export const ServiceSection = memo(function ServiceSection({label, children, initiallyOpen = false}: {label: string; children: ReactNode; initiallyOpen?: boolean}) {
   const phone = useCompact()
   const [visit, setVisit] = useState<"new" | "open" | "closed">(initiallyOpen ? "open" : "new")
   if (!phone) return <>{children}</>
@@ -15,6 +15,6 @@ export function ServiceSection({label, children, initiallyOpen = false}: {label:
       event.currentTarget.focus({preventScroll: true})
       setVisit("open")
     }}>{label}</button></ActionControl>
-    {visit !== "new" && <Overlay className="phone-service-section workflow-settings" label={label} open={visit === "open"} onClose={() => setVisit("closed")}>{children}</Overlay>}
+    {visit !== "new" && <Overlay className="phone-service-section workflow-settings" label={label} open={visit === "open"} deferFocus="after-transition" onClose={() => setVisit("closed")}>{children}</Overlay>}
   </>
-}
+})

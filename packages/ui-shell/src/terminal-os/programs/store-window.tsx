@@ -2,14 +2,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Chariox Store window: browse, search, inspect details, install/update on a chosen machine, and open.
 // Uninstall intentionally lives OUTSIDE the Store.
-import { useEffect, useMemo, useRef, useState } from "react"
+import { memo, useEffect, useMemo, useRef, useState } from "react"
 import { pickDefaultStoreKernel, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { useAppStore, type StoreInstallTracker } from "../data/use-app-store.js"
 import { Icon } from "../icon.js"
-import { KernelStatusOf } from "../kernel-status.js"
+import { LiveKernelStatus } from "../kernel-status.js"
 import { OptionChooser } from "../lazy-surfaces.js"
-import { useStore } from "../use-store.js"
+import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { ensureStoreStyles } from "./store-styles.js"
+
+ensureStoreStyles()
 
 type FilterTab = "all" | "installed"
 
@@ -53,7 +55,7 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
 
-export function StoreWindow({
+export const StoreWindow = memo(function StoreWindow({
   navigator,
   kernels,
   initialKernelId,
@@ -75,6 +77,13 @@ export function StoreWindow({
     pickDefaultStoreKernel(ownKernels, navigator.kernels.get(), null, initialKernelId, new Set()),
   )
 
+  const windowRef = useRef<HTMLDivElement>(null)
+  useFastTouchTap(
+    windowRef,
+    compact,
+    "[data-store-back], [data-store-filter], [data-store-card-action], [data-store-card], [data-store-action], [data-store-machine-picker]",
+    ".store-body",
+  )
   const targetKernel = ownKernels.find(k => k.id === selectedKernelId) ?? null
   const [machineMenu, setMachineMenu] = useState<HTMLElement | null>(null)
   const [query, setQuery] = useState("")
@@ -127,8 +136,8 @@ export function StoreWindow({
     installing && installing.appId === appId && installing.kernelId === selectedKernelId ? installing : null
 
   return (
-    <div className="store-window" data-store-window data-compact={compact ? "true" : "false"}>
-      <header className="store-header">
+    <div ref={windowRef} className="store-window" data-store-window data-compact={compact ? "true" : "false"}>
+      <header className="store-header" data-has-left={!compact || selectedAppId ? "true" : undefined}>
         {!compact || selectedAppId ? (
           <div className="store-header-left">
             {selectedAppId ? (
@@ -168,7 +177,7 @@ export function StoreWindow({
               aria-expanded={machineMenu !== null}
               onClick={event => setMachineMenu(machineMenu ? null : event.currentTarget)}
             >
-              <KernelStatusOf kernels={kernelStore} id={targetKernel.id} name={targetKernel.name} />
+              <LiveKernelStatus kernelsStore={navigator.kernels} id={targetKernel.id} name={targetKernel.name} />
               <span>{targetKernel.name}</span>
               <Icon name="chevron" className="store-machine-chevron" />
             </button>
@@ -182,7 +191,7 @@ export function StoreWindow({
             choices={machineChoices}
             renderLabel={choice => (
               <>
-                <KernelStatusOf kernels={kernelStore} id={choice.value} name={choice.label} />
+                <LiveKernelStatus kernelsStore={navigator.kernels} id={choice.value} name={choice.label} />
                 {choice.label}
               </>
             )}
@@ -403,4 +412,4 @@ export function StoreWindow({
       </div>
     </div>
   )
-}
+})

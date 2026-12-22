@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import type { BrowserView } from "./controller.js"
 import { startBrowserPage, type BrowserPaintMode } from "./page-runtime.js"
 import { FOLLOW_GRACE_MS, pageFollowWatchdog } from "./page-follow.js"
@@ -27,6 +27,30 @@ import { createMirrorScrollThumbs } from "./mirror-scroll-thumbs.js"
 import { lastBrowserPicture } from "./last-picture.js"
 import { excludeCaptureNode } from "../screenshot/capture-exclusions.js"
 import { BrowserContextMenu, type BrowserContextMenuActions, type BrowserContextMenuRequest } from "./BrowserContextMenu.js"
+
+const placeholderCounts = new WeakMap<HTMLElement, number>()
+
+/** Renders a `.kernel-browser-page-placeholder` and toggles `data-has-placeholder` on its enclosing `.kernel-browser-page` so styles avoid `:has()`. */
+export function BrowserPagePlaceholder({ className, role, children }: { readonly className?: string; readonly role?: string; readonly children?: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const page = ref.current?.closest<HTMLElement>(".kernel-browser-page")
+    if (!page) return
+    const next = (placeholderCounts.get(page) ?? 0) + 1
+    placeholderCounts.set(page, next)
+    page.dataset.hasPlaceholder = "true"
+    return () => {
+      const remaining = (placeholderCounts.get(page) ?? 1) - 1
+      if (remaining <= 0) {
+        placeholderCounts.delete(page)
+        delete page.dataset.hasPlaceholder
+      } else {
+        placeholderCounts.set(page, remaining)
+      }
+    }
+  }, [])
+  return <div ref={ref} className={className ? `kernel-browser-page-placeholder ${className}` : "kernel-browser-page-placeholder"} role={role}>{children}</div>
+}
 
 // The native window takes even sizes (video needs them), so the mirror is laid out at that same even size.
 const even=(value:number,min:number,max:number)=>Math.floor(Math.min(max,Math.max(min,Math.round(value)))/2)*2
@@ -276,8 +300,13 @@ export function BrowserPageSurface({view,anchor="center",current=true,covered=fa
     const closePage=track?.(runtime.current)
     const unregisterHistoryPreview=registerHistoryPreview?.(view.tab.tab_id,{epoch:()=>active?runtime.current?.historyEpoch?.():undefined,preview:(url,expectedEpoch)=>Boolean(active&&runtime.current?.previewHistoryUrl?.(url,expectedEpoch)),cancel:expectedEpoch=>Boolean(active&&runtime.current?.cancelHistoryPreview?.(expectedEpoch))})
     const follow=pageFollowWatchdog({shown:()=>runtime.current?.documentId,native:()=>latest.current.tab.document_id,rebind:()=>{if(active&&displayReady?.value!==false)setFollowEpoch(epoch=>epoch+1)},grace:grace.current})
-    const followTimer=setInterval(follow,2000)
-    return ()=>{active=false;setContextMenu(null);unregisterHistoryPreview?.();clearResizeAck();thumbs.dispose();reconcileSize.current=null;deactivateSize.current=null;refreshWatch.current=null;watch.close();resizer?.close();clearInterval(followTimer);releaseInput();releaseCanvasWheel();releaseGestures();releaseCursor();releaseWheel?.();releaseActivity?.();observer.disconnect();unregister();unregisterNotes();element.remove();screen.remove();void(closePage?.()??runtime.current?.close());runtime.current=null}
+    let followTimer:ReturnType<typeof setInterval>|undefined
+    const stopFollow=()=>{if(followTimer!==undefined){clearInterval(followTimer);followTimer=undefined}}
+    const startFollow=()=>{if(followTimer===undefined&&(typeof document==="undefined"||!document.hidden))followTimer=setInterval(follow,2000)}
+    const onFollowVisibility=()=>{if(typeof document!=="undefined"&&document.hidden)stopFollow();else{follow();startFollow()}}
+    if(typeof document!=="undefined")document.addEventListener("visibilitychange",onFollowVisibility)
+    startFollow()
+    return ()=>{active=false;setContextMenu(null);unregisterHistoryPreview?.();clearResizeAck();thumbs.dispose();reconcileSize.current=null;deactivateSize.current=null;refreshWatch.current=null;watch.close();resizer?.close();if(typeof document!=="undefined")document.removeEventListener("visibilitychange",onFollowVisibility);stopFollow();releaseInput();releaseCanvasWheel();releaseGestures();releaseCursor();releaseWheel?.();releaseActivity?.();observer.disconnect();unregister();unregisterNotes();element.remove();screen.remove();void(closePage?.()??runtime.current?.close());runtime.current=null}
   },[view.client,view.tab.tab_id,view.generation,view.attachmentRevision,view.deviceScaleFactor,fixedViewport?.width,fixedViewport?.height,displayReady,retention,resizeCache,followEpoch,registerHistoryPreview,onMode,onError,onPainted,onViewport,onNavigation])
   useLayoutEffect(()=>{if(!current||covered){setContextMenu(null);if(!current)deactivateSize.current?.()}},[current,covered])
   const wasInteractive=useRef(current&&!covered)
@@ -293,7 +322,7 @@ export function BrowserPageSurface({view,anchor="center",current=true,covered=fa
     : undefined
   return <div ref={host} className="kernel-browser-page-surface" data-paint-mode={mode??"loading"} data-browser-tab={view.tab.tab_id} data-browser-document={view.tab.document_id} data-browser-url={view.tab.url}>
     {!quiet&&(mode==="unavailable"||mode==="recovering") ? <p className="kernel-browser-recovery" role="status">{failure}</p> : null}
-    {mode===null?picture?<img className="kernel-browser-page-picture" alt="" draggable={false} src={picture} ref={element=>{if(element)excludeCaptureNode(element)}} />:<div className="kernel-browser-page-placeholder" role="status">Loading page…</div>:null}
+    {mode===null?picture?<img className="kernel-browser-page-picture" alt="" draggable={false} src={picture} ref={element=>{if(element)excludeCaptureNode(element)}} />:<BrowserPagePlaceholder role="status">Loading page…</BrowserPagePlaceholder>:null}
     {/* The registered surface stays interactive on every tab, including agent-opened tabs. */}
     <div ref={inputs} className="kernel-browser-page-inputs" />
     {pointer&&placed?<AgentPointer pointer={pointer} left={placed.left+pointer.x*placed.scale} top={placed.top+pointer.y*placed.scale} />:null}

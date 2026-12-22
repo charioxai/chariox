@@ -3,7 +3,7 @@
 // Built-in Messages App window (row 1039): cellular SMS threads per contact/number,
 // Contacts picker via Device.Contacts (o#2105), unread badges, inline "Sent by <Agent>"
 // attribution, failed-send inline retry, and incoming-SMS rules.
-import { Fragment, useEffect, useMemo, useRef, useState } from "react"
+import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react"
 import {
   dictationSetupKey,
   insertDictatedWords,
@@ -23,13 +23,17 @@ import { Icon } from "../../icon.js"
 import { DictationModelMenu } from "../../lazy-surfaces.js"
 import { reportUiError } from "../../ui-error.js"
 import { useCompact } from "../../use-compact.js"
+import { useFastTouchTap } from "../../use-fast-touch-tap.js"
 import { useDictation } from "../../use-dictation.js"
 import { PlaceholderView } from "../program-window.js"
 import { MessagesRulesPanel, type AgentChoice } from "./messages-rules-panel.js"
 import { ThreadActions } from "./thread-actions.js"
 import { DictationBanner } from "../../dictation-banner.js"
 import { DictationInlineControls } from "../../dictation-waveform.js"
+import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import { messagesProgramStyles } from "./messages-styles.js"
+
+warmHeadStyle("messages-program", messagesProgramStyles)
 
 export interface MessagesWindowProps {
   readonly navigator?: Pick<Navigator, "openViewLink" | "watchKernelResource"> & Partial<Pick<Navigator, "dictation">>
@@ -48,13 +52,15 @@ export interface MessagesWindowProps {
 
 type ViewMode = "threads" | "compose" | "rules"
 
+let messageTimeFormat: Intl.DateTimeFormat | null = null
+let messageDateFormat: Intl.DateTimeFormat | null = null
+
 function formatShortTime(timestampMs: number, nowMs: number): string {
-  const date = new Date(timestampMs)
   const diffDays = Math.floor((nowMs - timestampMs) / 86_400_000)
   if (diffDays <= 0) {
-    return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    return (messageTimeFormat ??= new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" })).format(timestampMs)
   }
-  return date.toLocaleDateString([], { month: "short", day: "numeric" })
+  return (messageDateFormat ??= new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" })).format(timestampMs)
 }
 
 function startsCluster(previous: number | undefined, current: number): boolean {
@@ -70,9 +76,10 @@ function threadLabel(thread: SmsThreadSummary): string {
   return thread.contact_name || formatPeer(thread.peer)
 }
 
-export function MessagesWindow(props: MessagesWindowProps) {
+export const MessagesWindow = memo(function MessagesWindow(props: MessagesWindowProps) {
+  useHeadStyle("messages-program", messagesProgramStyles)
   return <KernelMessagesWindow key={props.client?.kernelId ?? props.initial} {...props} />
-}
+})
 
 function KernelMessagesWindow({
   navigator,
@@ -89,6 +96,7 @@ function KernelMessagesWindow({
   notify,
 }: MessagesWindowProps) {
   const compact = useCompact()
+  const windowRef = useRef<HTMLDivElement>(null)
   const [viewMode, setViewMode] = useState<ViewMode>("threads")
   const {
     client,
@@ -110,6 +118,13 @@ function KernelMessagesWindow({
   } = useMessagesData(navigator, initial, kernels, viewMode === "threads", injectedClient, initialThreadId)
 
   const [drafts, setDrafts] = useState<ReadonlyMap<string, string>>(new Map())
+  const showMessagesUi = Boolean((client || statusLoaded) && !(statusLoaded && !isSmsCapableKernel(status)))
+  useFastTouchTap(
+    windowRef,
+    Boolean(compact && showMessagesUi),
+    ".messages-thread-row, .messages-contact-item, [data-action='messages-open-rules'], [data-action='messages-compose'], [data-action='messages-compose-back'], [data-action='messages-thread-back']",
+    ".messages-sidebar, .messages-contact-list",
+  )
   const replyText = activeThread ? drafts.get(activeThread.thread_id) ?? "" : ""
   const setReplyText = (text: string) => {
     if (!activeThread) return
@@ -395,7 +410,6 @@ function KernelMessagesWindow({
   if (!client && !statusLoaded) {
     return (
       <div className="messages-window" data-messages-window data-compact={compact ? "true" : "false"}>
-        <style>{messagesProgramStyles}</style>
         <PlaceholderView
           icon="messages"
           title="Messages"
@@ -409,7 +423,6 @@ function KernelMessagesWindow({
   if (statusLoaded && !isSmsCapableKernel(status)) {
     return (
       <div className="messages-window" data-messages-window data-compact={compact ? "true" : "false"}>
-        <style>{messagesProgramStyles}</style>
         <PlaceholderView
           icon="messages"
           title="Messages"
@@ -426,8 +439,7 @@ function KernelMessagesWindow({
   const nowMs = now()
 
   return (
-    <div className="messages-window" data-messages-window data-compact={compact ? "true" : "false"}>
-      <style>{messagesProgramStyles}</style>
+    <div ref={windowRef} className="messages-window" data-messages-window data-compact={compact ? "true" : "false"}>
 
       {!client && <div role="status">Reconnecting…</div>}
       {showTopHeader ? (

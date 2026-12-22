@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { createPortal } from "react-dom"
 import {
   accessModeChoices,
@@ -36,13 +36,13 @@ import {
 import { accessModeIcon, hasNamedProvider, type AgentSettings } from "./agent-settings.js"
 import { ensureHeadStyle, warmHeadStyle } from "./head-style.js"
 import { Icon } from "./icon.js"
-import { KernelStatusOf } from "./kernel-status.js"
+import { LiveKernelStatus, useKernelRoster } from "./kernel-status.js"
 import { pickNewRoomOption } from "./new-room-selection.js"
 import { createSheetDrag } from "./phone-sheet-drag.js"
 import { ProviderIcon } from "./provider-icon.js"
 import { reportUiError } from "./ui-error.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
-import { useStore } from "./use-store.js"
 import { useWorkspaceDirectories } from "./use-workspace-directories.js"
 
 const createDirectory = "create-directory"
@@ -174,12 +174,12 @@ const phoneModelSheetStyles = `
 @media (prefers-reduced-motion: no-preference) {
   .terminal-os .phone-model-sheet { will-change: transform; }
   .terminal-os .phone-model-sheet:not([data-sheet-dragging]) {
-    transition: transform var(--desk-slide-duration) cubic-bezier(0.22, 1, 0.36, 1);
+    transition: transform calc(var(--desk-slide-duration) * 0.18) cubic-bezier(0.22, 1, 0.36, 1);
     @starting-style { transform: translate3d(0, 100%, 0); }
   }
   .terminal-os .phone-model-sheet-backdrop { will-change: opacity; }
   .terminal-os .phone-model-sheet-backdrop:not([data-sheet-dragging]) {
-    transition: opacity var(--desk-slide-duration) ease-out;
+    transition: opacity calc(var(--desk-slide-duration) * 0.18) ease-out;
     @starting-style { opacity: 0; }
   }
 }
@@ -344,7 +344,6 @@ function SheetBody({
   readonly onChooseModel: (choice: { readonly provider: BackendProviderId; readonly model: string; readonly catalogId: string }) => void
   readonly onClose: () => void
 }) {
-  const kernels = useStore(navigator.kernels)
   const providerRegistry = useProviderRegistry()
   const [subKey, setSubKey] = useState<PhoneSheetSettingRow["key"] | null>(null)
   const scrimRef = useRef<HTMLDivElement>(null)
@@ -440,38 +439,82 @@ function SheetBody({
   }
 
   const target = host ?? (typeof document !== "undefined" ? document.body : null)
+  useFastTouchTap(sheetRef, Boolean(target), ".phone-model-sheet-row, .phone-model-sheet-close", ".phone-model-sheet-body")
   useLayoutEffect(() => {
     ensureHeadStyle(target?.ownerDocument, "phone-model-sheet", phoneModelSheetStyles)
   }, [target])
 
   // Size the fixed scrim directly to the visual viewport so the bottom-aligned sheet (and its workspace path input) stays above
   // the on-screen keyboard under both resizes-visual and kiosk resizes-content (where .shell has contain: layout and .terminal-os
-  // stays locked at its pre-keyboard height).
+  // stays locked at its pre-keyboard height). Skip redundant Frame-1 inline writes only when the actual containing block matches
+  // the visible area (Row 1394).
   useLayoutEffect(() => {
     const scrim = scrimRef.current
     const view = scrim?.ownerDocument.defaultView, viewport = view?.visualViewport
     if (!scrim || !view || !viewport) return
+    const hostEl = scrim.closest<HTMLElement>(".terminal-os")
+    const shellEl = scrim.closest<HTMLElement>(".shell")
+    const containingBlock = shellEl ?? hostEl
+    let baselineWidth = view.innerWidth
+    let baselineHeight = view.innerHeight
+    let fitted = false
+    let lastTop = ""
+    let lastHeight = ""
+    const clear = () => {
+      if (!fitted) return
+      fitted = false
+      lastTop = ""
+      lastHeight = ""
+      scrim.style.removeProperty("top")
+      scrim.style.removeProperty("bottom")
+      scrim.style.removeProperty("height")
+    }
     const fit = () => {
-      const host = scrim.closest<HTMLElement>(".terminal-os")
-      const inlineStatus = host?.style.getPropertyValue("--phone-status-height")
-      const status = parseFloat(inlineStatus || (host ? "" : view.getComputedStyle(scrim).getPropertyValue("--phone-status-height"))) || 0
-      const top = scrim.closest(".shell") ? Math.max(0, viewport.offsetTop - status) : Math.max(status, viewport.offsetTop)
+      if (scrim.ownerDocument.hidden) return
+      if (view.innerWidth !== baselineWidth) {
+        baselineWidth = view.innerWidth
+        baselineHeight = view.innerHeight
+      } else if (view.innerHeight > baselineHeight) {
+        baselineHeight = view.innerHeight
+      }
+      const inlineStatus = hostEl?.style.getPropertyValue("--phone-status-height")
+      const status = parseFloat(inlineStatus || (hostEl ? "" : view.getComputedStyle(scrim).getPropertyValue("--phone-status-height"))) || 0
+      const top = shellEl ? Math.max(0, viewport.offsetTop - status) : Math.max(status, viewport.offsetTop)
       const height = Math.max(0, viewport.height - Math.max(0, status - viewport.offsetTop))
-      scrim.style.top = top + "px"
-      scrim.style.bottom = "auto"
-      scrim.style.height = height + "px"
+      const expectedBlockHeight = shellEl ? height : viewport.height
+      const heldHostHeight = parseFloat(hostEl?.style.height || "") || 0
+      const blockHeight = containingBlock ? containingBlock.getBoundingClientRect().height : 0
+      const hostHeldMismatch = heldHostHeight > 0 && Math.abs(heldHostHeight - viewport.height) > 1
+      const blockMismatch = blockHeight > 0 && Math.abs(blockHeight - expectedBlockHeight) > 1
+      const viewportShrunk = view.innerHeight < baselineHeight - 1
+      const statusCoveredByCss = status === 0 || shellEl !== null || hostEl?.getAttribute("data-phone-status-bar") === "true"
+      if (
+        viewport.offsetTop <= 0
+        && Math.abs(viewport.height - view.innerHeight) <= 1
+        && !hostHeldMismatch
+        && !blockMismatch
+        && !viewportShrunk
+        && statusCoveredByCss
+      ) {
+        clear()
+        return
+      }
+      const nextTop = top + "px"
+      const nextHeight = height + "px"
+      if (!fitted || nextTop !== lastTop) { lastTop = nextTop; scrim.style.top = nextTop }
+      if (!fitted) scrim.style.bottom = "auto"
+      if (!fitted || nextHeight !== lastHeight) { lastHeight = nextHeight; scrim.style.height = nextHeight }
+      fitted = true
     }
     fit()
     viewport.addEventListener("resize", fit)
-    viewport.addEventListener("scroll", fit)
+    viewport.addEventListener("scroll", fit, { passive: true })
     view.addEventListener("resize", fit)
     return () => {
       viewport.removeEventListener("resize", fit)
       viewport.removeEventListener("scroll", fit)
       view.removeEventListener("resize", fit)
-      scrim.style.removeProperty("top")
-      scrim.style.removeProperty("bottom")
-      scrim.style.removeProperty("height")
+      clear()
     }
   }, [target])
 
@@ -549,7 +592,7 @@ function SheetBody({
                         >
                           <span className="phone-model-sheet-row-copy">
                             <span className="phone-model-sheet-model-name">
-                              {option.kernelId ? <KernelStatusOf kernels={kernels} id={option.kernelId} /> : null}
+                              {option.kernelId ? <LiveKernelStatus kernelsStore={navigator.kernels} id={option.kernelId} /> : null}
                               {option.icon ? <Icon name={option.icon} /> : null}
                               <strong>{option.label}</strong>
                             </span>
@@ -655,8 +698,11 @@ function SheetBody({
 function RoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "room" }>) {
   const { navigator, agent, settings, kernelName, route, workspaceLocation, working, host, onClose } = props
   useProviderRegistry()
-  const kernels = useStore(navigator.kernels)
-  const launches = useStore(navigator.launch)
+  const kernels = useKernelRoster(navigator.kernels)
+  const launch = useSyncExternalStore(
+    navigator.launch.subscribe,
+    () => launchOf(navigator.launch.get(), agent.kernelId),
+  )
   const config = settings.config
   if (!config) return null
   const executesOn = config.workerKernelId ?? null
@@ -670,7 +716,6 @@ function RoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "room" 
     const destination = value === retryMoveChoice ? move?.destination ?? null : value === agent.kernelId ? null : value as KernelId
     void navigator.prompts.moveAgent(agent, destination).catch(error => reportUiError("agent-move", error))
   }
-  const launch = launchOf(launches, agent.kernelId)
   const workspace = config.workspaceId ?? (workspaceLocation?.kind === "directory" ? workspaceLocation.label : null)
   const trees = workspace ? launch.workspaceWorktrees?.[workspace] : undefined
   const currentTree = trees?.list.find(tree => tree.path === config.worktree)
@@ -812,9 +857,15 @@ function RoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "room" 
 
 function NewRoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "newRoom" }>) {
   const { navigator, kernel, selection, change, picked, openNewRoom, host, onClose } = props
-  const kernels = useStore(navigator.kernels), launches = useStore(navigator.launch), providerRegistry = useProviderRegistry()
-  const present = kernel ? kernels.byId[kernel] : undefined
-  const launch = launchOf(launches, (kernel ?? "") as KernelId)
+  const present = useSyncExternalStore(
+    navigator.kernels.subscribe,
+    () => (kernel ? navigator.kernels.get().byId[kernel] : undefined),
+  )
+  const launch = useSyncExternalStore(
+    navigator.launch.subscribe,
+    () => launchOf(navigator.launch.get(), (kernel ?? "") as KernelId),
+  )
+  const providerRegistry = useProviderRegistry()
   const form = useMemo(() => resolveNewRoom({ kernelId: (kernel ?? "") as KernelId, kernelName: present?.name ?? "", launch, alias: "", picks: selection.picks, now: Date.now() }), [kernel, present?.name, present?.machineName, launch, selection.picks, providerRegistry])
   const provider = form.rows.find(row => row.key === "provider")?.value ?? ""
   const account = form.rows.find(row => row.key === "account")?.value ?? ""
@@ -949,8 +1000,10 @@ function NewRoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "new
   )
 }
 
-export default function PhoneModelSheet(props: PhoneModelSheetProps) {
+const PhoneModelSheet = memo(function PhoneModelSheet(props: PhoneModelSheetProps) {
   return props.mode === "room" ? <RoomSheet {...props} /> : <NewRoomSheet {...props} />
-}
+})
+
+export default PhoneModelSheet
 
 warmHeadStyle("phone-model-sheet", phoneModelSheetStyles)

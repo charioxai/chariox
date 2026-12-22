@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { connectivityLabel, kernelConnectivity, type KernelConnectivity, type KernelsState, type OutlineKernel } from "@chariox/terminal-domain"
+import { memo, useMemo, useRef, useSyncExternalStore } from "react"
+import { connectivityLabel, defaultKernel, kernelConnectivity, kernelEntrySupportsServiceTier, kernelIsListed, listedKernelIds, shownKernelIds, type KernelConnectivity, type KernelId, type KernelsState, type OutlineKernel, type Store } from "@chariox/terminal-domain"
 import { useContext } from "react"
 import { LocalDeviceKernelContext } from "./use-dictation.js"
 
@@ -30,6 +31,34 @@ function deviceOnline(): boolean {
   return globalThis.navigator?.onLine !== false
 }
 
+/** Narrow signature of kernel roster, metadata, capabilities, and connectivity, ignoring heartbeat ticks. */
+export function kernelRosterSignature(kernels: KernelsState): string {
+  const parts: string[] = [
+    kernels.order.join("\x1f"),
+    listedKernelIds(kernels).join("\x1f"),
+    shownKernelIds(kernels).join("\x1f"),
+    defaultKernel(kernels) ?? "",
+  ]
+  for (const id of Object.keys(kernels.byId).sort()) {
+    const entry = kernels.byId[id as KernelId]
+    if (!entry) continue
+    const conn = kernelConnectivity(entry)
+    const connIssuer = conn.state === "access-expired" ? conn.issuer : ""
+    const rawConn = entry.connectivity
+    const rawIssuer = rawConn.state === "access-expired" ? rawConn.issuer : ""
+    parts.push(
+      `${id}\x1f${entry.name}\x1f${entry.machineId}\x1f${entry.machineName ?? ""}\x1f${kernelIsListed(entry) ? 1 : 0}\x1f${conn.state}\x1f${connIssuer}\x1f${rawConn.state}\x1f${rawIssuer}\x1f${connectivityLabel(conn)}\x1f${kernelEntrySupportsServiceTier(entry) ? 1 : 0}`,
+    )
+  }
+  return parts.join("\x1e")
+}
+
+/** Subscribes to `navigator.kernels` only when kernel roster, names, capabilities, or connectivity change (ignoring heartbeat ticks). */
+export function useKernelRoster(store: Pick<Store<KernelsState>, "get" | "subscribe">): KernelsState {
+  const sig = useSyncExternalStore(store.subscribe, () => kernelRosterSignature(store.get()))
+  return useMemo(() => { void sig; return store.get() }, [store, sig])
+}
+
 /** Resolves the selected machine's phone connectivity label (reconnecting or persistent offline) for the compact machine chip. */
 export function machineChipPhoneStatus(kernels: KernelsState, id: string, thisPhone: string | null = null): PhoneConnectivityDisplay | null {
   const item = kernels.byId[id]
@@ -41,7 +70,7 @@ export function machineChipPhoneStatus(kernels: KernelsState, id: string, thisPh
  * Minimal phone status pill: surfaces "Offline · Check connection" once reconnect settles persistently offline,
  * "Reconnecting to this phone…" while this phone's own kernel is away, or "Reconnecting…" if the machine chip is hidden/absent.
  */
-export function PhoneConnectivityPill({ selected, outline, chipVisible = true }: {
+export const PhoneConnectivityPill = memo(function PhoneConnectivityPill({ selected, outline, chipVisible = true }: {
   readonly selected: OutlineKernel | null
   readonly outline?: readonly OutlineKernel[]
   readonly chipVisible?: boolean
@@ -62,14 +91,14 @@ export function PhoneConnectivityPill({ selected, outline, chipVisible = true }:
             : null
   if (!pill) return null
   return <div className="phone-connectivity-notice"><span className="phone-connectivity-pill" role="status" aria-live="polite" data-phone-connectivity={pill.kind}>{pill.text}</span></div>
-}
+})
 
 /**
  * Every machine indicator renders the status already settled by the domain store. Only a link that was up and is being reopened spins;
  * an unconfirmed or still-connecting machine is grey (checking), never green, until connected. A machine certainly lost or
  * too old to open is red only in the Machines window, where it can be removed or updated; every other surface draws it settled grey. `busy` is for a thing in progress that is not a machine link (a machine starting, a copy running).
  */
-export function KernelStatus({ connectivity, name, busy = false }: { readonly connectivity: KernelConnectivity | null; readonly name?: string; readonly busy?: boolean }) {
+export const KernelStatus = memo(function KernelStatus({ connectivity, name, busy = false }: { readonly connectivity: KernelConnectivity | null; readonly name?: string; readonly busy?: boolean }) {
   const status = connectivity ?? { state: "unknown" as const }
   const waiting = busy || status.state === "reconnecting"
   const steady = status.state === "connected"
@@ -81,17 +110,80 @@ export function KernelStatus({ connectivity, name, busy = false }: { readonly co
   return <span className={`kernel-status-dot ${style}`} data-kernel-status={status.state} role="img" aria-label={name ? `Machine ${name} ${label}` : label}>
     {waiting ? <svg viewBox="0 0 16 16" aria-hidden="true">{Array.from({ length: 8 }, (_, index) => <line key={index} x1="8" y1="1" x2="8" y2="4" transform={`rotate(${index * 45} 8 8)`} />)}</svg> : null}
   </span>
-}
+})
 
 /** Renders the central status dot for a kernel id from the store without views reading connection state. */
-export function KernelStatusOf({ kernels, id, name }: { readonly kernels: { readonly byId: Readonly<Record<string, { readonly connectivity: KernelConnectivity; readonly machinePresence?: KernelsState["byId"][string]["machinePresence"]; readonly link?: KernelsState["byId"][string]["link"]; readonly failedAttempts?: number } | undefined>> }; readonly id: string; readonly name?: string }) {
+export const KernelStatusOf = memo(function KernelStatusOf({ kernels, id, name }: { readonly kernels: { readonly byId: Readonly<Record<string, { readonly connectivity: KernelConnectivity; readonly machinePresence?: KernelsState["byId"][string]["machinePresence"]; readonly link?: KernelsState["byId"][string]["link"]; readonly failedAttempts?: number } | undefined>> }; readonly id: string; readonly name?: string }) {
   const item = kernels.byId[id]
   const connectivity = item ? (item.machinePresence !== undefined ? kernelConnectivity({ connectivity: item.connectivity, machinePresence: item.machinePresence, link: item.link, failedAttempts: item.failedAttempts }) : item.connectivity) : null
   return <KernelStatus connectivity={connectivity} name={name} />
+})
+
+/** Primitive signature for KernelConnectivity so stores ignore healthy heartbeat churn that leaves connectivity unchanged. */
+export function kernelConnectivitySignature(connectivity: KernelConnectivity | null): string {
+  if (!connectivity) return ""
+  switch (connectivity.state) {
+    case "unknown":
+    case "offline":
+    case "connecting":
+      return connectivity.state
+    case "connected":
+    case "needs-update":
+      return `${connectivity.state}\0${connectivity.protocol ?? ""}`
+    case "reconnecting":
+      return `${connectivity.state}\0${connectivity.reason}\0${connectivity.since ?? ""}`
+    case "unreachable":
+      return `${connectivity.state}\0${connectivity.reason}`
+    case "access-expired":
+      return `${connectivity.state}\0${connectivity.issuer}`
+  }
 }
 
+/** Shallow equality over the kernel-level fields of `OutlineKernel` (ignoring Room/Project/Agent/heartbeat churn) for phone bar and MachineChip stability. */
+export function sameOutlineKernelChoices(prev: readonly OutlineKernel[], next: readonly OutlineKernel[]): boolean {
+  if (prev === next) return true
+  if (prev.length !== next.length) return false
+  for (let i = 0; i < prev.length; i++) {
+    const a = prev[i]!
+    const b = next[i]!
+    if (
+      a.id !== b.id
+      || a.name !== b.name
+      || a.machineName !== b.machineName
+      || Boolean(a.shared) !== Boolean(b.shared)
+      || Boolean(a.stale) !== Boolean(b.stale)
+      || (a.connectivity.state !== "connected" && a.lastSeenAt !== b.lastSeenAt)
+      || a.machinePresence !== b.machinePresence
+      || a.availability.machineUp !== b.availability.machineUp
+      || a.availability.shown !== b.availability.shown
+      || a.availability.listed !== b.availability.listed
+      || a.roomList.state !== b.roomList.state
+      || kernelConnectivitySignature(a.connectivity) !== kernelConnectivitySignature(b.connectivity)
+    ) return false
+  }
+  return true
+}
+
+/** Subscribes selectively to one kernel's derived connectivity so heartbeats with unchanged connectivity do not re-render. */
+export const LiveKernelStatus = memo(function LiveKernelStatus({ kernelsStore, id, name }: {
+  readonly kernelsStore: { readonly subscribe: (fn: () => void) => () => void; readonly get: () => KernelsState }
+  readonly id: string
+  readonly name?: string
+}) {
+  const cached = useRef<{ sig: string; value: KernelConnectivity | null }>({ sig: "", value: null })
+  const connectivity = useSyncExternalStore(kernelsStore.subscribe, () => {
+    const item = kernelsStore.get().byId[id]
+    const value = item ? (item.machinePresence !== undefined ? kernelConnectivity({ connectivity: item.connectivity, machinePresence: item.machinePresence, link: item.link, failedAttempts: item.failedAttempts }) : item.connectivity) : null
+    const sig = kernelConnectivitySignature(value)
+    if (sig === cached.current.sig) return cached.current.value
+    cached.current = { sig, value }
+    return value
+  })
+  return <KernelStatus connectivity={connectivity} name={name} />
+})
+
 /** The indicator with its words, for a row that names the kernel's state; a kernel that needs an update also says how to update it. */
-export function KernelStatusLine({ source, name, updateAdvice = "Update Chariox on that machine and restart it.", detail }: { readonly source: { readonly connectivity?: KernelConnectivity | null }; readonly name?: string; readonly updateAdvice?: string; /** Words that stay readable on hover beside the status, such as the relay's own error. */ readonly detail?: string | null }) {
+export const KernelStatusLine = memo(function KernelStatusLine({ source, name, updateAdvice = "Update Chariox on that machine and restart it.", detail }: { readonly source: { readonly connectivity?: KernelConnectivity | null }; readonly name?: string; readonly updateAdvice?: string; /** Words that stay readable on hover beside the status, such as the relay's own error. */ readonly detail?: string | null }) {
   if (!source.connectivity) return null
   return <span className="machines-status" data-tooltip={detail ?? undefined} data-tooltip-placement={detail ? "bottom" : undefined}><KernelStatus connectivity={source.connectivity} name={name} /><span>{connectivityLabel(source.connectivity)}{source.connectivity.state === "needs-update" && <span className="machines-step"> · {updateAdvice}</span>}</span></span>
-}
+})

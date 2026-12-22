@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The "Arrange tabs" popover of a window: pick a layout, drag tabs into its slots, apply. Nothing changes in the
 // window until Apply.
-import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react"
+import { memo, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react"
 
 import {
   arrangementGlyph, arrangementPresets, assignWindowToSlot, makeArrangementDraft, removeWindowFromSlots, resizeCustomArrangement, selectArrangement, tabArrangementOf, tabsForFrame,
@@ -18,6 +18,8 @@ import { trackPointerDrag } from "./tab-drag.js"
 import { windowIcon } from "./window-title.js"
 
 installTabArrangementStyles(tabArrangementStyles)
+
+ensureTabArrangementStyles()
 
 const dragStartDistance = 4
 const dropTargets = "[data-tab-arrangement-slot], [data-tab-arrangement-tray]"
@@ -35,7 +37,7 @@ function GlyphView({ glyph }: { readonly glyph: ArrangementGlyph }) {
 
 type Over = number | "tray" | null
 
-export function TabArrangementPopover({ anchor, frame, onApply, onClose }: { readonly anchor: HTMLElement | null; readonly frame: WindowFrame; readonly onApply: (draft: Arrangement) => void; readonly onClose: () => void }) {
+export const TabArrangementPopover = memo(function TabArrangementPopover({ anchor, frame, onApply, onClose }: { readonly anchor: HTMLElement | null; readonly frame: WindowFrame; readonly onApply: (draft: Arrangement) => void; readonly onClose: () => void }) {
   // Placed and focused from its own element once it is there (its code loads on the first open).
   const panel = useRef<HTMLElement>(null)
   useChoiceMenu(anchor, panel, onClose)
@@ -158,4 +160,4 @@ export function TabArrangementPopover({ anchor, frame, onApply, onClose }: { rea
       </footer>
     </section>
   )
-}
+})

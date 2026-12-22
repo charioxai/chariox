@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 export const phoneWorkSheetStyles = `
 @media (max-width: 700px) {
-  dialog.ds-modal:has(.ds-modal-inner[data-phone-sheet]) {
+  dialog.ds-modal[data-has-phone-sheet="true"] {
     inset: 0; box-sizing: border-box; margin: 0; padding: 0; width: 100%; max-width: none; max-height: none; height: 100dvh;
   }
   dialog.ds-modal > .ds-modal-inner[data-phone-sheet] {
@@ -14,7 +14,7 @@ export const phoneWorkSheetStyles = `
   .ds-modal .phone-sheet-controls .icon { width: 1.125rem; transform: rotate(180deg); }
   .hosted-phone-links { display: grid; }
   .hosted-phone-links a { display: flex; align-items: center; min-height: var(--touch-target); }
-  .terminal-os .shell-overlay:has(> [data-phone-sheet]) {
+  .terminal-os .shell-overlay[data-has-phone-sheet="true"] {
     inset: 0; padding: 0; display: block; backdrop-filter: none; animation: none;
     z-index: calc(var(--z-toast) * 7 + var(--z-sidebar) + var(--phone-sheet-level, 1));
   }
@@ -33,17 +33,17 @@ export const phoneWorkSheetStyles = `
     border-bottom-left-radius: 0; border-bottom-right-radius: 0;
   }
   /* Even a one-action sheet covers a window's reply row above the floating prompt. */
-  .terminal-os .shell[data-phone-window="true"] :is(.short-sheet,.provider-menu[role=menu])[data-phone-sheet] {
+  .terminal-os :is(.short-sheet,.provider-menu[role=menu])[data-phone-sheet][data-phone-window-sheet="true"] {
     min-height: min(var(--phone-sheet-height, 100dvh), calc(var(--phone-prompt-reserve, 4.5rem) + var(--touch-target) + 3 * var(--density-gap)));
   }
   .terminal-os .shell .provider-menu[role=menu][data-phone-sheet] { box-shadow: none !important; }
   .terminal-os .shell .provider-menu[role=menu][data-phone-sheet][data-sheet-dragging], .terminal-os[data-look] .shell .shell-overlay > [data-phone-sheet][data-sheet-dragging], .terminal-os[data-look] .shell :is(.provider-menu,.session-flyout-panel)[data-phone-sheet][data-sheet-dragging], .terminal-os .shell [data-phone-sheet][data-sheet-dragging] { box-shadow: none !important; }
   .terminal-os .shell .phone-menu-scrim { position: fixed; inset: 0; pointer-events: auto; background: var(--sheet-shade); transform: translateZ(0); contain: strict; }
-  .terminal-os .shell-overlay:has(> :is(.short-sheet,.phone-machine-detail)[data-phone-sheet]) { background: var(--sheet-shade); }
+  .terminal-os .shell-overlay[data-has-short-phone-sheet="true"] { background: var(--sheet-shade); }
   .terminal-os .short-sheet[data-phone-sheet] .dialog-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .terminal-os .phone-sheet-controls { position: sticky; top: 0; display: flex; align-items: center; min-height: var(--touch-target); padding-top: var(--density-pad-inline); z-index: calc(var(--z-raised) + 1); background: var(--panel); touch-action: none; }
-  .terminal-os .phone-sheet-controls:has(button)::before { content: ""; position: absolute; top: var(--density-radius); left: calc(50% - 1.125rem); width: 2.25rem; height: var(--density-pad-block); background: color-mix(in srgb, var(--muted) 42%, transparent); border-radius: var(--density-pad-block); }
-  .terminal-os .phone-sheet-controls:not(:has(button)) { display: none; }
+  .terminal-os .phone-sheet-controls[data-has-back="true"]::before { content: ""; position: absolute; top: var(--density-radius); left: calc(50% - 1.125rem); width: 2.25rem; height: var(--density-pad-block); background: color-mix(in srgb, var(--muted) 42%, transparent); border-radius: var(--density-pad-block); }
+  .terminal-os .phone-sheet-controls:not([data-has-back="true"]) { display: none; }
   .terminal-os [data-wait-detail] .ap-step-row { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); }
   .terminal-os [data-wait-detail] .ap-wait-stop { min-width: var(--touch-target); min-height: var(--touch-target); }
   .terminal-os [data-sub-agents-card] .project-tree-row { height: auto; min-height: var(--touch-target); }
@@ -59,17 +59,19 @@ export const phoneWorkSheetStyles = `
   .terminal-os [data-phone-sheet] :is(.agent-option-choices,.app-popup-body) { max-height: none; overflow: visible; }
   .terminal-os [data-phone-sheet] :is(.nav-row,.agent-option-choice,.work-icon-action,.work-editor-actions button,.work-editor-delete,.work-editor-save) { min-height: var(--touch-target); height: auto; white-space: normal; overflow-wrap: anywhere; }
   .terminal-os [data-phone-sheet] .agent-option-choice span { white-space: normal; }
+  /* Skip off-screen card layout/paint and drop multi-card shadows in phone overview sheets (Rooms/Workflows/Desks). */
+  .terminal-os .overview-sheet[data-phone-sheet] .overview-grid > .window-card { content-visibility: auto; contain-intrinsic-size: auto calc(var(--px) * 280); box-shadow: none !important; }
   @media (prefers-reduced-motion: no-preference) {
     .terminal-os .shell :is(.shell-overlay > :is(.short-sheet,.phone-machine-detail),.provider-menu[role=menu])[data-phone-sheet] {
       will-change: transform;
     }
     .terminal-os .shell :is(.shell-overlay > :is(.short-sheet,.phone-machine-detail),.provider-menu[role=menu])[data-phone-sheet]:not([data-sheet-dragging]) {
-      transition: transform var(--desk-slide-duration) cubic-bezier(0.22, 1, 0.36, 1);
+      transition: transform calc(var(--desk-slide-duration) * 0.18) cubic-bezier(0.22, 1, 0.36, 1);
       @starting-style { transform: translate3d(0, 100%, 0); }
     }
     .terminal-os .shell .phone-menu-scrim { will-change: opacity; }
     .terminal-os .shell .phone-menu-scrim:not([data-sheet-dragging]) {
-      transition: opacity var(--desk-slide-duration) ease-out;
+      transition: opacity calc(var(--desk-slide-duration) * 0.18) ease-out;
       @starting-style { opacity: 0; }
     }
   }

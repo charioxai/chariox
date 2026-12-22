@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
+import { memo, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { IconAntennaBars5, IconBluetooth, IconMoon, IconMapPin, IconUsers, IconPlane, IconSun, IconVolume, IconWifi } from "@tabler/icons-react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { Button } from "../design-system/Button.js"
@@ -226,7 +226,7 @@ function collectQuickSlots(
   return into
 }
 
-export function QuickSettings({ navigator, kernel, status, close, onSettings, onUnlockSim }: {
+export const QuickSettings = memo(function QuickSettings({ navigator, kernel, status, close, onSettings, onUnlockSim }: {
   navigator: Navigator; kernel: KernelId; status: ReturnType<typeof usePhoneStatus>
   close: () => void; onSettings: (section: QuickSettingsSection, kernel: KernelId) => void
   onUnlockSim?: () => void
@@ -259,8 +259,18 @@ export function QuickSettings({ navigator, kernel, status, close, onSettings, on
   useLayoutEffect(() => {
     const element = dialog.current!
     element.showModal()
-    element.focus({ preventScroll: true })
-    return () => element.close()
+    const view = element.ownerDocument.defaultView
+    let frame = 0
+    const focusDialog = () => {
+      frame = 0
+      if (element.isConnected && element.open) element.focus({ preventScroll: true })
+    }
+    if (typeof view?.requestAnimationFrame === "function") frame = view.requestAnimationFrame(focusDialog)
+    else focusDialog()
+    return () => {
+      if (frame && typeof view?.cancelAnimationFrame === "function") view.cancelAnimationFrame(frame)
+      element.close()
+    }
   }, [])
   return <dialog ref={dialog} className="phone-quick" aria-label="Quick settings" onCancel={close}
     onPointerDown={event => {
@@ -336,4 +346,4 @@ export function QuickSettings({ navigator, kernel, status, close, onSettings, on
       <div className="quick-grip" aria-hidden />
     </div>
   </dialog>
-}
+})

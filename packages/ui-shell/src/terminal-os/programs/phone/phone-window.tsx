@@ -3,7 +3,8 @@
 // Built-in Phone window (rows 1038, 1145): iOS-style floating bottom pill (Calls / Contacts / Keypad
 // + Search), shared iOS Contacts view on the kernel Contacts service (`Device.Contacts`), keypad
 // dialing, call log with missed badge, and live in-call screen (mute, speaker, DTMF, hang up, take over).
-import { useContext, useEffect, useMemo, useState } from "react"
+import { memo, useContext, useEffect, useMemo, useRef, useState } from "react"
+import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import {
   type CallSnapshot,
   type ContactSummary,
@@ -24,6 +25,7 @@ import { readDefaultInputMuted, unmuteDefaultInput } from "@chariox/terminal-dom
 import { useAction } from "../../data/use-action.js"
 import { useRecentCallDetail } from "../../data/use-call-transcript.js"
 import { useContactsData, type ContactsDataState } from "../../data/use-contacts-client.js"
+import { useFastTouchTap } from "../../use-fast-touch-tap.js"
 import { useHandsetService } from "../../data/use-phone-status.js"
 import { useOtherCallingMachines, usePhoneData } from "../../data/use-phone-client.js"
 import { SelectedMachineContext } from "../../selected-machine.js"
@@ -35,6 +37,8 @@ import { PhoneDialpad } from "./phone-dialpad.js"
 import { PhoneInCall } from "./phone-in-call.js"
 import { PhoneRecents, RecentNumberInfo, type RecentsFilter } from "./phone-recents.js"
 import { phoneProgramStyles } from "./phone-styles.js"
+
+warmHeadStyle("phone-program", phoneProgramStyles)
 
 export type PhoneTab = "keypad" | "recents" | "contacts"
 
@@ -78,7 +82,7 @@ function connectionFailure(call: CallSnapshot | undefined): string | null {
   }
 }
 
-export function PhoneWindow({
+export const PhoneWindow = memo(function PhoneWindow({
   navigator,
   client: injectedClient,
   contactsClient: injectedContactsClient,
@@ -93,6 +97,8 @@ export function PhoneWindow({
   onOpenVoiceSettings,
   now = Date.now,
 }: PhoneWindowProps) {
+  useHeadStyle("phone-program", phoneProgramStyles)
+  const bottomDockRef = useRef<HTMLElement>(null)
   const {
     client,
     status,
@@ -137,6 +143,8 @@ export function PhoneWindow({
   }, [sharedContacts, phoneContacts, phoneContactsLoading, phoneContactsUnavailable])
 
   const lookupContacts = effectiveContactsData.contacts.length > 0 ? effectiveContactsData.contacts : phoneContacts
+  const showBottomDock = Boolean(client && !activeCall && !liveCallId && !serviceNotice && !(statusLoaded && !isVoiceCapableKernel(status)))
+  useFastTouchTap(bottomDockRef, showBottomDock, ".phone-pill-tab, .phone-bottom-search")
 
   const [tab, setTab] = useState<PhoneTab>(tabRequest?.tab ?? initialTab)
   const [recent, setRecent] = useState<CallSnapshot | null>(null)
@@ -177,9 +185,27 @@ export function PhoneWindow({
 
   useEffect(() => {
     if (!activeCall || activeCall.state !== "active") return
+    let timer: ReturnType<typeof setInterval> | undefined
+    const start = () => {
+      if (timer || (typeof document !== "undefined" && document.hidden)) return
+      timer = setInterval(() => setClockMs(now()), 1000)
+    }
+    const stop = () => {
+      if (!timer) return
+      clearInterval(timer)
+      timer = undefined
+    }
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && document.hidden) stop()
+      else { setClockMs(now()); start() }
+    }
     setClockMs(now())
-    const timer = setInterval(() => setClockMs(now()), 1000)
-    return () => clearInterval(timer)
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility)
+    start()
+    return () => {
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility)
+      stop()
+    }
   }, [activeCall?.call_id, activeCall?.state, now])
 
   // A failure belongs to the call it was about and to the status it was read against: it goes when the call ends or
@@ -350,7 +376,6 @@ export function PhoneWindow({
   if (!client) {
     return (
       <div className="phone-window" data-phone-window>
-        <style>{phoneProgramStyles}</style>
         <PlaceholderView icon="phone" title="Phone" line="Connect a machine with a cellular modem to make calls." data-phone-disconnected />
       </div>
     )
@@ -363,7 +388,6 @@ export function PhoneWindow({
     const line = serviceNotice ?? error ?? (canReturn ? "Calls go through your phone" : noModemLine)
     return (
       <div className="phone-window" data-phone-window>
-        <style>{phoneProgramStyles}</style>
         <PlaceholderView icon="phone" title="Phone" line={line} data-phone-unavailable>
           {canReturn && handset && <button type="button" className="button-inverted" onClick={() => machine.select(handset)}>Use Mobile</button>}
           {!canReturn && machine && calling.machines.map(kernel => (
@@ -380,7 +404,6 @@ export function PhoneWindow({
 
   return (
     <div className="phone-window" data-phone-window>
-      <style>{phoneProgramStyles}</style>
 
       {sourceMicMuted && personCallOpen ? (
         <div className="phone-error" role="alert" data-phone-mic-muted>
@@ -413,7 +436,10 @@ export function PhoneWindow({
         </div>
       ) : null}
 
-      <div className={`phone-body${isContactsTab ? " phone-body-contacts" : ""}`}>
+      <div
+        className={`phone-body${isContactsTab ? " phone-body-contacts" : ""}`}
+        data-phone-view={activeCall ? "incall" : tab !== "keypad" && recentEntry && !showRecentContact ? "recent-detail" : undefined}
+      >
         {activeCall ? (
           <PhoneInCall
             call={activeCall}
@@ -513,7 +539,7 @@ export function PhoneWindow({
       </div>
 
       {!activeCall ? (
-        <nav className="phone-bottom-dock" aria-label="Phone views" data-phone-bottom-dock>
+        <nav ref={bottomDockRef} className="phone-bottom-dock" aria-label="Phone views" data-phone-bottom-dock>
           <div className="phone-bottom-pill" role="tablist" aria-label="Phone views">
             <button
               type="button"
@@ -571,4 +597,4 @@ export function PhoneWindow({
       ) : null}
     </div>
   )
-}
+})

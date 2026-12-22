@@ -3,7 +3,7 @@
 // Settings > Wi-Fi (lazy-loaded chunk, row 1040):
 // Debian / GNOME Mobile Wi-Fi structure in Chariox's shared components on top of o#2103 (`Device` Wi-Fi)
 // and o#2110 (`device_areas` / `device_area` kernel resource feed, zero polling).
-import { Fragment, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
+import { Fragment, memo, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
 import type { WifiJoinChoice, WifiNetwork } from "@chariox/kernel-client/device"
 import { exceedsVaultSecretLimit } from "@chariox/terminal-domain"
 import type { WifiPageSlotContext } from "./device-settings/device-settings-page.js"
@@ -38,7 +38,7 @@ interface PasswordTarget {
   readonly update?: boolean
 }
 
-export function WifiSettingsPage({
+export const WifiSettingsPage = memo(function WifiSettingsPage({
   navigator,
   kernelId,
   kernelName,
@@ -362,6 +362,7 @@ export function WifiSettingsPage({
                         <form
                           className="vault-unlock-form"
                           data-wifi-password-form={network.ssid}
+                          data-has-alert={passwordError ? "true" : undefined}
                           onSubmit={event => { void submitPassword(event) }}
                         >
                           <label className="work-editor-field">
@@ -540,4 +541,4 @@ export function WifiSettingsPage({
       ) : null}
     </div>
   )
-}
+})

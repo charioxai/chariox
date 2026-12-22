@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { memo } from "react"
 import type { FileEntry } from "@chariox/terminal-domain"
 
 import { Icon } from "../../icon.js"
@@ -10,7 +11,7 @@ import { folderLoading, type FolderRead } from "./use-folders.js"
 interface Row { readonly entry: FileEntry; readonly depth: number; readonly open: boolean }
 
 /** The folder tree of the editor view: the root's contents with the opened folders unfolded in place. */
-export function FilesTree({ reads, root, expanded, context }: { readonly reads: ReadonlyMap<string, FolderRead>; readonly root: string; readonly expanded: readonly string[]; readonly context: EntryContext }) {
+export const FilesTree = memo(function FilesTree({ reads, root, expanded, context }: { readonly reads: ReadonlyMap<string, FolderRead>; readonly root: string; readonly expanded: readonly string[]; readonly context: EntryContext }) {
   const rows: Row[] = []
   const refusals: { readonly after: number; readonly depth: number; readonly text: string }[] = []
   const walk = (folder: string, depth: number) => {
@@ -36,4 +37,4 @@ export function FilesTree({ reads, root, expanded, context }: { readonly reads: 
       {refusalAt(index + 1)}
     </div>)}
   </div>
-}
+})

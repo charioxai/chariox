@@ -179,6 +179,17 @@ export class Mirror2Navigation {
     const blobs = this.detachedBlobs.get(frame)
     if (blobs) { this.detachedBlobs.delete(frame); this.revokeUrls(blobs) }
   }
+  /** Reflects whether a visible non-parked mirror iframe is inert so screenshot.ts avoids `:has()` on `.kernel-browser-mirror`. */
+  syncBusyCursor(): void {
+    let busy = false
+    for (const child of this.container.children) {
+      if (child.tagName === 'IFRAME' && (child as HTMLIFrameElement).inert && child.hasAttribute('data-mirror-visible') && !child.hasAttribute('data-mirror-history-parked')) {
+        busy = true
+        break
+      }
+    }
+    this.container.toggleAttribute('data-mirror-busy', busy)
+  }
   private parkHistoryFrame(frame: HTMLIFrameElement): void {
     frame.inert = true
     frame.setAttribute('data-mirror-history-parked', '1')
@@ -192,6 +203,7 @@ export class Mirror2Navigation {
     frame.style.opacity = '0'
     frame.style.pointerEvents = 'none'
     frame.style.zIndex = '0'
+    this.syncBusyCursor()
   }
   private showHistoryFrame(frame: HTMLIFrameElement): void {
     frame.inert = true
@@ -204,11 +216,12 @@ export class Mirror2Navigation {
     frame.style.opacity = '1'
     frame.style.pointerEvents = 'auto'
     frame.style.zIndex = '1'
+    this.syncBusyCursor()
   }
   private retireFrame(frame: HTMLIFrameElement | undefined): void {
     if (!frame) return
     if (this.historyFrames.has(frame)) this.parkHistoryFrame(frame)
-    else this.releaseFrame(frame)
+    else { this.releaseFrame(frame); this.syncBusyCursor() }
   }
   private evictEntry(entry: HistoryEntry): void {
     this.historyFrames.delete(entry.frame)
@@ -289,6 +302,7 @@ export class Mirror2Navigation {
     this.frame.style.zIndex = '1'
     // Keep the outgoing frame inert until commit/handover confirms it is authoritative again.
     this.frame.inert = true
+    this.syncBusyCursor()
     return true
   }
   cancelHistoryPreview(interactive = true): boolean {
@@ -304,6 +318,7 @@ export class Mirror2Navigation {
     this.frame.style.pointerEvents = 'auto'
     this.frame.style.zIndex = '1'
     this.frame.inert = !interactive
+    this.syncBusyCursor()
     return true
   }
   clearHistory(keepFrame?: HTMLIFrameElement): void {
@@ -373,6 +388,7 @@ export class Mirror2Navigation {
       this.cancelLoad = this.cancelSpareLoad; this.cancelSpareLoad = undefined
       this.frame.inert = false; this.frame.style.display = 'block'
     } else [this.frame, this.loaded, this.mode] = this.create(mode)
+    this.syncBusyCursor()
     await this.loaded
   }
   present(complete = false): void {
@@ -433,6 +449,7 @@ export class Mirror2Navigation {
     if (this.held !== this.frame) this.retireFrame(this.held)
     this.held = undefined; this.historyShown = false
     this.spare ??= this.create(this.mode, true)
+    this.syncBusyCursor()
   }
   private dropSpare(): void {
     this.cancelSpareLoad?.(); this.cancelSpareLoad = undefined
@@ -445,6 +462,7 @@ export class Mirror2Navigation {
     if (this.held) { if (this.held !== this.frame) this.retireFrame(this.frame); this.frame = this.held; this.held = undefined; this.painted = true }
     this.clearHistory(this.frame)
     this.frame.inert = true; this.frame.style.pointerEvents = 'none'
+    this.syncBusyCursor()
   }
   close(): void {
     this.dropSpare(); this.cancelEmpty(); this.cancelSparse(); this.cancelLoad?.(); this.clearHistory()
@@ -453,6 +471,7 @@ export class Mirror2Navigation {
     this.held = undefined
     for (const blobs of this.detachedBlobs.values()) this.revokeUrls(blobs)
     this.detachedBlobs.clear()
+    this.syncBusyCursor()
   }
 }
 

@@ -1,12 +1,14 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // the API-backed subset of the whole-window Vault proposal.
-import { useEffect, useRef, useState } from "react"
+import { memo, useEffect, useRef, useState } from "react"
+import { useHeadStyle, warmHeadStyle } from "../head-style.js"
 
 import type { OutlineKernel, ProviderAccountsRegistry } from "@chariox/terminal-domain"
 import { filterVaultEntries, vaultLeaseLabel } from "@chariox/terminal-domain/vault"
 
 import { useCompact } from "../use-compact.js"
+import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { useStore } from "../use-store.js"
 import { VaultNewSecret } from "./vault-new-secret.js"
 import { useKernelVaultUnlock } from "../use-kernel-vault-unlock.js"
@@ -14,31 +16,37 @@ import { VaultSecretTable, type VaultEntryAction } from "./vault-secret-table.js
 import { VaultEntryDetail } from "./vault-entry-detail.js"
 import { vaultStyles } from "./vault-styles.js"
 import { inventoryTableStyles } from "../table-styles.js"
+
+const vaultHeadStyles = `${inventoryTableStyles}${vaultStyles}`
+warmHeadStyle("vault-window", vaultHeadStyles)
 import { PlaceholderView } from "./program-window.js"
 import { LoadingMark } from "../loading-mark.js"
+import { useQuarterMinuteNow } from "../minute-tick.js"
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
 
 /** Counts the minutes left of a timed unlock; a change of the lease arrives from the kernel resource feed. */
 function VaultLease({ expiresAt, singleUse, unlockAtStart }: { readonly expiresAt: number | null; readonly singleUse: boolean; readonly unlockAtStart: boolean }) {
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    if (expiresAt === null) return
-    setNow(Date.now())
-    const timer = setInterval(() => setNow(Date.now()), 15_000)
-    return () => clearInterval(timer)
-  }, [expiresAt])
+  const now = useQuarterMinuteNow(expiresAt !== null)
   return <span className="vault-lease">· {vaultLeaseLabel(expiresAt, now, singleUse, unlockAtStart)}</span>
 }
 
 /** The Vault of the selected machine; choosing another machine in the top bar shows that machine's Vault in place. `kernels` are the other machines that can lend a passphrase. */
-export function VaultWindow({ vaults, kernel, kernels, directoryReady = true, deskActive, requestedUnlock = false }: { readonly requestedUnlock?: boolean; readonly directoryReady?: boolean; readonly vaults: ProviderAccountsRegistry; readonly kernel: OutlineKernel | null; readonly kernels: readonly OutlineKernel[]; readonly deskActive: boolean }) {
+export const VaultWindow = memo(function VaultWindow({ vaults, kernel, kernels, directoryReady = true, deskActive, requestedUnlock = false }: { readonly requestedUnlock?: boolean; readonly directoryReady?: boolean; readonly vaults: ProviderAccountsRegistry; readonly kernel: OutlineKernel | null; readonly kernels: readonly OutlineKernel[]; readonly deskActive: boolean }) {
   if (!kernel) return directoryReady ? <div className="placeholder-view"><strong>No machines online</strong></div> : <LoadingMark data-vault-window />
   return <VaultKernelView key={kernel.id} vaults={vaults} kernel={kernel} kernels={kernels} deskActive={deskActive} requestedUnlock={requestedUnlock} />
-}
+})
 
-function VaultKernelView({ vaults, kernel, kernels, deskActive, requestedUnlock }: { readonly requestedUnlock: boolean; readonly vaults: ProviderAccountsRegistry; readonly kernel: OutlineKernel; readonly kernels: readonly OutlineKernel[]; readonly deskActive: boolean }) {
+const VaultKernelView = memo(function VaultKernelView({ vaults, kernel, kernels, deskActive, requestedUnlock }: { readonly requestedUnlock: boolean; readonly vaults: ProviderAccountsRegistry; readonly kernel: OutlineKernel; readonly kernels: readonly OutlineKernel[]; readonly deskActive: boolean }) {
+  useHeadStyle("vault-window", vaultHeadStyles)
   const title = "Vault"
   const phone = useCompact()
+  const bodyRef = useRef<HTMLDivElement>(null)
+  useFastTouchTap(
+    bodyRef,
+    Boolean(phone && deskActive),
+    "[data-vault-lock], [data-vault-unlock-at-start], [data-vault-new], [data-vault-entry], [data-vault-menu], .vault-unlock-button",
+    ".vault-credentials-page",
+  )
   const model = vaults.vaultForKernel(kernel.id)
   const entries = vaults.entriesForKernel(kernel.id)
   const inventory = useStore(entries.state)
@@ -84,9 +92,9 @@ function VaultKernelView({ vaults, kernel, kernels, deskActive, requestedUnlock 
   }
   useEffect(() => { if (phone && locked) { setCreating(false); select(null) } }, [phone, locked])
   const open = locked === false
-  return <div className="vault-window-body" {...cachedViewMarks("vault", locked !== null && !(open && !inventory.received))}>
-    <style>{inventoryTableStyles}{vaultStyles}</style>
-    <div className="vault-window-toolbar" role="toolbar" aria-label="Vault">{open ? <span className="vault-state" data-vault-status><strong>Unlocked</strong><VaultLease expiresAt={expiresAt} singleUse={singleUse} unlockAtStart={unlockAtStart} /></span> : null}<span className="vault-toolbar-spacer" />{open && lockable !== false && supportsUnlockAtStart ? <button type="button" className="button-secondary" data-vault-unlock-at-start={unlockAtStart ? "on" : "off"} disabled={!connected || Boolean(inventory.busy) || locking !== null || togglingStart} onClick={() => void toggleUnlockAtStart()}>{unlockAtStart ? "Disable auto-unlock" : "Unlock at start"}</button> : null}{open && lockable !== false ? <button type="button" className="button-secondary" data-vault-lock disabled={Boolean(inventory.busy) || locking !== null || togglingStart} onClick={() => void lock()}>{locking === "sending" ? "Sending…" : "Lock"}</button> : null}</div>
+  const showUnlockAtStart = open && lockable !== false && supportsUnlockAtStart
+  return <div ref={bodyRef} className="vault-window-body" {...cachedViewMarks("vault", locked !== null && !(open && !inventory.received))}>
+    <div className="vault-window-toolbar" data-has-unlock-at-start={showUnlockAtStart ? "true" : undefined} role="toolbar" aria-label="Vault">{open ? <span className="vault-state" data-vault-status><strong>Unlocked</strong><VaultLease expiresAt={expiresAt} singleUse={singleUse} unlockAtStart={unlockAtStart} /></span> : null}<span className="vault-toolbar-spacer" />{showUnlockAtStart ? <button type="button" className="button-secondary" data-vault-unlock-at-start={unlockAtStart ? "on" : "off"} disabled={!connected || Boolean(inventory.busy) || locking !== null || togglingStart} onClick={() => void toggleUnlockAtStart()}>{unlockAtStart ? "Disable auto-unlock" : "Unlock at start"}</button> : null}{open && lockable !== false ? <button type="button" className="button-secondary" data-vault-lock disabled={Boolean(inventory.busy) || locking !== null || togglingStart} onClick={() => void lock()}>{locking === "sending" ? "Sending…" : "Lock"}</button> : null}</div>
     {copyUnlockRequests.map(request => <div key={request.interactionId} className="vault-window-toolbar" data-vault-copy-unlock>
       <strong>Vault unlock requested</strong>
       <button type="button" className="button-inverted" disabled={!connected} onClick={ask}>{awaitingPassphrase ? "Create Vault" : "Unlock"}</button>
@@ -112,4 +120,4 @@ function VaultKernelView({ vaults, kernel, kernels, deskActive, requestedUnlock 
     {notice ? <p className="vault-action-notice" role="alert">{notice}</p> : null}
     {popup}
   </div>
-}
+})

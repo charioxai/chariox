@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // One prototype tooltip, including controls mounted after the shell and the person's current bindings.
-import { useEffect, useRef } from "react"
+import { memo, useEffect, useRef } from "react"
 import { createTooltipHover, formatShortcut, type KeyPlatform, type ShortcutAction, type ShortcutBindings } from "@chariox/terminal-os-model"
 
 export function tooltipHasVisibleOverflow(target: HTMLElement): boolean {
@@ -12,7 +12,7 @@ export function tooltipHasVisibleOverflow(target: HTMLElement): boolean {
   return labels.some(text => text.clientWidth > 0 ? text.scrollWidth > text.clientWidth : target.hasAttribute("data-tooltip-icon-only") && target.clientWidth > 0)
 }
 
-export function Tooltip({ bindings, platform }: { readonly bindings: ShortcutBindings; readonly platform: KeyPlatform }) {
+export const Tooltip = memo(function Tooltip({ bindings, platform }: { readonly bindings: ShortcutBindings; readonly platform: KeyPlatform }) {
   const tip = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const element = tip.current, doc = element?.ownerDocument, view = doc?.defaultView
@@ -77,6 +77,8 @@ export function Tooltip({ bindings, platform }: { readonly bindings: ShortcutBin
       },
     })
     const over = (event: PointerEvent) => {
+      // Touch taps emit pointerover right before pointerdown; skip hover tooltip checks, layout reads, and shell observers for touch (Row 1394).
+      if (event.pointerType === "touch") return
       const target = trigger(event.target)
       if (!target || target === trigger(event.relatedTarget)) return
       if (event.buttons || !tooltipHasVisibleOverflow(target)) { hide(); return }
@@ -84,7 +86,10 @@ export function Tooltip({ bindings, platform }: { readonly bindings: ShortcutBin
       active = target
       watch()
     }
-    const out = (event: PointerEvent) => { if (trigger(event.target) !== trigger(event.relatedTarget)) hide() }
+    const out = (event: PointerEvent) => {
+      if (event.pointerType === "touch") return
+      if (trigger(event.target) !== trigger(event.relatedTarget)) hide()
+    }
     const focus = (event: FocusEvent) => {
       const target = trigger(event.target)
       if (target?.matches(":focus-visible")) {
@@ -94,9 +99,9 @@ export function Tooltip({ bindings, platform }: { readonly bindings: ShortcutBin
       }
     }
     const key = (event: KeyboardEvent) => { if (event.key === "Escape") hide() }
-    root.addEventListener("pointerover", over); root.addEventListener("pointerout", out)
+    root.addEventListener("pointerover", over, { passive: true }); root.addEventListener("pointerout", out, { passive: true })
     root.addEventListener("focusin", focus); root.addEventListener("focusout", hide)
-    doc.addEventListener("pointerdown", hide); doc.addEventListener("keydown", key)
+    doc.addEventListener("pointerdown", hide, { passive: true }); doc.addEventListener("keydown", key)
     view.addEventListener("blur", hide); view.addEventListener("resize", hide); doc.addEventListener("scroll", hide, { capture: true, passive: true })
     return () => {
       hide()
@@ -107,4 +112,4 @@ export function Tooltip({ bindings, platform }: { readonly bindings: ShortcutBin
     }
   }, [bindings, platform])
   return <div ref={tip} className="app-tooltip" role="tooltip" aria-hidden="true" />
-}
+})

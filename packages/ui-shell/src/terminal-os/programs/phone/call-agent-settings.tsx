@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useState } from "react"
+import { memo, useState } from "react"
+import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import {
   validateCallAgentPromptAdditions,
   type CallAgentConfig,
@@ -9,6 +10,7 @@ import {
 } from "@chariox/terminal-domain"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
 import { ChoiceRow } from "../../choice-row.js"
+import { formatEnUsInteger } from "../../locale-format.js"
 import {
   useCallAgentSettings,
   type CallAgentOption,
@@ -40,6 +42,7 @@ const callAgentSettingsStyles = `
 .terminal-os .call-agent-prompt-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--density-pad-block); }
 @media (max-width: 700px) { .terminal-os .call-agent-default-prompt-summary { min-height: var(--touch-target); } }
 `
+warmHeadStyle("phone-call-agent-settings", callAgentSettingsStyles)
 
 function withCurrentOption(
   options: readonly { readonly id: string; readonly label: string }[],
@@ -50,7 +53,7 @@ function withCurrentOption(
   return [{ id: currentId, label: missingLabel ?? currentId }, ...options]
 }
 
-export function CallAgentSettingsView({
+export const CallAgentSettingsView = memo(function CallAgentSettingsView({
   model,
   machineName,
   openVault,
@@ -61,6 +64,7 @@ export function CallAgentSettingsView({
   readonly openVault?: (() => void) | undefined
 }) {
   // Undefined follows the phone's saved choice. Null is an unsaved choice of Off.
+  useHeadStyle("phone-call-agent-settings", callAgentSettingsStyles)
   const [draft, setDraft] = useState<CallAgentConfig | null>()
   const [promptTarget, setPromptTarget] = useState<string>("")
   const [defaultPromptDraft, setDefaultPromptDraft] = useState<string | undefined>()
@@ -284,7 +288,7 @@ export function CallAgentSettingsView({
                 data-call-agent-prompt-count
                 data-over-limit={activeValidation.chars > activeValidation.maxChars ? "true" : undefined}
               >
-                {activeValidation.chars.toLocaleString("en-US")} / {activeValidation.maxChars.toLocaleString("en-US")}
+                {formatEnUsInteger(activeValidation.chars)} / {formatEnUsInteger(activeValidation.maxChars)}
               </span>
             </div>
             <textarea
@@ -351,12 +355,11 @@ export function CallAgentSettingsView({
       {model.error ? (
         <p className="call-agent-settings-status" role="alert" data-call-agent-error>{model.error}</p>
       ) : null}
-      <style>{callAgentSettingsStyles}</style>
     </section>
   )
-}
+})
 
-export function CallAgentSettings({
+export const CallAgentSettings = memo(function CallAgentSettings({
   navigator,
   kernelId,
   machineName,
@@ -371,4 +374,4 @@ export function CallAgentSettings({
 }) {
   const model = useCallAgentSettings(navigator, kernelId, agents)
   return <CallAgentSettingsView key={kernelId} model={model} machineName={machineName} openVault={openVault} />
-}
+})

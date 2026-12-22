@@ -4,7 +4,7 @@ import { runtimeCardClass, runtimeCardCopy } from "@chariox/kernel-client/runtim
 // What a provider run waits on the person for, a permission prompt or a question, as a card in the agent's
 // transcript under the work it asks about. The kernel owns each one, so every client of the Room (and the TUI)
 // sees the same card and the first answer closes it.
-import { useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react"
+import { memo, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react"
 import { ChunkLoadFailed } from "./chunk-load-failed.js"
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
 import { reportUiError } from "./ui-error.js"
@@ -13,12 +13,15 @@ import { resolveAccessCardCopy, splitAccessRequester } from "./access-card-copy.
 import { formatRecentTimestamp } from "./recent-timestamp.js"
 import { ActionControl } from "./action-control.js"
 import { interactionCardStyles } from "./interaction-card-styles.js"
+import { formatLocaleDateTime } from "./locale-format.js"
+import { useMinuteNow } from "./minute-tick.js"
 import type { InteractionActions } from "./interaction-stripes.js"
 import { cancelPhoneField } from "./phone-sheet.js"
 import { Overlay } from "./overlay.js"
 import { installInteractionCardStyles } from "./shell-sheets.js"
 
 installInteractionCardStyles(interactionCardStyles)
+import { useCompact } from "./use-compact.js"
 import type { InteractionBrowser } from "./interaction-browser-region.js"
 import { VaultUnlockForm } from "./vault-unlock-form.js"
 import { PaymentDetail } from "./payment-approval-card.js"
@@ -28,12 +31,12 @@ import { readPromptFiles } from "./prompt-attachments.js"
 const interactionBrowserRegion = deferredChunk("interaction-browser-region.load", () => import("./interaction-browser-region.js"))
 type InteractionBrowserRegionProps = ComponentProps<typeof import("./interaction-browser-region.js")["InteractionBrowserRegion"]>
 
-function DeferredInteractionBrowserRegion(props: InteractionBrowserRegionProps) {
+const DeferredInteractionBrowserRegion = memo(function DeferredInteractionBrowserRegion(props: InteractionBrowserRegionProps) {
   const state = useDeferredChunk(interactionBrowserRegion)
   if (state === "loading") return null
   if (state === "failed") return <ChunkLoadFailed message="Browser view did not load." />
   return <state.InteractionBrowserRegion {...props} />
-}
+})
 
 // A task the kernel stopped is no question: nobody asked anything, the person may resume it.
 const kindLabel = (interaction: RoomInteraction) => isStoppedWork(interaction) ? "Stopped" : interaction.cardType === "kernel_access_grant" ? "Access" : interaction.kind === "permission" ? "Permission" : "Question"
@@ -86,7 +89,7 @@ const refusal = (error: unknown) => {
 }
 
 /** The browser's own file chooser answers an App's request for files; the button is the gesture that opens it. */
-export function ChooseFilesButton({ disabled, compact = true, onChosen }: { readonly disabled: boolean; readonly compact?: boolean; readonly onChosen: (files: readonly File[]) => void }) {
+export const ChooseFilesButton = memo(function ChooseFilesButton({ disabled, compact = true, onChosen }: { readonly disabled: boolean; readonly compact?: boolean; readonly onChosen: (files: readonly File[]) => void }) {
   const input = useRef<HTMLInputElement>(null)
   return (
     <>
@@ -94,10 +97,10 @@ export function ChooseFilesButton({ disabled, compact = true, onChosen }: { read
       <input ref={input} type="file" multiple hidden data-choose-files-input aria-label="Choose files" onChange={event => { const files = Array.from(event.target.files ?? []); event.target.value = ""; onChosen(files) }} />
     </>
   )
-}
+})
 
 /** A question's free-text answer ("Something else") on the card itself, as the old UI had it: the person answers without opening the request. A secret reply stays in the popup. */
-export function InlineReply({ custom, primary, disabled, className = "work-inline-reply", onSend }: { readonly custom: NonNullable<RoomInteraction["customChoice"]>; readonly primary: boolean; readonly disabled: boolean; readonly className?: string; readonly onSend: (reply: string) => void }) {
+export const InlineReply = memo(function InlineReply({ custom, primary, disabled, className = "work-inline-reply", onSend }: { readonly custom: NonNullable<RoomInteraction["customChoice"]>; readonly primary: boolean; readonly disabled: boolean; readonly className?: string; readonly onSend: (reply: string) => void }) {
   const [reply, setReply] = useState("")
   // The kernel counts a reply's characters, so the field has no length attribute that would count UTF-16 units.
   const tooShort = reply.trim().length === 0 || customReplyProblem(custom, reply) !== null
@@ -108,7 +111,7 @@ export function InlineReply({ custom, primary, disabled, className = "work-inlin
       <ActionControl action="interaction.answer"><button type="submit" className={`work-icon-action work-choice${primary ? " primary" : ""}`} data-action="reply-interaction-inline" disabled={disabled || tooShort}>Send</button></ActionControl>
     </form>
   )
-}
+})
 
 /** What a request asks, apart from where its page region currently is: a request the kernel changed under the same id differs. */
 const requestSignature = (interaction: RoomInteraction) => JSON.stringify([interaction.requestedAtMs, interaction.kind, interaction.level, interaction.title, interaction.message, interaction.choices.map(choice => [choice.id, choice.label]), interaction.customChoice, interaction.payment ?? null, interaction.appConfirmation ?? null, interaction.filePick?.operationId ?? null])
@@ -127,7 +130,7 @@ export interface InteractionCardRenderContext {
  * Every request is a folded stripe in the pane's work stack: its kind and the start of its words, with its answers on the stripe.
  * Stripes pile up; the words open the request whole as a popup over the pane.
  */
-export function InteractionCards({ roomId, interactions: allInteractions, actions, askedBy, agentName, roomTitle, machineName, held = false, menu, renderCard }: { readonly roomId: string; readonly interactions: readonly RoomInteraction[]; readonly actions: InteractionActions; readonly askedBy?: (interaction: RoomInteraction) => string | null; readonly agentName?: string; readonly roomTitle?: string; readonly machineName?: string; readonly held?: boolean
+export const InteractionCards = memo(function InteractionCards({ roomId, interactions: allInteractions, actions, askedBy, agentName, roomTitle, machineName, held = false, menu, renderCard }: { readonly roomId: string; readonly interactions: readonly RoomInteraction[]; readonly actions: InteractionActions; readonly askedBy?: (interaction: RoomInteraction) => string | null; readonly agentName?: string; readonly roomTitle?: string; readonly machineName?: string; readonly held?: boolean
   readonly menu?: (interaction: RoomInteraction) => ReactNode
   /** Lazy-loaded custom card renderer (used by the Notification center tiled canvas). */
   readonly renderCard?: (context: InteractionCardRenderContext) => ReactNode }) {
@@ -142,10 +145,9 @@ export function InteractionCards({ roomId, interactions: allInteractions, action
   const listed = interactions.map(interaction => `${interaction.id}\t${requestSignature(interaction)}`).join("\n")
   useEffect(() => { setAnswered(rows => { const now = new Set(listed.split("\n")); const kept = [...rows].filter(([id, signature]) => now.has(`${id}\t${signature}`)); return kept.length === rows.size ? rows : new Map(kept) }) }, [listed])
   // A request's age reads in minutes at the finest, so a minute's tick is enough to keep it true.
-  const [now, setNow] = useState(Date.now)
   const shown = interactions.filter(interaction => answered.get(interaction.id) !== requestSignature(interaction))
   const waiting = interactions.length > 0
-  useEffect(() => { if (!waiting) return; const timer = setInterval(() => setNow(Date.now()), 60_000); return () => clearInterval(timer) }, [waiting])
+  const now = useMinuteNow(waiting)
   const detail = shown.find(interaction => interaction.id === reading?.id && (interaction.kind === "choice" && !interaction.payment && !interaction.appConfirmation ? interaction.requestedAtMs === reading.requestedAtMs : requestSignature(interaction) === reading.signature))
   useEffect(() => { if (!detail) setReading(null) }, [detail])
   if (shown.length === 0) return null
@@ -217,15 +219,24 @@ export function InteractionCards({ roomId, interactions: allInteractions, action
         const leading = leadingChoice(interaction)
 
         const shortenedMessage = words !== null && !words.includes(interaction.message)
+        const hasInlineReply = Boolean(interaction.customChoice && !unlock && !interaction.customChoice.secret)
+        const hasWorkChoice = Boolean(
+          (interaction.kind === "choice" && !unlock && tabId && actions.showPage)
+          || (interaction.filePick && actions.grantFiles)
+          || (confirming && !inlineConfirm)
+          || visibleChoices.length > 0
+          || (!unlock && !confirming && visibleChoices.length === 0)
+          || interaction.customChoice,
+        )
         return (
-          <article key={interaction.id} className="agent-work-item" data-interaction-id={interaction.id} data-interaction-level={interaction.level} data-vault-unlock-card={unlock ? true : undefined} data-vault-payment-card={interaction.payment ? true : undefined} data-app-confirmation-card={confirming ? true : undefined} aria-label={label} aria-busy={pending === interaction.id}>
+          <article key={interaction.id} className="agent-work-item" data-interaction-id={interaction.id} data-interaction-level={interaction.level} data-work-choice={hasWorkChoice ? "true" : undefined} data-has-inline-reply={hasInlineReply ? "true" : undefined} data-has-inline-preview={inlineConfirm ? "true" : undefined} data-vault-unlock-card={unlock ? true : undefined} data-vault-payment-card={interaction.payment ? true : undefined} data-app-confirmation-card={confirming ? true : undefined} aria-label={label} aria-busy={pending === interaction.id}>
             <span className="work-kind">{kind}</span>
             <ActionControl action="interaction.answer"><button type="button" className="work-copy" data-action="read-interaction" title={shortenedMessage ? interaction.message : undefined} data-tooltip={!shortenedMessage ? (words ?? `${who(interaction)}${joined(interaction.title, interaction.message)}`) : undefined} data-tooltip-overflow={!shortenedMessage ? "span" : undefined} aria-label={`${words ?? `${who(interaction)}${joined(interaction.title, interaction.message)}`}. Read it`} onClick={() => read(interaction)}>
               <span role={failed ? "alert" : undefined}>{failed ?? words ?? <>{who(interaction)}{interaction.title} <code className="inline">{requestedCommand(interaction.message)}</code></>}</span>
             </button></ActionControl>
             {inlineConfirm ? <AppConfirmationPreviewRows preview={confirming!.preview!} /> : null}
             <span className="work-actions">
-              {time ? <time className="work-countdown" title={`Asked ${new Date(interaction.requestedAtMs).toLocaleString()}`}>{time}</time> : null}
+              {time ? <time className="work-countdown" title={`Asked ${formatLocaleDateTime(interaction.requestedAtMs)}`}>{time}</time> : null}
               {interaction.kind === "choice" && !unlock && tabId && actions.showPage ? <ActionControl action="browser.tab_show"><button type="button" className="work-icon-action work-choice" data-action="show-page" disabled={!!interaction.browserRoom && (actions.browser?.room?.roomId!==interaction.browserRoom.session_id || !actions.browser?.host.openRoom)} onClick={() => actions.showPage!(tabId, interaction.browserRegion?.tab_id === tabId ? { interactionId: interaction.id, generation: interaction.browserRegion.generation } : undefined)}>Show page</button></ActionControl> : null}
               {interaction.filePick && actions.grantFiles ? <ChooseFilesButton disabled={pending === interaction.id} onChosen={files => { void chooseFiles(interaction, files) }} /> : null}
               {confirming && !inlineConfirm ? <ActionControl action="interaction.answer"><button type="button" className="work-icon-action work-choice" data-action="review-interaction" onClick={() => read(interaction)}>Review</button></ActionControl> : null}
@@ -243,9 +254,10 @@ export function InteractionCards({ roomId, interactions: allInteractions, action
       {detail ? <InteractionDetail key={detail.id} browser={actions.browser} interaction={detail} asker={asker(detail)} askedByName={askedBy?.(detail) ?? null} room={roomTitle || null} machine={machineName || null} pending={held || pending === detail.id} problem={problem?.id === detail.id ? problem.text : null} noDanger={Boolean(renderCard)} onChoose={(choice, reply) => { void send(detail, choice, reply) }} onClose={() => setReading(null)} {...(actions.grantFiles ? { onFiles: (files: readonly File[]) => { void chooseFiles(detail, files) } } : {})} {...(actions.inspectConfirmationInput ? { onInspectFullInput: () => actions.inspectConfirmationInput!(detail) } : {})} /> : null}
     </>
   )
-}
+})
 
-function InteractionDetail({ browser, interaction, asker, askedByName = null, room, machine, pending, problem, noDanger = false, onChoose, onFiles, onInspectFullInput, onClose }: { readonly browser?: InteractionBrowser; readonly interaction: RoomInteraction; readonly asker: string; readonly askedByName?: string | null; readonly room: string | null; readonly machine: string | null; readonly pending: boolean; readonly problem: string | null; readonly noDanger?: boolean; readonly onChoose: (choice: RoomInteractionChoice | { readonly id: string; readonly requiresPasskey?: false }, reply?: string) => void; readonly onFiles?: (files: readonly File[]) => void; readonly onInspectFullInput?: () => Promise<string>; readonly onClose: () => void }) {
+const InteractionDetail = memo(function InteractionDetail({ browser, interaction, asker, askedByName = null, room, machine, pending, problem, noDanger = false, onChoose, onFiles, onInspectFullInput, onClose }: { readonly browser?: InteractionBrowser; readonly interaction: RoomInteraction; readonly asker: string; readonly askedByName?: string | null; readonly room: string | null; readonly machine: string | null; readonly pending: boolean; readonly problem: string | null; readonly noDanger?: boolean; readonly onChoose: (choice: RoomInteractionChoice | { readonly id: string; readonly requiresPasskey?: false }, reply?: string) => void; readonly onFiles?: (files: readonly File[]) => void; readonly onInspectFullInput?: () => Promise<string>; readonly onClose: () => void }) {
+  const compact = useCompact()
   const [reply, setReply] = useState("")
   const unlock = vaultUnlockOptions(interaction)
   const custom = unlock ? null : interaction.customChoice
@@ -263,7 +275,7 @@ function InteractionDetail({ browser, interaction, asker, askedByName = null, ro
     : null
   const sudoLabels = sudo ? [room ?? sudo.room, machine].filter((value): value is string => Boolean(value)) : []
   return (
-    <Overlay label={sudo ? sudo.title : (resolved.title || kindLabel(interaction))} className={hasBrowserRegion ? "app-popup work-editor-popup browser-region-popup" : "app-popup work-editor-popup"} layer="app-popup-layer" onClose={onClose}>
+    <Overlay label={sudo ? sudo.title : (resolved.title || kindLabel(interaction))} className={hasBrowserRegion ? "app-popup work-editor-popup browser-region-popup" : "app-popup work-editor-popup"} layer={hasBrowserRegion ? "app-popup-layer browser-region-popup-layer" : "app-popup-layer"} deferFocus={compact ? "after-transition" : false} onClose={onClose}>
       <div data-interaction-detail={interaction.id}>
         <div className="app-popup-body">
           {showAccessOrigin && machine ? <p className="passkey-popup-meta" data-interaction-target-machine><strong>{runtimeCardCopy.kernel_access_grant.target_machine_label}:</strong> {machine}</p> : null}
@@ -317,4 +329,4 @@ function InteractionDetail({ browser, interaction, asker, askedByName = null, ro
       </div>
     </Overlay>
   )
-}
+})

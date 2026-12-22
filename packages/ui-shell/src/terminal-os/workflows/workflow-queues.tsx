@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useState } from "react"
+import { memo, useEffect, useState } from "react"
 import { clearWorkflowPromptQueueRequest, createWorkflowPromptQueueRequest, removeWorkflowPromptQueueRequest, updateWorkflowPromptQueueRequest } from "@chariox/terminal-domain"
 import type { RuntimeSessionSummary, RuntimeWorkflowPromptQueueDefinition } from "@chariox/kernel-transport/runtime-types"
 import { ActionControl } from "../action-control.js"
@@ -10,7 +10,7 @@ import type { WorkflowSession } from "./workflow-session.js"
 type Action = (action: () => Promise<unknown>) => void
 const priorityValue = (value: string) => value.trim() !== "" && Number.isInteger(Number(value)) && Number(value) >= -2147483648 && Number(value) <= 2147483647
 
-export function WorkflowQueues({ session, workflowId, controller, run }: { readonly session: RuntimeSessionSummary; readonly workflowId: string; readonly controller: WorkflowSession; readonly run: Action }) {
+export const WorkflowQueues = memo(function WorkflowQueues({ session, workflowId, controller, run }: { readonly session: RuntimeSessionSummary; readonly workflowId: string; readonly controller: WorkflowSession; readonly run: Action }) {
   const [alias, setAlias] = useState("")
   const [priority, setPriority] = useState("0")
   const [busy, setBusy] = useState(false)
@@ -34,9 +34,9 @@ export function WorkflowQueues({ session, workflowId, controller, run }: { reado
     </section>
     <section className="workflow-settings-section workflow-queued-prompts"><header><span>Queued prompts</span></header>{prompts.length ? prompts.map(prompt => <article key={prompt.id}><span>{prompt.prompt}</span><small>{(prompt.queue_id ? queueAliasById.get(prompt.queue_id) : undefined) || prompt.queue_id}</small></article>) : <p className="workflow-settings-muted">No queued prompts</p>}</section>
   </>
-}
+})
 
-function QueueRow({ queue, sessionId, workflowId, request, disabled }: { readonly queue: RuntimeWorkflowPromptQueueDefinition; readonly sessionId: string; readonly workflowId: string; readonly request: (request: Record<string, unknown>) => void; readonly disabled: boolean }) {
+const QueueRow = memo(function QueueRow({ queue, sessionId, workflowId, request, disabled }: { readonly queue: RuntimeWorkflowPromptQueueDefinition; readonly sessionId: string; readonly workflowId: string; readonly request: (request: Record<string, unknown>) => void; readonly disabled: boolean }) {
   const [alias, setAlias] = useState(queue.alias ?? queue.id)
   const [priority, setPriority] = useState(String(queue.priority ?? 0))
   useEffect(() => { setAlias(queue.alias ?? queue.id); setPriority(String(queue.priority ?? 0)) }, [queue.id, queue.alias, queue.priority])
@@ -55,4 +55,4 @@ function QueueRow({ queue, sessionId, workflowId, request, disabled }: { readonl
       </span>
     </div>
   </article>
-}
+})

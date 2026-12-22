@@ -3,36 +3,46 @@
 import { ContactAvatar } from "../contacts/contact-avatar.js"
 import { contactAvatarStyles } from "../contacts/contacts-styles.js"
 import { Icon } from "../../icon.js"
-import { useLayoutEffect, useRef } from "react"
+import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
+import { memo, useEffect, useLayoutEffect, useRef } from "react"
 import { formatDialNumber } from "@chariox/terminal-domain/phone"
 
 export const displayParty = (contactName: string | null | undefined, number: string | null | undefined) =>
   contactName?.trim() || (number && formatDialNumber(number)) || "Unknown caller"
 
 /** Fit the name to the visible screen after zoom, resizing or a change of caller. */
-export function CallerHeading({ name, number }: { readonly name: string; readonly number?: string | null | undefined }) {
+export const CallerHeading = memo(function CallerHeading({ name, number }: { readonly name: string; readonly number?: string | null | undefined }) {
   const ref = useRef<HTMLHeadingElement>(null)
-  useLayoutEffect(() => {
-    const heading = ref.current!
-    const fit = () => {
-      if (!heading.clientWidth) return
-      heading.style.removeProperty("--caller-scale")
-      if (heading.scrollWidth > heading.clientWidth) {
-        const scale = Math.max(1, 2 * (heading.clientWidth - 1) / heading.scrollWidth)
-        heading.style.setProperty("--caller-scale", String(scale))
-      }
+  const lastFitRef = useRef<{ readonly name: string; readonly width: number } | null>(null)
+  const fitRef = useRef<() => void>(() => {})
+  fitRef.current = () => {
+    const heading = ref.current
+    if (!heading || heading.closest("[hidden]")) return
+    const width = heading.clientWidth
+    if (!width) return
+    if (lastFitRef.current && lastFitRef.current.name === name && lastFitRef.current.width === width) return
+    lastFitRef.current = { name, width }
+    if (heading.style.getPropertyValue("--caller-scale")) heading.style.removeProperty("--caller-scale")
+    if (heading.scrollWidth > width) {
+      const scale = Math.max(1, 2 * (width - 1) / heading.scrollWidth)
+      heading.style.setProperty("--caller-scale", String(scale))
     }
-    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(fit) : null
-    observer?.observe(heading)
-    fit()
-    return () => observer?.disconnect()
-  }, [name])
+  }
+  useLayoutEffect(() => { fitRef.current() }, [name])
+  useEffect(() => {
+    const heading = ref.current
+    const ObserverCtor = heading?.ownerDocument.defaultView?.ResizeObserver ?? (typeof ResizeObserver === "function" ? ResizeObserver : null)
+    if (!heading || !ObserverCtor) return
+    const observer = new ObserverCtor(() => { fitRef.current() })
+    observer.observe(heading)
+    return () => observer.disconnect()
+  }, [])
   const formatted = number && formatDialNumber(number)
   return <>
     <h2 ref={ref} className="incoming-call-screen-caller">{name}</h2>
     {formatted && formatted !== name && number !== name ? <small dir="ltr">{formatted}</small> : null}
   </>
-}
+})
 
 const shell = ".terminal-os[data-look] .shell"
 export const conversationMaterial = `
@@ -73,17 +83,16 @@ ${contactAvatarStyles}
   flex: none; width: auto; height: calc(68 * var(--px)); min-height: calc(68 * var(--px)); padding-inline: calc(24 * var(--px)); border-radius: calc(999 * var(--px)); corner-shape: round;
 }
 `
+warmHeadStyle("phone-conversation", conversationStyles)
 
-export function CallerAvatar({ name, photo }: { readonly name: string | null | undefined; readonly photo?: string | null | undefined }) {
+export const CallerAvatar = memo(function CallerAvatar({ name, photo }: { readonly name: string | null | undefined; readonly photo?: string | null | undefined }) {
+  useHeadStyle("phone-conversation", conversationStyles)
   return (
-    <>
-      <style>{conversationStyles}</style>
-      <ContactAvatar size="lg" contact={{ name: name ?? "", phones: [], emails: [], ...(photo && { photo_data_url: photo }) }} />
-    </>
+    <ContactAvatar size="lg" contact={{ name: name ?? "", phones: [], emails: [], ...(photo && { photo_data_url: photo }) }} />
   )
-}
+})
 
-export function HangUpButton({ busy, onHangup }: { readonly busy: boolean; readonly onHangup: () => void }) {
+export const HangUpButton = memo(function HangUpButton({ busy, onHangup }: { readonly busy: boolean; readonly onHangup: () => void }) {
   return (
     <button
       type="button"
@@ -98,4 +107,4 @@ export function HangUpButton({ busy, onHangup }: { readonly busy: boolean; reado
       <Icon name="phone" />
     </button>
   )
-}
+})

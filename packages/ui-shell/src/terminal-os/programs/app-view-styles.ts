@@ -15,7 +15,8 @@ export const appViewStyles = `
 /* Keep alpha < 1 so Chromium never marks the opaque-origin App iframe occluded and throttles its rAF before first paint. */
 .terminal-os .workspace-app-view .app-view-loading-overlay { position: absolute; inset: 0; z-index: var(--z-raised); background: color-mix(in srgb, var(--panel) 99%, transparent); display: flex; flex-direction: column; }
 .terminal-os .workspace-app-view .app-view-progress { position: relative; width: min(calc(var(--density-row) * 5), 60%); height: calc(var(--density-pad-block) * 0.75); margin-top: var(--density-pad-block); border-radius: var(--tooltip-radius); background: var(--line); overflow: hidden; }
-.terminal-os .workspace-app-view .app-view-progress-bar { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width var(--desk-slide-duration) ease-out; }
+.terminal-os .workspace-app-view .app-view-progress-bar { display: block; height: 100%; border-radius: inherit; background: var(--accent); transform-origin: left center; transition: transform var(--desk-slide-duration) ease-out; }
+.terminal-os .workspace-app-view .app-view-progress.is-determinate .app-view-progress-bar { width: 100%; }
 .terminal-os .workspace-app-view .app-view-progress.is-indeterminate .app-view-progress-bar { width: 40%; animation: app-view-progress-slide calc(var(--desk-slide-duration) * 5) ease-in-out infinite; }
 @keyframes app-view-progress-slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(250%); } }
 @media (prefers-reduced-motion: reduce) { .terminal-os .workspace-app-view .app-view-progress.is-indeterminate .app-view-progress-bar { animation: none; width: 60%; margin-inline: auto; } }

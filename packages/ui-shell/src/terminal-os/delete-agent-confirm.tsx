@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Confirmation before deleting an agent whose own work or subtree has running agents.
 // Idle agents with no running descendants keep the direct delete-with-Undo flow.
-import { useLayoutEffect, useMemo, useRef } from "react"
+import { memo, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react"
 import {
   agentsOfRoom,
   waitReasonText,
@@ -20,12 +20,15 @@ import {
   type SessionHistoryOutlineTurn,
 } from "@chariox/terminal-domain"
 import { ensureDeleteAgentConfirmStyles } from "./delete-agent-confirm-styles.js"
+
+ensureDeleteAgentConfirmStyles(typeof document !== "undefined" ? document : null)
 import { useKernelUnreachable } from "./kernel-unreachable.js"
 import { Overlay } from "./overlay.js"
+import { useCompact } from "./use-compact.js"
 import { subAgentRows, type SubAgentRow } from "./sub-agent-list.js"
 import type { AgentTree } from "./sub-agent-tree.js"
 import { useOpenRoomSnapshot } from "./open-room-snapshot.js"
-import { useStore } from "./use-store.js"
+import { useFilteredStore } from "./use-store.js"
 
 export interface RunningAgentEntry {
   readonly id: string
@@ -145,8 +148,15 @@ export function useRunningAgentsForDelete(
   transcripts?: Readonly<Record<string, RoomTranscript>>,
 ): readonly RunningAgentEntry[] {
   const unreachable = useKernelUnreachable(navigator, target.kernelId)
-  const listedAgents = useStore(navigator.agents)
-  const pendingPrompts = useStore(navigator.prompts.pending)
+  const roomAgents = useSyncExternalStore(
+    navigator.agents.subscribe,
+    () => agentsOfRoom(navigator.agents.get(), target.kernelId, target.sessionId),
+  )
+  const pendingPrompts = useFilteredStore(
+    navigator.prompts.pending,
+    `${target.kernelId}\0${target.sessionId}`,
+    row => row.agent.kernelId === target.kernelId && row.agent.sessionId === target.sessionId,
+  )
   const openRoom = useOpenRoomSnapshot(target.kernelId, target.sessionId)
   const resolvedAgent = useMemo<DeleteAgentTargetInfo>(() => {
     const roomAgent = openRoom?.agents.find(candidate => candidate.id === target.agentId)
@@ -164,8 +174,8 @@ export function useRunningAgentsForDelete(
   }, [openRoom, target.agentId, agent])
   const resolvedTranscripts = transcripts ?? openRoom?.transcripts
   const listed = useMemo(
-    () => agentsOfRoom(listedAgents, target.kernelId, target.sessionId).find(candidate => candidate.id === target.agentId),
-    [listedAgents, target.kernelId, target.sessionId, target.agentId],
+    () => roomAgents.find(candidate => candidate.id === target.agentId),
+    [roomAgents, target.agentId],
   )
   const tree = useMemo(() => openRoom?.trees.find(candidate => candidate.root === target.agentId), [openRoom, target.agentId])
   return useMemo(
@@ -174,7 +184,7 @@ export function useRunningAgentsForDelete(
   )
 }
 
-function ConfirmAgentDelete({ navigator, target, agent, transcripts, host, onCancel, onConfirm }: {
+const ConfirmAgentDelete = memo(function ConfirmAgentDelete({ navigator, target, agent, transcripts, host, onCancel, onConfirm }: {
   readonly navigator: Navigator
   readonly target: AgentRef
   readonly agent: DeleteAgentTargetInfo
@@ -185,9 +195,9 @@ function ConfirmAgentDelete({ navigator, target, agent, transcripts, host, onCan
 }) {
   const running = useRunningAgentsForDelete(navigator, target, agent, transcripts)
   return <DeleteAgentConfirm agentName={agent.name} targetId={target.agentId} running={running} host={host} onCancel={onCancel} onConfirm={onConfirm} />
-}
+})
 
-export function ConfirmAgentSummaryDelete({ navigator, agent, host, onClose }: {
+export const ConfirmAgentSummaryDelete = memo(function ConfirmAgentSummaryDelete({ navigator, agent, host, onClose }: {
   readonly navigator: Navigator
   readonly agent: AgentSummary
   readonly host?: HTMLElement
@@ -195,9 +205,9 @@ export function ConfirmAgentSummaryDelete({ navigator, agent, host, onClose }: {
 }) {
   const target = useMemo(() => ({ kernelId: agent.kernelId, sessionId: agent.roomId, agentId: agent.id }), [agent.kernelId, agent.roomId, agent.id])
   return <ConfirmAgentDelete navigator={navigator} target={target} agent={agent} host={host} onCancel={onClose} onConfirm={() => { navigator.prompts.deleteAgentWithUndo(target); onClose() }} />
-}
+})
 
-export function DeleteAgentConfirm({ agentName, targetId, running, host, onCancel, onConfirm }: {
+export const DeleteAgentConfirm = memo(function DeleteAgentConfirm({ agentName, targetId, running, host, onCancel, onConfirm }: {
   readonly agentName: string
   readonly targetId: string
   readonly running: readonly RunningAgentEntry[]
@@ -205,6 +215,7 @@ export function DeleteAgentConfirm({ agentName, targetId, running, host, onCance
   readonly onCancel: () => void
   readonly onConfirm: () => void
 }) {
+  const compact = useCompact()
   const bodyRef = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
     ensureDeleteAgentConfirmStyles(bodyRef.current?.ownerDocument ?? host?.ownerDocument ?? (typeof document !== "undefined" ? document : null))
@@ -215,7 +226,7 @@ export function DeleteAgentConfirm({ agentName, targetId, running, host, onCance
       ? `Deleting ${agentName} will stop its running work.`
       : `Deleting ${agentName} will stop ${running.length} running ${running.length === 1 ? "agent" : "agents"}.`
   return (
-    <Overlay label={`Delete ${agentName}`} className="app-popup delete-agent-popup" layer="app-popup-layer delete-agent-popup-layer" host={host} onClose={onCancel}>
+    <Overlay label={`Delete ${agentName}`} className="app-popup delete-agent-popup" layer="app-popup-layer delete-agent-popup-layer" host={host} deferFocus={compact ? "after-transition" : false} onClose={onCancel}>
       <div ref={bodyRef} className="app-popup-body" data-delete-agent-confirm={targetId}>
         <p>{summary}</p>
         {running.length > 0 ? (
@@ -235,4 +246,4 @@ export function DeleteAgentConfirm({ agentName, targetId, running, host, onCance
       </div>
     </Overlay>
   )
-}
+})

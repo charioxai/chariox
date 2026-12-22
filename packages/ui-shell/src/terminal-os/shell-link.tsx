@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { createContext, useContext, type ComponentPropsWithoutRef } from "react"
+import { createContext, memo, useContext, type ComponentPropsWithoutRef } from "react"
 
 export const KioskWifiContext = createContext<string | null>(null)
 export const KioskLinkContext = createContext<((href: string) => Promise<boolean>) | null>(null)
 
 /** Chromium previews href on hover and focus, before a click can be intercepted. In the kiosk keep the
  * destination out of the DOM from the first render, including links focused when a menu opens. */
-export function ShellLink(props: ComponentPropsWithoutRef<"a"> & { href: string }) {
+export const ShellLink = memo(function ShellLink(props: ComponentPropsWithoutRef<"a"> & { href: string }) {
   const navigate = useContext(KioskLinkContext)
   if (!navigate) return <a {...props} />
   const { href, title, download, target, rel, onClick, onKeyDown, ...rest } = props
@@ -31,4 +31,4 @@ export function ShellLink(props: ComponentPropsWithoutRef<"a"> & { href: string 
       } else void navigate(href)
     }}
   />
-}
+})

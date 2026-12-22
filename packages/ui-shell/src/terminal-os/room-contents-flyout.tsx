@@ -1,12 +1,15 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { projectFlyoutStyles } from "./project-flyout-styles.js"
+import { useHeadStyle, warmHeadStyle } from "./head-style.js"
+
+warmHeadStyle("project-flyout", projectFlyoutStyles)
 import { useMenuKeys } from "./use-choice-menu.js"
 import { moveMenuFocus, position } from "./flyout-position.js"
 import { reportUiError } from "./ui-error.js"
 // The prototype's Room-tile flyout: its contents branches live beside the tile.
 import { KernelStatus } from "./kernel-status.js"
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react"
+import { memo, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react"
 import { createPortal } from "react-dom"
 import { providerFamilyName, type Navigator, type OutlineKernel, type OutlineRoom, type RoomChange, type AgentSummary } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
@@ -26,7 +29,7 @@ installProjectFlyoutStyles(projectFlyoutStyles)
 
 type Branch = "agents" | "workflows" | "collaborators"
 
-export function RoomContentsFlyout({ navigator, kernel, entry, anchor, openRoom, openWorkflow, close, keepOpen, delayClose, focusOnOpen, onConfirmDelete }: {
+export const RoomContentsFlyout = memo(function RoomContentsFlyout({ navigator, kernel, entry, anchor, openRoom, openWorkflow, close, keepOpen, delayClose, focusOnOpen, onConfirmDelete }: {
   readonly navigator: Navigator
   readonly kernel: OutlineKernel
   readonly entry: OutlineRoom
@@ -66,10 +69,13 @@ export function RoomContentsFlyout({ navigator, kernel, entry, anchor, openRoom,
   }, [deleteArmed])
   useLayoutEffect(() => { setBranch(null); setDetails(null); setAction(null); setDeletingAgent(null); setDeleteArmed(false) }, [entry.room.id])
   useLayoutEffect(() => {
-    const view = anchor.ownerDocument.defaultView!
+    const view = anchor.ownerDocument.defaultView
+    if (!view) return
+    let raf = 0
     const place = () => {
+      raf = 0
       const panel = primary.current
-      if (!panel) return
+      if (!panel || anchor.ownerDocument.hidden || !anchor.isConnected) return
       const rect = anchor.getBoundingClientRect()
       position(panel, rect.right + 7, rect.top, view)
       if (secondary.current && branch) {
@@ -83,18 +89,29 @@ export function RoomContentsFlyout({ navigator, kernel, entry, anchor, openRoom,
         position(tertiary.current, left, target.top, view)
       }
     }
+    const schedulePlace = () => {
+      if (anchor.ownerDocument.hidden) return
+      if (typeof view.requestAnimationFrame !== "function") { place(); return }
+      if (!raf) raf = view.requestAnimationFrame(place)
+    }
     place()
     const resize = typeof view.ResizeObserver === "function" ? new view.ResizeObserver(place) : null
     for (const panel of [primary.current, secondary.current, tertiary.current]) if (panel) resize?.observe(panel)
-    view.addEventListener("resize", place)
-    anchor.ownerDocument.addEventListener("scroll", place, true)
-    return () => { resize?.disconnect(); view.removeEventListener("resize", place); anchor.ownerDocument.removeEventListener("scroll", place, true) }
+    const scrollOptions = { capture: true, passive: true } as const
+    view.addEventListener("resize", schedulePlace)
+    anchor.ownerDocument.addEventListener("scroll", schedulePlace, scrollOptions)
+    return () => {
+      if (raf && typeof view.cancelAnimationFrame === "function") view.cancelAnimationFrame(raf)
+      resize?.disconnect()
+      view.removeEventListener("resize", schedulePlace)
+      anchor.ownerDocument.removeEventListener("scroll", schedulePlace, scrollOptions)
+    }
   }, [anchor, branch, collaborators, details])
   useEffect(() => {
     const hidden = () => { if (!anchor.isConnected || anchor.closest("[hidden]")) close() }
     const Observer = anchor.ownerDocument.defaultView!.MutationObserver
     const observer = new Observer(hidden)
-    observer.observe(anchor.closest("[data-window-id]") ?? anchor, { attributes: true, subtree: true, attributeFilter: ["hidden", "class"] })
+    observer.observe(anchor.closest("[data-window-id]") ?? anchor, { attributes: true, subtree: true, attributeFilter: ["hidden"] })
     return () => observer.disconnect()
   }, [anchor, close, action])
   useLayoutEffect(() => { if (focusOnOpen) primary.current?.querySelector<HTMLButtonElement>("[data-sidebar-flyout-group]")?.focus() }, [focusOnOpen])
@@ -108,11 +125,11 @@ export function RoomContentsFlyout({ navigator, kernel, entry, anchor, openRoom,
     keepOpen()
     setDeletingAgent(agent)
   }
+  useHeadStyle("project-flyout", projectFlyoutStyles)
   if (deletingAgent) {
     return <ConfirmAgentSummaryDelete navigator={navigator} agent={deletingAgent} host={host} onClose={close} />
   }
   return createPortal(<>
-    <style>{projectFlyoutStyles}</style>
     <div ref={layer} className="sidebar-session-flyout" data-room={entry.room.id} onPointerEnter={keepOpen} onPointerLeave={scheduleClose} onFocus={keepOpen} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) scheduleClose() }}>
       <section ref={primary} className="session-flyout-panel session-flyout-primary session-flyout-positioned" aria-label={`${entry.room.title} details`} onKeyDown={moveMenuFocus}>
         <div className="session-flyout-details session-preview-metadata"><div className="session-detail-row"><span><KernelStatus connectivity={kernel.connectivity} name={kernel.name} />Machine</span><strong>{kernel.name}</strong></div></div>
@@ -134,7 +151,7 @@ export function RoomContentsFlyout({ navigator, kernel, entry, anchor, openRoom,
     </div>
     {action ? <RoomSettingsMenu title={entry.room.title} trigger={action.anchor} initialAction="rename" onClose={() => setAction(null)} change={apply} /> : null}
   </>, host)
-}
+})
 
 /** Keyed by the agent's full identity by its caller: moving the pointer from one agent straight onto another must not carry an armed Archive/Delete over to the new agent. The prototype's third branch reuses the same settings as an agent pane. */
 function RoomAgentDetails({ navigator, agent, onConfirmDelete, close, roomOpen }: { readonly roomOpen: boolean; readonly navigator: Navigator; readonly agent: AgentSummary; readonly onConfirmDelete: (agent: AgentSummary) => void; readonly close: () => void }) {

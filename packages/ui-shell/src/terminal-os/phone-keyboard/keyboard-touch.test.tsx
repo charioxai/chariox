@@ -45,3 +45,48 @@ test("an accent key reads geometry before changing its press state and resolves 
   assert.equal(field.value.toLowerCase(), "th")
   assert.deepEqual(pressedAtRead, [false])
 })
+
+test("1365 Wave 10: control keys (backspace, shift, symbols, alpha) and touch dismiss commit on pointerdown without double-firing on pointerup/click", async t => {
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+  await act(async () => root.render(<><textarea data-prompt-input defaultValue="ab" /><PhoneKeyboardHost enabled initialLang="en" /></>))
+  const field = host.querySelector("textarea")!
+  field.setSelectionRange(2, 2)
+  await act(async () => { field.focus() })
+
+  const kbd = host.querySelector<HTMLElement>("[data-phone-keyboard]")!
+  const grid = host.querySelector<HTMLElement>("[data-kbd-grid]")!
+  const rect = new window.DOMRect(0, 0, 360, 238)
+  grid.getBoundingClientRect = () => rect
+  const alphaKeys = computeKeyRects("alpha", "en", rect)
+  const fireGrid = async (type: string, cx: number, cy: number) => {
+    await act(async () => {
+      grid.dispatchEvent(new window.MouseEvent(type, { clientX: cx, clientY: cy, bubbles: true, cancelable: true }))
+    })
+  }
+
+  // Backspace commits on pointerdown and does not delete a second character on pointerup.
+  const bksp = alphaKeys.find(k => k.key.action === "backspace")!
+  await fireGrid("pointerdown", bksp.cx, bksp.cy)
+  assert.equal(field.value, "a")
+  await fireGrid("pointerup", bksp.cx, bksp.cy)
+  assert.equal(field.value, "a")
+
+  // Symbols toggle commits on pointerdown and stays in symbols mode on pointerup.
+  const sym = alphaKeys.find(k => k.key.action === "mode-symbols")!
+  await fireGrid("pointerdown", sym.cx, sym.cy)
+  assert.equal(kbd.getAttribute("data-kbd-mode"), "symbols")
+  await fireGrid("pointerup", sym.cx, sym.cy)
+  assert.equal(kbd.getAttribute("data-kbd-mode"), "symbols")
+
+  // Dismiss button commits immediately on touch pointerdown and ignores follow-up synthetic click.
+  const dismiss = host.querySelector<HTMLButtonElement>('[data-action="kbd-dismiss"]')!
+  const down = new window.MouseEvent("pointerdown", { bubbles: true, cancelable: true })
+  Object.defineProperty(down, "pointerType", { value: "touch" })
+  await act(async () => { dismiss.dispatchEvent(down) })
+  assert.equal(kbd.hidden, true)
+  await act(async () => { dismiss.click() })
+  assert.equal(kbd.hidden, true)
+})

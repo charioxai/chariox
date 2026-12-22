@@ -3,7 +3,7 @@
 // The agents panel's content as the shell's slot mounts it: the person's agents, the search, the remembered filters and grouping,
 // and what opening an agent or changing a Room does. Where the panel sits (open, pinned, width) is the slot's. The panel itself is its
 // own chunk: a cold page draws its first paint from the remembered agents at once and loads the panel beside it.
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   agentsPanelChoicesOf, agentsPanelCollapsedStatusesOf, noAgentsPanelFilters, personAgentKey,
   type AccountUsageSummary, type AgentsPanelChoices, type AgentsPanelProjectRef, type AgentsPanelRoomRef, type KernelId, type Navigator, type PersonAgentRow, type PersonAgentStatus, type PersonAssistantRow, type RoomChange,
@@ -35,7 +35,7 @@ function useChoices({ device, section, change }: PersonLayout) {
   return [choices, setChoices] as const
 }
 
-export function AgentsPanelHost({ place, focusedAgent = null, navigator, layout, openRoom, openArchive, assistants = [], assistantMachines = [], selectedAssistant = null, onOpenAssistant, onCreateAssistant, onNewRoom, startButton, favoriteRooms, toggleFavorite, openProject, pinnedProjects, toggleProjectPin, choice, choiceApplied, shows, usageSummaries, onUsageVisible }: {
+export const AgentsPanelHost = memo(function AgentsPanelHost({ place, focusedAgent = null, navigator, layout, openRoom, openArchive, assistants = [], assistantMachines = [], selectedAssistant = null, onOpenAssistant, onCreateAssistant, onNewRoom, startButton, favoriteRooms, toggleFavorite, openProject, pinnedProjects, toggleProjectPin, choice, choiceApplied, shows, usageSummaries, onUsageVisible }: {
   readonly place: AgentsPanelPlace
   /** The currently focused agent across the shell, so the sidebar highlight matches the active Room pane and composer. */
   readonly focusedAgent?: string | null
@@ -165,4 +165,4 @@ export function AgentsPanelHost({ place, focusedAgent = null, navigator, layout,
     selected={selected} takeFocus={takeFocus} startButton={startButton} onOpen={onOpen} changeRoom={changeRoom} favoriteRooms={favoriteRooms} toggleFavorite={toggleFavorite}
     hiddenOpen={hiddenOpen} onToggleHidden={() => setHiddenOpen(value => !value)}
     openRoom={openRoomHeader} openProject={openProjectHeader} pinnedProjects={pinnedProjects} toggleProjectPin={toggleProjectPin} onSeeArchive={() => { leave(); openArchive() }} usageSummaries={usageSummaries} onUsageVisible={onUsageVisible} onBack={onBack} />
-}
+})

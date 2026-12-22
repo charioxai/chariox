@@ -1,30 +1,38 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from "react"
+import { memo, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from "react"
 import { createPortal } from "react-dom"
 
 // A window's z-index cannot rise above a modal. Use the browser top layer and release it
 // before unmount so the browser can restore focus to the interrupted window.
-export function CallScreen(props: ComponentProps<"dialog">) {
+export const CallScreen = memo(function CallScreen(props: ComponentProps<"dialog">) {
   const ref = useRef<HTMLDialogElement>(null)
   useLayoutEffect(() => {
     const dialog = ref.current!
     // Fixed positioning alone uses the layout viewport, which extends beyond
     // the visible screen when the user zooms, pans or raises the keyboard.
     const viewport = dialog.ownerDocument.defaultView?.visualViewport
+    let lastLeft = ""
+    let lastTop = ""
+    let lastWidth = ""
+    let lastHeight = ""
     const fit = () => {
-      if (!viewport) return
-      dialog.style.left = viewport.offsetLeft + "px"
-      dialog.style.top = viewport.offsetTop + "px"
-      dialog.style.width = viewport.width + "px"
-      dialog.style.height = viewport.height + "px"
+      if (!viewport || dialog.ownerDocument.hidden) return
+      const left = viewport.offsetLeft + "px"
+      const top = viewport.offsetTop + "px"
+      const width = viewport.width + "px"
+      const height = viewport.height + "px"
+      if (left !== lastLeft) { lastLeft = left; dialog.style.left = left }
+      if (top !== lastTop) { lastTop = top; dialog.style.top = top }
+      if (width !== lastWidth) { lastWidth = width; dialog.style.width = width }
+      if (height !== lastHeight) { lastHeight = height; dialog.style.height = height }
     }
     fit()
     dialog.showModal()
     // Focus the conversation itself when the first action would end it.
     if (dialog.hasAttribute("data-agent-call-fullscreen")) dialog.focus({ preventScroll: true })
     viewport?.addEventListener("resize", fit)
-    viewport?.addEventListener("scroll", fit)
+    viewport?.addEventListener("scroll", fit, { passive: true })
     return () => {
       viewport?.removeEventListener("resize", fit)
       viewport?.removeEventListener("scroll", fit)
@@ -32,7 +40,7 @@ export function CallScreen(props: ComponentProps<"dialog">) {
     }
   }, [])
   return <dialog {...props} ref={ref} className={`call-layer ${props.className ?? ""}`} onCancel={event => event.preventDefault()} />
-}
+})
 
 // A popover above a modal is still inert unless it belongs to that modal.
 // Move the portal host, not the React subtree, to keep unsent guidance and controls intact.
@@ -73,13 +81,23 @@ function useTopLayerPopover(
     // Opening order can differ from document order. Removing an open
     // dialog does not dispatch close, so also check for detached parents.
     const observer = new doc.defaultView!.MutationObserver(records => {
+      let changed = false
       for (const record of records) {
         if (record.type !== "attributes" || !(record.target instanceof doc.defaultView!.HTMLDialogElement)) continue
+        const had = dialogs.has(record.target)
+        const isModal = record.target.matches(":modal")
         dialogs.delete(record.target)
-        if (record.target.matches(":modal")) dialogs.add(record.target)
+        if (isModal) dialogs.add(record.target)
+        if (had !== isModal || isModal) changed = true
       }
-      for (const dialog of dialogs) if (!dialog.isConnected) dialogs.delete(dialog)
-      position()
+      for (const dialog of dialogs) {
+        if (!dialog.isConnected) {
+          dialogs.delete(dialog)
+          changed = true
+        }
+      }
+      const nextParent = [...dialogs].at(-1) ?? desktop
+      if (changed || host.parentElement !== nextParent) position()
     })
     observer.observe(doc.body, { subtree: true, childList: true, attributeFilter: ["open"] })
     return () => {
@@ -91,7 +109,7 @@ function useTopLayerPopover(
   }, [home, panelRef, host])
 }
 
-export function CallBanners({ children }: { readonly children: ReactNode }) {
+export const CallBanners = memo(function CallBanners({ children }: { readonly children: ReactNode }) {
   const home = useRef<HTMLDivElement>(null)
   const ref = useRef<HTMLDivElement>(null)
   const [host] = useState(() => document.createElement("div"))
@@ -100,12 +118,12 @@ export function CallBanners({ children }: { readonly children: ReactNode }) {
     <div ref={home} style={{ display: "contents" }} />
     {createPortal(<div ref={ref} popover="manual" className="center-view incoming-call-banners" role="region" aria-label="Active calls" data-incoming-call-banners>{children}</div>, host)}
   </>
-}
+})
 
 // Row 1275: reserves a dedicated shell grid strip above the Desk while mounting the interactive
 // compact call bar in a top-layer manual popover so Mute, Speaker, Hang up, and Expand remain
 // reachable above `.shell-overlay` and native modal dialogs without hiding Desk tiles.
-export function CallDock({ children }: { readonly children: ReactNode }) {
+export const CallDock = memo(function CallDock({ children }: { readonly children: ReactNode }) {
   const spacerRef = useRef<HTMLDivElement>(null)
   const home = useRef<HTMLDivElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
@@ -114,19 +132,26 @@ export function CallDock({ children }: { readonly children: ReactNode }) {
   const syncGeometry = () => {
     const spacer = spacerRef.current
     const panel = panelRef.current
-    if (!spacer || !panel) return
+    if (!spacer || !panel || spacer.ownerDocument.hidden || spacer.closest("[hidden]")) return
+    // Batch both geometry reads before mutating inline styles so CallDock never triggers read-write-read layout thrash (Row 1394).
     const rect = spacer.getBoundingClientRect()
-    if (rect.width > 0) {
-      panel.style.top = `${rect.top}px`
-      panel.style.left = `${rect.left}px`
-      panel.style.width = `${rect.width}px`
-      panel.style.right = "auto"
-    }
     const panelRect = panel.getBoundingClientRect()
+    if (rect.width > 0) {
+      const top = `${rect.top}px`
+      const left = `${rect.left}px`
+      const width = `${rect.width}px`
+      if (panel.style.top !== top) panel.style.top = top
+      if (panel.style.left !== left) panel.style.left = left
+      if (panel.style.width !== width) panel.style.width = width
+      if (panel.style.right !== "auto") panel.style.right = "auto"
+    }
     if (panelRect.height > 0) {
       const dockHeight = `${Math.ceil(panelRect.height)}px`
-      spacer.style.minHeight = dockHeight
-      spacer.closest<HTMLElement>(".shell")?.style.setProperty("--call-dock-h", dockHeight)
+      if (spacer.style.minHeight !== dockHeight) spacer.style.minHeight = dockHeight
+      const shellEl = spacer.closest<HTMLElement>(".shell")
+      if (shellEl && shellEl.style.getPropertyValue("--call-dock-h") !== dockHeight) {
+        shellEl.style.setProperty("--call-dock-h", dockHeight)
+      }
     }
   }
 
@@ -152,7 +177,9 @@ export function CallDock({ children }: { readonly children: ReactNode }) {
     resizeObserver?.observe(panel)
     const observedNotices = new Set<Element>()
     const shell = spacer.closest<HTMLElement>(".shell")
+    const terminalOs = spacer.closest<HTMLElement>(".terminal-os")
     if (shell) shell.dataset.hasCallDock = "true"
+    if (terminalOs) terminalOs.dataset.hasCallDock = "true"
     const syncNoticeObservers = () => {
       if (!shell || !resizeObserver) return
       const current = new Set<Element>(shell.querySelectorAll(":scope > .toast"))
@@ -177,17 +204,22 @@ export function CallDock({ children }: { readonly children: ReactNode }) {
     if (shell && shellObserver) {
       shellObserver.observe(shell, { childList: true, attributes: true, attributeFilter: ["class", "style"] })
     }
-    shell?.addEventListener("transitionend", syncGeometry)
+    const onShellTransitionEnd = (event: Event) => {
+      const target = event.target as Element | null
+      if (target === shell || target?.parentElement === shell) syncGeometry()
+    }
+    shell?.addEventListener("transitionend", onShellTransitionEnd)
     win.addEventListener("resize", syncGeometry)
     return () => {
       if (shell) {
         delete shell.dataset.hasCallDock
         shell.style.removeProperty("--call-dock-h")
       }
+      if (terminalOs) delete terminalOs.dataset.hasCallDock
       if (rafId) win.cancelAnimationFrame?.(rafId)
       resizeObserver?.disconnect()
       shellObserver?.disconnect()
-      shell?.removeEventListener("transitionend", syncGeometry)
+      shell?.removeEventListener("transitionend", onShellTransitionEnd)
       win.removeEventListener("resize", syncGeometry)
     }
   }, [])
@@ -202,4 +234,4 @@ export function CallDock({ children }: { readonly children: ReactNode }) {
       host,
     )}
   </>
-}
+})

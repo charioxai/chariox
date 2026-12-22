@@ -3,7 +3,7 @@
 // The stripes at the bottom of an agent pane: its queued prompts, goal, /waits
 // and the other work the kernel holds for it. A queued prompt can be edited or
 // cancelled; the kernel owns the rest, so those stripes only show it.
-import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { reportUiError } from "./ui-error.js"
 import { useActionFailureNotice } from "./data/data-context.js"
 import { formatRollbackReason, useAction } from "./data/use-action.js"
@@ -26,9 +26,11 @@ import { SubAgentsStripe } from "./sub-agents-stripe.js"
 import { subAgentStripe } from "./sub-agent-list.js"
 import type { AgentTree } from "./sub-agent-tree.js"
 import { useWorkRowMotion } from "./use-work-row-motion.js"
-import { useStore } from "./use-store.js"
+import { formatLocaleTime } from "./locale-format.js"
+import { useFilteredStore } from "./use-store.js"
 import { OpenMachinesRowContext } from "./pane-turn-info.js"
 import { usePaneNow } from "./pane-tick.js"
+import { useQuarterMinuteNow } from "./minute-tick.js"
 
 /** A command waiting longer than this shows a chip that opens its row in Machines. */
 const LONG_WAIT_MS = 120_000
@@ -41,7 +43,7 @@ function kindAndDetail(label: string): { readonly kind: string; readonly detail:
   return { kind: first, detail: more.join(" ") }
 }
 
-export function RoomWork({ deskActive = true, navigator, agent, name, banners, requests = null, usageLimit = null, sudoWindows = [], passkeys = [], interactionActions, subAgents, revokeSudo, readOnly = false, canControlGoal = false }: { /** A pane the person only reads: its rows show, and none of them can be edited, sent, stopped or revoked. */ readonly readOnly?: boolean; /** Only the Room's owner controls a goal; collaborators read its state and reason without action buttons. */ readonly canControlGoal?: boolean; /** The request stripes of this agent: every question or permission the pane waits on. */ readonly requests?: ReactNode; /** The stripe of a usage limit that stopped the agent. */ readonly usageLimit?: ReactNode; readonly deskActive?: boolean; readonly revokeSudo?: (id: string) => Promise<void>; readonly navigator: Navigator; readonly agent: AgentRef; readonly name: string; readonly banners: readonly RoomBanner[]; readonly sudoWindows?: readonly RoomSudoWindow[]; readonly passkeys?: readonly PasskeyPopupEntry[]; readonly interactionActions?: InteractionActions; /** The room agent's sub-agents and what a click on one does; the stripe shows only in the panel of the tree's root agent. */ readonly subAgents?: { readonly tree: AgentTree; readonly open: (agentId: string) => void } }) {
+export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, agent, name, banners, requests = null, hasWorkChoice = false, usageLimit = null, sudoWindows = [], passkeys = [], interactionActions, subAgents, revokeSudo, readOnly = false, canControlGoal = false }: { /** A pane the person only reads: its rows show, and none of them can be edited, sent, stopped or revoked. */ readonly readOnly?: boolean; /** Only the Room's owner controls a goal; collaborators read its state and reason without action buttons. */ readonly canControlGoal?: boolean; /** The request stripes of this agent: every question or permission the pane waits on. */ readonly requests?: ReactNode; /** Whether `requests` renders a `.work-choice` action row so the stack can drop CSS `:has(.work-choice)`. */ readonly hasWorkChoice?: boolean; /** The stripe of a usage limit that stopped the agent. */ readonly usageLimit?: ReactNode; readonly deskActive?: boolean; readonly revokeSudo?: (id: string) => Promise<void>; readonly navigator: Navigator; readonly agent: AgentRef; readonly name: string; readonly banners: readonly RoomBanner[]; readonly sudoWindows?: readonly RoomSudoWindow[]; readonly passkeys?: readonly PasskeyPopupEntry[]; readonly interactionActions?: InteractionActions; /** The room agent's sub-agents and what a click on one does; the stripe shows only in the panel of the tree's root agent. */ readonly subAgents?: { readonly tree: AgentTree; readonly open: (agentId: string) => void } }) {
   const phone = useCompact()
   const [inspecting, inspect] = useState<string | null>(null)
   const notices = useAgentNotices(agent.kernelId, agent.sessionId, agent.agentId)
@@ -57,7 +59,11 @@ export function RoomWork({ deskActive = true, navigator, agent, name, banners, r
   // A prompt still on its way to the kernel's queue is a queue row already (`queue:` id): the same element, without the controls the kernel's id gives it.
   const inQueue = (banner: RoomBanner) => banner.queuedPromptId !== undefined || banner.id.startsWith("queue:")
   // Queue changes show at once (UI-OPTIMISTIC-01): a removed or steered prompt leaves its row, an edited one shows its new text.
-  const queueChanges = useStore(navigator.prompts.queueChanges)
+  const queueChanges = useFilteredStore(
+    navigator.prompts.queueChanges,
+    `${agent.kernelId}\0${agent.sessionId}\0${agent.agentId}`,
+    row => row.agent.kernelId === agent.kernelId && row.agent.sessionId === agent.sessionId && row.agent.agentId === agent.agentId,
+  )
   const shown = useMemo(() => triggers.banners.flatMap(banner => {
     const change = banner.queuedPromptId ? queueChanges.find(row => row.promptId === banner.queuedPromptId && row.agent.kernelId === agent.kernelId && row.agent.sessionId === agent.sessionId && row.agent.agentId === agent.agentId) : undefined
     return !change ? [banner] : change.kind === "edit" ? [{ ...banner, text: change.prompt ?? banner.text }] : []
@@ -102,7 +108,7 @@ export function RoomWork({ deskActive = true, navigator, agent, name, banners, r
           {banner.notificationOffline ? <span className="work-countdown">offline</span> : null}
           {banner.outcome ? <span className="work-countdown">{banner.outcome}</span> : null}
           {banner.untilMs !== undefined ? <span className="work-countdown">until {formatSentAt(banner.untilMs, now)}</span> : null}
-          {deadline !== undefined ? <span className="work-countdown" title={`${banner.expiresAtMs !== undefined ? "Grant ends" : "Next run"} at ${new Date(deadline).toLocaleTimeString()}`}>{Math.floor(Math.max(0, deadline - now) / 60000)}:{String(Math.floor(Math.max(0, deadline - now) / 1000) % 60).padStart(2, "0")}</span> : null}
+          {deadline !== undefined ? <span className="work-countdown" title={`${banner.expiresAtMs !== undefined ? "Grant ends" : "Next run"} at ${formatLocaleTime(deadline)}`}>{Math.floor(Math.max(0, deadline - now) / 60000)}:{String(Math.floor(Math.max(0, deadline - now) / 1000) % 60).padStart(2, "0")}</span> : null}
           {!readOnly && canControlGoal && activeGoal && (activeGoal.state === "blocked" || activeGoal.paused) ? <button type="button" className="button-ghost button-compact" data-action="resume-goal" aria-label={`Resume ${banner.label}`} disabled={goalAction.busy} onClick={() => { void goalAction.run("resume", () => navigator.prompts.resumeGoal(agent, activeGoal)) }}>Resume</button> : null}
           {!readOnly && canControlGoal && activeGoal && !activeGoal.paused && activeGoal.state !== "blocked" ? <button type="button" className="button-ghost button-compact" data-action="pause-goal" aria-label={`Pause ${banner.label}`} disabled={goalAction.busy} onClick={() => { void goalAction.run("pause", () => navigator.prompts.pauseGoal(agent, activeGoal)) }}>Pause</button> : null}
           {!readOnly && canControlGoal && activeGoal ? <><button type="button" className="button-ghost button-compact" data-action="edit-goal" aria-label={`Edit ${banner.label}`} disabled={goalAction.busy} onClick={() => setEditingGoal(banner)}>Edit</button><button type="button" className="button-ghost button-compact" data-action="cancel-goal" aria-label={`Cancel ${banner.label}`} disabled={goalAction.busy} onClick={() => { void goalAction.run("cancel", () => navigator.prompts.cancelGoal(agent, activeGoal)) }}>Cancel</button></> : null}
@@ -149,12 +155,15 @@ export function RoomWork({ deskActive = true, navigator, agent, name, banners, r
       </div>
     )
   }
+  const sudoNow = useQuarterMinuteNow(Boolean(interactionActions) && sudoWindows.length > 0)
+  const hasLiveSudo = Boolean(interactionActions) && sudoWindows.some(window => window.expiresAtMs > sudoNow)
+  const stackHasWorkChoice = hasWorkChoice || (Boolean(interactionActions) && passkeys.length > 0) || hasLiveSudo
   const subAgentTree = subAgents && subAgents.tree.root === agent.agentId && subAgentStripe(subAgents.tree) !== null ? subAgents : null
   const hasDecisionCard = Boolean(requests) || (Boolean(interactionActions) && passkeys.length > 0)
   if (rows.length === 0 && sudoWindows.length === 0 && passkeys.length === 0 && !subAgentTree && !requests && !usageLimit && notices.entries.length === 0) return null
   return (
     <>
-      <section ref={stack} className="agent-work-stack" data-agent-work-stack aria-label={name ? `Work for ${name}` : "Work"} tabIndex={0}>
+      <section ref={stack} className="agent-work-stack" data-agent-work-stack data-has-work-choice={stackHasWorkChoice ? "true" : undefined} aria-label={name ? `Work for ${name}` : "Work"} tabIndex={0}>
         {rows.filter(row => row.banner.processId).map(renderRow)}
         {subAgentTree ? <SubAgentsStripe navigator={navigator} room={agent} tree={subAgentTree.tree} onOpenSubAgent={subAgentTree.open} readOnly={readOnly} /> : null}
         {requests}
@@ -163,7 +172,7 @@ export function RoomWork({ deskActive = true, navigator, agent, name, banners, r
         {!hasDecisionCard ? notices.entries.map(entry => entry.card.kind === "notice" ? <NoticeRow key={entry.key} cardId={entry.card.cardId} notice={entry.card.notice} origin={null} held={!entry.answerable} onOpenLink={() => notices.dismiss(entry)} onDismiss={() => notices.dismiss(entry)} /> : null) : null}
         {rows.filter(row => !row.banner.processId).map(renderRow)}
       </section>
-      {selected && <Overlay label={selected.label} className="app-popup work-editor-popup" layer="app-popup-layer" onClose={() => inspect(null)}>
+      {selected && <Overlay label={selected.label} className="app-popup work-editor-popup" layer="app-popup-layer" deferFocus={phone ? "after-transition" : false} onClose={() => inspect(null)}>
         <div className="app-popup-body" data-work-detail={selected.id}>
           <div className="work-kind">{selected.label}</div>
           <p data-goal-full-objective={selected.goal ? selected.goal.id : undefined}>{selected.text}</p>
@@ -178,7 +187,7 @@ export function RoomWork({ deskActive = true, navigator, agent, name, banners, r
       {deskActive && editingGoal?.goal && (!phone || selected?.id === editingGoal.id) ? <GoalObjectiveEditor banner={editingGoal} goalId={editingGoal.goal.id} busy={goalAction.busy} onSave={async objective => { await goalAction.run("edit", () => navigator.prompts.editGoal(agent, editingGoal.goal!, objective)) }} onClose={() => setEditingGoal(null)} /> : null}
     </>
   )
-}
+})
 
 /** How long a prompt that joins the queue waits before its row shows. */
 const QUEUE_HOLD_MS = 250

@@ -148,7 +148,8 @@ export function useComposerSize(
           } else {
             const viewportChanged = viewportHeight !== cache.phoneViewportHeight
             const prevHeight = cache.phoneHeight
-            const canSkipShrink = !contextChanged && !viewportChanged && prevHeight >= minHeight && element.style.height === `${prevHeight}px` && (valueLen >= cache.phoneTextLen || prevHeight <= minHeight)
+            const atMinHeight = prevHeight <= minHeight && element.style.height === `${minHeight}px`
+            const canSkipShrink = atMinHeight || (!contextChanged && !viewportChanged && prevHeight >= minHeight && element.style.height === `${prevHeight}px` && (valueLen >= cache.phoneTextLen || prevHeight <= minHeight))
             if (canSkipShrink) {
               // Fast path while typing: read scrollHeight once without 0px height thrash.
               measuredScrollHeight = element.scrollHeight
@@ -278,7 +279,16 @@ export function useComposerSize(
     syncRef.current()
     if (observerRef.current?.element === element && observerRef.current.phone === phone) return
     observerRef.current?.stop()
-    const onResize = () => syncRef.current(true)
+    let resizeFrame = 0
+    const scheduleResize = () => {
+      if (element.ownerDocument.hidden || element.closest("[hidden]")) return
+      if (typeof view.requestAnimationFrame !== "function") { syncRef.current(true); return }
+      if (!resizeFrame) resizeFrame = view.requestAnimationFrame(() => {
+        resizeFrame = 0
+        if (element.ownerDocument.hidden || element.closest("[hidden]")) return
+        syncRef.current(true)
+      })
+    }
     // Only a change of width rewraps the text; keep one observer across keystrokes and avoid reading clientWidth synchronously when ResizeObserver can seed it after layout.
     if (typeof view.ResizeObserver !== "function") {
       measureRef.current.observedWidth = element.clientWidth
@@ -287,9 +297,13 @@ export function useComposerSize(
     }
     const resize = typeof view.ResizeObserver === "function"
       ? new view.ResizeObserver(entries => {
+          if (element.ownerDocument.hidden || element.closest("[hidden]")) return
           const boxSize = entries?.[entries.length - 1]?.contentBoxSize
           const inline = Array.isArray(boxSize) ? boxSize[0]?.inlineSize : (boxSize as unknown as ResizeObserverSize | undefined)?.inlineSize
+          // Hidden composers report inlineSize 0; skip clientWidth/scrollHeight layout reads until visible again (Row 1394).
+          if (typeof inline === "number" && inline <= 0) return
           const nextWidth = typeof inline === "number" && inline > 0 ? Math.round(inline) : element.clientWidth
+          if (nextWidth <= 0) return
           if (measureRef.current.observedWidth < 0) { measureRef.current.observedWidth = nextWidth; return }
           if (nextWidth !== measureRef.current.observedWidth) {
             measureRef.current.observedWidth = nextWidth
@@ -298,15 +312,16 @@ export function useComposerSize(
         })
       : null
     resize?.observe(element)
-    if (phone) view.visualViewport?.addEventListener("resize", onResize)
-    view.addEventListener("resize", onResize)
+    if (phone) view.visualViewport?.addEventListener("resize", scheduleResize)
+    view.addEventListener("resize", scheduleResize)
     observerRef.current = {
       element,
       phone,
       stop: () => {
+        if (resizeFrame && typeof view.cancelAnimationFrame === "function") view.cancelAnimationFrame(resizeFrame)
         resize?.disconnect()
-        if (phone) view.visualViewport?.removeEventListener("resize", onResize)
-        view.removeEventListener("resize", onResize)
+        if (phone) view.visualViewport?.removeEventListener("resize", scheduleResize)
+        view.removeEventListener("resize", scheduleResize)
       },
     }
   }, [composer, text, attachments, phone, expanded, hasSkillChips, hasStorageNote, manualHeight])

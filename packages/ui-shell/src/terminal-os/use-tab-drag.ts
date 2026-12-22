@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The tab drag on the Desktop: starts on a tab's pointer-down, reads where the pointer can drop from the
 // screen, and runs the move when the pointer is released over a drop.
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react"
 
 import { tabsForFrame, tileDropAction, type Desk, type WindowTab } from "@chariox/terminal-os-model"
 
@@ -63,7 +63,7 @@ export function useTabDrag(desk: Desk, actions: TabDragActions, active: boolean)
   useEffect(() => () => cancelCurrent.current?.(), [])
   useEffect(() => { if (!active) cancelCurrent.current?.() }, [active])
 
-  const begin = (frameId: string, tabId: string, event: ReactPointerEvent<HTMLElement>) => {
+  const begin = useCallback((frameId: string, tabId: string, event: ReactPointerEvent<HTMLElement>) => {
     cancelCurrent.current?.()
     if (!canStartTabDrag(event)) return
     const button = event.currentTarget
@@ -80,13 +80,14 @@ export function useTabDrag(desk: Desk, actions: TabDragActions, active: boolean)
     const doc = button.ownerDocument
     const headerPlaceholderKey = (candidate: TabDrop | null) =>
       candidate?.type === "header" ? `${candidate.frameId}\u0000${candidate.beforeTabId ?? ""}` : ""
+    const scrollOptions = { capture: true, passive: true } as const
     const invalidateScene = () => { cachedScene = null }
     const stopInvalidation = () => {
       view.removeEventListener("resize", invalidateScene)
-      doc.removeEventListener("scroll", invalidateScene, true)
+      doc.removeEventListener("scroll", invalidateScene, scrollOptions)
     }
     view.addEventListener("resize", invalidateScene)
-    doc.addEventListener("scroll", invalidateScene, true)
+    doc.addEventListener("scroll", invalidateScene, scrollOptions)
     latest.current.actions.focusWindow(frameId)
     const move = (moveEvent: PointerEvent) => {
       if (!dragging && Math.hypot(moveEvent.clientX - start.x, moveEvent.clientY - start.y) < dragStartDistance) return
@@ -119,7 +120,7 @@ export function useTabDrag(desk: Desk, actions: TabDragActions, active: boolean)
     }
     const stopPointer = trackPointerDrag(event.pointerId, move, finish, view)
     cancelCurrent.current = () => { stopInvalidation(); stopPointer() }
-  }
-  const consumeClick = (tabId: string) => swallowed.current === tabId
-  return { drag, begin, consumeClick }
+  }, [])
+  const consumeClick = useCallback((tabId: string) => swallowed.current === tabId, [])
+  return useMemo(() => ({ drag, begin, consumeClick }), [drag, begin, consumeClick])
 }

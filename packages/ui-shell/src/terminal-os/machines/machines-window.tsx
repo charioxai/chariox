@@ -3,16 +3,21 @@
 // Pure OSS Machines window: one tree from each connected machine down to its kernels, Rooms, agents, terminals and processes,
 // plus offline and recently removed machines. Cloud-only tabs and actions (Images, managed machine launch, offload) are contributed
 // through `extensions.machines.renderWindow`.
-import { useEffect, useRef, useState } from "react"
+import { memo, useEffect, useRef, useState, useSyncExternalStore } from "react"
+import { useScreenBlanked } from "../screen-lock-context.js"
 import { kernelRemovalActivity, offlineMachines, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
 import { kernelRemovalIdentityText, kernelRemovalWarning } from "../../ui/kernel-removal-copy.js"
 import { Overlay } from "../overlay.js"
 import { reportUiError } from "../ui-error.js"
-import { useStore } from "../use-store.js"
+import { useCompact } from "../use-compact.js"
+import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { machineRows, RowOrder, type MachineRow, type RowAction } from "./machine-rows.js"
 import { MachineTree } from "./machine-tree.js"
+import { useHeadStyle, warmHeadStyle } from "../head-style.js"
 import { machinesStyles } from "./machines-styles.js"
+
+warmHeadStyle("machines-window", machinesStyles)
 import { offlineRows, type OfflineRow } from "./offline-machines.js"
 import { machineTree, TreeOrder, type MachineNode } from "./process-tree.js"
 import { RemovedKernels } from "./removed-kernels.js"
@@ -23,16 +28,23 @@ type Confirmation =
   | { readonly kind: "own"; readonly row: OfflineRow }
   | { readonly kind: "kernels"; readonly label: string; readonly kernels: readonly OutlineKernel[]; readonly key: string }
 
+const noopSubscribe = () => () => {}
+
 /** A waiting command the person asked to see: each request has its own sequence so asking again re-opens the row. */
 export interface MachinesFocus { readonly processId: string; readonly sequence: number }
 
-export function MachinesWindow({ navigator, outline, notify, focus = null }: {
+export const MachinesWindow = memo(function MachinesWindow({ navigator, outline, notify, focus = null, active = true }: {
   readonly focus?: MachinesFocus | null
+  readonly active?: boolean
   readonly navigator: Navigator
   readonly outline: readonly OutlineKernel[]
   readonly notify: (message: string) => void
 }) {
-  const feed = useProcessSamples(navigator, outline)
+  useHeadStyle("machines-window", machinesStyles)
+  const compact = useCompact()
+  const viewRef = useRef<HTMLDivElement>(null)
+  useFastTouchTap(viewRef, Boolean(compact && active), ".view-tab, [data-phone-machine-open], .machines-disclosure", ".inventory-table-scroll")
+  const feed = useProcessSamples(navigator, outline, active)
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set())
   const [confirm, setConfirm] = useState<Confirmation | null>(null)
   const treeOrder = useRef(new TreeOrder()), rowOrder = useRef(new RowOrder())
@@ -66,8 +78,10 @@ export function MachinesWindow({ navigator, outline, notify, focus = null }: {
   const up = outline.filter(kernel => kernel.availability.machineUp)
   const nodes = machineTree(up, feed.kernels, feed.samples, feed.times, feed.titles, treeOrder.current, feed.disk, feed.execs)
   const rows = rowOrder.current.arrange(machineRows(nodes))
-  const machines = useStore(navigator.machines)
-  const kernels = useStore(navigator.kernels)
+  const screenBlanked = useScreenBlanked()
+  const machinesLive = active && !screenBlanked
+  const machines = useSyncExternalStore(machinesLive ? navigator.machines.subscribe : noopSubscribe, navigator.machines.get)
+  const kernels = feed.kernels
   const machineNames = new Map<string, string>()
   for (const id of kernels.order) {
     const { machineId, machineName } = kernels.byId[id]!
@@ -82,8 +96,7 @@ export function MachinesWindow({ navigator, outline, notify, focus = null }: {
   }, [focus])
 
   return (
-    <div className="machines-view workflow-settings" data-machines-view {...cachedViewMarks("machines", true)}>
-      <style>{machinesStyles}</style>
+    <div ref={viewRef} className="machines-view workflow-settings" data-machines-view {...cachedViewMarks("machines", true)}>
       <div className="view-tabs machines-tabs">
         <div className="machines-tablist" role="tablist" aria-label="Machines">
           <ActionControl action="machine.view"><button type="button" className="view-tab" role="tab" data-machines-tab="machines" aria-selected="true">Machines</button></ActionControl>
@@ -109,7 +122,7 @@ export function MachinesWindow({ navigator, outline, notify, focus = null }: {
       </div>
       <RemovedKernels navigator={navigator} notify={notify} />
       {confirm && (
-        <Overlay label="Confirm action" className="app-popup" layer="app-popup-layer" onClose={() => setConfirm(null)}>
+        <Overlay label="Confirm action" className="app-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => setConfirm(null)}>
           <div className="app-popup-body">
             {confirm.kind === "kernels" ? <KernelsQuestion confirm={confirm} /> : <p>{`Remove ${confirm.row.name}?`}</p>}
             <div className="dialog-actions">
@@ -121,7 +134,7 @@ export function MachinesWindow({ navigator, outline, notify, focus = null }: {
       )}
     </div>
   )
-}
+})
 
 function KernelsQuestion({ confirm }: { readonly confirm: { readonly label: string; readonly kernels: readonly OutlineKernel[] } }) {
   const now = Date.now(), [only] = confirm.kernels

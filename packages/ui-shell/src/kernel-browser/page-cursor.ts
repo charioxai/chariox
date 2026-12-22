@@ -44,8 +44,8 @@ export function bindPageCursor(canvas: HTMLCanvasElement, read: (x: number, y: n
     if (event.pointerType === "touch") return
     newest.clear()
   }
-  canvas.addEventListener("pointermove", move)
-  canvas.addEventListener("pointerleave", leave)
+  canvas.addEventListener("pointermove", move, { passive: true })
+  canvas.addEventListener("pointerleave", leave, { passive: true })
   canvas.addEventListener("pointercancel", leave)
   return () => {
     newest.close()

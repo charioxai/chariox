@@ -107,6 +107,14 @@ export function tileSplits(tree: TileNode | null | undefined, rect: TileRect = u
   return out
 }
 
+function replaceSplitRatio(node: TileNode, path: string, depth: number, nextRatio: number): TileNode {
+  if (isLeaf(node)) return node
+  if (depth === path.length) return { ...node, ratio: nextRatio }
+  return path[depth] === "0"
+    ? { ...node, first: replaceSplitRatio(node.first, path, depth + 1, nextRatio) }
+    : { ...node, second: replaceSplitRatio(node.second, path, depth + 1, nextRatio) }
+}
+
 export function resizeDesktopSplit(desk: TilingDesk, path: string, ratio: number): number | null {
   if (!desk.tiling || !Number.isFinite(ratio)) return null
   let node: TileNode = desk.tiling
@@ -128,8 +136,9 @@ export function resizeDesktopSplit(desk: TilingDesk, path: string, ratio: number
   if (isLeaf(node)) return null
   const min = minimumTileArea / (area * smallestRelativeArea(node.first))
   const max = 1 - minimumTileArea / (area * smallestRelativeArea(node.second))
-  node.ratio = Math.max(min, Math.min(max, ratio))
-  return node.ratio
+  const clamped = Math.max(min, Math.min(max, ratio))
+  if (clamped !== node.ratio) desk.tiling = replaceSplitRatio(desk.tiling, path, 0, clamped)
+  return clamped
 }
 
 function canSplit(leaf: TileLeaf): boolean {
@@ -171,6 +180,29 @@ function collectLeafIds(tree: TileNode | null | undefined, out: Set<string>): vo
   collectLeafIds(tree.second, out)
 }
 
+function allLeavesInSet(tree: TileNode | null | undefined, allowed: ReadonlySet<string>, seen: Set<string>): boolean {
+  if (!tree) return true
+  if (isLeaf(tree)) {
+    if (!allowed.has(tree.id)) return false
+    seen.add(tree.id)
+    return true
+  }
+  return allLeavesInSet(tree.first, allowed, seen) && allLeavesInSet(tree.second, allowed, seen)
+}
+
+/** True when `reconcileDesktopTiles(desk, excluded)` is guaranteed to leave `desk` completely unchanged. */
+export function desktopTilesReconciled(desk: TilingDesk, excluded: ReadonlySet<string> = new Set()): boolean {
+  if ("arrangement" in desk) return false
+  const visibleIds = new Set<string>()
+  for (const frame of desk.windows) {
+    if ("arranged" in frame) return false
+    if (!frame.minimized && !excluded.has(frame.id)) visibleIds.add(frame.id)
+  }
+  const presentIds = new Set<string>()
+  if (!allLeavesInSet(desk.tiling, visibleIds, presentIds)) return false
+  return presentIds.size === visibleIds.size
+}
+
 function insert(desk: TilingDesk, frameId: string, targetId: string | null | undefined, aspect: number): string {
   if (!desk.tiling) {
     desk.tiling = { id: frameId }
@@ -179,7 +211,11 @@ function insert(desk: TilingDesk, frameId: string, targetId: string | null | und
   const leaves = tileLeaves(desk.tiling)
   const target = (targetId ? leaves.find(leaf => leaf.id === targetId) : undefined) ?? shallowestLeaf(leaves)
   if (!canSplit(target)) {
-    const result = mergeFrames(desk.windows, frameId, target.id)
+    const idx = desk.windows.findIndex(frame => frame.id === target.id)
+    const clonedWindows = idx >= 0
+      ? desk.windows.map((frame, i) => i === idx ? { ...frame, ...(frame.tabs ? { tabs: [...frame.tabs] } : {}) } : frame)
+      : desk.windows
+    const result = mergeFrames(clonedWindows, frameId, target.id)
     if (result) desk.windows = result.windows
     return target.id
   }
@@ -211,18 +247,28 @@ export function reconcileDesktopTiles(desk: TilingDesk, excluded: ReadonlySet<st
     }
   }
   delete desk.arrangement
-  desk.windows.forEach(frame => {
-    delete frame.arranged
-  })
+  if (desk.windows.some(frame => "arranged" in frame)) {
+    desk.windows = desk.windows.map(frame => {
+      if (!("arranged" in frame)) return frame
+      const { arranged: _, ...rest } = frame
+      return rest
+    })
+  }
   return desk.tiling
 }
 
 export function openTiledWindow(desk: TilingDesk, frame: WindowFrame, focusedId?: string | null, excluded: ReadonlySet<string> = new Set()): string {
   reconcileDesktopTiles(desk, excluded)
-  desk.windows.forEach(win => {
-    if (!win.minimized && !excluded.has(win.id)) win.maximized = false
-  })
-  desk.windows.push(frame)
+  let windows = desk.windows
+  let cloned = false
+  for (let i = 0; i < windows.length; i++) {
+    const win = windows[i]!
+    if (win.maximized && !win.minimized && !excluded.has(win.id)) {
+      if (!cloned) { windows = [...windows]; cloned = true }
+      windows[i] = { ...win, maximized: false }
+    }
+  }
+  desk.windows = [...windows, frame]
   return insert(desk, frame.id, focusedId, deskAspect(desk))
 }
 

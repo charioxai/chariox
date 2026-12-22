@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings > Notifications (lazy-loaded chunk): per-App and per-agent-kind notification delivery switches (Allow, Banner, Sound).
-import { useMemo } from "react"
+import { memo, useMemo } from "react"
+import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import {
   desktopAppsResource,
   type AppNotificationRule,
@@ -32,6 +33,7 @@ const settingsNotificationsStyles = `
   .terminal-os .settings-notif-switch-row { min-height:var(--touch-target); }
 }
 `
+warmHeadStyle("settings-notifications", settingsNotificationsStyles)
 
 const agentKindRows: readonly { readonly kind: NotificationAgentKind; readonly label: string; readonly icon: string }[] = [
   { kind: "room_agent", label: "Room agents", icon: "agent" },
@@ -71,7 +73,7 @@ function NotificationSwitchRow({
   )
 }
 
-export default function SettingsNotificationsPage({
+const SettingsNotificationsPage = memo(function SettingsNotificationsPage({
   navigator,
   kernels,
   storage,
@@ -146,9 +148,9 @@ export default function SettingsNotificationsPage({
     }))
   }
 
+  useHeadStyle("settings-notifications", settingsNotificationsStyles)
   return (
     <div className="settings-window" data-settings-notifications>
-      <style>{settingsNotificationsStyles}</style>
       <h3 className="settings-window-section" data-owner-view-row>Notifications</h3>
       <p className="settings-notif-note">Choose which Apps and agents can notify you, and whether they show a banner or play a sound.</p>
 
@@ -244,4 +246,6 @@ export default function SettingsNotificationsPage({
       </div>
     </div>
   )
-}
+})
+
+export default SettingsNotificationsPage

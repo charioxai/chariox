@@ -2,12 +2,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared confirmation dialog for uninstalling a Chariox App from Desktop, Launcher, Dock, Phone, or Settings > Apps.
 // Always calls the existing UninstallApp kernel request via terminal-domain with expected_generation and optional delete_data.
-import { useState } from "react"
+import { memo, useState } from "react"
 import { uninstallInstalledApp, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import { appInstallationsResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
 
 import { Overlay } from "./overlay.js"
+import { useCompact } from "./use-compact.js"
+import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { uninstallAppConfirmStyles } from "./uninstall-app-confirm-styles.js"
+
+warmHeadStyle("uninstall-app-confirm", uninstallAppConfirmStyles)
 
 export interface UninstallAppTarget {
   readonly kernelId: KernelId
@@ -21,13 +25,15 @@ export interface UninstallAppTarget {
 
 export type WatchReinstall = (dismiss: () => void) => () => void
 
-export default function UninstallAppConfirm({ navigator, target, host, onClose, onUninstalled }: {
+const UninstallAppConfirm = memo(function UninstallAppConfirm({ navigator, target, host, onClose, onUninstalled }: {
   readonly navigator: Navigator
   readonly target: UninstallAppTarget
   readonly host?: HTMLElement
   readonly onClose: () => void
   readonly onUninstalled: (target: UninstallAppTarget, watchReinstall: WatchReinstall) => void
 }) {
+  useHeadStyle("uninstall-app-confirm", uninstallAppConfirmStyles)
+  const compact = useCompact()
   const [deleteData, setDeleteData] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -62,8 +68,7 @@ export default function UninstallAppConfirm({ navigator, target, host, onClose, 
   }
 
   return (
-    <Overlay label={`Uninstall ${target.name}`} className="app-popup uninstall-app-popup short-sheet" layer="app-popup-layer uninstall-app-popup-layer" host={host} onClose={busy ? () => {} : onClose}>
-      <style>{uninstallAppConfirmStyles}</style>
+    <Overlay label={`Uninstall ${target.name}`} className="app-popup uninstall-app-popup short-sheet" layer="app-popup-layer uninstall-app-popup-layer" host={host} deferFocus={compact ? "after-transition" : false} onClose={busy ? () => {} : onClose}>
       <div className="app-popup-body" data-uninstall-app-confirm={target.installationId}>
         <p className="uninstall-app-title">Uninstall {target.name}?</p>
         <p className="uninstall-app-note">Removes {target.name} from {target.kernelName}.</p>
@@ -79,4 +84,6 @@ export default function UninstallAppConfirm({ navigator, target, host, onClose, 
       </div>
     </Overlay>
   )
-}
+})
+
+export default UninstallAppConfirm

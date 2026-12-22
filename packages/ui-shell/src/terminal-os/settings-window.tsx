@@ -8,7 +8,7 @@ warmHeadStyle("settings-device", settingsDeviceStyles)
 // rows to pick a section and open machine setup.
 import type { KernelAccessGrantsService } from "@chariox/terminal-domain"
 import { reportUiError } from "./ui-error.js"
-import { lazy, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { KioskWifiContext } from "./shell-link.js"
 import { LocalWifiButton } from "./local-wifi.js"
 import { ActionControl } from "./action-control.js"
@@ -17,6 +17,7 @@ import { useSelectedMachine } from "./selected-machine.js"
 import { SETTINGS_COMMAND_EVENT, useSettingsCommands, type SettingsCommandEnvelope } from "./ui-actions/settings-commands.js"
 
 import { useCompact } from "./use-compact.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import { deviceLockResource, kernelRefusesDeviceLock, kernelSupportsDeviceLock, listedKernels, type ClientStorage, KernelToolLoading, KernelDictation, KernelId, type Navigator, OutlineKernel, type PendingKernelRemoval, type ProviderAccountsRegistry } from "@chariox/terminal-domain"
 import { kernelVoiceFor, type KernelVoice } from "@chariox/terminal-domain/voice"
@@ -28,7 +29,6 @@ import { Icon } from "./icon.js"
 import { TileBadge } from "./dock.js"
 import type { AccountsServices } from "./settings-accounts.js"
 import type { KernelSetup } from "./kernel-setup.js"
-import { useStore } from "./use-store.js"
 import { useHolders } from "./data/use-resource.js"
 import type { UninstallAppRequest } from "./settings-apps.js"
 import type { SettingsPrograms } from "./settings-kernel-programs.js"
@@ -44,7 +44,6 @@ import { OptionChooser } from "./option-chooser.js"
 import type { ComponentUpdates } from "./data/use-component-updates.js"
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
 import { ProviderAccountsModel } from "@chariox/terminal-domain/dist/provider-accounts/model.js"
-import type { ProviderAccountsState, Store } from "@chariox/terminal-domain"
 
 installSettingsWindowStyles(settingsWindowStyles)
 
@@ -142,16 +141,21 @@ function PhoneBackTrap({ onBack }: { readonly onBack: () => void }) {
 
 const OVERLAY_FOCUS_SELECTOR = '[role="menu"], [role="dialog"], [role="alertdialog"], [role="listbox"], [aria-modal="true"], .account-menu-layer, .provider-menu, .session-flyout-panel, .app-popup-layer'
 
-const nullAccountStore: Pick<Store<ProviderAccountsState | null>, "get" | "subscribe"> = { get: () => null, subscribe: () => () => {} }
+const noopSubscribe = () => () => {}
 
-function useSettingsAccountsReady(registry: ProviderAccountsRegistry, kernel: OutlineKernel | null): boolean {
+export function useSettingsAccountsReady(registry: ProviderAccountsRegistry, kernel: OutlineKernel | null): boolean {
   const model = useMemo(() => kernel ? registry.forKernel(kernel.id, ProviderAccountsModel) : null, [registry, kernel?.id])
-  const state = useStore(model?.state ?? nullAccountStore)
-  if (!kernel || !state) return true
-  return state.providers.length > 0 || state.phase === "ready" || state.phase === "failed"
+  return useSyncExternalStore(
+    model ? model.state.subscribe : noopSubscribe,
+    () => {
+      if (!kernel || !model) return true
+      const state = model.state.get()
+      return state.providers.length > 0 || state.phase === "ready" || state.phase === "failed"
+    },
+  )
 }
 
-export function SettingsWindow({ services, programs, request, section: initial }: { readonly services: SettingsServices; readonly programs: SettingsPrograms; readonly request: SettingsRequest | null; readonly section: SettingsSection }) {
+export const SettingsWindow = memo(function SettingsWindow({ services, programs, request, section: initial }: { readonly services: SettingsServices; readonly programs: SettingsPrograms; readonly request: SettingsRequest | null; readonly section: SettingsSection }) {
   const phone = useCompact()
   const phoneKernel = services.phoneKernel ?? null
   const modes = usePhoneModes(phoneKernel)
@@ -227,15 +231,6 @@ export function SettingsWindow({ services, programs, request, section: initial }
       ? !selectedKernel ? "appearance" : deviceHost.sections.includes(section) ? section : "about"
       : section
   const [deviceModule, setDeviceModule] = useState<DeviceSettingsModule | null>(null)
-  useEffect(() => {
-    if (!selectedKernel || !isDeviceSettingsSection(effectiveSection) || deviceModule) return
-    let active = true
-    import("./device-settings/device-settings-page.js").then(
-      module => { if (active) setDeviceModule(() => module) },
-      error => reportUiError("device-settings.load", error),
-    )
-    return () => { active = false }
-  }, [selectedKernel, effectiveSection, deviceModule])
   const editor = customizing && effectiveSection === "appearance" ? customize : null
   const exitCustomize = () => { returned.current = "appearance"; setNodeDetail(false); setCustomizing(false) }
   const selectNode = (next: string) => { setNode(next); setNodeDetail(true) }
@@ -253,7 +248,8 @@ export function SettingsWindow({ services, programs, request, section: initial }
     const saved = saveSettingsSection(services.storage, next)
     if (!saved.saved) reportUiError("settings.section-save", saved.reason)
   }
-  useLayoutEffect(() => {
+  // Move focus after paint via useEffect so opening a subpage or tapping < Settings avoids a synchronous pre-paint layout flush (Row 1394).
+  useEffect(() => {
     if (!phone) {
       entered.current = false
       returned.current = null
@@ -314,6 +310,24 @@ export function SettingsWindow({ services, programs, request, section: initial }
   })
   const showList = !phone || (editor ? !nodeDetail : !detail)
   const showWorkspace = !phone || (editor ? nodeDetail : detail)
+  const preloadDeviceSettings = useCallback((target: HTMLElement) => {
+    if (!target.hasAttribute("data-device-settings-section") || deviceModule) return
+    void import("./device-settings/device-settings-page.js").then(
+      module => setDeviceModule(current => current ?? module),
+      () => {},
+    )
+  }, [deviceModule])
+  useFastTouchTap(list, Boolean(phone && showList), "[data-settings-section], [data-phone-page-back]", ".room-panel", preloadDeviceSettings)
+  useFastTouchTap(workspace, Boolean(phone && showWorkspace), "[data-phone-page-back]")
+  useEffect(() => {
+    if (!showWorkspace || !selectedKernel || !isDeviceSettingsSection(effectiveSection) || deviceModule) return
+    let active = true
+    import("./device-settings/device-settings-page.js").then(
+      module => { if (active) setDeviceModule(() => module) },
+      error => reportUiError("device-settings.load", error),
+    )
+    return () => { active = false }
+  }, [showWorkspace, selectedKernel, effectiveSection, deviceModule])
   const phoneBack = phone ? PhoneBackTrap : undefined
   // While updates wait on the selected machine, Software Update sits at the very top of Settings (above the device sections, with no Chariox break above it).
   const selectedUpdateCount = services.updates.countForKernel(shown as KernelId | null)
@@ -392,4 +406,4 @@ export function SettingsWindow({ services, programs, request, section: initial }
       </div>
     </section>
   )
-}
+})

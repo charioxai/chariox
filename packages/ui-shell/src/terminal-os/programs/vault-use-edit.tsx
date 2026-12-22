@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useState } from "react"
+import { memo, useState } from "react"
 import { suggestsApiKey, vaultUseErrors, type VaultChange, type VaultEntry } from "@chariox/terminal-domain/vault"
 import { VaultKindUseFields, editableVaultKinds } from "./vault-kind-use-fields.js"
 
 /** Changes an entry's Kind and Use in place: same entry, same saved value, effective at once. */
-export function VaultUseEdit({ entry, busy, connected, save, cancel }: { readonly entry: VaultEntry; readonly busy: boolean; readonly connected: boolean; readonly save: (kind: string, use: { readonly usage: string; readonly variable: string }) => Promise<VaultChange>; readonly cancel: () => void }) {
+export const VaultUseEdit = memo(function VaultUseEdit({ entry, busy, connected, save, cancel }: { readonly entry: VaultEntry; readonly busy: boolean; readonly connected: boolean; readonly save: (kind: string, use: { readonly usage: string; readonly variable: string }) => Promise<VaultChange>; readonly cancel: () => void }) {
   const [kind, setKind] = useState(entry.kind === "Generated password" ? "Password" : entry.kind)
   const [use, setUse] = useState(entry.editableUse ?? { usage: "", variable: "" }), [refused, setRefused] = useState(false), [notice, setNotice] = useState<string | null>(null)
   const errors = vaultUseErrors(kind, use.usage, use.variable)
@@ -21,4 +21,4 @@ export function VaultUseEdit({ entry, busy, connected, save, cancel }: { readonl
     <div className="vault-new-actions"><button type="submit" className="button-inverted" data-vault-use-save disabled={busy || !connected}>Save</button><button type="button" className="button-secondary" disabled={busy} onClick={cancel}>Cancel</button></div>
     {notice ? <p className="vault-action-notice" role="alert">{notice}</p> : null}
   </form>
-}
+})

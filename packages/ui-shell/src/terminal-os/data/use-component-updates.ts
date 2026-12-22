@@ -165,21 +165,23 @@ export function useComponentUpdates(navigator: Navigator, outline: readonly Outl
     if (!kernelId || !version) throw new Error("No connected machine serves this install. Update it again once the machine is back.")
     await readers.current.get(kernelId)!.reader.apply(line.entry.installId, version)
   })
+  const sendRunRef = useRef(send.run)
+  sendRunRef.current = send.run
   const inFlight = useRef(new Set<string>())
-  const mark = (installId: string, outcome: ApplyOutcome | null) => setOutcomes(current => {
+  const mark = useCallback((installId: string, outcome: ApplyOutcome | null) => setOutcomes(current => {
     const next = new Map(current)
     if (outcome) next.set(installId, outcome); else next.delete(installId)
     return next
-  })
-  const apply = (lines: readonly ComponentUpdateLine[]) => {
+  }), [])
+  const apply = useCallback((lines: readonly ComponentUpdateLine[]) => {
     for (const line of lines) {
       const installId = line.entry.installId
       if (inFlight.current.has(installId)) continue
       inFlight.current.add(installId)
       mark(installId, "sending")
-      void send.run(line).then(sent => { inFlight.current.delete(installId); mark(installId, sent ? null : "unsent") })
+      void sendRunRef.current(line).then(sent => { inFlight.current.delete(installId); mark(installId, sent ? null : "unsent") })
     }
-  }
+  }, [mark])
   const skip = useCallback((line: ComponentUpdateLine) => {
     const version = line.entry.availableVersion
     if (!version) return
@@ -192,5 +194,8 @@ export function useComponentUpdates(navigator: Navigator, outline: readonly Outl
     })
   }, [storage])
   const check = useCallback(() => { for (const { reader } of readers.current.values()) reader.check() }, [])
-  return { view, reported, ownMachinesCount, machineIdForKernel, reportedForMachine, countForKernel, outcomes, check, apply, skip }
+  return useMemo(
+    () => ({ view, reported, ownMachinesCount, machineIdForKernel, reportedForMachine, countForKernel, outcomes, check, apply, skip }),
+    [view, reported, ownMachinesCount, machineIdForKernel, reportedForMachine, countForKernel, outcomes, check, apply, skip],
+  )
 }

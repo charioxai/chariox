@@ -6,7 +6,7 @@
 // button, restart note, and "Update on all machines"); providers (Codex, Claude, Antigravity, OpenCode) follow in a
 // "Providers" list with Update all / Update all machines at the top and Update + "Update on all machines" on each line.
 // Uses the shared SettingsRow component.
-import { useEffect, useRef, useState, type ReactNode } from "react"
+import { memo, useEffect, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 
 import { componentName, componentUpdateFailureText, kernelConnectivityLabel, matchingUpdatesAcrossMachines, needsUpdate, updatable, updateThenRestartHint, type ComponentUpdateLine, type OutlineKernel } from "@chariox/terminal-domain"
@@ -17,13 +17,17 @@ import { PhoneSheet } from "./phone-sheet.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { SettingsRow } from "./settings-row.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
+import { useCompact } from "./use-compact.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 
-function UpdateRowMenu({ line, onSkip }: { readonly line: ComponentUpdateLine; readonly onSkip: () => void }) {
+const UpdateRowMenu = memo(function UpdateRowMenu({ line, onSkip }: { readonly line: ComponentUpdateLine; readonly onSkip: () => void }) {
+  const compact = useCompact()
   const trigger = useRef<HTMLButtonElement>(null)
   const panel = useRef<HTMLDivElement>(null)
   const [open, setOpen] = useState(false)
   const name = componentName(line.entry.componentId)
   useChoiceMenu(open ? trigger.current : null, panel, () => setOpen(false), null, "auto", true, true)
+  useFastTouchTap(panel, compact && open, 'button[role="menuitem"]:not(:disabled)', ".machines-menu, .agent-option-choices")
   return (
     <>
       <button
@@ -40,7 +44,7 @@ function UpdateRowMenu({ line, onSkip }: { readonly line: ComponentUpdateLine; r
       </button>
       {open && trigger.current ? createPortal(
         <div ref={panel} className="provider-menu machines-menu" role="menu" aria-label={`More actions for ${name}`} data-update-menu-panel={line.entry.installId}>
-          <PhoneSheet back={() => setOpen(false)} opener={trigger.current} />
+          <PhoneSheet back={() => setOpen(false)} opener={trigger.current} deferFocus={compact} />
           <div className="agent-option-choices">
             <button
               type="button"
@@ -57,7 +61,7 @@ function UpdateRowMenu({ line, onSkip }: { readonly line: ComponentUpdateLine; r
       ) : null}
     </>
   )
-}
+})
 
 const versions = ({ entry }: ComponentUpdateLine) => [entry.installedVersion, entry.availableVersion].filter(version => version !== null).join(" → ")
 
@@ -74,7 +78,7 @@ function countSummary(readyCount: number, applyingCount: number): string {
   return "Updating…"
 }
 
-export function SoftwareUpdate({
+export const SoftwareUpdate = memo(function SoftwareUpdate({
   updates,
   renderOutdatedUpgrade,
   onOpenMachines,
@@ -193,6 +197,7 @@ export function SoftwareUpdate({
         className="settings-kernel-management-row software-update-row"
         data-update-line={entry.installId}
         data-update-status={entry.status}
+        data-update-has-error={failure ? "true" : undefined}
       />
     )
   }
@@ -335,4 +340,4 @@ export function SoftwareUpdate({
       )}
     </div>
   )
-}
+})

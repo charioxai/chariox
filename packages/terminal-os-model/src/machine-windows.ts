@@ -4,7 +4,7 @@
 // on top-bar chip switches, then restored with their exact layout on return.
 // Shared windows (Rooms, Workflows, Projects, Notification center, Machines, Settings) stay on screen.
 
-import { reconcileDesktopTiles, type TileNode } from "./desktop-tiling.js"
+import { desktopTilesReconciled, reconcileDesktopTiles, type TileNode } from "./desktop-tiling.js"
 import type { Desk, ShellState } from "./shell-state.js"
 import { floatingWindowIds, tabsForFrame, type WindowFrame, type WindowTab } from "./window-tabs.js"
 
@@ -80,45 +80,108 @@ export function excludedFromTiles(desk: Pick<Desk, "windows" | "activeMachineId"
   return ids
 }
 
+function cloneTileTree(node: TileNode | null | undefined): TileNode | null {
+  if (!node) return null
+  return "id" in node
+    ? { id: node.id }
+    : {
+        axis: node.axis,
+        ...(node.ratio !== undefined ? { ratio: node.ratio } : {}),
+        first: cloneTileTree(node.first)!,
+        second: cloneTileTree(node.second)!,
+      }
+}
+
+function stampUnownedMachineTabs(frame: WindowFrame, owner: string): WindowFrame {
+  if (frame.tabs) {
+    let tabs: WindowTab[] | null = null
+    for (let i = 0; i < frame.tabs.length; i += 1) {
+      const tab = frame.tabs[i]!
+      if (isMachineWindowTab(tab) && !tabMachineOwner(tab)) {
+        if (!tabs) tabs = [...frame.tabs]
+        tabs[i] = { ...tab, kernel: owner }
+      }
+    }
+    return tabs ? { ...frame, tabs } : frame
+  }
+  return isMachineWindowTab(frame) && !tabMachineOwner(frame) ? { ...frame, kernel: owner } : frame
+}
+
 export function switchShellMachine(state: ShellState, machineId: string | null): ShellState {
   if (!machineId) return state
   const unowned = (desk: Desk) => desk.windows.some(f => tabsForFrame(f).some(t => isMachineWindowTab(t) && !tabMachineOwner(t)))
   if (state.desks.every(d => d.activeMachineId === machineId && !unowned(d))) return state
-  const next = structuredClone(state)
-  for (const desk of next.desks) {
+  const desks = state.desks.map(desk => {
+    if (desk.activeMachineId === machineId && !unowned(desk)) return desk
     const prev = desk.activeMachineId ?? null
-    for (const f of desk.windows) for (const t of tabsForFrame(f)) if (isMachineWindowTab(t) && !tabMachineOwner(t)) t.kernel = prev ?? machineId
+    const owner = prev ?? machineId
+    let windows = desk.windows
+    let windowsCloned = false
+    const setFrame = (index: number, nextFrame: WindowFrame) => {
+      if (!windowsCloned) {
+        windows = [...windows]
+        windowsCloned = true
+      }
+      windows[index] = nextFrame
+    }
+    for (let i = 0; i < windows.length; i += 1) {
+      const stamped = stampUnownedMachineTabs(windows[i]!, owner)
+      if (stamped !== windows[i]) setFrame(i, stamped)
+    }
+    let machineLayouts = desk.machineLayouts
     if (prev !== null && prev !== machineId) {
       const frameActiveTabs: Record<string, string> = {}
-      for (const f of desk.windows) if (f.tabs && f.tabs.length > 1 && f.activeTabId) frameActiveTabs[f.id] = f.activeTabId
-      desk.machineLayouts ??= {}
-      desk.machineLayouts[prev] = {
-        tiling: structuredClone(desk.tiling),
-        focusedWindowId: desk.focusedWindowId,
-        ...(Object.keys(frameActiveTabs).length ? { frameActiveTabs } : {}),
+      for (const f of windows) if (f.tabs && f.tabs.length > 1 && f.activeTabId) frameActiveTabs[f.id] = f.activeTabId
+      machineLayouts = {
+        ...desk.machineLayouts,
+        [prev]: {
+          tiling: cloneTileTree(desk.tiling),
+          focusedWindowId: desk.focusedWindowId,
+          ...(Object.keys(frameActiveTabs).length ? { frameActiveTabs } : {}),
+        },
       }
     }
-    desk.activeMachineId = machineId
-    const saved = desk.machineLayouts?.[machineId]
-    for (const f of desk.windows) {
+    const saved = machineLayouts?.[machineId]
+    for (let i = 0; i < windows.length; i += 1) {
+      const f = windows[i]!
       if (!f.tabs || f.tabs.length <= 1) continue
       const shown = visibleTabsForFrame(f, machineId)
       if (!shown.length) continue
       const savedActive = saved?.frameActiveTabs?.[f.id]
-      if (savedActive && shown.some(t => t.id === savedActive)) f.activeTabId = savedActive
+      let nextActiveTabId = f.activeTabId
+      if (savedActive && shown.some(t => t.id === savedActive)) nextActiveTabId = savedActive
       else if (!shown.some(t => t.id === f.activeTabId)) {
         const arranged = f.tabArrangement?.slots.includes(f.activeTabId ?? "") ? shown.find(t => f.tabArrangement!.slots.includes(t.id)) : undefined
-        f.activeTabId = arranged?.id ?? shown[0]!.id
+        nextActiveTabId = arranged?.id ?? shown[0]!.id
       }
+      if (nextActiveTabId !== f.activeTabId) setFrame(i, { ...f, activeTabId: nextActiveTabId })
     }
-    if (saved) desk.tiling = structuredClone(saved.tiling)
-    reconcileDesktopTiles(desk, excludedFromTiles(desk))
-    const visible = visibleDeskWindows(desk)
+    const nextDesk: Desk = {
+      ...desk,
+      activeMachineId: machineId,
+      windows,
+      ...(machineLayouts !== undefined ? { machineLayouts } : {}),
+      ...(saved ? { tiling: cloneTileTree(saved.tiling) } : {}),
+    }
+    const excluded = excludedFromTiles(nextDesk)
+    if (!desktopTilesReconciled(nextDesk, excluded)) {
+      reconcileDesktopTiles(nextDesk, excluded)
+      windows = nextDesk.windows
+      windowsCloned = windows !== desk.windows
+    }
+    const visible = visibleDeskWindows(nextDesk)
     const focusable = visible.filter(f => !f.minimized)
     const ok = (id: string | null | undefined): id is string => typeof id === "string" && focusable.some(f => f.id === id)
-    if (ok(saved?.focusedWindowId)) desk.focusedWindowId = saved.focusedWindowId
-    else if (!ok(desk.focusedWindowId)) desk.focusedWindowId = [...focusable].sort((a, b) => (b.z ?? 0) - (a.z ?? 0))[0]?.id ?? null
-    for (const f of visible) if (f.maximized && !f.minimized && f.id !== desk.focusedWindowId) f.maximized = false
-  }
-  return next
+    if (ok(saved?.focusedWindowId)) nextDesk.focusedWindowId = saved.focusedWindowId
+    else if (!ok(nextDesk.focusedWindowId)) nextDesk.focusedWindowId = [...focusable].sort((a, b) => (b.z ?? 0) - (a.z ?? 0))[0]?.id ?? null
+    for (let i = 0; i < windows.length; i += 1) {
+      const f = windows[i]!
+      if (f.maximized && !f.minimized && f.id !== nextDesk.focusedWindowId && isFrameVisibleOnDesk(nextDesk, f)) {
+        setFrame(i, { ...f, maximized: false })
+      }
+    }
+    nextDesk.windows = windows
+    return nextDesk
+  }) as [Desk, ...Desk[]]
+  return { ...state, desks }
 }

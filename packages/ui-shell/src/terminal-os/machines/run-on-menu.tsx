@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { memo } from "react"
 import type { KernelId } from "@chariox/terminal-domain"
 import { ActionControl } from "../action-control.js"
 import type { JobDestination, MachineNode } from "./process-tree.js"
@@ -19,7 +20,7 @@ function machineLoad(rows: MachineNode["rows"]): string {
 }
 
 // Keep destinations visible while placement through the kernel is unavailable.
-export function RunOnMenu({node, machines, available, disabled, onPlace}: {readonly node: MachineNode; readonly machines: readonly MachineNode[]; readonly available: boolean; readonly disabled?: boolean; readonly onPlace?: (kernel: string) => void}) {
+export const RunOnMenu = memo(function RunOnMenu({node, machines, available, disabled, onPlace}: {readonly node: MachineNode; readonly machines: readonly MachineNode[]; readonly available: boolean; readonly disabled?: boolean; readonly onPlace?: (kernel: string) => void}) {
   if (!available) return null
   if (node.launch && onPlace) {
     return <MachineRowMenu placement label={`Run ${node.launch.command_line} on another machine`}>{close => (node.launch?.placeable_on ?? []).map(kernel =>
@@ -33,10 +34,10 @@ export function RunOnMenu({node, machines, available, disabled, onPlace}: {reado
     })}
     <hr/><ActionControl action="machine.process"><button type="button" role="menuitem" className="agent-option-choice" data-disposable-vm disabled>Disposable VM<small>Process placement is not available yet</small></button></ActionControl>
   </>}</MachineRowMenu>
-}
+})
 
 /** A held command moves to a connected machine of the owner through the kernel that holds it. */
-export function RunOnJobMenu({destinations, busy, run}: { readonly destinations: readonly JobDestination[]; readonly busy: boolean; readonly run: (kernel: KernelId) => Promise<boolean>}) {
+export const RunOnJobMenu = memo(function RunOnJobMenu({destinations, busy, run}: { readonly destinations: readonly JobDestination[]; readonly busy: boolean; readonly run: (kernel: KernelId) => Promise<boolean>}) {
   return <MachineRowMenu placement label="Run this command on another machine">{close => <>
     {destinations.map(({kernel, label, rows}) => {
       const load = machineLoad(rows)
@@ -44,4 +45,4 @@ export function RunOnJobMenu({destinations, busy, run}: { readonly destinations:
     })}
     <hr/><ActionControl action="machine.process"><button type="button" role="menuitem" className="agent-option-choice" data-disposable-vm disabled>Disposable VM<small>Process placement is not available yet</small></button></ActionControl>
   </>}</MachineRowMenu>
-}
+})

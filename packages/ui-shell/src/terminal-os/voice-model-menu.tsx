@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // First-use voice setup menu anchored above the Prompt bar mute control, mirroring DictationModelMenu.
-import { useEffect, useRef, useState } from "react"
+import { memo, useEffect, useRef, useState } from "react"
 import type { KernelId } from "@chariox/terminal-domain"
 import { followVoiceModel, type KernelVoice, type VoiceModelView } from "@chariox/terminal-domain/voice"
 
 import { DictationMenu } from "./dictation-menu.js"
 import { reportUiError } from "./ui-error.js"
 
-export function VoiceModelMenu({ voice, kernelId, close, ready, chosen, settings, trigger }: {
+export const VoiceModelMenu = memo(function VoiceModelMenu({ voice, kernelId, close, ready, chosen, settings, trigger }: {
   readonly trigger: HTMLElement
   readonly voice: KernelVoice
   readonly kernelId: KernelId
@@ -109,4 +109,4 @@ export function VoiceModelMenu({ voice, kernelId, close, ready, chosen, settings
       </button>
     </DictationMenu>
   )
-}
+})

@@ -86,7 +86,7 @@ function placeOf(pages: readonly TextPage[], startOf: (index: number) => PageSta
 type Seek = { readonly state: "none" } | { readonly state: "offered" | "going"; readonly line: ShownLine } | { readonly state: "reached"; readonly request: number }
 const noSeek: Seek = { state: "none" }
 
-export function TextPane({ paged, info, name, language, line = null }: { readonly paged: PagedText; readonly info: FileInfo; readonly name: string; readonly language: string | null; readonly line?: ShownLine | null }) {
+export const TextPane = memo(function TextPane({ paged, info, name, language, line = null }: { readonly paged: PagedText; readonly info: FileInfo; readonly name: string; readonly language: string | null; readonly line?: ShownLine | null }) {
   const { pages, total, error } = paged
   const highlight = language === null ? null : highlightLanguage(language)
   const scroller = useRef<HTMLDivElement>(null)
@@ -118,11 +118,24 @@ export function TextPane({ paged, info, name, language, line = null }: { readonl
     loadMore(element, scrollTop, scrollHeight, clientHeight)
   }
 
+  const [revealTick, setRevealTick] = useState(0)
   // Pages come and go at either end; the text the person is reading stays where it is on the screen.
   useLayoutEffect(() => {
     const element = scroller.current
     if (!element || pages.length === 0) return
     if (error !== null) wantEnd.current = false
+    const hiddenAncestor = element.closest<HTMLElement>("[hidden]")
+    if (hiddenAncestor) {
+      const MO = element.ownerDocument.defaultView?.MutationObserver
+      if (typeof MO !== "function") return
+      const observer = new MO(() => {
+        if (hiddenAncestor.hidden) return
+        observer.disconnect()
+        setRevealTick(n => n + 1)
+      })
+      observer.observe(hiddenAncestor, { attributes: true, attributeFilter: ["hidden"] })
+      return () => observer.disconnect()
+    }
     const heights = heightsOf(element), before = layout.current
     layout.current = { first, heights }
     if (wantEnd.current && lastLoaded) { wantEnd.current = false; element.scrollTop = element.scrollHeight }
@@ -131,7 +144,7 @@ export function TextPane({ paged, info, name, language, line = null }: { readonl
       else if (first > before.first) element.scrollTop -= sumOf(before.heights, before.first, first)
     }
     syncPosition(element)
-  }, [pages, first, lastLoaded, error])
+  }, [pages, first, lastLoaded, error, revealTick])
   // The line a reference named goes a third of the way down the pane, once per request, when a held page has it. Otherwise the pane
   // stays where it is and offers "Go to line N": the person's own paging, which reads on page by page until the line is held and
   // ends at any other action of theirs. Lines are of one height (no wrapping). Every state names the reference (its request) it
@@ -226,11 +239,11 @@ export function TextPane({ paged, info, name, language, line = null }: { readonl
       {total > 1 && !(lastLoaded && atBottom) ? <ActionControl action="files.viewer"><button type="button" className="window-action" data-files-goto-end aria-label="Go to end" data-tooltip="Go to end" onClick={goToEnd}><Icon name="down" /></button></ActionControl> : null}
     </div> : null}
   </>
-}
+})
 
 /** A text file, read and shown as pages. */
-export function TextView({ files, path, info, firstPage, name, language, line, onState }: { readonly files: KernelFiles; readonly path: string; readonly info: FileInfo; readonly firstPage: TextPage | undefined; readonly name: string; readonly language: string | null; readonly line: ShownLine | null; readonly onState: (state: ViewState) => void }) {
+export const TextView = memo(function TextView({ files, path, info, firstPage, name, language, line, onState }: { readonly files: KernelFiles; readonly path: string; readonly info: FileInfo; readonly firstPage: TextPage | undefined; readonly name: string; readonly language: string | null; readonly line: ShownLine | null; readonly onState: (state: ViewState) => void }) {
   const paged = usePagedText(files, path, info, firstPage)
   useReportState(onState, paged.state)
   return <TextPane paged={paged} info={info} name={name} language={language} line={line} />
-}
+})

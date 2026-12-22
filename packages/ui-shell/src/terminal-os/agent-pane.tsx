@@ -4,7 +4,7 @@ import { KioskLinkContext } from "./shell-link.js"
 import { useAction } from "./data/use-action.js"
 import { OperationStatusLines } from "./operation-status-lines.js"
 // The same live agent pane renders on a Room canvas and in the carried portal.
-import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEventHandler, type ReactNode } from "react"
+import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type PointerEventHandler, type ReactNode } from "react"
 import { reportUiError } from "./ui-error.js"
 import { type KernelId, type Navigator, type PendingUserPrompt, type RoomAgent, type RoomBanner, type RoomDecision, type RoomInteraction, type RoomLiveness, type RoomSession, type RoomTranscript as Transcript, type SessionHistoryOutlineTurn, decisionAsRequest } from "@chariox/terminal-domain"
 import type { WindowTab } from "@chariox/terminal-os-model"
@@ -31,7 +31,7 @@ import { usePaneScroll } from "./use-pane-scroll.js"
 import { RoomSetupRows } from "./room-setup.js"
 import { usePanePlace } from "./use-pane-place.js"
 import { useOutputPresentation } from "./use-output-presentation.js"
-import { useStore } from "./use-store.js"
+import { useFilteredStore, useStore } from "./use-store.js"
 import { createStore } from "@chariox/terminal-domain"
 import { usePasskeyHub } from "./passkey-context.js"
 import { useCancelCreatingMachine } from "./creating-machine-context.js"
@@ -46,7 +46,6 @@ import { unreachableNotice } from "./kernel-unreachable.js"
 const idlePasskeys = createStore<PasskeyPopupState>({ entries: [], focus: null })
 const EMPTY_PASSKEYS: readonly PasskeyPopupState["entries"][number][] = []
 const EMPTY_OPERATIONS: readonly RoomInteraction[] = []
-const EMPTY_PENDING: readonly PendingUserPrompt[] = []
 const EMPTY_QUEUED_BANNERS: readonly { readonly id: string; readonly text: string }[] = []
 
 /** Structural JSON equality, scanning arrays from the tail so streamed turn appends short-circuit in O(1) without stringifying the turn. */
@@ -97,7 +96,7 @@ export { AgentDot }
 /** A sub-agent's pane is read: its transcript and header, with the path down from the Room agent. The person steers it through its parent, so nothing here sends to it. */
 export interface SubAgentView { readonly path: readonly AgentPathStep[]; readonly open: (agentId: string) => void; readonly settings: ReportedSettings; /** What the child waits on, from its node of the kernel's tree. */ readonly liveness?: RoomLiveness | undefined; /** Public failure reason from the agent tree when the sub-agent failed before or without a failed turn in its transcript. */ readonly reason?: string | undefined }
 
-export function AgentPane({ subAgent, interactionBrowser, creation, floating, tab, navigator, kernelId, roomId, agent, mentions = [agent], onMention, decisions = [], subAgents, showPage, transcript, session, audit, active, focused, refreshing, ready, deskActive = true, initialTranscriptParts, onHide, holdDone = false, onFocus, canControlGoal = false }: { readonly openWorkflowRun?: (workflowId: string, runId: string) => void; readonly subAgent?: SubAgentView; readonly deskActive?: boolean; readonly initialTranscriptParts?: number | undefined; readonly onHide?: () => void; readonly holdDone?: boolean; readonly canControlGoal?: boolean; readonly creation?: import("@chariox/terminal-os-model").CreatingRoom | null; readonly mentions?: readonly RoomAgent[]; readonly onMention?: (id: string) => void; readonly decisions?: readonly RoomDecision[]; readonly subAgents?: { readonly tree: AgentTree; readonly open: (agentId: string) => void }; readonly showPage?: InteractionActions["showPage"]; readonly interactionBrowser?: InteractionActions["browser"]; readonly floating?: CarriedPaneView; readonly tab: WindowTab;
+export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser, creation, floating, tab, navigator, kernelId, roomId, agent, mentions = [agent], onMention, decisions = [], subAgents, showPage, transcript, session, audit, active, focused, refreshing, ready, deskActive = true, initialTranscriptParts, onHide, holdDone = false, onFocus, canControlGoal = false }: { readonly openWorkflowRun?: (workflowId: string, runId: string) => void; readonly subAgent?: SubAgentView; readonly deskActive?: boolean; readonly initialTranscriptParts?: number | undefined; readonly onHide?: () => void; readonly holdDone?: boolean; readonly canControlGoal?: boolean; readonly creation?: import("@chariox/terminal-os-model").CreatingRoom | null; readonly mentions?: readonly RoomAgent[]; readonly onMention?: (id: string) => void; readonly decisions?: readonly RoomDecision[]; readonly subAgents?: { readonly tree: AgentTree; readonly open: (agentId: string) => void }; readonly showPage?: InteractionActions["showPage"]; readonly interactionBrowser?: InteractionActions["browser"]; readonly floating?: CarriedPaneView; readonly tab: WindowTab;
   readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly agent: RoomAgent; readonly transcript: Transcript | undefined
   readonly session: RoomSession; readonly audit: readonly RoomBanner[]; readonly active: boolean; readonly focused: boolean; readonly refreshing: boolean; readonly ready: boolean; readonly onFocus?: () => void
 }) {
@@ -158,17 +157,44 @@ export function AgentPane({ subAgent, interactionBrowser, creation, floating, ta
   // The wait counts from the first card that holds the turn, not from the turn's start.
   const awaitingSince = !inlineConfirmOnly && mine.length > 0 ? Math.min(...mine.map(interaction => interaction.requestedAtMs)) : undefined
   // A Stop in progress is said by the turn it stops, in its status, from the click until the turn has ended: no row comes and goes.
-  const stopping = stopTurnOf(useStore(navigator.stops.turns), { kernelId, sessionId: roomId, agentId: agent.id }) !== undefined
+  const stopping = useSyncExternalStore(
+    navigator.stops.turns.subscribe,
+    () => stopTurnOf(navigator.stops.turns.get(), { kernelId, sessionId: roomId, agentId: agent.id }) !== undefined,
+  )
   const hub = usePasskeyHub()
-  const prompts = useStore(hub?.state ?? idlePasskeys).entries
+  const passkeyStore = hub?.state ?? idlePasskeys
   // A critical choice of a request card opens its own prompt; the rest (sudo, access) would otherwise have no way back once closed.
   // A kernel-scoped access request (routing id "kernel-access") or a detached user-domain one (no session) belongs to no Room, so each Room of that kernel holds a stripe for it.
   const isPrimaryAgent = agent.id === room.agents[0]?.id
+  const passkeyScope = `${isPrimaryAgent ? "1" : "0"}\0${kernelId}\0${roomId}`
+  const passkeyCache = useRef<{ source: PasskeyPopupState | null; scope: string; result: PasskeyPopupState["entries"] }>({ source: null, scope: passkeyScope, result: EMPTY_PASSKEYS })
+  const roomPasskeys = useSyncExternalStore(passkeyStore.subscribe, () => {
+    const source = passkeyStore.get()
+    if (source === passkeyCache.current.source && passkeyScope === passkeyCache.current.scope) return passkeyCache.current.result
+    let next: PasskeyPopupState["entries"][number][] | null = null
+    if (isPrimaryAgent && source.entries.length > 0) {
+      for (let i = 0; i < source.entries.length; i++) {
+        const entry = source.entries[i]!
+        if (entry.origin === kernelId && (entry.prompt.sessionId === roomId || entry.prompt.kernelScopedAccess || entry.prompt.sessionId === "")) {
+          if (!next) next = []
+          next.push(entry)
+        }
+      }
+    }
+    const prev = passkeyCache.current.result
+    const result = !next
+      ? EMPTY_PASSKEYS
+      : next.length === prev.length && next.every((item, index) => item === prev[index])
+        ? prev
+        : next
+    passkeyCache.current = { source, scope: passkeyScope, result }
+    return result
+  })
   const passkeyStripes = useMemo(() => {
-    if (!isPrimaryAgent || prompts.length === 0) return EMPTY_PASSKEYS
-    const filtered = prompts.filter(entry => entry.origin === kernelId && (entry.prompt.sessionId === roomId || entry.prompt.kernelScopedAccess || entry.prompt.sessionId === "") && !room.interactions.some(interaction => interaction.id === entry.prompt.interactionId))
+    if (roomPasskeys.length === 0) return EMPTY_PASSKEYS
+    const filtered = roomPasskeys.filter(entry => !room.interactions.some(interaction => interaction.id === entry.prompt.interactionId))
     return filtered.length > 0 ? filtered : EMPTY_PASSKEYS
-  }, [isPrimaryAgent, prompts, kernelId, roomId, room.interactions])
+  }, [roomPasskeys, room.interactions])
   const operationStatuses = useMemo(() => {
     const all = room.operationStatuses
     if (!all || all.length === 0) return EMPTY_OPERATIONS
@@ -231,18 +257,22 @@ export function AgentPane({ subAgent, interactionBrowser, creation, floating, ta
     if (!restoring) void session.pageOlder(agent.id, "boundary")
   }
   // A prompt the kernel just started has its turn open in the kernel's history at once; the Room only learns of it by asking.
-  const creationIssues = useStore(navigator.prompts.creationIssues)
   const creationIssueKey = useMemo(() => JSON.stringify([kernelId, roomId]), [kernelId, roomId])
-  const creationIssue = creationIssues[creationIssueKey]
+  const creationIssue = useSyncExternalStore(
+    navigator.prompts.creationIssues.subscribe,
+    () => navigator.prompts.creationIssues.get()[creationIssueKey],
+  )
   useEffect(() => { if (creationIssue) reportUiError("room.creation", creationIssue) }, [creationIssue])
-  const pending = useStore(navigator.prompts.pending)
-  const agentPending = useMemo(() => {
-    if (pending.length === 0) return EMPTY_PENDING
-    const filtered = pending.filter(row => row.agent.kernelId === kernelId && row.agent.sessionId === roomId && row.agent.agentId === agent.id)
-    return filtered.length > 0 ? filtered : EMPTY_PENDING
-  }, [pending, kernelId, roomId, agent.id])
+  const agentPending = useFilteredStore(
+    navigator.prompts.pending,
+    `${kernelId}\0${roomId}\0${agent.id}`,
+    row => row.agent.kernelId === kernelId && row.agent.sessionId === roomId && row.agent.agentId === agent.id,
+  )
   // A request the kernel did not take (send, stop, settings) is only logged; the pane's own dot turns to its error state for as long as the failure holds.
-  const requestFailed = useStore(navigator.prompts.failures).some(failure => failure.agent.kernelId === kernelId && failure.agent.sessionId === roomId && failure.agent.agentId === agent.id)
+  const requestFailed = useSyncExternalStore(
+    navigator.prompts.failures.subscribe,
+    () => navigator.prompts.failures.get().some(failure => failure.agent.kernelId === kernelId && failure.agent.sessionId === roomId && failure.agent.agentId === agent.id),
+  )
   const continuing = agentPending.length > 0
   const canContinue = !subAgent && ready && agent.status !== "working" && !continuing
   const continueTurn = useMemo(() => canContinue ? async () => {
@@ -298,7 +328,8 @@ export function AgentPane({ subAgent, interactionBrowser, creation, floating, ta
     if (!element || !view || !ready || !transcript?.cursor || transcript.error) { setFilling(false); return }
     if (!olderAt) return
     const fill = () => {
-      const fits = element.clientHeight > 0 && element.scrollHeight <= element.clientHeight + 1
+      if (element.ownerDocument.hidden || element.closest("[hidden]") || element.clientHeight <= 0) return
+      const fits = element.scrollHeight <= element.clientHeight + 1
       setFilling(fits)
       if (fits) void session.pageOlder(agent.id)
     }
@@ -381,8 +412,8 @@ export function AgentPane({ subAgent, interactionBrowser, creation, floating, ta
         {agent.startedBy ? <span>Started by {agent.startedBy}</span> : null}
         {finding ? <PaneFind scroll={scroll} request={finding} initialQuery={findQuery.text} querySeq={findQuery.seq} stepRequest={findStep} close={closeFind} /> : null}
         {subAgent
-          ? <SubAgentConfig deskActive={deskActive} name={agent.name} settings={subAgent.settings} status={<AgentDot status={agent.status} />} />
-          : <AgentConfig ready={ready} deskActive={deskActive} navigator={navigator} target={{ kernelId, sessionId: roomId, agentId: agent.id }} agent={agent} transcripts={room.transcripts} status={<AgentDot status={requestFailed && agent.status !== "unreachable" ? "error" : agent.status} />} />}
+          ? <SubAgentConfig deskActive={deskActive} name={agent.name} settings={subAgent.settings} idle={agent.status === "idle"} status={<AgentDot status={agent.status} />} />
+          : <AgentConfig ready={ready} deskActive={deskActive} navigator={navigator} target={{ kernelId, sessionId: roomId, agentId: agent.id }} agent={agent} transcripts={room.transcripts} idle={!(requestFailed && agent.status !== "unreachable") && agent.status === "idle"} status={<AgentDot status={requestFailed && agent.status !== "unreachable" ? "error" : agent.status} />} />}
         <span className="pane-actions">
           {floating ? floating.actions : subAgent ? null : <>
           <ActionControl action="agent.carry"><button type="button" className={`pane-action carry-agent-action${carry?.carried?.target.agentId === agent.id && carry.carried.target.sessionId === roomId && carry.carried.target.kernelId === kernelId ? " active" : ""}`} data-pane-action="carry" data-tooltip-shortcut="carryAgent" data-tooltip="Carry agent with you" aria-label={`Carry ${agent.name} with you`} onClick={() => carry?.start({ kernelId, sessionId: roomId, agentId: agent.id }, tab, session, interactionBrowser, canControlGoal)}><Icon name="carry" /></button></ActionControl>
@@ -409,7 +440,7 @@ export function AgentPane({ subAgent, interactionBrowser, creation, floating, ta
         {follow.away ? <ActionControl action="agent.scroll"><button type="button" className={`ap-jump shown${follow.unread ? " fresh" : ""}`} aria-label="Jump to latest" data-tooltip="Jump to latest · End" onClick={follow.latest}><Icon name="down" /></button></ActionControl> : null}
         {follow.awayStart ? <ActionControl action="agent.scroll"><button type="button" className="ap-jump ap-jump-up shown" aria-label="Previous prompt" data-tooltip="Previous prompt · ⌥↑" onClick={follow.previousPrompt}><Icon name="down" /></button></ActionControl> : null}
       </div>
-      {hasRoomWork ? <RoomWork deskActive={deskActive} navigator={navigator} agent={{ kernelId, sessionId: roomId, agentId: agent.id }} name={agent.name} revokeSudo={id => session.revokeSudo(id)} banners={[...banners, ...audit]} requests={requests.length > 0 || offerNotices.length > 0 ? <>{offerNotices.length > 0 ? <OfferNotices notices={offerNotices} onDismiss={id => setOfferNotices(current => current.filter(item => item.id !== id))} copy={text => { void window.navigator.clipboard?.writeText(text) }} /> : null}{requests.length > 0 ? <InteractionCards roomId={roomId} interactions={requests} actions={interactionActions} askedBy={askedBy} agentName={agent.name} roomTitle={room.title} /> : null}</> : null} usageLimit={limited.length > 0 ? <>{limited.map(entry => <UsageLimitStripe key={entry.id} navigator={navigator} session={session} agent={{ kernelId, sessionId: entry.sessionId, agentId: entry.id }} model={entry.model} limit={entry.limit} askedBy={entry.name} />)}</> : null} sudoWindows={sudo} passkeys={passkeyStripes} interactionActions={interactionActions} subAgents={subAgents} readOnly={subAgent !== undefined} canControlGoal={canControlGoal && subAgent === undefined} /> : null}
+      {hasRoomWork ? <RoomWork deskActive={deskActive} navigator={navigator} agent={{ kernelId, sessionId: roomId, agentId: agent.id }} name={agent.name} revokeSudo={id => session.revokeSudo(id)} banners={[...banners, ...audit]} requests={requests.length > 0 || offerNotices.length > 0 ? <>{offerNotices.length > 0 ? <OfferNotices notices={offerNotices} onDismiss={id => setOfferNotices(current => current.filter(item => item.id !== id))} copy={text => { void window.navigator.clipboard?.writeText(text) }} /> : null}{requests.length > 0 ? <InteractionCards roomId={roomId} interactions={requests} actions={interactionActions} askedBy={askedBy} agentName={agent.name} roomTitle={room.title} /> : null}</> : null} hasWorkChoice={offerNotices.length > 0 || requests.some(interaction => !interaction.appConfirmation || !hasInlineAppConfirmationPreview(interaction) || interaction.choices.length > 0 || Boolean(interaction.filePick && interactionActions.grantFiles) || Boolean(interaction.customChoice) || Boolean(interaction.kind === "choice" && (interaction.browserTabId ?? interaction.browserRegion?.tab_id) && interactionActions.showPage))} usageLimit={limited.length > 0 ? <>{limited.map(entry => <UsageLimitStripe key={entry.id} navigator={navigator} session={session} agent={{ kernelId, sessionId: entry.sessionId, agentId: entry.id }} model={entry.model} limit={entry.limit} askedBy={entry.name} />)}</> : null} sudoWindows={sudo} passkeys={passkeyStripes} interactionActions={interactionActions} subAgents={subAgents} readOnly={subAgent !== undefined} canControlGoal={canControlGoal && subAgent === undefined} /> : null}
     </>
   )
   return (
@@ -418,7 +449,7 @@ export function AgentPane({ subAgent, interactionBrowser, creation, floating, ta
       {floating?.handles}
     </Frame>
   )
-}
+})
 
 /** A turn's prompt as the person wrote it. */
 function shownPromptText(turn: SessionHistoryOutlineTurn): string {

@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The agents panel's markup that the first paint (agents-panel-first-paint.tsx) and the whole panel (agents-panel.tsx, its own
 // chunk) both draw, so the panel looks the same before and after its chunk is in and nothing moves when it takes over.
-import type { ReactNode } from "react"
+import { memo, type ReactNode } from "react"
 import { assistantKey, assistantStatusDot, formatElapsed, personAgentKey, waitingForText, type AgentsPanelChoice, type AgentsPanelGroup, type PersonAgentRow, type PersonAssistantRow } from "@chariox/terminal-domain"
 import { AgentDot } from "../agent-dot.js"
 import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
+import { useMinuteNow } from "../minute-tick.js"
 import { hasProviderIcon, ProviderIcon } from "../provider-icon.js"
 
 export const groupLabel: Record<AgentsPanelGroup, string> = { status: "Status", room: "Room", project: "Project", machine: "Machine" }
@@ -43,7 +44,7 @@ export function filterSummaries(offered: Offered, filters: Filters) {
 }
 
 /** The search field and the pin and width buttons. Without handlers (the first paint) they are drawn but do nothing yet. */
-export function PanelTop({ width, pinned, search, onSearch, onPin, onWidth, onBack }: {
+export const PanelTop = memo(function PanelTop({ width, pinned, search, onSearch, onPin, onWidth, onBack }: {
   readonly width: "compact" | "expanded"
   readonly pinned: boolean
   readonly search: string
@@ -65,10 +66,10 @@ export function PanelTop({ width, pinned, search, onSearch, onPin, onWidth, onBa
       <ActionControl action="panel.width"><button type="button" className="agents-tool" data-action="panel-width" aria-label={width === "compact" ? "Expand the agents panel" : "Make the agents panel compact"} data-tooltip={width === "compact" ? "Expand" : "Compact"} onClick={onWidth}><Icon name={width === "compact" ? "expand" : "collapse"} /></button></ActionControl>
     </div>
   )
-}
+})
 
 /** The compact width's one filter button: what the filters leave and how the list is grouped. */
-export function CompactFilter({ summary, chosen, group, open = false, onClick }: { readonly summary: string; readonly chosen: boolean; readonly group: AgentsPanelGroup; readonly open?: boolean; readonly onClick?: (event: React.MouseEvent<HTMLElement>) => void }) {
+export const CompactFilter = memo(function CompactFilter({ summary, chosen, group, open = false, onClick }: { readonly summary: string; readonly chosen: boolean; readonly group: AgentsPanelGroup; readonly open?: boolean; readonly onClick?: (event: React.MouseEvent<HTMLElement>) => void }) {
   return (
     <ActionControl action="panel.filter">
       <button type="button" className={`prompt-setting agents-filter agents-filter-all${chosen ? " set" : ""}`} data-filter="Filters" aria-haspopup="menu" aria-expanded={open} onClick={onClick}>
@@ -77,23 +78,23 @@ export function CompactFilter({ summary, chosen, group, open = false, onClick }:
       </button>
     </ActionControl>
   )
-}
+})
 
 /** A section's title with its count; collapsible sections (status groups and Hidden) toggle with a chevron; a Room's or Project's title opens it. */
-export function SectionTitle({ label, count, hidden, collapsible = false, collapsed, onToggle, openKind, onOpen }: { readonly label: string; readonly count: number; readonly hidden: boolean | undefined; readonly collapsible?: boolean; readonly collapsed: boolean | undefined; readonly onToggle?: () => void; readonly openKind?: "room" | "project" | undefined; readonly onOpen?: () => void }) {
+export const SectionTitle = memo(function SectionTitle({ label, count, hidden, collapsible = false, collapsed, onToggle, openKind, onOpen }: { readonly label: string; readonly count: number; readonly hidden: boolean | undefined; readonly collapsible?: boolean; readonly collapsed: boolean | undefined; readonly onToggle?: () => void; readonly openKind?: "room" | "project" | undefined; readonly onOpen?: () => void }) {
   if (hidden) return <ActionControl action="panel.hidden"><button type="button" className={`agents-section-toggle${collapsed ? "" : " expanded"}`} aria-expanded={!collapsed} onClick={onToggle}><span>{label}</span><small>{count}</small><Icon name="chevron" /></button></ActionControl>
   if (collapsible) return <ActionControl action="panel.group"><button type="button" className={`agents-section-toggle${collapsed ? "" : " expanded"}`} aria-expanded={!collapsed} onClick={onToggle}><span>{label}</span><small>{count}</small><Icon name="chevron" /></button></ActionControl>
   if (openKind === "project") return <ActionControl action="project.open"><button type="button" className="agents-section-title agents-section-open" aria-label={`Open ${label}`} onClick={onOpen}><span>{label}</span><small>{count}</small></button></ActionControl>
   if (openKind === "room") return <ActionControl action="room.open"><button type="button" className="agents-section-title agents-section-open" aria-label={`Open ${label}`} onClick={onOpen}><span>{label}</span><small>{count}</small></button></ActionControl>
   return <span className="agents-section-title"><span>{label}</span><small>{count}</small></span>
-}
+})
 
 /**
  * One agent: the Room panel's row (room-agent-rows.tsx: name with its time or dot; worktree with the provider; the route chip,
  * here with the machine and the Room), then the expanded columns (`columns`: what it does now and where it lives), which only the
  * whole panel draws: compact hides them, and the first paint is compact or about to be the whole panel.
  */
-export function AgentRow({ row, where, chip, active, columns, menuOpen, onMenu, onOpen, now = Date.now() }: { readonly row: PersonAgentRow; readonly where: RowPlace; readonly chip: boolean; readonly active: boolean; readonly columns?: ReactNode; readonly menuOpen: boolean; readonly onMenu?: (anchor: HTMLElement) => void; readonly onOpen?: () => void; readonly now?: number }) {
+export const AgentRow = memo(function AgentRow({ row, where, chip, active, columns, menuOpen, onMenu, onOpen, now = Date.now() }: { readonly row: PersonAgentRow; readonly where: RowPlace; readonly chip: boolean; readonly active: boolean; readonly columns?: ReactNode; readonly menuOpen: boolean; readonly onMenu?: (anchor: HTMLElement) => void; readonly onOpen?: () => void; readonly now?: number }) {
   const dot = dotOf(row)
   const settled = row.last_active_ms
   const elapsed = dot === "idle" && settled !== null && now - settled >= 60_000 ? formatElapsed(settled, now) : null
@@ -106,7 +107,7 @@ export function AgentRow({ row, where, chip, active, columns, menuOpen, onMenu, 
         <span className="room-agent-content agents-cell-agent">
           <span className="room-agent-primary" data-idle-dot={dot === "idle" ? "true" : undefined} data-active-dot={dot !== "idle" ? "true" : undefined}><strong data-tooltip={row.name} data-tooltip-overflow>{row.name}</strong><span className="room-agent-state" data-has-time={elapsed !== null ? "true" : undefined}>{elapsed === null ? null : <time dateTime={new Date(settled!).toISOString()} aria-label={`Updated ${elapsed} ago`}>{elapsed}</time>}<AgentDot status={dot} /></span></span>
           {waitText ? <small className="agents-wait-line" data-agent-wait={personAgentKey(row)} data-tooltip={waitText} data-tooltip-overflow>{waitText}</small> : null}
-          <span className="room-agent-secondary" data-no-provider={noProvider ? "true" : undefined}>
+          <span className="room-agent-secondary" data-no-provider={noProvider ? "true" : undefined} data-empty={!row.worktree && noProvider ? "true" : undefined}>
             {row.worktree ? <span className="room-agent-worktree"><Icon name={row.worktree.kind === "branch" ? "branch" : "folder"} /><span>{row.worktree.label}</span></span> : <span />}
             <span className="room-agent-provider" role="img" aria-label={row.provider}><ProviderIcon provider={row.provider} /></span>
           </span>
@@ -120,13 +121,13 @@ export function AgentRow({ row, where, chip, active, columns, menuOpen, onMenu, 
         onPointerDown={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); onMenu?.(event.currentTarget) }}><Icon name="more-vertical" /></button></ActionControl>
     </div>
   )
-}
+})
 
 /**
  * The menu's Assistants section (Row 1135): sits above Room agents and their filters.
  * Its only filter is a small machine chip on the section header, beside the "+" New assistant button.
  */
-export function AssistantsMenuSection({ rows, totalCount, machineLabel, machineFiltered, machineMenuOpen, selectedKey, emptyText, onMachineMenu, onCreate, onOpen }: {
+export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows, totalCount, machineLabel, machineFiltered, machineMenuOpen, selectedKey, emptyText, onMachineMenu, onCreate, onOpen, now: nowProp }: {
   readonly rows: readonly PersonAssistantRow[]
   readonly totalCount: number
   readonly machineLabel: string
@@ -137,7 +138,10 @@ export function AssistantsMenuSection({ rows, totalCount, machineLabel, machineF
   readonly onMachineMenu?: (anchor: HTMLElement) => void
   readonly onCreate?: () => void
   readonly onOpen?: (row: PersonAssistantRow) => void
+  readonly now?: number
 }) {
+  const minuteNow = useMinuteNow(nowProp === undefined && rows.length > 0)
+  const now = nowProp ?? minuteNow
   return (
     <div className="agents-assistants" data-assistants-section role="group" aria-label="Assistants">
       <header className="agents-assistants-head">
@@ -167,9 +171,7 @@ export function AssistantsMenuSection({ rows, totalCount, machineLabel, machineF
           </button>
         </span>
       </header>
-      {rows.length > 0 ? (() => {
-        const now = Date.now()
-        return (
+      {rows.length > 0 ? (
         <div className="agents-assistants-list">
           {rows.map(row => {
             const key = assistantKey(row), dot = assistantStatusDot(row), settled = row.last_active_ms, reach = row.unreachable ? "unreachable" : "reachable", active = key === selectedKey
@@ -201,16 +203,15 @@ export function AssistantsMenuSection({ rows, totalCount, machineLabel, machineF
             )
           })}
         </div>
-        )
-      })() : emptyText ? (
+      ) : emptyText ? (
         <p className="agents-assistants-empty" data-assistants-empty>{emptyText}</p>
       ) : null}
     </div>
   )
-}
+})
 
 /** Header above the Room agents filter bar with the "+ New Room" action (Row 1135). */
-export function RoomsSectionHeader({ count, onNewRoom }: { readonly count: number; readonly onNewRoom?: () => void }) {
+export const RoomsSectionHeader = memo(function RoomsSectionHeader({ count, onNewRoom }: { readonly count: number; readonly onNewRoom?: () => void }) {
   return (
     <div className="agents-rooms-head">
       <span className="agents-section-title"><span>Room agents</span><small>{count}</small></span>
@@ -227,4 +228,4 @@ export function RoomsSectionHeader({ count, onNewRoom }: { readonly count: numbe
       </button>
     </div>
   )
-}
+})

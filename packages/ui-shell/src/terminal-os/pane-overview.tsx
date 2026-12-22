@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Overview: the strip zoomed out so every column is one frame with its panes drawn live inside. Drag a frame to
 // reorder the columns; click a pane to zoom back into it.
-import { useRef } from "react"
+import { memo, useRef } from "react"
 
 import { stripPadding, type OverviewMetrics } from "@chariox/terminal-os-model"
 import { AgentDot } from "./agent-pane.js"
@@ -12,7 +12,7 @@ export interface OverviewAgent { readonly name: string; readonly status: "workin
 
 const dragThreshold = 6
 
-export function PaneOverview({ strip, metrics, agents }: { readonly strip: RoomStrip; readonly metrics: OverviewMetrics; readonly agents: ReadonlyMap<string, OverviewAgent> }) {
+export const PaneOverview = memo(function PaneOverview({ strip, metrics, agents }: { readonly strip: RoomStrip; readonly metrics: OverviewMetrics; readonly agents: ReadonlyMap<string, OverviewAgent> }) {
   const { geometry, layout, selected } = strip
   const { scale, x: left, y: top } = metrics
   const drag = useRef<{ column: number; startX: number; startY: number; moved: boolean; layerLeft: number; layerTop: number } | null>(null)
@@ -73,4 +73,4 @@ export function PaneOverview({ strip, metrics, agents }: { readonly strip: RoomS
       })}
     </div>
   )
-}
+})

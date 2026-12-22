@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useRef, useState } from "react"
+import { memo, useEffect, useRef, useState } from "react"
 import { createWorkflowPublicationRequest, endpointNotificationBindings, notificationInventory, readRecordField, type NotificationInventory, type NotificationSource } from "@chariox/terminal-domain"
 import type { RuntimeSessionSummary, RuntimeWorkflowEndpointSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
 import { ActionControl } from "../action-control.js"
@@ -9,7 +9,7 @@ import { reportUiError } from "../ui-error.js"
 import { Icon } from "../icon.js"
 import type { WorkflowSession } from "./workflow-session.js"
 
-export function EndpointNotifications({ session, workflow, endpoint, queueRef, controller, run, sourceLocation }: { readonly session: RuntimeSessionSummary; readonly workflow: RuntimeWorkflowSummary; readonly endpoint: RuntimeWorkflowEndpointSummary; readonly sourceLocation?: (source: NotificationSource) => string; readonly queueRef: string | null; readonly controller: WorkflowSession; readonly run: (action: () => Promise<unknown>) => void }) {
+export const EndpointNotifications = memo(function EndpointNotifications({ session, workflow, endpoint, queueRef, controller, run, sourceLocation }: { readonly session: RuntimeSessionSummary; readonly workflow: RuntimeWorkflowSummary; readonly endpoint: RuntimeWorkflowEndpointSummary; readonly sourceLocation?: (source: NotificationSource) => string; readonly queueRef: string | null; readonly controller: WorkflowSession; readonly run: (action: () => Promise<unknown>) => void }) {
   const [inventory, setInventory] = useState<NotificationInventory | null>(null)
   const [open, setOpen] = useState(false), add = useRef<HTMLButtonElement>(null)
   const load = async () => { const value = await notificationInventory(value => controller.query(value), session.id, true); setInventory(value); return value.sources }
@@ -32,4 +32,4 @@ export function EndpointNotifications({ session, workflow, endpoint, queueRef, c
     <div className="workflow-node-field-actions"><ActionControl action="workflow.notification"><button ref={add} type="button" className="button-secondary" onClick={() => setOpen(!open)}>Add</button></ActionControl></div>
     {open && add.current ? <NotificationSourceMenu anchor={add.current} load={load} choose={choose} close={() => setOpen(false)} label={place} /> : null}
   </section>
-}
+})

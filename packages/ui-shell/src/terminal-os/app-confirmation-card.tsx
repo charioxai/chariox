@@ -3,7 +3,7 @@
 // What a person confirms for an App action, as the kernel's own card states it: the App and publisher it verified and the action's name.
 // The App's own preview of the exact input sits directly on the card when its backend serves structured rows and no browser region is
 // required; raw JSON input stays tucked under Technical details by default while remaining inspectable.
-import { useState } from "react"
+import { memo, useState } from "react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
 import { hasInlineAppConfirmationPreview, type AppConfirmation, type RoomInteraction, type RoomInteractionChoice } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
@@ -31,15 +31,15 @@ export function appConfirmationTitle(interaction: RoomInteraction, asker: string
 }
 
 /** Structured preview rows (`To`, `Subject`, `Text`, etc.) rendered inline on the card with zero raw JSON. */
-export function AppConfirmationPreviewRows({ preview, className = "work-preview-rows" }: { readonly preview: NonNullable<AppConfirmation["preview"]>; readonly className?: string }) {
+export const AppConfirmationPreviewRows = memo(function AppConfirmationPreviewRows({ preview, className = "work-preview-rows" }: { readonly preview: NonNullable<AppConfirmation["preview"]>; readonly className?: string }) {
   return (
     <dl className={className} data-app-inline-preview>
       {preview.map((row, index) => <div key={index}><dt>{row.label}</dt><dd>{row.value}</dd></div>)}
     </dl>
   )
-}
+})
 
-export function AppConfirmationDetail({ confirmation, asker, title, onInspectFullInput }: { readonly confirmation: AppConfirmation; readonly asker: string; readonly title?: string; readonly onInspectFullInput?: () => Promise<string> }) {
+export const AppConfirmationDetail = memo(function AppConfirmationDetail({ confirmation, asker, title, onInspectFullInput }: { readonly confirmation: AppConfirmation; readonly asker: string; readonly title?: string; readonly onInspectFullInput?: () => Promise<string> }) {
   const [fullInput, setFullInput] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [inspectError, setInspectError] = useState<string | null>(null)
@@ -101,4 +101,4 @@ export function AppConfirmationDetail({ confirmation, asker, title, onInspectFul
     {frameRows}
     {rawInput}
   </>
-}
+})

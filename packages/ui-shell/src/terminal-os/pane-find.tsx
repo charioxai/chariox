@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react"
+import { memo, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react"
 import { Icon } from "./icon.js"
 import { completePane, PANE_NAVIGATE } from "./use-pane-scroll.js"
 
@@ -45,7 +45,7 @@ interface Found { readonly ranges: readonly Range[]; readonly current: number; r
 const emptyFound: Found = { ranges: [], current: -1, reveal: false }
 
 /** Find in thread: the field in the pane's header; Enter and Shift+Enter step through the matches, Esc closes it. */
-export function PaneFind({ scroll, request, initialQuery, querySeq, stepRequest, close }: { readonly scroll: RefObject<HTMLElement | null>; readonly request: number; readonly initialQuery?: string; readonly querySeq?: number; readonly stepRequest?: { readonly seq: number; readonly by: 1 | -1 } | null; readonly close: () => void }) {
+export const PaneFind = memo(function PaneFind({ scroll, request, initialQuery, querySeq, stepRequest, close }: { readonly scroll: RefObject<HTMLElement | null>; readonly request: number; readonly initialQuery?: string; readonly querySeq?: number; readonly stepRequest?: { readonly seq: number; readonly by: 1 | -1 } | null; readonly close: () => void }) {
   const input = useRef<HTMLInputElement>(null)
   const owner = useRef({})
   const [words, setWords] = useState(initialQuery ?? "")
@@ -112,4 +112,4 @@ export function PaneFind({ scroll, request, initialQuery, querySeq, stepRequest,
     }} />
     {words ? <span className="pane-find-count" aria-live="polite">{found.ranges.length ? `${found.current + 1} of ${found.ranges.length}` : "0 of 0"}</span> : null}
   </label>
-}
+})

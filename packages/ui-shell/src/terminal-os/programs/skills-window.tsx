@@ -3,16 +3,18 @@
 import { ServicePage } from "../service-inspector.js"
 // The Skills program: the skills of one Project on one kernel, in the scopes the kernel keeps them (Chariox, this Project) and the provider's own.
 // The kernel is the authority; every change is previewed by it, confirmed here and published at the catalog revision the person saw.
-import { useRef, useState } from "react"
-import { agentsOfRoom, roomsOf, type KernelId, type Navigator, type SkillCatalogAction, type SkillCollisionAction, type SkillInstallSource, type SkillProjection, type SkillScope, type SkillSelection, type SkillState } from "@chariox/terminal-domain"
+import { useRef, useState, memo, useSyncExternalStore } from "react"
+import { agentsOfRoom, roomsOf, type KernelId, type Navigator, type SkillCatalogAction, type SkillCollisionAction, type SkillInstallSource, type SkillProjection, type SkillScope, type SkillSelection, type SkillState, type AgentSummary } from "@chariox/terminal-domain"
+import { useHeadStyle, warmHeadStyle } from "../head-style.js"
 import type { ShellState } from "@chariox/terminal-os-model"
 
 import { ActionControl } from "../action-control.js"
 import { useSkillLoads, useSkillsCatalog, useSkillsManagement, type SkillsTarget } from "../data/use-skills.js"
-import { useStore } from "../use-store.js"
+import { useCompact } from "../use-compact.js"
+import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { useSettingsCommands } from "../ui-actions/settings-commands.js"
 import { vaultStyles } from "./vault-styles.js"
-import { programAgentId, programRoom } from "./program-room.js"
+import { openProgramRoom, programAgentId } from "./program-room.js"
 import { Icon } from "../icon.js"
 import { LoadingMark } from "../loading-mark.js"
 import { InstallForm, NativeImport, PackageForm, RepositoryImport, type InstallPreset } from "./skills-forms.js"
@@ -20,20 +22,35 @@ import { InheritedList, ProviderList, SkillList, type SkillRowActions } from "./
 import { ActionMenu } from "./skills-menu.js"
 import { DetailPanel, ReviewPanel } from "./skills-review.js"
 import { skillsStyles } from "./skills-styles.js"
+
+const skillsHeadStyles = `${vaultStyles}${skillsStyles}`
+warmHeadStyle("skills-window", skillsHeadStyles)
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
 import { packageNameFor, updateSource } from "./skills-text.js"
+
+const emptyAgents: readonly AgentSummary[] = []
 
 type Tab = "chariox" | "project" | "providers"
 type Form = { readonly kind: "install" | "update"; readonly preset: InstallPreset } | { readonly kind: "repository" } | { readonly kind: "package" } | { readonly kind: "native"; readonly selection: Extract<SkillSelection, { source: "native" }> } | null
 
-export function SkillsWindow({ navigator, shell, kernelId, title, current, cachedKind = "skills" }: { readonly navigator: Navigator; readonly shell: ShellState; readonly kernelId: KernelId; readonly title: string; /** The window is showing and focused: only then does it read. */ readonly current: boolean; readonly cachedKind?: "skills" | "settings" }) {
-  const rooms = useStore(navigator.rooms)
-  const agents = useStore(navigator.agents)
-  const roomId = programRoom(shell, rooms, kernelId)
-  const projectId = roomsOf(rooms, kernelId).rooms.find(room => room.id === roomId)?.projectId ?? null
+export const SkillsWindow = memo(function SkillsWindow({ navigator, shell, kernelId, title, current, cachedKind = "skills" }: { readonly navigator: Navigator; readonly shell: ShellState; readonly kernelId: KernelId; readonly title: string; /** The window is showing and focused: only then does it read. */ readonly current: boolean; readonly cachedKind?: "skills" | "settings" }) {
+  useHeadStyle("skills-window", skillsHeadStyles)
+  const compact = useCompact()
+  const root = useRef<HTMLDivElement>(null)
+  useFastTouchTap(root, compact && current, ".skills-tablist > .view-tab, .skills-row-main", cachedKind === "settings" ? ".settings-view" : ".skills-page")
+  const kernelRooms = useSyncExternalStore(
+    navigator.rooms.subscribe,
+    () => roomsOf(navigator.rooms.get(), kernelId),
+  )
+  const roomId = openProgramRoom(shell, kernelId) ?? kernelRooms.rooms[0]?.id ?? null
+  const roomAgents = useSyncExternalStore(
+    navigator.agents.subscribe,
+    () => (roomId ? agentsOfRoom(navigator.agents.get(), kernelId, roomId) : emptyAgents),
+  )
+  const projectId = kernelRooms.rooms.find(room => room.id === roomId)?.projectId ?? null
   // The agent the person selected in the Room; with none selected, the Room's first provider agent.
   const selectedId = programAgentId(shell, kernelId)
-  const providerAgents = roomId ? agentsOfRoom(agents, kernelId, roomId).filter(candidate => candidate.provider !== null) : []
+  const providerAgents = roomId ? roomAgents.filter(candidate => candidate.provider !== null) : []
   const agent = providerAgents.find(candidate => candidate.id === selectedId) ?? providerAgents[0] ?? null
   const target: SkillsTarget = { kernelId, projectId, agentId: agent?.id ?? null, sessionId: roomId }
   const { catalog, runtime, reload } = useSkillsCatalog(navigator, target, current)
@@ -41,7 +58,6 @@ export function SkillsWindow({ navigator, shell, kernelId, title, current, cache
   const management = useSkillsManagement(navigator, target, catalog, reload)
   const [chosen, setTab] = useState<Tab>("chariox")
   const [form, setForm] = useState<Form>(null)
-  const root = useRef<HTMLDivElement>(null)
   // Every installed provider's own skills, whichever agent is focused; the tab exists while the kernel lists any.
   const hasProviders = (catalog?.native.length ?? 0) > 0
   const tab: Tab = chosen === "project" && !projectId ? "chariox" : chosen === "providers" && !hasProviders ? "chariox" : chosen
@@ -256,7 +272,6 @@ export function SkillsWindow({ navigator, shell, kernelId, title, current, cache
     }
   })
   return <div ref={root} className="vault-design skills-design" data-skills-window data-skills-ready={catalog !== null} data-skills-tab={tab} {...cachedViewMarks(cachedKind, catalog !== null || runtime === "missing")} aria-label={title}>
-    <style>{vaultStyles}{skillsStyles}</style>
     <div className="view-tabs">
       <div className="skills-tablist" role="tablist" aria-label="Skills">
         {tabs.map(([id, label]) => <ActionControl key={id} action="skills.view"><button type="button" role="tab" className="view-tab" aria-selected={tab === id} onClick={() => { setTab(id); setForm(null); management.closeDetail() }}>{label}</button></ActionControl>)}
@@ -285,4 +300,4 @@ export function SkillsWindow({ navigator, shell, kernelId, title, current, cache
       {body}
     </div>
   </div>
-}
+})

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { Fragment, useEffect, useMemo, useRef, useState } from "react"
+import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react"
 import type { ClientStorage, Navigator } from "@chariox/terminal-domain"
 import { Icon } from "./icon.js"
 import { ActionControl } from "./action-control.js"
@@ -9,6 +9,7 @@ import { useMenuKeys } from "./use-choice-menu.js"
 import { providerRank, usageAge } from "@chariox/terminal-domain"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { useProviderUsage } from "./use-usage-reference.js"
+import { useHalfMinuteNow } from "./minute-tick.js"
 
 // The prototype's System bar has three provider buttons; until the kernel or an earlier visit says which ones, their room is kept.
 const placeholders = ["first", "second", "third"]
@@ -16,18 +17,22 @@ const placeholders = ["first", "second", "third"]
 const PendingSlots = () => <div className="system-providers pending" aria-hidden="true">{placeholders.map(slot => <span className="provider-slot" key={slot}><span className="bar-button provider-button" /></span>)}</div>
 
 /** The principal names whose last values are shown; until it is known the slots only keep their room. */
-export function ProviderUsage({ principal, ...rest }: { readonly compact?: boolean; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string | null }) {
+export const ProviderUsage = memo(function ProviderUsage({ principal, ...rest }: { readonly compact?: boolean; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string | null; readonly onOpenChange?: (open: boolean) => void }) {
   return principal === null ? (rest.compact ? null : <PendingSlots />) : <KnownProviderUsage principal={principal} {...rest} />
-}
+})
 
 
-function KnownProviderUsage({ compact, navigator, storage, principal }: { readonly compact?: boolean; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string }) {
+function KnownProviderUsage({ compact, navigator, storage, principal, onOpenChange }: { readonly compact?: boolean; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string; readonly onOpenChange?: (open: boolean) => void }) {
   useProviderRegistry()
   const { reading: { providers, stale, pending }, setMenuOpen } = useProviderUsage(navigator, storage, principal)
   const [open, setOpen] = useState<string | null>(null)
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => { if (open === null) return; setNow(Date.now()); const tick = setInterval(() => setNow(Date.now()), 30_000); return () => clearInterval(tick) }, [open])
-  useEffect(() => { setMenuOpen(open !== null); return () => setMenuOpen(false) }, [open, setMenuOpen])
+  const now = useHalfMinuteNow(open !== null)
+  useEffect(() => {
+    const isOpen = open !== null
+    setMenuOpen(isOpen)
+    onOpenChange?.(isOpen)
+    return () => { setMenuOpen(false); onOpenChange?.(false) }
+  }, [open, setMenuOpen, onOpenChange])
   const root = useRef<HTMLDivElement>(null)
   useMenuKeys(open ? root.current?.querySelector<HTMLElement>(`[data-provider-usage='${open}']`) ?? null : null, root, () => setOpen(null), false)
   const orderedGroups = useMemo(() => {

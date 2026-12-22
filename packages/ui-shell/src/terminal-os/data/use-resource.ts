@@ -37,16 +37,17 @@ export function useResource<T, P>(resource: Resource<T, P>, kernel: KernelId | n
 type Holder<T> = ReturnType<ReturnType<typeof useDataStore>["holders"]>[number] & { readonly data: T }
 
 /** Every record of one resource, on every kernel that holds one, as the layer remembers them; the list keeps its identity until a record's data changes. */
-export function useHolders<T, P>(resource: Resource<T, P>): readonly Holder<T>[] {
+export function useHolders<T, P>(resource: Resource<T, P>, enabled = true): readonly Holder<T>[] {
   const store = useDataStore()
-  const last = useRef<readonly Holder<T>[]>([])
+  const last = useRef<readonly Holder<T>[]>(emptyHolders)
   const snapshot = useCallback(() => {
+    if (!enabled) return emptyHolders
     const next = store.holders(resource) as readonly Holder<T>[]
     const same = next.length === last.current.length && next.every((holder, index) => holder.kernel === last.current[index]!.kernel && holder.params === last.current[index]!.params && holder.data === last.current[index]!.data)
     if (!same) last.current = next
     return last.current
-  }, [store, resource])
-  return useSyncExternalStore(store.subscribe, snapshot, snapshot)
+  }, [store, resource, enabled])
+  return useSyncExternalStore(enabled ? store.subscribe : noopSubscribe, snapshot, snapshot)
 }
 
 const emptyHolders: readonly never[] = Object.freeze([])

@@ -5,7 +5,8 @@
 // Security invariant: PIN and PUK digits live strictly in uncontrolled <input> DOM values (refs)
 // and are cleared immediately on submit, mode transition, dismiss, or unmount — never placed in
 // React state, DataStore, localStorage, sessionStorage, or logs.
-import { useCallback, useEffect, useRef, useState, type FormEvent, type RefObject } from "react"
+import { memo, useCallback, useEffect, useRef, useState, type FormEvent, type RefObject } from "react"
+import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import type { SimState } from "@chariox/kernel-client/device"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { useMobileArea, type DeviceMutationResult } from "./data/use-device-settings.js"
@@ -42,6 +43,7 @@ const simUnlockStyles = `
 .sim-unlock-title { margin: 0; font-weight: 600; color: var(--ink); }
 .sim-unlock-subtitle { margin: 0; color: var(--muted); }
 `
+warmHeadStyle("sim-unlock-sheet", simUnlockStyles)
 
 export interface SimUnlockSheetProps {
   readonly sim: LockedSimState
@@ -52,7 +54,7 @@ export interface SimUnlockSheetProps {
   readonly onClose: () => void
 }
 
-export function SimUnlockSheet({
+export const SimUnlockSheet = memo(function SimUnlockSheet({
   sim,
   busy,
   dismissLabel = "Cancel",
@@ -60,6 +62,7 @@ export function SimUnlockSheet({
   onUnlockPuk,
   onClose,
 }: SimUnlockSheetProps) {
+  useHeadStyle("sim-unlock-sheet", simUnlockStyles)
   const showKeypad = useCompact()
   const isPuk = sim.state === "puk_required"
   const pukBlocked = isPuk && sim.retries_left === 0
@@ -220,9 +223,8 @@ export function SimUnlockSheet({
 
   return (
     <Overlay label={isPuk ? "Unlock SIM with PUK" : "Unlock SIM"} className="app-popup sim-unlock-popup" layer="app-popup-layer" dismissible={false} onClose={handleClose}>
-      <style>{simUnlockStyles}</style>
       <div className="app-popup-body">
-        <form className="vault-unlock-form sim-unlock-sheet" data-sim-pin-sheet data-sim-unlock-mode={isPuk ? "puk" : "pin"} onSubmit={event => { void handleSubmit(event) }}>
+        <form className="vault-unlock-form sim-unlock-sheet" data-sim-pin-sheet data-sim-unlock-mode={isPuk ? "puk" : "pin"} data-has-alert={error || mismatch ? "true" : undefined} onSubmit={event => { void handleSubmit(event) }}>
           <header className="sim-unlock-header">
             <h2 className="sim-unlock-title">{heading}</h2>
             <p className="sim-unlock-subtitle">{subtitle}</p>
@@ -358,10 +360,10 @@ export function SimUnlockSheet({
       </div>
     </Overlay>
   )
-}
+})
 
 /** Lazy-loaded standalone wrapper mounted on the phone's own screen when its SIM needs PIN or PUK. */
-export default function PhoneSimUnlockPrompt({
+const PhoneSimUnlockPrompt = memo(function PhoneSimUnlockPrompt({
   navigator,
   kernelId,
   sim,
@@ -397,4 +399,6 @@ export default function PhoneSimUnlockPrompt({
       onClose={onClose}
     />
   )
-}
+})
+
+export default PhoneSimUnlockPrompt

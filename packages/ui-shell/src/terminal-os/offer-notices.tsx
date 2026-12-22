@@ -3,7 +3,7 @@
 import { ShellLink, KioskLinkContext } from "./shell-link.js"
 import { runtimeCardClass } from "@chariox/kernel-client/runtime-card-types"
 // What an App's offer left behind when the browser could not carry it out: the payload with a control that works on a fresh click.
-import { useContext, useEffect, useMemo } from "react"
+import { memo, useContext, useEffect, useMemo } from "react"
 import { ActionControl } from "./action-control.js"
 import type { OfferNotice } from "./app-offers.js"
 
@@ -13,14 +13,14 @@ function FileLink({ notice }: { readonly notice: Extract<OfferNotice, { kind: "f
   return <ShellLink className="work-icon-action work-choice primary" data-action="save-offered-file" href={url} download={notice.name}>Save {notice.name}</ShellLink>
 }
 
-export function OfferNotices({ notices, onDismiss, copy }: { readonly notices: readonly OfferNotice[]; readonly onDismiss: (id: string) => void; readonly copy: (text: string) => void }) {
+export const OfferNotices = memo(function OfferNotices({ notices, onDismiss, copy }: { readonly notices: readonly OfferNotice[]; readonly onDismiss: (id: string) => void; readonly copy: (text: string) => void }) {
   const kioskLink = useContext(KioskLinkContext)
   return (
     <>
       {notices.map(notice => {
         const card = runtimeCardClass(notice.kind) !== undefined
         const Row = card ? "article" : "div"
-        return <Row key={notice.id} className={card ? "agent-work-item" : "pane-work-status"} role={card ? undefined : "status"} data-offer-notice={notice.kind}>
+        return <Row key={notice.id} className={card ? "agent-work-item" : "pane-work-status"} role={card ? undefined : "status"} data-work-choice={card ? "true" : undefined} data-offer-notice={notice.kind}>
           <span className="work-kind">App</span>
           <span className="work-copy">
             <span>
@@ -41,4 +41,4 @@ export function OfferNotices({ notices, onDismiss, copy }: { readonly notices: r
       })}
     </>
   )
-}
+})

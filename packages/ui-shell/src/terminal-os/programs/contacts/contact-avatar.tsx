@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { memo } from "react"
 import { contactInitials, type ContactSummary } from "@chariox/terminal-domain/contacts"
 
-export function ContactAvatar({
+export const ContactAvatar = memo(function ContactAvatar({
   contact,
   size = "sm",
 }: {
@@ -18,4 +19,4 @@ export function ContactAvatar({
       )}
     </span>
   )
-}
+})

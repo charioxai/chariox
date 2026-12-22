@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Terminal program: one window that shows the terminals of the selected machine.
-import { useEffect, useState } from "react"
+import { memo, useEffect, useState, useSyncExternalStore } from "react"
 import { kernelTerminalsResource, type KernelLinkStatus, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
@@ -11,7 +11,6 @@ import { Icon } from "../icon.js"
 import { LoadingMark } from "../loading-mark.js"
 import { roomTerminalChunk } from "../room-terminal-chunk.js"
 import { useCompact } from "../use-compact.js"
-import { useStore } from "../use-store.js"
 import { PlaceholderView } from "./program-window.js"
 
 /** The kernel's own terminals arrive with local protocol 1012 (OSS docs/PROTOCOL.md, "Kernel terminals"). An older kernel is refused here, not given a window that cannot work. */
@@ -21,7 +20,7 @@ export const terminalMinimumKernelProtocol = 1012
 export const terminalNeedsKernelUpdate = (link: KernelLinkStatus | null | undefined) => link?.state === "ready" && typeof link.protocol === "number" && link.protocol < terminalMinimumKernelProtocol
 
 /** Frame-0 shell drawn from remembered `kernel.terminals` while the terminal emulator chunk loads, avoiding an empty loading flash on reload. */
-export function RememberedTerminalShell({ navigator, kernel }: { readonly navigator: Navigator; readonly kernel: OutlineKernel | null }) {
+export const RememberedTerminalShell = memo(function RememberedTerminalShell({ navigator, kernel }: { readonly navigator: Navigator; readonly kernel: OutlineKernel | null }) {
   const phone = useCompact()
   const [, bump] = useState(0)
   useEffect(() => navigator.data?.subscribe(() => bump(v => v + 1)), [navigator.data])
@@ -44,13 +43,15 @@ export function RememberedTerminalShell({ navigator, kernel }: { readonly naviga
     </header>
     <div className="room-terminal-screens" />
   </section>
-}
+})
 
 /** Row 1026: one Terminal window that follows the machine chosen in the top bar; `kernels` are the machines whose terminals it keeps listed for a quick switch back. */
-export function TerminalWindow({ navigator, host, kernel, kernels, title, deskActive }: { readonly navigator: Navigator; readonly host: RoomBrowserHost | undefined; readonly kernel: OutlineKernel | null; readonly kernels: readonly OutlineKernel[]; readonly title: string; readonly deskActive: boolean }) {
+export const TerminalWindow = memo(function TerminalWindow({ navigator, host, kernel, kernels, title, deskActive }: { readonly navigator: Navigator; readonly host: RoomBrowserHost | undefined; readonly kernel: OutlineKernel | null; readonly kernels: readonly OutlineKernel[]; readonly title: string; readonly deskActive: boolean }) {
   const chunk = useDeferredChunk(roomTerminalChunk)
-  const kernelStore = useStore(navigator.kernels)
-  const needsUpdate = Boolean(kernel && terminalNeedsKernelUpdate(kernelStore.byId[kernel.id]?.link))
+  const needsUpdate = useSyncExternalStore(
+    navigator.kernels.subscribe,
+    () => Boolean(kernel && terminalNeedsKernelUpdate(navigator.kernels.get().byId[kernel.id]?.link)),
+  )
   if (!host) return <PlaceholderView icon="code" title={title} line="" data-terminal-window />
   if (needsUpdate) {
     return <PlaceholderView icon="code" title={title} line="Update Chariox on this machine to use its terminals." data-terminal-window />
@@ -58,4 +59,4 @@ export function TerminalWindow({ navigator, host, kernel, kernels, title, deskAc
   return <section className="workspace-surface workspace-terminal-window" data-terminal-window>
     {chunk === "loading" ? <RememberedTerminalShell navigator={navigator} kernel={kernel} /> : chunk === "failed" ? <ChunkLoadFailed message="Terminal did not load." /> : <chunk.MachineTerminal navigator={navigator} host={host} selected={kernel} kernels={kernels} visible={deskActive} />}
   </section>
-}
+})

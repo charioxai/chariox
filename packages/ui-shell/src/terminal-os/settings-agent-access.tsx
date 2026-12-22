@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { memo } from "react"
 import {
   providerFamilyName,
   type KernelAccessGrantsService,
@@ -7,6 +8,7 @@ import {
   type OutlineKernel,
 } from "@chariox/terminal-domain"
 import { useAgentAccess, type DisplayedAgentAccessGrant } from "./data/use-agent-access.js"
+import { formatLocaleShortTime } from "./locale-format.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 
 const CONTROL_OR_BIDI = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g
@@ -25,12 +27,12 @@ function holderName(grant: DisplayedAgentAccessGrant): string {
 function grantEnds(grant: DisplayedAgentAccessGrant): string {
   if (grant.term === "until_holder_exits") return "until the agent exits"
   if (grant.expiresAtMs !== null) {
-    return `expires ${new Date(grant.expiresAtMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+    return `expires ${formatLocaleShortTime(grant.expiresAtMs)}`
   }
   return "active"
 }
 
-export function SettingsAgentAccess({ kernels, access, pollMs }: {
+export const SettingsAgentAccess = memo(function SettingsAgentAccess({ kernels, access, pollMs }: {
   readonly kernels: readonly OutlineKernel[]
   readonly access: KernelAccessGrantsService
   readonly pollMs?: number
@@ -109,4 +111,4 @@ export function SettingsAgentAccess({ kernels, access, pollMs }: {
       {revokeFailure ? <p role="status">{revokeFailure}</p> : null}
     </section>
   )
-}
+})

@@ -11,7 +11,7 @@ export const phoneQuickStyles = `
   .terminal-os[data-phone-window="true"] > .phone-home-edge:not([data-field-focused="true"]):not([data-phone-typing="true"]) {
     display: grid; place-items: center; position: fixed; inset: auto 0 0; height: calc(calc(16 * var(--px)) + env(safe-area-inset-bottom)); z-index: var(--z-raised);
   }
-  .terminal-os :is(.phone-status-bar, .quick-grip) { touch-action: none; user-select: none; }
+  .terminal-os :is(.phone-status-bar, .phone-home-edge, .quick-grip) { touch-action: none; user-select: none; }
   .terminal-os .phone-home-edge::after, .terminal-os .quick-grip::after {
     content: ""; height: calc(4 * var(--px)); width: 28%; max-width: calc(118 * var(--px)); border-radius: calc(9 * var(--px)); background: var(--muted);
   }
@@ -55,8 +55,8 @@ export const phoneQuickStyles = `
   .terminal-os .quick-grip::after { width: var(--touch-target); }
 }
 @media (max-width: 700px) and (prefers-reduced-motion: no-preference) {
-  .terminal-os dialog.phone-quick::backdrop { transition: opacity calc(var(--desk-slide-duration) * 0.75) ease-out; }
-  .terminal-os .quick-panel { transition: transform calc(var(--desk-slide-duration) * 0.75) cubic-bezier(.22, 1, .36, 1); }
+  .terminal-os dialog.phone-quick::backdrop { transition: opacity calc(var(--desk-slide-duration) * 0.18) ease-out; }
+  .terminal-os .quick-panel { transition: transform calc(var(--desk-slide-duration) * 0.18) cubic-bezier(.22, 1, .36, 1); }
   @starting-style {
     .terminal-os dialog.phone-quick::backdrop { opacity: 0; }
     .terminal-os .quick-panel { transform: translate3d(0, -100%, 0); }

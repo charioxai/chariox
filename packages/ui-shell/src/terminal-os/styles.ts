@@ -43,7 +43,7 @@ const shellStyles = `
 .terminal-os .owner-view-indicator { position: absolute; z-index: 90; top: var(--top-h); right: 0; padding: 4px 8px; border: var(--rule); border-radius: 0 0 0 8px; background: var(--chrome); color: var(--ink); }
 .terminal-os .owner-view-indicator > div { display: flex; align-items: center; gap: 8px; }
 
-.terminal-os .system-window-reference:has(.system-window-reveal) { min-width: 58px; gap: 0; padding: 0; }
+.terminal-os .system-window-reference[data-has-reveal="true"] { min-width: 58px; gap: 0; padding: 0; }
 .terminal-os .system-window-reveal { display: inline-flex; min-width: 0; height: 100%; flex: 1 1 auto; align-items: center; gap: var(--density-pad-block); padding: 0 var(--density-pad-block) 0 var(--density-pad-inline); border: 0; background: transparent; color: inherit; cursor: pointer; }
 .terminal-os .system-window-reveal:only-child { padding: 0 var(--density-pad-inline); }
 .terminal-os .system-window-close { position: relative; display: grid; width: calc(var(--px) * 24); height: calc(var(--px) * 24); flex: 0 0 calc(var(--px) * 24); margin-right: var(--px); padding: 0; place-items: center; border: 0; border-radius: calc(var(--density-radius) - var(--px) * 3); background: transparent; color: var(--muted); cursor: pointer; }
@@ -91,7 +91,7 @@ const shellStyles = `
 .terminal-os .provider-usage-menu .provider-account-usage { grid-column: 2; }
 .terminal-os .provider-usage-track > span { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
 .terminal-os .provider-usage-menu .provider-account { cursor: default; }
-.terminal-os .topbar-auto-hide .system-bar:has(.provider-slot.open) { transform: none; }
+.terminal-os .topbar-auto-hide .system-bar[data-provider-menu-open="true"] { transform: none; }
 
 .terminal-os, .terminal-os * { scrollbar-width: none; }
 .terminal-os .freeform-terminal-code pre { scrollbar-width: none; }
@@ -141,16 +141,15 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .agent-terminal { font-family: var(--ui-font); }
 .terminal-os .agent-terminal.filling > * { visibility: hidden; }
 .terminal-os .agent-pane [role="alert"] { margin: 0; padding: var(--density-pad-block) var(--density-pad-inline); color: var(--danger); border-top: var(--rule); }
-.terminal-os .agent-work-item:has(:is(.work-choice, [data-usage-limit-action])) .work-actions { gap: var(--density-pad-block); }
+.terminal-os .agent-work-item[data-work-choice="true"] .work-actions { gap: var(--density-pad-block); }
 @container (max-width: 440px) {
-.terminal-os .agent-work-item:has(:is(.work-choice, [data-usage-limit-action])) { grid-template-columns: auto minmax(0, 1fr); row-gap: 4px; }
-.terminal-os .agent-work-item:has(> .work-when):has(> .work-actions):has(:is(.work-choice, [data-usage-limit-action])) { grid-template-columns: auto minmax(0, 1fr) auto; row-gap: var(--density-pad-block); }
-.terminal-os .agent-work-item:has(:is(.work-choice, [data-usage-limit-action])) .work-actions { grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-end; }
+.terminal-os .agent-work-item[data-work-choice="true"] { grid-template-columns: auto minmax(0, 1fr); row-gap: 4px; }
+.terminal-os .agent-work-item[data-work-choice="true"] .work-actions { grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-end; }
 }
-.terminal-os .agent-work-item:has(.work-inline-reply) { grid-template-columns: auto minmax(0, 1fr); row-gap: 4px; }
-.terminal-os .agent-work-item:has(.work-inline-reply) .work-actions { grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-end; }
-.terminal-os .agent-work-item:has([data-app-inline-preview]) { grid-template-columns: auto minmax(0, 1fr); row-gap: var(--density-gap); align-items: start; }
-.terminal-os .agent-work-item:has([data-app-inline-preview]) .work-actions { grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-end; }
+.terminal-os .agent-work-item[data-has-inline-reply="true"] { grid-template-columns: auto minmax(0, 1fr); row-gap: 4px; }
+.terminal-os .agent-work-item[data-has-inline-reply="true"] .work-actions { grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-end; }
+.terminal-os .agent-work-item[data-has-inline-preview="true"] { grid-template-columns: auto minmax(0, 1fr); row-gap: var(--density-gap); align-items: start; }
+.terminal-os .agent-work-item[data-has-inline-preview="true"] .work-actions { grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-end; }
 .terminal-os .work-preview-rows { grid-column: 1 / -1; display: grid; gap: calc(var(--density-pad-block) / 2); margin: 0; padding: var(--density-pad-block) var(--density-pad-inline); border: var(--rule); border-radius: var(--density-radius); background: color-mix(in srgb, var(--desktop) 55%, var(--panel)); color: var(--ink); }
 .terminal-os .work-preview-rows > div { display: grid; grid-template-columns: minmax(calc(var(--density-row) * 2), auto) minmax(0, 1fr); gap: var(--density-gap); align-items: baseline; }
 .terminal-os .work-preview-rows dt { color: var(--muted); white-space: nowrap; }
@@ -158,8 +157,8 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .work-inline-reply { display: flex; flex: 1 1 200px; min-width: 0; gap: 4px; margin: 0; }
 .terminal-os .work-inline-reply input { flex: 1 1 auto; min-width: 0; font: inherit; padding: 2px 6px; color: inherit; background: transparent; border: var(--rule); border-radius: 4px; }
 .terminal-os :is(.agent-work-item, .pane-work-status) .work-copy { line-height: 1.35; }
-.terminal-os .agent-work-item:has(:is(.work-choice, [data-usage-limit-action])) .work-copy { white-space: normal; overflow-wrap: anywhere; line-height: 1.4; }
-.terminal-os .agent-work-item:has(:is(.work-choice, [data-usage-limit-action])) .work-kind { color: var(--ink); font-weight: 500; }
+.terminal-os .agent-work-item[data-work-choice="true"] .work-copy { white-space: normal; overflow-wrap: anywhere; line-height: 1.4; }
+.terminal-os .agent-work-item[data-work-choice="true"] .work-kind { color: var(--ink); font-weight: 500; }
 .terminal-os .work-icon-action.work-choice { width: auto; height: calc(var(--density-row-compact) - var(--density-pad-block)); padding: 0 var(--density-pad-inline); border: var(--rule); border-color: color-mix(in srgb, var(--line) 86%, var(--ink)); border-radius: calc(var(--density-radius) - var(--density-pad-block) / 2); background: var(--panel); color: var(--ink); font: inherit; font-weight: 500; white-space: nowrap; }
 .terminal-os .work-icon-action.work-choice.primary { border-color: transparent; background: var(--action-fill); color: var(--action-label); }
 .terminal-os .work-icon-action.work-choice.primary:hover, .terminal-os .work-icon-action.work-choice.primary:focus-visible { background: var(--action-fill); color: var(--action-label); opacity: .9; }
@@ -203,10 +202,10 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .desktop[data-desk-active] { z-index: 0; }
 .terminal-os .desktop[data-desk-active="true"] { z-index: 1; }
 .terminal-os .desktop[data-desk-active="false"] { will-change: opacity; pointer-events: none; }
-.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[inert], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)),
+.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[data-shell-locked="true"], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)),
 .terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[inert], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *,
-.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[inert], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *::before,
-.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[inert], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *::after { animation-play-state: paused !important; }
+.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[data-shell-locked="true"], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *::before,
+.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[data-shell-locked="true"], [hidden], [inert], .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *::after { animation-play-state: paused !important; }
 @keyframes m-sw-a { from { opacity: 0.78; } }
 @keyframes m-sw-b { from { opacity: 0.78; } }
 .terminal-os .window-layer[data-machine-switch="a"] { animation: m-sw-a calc(150 * var(--ms)) ease-out; }
@@ -281,15 +280,17 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .window-tabs.tab-preview-strip { pointer-events: none; }
 .terminal-os .settings-shell > .room-workspace { background: var(--panel); }
 .terminal-os .settings-shell .inner-panel-tabs button { text-transform: none; }
-@container (max-width: 480px) {
-  .terminal-os .shell:not([data-phone-window="true"]) .settings-shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
-  .terminal-os .shell:not([data-phone-window="true"]) .settings-shell > .inner-panel { grid-column: 1; grid-row: 1; display: block; border-right: 0; border-bottom: var(--rule); overflow: visible; }
-  .terminal-os .shell:not([data-phone-window="true"]) .settings-shell .inner-panel-head { display: none; }
-  .terminal-os .shell:not([data-phone-window="true"]) .settings-shell .inner-panel-tabs { display: flex; flex-direction: row; align-items: center; gap: var(--density-pad-block); overflow-x: auto; overflow-y: hidden; padding: var(--density-pad-block) var(--density-gap); }
-  .terminal-os .shell:not([data-phone-window="true"]) .settings-shell .inner-panel-tabs > .nav-row-action { width: auto; flex: 0 0 auto; }
-  .terminal-os .shell:not([data-phone-window="true"]) .settings-shell [data-customize-tree] > .nav-row-action:first-child { margin-bottom: 0; padding-bottom: 0; border-bottom: 0; }
-  .terminal-os .shell:not([data-phone-window="true"]) .settings-shell .inner-panel-tabs .nav-row { width: auto; white-space: nowrap; padding-inline: var(--density-pad-inline); }
-  .terminal-os .shell:not([data-phone-window="true"]) .settings-shell > .room-workspace { grid-column: 1; grid-row: 2; }
+@media (min-width: 701px) {
+  @container (max-width: 480px) {
+    .terminal-os .shell .settings-shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+    .terminal-os .shell .settings-shell > .inner-panel { grid-column: 1; grid-row: 1; display: block; border-right: 0; border-bottom: var(--rule); overflow: visible; }
+    .terminal-os .shell .settings-shell .inner-panel-head { display: none; }
+    .terminal-os .shell .settings-shell .inner-panel-tabs { display: flex; flex-direction: row; align-items: center; gap: var(--density-pad-block); overflow-x: auto; overflow-y: hidden; padding: var(--density-pad-block) var(--density-gap); }
+    .terminal-os .shell .settings-shell .inner-panel-tabs > .nav-row-action { width: auto; flex: 0 0 auto; }
+    .terminal-os .shell .settings-shell [data-customize-tree] > .nav-row-action:first-child { margin-bottom: 0; padding-bottom: 0; border-bottom: 0; }
+    .terminal-os .shell .settings-shell .inner-panel-tabs .nav-row { width: auto; white-space: nowrap; padding-inline: var(--density-pad-inline); }
+    .terminal-os .shell .settings-shell > .room-workspace { grid-column: 1; grid-row: 2; }
+  }
 }
 .terminal-os .settings-view { overflow: auto; }
 .terminal-os .settings-window { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--density-gap); align-content: start; padding: calc(var(--density-gap) * 2) calc(var(--density-gap) * 2) var(--density-row); color: var(--ink); }
@@ -358,7 +359,7 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .room-setup-row.settings-accounts-kernel select { grid-area: 1 / 3; width: auto; max-width: 100%; justify-self: end; margin: 0; padding: 0; border: 0; background: transparent; color: var(--muted); font: inherit; text-align: right; text-align-last: right; appearance: none; cursor: pointer; }
 .terminal-os .room-setup-row.settings-accounts-kernel select:disabled { cursor: default; opacity: 1; }
 .terminal-os .settings-accounts-kernel > .icon:last-child { grid-area: 1 / 4; width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); }
-.terminal-os .settings-accounts-kernel:has(select:disabled) { cursor: default; }
+.terminal-os .settings-accounts-kernel[data-select-disabled="true"] { cursor: default; }
 .terminal-os .settings-accounts-kernel select:disabled { grid-column: 3 / -1; }
 .terminal-os .settings-accounts-kernel > select:disabled + .icon:last-child { display: none; }
 .terminal-os .settings-accounts-note { margin: 0; color: var(--muted); }
@@ -448,7 +449,7 @@ html[data-route-shell="terminal"] { line-height: normal; }
 
 .terminal-os .agent-terminal > .agent-work-item { flex: none; margin: 10px 0; padding: 12px; border: var(--rule); border-radius: 8px; background: var(--panel); }
 .terminal-os .agent-terminal > .agent-work-item .work-copy, .terminal-os .agent-terminal > .agent-work-item .work-copy > span { white-space: normal; overflow: visible; text-overflow: clip; text-align: left; }
-.terminal-os .shell-overlay:has(> .browser-region-popup:not([data-phone-sheet])) { padding: var(--density-pad-inline); }
+.terminal-os .shell-overlay.browser-region-popup-layer:not([data-has-phone-sheet="true"]) { padding: var(--density-pad-inline); }
 .terminal-os .app-popup.browser-region-popup { max-width: calc(100vw - var(--density-row)); max-height: calc(100vh - var(--density-row)); }
 .terminal-os .interaction-browser-address button { cursor: pointer; }
 

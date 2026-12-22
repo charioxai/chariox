@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The machine selector of Files and of a new notification source: the kernel chooser, as the Vault's.
-import { useRef, useState } from "react"
+import { useRef, useState, memo } from "react"
 import type { KernelId, OutlineKernel } from "@chariox/terminal-domain"
 
 import { ActionControl } from "../../action-control.js"
@@ -10,7 +10,7 @@ import { KernelChooser } from "../../kernel-choices.js"
 import { KernelStatus } from "../../kernel-status.js"
 import { useFilesEnvCommands } from "../../ui-actions/files-env-commands.js"
 
-export function FilesKernelPicker({ kernels, selected, choose, label = `Files of ${selected.name}` }: { readonly kernels: readonly OutlineKernel[]; readonly selected: OutlineKernel; readonly choose: (id: KernelId) => void; readonly label?: string }) {
+export const FilesKernelPicker = memo(function FilesKernelPicker({ kernels, selected, choose, label = `Files of ${selected.name}` }: { readonly kernels: readonly OutlineKernel[]; readonly selected: OutlineKernel; readonly choose: (id: KernelId) => void; readonly label?: string }) {
   const [anchor, setAnchor] = useState<HTMLElement | null>(null)
   const trigger = useRef<HTMLButtonElement>(null)
   useFilesEnvCommands(trigger, "[data-files-window]", envelope => {
@@ -33,4 +33,4 @@ export function FilesKernelPicker({ kernels, selected, choose, label = `Files of
     </button></ActionControl>
     {anchor ? <KernelChooser anchor={anchor} kernels={kernels} selected={selected.id} choose={id => { setAnchor(null); choose(id as KernelId) }} close={() => setAnchor(null)} /> : null}
   </>
-}
+})

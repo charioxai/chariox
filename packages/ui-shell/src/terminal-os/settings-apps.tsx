@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings > Apps: installed Chariox Apps (including background/headless Apps with their state and Uninstall)
 // and the selected machine's browser restart & signed-in sites controls in one uniform row layout.
-import { useEffect, useRef, useState } from "react"
+import { memo, useEffect, useRef, useState } from "react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
 import { appDisplayName, isSystemAppId, kernelSupportsBrowserRestart, kernelSupportsBrowserSignedInSites, type AppInstallationRecord, type KernelId, type Navigator, type OutlineKernel, type RoomApp } from "@chariox/terminal-domain"
 import { appInstallationsResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
@@ -103,7 +103,7 @@ function InstalledAppRow({ kernel, app, navigator, openApp, onUninstallApp }: {
           <button type="button" className="button-secondary settings-app-action" data-action="open-installed-app" aria-label={`Open ${name}`} onClick={() => openApp!(kernel.id, { installationId: app.installationId, name, ...(app.windowMode ? { windowMode: app.windowMode } : {}) })}>Open</button>
           <button ref={moreRef} type="button" className="button-secondary settings-app-action settings-app-more" data-action="app-row-menu" data-installation-id={app.installationId} aria-haspopup="menu" aria-expanded={menuOpen} aria-label={`More actions for ${name}`} onClick={() => setMenuOpen(open => !open)}><Icon name="more-vertical" /></button>
           {menuOpen && moreRef.current ? (
-            <DictationMenu trigger={moreRef.current} label={`${name} actions`} below close={() => setMenuOpen(false)}>
+            <DictationMenu trigger={moreRef.current} label={`${name} actions`} className="settings-app-uninstall-menu" below close={() => setMenuOpen(false)}>
               <button type="button" className="nav-row nav-row-primary danger" role="menuitem" data-action="uninstall-app" data-installation-id={app.installationId} aria-label={`Uninstall ${name} from ${kernel.name}`} onClick={triggerUninstall}><Icon name="trash" /><span>Uninstall</span></button>
             </DictationMenu>
           ) : null}
@@ -143,7 +143,7 @@ function KernelInstalledApps({ kernel, navigator, openApp, onUninstallApp }: {
   )
 }
 
-export function AppsSettings({ kernels, host, navigator, openApp, onUninstallApp }: {
+export const AppsSettings = memo(function AppsSettings({ kernels, host, navigator, openApp, onUninstallApp }: {
   readonly kernels: readonly OutlineKernel[]
   readonly host: RoomBrowserHost | undefined
   readonly navigator?: Navigator
@@ -217,4 +217,4 @@ export function AppsSettings({ kernels, host, navigator, openApp, onUninstallApp
       </div>
     </div>
   )
-}
+})

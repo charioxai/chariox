@@ -12,7 +12,9 @@ import { usePanelResize, panelResizeKey } from "./use-panel-resize.js"
 import { useRoomNarrow } from "./use-room-narrow.js"
 import { PhoneSheet } from "./phone-sheet.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
-import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type ComponentProps, type CSSProperties } from "react"
+import { useCompact } from "./use-compact.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ComponentProps, type CSSProperties } from "react"
 import { RoomViewRegistryContext } from "./room-view-registry-context.js"
 import { agentsOfRoom, kernelConnectivity, kernelSpeaksRoomBrowserDownloads, plainFailureText, type AgentSummary, type AppWindowMode, type ClientStorage, pendingRoom, paneDecisions, roomsOf, changeWorkflow, type FilesRegistryApi, type KernelId, type RoomChange, type Navigator, type RoomAgent, type RoomBanner, type RoomSession } from "@chariox/terminal-domain"
 import { filesSplitOf, widthFromDrag, shouldCollapseInnerPanel, stripPanes, subAgentsView, rememberedSubAgents, sameRememberedSubAgents, creatingRoomOf, roomCatalogViews, roomLayoutOf, roomOpenViews, loadRoomPaneFocus, saveRoomPaneFocus, type DropOptions, type RoomBrowserPage, type RoomCatalogView, type RememberedSubAgent, type WindowTab } from "@chariox/terminal-os-model"
@@ -33,7 +35,7 @@ import { useDeviceTransfers } from "./programs/files/files-device-transfers.js"
 import { filesReducer, initialFilesState, type FilesView } from "./programs/files/files-state.js"
 import { referencedLocation } from "./room-file-path.js"
 import { PaneOpenFileContext, type PaneFileLocation } from "./pane-references.js"
-import { RoomViewLayout, type ViewHeading, type ViewLabel } from "./room-view-layout.js"
+import { RoomViewLayout, useRoomLayoutTerminal, type ViewHeading, type ViewLabel } from "./room-view-layout.js"
 import { RoomAgentRows } from "./room-agent-rows.js"
 import { ChunkLoadFailed } from "./chunk-load-failed.js"
 import { useDeferredChunk } from "./deferred-chunk.js"
@@ -52,7 +54,7 @@ import { subAgentPath } from "./sub-agent-path.js"
 import { useSubAgentTrees, useSubAgentTreesRead } from "./sub-agent-trees.js"
 import { useRoomAudit } from "./use-room-audit.js"
 import { useSubAgentFeed } from "./use-sub-agent-feed.js"
-import { useStore } from "./use-store.js"
+import { useFilteredStore, useStore } from "./use-store.js"
 import { shownOnKernel, unreachableNotice, useKernelUnreachable } from "./kernel-unreachable.js"
 import { terminalLinkLine } from "./room-terminal-link-line.js"
 import { workflowViewports } from "./workflows/workflow-viewports.js"
@@ -77,6 +79,16 @@ function RoomBrowserSlot(props: RoomBrowserProps) {
   if (state === "failed") return <div className="workflow-settings"><ChunkLoadFailed message="This view did not load." /></div>
   const RoomBrowser = state.default
   return <RoomBrowser {...props} />
+}
+
+function OfflineRoomTerminal({ terminalLine }: { readonly terminalLine: string | null }) {
+  const ref = useRef<HTMLElement>(null)
+  useRoomLayoutTerminal(ref)
+  return (
+    <section ref={ref} className="workspace-surface workspace-terminal">
+      {terminalLine ? <section className="agent-work-stack" aria-label="Terminal unavailable"><article className="agent-work-item"><span className="work-kind">Offline</span><span className="work-copy" data-terminal-unreachable><span>{terminalLine}</span></span></article></section> : null}
+    </section>
+  )
 }
 
 function RoomTerminalSlot(props: RoomTerminalProps) {
@@ -131,7 +143,7 @@ export type RoomViewActions = WorkflowActions & {
   readonly openApp: (installationId: string, name: string, windowMode?: AppWindowMode) => void
 }
 
-export function RoomWindow({ favorite, prepared, navigator, tab, deskActive, focused, onTarget, onClose, onRenamed, roomBrowser, files, views, storage, principal, rememberedPrincipal = null, viewerUserId }: { /** The Room's star, offered in the gear menu once the Room is listed. */ readonly favorite?: RoomFavorite; readonly files?: FilesRegistryApi; readonly viewerUserId: string | null; readonly storage: ClientStorage | null; readonly principal: string | null; readonly rememberedPrincipal?: string | null; readonly prepared?: { readonly room: RoomSession; readonly workflows: WorkflowSession }; readonly onClose: () => void; readonly onRenamed: (title: string) => void; readonly navigator: Navigator; readonly tab: WindowTab; readonly deskActive: boolean; readonly focused: boolean; readonly onTarget: (agentId: string | null) => void; readonly roomBrowser: RoomBrowserHost | undefined; readonly views: RoomViewActions}) {
+export const RoomWindow = memo(function RoomWindow({ favorite, prepared, navigator, tab, deskActive, focused, onTarget, onClose, onRenamed, roomBrowser, files, views, storage, principal, rememberedPrincipal = null, viewerUserId }: { /** The Room's star, offered in the gear menu once the Room is listed. */ readonly favorite?: RoomFavorite; readonly files?: FilesRegistryApi; readonly viewerUserId: string | null; readonly storage: ClientStorage | null; readonly principal: string | null; readonly rememberedPrincipal?: string | null; readonly prepared?: { readonly room: RoomSession; readonly workflows: WorkflowSession }; readonly onClose: () => void; readonly onRenamed: (title: string) => void; readonly navigator: Navigator; readonly tab: WindowTab; readonly deskActive: boolean; readonly focused: boolean; readonly onTarget: (agentId: string | null) => void; readonly roomBrowser: RoomBrowserHost | undefined; readonly views: RoomViewActions}) {
   const kernelId = typeof tab.kernel === "string" ? tab.kernel as KernelId : null
   const roomId = typeof tab.roomId === "string" ? tab.roomId : null
   const creating = creatingRoomOf(tab)
@@ -149,6 +161,32 @@ export function RoomWindow({ favorite, prepared, navigator, tab, deskActive, foc
   if (!kernelId || !roomId) return null
   const active = prepared?.room ?? (creating ? waiting : session ?? waiting)
   return active ? <ConnectedRoom {...(favorite ? { favorite } : {})} preparedWorkflows={prepared?.workflows} onClose={onClose} onRenamed={onRenamed} navigator={navigator} session={active} kernelId={kernelId} roomId={roomId} live={creating === null} tab={tab} deskActive={deskActive} focused={focused} onTarget={onTarget} roomBrowser={roomBrowser} files={files} views={views} viewerUserId={viewerUserId} storage={storage} principal={principal} rememberedPrincipal={rememberedPrincipal} /> : null
+})
+
+type RoomKernelMap = Readonly<Record<string, ReturnType<Navigator["kernels"]["get"]>["byId"][KernelId] | undefined>>
+
+function useRoomKernels(navigator: Navigator, kernelId: KernelId, remoteKernelIds: readonly KernelId[]): RoomKernelMap {
+  const cache = useRef<RoomKernelMap>({})
+  const remoteKey = remoteKernelIds.join("\n")
+  const getSnapshot = useCallback((): RoomKernelMap => {
+    const byId = navigator.kernels.get().byId
+    const prev = cache.current
+    const ids = remoteKey ? [kernelId, ...(remoteKey.split("\n") as KernelId[])] : [kernelId]
+    const next: Record<string, (typeof byId)[KernelId] | undefined> = {}
+    let same = true
+    let count = 0
+    for (const id of ids) {
+      if (Object.prototype.hasOwnProperty.call(next, id)) continue
+      const entry = byId[id]
+      next[id] = entry
+      count += 1
+      if (same && (!Object.prototype.hasOwnProperty.call(prev, id) || prev[id] !== entry)) same = false
+    }
+    if (same && Object.keys(prev).length === count) return prev
+    cache.current = next
+    return next
+  }, [navigator, kernelId, remoteKey])
+  return useSyncExternalStore(navigator.kernels.subscribe, getSnapshot)
 }
 
 function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernelId, roomId, live, tab, deskActive, focused, onTarget, onClose, onRenamed, roomBrowser, files, views, storage, principal, rememberedPrincipal, viewerUserId }: { /** A page another window asked this Room to show: the Room opens its Browser on it and reports the request taken. */ readonly favorite?: RoomFavorite; readonly files?: FilesRegistryApi; readonly viewerUserId: string | null; readonly storage: ClientStorage | null; readonly principal: string | null; readonly rememberedPrincipal: string | null; readonly onClose: () => void; readonly onRenamed: (title: string) => void; readonly navigator: Navigator; readonly preparedWorkflows?: WorkflowSession; readonly session: RoomSession; readonly kernelId: KernelId; readonly roomId: string; readonly live: boolean; readonly tab: WindowTab; readonly deskActive: boolean; readonly focused: boolean; readonly onTarget: (agentId: string | null) => void; readonly roomBrowser: RoomBrowserHost | undefined; readonly views: RoomViewActions}) {
@@ -158,8 +196,6 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
   // The Terminal travels over the shell's browser host, so a shell composed without one (the standalone self-hosted shell) does not offer it.
   const viewerOwnsRoom = viewerUserId !== null && state.ownerUserId !== null && (state.ownerUserId === viewerUserId || state.ownerUserId === localRoomOwner)
   const terminalAllowed = roomBrowser !== undefined && viewerOwnsRoom
-  // A pane with nothing to show says why when the one shared link state is certain of it; a Room opened from remembered state while its kernel is gone is not an empty frame.
-  const terminalLine = terminalLinkLine(useStore(navigator.kernels).byId[kernelId]?.link)
   // The Browser and Extensions views read the kernel's own browser and extension registry, which the kernel leaves to its owner as it does the Terminal, so a collaborator is offered none of them and the kernel is not asked.
   const browserHost = viewerOwnsRoom ? roomBrowser : undefined
   const needsWorkflows = roomNeedsWorkflowWorkbench(tab)
@@ -168,16 +204,32 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
   useEffect(() => {
     if (live && needsWorkflows && preparedWorkflows) void preparedWorkflows.refresh().catch(() => {})
   }, [live, needsWorkflows, preparedWorkflows])
-  const kernels = useStore(navigator.kernels)
-  const kernel = kernels.byId[kernelId]
-  const connectivity = kernel ? kernelConnectivity(kernel) : null
-  const listedAgents = useStore(navigator.agents)
-  const listedRooms = roomsOf(useStore(navigator.rooms), kernelId)
+  const roomAgentList = useSyncExternalStore(
+    navigator.agents.subscribe,
+    () => agentsOfRoom(navigator.agents.get(), kernelId, roomId),
+  )
+  const listedRooms = useSyncExternalStore(
+    navigator.rooms.subscribe,
+    () => roomsOf(navigator.rooms.get(), kernelId),
+  )
   const creating = creatingRoomOf(tab)
   // A Room still being created shows the Project the popup named, or a blank for one the kernel has yet to name.
   const listedRoom = listedRooms.rooms.find(room => room.id === roomId)
   const projectName = creating ? creating.project : listedRoom ? listedRooms.projects.find(project => project.id === listedRoom.projectId)?.name ?? "None" : null
-  const listed = useMemo(() => new Map(agentsOfRoom(listedAgents, kernelId, roomId).map(agent => [agent.id, agent])), [listedAgents, kernelId, roomId])
+  const listed = useMemo(() => new Map(roomAgentList.map(agent => [agent.id, agent])), [roomAgentList])
+  const remoteKernelIds = useMemo(() => {
+    const ids: KernelId[] = []
+    for (const agent of listed.values()) {
+      if (agent.runsOnKernelId && agent.runsOnKernelId !== kernelId) ids.push(agent.runsOnKernelId as KernelId)
+    }
+    return ids
+  }, [listed, kernelId])
+  // Subscribe only to this Room's kernel and any remote kernels hosting its agents so unrelated kernel heartbeats do not re-render the Room.
+  const roomKernels = useRoomKernels(navigator, kernelId, remoteKernelIds)
+  const kernel = roomKernels[kernelId]
+  // A pane with nothing to show says why when the one shared link state is certain of it; a Room opened from remembered state while its kernel is gone is not an empty frame.
+  const terminalLine = terminalLinkLine(kernel?.link)
+  const connectivity = kernel ? kernelConnectivity(kernel) : null
   // The kernel link is the one source of "online", as in the Sidebar and the Prompt bar; a Room still re-reading its state keeps what it last showed.
   const linkCarriers = useLinkCarriers()
   const [linkTool, setLinkTool] = useState(false)
@@ -205,34 +257,66 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
   useEffect(() => { if (live) return passkeys?.retain(kernelId) }, [passkeys, kernelId, live])
   useEffect(() => { if (reachable && state.phase === "failed" && state.error) reportUiError("room.session", state.error) }, [reachable, state.phase, state.error])
   const titled = useRef<string | null>(null)
-  useLayoutEffect(() => {
+  useEffect(() => {
     // The arrangement edits address the active Desk, so apply a background rename when its Desk returns.
     if (tab.kind !== "room" || !deskActive || state.phase !== "ready" || titled.current === state.title) return
     titled.current = state.title
     if (tab.title !== state.title) onRenamed(state.title)
   }, [tab.kind, deskActive, state.phase, state.title, tab.title, onRenamed])
   // Archiving or unarchiving takes effect in the kernel's Room state, which this Room reads again at once rather than waiting for the kernel's announcement.
-  const changed = useStore(navigator.prompts.configurationChanges)
+  const changed = useSyncExternalStore(
+    navigator.prompts.configurationChanges.subscribe,
+    () => {
+      const current = navigator.prompts.configurationChanges.get()
+      return current?.kernelId === kernelId && current.sessionId === roomId ? current : null
+    },
+  )
   useEffect(() => { if (changed?.kernelId === kernelId && changed.sessionId === roomId && live) void session.refresh() }, [changed])
   // A card bound to a browser Tab asks for exactly that Tab: the Browser view opens and shows it (the only way besides the person's own click).
   const [showTab, setShowTab] = useState<{ readonly tabId: string; readonly nonce: number } | null>(null)
   const showTabHandled = useCallback((nonce: number) => setShowTab(current => current?.nonce === nonce ? null : current), [])
   // A hidden agent is out of the panes while the kernel lets its work go on; the kernel brings it back when the work is over, for every client.
   // Hide and Unhide show at once; the kernel's answer settles them (UI-OPTIMISTIC-01).
-  const pendingSettings = useStore(navigator.prompts.pendingSettings)
+  const pendingRoomPrefix = `${JSON.stringify([kernelId, roomId]).slice(0, -1)},`
+  const pendingSettings = useSyncExternalStore(
+    navigator.prompts.pendingSettings.subscribe,
+    () => {
+      const map = navigator.prompts.pendingSettings.get()
+      if (!map || typeof map.forEach !== "function" || map.size === 0) return ""
+      let sig = ""
+      map.forEach((fields, entryKey) => {
+        if (!entryKey.startsWith(pendingRoomPrefix)) return
+        const hidden = fields.get("hidden")
+        if (hidden) sig += `${entryKey}:${String(hidden.value)}:${hidden.seq};`
+      })
+      return sig
+    },
+  )
   // A deleted agent is gone from every view at once; Undo (shown below) brings it back until the delete is sent.
-  const deletes = useStore(navigator.prompts.pendingDeletes)
+  const deletes = useFilteredStore(
+    navigator.prompts.pendingDeletes,
+    `${kernelId}\0${roomId}`,
+    row => row.agent.kernelId === kernelId && row.agent.sessionId === roomId,
+  )
   const roomAgents = useMemo(() => state.agents.filter(agent => !navigator.prompts.removedNow({ kernelId, sessionId: roomId, agentId: agent.id })), [state.agents, deletes, navigator, kernelId, roomId])
-  const isHidden = (agent: RoomAgent) => navigator.prompts.hiddenNow({ kernelId, sessionId: roomId, agentId: agent.id }, agent.hidden)
-  const shownAgents = roomAgents.filter(agent => !isHidden(agent))
-  const hiddenNow = new Set(roomAgents.filter(isHidden).map(agent => agent.id))
+  const isHidden = useCallback(
+    (agent: RoomAgent) => navigator.prompts.hiddenNow({ kernelId, sessionId: roomId, agentId: agent.id }, agent.hidden),
+    [navigator, kernelId, roomId, pendingSettings],
+  )
+  const shownAgents = useMemo(() => roomAgents.filter(agent => !isHidden(agent)), [roomAgents, isHidden])
+  const hiddenNow = useMemo(() => new Set(roomAgents.filter(isHidden).map(agent => agent.id)), [roomAgents, isHidden])
   // An agent being added shows at once as both a pending row and a pending pane (UI-OPTIMISTIC-01); a refusal rolls both back with a plain alert.
-  const spawns = useStore(navigator.prompts.pendingSpawns).filter(row => row.room.kernelId === kernelId && row.room.sessionId === roomId)
+  const spawns = useFilteredStore(
+    navigator.prompts.pendingSpawns,
+    `${kernelId}\0${roomId}`,
+    row => row.room.kernelId === kernelId && row.room.sessionId === roomId,
+  )
   const failedSpawn = spawns.find(row => row.failed)
   const templateAgent = shownAgents[0] ?? roomAgents[0]
-  const pendingAgents: readonly RoomAgent[] = spawns
+  const pendingAgents: readonly RoomAgent[] = useMemo(() => spawns
     .filter(row => !row.failed && !(row.agentId && shownAgents.some(agent => agent.id === row.agentId)))
-    .map(row => ({ ...(templateAgent ?? { provider: "", model: "" }), id: `pending-spawn:${row.seq}`, name: "", status: "idle" as const, unread: false, banners: [] }))
+    .map(row => ({ ...(templateAgent ?? { provider: "", model: "" }), id: `pending-spawn:${row.seq}`, name: "", status: "idle" as const, unread: false, banners: [] })),
+  [spawns, shownAgents, templateAgent])
   const [selectedPending, setSelectedPending] = useState<string | null>(null)
   const latestPendingId = pendingAgents.at(-1)?.id ?? null
   const lastPendingId = useRef<string | null>(null)
@@ -281,7 +365,11 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
     target(agentId)
   }
   const platform = useKeyPlatform()
-  const strip = useRoomStrip({ storage, principal, rememberedPrincipal, kernelId, roomId, agents: [...shownAgents.map(agent => agent.id), ...pendingAgents.map(agent => agent.id)], ready: state.phase === "ready", selected, select: chooseAgent })
+  const stripAgents = useMemo(
+    () => [...shownAgents.map(agent => agent.id), ...pendingAgents.map(agent => agent.id)],
+    [shownAgents, pendingAgents],
+  )
+  const strip = useRoomStrip({ storage, principal, rememberedPrincipal, kernelId, roomId, agents: stripAgents, ready: state.phase === "ready", selected, select: chooseAgent })
   const subAgentCanvas = useRef<HTMLElement | null>(null)
   const roomShell = useRef<HTMLElement>(null)
   const [panelWidth, setPanelWidth] = useState(180)
@@ -348,27 +436,29 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
     setFileRequest(previous => ({ ...place, nonce: (previous?.nonce ?? 0) + 1 }))
   }
   const openTrigger = useRef<HTMLButtonElement>(null)
+  const compact = useCompact()
   const openMenu = useRef<HTMLDivElement>(null)
   // An App's view is the owner's: the kernel answers its open and its calls to the owner only, so only the owner is offered Apps.
   const apps = useRoomApps(navigator, kernelId, roomId, menu && viewerOwnsRoom)
   useChoiceMenu(menu ? openTrigger.current : null, openMenu, () => setMenu(false), apps)
+  useFastTouchTap(openMenu, compact && menu, 'button[role="menuitem"]:not(:disabled)', ".room-view-open-menu")
   const decisions = useMemo(() => paneDecisions(roomAgents, state.decisions), [roomAgents, state.decisions])
   // A sub-agent's decision also shows in its own read-only pane; the first answer in either pane closes it.
   const subAgentDecisions = (agentId: string) => state.decisions.filter(decision => decision.agentId === agentId)
   // One presence value decides it: while the kernel is down, nothing it last said an agent was doing is shown as happening.
   const kernelOffline = useKernelUnreachable(navigator, kernelId)
-  const displayAgents = roomAgents.map(agent => {
+  const displayAgents = useMemo(() => roomAgents.map(agent => {
     if (kernelOffline) return shownOnKernel(agent, true)
     if (agent.status !== "unread") return agent
     const transcript = state.transcripts[agent.id]
     // Completion can reach the state before its history: finish drawing that turn before exposing its unread mark.
     if (focused && state.refreshing && transcript?.turns.at(-1)?.lifecycle === "open") return { ...agent, status: "working" as const }
     return state.presentedOutput?.[agent.id] === transcript?.revision ? { ...agent, status: "idle" as const } : agent
-  })
+  }), [roomAgents, kernelOffline, state.transcripts, focused, state.refreshing, state.presentedOutput])
   const agentAwaitingDecision = useCallback((agent: RoomAgent) => (agent.interactions?.length ?? 0) > 0 || (decisions[agent.id]?.length ?? 0) > 0 || state.interactions.some(interaction => interaction.shownInAgentId === agent.id), [decisions, state.interactions])
   const orderedDisplayAgents = useMemo(() => orderAgentsByActivity(displayAgents, agent => listed.get(agent.id)?.createdAtMs, agentAwaitingDecision), [displayAgents, listed, agentAwaitingDecision])
-  const shownDisplay = displayAgents.filter(agent => !isHidden(agent))
-  const orderedShownDisplay = orderedDisplayAgents.filter(agent => !isHidden(agent))
+  const shownDisplay = useMemo(() => displayAgents.filter(agent => !isHidden(agent)), [displayAgents, isHidden])
+  const orderedShownDisplay = useMemo(() => orderedDisplayAgents.filter(agent => !isHidden(agent)), [orderedDisplayAgents, isHidden])
   const displayAgentsById = useMemo(() => new Map(displayAgents.map(agent => [agent.id, agent] as const)), [displayAgents])
   // The Sub-agents view exists while the Room agent has sub-agents, finished ones included, because the stripe and the card list them; a click on a sub-agent in the list card shows the view and moves the focus to that sub-agent's panel.
   useSubAgentFeed(navigator, kernelId, roomId, state, live)
@@ -685,7 +775,7 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
         return <section className="workspace-surface workspace-browser">{browserHost ? <RoomBrowserSlot interactions={state.interactions} selectedTab={browserTab} context={interactionBrowser?.room} focused={focused && deskActive} visible={deskActive && (viewLayout.groups.some(group => group.active === "browser") || viewLayout.main === "browser" && !viewLayout.fullScreen)} showTab={showTab} onShown={showTabHandled} host={browserHost} navigator={navigator} kernelId={kernelId} roomId={roomId} name={state.title} agents={displayAgents} /> : null}</section>
       // The Terminal stays drawn on a Desk that is not shown, so its screens keep their place.
       case "terminal":
-        if (!terminalAllowed) return <section className="workspace-surface workspace-terminal">{roomBrowser !== undefined && terminalLine ? <section className="agent-work-stack" aria-label="Terminal unavailable"><article className="agent-work-item"><span className="work-kind">Offline</span><span className="work-copy" data-terminal-unreachable><span>{terminalLine}</span></span></article></section> : null}</section>
+        if (!terminalAllowed) return <OfflineRoomTerminal terminalLine={roomBrowser !== undefined ? terminalLine : null} />
         return roomBrowser ? <RoomTerminalSlot offlineLine={terminalLine} visible={deskActive && (viewLayout.groups.some(group => group.active === "terminal") || viewLayout.main === "terminal" && !viewLayout.fullScreen)} host={roomBrowser} kernelId={kernelId} roomId={roomId} name={state.title} agents={displayAgents} selectedAgent={selected} machineOf={agentId => agentMachine(listed.get(agentId), remoteKernel(listed.get(agentId)))} /> : null
       case "history":
         return <RoomTaskHistoryChunk key={roomId} navigator={navigator} room={session} agents={state.agents} />
@@ -708,7 +798,7 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
     }
   }
   const remoteKernel = (agent: AgentSummary | undefined) => {
-    const other = agent?.runsOnKernelId && agent.runsOnKernelId !== kernelId ? kernels.byId[agent.runsOnKernelId as KernelId] : undefined
+    const other = agent?.runsOnKernelId && agent.runsOnKernelId !== kernelId ? roomKernels[agent.runsOnKernelId as KernelId] : undefined
     return other ? { name: other.name, reachable: kernelConnectivity(other).state === "connected" } : null
   }
   const [addingAgent, setAddingAgent] = useState(false)
@@ -732,8 +822,15 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
   const workflowRow = (
     <WorkflowNavRow listed={listedRoom ? listedRoom.workflows.length : null} create={() => { void createWorkflow() }} busy={creatingWorkflow} controller={workflows} single={tab.kind === "workflow"} active={shown === workflowView} visible={onScreen.has(workflowView)} select={() => views.select(workflowView)} />
   )
+  const phoneServiceLayout = (shown === "workflow" || shown === "workflows") && Boolean(workflows && Workbench)
+    ? "workbench"
+    : (shown === "terminal" && Boolean(terminalAllowed && roomBrowser))
+      || (shown === "browser" && Boolean(browserHost))
+      || (shown === "files" && Boolean(files && viewerOwnsRoom))
+      ? "menu"
+      : undefined
   return (
-    <section ref={roomShell} className={`room-shell${panelCollapsed ? " inner-panel-collapsed" : ""}`} style={{ gridTemplateColumns: `${panelCollapsed ? "42px" : `min(${panelWidth}px, calc(100% - 120px))`} minmax(0, 1fr)`, "--inner-panel-width": `${panelWidth}px` } as CSSProperties} data-room-window={roomId} data-room-kernel-id={kernelId} data-room-phase={state.phase}>
+    <section ref={roomShell} className={`room-shell${panelCollapsed ? " inner-panel-collapsed" : ""}`} style={{ gridTemplateColumns: `${panelCollapsed ? "42px" : `min(${panelWidth}px, calc(100% - 120px))`} minmax(0, 1fr)`, "--inner-panel-width": `${panelWidth}px` } as CSSProperties} data-room-window={roomId} data-room-kernel-id={kernelId} data-room-phase={state.phase} data-phone-service-view={phoneServiceLayout ? "true" : undefined}>
       <div className="inner-panel-width-splitter" role="separator" tabIndex={0} aria-label="Resize Room panel width" aria-orientation="vertical" aria-valuemin={120} aria-valuenow={Math.round(panelWidth)} onPointerDown={event => { const startPointer = event.clientX, maximum = roomShell.current!.getBoundingClientRect().width - 180; resizePanel(event, moved => setPanelWidth(widthFromDrag({ startWidth: panelWidth, startPointer, currentPointer: moved.clientX, minimum: 120, maximum }))) }} onKeyDown={event => setPanelWidth(panelResizeKey(event, panelWidth, 120, Math.max(120, roomShell.current!.getBoundingClientRect().width - 180), 10))} />
       <div className="inner-panel room-panel">
         <div className="inner-panel-head"><strong>{tab.kind === "workflow" ? "Workflow" : "Room"}</strong><span className="inner-panel-head-actions"><ActionControl action="room.panel"><button type="button" data-action="toggle-room-panel" data-tooltip-shortcut="toggleRoomPanel" aria-label={panelCollapsed ? "Expand panel" : "Collapse panel"} data-tooltip={panelCollapsed ? "Expand panel" : "Collapse panel"} onClick={event => {
@@ -753,7 +850,7 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
           ))}
           <div className="room-open-menu-anchor">
             <ActionControl action="room.view_open"><button type="button" ref={openTrigger} className="nav-row nav-row-primary room-open-view" data-room-action="open-view" data-action="open-room-view" aria-label="Open a view" data-tooltip-shortcut="openRoomView" data-tooltip="Open a view" aria-haspopup="menu" aria-expanded={menu} onClick={() => { void loadRoomBrowser(); void loadRoomTerminal(); setMenu(value => !value) }}><Icon name="plus" /><span className="room-open-label">Open</span></button></ActionControl>
-            {menu ? createPortal(<div ref={openMenu} className="provider-menu room-view-open-menu" role="menu" aria-label="Open a view"><PhoneSheet back={() => setMenu(false)} opener={openTrigger.current} />{roomCatalogViews.filter(view => (view !== "terminal" || terminalAllowed) && (view !== "browser" || viewerOwnsRoom) && (view !== "files" || viewerOwnsRoom) && (view !== "extensions" || viewerOwnsRoom)).map(view => <ActionControl key={view} action="room.view_open"><button type="button" className="nav-row nav-row-primary" role="menuitem" data-open-room-view={view} onClick={() => { setMenu(false); views.open(view) }}><Icon name={catalogLabels[view].icon} /><span>{catalogLabels[view].label}</span>{open.includes(view) ? <small>Open</small> : null}</button></ActionControl>)}{apps.map(app => <ActionControl key={app.installationId} action="room.app_open"><button type="button" className="nav-row nav-row-primary" role="menuitem" data-open-room-app={app.installationId} data-tooltip={app.name} data-tooltip-overflow="span" onClick={() => { setMenu(false); views.openApp(app.installationId, app.name, app.windowMode) }}><Icon name="grid" /><span>{app.name}</span></button></ActionControl>)}</div>, openTrigger.current!.closest(".shell")!) : null}
+            {menu ? createPortal(<div ref={openMenu} className="provider-menu room-view-open-menu" role="menu" aria-label="Open a view"><PhoneSheet back={() => setMenu(false)} opener={openTrigger.current} deferFocus={compact} />{roomCatalogViews.filter(view => (view !== "terminal" || terminalAllowed) && (view !== "browser" || viewerOwnsRoom) && (view !== "files" || viewerOwnsRoom) && (view !== "extensions" || viewerOwnsRoom)).map(view => <ActionControl key={view} action="room.view_open"><button type="button" className="nav-row nav-row-primary" role="menuitem" data-open-room-view={view} onClick={() => { setMenu(false); views.open(view) }}><Icon name={catalogLabels[view].icon} /><span>{catalogLabels[view].label}</span>{open.includes(view) ? <small>Open</small> : null}</button></ActionControl>)}{apps.map(app => <ActionControl key={app.installationId} action="room.app_open"><button type="button" className="nav-row nav-row-primary" role="menuitem" data-open-room-app={app.installationId} data-tooltip={app.name} data-tooltip-overflow="span" onClick={() => { setMenu(false); views.openApp(app.installationId, app.name, app.windowMode) }}><Icon name="grid" /><span>{app.name}</span></button></ActionControl>)}</div>, openTrigger.current!.closest(".shell")!) : null}
           </div>
         </nav>
         <div className="room-panel-regions">
@@ -774,7 +871,7 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
       </div>
       <div className="room-workspace">
         <PaneOpenFileContext.Provider value={files && viewerOwnsRoom ? { open: openFile, locate: locateFile } : undefined}>
-          <RoomViewLayout tab={tab} views={viewLabels} content={viewContent} heading={viewHeading} tiles={{ select: views.select, close: views.closeTile, arrange: views.arrange, move: views.move, fullScreen: views.fullScreen, resize: views.resize }} />
+          <RoomViewLayout tab={tab} views={viewLabels} content={viewContent} heading={viewHeading} phoneServiceLayout={phoneServiceLayout} tiles={{ select: views.select, close: views.closeTile, arrange: views.arrange, move: views.move, fullScreen: views.fullScreen, resize: views.resize }} />
         </PaneOpenFileContext.Provider>
       </div>
       {(() => {
@@ -822,7 +919,7 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
           </footer>
         )
       })()}
-      {linkTool && linkCarriers ? <LinkDeveloperTool carriers={linkCarriers} kernelName={id => kernels.byId[id as KernelId]?.name ?? id} onClose={() => setLinkTool(false)} /> : null}
+      {linkTool && linkCarriers ? <LinkDeveloperTool carriers={linkCarriers} kernelName={id => navigator.kernels.get().byId[id as KernelId]?.name ?? id} onClose={() => setLinkTool(false)} /> : null}
     </section>
   )
 }

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useRef } from "react"
+import { memo, useEffect, useRef } from "react"
 import { pendingKernelRemovalsResource, type Navigator, type PendingKernelRemoval } from "@chariox/terminal-domain"
 import { kernelUndoUntilText } from "../../ui/kernel-removal-copy.js"
 import { ActionControl } from "../action-control.js"
@@ -9,7 +9,7 @@ import { useResource } from "../data/use-resource.js"
 import { attachMachinePending, failMachineEnvelope, mergeMachineDetail, useMachineCommands } from "./machine-commands.js"
 
 /** Row 500: kernels removed from the Machines window wait here for their Undo (the same 24 hours and the same list as Settings > Machines & kernels). */
-export function RemovedKernels({navigator, notify}: {readonly navigator: Navigator; readonly notify: (message: string) => void}) {
+export const RemovedKernels = memo(function RemovedKernels({navigator, notify}: {readonly navigator: Navigator; readonly notify: (message: string) => void}) {
   const {watchKernelRemovals, undoKernelRemoval} = navigator
   const rootRef = useRef<HTMLDivElement>(null)
   useEffect(() => watchKernelRemovals?.call(navigator), [navigator, watchKernelRemovals])
@@ -45,4 +45,4 @@ export function RemovedKernels({navigator, notify}: {readonly navigator: Navigat
       <ActionControl action="kernel.undo_remove"><button type="button" className="button-secondary" aria-label={`Undo Remove ${entry.kernelName}`} onClick={() => { void undo.run(entry) }}>Undo</button></ActionControl>
     </div>)}
   </div>
-}
+})

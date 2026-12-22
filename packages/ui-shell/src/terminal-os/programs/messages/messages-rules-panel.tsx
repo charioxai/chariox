@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Incoming-SMS rules editor (row 1039): default rule (off | ask_me | auto_reply + instruction),
 // optional per-contact E.164 rules, and optional default agent selection.
-import { useState } from "react"
+import { memo, useState } from "react"
 import { ChoiceRow } from "../../choice-row.js"
 import { formatDialNumber } from "@chariox/terminal-domain/phone"
 import type {
@@ -33,7 +33,7 @@ const MODE_LABELS: Readonly<Record<SmsAutoReplyMode, string>> = {
 
 const modes = (["off", "ask_me", "auto_reply"] as const).map(value => ({ value, label: MODE_LABELS[value] }))
 
-export function MessagesRulesPanel({
+export const MessagesRulesPanel = memo(function MessagesRulesPanel({
   rules,
   agents,
   busy,
@@ -185,4 +185,4 @@ export function MessagesRulesPanel({
       </div>
     </div>
   )
-}
+})

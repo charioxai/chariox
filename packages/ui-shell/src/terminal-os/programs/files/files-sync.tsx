@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Generic plain-folder sync badge and panel for Files (desktop popover + phone sheet).
 // Targets peers strictly by machine name, never raw kernel IDs.
-import { useState, type FormEvent } from "react"
+import { memo, useState, type FormEvent } from "react"
 import type { CreateFolderSyncInput, FolderSync, FolderSyncState } from "@chariox/terminal-domain"
 
 import { nameOf } from "./files-paths.js"
@@ -86,7 +86,7 @@ export interface FilesSyncPanelProps {
   readonly trashConflict: (conflictPath: string) => Promise<void>
 }
 
-export function FilesSyncPanel({
+export const FilesSyncPanel = memo(function FilesSyncPanel({
   folder,
   activeSync,
   syncs,
@@ -201,4 +201,4 @@ export function FilesSyncPanel({
 
     {error ? <p className="files-refusal" role="alert">{error}</p> : null}
   </div>
-}
+})

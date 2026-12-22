@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The classic headless renderer supplies markdown, tool-display and diffs.
 // React owns the turns and paging; no classic pane controller or DOM is reused.
-import { memo, startTransition, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { memo, startTransition, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { flushSync } from "react-dom"
 import { reportUiError } from "./ui-error.js"
-import { useStore } from "./use-store.js"
 import { type RoomLiveness, noteOnlyPrompt, parseContextCompaction, turnOutcomeExplanation, turnOutcomeFailed, type TurnOutcome, longMessages, mergeTerminalToolCallAndOutputSnapshots, parseToolSnapshotRecord, readNonEmptyString, turnRows, type LongMessage, parseToolDisplay, type RoomAgent, type RoomSession, type RoomTranscript as Transcript, type SessionHistoryOutlineTurn, type SessionHistoryPageEntry, type KernelId } from "@chariox/terminal-domain"
 import { agentMessageDisplay, renderFreeformTranscriptEntry, steeredTag } from "../terminal/freeform-transcript-renderer.js"
 import { projectTerminalHistoryEntry } from "../terminal/history-output-records.js"
@@ -34,7 +33,7 @@ const FIRST_PARTS = 12
 /** Each later frame draws as many more parts as fit in about this long, measured from the frame before. */
 const CHUNK_MS = 8
 
-export function RoomTranscript({ agentId, transcript, roomNotices, session, mentions, onMention, onContinue, status, statusSinceMs, liveness, hideClock = false, readOnly = false, progressive = false, initialParts = FIRST_PARTS, suppressLiveWait = false }: { /** The agent's liveness, passed only to the newest turn's clock so settled turns stay memoized. */ readonly liveness?: RoomLiveness | undefined; /** Draw the newest turn's tail first and the rest in later frames (a pane that opens); off for a pane restoring a saved place. */ readonly progressive?: boolean; readonly initialParts?: number | undefined; readonly readOnly?: boolean; /** Row 1256: true inside AgentPane where PinnedWaitRow owns the active wait at the bottom of the transcript. */ readonly suppressLiveWait?: boolean; readonly statusSinceMs?: number | undefined; /** Suppress the bottom TurnClock while an inline confirmation card sits right below the transcript. */ readonly hideClock?: boolean; readonly onContinue?: () => Promise<void>; /** What the running turn says instead of its step: a Stop in progress, or what a stripe of this agent waits on the person for. */ readonly status?: string; readonly agentId: string; readonly transcript: Transcript; readonly roomNotices?: readonly SessionHistoryPageEntry[] | undefined; readonly session: RoomSession; readonly mentions?: readonly RoomAgent[]; readonly onMention?: (id: string) => void }) {
+export const RoomTranscript = memo(function RoomTranscript({ agentId, transcript, roomNotices, session, mentions, onMention, onContinue, status, statusSinceMs, liveness, hideClock = false, readOnly = false, progressive = false, initialParts = FIRST_PARTS, suppressLiveWait = false }: { /** The agent's liveness, passed only to the newest turn's clock so settled turns stay memoized. */ readonly liveness?: RoomLiveness | undefined; /** Draw the newest turn's tail first and the rest in later frames (a pane that opens); off for a pane restoring a saved place. */ readonly progressive?: boolean; readonly initialParts?: number | undefined; readonly readOnly?: boolean; /** Row 1256: true inside AgentPane where PinnedWaitRow owns the active wait at the bottom of the transcript. */ readonly suppressLiveWait?: boolean; readonly statusSinceMs?: number | undefined; /** Suppress the bottom TurnClock while an inline confirmation card sits right below the transcript. */ readonly hideClock?: boolean; readonly onContinue?: () => Promise<void>; /** What the running turn says instead of its step: a Stop in progress, or what a stripe of this agent waits on the person for. */ readonly status?: string; readonly agentId: string; readonly transcript: Transcript; readonly roomNotices?: readonly SessionHistoryPageEntry[] | undefined; readonly session: RoomSession; readonly mentions?: readonly RoomAgent[]; readonly onMention?: (id: string) => void }) {
   // Stable per agent, so a re-render does not read the same image again.
   const readImage = useCallback((path: string) => session.readImage(agentId, path), [session, agentId])
   const readVisual = useCallback((path: string) => session.readVisual(agentId, path), [session, agentId])
@@ -124,7 +123,7 @@ export function RoomTranscript({ agentId, transcript, roomNotices, session, ment
       return <RoomTurn key={turn.turn_id} {...whole ? {} : { limit: limits.get(turn.turn_id), onParts }} latest={isLatest} onContinue={isLatest ? onContinue : undefined} status={isLatest ? status : undefined} statusSinceMs={isLatest ? statusSinceMs : undefined} liveness={isLatest ? liveness : undefined} hideClock={isLatest && hideClock} turn={turn} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly} suppressLiveWait={suppressLiveWait} />
     })}
   </PaneOpenRowsContext.Provider></PaneMentionContext.Provider>
-}
+})
 
 // Building a formatter costs far more than using one; the conversation's start is formatted on every render.
 let start: Intl.DateTimeFormat | undefined
@@ -393,12 +392,26 @@ const callStatus = (source: ActivitySource, working: boolean) => working && sour
 /** A wait in the transcript. One the person stopped (or a timer of it) ends at once (UI-OPTIMISTIC-01); the session brings it back on a refusal. */
 function StoppableWait({ title, hint, status, background, session }: { readonly title: string; readonly hint: ActivitySource["hint"]; readonly status: ReturnType<typeof callStatus>; readonly background: NonNullable<ActivitySource["background"]>; readonly session: RoomSession }) {
   const { waitEvents = [], goalTaskIds } = useContext(PaneWaitContext)
-  const stops = useStore(session.stops)
   const wait = background.wait
-  if (!wait || (background.taskId !== undefined && background.startedAt !== undefined && stops.waits.includes(`${background.taskId}@${background.startedAt}`))) return <ActivityRow title={title} hint={hint} status={status} />
+  const waitKey = background.taskId !== undefined && background.startedAt !== undefined ? `${background.taskId}@${background.startedAt}` : null
+  const taskEvents = wait ? waitEvents.filter(event => event.taskId === background.taskId) : []
+  const stopsSig = useSyncExternalStore(session.stops.subscribe, () => {
+    if (!wait) return ""
+    const stops = session.stops.get()
+    if (waitKey !== null && stops.waits.includes(waitKey)) return "W"
+    if (taskEvents.length === 0 || stops.wakes.length === 0) return ""
+    let sig = ""
+    for (let i = 0; i < taskEvents.length; i++) {
+      const wakeId = taskEvents[i]!.cancelWakeId
+      if (wakeId !== undefined && stops.wakes.includes(wakeId)) sig += `${wakeId}\0`
+    }
+    return sig ? `K:${sig}` : ""
+  })
+  if (!wait || stopsSig === "W") return <ActivityRow title={title} hint={hint} status={status} />
   const goalOwned = background.taskId !== undefined && goalTaskIds?.includes(background.taskId) === true
   const stop = background.taskId !== undefined && background.startedAt !== undefined ? () => { void session.cancelWait(background.taskId!, background.startedAt!).then(result => { if (!result.done) reportUiError("wait-row", new Error(result.reason)) }) } : undefined
-  return <WaitLine title={title} hint={hint} status={status} goalOwned={goalOwned} events={waitEvents.filter(event => event.taskId === background.taskId && !(event.cancelWakeId !== undefined && stops.wakes.includes(event.cancelWakeId)))} {...stop ? { onRemoveAll: stop } : {}} onRemoveEvent={event => { void session.cancelWake(event.cancelWakeId!).then(result => { if (!result.done) reportUiError("wait-row", new Error(result.reason)) }) }} />
+  const stoppedWakes = stopsSig.startsWith("K:") ? new Set(stopsSig.slice(2).split("\0")) : null
+  return <WaitLine title={title} hint={hint} status={status} goalOwned={goalOwned} events={stoppedWakes ? taskEvents.filter(event => !(event.cancelWakeId !== undefined && stoppedWakes.has(event.cancelWakeId))) : taskEvents} {...stop ? { onRemoveAll: stop } : {}} onRemoveEvent={event => { void session.cancelWake(event.cancelWakeId!).then(result => { if (!result.done) reportUiError("wait-row", new Error(result.reason)) }) }} />
 }
 
 function ToolCall({ id, item, source, time, working, agentId, session, transcript, suppressLiveWait }: { readonly id: string; readonly item: FlowItem; readonly source: ActivitySource; readonly time: RunTime; readonly working: boolean; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript; readonly suppressLiveWait: boolean }) {
@@ -607,7 +620,7 @@ export const promptHasCode = (text: string) => PROMPT_CODE.test(text) && !agentM
 const PROMPT_FENCE = /^```([^\n`]*)\n([\s\S]*?)\n?```[ \t]*$/gm
 
 /** The person's prompt with its code as code: a fenced block as the replies draw it, `inline` spans in code type; the rest as typed. */
-export function PromptWithCode({ text }: { readonly text: string }) {
+export const PromptWithCode = memo(function PromptWithCode({ text }: { readonly text: string }) {
   const parts: ReactNode[] = []
   const words = (value: string, key: number) => value.trim() ? <p key={key}>{value.replace(/^\n+|\n+$/g, "").split(/(`[^`\n]+`)/).map((part, index) => /^`[^`\n]+`$/.test(part) ? <code key={index} className="inline">{part.slice(1, -1)}</code> : part)}</p> : null
   let from = 0
@@ -619,7 +632,7 @@ export function PromptWithCode({ text }: { readonly text: string }) {
   }
   parts.push(words(text.slice(from), from))
   return <>{parts}</>
-}
+})
 
 /** A turn's entries in kernel order, with long messages joined from their blobs and the blobs they leave. */
 function turnContent(turn: SessionHistoryOutlineTurn, transcript: Transcript, agentId: string) {

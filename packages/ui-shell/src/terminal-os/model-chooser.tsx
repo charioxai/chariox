@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Searchable unified Provider + Model menu, shared by Room and New Room prompt footers.
-import { useEffect, useMemo, useRef, useState } from "react"
+import { memo, useEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { launchCatalogScopeKey, normalizeBackendProviderId, providerExecutionModeOptions, providerModelChoices, type BackendProviderId, type KernelLaunch, type ProviderExecutionModeOption, type ProviderModelChoice } from "@chariox/terminal-domain"
 
@@ -14,7 +14,7 @@ function matchesQuery(choice: ProviderModelChoice, tokens: readonly string[]): b
   return tokens.every(token => choice.searchText.includes(token))
 }
 
-export function ModelChooser({
+export const ModelChooser = memo(function ModelChooser({
   anchor,
   label = "Choose model",
   launch,
@@ -145,7 +145,7 @@ export function ModelChooser({
         />
       </div>
       {/* Region capture needs the shell's default scroll padding after the menu closes. */}
-      <div className="agent-option-choices model-chooser-list" style={showGroups ? { scrollPaddingTop: "calc(var(--density-row-compact) + var(--density-pad-block))" } : undefined}>
+      <div className="agent-option-choices model-chooser-list" data-has-sections={showGroups && groups.length > 0 ? "true" : undefined} style={showGroups ? { scrollPaddingTop: "calc(var(--density-row-compact) + var(--density-pad-block))" } : undefined}>
         {groups.length === 0
           ? <span className="model-chooser-empty">{choices.length === 0 ? "No models available" : "No matching models"}</span>
           : groups.map(group => (
@@ -202,4 +202,4 @@ export function ModelChooser({
     </div>,
     host,
   )
-}
+})

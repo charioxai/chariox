@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // An installed App's view, in a window of its own: the kernel's signed view, verified here and mounted in the trusted static host,
 // flanked by Chariox-owned chrome (declarative footer, isolated Agent Pane, and terminal recovery actions) strictly outside the opaque iframe.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { heldViewLink, type ClientStorage, type DictationRecorder, type KernelId, type Navigator, type RoomInteraction } from "@chariox/terminal-domain"
 import type { ShellState, WindowTab } from "@chariox/terminal-os-model"
 
@@ -56,11 +56,20 @@ import { formatRecoveryExport, type AppViewHandoffPhase, type AppViewRecoverySta
 import { startAppViewSession, type AppViewFailure, type AppViewSession } from "./app-view-session.js"
 import { ActionControl } from "../action-control.js"
 import { InstalledAppIcon } from "../dock.js"
-import { useScreenLocked } from "../screen-lock-context.js"
+import { useScreenBlanked, useScreenLocked } from "../screen-lock-context.js"
 import { useCompact } from "../use-compact.js"
 import { useDictation } from "../use-dictation.js"
 import { reportUiError } from "../ui-error.js"
+import { ensureHeadStyle, useHeadStyle, warmHeadStyle } from "../head-style.js"
 import { appViewStyles } from "./app-view-styles.js"
+
+const appViewPhoneStyles = `@media (max-width: 700px) {
+  .terminal-os .workspace-app-view { box-sizing: border-box; padding: 0 0 var(--phone-prompt-reserve,64px); min-width: 0; }
+  .terminal-os .workspace-app-view .app-view-frame { min-width: 0; overflow: hidden; }
+  .terminal-os .app-view-agent-pane.placement-floating { max-width: calc(100% - var(--ap-gap) * 2); }
+}`
+warmHeadStyle("app-view", appViewStyles)
+warmHeadStyle("app-view-phone", appViewPhoneStyles)
 import { CAMERA_APP_ID } from "./open-camera.js"
 import { PlaceholderView } from "./program-window.js"
 
@@ -97,7 +106,7 @@ interface MountSlotBridge {
   agentPaneHint: AppAgentPaneConfig | null
 }
 
-export function AppViewWindow({
+export const AppViewWindow = memo(function AppViewWindow({
   navigator,
   kernelId,
   installationId,
@@ -164,9 +173,14 @@ export function AppViewWindow({
   const phone = useCompact()
   const phoneRef = useRef(phone)
   phoneRef.current = phone
+  useHeadStyle("app-view", appViewStyles)
+  useLayoutEffect(() => {
+    if (phone) ensureHeadStyle(surface.current?.ownerDocument ?? document, "app-view-phone", appViewPhoneStyles)
+  }, [phone])
   const screenLocked = useScreenLocked()
+  const screenBlanked = useScreenBlanked()
   const foreground = useRef(false)
-  const viewVisible = !screenLocked && deskActive && !tab?.minimized && (!phone || focused)
+  const viewVisible = !screenLocked && !screenBlanked && deskActive && !tab?.minimized && (!phone || focused)
   const viewVisibleRef = useRef(viewVisible)
   viewVisibleRef.current = viewVisible
   const slot0Ref = useRef<HTMLDivElement>(null)
@@ -612,14 +626,36 @@ export function AppViewWindow({
     }
   }, [navigator, kernelId, installationId, windowId, storage])
 
+  const deskActiveRef = useRef(deskActive)
+  deskActiveRef.current = deskActive
+  const flushHiddenThemePushRef = useRef<() => void>(() => {})
+
   useEffect(() => {
     if (!look) return
     const viewWindow = surface.current?.ownerDocument.defaultView
     let lastSerializedPublic = ""
     let lastSerializedBuiltIn = ""
     let rafId: number | null = null
+    let pendingHiddenPush = false
+    const nonThemeStyleProps = new Set(["height", "bottom", "--phone-keyboard", "--phone-vh", "--terminal-keyboard", "--keyboard-offset"])
+    const themeStyleSignature = (root: HTMLElement): string => {
+      let sig = root.getAttribute("data-look") ?? ""
+      const style = root.style
+      for (let i = 0; i < style.length; i++) {
+        const prop = style[i]
+        if (!prop || nonThemeStyleProps.has(prop)) continue
+        sig += `\0${prop}=${style.getPropertyValue(prop)}`
+      }
+      return sig
+    }
+    const isSurfaceHidden = () => !deskActiveRef.current || Boolean(surface.current?.closest("[hidden]"))
     const pushNow = (overrideLook?: ReturnType<LookHost["current"]>) => {
       if (mountedHandlesRef.current.size === 0) return
+      if (isSurfaceHidden()) {
+        pendingHiddenPush = true
+        return
+      }
+      pendingHiddenPush = false
       const currentLook = overrideLook ?? look.current()
       const shellHost = surface.current?.closest<HTMLElement>(".shell") ?? surface.current?.closest<HTMLElement>(".terminal-os")
       let builtInTheme: AppViewTheme | null = null
@@ -648,6 +684,14 @@ export function AppViewWindow({
       }
     }
     const schedulePush = (overrideLook?: ReturnType<LookHost["current"]>) => {
+      if (isSurfaceHidden()) {
+        pendingHiddenPush = true
+        if (rafId !== null && viewWindow && typeof viewWindow.cancelAnimationFrame === "function") {
+          viewWindow.cancelAnimationFrame(rafId)
+          rafId = null
+        }
+        return
+      }
       // Push synchronously when rAF is unavailable (tests); otherwise wait one frame so paintLook
       // and CSS media/attribute cascades settle before getComputedStyle reads the new tokens.
       if (!viewWindow || typeof viewWindow.requestAnimationFrame !== "function") {
@@ -660,16 +704,37 @@ export function AppViewWindow({
         pushNow(overrideLook)
       })
     }
+    flushHiddenThemePushRef.current = () => {
+      if (pendingHiddenPush && !isSurfaceHidden()) {
+        pendingHiddenPush = false
+        schedulePush()
+      }
+    }
     const unsubLook = look.subscribe(nextLook => {
       pushNow(nextLook)
       schedulePush(nextLook)
     })
     const cleanups: (() => void)[] = [unsubLook]
+    const ObserverCtor = viewWindow?.MutationObserver ?? (typeof MutationObserver === "function" ? MutationObserver : null)
     const themeRoot = surface.current?.closest<HTMLElement>(".terminal-os")
-    if (themeRoot && typeof MutationObserver === "function") {
-      const observer = new MutationObserver(() => schedulePush())
+    if (themeRoot && ObserverCtor) {
+      let lastStyleSig = themeStyleSignature(themeRoot)
+      const observer = new ObserverCtor(() => {
+        const nextSig = themeStyleSignature(themeRoot)
+        if (nextSig === lastStyleSig) return
+        lastStyleSig = nextSig
+        schedulePush()
+      })
       observer.observe(themeRoot, { attributes: true, attributeFilter: ["data-look", "style"] })
       cleanups.push(() => observer.disconnect())
+    }
+    const hiddenHost = surface.current?.closest<HTMLElement>(".window-frame")
+    if (hiddenHost && ObserverCtor) {
+      const revealObserver = new ObserverCtor(() => {
+        if (!hiddenHost.hasAttribute("hidden")) flushHiddenThemePushRef.current()
+      })
+      revealObserver.observe(hiddenHost, { attributes: true, attributeFilter: ["hidden"] })
+      cleanups.push(() => revealObserver.disconnect())
     }
     if (viewWindow && typeof viewWindow.matchMedia === "function") {
       const mql = viewWindow.matchMedia("(prefers-reduced-transparency: reduce)")
@@ -679,6 +744,7 @@ export function AppViewWindow({
     }
     if (mountedHandlesRef.current.size > 0) schedulePush()
     return () => {
+      flushHiddenThemePushRef.current = () => {}
       if (rafId !== null && viewWindow && typeof viewWindow.cancelAnimationFrame === "function") {
         viewWindow.cancelAnimationFrame(rafId)
       }
@@ -698,6 +764,10 @@ export function AppViewWindow({
       return next
     })
   }, [phone])
+
+  useEffect(() => {
+    if (deskActive) flushHiddenThemePushRef.current()
+  }, [deskActive])
 
   // Deliver deep-link `navigate({ route, params })` through the active per-mount App chrome bridge once mounted.
   const activeNavigation = useMemo<AppNavigationRequest | undefined>(() => {
@@ -994,13 +1064,6 @@ export function AppViewWindow({
         void submitFileGesture(dropped, "drop")
       }}
     >
-      <style>{appViewStyles}</style>
-      {phone && <style>{`
-        @media (max-width: 700px) {
-          .terminal-os .workspace-app-view { box-sizing: border-box; padding: 0 0 var(--phone-prompt-reserve,64px); min-width: 0; }
-          .terminal-os .workspace-app-view .app-view-frame { min-width: 0; overflow: hidden; }
-          .terminal-os .app-view-agent-pane.placement-floating { max-width: calc(100% - var(--ap-gap) * 2); }
-        }`}</style>}
       <AppConnectCard navigator={navigator} kernelId={kernelId} installationId={installationId} name={title} onConnected={() => sessionRef.current?.retry()} />
       {fileHandoff.error || hasFailedOpenWith ? (
         <div className="app-view-recovery" role="alert" data-app-file-handoff-error>
@@ -1105,7 +1168,7 @@ export function AppViewWindow({
                   >
                     <span
                       className="app-view-progress-bar"
-                      style={determinatePercent !== null ? { width: `${determinatePercent}%` } : undefined}
+                      style={determinatePercent !== null ? { transform: `scaleX(${determinatePercent / 100})` } : undefined}
                     />
                   </div>
                 </PlaceholderView>
@@ -1205,7 +1268,7 @@ export function AppViewWindow({
       )}
     </section>
   )
-}
+})
 
 function resolvePendingFilePickerInteraction(
   inbox: readonly InboxEntry[] | undefined,

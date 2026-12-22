@@ -1,10 +1,13 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { memo, useRef } from "react"
 import { contactDisplayName, type ContactImportPreview } from "@chariox/terminal-domain/contacts"
 import { formatDialNumber } from "@chariox/terminal-domain/phone"
+import { useCompact } from "../../use-compact.js"
+import { useFastTouchTap } from "../../use-fast-touch-tap.js"
 import { ContactAvatar } from "./contact-avatar.js"
 
-export function ContactImportPreviewView({
+export const ContactImportPreviewView = memo(function ContactImportPreviewView({
   sourceLabel,
   preview,
   busy,
@@ -17,9 +20,12 @@ export function ContactImportPreviewView({
   readonly onCancel: () => void
   readonly onConfirm: () => void
 }) {
+  const compact = useCompact()
+  const rootRef = useRef<HTMLDivElement>(null)
+  useFastTouchTap(rootRef, compact, "button:not(:disabled)", ".contacts-detail-scroll")
   const actionableCount = preview.new_count + preview.merge_count
   return (
-    <div className="contacts-root" data-contacts-import-preview>
+    <div ref={rootRef} className="contacts-root" data-contacts-import-preview>
       <header className="contacts-header">
         <div className="contacts-header-left">
           <button
@@ -104,4 +110,4 @@ export function ContactImportPreviewView({
       </div>
     </div>
   )
-}
+})

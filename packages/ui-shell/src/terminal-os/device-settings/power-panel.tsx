@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Phone Settings > Power (GNOME Mobile structure in Chariox patterns, row 1041).
+import { memo } from "react"
 import type { PowerState } from "@chariox/kernel-client/device"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 
@@ -41,7 +42,7 @@ function warningText(warning: PowerState["warning"]): string | null {
   }
 }
 
-export function PowerPanel({ navigator, kernelId }: { readonly navigator: Navigator; readonly kernelId: KernelId }) {
+export const PowerPanel = memo(function PowerPanel({ navigator, kernelId }: { readonly navigator: Navigator; readonly kernelId: KernelId }) {
   const power = usePowerArea(navigator, kernelId, true)
   const state = power.data
   const warning = state ? warningText(state.warning) : null
@@ -64,4 +65,4 @@ export function PowerPanel({ navigator, kernelId }: { readonly navigator: Naviga
       )}
     </div>
   )
-}
+})

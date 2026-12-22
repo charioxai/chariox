@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useRef, useState } from "react"
+import { memo, useEffect, useRef, useState } from "react"
 import { offloadPolicyLabel, offloadPolicyShortLabel, type KernelId, type Navigator, type OffloadPolicy, type RemoteJobScope } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
 import { useRemoteJobPolicy } from "./data/use-remote-jobs.js"
@@ -8,7 +8,7 @@ import { Icon } from "./icon.js"
 import { OptionChooser } from "./lazy-surfaces.js"
 
 /** The prototype choice row in Room settings and the agent's details/menu. */
-export function RemoteJobPolicyOption({ navigator, kernelId, scope, onOpen, otherOpen = false }: { readonly navigator: Navigator; readonly kernelId: KernelId; readonly scope: RemoteJobScope; readonly onOpen?: () => void; readonly otherOpen?: boolean }) {
+export const RemoteJobPolicyOption = memo(function RemoteJobPolicyOption({ navigator, kernelId, scope, onOpen, otherOpen = false }: { readonly navigator: Navigator; readonly kernelId: KernelId; readonly scope: RemoteJobScope; readonly onOpen?: () => void; readonly otherOpen?: boolean }) {
   const setting = useRemoteJobPolicy(navigator, kernelId, scope)
   // `focus`: opened by a click or Enter, which hands the keyboard to the choices; a hovering pointer leaves it where it is.
   const [open, setOpen] = useState<{ readonly anchor: HTMLElement; readonly focus: boolean } | null>(null)
@@ -38,4 +38,4 @@ export function RemoteJobPolicyOption({ navigator, kernelId, scope, onOpen, othe
     </button></ActionControl>
     {open ? <OptionChooser anchor={open.anchor} takeFocus={open.focus} onPointerEnter={stay} onPointerLeave={leave} label="Remote jobs" choices={choices} selected={value.policy ?? "inherit"} onClose={() => setOpen(null)} onChoose={next => { setOpen(null); void setting.run(next === "inherit" ? null : next as OffloadPolicy) }} /> : null}
   </>
-}
+})

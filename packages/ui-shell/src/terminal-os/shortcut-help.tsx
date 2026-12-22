@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The shortcut list: what each key does, and the person's own bindings.
-import { useEffect, useState } from "react"
+import { useEffect, useState, memo } from "react"
 import { reportUiError } from "./ui-error.js"
 
 import { formatShortcut, shortcutFromKey, shortcutLabels, type ShortcutAction } from "@chariox/terminal-os-model"
@@ -16,7 +16,7 @@ import type { Rebind, Shortcuts } from "./use-shortcuts.js"
 
 installOverviewStyles(overviewStyles)
 
-export function ShortcutHelp({ shortcuts, initialQuery, onCapture, onClose }: {
+export const ShortcutHelp = memo(function ShortcutHelp({ shortcuts, initialQuery, onCapture, onClose }: {
   readonly shortcuts: Shortcuts
   readonly initialQuery?: string
   /** While a new binding is being captured the shell's own shortcuts are off. */
@@ -61,4 +61,4 @@ export function ShortcutHelp({ shortcuts, initialQuery, onCapture, onClose }: {
       <p className="shortcut-help">Select a key binding, then press the replacement. Shortcut preferences belong to the user, not a Room or Desk.</p>
     </Overlay>
   )
-}
+})

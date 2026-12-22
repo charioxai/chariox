@@ -2,13 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The stripe of an agent pane for a provider usage limit that stopped its turn. The kernel owns the stop and answers each
 // decision by updating the agent, so every client of the Room shows the same stripe and nothing here is remembered.
+import { memo } from "react"
 import type { AgentRef, Navigator, RoomAgent, RoomSession, RoomUsageLimit, UsageLimitAction } from "@chariox/terminal-domain"
 import { usageLimitWording } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
 import { useUsageLimitAlternatives, useUsageLimitDecision } from "./data/use-usage-limit.js"
 
 /** `askedBy` names a sub-agent whose stop shows in its room agent's pane. */
-export function UsageLimitStripe({ navigator, session, agent, model, limit, askedBy }: { readonly navigator: Navigator; readonly session: RoomSession; readonly agent: AgentRef; readonly model: RoomAgent["model"]; readonly limit: RoomUsageLimit; readonly askedBy?: string }) {
+export const UsageLimitStripe = memo(function UsageLimitStripe({ navigator, session, agent, model, limit, askedBy }: { readonly navigator: Navigator; readonly session: RoomSession; readonly agent: AgentRef; readonly model: RoomAgent["model"]; readonly limit: RoomUsageLimit; readonly askedBy?: string }) {
   const decision = useUsageLimitDecision(navigator, agent, session)
   const alternatives = useUsageLimitAlternatives(navigator, agent, model, limit)
   const button = (action: UsageLimitAction, label: string, primary = false) => (
@@ -16,7 +17,7 @@ export function UsageLimitStripe({ navigator, session, agent, model, limit, aske
   )
   const text = askedBy ? `${askedBy}: ${usageLimitWording(limit)}` : usageLimitWording(limit)
   return (
-    <div className="agent-work-item" role="status" data-usage-limit-stripe={limit.decision.state}>
+    <div className="agent-work-item" role="status" data-work-choice="true" data-usage-limit-stripe={limit.decision.state}>
       <span className="work-kind">Limit</span>
       <span className="work-copy" data-tooltip={text} data-tooltip-overflow="span"><span>{text}</span></span>
       <span className="work-actions">
@@ -28,4 +29,4 @@ export function UsageLimitStripe({ navigator, session, agent, model, limit, aske
       </span>
     </div>
   )
-}
+})

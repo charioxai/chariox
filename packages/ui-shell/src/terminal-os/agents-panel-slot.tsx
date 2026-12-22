@@ -3,7 +3,7 @@
 // Where the agents panel sits: below the top bar, against the dock (or the screen edge while the dock is hidden). A pinned
 // panel moves the Desktop over by the compact width; expanded, it lies over the content and the Desktop stays put. An
 // unpinned panel closes on Esc and on a click outside it. Start opens and closes it. The panel's content is the agents panel's own.
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 
 import { agentsPanelOf, type AgentsPanelPreferences, type AgentsPanelWidth } from "@chariox/terminal-os-model"
 
@@ -11,6 +11,7 @@ import { ActionControl } from "./action-control.js"
 import type { PhoneStartState } from "./agents-panel/phone-start-state.js"
 import type { PersonLayout } from "./person-layout.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 
 /** What the panel's content can do to its place. */
 export type AgentsPanelControls = {
@@ -62,10 +63,15 @@ export function useAgentsPanel({ device, section, change }: PersonLayout, compac
   const close = useCallback(() => setVisible(false), [setVisible])
   const toggle = useCallback(() => setVisible(value => !value), [setVisible])
   const controls = useMemo<AgentsPanelControls>(() => ({ phone: compact ? phone : undefined, width: compact ? "compact" : preferences.width, pinned: canPin && preferences.pinned, setWidth: width => choose("panelWidth", width), setPinned: pinned => { if (canPin) choose("panelPinned", pinned) }, close }), [preferences, choose, close, compact, canPin, phone])
-  return { open: compact ? phoneOpen : open, preferences, beside: canPin && open && preferences.pinned, toggle, setOpen: setVisible, controls }
+  const isOpen = compact ? phoneOpen : open
+  const beside = canPin && open && preferences.pinned
+  return useMemo<AgentsPanelState>(
+    () => ({ open: isOpen, preferences, beside, toggle, setOpen: setVisible, controls }),
+    [isOpen, preferences, beside, toggle, setVisible, controls],
+  )
 }
 
-export function AgentsPanelSlot({ panel, start, compact, children }: {
+export const AgentsPanelSlot = memo(function AgentsPanelSlot({ panel, start, compact, children }: {
   readonly compact?: boolean
   readonly panel: AgentsPanelState
   /** Start toggles the panel itself, so a click on it is not a click outside. */
@@ -74,6 +80,7 @@ export function AgentsPanelSlot({ panel, start, compact, children }: {
 }) {
   const slot = useRef<HTMLElement>(null)
   const { open, controls } = panel
+  useFastTouchTap(slot, Boolean(compact && open), "[data-start-back], .agents-row, .agents-section-toggle, .agents-new-room", ".agents-list")
   useEffect(() => {
     const element = slot.current, doc = element?.ownerDocument
     if (!open || controls.pinned || !element || !doc) return
@@ -84,20 +91,23 @@ export function AgentsPanelSlot({ panel, start, compact, children }: {
       controls.close()
     }
     const escape = (event: KeyboardEvent) => { if (event.key === "Escape" && !event.defaultPrevented) { event.preventDefault(); controls.close() } }
-    doc.addEventListener("pointerdown", outside, true); doc.addEventListener("keydown", escape)
+    doc.addEventListener("pointerdown", outside, { capture: true, passive: true }); doc.addEventListener("keydown", escape)
     return () => { doc.removeEventListener("pointerdown", outside, true); doc.removeEventListener("keydown", escape) }
   }, [open, controls, start])
-  if (!open) return null
   return (
-    <>
-      {compact ? <div className="phone-agents-backdrop" aria-hidden="true" onClick={() => { controls.close(); start()?.focus() }} /> : null}
-      <aside ref={slot} className={`agents-panel${controls.pinned ? " pinned" : ""}`} role={controls.phone ? "dialog" : undefined} aria-modal={controls.phone ? true : undefined} aria-label="Agents" data-agents-panel data-phone-start-panel={controls.phone ? true : undefined} data-width={controls.width} data-pinned={controls.pinned}>
-        {compact ? <ActionControl action="panel.open"><PhoneAgentsBack onBack={controls.close} /></ActionControl> : null}
-        {children(controls)}
-      </aside>
-    </>
+    <div className="agents-panel-host" style={{ display: "contents" }}>
+      {open ? (
+        <>
+          {compact ? <div className="phone-agents-backdrop" aria-hidden="true" onClick={() => { controls.close(); start()?.focus() }} /> : null}
+          <aside ref={slot} className={`agents-panel${controls.pinned ? " pinned" : ""}`} role={controls.phone ? "dialog" : undefined} aria-modal={controls.phone ? true : undefined} aria-label="Agents" data-agents-panel data-phone-start-panel={controls.phone ? true : undefined} data-width={controls.width} data-pinned={controls.pinned}>
+            {compact ? <ActionControl action="panel.open"><PhoneAgentsBack onBack={controls.close} /></ActionControl> : null}
+            {children(controls)}
+          </aside>
+        </>
+      ) : null}
+    </div>
   )
-}
+})
 
 function PhoneAgentsBack({ onBack }: { readonly onBack: () => void }) {
   usePhoneScreenBack(onBack)

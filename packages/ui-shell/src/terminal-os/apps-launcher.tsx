@@ -4,7 +4,7 @@ import { useAppVisibility } from "./data/use-messages-unread.js"
 // The Apps tile's sheet: everything on the selected machine, as the Desktop's tiles: the built-in apps, then the Chariox Apps
 // installed on that machine. The search field on top filters by name as the person types. A tile opens its app the
 // way its dock tile does; a tile's menu (right click on desktop, long press on phone) keeps it in the dock, removes it, or uninstalls non-system Apps.
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState, memo } from "react"
 
 import { desktopAppsResource, type DesktopApp, type OutlineKernel } from "@chariox/terminal-domain"
 
@@ -14,6 +14,8 @@ import { launcherApps, removableFromDock, settingsApp, type DockApp } from "./do
 import { AppTile, InstalledAppIcon, TileBadge, TileMenu, dockMenuId, tileLabel, type DockMenu } from "./dock.js"
 import { Icon } from "./icon.js"
 import { Overlay } from "./overlay.js"
+import { useCompact } from "./use-compact.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useTileLongPress } from "./use-tile-long-press.js"
 import { overviewStyles } from "./overview-styles.js"
 import { installOverviewStyles } from "./shell-sheets.js"
@@ -60,7 +62,7 @@ function LauncherInstalledTile({ app, onOpen, onMenu }: {
 // The launcher is a `.shortcut-sheet`: its header and width are the overview sheet's, which may not have loaded yet.
 installOverviewStyles(overviewStyles)
 
-export function AppsLauncher({ kernel, kept, badges, open, initialQuery, openApp, keep, remove, onDeleteApp, modalOpen = false, onClose }: {
+export const AppsLauncher = memo(function AppsLauncher({ kernel, kept, badges, open, initialQuery, openApp, keep, remove, onDeleteApp, modalOpen = false, onClose }: {
   /** The selected machine. */
   readonly kernel: OutlineKernel | null
   readonly kept: readonly string[]
@@ -75,10 +77,12 @@ export function AppsLauncher({ kernel, kept, badges, open, initialQuery, openApp
   readonly modalOpen?: boolean
   readonly onClose: (opened: { readonly kernelId: OutlineKernel["id"]; readonly installationId: string; readonly name: string } | null) => void
 }) {
+  const compact = useCompact()
   const [query, setQuery] = useState(initialQuery ?? "")
   useEffect(() => { if (initialQuery !== undefined) setQuery(initialQuery) }, [initialQuery])
   const [menu, setMenu] = useState<DockMenu | null>(null)
   const grid = useRef<HTMLDivElement | null>(null)
+  useFastTouchTap(grid, compact, ".desktop-app-tile", ".apps-launcher-sheet")
   const installed = useResource(desktopAppsResource, kernel?.id ?? null, undefined)
   const wanted = query.trim().toLowerCase()
   const matches = (name: string) => name.toLowerCase().includes(wanted)
@@ -88,7 +92,7 @@ export function AppsLauncher({ kernel, kept, badges, open, initialQuery, openApp
   const choose = (app: DockApp) => { onClose(null); openApp(app) }
   const openInstalled = (app: MachineAppEntry) => onClose({ kernelId: app.kernelId, installationId: app.installationId, name: app.name })
   const menuId = menu ? dockMenuId(menu) : null
-  return <Overlay label="Apps" className="shortcut-sheet apps-launcher-sheet" layer="apps-launcher" onClose={() => { if (!menu && !modalOpen) onClose(null) }}>
+  return <Overlay label="Apps" className="shortcut-sheet apps-launcher-sheet" layer="apps-launcher" deferFocus={compact ? "after-transition" : false} onClose={() => { if (!menu && !modalOpen) onClose(null) }}>
     <label className="command-search"><Icon name="search" /><input data-autofocus type="search" aria-label="Search apps" placeholder="Search apps" value={query} onInput={event => setQuery(event.currentTarget.value)} /></label>
     <div ref={grid} className="desktop-icon-grid apps-launcher-grid" aria-label="Apps">
       {builtins.map(app => <div key={app.id} className="desktop-tile desktop-app-tile desktop-builtin-tile" data-launcher-builtin={app.id} data-kept={app.id === settingsApp.id || kept.includes(app.id)} role="button" tabIndex={0} aria-label={`Open ${tileLabel(app, badges[app.id] ?? 0, false, app.shortLabel ?? app.label)}`}
@@ -107,4 +111,4 @@ export function AppsLauncher({ kernel, kept, badges, open, initialQuery, openApp
       onDelete={menu.kind === "installed" && onDeleteApp ? () => onDeleteApp(menu.app) : undefined}
       onClose={() => setMenu(null)} /> : null}
   </Overlay>
-}
+})

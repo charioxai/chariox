@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useMemo, useState } from "react"
+import { memo, useMemo, useState } from "react"
 import type { FileEntry } from "@chariox/terminal-domain"
 import { DataTable, sortRows, type DataTableColumn, type SortState } from "../../data-table.js"
 import { LoadingMark } from "../../loading-mark.js"
@@ -16,7 +16,7 @@ const fileColumns: readonly DataTableColumn<FileEntry>[] = [
 const folderFirst = (entry: FileEntry) => entry.kind === "directory" ? 0 : 1
 
 /** Name, size and modified time, in the shared sortable desktop table. */
-export function FilesList({ current, context }: { readonly current: FolderRead; readonly context: EntryContext }) {
+export const FilesList = memo(function FilesList({ current, context }: { readonly current: FolderRead; readonly context: EntryContext }) {
   const { listing, refusal } = current
   const [sort, setSort] = useState<SortState>(null)
   const ordered = useMemo(() => listing ? sortRows(listing.entries, sort, fileColumns, { pinGroup: folderFirst }) : [], [listing, sort])
@@ -33,10 +33,10 @@ export function FilesList({ current, context }: { readonly current: FolderRead; 
     {folderLoading(current) ? <LoadingMark /> : null}
     {refusal && !listing ? <p className="files-refusal" role="alert">{refusal}</p> : null}
   </div>
-}
+})
 
 /** Tiles, as large icons. */
-export function FilesIcons({ current, context }: { readonly current: FolderRead; readonly context: EntryContext }) {
+export const FilesIcons = memo(function FilesIcons({ current, context }: { readonly current: FolderRead; readonly context: EntryContext }) {
   const { listing, refusal } = current
   const order = listing?.entries.map(entry => entry.path) ?? []
   return <div className="files-icons" role="listbox" aria-multiselectable="true" aria-label="Files">
@@ -44,4 +44,4 @@ export function FilesIcons({ current, context }: { readonly current: FolderRead;
     {folderLoading(current) ? <LoadingMark /> : null}
     {refusal && !listing ? <p className="files-refusal" role="alert">{refusal}</p> : null}
   </div>
-}
+})

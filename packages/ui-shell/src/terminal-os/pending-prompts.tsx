@@ -3,7 +3,7 @@
 import { formatSentAt, type PendingUserPrompt, type PromptAttachment } from "@chariox/terminal-domain"
 import { PaneImage } from "./pane-images.js"
 import { PromptWithCode, promptHasCode } from "./room-transcript.js"
-import { useEffect, useState } from "react"
+import { memo, useEffect, useState } from "react"
 import { TurnMeta } from "./pane-turn-info.js"
 
 /** What the pane knows of a turn in the Room's transcript. */
@@ -81,9 +81,9 @@ export function placePendingPrompts(rows: readonly PendingUserPrompt[], turns: r
  * so the hand-off changes nothing on screen.
  * `stopping`: the person asked to stop it.
  */
-export function PendingPrompts({ rows, stopping = false }: { readonly rows: readonly PendingUserPrompt[]; readonly stopping?: boolean }) {
+export const PendingPrompts = memo(function PendingPrompts({ rows, stopping = false }: { readonly rows: readonly PendingUserPrompt[]; readonly stopping?: boolean }) {
   return <>{rows.map(row => <PendingTurn key={row.id} row={row} stopping={stopping} />)}</>
-}
+})
 
 const picture = (file: PromptAttachment) => file.mime.startsWith("image/")
 

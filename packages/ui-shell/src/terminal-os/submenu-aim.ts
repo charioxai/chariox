@@ -28,7 +28,7 @@ export function pointerAim(doc: Document): { readonly aiming: (submenu: Element 
     trail.push({ x: event.clientX, y: event.clientY, at: now })
     while (trail.length > 2 && now - trail[1]!.at > headingMs) trail.shift()
   }
-  doc.addEventListener("pointermove", move, true)
+  doc.addEventListener("pointermove", move, { capture: true, passive: true })
   return {
     aiming: submenu => {
       const to = trail.at(-1), from = trail[0]

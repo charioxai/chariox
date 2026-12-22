@@ -3,7 +3,7 @@
 import { ServiceSection } from "../service-section.js"
 import { ExitNotifications } from "./exit-notifications.js"
 import { workflowRunFinalOutputForExit } from "../../react/workflows/workflow-model.js"
-import { useState } from "react"
+import { memo, useState } from "react"
 import { invokeWorkflowEndpointRequest } from "@chariox/terminal-domain"
 import type { RuntimeSessionSummary, RuntimeWorkflowEdgeSummary, RuntimeWorkflowEndpointSummary, RuntimeWorkflowNodeSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
 import { ActionControl } from "../action-control.js"
@@ -13,7 +13,7 @@ import type { WorkflowSession } from "./workflow-session.js"
 
 type Action = (action: () => Promise<unknown>) => void
 
-export function ExitSettings({ workflow, node, session, kernelId, controller, run, listenerLocation }: { readonly workflow: RuntimeWorkflowSummary; readonly node: RuntimeWorkflowNodeSummary; readonly session: RuntimeSessionSummary; readonly kernelId: string; readonly controller: WorkflowSession; readonly run: Action; readonly listenerLocation?: (row: Record<string, unknown>) => string }) {
+export const ExitSettings = memo(function ExitSettings({ workflow, node, session, kernelId, controller, run, listenerLocation }: { readonly workflow: RuntimeWorkflowSummary; readonly node: RuntimeWorkflowNodeSummary; readonly session: RuntimeSessionSummary; readonly kernelId: string; readonly controller: WorkflowSession; readonly run: Action; readonly listenerLocation?: (row: Record<string, unknown>) => string }) {
   const [confirming, setConfirming] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const output = [...(session.workflow_runs ?? [])].filter(run => run.workflow_id === workflow.id && workflowRunFinalOutputForExit(run, node.id) !== null).sort((a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0))[0]?.final_output
@@ -25,4 +25,4 @@ export function ExitSettings({ workflow, node, session, kernelId, controller, ru
     <div className="workflow-node-delete">{confirming ? <><p>Delete this exit point? The node and agent stay in the workflow. This turns off "Can complete workflow run" for this node.</p><div className="workflow-node-field-actions"><ActionControl action="workflow.node"><button type="button" className="button-secondary" onClick={() => setConfirming(false)}>Cancel</button></ActionControl><ActionControl action="workflow.node"><button type="button" className="button-danger" data-solid="true" data-danger="true" onClick={() => run(async () => { await controller.design({ kind: "node_update", workflow_id: workflow.id, node_id: node.id, patch: { can_complete_workflow_run: false } }) })}>Delete exit</button></ActionControl></div></> : <ActionControl action="workflow.node"><button type="button" className="button-danger" data-danger="true" onClick={() => setConfirming(true)}><Icon name="trash" /><span>Delete exit</span></button></ActionControl>}</div>
     <p className="workflow-settings-notice" role="status" hidden={!notice}>{notice}</p>
   </div>
-}
+})

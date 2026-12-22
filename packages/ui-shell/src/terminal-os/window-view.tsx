@@ -4,7 +4,7 @@
 // in the Desktop. Tabs are window tabs, a client concept; they may belong to
 // any kernel and move between windows with the keyboard shortcuts or by dragging.
 import { createPortal } from "react-dom"
-import { useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react"
+import { memo, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react"
 
 import { minimumFloatSize, activeTabForFrame, arrangementColumn, displayedTabArrangement, isTabPutAway, tabArrangementOf, tabsForFrame, visibleTabsForFrame, type Arrangement, type PlacedWindow, type WindowFrame, type WindowTab } from "@chariox/terminal-os-model"
 
@@ -15,6 +15,7 @@ import { TabArrangementPopover } from "./lazy-surfaces.js"
 import type { TabDragView } from "./use-tab-drag.js"
 import { windowIcon, windowTitle } from "./window-title.js"
 import { AgentDot } from "./agent-dot.js"
+import { markWindowScrollTracked, rememberWindowScrollOffset } from "./window-preview.js"
 
 export type WindowActions = {
   readonly popOutWindow: (windowId: string) => void
@@ -36,7 +37,7 @@ export type TabDragHandle = {
   readonly consumeClick: (tabId: string) => boolean
 }
 
-export function WindowView({ phone, hidden, putAway = false, activeMachineId = null, beginSwap, frame, placed, deskActive, focused, actions, renderTab, tabStatus, tabAudio, tabLabel, tabDrag }: {
+type WindowViewProps = {
   readonly phone: boolean
   readonly hidden: boolean
   readonly putAway?: boolean
@@ -54,17 +55,121 @@ export function WindowView({ phone, hidden, putAway = false, activeMachineId = n
   readonly renderTab: (tab: WindowTab, windowId: string, focused: boolean, tabActive?: boolean) => ReactNode
   readonly beginSwap: (id: string, event: ReactPointerEvent<HTMLElement>) => void
   readonly actions: WindowActions
-}) {
+}
+
+function sameHiddenFeatureFrame(prev: WindowFrame, next: WindowFrame): boolean {
+  if (
+    prev.id !== next.id
+    || prev.activeTabId !== next.activeTabId
+    || Boolean(prev.minimized) !== Boolean(next.minimized)
+    || Boolean(prev.maximized) !== Boolean(next.maximized)
+    || Boolean(prev.float) !== Boolean(next.float)
+  ) return false
+  const prevTabs = tabsForFrame(prev)
+  const nextTabs = tabsForFrame(next)
+  if (prevTabs.length !== nextTabs.length) return false
+  for (let i = 0; i < prevTabs.length; i++) {
+    const a = prevTabs[i]!
+    const b = nextTabs[i]!
+    if (a.kind !== "feature" || b.kind !== "feature") return false
+    if (a.id !== b.id || a.title !== b.title || a.kernel !== b.kernel) return false
+    if (a.feature !== b.feature && JSON.stringify(a.feature ?? null) !== JSON.stringify(b.feature ?? null)) return false
+  }
+  return true
+}
+
+function skipHiddenPhoneWindowUpdate(prev: WindowViewProps, next: WindowViewProps): boolean {
+  // On phone, a retained feature window that stays hidden across a Desk/window transition is visually inert
+  // (`visibility: hidden; content-visibility: hidden`), so skipping its re-render avoids burning tap-frame JS
+  // on every previously visited window (Row 1394). Rooms and App views keep normal rendering for live hosts.
+  return prev.phone
+    && next.phone
+    && prev.hidden
+    && next.hidden
+    && prev.focused === next.focused
+    && Boolean(prev.putAway) === Boolean(next.putAway)
+    && prev.deskActive === next.deskActive
+    && (prev.activeMachineId ?? null) === (next.activeMachineId ?? null)
+    && prev.placed.z === next.placed.z
+    && sameHiddenFeatureFrame(prev.frame, next.frame)
+}
+
+function sameWindowViewProps(prev: WindowViewProps, next: WindowViewProps): boolean {
+  if (skipHiddenPhoneWindowUpdate(prev, next)) return true
+  return prev.phone === next.phone
+    && prev.hidden === next.hidden
+    && prev.putAway === next.putAway
+    && prev.activeMachineId === next.activeMachineId
+    && prev.tabLabel === next.tabLabel
+    && prev.tabStatus === next.tabStatus
+    && prev.tabAudio === next.tabAudio
+    && prev.tabDrag === next.tabDrag
+    && prev.frame === next.frame
+    && prev.placed === next.placed
+    && prev.focused === next.focused
+    && prev.deskActive === next.deskActive
+    && prev.renderTab === next.renderTab
+    && prev.beginSwap === next.beginSwap
+    && prev.actions === next.actions
+}
+
+export const WindowView = memo(function WindowView({ phone, hidden, putAway = false, activeMachineId = null, beginSwap, frame, placed, deskActive, focused, actions, renderTab, tabStatus, tabAudio, tabLabel, tabDrag }: WindowViewProps) {
+  const frameRef = useRef<HTMLElement | null>(null)
   const lastControl = useRef<HTMLElement | null>(null)
   const visitedRoomTabs = useRef<string[]>([])
   const wasHidden = useRef(hidden)
   useEffect(() => {
+    const el = frameRef.current
+    if (!el || hidden) return
+    markWindowScrollTracked(el)
+    const onScroll = (event: Event) => {
+      if (el.hidden) return
+      const target = event.target as Node | null
+      if (target?.nodeType === 1) rememberWindowScrollOffset(target as Element)
+    }
+    el.addEventListener("scroll", onScroll, { capture: true, passive: true })
+    return () => el.removeEventListener("scroll", onScroll, { capture: true })
+  }, [hidden])
+  useEffect(() => {
+    const revealed = wasHidden.current && hidden === false
+    wasHidden.current = hidden
     const control = lastControl.current
     // A view can claim its own keyboard target on reveal, including a document nested inside an iframe.
-    if (wasHidden.current && hidden === false && control?.isConnected
-      && !control.closest("[data-window-id]")?.contains(control.ownerDocument.activeElement)) control.focus({ preventScroll: true })
-    wasHidden.current = hidden
-  }, [hidden])
+    if (!revealed || !control?.isConnected) return
+    const restoreFocus = () => {
+      if (!control.isConnected || control.closest("[inert]")) return
+      if (!control.closest("[data-window-id]")?.contains(control.ownerDocument.activeElement)) control.focus({ preventScroll: true })
+    }
+    const view = control.ownerDocument.defaultView
+    if (phone && typeof view?.requestAnimationFrame === "function") {
+      const hostFrame = frameRef.current
+      const motion = Boolean(hostFrame && view.matchMedia?.("(prefers-reduced-motion: no-preference)")?.matches)
+      if (!motion || !hostFrame) {
+        const frameId = view.requestAnimationFrame(restoreFocus)
+        return () => view.cancelAnimationFrame(frameId)
+      }
+      let settled = false
+      let frameId = 0
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const finish = () => {
+        if (settled) return
+        settled = true
+        hostFrame.removeEventListener("animationend", onEnd)
+        if (timer !== null) { clearTimeout(timer); timer = null }
+        frameId = view.requestAnimationFrame(restoreFocus)
+      }
+      const onEnd = (event: AnimationEvent) => { if (event.target === hostFrame) finish() }
+      hostFrame.addEventListener("animationend", onEnd)
+      timer = setTimeout(finish, 160)
+      return () => {
+        settled = true
+        hostFrame.removeEventListener("animationend", onEnd)
+        if (timer !== null) { clearTimeout(timer); timer = null }
+        if (frameId) view.cancelAnimationFrame(frameId)
+      }
+    }
+    restoreFocus()
+  }, [hidden, phone])
   const trackFloat = usePanelResize()
   const beginFloat = (event: ReactPointerEvent<HTMLElement>, edge = "") => {
     if (phone || actions.returnWindow || !frame.float || frame.maximized || event.button !== 0 || !edge && (event.target as Element).closest("button, input, select, textarea")) return
@@ -113,9 +218,12 @@ export function WindowView({ phone, hidden, putAway = false, activeMachineId = n
   // Working in a sub-window makes its tab the window's selected one: the Prompt bar and the shortcuts follow the selected tab.
   const selectSubwindow = (tab: WindowTab) => { if (tab.id !== active.id) actions.selectTab(frame.id, tab.id) }
   const preserveAppLayout = mountedTabs.some(tab => tab.kind === "app-view")
+  const activeFeature = active.kind === "feature" && typeof active.feature === "object" && active.feature !== null && typeof (active.feature as { id?: unknown }).id === "string"
+    ? (active.feature as { id: string }).id
+    : undefined
   return (
-    <section hidden={hidden} inert={hidden} className={`window-frame tiled-window window-${windowKind(active)}${actions.returnWindow ? " browser-popout-window" : ""}${focused ? " focused" : ""}`} data-window-id={frame.id} data-has-app-view={preserveAppLayout ? "" : undefined} data-floating={frame.float ? true : undefined} data-put-away={putAway ? "true" : undefined} data-focused={deskActive && focused} data-desktop-drop={splitting ? "split" : undefined} data-desktop-drop-axis={splitting?.axis} tabIndex={-1} aria-label={`Window ${windowTitle(frame)}`}
-      style={{ display: hidden && !preserveAppLayout ? "none" : undefined, left: `calc(${rect.x * 100}% + var(--desktop-tile-gap, 4px))`, top: `calc(${rect.y * 100}% + var(--desktop-tile-gap, 4px))`, width: `calc(${rect.w * 100}% - var(--desktop-tile-gap, 4px) * 2)`, height: `calc(${rect.h * 100}% - var(--desktop-tile-gap, 4px) * 2)`, zIndex: hidden && preserveAppLayout ? -1 : placed.z }}
+    <section ref={frameRef} hidden={hidden} inert={hidden} className={`window-frame tiled-window window-${windowKind(active)}${actions.returnWindow ? " browser-popout-window" : ""}${focused ? " focused" : ""}`} data-window-id={frame.id} data-window-feature={activeFeature} data-has-app-view={preserveAppLayout ? "" : undefined} data-floating={frame.float ? true : undefined} data-put-away={putAway ? "true" : undefined} data-focused={deskActive && focused} data-desktop-drop={splitting ? "split" : undefined} data-desktop-drop-axis={splitting?.axis} tabIndex={-1} aria-label={`Window ${windowTitle(frame)}`}
+      style={{ display: hidden && !preserveAppLayout && !phone ? "none" : undefined, left: `calc(${rect.x * 100}% + var(--desktop-tile-gap, 4px))`, top: `calc(${rect.y * 100}% + var(--desktop-tile-gap, 4px))`, width: `calc(${rect.w * 100}% - var(--desktop-tile-gap, 4px) * 2)`, height: `calc(${rect.h * 100}% - var(--desktop-tile-gap, 4px) * 2)`, zIndex: hidden && (preserveAppLayout || phone) ? -1 : placed.z }}
       onPointerDown={() => { if (!focused) actions.focusWindow(frame.id) }}
       onFocus={event => { if (phone) lastControl.current = event.target; if (!focused) actions.focusWindow(frame.id) }}>
       {!phone && <header className={`window-header${receiving ? " window-drop-target" : ""}`} data-drag-window={frame.id} onPointerDown={event => frame.float ? beginFloat(event) : beginSwap(frame.id, event)}>
@@ -211,7 +319,7 @@ export function WindowView({ phone, hidden, putAway = false, activeMachineId = n
       {frame.float && !frame.maximized && !phone && !actions.returnWindow ? ["n", "e", "s", "w", "ne", "se", "sw", "nw"].map(edge => <span key={edge} className={`window-resize-handle resize-${edge}`} data-window-resize={edge} aria-hidden="true" onPointerDown={event => beginFloat(event, edge)} />) : null}
     </section>
   )
-}
+}, sameWindowViewProps)
 
 /** Most recently visited Room tabs kept mounted per window so switching Rooms stays instant while bounding memory. */
 export const retainedRoomTabsLimit = 4

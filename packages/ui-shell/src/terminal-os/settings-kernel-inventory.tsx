@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useRef, useState } from "react"
+import { memo, useEffect, useRef, useState } from "react"
 import { kernelManagementGroups, kernelManagementStatus, kernelRemovalActivity, needsUpdate, pendingKernelRemovalsResource, updateThenRestartHint, type KernelId, type OutlineKernel, type PendingKernelRemoval } from "@chariox/terminal-domain"
 import { kernelLastSeenText, kernelRemovalIdentityText, kernelRemovalWarning, kernelUndoUntilText } from "../ui/kernel-removal-copy.js"
 import { ActionControl } from "./action-control.js"
@@ -8,18 +8,21 @@ import { useKeyedAction } from "./data/use-action.js"
 import { useResource } from "./data/use-resource.js"
 import { KernelRestartButton } from "./kernel-restart-button.js"
 import { KernelStatus } from "./kernel-status.js"
+import { formatLocaleDateTime } from "./locale-format.js"
+import { useMinuteNow } from "./minute-tick.js"
 import { Overlay } from "./overlay.js"
 import { SETTINGS_COMMAND_EVENT, type SettingsCommandEnvelope } from "./ui-actions/settings-commands.js"
+import { useCompact } from "./use-compact.js"
 
-export function SettingsKernelLastSeen({ kernel, now }: { readonly kernel: OutlineKernel; readonly now: number }) {
+export const SettingsKernelLastSeen = memo(function SettingsKernelLastSeen({ kernel, now }: { readonly kernel: OutlineKernel; readonly now: number }) {
   const { label, connected } = kernelManagementStatus(kernel)
   const heartbeat = kernel.heartbeatAt ?? null
   if (heartbeat === null && connected) return <small>{label}</small>
-  const moment = heartbeat === null ? undefined : new Date(heartbeat).toLocaleString()
+  const moment = heartbeat === null ? undefined : formatLocaleDateTime(heartbeat)
   return <small title={moment}>{label} · {kernelLastSeenText(heartbeat, now)}</small>
-}
+})
 
-export function SettingsKernelInventory({ kernels, localKernelId, remove, watchRemovals, undo, restart }: {
+export const SettingsKernelInventory = memo(function SettingsKernelInventory({ kernels, localKernelId, remove, watchRemovals, undo, restart }: {
   readonly kernels: readonly OutlineKernel[]
   /** This client's own same-machine kernel, which cannot be unlinked from itself. */
   readonly localKernelId?: KernelId | null | undefined
@@ -30,6 +33,7 @@ export function SettingsKernelInventory({ kernels, localKernelId, remove, watchR
   readonly restart?: ((id: KernelId) => Promise<void>) | undefined
 }) {
   const root = useRef<HTMLDivElement>(null)
+  const compact = useCompact()
   const [showOffline, setShowOffline] = useState(false)
   // The line says what did not happen; Try again is the action itself, and the cause goes to the log.
   const [failure, setFailure] = useState<{ readonly text: string; readonly again: { readonly kind: "remove"; readonly kernel: OutlineKernel } | { readonly kind: "undo"; readonly entry: PendingKernelRemoval } } | null>(null)
@@ -53,7 +57,7 @@ export function SettingsKernelInventory({ kernels, localKernelId, remove, watchR
     }
   })
   const { active, offline } = kernelManagementGroups(kernels)
-  const now = Date.now()
+  const now = useMinuteNow(kernels.length > 0)
   const requestRemove = (kernel: OutlineKernel) => {
     const warning = kernelRemovalWarning(kernel.name, kernelRemovalActivity(kernel, Date.now()), kernel.roomList.state === "ready")
     // A kernel that is connected is always asked about: removing a live kernel is the case that must not happen by mistake.
@@ -128,7 +132,7 @@ export function SettingsKernelInventory({ kernels, localKernelId, remove, watchR
           onClick={() => { void undoRemoval.run(entry) }}>Undo Remove</button></ActionControl>
       </div>)}
     </> : null}
-    {confirmation ? <Overlay label="Confirm remove" className="app-popup" layer="app-popup-layer" onClose={() => setConfirmation(null)}>
+    {confirmation ? <Overlay label="Confirm remove" className="app-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => setConfirmation(null)}>
       <div className="app-popup-body">
         <p>{confirmation.warning}</p>
         <p>{kernelRemovalIdentityText(confirmation.kernel.id, kernelManagementStatus(confirmation.kernel).connected, confirmation.kernel.heartbeatAt ?? null, Date.now())}</p>
@@ -145,4 +149,4 @@ export function SettingsKernelInventory({ kernels, localKernelId, remove, watchR
     {failure ? <p role="status">{failure.text} <ActionControl action="settings.kernel"><button type="button" className="button-secondary" data-action="retry-kernel-action"
       onClick={() => { if (failure.again.kind === "remove") void removal.run(failure.again.kernel); else void undoRemoval.run(failure.again.entry) }}>Try again</button></ActionControl></p> : null}
   </div>
-}
+})

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared single-assistant thread body for Desktop (Row 1135) and Phone (Row 1136).
 // Reuses Room's AgentPane directly so an assistant's thread is visually and behaviorally identical to a Room panel.
-import { useEffect, useMemo, useRef, useState } from "react"
+import { memo, useEffect, useMemo, useRef, useState } from "react"
 import {
   assistantKey, assistantStatusDot, createStore,
   type AgentStatus, type KernelId, type Navigator, type PersonAssistantRow, type RoomAgent, type RoomSession, type RoomState, type RoomTranscript,
@@ -31,7 +31,7 @@ export interface AssistantThreadProps {
   readonly onStatus?: (status: AgentStatus) => void
 }
 
-export function AssistantThread({
+export const AssistantThread = memo(function AssistantThread({
   assistant, navigator, tab: providedTab, focused, deskActive = true, compact = false, session: providedSession = null, roomBrowser, onOpenBrowserTab, onFocus, onStatus,
 }: AssistantThreadProps) {
   const tab = useMemo<WindowTab>(
@@ -96,7 +96,7 @@ export function AssistantThread({
       onStatus={live ? onStatus : undefined}
     />
   )
-}
+})
 
 function ConnectedAssistantThread({
   assistant, navigator, tab, session, focused, deskActive, compact, roomBrowser, onOpenBrowserTab, onFocus, onStatus,

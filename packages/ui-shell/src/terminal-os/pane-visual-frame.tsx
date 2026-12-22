@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useContext, useEffect, useRef, useState } from "react"
+import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { reportUiError } from "./ui-error.js"
 import { PaneMentionContext } from "./pane-references.js"
 import { RoomFileTooLarge } from "@chariox/terminal-domain"
@@ -51,10 +51,11 @@ function paneTheme(element: Element | null): VisualTheme & { readonly key: strin
 }
 
 /** An HTML page the agent wrote, drawn where its reply names it; one that cannot be read says so without the reason. */
-export function HtmlVisualFrame({ path, caption, wide = false }: { readonly path: string; readonly caption: string; readonly wide?: boolean }) {
+export const HtmlVisualFrame = memo(function HtmlVisualFrame({ path, caption, wide = false }: { readonly path: string; readonly caption: string; readonly wide?: boolean }) {
   const readVisual = useContext(PaneMentionContext)?.readVisual
   const [page, setPage] = useState<{ readonly html?: string; readonly failed?: "unavailable" | "too large" }>({})
   const [height, setHeight] = useState(firstHeight)
+  const [theme, setTheme] = useState<(VisualTheme & { readonly key: string }) | null>(null)
   const box = useRef<HTMLSpanElement>(null), frame = useRef<HTMLIFrameElement>(null)
   useEffect(() => {
     if (!readVisual) { setPage({ failed: "unavailable" }); return }
@@ -75,18 +76,40 @@ export function HtmlVisualFrame({ path, caption, wide = false }: { readonly path
     document.addEventListener("visibilitychange", returned)
     return () => { live = false; clearTimeout(retry); document.removeEventListener("visibilitychange", returned) }
   }, [readVisual, path])
-  // The frame's document, in the pane's theme as drawn now; a new one loads the host again.
-  const cachedDoc = useRef<{ readonly html: string; readonly themeKey: string; readonly doc: string } | null>(null)
-  let shown: string | undefined
-  if (page.html !== undefined) {
-    const theme = paneTheme(box.current?.closest(".terminal-os") ?? null)
-    if (cachedDoc.current && cachedDoc.current.html === page.html && cachedDoc.current.themeKey === theme.key) {
-      shown = cachedDoc.current.doc
-    } else {
-      shown = visualDocument(page.html, theme)
-      cachedDoc.current = { html: page.html, themeKey: theme.key, doc: shown }
+  // Sample computed CSS variables once when the page loads and only re-sample on theme attribute or color-scheme changes,
+  // avoiding synchronous getComputedStyle reads on iframe height updates or unrelated re-renders.
+  const hasHtml = page.html !== undefined
+  useLayoutEffect(() => {
+    if (!hasHtml) return
+    const host = box.current?.closest(".terminal-os") ?? null
+    const sample = () => {
+      const next = paneTheme(host)
+      setTheme(current => current && current.key === next.key ? current : next)
     }
-  }
+    sample()
+    const cleanups: (() => void)[] = []
+    const win = host?.ownerDocument.defaultView ?? (typeof window !== "undefined" ? window : null)
+    const ObserverCtor = win?.MutationObserver ?? (typeof MutationObserver !== "undefined" ? MutationObserver : null)
+    if (ObserverCtor) {
+      const observer = new ObserverCtor(sample)
+      const attrFilter = ["class", "style", "data-theme", "data-appearance"]
+      if (host) observer.observe(host, { attributes: true, attributeFilter: attrFilter })
+      const docEl = host?.ownerDocument.documentElement ?? (typeof document !== "undefined" ? document.documentElement : null)
+      if (docEl && docEl !== host) observer.observe(docEl, { attributes: true, attributeFilter: attrFilter })
+      cleanups.push(() => observer.disconnect())
+    }
+    const media = win && typeof win.matchMedia === "function" ? win.matchMedia("(prefers-color-scheme: dark)") : null
+    if (media && typeof media.addEventListener === "function") {
+      media.addEventListener("change", sample)
+      cleanups.push(() => media.removeEventListener("change", sample))
+    }
+    return () => { for (const cleanup of cleanups) cleanup() }
+  }, [hasHtml])
+  // The frame's document, in the pane's theme as drawn now; a new one loads the host again.
+  const shown = useMemo(
+    () => page.html !== undefined && theme !== null ? visualDocument(page.html, theme) : undefined,
+    [page.html, theme],
+  )
   const posted = useRef(shown); posted.current = shown
   useEffect(() => {
     if (!page.html) return
@@ -107,4 +130,4 @@ export function HtmlVisualFrame({ path, caption, wide = false }: { readonly path
       ? <span className="ap-thumbnail ap-image-loading" role="status" aria-busy aria-label={`Loading ${caption}`} />
       : <iframe key={shown} ref={frame} title={caption} sandbox={sandbox} allow={permissions} referrerPolicy="no-referrer" src={visualHostUrl} style={{ height: `${height}px` }} />}
   </span>
-}
+})

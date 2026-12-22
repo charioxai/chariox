@@ -57,7 +57,8 @@ export function watchCardPopups(client: StateReader, tab: string, generation: nu
   let emitted = false
   let last: CardPopup | null = null
   const schedule = () => {
-    if (stopped) return
+    if (stopped || (typeof document !== "undefined" && document.hidden)) return
+    clearTimeout(timer)
     timer = setTimeout(() => { timer = undefined; void read() }, 2000)
   }
   const read = async () => {
@@ -83,6 +84,9 @@ export function watchCardPopups(client: StateReader, tab: string, generation: nu
     } catch { /* the next read tries again; the page view reports its own failure */ }
     finally { schedule() }
   }
-  void read()
-  return () => { stopped = true; clearTimeout(timer); timer = undefined }
+  const hidden = () => typeof document !== "undefined" && document.hidden
+  const onVisibility = () => { clearTimeout(timer); timer = undefined; if (!hidden()) void read() }
+  if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility)
+  if (!hidden()) void read()
+  return () => { stopped = true; if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility); clearTimeout(timer); timer = undefined }
 }

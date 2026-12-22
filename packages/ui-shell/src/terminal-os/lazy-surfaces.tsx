@@ -4,7 +4,7 @@
 // window's tab arrangement, the Rooms overview, the shortcut help, the carried agent's pane, the `$` skill list, the Prompt bar's collapsed
 // configuration menu, an agent's refused-setting and failed-request notices load on demand, so their code is not in the initial bundle.
 import type { AgentRef, PromptService } from "@chariox/terminal-domain"
-import { memo, useEffect, type ComponentProps, type ReactNode } from "react"
+import { memo, useEffect, useSyncExternalStore, type ComponentProps, type ReactNode } from "react"
 import { loadCarriedPane } from "./carry-layer.js"
 import { ChunkLoadFailed } from "./chunk-load-failed.js"
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
@@ -15,7 +15,6 @@ import { loadFilesBrowser } from "./programs/files/files-browser-view.js"
 import { loadNewRoomDialog } from "./new-room-dialog.js"
 import { Overlay } from "./overlay.js"
 import { loadPhoneModelSheet } from "./phone-model-sheet-lazy.js"
-import { useStore } from "./use-store.js"
 
 /**
  * A surface the person opens (an overview, a popover) whose code loads on its first open: nothing while it loads; when the download
@@ -24,25 +23,25 @@ import { useStore } from "./use-store.js"
  */
 export function openedSurface<M extends object, P extends object>(scope: string, importChunk: () => Promise<M>, draw: (module: M, props: P) => ReactNode, failed: (props: P) => ReactNode, pending: (props: P) => ReactNode = () => null) {
   const chunk = deferredChunk(scope, importChunk)
-  function Surface(props: P) {
+  const Surface = memo(function Surface(props: P) {
     const state = useDeferredChunk(chunk)
     return state === "loading" ? pending(props) : state === "failed" ? failed(props) : draw(state, props)
-  }
+  })
   return { Surface, load: chunk.load }
 }
 
 /** While a popover's code loads it is not drawn yet, but Esc and a click elsewhere already close it (so it never opens after them). */
-export function DismissWhileLoading({ anchor, onClose }: { readonly anchor: HTMLElement | null; readonly onClose: () => void }) {
+export const DismissWhileLoading = memo(function DismissWhileLoading({ anchor, onClose }: { readonly anchor: HTMLElement | null; readonly onClose: () => void }) {
   useEffect(() => {
     const doc = anchor?.ownerDocument
     if (!doc) return
     const key = (event: KeyboardEvent) => { if (event.key === "Escape") onClose() }
     const down = (event: PointerEvent) => { if (!anchor.contains(event.target as Node)) onClose() }
-    doc.addEventListener("keydown", key); doc.addEventListener("pointerdown", down, true)
+    doc.addEventListener("keydown", key); doc.addEventListener("pointerdown", down, { capture: true, passive: true })
     return () => { doc.removeEventListener("keydown", key); doc.removeEventListener("pointerdown", down, true) }
   }, [anchor, onClose])
   return null
-}
+})
 
 const failedOverlay = (label: string, close: () => void) =>
   <Overlay label={label} className="overview-sheet" onClose={close}><ChunkLoadFailed message={`${label} did not load.`} autoFocus /></Overlay>
@@ -50,7 +49,7 @@ const failedOverlay = (label: string, close: () => void) =>
 type NewRoomSettingsProps = ComponentProps<typeof import("./new-room-prompt-settings.js")["NewRoomPromptSettings"]>
 // While its code loads, the line holds its own row (same class, so the phone hides it too): the Prompt box above it does not move when it arrives.
 const newRoomSettings = openedSurface("new-room-settings.load", () => import("./new-room-prompt-settings.js"), (module, props: NewRoomSettingsProps) => <module.NewRoomPromptSettings {...props} />, () => <ChunkLoadFailed message="Room settings did not load." />, () => <span className="prompt-settings prompt-settings-new-room" aria-hidden="true" />)
-export const NewRoomPromptSettings = memo(newRoomSettings.Surface)
+export const NewRoomPromptSettings = newRoomSettings.Surface
 
 type DictationMenuProps = ComponentProps<typeof import("./dictation-model-menu.js")["DictationModelMenu"]>
 type DictationBannerProps = ComponentProps<typeof import("./dictation-model-menu.js")["DictationBanner"]>
@@ -80,6 +79,8 @@ const tabArrangement = openedSurface("tab-arrangement.load", () => import("./tab
 export const DeskOverview = deskOverview.Surface
 export const RoomWindows = roomWindows.Surface
 export const WorkflowWindows = workflowWindows.Surface
+export const loadRoomWindows = roomWindows.load
+export const loadWorkflowWindows = workflowWindows.load
 export const ShortcutHelp = shortcutHelp.Surface
 export const TabArrangementPopover = tabArrangement.Surface
 
@@ -96,6 +97,7 @@ const roomExtensions = openedSurface("room-extensions.load", () => import("./roo
 const filesRoomView = openedSurface("files-room-view.load", () => import("./programs/files/files-room-view.js"), (module, props: FilesRoomViewProps) => <module.FilesRoomView {...props} />, () => <ChunkLoadFailed message="Files did not load." />)
 const slicesWindow = openedSurface("slices.load", () => import("./programs/slices-window.js"), (module, props: SlicesWindowProps) => <module.SlicesWindow {...props} />, () => <ChunkLoadFailed message="Slices did not load." />)
 export const AppsLauncher = appsLauncher.Surface
+export const loadAppsLauncher = appsLauncher.load
 export const RoomWindow = roomWindow.Surface
 export const RoomWork = roomWork.Surface
 export const RoomExtensions = roomExtensions.Surface
@@ -193,10 +195,23 @@ type PromptFailuresProps = { readonly prompts: PromptService; readonly agent: Ag
 const sameAgent = (a: AgentRef, b: AgentRef) => a.kernelId === b.kernelId && a.sessionId === b.sessionId && a.agentId === b.agentId
 
 /** An agent's failed requests, said in its pane and logged: their code loads with this agent's first failure, and nothing is drawn until it is in. */
-export function PromptFailures(props: PromptFailuresProps) {
-  const failures = useStore(props.prompts.failures).filter(failure => sameAgent(failure.agent, props.agent))
-  return failures.length ? <LoadedPromptFailures {...props} sending={failures.some(failure => failure.action === "send")} /> : null
-}
+export const PromptFailures = memo(function PromptFailures(props: PromptFailuresProps) {
+  const mode = useSyncExternalStore(
+    props.prompts.failures.subscribe,
+    () => {
+      const failures = props.prompts.failures.get()
+      let found: "none" | "other" | "send" = "none"
+      for (let i = 0; i < failures.length; i++) {
+        const failure = failures[i]!
+        if (!sameAgent(failure.agent, props.agent)) continue
+        if (failure.action === "send") return "send"
+        found = "other"
+      }
+      return found
+    },
+  )
+  return mode === "none" ? null : <LoadedPromptFailures {...props} sending={mode === "send"} />
+})
 
 function LoadedPromptFailures({ sending, ...props }: PromptFailuresProps & { readonly sending: boolean }) {
   const state = useDeferredChunk(promptFailures)

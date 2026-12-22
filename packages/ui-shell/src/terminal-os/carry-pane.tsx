@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The carried agent's token/pane portal (the prototype's), with the same live transcript as its source. Its own chunk: a cold page
 // carries nothing (carry-layer.tsx loads it on the first carry).
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react"
+import { memo, useCallback, useEffect, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from "react"
 import { reportUiError } from "./ui-error.js"
 import { createPortal } from "react-dom"
 import type { RoomAgent, RoomTranscript } from "@chariox/terminal-domain"
@@ -32,7 +32,7 @@ type CarriedRoomSlice = {
 export type Controls = NonNullable<ReturnType<typeof useCarryAgent>>
 /** The follower trails the pointer by a little, kept on screen; moving it and drawing it again must agree. */
 const followerPlace = (x: number, y: number) => ({ left: Math.min(window.innerWidth - 52, x + 18), top: Math.min(window.innerHeight - 52, y + 18) })
-export function CarriedPane({ carry, carried, shortcut }: { readonly carry: Controls; readonly carried: CarriedAgent; readonly shortcut: string }) {
+export const CarriedPane = memo(function CarriedPane({ carry, carried, shortcut }: { readonly carry: Controls; readonly carried: CarriedAgent; readonly shortcut: string }) {
   const platform = useKeyPlatform()
   const roomCache = useRef<CarriedRoomSlice | null>(null)
   const getCarriedSlice = useCallback((): CarriedRoomSlice => {
@@ -62,7 +62,9 @@ export function CarriedPane({ carry, carried, shortcut }: { readonly carry: Cont
     if (phase === "ready" && !agent) { carry.forget(); reportUiError("carry", "The carried agent is no longer in its Room") }
   }, [phase, agent, carry])
   useEffect(() => {
+    if (carried.mode !== "token" && gesture === null) return
     const move = (event: PointerEvent) => {
+      if (document.hidden) return
       if (carried.mode === "token" && token.current && !event.ctrlKey) {
         const place = followerPlace(event.clientX, event.clientY)
         token.current.style.left = `${place.left}px`
@@ -74,9 +76,9 @@ export function CarriedPane({ carry, carried, shortcut }: { readonly carry: Cont
       carry.move(start.edge ? resizeCarryRect(start.rect, start.edge, delta, viewport) : clampCarryRect({ ...start.rect, x: start.rect.x + delta.x, y: start.rect.y + delta.y }, viewport))
     }
     const stop = () => { movement.current = null; setGesture(null) }
-    document.addEventListener("pointermove", move); document.addEventListener("pointerup", stop); document.addEventListener("pointercancel", stop)
+    document.addEventListener("pointermove", move, { passive: true }); document.addEventListener("pointerup", stop); document.addEventListener("pointercancel", stop)
     return () => { document.removeEventListener("pointermove", move); document.removeEventListener("pointerup", stop); document.removeEventListener("pointercancel", stop) }
-  }, [carry, carried.mode])
+  }, [carry, carried.mode, gesture])
   if (!agent) return null
   const begin = (event: ReactPointerEvent<HTMLElement>, edge: string | null) => {
     if (event.button !== 0 || carried.restoreRect || (!edge && (event.target as Element).closest("button, input, select, textarea"))) return
@@ -101,4 +103,4 @@ export function CarriedPane({ carry, carried, shortcut }: { readonly carry: Cont
         handles: carried.restoreRect ? null : ["n", "e", "s", "w", "ne", "se", "sw", "nw"].map(edge => <span key={edge} className={`window-resize-handle carry-resize-handle resize-${edge}`} data-carry-resize={edge} aria-hidden="true" onPointerDown={event => begin(event, edge)} />),
       }} />}
   </div>, shell)
-}
+})

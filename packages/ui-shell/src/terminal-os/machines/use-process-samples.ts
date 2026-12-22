@@ -1,19 +1,22 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState, useSyncExternalStore } from "react"
 import { createKernelClock, kernelTimeFromHealth, machineRoomResources, type KernelClock, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { expectRoomTerminalResult, listRoomTerminalsRequest } from "@chariox/kernel-client/room-terminal"
 import { expectRunCommandResult, runCommandMinimumProtocolVersion, runCommandRequest } from "@chariox/kernel-client/run-command"
-import { useStore } from "../use-store.js"
 import { readProcesses, supportsHealthProcesses } from "../health/process-feed.js"
 import { readDiskUsage, type RoomDiskUsage } from "./disk-usage.js"
 import { pollWhileVisible } from "../visible-poll.js"
+import { useScreenBlanked } from "../screen-lock-context.js"
 import { roomKey, type RoomSamples, type RoomExecs } from "./process-tree.js"
 
 const execListMs = 5_000
+const noopSubscribe = () => () => {}
 
-export function useProcessSamples(navigator: Navigator, outline: readonly OutlineKernel[]) {
-  const kernels = useStore(navigator.kernels)
+export function useProcessSamples(navigator: Navigator, outline: readonly OutlineKernel[], active = true) {
+  const screenBlanked = useScreenBlanked()
+  const live = active && !screenBlanked
+  const kernels = useSyncExternalStore(live ? navigator.kernels.subscribe : noopSubscribe, navigator.kernels.get)
   const [execs, setExecs] = useState<RoomExecs>({})
   const [samples, setSamples] = useState<RoomSamples>({}), [, tick] = useState(0)
   const [disk, setDisk] = useState<RoomDiskUsage>({})
@@ -30,6 +33,11 @@ export function useProcessSamples(navigator: Navigator, outline: readonly Outlin
   const commandSignature = JSON.stringify(commandRooms)
   const signature = JSON.stringify([supported.map(kernel => kernel.id), roomIds])
   useEffect(() => {
+    if (!live) {
+      for (const close of feeds.current.values()) close()
+      feeds.current.clear()
+      return
+    }
     const kernelIds = new Set<string>(supported.map(kernel => kernel.id))
     for (const [id, clock] of clocks.current) if (!kernelIds.has(id)) { clock.invalidate(); clocks.current.delete(id) }
     for (const kernel of supported) if (!clocks.current.has(kernel.id)) {
@@ -48,10 +56,12 @@ export function useProcessSamples(navigator: Navigator, outline: readonly Outlin
       })
       feeds.current.set(key, close)
     }
-  }, [navigator, signature])
+  }, [navigator, signature, live])
+  const wasInactive = useRef(false)
   useEffect(() => {
+    if (!live) return
     let closed = false
-    // The kernel announces no change of its commands, so the list is read while the tab is shown and never while it is hidden.
+    // The kernel announces no change of its commands, so the list is read while the window and tab are shown and never while hidden.
     const refresh = async () => {
       const updates: Record<string, RoomExecs[string]> = {}
       const reads = commandRooms.map(([kernel, room]) => {
@@ -66,9 +76,10 @@ export function useProcessSamples(navigator: Navigator, outline: readonly Outlin
     }
     const stop = pollWhileVisible(refresh, {intervalMs: execListMs})
     return () => { closed = true; stop() }
-  }, [navigator, commandSignature])
+  }, [navigator, commandSignature, live])
   // A terminal is named as the Terminal view names it; the kernel's list answers once per set of unnamed terminals.
   useEffect(() => {
+    if (!live) return
     for (const [kernel, room] of roomIds) {
       const unnamed = (samples[roomKey(kernel, room)] ?? []).filter(row => row.owner.kind === "terminal" && !titles[roomKey(kernel, row.owner.id)]).map(row => row.owner.id)
       const ask = JSON.stringify([kernel, room, unnamed]); if (unnamed.length === 0 || asked.current.has(ask)) continue
@@ -77,8 +88,41 @@ export function useProcessSamples(navigator: Navigator, outline: readonly Outlin
         .then(response => { const named = Object.fromEntries(expectRoomTerminalResult(response, "listed").terminals.map(terminal => [roomKey(kernel, terminal.terminal_id), terminal.title])); setTitles(before => ({...before, ...named})) })
         .catch(error => { asked.current.delete(ask); console.warn("Health terminal names unavailable", error instanceof Error ? error.name : "Error") })
     }
-  }, [navigator, signature, samples, titles])
-  useEffect(() => { const timer = setInterval(() => { for (const clock of clocks.current.values()) if (clock.now() === null) void clock.synchronize().catch(() => {}); tick(before => before + 1) }, 1000); return () => clearInterval(timer) }, [])
+  }, [navigator, signature, samples, titles, live])
+  useEffect(() => {
+    if (!live) {
+      wasInactive.current = true
+      return
+    }
+    let timer: ReturnType<typeof setInterval> | undefined
+    const step = () => {
+      for (const clock of clocks.current.values()) if (clock.now() === null) void clock.synchronize().catch(() => {})
+      tick(before => before + 1)
+    }
+    const start = () => {
+      if (timer || (typeof document !== "undefined" && document.hidden)) return
+      timer = setInterval(step, 1000)
+    }
+    const stop = () => {
+      if (!timer) return
+      clearInterval(timer)
+      timer = undefined
+    }
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && document.hidden) stop()
+      else { step(); start() }
+    }
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility)
+    if (wasInactive.current) {
+      wasInactive.current = false
+      if (typeof document === "undefined" || !document.hidden) step()
+    }
+    start()
+    return () => {
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility)
+      stop()
+    }
+  }, [live])
   useEffect(() => () => { for (const close of feeds.current.values()) close(); feeds.current.clear() }, [navigator])
   return { kernels, samples, disk, execs, titles, times: new Map([...clocks.current].map(([id, clock]) => [id, clock.now()])) }
 }

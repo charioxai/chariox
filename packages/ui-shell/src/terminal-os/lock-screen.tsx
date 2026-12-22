@@ -3,7 +3,8 @@
 // Full-screen iOS-style Chariox lock screen (Row 1013 + Row 1156).
 // Lazy-loaded only when a connected >= 1040 kernel reports `locked && enforced_for_client`.
 // PIN digits live only in component memory while mounted and are cleared immediately on submit/unlock.
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent } from "react"
+import { memo, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent } from "react"
+import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import {
   IconBell,
   IconCamera,
@@ -31,6 +32,9 @@ import { PinKeypad, pinPadStyles } from "./pin-keypad.js"
 import { lockScreenStyles } from "./lock-screen-styles.js"
 import { formatRecentTimestamp } from "./recent-timestamp.js"
 
+warmHeadStyle("lock-screen", lockScreenStyles)
+warmHeadStyle("pin-keypad", pinPadStyles)
+
 const MIN_PIN_LEN = 4
 const MAX_PIN_LEN = 12
 const SWIPE_UP_THRESHOLD_PX = 48
@@ -57,9 +61,12 @@ const EMERGENCY_KEYS: readonly { readonly key: string; readonly letters: string 
   { key: "#", letters: "" },
 ]
 
+let lockTimeFormat: Intl.DateTimeFormat | null = null
+let lockDateFormat: Intl.DateTimeFormat | null = null
+
 function formatClock(now: Date): { readonly time: string; readonly date: string } {
-  const time = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hour12: false }).format(now)
-  const date = new Intl.DateTimeFormat(undefined, { weekday: "long", month: "long", day: "numeric" }).format(now)
+  const time = (lockTimeFormat ??= new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hour12: false })).format(now)
+  const date = (lockDateFormat ??= new Intl.DateTimeFormat(undefined, { weekday: "long", month: "long", day: "numeric" })).format(now)
   return { time, date }
 }
 
@@ -162,7 +169,7 @@ function openLockNotificationTarget(
   handlers.openNotifications()
 }
 
-export function DeviceLockScreen({
+export const DeviceLockScreen = memo(function DeviceLockScreen({
   navigator,
   kernelId,
   machineName: _machineName,
@@ -185,6 +192,8 @@ export function DeviceLockScreen({
   /** Optional override for the locked-screen idle-to-black delay (ms); defaults to 6000 ms. */
   readonly idleBlankMs?: number | undefined
 }) {
+  useHeadStyle("lock-screen", lockScreenStyles)
+  useHeadStyle("pin-keypad", pinPadStyles)
   const lock = useDeviceLock(navigator, kernelId, false)
   const state = lock.state ?? initialState
   const [stage, setStage] = useState<LockStage>("cover")
@@ -724,8 +733,6 @@ export function DeviceLockScreen({
       onPointerDown={onCoverPointerDown}
       onPointerUp={onCoverPointerUp}
     >
-      <style>{lockScreenStyles}</style>
-
       {blanked ? null : stage === "cover" ? (
         <div className="device-lock-cover" data-lock-cover>
           <header className="device-lock-hero">
@@ -1058,7 +1065,6 @@ export function DeviceLockScreen({
           ) : (
             <>
               <div className="device-lock-keypad" role="group" aria-label="Emergency keypad">
-                <style>{pinPadStyles}</style>
                 {EMERGENCY_KEYS.map(({ key, letters }) => (
                   <button
                     key={key}
@@ -1124,6 +1130,6 @@ export function DeviceLockScreen({
       )}
     </div>
   )
-}
+})
 
 export default DeviceLockScreen

@@ -65,7 +65,7 @@ export const notificationCenterStyles = `
 .terminal-os button.center-card-body { cursor:var(--cursor-pointer); }
 .terminal-os button.center-card-body:focus-visible { outline:calc(var(--density-pad-block) / 4) solid var(--pane-focus-border); outline-offset:calc(var(--density-pad-block) / 2); }
 .terminal-os .center-card-body span { display:inline; color:inherit; white-space:normal; overflow:visible; text-overflow:clip; line-height:inherit; }
-.terminal-os .center-card-body:has(code) { line-height:1.7; }
+.terminal-os .center-card-body.has-inline-code { line-height:1.7; }
 .terminal-os .center-card-body code { padding:calc(var(--density-pad-block) / 4) var(--tooltip-radius); border:var(--rule); border-radius:calc(var(--density-radius) / 2); background:var(--paper); color:var(--ink); word-break:break-word; }
 .terminal-os .center-card-preview { display:grid; gap:calc(var(--density-pad-block) / 2); margin:0; padding:var(--density-gap); border:var(--rule); border-radius:calc(var(--density-radius) * 0.75); background:var(--paper); color:var(--ink); }
 .terminal-os .center-card-preview > div { display:grid; grid-template-columns:minmax(calc(var(--density-row) * 2), auto) minmax(0, 1fr); gap:var(--density-gap); align-items:baseline; }
@@ -111,7 +111,7 @@ export const notificationCenterStyles = `
 .terminal-os .center-view .workflow-settings-actions .button-inverted { height:var(--density-row-compact); min-height:var(--density-row-compact); border-radius:var(--density-radius); }
 @container (max-width: 704px) {
   .terminal-os .center-split { flex-direction:column; gap:calc(var(--density-gap) * 1.5); }
-  .terminal-os .center-split:has(.center-inspector) > .inventory-table-scroll { flex:0 1 auto; max-height:44%; }
+  .terminal-os .center-split[data-has-inspector="true"] > .inventory-table-scroll { flex:0 1 auto; max-height:44%; }
   .terminal-os .center-view [data-inventory-table] > tbody > tr { flex-wrap:wrap; align-items:center; gap:var(--density-pad-block) var(--density-gap); padding:var(--density-gap) var(--density-pad-inline); border-radius:var(--density-radius); }
   .terminal-os .center-view [data-inventory-table] > tbody > tr > :is(th, td:first-child) { display:block; flex:1 1 calc(100% - var(--density-row) - var(--density-gap)); order:0; min-width:0; padding:0; border:0; color:var(--ink); font-weight:500; }
   .terminal-os .center-view [data-inventory-table] > tbody > tr[aria-selected="true"] > :is(th, td:first-child) { font-weight:600; }
@@ -149,6 +149,24 @@ export const notificationCenterStyles = `
     height:auto;
     max-height:75dvh !important;
     padding-bottom:max(var(--density-gap), env(safe-area-inset-bottom));
+  }
+  /* Single-column phone lists have no sibling column to align via subgrid; use independent flex cards with content-visibility:auto. */
+  .terminal-os .center-card-grid {
+    display:flex;
+    flex-direction:column;
+    gap:calc(var(--density-gap) * 1.25);
+  }
+  .terminal-os .center-card-grid > .center-card {
+    display:flex;
+    flex-direction:column;
+    gap:var(--density-gap);
+    margin-bottom:0;
+    content-visibility:auto;
+    contain-intrinsic-size:auto calc(var(--px) * 200);
+    contain:layout style;
+  }
+  .terminal-os .center-card-grid > .center-card > .center-card-message {
+    max-height:calc(var(--ui-text) * 7.5);
   }
 }
 `

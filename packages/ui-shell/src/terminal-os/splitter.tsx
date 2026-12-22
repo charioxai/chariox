@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The draggable, keyboard-adjustable line between two tiles.
-import type { KeyboardEvent, PointerEvent, RefObject } from "react"
+import { memo, type KeyboardEvent, type PointerEvent, type RefObject } from "react"
 
 import type { TileSplit } from "@chariox/terminal-os-model"
 
 const keyStep = 0.05
 
-export function Splitter({ split, desktop, onResize }: { readonly split: TileSplit; readonly desktop: RefObject<HTMLElement | null>; readonly onResize: (path: string, ratio: number) => void }) {
+export const Splitter = memo(function Splitter({ split, desktop, onResize }: { readonly split: TileSplit; readonly desktop: RefObject<HTMLElement | null>; readonly onResize: (path: string, ratio: number) => void }) {
   const horizontal = split.axis === "y"
   const boundary = (horizontal ? split.y + split.h * split.ratio : split.x + split.w * split.ratio) * 100
   // The prototype's handle: as wide as the gap between the tiles, between their ends.
@@ -27,9 +27,9 @@ export function Splitter({ split, desktop, onResize }: { readonly split: TileSpl
       document.removeEventListener("pointerup", end)
       document.removeEventListener("pointercancel", end)
     }
-    document.addEventListener("pointermove", move)
-    document.addEventListener("pointerup", end)
-    document.addEventListener("pointercancel", end)
+    document.addEventListener("pointermove", move, { passive: true })
+    document.addEventListener("pointerup", end, { passive: true })
+    document.addEventListener("pointercancel", end, { passive: true })
   }
   const nudge = (event: KeyboardEvent) => {
     const smaller = horizontal ? "ArrowUp" : "ArrowLeft"
@@ -45,4 +45,4 @@ export function Splitter({ split, desktop, onResize }: { readonly split: TileSpl
       aria-label="Resize tiles" aria-orientation={horizontal ? "horizontal" : "vertical"} aria-valuemin={Math.round(split.min * 100)} aria-valuemax={Math.round(split.max * 100)} aria-valuenow={Math.round(split.ratio * 100)}
       onPointerDown={drag} onKeyDown={nudge} />
   )
-}
+})

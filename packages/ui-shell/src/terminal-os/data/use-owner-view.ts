@@ -56,7 +56,10 @@ export function useOwnerView(navigator: Navigator, kernelIds: string, principal:
 
     let frame = 0
     let stopped = false
-    const schedule = () => { if (!stopped && !frame) frame = window.requestAnimationFrame(() => { void publish() }) }
+    const schedule = () => {
+      if (stopped || frame || host.ownerDocument.visibilityState !== "visible") return
+      frame = window.requestAnimationFrame(() => { void publish() })
+    }
     const publish = async () => {
       frame = 0
       if (host.ownerDocument.visibilityState !== "visible") return
@@ -103,21 +106,38 @@ export function useOwnerView(navigator: Navigator, kernelIds: string, principal:
       }
     }
 
+    let statsTimer = 0
+    const startStats = () => {
+      if (!stats || statsTimer || host.ownerDocument.visibilityState !== "visible") return
+      statsTimer = window.setInterval(schedule, statsEveryMs)
+    }
+    const stopStats = () => {
+      if (!statsTimer) return
+      window.clearInterval(statsTimer)
+      statsTimer = 0
+    }
+    const onVisibility = () => {
+      if (host.ownerDocument.visibilityState !== "visible") stopStats()
+      else {
+        startStats()
+        schedule()
+      }
+    }
     const observer = new window.MutationObserver(records => { if (ownerViewMutationNeedsPublish(records, window)) schedule() })
     observer.observe(host, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["aria-hidden", "class", "hidden", "inert", "style"] })
-    host.ownerDocument.addEventListener("visibilitychange", schedule)
+    host.ownerDocument.addEventListener("visibilitychange", onVisibility)
     window.addEventListener("focus", schedule)
     window.addEventListener("resize", schedule)
     const stopWatchingKernels = navigator.kernels.subscribe(() => schedule())
-    const statsTimer = stats ? window.setInterval(schedule, statsEveryMs) : 0
+    startStats()
     schedule()
     return () => {
       stopped = true
-      if (statsTimer) window.clearInterval(statsTimer)
+      stopStats()
       observer.disconnect()
       stopWatchingKernels()
       if (frame) window.cancelAnimationFrame(frame)
-      host.ownerDocument.removeEventListener("visibilitychange", schedule)
+      host.ownerDocument.removeEventListener("visibilitychange", onVisibility)
       window.removeEventListener("focus", schedule)
       window.removeEventListener("resize", schedule)
     }

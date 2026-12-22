@@ -2,13 +2,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // NC-13 / NC-18: the Notification center's Sources: the table of every watcher, the screen that makes
 // one with a utility agent, and Change / Fix, which continue that agent's conversation.
+import { memo } from "react"
 import { useCompact } from "../use-compact.js"
+import { useHeadStyle } from "../head-style.js"
 import { Overlay } from "../overlay.js"
 import type { KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import { useNotificationSources } from "../data/use-notification-sources.js"
 import { reportUiError } from "../ui-error.js"
 import { SourceBuild, SourcePrompt, type Building } from "./source-create.js"
 import { fixPrompt, type SourceRow } from "./sources-model.js"
+import { sourcesStyles } from "./sources-styles.js"
 import { SourcesTable } from "./sources-table.js"
 
 /** What the Sources tab shows; the window's + toggles between the list and a new source. */
@@ -21,7 +24,8 @@ export function sourceBuilder(outline: readonly OutlineKernel[], row: SourceRow)
   return agentId ? { kernelId: row.kernelId as KernelId, sessionId: row.watcher.session_id, agentId, watcherId: row.watcher.watcher_id } : null
 }
 
-export function SourcesPane({ navigator, outline, notify, view, show }: { readonly navigator: Navigator; readonly outline: readonly OutlineKernel[]; readonly notify: (message: string) => void; readonly view: SourcesView; readonly show: (view: SourcesView) => void }) {
+export const SourcesPane = memo(function SourcesPane({ navigator, outline, notify, view, show }: { readonly navigator: Navigator; readonly outline: readonly OutlineKernel[]; readonly notify: (message: string) => void; readonly view: SourcesView; readonly show: (view: SourcesView) => void }) {
+  useHeadStyle("notification-sources", sourcesStyles)
   const { inventory, change: sources, pause, remove } = useNotificationSources(navigator, outline)
   const list = () => show({ kind: "list" })
   const open = async (row: SourceRow, fix: boolean) => {
@@ -37,5 +41,5 @@ export function SourcesPane({ navigator, outline, notify, view, show }: { readon
     : view.kind === "build" ? <SourceBuild key={`${view.building.kernelId}/${view.building.sessionId}`} navigator={navigator} outline={outline} inventory={inventory} building={view.building} change={sources.run} done={list} notify={notify} />
     : null
   const table = <SourcesTable outline={outline} inventory={inventory} change={sources.run} pause={pause.run} remove={remove.run} open={(row, fix) => void open(row, fix)} notify={notify} />
-  return phone ? <>{table}{detail && <Overlay label={view.kind === "prompt" ? "New source" : "Change source"} className="phone-source-screen workflow-settings" onClose={list}>{detail}</Overlay>}</> : detail ?? table
-}
+  return phone ? <>{table}{detail && <Overlay label={view.kind === "prompt" ? "New source" : "Change source"} className="phone-source-screen workflow-settings" deferFocus="after-transition" onClose={list}>{detail}</Overlay>}</> : detail ?? table
+})

@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy-loaded sub-agent UI: popup card body (with hover-frozen ordering, state icons, and move menu),
 // Room panel inheritance tree, and sub-agent styles. Loaded only on first open of the popup or Sub-agents view.
-import { useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react"
+import { memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react"
 import { createPortal } from "react-dom"
 import { agentsOfRoom, type AgentRef, type AgentSummary, type Navigator } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 import { PhoneSheet } from "./phone-sheet.js"
+import { useCompact } from "./use-compact.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import type { SubAgentIconState, SubAgentRow } from "./sub-agent-list.js"
 import { installSubAgentStyles } from "./sub-agent-styles.js"
 
@@ -64,7 +66,7 @@ export interface SubAgentsCardHostDeps {
   readonly reportError: (scope: string, error: unknown) => void
 }
 
-export function SubAgentsCardBody({
+export const SubAgentsCardBody = memo(function SubAgentsCardBody({
   navigator,
   room,
   rows,
@@ -108,7 +110,7 @@ export function SubAgentsCardBody({
       </div>
     </div>
   )
-}
+})
 
 function SubAgentList({
   navigator,
@@ -213,11 +215,13 @@ function SubAgentMoveChoices({
   readonly done: () => void
   readonly deps: SubAgentsCardHostDeps
 }) {
+  const compact = useCompact()
   const agents = deps.useAgents()
   const panel = useRef<HTMLDivElement | null>(null)
   const [busy, setBusy] = useState(false)
   const [refused, setRefused] = useState(false)
   deps.useChoiceMenu(anchor, panel, done, refused)
+  useFastTouchTap(panel, compact, 'button[role="menuitem"]:not(:disabled)', ".agent-option-submenu, .agent-option-choices")
   const choices = useMemo<readonly { readonly id: string | null; readonly name: string }[]>(() => {
     const below = new Set<string>()
     collectSubtreeIds(row, below)
@@ -240,7 +244,7 @@ function SubAgentMoveChoices({
   const host = anchor.closest<HTMLElement>(".shell-overlay") ?? anchor.closest<HTMLElement>(".shell") ?? anchor.ownerDocument.body
   return createPortal(
     <div ref={panel} className="provider-menu agent-option-submenu" role="menu" aria-label={`Move ${row.name} under`} tabIndex={-1} data-sub-agent-move={row.id}>
-      <PhoneSheet back={done} opener={anchor} />
+      <PhoneSheet back={done} opener={anchor} deferFocus={compact} />
       <div className="agent-option-choices">
         {choices.map(choice => <ActionControl key={choice.id ?? "room-agent"} action="agent.reparent"><button type="button" role="menuitem" className="agent-option-choice" data-action="move-sub-agent-to" data-move-to={choice.id ?? "none"} disabled={busy} onClick={() => { void move(choice.id) }}><span>{choice.name}</span></button></ActionControl>)}
       </div>
@@ -265,7 +269,7 @@ export interface SubAgentFallbackItem {
   readonly label: string
 }
 
-export function RoomSubAgentTree({
+export const RoomSubAgentTree = memo(function RoomSubAgentTree({
   roots,
   fallbackRows,
   selectedSubAgentId,
@@ -378,7 +382,7 @@ export function RoomSubAgentTree({
       )}
     </div>
   )
-}
+})
 
 function SubAgentTreeBranch({
   rows,

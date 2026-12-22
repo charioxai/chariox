@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { ServiceSection } from "../service-section.js"
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react"
+import { memo, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import type { RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
 import { ActionControl } from "../action-control.js"
@@ -11,7 +11,7 @@ import { workflowTriggerItems, publicationTraceEvents, formatPublicationName, fo
 import type { WorkflowInspectorTab } from "./workflow-commands.js"
 import type { WorkflowSession } from "./workflow-session.js"
 
-export function WorkflowConfiguration({ controller, navigator, kernelId, roomId, workflow, run, requestedTab }: { readonly controller: WorkflowSession; readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly workflow: RuntimeWorkflowSummary; readonly run: (action: () => Promise<unknown>) => void; readonly requestedTab?: { readonly id: number; readonly tab: WorkflowInspectorTab } | null }) {
+export const WorkflowConfiguration = memo(function WorkflowConfiguration({ controller, navigator, kernelId, roomId, workflow, run, requestedTab }: { readonly controller: WorkflowSession; readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly workflow: RuntimeWorkflowSummary; readonly run: (action: () => Promise<unknown>) => void; readonly requestedTab?: { readonly id: number; readonly tab: WorkflowInspectorTab } | null }) {
   const [prompt, setPrompt] = useState(workflow.prompt ?? "")
   const [tab, setTab] = useState<string>(() => requestedTab?.tab ?? "configuration")
   const getSession = useCallback(() => controller.state.get().session, [controller])
@@ -34,4 +34,4 @@ export function WorkflowConfiguration({ controller, navigator, kernelId, roomId,
       {publications.length ? publications.map(item => { const traces = publicationTraceEvents(item); return <article key={item.publication.id} className="workflow-publication" data-publication={item.publication.id}><header><span>{formatPublicationName(item.publication)}</span><small>{formatEndpointContext(item)}</small></header>{traces.length ? traces.map(trace => <pre key={trace.id}>{trace.detail}</pre>) : <p className="workflow-settings-muted">No public traces are configured for this publication.</p>}</article> }) : <p className="workflow-settings-muted">No public traces yet. Publish an endpoint to see what its callers can observe.</p>}
     </section>}
   </div>
-}
+})

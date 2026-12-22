@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Inbox over the person's machines (OSS docs/NOTIFICATION_CENTER_PLAN.md sections 4 and 17): each listed kernel's own cards,
 // read from its resource feed, merged newest first independent of the selected machine. Cloud knows no card; no kernel knows another's.
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import {
   desktopAppsResource,
   personInboxResource,
@@ -21,6 +21,8 @@ import {
 import type { ActionFailureNotifier } from "./data-context.js"
 import { useOptimisticMultiResourceAction } from "./use-action.js"
 import { useOptionalHolders } from "./use-resource.js"
+import { useMinuteNow } from "../minute-tick.js"
+import { sameOutlineKernelChoices } from "../kernel-status.js"
 
 /** How long a dropped machine's cards stay, under Reconnecting with their actions off (section 4.5). */
 export const reconnectingKeepMs = 10 * 60_000
@@ -79,6 +81,40 @@ const cardTime = (card: PersonInboxCard): number => {
   }
 }
 
+function findInboxRoomTitle(kernel: OutlineKernel, roomId: string): string | null {
+  for (const project of kernel.projects) {
+    for (const entry of project.rooms) {
+      if (entry.room.id === roomId) return entry.room.title
+    }
+  }
+  return null
+}
+
+/** True when kernel outline changes cannot alter any visible InboxEntry (ignoring heartbeats and unrelated room/agent churn). */
+export function sameInboxKernelInputs(
+  prev: readonly OutlineKernel[],
+  next: readonly OutlineKernel[],
+  byKernel: ReadonlyMap<KernelId, PersonInbox>,
+  now: number,
+): boolean {
+  if (prev === next) return true
+  if (!sameOutlineKernelChoices(prev, next)) return false
+  for (let i = 0; i < next.length; i++) {
+    const a = prev[i]!
+    const b = next[i]!
+    if (!b.availability.listed) continue
+    const inbox = byKernel.get(b.id)
+    if (!inbox || inbox.cards.length === 0) continue
+    if (a.projects === b.projects) continue
+    for (const card of inbox.cards) {
+      if (card.snoozedUntilMs !== null && card.snoozedUntilMs > now) continue
+      if (card.roomId === "kernel-access" || card.origin?.roomTitle != null) continue
+      if (findInboxRoomTitle(a, card.roomId) !== findInboxRoomTitle(b, card.roomId)) return false
+    }
+  }
+  return true
+}
+
 export function usePersonInboxWithLoaded(navigator: Navigator, kernels: readonly OutlineKernel[]): {
   readonly entries: readonly InboxEntry[]
   readonly loadedKernels: ReadonlySet<KernelId>
@@ -96,20 +132,16 @@ export function usePersonInboxWithLoaded(navigator: Navigator, kernels: readonly
     return map
   }, [appHolders])
   const loadedKernels = useMemo<ReadonlySet<KernelId>>(() => new Set(byKernel.keys()), [byKernel])
-  const [now, setNow] = useState(() => Date.now())
+  const [snoozeNow, setSnoozeNow] = useState(() => Date.now())
   const reconnecting = kernels.some(kernel => kernel.connectivity.state === "reconnecting")
-  useEffect(() => {
-    // Only a dropped machine's cards expire on the clock; a minute is fine-grained enough for a ten-minute window.
-    if (!reconnecting) return
-    setNow(Date.now())
-    const timer = setInterval(() => setNow(Date.now()), 60_000)
-    return () => clearInterval(timer)
-  }, [reconnecting])
+  // Only a dropped machine's cards expire on the clock; a minute is fine-grained enough for a ten-minute window, and pauses while hidden.
+  const minuteNow = useMinuteNow(reconnecting)
+  const now = reconnecting ? Math.max(snoozeNow, minuteNow) : snoozeNow
   // A snoozed card returns when its snooze ends; the kernel sends nothing then, so the clock brings it back.
   const snoozeEnd = Math.min(...[...byKernel.values()].flatMap(inbox => inbox.cards.flatMap(card => card.snoozedUntilMs !== null && card.snoozedUntilMs > now ? [card.snoozedUntilMs] : [])))
   useEffect(() => {
     if (!Number.isFinite(snoozeEnd)) return
-    const timer = setTimeout(() => setNow(Date.now()), Math.max(0, snoozeEnd - Date.now()) + 50)
+    const timer = setTimeout(() => setSnoozeNow(Date.now()), Math.max(0, snoozeEnd - Date.now()) + 50)
     return () => clearTimeout(timer)
   }, [snoozeEnd])
   const kernelIds = kernels.map(kernel => kernel.id).join("\n")
@@ -117,7 +149,28 @@ export function usePersonInboxWithLoaded(navigator: Navigator, kernels: readonly
     const stops = kernelIds.split("\n").filter(Boolean).map(kernelId => navigator.watchKernelResource(kernelId as KernelId, personInboxResource, undefined, {}, () => {}))
     return () => { for (const stop of stops) stop() }
   }, [navigator, kernelIds])
-  const entries = useMemo(() => inboxEntries(kernels, byKernel, now, appsByKernel), [kernels, byKernel, now, appsByKernel])
+  const cachedRef = useRef<{
+    readonly kernels: readonly OutlineKernel[]
+    readonly byKernel: ReadonlyMap<KernelId, PersonInbox>
+    readonly now: number
+    readonly appsByKernel: ReadonlyMap<KernelId, readonly DesktopApp[]>
+    readonly entries: readonly InboxEntry[]
+  } | null>(null)
+  const entries = useMemo(() => {
+    const prev = cachedRef.current
+    if (
+      prev
+      && prev.byKernel === byKernel
+      && prev.now === now
+      && prev.appsByKernel === appsByKernel
+      && sameInboxKernelInputs(prev.kernels, kernels, byKernel, now)
+    ) {
+      return prev.entries
+    }
+    const next = inboxEntries(kernels, byKernel, now, appsByKernel)
+    cachedRef.current = { kernels, byKernel, now, appsByKernel, entries: next }
+    return next
+  }, [kernels, byKernel, now, appsByKernel])
   return { entries, loadedKernels }
 }
 
@@ -302,6 +355,8 @@ export function useInboxCardState(navigator: Navigator, notify?: ActionFailureNo
     failureDetails: (_previous, kernelId) => ({ machineName: navigator.kernels?.get().byId[kernelId]?.name }),
     ...(notify ? { notify } : {}),
   })
+  const runKernelRef = useRef(changeKernel.run)
+  runKernelRef.current = changeKernel.run
   const change = useMemo(() => ({
     run: async (entries: readonly InboxEntry[], update: InboxCardChange): Promise<boolean> => {
       const byKernel = new Map<KernelId, string[]>()
@@ -309,9 +364,9 @@ export function useInboxCardState(navigator: Navigator, notify?: ActionFailureNo
         const ids = [entry.card.cardId, ...(entry.duplicateCardIds ?? [])]
         byKernel.set(entry.kernel.id, [...(byKernel.get(entry.kernel.id) ?? []), ...ids])
       }
-      const results = await Promise.all([...byKernel].map(([kernelId, cardIds]) => changeKernel.run(kernelId, cardIds, update)))
+      const results = await Promise.all([...byKernel].map(([kernelId, cardIds]) => runKernelRef.current(kernelId, cardIds, update)))
       return results.every(Boolean)
     },
-  }), [changeKernel])
+  }), [])
   return { change }
 }

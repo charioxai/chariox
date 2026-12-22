@@ -48,7 +48,7 @@ const nodeTypes = { agent: AgentNode, port: PortNode }
 
 export type Inspector = { readonly type: "node" | "node_extensions" | "endpoint" | "exit" | "edge" | "workflow"; readonly id: string } | null
 
-export function WorkflowFlow({ graph, viewKey, viewports, inspect, select, move, connect, add, onReady }: {
+export const WorkflowFlow = memo(function WorkflowFlow({ graph, viewKey, viewports, inspect, select, move, connect, add, onReady }: {
   readonly graph: { readonly nodes: GraphNode[]; readonly edges: Edge[] }
   readonly viewKey: string
   readonly viewports: WorkflowViewports
@@ -65,32 +65,60 @@ export function WorkflowFlow({ graph, viewKey, viewports, inspect, select, move,
   // Read once: React Flow takes its viewport only when it mounts.
   const [remembered] = useState(() => viewports.get(viewKey))
   const fitFrame = useRef<number | null>(null)
+  const rememberFrame = useRef<number | null>(null)
   const awaitingMeasurement = useRef(false)
   const knownNodes = useRef(new Set(graph.nodes.map(node => node.id)))
   const fit = useCallback(() => {
-    const view = viewport.current?.ownerDocument.defaultView
-    if (!view || !flow.current) return
+    const element = viewport.current
+    const view = element?.ownerDocument.defaultView
+    if (!element || !view || !flow.current) return
+    if (element.ownerDocument.visibilityState === "hidden" || element.closest("[hidden], [aria-hidden='true'], [data-phone-off-desk='true'], [data-phone-retained-hidden='true']")) return
     if (fitFrame.current !== null) view.cancelAnimationFrame(fitFrame.current)
     fitFrame.current = view.requestAnimationFrame(() => { fitFrame.current = null; void flow.current?.fitView({ padding: 0.16, maxZoom: 0.86 }).then(() => { if (flow.current) viewports.set(viewKey, flow.current.getViewport()); onReady?.(true) }) })
   }, [viewKey, viewports, onReady])
   useEffect(() => { if (graph.nodes.length === 0) onReady?.(true) }, [graph.nodes.length, onReady])
   // The canvas fits its nodes once they are measured; the fitted viewport is remembered two frames later, when React Flow has applied it.
   const rememberFitted = useCallback(() => {
-    const view = viewport.current?.ownerDocument.defaultView
-    if (!view || viewports.get(viewKey)) { onReady?.(true); return }
-    view.requestAnimationFrame(() => view.requestAnimationFrame(() => { if (flow.current && !viewports.get(viewKey)) viewports.set(viewKey, flow.current.getViewport()); onReady?.(true) }))
+    const element = viewport.current
+    const view = element?.ownerDocument.defaultView
+    if (!element || !view || viewports.get(viewKey)) { onReady?.(true); return }
+    if (element.ownerDocument.visibilityState === "hidden" || element.closest("[hidden], [aria-hidden='true'], [data-phone-off-desk='true'], [data-phone-retained-hidden='true']")) return
+    if (rememberFrame.current !== null) view.cancelAnimationFrame(rememberFrame.current)
+    rememberFrame.current = view.requestAnimationFrame(() => {
+      rememberFrame.current = view.requestAnimationFrame(() => {
+        rememberFrame.current = null
+        if (flow.current && !viewports.get(viewKey)) viewports.set(viewKey, flow.current.getViewport())
+        onReady?.(true)
+      })
+    })
   }, [viewKey, viewports, onReady])
   useEffect(() => {
     const element = viewport.current, view = element?.ownerDocument.defaultView
-    if (!element || !view) return
-    let width = element.clientWidth, height = element.clientHeight
-    const observer = typeof view.ResizeObserver === "function" ? new view.ResizeObserver(() => {
-      if (width === element.clientWidth && height === element.clientHeight) return
-      width = element.clientWidth; height = element.clientHeight
+    if (!element || !view || typeof view.ResizeObserver !== "function") return
+    let width = -1, height = -1, hidden = false
+    const observer = new view.ResizeObserver(entries => {
+      const rect = entries[entries.length - 1]?.contentRect
+      const nextWidth = rect ? Math.round(rect.width) : element.clientWidth
+      const nextHeight = rect ? Math.round(rect.height) : element.clientHeight
+      // Retained hidden phone windows report 0x0; skip hidden fitView calls and remember the hide so reveal fits pending nodes.
+      if (nextWidth <= 0 || nextHeight <= 0) { hidden = true; return }
+      const revealed = hidden
+      hidden = false
+      if (width < 0) {
+        width = nextWidth; height = nextHeight
+        if (revealed && awaitingMeasurement.current) fit()
+        return
+      }
+      if (!revealed && width === nextWidth && height === nextHeight) return
+      width = nextWidth; height = nextHeight
       if (awaitingMeasurement.current) fit()
-    }) : null
-    observer?.observe(element)
-    return () => { observer?.disconnect(); if (fitFrame.current !== null) view.cancelAnimationFrame(fitFrame.current) }
+    })
+    observer.observe(element)
+    return () => {
+      observer.disconnect()
+      if (fitFrame.current !== null) { view.cancelAnimationFrame(fitFrame.current); fitFrame.current = null }
+      if (rememberFrame.current !== null) { view.cancelAnimationFrame(rememberFrame.current); rememberFrame.current = null }
+    }
   }, [fit])
   const [nodes, setNodes] = useState(graph.nodes)
   useEffect(() => {
@@ -164,4 +192,4 @@ export function WorkflowFlow({ graph, viewKey, viewports, inspect, select, move,
     <Panel position="top-left" className="wf-canvas-panel"><ActionControl action="workflow.node"><button type="button" onClick={event => add(event.currentTarget)} aria-label="Add node">+</button></ActionControl></Panel>
     <Panel position="top-right" className="wf-canvas-panel"><ActionControl action="workflow.inspect"><button type="button" onClick={() => { select(null); inspect({ type: "workflow", id: "" }) }} aria-label="Workflow settings">☰</button></ActionControl></Panel>
   </ReactFlow>
-}
+})

@@ -3,7 +3,7 @@
 // The agent's workspace in the Prompt bar's setting line. A click edits the path in place, as New Room's Workspace row does,
 // with the directories the kernel suggests; choosing one moves the agent there at once (UI-OPTIMISTIC-01), and a refusal is said in the
 // agent's pane.
-import { useRef, useState } from "react"
+import { memo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import type { AgentRef, Navigator } from "@chariox/terminal-domain"
 
@@ -14,7 +14,7 @@ import { useWorkspaceDirectories } from "./use-workspace-directories.js"
 
 const createDirectory = "create-directory"
 
-export function PromptWorkspace({ navigator, agent, workspace, disabled, opened }: { readonly navigator: Navigator; readonly agent: AgentRef; readonly workspace: string; readonly disabled: boolean; readonly opened: () => void }) {
+export const PromptWorkspace = memo(function PromptWorkspace({ navigator, agent, workspace, disabled, opened }: { readonly navigator: Navigator; readonly agent: AgentRef; readonly workspace: string; readonly disabled: boolean; readonly opened: () => void }) {
   const [typed, setTyped] = useState<string | null>(null)
   const field = useRef<HTMLInputElement | null>(null)
   const menu = useRef<HTMLDivElement>(null)
@@ -59,4 +59,4 @@ export function PromptWorkspace({ navigator, agent, workspace, disabled, opened 
     </div></div>, field.current?.closest(".shell") ?? document.body) : null}
   </span>
   </span>
-}
+})

@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useRef, useState } from "react"
+import { memo, useRef, useState } from "react"
 import { looksLikeApiKey, paymentCardValue, suggestsApiKey, vaultUseErrors, type NewVaultSecret, type VaultChange } from "@chariox/terminal-domain/vault"
 import { VaultKindUseFields, vaultKinds } from "./vault-kind-use-fields.js"
 
-export function VaultNewSecret({ busy, connected, save, cancel }: { readonly busy: boolean; readonly connected: boolean; readonly save: (secret: NewVaultSecret) => Promise<VaultChange>; readonly cancel: () => void }) {
+export const VaultNewSecret = memo(function VaultNewSecret({ busy, connected, save, cancel }: { readonly busy: boolean; readonly connected: boolean; readonly save: (secret: NewVaultSecret) => Promise<VaultChange>; readonly cancel: () => void }) {
   const value = useRef<HTMLInputElement>(null)
   // Card fields are uncontrolled, so a typed number lives only in its masked input.
   const card = { number: useRef<HTMLInputElement>(null), expiry: useRef<HTMLInputElement>(null), securityCode: useRef<HTMLInputElement>(null), nameOnCard: useRef<HTMLInputElement>(null) }
@@ -49,4 +49,4 @@ export function VaultNewSecret({ busy, connected, save, cancel }: { readonly bus
     <div className="vault-new-actions">{kind === "Payment card" ? null : <button type="button" className="button-secondary" data-vault-generate onClick={event => { if (event.currentTarget.form) void submit(event.currentTarget.form, true) }} disabled={busy || !connected || kind !== "Password"}>Generate</button>}<button type="submit" className="button-inverted" data-vault-create-save disabled={busy || !connected}>Save</button><button type="button" className="button-secondary" disabled={busy} onClick={cancel}>Cancel</button></div>
     {notice ? <p className="vault-action-notice" role="alert">{notice}</p> : null}
   </form>
-}
+})

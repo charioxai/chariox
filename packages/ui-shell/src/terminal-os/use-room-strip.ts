@@ -123,6 +123,8 @@ export function useRoomStrip({ storage, principal, rememberedPrincipal = null, k
     }
     const observer = new win.ResizeObserver(() => {
       const next = read(), current = latest.current.size
+      // Hidden phone windows report 0x0; keep the last visible strip size to skip flushSync churn on hide and reopen (Row 1394).
+      if (next.width <= 0 || next.height <= 0) return
       if (next.width === current.width && next.height === current.height) return
       flushSync(() => apply(next))
     })

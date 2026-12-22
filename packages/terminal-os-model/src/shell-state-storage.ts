@@ -63,44 +63,66 @@ function frameHasRevealLine(frame: WindowFrame): boolean {
   return false
 }
 
-function stripFrameRevealLines(frame: WindowFrame): void {
+function stripTabRevealLine(tab: WindowTab): WindowTab {
+  if (!hasRevealLine(tab)) return tab
+  const { line: _, ...restHit } = tab.revealHit as Record<string, unknown>
+  return { ...tab, revealHit: restHit }
+}
+
+function stripFrameRevealLines(frame: WindowFrame): WindowFrame {
+  if (!frameHasRevealLine(frame)) return frame
+  let nextFrame: WindowFrame = frame
   if (frame.tabs) {
+    let tabs: WindowTab[] | null = null
     for (let i = 0; i < frame.tabs.length; i += 1) {
       const tab = frame.tabs[i]!
-      if (hasRevealLine(tab)) delete (tab.revealHit as { line?: unknown }).line
-    }
-  } else if (hasRevealLine(frame)) {
-    delete (frame.revealHit as { line?: unknown }).line
-  }
-  const requests = (frame.popout as { requests?: unknown } | undefined)?.requests
-  if (Array.isArray(requests)) {
-    for (let i = 0; i < requests.length; i += 1) {
-      const tab = (requests[i] as { action?: { tab?: unknown } } | null)?.action?.tab
-      if (tab && typeof tab === "object" && hasRevealLine(tab as WindowTab)) {
-        delete ((tab as WindowTab).revealHit as { line?: unknown }).line
+      const stripped = stripTabRevealLine(tab)
+      if (stripped !== tab) {
+        if (!tabs) tabs = [...frame.tabs]
+        tabs[i] = stripped
       }
     }
+    if (tabs) nextFrame = { ...nextFrame, tabs }
+  } else if (hasRevealLine(frame)) {
+    nextFrame = stripTabRevealLine(frame) as WindowFrame
   }
+  const popout = frame.popout as { requests?: unknown } | undefined
+  const requests = popout?.requests
+  if (Array.isArray(requests)) {
+    let nextRequests: unknown[] | null = null
+    for (let i = 0; i < requests.length; i += 1) {
+      const entry = requests[i] as { action?: { tab?: unknown } } | null
+      const tab = entry?.action?.tab
+      if (tab && typeof tab === "object" && hasRevealLine(tab as WindowTab)) {
+        if (!nextRequests) nextRequests = [...requests]
+        nextRequests[i] = { ...entry, action: { ...entry!.action, tab: stripTabRevealLine(tab as WindowTab) } }
+      }
+    }
+    if (nextRequests) nextFrame = { ...nextFrame, popout: { ...popout, requests: nextRequests } }
+  }
+  return nextFrame
 }
 
 /** A search hit waiting to be revealed keeps its place (sequence) and query when stored; its line is conversation text and never is. */
 function withoutConversationText(state: ShellState): ShellState {
-  let found = false
-  for (let i = 0; i < state.desks.length && !found; i += 1) {
-    const windows = state.desks[i]!.windows
-    for (let j = 0; j < windows.length; j += 1) {
-      if (frameHasRevealLine(windows[j]!)) {
-        found = true
-        break
+  let desks: [Desk, ...Desk[]] | null = null
+  for (let i = 0; i < state.desks.length; i += 1) {
+    const desk = state.desks[i]!
+    let windows: WindowFrame[] | null = null
+    for (let j = 0; j < desk.windows.length; j += 1) {
+      const frame = desk.windows[j]!
+      const stripped = stripFrameRevealLines(frame)
+      if (stripped !== frame) {
+        if (!windows) windows = [...desk.windows]
+        windows[j] = stripped
       }
     }
+    if (windows) {
+      if (!desks) desks = [...state.desks] as [Desk, ...Desk[]]
+      desks[i] = { ...desk, windows }
+    }
   }
-  if (!found) return state
-  const copy = structuredClone(state)
-  for (const desk of copy.desks) {
-    for (const frame of desk.windows) stripFrameRevealLines(frame)
-  }
-  return copy
+  return desks ? { ...state, desks } : state
 }
 
 export function decodeShellState(stored: string, principal: ShellPrincipal): ShellRestore {

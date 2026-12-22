@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { ReactNode } from "react"
+import { memo, useRef, type ReactNode } from "react"
+import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
+import { useFastTouchTap } from "../../use-fast-touch-tap.js"
 
 const keypadKeys: readonly { readonly digit: string; readonly letters: string }[] = [
   { digit: "1", letters: "" },
@@ -29,6 +31,7 @@ const keypadStyles = `
   .terminal-os .phone-key { min-height: calc(var(--px) * 58); }
 }
 `
+warmHeadStyle("phone-keypad", keypadStyles)
 
 type KeypadMode = { readonly mode: "dial" | "dtmf" } | {
   readonly mode: "sim"
@@ -38,11 +41,13 @@ type KeypadMode = { readonly mode: "dial" | "dtmf" } | {
 }
 
 // SIM entry only emits digits and leaves the input in the sheet's control.
-export function PhoneKeypad(props: KeypadMode & { readonly press: (digit: string) => void }) {
+export const PhoneKeypad = memo(function PhoneKeypad(props: KeypadMode & { readonly press: (digit: string) => void }) {
+  useHeadStyle("phone-keypad", keypadStyles)
+  const padRef = useRef<HTMLDivElement>(null)
+  useFastTouchTap(padRef, true, "button.phone-key:not(:disabled)")
   const { mode, press } = props
   const label = mode === "dial" ? "Dial keypad" : mode === "sim" ? "SIM keypad" : "In-call keypad"
-  return <div className="phone-keypad" role="group" aria-label={label}>
-    <style>{keypadStyles}</style>
+  return <div ref={padRef} className="phone-keypad" role="group" aria-label={label}>
     {keypadKeys.map(({ digit, letters }) => {
       if (props.mode === "sim" && digit === "*") return props.clear
       if (props.mode === "sim" && digit === "#") return props.backspace
@@ -59,4 +64,4 @@ export function PhoneKeypad(props: KeypadMode & { readonly press: (digit: string
       </button>
     })}
   </div>
-}
+})

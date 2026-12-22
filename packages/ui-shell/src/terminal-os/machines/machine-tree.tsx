@@ -100,7 +100,10 @@ export function MachineTable<Row extends TableRow, Offline extends OfflineRow & 
   }, [focus, rows, onFocusApplied, phone])
   useEffect(() => {
     if (!scrollToFocus) return
-    table.current?.querySelector('[data-focused="true"]')?.scrollIntoView?.({block: "nearest"})
+    const el = table.current
+    if (el && !el.ownerDocument.hidden && !el.closest("[hidden]")) {
+      el.querySelector('[data-focused="true"]')?.scrollIntoView?.({block: "nearest"})
+    }
     setScrollToFocus(false)
   }, [scrollToFocus])
   const [killAll, setKillAll] = useState<MachineNode | null>(null)
@@ -227,7 +230,7 @@ export function MachineTable<Row extends TableRow, Offline extends OfflineRow & 
     for (let depth = 0; node && depth < phonePath.length; depth++) {
       const current: MachineNode = node
       const title = depth === 0 ? pathRow.name : current.label
-      phoneDetails.push(<Overlay key={current.id} label={title} className="phone-machine-detail" onClose={() => setPhonePath(path => path.slice(0, depth))}>
+      phoneDetails.push(<Overlay key={current.id} label={title} className="phone-machine-detail" deferFocus="after-transition" onClose={() => setPhonePath(path => path.slice(0, depth))}>
         <strong>{title}</strong>
         <p>{depth === 0 ? detail(pathRow) : current.detail}</p>
         {depth === 0 ? state(pathRow, waitingCount(current)) : stateCell(current, waitingCount(current), pathRow)}
@@ -261,6 +264,6 @@ export function MachineTable<Row extends TableRow, Offline extends OfflineRow & 
       afterRows={offlineGroup}
     />
     {phoneDetails}
-    {killAll && <Overlay label="Confirm action" className="app-popup" layer="app-popup-layer" onClose={() => setKillAll(null)}><div className="app-popup-body"><p>Kill all processes of {killAll.label}?</p><div className="dialog-actions"><ActionControl action="machine.process"><button type="button" className="button-secondary" data-autofocus onClick={() => setKillAll(null)}>Cancel</button></ActionControl><ActionControl action="machine.process"><button type="button" className="button-danger" data-solid="true" data-action="confirm-action" onClick={() => void stop(killAll)}>Kill all</button></ActionControl></div></div></Overlay>}
+    {killAll && <Overlay label="Confirm action" className="app-popup" layer="app-popup-layer" deferFocus={phone ? "after-transition" : false} onClose={() => setKillAll(null)}><div className="app-popup-body"><p>Kill all processes of {killAll.label}?</p><div className="dialog-actions"><ActionControl action="machine.process"><button type="button" className="button-secondary" data-autofocus onClick={() => setKillAll(null)}>Cancel</button></ActionControl><ActionControl action="machine.process"><button type="button" className="button-danger" data-solid="true" data-action="confirm-action" onClick={() => void stop(killAll)}>Kill all</button></ActionControl></div></div></Overlay>}
   </>
 }

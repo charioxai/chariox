@@ -22,8 +22,8 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .phone-status-bar .calendar-clock { appearance: none; background: none; border: 0; padding: 0; font: inherit; color: inherit; cursor: var(--cursor-pointer); min-width: calc(44 * var(--px)); height: var(--phone-status-height); }
   .terminal-os .phone-status-bar .status-time { gap: calc(4 * var(--px)); white-space: nowrap; flex: none; }
   /* A SIM action shares the left side of the cutout. Keep both lines visible. */
-  .terminal-os .phone-status-bar .phone-status-left:has(.phone-sim-badge) { gap: calc(2 * var(--px)); }
-  .terminal-os .phone-status-left:has(.phone-sim-badge) .status-time { flex-direction: column; gap: 0; line-height: 1.05; }
+  .terminal-os .phone-status-bar .phone-status-left[data-has-sim-badge="true"] { gap: calc(2 * var(--px)); }
+  .terminal-os .phone-status-left[data-has-sim-badge="true"] .status-time { flex-direction: column; gap: 0; line-height: 1.05; }
   .terminal-os .phone-status-bar .phone-sim-action { appearance: none; background: none; border: 0; padding: 0; font: inherit; color: var(--accent); cursor: var(--cursor-pointer); }
   .terminal-os .phone-sim-notice {
     flex: none; min-height: var(--touch-target); background: var(--lens); color: var(--ink);
@@ -45,34 +45,35 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os[data-phone-status-bar="true"] > :is(.phone-model-sheet-scrim, .device-lock-screen) { top: var(--phone-status-height); }
   .terminal-os .shell.variant-a { --phone-dock-height: 4rem; --dock-column: 0px; --dock-room: 0px; --top-h: calc(var(--touch-target) + env(safe-area-inset-top)); --system-row-h: var(--top-h); }
   .terminal-os .shell.variant-a, .terminal-os .shell.variant-a[data-has-toast="true"] {
-    grid-template: "system" var(--system-row-h) "notice" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr);
+    grid-template: "system" 0px "notice" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr);
   }
-  .terminal-os .shell.variant-a[data-phone-window="true"] { grid-template-rows: 0px auto minmax(0, 1fr) auto; background: var(--panel); }
+  .terminal-os .shell.variant-a[data-phone-window="true"] { background: var(--panel); }
   /* When a notice appears, keep the floating controls with the window below it. */
-  .terminal-os .shell[data-phone-window="true"][data-has-toast="true"] .phone-controls { grid-area: desktop; }
+  .terminal-os .shell[data-phone-window="true"][data-has-toast="true"] > .phone-bar-host > .phone-controls { grid-area: desktop; }
+  .terminal-os .shell:not([data-phone-window="true"]) > .toast { margin-top: var(--system-row-h); }
   .terminal-os .shell[data-phone-window="true"] > .toast { margin-top: env(safe-area-inset-top); }
   .terminal-os .phone-controls { position: absolute; z-index: calc(var(--z-toast) + var(--z-modal) - 1); inset: max(calc(8 * var(--px)), env(safe-area-inset-top)) max(calc(8 * var(--px)), env(safe-area-inset-right)) auto max(calc(8 * var(--px)), env(safe-area-inset-left)); display: flex; align-items: center; gap: var(--density-pad-block); pointer-events: none; }
   .terminal-os .phone-controls > :not(.phone-switch-edge) { pointer-events: auto; height: var(--touch-target); border: var(--rule); border-radius: calc(22 * var(--px)); background: color-mix(in srgb, var(--panel) 96%, transparent); backdrop-filter: none; box-shadow: var(--window-shadow) !important; }
   .terminal-os .phone-menu-trigger { flex: 0 0 var(--touch-target); }
   .terminal-os .phone-window-title { flex: 0 1 auto; justify-self: center; display: inline-flex; align-items: center; justify-content: center; width: auto; min-width: calc(var(--density-gap) * 5 + var(--density-pad-block)); max-width: 100%; padding: 0 var(--density-gap); text-align: center; color: var(--ink); }
   .terminal-os .phone-controls:not([data-folded]) .phone-window-title { margin-inline: auto; }
-  .terminal-os .phone-controls:not([data-folded]):not(:has(> .phone-menu-trigger)) .phone-window-title { margin-inline: 0 auto; }
+  .terminal-os .phone-controls:not([data-folded]):not([data-has-menu-trigger="true"]) .phone-window-title { margin-inline: 0 auto; }
   .terminal-os .phone-window-title > * { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.33; }
   .terminal-os .phone-window-title strong { font-weight: 600; }
   .terminal-os .phone-status-group { flex: 0 0 auto; min-width: 0; display: flex; align-items: center; padding: 0 calc(var(--px) * 2); }
-  .terminal-os .phone-status-group:has(> :nth-child(4), .machine-chip[data-connectivity-state]) { flex: 0 1 auto; }
+  .terminal-os .phone-status-group[data-shrink="true"] { flex: 0 1 auto; }
   .terminal-os .phone-status-group .bar-button { flex: 0 0 auto; display: grid; place-items: center; border-radius: 50%; }
   .terminal-os :is(.phone-bar, .phone-status-group) .machine-chip { margin: 0; width: auto; min-width: 0; max-width: calc(144 * var(--px)); min-height: var(--touch-target); flex: 0 1 auto; }
   .terminal-os .phone-bar .machine-chip { max-width: calc(168 * var(--px)); }
   .terminal-os .phone-status-group .machine-chip { gap: calc(var(--px) * 4); padding-inline: calc(var(--px) * 4) calc(var(--px) * 2); }
   .terminal-os .phone-status-group .machine-chip > .kernel-status-dot { margin-inline: 0; }
   .terminal-os .phone-status-group .machine-chip > .icon { width: calc(var(--px) * 12); height: calc(var(--px) * 12); }
-  .terminal-os .phone-controls:has(> .phone-menu-trigger) .phone-window-title { padding: 0 calc(var(--density-pad-block) * 1.5); }
-  .terminal-os .phone-controls:has(> .phone-menu-trigger) .phone-status-group .machine-chip { max-width: calc(118 * var(--px)); }
-  .terminal-os :is(.phone-bar, .phone-status-group, .phone-controls:has(> .phone-menu-trigger) .phone-status-group) .machine-chip[data-connectivity-state] { max-width: calc(168 * var(--px)); }
+  .terminal-os .phone-controls[data-has-menu-trigger="true"] .phone-window-title { padding: 0 calc(var(--density-pad-block) * 1.5); }
+  .terminal-os .phone-controls[data-has-menu-trigger="true"] .phone-status-group .machine-chip { max-width: calc(118 * var(--px)); }
+  .terminal-os :is(.phone-bar, .phone-status-group, .phone-controls[data-has-menu-trigger="true"] .phone-status-group) .machine-chip[data-connectivity-state] { max-width: calc(168 * var(--px)); }
   .terminal-os :is(.phone-bar, .phone-status-group) .machine-chip[data-connectivity-state] .machine-chip-status { color: var(--muted); font-weight: 500; }
   .terminal-os .phone-connectivity-notice { position: fixed; inset: calc(var(--system-row-h) + var(--density-gap)) var(--density-gap) auto; z-index: calc(var(--z-toast) + var(--z-modal)); display: flex; justify-content: center; pointer-events: none; }
-  .terminal-os .shell[data-phone-window="true"] .phone-connectivity-notice { top: calc(var(--touch-target) + var(--density-gap) * 2 + env(safe-area-inset-top)); }
+  .terminal-os .shell[data-phone-window="true"] > .phone-connectivity-notice { top: calc(var(--touch-target) + var(--density-gap) * 2 + env(safe-area-inset-top)); }
   .terminal-os .phone-connectivity-pill { display: inline-flex; align-items: center; gap: var(--density-gap); max-width: calc(100vw - var(--density-gap) * 3); min-height: calc(28 * var(--px)); padding: 0 calc(var(--density-pad-inline) + var(--density-pad-block)); border: var(--rule); border-radius: calc(999 * var(--px)); background: color-mix(in srgb, var(--panel) 94%, transparent); color: var(--ink); font-weight: 500; box-shadow: var(--window-shadow) !important; }
   .terminal-os .phone-working-count { display: grid; place-items: center; min-width: calc(var(--density-gap) * 3); height: calc(var(--density-gap) * 3); border: calc(var(--density-pad-block) / 2) solid var(--status-idle); border-radius: 50%; font-weight: 600; font-variant-numeric: tabular-nums; }
   .terminal-os .phone-controls .bar-button { width: var(--touch-target); height: var(--touch-target); }
@@ -80,6 +81,9 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .phone-more-trigger svg { transform: rotate(90deg); }
   .terminal-os .phone-controls .phone-switch-edge { position: fixed; top: calc(3.5rem + env(safe-area-inset-top)); right: 0; width: 1rem; height: 5rem; background: transparent; border: 0; border-radius: 0; box-shadow: none !important; backdrop-filter: none; pointer-events: auto; touch-action: none; }
   .terminal-os .desktop-home, .terminal-os .dock { contain: layout style; }
+  .terminal-os .shell[data-phone-window="true"] > .desktop > .desktop-home[inert]:not([data-home-dragging="true"]) { content-visibility: hidden; }
+  .terminal-os .shell[data-phone-window="true"] > .desktop > .desktop-home[inert][data-home-dragging="true"] { visibility: visible; opacity: 1; }
+  .terminal-os .shell > .desktop > .window-layer > .window-frame[data-home-dragging="true"] { will-change: transform, opacity; }
   .terminal-os .desktop-icon-grid { justify-content: center; grid-auto-rows: 1fr; }
   .terminal-os .desktop-icon-grid .desktop-tile { height: auto; padding-block: 0; padding-inline: 0; grid-template-rows: calc(80 * var(--px)) auto; }
   .terminal-os .desktop-home .desktop-tile-caption { padding-inline: 0; }
@@ -93,27 +97,36 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .shell .apps-launcher-grid .desktop-tile-caption > strong { box-sizing: border-box; max-width: 100%; margin-inline: 0; padding-inline: var(--density-pad-block); }
   .terminal-os .apps-launcher-sheet .apps-launcher-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .terminal-os .shell .desktop-home {
+    top: var(--system-row-h);
     bottom: var(--phone-prompt-reserve, 4rem);
     padding-bottom: var(--density-gap);
     scroll-padding-bottom: var(--density-gap);
   }
-  .terminal-os .shell[data-phone-window="true"] :is(.room-shell[data-room-window],[data-window-id] .agent-terminal,.project-view,.settings-view,.skills-page,.files-list,.files-icons,.files-column,.vault-credentials-page,.vault-table-scroll,.room-section-items,.extensions-window,.workspace-extensions) {
+  .terminal-os .shell[data-has-toast="true"] > .desktop > .desktop-home { top: 0; }
+  .terminal-os .shell .window-frame :is(.room-shell[data-room-window],[data-window-id] .agent-terminal,.project-view,.settings-view,.skills-page,.files-list,.files-icons,.files-column,.vault-credentials-page,.vault-table-scroll,.room-section-items,.extensions-window,.workspace-extensions) {
     padding-bottom: var(--phone-prompt-reserve, 4rem); scroll-padding-bottom: var(--phone-prompt-reserve, 4rem);
   }
-  .terminal-os .shell[data-phone-window="true"] .window-body > .extensions-window { flex: 1; min-height: 0; overflow: auto; box-sizing: border-box; }
-  .terminal-os .shell[data-phone-window="true"] .window-body { box-sizing: border-box; padding-top: calc(calc(60 * var(--px)) + env(safe-area-inset-top)); scroll-padding-block: calc(calc(60 * var(--px)) + env(safe-area-inset-top)) var(--phone-prompt-reserve, calc(64 * var(--px))); }
-  .terminal-os .shell[data-phone-window="true"] .window-body::after { content: ""; position: absolute; inset: auto 0 0; height: calc(var(--density-gap) * 5); background: linear-gradient(transparent, var(--panel) 85%); pointer-events: none; }
-  .terminal-os .phone-controls [data-action="window-switcher"] { touch-action: none; }
-  .terminal-os .shell > :is(.desktop, .prompt-bar, .dock)[data-phone-switcher="true"] { opacity: 0; pointer-events: none; }
+  .terminal-os .shell .window-body > .extensions-window { flex: 1; min-height: 0; overflow: auto; box-sizing: border-box; }
+  .terminal-os .shell .window-body { box-sizing: border-box; padding-top: calc(calc(60 * var(--px)) + env(safe-area-inset-top)); scroll-padding-block: calc(calc(60 * var(--px)) + env(safe-area-inset-top)) var(--phone-prompt-reserve, calc(64 * var(--px))); }
+  .terminal-os .shell .window-body::after { content: ""; position: absolute; inset: auto 0 0; height: calc(var(--density-gap) * 5); background: linear-gradient(transparent, var(--panel) 85%); pointer-events: none; }
+  .terminal-os :is(.phone-controls, .phone-bar) [data-action="window-switcher"],
+  .terminal-os :is(.phone-controls, .phone-bar) [data-machine-chip],
+  .terminal-os .phone-controls :is([data-window-start], [data-phone-window-menu], .phone-more-trigger),
+  .terminal-os .phone-bar :is([data-action="desk-overview"], .bar-button[aria-label="More"]) { touch-action: none; }
+  /* Opaque fixed .phone-switcher-layer covers the viewport; only hide floating chrome so .desktop never invalidates on open/close. */
+  .terminal-os .shell > :is(.prompt-bar, .dock)[data-phone-switcher="true"] { opacity: 0; }
   .terminal-os :is(.phone-controls,.phone-bar)[inert] { opacity: 0; }
   .terminal-os .phone-switcher-layer { inset: 0; padding: 0; background: color-mix(in srgb, var(--desktop) 95%, var(--ink) 5%); backdrop-filter: none; animation: none; contain: strict; will-change: opacity; }
+  /* While a finger rests on the switcher trigger (touchstart -> touchend), pre-rasterize the switcher in place at opacity 0.001 so Chromium does not occlusion-cull its tiles before lift (Row 1394). */
+  .terminal-os .phone-switcher-layer[data-phone-prewarm="true"] { opacity: 0.001; pointer-events: none; transition: none; }
+  .terminal-os .phone-switcher-layer[data-phone-prewarm="true"] .phone-cards { transform: scale(1.08); opacity: 0.001; transition: none; }
   .terminal-os .phone-switcher { width: 100%; height: 100%; min-width: 0; overflow: clip; text-align: center; }
   .terminal-os .phone-switcher-surface { position: relative; display: flex; flex-direction: column; justify-content: center; align-items: center; width: 100%; height: 100%; padding-bottom: calc(var(--density-gap) * 2 + env(safe-area-inset-bottom)); box-sizing: border-box; }
   .terminal-os .phone-cards { position: relative; display: flex; gap: 4vw; width: 100%; box-sizing: border-box; overflow: auto hidden; padding: 5vh 14vw; scroll-snap-type: x mandatory; scrollbar-width: none; touch-action: pan-x; }
   .terminal-os .phone-cards:empty { display: none; }
   .terminal-os .phone-switcher-empty { margin: calc(var(--density-gap) * 2) 0; color: var(--muted); }
   .terminal-os .phone-cards[data-dragging] { scroll-snap-type: none; }
-  .terminal-os .phone-card { position: relative; display: flex; flex-direction: column; gap: var(--density-gap); flex: 0 0 72vw; height: 68dvh; scroll-snap-align: center; contain: layout style; will-change: transform, translate, opacity; transition: translate calc(var(--desk-slide-duration) * 0.75) ease-out, opacity calc(var(--desk-slide-duration) * 0.75) ease-out; }
+  .terminal-os .phone-card { position: relative; display: flex; flex-direction: column; gap: var(--density-gap); flex: 0 0 72vw; height: 68dvh; scroll-snap-align: center; contain: layout style; will-change: transform, translate, opacity; transition: translate calc(var(--desk-slide-duration) * 0.18) ease-out, opacity calc(var(--desk-slide-duration) * 0.18) ease-out; }
   .terminal-os .phone-card[data-swiping-up="true"] { transition: none; }
   .terminal-os .phone-card[data-swiping-up="true"] .phone-card-screen { box-shadow: none !important; }
   .terminal-os .phone-card-head { display: flex; align-items: center; gap: var(--density-gap); min-width: 0; padding-inline: var(--density-pad-block); text-align: left; }
@@ -159,14 +172,16 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .agents-panel[data-phone-start-panel] .room-agent-primary[data-idle-dot="true"] { --room-agent-state-width: var(--density-row-compact); }
   .terminal-os .agents-panel[data-phone-start-panel] .room-agent-state .agent-dot.idle,
   .terminal-os .phone-assistant-menu .room-agent-state .agent-dot.idle { display: inline-block; background: var(--status-idle); }
+  .terminal-os .agents-panel[data-phone-start-panel] [data-start-back] { touch-action: none; }
   .terminal-os .agents-panel[data-phone-start-panel] [data-start-back] .icon { transform: rotate(180deg); }
   .terminal-os .agents-panel[data-phone-start-panel] .agents-section-action { width: var(--touch-target); height: var(--touch-target); min-width: var(--touch-target); min-height: var(--touch-target); }
   .terminal-os .agents-panel[data-phone-start-panel] .agents-section-header { height: auto; min-height: var(--touch-target); }
   .terminal-os .agents-panel[data-phone-start-panel] .agents-section-toggle { min-height: var(--touch-target); padding-inline-end: var(--density-gap); }
+  .terminal-os .agents-panel[data-phone-start-panel] .agents-item { content-visibility: auto; contain-intrinsic-size: auto calc(var(--px) * 60); }
   .terminal-os .shell > .provider-menu { z-index: calc(var(--z-toast) * 4); }
   .terminal-os .phone-room-menu-list { min-height: 0; overflow: auto; overscroll-behavior: contain; }
   .terminal-os .phone-room-menu .nav-row { width: 100%; min-height: var(--touch-target); height: auto; white-space: normal; overflow-wrap: anywhere; }
-  .terminal-os .phone-bar { grid-area: system; z-index: calc(var(--z-toast) + var(--z-modal) + 1); display: flex; align-items: center; padding: env(safe-area-inset-top) max(var(--density-radius), env(safe-area-inset-right)) 0 max(var(--density-radius), env(safe-area-inset-left)); background: var(--chrome); border-bottom: var(--rule); }
+  .terminal-os .phone-bar { position: absolute; inset: 0 0 auto; height: var(--system-row-h); z-index: calc(var(--z-toast) + var(--z-modal) + 1); display: flex; align-items: center; padding: env(safe-area-inset-top) max(var(--density-radius), env(safe-area-inset-right)) 0 max(var(--density-radius), env(safe-area-inset-left)); background: var(--chrome); border-bottom: var(--rule); }
   .terminal-os .phone-bar .bar-button { display: flex; align-items: center; justify-content: center; gap: var(--density-radius); min-width: var(--touch-target); height: var(--touch-target); flex: none; }
   .terminal-os .phone-bar .bar-button .icon, .terminal-os .phone-controls .bar-button .icon { width: calc(var(--touch-target) / 2); height: calc(var(--touch-target) / 2); }
   .terminal-os .phone-bar .bar-button[data-action="desk-overview"] { flex: 1; min-width: min(28vw, calc(100 * var(--px))); justify-content: start; width: auto; }
@@ -182,10 +197,15 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .phone-bar-menu button { min-height: var(--touch-target); width: 100%; }
   .terminal-os .phone-bar-menu :is(.machine-chip, [data-window-start]) { display: flex; align-items: center; gap: var(--density-gap); margin: 0; max-width: none; }
   .terminal-os .phone-bar .provider-usage-menu { position: fixed; top: var(--system-row-h); right: var(--density-radius); left: auto; max-width: calc(100vw - var(--overlay-scrollbar-gutter)); }
-  .terminal-os .shell > .dock { inset: auto 0 0; flex-direction: row; align-items: center; gap: 0.25rem; width: auto; height: calc(var(--phone-dock-height) + env(safe-area-inset-bottom)); padding: 0 max(0.25rem, env(safe-area-inset-right)) env(safe-area-inset-bottom) max(0.25rem, env(safe-area-inset-left)); background: var(--chrome); border-top: var(--rule); transform: translate3d(0, 0, 0); will-change: transform; transition: transform calc(var(--desk-slide-duration) * 0.75) cubic-bezier(.22, 1, .36, 1); }
-  .terminal-os .shell[data-phone-window="true"] > .dock { transform: translate3d(0, 100%, 0); visibility: hidden; }
-  .terminal-os .dock-edge, .terminal-os .shell .window-resize-handle, .terminal-os .shell .inner-panel-width-splitter, .terminal-os .shell .desktop-tile-separator, .terminal-os .shell .window-frame[hidden]:not([data-has-app-view]), .terminal-os .shell .window-header, .terminal-os .agents-panel :is([data-action="pin-panel"],[data-action="panel-width"]) { display: none; }
+  .terminal-os .shell > .dock { inset: auto 0 0; flex-direction: row; align-items: center; gap: 0.25rem; width: auto; height: calc(var(--phone-dock-height) + env(safe-area-inset-bottom)); padding: 0 max(0.25rem, env(safe-area-inset-right)) env(safe-area-inset-bottom) max(0.25rem, env(safe-area-inset-left)); background: var(--chrome); border-top: var(--rule); transform: translate3d(0, 0, 0); will-change: transform; transition: transform calc(var(--desk-slide-duration) * 0.18) cubic-bezier(.22, 1, .36, 1); }
+  .terminal-os .shell[data-phone-window="true"] > .dock { transform: translate3d(0, 100%, 0); opacity: 0; pointer-events: none; }
+  .terminal-os .shell[data-phone-window="true"] > .dock:not([data-home-dragging="true"]) { content-visibility: hidden; }
+  .terminal-os .dock-edge, .terminal-os .shell .window-resize-handle, .terminal-os .shell .inner-panel-width-splitter, .terminal-os .shell .desktop-tile-separator, .terminal-os .shell .window-header, .terminal-os .agents-panel :is([data-action="pin-panel"],[data-action="panel-width"]) { display: none; }
   .terminal-os .ui-textarea { resize: none; }
+  /* Preserve minimized phone windows' cached layout tree via content-visibility:hidden so switching back skips full layout reconstruction. */
+  .terminal-os .shell .window-frame[hidden]:not([data-has-app-view]) { display: flex; content-visibility: hidden; visibility: hidden; pointer-events: none; }
+  /* While a finger rests on a Desk app tile (touchstart -> touchend), pre-rasterize its hidden window behind Desk at 0.001 opacity so frame 1 is GPU-warm on lift (Row 1394). */
+  .terminal-os .shell .window-frame[hidden][data-phone-prewarm="true"]:not([data-has-app-view]) { content-visibility: visible; visibility: visible; opacity: 0.001; will-change: transform, opacity; }
   .terminal-os .shell .window-frame[data-has-app-view][hidden] { display: flex; visibility: hidden; pointer-events: none; }
   .terminal-os .dock .dock-list { flex-direction: row; }
   .terminal-os .dock .dock-list[data-dock-kept] { flex: 1; min-width: 0; gap: 0; overflow: auto hidden; overscroll-behavior-x: contain; }
@@ -207,23 +227,33 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .desktop-icon-grid[data-dense="true"] .desktop-tile { grid-template-rows: calc(60 * var(--px)) auto; }
   .terminal-os .desktop-icon-grid[data-dense="true"] .desktop-icon-bubble { width: calc(60 * var(--px)); height: calc(60 * var(--px)); }
   .terminal-os .shell .agents-panel { z-index: calc(var(--z-toast) * 2 + var(--z-dropdown)); inset: var(--system-row-h) 0 calc(var(--phone-dock-height) + env(safe-area-inset-bottom)); width: auto; }
-  .terminal-os .shell[data-phone-window="true"] .agents-panel { top: 0; bottom: env(safe-area-inset-bottom); }
-  .terminal-os .shell.variant-a[data-phone-window="true"] .agents-panel[data-phone-start-panel] { top: env(safe-area-inset-top); }
+  .terminal-os .shell[data-phone-window="true"] > .agents-panel-host > .agents-panel { top: 0; bottom: env(safe-area-inset-bottom); }
+  .terminal-os .shell.variant-a[data-phone-window="true"] > .agents-panel-host > .agents-panel[data-phone-start-panel] { top: env(safe-area-inset-top); }
   .terminal-os .shell .window-layer { --desktop-tile-gap: 0px; }
   .terminal-os .shell .window-frame { min-width: 0; min-height: 0; border: 0; border-radius: 0; }
 }
 @media (max-width: 700px) and (prefers-reduced-motion: no-preference) {
-  .terminal-os :is(.phone-switcher-layer, .phone-agents-backdrop) { transition: opacity calc(var(--desk-slide-duration) * 0.75) ease-out; }
-  .terminal-os .shell > :is(.desktop, .prompt-bar, .dock)[data-phone-switcher="true"],
-  .terminal-os :is(.phone-controls, .phone-bar)[inert] { transition: opacity calc(var(--desk-slide-duration) * 0.75) ease-out; }
-  .terminal-os .shell.variant-a .agents-panel[data-phone-start-panel] { transition: transform calc(var(--desk-slide-duration) * 0.75) cubic-bezier(.22, 1, .36, 1), opacity calc(var(--desk-slide-duration) * 0.75) ease-out; }
+  @keyframes phone-window-enter {
+    from { opacity: 0.01; transform: translate3d(0, calc(16 * var(--px)), 0) scale(0.95); }
+    to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+  }
+  .terminal-os .shell[data-phone-window="true"] > .desktop > .window-layer > .window-frame:not([hidden]) {
+    animation: phone-window-enter calc(var(--desk-slide-duration) * 0.16) cubic-bezier(.22, 1, .36, 1) backwards;
+  }
+  .terminal-os .phone-switcher-layer { transition: opacity calc(var(--desk-slide-duration) * 0.16) ease-out; }
+  .terminal-os .phone-agents-backdrop { transition: opacity calc(var(--desk-slide-duration) * 0.18) ease-out; }
+  .terminal-os .phone-cards { will-change: transform, opacity; transition: transform calc(var(--desk-slide-duration) * 0.16) cubic-bezier(.22, 1, .36, 1), opacity calc(var(--desk-slide-duration) * 0.16) ease-out; }
+  /* .phone-switcher-layer is opaque, so fading the 4 shell layers beneath it only burns per-frame invalidation work. */
+  .terminal-os .shell.variant-a .agents-panel[data-phone-start-panel] { transition: transform calc(var(--desk-slide-duration) * 0.18) cubic-bezier(.22, 1, .36, 1), opacity calc(var(--desk-slide-duration) * 0.18) ease-out; }
   @starting-style {
     .terminal-os :is(.phone-switcher-layer, .phone-agents-backdrop) { opacity: 0; }
+    .terminal-os .phone-cards { transform: scale(1.08); opacity: 0; }
     .terminal-os .shell.variant-a .agents-panel[data-phone-start-panel] { transform: translate3d(0, calc(24 * var(--px)), 0); opacity: 0; }
   }
 }
 @media (max-width: 700px) and (prefers-reduced-motion: reduce) {
-  .terminal-os .shell > .dock, .terminal-os .phone-card, .terminal-os .phone-switcher-layer, .terminal-os .phone-agents-backdrop, .terminal-os .shell.variant-a .agents-panel[data-phone-start-panel] { transition: none; }
+  .terminal-os .shell[data-phone-window="true"] > .desktop > .window-layer > .window-frame:not([hidden]) { animation: none; }
+  .terminal-os .shell > .dock, .terminal-os .phone-card, .terminal-os .phone-cards, .terminal-os .phone-switcher-layer, .terminal-os .phone-agents-backdrop, .terminal-os .shell.variant-a .agents-panel[data-phone-start-panel] { transition: none; }
   .terminal-os .phone-card[data-origin], .terminal-os .phone-switcher-layer { animation: none; }
   /* Even a sub-millisecond transition paints the unpositioned menu for one frame. */
   .terminal-os :is(.phone-bar-menu, [data-phone-sheet]) { transition-property: none; }

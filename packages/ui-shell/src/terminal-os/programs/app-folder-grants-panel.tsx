@@ -4,14 +4,14 @@
 // Strictly reads via `useAppFolderGrants` (`useResource` + `useAction`), closes on Esc / outside click,
 // renders kernel-owned folder-request `RoomInteraction` cards verbatim through `<InteractionCards>` (never fabricating card text),
 // and provides direct owner controls (`GrantAppFolder`, `DeclineAppFolderRequest`, `RevokeAppFolderGrant`).
-import { useEffect, useMemo, useRef, useState } from "react"
+import { memo, useEffect, useMemo, useRef, useState } from "react"
 import type { AppFolderAccessMode, KernelId, Navigator, RoomInteraction } from "@chariox/terminal-domain"
 
 import { useAppFolderGrants } from "../data/use-app-folder-grants.js"
 import { InteractionCards } from "../interaction-cards.js"
 import type { InteractionActions } from "../interaction-stripes.js"
 
-export function AppFolderGrantsPanel({
+export const AppFolderGrantsPanel = memo(function AppFolderGrantsPanel({
   navigator,
   kernelId,
   installationId,
@@ -70,7 +70,7 @@ export function AppFolderGrantsPanel({
       if (target && panelRef.current && !panelRef.current.contains(target)) onClose()
     }
     doc.addEventListener("keydown", onKeyDown, true)
-    doc.addEventListener("mousedown", onPointerDown, true)
+    doc.addEventListener("mousedown", onPointerDown, { capture: true, passive: true })
     return () => {
       doc.removeEventListener("keydown", onKeyDown, true)
       doc.removeEventListener("mousedown", onPointerDown, true)
@@ -341,4 +341,4 @@ export function AppFolderGrantsPanel({
       </div>
     </div>
   )
-}
+})

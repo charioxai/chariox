@@ -133,11 +133,11 @@ export function BrowserContextMenu({
       if (menuRef.current && event.target instanceof Node && menuRef.current.contains(event.target)) return
       dismiss(false)
     }
-    document.addEventListener("pointerdown", onPointerDown, true)
-    document.addEventListener("mousedown", onPointerDown, true)
+    document.addEventListener("pointerdown", onPointerDown, { capture: true, passive: true })
+    document.addEventListener("mousedown", onPointerDown, { capture: true, passive: true })
     document.addEventListener("keydown", onKeyDown, true)
-    document.addEventListener("wheel", onOuterScroll, true)
-    document.addEventListener("scroll", onOuterScroll, true)
+    document.addEventListener("wheel", onOuterScroll, { capture: true, passive: true })
+    document.addEventListener("scroll", onOuterScroll, { capture: true, passive: true })
     window.addEventListener("blur", onDismiss)
     window.addEventListener("resize", onDismiss)
     const extraDocs = new Set<Document>()
@@ -162,14 +162,14 @@ export function BrowserContextMenu({
     }
     for (const doc of dismissDocuments ?? []) collect(doc)
     for (const doc of extraDocs) {
-      doc.addEventListener("pointerdown", onMirrorPointerDown, true)
-      doc.addEventListener("mousedown", onMirrorPointerDown, true)
+      doc.addEventListener("pointerdown", onMirrorPointerDown, { capture: true, passive: true })
+      doc.addEventListener("mousedown", onMirrorPointerDown, { capture: true, passive: true })
       doc.addEventListener("keydown", onKeyDown, true)
-      doc.addEventListener("wheel", onDismiss, true)
-      doc.addEventListener("scroll", onDismiss, true)
+      doc.addEventListener("wheel", onDismiss, { capture: true, passive: true })
+      doc.addEventListener("scroll", onDismiss, { capture: true, passive: true })
     }
     for (const shadow of extraShadows) {
-      shadow.addEventListener("scroll", onDismiss, true)
+      shadow.addEventListener("scroll", onDismiss, { capture: true, passive: true })
     }
     return () => {
       document.removeEventListener("pointerdown", onPointerDown, true)

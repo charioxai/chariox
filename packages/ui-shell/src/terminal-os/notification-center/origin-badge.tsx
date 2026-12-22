@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Origin icon + name badge for every Notification Center card (Row 1225 / plan section 17.1).
+import { memo } from "react"
 import { BUILTIN_MAIL_APP_ID, BUILTIN_MESSAGES_APP_ID, BUILTIN_PHONE_APP_ID, type OutlineKernel, type PersonInboxCardOriginInfo } from "@chariox/terminal-domain"
 import { Icon } from "../icon.js"
 import { KernelStatusOf } from "../kernel-status.js"
@@ -39,7 +40,7 @@ export function originSourceLabel(origin: PersonInboxCardOriginInfo, roomTitle?:
   return origin.label
 }
 
-export function OriginBadge({ origin, machineName, kernelId, kernelsById, roomTitle, appIcon, showMachine = true }: {
+export const OriginBadge = memo(function OriginBadge({ origin, machineName, kernelId, kernelsById, roomTitle, appIcon, showMachine = true }: {
   readonly origin: PersonInboxCardOriginInfo
   readonly machineName?: string | null
   readonly kernelId?: string
@@ -67,4 +68,4 @@ export function OriginBadge({ origin, machineName, kernelId, kernelsById, roomTi
       ) : null}
     </span>
   )
-}
+})

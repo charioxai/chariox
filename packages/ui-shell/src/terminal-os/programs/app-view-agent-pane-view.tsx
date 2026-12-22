@@ -3,7 +3,7 @@
 // Chariox-owned Agent Pane rendered strictly outside the opaque srcdoc App iframe.
 // Reads Room/transcript context only through `useResource` and submits prompts only through `useAction`.
 // App code never receives transcript state, cannot read or inject prompts, and cannot answer approvals.
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react"
+import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from "react"
 import { createPortal } from "react-dom"
 import { roomListResource, roomViewResource, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import type { ShellState } from "@chariox/terminal-os-model"
@@ -15,6 +15,7 @@ import { PaneMarkdown } from "../pane-content.js"
 import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
 import { useCompact } from "../use-compact.js"
+import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { PhoneSheet } from "../phone-sheet.js"
 import { useChoiceMenu } from "../use-choice-menu.js"
 import { panelResizeKey, usePanelResize } from "../use-panel-resize.js"
@@ -81,7 +82,7 @@ function pickRoomId(shell: ShellState | undefined, kernelId: KernelId, firstList
   return firstListedRoomId
 }
 
-export function AppViewAgentPane({
+export const AppViewAgentPane = memo(function AppViewAgentPane({
   navigator,
   kernelId,
   shell,
@@ -158,6 +159,7 @@ export function AppViewAgentPane({
   }, [visible, menuOpen])
 
   useChoiceMenu(menuOpen && visible ? menuTriggerRef.current : null, menuPanelRef, () => setMenuOpen(false), pane.placement, "auto", true, true)
+  useFastTouchTap(menuPanelRef, phone && menuOpen && visible, 'button[role="menuitemradio"]:not(:disabled)', ".app-view-agent-menu, .agent-option-choices")
 
   // Prompt submission goes strictly through `useAction` and the user's trusted Chariox navigator; the App has no path here.
   const localSendPrompt = useAction("app-view.agent-prompt", async (text: string, submittedRev: number, submittedText: string) => {
@@ -192,7 +194,7 @@ export function AppViewAgentPane({
       onCollapse()
     }
     doc.addEventListener("keydown", onKeyDown)
-    doc.addEventListener("pointerdown", onPointerDown)
+    doc.addEventListener("pointerdown", onPointerDown, { passive: true })
     return () => {
       doc.removeEventListener("keydown", onKeyDown)
       doc.removeEventListener("pointerdown", onPointerDown)
@@ -247,7 +249,7 @@ export function AppViewAgentPane({
       aria-label="Agent pane position"
       data-app-agent-pane-menu
     >
-      <PhoneSheet back={() => setMenuOpen(false)} opener={menuTriggerRef.current} />
+      <PhoneSheet back={() => setMenuOpen(false)} opener={menuTriggerRef.current} deferFocus={phone} />
       <div className="agent-option-choices" role="group">
         {PLACEMENT_CHOICES.map(({ value, label }) => {
           const displayLabel = phone && value === "left" ? "Top" : phone && value === "right" ? "Bottom" : label
@@ -388,4 +390,4 @@ export function AppViewAgentPane({
       </form>
     </aside>
   )
-}
+})

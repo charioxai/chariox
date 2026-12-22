@@ -55,7 +55,7 @@ export const dockStyles = `
 .terminal-os .dock-tile-menu [data-action="tile-remove"]:hover, .terminal-os .dock-tile-menu [data-action="tile-delete"] { color: var(--danger); }
 .terminal-os .settings-app-more { width: var(--density-row-compact); padding: 0; }
 .terminal-os .provider-menu .nav-row.danger { color: var(--danger); }
-.terminal-os .provider-menu:has(> [data-action="uninstall-app"]) { width: auto; min-width: calc(var(--density-gap) * 18); padding: var(--density-pad-block); }
+.terminal-os .provider-menu.settings-app-uninstall-menu { width: auto; min-width: calc(var(--density-gap) * 18); padding: var(--density-pad-block); }
 .terminal-os .agents-panel { position: fixed; z-index: 140; top: var(--system-row-h); bottom: 0; left: var(--dock-room); display: flex; flex-direction: column; width: var(--panel-compact); overflow: hidden; border-right: var(--rule); background: var(--paper); color: var(--ink); transition: width .32s cubic-bezier(.2, .8, .2, 1), box-shadow .32s; }
 .terminal-os .agents-panel:not(.pinned), .terminal-os .agents-panel[data-width="expanded"] { bottom: calc(var(--prompt-h) + var(--prompt-overlay-extra) + var(--density-gap) * 2); box-shadow: var(--window-shadow) !important; }
 .terminal-os .agents-panel[data-width="expanded"] { width: var(--panel-expanded); border-bottom: var(--rule); border-bottom-right-radius: calc(var(--density-radius) + var(--density-pad-block) / 2); }

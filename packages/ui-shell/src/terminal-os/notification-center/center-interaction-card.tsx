@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { ReactNode } from "react"
+import { memo, type ReactNode } from "react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
 import { isStoppedWork, sudoCardContent, type RoomInteraction } from "@chariox/terminal-domain"
 import { ActionControl } from "../action-control.js"
@@ -175,7 +175,7 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
             ) : null}
           </ScrollableMessage>
         </> : <>
-          <ActionControl action="interaction.answer"><button type="button" className="center-card-body center-card-title" data-action="read-interaction" aria-label={`${words ?? joined(interaction.title, interaction.message)}. Read it`} onClick={ctx.onRead}>
+          <ActionControl action="interaction.answer"><button type="button" className={`center-card-body center-card-title${!failed && !words ? " has-inline-code" : ""}`} data-action="read-interaction" aria-label={`${words ?? joined(interaction.title, interaction.message)}. Read it`} onClick={ctx.onRead}>
             {failed ? <span role="alert">{failed}</span> : <span>{words ?? <>{interaction.title} <code className="inline">{requestedCommand(interaction.message)}</code></>}</span>}
           </button></ActionControl>
           <ScrollableMessage contentKey={inlineConfirm ? interaction.id : null}>
@@ -223,7 +223,7 @@ export interface CenterCallBannerProps {
 }
 
 /** Shared Notification Centre banner presentation for live non-interaction call status (e.g. Agent call / On call). */
-export function CenterCallBanner({
+export const CenterCallBanner = memo(function CenterCallBanner({
   kind,
   origin,
   requestedAtMs,
@@ -274,4 +274,4 @@ export function CenterCallBanner({
       </div> : null}
     </article>
   )
-}
+})

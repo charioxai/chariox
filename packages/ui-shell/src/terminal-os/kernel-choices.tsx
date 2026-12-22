@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { MachineContributionsContext } from "./machine-contributions.js"
 import { PhoneSheet } from "./phone-sheet.js"
-import { useContext, useEffect, useRef, useState } from "react"
+import { memo, useContext, useEffect, useRef, useState } from "react"
 import { ActionControl } from "./action-control.js"
 import { reportUiError } from "./ui-error.js"
 import { createPortal } from "react-dom"
@@ -14,11 +14,14 @@ import { KernelStatus } from "./kernel-status.js"
 import { KernelRestartButton } from "./kernel-restart-button.js"
 import { formatLocaleDateTime } from "./locale-format.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
+import { useCompact } from "./use-compact.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 
 /** A row of a kernel chooser: what it says and whether it may be chosen, both settled by the domain (`kernelChoices`, the outline). */
 type ListedKernel = KernelChoice
 
-export function KernelRows({ kernels, selected, choose, forget, note, restart, badge, rename, allowOutdated = false }: { readonly kernels: readonly ListedKernel[]; readonly selected?: string; readonly choose?: (id: string) => void; readonly forget?: (id: KernelId) => Promise<void>; readonly note?: (id: KernelId) => string | null; /** Row 551: restart a kernel (a hot reload of it), where the page can reach kernels. */ readonly restart?: (id: KernelId) => Promise<void>; /** Row 989: waiting Software Update count shown as the shared blue TileBadge on each machine row. */ readonly badge?: (id: KernelId) => number; /** Row 1032: per-row trailing edit pencil to rename any listed machine in place. */ readonly rename?: (id: KernelId, name: string) => Promise<boolean>; /** Row 1470: allow selecting outdated (`needs-update`) machines in the top-bar picker so Software Update can show recovery guidance. */ readonly allowOutdated?: boolean }) {
+export const KernelRows = memo(function KernelRows({ kernels, selected, choose, forget, note, restart, badge, rename, allowOutdated = false }: { readonly kernels: readonly ListedKernel[]; readonly selected?: string; readonly choose?: (id: string) => void; readonly forget?: (id: KernelId) => Promise<void>; readonly note?: (id: KernelId) => string | null; /** Row 551: restart a kernel (a hot reload of it), where the page can reach kernels. */ readonly restart?: (id: KernelId) => Promise<void>; /** Row 989: waiting Software Update count shown as the shared blue TileBadge on each machine row. */ readonly badge?: (id: KernelId) => number; /** Row 1032: per-row trailing edit pencil to rename any listed machine in place. */ readonly rename?: (id: KernelId, name: string) => Promise<boolean>; /** Row 1470: allow selecting outdated (`needs-update`) machines in the top-bar picker so Software Update can show recovery guidance. */ readonly allowOutdated?: boolean }) {
+  const compact = useCompact()
   const confirmationHost = useRef<HTMLDivElement>(null)
   const [unlinking, setUnlinking] = useState<ListedKernel | null>(null)
   const [removing, setRemoving] = useState<readonly string[]>([])
@@ -87,21 +90,23 @@ export function KernelRows({ kernels, selected, choose, forget, note, restart, b
   return <>
     {kernels.length ? <>{!choose ? <div className="settings-window-section">Connected / Reconnecting</div> : null}{rows(kernels)}</> : null}
     <div ref={confirmationHost} />
-    {unlinking ? <Overlay label="Confirm unlink" className="app-popup" layer="app-popup-layer" host={confirmationHost.current ?? undefined} onClose={() => setUnlinking(null)}>
+    {unlinking ? <Overlay label="Confirm unlink" className="app-popup" layer="app-popup-layer" host={confirmationHost.current ?? undefined} deferFocus={compact ? "after-transition" : false} onClose={() => setUnlinking(null)}>
       <div className="app-popup-body">
         <p>Unlink {unlinking.name}? Access from this account will end. You will need to link it again to reconnect.</p>
         <div className="dialog-actions"><ActionControl action="kernel.remove"><button type="button" className="button-secondary" data-action="cancel-unlink-kernel" onClick={() => setUnlinking(null)}>Cancel</button></ActionControl><ActionControl action="kernel.remove"><button type="button" className="button-danger" data-solid="true" data-action="confirm-unlink-kernel" onClick={() => { const kernel = unlinking; setUnlinking(null); void remove(kernel) }}>Unlink</button></ActionControl></div>
       </div>
     </Overlay> : null}
   </>
-}
+})
 
 /** A chooser offers the machines that are online or reconnecting; offline ones are only in the Offline table of the Machines window. */
-export function KernelChooser({ anchor, kernels: inventory, selected, choose, forget, note, badge, create, rename, allowOutdated = false, close }: { /** Per-row trailing edit pencil to rename any listed machine in place. */ readonly rename?: (id: KernelId, name: string) => Promise<boolean>; /** Offers "New managed machine…" under the machines; chosen, it closes the menu and runs this. */ readonly create?: () => void; readonly anchor: HTMLElement; readonly kernels: readonly ListedKernel[]; readonly selected: string; readonly choose: (id: string) => void; readonly forget?: (id: KernelId) => Promise<void>; readonly note?: (id: KernelId) => string | null; /** Row 989: waiting Software Update count shown as the shared blue TileBadge on each machine row. */ readonly badge?: (id: KernelId) => number; /** Row 1470: allow selecting outdated machines in the top-bar picker. */ readonly allowOutdated?: boolean; readonly close: () => void }) {
+export const KernelChooser = memo(function KernelChooser({ anchor, kernels: inventory, selected, choose, forget, note, badge, create, rename, allowOutdated = false, close }: { /** Per-row trailing edit pencil to rename any listed machine in place. */ readonly rename?: (id: KernelId, name: string) => Promise<boolean>; /** Offers "New managed machine…" under the machines; chosen, it closes the menu and runs this. */ readonly create?: () => void; readonly anchor: HTMLElement; readonly kernels: readonly ListedKernel[]; readonly selected: string; readonly choose: (id: string) => void; readonly forget?: (id: KernelId) => Promise<void>; readonly note?: (id: KernelId) => string | null; /** Row 989: waiting Software Update count shown as the shared blue TileBadge on each machine row. */ readonly badge?: (id: KernelId) => number; /** Row 1470: allow selecting outdated machines in the top-bar picker. */ readonly allowOutdated?: boolean; readonly close: () => void }) {
   const setupDescription = useContext(MachineContributionsContext)?.setupDescription
+  const compact = useCompact()
   const panel = useRef<HTMLDivElement>(null)
   const kernels = listedKernels(inventory)
   useChoiceMenu(anchor, panel, close, kernels)
+  useFastTouchTap(panel, compact, ".agent-option-choice", ".provider-menu, .agent-option-choices")
   const host = anchor.closest<HTMLElement>(".shell-overlay") ?? anchor.closest<HTMLElement>(".shell") ?? anchor.ownerDocument.body
-  return createPortal(<div ref={panel} data-new-room-choices className="provider-menu agent-option-submenu" role="menu" aria-label="Choose machine" tabIndex={-1}><PhoneSheet back={close} opener={anchor} /><div className="agent-option-choices"><KernelRows kernels={kernels} selected={selected} choose={id => { choose(id); anchor.focus() }} forget={forget} note={note} badge={badge} rename={rename} allowOutdated={allowOutdated} />{create ? <><hr /><button type="button" role="menuitem" className="agent-option-choice" data-action="new-managed-machine" onClick={() => { close(); create() }}><Icon name="plus" /><span className="kernel-choice-name"><span>New managed machine…</span><small>{setupDescription}</small></span></button></> : null}</div></div>, host)
-}
+  return createPortal(<div ref={panel} data-new-room-choices className="provider-menu agent-option-submenu" role="menu" aria-label="Choose machine" tabIndex={-1}><PhoneSheet back={close} opener={anchor} deferFocus={compact} /><div className="agent-option-choices"><KernelRows kernels={kernels} selected={selected} choose={id => { choose(id); anchor.focus() }} forget={forget} note={note} badge={badge} rename={rename} allowOutdated={allowOutdated} />{create ? <><hr /><button type="button" role="menuitem" className="agent-option-choice" data-action="new-managed-machine" onClick={() => { close(); create() }}><Icon name="plus" /><span className="kernel-choice-name"><span>New managed machine…</span><small>{setupDescription}</small></span></button></> : null}</div></div>, host)
+})

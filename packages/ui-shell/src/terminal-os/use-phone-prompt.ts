@@ -39,21 +39,26 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
       target.style.setProperty("--phone-prompt-height", next)
     }
     const measure = () => applyHeight(element.offsetHeight)
-    measure()
-    const observer = view.ResizeObserver && new view.ResizeObserver(entries => {
+    const observer = typeof view.ResizeObserver === "function" ? new view.ResizeObserver(entries => {
       if (focusedRef.current) return
       const box = entries?.[entries.length - 1]?.borderBoxSize
       const block = Array.isArray(box) ? box[0]?.blockSize : (box as unknown as ResizeObserverSize | undefined)?.blockSize
       // Coalesce collapse/expand transitions into the next frame so intermediate expanded heights during blur are skipped.
-      if (pendingFrame) view.cancelAnimationFrame(pendingFrame)
-      pendingFrame = view.requestAnimationFrame(() => {
+      const commit = () => {
         pendingFrame = 0
         if (focusedRef.current) return
         if (typeof block === "number" && block > 0) applyHeight(block)
         else measure()
-      })
-    })
-    observer?.observe(element)
+      }
+      if (typeof view.requestAnimationFrame === "function") {
+        if (pendingFrame) view.cancelAnimationFrame(pendingFrame)
+        pendingFrame = view.requestAnimationFrame(commit)
+      } else {
+        commit()
+      }
+    }) : null
+    if (observer) observer.observe(element)
+    else measure()
     return () => {
       if (pendingFrame) view.cancelAnimationFrame(pendingFrame)
       observer?.disconnect()
@@ -74,7 +79,7 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
     const view = bar.current?.ownerDocument.defaultView
     if (!phone || !view) return
     winHeightRef.current = view.innerHeight
-    const onResize = () => { winHeightRef.current = view.innerHeight }
+    const onResize = () => { if (!view.document.hidden) winHeightRef.current = view.innerHeight }
     view.addEventListener("resize", onResize)
     return () => view.removeEventListener("resize", onResize)
   }, [phone])
@@ -96,6 +101,7 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
     }
     let lastInset = ""
     const update = (readWindowHeight = false) => {
+      if (view.document.hidden) return
       const winH = readWindowHeight || winHeightRef.current <= 0 ? (winHeightRef.current = view.innerHeight) : winHeightRef.current
       const px = Math.max(0, winH - viewport.offsetTop - viewport.height)
       const next = px > 0 ? px + "px" : ""
@@ -109,7 +115,7 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
     // Skip synchronous layout-forcing inset reads on initial focus when the in-app keyboard owns positioning.
     if (element.dataset.inappKeyboard !== "true") update(false)
     viewport.addEventListener("resize", onViewport)
-    viewport.addEventListener("scroll", onViewport)
+    viewport.addEventListener("scroll", onViewport, { passive: true })
     view.addEventListener("resize", onViewResize)
     return () => {
       if (dock) delete dock.dataset.phoneTyping

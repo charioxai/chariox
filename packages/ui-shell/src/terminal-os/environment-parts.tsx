@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The pieces of the Environment window's sections: a row of the grid, the in-place rows that add a Secret or a file, and a text field that saves when it loses the focus.
-import { useEffect, useRef, useState, type ReactNode } from "react"
+import { memo, useEffect, useRef, useState, type ReactNode } from "react"
 
 import type { EnvironmentProposal, VaultEntry } from "@chariox/terminal-domain"
 import { isEnvironmentFilePath, isEnvironmentSecretName } from "@chariox/terminal-domain/environment"
@@ -9,19 +9,19 @@ import { isEnvironmentFilePath, isEnvironmentSecretName } from "@chariox/termina
 import { ActionControl } from "./action-control.js"
 import { Icon } from "./icon.js"
 
-export function EnvironmentSection({ label, action, children }: { readonly label: string; readonly action?: ReactNode; readonly children: ReactNode }) {
+export const EnvironmentSection = memo(function EnvironmentSection({ label, action, children }: { readonly label: string; readonly action?: ReactNode; readonly children: ReactNode }) {
   return <section className="env-section" aria-label={label}>
     <div className="env-section-head"><span className="env-section-label">{label}</span>{action}</div>
     {children}
   </section>
-}
+})
 
-export function RemoveButton({ name, remove, disabled }: { readonly name: string; readonly remove: () => void; readonly disabled?: boolean }) {
+export const RemoveButton = memo(function RemoveButton({ name, remove, disabled }: { readonly name: string; readonly remove: () => void; readonly disabled?: boolean }) {
   return <span className="env-cell-remove"><ActionControl action="environment.entry"><button type="button" className="window-action" aria-label={`Remove ${name}`} data-tooltip="Remove" data-tooltip-placement="bottom" disabled={disabled} onClick={remove}><Icon name="close" /></button></ActionControl></span>
-}
+})
 
 /** Only a problem takes the warning colour. `importHere` puts the icon that brings the entry from another machine right after the status. */
-export function EnvironmentRow({ name, size, status, missing = false, importHere, remove, disabled }: {
+export const EnvironmentRow = memo(function EnvironmentRow({ name, size, status, missing = false, importHere, remove, disabled }: {
   readonly name: string; readonly size?: string; readonly status: string; readonly missing?: boolean; readonly importHere?: () => void; readonly remove?: () => void; readonly disabled?: boolean
 }) {
   return <div className="env-row" role="listitem">
@@ -31,10 +31,10 @@ export function EnvironmentRow({ name, size, status, missing = false, importHere
     </span>
     {remove ? <RemoveButton name={name} remove={remove} disabled={disabled} /> : null}
   </div>
-}
+})
 
 /** A change an agent proposed: the line or name, where it shows, an icon that accepts it and one that dismisses it. */
-export function ProposalRow({ proposal, accept, dismiss, disabled }: { readonly proposal: EnvironmentProposal; readonly accept: () => void; readonly dismiss: () => void; readonly disabled?: boolean }) {
+export const ProposalRow = memo(function ProposalRow({ proposal, accept, dismiss, disabled }: { readonly proposal: EnvironmentProposal; readonly accept: () => void; readonly dismiss: () => void; readonly disabled?: boolean }) {
   const sign = proposal.change === "add" ? "+" : "−", line = proposal.field === "setup" || proposal.field === "variables"
   return <div className="env-row env-proposal" role="listitem" title={proposal.evidence.excerpt}>
     <span className={`env-cell-name${line ? " env-proposal-line" : ""}`}>{sign} {proposal.text}</span>
@@ -43,10 +43,10 @@ export function ProposalRow({ proposal, accept, dismiss, disabled }: { readonly 
     </span>
     <span className="env-cell-remove"><ActionControl action="environment.proposal"><button type="button" className="window-action" aria-label={`Dismiss ${proposal.text}`} data-tooltip="Dismiss" data-tooltip-placement="bottom" disabled={disabled} onClick={dismiss}><Icon name="close" /></button></ActionControl></span>
   </div>
-}
+})
 
 /** A Project that has no Environment on any machine: one line and one action. */
-export function EnvironmentEmpty({ project, drafting, note, draft, stop, disabled }: {
+export const EnvironmentEmpty = memo(function EnvironmentEmpty({ project, drafting, note, draft, stop, disabled }: {
   readonly project: string; readonly drafting: boolean; readonly note: string | null; readonly draft: () => void; readonly stop: () => void; readonly disabled?: boolean
 }) {
   return <div className="env-empty" aria-label="No Environment">
@@ -54,7 +54,7 @@ export function EnvironmentEmpty({ project, drafting, note, draft, stop, disable
     <ActionControl action="environment.operation"><button type="button" className="button-secondary" disabled={disabled} onClick={drafting ? stop : draft}>{drafting ? "Stop" : "Draft with agent"}</button></ActionControl>
     {note && !drafting ? <span className="env-empty-note">{note}</span> : null}
   </div>
-}
+})
 
 const cancelOnEscape = (cancel: () => void) => (event: React.KeyboardEvent) => {
   if (event.key !== "Escape") return
@@ -65,7 +65,7 @@ const cancelOnEscape = (cancel: () => void) => (event: React.KeyboardEvent) => {
 const NO_ENTRIES: readonly VaultEntry[] = []
 
 /** A row that takes a Secret's name and, if wanted, its value; the value is read once from its masked field and never held in state. */
-export function AddSecretRow({ add, addFromVault, entriesFor, cancel, disabled }: {
+export const AddSecretRow = memo(function AddSecretRow({ add, addFromVault, entriesFor, cancel, disabled }: {
   readonly add: (name: string, value: string) => Promise<boolean>
   readonly addFromVault: (name: string, vaultEntryId: string) => Promise<boolean>
   /** Entries of this kernel's Vault made for the environment variable of that name. */
@@ -106,9 +106,9 @@ export function AddSecretRow({ add, addFromVault, entriesFor, cancel, disabled }
     </span>
     <span className="env-cell-remove"><ActionControl action="environment.entry"><button type="button" className="window-action" aria-label="Cancel" data-tooltip="Cancel" data-tooltip-placement="bottom" onClick={cancel}><Icon name="close" /></button></ActionControl></span>
   </form>
-}
+})
 
-export function AddFileRow({ add, cancel, disabled }: { readonly add: (path: string) => Promise<boolean>; readonly cancel: () => void; readonly disabled?: boolean }) {
+export const AddFileRow = memo(function AddFileRow({ add, cancel, disabled }: { readonly add: (path: string) => Promise<boolean>; readonly cancel: () => void; readonly disabled?: boolean }) {
   const [path, setPath] = useState(""), [busy, setBusy] = useState(false)
   const valid = isEnvironmentFilePath(path.trim())
   const submit = async () => {
@@ -123,7 +123,7 @@ export function AddFileRow({ add, cancel, disabled }: { readonly add: (path: str
     <span className="env-cell-status"><ActionControl action="environment.entry"><button type="submit" className="button-secondary button-compact" disabled={!valid || busy || disabled}>Add</button></ActionControl></span>
     <span className="env-cell-remove"><ActionControl action="environment.entry"><button type="button" className="window-action" aria-label="Cancel" data-tooltip="Cancel" data-tooltip-placement="bottom" onClick={cancel}><Icon name="close" /></button></ActionControl></span>
   </form>
-}
+})
 
 /** Each edit has an identity shared across documents, so an opener Save cannot acknowledge text returned by a pop-out. */
 export type EditedText = { readonly text: string; readonly edit: string }

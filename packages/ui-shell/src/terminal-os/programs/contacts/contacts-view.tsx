@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared iOS-style Contacts view (row 1145): renders identically as the Contacts tab inside the
 // Phone app and as the standalone Contacts app, backed by the kernel Contacts service (`Device.Contacts`).
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   CONTACT_INDEX_LETTERS,
   contactDisplayName,
@@ -17,6 +17,7 @@ import {
 } from "@chariox/terminal-domain/contacts"
 import { formatDialNumber } from "@chariox/terminal-domain/phone"
 import { useAction } from "../../data/use-action.js"
+import { useFastTouchTap } from "../../use-fast-touch-tap.js"
 import type { ContactsDataState } from "../../data/use-contacts-client.js"
 import { Icon } from "../../icon.js"
 import { saveBlob } from "../files/save-blob.js"
@@ -24,7 +25,10 @@ import { ContactAvatar } from "./contact-avatar.js"
 import { ContactDetailView } from "./contact-detail.js"
 import { ContactEditorView } from "./contact-editor.js"
 import { ContactImportPreviewView } from "./contact-import-preview.js"
+import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import { contactsProgramStyles } from "./contacts-styles.js"
+
+warmHeadStyle("contacts-program", contactsProgramStyles)
 
 type ActiveScreen =
   | { readonly kind: "list" }
@@ -64,7 +68,7 @@ export interface ContactsViewProps {
   readonly onBack?: () => void
 }
 
-export function ContactsView({
+export const ContactsView = memo(function ContactsView({
   data,
   mode,
   searchOpen: controlledSearchOpen,
@@ -77,9 +81,17 @@ export function ContactsView({
   externalBusy = false,
   onBack,
 }: ContactsViewProps) {
+  useHeadStyle("contacts-program", contactsProgramStyles)
+  const listRootRef = useRef<HTMLDivElement>(null)
   const [screen, setScreen] = useState<ActiveScreen>(initialDetailId
     ? { kind: "detail", contactId: initialDetailId }
     : { kind: "list" })
+  useFastTouchTap(
+    listRootRef,
+    screen.kind === "list",
+    ".contacts-row, .contacts-favorite-chip, .contacts-mycard-btn, [data-action='contacts-list-back'], [data-action='contacts-create'], [data-action='contacts-open-search']",
+    ".contacts-scroll, .contacts-favorites-row",
+  )
   const leaveDetail = () => {
     if (initialDetailId && onBack) onBack()
     else setScreen({ kind: "list" })
@@ -134,7 +146,7 @@ export function ContactsView({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") setMenuOpen(false)
     }
-    document.addEventListener("pointerdown", onPointerDown)
+    document.addEventListener("pointerdown", onPointerDown, { passive: true })
     document.addEventListener("keydown", onKeyDown)
     return () => {
       document.removeEventListener("pointerdown", onPointerDown)
@@ -326,7 +338,6 @@ export function ContactsView({
     if (!activeContact) {
       return (
         <div className="contacts-root" data-contacts-view data-mode={mode}>
-          <style>{contactsProgramStyles}</style>
           <div className="contacts-empty-box">
             <p>This contact is no longer in the address book.</p>
             <button type="button" className="contacts-pill-btn" onClick={leaveDetail}>
@@ -339,7 +350,6 @@ export function ContactsView({
     const detailReady = !detailLoading && detailLoadedId === activeContact.id
     return (
       <div className="contacts-root" data-contacts-view data-mode={mode}>
-        <style>{contactsProgramStyles}</style>
         {detailError ? (
           <div className="contacts-notice" data-tone="danger" role="alert" data-contacts-detail-error>
             <span>{detailError}</span>
@@ -384,7 +394,6 @@ export function ContactsView({
   if (screen.kind === "create" || screen.kind === "edit") {
     return (
       <div className="contacts-root" data-contacts-view data-mode={mode}>
-        <style>{contactsProgramStyles}</style>
         {actionError ? (
           <div className="contacts-notice" data-tone="danger" role="alert">
             <span>{actionError}</span>
@@ -409,7 +418,6 @@ export function ContactsView({
   if (screen.kind === "import-preview") {
     return (
       <div className="contacts-root" data-contacts-view data-mode={mode}>
-        <style>{contactsProgramStyles}</style>
         {actionError ? (
           <div className="contacts-notice" data-tone="danger" role="alert">
             <span>{actionError}</span>
@@ -430,8 +438,7 @@ export function ContactsView({
   const myCard = allGrouped.myCard
 
   return (
-    <div className="contacts-root" data-contacts-view data-phone-contacts data-mode={mode}>
-      <style>{contactsProgramStyles}</style>
+    <div ref={listRootRef} className="contacts-root" data-contacts-view data-phone-contacts data-mode={mode}>
 
       <input
         ref={fileInputRef}
@@ -798,4 +805,4 @@ export function ContactsView({
       ) : null}
     </div>
   )
-}
+})

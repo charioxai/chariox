@@ -3,9 +3,10 @@
 // Settings → Lock screen page (Row 1013 / plan 3c).
 // Lazy-loaded when a connected >= 1035 kernel exists and the person opens Lock screen.
 // PIN inputs are uncontrolled refs cleared immediately on submit — never stored in React state, DataStore, or browser storage.
-import { useEffect, useRef, useState, type FormEvent } from "react"
+import { memo, useEffect, useRef, useState, type FormEvent } from "react"
 import type { ClientStorage, Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import { ChoiceRow } from "./choice-row.js"
+import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { Overlay } from "./overlay.js"
 import { useDeviceLock, useDeviceLockHost } from "./data/use-device-lock.js"
 
@@ -16,6 +17,7 @@ const lockSettingsStyles = `
 .terminal-os .device-lock-settings-actions { display: flex; flex-wrap: wrap; gap: var(--density-gap); }
 .terminal-os .vault-unlock-form > .device-lock-sheet-notice { min-height: calc(var(--ui-text) * 3); margin: 0; color: var(--danger); }
 `
+warmHeadStyle("lock-settings", lockSettingsStyles)
 
 const autoLockOptions = [
   { value: "off", label: "Off" },
@@ -39,7 +41,7 @@ function autoLockLabel(seconds: number | undefined): string {
 
 type PinSheetMode = "set" | "change" | "clear"
 
-export function LockSettingsPage({
+export const LockSettingsPage = memo(function LockSettingsPage({
   navigator,
   kernels,
   storage,
@@ -50,6 +52,7 @@ export function LockSettingsPage({
   readonly storage: ClientStorage
   readonly principal: string | null
 }) {
+  useHeadStyle("lock-settings", lockSettingsStyles)
   const host = useDeviceLockHost(kernels, storage, principal)
   const lock = useDeviceLock(navigator, host.kernel?.id ?? null, host.kernel !== null)
   const [sheet, setSheet] = useState<PinSheetMode | null>(null)
@@ -272,7 +275,7 @@ export function LockSettingsPage({
           dismissible={false}
           onClose={closeSheet}
         >
-          <form className="vault-unlock-form" onSubmit={submitPinSheet} autoComplete="off" data-lock-pin-sheet={sheet}>
+          <form className="vault-unlock-form" onSubmit={submitPinSheet} autoComplete="off" data-lock-pin-sheet={sheet} data-has-alert={sheetError ? "true" : undefined}>
             {sheet !== "set" ? (
               <label className="work-editor-field">
                 <span>Current PIN</span>
@@ -342,9 +345,8 @@ export function LockSettingsPage({
           </form>
         </Overlay>
       ) : null}
-      <style>{lockSettingsStyles}</style>
     </div>
   )
-}
+})
 
 export default LockSettingsPage

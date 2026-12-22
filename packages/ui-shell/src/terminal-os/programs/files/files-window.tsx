@@ -3,7 +3,7 @@
 // The Files window: the owner's files on the machine this window belongs to.
 // Under Option B (row 1026), each Files window belongs to its machine, shows no in-window machine label/picker,
 // and is put away (mounted-hidden) when the top-bar chip switches to another machine.
-import { useEffect, useReducer } from "react"
+import { memo, useCallback, useEffect, useMemo, useReducer } from "react"
 import type { FilesRegistryApi, KernelId, OutlineKernel } from "@chariox/terminal-domain"
 import type { FilesLocation } from "@chariox/terminal-os-model"
 
@@ -27,7 +27,7 @@ interface FilesWindowProps {
   readonly place?: { readonly saved: FilesLocation | null; readonly save: (place: FilesLocation) => void }
 }
 
-export function FilesWindow({ files, kernel, initial = null, kernels, directoryReady = true, detect, split, place }: FilesWindowProps) {
+export const FilesWindow = memo(function FilesWindow({ files, kernel, initial = null, kernels, directoryReady = true, detect, split, place }: FilesWindowProps) {
   const [state, dispatch] = useReducer(filesReducer, place?.saved ?? null, restoreFilesState)
   const device = useDeviceTransfers()
   const targetId = kernel?.id ?? initial ?? place?.saved?.kernel ?? null
@@ -40,11 +40,16 @@ export function FilesWindow({ files, kernel, initial = null, kernels, directoryR
     const next = { kernel: shown.id, folder, view: state.view, mode: state.mode, treeRoot, expanded, active, tabs }
     if (JSON.stringify(next) !== JSON.stringify(place.saved)) place.save(next)
   }, [place, shown, machine, state.view, state.mode])
+  const shownId = shown?.id ?? null
+  const peers = useMemo(
+    () => shownId ? kernels.filter(entry => entry.id !== shownId && !entry.shared && entry.availability.listed && entry.name.trim().length > 0) : [],
+    [kernels, shownId],
+  )
+  const peerMachines = useMemo(() => peers.map(entry => entry.name), [peers])
+  const resolvePeer = useCallback((name: string) => peers.find(entry => entry.name === name)?.id ?? name, [peers])
+  const names = useCallback((id: KernelId) => kernels.find(entry => entry.id === id)?.name ?? "", [kernels])
   if (!shown) return directoryReady
     ? <div className="placeholder-view" {...cachedViewMarks("files", true)}><strong>No machines online</strong></div>
     : <LoadingMark {...cachedViewMarks("files", false)} />
-  const peers = kernels.filter(entry => entry.id !== shown.id && !entry.shared && entry.availability.listed && entry.name.trim().length > 0)
-  const peerMachines = peers.map(entry => entry.name)
-  const resolvePeer = (name: string) => peers.find(entry => entry.name === name)?.id ?? name
-  return <FilesBrowserView registry={files} kernel={shown} picker={null} names={id => kernels.find(entry => entry.id === id)?.name ?? ""} peerMachines={peerMachines} resolvePeer={resolvePeer} state={state} dispatch={dispatch} device={device} start={null} request={null} {...(split ? { split } : {})} ownWindow {...(detect ? { detect } : {})} />
-}
+  return <FilesBrowserView registry={files} kernel={shown} picker={null} names={names} peerMachines={peerMachines} resolvePeer={resolvePeer} state={state} dispatch={dispatch} device={device} start={null} request={null} {...(split ? { split } : {})} ownWindow {...(detect ? { detect } : {})} />
+})

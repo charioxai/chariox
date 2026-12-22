@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Environment window of a Project: what its processes need on one machine, and the button that sets that machine up.
 // The kernel is the authority; the window shows the record of the selected machine and saves every change to it at once.
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react"
+import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 
 import {
   kernelSupportsOffloadDefaultPolicy, offloadPolicyLabel,
@@ -17,11 +18,16 @@ import { AddFileRow, AddSecretRow, EnvironmentEmpty, EnvironmentRow, Environment
 import { environmentStyles } from "./environment-styles.js"
 import { LoadingMark } from "./loading-mark.js"
 import { vaultStyles } from "./programs/vault-styles.js"
+
+const environmentWindowStyles = vaultStyles + "\n" + environmentStyles
+warmHeadStyle("environment-window", environmentWindowStyles)
 import { ChoiceRow } from "./choice-row.js"
 import { useRemoteJobPolicy } from "./data/use-remote-jobs.js"
 import { reportUiError } from "./ui-error.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { useFilesEnvCommands } from "./ui-actions/files-env-commands.js"
+import { useCompact } from "./use-compact.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useMachineEnvironments } from "./use-machine-environments.js"
 import { useStore } from "./use-store.js"
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
@@ -29,7 +35,7 @@ import { useKernelVaultUnlock } from "./use-kernel-vault-unlock.js"
 
 export type EnvironmentTextDrafts = readonly [ReadonlyMap<string, EditedText>, React.Dispatch<React.SetStateAction<ReadonlyMap<string, EditedText>>>]
 
-export function EnvironmentWindow({ navigator, models, vaults, kernels, machine: selected, kernelId, projectId, title, drafts }: {
+export const EnvironmentWindow = memo(function EnvironmentWindow({ navigator, models, vaults, kernels, machine: selected, kernelId, projectId, title, drafts }: {
   readonly navigator: Navigator
   readonly models: ReadonlyMap<KernelId, ProjectEnvironmentModel>
   readonly vaults: ProviderAccountsRegistry
@@ -52,9 +58,12 @@ export function EnvironmentWindow({ navigator, models, vaults, kernels, machine:
   const environments = useMachineEnvironments(models)
   const peers = environments.filter(peer => connected.some(kernel => kernel.id === peer.id))
   const loaded = environments.some(peer => peer.id === machine?.id && peer.environment !== null)
+  const compact = useCompact()
+  const root = useRef<HTMLDivElement>(null)
+  useFastTouchTap(root, compact && Boolean(machine && model), ".env-toolbar button, .env-section-head button", ".vault-credentials-page")
+  useHeadStyle("environment-window", environmentWindowStyles)
   const projectName = machines[0]?.projects.find(project => project.id === projectId)?.name ?? title
   const { select } = useSelectedMachine()
-  const root = useRef<HTMLDivElement>(null)
   useFilesEnvCommands(root, "[data-environment-window]", envelope => {
     if (envelope.command.kind !== "envMachine") return
     const { kernelId } = envelope.command
@@ -69,10 +78,9 @@ export function EnvironmentWindow({ navigator, models, vaults, kernels, machine:
     envelope.detail = { machine: target.name, kernelId: target.id }
   })
   return <div ref={root} className="vault-design env-design" data-environment-window {...cachedViewMarks("environment", loaded)} aria-label={title}>
-    <style>{vaultStyles}{environmentStyles}</style>
     {machine && model ? <EnvironmentPage key={machine.id} hostRef={root} navigator={navigator} typed={typed} setTyped={setTyped} machine={machine} machines={machines} model={model} vaults={vaults} peers={peers} preferred={kernelId} projectId={projectId} projectName={projectName} /> : selected ? <div className="placeholder-view" data-environment-absent><strong>{`${projectName} is not on this machine`}</strong></div> : <LoadingMark />}
   </div>
-}
+})
 
 function EnvironmentPage({ hostRef, navigator, typed, setTyped, machine, machines, model, vaults, peers, preferred, projectId, projectName }: {
   readonly hostRef: RefObject<HTMLDivElement | null>

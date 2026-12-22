@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 1264: System bar & phone bar speaker indicator when Room Browser audio is playing, with 1-click mute and jump-to-desk.
-import { useRef, useState } from "react"
+import { memo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 
 import type { LocatedAudibleSource } from "./browser-audio.js"
@@ -18,7 +18,7 @@ function pillSummary(sources: readonly LocatedAudibleSource[]): string {
   return `${sources.length} playing${hiddenNote}`
 }
 
-export function BrowserAudioPill({
+export const BrowserAudioPill = memo(function BrowserAudioPill({
   sources,
   compact = false,
   onReveal,
@@ -136,4 +136,4 @@ export function BrowserAudioPill({
       ) : null}
     </span>
   )
-}
+})

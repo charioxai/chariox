@@ -6,7 +6,7 @@
 // - Compact (pinnable): each row is the Room panel's agent row (room-agent-rows.tsx markup: name with its time or status dot,
 //   worktree with the provider, the route chip with the machine and the Room) and its ⋮ menu (RoomAgentMenu).
 // - Expanded: the same rows and first column (with status marks beside the name), then where the agent lives. It lies over the content.
-import { Fragment, startTransition, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { Fragment, memo, startTransition, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import { favoriteRoomKey } from "@chariox/terminal-os-model"
 import {
@@ -19,12 +19,13 @@ import { useAgentsSearch } from "../data/use-agents-search.js"
 import { AgentDot } from "../agent-pane.js"
 import { DataTable, sortRows, type DataTableColumn, type SortState } from "../data-table.js"
 import { Icon } from "../icon.js"
-import { ProviderIcon } from "../provider-icon.js"
+import { hasProviderIcon, ProviderIcon } from "../provider-icon.js"
 import { ActionControl } from "../action-control.js"
 import { RoomAgentMenu } from "../room-agent-menu.js"
 import { RoomSettingsMenu } from "../room-settings.js"
 import { inventoryTableStyles } from "../table-styles.js"
 import { useChoiceMenu } from "../use-choice-menu.js"
+import { useHalfMinuteNow } from "../minute-tick.js"
 import { useStore } from "../use-store.js"
 import { AgentRow, AssistantsMenuSection, CompactFilter, filterSummaries, groupLabel, PanelTop, RoomsSectionHeader, rowPlace, SectionTitle, type RowPlace } from "./agents-panel-parts.js"
 import type { RevealHit } from "../prepared-rooms.js"
@@ -103,7 +104,7 @@ export interface AgentsPanelProps {
   readonly onBack?: () => void
 }
 
-export function AgentsPanel({ navigator, agents, assistants = noAssistants, assistantMachines = noMachines, selectedAssistant = null, onOpenAssistant, onCreateAssistant, onNewRoom, place, choices, change, collapsedStatuses = [], onToggleStatus, search, onSearch, hiddenOpen: controlledHidden, onToggleHidden, selected, takeFocus, startButton, onOpen, changeRoom, onSeeArchive, favoriteRooms, toggleFavorite, openRoom, openProject, pinnedProjects, toggleProjectPin, usageSummaries, onUsageVisible, onBack }: AgentsPanelProps) {
+export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assistants = noAssistants, assistantMachines = noMachines, selectedAssistant = null, onOpenAssistant, onCreateAssistant, onNewRoom, place, choices, change, collapsedStatuses = [], onToggleStatus, search, onSearch, hiddenOpen: controlledHidden, onToggleHidden, selected, takeFocus, startButton, onOpen, changeRoom, onSeeArchive, favoriteRooms, toggleFavorite, openRoom, openProject, pinnedProjects, toggleProjectPin, usageSummaries, onUsageVisible, onBack }: AgentsPanelProps) {
   const panel = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const thumbRef = useRef<HTMLDivElement>(null)
@@ -155,14 +156,8 @@ export function AgentsPanel({ navigator, agents, assistants = noAssistants, assi
   // A delete leaves at once and offers Undo until the kernel is asked (the product's pending deletes, as in the Room panel).
   const deletes = useStore(navigator.prompts.pendingDeletes)
   const [rowMenu, setRowMenu] = useState<{ readonly row: PersonAgentRow; readonly anchor: HTMLElement } | null>(null)
-  const [now, setNow] = useState(() => Date.now())
   const hasWaitingTimer = agents.rows.some(row => !row.unreachable && row.status === "waiting" && Boolean(row.waiting_on))
-  useEffect(() => {
-    if (!hasWaitingTimer) return
-    setNow(Date.now())
-    const timer = setInterval(() => setNow(Date.now()), 30_000)
-    return () => clearInterval(timer)
-  }, [hasWaitingTimer])
+  const now = useHalfMinuteNow(hasWaitingTimer)
   const waitClock = hasWaitingTimer ? now : Date.now()
   // An agent that leaves the list (deleted, or its Room archived) takes its menu with it.
   useEffect(() => { if (rowMenu && !agents.rows.some(row => personAgentKey(row) === personAgentKey(rowMenu.row))) setRowMenu(null) }, [rowMenu, agents.rows])
@@ -177,13 +172,25 @@ export function AgentsPanel({ navigator, agents, assistants = noAssistants, assi
       if (panel.current?.contains(target) || startButton()?.contains(target) || target.closest?.(".provider-menu, .app-popup-layer, .session-flyout-panel, [data-dock], .toast, .undo-toast")) return
       away()
     }
-    doc.addEventListener("keydown", key); doc.addEventListener("pointerdown", outside)
+    doc.addEventListener("keydown", key); doc.addEventListener("pointerdown", outside, { passive: true })
     return () => { doc.removeEventListener("keydown", key); doc.removeEventListener("pointerdown", outside) }
   }, [menu, rowMenu, roomMenu, place, startButton, width, pinned])
   useEffect(() => {
     if (takeFocus) panel.current?.querySelector<HTMLInputElement>(".agents-search input")?.focus({ preventScroll: true })
-    // The selected agent is in view when the panel opens; skip DOM query/reflow when nothing is selected.
-    if (selected) listRef.current?.querySelector<HTMLElement>(".agents-row.active")?.scrollIntoView({ block: "nearest" })
+    // The selected agent is in view when the panel opens; skip DOM query/reflow when nothing is selected,
+    // and defer past first paint on phone so opening the Start sheet never forces synchronous layout (Row 1394).
+    if (!selected) return
+    const revealSelected = () => {
+      const list = listRef.current
+      if (!list || list.ownerDocument.visibilityState === "hidden" || list.closest("[hidden], [aria-hidden='true'], [data-phone-off-desk='true'], [data-phone-retained-hidden='true']")) return
+      list.querySelector<HTMLElement>(".agents-row.active")?.scrollIntoView({ block: "nearest" })
+    }
+    const view = listRef.current?.ownerDocument.defaultView
+    if (place.phone && typeof view?.requestAnimationFrame === "function") {
+      const frame = view.requestAnimationFrame(revealSelected)
+      return () => view.cancelAnimationFrame(frame)
+    }
+    revealSelected()
   }, [])
   // The list keeps the row at its top where it was while the width changes (compact rows are taller when they carry the route line or a search match line).
   const anchor = useRef<{ id: string; offset: number } | null>(null)
@@ -361,6 +368,7 @@ export function AgentsPanel({ navigator, agents, assistants = noAssistants, assi
             onToggleHidden={toggleHidden}
             query={query}
             selected={selected}
+            now={waitClock}
             rowMenu={rowMenu}
             agentUsage={agentUsage}
             favoriteRooms={favoriteRooms}
@@ -440,7 +448,7 @@ export function AgentsPanel({ navigator, agents, assistants = noAssistants, assi
         change={next => changeRoom(roomMenu.room, next)} onClose={() => setRoomMenu(null)} /> : null}
     </div>
   )
-}
+})
 
 function FilterButton({ label, value, open, onClick, plain = false }: { readonly label: string; readonly value: string; readonly open: boolean; readonly onClick: (event: React.MouseEvent<HTMLElement>) => void; readonly plain?: boolean }) {
   const props = { type: "button" as const, className: `prompt-setting agents-filter${plain ? " plain" : ""}${value !== "All" && !plain ? " set" : ""}`, "data-filter": label, "aria-haspopup": "menu" as const, "aria-expanded": open, onClick }
@@ -464,7 +472,7 @@ function FilterPopover({ anchor, values, group, open, onRow, close }: {
     const doc = anchor.ownerDocument
     const down = (event: PointerEvent) => { lastDown.current = event.target as Element }
     const key = () => { lastDown.current = null }
-    doc.addEventListener("pointerdown", down, true); doc.addEventListener("keydown", key, true)
+    doc.addEventListener("pointerdown", down, { capture: true, passive: true }); doc.addEventListener("keydown", key, true)
     return () => { doc.removeEventListener("pointerdown", down, true); doc.removeEventListener("keydown", key, true) }
   }, [anchor])
   useChoiceMenu(anchor, panel, () => { if (!lastDown.current?.closest?.(".agents-filter-menu")) close() }, values)
@@ -493,7 +501,7 @@ const agentDotOf = (row: PersonAgentRow) => row.unreachable ? "unreachable" as c
 
 /** Expanded Agents list rendered through the shared sortable DataTable (Row 535). */
 function ExpandedAgentsTable({
-  columns, sections, show, group, collapsedStatuses, onToggleStatus, sort, onSortChange, hiddenOpen, onToggleHidden, query, selected, rowMenu, agentUsage,
+  columns, sections, show, group, collapsedStatuses, onToggleStatus, sort, onSortChange, hiddenOpen, onToggleHidden, query, selected, now, rowMenu, agentUsage,
   favoriteRooms, pinnedProjects, openRoom, openProject, toggleFavorite, toggleProjectPin, onRoomMenu, onRowMenu, onOpen,
 }: {
   readonly columns: readonly DataTableColumn<AgentsPanelRow>[]
@@ -508,6 +516,7 @@ function ExpandedAgentsTable({
   readonly onToggleHidden: () => void
   readonly query: string
   readonly selected: string | null
+  readonly now: number
   readonly rowMenu: { readonly row: PersonAgentRow; readonly anchor: HTMLElement } | null
   readonly agentUsage: Readonly<Record<string, AgentListUsage>>
   readonly favoriteRooms: readonly string[]
@@ -578,8 +587,8 @@ function ExpandedAgentsTable({
               <td>
                 <ActionControl action="room.open"><button type="button" className={`inner-list-row nav-row nav-row-compact room-agent-row agents-row${active ? " active" : ""}`} data-agent={key} data-status={dot} aria-pressed={active} onClick={() => onOpen(row, null)}>
                   <span className="room-agent-content agents-cell-agent">
-                    <span className="room-agent-primary" data-active-dot={dot !== "idle" ? "true" : undefined}><strong data-tooltip={row.name} data-tooltip-overflow>{row.name}</strong><span className="room-agent-state" data-has-time={dot === "idle" && settled !== null && Date.now() - settled >= 60_000 ? "true" : undefined}>{dot !== "idle" || settled === null || Date.now() - settled < 60_000 ? null : <time dateTime={new Date(settled).toISOString()} aria-label={`Updated ${formatElapsed(settled)} ago`}>{formatElapsed(settled)}</time>}<AgentDot status={dot} /></span></span>
-                    <span className="room-agent-secondary">
+                    <span className="room-agent-primary" data-active-dot={dot !== "idle" ? "true" : undefined}><strong data-tooltip={row.name} data-tooltip-overflow>{row.name}</strong><span className="room-agent-state" data-has-time={dot === "idle" && settled !== null && now - settled >= 60_000 ? "true" : undefined}>{dot !== "idle" || settled === null || now - settled < 60_000 ? null : <time dateTime={new Date(settled).toISOString()} aria-label={`Updated ${formatElapsed(settled, now)} ago`}>{formatElapsed(settled, now)}</time>}<AgentDot status={dot} /></span></span>
+                    <span className="room-agent-secondary" data-empty={!row.worktree && !hasProviderIcon(row.provider) ? "true" : undefined}>
                       {row.worktree ? <span className="room-agent-worktree"><Icon name={row.worktree.kind === "branch" ? "branch" : "folder"} /><span>{row.worktree.label}</span></span> : <span />}
                       <span className="room-agent-provider" role="img" aria-label={row.provider}><ProviderIcon provider={row.provider} /></span>
                     </span>

@@ -4,33 +4,46 @@
 // settles, each connected machine is searched in the Rooms the person has there (its Room list), each Room's lines published in the
 // layer as that Room completes and merged in place; a replaced text stops its search. A Room or machine that fails stays silent
 // (the panel keeps what it shows) and is logged.
-import { useEffect, useMemo, useRef } from "react"
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react"
 import { agentsSearchMinLength, agentsSearchParams, agentsSearchResource, hitsByAgent, kernelPresenceValue, roomsOf, type AgentSearchHit, type KernelId, type Navigator } from "@chariox/terminal-domain"
 // Imported from its own module, not the package index: only the panel's chunk loads the search requests.
 import { searchConversations } from "@chariox/terminal-domain/dist/agents/agents-search-request.js"
 
 import { reportBackgroundReadError } from "../ui-error.js"
-import { useStore } from "../use-store.js"
 import { useDataStore } from "./data-context.js"
 import { useHolders } from "./use-resource.js"
 
 /** Typing settles for this long before the machines are asked. */
 export const agentsSearchSettleMs = 250
 const emptyHits: ReadonlyMap<string, AgentSearchHit> = new Map()
+const noopSubscribe = () => () => {}
 
 export function useAgentsSearch(navigator: Navigator, query: string): ReadonlyMap<string, AgentSearchHit> {
   const store = useDataStore()
-  const kernels = useStore(navigator.kernels)
   const text = query.trim()
   const asked = text.length >= agentsSearchMinLength ? text : null
-  const rooms = useStore(navigator.rooms)
+  const subscribeConnected = useCallback((listener: () => void) => {
+    if (asked === null) return () => {}
+    const stopKernels = navigator.kernels.subscribe(listener)
+    const stopRooms = navigator.rooms.subscribe(listener)
+    return () => { stopKernels(); stopRooms() }
+  }, [navigator, asked !== null])
   // One line per connected machine with Rooms: its id, then its Room ids, tab-separated (a key the effect can compare).
-  const connected = asked === null ? "" : kernels.order.flatMap(id => {
-    const kernel = kernels.byId[id]
-    const roomIds = roomsOf(rooms, id).rooms.map(room => room.id)
-    return kernel && kernelPresenceValue(kernel).state === "online" && roomIds.length > 0 ? [[id, ...roomIds].join("\t")] : []
-  }).join("\n")
-  const held = useHolders(agentsSearchResource)
+  // Subscribing only while `asked !== null` avoids kernel/room churn in AgentsPanel whenever the search input is idle.
+  const connected = useSyncExternalStore(
+    asked === null ? noopSubscribe : subscribeConnected,
+    () => {
+      if (asked === null) return ""
+      const kernels = navigator.kernels.get()
+      const rooms = navigator.rooms.get()
+      return kernels.order.flatMap(id => {
+        const kernel = kernels.byId[id]
+        const roomIds = roomsOf(rooms, id).rooms.map(room => room.id)
+        return kernel && kernelPresenceValue(kernel).state === "online" && roomIds.length > 0 ? [[id, ...roomIds].join("\t")] : []
+      }).join("\n")
+    },
+  )
+  const held = useHolders(agentsSearchResource, asked !== null)
   // What each machine shows for a text, read when its search starts (the effect does not rerun on its own answers).
   const shownNow = useRef(held)
   shownNow.current = held

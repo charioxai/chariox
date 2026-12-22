@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useCallback, useEffect, useMemo, useRef } from "react"
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react"
 import { agentUsageForNavigator, isKernelAwayMessage, providerUsageForNavigator, type AgentUsageSnapshot, type AgentRef, type ClientStorage, type KernelId, type Navigator, type ProviderUsageReading } from "@chariox/terminal-domain"
 import { useStore } from "./use-store.js"
 import { reportBackgroundReadError } from "./ui-error.js"
@@ -28,8 +28,16 @@ function acquireProviderUsage(navigator: Navigator, storage: ClientStorage, prin
   return entry
 }
 
+export type ProviderUsageStateStore = {
+  readonly get: () => ProviderUsageReading
+  readonly subscribe: (listener: () => void) => () => void
+}
+
+export type ProviderUsageAccountsSlice = Pick<ProviderUsageReading, "accountSummaries" | "accountUsageFreshness" | "accountAlerts">
+
 const emptyProviderUsage: ProviderUsageReading = { providers: [], accountSummaries: {}, accountUsageFreshness: {}, accountAlerts: {}, error: null, stale: false, pending: true }
-const emptyProviderUsageStore = { get: () => emptyProviderUsage, subscribe: () => () => {} }
+export const emptyProviderUsageAccounts: ProviderUsageAccountsSlice = emptyProviderUsage
+const emptyProviderUsageStore: ProviderUsageStateStore = { get: () => emptyProviderUsage, subscribe: () => () => {} }
 
 function retainProviderUsage(navigator: Navigator, principal: string, entry: SharedProviderUsage): () => void {
   let byPrincipal = sharedProviderUsage.get(navigator)
@@ -78,9 +86,42 @@ export function useProviderUsage(navigator: Navigator, storage: ClientStorage, p
   return { reading, setMenuOpen, refreshKernel }
 }
 
+/** Subscribes to only the Settings -> Accounts usage slice so unrelated pending/stale/error ticks do not re-render Settings. */
+export function useProviderUsageAccounts(state?: ProviderUsageStateStore): ProviderUsageAccountsSlice {
+  const store = state ?? emptyProviderUsageStore
+  const cached = useRef<ProviderUsageAccountsSlice>(emptyProviderUsageAccounts)
+  return useSyncExternalStore(
+    store.subscribe,
+    () => {
+      const reading = store.get()
+      const prev = cached.current
+      if (
+        prev.accountSummaries === reading.accountSummaries
+        && prev.accountUsageFreshness === reading.accountUsageFreshness
+        && prev.accountAlerts === reading.accountAlerts
+      ) {
+        return prev
+      }
+      const next: ProviderUsageAccountsSlice = {
+        accountSummaries: reading.accountSummaries,
+        accountUsageFreshness: reading.accountUsageFreshness,
+        accountAlerts: reading.accountAlerts,
+      }
+      cached.current = next
+      return next
+    },
+  )
+}
+
+/** Subscribes to only `accountSummaries` for the Agents panel while it is mounted. */
+export function useProviderUsageSummaries(state?: ProviderUsageStateStore): ProviderUsageReading["accountSummaries"] {
+  const store = state ?? emptyProviderUsageStore
+  return useSyncExternalStore(store.subscribe, () => store.get().accountSummaries)
+}
+
 export function useOptionalProviderUsage(navigator: Navigator, storage: ClientStorage, principal: string | null) {
   const entry = useMemo(() => principal === null ? null : acquireProviderUsage(navigator, storage, principal), [navigator, storage, principal])
-  const reading = useStore(entry ? entry.model.state : emptyProviderUsageStore)
+  const state: ProviderUsageStateStore = entry ? entry.model.state : emptyProviderUsageStore
   useEffect(() => {
     if (!entry || principal === null) return
     return retainProviderUsage(navigator, principal, entry)
@@ -90,5 +131,5 @@ export function useOptionalProviderUsage(navigator: Navigator, storage: ClientSt
   const setPanelOpen = useMemo(() => makeSetMenuOpen(entry), [entry])
   const refreshKernel = useCallback((kernelId: KernelId) => { entry?.model.refreshKernel(kernelId) }, [entry])
   const refreshStaleKernel = useCallback((kernelId: KernelId) => { entry?.model.refreshIfStale(kernelId) }, [entry])
-  return { reading, setMenuOpen, setPanelOpen, refreshKernel, refreshStaleKernel }
+  return { state, setMenuOpen, setPanelOpen, refreshKernel, refreshStaleKernel }
 }

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The steps the kernel runs to set a new Room up (a worktree, a repository, a publication), shown at the top of the Room's first agent's pane
 // in every client. They leave when the kernel clears them; a failure says what to do and offers the way on.
+import { memo } from "react"
 import type { RoomSetupStep } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
 
@@ -19,7 +20,7 @@ const way: Readonly<Record<RoomSetupStep["id"], { readonly action: "retry" | "di
 
 const capitalized = (message: string) => message.charAt(0).toUpperCase() + message.slice(1)
 
-export function RoomSetupRows({ steps, retry, dismiss }: { readonly steps: readonly RoomSetupStep[]; readonly retry: () => void; readonly dismiss: () => void }) {
+export const RoomSetupRows = memo(function RoomSetupRows({ steps, retry, dismiss }: { readonly steps: readonly RoomSetupStep[]; readonly retry: () => void; readonly dismiss: () => void }) {
   if (steps.length === 0) return null
   return <div data-room-setup>
     {steps.map(step => step.state === "failed"
@@ -29,4 +30,4 @@ export function RoomSetupRows({ steps, retry, dismiss }: { readonly steps: reado
       </div>
       : <p key={step.id} className="pane-transcript-progress" role="status" data-setup-step={step.id} data-state={step.state}>{step.state === "done" ? words[step.id].done : words[step.id].working}</p>)}
   </div>
-}
+})

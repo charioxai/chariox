@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { memo, useRef } from "react"
 import { type PhoneContact } from "@chariox/terminal-domain"
 import { formatDialNumber, matchContactForNumber, normalizeDialNumber } from "@chariox/terminal-domain/phone"
 import { Icon } from "../../icon.js"
+import { useFastTouchTap } from "../../use-fast-touch-tap.js"
 import { PhoneKeypad } from "./phone-keypad.js"
 
-export function PhoneDialpad({
+export const PhoneDialpad = memo(function PhoneDialpad({
   value,
   contacts,
   busy,
@@ -18,11 +20,13 @@ export function PhoneDialpad({
   readonly onChange: (next: string) => void
   readonly onCall: (number: string) => void
 }) {
+  const surfaceRef = useRef<HTMLDivElement>(null)
+  useFastTouchTap(surfaceRef, true, "button:not(:disabled):not(.phone-key)")
   const normalized = normalizeDialNumber(value)
   const matched = normalized ? matchContactForNumber(normalized, contacts) : null
 
   return (
-    <div className="phone-surface" data-phone-dialpad>
+    <div ref={surfaceRef} className="phone-surface" data-phone-dialpad>
       <div>
         <div className="phone-dial-display">
           <input
@@ -70,4 +74,4 @@ export function PhoneDialpad({
       </div>
     </div>
   )
-}
+})

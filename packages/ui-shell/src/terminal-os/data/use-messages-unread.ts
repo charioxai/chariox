@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lightweight initial-bundle hook for the Messages dock badge: watches only the memory-only
 // `messages` kernel resource feed on connected SMS-capable kernels (zero polling, zero client code).
-import { createContext, useEffect, useState } from "react"
+import { createContext, useEffect, useState, useCallback, useRef } from "react"
 import {
   kernelSupportsMessages,
   messagesStatusResource,
@@ -11,10 +11,19 @@ import {
   type OutlineKernel,
 } from "@chariox/terminal-domain"
 
+const EMPTY_KERNEL_SET: ReadonlySet<KernelId> = new Set()
+
+function sameKernelIdSet(a: ReadonlySet<KernelId>, b: ReadonlySet<KernelId>): boolean {
+  if (a === b) return true
+  if (a.size !== b.size) return false
+  for (const id of a) if (!b.has(id)) return false
+  return true
+}
+
 export { useAppVisibility } from "./use-machine-services.js"
 
-export const SmsKernels = createContext<ReadonlySet<KernelId>>(new Set())
-export const NonSmsKernels = createContext<ReadonlySet<KernelId>>(new Set())
+export const SmsKernels = createContext<ReadonlySet<KernelId>>(EMPTY_KERNEL_SET)
+export const NonSmsKernels = createContext<ReadonlySet<KernelId>>(EMPTY_KERNEL_SET)
 
 export function useMessagesUnread(
   navigator: Pick<Navigator, "watchKernelResource"> | undefined,
@@ -36,19 +45,21 @@ export function useMessagesUnread(
     let closed = false
     const ids = eligible.split("\n").filter(Boolean) as KernelId[]
     setCounts(prev => {
+      if (prev.size === 0) return prev
       const next = new Map<KernelId, number>()
       for (const id of ids) {
         const existing = prev.get(id)
         if (existing !== undefined) next.set(id, existing)
       }
-      return next
+      return next.size === prev.size ? prev : next
     })
     setNonSmsIds(prev => {
+      if (prev.size === 0) return prev
       const next = new Set<KernelId>()
       for (const id of ids) {
         if (prev.has(id)) next.add(id)
       }
-      return next
+      return next.size === prev.size ? prev : next
     })
     const stops = ids.map(kernelId =>
       navigator.watchKernelResource(kernelId, messagesStatusResource, undefined, {}, status => {
@@ -89,8 +100,23 @@ export function useMessagesUnread(
     }
   }, [navigator, eligible])
 
-  const capable = new Set(kernels.filter(k => kernelSupportsMessages(k) && counts.has(k.id)).map(k => k.id))
-  const nonSms = new Set(kernels.filter(k => kernelSupportsMessages(k) && nonSmsIds.has(k.id)).map(k => k.id))
+  const capableRef = useRef<ReadonlySet<KernelId>>(EMPTY_KERNEL_SET)
+  const nonSmsRef = useRef<ReadonlySet<KernelId>>(EMPTY_KERNEL_SET)
+  const nextCapableIds: KernelId[] = []
+  const nextNonSmsIds: KernelId[] = []
+  for (const k of kernels) {
+    if (!kernelSupportsMessages(k)) continue
+    if (counts.has(k.id)) nextCapableIds.push(k.id)
+    if (nonSmsIds.has(k.id)) nextNonSmsIds.push(k.id)
+  }
+  const nextCapable = nextCapableIds.length === 0 ? EMPTY_KERNEL_SET : new Set(nextCapableIds)
+  if (!sameKernelIdSet(capableRef.current, nextCapable)) capableRef.current = nextCapable
+  const capable = capableRef.current
+
+  const nextNonSms = nextNonSmsIds.length === 0 ? EMPTY_KERNEL_SET : new Set(nextNonSmsIds)
+  if (!sameKernelIdSet(nonSmsRef.current, nextNonSms)) nonSmsRef.current = nextNonSms
+  const nonSms = nonSmsRef.current
+
   let total = 0
   for (const id of capable) total += counts.get(id) ?? 0
   const hasUnread = (id: KernelId) => capable.has(id) && (counts.get(id) ?? 0) > 0

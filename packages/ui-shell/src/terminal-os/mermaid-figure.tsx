@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // A ```mermaid block in a reply, drawn by the lazily loaded Mermaid chunk in the page's light or dark theme.
 // Until it is drawn, and when Mermaid cannot draw it, the block reads as its code; a failure is only logged.
-import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react"
+import { memo, useEffect, useState, useSyncExternalStore, type ReactNode } from "react"
 import { SvgFigure } from "./pane-images.js"
 
 declare const __CHARIOX_MERMAID_RENDERER_URL__: string | undefined
@@ -77,7 +77,7 @@ const subscribeTheme = (change: () => void) => {
 }
 const darkTheme = () => document.documentElement.dataset.theme === "dark"
 
-export function MermaidFigure({ source, caption, showCaption, code }: { readonly source: string; readonly caption: string; readonly showCaption: boolean; readonly code: ReactNode }) {
+export const MermaidFigure = memo(function MermaidFigure({ source, caption, showCaption, code }: { readonly source: string; readonly caption: string; readonly showCaption: boolean; readonly code: ReactNode }) {
   const dark = useSyncExternalStore(subscribeTheme, darkTheme, () => false)
   const key = `${dark ? "1" : "0"}:${source}`
   const [svg, setSvg] = useState<{ readonly key: string; readonly svg: string | null } | null>(() => {
@@ -100,4 +100,4 @@ export function MermaidFigure({ source, caption, showCaption, code }: { readonly
   // A theme change keeps the drawn diagram until it is drawn again in the new theme.
   const shown = svg && (svg.key === key || svg.svg) ? svg.svg : null
   return shown ? <SvgFigure source={shown} caption={caption} showCaption={showCaption} /> : <>{code}</>
-}
+})

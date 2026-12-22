@@ -117,9 +117,9 @@ export function guardMirrorWheel(document: Document): () => void {
     }
   }
   document.addEventListener("wheel", cancel, { capture: true, passive: false })
-  document.defaultView?.addEventListener("pointerdown", down, true)
-  document.defaultView?.addEventListener("pointermove", move, true)
-  document.defaultView?.addEventListener("pointercancel", cancelDrag, true)
+  document.defaultView?.addEventListener("pointerdown", down, { capture: true, passive: true })
+  document.defaultView?.addEventListener("pointermove", move, { capture: true, passive: true })
+  document.defaultView?.addEventListener("pointercancel", cancelDrag, { capture: true, passive: true })
   document.defaultView?.addEventListener("click", click, true)
   return () => {
     document.removeEventListener("wheel", cancel, true)

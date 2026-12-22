@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { createContext, useContext, useRef, useState } from "react"
+import { createContext, memo, useContext, useRef, useState } from "react"
 import { ActionControl } from "./action-control.js"
 import { useAgentPaneCommands } from "./agent-pane-commands.js"
 import { PaneClipboardContext } from "./pane-clipboard.js"
@@ -32,7 +32,7 @@ export function exitPlanModePlan(toolText: string): string | null {
 }
 
 /** A finished plan as a card: the plan, then Copy, Save (a Markdown file) and Implement (the agent carries it out). */
-export function PlanCard({ plan, live = false }: { readonly plan: string; /** Still being written: no actions yet. */ readonly live?: boolean }) {
+export const PlanCard = memo(function PlanCard({ plan, live = false }: { readonly plan: string; /** Still being written: no actions yet. */ readonly live?: boolean }) {
   const actions = useContext(PanePlanContext)
   const clipboard = useContext(PaneClipboardContext)
   const [copied, setCopied] = useState(false)
@@ -73,4 +73,4 @@ export function PlanCard({ plan, live = false }: { readonly plan: string; /** St
       {actions ? <ActionControl action="agent.plan"><button type="button" className="ap-btn primary" data-action="implement-plan" disabled={implementing} onClick={() => { setImplementing(true); void actions.implement(plan).catch(error => { reportUiError("plan.implement", error); setImplementing(false) }) }}>Implement</button></ActionControl> : null}
     </div>}
   </section>
-}
+})

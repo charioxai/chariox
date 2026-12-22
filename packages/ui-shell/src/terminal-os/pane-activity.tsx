@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react"
+import { createContext, memo, useContext, useEffect, useRef, useState, type ReactNode } from "react"
 import { useCompact } from "./use-compact.js"
 import { ActionControl } from "./action-control.js"
 import { useAgentPaneCommands } from "./agent-pane-commands.js"
@@ -47,7 +47,7 @@ const stateClass = (status: ActivityStatus) => status === "running" ? " live" : 
 const hintTitle = (hint: string | undefined, shown: string, root: string | undefined) => { const text = hint ? workspaceRelative(hint, root) : undefined; return text && text !== shown ? text : undefined }
 
 /** A thought, or a call whose result is shown in place (a plan, a picture): what it ran and returned is never folded away. `onShow` fires when the row is shown and again when its content becomes loadable (a live call stored as a blob). */
-export function ActivityRow({ title, hint, status: reported, time, onShow, children }: { readonly title: string; readonly hint?: string | undefined; readonly status: ActivityStatus; readonly time?: RunTime | undefined; readonly onShow?: () => void; readonly children?: ReactNode }) {
+export const ActivityRow = memo(function ActivityRow({ title, hint, status: reported, time, onShow, children }: { readonly title: string; readonly hint?: string | undefined; readonly status: ActivityStatus; readonly time?: RunTime | undefined; readonly onShow?: () => void; readonly children?: ReactNode }) {
   const status = useSteadyStatus(reported)
   const root = useContext(PaneWorkspaceContext)
   const { liveness } = useContext(PaneWaitContext)
@@ -66,7 +66,7 @@ export function ActivityRow({ title, hint, status: reported, time, onShow, child
     </div>
     {children ? <div className="ap-step-body">{children}</div> : null}
   </section>
-}
+})
 
 /** Who keeps which call and run rows a person opened: the Room session, so they stay open through re-renders, older history paged in and a pane drawn again. */
 export const PaneOpenRowsContext = createContext<object | null>(null)
@@ -309,10 +309,11 @@ function CancelAllConfirmation({ label, action, question, keep, confirmLabel = "
 
 /** An x that asks first: removing a wait, or one event of it, ends it in the kernel. */
 function RemoveX({ question, reason, action, onConfirm }: { readonly question: string; readonly reason: string; readonly action: string; readonly onConfirm: () => void }) {
+  const compact = useCompact()
   const [confirming, setConfirming] = useState(false)
   return <>
     <ActionControl action="agent.wait_cancel"><button type="button" className="work-icon-action ap-wait-stop" data-action={action} aria-label={`Remove: ${reason}`} data-tooltip="Remove" onClick={event => { event.stopPropagation(); setConfirming(true) }}><Icon name="close" /></button></ActionControl>
-    {confirming ? <Overlay label="Remove wait" className="app-popup window-close-popup" layer="app-popup-layer" onClose={() => setConfirming(false)}>
+    {confirming ? <Overlay label="Remove wait" className="app-popup window-close-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => setConfirming(false)}>
       <div className="app-popup-body" data-wait-removal>
         <p>{question} {reason}</p>
         <div className="dialog-actions">
@@ -329,7 +330,7 @@ function RemoveX({ question, reason, action, onConfirm }: { readonly question: s
  * chevron that removes the whole wait. A goal wait keeps its details available down to its last event. The kernel names which events can be removed independently.
  * It is no tool call: nothing in it is a tool's output.
  */
-export function WaitLine({ title, hint, status: reported, events, goalOwned, onRemoveAll, onRemoveEvent }: { readonly title: string; readonly hint?: string | undefined; readonly status: ActivityStatus; readonly events: readonly RoomWaitEvent[]; readonly goalOwned: boolean; readonly onRemoveAll?: () => void; readonly onRemoveEvent?: (event: RoomWaitEvent) => void }) {
+export const WaitLine = memo(function WaitLine({ title, hint, status: reported, events, goalOwned, onRemoveAll, onRemoveEvent }: { readonly title: string; readonly hint?: string | undefined; readonly status: ActivityStatus; readonly events: readonly RoomWaitEvent[]; readonly goalOwned: boolean; readonly onRemoveAll?: () => void; readonly onRemoveEvent?: (event: RoomWaitEvent) => void }) {
   const status = useSteadyStatus(reported)
   const root = useContext(PaneWorkspaceContext)
   const [open, setOpen] = useState(false)
@@ -361,14 +362,14 @@ export function WaitLine({ title, hint, status: reported, events, goalOwned, onR
       {!phone && stop}
     </div>
     {listed && open && (phone
-      ? <Overlay label="Wait" className="app-popup work-editor-popup" layer="app-popup-layer" onClose={() => setOpen(false)}>
+      ? <Overlay label="Wait" className="app-popup work-editor-popup" layer="app-popup-layer" deferFocus="after-transition" onClose={() => setOpen(false)}>
           <div className="app-popup-body" data-wait-detail><p>{words}</p>{detail}{stop}</div>
         </Overlay>
       : detail)}
   </section>
-}
+})
 
-export function CallRow({ id, title, note, hint, status: reported, time, onOpen, always, children }: { readonly id: string; readonly title: string; readonly note?: string | undefined; readonly hint?: string | undefined; readonly status: ActivityStatus; readonly time?: RunTime; readonly onOpen?: () => void; readonly always?: ReactNode; readonly children: ReactNode }) {
+export const CallRow = memo(function CallRow({ id, title, note, hint, status: reported, time, onOpen, always, children }: { readonly id: string; readonly title: string; readonly note?: string | undefined; readonly hint?: string | undefined; readonly status: ActivityStatus; readonly time?: RunTime; readonly onOpen?: () => void; readonly always?: ReactNode; readonly children: ReactNode }) {
   const status = useSteadyStatus(reported)
   const root = useContext(PaneWorkspaceContext)
   const { liveness } = useContext(PaneWaitContext)
@@ -399,13 +400,13 @@ export function CallRow({ id, title, note, hint, status: reported, time, onOpen,
     </button></ActionControl>
     {open || always ? <div className="ap-step-body">{open ? children : null}{always}</div> : null}
   </section>
-}
+})
 
 /**
  * Consecutive tool calls. Several are one line that says in words what they did, and while one runs which; a click lists their titles.
  * One call is just its own row. The calls keep their place in the page as the run grows, and a call opened before the run formed keeps it open.
  */
-export function CallRun({ id, label, status: reported, since, calls, children }: { readonly id: string; readonly label: string | null; readonly status: ActivityStatus; /** When its earliest running call started. */ readonly since?: number | undefined; readonly calls: readonly string[]; readonly children: ReactNode }) {
+export const CallRun = memo(function CallRun({ id, label, status: reported, since, calls, children }: { readonly id: string; readonly label: string | null; readonly status: ActivityStatus; /** When its earliest running call started. */ readonly since?: number | undefined; readonly calls: readonly string[]; readonly children: ReactNode }) {
   const status = useSteadyStatus(reported)
   const { liveness } = useContext(PaneWaitContext)
   const elapsed = useLineTime(status, { since, until: undefined }, false)
@@ -439,4 +440,4 @@ export function CallRun({ id, label, status: reported, since, calls, children }:
     </button></ActionControl> : null}
     {grouped && !open ? null : <div className="ap-steps">{children}</div>}
   </section>
-}
+})

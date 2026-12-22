@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The `$` picker of the Prompt bar: typing `$` at a word's start lists the skills the focused agent can use, and choosing one binds that exact skill to the
 // `$name` in the text (a chip), so the kernel resolves the chosen skill and not a same-named one. Chips live with the draft in memory; a reload keeps the text only.
-import { useMemo, useRef, useState } from "react"
+import { memo, useMemo, useRef, useState } from "react"
 import { providerLabel, reconcileSkillChips, shiftSkillChips, skillFocusOf, insertSkillChip, skillPickerRows, skillTokenAtCursor, type AgentRef, type Navigator, type SkillChip, type SkillPickerRow, type SkillSelection } from "@chariox/terminal-domain"
 
 import { useSkillsCatalog } from "./data/use-skills.js"
@@ -104,14 +104,14 @@ export function useSkillPicker({ navigator, agent, listed, projectId, draftId, t
 export type SkillPicker = ReturnType<typeof useSkillPicker>
 
 /** The list under the `$`; the text field keeps focus, and the keys go through the picker's `key`. Its code loads with the first `$`. */
-export function SkillPickerMenu({ picker, phone = false }: { readonly picker: SkillPicker; readonly phone?: boolean }) {
+export const SkillPickerMenu = memo(function SkillPickerMenu({ picker, phone = false }: { readonly picker: SkillPicker; readonly phone?: boolean }) {
   return picker.open ? <LoadedSkillPickerMenu picker={picker} phone={phone} /> : null
-}
+})
 
 /** What the draft is bound to: the skills chosen from the picker, named by where they come from. */
-export function SkillChips({ chips }: { readonly chips: readonly SkillChip[] }) {
+export const SkillChips = memo(function SkillChips({ chips }: { readonly chips: readonly SkillChip[] }) {
   useProviderRegistry()
   if (chips.length === 0) return null
   return <div className="skill-chips" data-skill-chips>{chips.map(chip => <span key={`${chip.start}:${chip.selection.name}`} className="skill-chip" data-skill-chip={chip.selection.name} data-invalid={chip.invalid !== null} title={chip.invalid ?? undefined}>
     ${chip.selection.name}{chip.selection.source === "native" ? ` · From ${providerLabel(chip.selection.provider)}` : ""}{chip.invalid ? " · reselect" : ""}</span>)}</div>
-}
+})

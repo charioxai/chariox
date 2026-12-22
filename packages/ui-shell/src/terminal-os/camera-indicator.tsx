@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { memo } from "react"
 import type { CameraState } from "@chariox/kernel-client/device"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { useDeviceCamera } from "./data/use-device-feed.js"
@@ -17,7 +18,7 @@ export function cameraIndicatorLabel(camera: CameraState | null | undefined): st
   return "Camera in use"
 }
 
-export function CameraInUsePill({
+export const CameraInUsePill = memo(function CameraInUsePill({
   navigator,
   kernelId,
   compact = false,
@@ -59,4 +60,4 @@ export function CameraInUsePill({
       <span className="camera-in-use-text">{label}</span>
     </span>
   )
-}
+})

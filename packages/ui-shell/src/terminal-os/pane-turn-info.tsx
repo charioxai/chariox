@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { createContext, type ReactNode } from "react"
+import { createContext, memo, type ReactNode } from "react"
 import { formatSentAt, formatTurnDuration, lastActivityText, liveActivityStep, runningStepWaitNote, type KernelId, type RoomLiveness, type SessionHistoryOutlineTurn } from "@chariox/terminal-domain"
 import { Icon } from "./icon.js"
 import { useWorkspaceRelative } from "./pane-activity.js"
@@ -38,12 +38,12 @@ function settledText(turn: SessionHistoryOutlineTurn): string {
 }
 
 /** The classic line under a prompt: a clock, then its words. */
-export function TurnMeta({ children }: { readonly children: ReactNode }) {
+export const TurnMeta = memo(function TurnMeta({ children }: { readonly children: ReactNode }) {
   return <div className="ap-info"><div className="ap-meta"><ClockIcon />{children}</div></div>
-}
+})
 
 /** The line under a prompt: when it was sent and, once settled, how long it took; nothing of what the turn did, which shows in full below it. */
-export function PaneTurnInfo({ turn, steered = false, onEdit }: { readonly turn: SessionHistoryOutlineTurn; /** Whether this prompt was steered into a running turn (never show "worked for 0s"). */ readonly steered?: boolean; /** Puts the turn's prompt back into the Prompt bar. */ readonly onEdit?: () => void }) {
+export const PaneTurnInfo = memo(function PaneTurnInfo({ turn, steered = false, onEdit }: { readonly turn: SessionHistoryOutlineTurn; /** Whether this prompt was steered into a running turn (never show "worked for 0s"). */ readonly steered?: boolean; /** Puts the turn's prompt back into the Prompt bar. */ readonly onEdit?: () => void }) {
   const live = turn.lifecycle === "open"
   const sent = `sent at ${formatSentAt(turn.started_at_ms)}`
   const settled = live ? "" : steered ? "delivered into turn" : settledText(turn)
@@ -56,14 +56,14 @@ export function PaneTurnInfo({ turn, steered = false, onEdit }: { readonly turn:
       {onEdit ? <button type="button" className="ap-edit" data-action="edit-prompt" aria-label="Edit and resend" data-tooltip="Edit and resend" onClick={event => { event.stopPropagation(); onEdit() }}><Icon name="edit" /></button> : null}
     </div>
   </div>
-}
+})
 
 /**
  * The running turn's live status at its end: what it is doing now and for how long, kept in view while the turn is.
  * `step`: the running call's title, or what the turn does between calls. `sinceMs`: when that status began, when it is not the turn's own start
  * (a card the turn waits on).
  */
-export function TurnClock({ turn, step, sinceMs, liveness }: { readonly turn: SessionHistoryOutlineTurn | undefined; readonly step: string; readonly sinceMs?: number | undefined; /** The kernel's liveness of this agent: current tool/wait/stall, and how long the provider has been quiet. */ readonly liveness?: RoomLiveness | undefined }) {
+export const TurnClock = memo(function TurnClock({ turn, step, sinceMs, liveness }: { readonly turn: SessionHistoryOutlineTurn | undefined; readonly step: string; readonly sinceMs?: number | undefined; /** The kernel's liveness of this agent: current tool/wait/stall, and how long the provider has been quiet. */ readonly liveness?: RoomLiveness | undefined }) {
   const ticking = turn?.lifecycle === "open"
   const now = usePaneNow(ticking)
   const activeStep = step === "Working" ? (liveActivityStep(liveness) ?? step) : step
@@ -75,4 +75,4 @@ export function TurnClock({ turn, step, sinceMs, liveness }: { readonly turn: Se
     <span className="ap-clock-time">{formatTurnDuration(Math.max(0, now - (sinceMs ?? turn.started_at_ms)))}</span>
     {quiet ? <span className="ap-clock-quiet" data-clock-quiet>{quiet}</span> : null}
   </div>
-}
+})

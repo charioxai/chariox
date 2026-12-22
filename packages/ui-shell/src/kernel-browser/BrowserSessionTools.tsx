@@ -69,7 +69,7 @@ export function BrowserSessionTools({ controller, capture, onClose, onVaultFille
       closeMenu()
       root.current?.querySelector<HTMLButtonElement>("button")?.focus()
     }
-    document.addEventListener("pointerdown", outside, true)
+    document.addEventListener("pointerdown", outside, { capture: true, passive: true })
     document.addEventListener("keydown", escape, true)
     window.addEventListener("blur", dismiss)
     const extraDocs = new Set<Document>()
@@ -94,8 +94,8 @@ export function BrowserSessionTools({ controller, capture, onClose, onVaultFille
     }
     collect(root.current?.closest(".kernel-browser-window, [data-room-browser]") ?? document)
     for (const doc of extraDocs) {
-      doc.addEventListener("pointerdown", dismiss, true)
-      doc.addEventListener("mousedown", dismiss, true)
+      doc.addEventListener("pointerdown", dismiss, { capture: true, passive: true })
+      doc.addEventListener("mousedown", dismiss, { capture: true, passive: true })
       doc.addEventListener("keydown", escape, true)
     }
     return () => {

@@ -7,14 +7,14 @@ export const screenshotStyles = `
 .kernel-browser-window button:disabled { opacity: .45; cursor: var(--cursor-default); }
 .kernel-browser-window[data-embedded] { position: relative; width: 100%; height: 100%; z-index: auto; }
 .kernel-browser-window[data-phone] { grid-template-rows: minmax(0, 1fr); }
-.kernel-browser-window[data-phone]:has(> .phone-browser-inline-header) { grid-template-rows: auto minmax(0, 1fr); }
+.kernel-browser-window[data-phone][data-inline-header="true"] { grid-template-rows: auto minmax(0, 1fr); }
 .kernel-browser-window[aria-hidden="true"] { visibility: hidden; opacity: 0; pointer-events: none; }
 .kernel-browser-tabstrip { display: flex; align-items: flex-end; gap: calc(var(--px) * 4); height: calc(var(--px) * 36); padding: calc(var(--px) * 4) var(--density-gap) 0; background: var(--paper); user-select: none; }
 .kernel-browser-tabs { display: flex; align-items: flex-end; min-width: 0; flex: 0 1 auto; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; height: 100%; }
 .kernel-browser-tab { position: relative; display: flex; align-items: center; gap: calc(var(--px) * 4); flex: 0 1 calc(var(--px) * 240); width: calc(var(--px) * 240); max-width: calc(var(--px) * 240); min-width: calc(var(--px) * 36); height: calc(var(--px) * 32); padding: 0 calc(var(--px) * 6) 0 calc(var(--px) * 10); border-radius: calc(var(--px) * 8) calc(var(--px) * 8) 0 0; box-sizing: border-box; container-type: inline-size; }
 .kernel-browser-tab[data-selected] { background: var(--surface-selected); }
 .kernel-browser-tab:not([data-selected]):hover { background: var(--panel); }
-.kernel-browser-tab:not([data-selected]):not(:hover):not(:has(+ .kernel-browser-tab[data-selected])):not(:has(+ .kernel-browser-tab:hover)):not(:last-child)::after { content: ""; position: absolute; right: 0; top: calc(var(--px) * 7); bottom: calc(var(--px) * 7); width: var(--px); background: var(--line); pointer-events: none; }
+.kernel-browser-tab:not([data-selected]):not(:hover) + .kernel-browser-tab:not([data-selected]):not(:hover)::before { content: ""; position: absolute; left: 0; top: calc(var(--px) * 7); bottom: calc(var(--px) * 7); width: var(--px); background: var(--line); pointer-events: none; }
 .kernel-browser-tab[data-dragging] { opacity: .45; }
 .kernel-browser-tab[data-drop-before] { border-inline-start: calc(var(--px) * 2) solid var(--accent); }
 .kernel-browser-tab[data-drop-after] { border-inline-end: calc(var(--px) * 2) solid var(--accent); }
@@ -126,7 +126,7 @@ export const screenshotStyles = `
 .kernel-browser-scroll-thumb[data-shown][data-axis="x"]:hover { height: calc(var(--px) * 8); }
 .kernel-browser-scroll-thumb[hidden] { display: none; }
 /* The previous page stays visible but inert while the next document fills (handover): a click there is not delivered, so the cursor says the page is busy. */
-.kernel-browser-mirror:has(> iframe[inert][data-mirror-visible]:not([data-mirror-history-parked])) { cursor: progress; }
+.kernel-browser-mirror[data-mirror-busy] { cursor: progress; }
 .kernel-browser-recovery { position: absolute; bottom: var(--ap-gap); left: var(--ap-gap); right: var(--ap-gap); z-index: calc(var(--z-raised) + 1); margin: 0; padding: var(--ap-kind) calc(var(--px) * 14); background: var(--panel); color: var(--text); box-shadow: var(--window-shadow); }
 .screenshot-capture-overlay {
   position: fixed; inset: 0; z-index: calc(var(--z-toast) * 21474836 + 47); margin: 0; padding: 0; border: 0;

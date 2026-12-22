@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // A Markdown file up to 1 MiB: drawn by the transcript's own Markdown renderer (no HTML is let through), with its source one tab away.
-import { useEffect, useRef, useState } from "react"
+import { memo, useEffect, useRef, useState } from "react"
 import type { FileInfo, KernelFiles, TextPage } from "@chariox/terminal-domain"
 
 import { ActionControl } from "../../action-control.js"
@@ -15,7 +15,7 @@ import { usePagedText } from "./use-paged-text.js"
 
 const modes = [["rendered", "Rendered"], ["source", "Source"]] as const
 
-export function MarkdownView({ files, path, info, firstPage, name, line, onState }: { readonly files: KernelFiles; readonly path: string; readonly info: FileInfo; readonly firstPage: TextPage | undefined; readonly name: string; readonly line: ShownLine | null; readonly onState: (state: ViewState) => void }) {
+export const MarkdownView = memo(function MarkdownView({ files, path, info, firstPage, name, line, onState }: { readonly files: KernelFiles; readonly path: string; readonly info: FileInfo; readonly firstPage: TextPage | undefined; readonly name: string; readonly line: ShownLine | null; readonly onState: (state: ViewState) => void }) {
   const paged = usePagedText(files, path, info, firstPage)
   useReportState(onState, paged.state)
   // A line is a place in the source: a reference that names one opens the source tab.
@@ -37,4 +37,4 @@ export function MarkdownView({ files, path, info, firstPage, name, line, onState
       {paged.error !== null ? <p className="files-viewer-error" role="alert">{paged.error}</p> : null}
     </>}
   </div>
-}
+})

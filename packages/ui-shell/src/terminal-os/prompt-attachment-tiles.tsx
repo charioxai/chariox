@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // The files on a prompt draft: one square tile each in a row above the Prompt box, with a thumbnail, the note mark or the extension, and a way to remove it.
+import { memo } from "react"
 import { noteMime, type PromptAttachment } from "@chariox/terminal-domain"
 
 import { Icon } from "./icon.js"
@@ -23,7 +24,7 @@ export function middleEllipsis(name: string, limit = 24): string {
   return `${name.slice(0, limit - tail - 1)}…${name.slice(name.length - tail)}`
 }
 
-export function PromptAttachmentTiles({ attachments, onRemove, onEdit }: { readonly attachments: readonly PromptAttachment[]; readonly onRemove: (index: number) => void; readonly onEdit?: (index: number, tile: DOMRect) => void }) {
+export const PromptAttachmentTiles = memo(function PromptAttachmentTiles({ attachments, onRemove, onEdit }: { readonly attachments: readonly PromptAttachment[]; readonly onRemove: (index: number) => void; readonly onEdit?: (index: number, tile: DOMRect) => void }) {
   return (
     <div className="prompt-files" data-prompt-attachments>
       {attachments.map((attachment, index) => {
@@ -46,4 +47,4 @@ export function PromptAttachmentTiles({ attachments, onRemove, onEdit }: { reado
       })}
     </div>
   )
-}
+})

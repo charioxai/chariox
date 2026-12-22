@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useLayoutEffect, useRef } from "react"
+import { memo, useLayoutEffect, useRef } from "react"
 import { Icon } from "./icon.js"
 import { ActionControl } from "./action-control.js"
 
@@ -13,24 +13,36 @@ const keys = [
   { name: "Right", icon: "arrow-right", sequence: "\x1b[C" },
 ] as const
 
-export function PhoneTerminalKeys({ ctrl, toggle, pressKey }: { ctrl: boolean; toggle: () => void; pressKey: (text: string) => void }) {
+export const PhoneTerminalKeys = memo(function PhoneTerminalKeys({ ctrl, toggle, pressKey }: { ctrl: boolean; toggle: () => void; pressKey: (text: string) => void }) {
   const keysRow = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
     const screen = keysRow.current?.parentElement
     const view = screen?.ownerDocument.defaultView
     if (!screen || !view) return
     const viewport = view.visualViewport
+    const host = screen.closest<HTMLElement>(".terminal-os")
+    let lastCovered = ""
     const fit = () => {
-      const covered = viewport ? Math.max(0, screen.getBoundingClientRect().bottom - viewport.height - viewport.offsetTop) : 0
-      screen.style.setProperty("--terminal-keyboard", covered + "px")
+      if (screen.ownerDocument.hidden || screen.closest("[hidden]")) return
+      const unheldFull = Boolean(viewport && viewport.offsetTop === 0 && viewport.height >= view.innerHeight && !host?.style.height)
+      const covered = !viewport || unheldFull ? 0 : Math.max(0, screen.getBoundingClientRect().bottom - viewport.height - viewport.offsetTop)
+      const next = covered > 0 ? covered + "px" : ""
+      if (next === lastCovered) return
+      lastCovered = next
+      if (next) screen.style.setProperty("--terminal-keyboard", next)
+      else screen.style.removeProperty("--terminal-keyboard")
     }
     fit()
     viewport?.addEventListener("resize", fit)
-    viewport?.addEventListener("scroll", fit)
-    return () => { viewport?.removeEventListener("resize", fit); viewport?.removeEventListener("scroll", fit); screen.style.removeProperty("--terminal-keyboard") }
+    viewport?.addEventListener("scroll", fit, { passive: true })
+    return () => {
+      viewport?.removeEventListener("resize", fit)
+      viewport?.removeEventListener("scroll", fit)
+      if (lastCovered) screen.style.removeProperty("--terminal-keyboard")
+    }
   }, [])
   return <div ref={keysRow} role="toolbar" aria-label="Terminal keys" className="phone-terminal-keys" onPointerDown={event => event.preventDefault()}>
     <ActionControl action="room.terminal"><button type="button" data-terminal-key="Ctrl" aria-pressed={ctrl} onClick={toggle}>Ctrl</button></ActionControl>
     {keys.map(key => <ActionControl key={key.name} action="room.terminal"><button type="button" data-terminal-key={key.name} aria-label={key.name} onClick={() => pressKey(key.sequence)}>{"icon" in key ? <Icon name={key.icon} /> : key.label}</button></ActionControl>)}
   </div>
-}
+})

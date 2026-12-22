@@ -4,7 +4,7 @@
 // controls, and a passkey prompt that no request card answers. The kernel owns each one, so
 // every client of the Room (and the TUI) sees the same stripe. Requests themselves are cards
 // in the transcript (interaction-cards).
-import { useEffect, useState } from "react"
+import { memo, useState } from "react"
 import { reportUiError } from "./ui-error.js"
 import type { RoomInteraction, RoomSudoWindow } from "@chariox/terminal-domain"
 
@@ -13,6 +13,7 @@ import type { PasskeyPopupEntry } from "@chariox/terminal-domain"
 import type { InteractionBrowser } from "./interaction-browser-region.js"
 import { formatLocaleTime } from "./locale-format.js"
 import { PasskeyStripes } from "./passkey-stripes.js"
+import { useQuarterMinuteNow } from "./minute-tick.js"
 
 export type InteractionActions = {
   readonly browser?: InteractionBrowser
@@ -35,20 +36,19 @@ export type InteractionActions = {
   readonly showPage?: (tabId: string, card?: { readonly interactionId: string; readonly generation: number }) => void
 }
 
-export function InteractionStripes({ sudoWindows, passkeys, actions }: { readonly sudoWindows: readonly RoomSudoWindow[]; /** Passkey prompts of this Room that no request card answers (sudo, access). */ readonly passkeys: readonly PasskeyPopupEntry[]; readonly actions: InteractionActions }) {
+export const InteractionStripes = memo(function InteractionStripes({ sudoWindows, passkeys, actions }: { readonly sudoWindows: readonly RoomSudoWindow[]; /** Passkey prompts of this Room that no request card answers (sudo, access). */ readonly passkeys: readonly PasskeyPopupEntry[]; readonly actions: InteractionActions }) {
   return (
     <>
       {sudoWindows.map(window => <SudoStripe key={window.entryId} window={window} actions={actions} />)}
       <PasskeyStripes passkeys={passkeys} onOpen={(sessionId, interactionId) => { actions.passkey(sessionId, interactionId) }} />
     </>
   )
-}
+})
 
 /** The deadline reads in minutes and the kernel owns it, so this only counts down what the kernel last said. */
 function SudoStripe({ window, actions }: { readonly window: RoomSudoWindow; readonly actions: InteractionActions }) {
-  const [now, setNow] = useState(() => Date.now())
+  const now = useQuarterMinuteNow(true)
   const [busy, setBusy] = useState<"extend" | "revoke" | null>(null)
-  useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 15_000); return () => clearInterval(timer) }, [])
   const minutes = Math.max(0, Math.ceil((window.expiresAtMs - now) / 60_000))
   if (window.expiresAtMs <= now) return null
   const left = minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`
@@ -58,7 +58,7 @@ function SudoStripe({ window, actions }: { readonly window: RoomSudoWindow; read
   }
   const text = `${left} left · until ${formatLocaleTime(window.expiresAtMs)}${window.warned ? " · expiring soon" : ""}`
   return (
-    <article className="agent-work-item" data-sudo-window={window.entryId}>
+    <article className="agent-work-item" data-work-choice="true" data-sudo-window={window.entryId}>
       <span className="work-kind">Sudo</span>
       <span className="work-copy" data-tooltip={text} data-tooltip-overflow="span"><span>{text}</span></span>
       <span className="work-actions">

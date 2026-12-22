@@ -8,16 +8,17 @@ export const phonePromptStyles = `
   .terminal-os .shell > .desktop {
     --phone-prompt-reserve: calc(var(--phone-dock-height, 4rem) + env(safe-area-inset-bottom) + var(--density-radius) + var(--phone-prompt-height, 3.375rem) + var(--density-radius));
   }
-  .terminal-os .shell[data-phone-window="true"] > .desktop > .window-layer {
+  .terminal-os .shell > .desktop > .window-layer {
     --phone-prompt-reserve: calc(env(safe-area-inset-bottom) + var(--density-radius) + var(--phone-prompt-height, 3.375rem) + var(--density-radius));
   }
-  .terminal-os .shell > .dock[data-phone-typing="true"] { transform: translateY(110%); visibility: hidden; transition: none; }
+  /* content-visibility: hidden is non-inherited (avoids ~98-node dock recalcs on prompt focus/blur) while excluding the hidden dock from Tab focus and the accessibility tree. */
+  .terminal-os .shell > .dock[data-phone-typing="true"] { transform: translate3d(0, 110%, 0); opacity: 0; content-visibility: hidden; transition: none; }
   .terminal-os .shell > .prompt-bar {
     position: fixed; grid-area: auto; top: auto; bottom: 0;
     left: max(var(--density-gap), env(safe-area-inset-left)); right: max(var(--density-gap), env(safe-area-inset-right)); width: auto; height: auto;
     padding: 0; transform: translate3d(0, calc(-1 * (var(--phone-dock-height, 4rem) + env(safe-area-inset-bottom) + var(--density-radius))), 0);
     will-change: transform; contain: layout style;
-    transition: transform calc(var(--desk-slide-duration) * 0.75) cubic-bezier(.22, 1, .36, 1);
+    transition: transform calc(var(--desk-slide-duration) * 0.18) cubic-bezier(.22, 1, .36, 1);
   }
   .terminal-os .shell[data-phone-window="true"] > .prompt-bar {
     transform: translate3d(0, calc(-1 * (env(safe-area-inset-bottom) + var(--density-radius))), 0);
@@ -29,9 +30,8 @@ export const phonePromptStyles = `
   .terminal-os .shell > .prompt-bar[data-phone-typing="true"][data-inapp-keyboard="true"] {
     transform: translate3d(0, calc(-1 * (var(--px) * 284 + env(safe-area-inset-bottom) + var(--density-radius))), 0);
   }
-  /* Row 1070: typing above the keyboard, row 2 is + and the provider icon with the model name on the left, the three
-     action buttons on the right; the model's access and effort summary stays in its sheet so the name fits. */
-  .terminal-os .shell .prompt-bar[data-phone-typing="true"] .phone-model-summary { display: none; }
+  /* Row 1070: typing above the keyboard, hide the model's access and effort summary visually while reserving its flex space so toggling typing causes zero layout shift. */
+  .terminal-os .shell .prompt-bar[data-phone-typing="true"] .phone-model-summary { visibility: hidden; pointer-events: none; }
   .terminal-os .shell .prompt-bar[data-phone-folded="true"] { left: auto; }
   .terminal-os .shell .prompt-bar[data-phone-folded="true"] > :not(.phone-show-prompt, style) { display: none; }
   .terminal-os .phone-show-prompt { min-height: var(--touch-target); padding-inline: 0.875rem; border: var(--rule); border-radius: 1rem; background: var(--panel); color: var(--ink); box-shadow: var(--window-shadow); }

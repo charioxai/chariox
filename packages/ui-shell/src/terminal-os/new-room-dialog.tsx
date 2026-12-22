@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { ComponentProps } from "react"
+import { memo, type ComponentProps } from "react"
 import { ChunkLoadFailed } from "./chunk-load-failed.js"
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
 import type { NewRoom } from "./new-room.js"
@@ -14,7 +14,7 @@ export function preloadNewRoomDialog(): void {
   void dialog.load().catch(() => {})
 }
 
-export function NewRoomDialog(props: ComponentProps<typeof NewRoom>) {
+export const NewRoomDialog = memo(function NewRoomDialog(props: ComponentProps<typeof NewRoom>) {
   const state = useDeferredChunk(dialog)
   if (state === "loading") return null
   if (state === "failed") {
@@ -25,4 +25,4 @@ export function NewRoomDialog(props: ComponentProps<typeof NewRoom>) {
     </Overlay>
   }
   return <state.NewRoom {...props} />
-}
+})
