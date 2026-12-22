@@ -31,12 +31,36 @@ struct Claims {
     expires_at_ms: u64,
 }
 
-pub(super) fn issuer() -> Option<VerifyingKey> {
-    let pin = std::env::var("CHARIOX_DIRECT_LEASE_PUBLIC_KEY").ok()?;
-    VerifyingKey::from_bytes(&URL_SAFE_NO_PAD.decode(pin).ok()?.try_into().ok()?).ok()
+const ISSUER_PIN: &str = "CHARIOX_DIRECT_LEASE_PUBLIC_KEY";
+
+/// The key the operator pinned on this machine, or else the one the paired Cloud sent with its
+/// latest relay grant. A bad pin fails closed instead of trusting the other key.
+fn issuer(config: &crate::config::DaemonConfig) -> Option<VerifyingKey> {
+    let encoded = match std::env::var(ISSUER_PIN) {
+        Ok(pin) => pin,
+        Err(std::env::VarError::NotPresent) => config
+            .cloud_relay
+            .as_ref()?
+            .direct_lease_public_key
+            .clone()?,
+        Err(std::env::VarError::NotUnicode(_)) => return None,
+    };
+    VerifyingKey::from_bytes(&URL_SAFE_NO_PAD.decode(encoded).ok()?.try_into().ok()?).ok()
+}
+
+/// A grant saved before this Cloud sent its key: only a new grant brings it.
+pub(in crate::transport::relay_client) fn awaits_issuer_key(
+    config: &crate::config::DaemonConfig,
+) -> bool {
+    std::env::var_os(ISSUER_PIN).is_none()
+        && config
+            .cloud_relay
+            .as_ref()
+            .is_some_and(|profile| profile.direct_lease_public_key.is_none())
 }
 
 fn verify(
+    issuer: &VerifyingKey,
     proof: &str,
     purpose: &str,
     lifetime: u64,
@@ -46,7 +70,7 @@ fn verify(
 ) -> Option<Claims> {
     let (encoded, signature) = proof.split_once('.')?;
     let signature = Signature::from_slice(&URL_SAFE_NO_PAD.decode(signature).ok()?).ok()?;
-    issuer()?
+    issuer
         .verify_strict(format!("{purpose}{encoded}").as_bytes(), &signature)
         .ok()?;
     let claims: Claims = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(encoded).ok()?).ok()?;
@@ -68,12 +92,14 @@ fn verify(
 }
 
 pub(super) fn screen_identity(
+    config: &crate::config::DaemonConfig,
     proof: &str,
     authority: &LocalBrowserAuthority,
     target: &str,
     thumbprint: &str,
 ) -> Option<RelayCallerIdentity> {
     let claims = verify(
+        &issuer(config)?,
         proof,
         "chariox-direct-admit-v1.",
         GRANT_TTL_MS,
@@ -100,6 +126,7 @@ impl LocalBrowserDirect {
         let Request::Renew { sequence, proof } = serde_json::from_str(frame).ok()?;
         let authority = self.refresh_authority()?;
         let claims = verify(
+            &issuer(&self.router.relay_config_snapshot())?,
             &proof,
             PURPOSE,
             LIFETIME_MS,

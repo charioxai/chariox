@@ -35,6 +35,7 @@ fn missing_relay_config_with_cloud_profile_is_cloud_unavailable() {
         kernel_unlinked: false,
         kernel_removal_pending: false,
         token_expires_at_ms: None,
+        direct_lease_public_key: None,
     });
 
     assert!(should_refresh_cloud_relay(&config));
@@ -900,6 +901,7 @@ fn retained_cloud_private_relay_does_not_hydrate_cloud_transport() {
         kernel_unlinked: false,
         kernel_removal_pending: false,
         token_expires_at_ms: None,
+        direct_lease_public_key: None,
     });
 
     config.relay_url = Some("ws://127.0.0.1:47000".into());
@@ -939,6 +941,25 @@ fn token_renewal_waits_at_least_the_hinted_time_and_at_most_a_minute_of_backoff(
         assert!(delay <= Duration::from_secs(61));
     }
     assert!(token_renewal_retry_delay("daemon-a", 0, None) < Duration::from_secs(2));
+}
+
+#[test]
+fn a_saved_grant_without_the_direct_screen_key_is_renewed_once_per_start() {
+    crate::test_support::isolated_env_test!();
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.cloud_relay = Some(Default::default());
+    let mut fetch = true;
+    assert_eq!(grant_to_replace(None, &config, &mut fetch), None);
+    config.relay_token = Some("saved".into());
+    assert_eq!(grant_to_replace(None, &config, &mut fetch), Some("saved"));
+    assert_eq!(grant_to_replace(None, &config, &mut fetch), None);
+    let refused = RefusedCredentials::new("wss://relay.example.test", "refused");
+    assert_eq!(
+        grant_to_replace(Some(&refused), &config, &mut fetch),
+        Some("refused")
+    );
+    config.cloud_relay.as_mut().unwrap().direct_lease_public_key = Some("key".into());
+    assert_eq!(grant_to_replace(None, &config, &mut true), None);
 }
 
 #[test]

@@ -66,7 +66,6 @@ fn configured() -> Option<(u16, DirectScreenRoute)> {
     {
         return None;
     }
-    direct_renew::issuer()?;
     Some((port, DirectScreenRoute { url, network }))
 }
 
@@ -78,7 +77,7 @@ pub(in crate::transport::relay_client) fn start(direct: Arc<LocalBrowserDirect>)
         let Some((port, route)) = configured() else {
             crate::logging::warn_with_fields(
                 "daemon.local_browser",
-                "check direct screen HTTPS URL, loopback port, network and issuer key",
+                "check direct screen HTTPS URL, loopback port and network",
                 serde_json::json!({}),
             );
             return;
@@ -198,7 +197,13 @@ async fn handle(
         return None;
     }
     let thumbprint = public_key_thumbprint(&plaintext.sender_public_key);
-    let identity = direct_renew::screen_identity(&admission, &authority, &target, &thumbprint)?;
+    let identity = direct_renew::screen_identity(
+        &direct.router.relay_config_snapshot(),
+        &admission,
+        &authority,
+        &target,
+        &thumbprint,
+    )?;
     recent.reserve(&envelope.nonce, identity.expires_at_ms)?;
     let mut answer = direct
         .issue_screen_grant(&identity, &offer, ice)

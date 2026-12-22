@@ -63,13 +63,13 @@ fn screen_signal_opens_and_renews_a_real_data_channel_without_a_relay() {
         let kernel = Kernel::new();
         let browser = Browser::new();
         let key = SigningKey::from_bytes(&rand::random());
-        // Process-isolated fixture. The public verifier belongs to the machine.
-        unsafe {
-            std::env::set_var(
-                "CHARIOX_DIRECT_LEASE_PUBLIC_KEY",
-                URL_SAFE_NO_PAD.encode(key.verifying_key().as_bytes()),
-            )
-        };
+        // The operator set nothing on this machine: its Cloud sent the key with a relay grant.
+        let mut config = kernel.projection.snapshot();
+        assert!(direct_renew::awaits_issuer_key(&config));
+        config.cloud_relay.as_mut().unwrap().direct_lease_public_key =
+            Some(URL_SAFE_NO_PAD.encode(key.verifying_key().as_bytes()));
+        assert!(!direct_renew::awaits_issuer_key(&config));
+        kernel.projection.update(config);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let direct = kernel.direct.clone();

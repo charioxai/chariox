@@ -142,6 +142,7 @@ impl Kernel {
             kernel_unlinked: false,
             kernel_removal_pending: false,
             token_expires_at_ms: None,
+            direct_lease_public_key: None,
         });
         let scratch = Scratch(
             std::path::PathBuf::from(config.user_config.state.path.as_ref().unwrap())
@@ -787,6 +788,7 @@ fn mp11_authority_tracks_pairing_origin_and_kernel_key() {
         kernel_unlinked: false,
         kernel_removal_pending: false,
         token_expires_at_ms: None,
+        direct_lease_public_key: None,
     });
     let paired = current_authority(&config).unwrap();
     assert_eq!(paired.origin, ORIGIN);
@@ -2833,6 +2835,11 @@ fn direct_renew_uses_the_open_screen_and_rechecks_its_authority() {
             )
         };
         let kernel = Kernel::new();
+        // The key pinned on the machine wins over the one Cloud sent.
+        let mut config = kernel.projection.snapshot();
+        config.cloud_relay.as_mut().unwrap().direct_lease_public_key =
+            Some(URL_SAFE_NO_PAD.encode(other.verifying_key().as_bytes()));
+        kernel.projection.update(config);
         let browser = Browser::new();
         let identity = browser.identity();
         let now = crate::session::unix_epoch_ms();

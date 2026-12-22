@@ -76,6 +76,7 @@ fn apply_issued_route(
     profile.relay_url = url;
     profile.token_expires_at_ms = Some(expiry);
     profile.kernel_removal_pending = false;
+    profile.direct_lease_public_key = issued.direct_lease_public_key.clone();
     Ok(())
 }
 

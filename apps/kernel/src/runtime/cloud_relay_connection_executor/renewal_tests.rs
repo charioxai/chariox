@@ -96,7 +96,7 @@ async fn renewal_persists_the_issued_expiry_instead_of_the_requested_lifetime() 
         base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode(serde_json::to_vec(&claims).unwrap())
     );
-    let response = serde_json::json!({"token": token, "expiresAt": chrono::DateTime::from_timestamp_millis(expiry.try_into().unwrap()).unwrap().to_rfc3339()}).to_string();
+    let response = serde_json::json!({"token": token, "expiresAt": chrono::DateTime::from_timestamp_millis(expiry.try_into().unwrap()).unwrap().to_rfc3339(), "directLeasePublicKey": "lease-key"}).to_string();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
         api_url: format!("http://{}", listener.local_addr().unwrap()),
@@ -129,6 +129,15 @@ async fn renewal_persists_the_issued_expiry_instead_of_the_requested_lifetime() 
     assert_eq!(
         saved.cloud_relay.as_ref().unwrap().token_expires_at_ms,
         Some(expiry)
+    );
+    assert_eq!(
+        saved
+            .cloud_relay
+            .as_ref()
+            .unwrap()
+            .direct_lease_public_key
+            .as_deref(),
+        Some("lease-key")
     );
     assert!(
         !crate::runtime::cloud_relay_control::cloud_relay_token_refresh_due(
@@ -753,6 +762,7 @@ fn account_grants_require_the_enrolled_realm_and_exact_secure_audience() {
             token: format!("header.{payload}.signature"),
             expires_at: String::new(),
             store_url: None,
+            direct_lease_public_key: None,
         }
     };
     let valid = "wss://selected.example.test/path";

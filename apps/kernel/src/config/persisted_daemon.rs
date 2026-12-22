@@ -67,6 +67,9 @@ pub struct PersistedCloudRelayProfile {
     pub cloud_session_expires_at_ms: Option<u64>,
     #[serde(default)]
     pub token_expires_at_ms: Option<u64>,
+    /// Verifies the direct screen leases this Cloud signs. Each issued relay grant replaces it.
+    #[serde(default)]
+    pub direct_lease_public_key: Option<String>,
 }
 
 impl PersistedCloudRelayProfile {

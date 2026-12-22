@@ -9,13 +9,19 @@ channel. The ordinary grant and handshake still govern admission.
 
 ## Operator setup
 
-Use the same Ed25519 issuer for the account service and its enrolled
-machines. Supply the issuer with its signing key in PEM format through
-its secret manager. Set `CHARIOX_DIRECT_LEASE_PUBLIC_KEY` on each receiving
-machine to the corresponding raw 32-byte public key encoded as unpadded
-base64url. Provision the verifier before enabling issuance. Keep the
-signing key on the issuer. A missing or mismatched verifier causes the
-machine to close the channel on signed renewal.
+Supply the account service with an Ed25519 signing key in PEM format through
+its secret manager. The machine needs only the public half, and gets it from
+its account service with every relay grant. Nothing has to be set on the
+machine. A machine that starts without the key asks for a new grant once, so
+an updated or newly rented machine has it before the first screen connects.
+
+An operator who wants to fix the key by hand can set
+`CHARIOX_DIRECT_LEASE_PUBLIC_KEY` on the machine to the raw 32-byte public key
+encoded as unpadded base64url. That value then replaces the one from the
+account service. A missing or different key causes the machine to close the
+channel on signed renewal, and the screen continues over the relay. After the
+signing key changes, each machine follows with its next grant, at most an hour
+later.
 
 The client requests a fresh signed lease over the issuer's authenticated
 HTTPS connection and sends it through the existing direct channel. The
@@ -39,8 +45,7 @@ invalidates existing sessions.
 ## Start a screen with the relay unavailable
 
 For an account-paired machine, the operator can publish one reachable
-HTTPS address for signalling. Set these variables on the machine alongside
-the issuer verification key.
+HTTPS address for signalling. Set these variables on the machine.
 
 | Variable | Value |
 | --- | --- |
