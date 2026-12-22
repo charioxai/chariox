@@ -321,11 +321,16 @@ pub struct DeviceServices {
     notification_lock: tokio::sync::Mutex<()>,
     #[cfg(test)]
     test_contacts: std::sync::Mutex<Option<TestContacts>>,
+    #[cfg(test)]
+    pub(crate) test_data_cut: std::sync::atomic::AtomicBool,
 }
 
 /// A test's address book: `None` while it does not answer yet; a dropped sender is one that failed.
 #[cfg(test)]
 type TestContacts = tokio::sync::watch::Receiver<Option<Vec<crate::local::ContactSummary>>>;
+
+/// How long a ringing call waits to learn whether it cut this machine's mobile data.
+const DATA_CUT_WAIT: Duration = Duration::from_millis(150);
 
 /// The system service behind each bus-backed area: its bus name and the name a person knows.
 const NETWORK: (&str, &str) = ("org.freedesktop.NetworkManager", "NetworkManager");
@@ -363,6 +368,8 @@ impl DeviceServices {
             notification_lock: tokio::sync::Mutex::new(()),
             #[cfg(test)]
             test_contacts: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_data_cut: Default::default(),
         }
     }
 
@@ -387,6 +394,8 @@ impl DeviceServices {
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
             test_contacts: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_data_cut: Default::default(),
         }
     }
 
@@ -415,6 +424,8 @@ impl DeviceServices {
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
             test_contacts: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_data_cut: Default::default(),
         }
     }
 
@@ -862,6 +873,24 @@ impl DeviceServices {
     /// for the contacts in a feed, which carries none of them.
     pub(crate) fn contacts_mark(&self) -> String {
         self.panels.mark(Followed::Area(DeviceArea::Contacts))
+    }
+
+    /// Whether the network has taken away the mobile data this machine reaches the internet over. Asked while a call
+    /// rings, so services that do not answer at once count as "not known": `false`.
+    pub(crate) async fn mobile_data_cut(&self) -> bool {
+        #[cfg(test)]
+        if self.test_data_cut.load(std::sync::atomic::Ordering::SeqCst) {
+            return true;
+        }
+        let asked = async {
+            let system = self.system(self.environment.waits.call).await.ok()?;
+            Some(mobile::data_cut(&system).await)
+        };
+        tokio::time::timeout(DATA_CUT_WAIT, asked)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false)
     }
 
     async fn run<F>(

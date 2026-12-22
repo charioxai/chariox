@@ -17,6 +17,7 @@ const MODEM: &str = "org.freedesktop.ModemManager1.Modem";
 const MODEM_3GPP: &str = "org.freedesktop.ModemManager1.Modem.Modem3gpp";
 const MODEM_MANAGER_ERROR: &str = "org.freedesktop.ModemManager1.Error.";
 const NETWORK_MANAGER: &str = "org.freedesktop.NetworkManager";
+const NETWORK_MANAGER_PATH: &str = "/org/freedesktop/NetworkManager";
 const DEVICE_TYPE_MODEM: u32 = 8;
 const DEVICE_STATE_ACTIVATED: u32 = 100;
 // MMModemLock.
@@ -25,6 +26,8 @@ const LOCK_SIM_PIN2: u32 = 3;
 const LOCK_SIM_PUK: u32 = 4;
 const LOCK_SIM_PUK2: u32 = 5;
 const RETRIES_UNKNOWN: u32 = 999;
+// MMModem3gppPacketServiceState.
+const PACKET_SERVICE_DETACHED: u32 = 1;
 // MMModemStateFailedReason.
 const FAILED_SIM_MISSING: u32 = 2;
 /// NetworkManager's route priority of the mobile connection: above its Wi-Fi (600), so Wi-Fi keeps the default
@@ -135,6 +138,8 @@ struct Modem {
     registration: MobileRegistration,
     access_technology: Option<MobileAccessTechnology>,
     signal_percent: u8,
+    /// The network carries no mobile data for this modem now, as during a call on a network without voice over LTE.
+    data_detached: bool,
 }
 
 impl Modem {
@@ -203,6 +208,9 @@ impl Modem {
             operator,
             registration,
             signal_percent,
+            data_detached: network.is_some_and(|network| {
+                number(network, "PacketServiceState") == PACKET_SERVICE_DETACHED
+            }),
         })
     }
 
@@ -441,6 +449,28 @@ pub(super) enum DefaultData {
     SimNotReady,
     /// NetworkManager has not exposed the modem device yet; retry once it does.
     WaitingForNetworkDevice,
+}
+
+/// Whether mobile data is this machine's way to the internet and the network has taken it away, as many networks do
+/// from just before a call rings until it ends. A phone that keeps its data during calls stays attached. `false`
+/// while either service does not say.
+pub(super) async fn data_cut(bus: &Connection) -> bool {
+    let manager =
+        OwnedObjectPath::from(ObjectPath::from_static_str_unchecked(NETWORK_MANAGER_PATH));
+    let mobile = Mobile::new(bus);
+    let (route, modem) = tokio::join!(
+        super::properties(bus, NETWORK_MANAGER, &manager, NETWORK_MANAGER),
+        mobile.modem()
+    );
+    // Empty: NetworkManager has let the mobile connection go, and no other one is up.
+    let over_mobile_data = route
+        .ok()
+        .and_then(|manager| {
+            let kind = manager.get("PrimaryConnectionType")?;
+            Some(matches!(kind.downcast_ref::<&str>().ok()?, "gsm" | ""))
+        })
+        .unwrap_or(false);
+    over_mobile_data && modem.is_ok_and(|modem| modem.data_detached)
 }
 
 pub(super) struct Mobile<'a> {

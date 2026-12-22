@@ -378,6 +378,105 @@ fn row_1546_a_blocked_number_never_rings_while_the_address_book_is_silent() {
     );
 }
 
+const NO_DATA: &str =
+    "Incoming call. There’s no internet during this call, so your agent can’t answer";
+
+fn choice_ids(card: &crate::session::RuntimeInteraction) -> Vec<&str> {
+    card.choices().iter().map(|choice| choice.id()).collect()
+}
+
+fn cut_mobile_data(harness: &LocalRouterTestHarness, cut: bool) {
+    harness
+        .runtime_state()
+        .device_services()
+        .test_data_cut
+        .store(cut, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[test]
+fn row_1568_a_call_that_cuts_mobile_data_says_so_and_is_answered_or_declined_by_hand() {
+    let harness = LocalRouterTestHarness::new();
+    let (modem, _) = harness.runtime_state().calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+    for (choice, state) in [
+        ("answer", crate::calls::ModemCallState::Active),
+        ("decline", crate::calls::ModemCallState::Terminated),
+    ] {
+        cut_mobile_data(&harness, true);
+        let (modem_call, scope, card) = ring(&harness, ANNA);
+        assert_eq!(card.message(), NO_DATA);
+        assert_eq!(choice_ids(&card), ["answer", "decline"]);
+        assert!(card.custom_choice().is_none(), "nothing to tell the agent");
+        tap(&harness, &scope, &card, choice);
+        wait_until(&harness, choice, || {
+            modem
+                .get_call("0", &modem_call)
+                .map_or(choice == "decline", |call| call.state == state)
+        });
+        let _ = modem.remote_hangup("0", &modem_call);
+        signal(&harness, ModemSignal::Calls);
+        settle(&harness);
+        assert!(ringing_cards(&harness, "phone").is_empty());
+        assert!(open_calls(&harness).is_empty());
+
+        // The next call with data is offered to the agent as before.
+        cut_mobile_data(&harness, false);
+        let (modem_call, _, card) = ring(&harness, ANNA);
+        assert_eq!(card.message(), "Incoming call");
+        assert_eq!(choice_ids(&card), ["answer", "decline", "agent_answers"]);
+        assert!(card.custom_choice().is_some());
+        modem.remote_hangup("0", &modem_call).unwrap();
+        signal(&harness, ModemSignal::Calls);
+        settle(&harness);
+    }
+}
+
+#[test]
+fn row_1568_data_cut_after_the_card_came_up_leaves_the_call_to_the_person_with_the_reason() {
+    let harness = LocalRouterTestHarness::new();
+    signal(&harness, ModemSignal::Modems);
+    let (_, scope, card) = ring(&harness, ANNA);
+    assert_eq!(choice_ids(&card), ["answer", "decline", "agent_answers"]);
+    cut_mobile_data(&harness, true);
+    tap(&harness, &scope, &card, "agent_answers");
+    wait_until(&harness, "the card with the reason", || {
+        ringing_cards(&harness, "phone")
+            .first()
+            .is_some_and(|(_, card)| card.message() == NO_DATA)
+    });
+    let (scope, card) = ringing_cards(&harness, "phone").remove(0);
+    assert_eq!(choice_ids(&card), ["answer", "decline"]);
+    assert_eq!(
+        open_calls(&harness)[0].agent_unavailable.as_deref(),
+        Some("There’s no internet during this call, so your agent can’t answer")
+    );
+    tap(&harness, &scope, &card, "answer");
+    wait_until(&harness, "the answered call", || {
+        open_calls(&harness)
+            .first()
+            .is_some_and(|call| call.state == CallState::Active)
+    });
+}
+
+#[test]
+fn row_1569_a_call_that_ended_during_a_failed_action_gets_no_card_again() {
+    let harness = LocalRouterTestHarness::new();
+    let (modem, _) = harness.runtime_state().calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+    let (modem_call, scope, card) = ring(&harness, ANNA);
+    // The caller hangs up; the modem's own signal finds the call busy, as while an agent connects.
+    modem.remote_hangup("0", &modem_call).unwrap();
+    tap(&harness, &scope, &card, "answer");
+    wait_until(&harness, "the end of the call", || {
+        open_calls(&harness).is_empty()
+    });
+    settle(&harness);
+    assert!(
+        ringing_cards(&harness, "phone").is_empty(),
+        "a call that is over has no card"
+    );
+}
+
 #[test]
 fn ringing_card_info_log_traces_the_winning_choice_and_external_closures_without_contact_data() {
     crate::test_support::isolated_env_test!();

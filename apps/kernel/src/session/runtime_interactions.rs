@@ -1080,6 +1080,13 @@ impl RuntimeInteraction {
         &self.choices
     }
 
+    /// The card without the choice `id` and without the typed reply that goes with it.
+    pub(crate) fn without_choice(mut self, id: &str) -> Self {
+        self.choices.retain(|choice| choice.id() != id);
+        self.custom_choice = None;
+        self
+    }
+
     pub(crate) fn retain_choices(&mut self, keep: impl FnMut(&RuntimeInteractionChoice) -> bool) {
         self.choices.retain(keep);
     }
