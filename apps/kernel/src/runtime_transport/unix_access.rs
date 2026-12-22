@@ -1790,6 +1790,7 @@ mod tests {
                 },
             ],
         );
+        inventory.pin_fresh_for_tests();
         (app, own_daemon_id)
     }
 

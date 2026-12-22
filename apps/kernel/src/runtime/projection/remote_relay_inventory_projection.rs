@@ -237,6 +237,16 @@ impl RemoteRelayInventoryProjectionStore {
             .refreshed_at_ms
     }
 
+    /// Row 1582: tests with a static seeded inventory and no live relay must not
+    /// fail when a slow machine takes more than `LISTING_MAX_AGE_MS` to run.
+    #[cfg(test)]
+    pub(crate) fn pin_fresh_for_tests(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .refreshed_at_ms = u64::MAX;
+    }
+
     pub(crate) fn should_request_refresh(
         &self,
         now_ms: u64,
@@ -903,6 +913,17 @@ mod tests {
         let (machines, kernels) = projection.snapshot();
         assert!(machines.is_empty());
         assert!(kernels.is_empty());
+    }
+
+    // Row 1582: static seeded test inventories must stay fresh even when a slow host
+    // spends longer than the 1 s gateway listing TTL before reading the list.
+    #[test]
+    fn row_1582_pinned_inventory_stays_fresh_without_depending_on_real_time() {
+        let projection = RemoteRelayInventoryProjectionStore::default();
+        projection.update(super::RemoteMachineInventory::default(), Vec::new());
+        projection.pin_fresh_for_tests();
+        let much_later = super::unix_epoch_ms().saturating_add(60_000);
+        assert!(projection.is_fresh(much_later, 1_000));
     }
 
     // Row 436: one fresh Cloud directory pass records the linked kernel set for that directory,
