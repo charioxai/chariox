@@ -1,10 +1,16 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { app, BrowserWindow, dialog, Menu, session, shell, type MenuItemConstructorOptions, type WebContents } from "electron"
+import { randomBytes } from "node:crypto"
+import { app, BrowserWindow, Menu, session, shell, type MenuItemConstructorOptions, type WebContents } from "electron"
 import {
   buildContextMenuSpec,
   buildElectronMenuSpec,
+  buildLoadErrorDataUrl,
   createElectronSecurityPolicy,
+  createLoadErrorRetryHref,
+  ELECTRON_ERR_ABORTED,
+  formatBlockedNavigation,
+  formatLoadErrorMessage,
   isBenignLoadAbort,
   parseElectronLaunchOptions,
   resolveActivateMode,
@@ -13,6 +19,7 @@ import {
   type ElectronMenuAction,
   type ElectronMenuItemSpec,
   type ElectronSecurityPolicy,
+  type ElectronWebContentsGuard,
 } from "./electron-policy.js"
 import { machineAddress } from "./local-launch.js"
 
@@ -21,6 +28,13 @@ const WINDOW_WEB_PREFERENCES = {
   contextIsolation: true,
   nodeIntegration: false,
 } as const
+
+interface ContentsLoadState {
+  retryHref: string | null
+  retryAction: (() => Promise<void>) | null
+  managedLoadCount: number
+  showingErrorPage: boolean
+}
 
 function toElectronMenuItem(
   item: ElectronMenuItemSpec,
@@ -35,47 +49,94 @@ function toElectronMenuItem(
 function guardWebContents(
   contents: WebContents,
   policy: ElectronSecurityPolicy,
-  hooks: { readonly recoverLocalReload: (target: WebContents) => Promise<void> },
-): void {
+  hooks: {
+    readonly recoverLocalReload: (target: WebContents) => Promise<void>
+    readonly consumeRetryNavigation: (target: WebContents, nextUrl: string) => boolean
+    readonly clearRetryOnNavigate: (target: WebContents, url: string) => void
+    readonly handleUnexpectedLoadFailure: (
+      target: WebContents,
+      params: { readonly errorCode: number; readonly errorDescription: string; readonly validatedUrl: string },
+    ) => void
+    readonly handleBlockedNavigation: (
+      target: WebContents,
+      params: {
+        readonly mode: "local" | "cloud"
+        readonly text: { readonly title: string; readonly message: string; readonly detail: string }
+      },
+    ) => void
+  },
+): ElectronWebContentsGuard {
   const guard = policy.createWebContentsGuard()
   let retriedLocalReload = false
+  let startedUrl = ""
+  const showBlocked = (blockedUrl: string): void => {
+    const text = formatBlockedNavigation({
+      reason: guard.signInStopReason,
+      signInOrigin: guard.activeAuthOrigin,
+      blockedUrl,
+    })
+    const startedLocally = guard.signInStopReason === null
+      && policy.getLocalOrigin() !== null
+      && URL.parse(startedUrl)?.origin === policy.getLocalOrigin()
+    const mode = startedLocally ? "local" : "cloud"
+    // Electron is still inside the blocked navigation's event; load the error page after it.
+    setImmediate(() => { hooks.handleBlockedNavigation(contents, { mode, text }) })
+  }
   // Electron never embeds a general-purpose browser or <webview>; Room browser tabs render
   // the shared kernel browser feed inside @chariox/ui identically to web and phone.
   contents.on("will-attach-webview", event => {
     event.preventDefault()
   })
+  contents.on("did-start-navigation", (_event, url, isInPlace, isMainFrame) => {
+    if (!isMainFrame || isInPlace) return
+    startedUrl = url
+    guard.onDidStartNavigation(url)
+  })
   contents.on("will-redirect", (event, nextUrl) => {
     if (!event.isMainFrame) return
     if (guard.onWillRedirect(contents.getURL(), nextUrl) !== "allow") {
       event.preventDefault()
+      showBlocked(nextUrl)
     }
   })
   contents.on("will-navigate", (event, nextUrl) => {
+    if (hooks.consumeRetryNavigation(contents, nextUrl)) {
+      event.preventDefault()
+      return
+    }
     const decision = guard.onWillNavigate(contents.getURL(), nextUrl)
     if (decision === "allow") return
     event.preventDefault()
     if (decision === "open-external") {
       void shell.openExternal(nextUrl)
+    } else if (decision === "stop-sign-in") {
+      showBlocked(nextUrl)
     }
   })
   contents.on("did-navigate", (_event, url) => {
     guard.onDidNavigate(url)
+    hooks.clearRetryOnNavigate(contents, url)
   })
   contents.on("did-finish-load", () => {
     retriedLocalReload = false
   })
-  contents.on("did-fail-load", (_event, errorCode, _errorDescription, validatedUrl, isMainFrame) => {
-    if (!shouldRecoverLocalReload({
+  contents.on("did-fail-load", (_event, errorCode, errorDescription, validatedUrl, isMainFrame) => {
+    if (!isMainFrame) return
+    if (errorCode === ELECTRON_ERR_ABORTED) return
+    if (shouldRecoverLocalReload({
       isMainFrame,
       errorCode,
       validatedUrl,
       localOrigin: policy.getLocalOrigin(),
       alreadyRetried: retriedLocalReload,
     })) {
+      retriedLocalReload = true
+      void hooks.recoverLocalReload(contents).catch(() => {
+        hooks.handleUnexpectedLoadFailure(contents, { errorCode, errorDescription, validatedUrl })
+      })
       return
     }
-    retriedLocalReload = true
-    void hooks.recoverLocalReload(contents).catch(() => {})
+    hooks.handleUnexpectedLoadFailure(contents, { errorCode, errorDescription, validatedUrl })
   })
   contents.on("context-menu", (_event, params) => {
     const spec = buildContextMenuSpec({
@@ -100,9 +161,12 @@ function guardWebContents(
     }
     if (decision === "open-external") {
       void shell.openExternal(url)
+    } else if (decision === "stop-sign-in") {
+      showBlocked(url)
     }
     return { action: "deny" }
   })
+  return guard
 }
 
 function installSessionPermissionGuards(policy: ElectronSecurityPolicy): void {
@@ -138,68 +202,220 @@ function installApplicationMenu(actions: Readonly<Record<ElectronMenuAction, () 
 
 async function startDesktopApp(): Promise<void> {
   const launchOptions = parseElectronLaunchOptions(process.argv.slice(1), process.env)
-  const target = await resolveElectronLaunchTarget(launchOptions, machineAddress)
-  let lastSurfaceMode: "local" | "cloud" = target.mode
+  let lastSurfaceMode: "local" | "cloud" = launchOptions.mode === "local" ? "local" : "cloud"
   const policy = createElectronSecurityPolicy({
-    localOrigin: target.localOrigin,
-    controlPlaneOrigin: target.controlPlaneOrigin,
+    localOrigin: null,
+    controlPlaneOrigin: launchOptions.controlPlaneUrl.origin,
   })
-
-  installSessionPermissionGuards(policy)
-  app.on("web-contents-created", (_event, contents) => {
-    guardWebContents(contents, policy, {
-      recoverLocalReload: async targetContents => {
-        const freshUrl = await machineAddress()
-        policy.setLocalOrigin(freshUrl.origin)
-        if (!targetContents.isDestroyed()) {
-          await targetContents.loadURL(freshUrl.href).catch(error => {
-            if (!isBenignLoadAbort(error)) throw error
-          })
-        }
-      },
-    })
-  })
+  const guards = new WeakMap<WebContents, ElectronWebContentsGuard>()
+  const loadAppUrl = (contents: WebContents, url: URL): Promise<void> => {
+    guards.get(contents)?.onAppLoad(url.href)
+    return contents.loadURL(url.href)
+  }
+  const loadStates = new WeakMap<WebContents, ContentsLoadState>()
+  const stateFor = (contents: WebContents): ContentsLoadState => {
+    let state = loadStates.get(contents)
+    if (!state) {
+      state = { retryHref: null, retryAction: null, managedLoadCount: 0, showingErrorPage: false }
+      loadStates.set(contents, state)
+    }
+    return state
+  }
 
   const revealWindow = (win: BrowserWindow): void => {
+    if (win.isDestroyed()) return
     if (win.isMinimized()) win.restore()
     if (!win.isVisible()) win.show()
     win.focus()
   }
 
-  const openUrlInWindow = async (url: URL): Promise<BrowserWindow> => {
-    const existing = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0]
-    const win = existing ?? createCharioxWindow()
+  const getOrCreateWindow = (): BrowserWindow => {
+    return BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0] ?? createCharioxWindow()
+  }
+
+  const showLoadErrorInContents = async (
+    target: WebContents,
+    params: {
+      readonly mode: "local" | "cloud"
+      readonly targetUrl?: string | null
+      readonly error: unknown
+      readonly text?: { readonly title: string; readonly message: string; readonly detail: string }
+      readonly retry: () => Promise<void>
+    },
+  ): Promise<void> => {
+    if (target.isDestroyed()) return
+    const state = stateFor(target)
+    const retryHref = createLoadErrorRetryHref(randomBytes(16).toString("hex"))
+    const formatted = params.text ?? formatLoadErrorMessage(params.error, params.mode)
+    const dataUrl = buildLoadErrorDataUrl({
+      title: formatted.title,
+      message: formatted.message,
+      detail: formatted.detail,
+      targetUrl: params.targetUrl ?? null,
+      retryHref,
+    })
+    state.retryHref = retryHref
+    state.retryAction = params.retry
+    state.showingErrorPage = true
+    state.managedLoadCount += 1
     try {
-      await win.loadURL(url.href)
+      await target.loadURL(dataUrl)
+    } catch {
+      // Nothing else to load if the window was destroyed mid-error.
+    } finally {
+      state.managedLoadCount = Math.max(0, state.managedLoadCount - 1)
+    }
+    const win = BrowserWindow.fromWebContents(target)
+    if (win) revealWindow(win)
+  }
+
+  const openUrlInWindow = async (
+    url: URL,
+    mode: "local" | "cloud",
+    retry: () => Promise<void>,
+    targetWindow?: BrowserWindow,
+  ): Promise<BrowserWindow> => {
+    const win = targetWindow && !targetWindow.isDestroyed() ? targetWindow : getOrCreateWindow()
+    const state = stateFor(win.webContents)
+    state.retryHref = null
+    state.retryAction = null
+    state.showingErrorPage = false
+    state.managedLoadCount += 1
+    let loadError: unknown = null
+    try {
+      await loadAppUrl(win.webContents, url)
     } catch (error) {
       if (!isBenignLoadAbort(error)) {
-        if (!existing && !win.isDestroyed()) win.destroy()
-        throw error
+        loadError = error
       }
+    } finally {
+      state.managedLoadCount = Math.max(0, state.managedLoadCount - 1)
     }
+    if (loadError !== null) {
+      await showLoadErrorInContents(win.webContents, {
+        mode,
+        targetUrl: url.href,
+        error: loadError,
+        retry,
+      })
+      return win
+    }
+    lastSurfaceMode = mode
     revealWindow(win)
     return win
   }
 
-  const openLocal = async (): Promise<void> => {
+  const openLocal = async (targetWindow?: BrowserWindow): Promise<void> => {
     try {
       const localUrl = await machineAddress()
       policy.setLocalOrigin(localUrl.origin)
-      await openUrlInWindow(localUrl)
-      lastSurfaceMode = "local"
-    } catch {
-      dialog.showErrorBox("Cannot open local machine", "Start Chariox on this machine with the local interface enabled, then try again.")
+      await openUrlInWindow(localUrl, "local", () => openLocal(targetWindow), targetWindow)
+    } catch (error) {
+      const win = targetWindow && !targetWindow.isDestroyed() ? targetWindow : getOrCreateWindow()
+      await showLoadErrorInContents(win.webContents, {
+        mode: "local",
+        targetUrl: null,
+        error,
+        retry: () => openLocal(win),
+      })
     }
   }
 
-  const openCloud = async (): Promise<void> => {
+  const openCloud = async (targetWindow?: BrowserWindow): Promise<void> => {
+    await openUrlInWindow(
+      launchOptions.controlPlaneUrl,
+      "cloud",
+      () => openCloud(targetWindow),
+      targetWindow,
+    )
+  }
+
+  const openInitialTarget = async (modeOverride?: "auto" | "local" | "cloud"): Promise<void> => {
+    const options = modeOverride ? { ...launchOptions, mode: modeOverride } : launchOptions
     try {
-      await openUrlInWindow(launchOptions.controlPlaneUrl)
-      lastSurfaceMode = "cloud"
-    } catch {
-      dialog.showErrorBox("Cannot open Chariox Cloud", "Check your network connection and Chariox Cloud address, then try again.")
+      const target = await resolveElectronLaunchTarget(options, machineAddress)
+      if (target.localOrigin) policy.setLocalOrigin(target.localOrigin)
+      await openUrlInWindow(
+        target.url,
+        target.mode,
+        () => (target.mode === "local" ? openLocal() : openCloud()),
+      )
+    } catch (error) {
+      const win = getOrCreateWindow()
+      const mode = options.mode === "local" ? "local" : "cloud"
+      await showLoadErrorInContents(win.webContents, {
+        mode,
+        targetUrl: mode === "cloud" ? options.controlPlaneUrl.href : null,
+        error,
+        retry: () => openInitialTarget(options.mode),
+      })
     }
   }
+
+  installSessionPermissionGuards(policy)
+  app.on("web-contents-created", (_event, contents) => {
+    guards.set(contents, guardWebContents(contents, policy, {
+      recoverLocalReload: async targetContents => {
+        const freshUrl = await machineAddress()
+        policy.setLocalOrigin(freshUrl.origin)
+        if (!targetContents.isDestroyed()) {
+          await loadAppUrl(targetContents, freshUrl).catch(error => {
+            if (!isBenignLoadAbort(error)) throw error
+          })
+        }
+      },
+      consumeRetryNavigation: (targetContents, nextUrl) => {
+        const state = stateFor(targetContents)
+        if (!state.retryHref || !state.retryAction || nextUrl !== state.retryHref) {
+          return false
+        }
+        const retry = state.retryAction
+        state.retryHref = null
+        state.retryAction = null
+        state.showingErrorPage = false
+        void retry()
+        return true
+      },
+      clearRetryOnNavigate: (targetContents, url) => {
+        if (url.startsWith("data:text/html")) return
+        const state = stateFor(targetContents)
+        state.retryHref = null
+        state.retryAction = null
+        state.showingErrorPage = false
+      },
+      handleUnexpectedLoadFailure: (targetContents, { errorCode, errorDescription, validatedUrl }) => {
+        const state = stateFor(targetContents)
+        if (state.managedLoadCount > 0 || state.showingErrorPage || validatedUrl.startsWith("data:")) return
+        const parsed = URL.parse(validatedUrl)
+        const isLocal = Boolean(parsed && policy.getLocalOrigin() && parsed.origin === policy.getLocalOrigin())
+        const win = BrowserWindow.fromWebContents(targetContents) ?? undefined
+        void showLoadErrorInContents(targetContents, {
+          mode: isLocal ? "local" : "cloud",
+          targetUrl: validatedUrl || null,
+          error: { code: errorDescription || `ERR_${errorCode}` },
+          retry: async () => {
+            if (isLocal) {
+              await openLocal(win)
+            } else if (parsed && policy.isTrustedAppOrigin(parsed.href)) {
+              await openUrlInWindow(parsed, "cloud", () => openCloud(win), win)
+            } else {
+              await openCloud(win)
+            }
+          },
+        })
+      },
+      handleBlockedNavigation: (targetContents, { mode, text }) => {
+        if (targetContents.isDestroyed() || stateFor(targetContents).showingErrorPage) return
+        const win = BrowserWindow.fromWebContents(targetContents) ?? undefined
+        void showLoadErrorInContents(targetContents, {
+          mode,
+          error: null,
+          text,
+          retry: () => (mode === "local" ? openLocal(win) : openCloud(win)),
+        })
+      },
+    }))
+  })
 
   installApplicationMenu({
     openLocal: () => { void openLocal() },
@@ -213,29 +429,38 @@ async function startDesktopApp(): Promise<void> {
       return
     }
     const mode = resolveActivateMode(lastSurfaceMode, launchOptions.mode)
-    void resolveElectronLaunchTarget({ ...launchOptions, mode }, machineAddress)
-      .then(async next => {
-        if (next.localOrigin) policy.setLocalOrigin(next.localOrigin)
-        await openUrlInWindow(next.url)
-        lastSurfaceMode = next.mode
-      })
-      .catch(() => {
-        if (launchOptions.mode === "local") {
-          dialog.showErrorBox("Cannot open local machine", "Start Chariox on this machine with the local interface enabled, then try again.")
-        } else {
-          void openCloud()
-        }
-      })
+    void openInitialTarget(mode)
   })
 
-  await openUrlInWindow(target.url)
+  await openInitialTarget()
 }
 
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit()
 })
 
-void app.whenReady().then(startDesktopApp).catch(() => {
-  dialog.showErrorBox("Cannot open Chariox", "Start Chariox on this machine with the local interface enabled, or check your Chariox Cloud address, then reopen Desktop.")
-  app.exit(1)
+void app.whenReady().then(startDesktopApp).catch(error => {
+  const win = BrowserWindow.getAllWindows()[0] ?? createCharioxWindow()
+  const formatted = formatLoadErrorMessage(error, "cloud")
+  const retryHref = createLoadErrorRetryHref(randomBytes(16).toString("hex"))
+  const dataUrl = buildLoadErrorDataUrl({
+    title: "Cannot open Chariox",
+    message: "Start Chariox on this machine with the local interface enabled, or check your Chariox Cloud address, then try again.",
+    detail: formatted.detail,
+    targetUrl: null,
+    retryHref,
+  })
+  win.webContents.on("will-attach-webview", event => { event.preventDefault() })
+  win.webContents.on("will-navigate", (event, nextUrl) => {
+    event.preventDefault()
+    if (nextUrl === retryHref) {
+      void startDesktopApp().catch(() => {})
+    }
+  })
+  void win.loadURL(dataUrl).finally(() => {
+    if (!win.isDestroyed()) {
+      win.show()
+      win.focus()
+    }
+  })
 })

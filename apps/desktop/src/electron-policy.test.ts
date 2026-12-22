@@ -1,20 +1,29 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import test from "node:test"
 import {
   buildContextMenuSpec,
   buildElectronMenuSpec,
+  buildLoadErrorDataUrl,
+  buildLoadErrorPageHtml,
   controlPlaneLaunchUrl,
   createElectronSecurityPolicy,
+  createLoadErrorRetryHref,
   DEFAULT_CLOUD_CONTROL_PLANE_URL,
   ELECTRON_ERR_ABORTED,
   ELECTRON_ERR_CONNECTION_REFUSED,
+  formatBlockedNavigation,
+  formatLoadErrorMessage,
   isBenignLoadAbort,
   MAX_AUTH_ORIGIN_HOPS,
+  MAX_SIGN_IN_HOP_MS,
+  MAX_SIGN_IN_HOP_STEPS,
   parseElectronLaunchOptions,
   resolveActivateMode,
   resolveElectronLaunchTarget,
+  sanitizeDisplayUrl,
   shouldRecoverLocalReload,
 } from "./electron-policy.js"
 
@@ -245,4 +254,211 @@ test("local reload recovery, benign abort detection, and Dock activate mode pres
   assert.equal(resolveActivateMode("local", "auto"), "auto")
   assert.equal(resolveActivateMode("cloud", "local"), "local")
   assert.equal(resolveActivateMode("local", "cloud"), "cloud")
+})
+
+test("tracker#390 (a): load failures render an in-window error page with Retry and electron.ts never calls dialog.showErrorBox", () => {
+  const electronSource = readFileSync(new URL("../src/electron.ts", import.meta.url), "utf8")
+  assert.equal(
+    electronSource.includes("showErrorBox"),
+    false,
+    "electron.ts must render load failures inside the window instead of blocking with dialog.showErrorBox",
+  )
+
+  const retryHref = createLoadErrorRetryHref("abc123")
+  assert.equal(retryHref, "https://retry.chariox.invalid/abc123")
+  const retryGuard = createElectronSecurityPolicy({
+    localOrigin: null,
+    controlPlaneOrigin: "https://staging.chariox.com",
+  }).createWebContentsGuard()
+  assert.equal(retryGuard.onWillNavigate("https://staging.chariox.com/terminal", retryHref), "deny")
+  assert.equal(retryGuard.onWindowOpen(retryHref), "deny")
+  assert.equal(
+    sanitizeDisplayUrl("http://127.0.0.1:41234/terminal?local_ui=1#local_ui_ticket=secret-token"),
+    "http://127.0.0.1:41234/terminal",
+    "query and hash secrets must never be rendered in error pages",
+  )
+
+  const formatted = formatLoadErrorMessage(
+    Object.assign(new Error("ERR_CERT_AUTHORITY_INVALID (-202) loading 'https://chariox.com/terminal'"), {
+      code: "ERR_CERT_AUTHORITY_INVALID",
+    }),
+    "cloud",
+  )
+  assert.equal(formatted.title, "Cannot open Chariox Cloud")
+  assert.match(formatted.detail ?? "", /ERR_CERT_AUTHORITY_INVALID/)
+
+  const html = buildLoadErrorPageHtml({
+    title: formatted.title,
+    message: formatted.message,
+    detail: "<script>alert(1)</script> ERR_CERT_AUTHORITY_INVALID",
+    targetUrl: "https://chariox.com/terminal?secret=1#frag",
+    retryHref,
+  })
+  assert.match(html, /Cannot open Chariox Cloud/)
+  assert.match(html, /data-action="retry"/)
+  assert.match(html, new RegExp(`href="${retryHref}"`))
+  assert.match(html, />Retry</)
+  assert.equal(html.includes("<script>"), false, "error detail must be HTML-escaped")
+  assert.equal(html.includes("secret=1"), false, "query params must be stripped from displayed target URL")
+  assert.equal(html.includes("#frag"), false, "hash fragments must be stripped from displayed target URL")
+
+  const dataUrl = buildLoadErrorDataUrl({
+    title: formatted.title,
+    message: formatted.message,
+    detail: formatted.detail,
+    targetUrl: "https://chariox.com/terminal",
+    retryHref,
+  })
+  assert.ok(dataUrl.startsWith("data:text/html;charset=utf-8,"))
+})
+
+const CLOUD = "https://staging.chariox.com"
+const CLOUD_TERMINAL = `${CLOUD}/terminal`
+const LOCAL_TERMINAL = "http://127.0.0.1:41234/terminal"
+const GATE = "https://gate.example.test"
+const GATE_LOGIN = `${GATE}/sign-in?return=%2Fterminal`
+const GATE_VERIFY = `${GATE}/verify`
+const IDP_LOGIN = "https://idp.example.net/authorize"
+
+function signInPolicy() {
+  return createElectronSecurityPolicy({ localOrigin: "http://127.0.0.1:41234", controlPlaneOrigin: CLOUD })
+}
+
+function guardOnGate(now?: () => number) {
+  const guard = signInPolicy().createWebContentsGuard(now)
+  guard.onAppLoad(CLOUD_TERMINAL)
+  guard.onDidStartNavigation(CLOUD_TERMINAL)
+  assert.equal(guard.onWillRedirect("", GATE_LOGIN), "allow")
+  guard.onDidNavigate(GATE_LOGIN)
+  assert.equal(guard.activeAuthOrigin, GATE)
+  return guard
+}
+
+test("tracker#390 (b): the app's own Cloud load may be redirected to one https sign-in page and back", () => {
+  const guard = guardOnGate()
+  assert.equal(signInPolicy().evaluatePermission("media", GATE_LOGIN, GATE_LOGIN), false)
+  guard.onDidStartNavigation(GATE_VERIFY)
+  assert.equal(guard.onWillNavigate(GATE_LOGIN, GATE_VERIFY), "allow")
+  assert.equal(guard.onWillRedirect(GATE_LOGIN, `${CLOUD}/authorized?nonce=xyz`), "allow")
+  assert.equal(guard.activeAuthOrigin, null)
+  assert.equal(guard.onWillRedirect(GATE_LOGIN, CLOUD_TERMINAL), "allow")
+  // The hop ended with the return: the control plane cannot bounce the window out again.
+  assert.equal(guard.onWillRedirect(GATE_LOGIN, GATE_LOGIN), "deny")
+  guard.onDidNavigate(CLOUD_TERMINAL)
+  assert.equal(guard.onWillNavigate(CLOUD_TERMINAL, GATE_LOGIN), "open-external")
+
+  // Same from a window that still shows the local UI, and after a redirect inside the control plane.
+  const switched = signInPolicy().createWebContentsGuard()
+  switched.onAppLoad(CLOUD_TERMINAL)
+  switched.onDidStartNavigation(CLOUD_TERMINAL)
+  assert.equal(switched.onWillRedirect(LOCAL_TERMINAL, `${CLOUD}/start`), "allow")
+  assert.equal(switched.onWillRedirect(LOCAL_TERMINAL, GATE_LOGIN), "allow")
+})
+
+test("tracker#390 (b): links, scripts, popups and other redirects cannot start the sign-in hop", () => {
+  const start = (prepare: (guard: ReturnType<ReturnType<typeof signInPolicy>["createWebContentsGuard"]>) => void) => {
+    const guard = signInPolicy().createWebContentsGuard()
+    prepare(guard)
+    return guard.onWillRedirect(CLOUD_TERMINAL, GATE_LOGIN)
+  }
+  // A link or script to a control-plane address that redirects out. Electron reports start, then will-navigate.
+  assert.equal(start(guard => {
+    guard.onDidStartNavigation(`${CLOUD}/go`)
+    assert.equal(guard.onWillNavigate(CLOUD_TERMINAL, `${CLOUD}/go`), "allow")
+  }), "deny")
+  // The page races the app's own load, with the very same address.
+  assert.equal(start(guard => {
+    guard.onAppLoad(CLOUD_TERMINAL)
+    guard.onDidStartNavigation(CLOUD_TERMINAL)
+    guard.onWillNavigate(CLOUD_TERMINAL, CLOUD_TERMINAL)
+  }), "deny")
+  assert.equal(start(guard => {
+    guard.onAppLoad(CLOUD_TERMINAL)
+    guard.onDidStartNavigation(`${CLOUD}/go`)
+  }), "deny")
+  // A finished app load leaves nothing behind.
+  assert.equal(start(guard => {
+    guard.onAppLoad(CLOUD_TERMINAL)
+    guard.onDidStartNavigation(CLOUD_TERMINAL)
+    guard.onDidNavigate(CLOUD_TERMINAL)
+  }), "deny")
+  // A popup window, or a reload or history step, was never announced by the host.
+  assert.equal(start(guard => { guard.onDidStartNavigation(CLOUD_TERMINAL) }), "deny")
+  // A local load is not a Cloud load.
+  assert.equal(start(guard => {
+    guard.onAppLoad(LOCAL_TERMINAL)
+    guard.onDidStartNavigation(LOCAL_TERMINAL)
+  }), "deny")
+
+  const guard = signInPolicy().createWebContentsGuard()
+  assert.equal(guard.onWillNavigate(CLOUD_TERMINAL, GATE_LOGIN), "open-external")
+  assert.equal(guard.onWindowOpen(GATE_LOGIN), "open-external")
+  for (const bad of ["http://gate.example.test/", "https://user:pass@gate.example.test/", "file:///etc/passwd"]) {
+    guard.onAppLoad(CLOUD_TERMINAL)
+    guard.onDidStartNavigation(CLOUD_TERMINAL)
+    assert.equal(guard.onWillRedirect("", bad), "deny", bad)
+  }
+})
+
+test("tracker#390 (b): a sign-in hop that leaves its host is stopped, including to an identity provider", () => {
+  for (const other of [IDP_LOGIN, LOCAL_TERMINAL, "http://gate.example.test/", "https://gate.example.test:8443/", "file:///etc/passwd"]) {
+    const byRedirect = guardOnGate()
+    assert.equal(byRedirect.onWillRedirect(GATE_LOGIN, other), "deny", other)
+    assert.equal(byRedirect.signInStopReason, "other-address")
+
+    const byPage = guardOnGate()
+    // Electron reports the start first; it must not end the hop by itself.
+    byPage.onDidStartNavigation(other)
+    assert.equal(byPage.onWillNavigate(GATE_LOGIN, other), "stop-sign-in", other)
+    // A stopped hop stays stopped until the error page or a Retry replaces it.
+    assert.equal(byPage.onWillNavigate(GATE_LOGIN, GATE_VERIFY), "stop-sign-in")
+    byPage.onDidNavigate("data:text/html,error")
+    assert.equal(byPage.signInStopReason, null)
+    assert.equal(byPage.activeAuthOrigin, null)
+
+    assert.equal(guardOnGate().onWindowOpen(other), "stop-sign-in", other)
+  }
+
+  const text = formatBlockedNavigation({
+    reason: "other-address",
+    signInOrigin: GATE,
+    blockedUrl: `${IDP_LOGIN}?secret=1`,
+  })
+  assert.equal(text.title, "Sign-in stopped")
+  assert.match(text.message, /must stay on https:\/\/gate\.example\.test/)
+  assert.equal(text.detail, "Blocked: https://idp.example.net")
+})
+
+test("tracker#390 (b): a sign-in hop is bounded by time and by number of steps, but may always return", () => {
+  let now = 1_000
+  const slow = guardOnGate(() => now)
+  now += MAX_SIGN_IN_HOP_MS
+  assert.equal(slow.onWillNavigate(GATE_LOGIN, GATE_VERIFY), "allow")
+  now += 1
+  assert.equal(slow.onWillNavigate(GATE_LOGIN, GATE_VERIFY), "stop-sign-in")
+  assert.equal(slow.signInStopReason, "too-long")
+
+  const looping = guardOnGate()
+  for (let step = 0; step < MAX_SIGN_IN_HOP_STEPS; step += 1) {
+    assert.equal(looping.onWillRedirect(GATE_LOGIN, GATE_VERIFY), "allow")
+  }
+  assert.equal(looping.onWillRedirect(GATE_LOGIN, GATE_VERIFY), "deny")
+  assert.equal(looping.signInStopReason, "too-many-steps")
+  assert.equal(looping.onWillRedirect(GATE_LOGIN, CLOUD_TERMINAL), "allow")
+})
+
+test("tracker#390 (b): a Cloud load that starts /auth/ keeps the multi-provider sign-in path", () => {
+  const guard = signInPolicy().createWebContentsGuard()
+  guard.onAppLoad(CLOUD_TERMINAL)
+  guard.onDidStartNavigation(CLOUD_TERMINAL)
+  assert.equal(guard.onWillRedirect("", `${CLOUD}/auth/login`), "allow")
+  assert.equal(guard.onWillRedirect("", "https://id.example.org/login"), "allow")
+  assert.equal(guard.onWillNavigate("https://id.example.org/login", IDP_LOGIN), "allow")
+  assert.equal(guard.onWillRedirect(IDP_LOGIN, `${CLOUD}/auth/callback?code=ok`), "allow")
+})
+
+test("tracker#390 (c): default Cloud address without configuration points to the live Cloud origin", () => {
+  assert.equal(DEFAULT_CLOUD_CONTROL_PLANE_URL, "https://staging.chariox.com")
+  const opts = parseElectronLaunchOptions([], {})
+  assert.equal(opts.controlPlaneUrl.href, "https://staging.chariox.com/terminal")
 })
