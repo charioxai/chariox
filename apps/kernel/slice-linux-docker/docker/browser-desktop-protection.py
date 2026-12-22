@@ -22,9 +22,17 @@ def _clip(rect, outer):
     return [left, top, right-left, bottom-top] if right > left and bottom > top else None
 
 
+def _is_num(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
 def _screen_scale(window, client):
     """Device pixels per screen DIP proven by the X11 client geometry, or None."""
-    if not isinstance(window, list) or len(window) != 4 or not all(isinstance(v, (int, float)) for v in window) or window[2] <= 0:
+    if (not isinstance(client, (list, tuple)) or len(client) != 4
+            or not all(_is_num(v) for v in client) or client[2] <= 0 or client[3] <= 0):
+        return None
+    if (not isinstance(window, list) or len(window) != 4
+            or not all(_is_num(v) for v in window) or window[2] <= 0 or window[3] <= 0):
         return None
     scale = client[2]/window[2]
     if not MIN_SCALE <= scale <= MAX_SCALE:
@@ -41,11 +49,13 @@ def viewport_rect(page, client, insets):
     the native width must fill the client exactly and the browser UI above is
     the remainder. insets: (left, right, top, bottom) in device pixels.
     """
+    if not isinstance(page, dict):
+        return None
     scale = _screen_scale(page.get('window'), client)
     native = page.get('native')
     if not scale or not isinstance(native, list) or len(native) != 2 or not all(type(v) is int and v > 0 for v in native):
         return None
-    if not isinstance(insets, (list, tuple)) or len(insets) != 4:
+    if not isinstance(insets, (list, tuple)) or len(insets) != 4 or not all(type(v) is int and v >= 0 for v in insets):
         return None
     left, right, top, bottom = insets
     width, height = round(native[0]*scale), round(native[1]*scale)
@@ -68,7 +78,8 @@ def window_masks(protection, client, insets):
     (the masks are clipped to it); an emulated viewport smaller than the Tab
     has no proven anchoring and is refused.
     """
-    if not isinstance(protection, dict) or not isinstance(protection.get('pages'), list):
+    if (not isinstance(protection, dict) or not isinstance(protection.get('pages'), list)
+            or not all(isinstance(page, dict) for page in protection['pages'])):
         return None
     pages = [page for page in protection['pages'] if _screen_scale(page.get('window'), client)]
     if len(pages) != 1:
@@ -80,15 +91,17 @@ def window_masks(protection, client, insets):
     scale = _screen_scale(page['window'], client)
     x, y, width, height = rect
     viewport, dpr, zoom = page.get('viewport'), page.get('dpr'), page.get('zoom')
-    if not (isinstance(viewport, list) and len(viewport) == 2 and viewport[0] >= width-2 and viewport[1] >= height-2 and
-            isinstance(dpr, (int, float)) and isinstance(zoom, (int, float)) and abs(dpr-scale*zoom) <= .01*scale):
+    if not (isinstance(viewport, list) and len(viewport) == 2 and all(_is_num(v) for v in viewport)
+            and viewport[0] >= width-2 and viewport[1] >= height-2
+            and _is_num(dpr) and dpr > 0 and _is_num(zoom) and zoom > 0 and abs(dpr-scale*zoom) <= .01*scale):
         return None
     regions = page.get('regions')
     if not isinstance(regions, list):
         return None
     masks, pad = [], math.ceil(PAD_DIP*scale)
     for region in regions:
-        if not isinstance(region, list) or len(region) != 4 or not all(isinstance(v, int) for v in region):
+        if (not isinstance(region, list) or len(region) != 4
+                or not all(type(v) is int for v in region) or region[2] < 0 or region[3] < 0):
             return None
         rx, ry, rw, rh = region
         placed = _clip([x+rx-pad, y+ry-pad, rw+2*pad, rh+2*pad], rect)
