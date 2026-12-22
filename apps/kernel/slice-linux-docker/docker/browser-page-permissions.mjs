@@ -83,7 +83,10 @@ export class BrowserPagePermissions {
       if (this.requests.size >= 64 || [...this.requests.values()].filter(item => item.target === target).length >= 16) { void this.respond(r, 'denied'); return; }
       const dialogId = randomUUID();
       const dialog = {dialog_id:dialogId, target_id:target, document_id:documentId, kind:'permission', message:permission, origin:context.origin};
-      const timer = isPasskey ? null : setTimeout(() => { void this.answer(dialog, false).catch(() => {}); }, this.timeoutMs);
+      const timer = isPasskey ? null : setTimeout(() => {
+        const current = this.owner.dialogDefaults.permissions.get(dialogId);
+        if (current) void this.answer(current, false).catch(() => {});
+      }, this.timeoutMs);
       timer?.unref?.();
       this.requests.set(dialogId, {...r, timer, waiters:[r]});
       this.owner.dialogDefaults.permissions.set(dialogId, dialog);
@@ -102,8 +105,7 @@ export class BrowserPagePermissions {
         this.owner.dialogDefaults.permissions.delete(dialogId);
         this.changed();
       } else if (r.sessionId === context.sessionId && r.contextId === context.contextId) {
-        r.sessionId = r.waiters[0].sessionId;
-        r.contextId = r.waiters[0].contextId;
+        this.rehomeRequest(dialogId, r);
       }
       return;
     }
@@ -130,7 +132,8 @@ export class BrowserPagePermissions {
         this.owner.connection?.send('Runtime.evaluate', {expression:`globalThis[Symbol.for(${JSON.stringify(responseSlot)})]?.(null,${JSON.stringify(setting)},${JSON.stringify(r.permission)})`, contextId:c.contextId, returnByValue:true}, c.sessionId).catch(() => {})));
 
     } catch (error) {
-      await this.retire(dialog.dialog_id); throw error;
+      if (this.requests.get(dialog.dialog_id) === r) await this.retire(dialog.dialog_id);
+      throw error;
     }
   }
   async respond(r, setting) {
@@ -144,17 +147,44 @@ export class BrowserPagePermissions {
     this.requests.delete(id); this.owner.dialogDefaults.permissions.delete(id); this.changed();
     return Promise.all(r.waiters.map(waiter => this.respond(waiter, setting)));
   }
+  rehomeRequest(id, r) {
+    const next = r.waiters[0];
+    if (!next) return;
+    const targetChanged = r.target !== next.target || r.documentId !== next.documentId;
+    r.sessionId = next.sessionId;
+    r.contextId = next.contextId;
+    r.target = next.target;
+    r.documentId = next.documentId;
+    if (!targetChanged) return;
+    const dialog = this.owner.dialogDefaults.permissions.get(id);
+    if (dialog) {
+      this.owner.dialogDefaults.permissions.set(id, { ...dialog, target_id: next.target, document_id: next.documentId });
+      this.changed();
+    }
+  }
   dropContext(key) {
     const c = this.contexts.get(key); if (!c) return;
     this.contexts.delete(key);
-    for (const [id, r] of this.requests) {
-      if (r.sessionId === c.sessionId && r.contextId === c.contextId) void this.retire(id);
-      else r.waiters = r.waiters.filter(w => w.sessionId !== c.sessionId || w.contextId !== c.contextId);
+    for (const [id, r] of [...this.requests]) {
+      const remaining = r.waiters.filter(w => w.sessionId !== c.sessionId || w.contextId !== c.contextId);
+      if (remaining.length === 0) void this.retire(id);
+      else if (remaining.length !== r.waiters.length || (r.sessionId === c.sessionId && r.contextId === c.contextId)) {
+        r.waiters = remaining;
+        this.rehomeRequest(id, r);
+      }
     }
   }
   dropTarget(target) {
-    for (const [key, c] of this.contexts) if (c.target === target) this.dropContext(key);
-    for (const [id, r] of this.requests) if (r.target === target) this.retire(id);
+    if (!target) return;
+    for (const [key, c] of [...this.contexts]) if (c.target === target) this.dropContext(key);
+    for (const [id, r] of [...this.requests]) {
+      const remaining = r.waiters.filter(w => w.target !== target);
+      if (remaining.length === 0) void this.retire(id);
+      else if (remaining.length !== r.waiters.length || r.target === target) {
+        r.waiters = remaining;
+        this.rehomeRequest(id, r);
+      }
+    }
   }
   changed() { this.owner.onPermissionChanged?.(); }
   clear() { for (const id of this.requests.keys()) this.retire(id); this.contexts.clear(); this.decisions.clear(); }
