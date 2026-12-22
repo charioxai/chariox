@@ -134,8 +134,14 @@ export function createAgentPaneTranscriptRenderController<
       deps.emptyRenderables.delete(agentId)
     }
 
+    const renderables = entryRenderablesForAgent(agentId)
+    const existing = renderables.get(entry.id)
+    if (existing) {
+      scrollbox.remove(existing.wrapper.id)
+      existing.wrapper.destroyRecursively()
+    }
     const renderable = deps.buildEntryRenderable(agentId, entry)
-    entryRenderablesForAgent(agentId).set(entry.id, renderable)
+    renderables.set(entry.id, renderable)
     scrollbox.add(renderable.wrapper)
     if (requestRender) {
       scrollbox.requestRender()
@@ -187,23 +193,24 @@ export function createAgentPaneTranscriptRenderController<
 
   const prunePanes = (session: TSession) => {
     const activeAgentIds = new Set(deps.activeAgentIdsForSession(session))
-    for (const agentId of deps.scrollboxes.keys()) {
+    for (const agentId of [...deps.scrollboxes.keys()]) {
       if (!activeAgentIds.has(agentId)) {
         clearPane(agentId)
         deps.scrollboxes.delete(agentId)
       }
     }
-    for (const agentId of deps.entryRenderables.keys()) {
+    for (const agentId of [...deps.entryRenderables.keys()]) {
       if (!activeAgentIds.has(agentId)) {
         deps.entryRenderables.delete(agentId)
       }
     }
-    for (const agentId of deps.emptyRenderables.keys()) {
+    for (const agentId of [...deps.emptyRenderables.keys()]) {
       if (!activeAgentIds.has(agentId)) {
+        deps.emptyRenderables.get(agentId)?.destroyRecursively()
         deps.emptyRenderables.delete(agentId)
       }
     }
-    for (const agentId of deps.toolStates.keys()) {
+    for (const agentId of [...deps.toolStates.keys()]) {
       if (!activeAgentIds.has(agentId)) {
         deps.toolStates.delete(agentId)
       }
@@ -211,6 +218,12 @@ export function createAgentPaneTranscriptRenderController<
   }
 
   const clearAll = () => {
+    for (const agentId of [...deps.scrollboxes.keys()]) {
+      clearPane(agentId)
+    }
+    for (const empty of deps.emptyRenderables.values()) {
+      empty.destroyRecursively()
+    }
     deps.scrollboxes.clear()
     deps.entryRenderables.clear()
     deps.emptyRenderables.clear()

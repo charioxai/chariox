@@ -37,12 +37,14 @@ export type AgentPaneTranscriptInteractionControllerDeps = {
 export function createAgentPaneTranscriptInteractionController(
   deps: AgentPaneTranscriptInteractionControllerDeps,
 ) {
+  const inFlightBlobLoads = new Set<string>()
+
   const toggleTurn = (
     agentId: string,
     turnId: number | null | undefined,
     toggleEntryId?: number,
   ) => {
-    if (turnId === null || turnId === undefined) {
+    if (turnId === null || turnId === undefined || !Number.isFinite(turnId)) {
       return
     }
     const currentEntries = cloneCompactTranscriptDisplayEntries(deps.currentAgentPaneEntries(agentId))
@@ -61,15 +63,29 @@ export function createAgentPaneTranscriptInteractionController(
   }
 
   const toggleBlob = (agentId: string, entryId: number, collapsed: boolean) => {
+    if (!Number.isFinite(entryId)) {
+      return
+    }
     const currentEntries = cloneCompactTranscriptDisplayEntries(deps.currentAgentPaneEntries(agentId))
     const target = currentEntries.find((entry) => entry.id === entryId)
+    if (!collapsed && target?.historyBlobId && inFlightBlobLoads.has(`${agentId}\0${target.historyBlobId}`)) {
+      return
+    }
     const loadTarget = resolveSessionHistoryBlobLoadTarget(target, collapsed)
     if (loadTarget && deps.loadHistoryBlobContent) {
+      const loadKey = `${agentId}\0${loadTarget.blobId}`
+      if (inFlightBlobLoads.has(loadKey)) {
+        return
+      }
+      inFlightBlobLoads.add(loadKey)
       const loadingEntries = markSessionHistoryBlobLoading(currentEntries, loadTarget.blobId, true) as TranscriptEntry[]
       commitAndRefocus(deps, agentId, currentEntries, loadingEntries)
       void deps.loadHistoryBlobContent(loadTarget.agentId, loadTarget.blobId)
         .then((content) => {
           const latestEntries = cloneCompactTranscriptDisplayEntries(deps.currentAgentPaneEntries(agentId))
+          if (!latestEntries.some((entry) => entry.historyBlobId === loadTarget.blobId && entry.historyBlobLoaded !== true)) {
+            return
+          }
           const nextEntries = replaceSessionHistoryBlobPlaceholder(
             latestEntries,
             loadTarget.blobId,
@@ -80,6 +96,9 @@ export function createAgentPaneTranscriptInteractionController(
         })
         .catch((error) => {
           const latestEntries = cloneCompactTranscriptDisplayEntries(deps.currentAgentPaneEntries(agentId))
+          if (!latestEntries.some((entry) => entry.historyBlobId === loadTarget.blobId && entry.historyBlobLoaded !== true)) {
+            return
+          }
           const nextEntries = markSessionHistoryBlobLoading(
             latestEntries,
             loadTarget.blobId,
@@ -87,6 +106,9 @@ export function createAgentPaneTranscriptInteractionController(
             deps.formatError?.(error) ?? String(error),
           ) as TranscriptEntry[]
           commitAndRefocus(deps, agentId, latestEntries, nextEntries)
+        })
+        .finally(() => {
+          inFlightBlobLoads.delete(loadKey)
         })
       return
     }

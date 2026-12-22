@@ -26,6 +26,9 @@ export function createAuthoritativeIdleController(
   deps: AuthoritativeIdleControllerDeps,
 ) {
   const clear = (nextSession: RuntimeSession) => {
+    if (!nextSession || typeof nextSession !== "object") {
+      return false
+    }
     const transition = sessionAuthoritativeIdleTransitionState({
       nextSession,
       currentStatusLine: deps.getStatusLine(),
