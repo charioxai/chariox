@@ -282,7 +282,7 @@ export function roomCollaborators(session: Record<string, unknown>): readonly st
 }
 
 /** The ordinary kernel snapshot is the authority; shared focus is deliberately ignored. */
-export function readRoomSnapshot(response: unknown, roomId: string): { readonly title: string; readonly setup: readonly RoomSetupStep[]; readonly ownerUserId: string | null; readonly collaborators: readonly string[]; readonly decisions: readonly RoomDecision[]; readonly memberAgentIds: readonly string[]; readonly agents: readonly RoomAgent[]; readonly interactions: readonly RoomInteraction[]; readonly operationStatuses: readonly RoomInteraction[] } {
+export function readRoomSnapshot(response: unknown, roomId: string): { readonly title: string; readonly setup: readonly RoomSetupStep[]; readonly viewerOwnsRoom: boolean; readonly collaborators: readonly string[]; readonly decisions: readonly RoomDecision[]; readonly memberAgentIds: readonly string[]; readonly agents: readonly RoomAgent[]; readonly interactions: readonly RoomInteraction[]; readonly operationStatuses: readonly RoomInteraction[] } {
   const payload = record(record(response)?.SessionState)
   const session = record(payload?.session)
   if (!session || session.id !== roomId || !Array.isArray(session.agents) || !record(payload?.agent_activity)) throw new Error("The machine did not return this Room. Reopen it from the Navigator.")
@@ -291,7 +291,7 @@ export function readRoomSnapshot(response: unknown, roomId: string): { readonly 
   return {
     title: text(session.alias) || roomId,
     setup: readRoomSetup(session.room_setup),
-    ownerUserId: text(session.owner_user_id) || null,
+    viewerOwnsRoom: payload?.viewer_owns_room === true,
     collaborators: roomCollaborators(session),
     interactions: readInteractions(session),
     operationStatuses: records(session.active_interactions).flatMap(raw => { const status = readRoomOperationStatus(raw); return status ? [status] : [] }),

@@ -209,6 +209,7 @@ impl KernelRuntimeState {
         let agent_activity = self.agent_activity_for_session(&session);
         session.apply_projected_agent_activity(&agent_activity);
         Ok(LocalDaemonResponse::SessionState {
+            viewer_owns_room: false,
             room_workflows: crate::runtime::projection::RoomWorkflowInventory::project(
                 &session,
                 crate::session::DEFAULT_LOCAL_USER_ID,
