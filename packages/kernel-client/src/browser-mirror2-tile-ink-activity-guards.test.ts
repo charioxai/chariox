@@ -8,12 +8,14 @@ import {
 import { paintTileInk, tileOutsideBox } from "./browser-mirror2-tile-ink.js"
 
 function makeFakeElement() {
-  const props = new Map<string, string>()
+  const props = new Map<string, { value: string; priority: string }>()
   const children: Array<{ attrs: Map<string, string>; styleMap: Map<string, string>; removed: boolean }> = []
   const element = {
     children,
     style: {
-      setProperty(k: string, v: string) { props.set(k, v) },
+      getPropertyValue(k: string) { return props.get(k)?.value ?? "" },
+      getPropertyPriority(k: string) { return props.get(k)?.priority ?? "" },
+      setProperty(k: string, value: string, priority = "") { props.set(k, { value, priority }) },
       removeProperty(k: string) { props.delete(k) },
     },
     ownerDocument: {
