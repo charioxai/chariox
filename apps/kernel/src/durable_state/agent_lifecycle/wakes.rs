@@ -84,6 +84,8 @@ impl DurableKernelStateStore {
                  WHERE room_id=?1 AND json_extract(payload,'$.state') IN ('scheduled','starting','running','cancelling') \
                  ORDER BY rowid",
             ).map_err(sql)?;
+            #[cfg(test)]
+            q.reset_status(rusqlite::StatementStatus::VmStep);
             let rows = q
                 .query_map([room], |row| row.get::<_, String>(0))
                 .map_err(sql)?;
@@ -260,6 +262,8 @@ impl DurableKernelStateStore {
                     "SELECT payload FROM agent_wakes WHERE {filter} ORDER BY rowid"
                 ))
                 .map_err(sql)?;
+            #[cfg(test)]
+            q.reset_status(rusqlite::StatementStatus::Sort);
             let rows = q
                 .query_map(rusqlite::params_from_iter(values), |r| {
                     r.get::<_, String>(0)

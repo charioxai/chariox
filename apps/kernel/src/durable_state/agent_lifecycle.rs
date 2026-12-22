@@ -1058,6 +1058,8 @@ impl DurableKernelStateStore {
                   ORDER BY rowid DESC LIMIT ?2)) ORDER BY rowid",
             )
             .map_err(sql)?;
+        #[cfg(test)]
+        q.reset_status(rusqlite::StatementStatus::VmStep);
         let rows = q
             .query_map(params![room, sql_integer(finished as u64)?], |r| {
                 Ok((
