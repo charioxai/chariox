@@ -15737,3 +15737,24 @@ test("1394 Wave 197: CarryProvider gates global listeners, CarryPane uses passiv
   const { PhoneModelSheet } = await import("./phone-model-sheet-lazy.js")
   assert.equal((PhoneModelSheet as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "PhoneModelSheet must be memoized")
 })
+
+test("1394 Wave 199: TerminalTabs/TerminalScreen, PhoneModelSheet WorkspaceSubView/SheetBody, Subscriptions RowMenu/RowChoices/Inspector, and AgentPresence LoadedLayer/LoadedPill memoize", async () => {
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
+  const checks: readonly [string, RegExp][] = [
+    ["room-terminal.tsx", /const TerminalTabs = memo\(function TerminalTabs/],
+    ["room-terminal.tsx", /const TerminalScreen = memo\(function TerminalScreen/],
+    ["phone-model-sheet.tsx", /const WorkspaceSubView = memo\(function WorkspaceSubView/],
+    ["phone-model-sheet.tsx", /const SheetBody = memo\(function SheetBody/],
+    ["notification-center/subscriptions-view.tsx", /const RowMenu = memo\(function RowMenu/],
+    ["notification-center/subscriptions-view.tsx", /const RowChoices = memo\(function RowChoices/],
+    ["notification-center/subscriptions-view.tsx", /const Inspector = memo\(function Inspector/],
+    ["ui-actions/agent-presence-chunk.tsx", /const LoadedLayer = memo\(function LoadedLayer/],
+    ["ui-actions/agent-presence-chunk.tsx", /const LoadedPill = memo\(function LoadedPill/],
+  ]
+  for (const [rel, pattern] of checks) {
+    const src = fs.readFileSync(path.join(root, rel), "utf8")
+    assert.match(src, pattern, `${rel} Wave 199 memoization must be present`)
+  }
+})

@@ -268,7 +268,7 @@ function modelCaption(choice: ProviderModelChoice): string | null {
   return null
 }
 
-function WorkspaceSubView({ editor, onDone }: { readonly editor: PhoneSheetWorkspaceEditor; readonly onDone: () => void }) {
+const WorkspaceSubView = memo(function WorkspaceSubView({ editor, onDone }: { readonly editor: PhoneSheetWorkspaceEditor; readonly onDone: () => void }) {
   const [typed, setTyped] = useState(editor.currentPath)
   const { directories, status } = useWorkspaceDirectories(editor.navigator, editor.kernelId, typed, true, "phone-sheet.workspace")
   const path = typed.trim()
@@ -319,9 +319,9 @@ function WorkspaceSubView({ editor, onDone }: { readonly editor: PhoneSheetWorks
       ) : null}
     </div>
   )
-}
+})
 
-function SheetBody({
+const SheetBody = memo(function SheetBody({
   host,
   navigator,
   launch,
@@ -693,7 +693,7 @@ function SheetBody({
       </div>,
     target,
   )
-}
+})
 
 function RoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "room" }>) {
   const { navigator, agent, settings, kernelName, route, workspaceLocation, working, host, onClose } = props

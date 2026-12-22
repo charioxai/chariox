@@ -9,15 +9,15 @@ import type { UiPresence } from "./ui-presence.js"
 
 export const agentPresence = deferredChunk("agent-presence.load", () => import("./agent-presence.js"))
 
-function LoadedLayer({ presence }: { readonly presence: Store<UiPresence> }) {
+const LoadedLayer = memo(function LoadedLayer({ presence }: { readonly presence: Store<UiPresence> }) {
   const loaded = useDeferredChunk(agentPresence)
   return typeof loaded === "string" ? null : <loaded.AgentPresenceLayer presence={presence} />
-}
+})
 
-function LoadedPill({ presence }: { readonly presence: Store<UiPresence> }) {
+const LoadedPill = memo(function LoadedPill({ presence }: { readonly presence: Store<UiPresence> }) {
   const loaded = useDeferredChunk(agentPresence)
   return typeof loaded === "string" ? null : <loaded.AgentPresencePill presence={presence} />
-}
+})
 
 export const AgentPresenceLayer = memo(function AgentPresenceLayer({ presence }: { readonly presence: Store<UiPresence> }) {
   const hasOverlay = useCallback(() => {
