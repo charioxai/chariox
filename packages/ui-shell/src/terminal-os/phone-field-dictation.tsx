@@ -273,16 +273,21 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
       if (typeof view.requestAnimationFrame !== "function") { update(); return }
       if (!raf) raf = view.requestAnimationFrame(update)
     }
+    const onVisibilityChange = () => {
+      if (!view.document.hidden) schedule()
+    }
     update()
     if (typeof view.requestAnimationFrame === "function") raf = view.requestAnimationFrame(update)
     viewport.addEventListener("resize", schedule)
     viewport.addEventListener("scroll", schedule, { passive: true })
     view.addEventListener("resize", schedule)
+    view.document.addEventListener("visibilitychange", onVisibilityChange)
     return () => {
       if (raf && typeof view.cancelAnimationFrame === "function") view.cancelAnimationFrame(raf)
       viewport.removeEventListener("resize", schedule)
       viewport.removeEventListener("scroll", schedule)
       view.removeEventListener("resize", schedule)
+      view.document.removeEventListener("visibilitychange", onVisibilityChange)
       setViewportBottom(null)
     }
   }, [visible, focusedField])

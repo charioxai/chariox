@@ -14514,11 +14514,12 @@ test("1394 Wave 155: CallScreen/CallDock memoize and cache geometry, incoming-ca
     assert.equal(dialog.style.height, "780px")
 
     let heightWrites = 0
+    let trackedHeight = dialog.style.height
     const desc = Object.getOwnPropertyDescriptor(window.CSSStyleDeclaration.prototype, "height")
     Object.defineProperty(dialog.style, "height", {
       configurable: true,
-      get() { return desc?.get?.call(this) ?? "780px" },
-      set(v: string) { heightWrites += 1; desc?.set?.call(this, v) },
+      get() { return trackedHeight },
+      set(v: string) { heightWrites += 1; trackedHeight = v; desc?.set?.call(this, v) },
     })
 
     // Identical viewport event must write 0 inline style mutations.
@@ -14529,6 +14530,33 @@ test("1394 Wave 155: CallScreen/CallDock memoize and cache geometry, incoming-ca
     fakeViewport.height = 500
     for (const fn of listeners.get("resize") ?? []) fn()
     assert.equal(heightWrites, 1, "CallScreen must update height when visualViewport changes")
+
+    // Hidden resize is skipped while backgrounded, then refits on visibilitychange without another resize.
+    let docHidden = true
+    const prevHiddenDesc = Object.getOwnPropertyDescriptor(document, "hidden")
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => docHidden })
+    try {
+      fakeViewport.height = 820
+      for (const fn of listeners.get("resize") ?? []) fn()
+      assert.equal(heightWrites, 1, "CallScreen must skip viewport style writes while document is hidden")
+      assert.equal(dialog.style.height, "500px")
+
+      docHidden = false
+      document.dispatchEvent(new window.Event("visibilitychange"))
+      assert.equal(heightWrites, 2, "CallScreen must refit viewport when document becomes visible again")
+      assert.equal(dialog.style.height, "820px")
+    } finally {
+      if (prevHiddenDesc) Object.defineProperty(document, "hidden", prevHiddenDesc)
+      else delete (document as unknown as Record<string, unknown>).hidden
+    }
+
+    // Verify matching visibilitychange refit & cleanup in phone-model-sheet and phone-field-dictation.
+    const sheetSrc = readFileSync(new URL("../../src/terminal-os/phone-model-sheet.tsx", import.meta.url), "utf8")
+    assert.match(sheetSrc, /scrim\.ownerDocument\.addEventListener\("visibilitychange", onVisibilityChange\)/)
+    assert.match(sheetSrc, /scrim\.ownerDocument\.removeEventListener\("visibilitychange", onVisibilityChange\)/)
+    const dictSrc = readFileSync(new URL("../../src/terminal-os/phone-field-dictation.tsx", import.meta.url), "utf8")
+    assert.match(dictSrc, /view\.document\.addEventListener\("visibilitychange", onVisibilityChange\)/)
+    assert.match(dictSrc, /view\.document\.removeEventListener\("visibilitychange", onVisibilityChange\)/)
   } finally {
     await act(async () => { root.unmount() })
     host.remove()
