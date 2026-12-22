@@ -11,6 +11,7 @@
 // itself. Unread marks are never set here: they are read from the kernel's
 // snapshot, and clearing one means telling the kernel and reading it again.
 import { startKernelMachineAcquisition, type KernelMachineAcquisition } from "../machine-acquisition/kernel-machine-acquisition.js"
+import { startKernelBrowserH264, type KernelBrowserH264 } from "../browser-video/kernel-browser-h264.js"
 import { startKernelUsageLimitResume, type KernelUsageLimitResume } from "../usage-limit/kernel-usage-limit-resume.js"
 import { startKernelDictation, type KernelDictation } from "../dictation/kernel-dictation.js"
 import type { AgentRef } from "../prompt-target.js"
@@ -108,6 +109,7 @@ export interface Navigator {
   /** The "ask before agents use other machines" setting of each kernel. */
   readonly machineAcquisition: KernelMachineAcquisition
   readonly usageLimitResume: KernelUsageLimitResume
+  readonly browserH264: KernelBrowserH264
 
   readonly kernels: Store<KernelsState>
   /** Which machines are online, reconnecting or offline, as one connected kernel says. */
@@ -509,6 +511,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
   }
   const machineAcquisition = startKernelMachineAcquisition(sendUserConfig, kernelId => whenKernelReady(kernels, kernelId))
   const usageLimitResume = startKernelUsageLimitResume(sendUserConfig)
+  const browserH264 = startKernelBrowserH264(sendUserConfig)
   /** Stars with a wish the kernel has not settled, or answered while a Room list read that began earlier was still in flight; that read must not take them back. */
   const stars = new Map<string, Star>()
   let clicked = 0
@@ -1210,6 +1213,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     dictation,
     machineAcquisition,
     usageLimitResume,
+    browserH264,
     openViewLink: kernelId => openKernelLink(kernelId),
     openFileWatchLink: kernelId => deps.openKernelLink(kernelId),
     data,

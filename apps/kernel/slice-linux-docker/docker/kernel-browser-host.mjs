@@ -250,6 +250,8 @@ export class KernelBrowserHost {
     this.protection = { values: [], targets: [], unknown: false };
     // MP-08/MP-11: desktop consumers place CDP protection regions on X11 pixels.
     if (this.chromium.desktop) this.chromium.desktop.browser = () => this.browser;
+    // The owner's H.264 setting (kernel config `browser.h264`): off, no stream asks for H.264, so OpenH264 is neither downloaded nor used.
+    this.h264 = process.env.CHARIOX_BROWSER_H264 !== '0';
     this.desktopDisplay = new DesktopDisplay(this);
     this.onNativeInput = () => this.desktopDisplay.wake();
     this.nativeAccessibility = new NativeAccessibility({binding:()=>this.chromium.desktop?.binding()});
@@ -976,7 +978,7 @@ export class KernelBrowserHost {
       const policy=this.protection,generation=this.generation;
       // MP-08/MP-10: a refused native start is retried on the backoff, not per credit.
       const retryAt=this.nativeRetryAt?.get(tab.tab_id);
-      let source=retryAt?.document===tab.document_id&&performance.now()<retryAt.at?null:await selectNativeCapture({display:this.chromium.display,refused:reason=>this.nativeScope(reason),create:async()=>{
+      let source=retryAt?.document===tab.document_id&&performance.now()<retryAt.at?null:await selectNativeCapture({display:this.h264?this.chromium.display:undefined,refused:reason=>this.nativeScope(reason),create:async()=>{
         // MP-08/MP-10/MP-11: one tab owns the window. A live native viewer on
         // another tab keeps it; otherwise retire other native sources and claim
         // the foreground before the source brings this tab to front.
@@ -1232,17 +1234,33 @@ export class KernelBrowserHost {
   /** PERF_AUDIT 4.2.3 (protocol 540): a viewer that holds frames pushed before its registration
    * response asks for its first frame at registration; the kernel's relay pump starts there
    * instead of waiting for the viewer's first acknowledgement (one round trip per stream open). */
-  initialPush(command, result) {
+  async initialPush(command, result) {
     const stream = command.initial_push === true && this.displays.get(result?.subscription_id);
     if (stream) stream.initial_push = true;
+    // H.264 was turned off while this stream was being made.
+    if (result?.codec === 'avc1.420033' && !this.h264) { await this.removeDisplay(result.subscription_id); throw new UserDomainRefusal('stale_reference', 'display_retired'); }
     return result;
+  }
+  /** A display offer without H.264 while the owner has it off: every path below then picks another codec. */
+  admittedOffer(command) {
+    return this.h264 || command?.op !== 'display_subscribe' || !Array.isArray(command.codecs) ? command
+      : { ...command, codecs: command.codecs.filter(codec => codec !== 'avc1.420033') };
+  }
+  /** Every running stream was made for the other setting: it ends here and its viewer opens a new one. */
+  async setH264(h264) {
+    if (this.h264 === h264) return;
+    this.h264 = h264;
+    await Promise.all([...this.displays.values()].map(stream => this.removeDisplay(stream)));
+    await this.closeCompositors();
+    this.nativeRetryAt = undefined;
+    this.stateSignal.notify();
   }
   // MP-08/MP-10/MP-11 (BROWSER-UX-14): the band's window epoch (for a 519 BrowserChrome
   // subscription) and the Tab Chrome's own strip shows, as last observed by the kernel.
   chromeWindow() {
     const tabbed = this.chromeWindows?.bound?.tabbed;
-    // MP-11: only the managed lockdown refuses fullscreen; without it no band is offered.
-    if (!featureOn("CHARIOX_KERNEL_BROWSER_DISPLAY") || this.chromium?.policy !== "managed" || !(tabbed?.isBandCurrent ?? tabbed?.isCurrent)?.()) return null;
+    // MP-11: only the managed lockdown refuses fullscreen; without it no band is offered. The band is H.264 only.
+    if (!this.h264 || !featureOn("CHARIOX_KERNEL_BROWSER_DISPLAY") || this.chromium?.policy !== "managed" || !(tabbed?.isBandCurrent ?? tabbed?.isCurrent)?.()) return null;
     const active = [...this.tabs.values()].find(tab => tab.target_id === this.activeTarget);
     // Protocol 530: the window's own popups (menus, omnibox dropdown, extension popups, bubbles).
     // MP-08/MP-10: restoring Apps temporarily focus their own windows. The
@@ -1963,6 +1981,7 @@ export class KernelBrowserHost {
     await hold.lease?.release().catch(() => {});
   }
   async requestNow(command, { signal, inputGuard, nativeDisplay } = {}) {
+    command = this.admittedOffer(command);
     const scope = command.observed_by ?? (command.focused_agent ? "focused-agent" : "adapter");
     assertNotCancelled(signal);
     if (command.op.startsWith("mirror_") && !featureOn("CHARIOX_KERNEL_BROWSER_MIRROR")) throw new Error("MP-08: DOM mirror disabled");
@@ -2162,13 +2181,15 @@ export class KernelBrowserHost {
     // A Tab display is a crop of the browser's own display. A browser without one would answer with a CDP display at the
     // viewer's layout size, which no viewer accepts as a Tab display: it says once that it never can.
     if(command.op==='display_subscribe'&&command.tab_display===true&&!this.chromium.desktop?.binding?.())throw Object.assign(Error('MP-08: region video needs the browser\'s own display'),{capabilityRefusal:'tab_display_no_desktop'});
+    // The crop is H.264 only. Unlike a browser without a display this can change, so the viewer may ask again at its next navigation.
+    if(command.op==='display_subscribe'&&command.tab_display===true&&!this.h264)throw Object.assign(Error('MP-08: tab video needs H.264, which is off on this machine'),{capabilityRefusal:'tab_display_h264_off'});
     // MP-08/MP-10/MP-11: allocated536 default fallback never resizes the owned desktop.
     // The visible-page adapter attests H.264; an offer without it (no decoder, VP8/VP9 only) takes the CDP display below.
     // Row 665: a background Tab (not tab_display) skips native visible-page capture and falls through to CDP DisplayStream.
     if(command.op==='display_subscribe'&&!command.target&&command.codecs?.includes?.('avc1.420033')&&this.chromium.desktop?.binding?.()){
       const background=command.tab_display!==true&&await this.isBackgroundTab(this.tabs.get(command.tab_id));
       if(!background){
-        try{return this.initialPush(command,await subscribeVisiblePage(this,command,scope,signal));}
+        try{return await this.initialPush(command,await subscribeVisiblePage(this,command,scope,signal));}
         catch(error){const png=pngFallbackCommand(error,command);if(!png)throw error;this.timing('native_visible_page_png_fallback',timestamp());command=png;}
       }
     }
@@ -2720,6 +2741,10 @@ export class KernelBrowserHost {
         for(const owner of owners){await this.nativeComputer.retire(owner);for(const observer of this.nativeAccessibility.observers.keys())if(observer.startsWith(owner+':'))this.nativeAccessibility.retire(observer);}
         return { id: request.id, ok: true, result: { revoked: true } };
       }
+      if (request.method === "host.video_codecs") {
+        await this.setH264(request.params.h264 === true);
+        return { id: request.id, ok: true, result: { updated: true } };
+      }
       if (request.method === "host.web_bot_auth_policy") {
         const params = request.params ?? {};
         this.browser?.webBotAuth?.applyProjectPolicy(params.projects, params.reset, params.revision ?? 0);
@@ -2801,7 +2826,7 @@ export class KernelBrowserHost {
         const nativeParams={...request.params,observed_by:observer};
         if (request.params.op === 'display_subscribe') {
           if(!featureOn('CHARIOX_KERNEL_BROWSER_DISPLAY'))throw new Error('MP-08: display disabled');
-          return {id:request.id,ok:true,result:await this.desktopDisplay.subscribe(nativeParams,request.params.observed_by??'terminal')};
+          return {id:request.id,ok:true,result:await this.desktopDisplay.subscribe(this.admittedOffer(nativeParams),request.params.observed_by??'terminal')};
         }
         if (['installed_applications','launch_application'].includes(request.params.op)) {
           const binding=this.chromium.desktop?.binding();
@@ -2916,7 +2941,7 @@ export class KernelBrowserHost {
       throw new Error("MD-2: unsupported host method");
     } catch (error) {
       // MP-11: only fixed error classes/codes and public source positions.
-      this.timing(error?.capabilityRefusal==='tab_display_no_desktop'?'tab_display_no_desktop':hostErrorLabel(error),timestamp());
+      this.timing(error?.capabilityRefusal??hostErrorLabel(error),timestamp());
       if (error instanceof UserDomainRefusal || error instanceof CaptureRefusal) return {id:request.id,ok:false,error:{code:error.code,message:error.message}};
       if (browserAtEntry && this.recovery?.enabled && (browserAtEntry !== this.browser || browserAtEntry.connection?.isOpen?.() === false)) {
         const exitInfo = browserAtEntry.exitInfo ?? await this.chromium?.awaitExitInfo?.(80, browserAtEntry.connection) ?? this.browserExitInfo(browserAtEntry);

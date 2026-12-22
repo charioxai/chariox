@@ -21,6 +21,7 @@ The feed column names the subscription that supplies new data. A dash means the 
 | `agents.usage_limit_resume` | kernel | persist | kernel-poll | — | settings |
 | `app.dev_mode` | room | persist | kernel-request | — | app-view |
 | `app.folder_grants` | kernel | persist | kernel-request | — | app-view |
+| `browser.video_codec` | kernel | persist | kernel-poll | — | settings |
 | `component_updates` | kernel | persist | kernel-request | — | sidebar, settings |
 | `contacts.list` | kernel | memory | kernel-feed | device_area | contacts, phone, messages |
 | `device.airplane` | kernel | memory | kernel-feed | device_area | settings |

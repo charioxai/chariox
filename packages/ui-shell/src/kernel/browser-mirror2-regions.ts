@@ -54,6 +54,8 @@ type RegionDisplay = {
  * (`native_worker_native_codec_unavailable`: probe timeout, OpenH264 download) can pass and is retried. */
 export const regionNeverBinds = (error: unknown): boolean =>
   error instanceof Error && /\b(?:region_video_no_display|native_worker_native_codec_incompatible)\b/.test(error.message)
+/** The machine's owner has H.264 off, and a Tab's own video is H.264 only. */
+export const tabVideoIsOff = (error: unknown): boolean => error instanceof Error && /\btab_video_h264_off\b/.test(error.message)
 const hostNeverBinds = (error: unknown): boolean =>
   error instanceof Error && /\bnative_worker_native_codec_incompatible\b/.test(error.message)
 type Entry = { abort: AbortController; slot: Mirror2RegionSlot; sequence: number; surface?: Mirror2RegionSurface; display?: RegionDisplay; geometry?: Mirror2RegionGeometry; done: Promise<void>; retryAt: number; retired: boolean; presented: boolean }

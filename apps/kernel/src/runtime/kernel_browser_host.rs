@@ -16,7 +16,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,8 @@ pub(crate) struct KernelBrowserHost {
     /// Counts ownership changes, taken under the actor lock, so the browser host can order their input retirements.
     authority_epoch: Arc<AtomicU64>,
     web_bot_auth_revision: Arc<AtomicU64>,
+    /// The owner's `browser.h264`: what the next controller starts with.
+    h264: Arc<AtomicBool>,
     terminal_leases: terminal_lease::TerminalLeases,
     person_inputs: Arc<person_input::PersonInputs>,
 }
@@ -255,9 +257,13 @@ impl KernelBrowserAdmission {
 impl KernelBrowserHost {
     #[cfg(test)]
     pub(crate) fn new(root: PathBuf) -> Self {
-        Self::for_database(root.clone(), &root.join("kernel.db")).expect("test database path")
+        Self::for_database(root.clone(), &root.join("kernel.db"), true).expect("test database path")
     }
-    pub(crate) fn for_database(root: PathBuf, database: &std::path::Path) -> std::io::Result<Self> {
+    pub(crate) fn for_database(
+        root: PathBuf,
+        database: &std::path::Path,
+        h264: bool,
+    ) -> std::io::Result<Self> {
         let app_storage_root = chariox_app_runtime::worker_process::wasm::storage::root(database)
             .map_err(std::io::Error::other)?;
         let root = root.join("kernel-browser");
@@ -270,6 +276,7 @@ impl KernelBrowserHost {
             app_storage_root,
             authority_epoch: Arc::default(),
             web_bot_auth_revision: Arc::default(),
+            h264: Arc::new(AtomicBool::new(h264)),
             terminal_leases: Arc::default(),
             person_inputs: Arc::default(),
         })
@@ -367,6 +374,36 @@ impl KernelBrowserHost {
         }
         Ok(())
     }
+    /// Running controllers end the streams of the other setting; a controller that starts later reads it at start.
+    pub(crate) fn update_h264(&self, h264: bool) -> Result<(), String> {
+        self.h264.store(h264, Ordering::SeqCst);
+        let browsers = self
+            .inner
+            .lock()
+            .map_err(|_| "browser host lock poisoned")?
+            .browsers
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        // One browser that fails must not leave the others on the old setting.
+        let mut result = Ok(());
+        for browser in browsers {
+            result = result.and(Self::tell_h264(&browser, h264));
+        }
+        result
+    }
+    fn tell_h264(
+        browser: &Mutex<BrowserControllerProcessStdioBackend>,
+        h264: bool,
+    ) -> Result<(), String> {
+        let mut backend = browser
+            .lock()
+            .map_err(|_| "browser operation lock poisoned")?;
+        if backend.host_is_live()? {
+            backend.host_request("host.video_codecs", serde_json::json!({"h264": h264}))?;
+        }
+        Ok(())
+    }
     pub(crate) fn web_bot_auth_revision(&self) -> u64 {
         self.web_bot_auth_revision.load(Ordering::SeqCst)
     }
@@ -449,7 +486,8 @@ impl KernelBrowserHost {
                 ],
                 Duration::from_secs(20),
             )
-            .for_host();
+            .for_host()
+            .with_h264(self.h264.clone());
             state
                 .retire_lanes
                 .insert(user.into(), backend.retire_lane());
@@ -484,7 +522,8 @@ impl KernelBrowserHost {
             vec![script.display().to_string(), root.display().to_string()],
             timeout,
         )
-        .for_host();
+        .for_host()
+        .with_h264(self.h264.clone());
         let mut state = self.inner.lock().unwrap();
         state
             .retire_lanes
@@ -2396,6 +2435,8 @@ mod tests {
 mod actor_tests;
 #[cfg(test)]
 mod dialog_tests;
+#[cfg(test)]
+mod h264_tests;
 #[cfg(test)]
 mod restart_tests;
 #[cfg(test)]

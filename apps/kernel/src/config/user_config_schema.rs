@@ -66,6 +66,7 @@ pub(super) fn entries() -> Vec<UserConfigSchemaEntry> {
         entry("relay.url", "string|null", &[], true, true, "no_runtime_effect", "unwired", "Persisted user-config relay URL; daemon relay connection currently uses daemon config."),
         entry("agents.offload_without_asking", "bool", &["true", "false"], true, true, "runtime_config", "live", "Agents may offload and acquire machines without asking, within the daily budget; outside it the owner is asked."),
         entry("agents.offload_daily_cap_micros", "u64", &[], true, true, "runtime_config", "live", "The daily budget for machines acquired without asking, per UTC day, in millionths of the account's currency; unset, the account's daily limit is the budget."),
+        entry("browser.h264", "bool", &["true", "false"], true, true, "runtime_config", "live", "Browser and screen video in H.264, which may use the OpenH264 Video Codec provided by Cisco Systems, Inc. Off: VP8, no OpenH264 download or use, and no hardware H.264."),
         entry("agents.usage_limit_resume", "enum", &["ask", "automatic"], true, true, "runtime_config", "live", "What the kernel does when an agent hits a usage limit: ask the person, or resume it automatically when usage is back."),
         entry("relay.accept_remote_leases", "bool", &["true", "false"], true, true, "runtime_config", "live", "Allow this kernel to accept same-user remote execution leases."),
         entry("history.operational.enabled", "bool", &["true", "false"], true, false, "runtime_config", "live", "Record searchable operational history."),

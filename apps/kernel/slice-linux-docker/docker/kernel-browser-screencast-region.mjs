@@ -4,6 +4,7 @@
 import {randomUUID} from 'node:crypto';
 import {UserDomainRefusal} from './kernel-browser-refusal.mjs';
 import {assertNotCancelled} from './browser-controller-actions.mjs';
+import {regionCodecs} from './kernel-browser-display-admission.mjs';
 import {DisplayStream,PortableEncoder} from './kernel-browser-display.mjs';
 import {BrowserEncoder} from './kernel-browser-webcodecs.mjs';
 import {DirectVideoCapture,DirectVideoEncoder} from './kernel-browser-direct-video.mjs';
@@ -32,14 +33,14 @@ function warmSpareEncoder(host){
 export async function subscribeScreencastRegion(host,command,scope,signal,{Screencast}){
  const target=command.target,tab=await host.displayTarget(command),policy=host.protection,generation=host.generation;
  if(tab.tab_id!==command.tab_id||!host.mirror.v2?.regions||typeof host.screencastFor!=='function')refuse();
- const {kind,...reference}=target;
+ const {kind,...reference}=target,codec=regionCodecs.find(value=>command.codecs.includes(value));
  const lease=await host.mirror.v2.regions.resolve({...reference,generation},scope,{signal});
  let source,stream,encoder=null,usedDirect=false;
  const pickBrowserEncoder=async()=>{
   if(!host.browser?.resolvePageTarget||!tab.target_id)return null;
   const candidate=new BrowserEncoder(host.browser,tab.target_id,null,{preferSoftware:process.env.CHARIOX_BROWSER_DISPLAY_SOFTWARE==='1'});
   try{
-   if(await candidate.probe('avc1.420033'))return candidate;
+   if(await candidate.probe(codec))return candidate;
   }catch{}
   await candidate.close().catch(()=>{});
   return null;
@@ -130,7 +131,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   if(directTarget&&!(directClipped&&(width<16||height<16))&&allowed(policy)){
    host.directVideoRegions??=new Set();
    const candidate=new DirectVideoCapture({
-    ...directTarget,tab,width,height,bitrate:command.bitrate,codec:'avc1.420033',policy,allowed,
+    ...directTarget,tab,width,height,bitrate:command.bitrate,codec,policy,allowed,
     clipped:directClipped,
     cropX:directClipped?placement.x:0,
     cropY:directClipped?placement.y:0,
@@ -176,7 +177,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   }
   if(host.protection!==policy||!await lease.isCurrent())refuse();
   const result={source_kind:'region',binding_id:lease.binding_id,document_id:lease.document_id,sequence:lease.sequence,generation,
-   subscription_id:`host-display-${randomUUID()}`,codec:'avc1.420033',bitrate:command.bitrate,device_scale_factor:scale,
+   subscription_id:`host-display-${randomUUID()}`,codec,bitrate:command.bitrate,device_scale_factor:scale,
    css_width:source.region.css_width,css_height:source.region.css_height,region_offset:placement};
   stream=new DisplayStream({...result,tab_id:tab.tab_id,observed_by:scope,relay_binary:command.codecs.includes('chariox-relay-binary-v96'),
    dependencies:command.codecs.includes('chariox-video-dependencies-v1'),stripes:false},{timing:host.timing,encoder});

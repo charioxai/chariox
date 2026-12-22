@@ -480,6 +480,7 @@ impl DaemonApp {
                 crate::runtime::kernel_browser_host::KernelBrowserHost::for_database(
                     config.private_runtime_state_root(),
                     &config.durable_state_path(),
+                    config.user_config.browser.h264,
                 )
                 .map_err(|_| DaemonError::InvalidConfig {
                     field: "durable_state_path",

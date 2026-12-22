@@ -220,6 +220,7 @@ pub(crate) use managed_kernel_quiescence_state::{
     ManagedKernelQuiescenceOutcome,
 };
 mod agent_grants;
+mod browser_h264_runtime;
 mod claude_permission_rules;
 mod provider_launch_defaults_owned_state;
 mod provider_relaunch_runtime;

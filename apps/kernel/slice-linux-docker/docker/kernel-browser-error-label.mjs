@@ -7,6 +7,8 @@ export const browserUserMessages = Object.freeze({
  probe: 'MP-08: the browser namespace probe did not complete successfully. Ask the host operator to check the service configuration and the Bubblewrap and util-linux installation, then retry',
  launcher: 'MP-08: the browser namespace launcher is unavailable. Install util-linux or repair the Chariox host installation, then retry',
 });
+/** A Computer screen without H.264 is encoded by the Python video library; the person can act on either half of this. */
+export const videoLibraryMissing='This screen cannot be shown while H.264 video is off, because this machine has no Python video library. Turn H.264 video back on in Settings > Apps > Browser, or install the library on this machine (python3 -m pip install av)';
 // MP-11: opt-in diagnostics identify public code, never exception/page values.
 const names=new Set(['Error','TypeError','RangeError','ReferenceError','SyntaxError']);
 const files=new Set(['linux-owned-desktop.mjs','native-keyboard-channel.mjs','kernel-browser-host.mjs','kernel-browser-process.mjs','kernel-browser-owned-display.mjs','kernel-browser-linux.mjs','kernel-browser-display.mjs','kernel-browser-motion.mjs','kernel-browser-native.mjs','kernel-browser-native-worker.mjs','kernel-browser-native-pipe.mjs','kernel-browser-native-credit.mjs','kernel-browser-refiner.mjs','kernel-browser-pixels.mjs','kernel-browser-pixel-worker.mjs','kernel-browser-display-capture.mjs','kernel-browser-display-credit.mjs','browser-controller-cdp.mjs','browser-controller-actions.mjs','browser-controller-compatibility.mjs','kernel-browser-mirror2.mjs','native-computer.mjs','browser-protection-regions.mjs']);
@@ -54,6 +56,7 @@ const fixedReasons=new Map([
  ['browser window geometry unavailable; refresh the browser view and resize again','browser_resize_geometry_unavailable'],
  ['MP-08: region video needs the browser\'s own display','region_video_no_display'],
  ['MP-08: region video portable encoder unavailable','region_video_no_display'],
+ ['MP-08: tab video needs H.264, which is off on this machine','tab_video_h264_off'],
  ['MP-11: native keys held; release desktop input first','native_keys_held'],
  ['MP-08: physical key channel unavailable (Pillow missing)','native_keyboard_pillow_missing'],
  ['MP-08: physical key channel unavailable (Xlib missing)','native_keyboard_xlib_missing'],
@@ -138,6 +141,7 @@ export function hostErrorLabel(error) {
 // Keep kernel_browser_failed as the outer code; no serialized contract changes.
 // Existing Web clients match this sentence when retrying a read; append the cause.
 export function hostFailureMessage(error) {
+ if(error?.message===videoLibraryMissing)return error.message;
  if(fixedReasons.get(error?.message)==='browser_user_unavailable')return error.message;
  const label=hostErrorLabel(error);
  return 'MD-2: host browser operation failed; refresh state or check host browser readiness ('+(label.startsWith('host_error ')?label.slice('host_error '.length):label)+')';

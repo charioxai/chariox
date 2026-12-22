@@ -1662,7 +1662,7 @@ export class Mirror2 {
     }
     // Row 448: the refresh is done even when its leases carry the pixels. Left due, it ended every long poll at once:
     // a static full-page canvas answered each credit with an empty packet (~1300 a second) and its leases churned.
-    if (this.host.chromium?.display && regionOverBudget(boxes, viewport)) return [];
+    if (this.host.h264 !== false && this.host.chromium?.display && regionOverBudget(boxes, viewport)) return [];
     // The viewer keeps a still until replaced: unchanged pixels are not sent again.
     if (reset || !stream.tileHashes) stream.tileHashes = new Map();
     // T3: the regions whose last sent still was proven opaque from its own pixels (elementPixels' `opaque`), never shown.
@@ -1705,7 +1705,7 @@ export class Mirror2 {
     if (!shots.length) return out;
     // Do not block initial reset DOM delivery on a slow CDP viewport screenshot crop when a live display is present;
     // capture the crop on the immediately following credit once the page copy is already painted.
-    if (reset && this.host.chromium?.display) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
+    if (reset && this.host.h264 !== false && this.host.chromium?.display) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
     boxes = shots;
     // A closed root's still covers what its content paints (ink), placed relative to its host's box.
     const area = b => b.ink ?? b.box;

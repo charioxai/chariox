@@ -1,6 +1,6 @@
 // MP-08/MP-10/MP-11: public 519 adapter over the owners' private region leases.
 // No client geometry, native handle, permission path, or separate frame pump.
-import {reserveDisplay,maxDisplays} from './kernel-browser-display-admission.mjs';
+import {reserveDisplay,maxDisplays,regionCodecs} from './kernel-browser-display-admission.mjs';
 import {randomUUID} from 'node:crypto';
 import {UserDomainRefusal} from './kernel-browser-refusal.mjs';
 import {assertNotCancelled} from './browser-controller-actions.mjs';
@@ -136,10 +136,11 @@ async function subscribeReservedRegion(host,command,scope,signal,{Capture=Native
  // say so once instead of refusing as a stale reference the viewer retries.
  // R1: without a display of its own (headless), a page region is a crop of the Tab's shared screencast; Chrome's own UI and
  // windows still need the display.
- if(!host.chromium?.display){
+ // With H.264 off the browser's display cannot be read as video either: page regions take the same screencast, in VP8.
+ if(!host.chromium?.display||host.h264===false){
   if(target.kind!=='region')throw Error('MP-08: region video needs the browser\'s own display');
   if(command._agent_input||command.focused_agent||command.generation!==host.generation)refuse();
-  if(!Array.isArray(command.codecs)||command.codecs.length>8||!command.codecs.includes('png')||!command.codecs.includes('avc1.420033')||
+  if(!Array.isArray(command.codecs)||command.codecs.length>8||!command.codecs.includes('png')||!command.codecs.some(codec=>regionCodecs.includes(codec))||
    !Number.isInteger(command.bitrate)||command.bitrate<500_000||command.bitrate>64_000_000||![1,2].includes(command.device_scale_factor)||host.displays.size>=maxDisplays)refuse();
   const {subscribeScreencastRegion,ScreencastRegionCapture}=await import('./kernel-browser-screencast-region.mjs');
   return subscribeScreencastRegion(host,command,scope,signal,{Screencast:Screencast??ScreencastRegionCapture});

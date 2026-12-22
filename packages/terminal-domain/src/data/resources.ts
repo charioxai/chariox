@@ -16,6 +16,7 @@ import type { RoomTerminalDriver, RoomTerminalOutcome, RoomTerminalStatus, RoomT
 import { isRecord, serializedSize, text, withoutSecretShapedFields } from "./sanitize.js"
 import { remoteJobPolicyResource } from "../room/remote-jobs.js"
 import { offloadWithoutAskingResource } from "../machine-acquisition/kernel-machine-acquisition.js"
+import { browserH264Resource } from "../browser-video/kernel-browser-h264.js"
 import { usageLimitResumeResource } from "../usage-limit/kernel-usage-limit-resume.js"
 import { roomWorkflowsResource } from "../room/room-workflows.js"
 import { deviceLockResource } from "../device/kernel-lock.js"
@@ -535,4 +536,4 @@ export const kernelSourcesResource = defineResource<KernelSources, undefined>({
 })
 
 /** Every resource the layer knows, by the name used in storage; the window resources' decoders load with their windows (window-resources.ts). */
-export const resources: readonly AnyResource[] = [kernelsResource, pendingKernelRemovalsResource, roomListResource, roomViewResource, launchCatalogResource, filesExistenceResource, remoteJobPolicyResource, offloadWithoutAskingResource, usageLimitResumeResource, desktopAppsResource, roomAppsResource, roomWorkflowsResource, finishedRoomWorkResource, machineRoomResources, deviceLockResource, personInboxResource, ownerViewResource, skillsCatalogResource, agentsSearchResource, personDocResource, kernelTerminalsResource, componentUpdatesResource, kernelSourcesResource, kernelAccessGrantsResource, deviceAreasResource, deviceCameraResource, phoneStatusResource, messagesStatusResource, ...windowResources]
+export const resources: readonly AnyResource[] = [kernelsResource, pendingKernelRemovalsResource, roomListResource, roomViewResource, launchCatalogResource, filesExistenceResource, remoteJobPolicyResource, offloadWithoutAskingResource, usageLimitResumeResource, browserH264Resource, desktopAppsResource, roomAppsResource, roomWorkflowsResource, finishedRoomWorkResource, machineRoomResources, deviceLockResource, personInboxResource, ownerViewResource, skillsCatalogResource, agentsSearchResource, personDocResource, kernelTerminalsResource, componentUpdatesResource, kernelSourcesResource, kernelAccessGrantsResource, deviceAreasResource, deviceCameraResource, phoneStatusResource, messagesStatusResource, ...windowResources]

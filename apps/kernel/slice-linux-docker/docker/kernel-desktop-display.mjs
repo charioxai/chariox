@@ -2,13 +2,20 @@
 import {timestamp} from './kernel-browser-timing.mjs';
 import { randomUUID } from 'node:crypto';
 import { DesktopSource, nativeDesktopWorker } from './kernel-desktop-source.mjs';
-import { DisplayStream, exactPatchLimit } from './kernel-browser-display.mjs';
+import { DisplayStream, PortableEncoder, exactPatchLimit } from './kernel-browser-display.mjs';
 import { NativeRefiner } from './kernel-browser-refiner.mjs';
 import { MotionEncoder } from './kernel-browser-motion.mjs';
 import { UserDomainRefusal } from './kernel-browser-refusal.mjs';
+import { videoLibraryMissing } from './kernel-browser-error-label.mjs';
+const H264='avc1.420033';
+/** Whether this machine's Python video library loads: the one encoder of a desktop stream that is not H.264. */
+async function videoLibraryLoads() {
+  const encoder=new PortableEncoder();
+  try{await encoder.warm();return !encoder.unavailable;}finally{await encoder.close();}
+}
 export class DesktopDisplay {
-  constructor(host,{createSource=async(binding,policy)=>new DesktopSource(binding,policy,{timing:host.timing}).start(),createProducer=(...args)=>new MotionEncoder(...args)}={}) {
-    this.host=host;this.createSource=createSource;this.createProducer=createProducer;this.source=null;this.sourcePending=null;this.sourceEpoch=0;
+  constructor(host,{createSource=async(binding,policy,h264)=>new DesktopSource(binding,policy,{h264,timing:host.timing}).start(),videoLibrary=videoLibraryLoads,createProducer=(...args)=>new MotionEncoder(...args)}={}) {
+    this.host=host;this.createSource=createSource;this.createProducer=createProducer;this.videoLibrary=videoLibrary;this.source=null;this.sourcePending=null;this.sourceEpoch=0;
   }
   streams(){return [...this.host.displays.values()].filter(stream=>stream.source_kind==='desktop');}
   binding(command) {
@@ -16,13 +23,18 @@ export class DesktopDisplay {
     if(!binding||command.surface_id!==binding.surface_id||command.generation!==binding.generation)throw new UserDomainRefusal('stale_reference');
     return binding;
   }
-  async ensureSource() {
+  // One source serves every viewer. It loads OpenH264 only for an H.264 viewer, so a source without it is replaced when the
+  // first such viewer comes.
+  async ensureSource(codec) {
+    await this.sourcePending;
+    const h264=codec===H264||this.streams().some(stream=>stream.codec===H264);
+    if(h264&&this.source?.h264===false)await this.retireSource();
     if(this.source&&!this.source.closed)return this.source;
     if(!this.sourcePending){
       const epoch=this.sourceEpoch,binding=this.host.chromium.desktop.binding(),policy=this.host.protection;
       this.sourcePending=(async()=>{
         await this.source?.close();
-        const source=await this.createSource(binding,policy);
+        const source=await this.createSource(binding,policy,h264);
         if(epoch!==this.sourceEpoch||this.host.protection!==policy||this.host.chromium.desktop?.binding()!==binding){await source.close();throw new UserDomainRefusal('stale_reference');}
         this.source=source;return source;
       })().finally(()=>{this.sourcePending=null;});
@@ -32,11 +44,12 @@ export class DesktopDisplay {
   async subscribe(command,scope) {
     const binding=this.binding(command);
     // MP-08/MP-10: the kernel's native x264 encoder serves H.264 offers first.
-    const codec=nativeDesktopWorker()&&command.codecs?.includes('avc1.420033')?'avc1.420033':command.codecs?.find(value=>['avc1.420033','vp8','vp09.00.10.08'].includes(value));
+    const codec=nativeDesktopWorker()&&command.codecs?.includes(H264)?H264:command.codecs?.find(value=>[H264,'vp8','vp09.00.10.08'].includes(value));
     // MP-08/MP-11: only the kernel names the owner (typed client commands cannot carry it); every other audience reads the masked source.
     if(command._agent_input||![undefined,'owner'].includes(command.audience)||!codec||![1,2].includes(command.device_scale_factor)||!Number.isSafeInteger(command.bitrate)||command.bitrate<500000||command.bitrate>20000000||this.host.displays.size>=8)throw new UserDomainRefusal('not_granted');
-    await this.ensureSource();
-    if(this.host.chromium.desktop?.binding()!==binding)throw new UserDomainRefusal('stale_reference');
+    if(this.host.h264===false&&!await this.videoLibrary())throw Error(videoLibraryMissing);
+    await this.ensureSource(codec);
+    if(this.host.chromium.desktop?.binding()!==binding||codec===H264&&this.host.h264===false)throw new UserDomainRefusal('stale_reference');
     const id='host-display-'+randomUUID();
     const stream=new DisplayStream({subscription_id:id,tab_id:binding.surface_id,desktop_generation:binding.generation,
       source_kind:'desktop',observed_by:scope,codec,bitrate:command.bitrate,device_scale_factor:command.device_scale_factor,
@@ -58,7 +71,7 @@ export class DesktopDisplay {
     if(command.op!=='screenshot'||!stream.acceptsCredit(command.after_sequence))throw new UserDomainRefusal('stale_reference');
     // A capture means someone watches: the source below must not run for a parked stream.
     stream.park(false,true);
-    const policy=this.host.protection,source=await this.ensureSource(),feed=stream.audience==='owner'?source.ownerFeed():source;
+    const policy=this.host.protection,source=await this.ensureSource(stream.codec),feed=stream.audience==='owner'?source.ownerFeed():source;
     const lifetimeValid=()=>this.host.protection===policy&&source.valid()&&this.host.displays.get(stream.subscription_id)===stream&&this.host.chromium.desktop?.binding()===binding;
     if(!stream.producer){stream.producer=this.createProducer(feed,stream.encoder,{codec:stream.codec,bitrate:stream.bitrate,independent:!stream.dependencies,stripes:stream.stripes,bootstrapExact:stream.pngBootstrap,valid:lifetimeValid,timing:this.host.timing});}
     const valid=()=>!signal?.aborted&&lifetimeValid();

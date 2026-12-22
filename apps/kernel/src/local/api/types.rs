@@ -904,4 +904,5 @@ pub use workspace::*;
 /// Local 1041 (row 1399): `PowerState.not_charging_reason` (`NotChargingReason`) explaining why a plugged-in battery is not charging.
 /// Local 1042 (row 1439): machine-local owner UI continuity state (`ReadLocalUiState` -> `LocalUiStateSnapshot`,
 /// `SaveLocalUiState` -> `LocalUiStateSaved`) carrying Desk order/selection and unsent composer drafts across origins.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1042;
+/// Local 1043: the user config key `browser.h264` (`CharioxUserConfig.browser`), whether Browser and screen video may be H.264.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1043;
