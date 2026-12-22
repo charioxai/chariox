@@ -1,29 +1,21 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-function targetElement(document: Document, target: EventTarget | null): Element | null {
-  const view = document.defaultView
-  if (!view || !target) return null
-  if (target instanceof view.Element) return target
-  if (!(target instanceof view.Node)) return null
-  if (target.parentElement) return target.parentElement
-  return target.parentNode?.nodeType === 11 ? ((target.parentNode as ShadowRoot).host ?? null) : null
+/** The node's parent in the rendered tree: its slot when it is slotted (text included), a shadow root's host, else its parent. */
+function composedParent(node: Node): Node | null {
+  const slot = (node as Node & { assignedSlot?: HTMLSlotElement | null }).assignedSlot
+  return slot ?? node.parentNode ?? (node.nodeType === 11 ? (node as ShadowRoot).host ?? null : null)
 }
 
-function composedParentElement(el: Element): Element | null {
-  const root = el.getRootNode?.() as (Node & { host?: Element }) | undefined
-  return el.assignedSlot ?? el.parentElement ?? (root?.nodeType === 11 ? root.host ?? null : null)
+function targetElement(document: Document, target: EventTarget | null): Element | null {
+  const view = document.defaultView
+  if (!view || !(target instanceof view.Node)) return null
+  for (let node: Node | null = target; node; node = composedParent(node)) if (node.nodeType === 1) return node as Element
+  return null
 }
 
 function composedContains(ancestor: Element, node: Node | null): boolean {
-  for (let cur: Node | null = node, depth = 0; cur && depth < 512; depth++) {
+  for (let cur: Node | null = node, depth = 0; cur && depth < 512; cur = composedParent(cur), depth++) {
     if (cur === ancestor) return true
-    if (cur.nodeType === 1) {
-      cur = composedParentElement(cur as Element)
-    } else if (cur.nodeType === 11) {
-      cur = (cur as ShadowRoot).host ?? null
-    } else {
-      cur = cur.parentNode
-    }
   }
   return false
 }
@@ -31,7 +23,9 @@ function composedContains(ancestor: Element, node: Node | null): boolean {
 const CONTROL_TAGS = new Set(["input", "textarea", "button", "select"])
 function isInteractiveControl(element: Element): boolean {
   let editableBlocked = false
-  for (let el: Element | null = element, depth = 0; el && depth < 512; el = composedParentElement(el), depth++) {
+  for (let node: Node | null = element, depth = 0; node && depth < 512; node = composedParent(node), depth++) {
+    if (node.nodeType !== 1) continue
+    const el = node as Element
     if (CONTROL_TAGS.has(el.localName)) return true
     if (!editableBlocked) {
       const ce = el.getAttribute?.("contenteditable")
@@ -48,10 +42,9 @@ function isInteractiveControl(element: Element): boolean {
 function shadowRootsNear(element: Element): ShadowRoot[] {
   const roots: ShadowRoot[] = []
   const add = (sr: ShadowRoot | null | undefined) => { if (sr && !roots.includes(sr)) roots.push(sr) }
-  for (let el: Element | null = element, depth = 0; el && depth < 512; el = composedParentElement(el), depth++) {
-    const root = el.getRootNode?.()
-    if (root && root.nodeType === 11) add(root as ShadowRoot)
-    add(el.shadowRoot)
+  for (let node: Node | null = element, depth = 0; node && depth < 512; node = composedParent(node), depth++) {
+    if (node.nodeType === 11) add(node as ShadowRoot)
+    else add((node as Element).shadowRoot)
   }
   const queue: Array<Element | ShadowRoot> = [element]
   if (element.shadowRoot) queue.push(element.shadowRoot)
