@@ -297,3 +297,22 @@ test('MP-11 binary relay and display event decoders reject null/non-object heade
   assert.throws(() => browser.decodeDisplayEvent(mk('CXD1', new TextEncoder().encode(JSON.stringify({ event: 'kernel_browser_frame', frame: { tiles: [[]] } })), new Uint8Array(0))), /invalid display segment/);
   assert.throws(() => browser.decodeDisplayEvent(mk('CXD1', new TextEncoder().encode(JSON.stringify({ event: 'kernel_browser_frame', frame: { data: [0, 2, 99] } })), new Uint8Array([1, 2]))), /invalid display segment/);
 });
+
+test('MP-11 decodeTerminalOutput rejects bad UTF-8, invalid JSON, and malformed RoomTerminal/KernelBrowser shapes with invalid terminal output event', () => {
+  const mk = (headerBytes: Uint8Array, payload = new Uint8Array(0)) => {
+    const out = new Uint8Array(8 + headerBytes.length + payload.length);
+    out.set(new TextEncoder().encode('CXT1'));
+    new DataView(out.buffer).setUint32(4, headerBytes.length);
+    out.set(headerBytes, 8);
+    out.set(payload, 8 + headerBytes.length);
+    return out;
+  };
+  for (const bad of [
+    mk(new TextEncoder().encode('{bad')),
+    mk(new Uint8Array([0xff, 0xfe, 0xfd])),
+    mk(new TextEncoder().encode(JSON.stringify({ RoomTerminal: { result: { result: 'snapshot', snapshot: { screen_ansi_base64: [0, 0], screen_text: [0, 2], scrollback_text: [2, 0] } } } })), new Uint8Array([0xff, 0xfe])),
+    mk(new TextEncoder().encode(JSON.stringify({ KernelBrowser: { result: { resources: 'not-array' } } }))),
+  ]) {
+    assert.throws(() => decodeTerminalOutput(bad), /invalid terminal output event/);
+  }
+});
