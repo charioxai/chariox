@@ -25,7 +25,7 @@ function usePlaced(menu: React.RefObject<HTMLElement | null>, anchor: HTMLElemen
     if (!view) return
     const place = (size?: { readonly width: number; readonly height: number }) => {
       const element = menu.current
-      if (!element || element.ownerDocument.hidden || isPhoneSheetMenu(element, view)) return
+      if (!element || element.ownerDocument.hidden || isPhoneSheetMenu(element)) return
       const rect = anchor.getBoundingClientRect()
       const width = size ? size.width : element.offsetWidth
       const height = size ? size.height : element.offsetHeight
@@ -54,12 +54,12 @@ function usePlaced(menu: React.RefObject<HTMLElement | null>, anchor: HTMLElemen
     }
     const onWindowResize = () => {
       const element = menu.current
-      if (!element || isPhoneSheetMenu(element, view)) { detachDesktop(); return }
+      if (!element || isPhoneSheetMenu(element)) { detachDesktop(); return }
       attachDesktop()
       place()
     }
     const current = menu.current
-    if (current && !isPhoneSheetMenu(current, view)) {
+    if (current && !isPhoneSheetMenu(current)) {
       place()
       attachDesktop()
     }

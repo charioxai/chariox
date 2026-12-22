@@ -2,14 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { flushSync } from "react-dom"
 import { useEffect, useLayoutEffect, type RefObject } from "react"
-import { PHONE_MAX_WIDTH } from "./ui-actions/ui-client-kind.js"
 
 /** The menus whose rows open a second level: the pane's options and the Room panel's agent details, as the prototype's `compact` choices. */
 export const submenuParents = ".agent-options-menu, .session-flyout-panel, .prompt-plus-menu"
 
-/** True when CSS owns fixed bottom-sheet geometry for this menu on a phone viewport. */
-export function isPhoneSheetMenu(menu: HTMLElement, view: Window): boolean {
-  return menu.hasAttribute("data-phone-sheet") || (menu.matches(".provider-menu[role=menu]") && (view.matchMedia?.(`(max-width: ${PHONE_MAX_WIDTH}px)`)?.matches ?? false))
+/** True when CSS owns fixed bottom-sheet geometry for this menu: its PhoneSheet marks it before the menu is placed. A menu without one is placed at its control, on a phone too. */
+export function isPhoneSheetMenu(menu: HTMLElement): boolean {
+  return menu.hasAttribute("data-phone-sheet")
 }
 
 /** The prototype's flyout, anchored to its control (its start edge, or its end edge with `alignEnd`) and flipped at the viewport edge; "above" always draws it over the control, and "beside" puts it at the side of the menu that holds the control. */
@@ -20,7 +19,7 @@ export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLE
     const scrollOptions = { capture: true, passive: true } as const
     const position = () => {
       // On phone, [data-phone-sheet] pins fixed bottom-sheet geometry via CSS; skip desktop anchor measurements and forced layouts.
-      if (isPhoneSheetMenu(menu, view)) return
+      if (isPhoneSheetMenu(menu)) return
       const rect = anchor.getBoundingClientRect(), edge = 8, gap = 5
       // A kiosk shell contains fixed descendants below its status bar. Anchor rectangles are viewport-relative.
       const vw = view.innerWidth, vh = view.innerHeight
@@ -67,11 +66,11 @@ export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLE
       }
     }
     const onResize = () => {
-      if (isPhoneSheetMenu(menu, view)) { detachDesktop(); return }
+      if (isPhoneSheetMenu(menu)) { detachDesktop(); return }
       attachDesktop()
       position()
     }
-    const phoneSheet = isPhoneSheetMenu(menu, view)
+    const phoneSheet = isPhoneSheetMenu(menu)
     if (!phoneSheet) {
       position()
       attachDesktop()

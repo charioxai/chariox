@@ -5633,7 +5633,7 @@ test("1394 Wave 64: KernelChooser and OptionChooser are memoized, defer phone sh
   assert.deepEqual(chosenOpts, ["high"])
 })
 
-test("1394 Wave 65: useChoiceMenu skips desktop observers on phone sheets, and AgentOptionsMenu/RoomAgentMenu/PromptOptionsMenu are memoized with fast touch tap", async t => {
+test("1394 Wave 65: useChoiceMenu places a menu without a sheet on a phone too, and AgentOptionsMenu/RoomAgentMenu/PromptOptionsMenu are memoized with fast touch tap", async t => {
   const { AgentOptionsMenuBody, SubAgentOptionsMenuBody, AgentOptions } = await import("./agent-options-menu.js")
   const { RoomAgentMenu } = await import("./room-agent-menu.js")
   const { PromptOptionsMenu } = await import("./prompt-options-menu.js")
@@ -5697,7 +5697,7 @@ test("1394 Wave 65: useChoiceMenu skips desktop observers on phone sheets, and A
     return !target.dispatchEvent(ev)
   }
 
-  // 1) PromptOptionsMenu on phone: useChoiceMenu must NOT allocate ResizeObserver or document scroll listener,
+  // 1) PromptOptionsMenu draws no sheet: useChoiceMenu places it at its control on a phone too (phone-bar-menu.test.tsx covers a real sheet),
   //    and tapping Substitutes fires synchronously on touchend while scrolling cancels it.
   let substitutesOpened = 0
   const fakeSettings = {
@@ -5720,10 +5720,11 @@ test("1394 Wave 65: useChoiceMenu skips desktop observers on phone sheets, and A
       openSubstitutes={() => { substitutesOpened += 1 }}
     />,
   ))
-  assert.equal(roCount, 0, "useChoiceMenu must skip ResizeObserver on phone bottom-sheet menus")
-  assert.equal(docScrollAdds, 0, "useChoiceMenu must skip document capture scroll listener on phone bottom-sheet menus")
+  assert.equal(roCount, 1)
+  assert.equal(docScrollAdds, 1)
 
   const promptMenu = shellHost.querySelector<HTMLElement>(".prompt-options-menu")!
+  assert.notEqual(promptMenu.style.top, "", "a menu without a sheet is placed at its control")
   const subsBtn = promptMenu.querySelector<HTMLButtonElement>('[data-action="open-substitutes"]')!
   assert.ok(promptMenu && subsBtn)
   let menuScrollTop = 0
@@ -5744,11 +5745,10 @@ test("1394 Wave 65: useChoiceMenu skips desktop observers on phone sheets, and A
   assert.equal(prevented, true, "PromptOptionsMenu row must fast-tap on clean touchend")
   assert.equal(substitutesOpened, 1)
 
-  // Resizing from phone to desktop attaches ResizeObserver + scroll listener dynamically.
   isPhone = false
   window.dispatchEvent(new window.Event("resize"))
-  assert.equal(roCount, 1, "resizing from phone to desktop must attach useChoiceMenu ResizeObserver")
-  assert.equal(docScrollAdds, 1, "resizing from phone to desktop must attach useChoiceMenu document scroll listener")
+  assert.equal(roCount, 1, "resizing keeps the one ResizeObserver")
+  assert.equal(docScrollAdds, 1, "resizing keeps the one document scroll listener")
 
   // 2) RoomAgentMenu & AgentOptionsMenuBody on phone: do not steal focus synchronously on mount and fast-tap rows cleanly.
   const { DataProvider } = await import("./data/data-context.js")
