@@ -483,6 +483,24 @@ async fn assistant_notify_person_and_request_popup_reach_inbox_while_other_hidde
     let assistant_session_id = assistant.thread.session_id.clone();
     let assistant_agent_id = assistant.thread.agent_id.clone();
 
+    // `ensure_default` starts the assistant's own run in the background, and the
+    // kernel refuses to replace a run that is still starting.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let run = app
+                .lock()
+                .await
+                .providers()
+                .get_run_for_agent(&assistant_session_id, &assistant_agent_id);
+            if run.is_some_and(|run| run.state() == crate::provider::ProviderRunState::Running) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the assistant's own provider run should reach Running before the test replaces it");
+
     let assistant_auth = {
         let mut locked = app.lock().await;
         let run = launch_test_provider(
