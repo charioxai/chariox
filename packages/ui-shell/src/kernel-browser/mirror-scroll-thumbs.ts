@@ -36,15 +36,10 @@ function axisScrolls(htmlOverflow: string, bodyOverflow: string | null): boolean
   return overflow !== "hidden" && overflow !== "clip"
 }
 
-// A document whose viewport overflow is hidden/clipped or whose scrollbar is hidden by CSS has no bar in Chrome.
-function viewportScrolls(doc: Document, axis: "x" | "y"): boolean {
+// Whether the viewport's overflow allows scrolling on `axis` (independent of scrollbar visibility).
+function viewportAllowsScroll(doc: Document, axis: "x" | "y"): boolean {
   const view = doc.defaultView, html = doc.documentElement, body = doc.body
   if (!view || !html) return false
-  if (hiddenViewportScrollbars(doc)[axis]) return false
-  if (!doc.head?.querySelector("style[data-chariox-native-scrollbar]")) {
-    const rootStyle = view.getComputedStyle(html)
-    if ((rootStyle.scrollbarWidth || rootStyle.getPropertyValue?.("scrollbar-width")) === "none") return false
-  }
   const htmlStyle = view.getComputedStyle(html)
   const htmlOverflow = axis === "x" ? htmlStyle.overflowX : htmlStyle.overflowY
   // CSS Overflow 3: <body> overflow propagates to the viewport only when both html overflow axes are `visible`.
@@ -52,6 +47,18 @@ function viewportScrolls(doc: Document, axis: "x" | "y"): boolean {
   if (!bodyStyle || !bodyPropagates(htmlStyle, bodyStyle)) return htmlOverflow !== "hidden" && htmlOverflow !== "clip"
   const bodyOverflow = axis === "x" ? bodyStyle.overflowX : bodyStyle.overflowY
   return bodyOverflow !== "hidden" && bodyOverflow !== "clip"
+}
+
+// A document whose viewport overflow is hidden/clipped or whose scrollbar is hidden by CSS has no bar in Chrome.
+function viewportScrolls(doc: Document, axis: "x" | "y"): boolean {
+  const view = doc.defaultView, html = doc.documentElement
+  if (!view || !html) return false
+  if (hiddenViewportScrollbars(doc)[axis]) return false
+  if (!doc.head?.querySelector("style[data-chariox-native-scrollbar]")) {
+    const rootStyle = view.getComputedStyle(html)
+    if ((rootStyle.scrollbarWidth || rootStyle.getPropertyValue?.("scrollbar-width")) === "none") return false
+  }
+  return viewportAllowsScroll(doc, axis)
 }
 
 // RTL and vertical-rl viewports scroll across [-reach, 0] (0 at the start edge, -reach at the end).
@@ -72,9 +79,9 @@ function bodyScroller(doc: Document, axis: "x" | "y"): Element | null {
   return isScrollableOverflow(axis === "x" ? style.overflowX : style.overflowY) ? body : null
 }
 
-function scrollerFor(doc: Document, axis: "x" | "y"): { el: Element; useWindow: boolean } | null {
+function scrollerFor(doc: Document, axis: "x" | "y", requireVisibleBar = true): { el: Element; useWindow: boolean } | null {
   const root = doc.scrollingElement
-  const viewportCanScroll = Boolean(root && viewportScrolls(doc, axis))
+  const viewportCanScroll = Boolean(root && (requireVisibleBar ? viewportScrolls(doc, axis) : viewportAllowsScroll(doc, axis)))
   if (viewportCanScroll && hasOverflow(metricsOf(root!, axis))) return { el: root!, useWindow: true }
   const body = bodyScroller(doc, axis)
   if (body && (!viewportCanScroll || hasOverflow(metricsOf(body, axis)))) return { el: body, useWindow: false }
@@ -222,7 +229,7 @@ export function createMirrorScrollThumbs(parent: HTMLElement): MirrorScrollThumb
       if (!frame || !page || !view || !root || event.ctrlKey) return
       event.preventDefault()
       if (dragging) return
-      const xScroller = scrollerFor(page, "x"), yScroller = scrollerFor(page, "y")
+      const xScroller = scrollerFor(page, "x", false), yScroller = scrollerFor(page, "y", false)
       const dispatchTarget = (axis === "x" ? xScroller?.el ?? yScroller?.el : yScroller?.el ?? xScroller?.el) ?? root
       const rect = frame.getBoundingClientRect()
       const scaleX = rect.width > 0 && view.innerWidth > 0 ? rect.width / view.innerWidth : 1
