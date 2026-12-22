@@ -926,4 +926,8 @@ pub use workspace::*;
 /// - o#3152/o#3145 (rows 883/908): C1 Shell UI catalogue (156 actions; `app.open` takes any built-in app, service or installed App).
 /// - o#3515 (row 1449): optional `continued` on the mirror v2 `children` op (a later part of the first build).
 /// - o#3533 (row 1503): the user config key `browser.h264` (`CharioxUserConfig.browser`), whether Browser and screen video may be H.264.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1051;
+///
+/// Local 1053 (row 1325, relay peer unchanged): `StartAppOAuth` and `chariox.oauth.start` take only `sign_in`, `account`
+/// and `email`; provider, scopes and servers come from the App's signed `capabilities.signIn`, and the kernel names the
+/// Vault entry. `provider_id`, `vault_credential_id`, `scopes`, `tcp_endpoints`, `login_hint` and `bind_on_complete` are gone.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1053;
