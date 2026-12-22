@@ -453,9 +453,11 @@ test("shell and phone stylesheets avoid global universal sibling, inert, and inh
   assert.doesNotMatch(freeformMarkdownStyles, /\+\s*\*/)
   assert.doesNotMatch(freeformStylesPart002, /\+\s*\*/)
 
-  // Pause-animations rule keys on explicit data-shell-locked rather than generic [inert] attribute.
+  // No rule reaches the elements below a locked shell: a lock or unlock would restyle all of them. On a phone the shell is hidden with
+  // content-visibility, which also stops its animations; elsewhere it is inert.
   assert.doesNotMatch(terminalOsStyles, /\.shell\[inert\]/)
-  assert.match(terminalOsStyles, /\.shell\[data-shell-locked="true"\]/)
+  assert.doesNotMatch(terminalOsStyles, /\[data-shell-locked/)
+  assert.match(phoneShellStyles, /\.shell\[data-shell-locked="true"\] \{ content-visibility: hidden; \}/)
 
   // Placeholder styling uses a dedicated attribute on .prompt-composer so toggling data-phone-expanded
   // on .prompt-bar never invalidates the entire prompt-bar subtree.

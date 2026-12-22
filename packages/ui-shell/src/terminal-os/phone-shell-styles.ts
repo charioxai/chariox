@@ -201,6 +201,8 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .phone-bar .provider-usage-menu { position: fixed; top: var(--system-row-h); right: var(--density-radius); left: auto; max-width: calc(100vw - var(--overlay-scrollbar-gutter)); }
   .terminal-os .shell > .dock { inset: auto 0 0; flex-direction: row; align-items: center; gap: 0.25rem; width: auto; height: calc(var(--phone-dock-height) + env(safe-area-inset-bottom)); padding: 0 max(0.25rem, env(safe-area-inset-right)) env(safe-area-inset-bottom) max(0.25rem, env(safe-area-inset-left)); background: var(--chrome); border-top: var(--rule); transform: none; transition: transform calc(var(--desk-slide-duration) * 0.18) cubic-bezier(.22, 1, .36, 1); }
   .terminal-os .shell[data-phone-window="true"] > .dock { transform: translate3d(0, 100%, 0); opacity: 0; pointer-events: none; }
+  /* The lock covers the page: nothing under it is styled, laid out, painted or animated, or can take focus. inert would restyle every element at each lock and unlock. */
+  .terminal-os .shell[data-shell-locked="true"] { content-visibility: hidden; }
   .terminal-os .shell[data-phone-window="true"] > .dock:not([data-home-dragging="true"]) { content-visibility: hidden; }
   .terminal-os .dock-edge, .terminal-os .shell .window-resize-handle, .terminal-os .shell .inner-panel-width-splitter, .terminal-os .shell .desktop-tile-separator, .terminal-os .shell .window-header, .terminal-os .agents-panel :is([data-action="pin-panel"],[data-action="panel-width"]) { display: none; }
   .terminal-os .ui-textarea { resize: none; }

@@ -95,14 +95,13 @@ test("row 1433: ap-shimmer and freeform-title-shimmer use compositor-only opacit
   )
 })
 
-test("row 1433: hidden phone dock, hidden retained AppViews, inert surfaces, and locked shell all pause descendant animations", () => {
+test("row 1433: hidden phone dock, hidden retained AppViews, and inert surfaces all pause descendant animations", () => {
   const pauseRule = /\.terminal-os\s+:is\(([^)]*(?:\([^)]*\)[^)]*)*)\)\s*\*,\s*[\s\S]*?animation-play-state:\s*paused\s*!important;/.exec(terminalOsStyles)
   assert.ok(pauseRule, "terminalOsStyles has a paused-animation rule")
   const selectors = pauseRule[1]
   for (const required of [
     '.desktop[data-desk-active="false"]',
     ".desktop-home[inert]",
-    '.shell[data-shell-locked="true"]',
     "[hidden]",
     "[inert]",
     '.shell[data-phone-window="true"] > .dock',

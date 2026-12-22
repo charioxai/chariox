@@ -5,6 +5,7 @@
 import { PhoneSheet } from "./phone-sheet.js"
 import { memo, useEffect, useRef, type ComponentProps, type ComponentType, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react"
 import { createPortal } from "react-dom"
+import { outOfReach } from "./out-of-reach.js"
 
 export const focusable = "button, [href], input, select, textarea, [tabindex]:not([tabindex='-1'])"
 
@@ -32,13 +33,13 @@ export const Overlay = memo(function Overlay({ label, className, layer = "", hos
   close.current = onClose
   // A provider can replace a focused startup control. Dismissal still belongs to its modal.
   const key = (event: KeyboardEvent | ReactKeyboardEvent) => {
-    if (event.defaultPrevented || !active || !panel.current || panel.current.closest("[inert]")) return
+    if (event.defaultPrevented || !active || !panel.current || panel.current.closest(outOfReach)) return
     if (scoped) {
       if (!panel.current.contains(document.activeElement)) return
     } else {
       const focusedSheet = document.activeElement?.closest("[data-phone-sheet]")
       // A revisited inspector can precede its opener in DOM order while it is the active sheet.
-      const top = focusedSheet ?? [...document.querySelectorAll(".shell-overlay > [aria-modal='true']")].filter(node => !node.closest("[inert]")).at(-1)
+      const top = focusedSheet ?? [...document.querySelectorAll(".shell-overlay > [aria-modal='true']")].filter(node => !node.closest(outOfReach)).at(-1)
       if (top !== panel.current) return
     }
     if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close.current(); return }
@@ -62,7 +63,7 @@ export const Overlay = memo(function Overlay({ label, className, layer = "", hos
       focusFrame = 0
       if (!dialog?.isConnected) return
       const first = dialog.querySelector<HTMLElement>("[data-autofocus]") ?? dialog.querySelector<HTMLElement>(focusable)
-      if (!dialog.closest("[inert]") && !dialog.contains(document.activeElement)) (first ?? dialog).focus({ preventScroll: true })
+      if (!dialog.closest(outOfReach) && !dialog.contains(document.activeElement)) (first ?? dialog).focus({ preventScroll: true })
     }
     const view = dialog?.ownerDocument.defaultView
     const overlayLayer = dialog?.parentElement
@@ -101,9 +102,9 @@ export const Overlay = memo(function Overlay({ label, className, layer = "", hos
         view.requestAnimationFrame(() => {
           const activeNow = document.activeElement
           if (activeNow && activeNow !== document.body && !dialog?.contains(activeNow)) return
-          if (target.isConnected && !target.closest("[inert]")) target.focus({ preventScroll: true })
+          if (target.isConnected && !target.closest(outOfReach)) target.focus({ preventScroll: true })
         })
-      } else if (!target.closest("[inert]")) {
+      } else if (!target.closest(outOfReach)) {
         target.focus({ preventScroll: true })
       }
     }

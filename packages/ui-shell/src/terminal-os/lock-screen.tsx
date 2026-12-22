@@ -31,6 +31,7 @@ import { useDeviceLock, useLockEmergencyCall } from "./data/use-device-lock.js"
 import { PinKeypad, pinPadStyles } from "./pin-keypad.js"
 import { lockScreenStyles } from "./lock-screen-styles.js"
 import { formatRecentTimestamp } from "./recent-timestamp.js"
+import { outOfReach } from "./out-of-reach.js"
 
 warmHeadStyle("lock-screen", lockScreenStyles)
 warmHeadStyle("pin-keypad", pinPadStyles)
@@ -346,7 +347,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
       const dialog = dialogRef.current
       const target = event.target as HTMLElement | null
       if (!dialog || !target || dialog.contains(target)) return
-      if (target.closest?.('[role="dialog"][aria-modal="true"]') && !target.closest?.("[inert]")) return
+      if (target.closest?.('[role="dialog"][aria-modal="true"]') && !target.closest?.(outOfReach)) return
       dialog.focus({ preventScroll: true })
     }
     doc.addEventListener("focusin", onFocusIn, true)

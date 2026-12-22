@@ -6,6 +6,7 @@ import { createSheetDrag } from "./phone-sheet-drag.js"
 import { ActionControl } from "./action-control.js"
 import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
 import { Icon } from "./icon.js"
+import { outOfReach } from "./out-of-reach.js"
 
 warmHeadStyle("phone-work-sheet", phoneWorkSheetStyles)
 
@@ -149,10 +150,10 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, defe
     viewport?.addEventListener("scroll", resize, { passive: true })
     const focus = () => (sheet.querySelector<HTMLElement>("[data-autofocus], [autofocus]") ?? sheet.querySelector<HTMLElement>(controls) ?? sheet).focus({ preventScroll: true })
     const contain = (event: FocusEvent) => {
-      if (sheets.at(-1) === sheet && sheet.isConnected && !sheet.closest("[inert]") && !sheet.contains(event.target as Node) && !(event.target as Element | null)?.closest?.("[data-phone-field-dictation]")) focus()
+      if (sheets.at(-1) === sheet && sheet.isConnected && !sheet.closest(outOfReach) && !sheet.contains(event.target as Node) && !(event.target as Element | null)?.closest?.("[data-phone-field-dictation]")) focus()
     }
     const tab = (event: KeyboardEvent) => {
-      if (event.key !== "Tab" || sheets.at(-1) !== sheet || sheet.closest("[inert]")) return
+      if (event.key !== "Tab" || sheets.at(-1) !== sheet || sheet.closest(outOfReach)) return
       const items = [...sheet.querySelectorAll<HTMLElement>(controls)].filter(item => !item.closest("[inert], [hidden]") && item.checkVisibility?.() !== false)
       const index = items.indexOf(doc.activeElement as HTMLElement)
       event.preventDefault()
@@ -185,7 +186,7 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, defe
       doc.removeEventListener("focusin", contain)
       doc.removeEventListener("keydown", tab, true)
       const target = opener?.matches("[data-phone-service-menu]") ? opener.closest(".shell")?.querySelector<HTMLElement>("[data-phone-window-menu]") ?? opener : opener
-      if (target?.isConnected && !target.closest("[inert]")) target.focus({ preventScroll: true })
+      if (target?.isConnected && !target.closest(outOfReach)) target.focus({ preventScroll: true })
     }
   }, [opener])
   // Defer initial sheet focus to a passive effect (or rAF when deferFocus is set) so mounting a phone sheet does not force synchronous UpdateLayoutTree + Layout inside click.
@@ -193,7 +194,7 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, defe
     const sheet = grip.current?.parentElement
     if (!sheet) return
     const applyFocus = () => {
-      if (!sheet.isConnected || sheets.at(-1) !== sheet || sheet.closest("[inert]")) return
+      if (!sheet.isConnected || sheets.at(-1) !== sheet || sheet.closest(outOfReach)) return
       const doc = sheet.ownerDocument
       if (!sheet.contains(doc.activeElement)) {
         ;(sheet.querySelector<HTMLElement>("[data-autofocus], [autofocus]") ?? sheet.querySelector<HTMLElement>(controls) ?? sheet).focus({ preventScroll: true })

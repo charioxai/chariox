@@ -16,6 +16,7 @@ import type { TabDragView } from "./use-tab-drag.js"
 import { windowIcon, windowTitle } from "./window-title.js"
 import { AgentDot } from "./agent-dot.js"
 import { markWindowScrollTracked, rememberWindowScrollOffset } from "./window-scroll-memory.js"
+import { outOfReach } from "./out-of-reach.js"
 
 export type WindowActions = {
   readonly popOutWindow: (windowId: string) => void
@@ -137,7 +138,7 @@ export const WindowView = memo(function WindowView({ phone, hidden, putAway = fa
     // A view can claim its own keyboard target on reveal, including a document nested inside an iframe.
     if (!revealed || !control?.isConnected) return
     const restoreFocus = () => {
-      if (!control.isConnected || control.closest("[inert]")) return
+      if (!control.isConnected || control.closest(outOfReach)) return
       if (!control.closest("[data-window-id]")?.contains(control.ownerDocument.activeElement)) control.focus({ preventScroll: true })
     }
     const view = control.ownerDocument.defaultView
