@@ -143,3 +143,50 @@ test("MP-08 / MP-10 PANE-03: the first-frame receipt carries the kernel requests
     rmSync(root, { recursive: true })
   }
 })
+
+test("recordPaneKernelEvent ignores null prompt_states entries and recordPaneFirstFrame cancels pending timer on dispose", () => {
+  const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "pane-null-states-"))
+  const path = join(root, "receipt.jsonl")
+  const oldPath = process.env.CHARIOX_PANE_TIMING_FILE
+  const oldPrefix = process.env.CHARIOX_PANE_TIMING_PREFIX
+  process.env.CHARIOX_PANE_TIMING_FILE = path
+  process.env.CHARIOX_PANE_TIMING_PREFIX = "MP1-test-"
+  const originalSetTimeout = globalThis.setTimeout
+  const originalClearTimeout = globalThis.clearTimeout
+  let cleared = 0
+  const scheduledCallbacks: Array<() => void> = []
+  globalThis.setTimeout = ((cb: () => void) => {
+    scheduledCallbacks.push(cb)
+    return { unref() {} } as unknown as ReturnType<typeof setTimeout>
+  }) as unknown as typeof setTimeout
+  globalThis.clearTimeout = (() => {
+    cleared += 1
+  }) as unknown as typeof clearTimeout
+  let sample = () => {}
+  const renderer = { addPostProcessFn: (f: () => void) => { sample = f }, removePostProcessFn: () => {} } as unknown as CliRenderer
+  try {
+    recordPaneKernelEvent({
+      event: "session_snapshot",
+      session: {
+        active_prompt: null,
+        prompt_states: { "agent-1": null, "agent-2": { active_prompt: { id: "p-2", prompt: "MP1-test-02 ok", created_at_ms: 42 } } },
+      },
+    })
+    const dispose = recordPaneFirstFrame(renderer, () => true, () => [], false, undefined, undefined, () => ({ count: 1, kinds: {} }))
+    sample()
+    dispose()
+    scheduledCallbacks[0]?.()
+    const rows = readFileSync(path, "utf8").trim().split("\n").map((line) => JSON.parse(line))
+    assert.equal(cleared, 1)
+    assert.equal(rows.some((row) => row.event === "pane_open_requests"), false)
+    assert.equal(rows.some((row) => row.event === "pane_kernel_prompt_received" && row.promptId === "p-2"), true)
+  } finally {
+    globalThis.setTimeout = originalSetTimeout
+    globalThis.clearTimeout = originalClearTimeout
+    if (oldPath === undefined) delete process.env.CHARIOX_PANE_TIMING_FILE
+    else process.env.CHARIOX_PANE_TIMING_FILE = oldPath
+    if (oldPrefix === undefined) delete process.env.CHARIOX_PANE_TIMING_PREFIX
+    else process.env.CHARIOX_PANE_TIMING_PREFIX = oldPrefix
+    rmSync(root, { recursive: true })
+  }
+})
