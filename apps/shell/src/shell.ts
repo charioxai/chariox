@@ -86,7 +86,7 @@ export function parseShellCliArgs(argv: string[]): ShellCliOptions {
         const equalsIndex = value.indexOf("=")
         const name = equalsIndex < 0 ? value : value.slice(0, equalsIndex)
         const variableValue = equalsIndex < 0 ? "" : value.slice(equalsIndex + 1)
-        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || name === "__proto__" || name === "constructor" || name === "prototype") {
           throw new Error("--var requires NAME=VALUE with an identifier name")
         }
         options.variables = { ...(options.variables ?? {}), [name]: variableValue }
@@ -225,11 +225,17 @@ export async function runShellScript(options: ShellCliOptions, io: ShellIo = {
 }
 
 export function defaultKernelEndpoint(): string {
-  if (process.env.CHARIOX_KERNEL_URL) {
-    return process.env.CHARIOX_KERNEL_URL
+  const configuredUrl = process.env.CHARIOX_KERNEL_URL?.trim()
+  if (configuredUrl) {
+    return configuredUrl
   }
-  const host = process.env.CHARIOX_KERNEL_HOST ?? "127.0.0.1"
-  const port = process.env.CHARIOX_KERNEL_PORT ?? "43118"
+  const rawHost = process.env.CHARIOX_KERNEL_HOST?.trim() || "127.0.0.1"
+  const host = rawHost.includes(":") && !rawHost.startsWith("[") ? `[${rawHost}]` : rawHost
+  const rawPort = process.env.CHARIOX_KERNEL_PORT?.trim() || "43118"
+  const port = /^\d+$/.test(rawPort) ? Number(rawPort) : Number.NaN
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
+    throw new Error("Invalid CHARIOX_KERNEL_PORT: expected an integer port between 1 and 65535")
+  }
   return `ws://${host}:${port}/kernel`
 }
 
