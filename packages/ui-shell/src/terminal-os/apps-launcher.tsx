@@ -3,7 +3,7 @@ import { useAppVisibility } from "./data/use-messages-unread.js"
 // The Apps tile's sheet: everything on the selected machine, as the Desktop's tiles: the built-in apps, then the Chariox Apps
 // installed on that machine. The search field on top filters by name as the person types. A tile opens its app the
 // way its dock tile does; a tile's menu (right click on desktop, long press on phone) keeps it in the dock, removes it, or uninstalls non-system Apps.
-import { memo, useRef, useState } from "react"
+import { memo, useCallback, useRef, useState } from "react"
 
 import { desktopAppsResource, type DesktopApp, type OutlineKernel } from "@chariox/terminal-domain"
 
@@ -34,7 +34,7 @@ function toLauncherEntry(kernel: OutlineKernel, app: DesktopApp): MachineAppEntr
   }
 }
 
-function LauncherInstalledTile({ app, onOpen, onMenu }: {
+const LauncherInstalledTile = memo(function LauncherInstalledTile({ app, onOpen, onMenu }: {
   readonly app: MachineAppEntry
   readonly onOpen: (app: MachineAppEntry) => void
   readonly onMenu: (menu: DockMenu) => void
@@ -54,7 +54,7 @@ function LauncherInstalledTile({ app, onOpen, onMenu }: {
       <span className="desktop-tile-caption"><strong>{app.name}</strong></span>
     </div>
   )
-}
+})
 
 export const AppsLauncher = memo(function AppsLauncher({ kernel, kept, badges, open, openApp, keep, remove, onDeleteApp, modalOpen = false, onClose }: {
   /** The selected machine. */
@@ -82,7 +82,7 @@ export const AppsLauncher = memo(function AppsLauncher({ kernel, kept, badges, o
   const builtins = launcherApps.filter(visible).filter(app => matches(app.label) || (app.shortLabel !== undefined && matches(app.shortLabel)))
   const apps = kernel && installed.state === "data" ? installed.data.filter(app => matches(app.name)).map(app => toLauncherEntry(kernel, app)) : []
   const choose = (app: DockApp) => { onClose(null); openApp(app) }
-  const openInstalled = (app: MachineAppEntry) => onClose({ kernelId: app.kernelId, installationId: app.installationId, name: app.name })
+  const openInstalled = useCallback((app: MachineAppEntry) => onClose({ kernelId: app.kernelId, installationId: app.installationId, name: app.name }), [onClose])
   const menuId = menu ? dockMenuId(menu) : null
   return <Overlay label="Apps" className="shortcut-sheet apps-launcher-sheet" layer="apps-launcher" deferFocus={compact ? "after-transition" : false} onClose={() => { if (!menu && !modalOpen) onClose(null) }}>
     <label className="command-search"><Icon name="search" /><input data-autofocus type="search" aria-label="Search apps" placeholder="Search apps" value={query} onInput={event => setQuery(event.currentTarget.value)} /></label>

@@ -18,7 +18,7 @@ export const agentPresenceStyles = `
 .terminal-os .system-bar .ui-agent-pill { --pointer: var(--terminal-prompt); flex: none; display: inline-flex; align-items: center; gap: 6px; max-width: none; padding: 0 10px; }
 .terminal-os .system-bar .ui-agent-pill .system-window-label { overflow: visible; white-space: nowrap; text-overflow: clip; }
 .terminal-os .phone-agent-presence { position: fixed; inset: calc(52px + env(safe-area-inset-top)) 8px auto; z-index: 2147482999; display: flex; justify-content: center; pointer-events: none; }
-.terminal-os .phone-agent-presence .ui-agent-pill { --pointer: var(--terminal-prompt); display: inline-flex; align-items: center; gap: 6px; max-width: calc(100vw - 24px); min-height: 28px; padding: 0 10px; border: var(--rule); border-radius: 999px; background: color-mix(in srgb, var(--chrome) 92%, transparent); color: var(--ink); box-shadow: var(--window-shadow); backdrop-filter: blur(12px); }
+.terminal-os .phone-agent-presence .ui-agent-pill { --pointer: var(--terminal-prompt); display: inline-flex; align-items: center; gap: 6px; max-width: calc(100vw - 24px); min-height: 28px; padding: 0 10px; border: var(--rule); border-radius: 999px; background: color-mix(in srgb, var(--chrome) 96%, transparent); color: var(--ink); box-shadow: var(--window-shadow); backdrop-filter: none; }
 .terminal-os .phone-agent-presence .ui-agent-pill .system-window-label { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .ui-agent-pill .ui-agent-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--pointer); flex: none; }
 ${Object.entries(actorTokens).map(([colour, token]) => `.ui-agent-ring[data-color="${colour}"], .ui-agent-pill[data-color="${colour}"] { --pointer: var(--${token}); }`).join("\n")}

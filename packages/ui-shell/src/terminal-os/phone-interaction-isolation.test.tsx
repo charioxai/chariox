@@ -15634,3 +15634,23 @@ test("1394 Wave 197: CarryProvider gates global listeners, CarryPane uses passiv
   const { PhoneModelSheet } = await import("./phone-model-sheet-lazy.js")
   assert.equal((PhoneModelSheet as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "PhoneModelSheet must be memoized")
 })
+
+test("1394 Wave 198: phone presence pill, appearance scrim, and customize bar drop backdrop blur; launcher tile, appearance and notification subcomponents memoize", async () => {
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
+  const checks: readonly [string, RegExp][] = [
+    ["ui-actions/agent-presence-styles.ts", /\.phone-agent-presence \.ui-agent-pill \{[^}]*backdrop-filter: none;/],
+    ["appearance/appearance-styles.ts", /\.appearance-phone-scrim \{[^}]*backdrop-filter: none;/],
+    ["appearance/customize-styles.ts", /\.customize-pick-bar \{[^}]*backdrop-filter: none;/],
+    ["apps-launcher.tsx", /const LauncherInstalledTile = memo\(function LauncherInstalledTile/],
+    ["appearance/appearance-page.tsx", /const InlineThemeCard = memo\(function InlineThemeCard/],
+    ["appearance/appearance-page.tsx", /const LayoutRows = memo\(function LayoutRows/],
+    ["notification-center/notification-center-window.tsx", /const NotificationSubscriptionsTab = memo\(function NotificationSubscriptionsTab/],
+    ["notification-center/notification-center-window.tsx", /const NotificationSourcesTab = memo\(function NotificationSourcesTab/],
+  ]
+  for (const [rel, pattern] of checks) {
+    const src = fs.readFileSync(path.join(root, rel), "utf8")
+    assert.match(src, pattern, `${rel} Wave 198 optimization must be present`)
+  }
+})
