@@ -213,7 +213,7 @@ const DockTile = memo(function DockTile({ app, badge, playingAudio = false, open
 })
 
 /** A tile's menu: Open (Show when open), Keep in dock / Remove from dock, and Delete for non-system installed Apps. */
-export function TileMenu({ menu, host, kept, removable, open, onOpen, onKeep, onRemove, onDelete, onClose, order, move }: {
+export const TileMenu = memo(function TileMenu({ menu, host, kept, removable, open, onOpen, onKeep, onRemove, onDelete, onClose, order, move }: {
   readonly order?: readonly string[]
   readonly move?: (id: string, index: number) => void
   readonly menu: DockMenu
@@ -261,10 +261,10 @@ export function TileMenu({ menu, host, kept, removable, open, onOpen, onKeep, on
       {canDelete ? <button type="button" role="menuitem" className="agent-option-row agent-management-option" data-action="tile-delete" onClick={choose(onDelete)}><span>Uninstall</span><Icon name="trash" /></button> : null}
     </div>
   </div>, host)
-}
+})
 
 /** The tile under the pointer while it is dragged; a kept tile off the dock fades and says it will be removed. */
-export function DragGhost({ drag, host }: { readonly drag: DockDrag; readonly host: HTMLElement }) {
+export const DragGhost = memo(function DragGhost({ drag, host }: { readonly drag: DockDrag; readonly host: HTMLElement }) {
   useEffect(() => {
     host.classList.add("dock-drag")
     return () => host.classList.remove("dock-drag")
@@ -273,4 +273,4 @@ export function DragGhost({ drag, host }: { readonly drag: DockDrag; readonly ho
   return createPortal(<div className={`dock-drag-ghost${drag.overDock ? " over-dock" : ""}${removing ? " removing" : ""}`} style={{ transform: `translate(${drag.x}px, ${drag.y}px)` }} aria-hidden="true" data-dock-drag-ghost>
     <AppTile app={drag.app} />{removing ? <span className="app-tooltip visible dock-remove-label">Remove</span> : null}
   </div>, host)
-}
+})

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Variant + Speed / Service Tier menu, shared by Room and New Room prompt footers.
-import { useMemo, useRef } from "react"
+import { memo, useMemo, useRef } from "react"
 import { createPortal } from "react-dom"
 import { formatServiceTierLabel, serviceTierChoices, type KernelLaunch, type ProfileChoice, type ProviderModelServiceTier } from "@chariox/terminal-domain"
 
 import { Icon } from "./icon.js"
 import { submenuParents, useChoiceMenu } from "./use-choice-menu.js"
 
-export function VariantChooser({
+export const VariantChooser = memo(function VariantChooser({
   anchor,
   label = "Choose variant",
   launch,
@@ -165,4 +165,4 @@ export function VariantChooser({
     </div>,
     host,
   )
-}
+})

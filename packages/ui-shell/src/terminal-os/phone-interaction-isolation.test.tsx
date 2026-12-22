@@ -14981,3 +14981,25 @@ test("1394 Wave 169: shell banners, presence chunk, kernel status, overview, set
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
 })
+
+test("1394 Wave 170: dock menus, VariantChooser, SkillPickerMenu, RoomTaskHistoryChunk, EnvironmentPopoutsBridge, and theme menus memoize", async () => {
+  const { TileMenu, DragGhost } = await import("./dock.js")
+  const { VariantChooser } = await import("./variant-chooser.js")
+  const { SkillPickerMenu } = await import("./skill-picker-menu.js")
+  const { RoomTaskHistoryChunk } = await import("./room-task-history-chunk.js")
+  const { EnvironmentPopoutsBridge } = await import("./environment-popouts-bridge.js")
+  const { ImportMenu, OwnThemeMenu } = await import("./appearance/theme-import.js")
+
+  for (const [name, comp] of [
+    ["TileMenu", TileMenu],
+    ["DragGhost", DragGhost],
+    ["VariantChooser", VariantChooser],
+    ["SkillPickerMenu", SkillPickerMenu],
+    ["RoomTaskHistoryChunk", RoomTaskHistoryChunk],
+    ["EnvironmentPopoutsBridge", EnvironmentPopoutsBridge],
+    ["ImportMenu", ImportMenu],
+    ["OwnThemeMenu", OwnThemeMenu],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+})
