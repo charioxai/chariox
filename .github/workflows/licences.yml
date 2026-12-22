@@ -14,7 +14,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: pipx run --spec reuse==6.3.0 reuse lint
-      - run: python3 scripts/licensing/headers.py "${{ github.event.pull_request.base.sha }}"
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -38,3 +37,14 @@ jobs:
               exit 1
             fi
           done
+
+  # A job of its own, so a missing header never hides the result of the licence checks above.
+  headers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 scripts/licensing/headers.py "${{ github.event.pull_request.base.sha }}"
