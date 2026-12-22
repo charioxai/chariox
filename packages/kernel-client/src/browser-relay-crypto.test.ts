@@ -266,3 +266,34 @@ test('MP-08 polled terminal replies also cross the native and browser decrypt bo
   const sealed = native.encryptRelayPayload(nativeRecipient.publicKeyBase64, wire);
   assert.deepEqual(JSON.parse(native.decryptRelayPayload(nativeRecipient.privateKey, sealed.payload)), expected);
 });
+
+test('MP-11 binary relay and display event decoders reject null/non-object headers, bad UTF-8, and malformed segment lists cleanly', () => {
+  const mk = (magic: string, headerBytes: Uint8Array, payload = new Uint8Array(16)) => {
+    const out = new Uint8Array(8 + headerBytes.length + payload.length);
+    out.set(new TextEncoder().encode(magic));
+    new DataView(out.buffer).setUint32(4, headerBytes.length);
+    out.set(headerBytes, 8);
+    out.set(payload, 8 + headerBytes.length);
+    return out;
+  };
+  for (const bad of [
+    new TextEncoder().encode('null'),
+    new TextEncoder().encode('[]'),
+    new TextEncoder().encode('{bad'),
+    new Uint8Array([0xff, 0xfe, 0xfd]),
+  ]) {
+    assert.throws(() => browser.decodeBinaryRelayEvent(mk('CXR1', bad)), /invalid binary relay event header/);
+  }
+  for (const bad of [
+    new TextEncoder().encode('null'),
+    new TextEncoder().encode('[]'),
+    new TextEncoder().encode('{bad'),
+    new Uint8Array([0xff, 0xfe, 0xfd]),
+  ]) {
+    assert.throws(() => browser.decodeDisplayEvent(mk('CXD1', bad, new Uint8Array(0))), /invalid display event/);
+  }
+  assert.throws(() => browser.decodeDisplayEvent(mk('CXD1', new TextEncoder().encode(JSON.stringify({ event: 'kernel_browser_frame', frame: [] })), new Uint8Array(0))), /invalid display event/);
+  assert.throws(() => browser.decodeDisplayEvent(mk('CXD1', new TextEncoder().encode(JSON.stringify({ event: 'kernel_browser_frame', frame: { tiles: 'not-array' } })), new Uint8Array(0))), /invalid display segment/);
+  assert.throws(() => browser.decodeDisplayEvent(mk('CXD1', new TextEncoder().encode(JSON.stringify({ event: 'kernel_browser_frame', frame: { tiles: [[]] } })), new Uint8Array(0))), /invalid display segment/);
+  assert.throws(() => browser.decodeDisplayEvent(mk('CXD1', new TextEncoder().encode(JSON.stringify({ event: 'kernel_browser_frame', frame: { data: [0, 2, 99] } })), new Uint8Array([1, 2]))), /invalid display segment/);
+});
