@@ -7,10 +7,9 @@ import {
   connectLocalUi,
   createLocalUiSocketOpener,
   extractAndStripLocalUiTicket,
-  isLocalUiBootCandidate,
   type LocalUiHistoryLike,
-  type LocalUiLocationLike,
 } from "./local-ui-session.js"
+import { isLocalUiBootCandidate, type LocalUiLocationLike } from "./local-ui-boot.js"
 import { roomBrowserHost } from "./room-browser-host.js"
 import {
   createRelayKeypair,

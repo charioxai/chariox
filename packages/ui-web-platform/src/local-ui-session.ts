@@ -28,6 +28,7 @@ import { browserClientStorage } from "./browser-client-storage.js"
 import { openBrowserKernelLink } from "./browser-kernel-link.js"
 import { browserKernelLinks } from "./browser-kernel-links.js"
 import type { LinkCarrier, LinkCarriers } from "./link-carriers.js"
+import type { LocalUiLocationLike } from "./local-ui-boot.js"
 import { localUiMachines } from "./local-ui-machines.js"
 import { localUiPerson } from "./local-ui-person.js"
 
@@ -49,37 +50,8 @@ type LocalHandshakeFrame =
   | { readonly kind: "local_connected"; readonly daemon_public_key: string; readonly proof: EncryptedRelayPayload }
   | { readonly kind: "close"; readonly reason: string }
 
-export interface LocalUiLocationLike {
-  readonly protocol: string
-  readonly hostname: string
-  readonly port: string
-  readonly pathname: string
-  readonly search: string
-  readonly hash: string
-  readonly origin: string
-}
-
 export interface LocalUiHistoryLike {
   replaceState(data: unknown, unused: string, url?: string | URL | null): void
-}
-
-/** True only when served from literal `http://127.0.0.1:<port>` in local-UI mode. */
-export function isLocalUiBootCandidate(
-  location: Pick<LocalUiLocationLike, "protocol" | "hostname" | "port" | "search" | "hash">,
-  documentElement?: { readonly dataset?: { readonly charioxLocalUi?: string } } | null,
-): boolean {
-  if (location.protocol !== "http:" || location.hostname !== "127.0.0.1" || !location.port) {
-    return false
-  }
-  if (documentElement?.dataset?.charioxLocalUi === "1") {
-    return true
-  }
-  const hash = location.hash.startsWith("#") ? location.hash.slice(1) : location.hash
-  if (new URLSearchParams(hash).has("local_ui_ticket")) {
-    return true
-  }
-  const query = new URLSearchParams(location.search)
-  return query.get("local_ui") === "1" || query.has("local_ui_ticket")
 }
 
 /**
