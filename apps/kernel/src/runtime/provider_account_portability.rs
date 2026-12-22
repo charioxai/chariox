@@ -137,6 +137,14 @@ pub(super) fn preflight_selection(
             carries_vault_login = true;
             continue;
         }
+        // Claude accounts travel to rented machines only as a Vault setup token,
+        // never as a full login file (.credentials.json / macOS Keychain).
+        if crate::provider::canonical_provider_family(&account.provider) == Some("claude") {
+            return Err(error(format!(
+                "selected {} provider account `{}` has no transferable credentials; create a Claude setup token in Provider Accounts first",
+                account.provider, account.account_profile
+            )));
+        }
         profiles
             .export_managed_context_materialization(
                 &owner,
@@ -148,27 +156,51 @@ pub(super) fn preflight_selection(
     Ok(carries_vault_login)
 }
 
-/// Row 582: every login the owner holds on this kernel (signed in; a profile that was never signed
-/// in has nothing to move), every provider and every profile, in provider then profile order. A
-/// login that cannot travel stays in the list so the export refuses and names it.
+/// Row 582 / #457: every signed-in login the owner holds on this kernel that can travel under
+/// `All`, in provider then profile order. Native-only Claude logins without a Vault setup token are
+/// left out of `All` so renting a machine never copies a full Claude login file or fails the rent.
 pub(crate) fn all_owner_accounts(
     profiles: &ProviderAccountProfileRegistry,
     owner: &str,
 ) -> Result<Vec<crate::managed_context::package::ManagedContextProviderAccount>, DaemonError> {
-    let mut accounts: Vec<_> = profiles
-        .list(owner, None)?
-        .into_iter()
-        .filter(|profile| profile.auth_state == ProviderAccountAuthState::Authenticated)
-        .map(
-            |profile| crate::managed_context::package::ManagedContextProviderAccount {
+    let mut accounts = Vec::new();
+    for profile in profiles.list(owner, None)? {
+        if profile.auth_state != ProviderAccountAuthState::Authenticated {
+            continue;
+        }
+        if profile.provider == "claude"
+            && !profiles.login_is_vault_credential(owner, "claude", &profile.profile_id)?
+        {
+            continue;
+        }
+        accounts.push(
+            crate::managed_context::package::ManagedContextProviderAccount {
                 provider: profile.provider,
                 account_profile: profile.profile_id,
             },
-        )
-        .collect();
+        );
+    }
     accounts
         .sort_by(|a, b| (&a.provider, &a.account_profile).cmp(&(&b.provider, &b.account_profile)));
     Ok(accounts)
+}
+
+/// Authenticated Claude accounts left out of `All` because they only hold a native login and no
+/// Vault setup token.
+pub(crate) fn omitted_claude_accounts(
+    profiles: &ProviderAccountProfileRegistry,
+    owner: &str,
+) -> Result<Vec<ProviderAccountProfile>, DaemonError> {
+    let mut omitted = Vec::new();
+    for profile in profiles.list(owner, Some("claude"))? {
+        if profile.auth_state == ProviderAccountAuthState::Authenticated
+            && !profiles.login_is_vault_credential(owner, "claude", &profile.profile_id)?
+        {
+            omitted.push(profile);
+        }
+    }
+    omitted.sort_by(|a, b| a.profile_id.cmp(&b.profile_id));
+    Ok(omitted)
 }
 
 /// Only a Chariox Vault can be sealed for a new machine's own Vault (local 973).
@@ -180,17 +212,25 @@ fn vault_can_be_sealed(vault: &crate::config::UserCredentialVaultConfig) -> bool
 /// carry, so a client never selects one by default.
 pub(crate) fn mark_context_transfer(
     owner: &str,
+    registry: &ProviderAccountProfileRegistry,
     vault: &crate::config::UserCredentialVaultConfig,
     profiles: &mut [ProviderAccountProfile],
 ) -> Result<(), DaemonError> {
+    let sealable = vault_can_be_sealed(vault);
     for profile in profiles {
-        if !vault_can_be_sealed(vault)
-            && crate::provider::provider_account_credential_uses_vault(
-                owner,
-                &profile.provider,
-                &profile.profile_id,
-            )?
-        {
+        let source = registry
+            .credential_source_profile_id(owner, &profile.provider, &profile.profile_id)
+            .unwrap_or_else(|_| profile.profile_id.clone());
+        let uses_vault = crate::provider::provider_account_credential_uses_vault(
+            owner,
+            &profile.provider,
+            &source,
+        )?;
+        if profile.provider == "claude" {
+            if !uses_vault || !sealable {
+                profile.context_transfer = ProviderAccountContextTransfer::Unavailable;
+            }
+        } else if !sealable && uses_vault {
             profile.context_transfer = ProviderAccountContextTransfer::Unavailable;
         }
     }

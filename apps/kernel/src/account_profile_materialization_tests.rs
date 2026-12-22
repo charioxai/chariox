@@ -161,12 +161,11 @@ fn mp08_mp10_claude_account_export_ignores_large_provider_state() {
         .files
         .iter()
         .any(|file| file.relative_path == "stats-cache.json"));
-    let managed = source
+    let managed_error = source
         .registry
         .export_managed_context_materialization("owner", "claude", &profile.profile_id)
-        .expect("managed context should export only Claude refresh credentials");
-    assert_eq!(managed.files.len(), 1);
-    assert_eq!(managed.files[0].relative_path, ".credentials.json");
+        .expect_err("managed context must refuse Claude native login files");
+    assert!(managed_error.to_string().contains("setup token"));
 }
 
 #[test]

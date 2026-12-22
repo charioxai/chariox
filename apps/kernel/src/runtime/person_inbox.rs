@@ -484,6 +484,13 @@ impl OwnedInbox {
                 }
             }
         }
+        let config_snapshot = runtime_state.config_projection_snapshot();
+        provider_account::reconcile_claude_setup_token_expiry_notices(
+            runtime_state,
+            &config_snapshot,
+            &account_owner,
+            now_ms,
+        );
         let mut state = PersonInboxState::default();
         let mut cleared_stale = false;
         let mut authority_app_rules = BTreeMap::<String, AppNotificationRule>::new();

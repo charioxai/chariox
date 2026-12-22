@@ -947,6 +947,112 @@ async fn dismissed_machine_notice_stays_closed_and_stale_sign_in_notices_auto_cl
     );
 }
 
+#[test]
+fn person_inbox_warns_before_claude_setup_token_year_ends_and_clears_on_renewal() {
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let root = std::env::temp_dir().join(format!(
+        "chariox-inbox-claude-expiry-{}",
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    std::env::set_var("CHARIOX_HOME", &root);
+    std::env::set_var("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT", "1");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.credential_vault.backend =
+            crate::config::CredentialVaultBackend::ProcessMemory;
+        let app = DaemonApp::bootstrap(config.clone()).unwrap();
+        let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 1);
+        let profiles = router.runtime_state.provider_account_profile_registry();
+        let profile = profiles
+            .create_managed(DEFAULT_LOCAL_USER_ID, "claude", "Work")
+            .unwrap();
+        let authenticated = profiles
+            .update_observation(
+                DEFAULT_LOCAL_USER_ID,
+                "claude",
+                &profile.profile_id,
+                crate::account_profile::ProviderAccountAuthState::Authenticated,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        // Issue token 350 days ago (15 days left before the 1-year mark).
+        let now_ms = crate::session::unix_epoch_ms();
+        let issued_at = now_ms.saturating_sub(350 * 24 * 60 * 60 * 1_000);
+        crate::provider::store_provider_account_credential_with_issued_at(
+            &config,
+            DEFAULT_LOCAL_USER_ID,
+            "claude",
+            &profile.profile_id,
+            "sk-ant-oat01-TESTONLY-inbox-expiry",
+            true,
+            Some(issued_at),
+        )
+        .unwrap();
+
+        let cards = inbox(&router).await;
+        assert_eq!(
+            cards.len(),
+            1,
+            "expiring Claude setup token must raise one Inbox warning"
+        );
+        let crate::local::PersonInboxCardBody::Notice(notice) = &cards[0].body else {
+            panic!("expected Notice card");
+        };
+        assert!(
+            notice.title.contains("Renew Claude setup token"),
+            "title={}",
+            notice.title
+        );
+        assert!(
+            notice
+                .body
+                .as_deref()
+                .is_some_and(|text| text.contains("expires in")),
+            "body={:?}",
+            notice.body
+        );
+        assert!(matches!(
+            &notice.action,
+            Some(crate::local::PersonInboxNoticeAction::ProviderSignIn { provider, account_profile, .. })
+            if provider == "claude" && account_profile == &profile.profile_id
+        ));
+
+        // Renewing the setup token resets the clock and clears the warning.
+        crate::provider::store_provider_account_credential(
+            &config,
+            DEFAULT_LOCAL_USER_ID,
+            "claude",
+            &profile.profile_id,
+            "sk-ant-oat01-TESTONLY-inbox-renewed",
+            true,
+        )
+        .unwrap();
+        router
+            .runtime_state
+            .reconcile_provider_account_sign_in_notice(&authenticated)
+            .await
+            .unwrap();
+        assert!(
+            inbox(&router).await.is_empty(),
+            "renewing the Claude setup token must clear the expiry warning"
+        );
+    });
+
+    std::env::remove_var("CHARIOX_HOME");
+    std::env::remove_var("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT");
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[tokio::test]
 async fn person_inbox_projects_origins_delivery_app_rules_and_missed_call_clearance() {
     use crate::local::{

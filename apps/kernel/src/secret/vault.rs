@@ -1232,17 +1232,98 @@ pub fn export_transferred_vault_snapshot(
     target_kernel_id: &str,
     target_public_key: &str,
 ) -> Result<TransferredVaultSnapshot, DaemonError> {
+    export_transferred_vault_snapshot_filtered(
+        path,
+        context_id,
+        source_kernel_id,
+        source_private_key,
+        target_kernel_id,
+        target_public_key,
+        None,
+    )
+}
+
+/// Exports a sealed Vault snapshot for a managed-context transfer. When
+/// `allowed_claude_credential_ids` is `Some(allowed)`, any Claude provider-account
+/// setup-token secret (`provider-account-claude-*`) whose key is not in `allowed` is
+/// stripped from the transferred Vault plaintext before sealing, so leaving Claude out
+/// of a rental also keeps Claude tokens out of a whole-Vault copy.
+pub fn export_transferred_vault_snapshot_filtered(
+    path: impl AsRef<Path>,
+    context_id: &str,
+    source_kernel_id: &str,
+    source_private_key: &str,
+    target_kernel_id: &str,
+    target_public_key: &str,
+    allowed_claude_credential_ids: Option<&std::collections::BTreeSet<String>>,
+) -> Result<TransferredVaultSnapshot, DaemonError> {
     validate_transfer_binding(context_id, "context id")?;
     validate_transfer_binding(source_kernel_id, "source kernel id")?;
     validate_transfer_binding(target_kernel_id, "target kernel id")?;
     let path = normalize_vault_path(path.as_ref().to_path_buf());
     let _read = vault_read_lock()?;
-    let vault_bytes = read_bounded_regular_file(&path, MAX_TRANSFERRED_VAULT_BYTES)?;
+    let mut vault_bytes = read_bounded_regular_file(&path, MAX_TRANSFERRED_VAULT_BYTES)?;
     let vault_file = serde_json::from_slice::<EncryptedVaultFile>(&vault_bytes)
         .map_err(|error| secret_error(format!("failed to parse Chariox vault: {error}")))?;
     validate_vault_file(&vault_file)?;
     let vault_key = unlocked_vault_key(&path)?;
-    decrypt_vault_payload(&vault_file, vault_key.as_ref())?;
+    let mut plaintext = decrypt_vault_payload(&vault_file, vault_key.as_ref())?;
+    if let Some(allowed) = allowed_claude_credential_ids {
+        let mut removed = false;
+        plaintext.secrets.retain(|_, service_secrets| {
+            let before = service_secrets.len();
+            service_secrets.retain(|key, _| {
+                !key.starts_with("provider-account-claude-") || allowed.contains(key)
+            });
+            if service_secrets.len() != before {
+                removed = true;
+            }
+            !service_secrets.is_empty()
+        });
+        if removed {
+            let nonce = random_bytes::<NONCE_LEN>();
+            let cipher = Aes256Gcm::new_from_slice(vault_key.as_ref()).map_err(|error| {
+                secret_error(format!(
+                    "failed to initialize Chariox vault cipher: {error}"
+                ))
+            })?;
+            let plaintext_bytes =
+                zeroize::Zeroizing::new(serde_json::to_vec(&plaintext).map_err(|error| {
+                    secret_error(format!(
+                        "failed to serialize filtered Chariox vault plaintext: {error}"
+                    ))
+                })?);
+            if plaintext_bytes.len() as u64 > MAX_TRANSFERRED_VAULT_BYTES - AUTH_TAG_LEN as u64 {
+                return Err(secret_error(
+                    "Chariox Vault ciphertext exceeds its size limit".to_string(),
+                ));
+            }
+            let ciphertext = cipher
+                .encrypt(Nonce::from_slice(&nonce), plaintext_bytes.as_slice())
+                .map_err(|error| {
+                    secret_error(format!("failed to encrypt filtered Chariox vault: {error}"))
+                })?;
+            let filtered_file = EncryptedVaultFile {
+                version: vault_file.version,
+                kdf: vault_file.kdf,
+                cipher: vault_file.cipher,
+                nonce: base64_encode(&nonce),
+                ciphertext: base64_encode(&ciphertext),
+                publication_id: vault_file.publication_id,
+                seed_rollback_deletable: vault_file.seed_rollback_deletable,
+            };
+            vault_bytes = serde_json::to_vec_pretty(&filtered_file).map_err(|error| {
+                secret_error(format!(
+                    "failed to serialize filtered Chariox vault: {error}"
+                ))
+            })?;
+            if vault_bytes.len() as u64 > MAX_TRANSFERRED_VAULT_BYTES {
+                return Err(secret_error(
+                    "Chariox Vault file exceeds its size limit".to_string(),
+                ));
+            }
+        }
+    }
 
     let source_public_key = relay_crypto::public_key_from_private_key_base64(source_private_key)?;
     let source_key_thumbprint = public_key_thumbprint(&source_public_key);
@@ -3832,6 +3913,127 @@ mod tests {
         .to_string()
         .contains("refusing to replace"));
         let _ = lock_chariox_encrypted_vault(&source_path);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn filtered_vault_snapshot_strips_unselected_claude_tokens_and_keeps_other_secrets() {
+        let root = std::env::temp_dir().join(format!(
+            "chariox-vault-filter-claude-{:016x}",
+            rand::random::<u64>()
+        ));
+        let source_path = root.join("source/vault.json");
+        unlock_chariox_encrypted_vault(
+            &source_path,
+            "synthetic-filter-passphrase",
+            VaultUnlockLease::KernelShutdown,
+        )
+        .expect("source vault should unlock");
+        let source_store = CharioxEncryptedCredentialVaultStore::new(&source_path);
+        let claude_a = crate::provider::provider_account_credential_id("owner", "claude", "work");
+        let claude_b =
+            crate::provider::provider_account_credential_id("owner", "claude", "personal");
+        source_store
+            .set_secret("chariox", &claude_a, "sk-ant-oat01-FAKE-A-0123456789")
+            .unwrap();
+        source_store
+            .set_secret("chariox", &claude_b, "sk-ant-oat01-FAKE-B-0123456789")
+            .unwrap();
+        source_store
+            .set_secret("chariox", "github-pat", "synthetic-github-secret")
+            .unwrap();
+
+        let source_private = relay_crypto::generate_private_key_base64();
+        let target_private = relay_crypto::generate_private_key_base64();
+        let target_public = relay_crypto::public_key_from_private_key_base64(&target_private)
+            .expect("target public key");
+
+        // Leave Claude out completely: no Claude tokens travel, other secrets remain.
+        let empty_allowed = std::collections::BTreeSet::new();
+        let none_snapshot = export_transferred_vault_snapshot_filtered(
+            &source_path,
+            "context-no-claude",
+            "source-kernel",
+            &source_private,
+            "target-kernel",
+            &target_public,
+            Some(&empty_allowed),
+        )
+        .expect("filtered vault export should succeed");
+        let none_target = root.join("target-none/vault.json");
+        install_transferred_vault_snapshot(
+            &none_target,
+            &none_snapshot,
+            &source_binding(&none_snapshot),
+            "target-kernel",
+            &target_private,
+        )
+        .expect("filtered vault should install");
+        restore_transferred_vault_unlock(&none_target, "target-kernel", &target_private)
+            .expect("target vault should unlock");
+        let none_store = CharioxEncryptedCredentialVaultStore::new(&none_target);
+        assert_eq!(none_store.find_secret("chariox", &claude_a).unwrap(), None);
+        assert_eq!(none_store.find_secret("chariox", &claude_b).unwrap(), None);
+        assert_eq!(
+            none_store
+                .find_secret("chariox", "github-pat")
+                .unwrap()
+                .as_deref(),
+            Some("synthetic-github-secret")
+        );
+
+        // Select only Claude A: Claude A travels, Claude B is stripped, other secrets remain.
+        let only_a: std::collections::BTreeSet<String> = [claude_a.clone()].into_iter().collect();
+        let a_snapshot = export_transferred_vault_snapshot_filtered(
+            &source_path,
+            "context-only-a",
+            "source-kernel",
+            &source_private,
+            "target-kernel",
+            &target_public,
+            Some(&only_a),
+        )
+        .expect("filtered vault export with selected Claude should succeed");
+        let a_target = root.join("target-a/vault.json");
+        install_transferred_vault_snapshot(
+            &a_target,
+            &a_snapshot,
+            &source_binding(&a_snapshot),
+            "target-kernel",
+            &target_private,
+        )
+        .expect("filtered vault should install");
+        restore_transferred_vault_unlock(&a_target, "target-kernel", &target_private)
+            .expect("target vault should unlock");
+        let a_store = CharioxEncryptedCredentialVaultStore::new(&a_target);
+        assert_eq!(
+            a_store
+                .find_secret("chariox", &claude_a)
+                .unwrap()
+                .as_deref(),
+            Some("sk-ant-oat01-FAKE-A-0123456789")
+        );
+        assert_eq!(a_store.find_secret("chariox", &claude_b).unwrap(), None);
+        assert_eq!(
+            a_store
+                .find_secret("chariox", "github-pat")
+                .unwrap()
+                .as_deref(),
+            Some("synthetic-github-secret")
+        );
+
+        // Source Vault itself is untouched.
+        assert_eq!(
+            source_store
+                .find_secret("chariox", &claude_b)
+                .unwrap()
+                .as_deref(),
+            Some("sk-ant-oat01-FAKE-B-0123456789")
+        );
+
+        let _ = lock_chariox_encrypted_vault(&source_path);
+        let _ = lock_chariox_encrypted_vault(&none_target);
+        let _ = lock_chariox_encrypted_vault(&a_target);
         let _ = fs::remove_dir_all(root);
     }
 }

@@ -393,12 +393,17 @@ pub(super) async fn record_verified_token(
                 None,
             ),
     };
-    if let Err(error) = observed {
-        crate::logging::warn_with_fields(
-            "daemon.provider_auth",
-            "Claude setup token stored; account observation could not be updated",
-            serde_json::json!({"account_profile": account_profile, "error": error.to_string()}),
-        );
+    match observed {
+        Ok(profile) => {
+            let _ = runtime_state.clear_provider_account_sign_in_notice(&profile);
+        }
+        Err(error) => {
+            crate::logging::warn_with_fields(
+                "daemon.provider_auth",
+                "Claude setup token stored; account observation could not be updated",
+                serde_json::json!({"account_profile": account_profile, "error": error.to_string()}),
+            );
+        }
     }
     runtime_state
         .with_app_side_effect(|app| app.invalidate_provider_catalog_cache())

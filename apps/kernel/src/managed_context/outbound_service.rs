@@ -47,7 +47,7 @@ use crate::managed_context::package::{
 use crate::runtime::cloud_api_client::{cloud_error_is_retryable, post_cloud_json};
 use crate::runtime::terminal_pairings::public_key_thumbprint;
 use crate::runtime::workspace_worktrees::registered_workspace_worktree;
-use crate::secret::export_transferred_vault_snapshot;
+use crate::secret::export_transferred_vault_snapshot_filtered;
 use crate::transport::relay_client::RelayClientState;
 use crate::transport::relay_peer::{
     RelayManagedContextImportReceipt, RelayManagedContextImportedRepository,
@@ -1028,17 +1028,96 @@ fn prepare_managed_context_package_for_ticket(
             ManagedContextPackageDevelopment::FromSource { archives }
         }
     };
-    let provider_accounts =
-        match source_selected_accounts(config, provider_account_profiles, &plan.provider_accounts)?
-        {
-            None => ManagedContextPackageProviderAccounts::None,
-            Some(accounts) => {
-                let owner_user_id = source_account_owner(config)?;
-                let mut materializations = Vec::with_capacity(accounts.len());
-                let mut vault_logins = Vec::new();
-                let mut serialized_component_bytes = 2u64;
-                for account in &accounts {
-                    let unavailable = |_| {
+    let mut selected_claude_credential_ids = std::collections::BTreeSet::new();
+    let provider_accounts = match source_selected_accounts(
+        config,
+        provider_account_profiles,
+        &plan.provider_accounts,
+    )? {
+        None => ManagedContextPackageProviderAccounts::None,
+        Some(accounts) => {
+            let owner_user_id = source_account_owner(config)?;
+            let mut materializations = Vec::with_capacity(accounts.len());
+            let mut vault_logins = Vec::new();
+            let mut serialized_component_bytes = 2u64;
+            for account in &accounts {
+                let unavailable = |_| {
+                    outbound_service_error(
+                        format!(
+                            "selected {} provider account `{}` has no transferable credentials",
+                            account.provider, account.account_profile
+                        ),
+                        false,
+                    )
+                };
+                if provider_account_profiles
+                    .login_is_vault_credential(
+                        &owner_user_id,
+                        &account.provider,
+                        &account.account_profile,
+                    )
+                    .map_err(unavailable)?
+                {
+                    if crate::provider::canonical_provider_family(&account.provider)
+                        == Some("claude")
+                    {
+                        let source = provider_account_profiles
+                            .credential_source_profile_id(
+                                &owner_user_id,
+                                "claude",
+                                &account.account_profile,
+                            )
+                            .unwrap_or_else(|_| account.account_profile.clone());
+                        selected_claude_credential_ids.insert(
+                            crate::provider::provider_account_credential_id(
+                                &owner_user_id,
+                                "claude",
+                                &source,
+                            ),
+                        );
+                        selected_claude_credential_ids.insert(
+                            crate::provider::provider_account_credential_id(
+                                &owner_user_id,
+                                "claude",
+                                &account.account_profile,
+                            ),
+                        );
+                    }
+                    vault_logins.push(
+                        provider_account_profiles
+                            .export_vault_login(
+                                config,
+                                &owner_user_id,
+                                &account.provider,
+                                &account.account_profile,
+                                &crate::account_profile::VaultLoginSeal {
+                                    source_private_key: &config.relay_private_key,
+                                    target_public_key: &ticket.target.relay_public_key,
+                                    context_id: &plan.context_id,
+                                    source_kernel_id: &config.daemon_id,
+                                    target_kernel_id: &ticket.target.kernel_id,
+                                },
+                            )
+                            .map_err(vault_login_export_error)?,
+                    );
+                    continue;
+                }
+                if crate::provider::canonical_provider_family(&account.provider) == Some("claude") {
+                    return Err(outbound_service_error(
+                            format!(
+                                "selected {} provider account `{}` has no transferable credentials; create a Claude setup token in Provider Accounts first",
+                                account.provider, account.account_profile
+                            ),
+                            false,
+                        ));
+                }
+                let materialization = provider_account_profiles
+                    .export_managed_context_materialization(
+                        &owner_user_id,
+                        &account.provider,
+                        &account.account_profile,
+                    )
+                    .map_err(|_| {
                         outbound_service_error(
                             format!(
                                 "selected {} provider account `{}` has no transferable credentials",
@@ -1046,84 +1125,42 @@ fn prepare_managed_context_package_for_ticket(
                             ),
                             false,
                         )
-                    };
-                    if provider_account_profiles
-                        .login_is_vault_credential(
-                            &owner_user_id,
-                            &account.provider,
-                            &account.account_profile,
-                        )
-                        .map_err(unavailable)?
-                    {
-                        vault_logins.push(
-                            provider_account_profiles
-                                .export_vault_login(
-                                    config,
-                                    &owner_user_id,
-                                    &account.provider,
-                                    &account.account_profile,
-                                    &crate::account_profile::VaultLoginSeal {
-                                        source_private_key: &config.relay_private_key,
-                                        target_public_key: &ticket.target.relay_public_key,
-                                        context_id: &plan.context_id,
-                                        source_kernel_id: &config.daemon_id,
-                                        target_kernel_id: &ticket.target.kernel_id,
-                                    },
-                                )
-                                .map_err(vault_login_export_error)?,
-                        );
-                        continue;
-                    }
-                    let materialization = provider_account_profiles
-                        .export_managed_context_materialization(
-                            &owner_user_id,
-                            &account.provider,
-                            &account.account_profile,
-                        )
-                        .map_err(|_| {
-                            outbound_service_error(
-                                format!(
-                                "selected {} provider account `{}` has no transferable credentials",
-                                account.provider, account.account_profile
-                            ),
-                                false,
-                            )
-                        })?;
-                    provider_account_profiles
-                        .record_credential_issued(&owner_user_id, &materialization)
-                        .map_err(|error| outbound_service_error(error.to_string(), false))?;
-                    append_bounded_provider_account_materialization(
-                        &mut materializations,
-                        &mut serialized_component_bytes,
-                        materialization,
-                    )?;
-                }
-                // Row 582: logins that live in the Vault need a Vault to land in. A kernel context
-                // carries the source Vault itself; without one, the target creates its own from
-                // this kernel's key, sealed for it, the way a client-created Vault is made.
-                let vault_seed = if !vault_logins.is_empty()
-                    && plan.kernel_context == ManagedContextKernelSelection::Empty
-                {
-                    Some(Box::new(
-                        crate::secret::export_vault_key_seed(
-                            &config.user_config.credential_vault.path,
-                            &config.daemon_id,
-                            &config.relay_private_key,
-                            &ticket.target.kernel_id,
-                            &ticket.target.relay_public_key,
-                        )
-                        .map_err(vault_login_export_error)?,
-                    ))
-                } else {
-                    None
-                };
-                ManagedContextPackageProviderAccounts::Selected {
-                    materializations,
-                    vault_logins,
-                    vault_seed,
-                }
+                    })?;
+                provider_account_profiles
+                    .record_credential_issued(&owner_user_id, &materialization)
+                    .map_err(|error| outbound_service_error(error.to_string(), false))?;
+                append_bounded_provider_account_materialization(
+                    &mut materializations,
+                    &mut serialized_component_bytes,
+                    materialization,
+                )?;
             }
-        };
+            // Row 582: logins that live in the Vault need a Vault to land in. A kernel context
+            // carries the source Vault itself; without one, the target creates its own from
+            // this kernel's key, sealed for it, the way a client-created Vault is made.
+            let vault_seed = if !vault_logins.is_empty()
+                && plan.kernel_context == ManagedContextKernelSelection::Empty
+            {
+                Some(Box::new(
+                    crate::secret::export_vault_key_seed(
+                        &config.user_config.credential_vault.path,
+                        &config.daemon_id,
+                        &config.relay_private_key,
+                        &ticket.target.kernel_id,
+                        &ticket.target.relay_public_key,
+                    )
+                    .map_err(vault_login_export_error)?,
+                ))
+            } else {
+                None
+            };
+            ManagedContextPackageProviderAccounts::Selected {
+                materializations,
+                vault_logins,
+                vault_seed,
+            }
+        }
+    };
     let git_credentials = match &plan.git_credentials {
         ManagedContextGitCredentialSelection::None => ManagedContextPackageGitCredentials::None,
         selection @ ManagedContextGitCredentialSelection::Selected { .. } => {
@@ -1167,18 +1204,20 @@ fn prepare_managed_context_package_for_ticket(
                         target_kernel_id: ticket.target.kernel_id.clone(),
                         target_key_thumbprint: ticket.target.key_thumbprint.clone(),
                         vault: None,
+                        allowed_claude_provider_credential_ids: None,
                     },
                 )?,
             ))
         }
         ManagedContextKernelSelection::SourceKernel => {
-            let vault = export_transferred_vault_snapshot(
+            let vault = export_transferred_vault_snapshot_filtered(
                 &config.user_config.credential_vault.path,
                 &plan.context_id,
                 &config.daemon_id,
                 &config.relay_private_key,
                 &ticket.target.kernel_id,
                 &ticket.target.relay_public_key,
+                Some(&selected_claude_credential_ids),
             )?;
             ManagedContextPackageKernel::FromKernel(Box::new(export_kernel_context(
                 KernelContextExportRequest {
@@ -1188,6 +1227,7 @@ fn prepare_managed_context_package_for_ticket(
                     target_kernel_id: ticket.target.kernel_id.clone(),
                     target_key_thumbprint: ticket.target.key_thumbprint.clone(),
                     vault: Some(vault),
+                    allowed_claude_provider_credential_ids: Some(selected_claude_credential_ids),
                 },
             )?))
         }
@@ -2365,7 +2405,6 @@ mod tests {
         std::env::remove_var("CHARIOX_HOME");
         let _ = std::fs::remove_dir_all(&root);
     }
-
     // Row 582: end-to-end Fresh outbound export (kernel_context: Empty) with a Vault-backed login
     // embeds a sealed vault_seed automatically, and an unopened target creates its own Vault and
     // imports the login without any prior SealCredentialVaultKey/CreateCredentialVault RPCs.
@@ -2539,6 +2578,342 @@ mod tests {
         crate::secret::lock_chariox_encrypted_vault(&config_b.user_config.credential_vault.path)
             .unwrap();
         retire_artifact_root(&prepared.artifact_root).unwrap();
+        std::env::remove_var("CHARIOX_HOME");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn row_457_outbound_rental_copies_only_claude_setup_token_and_strips_claude_from_whole_vault_when_left_out(
+    ) {
+        crate::test_support::isolated_env_test!();
+        let _lock = crate::env_lock::lock();
+        let _claude = crate::test_support::TestClaudeExecutable::new();
+        const OWNER: &str = crate::session::DEFAULT_LOCAL_USER_ID;
+        const SETUP_TOKEN: &str = "sk-ant-oat01-FAKE457SETUPTOKEN-0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnop";
+        const NATIVE_REFRESH: &str = "synthetic-457-native-refresh-must-never-travel";
+        const OTHER_SECRET: &str = "synthetic-457-non-claude-vault-secret";
+        let root = std::env::temp_dir().join(format!(
+            "chariox-row457-outbound-proof-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let kernel = |id: &str| {
+            let home = root.join(id);
+            std::fs::create_dir_all(&home).unwrap();
+            let mut config = DaemonConfig::new(id, id, "owner-a");
+            config.user_config.credential_vault.backend =
+                crate::config::CredentialVaultBackend::CharioxEncrypted;
+            config.user_config.credential_vault.path =
+                home.join("vault.json").display().to_string();
+            config.cloud_relay = Some(PersistedCloudRelayProfile {
+                user_id: "owner-a".into(),
+                realm_id: "realm".into(),
+                ..Default::default()
+            });
+            let profiles = crate::account_profile::ProviderAccountProfileRegistry::open(
+                home.join("accounts.json"),
+            )
+            .unwrap();
+            (home, config, profiles)
+        };
+        let (home_a, config_a, profiles_a) = kernel("kernel-a");
+        let (home_b, config_b, profiles_b) = kernel("kernel-b");
+        let (home_c, config_c, profiles_c) = kernel("kernel-c");
+
+        std::env::set_var("CHARIOX_HOME", &home_a);
+        crate::secret::unlock_chariox_encrypted_vault(
+            Path::new(&config_a.user_config.credential_vault.path),
+            "row457-passphrase",
+            crate::secret::VaultUnlockLease::KernelShutdown,
+        )
+        .unwrap();
+
+        // 1. Native-only Claude account (.credentials.json, no Vault setup token).
+        let native_claude = profiles_a
+            .create_managed(OWNER, "claude", "Native Claude")
+            .unwrap();
+        let native_env = profiles_a
+            .resolve_environment(OWNER, "claude", &native_claude.profile_id)
+            .unwrap();
+        std::fs::write(
+            Path::new(&native_env["CLAUDE_CONFIG_DIR"]).join(".credentials.json"),
+            format!(r#"{{"claudeAiOauth":{{"refreshToken":"{NATIVE_REFRESH}"}}}}"#),
+        )
+        .unwrap();
+        crate::test_support::authenticate_provider_account(
+            &profiles_a,
+            OWNER,
+            "claude",
+            &native_claude.profile_id,
+        )
+        .unwrap();
+
+        // 2. Setup-token Claude account (Vault token + a decoy .credentials.json alongside).
+        let token_claude = profiles_a
+            .create_managed(OWNER, "claude", "Token Claude")
+            .unwrap();
+        let token_env = profiles_a
+            .resolve_environment(OWNER, "claude", &token_claude.profile_id)
+            .unwrap();
+        std::fs::write(
+            Path::new(&token_env["CLAUDE_CONFIG_DIR"]).join(".credentials.json"),
+            format!(r#"{{"claudeAiOauth":{{"refreshToken":"{NATIVE_REFRESH}"}}}}"#),
+        )
+        .unwrap();
+        crate::test_support::authenticate_provider_account(
+            &profiles_a,
+            OWNER,
+            "claude",
+            &token_claude.profile_id,
+        )
+        .unwrap();
+        crate::provider::store_provider_account_credential(
+            &config_a,
+            OWNER,
+            "claude",
+            &token_claude.profile_id,
+            SETUP_TOKEN,
+            false,
+        )
+        .unwrap();
+
+        // 3. Non-Claude Vault secret (must survive whole-Vault copy even when Claude is left out).
+        let cred_registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+        let secret_service = crate::secret::RuntimeSecretService::with_vault_config(
+            Vec::new(),
+            &config_a.user_config.credential_vault,
+        )
+        .unwrap();
+        secret_service
+            .upsert_vault_backed_credential_with_secret(
+                &cred_registry,
+                crate::config::UserCredentialConfig {
+                    id: "non-claude-api".into(),
+                    description: None,
+                    source: crate::config::UserCredentialSourceConfig::Vault {
+                        key: "non-claude-api".into(),
+                    },
+                    allowed_hosts: vec!["api.example.test".into()],
+                    allowed_uses: vec![crate::config::UserCredentialUse::Http],
+                    injection: crate::config::UserCredentialInjectionConfig::Header {
+                        name: "Authorization".into(),
+                        value: "Bearer ${secret}".into(),
+                    },
+                    metadata: None,
+                },
+                OTHER_SECRET,
+                true,
+            )
+            .unwrap();
+
+        let source_thumbprint = public_key_thumbprint(&config_a.relay_public_key);
+        let store = ManagedContextOutboundOperationStore::open(root.join("outbound")).unwrap();
+
+        // A. Explicitly selecting native-only Claude is refused.
+        let refused_ticket = ManagedContextTransferTicket {
+            environment_id: "env-refused".into(),
+            context_plan: ManagedKernelContextPlan::provider_accounts_for_tests(
+                "ctx-refused-native",
+                "kernel-a",
+                &source_thumbprint,
+                &[("claude", &native_claude.profile_id)],
+            ),
+            target: ManagedContextTransferTarget {
+                relay_realm_id: "realm".into(),
+                machine_id: "kernel-b".into(),
+                kernel_id: "kernel-b".into(),
+                key_thumbprint: public_key_thumbprint(&config_b.relay_public_key),
+                relay_public_key: config_b.relay_public_key.clone(),
+            },
+        };
+        let refused_err =
+            prepare_managed_context_package(&config_a, &store, &profiles_a, &refused_ticket)
+                .err()
+                .expect("native-only Claude account must be refused for rental");
+        assert!(
+            refused_err.to_string().contains("setup token"),
+            "{refused_err}"
+        );
+
+        // B. `All` transfers only the setup-token Claude account; native-only Claude is omitted
+        // and no `.credentials.json` travels.
+        let all_ticket = ManagedContextTransferTicket {
+            environment_id: "env-all".into(),
+            context_plan: ManagedKernelContextPlan::all_providers_for_tests(
+                "ctx-all-457",
+                "kernel-a",
+                &source_thumbprint,
+            ),
+            target: ManagedContextTransferTarget {
+                relay_realm_id: "realm".into(),
+                machine_id: "kernel-b".into(),
+                kernel_id: "kernel-b".into(),
+                key_thumbprint: public_key_thumbprint(&config_b.relay_public_key),
+                relay_public_key: config_b.relay_public_key.clone(),
+            },
+        };
+        let prepared_all =
+            prepare_managed_context_package(&config_a, &store, &profiles_a, &all_ticket)
+                .expect("All rental should succeed without native-only Claude");
+        std::env::set_var("CHARIOX_HOME", &home_b);
+        crate::managed_context::package::apply_managed_context_package(
+            crate::managed_context::package::ManagedContextPackageApplicationRequest {
+                transfer_id: "ctx_all_457".into(),
+                package_path: prepared_all.package.package_path.clone(),
+                expected_package_sha256: prepared_all.package.package_sha256.clone(),
+                expected_binding: crate::managed_context::package::ManagedContextPackageBinding {
+                    plan: prepared_all.package.plan.clone(),
+                    target_environment_id: all_ticket.environment_id.clone(),
+                    source_kernel_id: config_a.daemon_id.clone(),
+                    source_key_thumbprint: source_thumbprint.clone(),
+                    target_kernel_id: config_b.daemon_id.clone(),
+                    target_key_thumbprint: all_ticket.target.key_thumbprint.clone(),
+                },
+                development_destination_root: root.join("unused-dev-b"),
+                target_private_key: config_b.relay_private_key.clone(),
+                context_import_target: None,
+                provider_account_target: Some(
+                    crate::managed_context::package::ManagedContextProviderAccountImportTarget {
+                        registry: profiles_b.clone(),
+                        owner_user_id: OWNER.into(),
+                        config: config_b.clone(),
+                    },
+                ),
+                git_credential_target: None,
+                event_connection_target: None,
+            },
+        )
+        .expect("target B applies All package");
+        assert!(profiles_b
+            .get(OWNER, "claude", &native_claude.profile_id)
+            .is_err());
+        assert!(profiles_b
+            .get(OWNER, "claude", &token_claude.profile_id)
+            .is_ok());
+        let b_token_env = profiles_b
+            .resolve_environment(OWNER, "claude", &token_claude.profile_id)
+            .unwrap();
+        assert!(
+            !Path::new(&b_token_env["CLAUDE_CONFIG_DIR"])
+                .join(".credentials.json")
+                .exists(),
+            "rented machine must never receive Claude .credentials.json"
+        );
+        assert_eq!(
+            crate::test_support::secret_scan::files_holding_secret(&home_b, NATIVE_REFRESH),
+            Vec::new(),
+            "native Claude refresh token must never reach rented machine"
+        );
+
+        // C. Whole-Vault copy (`SourceKernel`) with Claude left out (`provider_accounts: None`):
+        // target C receives `non-claude-api` in its Vault, and ZERO Claude tokens.
+        std::env::set_var("CHARIOX_HOME", &home_a);
+        let copy_no_claude_ticket = ManagedContextTransferTicket {
+            environment_id: "env-copy-no-claude".into(),
+            context_plan: ManagedKernelContextPlan::source_kernel_for_tests(
+                "ctx-copy-no-claude",
+                "kernel-a",
+                &source_thumbprint,
+            ),
+            target: ManagedContextTransferTarget {
+                relay_realm_id: "realm".into(),
+                machine_id: "kernel-c".into(),
+                kernel_id: "kernel-c".into(),
+                key_thumbprint: public_key_thumbprint(&config_c.relay_public_key),
+                relay_public_key: config_c.relay_public_key.clone(),
+            },
+        };
+        let prepared_copy =
+            prepare_managed_context_package(&config_a, &store, &profiles_a, &copy_no_claude_ticket)
+                .expect("whole-Vault copy without Claude should export");
+        let cap_c = home_c.join("capabilities");
+        std::env::set_var("CHARIOX_HOME", &home_c);
+        std::env::set_var("CHARIOX_CAPABILITY_ISOLATION_ROOT", &cap_c);
+        std::env::set_var(
+            "CHARIOX_MANAGED_VAULT_PATH",
+            &config_c.user_config.credential_vault.path,
+        );
+        crate::managed_context::package::apply_managed_context_package(
+            crate::managed_context::package::ManagedContextPackageApplicationRequest {
+                transfer_id: "ctx_copy_no_claude".into(),
+                package_path: prepared_copy.package.package_path.clone(),
+                expected_package_sha256: prepared_copy.package.package_sha256.clone(),
+                expected_binding: crate::managed_context::package::ManagedContextPackageBinding {
+                    plan: prepared_copy.package.plan.clone(),
+                    target_environment_id: copy_no_claude_ticket.environment_id.clone(),
+                    source_kernel_id: config_a.daemon_id.clone(),
+                    source_key_thumbprint: source_thumbprint,
+                    target_kernel_id: config_c.daemon_id.clone(),
+                    target_key_thumbprint: copy_no_claude_ticket.target.key_thumbprint.clone(),
+                },
+                development_destination_root: root.join("unused-dev-c"),
+                target_private_key: config_c.relay_private_key.clone(),
+                context_import_target: Some(config_c.clone()),
+                provider_account_target: Some(
+                    crate::managed_context::package::ManagedContextProviderAccountImportTarget {
+                        registry: profiles_c.clone(),
+                        owner_user_id: OWNER.into(),
+                        config: config_c.clone(),
+                    },
+                ),
+                git_credential_target: None,
+                event_connection_target: None,
+            },
+        )
+        .expect("target C applies whole-Vault copy");
+        crate::secret::restore_transferred_vault_unlock(
+            &config_c.user_config.credential_vault.path,
+            &config_c.daemon_id,
+            &config_c.relay_private_key,
+        )
+        .expect("target C Vault unlocks");
+        let c_vault = crate::secret::CharioxEncryptedCredentialVaultStore::new(
+            &config_c.user_config.credential_vault.path,
+        );
+        let claude_cred_id = crate::provider::provider_account_credential_id(
+            OWNER,
+            "claude",
+            &token_claude.profile_id,
+        );
+        use crate::secret::CredentialVaultStore as _;
+        assert_eq!(
+            c_vault.find_secret("chariox", &claude_cred_id).unwrap(),
+            None,
+            "leaving Claude out must strip Claude setup token from whole-Vault copy"
+        );
+        assert_eq!(
+            c_vault
+                .find_secret("chariox", "non-claude-api")
+                .unwrap()
+                .as_deref(),
+            Some(OTHER_SECRET),
+            "non-Claude secrets must remain in whole-Vault copy"
+        );
+        assert!(
+            crate::provider::resolve_provider_account_credentials(
+                &config_c,
+                OWNER,
+                "claude",
+                &token_claude.profile_id,
+            )
+            .unwrap()
+            .is_empty(),
+            "target C credential registry must not contain omitted Claude token"
+        );
+
+        let _ = crate::secret::lock_chariox_encrypted_vault(
+            &config_a.user_config.credential_vault.path,
+        );
+        let _ = crate::secret::lock_chariox_encrypted_vault(
+            &config_b.user_config.credential_vault.path,
+        );
+        let _ = crate::secret::lock_chariox_encrypted_vault(
+            &config_c.user_config.credential_vault.path,
+        );
+        retire_artifact_root(&prepared_all.artifact_root).unwrap();
+        retire_artifact_root(&prepared_copy.artifact_root).unwrap();
+        std::env::remove_var("CHARIOX_CAPABILITY_ISOLATION_ROOT");
+        std::env::remove_var("CHARIOX_MANAGED_VAULT_PATH");
         std::env::remove_var("CHARIOX_HOME");
         let _ = std::fs::remove_dir_all(&root);
     }
