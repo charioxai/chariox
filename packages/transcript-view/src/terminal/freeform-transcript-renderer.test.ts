@@ -2,7 +2,23 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { providerTranscriptRoleForKind } from "@chariox/kernel-client/transcript-kind-role"
 import { renderMarkdownHtml, renderMarkdownInlineHtml } from "../markdown/markdown-renderer.js"
-import { renderFreeformMessage, renderFreeformTranscriptEntry } from "./freeform-transcript-renderer.js"
+import {
+  externalProviderObservedHistoryRefreshSignal,
+  externalProviderObservedTurnMarker,
+  readExternalProviderObservation,
+} from "./external-provider-observation.js"
+import {
+  agentMessageDisplay,
+  attachmentFileLabel,
+  formatAttachmentSize,
+  parseToolDisplay,
+  renderFreeformMessage,
+  renderFreeformTranscriptEntry,
+  renderPromptAttachmentChip,
+  renderToolDisplayBlock,
+  triggerPromptOriginLabel,
+} from "./freeform-transcript-renderer.js"
+import { assignKernelPromptId } from "./turn-kernel-identity.js"
 import { renderPatchFilesDiffHtml } from "../markdown/diff-render.js"
 import type { TerminalOutputEntry } from "./runtime-state.js"
 
@@ -141,4 +157,98 @@ test("a code span that quotes an escaped backtick keeps the marks inside it", ()
   const span = /<code>([^<]*)<\/code>/.exec(html)
   assert.ok(span && /\uE200visualize/.test(span[1]!), "the marks inside the span are untouched")
   assert.ok(!/[\uE200-\uE2FF]/.test(html.slice(span.index + span[0].length)), "the directive after the span is unwrapped")
+})
+
+test("freeform-transcript-renderer guards unsafe preview URLs, NaN sizes/progress, and circular JSON blocks", () => {
+  assert.equal(formatAttachmentSize(Number.NaN), "0 B")
+  assert.equal(formatAttachmentSize(Number.POSITIVE_INFINITY), "0 B")
+  assert.equal(formatAttachmentSize(-50), "0 B")
+  assert.equal(formatAttachmentSize(512), "512 B")
+
+  const chip = renderPromptAttachmentChip(
+    {
+      id: "att-1",
+      filename: "evil.png",
+      mime: "image/png",
+      size: Number.NaN,
+      kind: "image",
+      previewUrl: "javascript:alert(1)",
+    },
+    "pending",
+    {
+      pendingAttachments: [{
+        id: "att-1",
+        filename: "evil.png",
+        mime: "image/png",
+        size: 0,
+        kind: "image",
+        previewUrl: "javascript:alert(1)",
+        sourceUrl: "",
+        contentsBase64: null,
+        status: "loading",
+        progress: 2.5,
+        error: null,
+      }],
+    },
+  )
+  assert.doesNotMatch(chip, /javascript:/)
+  assert.doesNotMatch(chip, /<img\b/)
+  assert.match(chip, /100%/)
+  assert.match(chip, /0 B/)
+
+  const safeChip = renderPromptAttachmentChip(
+    {
+      id: "att-2",
+      filename: "ok.png",
+      mime: "image/png",
+      size: 2048,
+      kind: "image",
+      previewUrl: "data:image/png;base64,AAAA",
+    },
+    "sent",
+  )
+  assert.match(safeChip, /<img src="data:image\/png;base64,AAAA"/)
+
+  const running = renderFreeformTranscriptEntry({
+    key: "comp:1",
+    role: "compaction",
+    agentId: "a",
+    text: JSON.stringify({ state: "running", started_at_ms: Date.now() + 60_000 }),
+  })
+  assert.match(running, /<time datetime="PT0S">0s<\/time>/)
+
+  const circular: Record<string, unknown> = { a: 1 }
+  circular.self = circular
+  const jsonHtml = renderToolDisplayBlock({ kind: "json", value: circular })
+  assert.match(jsonHtml, /<figcaption>json<\/figcaption>/)
+  const undefinedJsonHtml = renderToolDisplayBlock({ kind: "json", value: undefined })
+  assert.match(undefinedJsonHtml, />null<\/code>/)
+
+  assert.equal(parseToolDisplay("[]"), null)
+  assert.equal(parseToolDisplay(123 as unknown as string), null)
+  assert.equal(triggerPromptOriginLabel(123 as unknown as string), null)
+  assert.equal(agentMessageDisplay(123 as unknown as string), null)
+  assert.equal(attachmentFileLabel({ id: "1", filename: null as unknown as string, mime: "", size: 0, kind: "file", previewUrl: null }), "FILE")
+})
+
+test("external-provider-observation rejects inherited observation flags and non-string/non-array inputs", () => {
+  const inherited = Object.create({ settles_active_prompt: true, passive_telemetry: true })
+  assert.deepEqual(readExternalProviderObservation(inherited), {
+    settles_active_prompt: false,
+    passive_telemetry: false,
+  })
+  assert.equal(externalProviderObservedHistoryRefreshSignal({ kind: "provider_status" }, 123 as unknown as string), false)
+  assert.equal(externalProviderObservedTurnMarker(null as unknown as never), null)
+})
+
+test("turn-kernel-identity hasOwn guard handles null options without throwing", () => {
+  const turn = {
+    id: "t1",
+    agentId: "a1",
+    startedAtMs: 1,
+    lastEntryAtMs: 1,
+    kernelObservedActive: false,
+    expanded: false,
+  }
+  assert.doesNotThrow(() => assignKernelPromptId(turn, null as unknown as { promptId?: string | null }))
 })
