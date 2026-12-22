@@ -47,7 +47,7 @@ export class AppDevLoop {
     const root = await sourceDirectory(resolve(cwd, directory))
     const workspace = this.deps.isKernelLocal?.() === false
       ? await (this.deps.workspace ?? privateWorkspace)() : undefined
-    if (workspace && contains(root, workspace)) {
+    if (workspace && await workspaceInsideRoot(root, workspace)) {
       await rm(workspace, { recursive: true, force: true })
       throw new Error("The temporary package directory must be outside the App directory")
     }
@@ -67,7 +67,7 @@ export class AppDevLoop {
     const key = resolve(cwd, options.key ?? defaultAppDevKey(this.deps.home ?? homedir()))
     if (!(await stat(key).then(entry => entry.isFile(), () => false))) throw new Error(missingKey(key))
     const workspace = await (this.deps.workspace ?? privateWorkspace)()
-    if (contains(root, workspace)) {
+    if (await workspaceInsideRoot(root, workspace)) {
       await rm(workspace, { recursive: true, force: true })
       throw new Error("The temporary package directory must be outside the App directory")
     }
@@ -130,7 +130,7 @@ class DevRun {
   }
 
   async settled(): Promise<void> {
-    while (this.timer || this.running) await (this.running ?? delay(this.deps.debounceMs ?? 500))
+    while (this.timer || this.running) await (this.running ?? delay(boundedMs(this.deps.debounceMs, 500)))
   }
 
   close(): Promise<void> {
@@ -152,7 +152,7 @@ class DevRun {
     if (this.stopped) return
     this.savedAt = performance.now()
     if (this.timer) clearTimeout(this.timer)
-    this.timer = setTimeout(() => { this.timer = undefined; this.trigger() }, this.deps.debounceMs ?? 500)
+    this.timer = setTimeout(() => { this.timer = undefined; this.trigger() }, boundedMs(this.deps.debounceMs, 500))
   }
 
   /** Never overlaps cycles: changes during a cycle coalesce into exactly one more. */
@@ -242,12 +242,12 @@ class DevRun {
     let announced = false
     let polling = false
     while (!this.stopped) {
-      const error = response.AppDevPushFailed as { message: string } | undefined
+      const error = ownField<{ message: string }>(response, "AppDevPushFailed")
       if (error) {
         this.pushRequest = undefined
         throw new Error(error.message)
       }
-      const failure = response.AppRequestFailed as { code?: string } | undefined
+      const failure = ownField<{ code?: string }>(response, "AppRequestFailed")
       if (failure) {
         // Status admission can be busy after the push was already accepted.
         // Keep that identity until the next save can settle it.
@@ -255,17 +255,17 @@ class DevRun {
         if (!uncertain) this.pushRequest = undefined
         throw new Error(`Kernel dev push failed (${failure.code ?? "failed"}); ${uncertain ? "the next save will continue this request before pushing the latest source" : "save again to retry"}.`)
       }
-      const status = (response.AppInstallOperationStatus as { operation?: AppInstallOperationSummary } | undefined)?.operation
+      const status = ownField<{ operation?: AppInstallOperationSummary }>(response, "AppInstallOperationStatus")?.operation
       if (status && !activePhases.has(status.phase)) {
         this.report(status, this.suggestedOpen ? status.installation_id ?? undefined : undefined, previous ? "Previous build: " : "")
         return status
       }
-      if (!status && !response.AppDevPushBuilding) throw new Error("Kernel returned an invalid App dev push response; update the kernel and CLI together.")
+      if (!status && !ownField(response, "AppDevPushBuilding")) throw new Error("Kernel returned an invalid App dev push response; update the kernel and CLI together.")
       if (status?.phase === "awaiting_approval" && !announced) {
         announced = true
         this.deps.notice("Awaiting your approval in the approval panel: this build requests new or changed capabilities.")
       }
-      try { await delay(this.deps.pollMs ?? 500, undefined, { signal: this.abort.signal }) } catch { return undefined }
+      try { await delay(boundedMs(this.deps.pollMs, 500), undefined, { signal: this.abort.signal }) } catch { return undefined }
       if (this.stopped) return undefined
       polling = true
       response = await this.deps.send(getAppDevPushRequest({ sessionId: this.session, requestId: request }))
@@ -300,7 +300,7 @@ class DevRun {
         announced = true
         this.deps.notice("Awaiting your approval in the approval panel: this release requests new or changed capabilities.")
       }
-      try { await delay(this.deps.pollMs ?? 500, undefined, { signal: this.abort.signal }) } catch { return undefined }
+      try { await delay(boundedMs(this.deps.pollMs, 500), undefined, { signal: this.abort.signal }) } catch { return undefined }
       if (this.stopped) return undefined
       status = await this.deps.installer.status(status.request_id)
     }
@@ -327,12 +327,13 @@ class DevRun {
 
   private async findInstallation(appId: string): Promise<string | undefined> {
     const matches: string[] = []
+    const seenCursors = new Set<string>()
     let after: string | undefined
     for (let page = 0; page < 1000; page++) {
       const reply = await this.deps.send(listAppInstallationsRequest({ ...(after ? { after } : {}), limit: 100 }))
-      const failure = reply.AppRequestFailed as { code?: unknown } | undefined
+      const failure = ownField<{ code?: unknown }>(reply, "AppRequestFailed")
       if (failure) throw new Error(`Could not list App installations (${failure.code ?? "failed"})`)
-      const listed = reply.AppInstallationsListed as { installations?: AppInstallationSummary[]; next_cursor?: string | null } | undefined
+      const listed = ownField<{ installations?: AppInstallationSummary[]; next_cursor?: string | null }>(reply, "AppInstallationsListed")
       if (!listed || !Array.isArray(listed.installations)) throw new Error("Kernel returned an invalid App installation list")
       for (const item of listed.installations) {
         if (item.app_id === appId && item.channel !== "dev" && item.channel !== "release") throw new Error("This kernel does not support separate dev installations. Update the kernel before developing or registering this App.")
@@ -343,7 +344,8 @@ class DevRun {
         if (matches.length > 1) throw new Error("Several installations match this App and channel; remove the conflicting installation before retrying")
         return matches[0]
       }
-      if (listed.next_cursor === after) throw new Error("Kernel returned a repeated App installation cursor")
+      if (listed.next_cursor === after || seenCursors.has(listed.next_cursor)) throw new Error("Kernel returned a repeated App installation cursor")
+      seenCursors.add(listed.next_cursor)
       after = listed.next_cursor
     }
     throw new Error("Too many App installations to search")
@@ -393,6 +395,21 @@ export function ignored(file: string | null): boolean {
 function contains(root: string, path: string): boolean {
   const inner = relative(root, path)
   return inner === "" || !(inner === ".." || inner.startsWith(`..${sep}`) || isAbsolute(inner))
+}
+
+async function workspaceInsideRoot(root: string, workspace: string): Promise<boolean> {
+  if (contains(root, workspace)) return true
+  const resolved = await realpath(workspace).catch(() => resolve(workspace))
+  return contains(root, resolved)
+}
+
+function boundedMs(value: number | undefined, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : fallback
+}
+
+function ownField<T = unknown>(value: unknown, key: string): T | undefined {
+  if (!value || typeof value !== "object" || !Object.prototype.hasOwnProperty.call(value, key)) return undefined
+  return (value as Record<string, unknown>)[key] as T
 }
 
 function shortDigest(digest: string): string { return `${digest.slice(0, 19)}…` }

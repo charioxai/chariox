@@ -10,6 +10,12 @@ type Send = (request: Record<string, unknown>) => Promise<Record<string, unknown
 type Attempt = { identity: string; requestId: string; terminal: boolean; cancelled: boolean }
 const finalPhases = ["approved", "denied", "cancelled", "failed"]
 
+function ownRecord(value: unknown, key: string): Record<string, unknown> | undefined {
+  if (!value || typeof value !== "object" || !Object.hasOwn(value, key)) return undefined
+  const child = (value as Record<string, unknown>)[key]
+  return child && typeof child === "object" && !Array.isArray(child) ? child as Record<string, unknown> : undefined
+}
+
 /** Retains exact retry identity; every trust decision remains in the kernel. */
 export class AppPublisherEnrollment {
   private attempt?: Attempt
@@ -94,9 +100,7 @@ export class AppPublisherEnrollment {
       if (!reply || typeof reply !== "object" || Array.isArray(reply)) {
         throw new Error("Kernel returned an invalid publisher review receipt")
       }
-      const failure = reply.AppRequestFailed && typeof reply.AppRequestFailed === "object" && !Array.isArray(reply.AppRequestFailed)
-        ? reply.AppRequestFailed as { code?: unknown }
-        : undefined
+      const failure = ownRecord(reply, "AppRequestFailed")
       if (failure) {
         if (failure.code === "busy" && retry < 2) { await delay(200); continue }
         const messages: Record<string, string> = { unauthorized: "This connection cannot review publishers", not_found: "Publisher review is not yet found; no cancellation or enrollment is confirmed",
@@ -105,12 +109,7 @@ export class AppPublisherEnrollment {
         const message = Object.hasOwn(messages, code) ? messages[code] : "Publisher request failed"
         throw new Error(`${message}. Review ${id}.`)
       }
-      const statusPayload = reply.AppPublisherEnrollmentStatus && typeof reply.AppPublisherEnrollmentStatus === "object" && !Array.isArray(reply.AppPublisherEnrollmentStatus)
-        ? reply.AppPublisherEnrollmentStatus as { operation?: unknown }
-        : undefined
-      const value = statusPayload?.operation && typeof statusPayload.operation === "object" && !Array.isArray(statusPayload.operation)
-        ? statusPayload.operation as AppPublisherEnrollmentSummary
-        : undefined
+      const value = ownRecord(ownRecord(reply, "AppPublisherEnrollmentStatus"), "operation") as AppPublisherEnrollmentSummary | undefined
       if (!value || value.request_id !== id || !["pending", ...finalPhases].includes(value.phase)) throw new Error("Kernel returned an invalid publisher review receipt")
       if (this.attempt?.requestId === id) this.attempt.terminal = finalPhases.includes(value.phase)
       return value

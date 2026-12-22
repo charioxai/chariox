@@ -46,11 +46,21 @@ export async function handleAgentSubstituteCommand(
   }
   const subcommand = args[1] ?? "list"
   const subArgs = args.slice(2)
-  const agentFlagIndex = subArgs.indexOf("--agent")
-  const agentRefFromFlag = agentFlagIndex >= 0 ? subArgs[agentFlagIndex + 1] : undefined
-  const filteredArgs = agentFlagIndex >= 0
-    ? subArgs.filter((_, index) => index !== agentFlagIndex && index !== agentFlagIndex + 1)
-    : subArgs
+  let agentRefFromFlag: string | undefined
+  const filteredArgs: string[] = []
+  for (let i = 0; i < subArgs.length; i += 1) {
+    if (subArgs[i] === "--agent") {
+      const value = subArgs[i + 1]
+      if (agentRefFromFlag !== undefined || !value?.trim() || value.startsWith("--")) {
+        deps.flashFooter("usage: /agent substitute list|add|remove|move|clear|timeout [--agent a]", "error")
+        return
+      }
+      agentRefFromFlag = value
+      i += 1
+      continue
+    }
+    filteredArgs.push(subArgs[i]!)
+  }
   const resolved = deps.resolveSessionAgent(agentRefFromFlag ?? deps.focusedAgentId() ?? undefined)
   if (!resolved.agent) {
     deps.flashFooter(resolved.error ?? "no focused agent", "error")
@@ -58,6 +68,10 @@ export async function handleAgentSubstituteCommand(
   }
   const agent = resolved.agent
   if (subcommand === "list" || subcommand === "ls") {
+    if (filteredArgs.length > 0) {
+      deps.flashFooter("usage: /agent substitute list [--agent a]", "error")
+      return
+    }
     deps.flashFooter(await formatSubstituteSummaryWithAccountLabels(deps, agent), "info")
     return
   }
@@ -72,26 +86,36 @@ export async function handleAgentSubstituteCommand(
     return payload
   }
   if (subcommand === "add") {
+    const addUsage = "usage: /agent substitute add <provider> <model> [--variant v] [--account alias] [--kernel k] [--worktree dir] [--agent a]"
     const provider = filteredArgs[0]
     const model = filteredArgs[1]
-    const variantIndex = filteredArgs.indexOf("--variant")
-    const variant = variantIndex >= 0 ? filteredArgs[variantIndex + 1] : undefined
-    const accountIndex = filteredArgs.indexOf("--account")
-    if (accountIndex >= 0) {
-      const accountAliasValue = filteredArgs[accountIndex + 1]
-      if (accountAliasValue == null || accountAliasValue.startsWith("--")) {
-        deps.flashFooter("usage: /agent substitute add <provider> <model> [--variant v] [--account alias] [--kernel k] [--worktree dir] [--agent a]", "error")
+    if (!provider?.trim() || provider.startsWith("--") || !model?.trim() || model.startsWith("--")) {
+      deps.flashFooter(addUsage, "error")
+      return
+    }
+    let variant: string | undefined
+    let accountAlias: string | undefined
+    let kernelId: string | undefined
+    let worktreeId: string | undefined
+    for (let i = 2; i < filteredArgs.length; i += 1) {
+      const flag = filteredArgs[i]
+      const value = filteredArgs[i + 1]
+      if (flag === "--variant" && variant === undefined && value?.trim() && !value.startsWith("--")) {
+        variant = value
+        i += 1
+      } else if (flag === "--account" && accountAlias === undefined && value?.trim() && !value.startsWith("--")) {
+        accountAlias = value
+        i += 1
+      } else if (flag === "--kernel" && kernelId === undefined && value?.trim() && !value.startsWith("--")) {
+        kernelId = value
+        i += 1
+      } else if (flag === "--worktree" && worktreeId === undefined && value?.trim() && !value.startsWith("--")) {
+        worktreeId = value
+        i += 1
+      } else {
+        deps.flashFooter(addUsage, "error")
         return
       }
-    }
-    const accountAlias = accountIndex >= 0 ? filteredArgs[accountIndex + 1] : undefined
-    const kernelIndex = filteredArgs.indexOf("--kernel")
-    const kernelId = kernelIndex >= 0 ? filteredArgs[kernelIndex + 1] : undefined
-    const worktreeIndex = filteredArgs.indexOf("--worktree")
-    const worktreeId = worktreeIndex >= 0 ? filteredArgs[worktreeIndex + 1] : undefined
-    if (!provider || !model) {
-      deps.flashFooter("usage: /agent substitute add <provider> <model> [--variant v] [--account alias] [--kernel k] [--worktree dir] [--agent a]", "error")
-      return
     }
     let accountProfileId: string | null = null
     let accountLabel: string | null = null
@@ -118,8 +142,9 @@ export async function handleAgentSubstituteCommand(
     return
   }
   if (subcommand === "remove" || subcommand === "rm") {
-    const index = Number.parseInt(filteredArgs[0] ?? "", 10)
-    if (!Number.isFinite(index)) {
+    const rawIndex = filteredArgs[0] ?? ""
+    const index = /^\d+$/.test(rawIndex) ? Number.parseInt(rawIndex, 10) : Number.NaN
+    if (filteredArgs.length !== 1 || !Number.isSafeInteger(index)) {
       deps.flashFooter("usage: /agent substitute remove <index> [--agent a]", "error")
       return
     }
@@ -128,9 +153,11 @@ export async function handleAgentSubstituteCommand(
     return
   }
   if (subcommand === "move") {
-    const fromIndex = Number.parseInt(filteredArgs[0] ?? "", 10)
-    const toIndex = Number.parseInt(filteredArgs[1] ?? "", 10)
-    if (!Number.isInteger(fromIndex) || !Number.isInteger(toIndex)) {
+    const rawFrom = filteredArgs[0] ?? ""
+    const rawTo = filteredArgs[1] ?? ""
+    const fromIndex = /^\d+$/.test(rawFrom) ? Number.parseInt(rawFrom, 10) : Number.NaN
+    const toIndex = /^\d+$/.test(rawTo) ? Number.parseInt(rawTo, 10) : Number.NaN
+    if (filteredArgs.length !== 2 || !Number.isSafeInteger(fromIndex) || !Number.isSafeInteger(toIndex)) {
       deps.flashFooter("usage: /agent substitute move <from-index> <to-index> [--agent a]", "error")
       return
     }
@@ -139,11 +166,19 @@ export async function handleAgentSubstituteCommand(
     return
   }
   if (subcommand === "clear") {
+    if (filteredArgs.length > 0) {
+      deps.flashFooter("usage: /agent substitute clear [--agent a]", "error")
+      return
+    }
     const payload = await applyUpdate({ Clear: {} })
     deps.flashFooter(`${deps.formatAgentLabel(payload.agent)} substitutes cleared`, "info")
     return
   }
   if (subcommand === "timeout") {
+    if (filteredArgs.length !== 1) {
+      deps.flashFooter("usage: /agent substitute timeout <ms|Ns|inherit> [--agent a]", "error")
+      return
+    }
     const timeoutMs = parseSubstitutionTimeoutMs(filteredArgs[0])
     if (timeoutMs === undefined && filteredArgs[0] !== "inherit" && filteredArgs[0] !== "default") {
       deps.flashFooter("usage: /agent substitute timeout <ms|Ns|inherit> [--agent a]", "error")
@@ -163,10 +198,9 @@ function parseSubstitutionTimeoutMs(value: string | null | undefined): number | 
   if (!match) return undefined
   const amount = Number.parseInt(match[1] ?? "", 10)
   const unit = match[2] ?? "ms"
-  if (!Number.isFinite(amount)) return undefined
-  if (unit === "m") return amount * 60_000
-  if (unit === "s") return amount * 1_000
-  return amount
+  if (!Number.isSafeInteger(amount)) return undefined
+  const result = unit === "m" ? amount * 60_000 : unit === "s" ? amount * 1_000 : amount
+  return Number.isSafeInteger(result) ? result : undefined
 }
 
 export function formatAgentSubstituteSummary(agent: AgentInstance): string {

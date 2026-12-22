@@ -1,4 +1,5 @@
-import { open, readFile, rm, stat } from "node:fs/promises"
+import { constants } from "node:fs"
+import { open, rm } from "node:fs/promises"
 import { basename } from "node:path"
 import { grantAppFileRequest, saveAppFileExportRequest } from "@chariox/kernel-client/ipc-requests"
 import { executeAppCommand } from "@chariox/kernel-client/shell-app-command"
@@ -168,9 +169,14 @@ async function executeAppSlashCommand(
       const output = await open(paths[0], "wx")
       try {
         const response = await deps.sendAppRequest(saveAppFileExportRequest(session, operation))
-        const offered = response.AppFileExport as { name?: string; contents_base64?: string } | undefined
+        const offered = response && typeof response === "object" && Object.prototype.hasOwnProperty.call(response, "AppFileExport")
+          ? response.AppFileExport as { name?: string; contents_base64?: string } | undefined
+          : undefined
         if (typeof offered?.contents_base64 !== "string") {
-          const code = (response.AppRequestFailed as { code?: string } | undefined)?.code
+          const failed = response && typeof response === "object" && Object.prototype.hasOwnProperty.call(response, "AppRequestFailed")
+            ? response.AppRequestFailed as { code?: string } | undefined
+            : undefined
+          const code = failed?.code
           throw new Error(code === "conflict" ? "That file offer was declined or has ended"
             : code === "not_found" ? "No such file offer for you" : "Saving the file failed")
         }
@@ -189,19 +195,24 @@ async function executeAppSlashCommand(
       throw new Error('usage: /app file grant OPERATION "FILE" ["FILE"...] | /app file save OPERATION "PATH" | /app file revoke INSTALLATION [OPERATION]')
     }
     if (!session) throw new Error("Attach to the session showing the file request")
+    const MAX_GRANT_BYTES = 512 * 1024
     const files = []
     let total = 0
     for (const path of paths) {
-      const size = (await stat(path)).size
-      if (size > 512 * 1024) throw new Error(`${basename(path)} is larger than 512 KiB`)
-      total += size
-      if (total > 512 * 1024) throw new Error("The chosen files are larger than 512 KiB together")
-      files.push({ name: basename(path), contentsBase64: (await readFile(path)).toString("base64") })
+      const remaining = MAX_GRANT_BYTES - total
+      const bytes = await readBoundedRegularGrantFile(path, MAX_GRANT_BYTES, remaining)
+      total += bytes.length
+      files.push({ name: basename(path), contentsBase64: bytes.toString("base64") })
     }
     const response = await deps.sendAppRequest(grantAppFileRequest(session, operation, files))
-    const granted = response.AppFileGranted as { files?: number } | undefined
-    if (!granted) {
-      const code = (response.AppRequestFailed as { code?: string } | undefined)?.code
+    const granted = response && typeof response === "object" && Object.prototype.hasOwnProperty.call(response, "AppFileGranted")
+      ? response.AppFileGranted as { files?: number } | undefined
+      : undefined
+    if (!granted || typeof granted !== "object") {
+      const failed = response && typeof response === "object" && Object.prototype.hasOwnProperty.call(response, "AppRequestFailed")
+        ? response.AppRequestFailed as { code?: string } | undefined
+        : undefined
+      const code = failed?.code
       throw new Error(code === "not_found" ? "No such file request for you" : code === "conflict"
         ? "That file request was already answered or expired" : code === "invalid_request"
           ? "The App does not accept these files" : "Sharing the files failed")
@@ -255,4 +266,29 @@ function reportOutcome(installer: AppFileInstaller, value: AppInstallOperationSu
     deps.appendNotice(error instanceof FollowLostContact
       ? `${error.message} Use /app operation ${value.request_id} to check it.`
       : `Stopped following App operation ${value.request_id}: ${error instanceof Error ? error.message : String(error)}`))
+}
+
+async function readBoundedRegularGrantFile(path: string, maxFileBytes: number, maxRemainingBytes: number): Promise<Buffer> {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK)
+  try {
+    const info = await handle.stat()
+    if (!info.isFile()) throw new Error(`${basename(path)} must be a regular file`)
+    if (info.size > maxFileBytes) throw new Error(`${basename(path)} is larger than 512 KiB`)
+    if (info.size > maxRemainingBytes) throw new Error("The chosen files are larger than 512 KiB together")
+    const chunks: Buffer[] = []
+    let readTotal = 0
+    const chunkLimit = Math.min(maxFileBytes, maxRemainingBytes)
+    while (true) {
+      const buf = Buffer.allocUnsafe(Math.min(64 * 1024, chunkLimit - readTotal + 1))
+      const { bytesRead } = await handle.read(buf, 0, buf.length, null)
+      if (bytesRead === 0) break
+      readTotal += bytesRead
+      if (readTotal > maxFileBytes) throw new Error(`${basename(path)} is larger than 512 KiB`)
+      if (readTotal > maxRemainingBytes) throw new Error("The chosen files are larger than 512 KiB together")
+      chunks.push(buf.subarray(0, bytesRead))
+    }
+    return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, readTotal)
+  } finally {
+    await handle.close()
+  }
 }
