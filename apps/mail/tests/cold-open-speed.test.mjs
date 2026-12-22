@@ -12,6 +12,7 @@ import { TRUSTED_HOST_CSP } from '../../../packages/app-view-host/document.mjs';
 import { packView } from '../../../packages/app-view-host/pack.mjs';
 import { buildHostHtml, hostPolicyOf } from '../../../packages/app-view-host/test/host-document.mjs';
 import * as messageListMod from '../ui/components/message-list.mjs';
+import { chromeDevToolsEndpoint } from './chrome-ready.mjs';
 
 const MAIL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const REPO_ROOT = path.resolve(MAIL_ROOT, '../..');
@@ -369,19 +370,6 @@ async function connectCdp(wsUrl) {
   };
 }
 
-async function waitForDevToolsEndpoint(chrome, stderrBuf) {
-  const deadline = Date.now() + 15000;
-  while (Date.now() < deadline) {
-    const match = stderrBuf.text.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-    if (match) return match[1];
-    if (chrome.exitCode !== null) {
-      throw new Error(`Chrome exited early (${chrome.exitCode}): ${stderrBuf.text}`);
-    }
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  throw new Error(`Timed out waiting for Chrome DevTools endpoint: ${stderrBuf.text}`);
-}
-
 test(
   'Mail 0.1.4 browser regression: deep-scroll checkbox selection and conversation open preserve scrollTop in real Chromium',
   { skip: !CHROME_PATH },
@@ -511,7 +499,6 @@ window.__viewReady = view.ready.then(() => 'mounted');
     const { port } = server.address();
 
     const profileDir = path.join(workDir, 'p');
-    const stderrBuf = { text: '' };
     const chromeEnv = chromeTmp.length <= 60 ? { ...process.env, TMPDIR: chromeTmp } : { ...process.env };
     chrome = spawn(
       CHROME_PATH,
@@ -526,9 +513,8 @@ window.__viewReady = view.ready.then(() => 'mounted');
       ],
       { env: chromeEnv, stdio: ['ignore', 'ignore', 'pipe'] },
     );
-    chrome.stderr.on('data', (chunk) => { stderrBuf.text += chunk.toString('utf8'); });
 
-    const browserWsUrl = await waitForDevToolsEndpoint(chrome, stderrBuf);
+    const browserWsUrl = await chromeDevToolsEndpoint(chrome);
     browserCdp = await connectCdp(browserWsUrl);
 
     const { targetInfos } = await browserCdp.send('Target.getTargets');
