@@ -3082,6 +3082,10 @@ fn packaged_boot_release_passes_managed_bootstrap_evidence_verification() {
     }
 
     fs::write(source.join("README"), "boot release source\n").unwrap();
+    // The release carries the licence texts of its source.
+    for name in ["LICENSE", "THIRD_PARTY_LICENSES.md"] {
+        fs::write(source.join(name), "licence text\n").unwrap();
+    }
     for args in [
         &["init", "-q"][..],
         &["add", "."][..],
