@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -224,6 +224,31 @@ test('package preparation refuses a missing, linked or foreign-architecture WASM
     await assert.rejects(packagePlan(parseArguments(args(fixture, ['--unsigned']), {})),
       fault === 'missing' ? /no bin\/chariox-app-wasm-worker/ : fault === 'link' ? /regular file|link/ : /is x86_64/)
   }
+})
+
+test('the uninstaller removes every packaged file, and keeps an App file that changed', async t => {
+  const fixture = await bundle(t)
+  await mkdir(join(fixture.dir, 'share/chariox/apps'))
+  for (const name of ['mail.chariox-app', 'mail.publisher.json']) await writeFile(join(fixture.dir, 'share/chariox/apps', name), name)
+  const plan = await packagePlan(parseArguments(args(fixture, ['--unsigned']), {}))
+  const uninstall = async change => {
+    const root = await scratch(t)
+    for (const entry of plan.payload) {
+      const target = join(root, entry.path)
+      await mkdir(dirname(target), { recursive: true })
+      if (entry.source) await copyFile(entry.source, target)
+      else await writeFile(target, entry.content)
+    }
+    await change?.(root)
+    const script = join(root, 'uninstall.sh')
+    await writeFile(script, await renderTemplate('uninstall.sh', { ROOT: root }))
+    const result = spawnSync('/bin/bash', [script], { encoding: 'utf8' })
+    assert.equal(result.status, 0, result.stderr)
+    await rm(script)
+    return readdirSync(root, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name)
+  }
+  assert.deepEqual(await uninstall(), [])
+  assert.deepEqual(await uninstall(root => writeFile(join(root, 'usr/local/share/chariox/apps/mail.chariox-app'), 'edited')), ['mail.chariox-app'])
 })
 
 test('retired runtime installer flags are refused at the package boundary', () => {

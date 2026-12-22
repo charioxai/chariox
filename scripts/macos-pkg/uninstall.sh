@@ -86,10 +86,10 @@ fi
 [ ! -e "$AGENT" ] || act "remove $AGENT" rm -f -- "$AGENT"
 
 
-# 3. Binaries and the slice build context.
+# 3. Binaries, built-in Apps and the slice build context.
 if [ -f "$MANIFEST" ]; then
   while read -r sum path; do
-    case "$path" in /usr/local/bin/chariox*) ;; *) die "unexpected entry in $MANIFEST: $path" ;; esac
+    case "$path" in /usr/local/bin/chariox*|/usr/local/share/chariox/apps/*) ;; *) die "unexpected entry in $MANIFEST: $path" ;; esac
     file="$R$path"
     [ -f "$file" ] && [ ! -L "$file" ] || continue
     now=$(shasum -a 256 "$file")
@@ -118,6 +118,7 @@ if [ -d "$CONTEXT" ]; then
   act "remove the emptied directories of $CONTEXT" find "$CONTEXT" -type d -empty -delete
   [ ! -d "$CONTEXT" ] || [ "$dry_run" = 1 ] || say "kept $CONTEXT: it is not empty"
 fi
+prune "$R/usr/local/share/chariox/apps"
 prune "$R/usr/local/share/chariox"
 
 # 4. The package itself. Keep /tmp admission lock inodes: another installation
