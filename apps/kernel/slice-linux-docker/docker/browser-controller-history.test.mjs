@@ -109,33 +109,41 @@ test("cross-document back navigation preserves urlFragment on returned URL", asy
   });
 });
 
-test("navigateBrowserHistory aborts promptly inside the polling loop when signal is cancelled", async () => {
+test("cancellation while the dispatched reload is still loading keeps its physical result", async () => {
   const controller = new AbortController();
-  let polls = 0;
+  let loaderId = "doc-1";
+  let reloads = 0;
   const connection = {
     async send(method) {
       if (method === "Page.getFrameTree") {
-        polls += 1;
-        return { frameTree: { frame: { loaderId: "doc-1", url: "https://example.com/slow" } } };
+        return { frameTree: { frame: { loaderId, url: "https://example.com/slow" } } };
       }
-      if (method === "Page.reload") return {};
+      if (method === "Page.reload") {
+        reloads += 1;
+        return {};
+      }
       throw new Error(`unexpected ${method}`);
     },
   };
 
-  await assert.rejects(
-    () =>
-      navigateBrowserHistory({
-        connection,
-        sessionId: "sess-1",
-        targetId: "target-1",
-        documentId: "doc-1",
-        action: "reload",
-        signal: controller.signal,
-        timeoutMs: 5_000,
-        sleep: async () => { controller.abort(); },
-      }),
-    (error) => error?.code === "browser_action_cancelled",
-  );
-  assert.equal(polls, 2, "initial check + single poll before abort");
+  const result = await navigateBrowserHistory({
+    connection,
+    sessionId: "sess-1",
+    targetId: "target-1",
+    documentId: "doc-1",
+    action: "reload",
+    signal: controller.signal,
+    timeoutMs: 5_000,
+    sleep: async () => {
+      if (controller.signal.aborted) loaderId = "doc-2";
+      controller.abort();
+    },
+  });
+  assert.deepEqual(result, {
+    target_id: "target-1",
+    document_id: "doc-2",
+    action: "reload",
+    url: "https://example.com/slow",
+  });
+  assert.equal(reloads, 1);
 });

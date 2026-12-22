@@ -58,8 +58,8 @@ export async function navigateBrowserHistory({
   }
 
   const startedAt = now();
+  // The navigation is dispatched: its physical result stays authoritative, so a late cancellation keeps observing it.
   while (now() - startedAt <= timeoutMs) {
-    assertNotCancelled(signal);
     const frameTree = await connection.send("Page.getFrameTree", {}, sessionId);
     const frame = frameTree?.frameTree?.frame;
     const currentUrl = frameUrl(frame);
@@ -88,7 +88,6 @@ export async function navigateBrowserHistory({
     }
     await sleep(HISTORY_POLL_INTERVAL_MS);
   }
-  assertNotCancelled(signal);
   throw new BrowserHistoryError(
     "browser_history_timeout",
     `browser ${action} did not produce a new document within ${timeoutMs}ms`,
