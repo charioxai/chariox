@@ -3188,6 +3188,37 @@ test("Row 1449: first-paint CSS pruning keeps escaped Tailwind brackets, parens,
     },
   }));
 
+// Row 1449: the viewer rebuilds the page, which starts every CSS animation over. The snapshot says how far each has run, so a
+// finished entrance is not hidden and played again.
+test("Row 1449: a snapshot carries how far each CSS animation has run, also in shadow roots and on pseudo-elements", () => mirrored(
+  `<style>@keyframes rise{from{opacity:0}to{opacity:1}}#hero{animation:rise .1s .1s both}#hero::before{content:"x";animation:rise .1s both}#plain{animation:rise .1s}</style><p id="hero">hero</p><p id="plain">plain</p><div id="host"></div><script>host.attachShadow({mode:"open"}).innerHTML="<style>@keyframes rise{from{opacity:0}to{opacity:1}}p{animation:rise .1s both}</style><p id=inner>inner</p>"</script>`, async ({ next, evaluate }) => {
+    await next(0, true); // captured when the viewer subscribed, before the animations ran
+    await evaluate("Promise.all([...document.getAnimations(), ...host.shadowRoot.getAnimations()].map(animation => animation.finished)).then(() => true)");
+    const rows = (await next(0, true)).nodes, clock = match => { const value = rows.find(match)?.[3]?.["chariox-animations"]; return value === undefined ? null : JSON.parse(value); };
+    assert.deepEqual(clock(row => row[3]?.id === "hero").sort((a, b) => a.length - b.length), [["rise", 200], ["rise", 100, "::before"]]);
+    assert.deepEqual(clock(row => row[3]?.id === "inner"), [["rise", 100]]);
+    assert.equal(clock(row => row[3]?.id === "plain"), null, "an animation that ended without a fill is listed nowhere");
+    assert.deepEqual(clock(row => row[2] === "html"), [], "the root says the list is whole");
+  }));
+
+test("Row 1449: later parts of a large page's first build say so and carry clocks read when they are sent", () => mirrored(
+  `<style>@keyframes rise{from{opacity:0}to{opacity:1}}#late.go{animation:rise 60s}</style>${"<p>text</p>".repeat(10600)}<p id="late">late</p>`, async ({ next, evaluate }) => {
+    const first = await next(0, true);
+    assert(!JSON.stringify(first).includes('"id":"late"'), "the element is not in the first part");
+    await evaluate("document.getElementById('late').classList.add('go')");
+    let late; // the part that carries the element
+    for (let i = 0; i < 80 && !late; i++) for (const op of (await next()).ops ?? []) {
+      if (op.op !== "children") continue;
+      assert.equal(op.continued, true, "nothing was added to the page: every part belongs to the first build");
+      late ??= op.nodes.find(row => row[3]?.id === "late");
+    }
+    assert.equal(JSON.parse(late[3]["chariox-animations"])[0][0], "rise", "an animation that began after the first part is listed");
+    await evaluate("document.body.append(document.createElement('hr'))");
+    let added;
+    for (let i = 0; i < 20 && !added; i++) added = (await next()).ops?.find(op => op.op === "children" && !op.continued);
+    assert(added, "what the page adds later is not part of the first build");
+  }));
+
 // browserperf r6 (CPU): pruning a large sheet checks a selector against the few elements its rightmost compound names,
 // not with a whole-document query per selector (most of the in-page sheet cost of every navigation's first paint).
 const narrowCss = "p.used{color:rgb(1, 2, 3)}" + Array.from({ length: 1500 }, (_, i) => `.absent-${i % 7} .c${i % 300}{padding:${i}px}`).join("");
