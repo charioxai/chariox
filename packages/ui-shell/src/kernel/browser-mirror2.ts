@@ -3495,6 +3495,14 @@ export class BrowserMirror2Renderer {
       // The viewer owns scroll while it scrolls; the kernel's positions (the latest per
       // scroller, kept while deferred) apply on reset or once the viewer settles.
       mark('apply_state')
+      if (packet.reset || complete.length > 0 || (packet.ops ?? []).some(op => op.op === 'css' || op.op === 'children')) {
+        for (const entry of this.styled.values()) if (entry.kind === 'css') entry.fontStyle?.attach()
+      }
+      mark('apply_fonts')
+      // Protocol 629: the kept boxes hold their place until the deferred subtrees are complete, then layout is the page's own.
+      // Release kept boxes and attach fonts before settling gutters and scroll positions so scroll clamping sees the final layout
+      // height and initial resets avoid laying out twice.
+      if (packet.snapshot_complete === true) this.releaseKept()
       if (packet.reset) { this.deferred.clear(); this.deferredRoot = null; this.clearDeferredScrollFlush(); this.wheel.cancel() }
       for (const [element, x, y] of scrolls) {
         const doc = (element as Node).nodeType === 9 ? element as unknown as Document : element === element.ownerDocument.documentElement ? element.ownerDocument : null
@@ -3514,9 +3522,12 @@ export class BrowserMirror2Renderer {
         this.applyDeferredScrolls(force)
         const view = this.frame.contentWindow!, position = rootScroll ?? packet.scroll, prevRoot = this.applied.get(this.doc)
         const kernelRootChanged = !prevKernelRoot || prevKernelRoot[0] !== packet.scroll[0] || prevKernelRoot[1] !== packet.scroll[1]
+        const freshAtOrigin = force && packet.document_id !== this.documentId && !prevRoot && !rootScroll && position[0] === 0 && position[1] === 0
         if (force || !this.targetScrolling(this.doc)) {
           this.deferredRoot = null
-          if (force || rootScroll || !prevRoot || prevRoot[0] !== position[0] || prevRoot[1] !== position[1]) {
+          if (freshAtOrigin) {
+            this.applied.set(this.doc, [0, 0])
+          } else if (force || rootScroll || !prevRoot || prevRoot[0] !== position[0] || prevRoot[1] !== position[1]) {
             scrollInstantly(view, position[0]!, position[1]!); this.applied.set(this.doc, [view.scrollX, view.scrollY])
           }
         } else if (kernelRootChanged && !this.targetScrollPending(this.doc)) {
@@ -3525,12 +3536,6 @@ export class BrowserMirror2Renderer {
         this.scheduleDeferredScrollFlush()
       }
       mark('apply_scroll')
-      if (packet.reset || complete.length > 0 || (packet.ops ?? []).some(op => op.op === 'css' || op.op === 'children')) {
-        for (const entry of this.styled.values()) if (entry.kind === 'css') entry.fontStyle?.attach()
-      }
-      mark('apply_fonts')
-      // Protocol 629: the kept boxes hold their place until the deferred subtrees are complete, then layout is the page's own.
-      if (packet.snapshot_complete === true) this.releaseKept()
       this.navigation.present(packet.snapshot_complete === true || packet.snapshot_viewport_complete === true)
       mark('apply_present')
       this.navigationPaint()
