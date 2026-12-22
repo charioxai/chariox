@@ -1,4 +1,5 @@
 use super::*;
+use std::fmt;
 
 /// How many contacts `list` answers with when the request names no `limit`.
 pub const PERSON_CONTACTS_LIST_LIMIT: u16 = 50;
