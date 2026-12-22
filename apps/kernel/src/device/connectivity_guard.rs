@@ -11,17 +11,20 @@ use tokio::sync::{oneshot, Mutex};
 /// restores connectivity automatically.
 pub(crate) const DEFAULT_CONNECTIVITY_REVERT_WAIT: Duration = Duration::from_secs(60);
 /// Default backoff between retries if NetworkManager or BlueZ is momentarily busy during revert.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 pub(crate) const DEFAULT_CONNECTIVITY_REVERT_RETRY: Duration = Duration::from_secs(1);
 /// How long an agent's pre-change connectivity approval card stays open before failing closed.
 pub(crate) const CONNECTIVITY_AGENT_APPROVAL_TIMEOUT_SECS: u64 = 120;
 /// Durable file under `DeviceEnvironment::settings_dir` so a crash during the revert window still
 /// restores connectivity on startup.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 pub(crate) const CONNECTIVITY_REVERT_FILE: &str = "connectivity-revert.json";
 /// Kernel operation prefix for kernel-wide device safeguard cards (connectivity and camera).
 pub(crate) const DEVICE_GUARD_OPERATION_PREFIX: &str = "device-guard:";
 
 /// Bounded retry backoff after an initial restore burst fails transiently:
 /// `2x -> 5x -> 15x -> 30x` of `base` (2s -> 5s -> 15s -> 30s capped with the 1s default).
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 pub(crate) fn recovery_backoff(base: Duration, retry_round: usize) -> Duration {
     const MULTIPLIERS: [u32; 4] = [2, 5, 15, 30];
     let multiplier = MULTIPLIERS[retry_round.min(MULTIPLIERS.len() - 1)];
@@ -231,6 +234,64 @@ impl ConnectivityGuard {
         Some((snapshot, cancel_rx))
     }
 
+    /// Clears a radio bit that was explicitly turned back on (or airplane mode turned back off).
+    /// When no pending bits remain, cancels the timer and returns the confirmation card id to close.
+    pub(crate) async fn clear_restored(&self, restored: ConnectivityChange) -> RestoredClear {
+        let mut state = self.inner.lock().await;
+        let Some(pending) = state.pending.as_mut() else {
+            return RestoredClear {
+                dismissed_interaction_id: None,
+                changed: false,
+            };
+        };
+        let before = pending.clone();
+        pending.clear(restored);
+        if *pending == before {
+            return RestoredClear {
+                dismissed_interaction_id: None,
+                changed: false,
+            };
+        }
+        if pending.is_empty() {
+            if let Some(cancel) = state.cancel.take() {
+                let _ = cancel.send(());
+            }
+            state.generation = state.generation.wrapping_add(1);
+            let dismissed = state.pending.take().and_then(|entry| entry.interaction_id);
+            RestoredClear {
+                dismissed_interaction_id: dismissed,
+                changed: true,
+            }
+        } else {
+            RestoredClear {
+                dismissed_interaction_id: None,
+                changed: true,
+            }
+        }
+    }
+
+    pub(crate) async fn has_pending(&self, change: ConnectivityChange) -> bool {
+        self.inner
+            .lock()
+            .await
+            .pending
+            .as_ref()
+            .is_some_and(|pending| match change {
+                ConnectivityChange::WifiOff => pending.wifi,
+                ConnectivityChange::MobileDataOff => pending.mobile,
+                ConnectivityChange::AirplaneOn => pending.airplane,
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn snapshot(&self) -> Option<PendingConnectivityRevert> {
+        self.inner.lock().await.pending.clone()
+    }
+}
+
+/// What the recovery after a failed or interrupted revert needs. Off Linux nothing is reverted.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+impl ConnectivityGuard {
     /// Seeds a persisted startup revert into the guard when no live cut has already taken over.
     pub(crate) async fn seed_recovery(
         &self,
@@ -297,59 +358,5 @@ impl ConnectivityGuard {
             .pending
             .clone()
             .filter(|pending| !pending.is_empty())
-    }
-
-    /// Clears a radio bit that was explicitly turned back on (or airplane mode turned back off).
-    /// When no pending bits remain, cancels the timer and returns the confirmation card id to close.
-    pub(crate) async fn clear_restored(&self, restored: ConnectivityChange) -> RestoredClear {
-        let mut state = self.inner.lock().await;
-        let Some(pending) = state.pending.as_mut() else {
-            return RestoredClear {
-                dismissed_interaction_id: None,
-                changed: false,
-            };
-        };
-        let before = pending.clone();
-        pending.clear(restored);
-        if *pending == before {
-            return RestoredClear {
-                dismissed_interaction_id: None,
-                changed: false,
-            };
-        }
-        if pending.is_empty() {
-            if let Some(cancel) = state.cancel.take() {
-                let _ = cancel.send(());
-            }
-            state.generation = state.generation.wrapping_add(1);
-            let dismissed = state.pending.take().and_then(|entry| entry.interaction_id);
-            RestoredClear {
-                dismissed_interaction_id: dismissed,
-                changed: true,
-            }
-        } else {
-            RestoredClear {
-                dismissed_interaction_id: None,
-                changed: true,
-            }
-        }
-    }
-
-    pub(crate) async fn has_pending(&self, change: ConnectivityChange) -> bool {
-        self.inner
-            .lock()
-            .await
-            .pending
-            .as_ref()
-            .is_some_and(|pending| match change {
-                ConnectivityChange::WifiOff => pending.wifi,
-                ConnectivityChange::MobileDataOff => pending.mobile,
-                ConnectivityChange::AirplaneOn => pending.airplane,
-            })
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn snapshot(&self) -> Option<PendingConnectivityRevert> {
-        self.inner.lock().await.pending.clone()
     }
 }

@@ -101,6 +101,8 @@ impl DeviceServices {
     ) {
     }
 
+    /// Only the device-event task runs it, which runs off Linux only in tests.
+    #[cfg(test)]
     pub(crate) async fn recover_pending_connectivity_revert(self: std::sync::Arc<Self>) {}
 
     pub(crate) async fn revert_steps(
@@ -154,17 +156,6 @@ impl DeviceServices {
 
     pub(crate) fn contacts_mark(&self) -> String {
         self.panels.mark(Followed::Area(DeviceArea::Contacts))
-    }
-
-    pub(crate) async fn handle_with_wifi<F>(
-        &self,
-        command: DeviceCommand,
-        _password: impl FnOnce(String, Option<String>) -> F,
-    ) -> Result<DeviceResult, DaemonError>
-    where
-        F: std::future::Future<Output = Result<Option<zeroize::Zeroizing<String>>, DaemonError>>,
-    {
-        self.handle(command).await
     }
 
     pub(crate) async fn handle_asking<F>(

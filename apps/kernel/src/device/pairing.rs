@@ -14,8 +14,10 @@ pub(crate) enum PairingAsk {
     /// Whether to pair at all: an agent asked to pair the device and nobody has said yes yet.
     Pair,
     /// Both the device and this machine show this code.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     Compare(String),
     /// The person types this code on the device.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     TypeOnDevice(String),
     /// The person types the code the device shows.
     EnterCode,
