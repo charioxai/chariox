@@ -43,10 +43,14 @@ export function mergePrependedTranscriptHistoryFragments<TEntry extends Transcri
   older: TEntry,
   newer: TEntry,
 ): TEntry {
-  const sourceText = (older.sourceText ?? older.text) + (newer.sourceText ?? newer.text)
+  const olderText = typeof older.text === "string" ? older.text : ""
+  const newerText = typeof newer.text === "string" ? newer.text : ""
+  const olderSource = typeof older.sourceText === "string" ? older.sourceText : olderText
+  const newerSource = typeof newer.sourceText === "string" ? newer.sourceText : newerText
+  const sourceText = olderSource + newerSource
   const mergedBase = {
     ...newer,
-    text: newer.text,
+    text: newerText,
     sourceText,
   } as TEntry
   if (older.historyFragmentStart !== undefined) mergedBase.historyFragmentStart = older.historyFragmentStart
@@ -62,7 +66,7 @@ export function mergePrependedTranscriptHistoryFragments<TEntry extends Transcri
   if (older.role !== "tool") {
     return applyTranscriptHistoryDeferral({
       ...mergedBase,
-      text: older.text + newer.text,
+      text: olderText + newerText,
     })
   }
 
@@ -88,29 +92,31 @@ export function stitchPrependedTranscriptHistory<TEntry extends TranscriptHistor
   olderEntries: readonly TEntry[],
   currentEntries: readonly TEntry[],
 ): TEntry[] {
-  if (olderEntries.length === 0 || currentEntries.length === 0) {
-    return markDeferredTranscriptHistoryEntries([...olderEntries, ...currentEntries])
+  const safeOlder = Array.isArray(olderEntries) ? olderEntries : []
+  const safeCurrent = Array.isArray(currentEntries) ? currentEntries : []
+  if (safeOlder.length === 0 || safeCurrent.length === 0) {
+    return markDeferredTranscriptHistoryEntries([...safeOlder, ...safeCurrent])
   }
 
-  const tail = olderEntries.at(-1)
-  const head = currentEntries[0]
+  const tail = safeOlder.at(-1)
+  const head = safeCurrent[0]
   if (!tail || !head) {
-    return markDeferredTranscriptHistoryEntries([...olderEntries, ...currentEntries])
+    return markDeferredTranscriptHistoryEntries([...safeOlder, ...safeCurrent])
   }
   if (!transcriptHistoryFragmentsAreAdjacent(tail, head)) {
-    return markDeferredTranscriptHistoryEntries([...olderEntries, ...currentEntries])
+    return markDeferredTranscriptHistoryEntries([...safeOlder, ...safeCurrent])
   }
   if (
     tail.role !== head.role
     || !transcriptHistoryFragmentIdentityMetadataMatches(tail, head)
   ) {
-    return markDeferredTranscriptHistoryEntries([...olderEntries, ...currentEntries])
+    return markDeferredTranscriptHistoryEntries([...safeOlder, ...safeCurrent])
   }
 
   return markDeferredTranscriptHistoryEntries([
-    ...olderEntries.slice(0, -1),
+    ...safeOlder.slice(0, -1),
     mergePrependedTranscriptHistoryFragments(tail, head),
-    ...currentEntries.slice(1),
+    ...safeCurrent.slice(1),
   ])
 }
 
@@ -118,6 +124,11 @@ function transcriptHistoryFragmentIdentityMetadataMatches(
   older: TranscriptHistoryStitchEntry,
   newer: TranscriptHistoryStitchEntry,
 ): boolean {
+  const olderObservation = normalizedExternalObservation(older)
+  const newerObservation = normalizedExternalObservation(newer)
+  if (olderObservation === UNSERIALIZABLE_OBSERVATION || newerObservation === UNSERIALIZABLE_OBSERVATION) {
+    return false
+  }
   return nullableField(older.providerRunId) === nullableField(newer.providerRunId)
     && nullableField(older.promptId) === nullableField(newer.promptId)
     && nullableField(older.promptOrigin) === nullableField(newer.promptOrigin)
@@ -129,15 +140,22 @@ function transcriptHistoryFragmentIdentityMetadataMatches(
     && nullableField(older.externalProviderSessionId) === nullableField(newer.externalProviderSessionId)
     && nullableField(older.externalProviderTurnId) === nullableField(newer.externalProviderTurnId)
     && nullableField(older.observedAtMs) === nullableField(newer.observedAtMs)
-    && normalizedExternalObservation(older) === normalizedExternalObservation(newer)
+    && olderObservation === newerObservation
 }
+
+const UNSERIALIZABLE_OBSERVATION = Symbol("unserializable_observation")
 
 function nullableField(value: string | number | null | undefined): string | number | undefined {
   return value ?? undefined
 }
 
-function normalizedExternalObservation(entry: TranscriptHistoryStitchEntry): string | undefined {
-  return entry.externalObservation === undefined || entry.externalObservation === null
-    ? undefined
-    : JSON.stringify(entry.externalObservation)
+function normalizedExternalObservation(entry: TranscriptHistoryStitchEntry): string | undefined | typeof UNSERIALIZABLE_OBSERVATION {
+  if (entry.externalObservation === undefined || entry.externalObservation === null) {
+    return undefined
+  }
+  try {
+    return JSON.stringify(entry.externalObservation)
+  } catch {
+    return UNSERIALIZABLE_OBSERVATION
+  }
 }
