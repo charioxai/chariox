@@ -105,13 +105,21 @@ impl RefusalBackoff {
             self.owner_notified = false;
         }
         let next_step = refusal_next_step(&reason, token_refused);
-        let delay = registration_retry_delay(self.attempt, &router.relay_daemon_id());
-        self.attempt = (self.attempt + 1).min(REGISTRATION_RETRY_SECONDS.len() - 1);
+        // A refused token is replaced at once. A relay that refuses the new one too, for example
+        // because it does not know Cloud's signing key, is retried like after any other refusal.
+        let replace_token = token_refused && new_refusal;
+        let delay = if replace_token {
+            Duration::ZERO
+        } else {
+            let delay = registration_retry_delay(self.attempt, &router.relay_daemon_id());
+            self.attempt = (self.attempt + 1).min(REGISTRATION_RETRY_SECONDS.len() - 1);
+            delay
+        };
         let refusal = RelayRegistrationRefusal {
             reason,
             next_step: next_step.into(),
             since_ms,
-            next_retry_at_ms: (!token_refused)
+            next_retry_at_ms: (!replace_token)
                 .then(|| now.saturating_add(delay.as_millis() as u64)),
         };
         let message = refusal.owner_message();

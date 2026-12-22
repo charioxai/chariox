@@ -135,8 +135,9 @@ While registration is refused, `RelayStatus.registration_refused` gives the
 reason, next step, first refusal time and scheduled retry time in Unix
 milliseconds. The kernel announces the refusal once to the attached owner
 and retries consecutive identical refusals after 15 s, then every 30 s, so a
-relay replaced under a refused kernel registers it within a minute. Rejected
-credentials use the existing credential renewal path.
+relay replaced under a refused kernel registers it within a minute. The first
+refusal of a grant is answered at once with a new one from Cloud; if the relay
+refuses that too, the same schedule applies.
 
 ### MP-08 / MP-09 / MP-10 / MP-11 artifact read pages (local993 / peer432)
 
