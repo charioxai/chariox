@@ -32,7 +32,7 @@ class Services:
             self.running.add(unit)
         if action == "stop":
             self.running.discard(unit)
-        if action == "enable":
+        if action in ("enable", "reenable"):
             self.enabled.add(unit)
         if action == "disable":
             self.enabled.discard(unit)
@@ -554,6 +554,42 @@ class PhoneUpdate(unittest.TestCase):
         self.assertEqual(dbus_conf.read_bytes(), b"<busconfig/>\n")
         self.assertEqual(dbus_conf.stat().st_mode & 0o777, 0o644)
         self.assertIn("chariox-ssc-proximity", self.system.running & self.system.enabled)
+        self.system.actions.clear()
+        self.apply()
+        self.assertFalse(self.system.actions)
+
+    def test_a_changed_proximity_unit_moves_to_its_new_boot_target_and_back_on_rollback(self):
+        # An enabled unit whose WantedBy= changed (o#3518) keeps its old .wants link, and is-enabled still says
+        # "enabled": only reenable moves the link.
+        sensors = self.bundle / "sensors"
+        sensors.mkdir(parents=True, exist_ok=True)
+        unit = sensors / "chariox-ssc-proximity.service"
+        (sensors / "chariox-ssc-proximity").write_bytes(b"#!/usr/bin/python3 -I\n")
+        (sensors / "50-chariox-ssc-proximity.conf").write_bytes(b"<busconfig/>\n")
+
+        def pack(target):
+            unit.write_text(f"[Install]\nWantedBy={target}\n")
+            self.manifest()
+            self.items = update.release_files("mobian", self.phone / "owner", self.phone, kiosk=True, bundle=self.bundle)
+
+        def on_proximity():
+            return [action for name, action in self.system.actions if name == "chariox-ssc-proximity"]
+
+        pack("multi-user.target")
+        self.apply()
+        self.assertEqual(on_proximity(), ["enable", "restart"])
+        self.system.actions.clear()
+        pack("graphical.target")
+        self.system.failure = ("chariox-ssc-proximity", "restart")
+        with self.assertRaisesRegex(RuntimeError, "unit failed"):
+            self.apply()
+        self.assertEqual(on_proximity(), ["reenable", "restart", "reenable", "restart"])
+        reload = len(self.system.actions) - 1 - self.system.actions[::-1].index((None, "daemon-reload"))
+        self.assertGreater(len(self.system.actions) - self.system.actions[::-1].index(("chariox-ssc-proximity", "reenable")),
+                           reload, "the old link comes back from the old unit file")
+        self.system.actions.clear()
+        self.apply()
+        self.assertEqual(on_proximity(), ["reenable", "restart"])
         self.system.actions.clear()
         self.apply()
         self.assertFalse(self.system.actions)

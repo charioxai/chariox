@@ -20,6 +20,9 @@ from dataclasses import dataclass, replace
 
 
 KIOSK_MODULES = ("kiosk_proximity.py", "kiosk_screen.py", "kiosk_toplevel.py", "kiosk_wifi.py")
+# Units whose WantedBy= changed since a release: is-enabled stays true with the old .wants link, so a changed unit
+# file is re-enabled to move the link to its new target.
+REENABLE_UNITS = ("chariox-ssc-proximity",)
 KIOSK_SQUEEKBOARD_LAYOUTS = ("us.yaml", "email/us.yaml")
 BROWSER_DESKTOP_TOOLS = (
     ("Xvfb", "xvfb"),
@@ -302,7 +305,7 @@ def apply(bundle, items, service, *, owner):
     retain = False
     units = list(dict.fromkeys(item.service for item in items))
     initial = {u: (service(u, "is-enabled"), service(u, "is-active")) for u in units}
-    staged, expected, installed, touched = {}, {}, [], []
+    staged, expected, installed, touched, reenabled = {}, {}, [], [], []
     try:
         for item in items:
             if item.source == "app/chariox-app.service":
@@ -336,6 +339,9 @@ def apply(bundle, items, service, *, owner):
             touched.append(unit)
             if not enabled:
                 service(unit, "enable")
+            elif unit in REENABLE_UNITS and any(item.path.name == unit + ".service" for item in staged):
+                reenabled.append(unit)
+                service(unit, "reenable")
             if not active or unit in changed:
                 service(unit, "restart")
         for item in expected:
@@ -370,6 +376,8 @@ def apply(bundle, items, service, *, owner):
                     restore(item.path.unlink)
         if installed:
             restore(service, None, "daemon-reload")
+        for unit in reenabled:
+            restore(service, unit, "reenable")
         if any(item.source.startswith("udev/") for item in installed):
             restore(service, None, "udev-reload")
         for unit in touched:

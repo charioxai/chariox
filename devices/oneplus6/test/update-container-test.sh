@@ -36,7 +36,7 @@ case "$1" in
  show) if [[ ($unit == chariox-sim-provision.service || $unit == chariox-link-watch.service || $unit == chariox-touch-boost.service || $unit == chariox-ssc-proximity.service) && ! -f /etc/systemd/system/$unit ]]; then echo not-found; else echo loaded; fi;;
  is-enabled) if [[ -f $unit.enabled ]]; then echo enabled; else echo disabled; exit 1; fi;;
  is-active) if [[ -f $unit.active ]]; then echo active; else echo inactive; exit 3; fi;;
- enable) touch "$unit.enabled";;
+ enable|reenable) touch "$unit.enabled";;
  disable) rm "$unit.enabled";;
  restart) if [[ $unit == chariox-kernel.service && -f fail ]]; then rm fail; exit 9; fi; touch "$unit.active";;
  stop) rm "$unit.active";;
