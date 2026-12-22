@@ -227,12 +227,14 @@ function validateThemeColors(colors: Record<ThemeTokenKey, string>): ThemeTokenC
   return colors
 }
 
+// Names every plain object inherits, so a lookup by theme id must never see them.
+const RESERVED_THEME_IDS = new Set(["__proto__", "constructor", "prototype"])
+
 function isSafeThemeId(id: string): boolean {
   return /^[A-Za-z0-9._-]+$/.test(id)
     && /[A-Za-z0-9]/.test(id)
-    && id !== "."
-    && id !== ".."
     && !id.includes("..")
+    && !RESERVED_THEME_IDS.has(id)
 }
 
 function parseThemeId(value: unknown, filePath = "<theme>") {
@@ -245,7 +247,7 @@ function parseThemeId(value: unknown, filePath = "<theme>") {
   }
   const id = value.trim()
   if (!isSafeThemeId(id)) {
-    throw new Error("theme id may only contain letters, numbers, dots, underscores, and dashes, and cannot be dot-only or contain '..'")
+    throw new Error("theme id may only contain letters, numbers, dots, underscores, and dashes, and cannot be a reserved name, dot-only or contain '..'")
   }
   return id
 }
@@ -307,10 +309,10 @@ function resolveOpenCodeTuiColor(
     throw new Error(`${field} references unknown color '${value}'`)
   }
   if (isRecord(value)) {
-    if (value.dark != null) {
+    if (Object.hasOwn(value, "dark") && value.dark != null) {
       return resolveOpenCodeTuiColor(value.dark, source, `${field}.dark`, seen, depth + 1)
     }
-    if (value.light != null) {
+    if (Object.hasOwn(value, "light") && value.light != null) {
       return resolveOpenCodeTuiColor(value.light, source, `${field}.light`, seen, depth + 1)
     }
   }

@@ -145,24 +145,26 @@ function loadIdentity(identityPath: string): RelayClientIdentity | null {
       if (metadata.nlink !== 1) throw invalidIdentityFileError()
     }
     const contents = readFileSync(descriptor, "utf8")
-    let parsed: unknown
+    let stored: unknown
     try {
-      parsed = JSON.parse(contents)
+      stored = JSON.parse(contents)
     } catch {
       throw new Error("CLI relay identity file is malformed")
     }
     if (
-      !parsed || typeof parsed !== "object" || Array.isArray(parsed)
-      || (parsed as Partial<StoredCliRelayIdentity>).version !== IDENTITY_VERSION
-      || typeof (parsed as Partial<StoredCliRelayIdentity>).private_key !== "string"
+      !stored
+      || typeof stored !== "object"
+      || Array.isArray(stored)
+      || (stored as StoredCliRelayIdentity).version !== IDENTITY_VERSION
+      || typeof (stored as StoredCliRelayIdentity).private_key !== "string"
     ) {
       throw new Error("CLI relay identity file has an unsupported format")
     }
-    const stored = parsed as StoredCliRelayIdentity
-    const privateKey = Buffer.from(stored.private_key, "base64")
+    const validStored = stored as StoredCliRelayIdentity
+    const privateKey = Buffer.from(validStored.private_key, "base64")
     if (
       privateKey.length !== 32
-      || privateKey.toString("base64") !== stored.private_key
+      || privateKey.toString("base64") !== validStored.private_key
     ) {
       privateKey.fill(0)
       throw new Error("CLI relay identity private key is malformed")

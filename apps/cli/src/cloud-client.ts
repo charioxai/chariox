@@ -94,8 +94,9 @@ export class CloudClient {
       }
       if (result.status === "expired_token") break
       if (result.status !== "authorization_pending") throw new CloudClientAuthError("login_denied")
-      interval = result.intervalSeconds ?? interval
-      await new Promise(resolve => setTimeout(resolve, Math.max(1, interval) * 1_000))
+      interval = typeof result.intervalSeconds === "number" && Number.isFinite(result.intervalSeconds) ? result.intervalSeconds : interval
+      const delaySeconds = Number.isFinite(interval) ? Math.max(1, interval) : 5
+      await new Promise(resolve => setTimeout(resolve, delaySeconds * 1_000))
     }
     throw new CloudClientAuthError("device_authorization_expired")
   }
@@ -143,13 +144,15 @@ export class CloudClient {
   async directory(): Promise<CloudKernelTarget[]> {
     return this.authenticated(async credential => {
       const query = new URLSearchParams({ accountId: credential.profile.accountId, realmId: credential.profile.realmId })
-      const result = await cloudClientRequest<{ targets: CloudKernelTarget[] }>(credential.profile.apiUrl, `/relay/targets?${query}`, { accessToken: credential.accessToken })
-      return result.targets.filter(target => target.daemonId && target.status !== "REVOKED")
+      const result = await cloudClientRequest<{ targets?: CloudKernelTarget[] }>(credential.profile.apiUrl, `/relay/targets?${query}`, { accessToken: credential.accessToken })
+      if (!result || typeof result !== "object" || !Array.isArray(result.targets)) throw new CloudClientAuthError("invalid_directory_response")
+      return result.targets.filter(target => target && typeof target === "object" && target.daemonId && target.status !== "REVOKED")
     })
   }
   async issue(kernelId: string) {
     return this.authenticated(async credential => {
-      const result = await cloudClientRequest<{ token: string; expiresAt: string }>(credential.profile.apiUrl, "/relay/token", { body: { sessionToken: credential.accessToken, accountId: credential.profile.accountId, realmId: credential.profile.realmId, subject: credential.clientId, subjectKind: "client", clientId: credential.clientId, userId: credential.profile.userId, publicKeyThumbprint: credential.publicKeyThumbprint, allowedTargets: [kernelId], ttlMs: 300_000 } })
+      const result = await cloudClientRequest<{ token?: string; expiresAt?: string }>(credential.profile.apiUrl, "/relay/token", { body: { sessionToken: credential.accessToken, accountId: credential.profile.accountId, realmId: credential.profile.realmId, subject: credential.clientId, subjectKind: "client", clientId: credential.clientId, userId: credential.profile.userId, publicKeyThumbprint: credential.publicKeyThumbprint, allowedTargets: [kernelId], ttlMs: 300_000 } })
+      if (!result || typeof result !== "object" || typeof result.token !== "string" || !result.token || typeof result.expiresAt !== "string") throw new CloudClientAuthError("invalid_grant_response")
       requireRelayTokenKeyBinding(result.token, credential.publicKeyThumbprint, "detached client connection")
       const expiresAtMs = Date.parse(result.expiresAt)
       if (!Number.isFinite(expiresAtMs) || expiresAtMs <= Date.now()) throw new CloudClientAuthError("invalid_grant_response")
