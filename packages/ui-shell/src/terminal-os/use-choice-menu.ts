@@ -8,7 +8,7 @@ import { PHONE_MAX_WIDTH } from "./ui-actions/ui-client-kind.js"
 export const submenuParents = ".agent-options-menu, .session-flyout-panel, .prompt-plus-menu"
 
 /** True when CSS owns fixed bottom-sheet geometry for this menu on a phone viewport. */
-function isPhoneSheetMenu(menu: HTMLElement, view: Window): boolean {
+export function isPhoneSheetMenu(menu: HTMLElement, view: Window): boolean {
   return menu.hasAttribute("data-phone-sheet") || (menu.matches(".provider-menu[role=menu]") && (view.matchMedia?.(`(max-width: ${PHONE_MAX_WIDTH}px)`)?.matches ?? false))
 }
 

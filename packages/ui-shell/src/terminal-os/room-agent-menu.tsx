@@ -11,16 +11,12 @@ import { ActionControl } from "./action-control.js"
 import { DeleteAgentConfirm, useRunningAgentsForDelete } from "./delete-agent-confirm.js"
 import { Icon } from "./icon.js"
 import { RemoteJobPolicyOption } from "./remote-job-policy.js"
+import { isPhoneSheetMenu } from "./use-choice-menu.js"
 import { useCompact } from "./use-compact.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
 
 const edge = 8
 const gap = 4
-
-/** True when CSS owns fixed bottom-sheet geometry for this menu on a phone viewport. */
-function isPhoneSheetMenu(element: HTMLElement, view: Window): boolean {
-  return element.hasAttribute("data-phone-sheet") || (element.matches(".provider-menu[role=menu]") && (view.matchMedia?.("(max-width: 700px)")?.matches ?? false))
-}
 
 /** Puts a menu beside an anchor, on the other side when it does not fit, and keeps it inside the window. */
 function usePlaced(menu: React.RefObject<HTMLElement | null>, anchor: HTMLElement, below: boolean) {

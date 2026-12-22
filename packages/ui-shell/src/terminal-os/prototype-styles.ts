@@ -10,13 +10,13 @@
 import { layerDeclarations, structureDeclarations, tokenDeclarations } from "@chariox/terminal-os-model"
 export const prototypeStyles = `
 .terminal-os .window-drag-ghost { position: fixed !important; z-index: 10001 !important; top: 0 !important; left: 0 !important; margin: 0 !important; opacity: 0.58; pointer-events: none; }
-.terminal-os .desktop-favorite-tile > :is(.desktop-icon-bubble, .desktop-tile-caption) { position: relative; z-index: 1; pointer-events: none; }
+.terminal-os .desktop-favorite-tile > :is(.desktop-icon-bubble, .desktop-tile-caption) { position: relative; z-index: var(--z-raised); pointer-events: none; }
 .terminal-os .desktop-favorite-tile .desktop-tile-caption { justify-content: center; padding-inline: 19px; }
 .terminal-os .desktop-favorite-tile .desktop-tile-caption > strong { width: 100%; text-align: center; }
 .terminal-os .desktop-tile-star { position: absolute; top: 0; right: 1px; display: grid; width: 17px; height: 17px; place-items: center; padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--muted); cursor: pointer; pointer-events: auto; }
 .terminal-os .desktop-tile-star:hover, .terminal-os .desktop-tile-star:focus-visible { background: var(--surface-hover); color: var(--ink); outline: 0; }
 .terminal-os .desktop-tile-open { position: absolute; z-index: 0; inset: 0; padding: 0; border: 0; border-radius: inherit; background: transparent; cursor: pointer; }
-.terminal-os .desktop-favorite-tile .desktop-tile-star { z-index: 2; }
+.terminal-os .desktop-favorite-tile .desktop-tile-star { z-index: calc(var(--z-raised) + 1); }
 .terminal-os .desktop-favorite-tile > .desktop-tile-open:focus-visible { background: color-mix(in srgb, var(--panel) 48%, transparent); }
 .terminal-os .desktop-tile-star .icon { width: 12px; height: 12px; fill: currentColor; }
 .terminal-os .inner-panel-head-actions, .terminal-os .inner-panel-layout-actions { display: flex; align-items: center; gap: 1px; }
