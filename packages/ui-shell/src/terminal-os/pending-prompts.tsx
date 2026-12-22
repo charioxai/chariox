@@ -106,7 +106,7 @@ function useSlow(row: PendingUserPrompt): boolean {
   return slow
 }
 
-function PendingTurn({ row, stopping }: { readonly row: PendingUserPrompt; readonly stopping: boolean }) {
+const PendingTurn = memo(function PendingTurn({ row, stopping }: { readonly row: PendingUserPrompt; readonly stopping: boolean }) {
   const slow = useSlow(row)
   // The transcript's own markup for a person's prompt, so the turn that takes its place draws the same bubble.
   return <article className="terminal-os-turn ap-turn live" data-pending-prompt={row.id} data-prompt-state={row.state} aria-busy="true">
@@ -115,4 +115,4 @@ function PendingTurn({ row, stopping }: { readonly row: PendingUserPrompt; reado
     {row.attachments.some(picture) ? <div className="ap-prompt-images">{row.attachments.filter(picture).map(file => <PaneImage key={file.url} src={file.contents_base64 ? `data:${file.mime};base64,${file.contents_base64}` : undefined} caption={file.filename ?? "Image"} showCaption={false} />)}</div> : null}
     <TurnMeta><span className="ap-meta-text">{pendingMeta(row, slow)}{stopping ? ", stopping…" : ""}</span></TurnMeta>
   </article>
-}
+})

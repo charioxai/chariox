@@ -61,17 +61,17 @@ export const PaneMarkdown = memo(function PaneMarkdown({ text }: { readonly text
 })
 
 // The reply's paragraphs as text while the markdown library loads: a cached view of the pane stays over it until then.
-function MarkdownSource({ text, loading }: { readonly text: string; readonly loading: boolean }) {
+const MarkdownSource = memo(function MarkdownSource({ text, loading }: { readonly text: string; readonly loading: boolean }) {
   return <div className="ap-md" data-markdown-pending={loading ? "" : undefined}>{text.split(/\n{2,}/).map((paragraph, index) => <p key={index}>{paragraph}</p>)}</div>
-}
+})
 
-function ParsedMarkdown({ markdown, text }: { readonly markdown: MarkdownIt; readonly text: string }) {
+const ParsedMarkdown = memo(function ParsedMarkdown({ markdown, text }: { readonly markdown: MarkdownIt; readonly text: string }) {
   const streaming = useContext(PaneStreamingContext)
   const blocks = useMemo(() => markdownBlocks(markdown, fenceVisualizeLines(fenceRawSvg(withoutDirectiveMarks(streaming ? settleStreamingMarkdown(text) : text), streaming), streaming)), [markdown, text, streaming])
   // A stopped answer's mark follows its last line of text; one that ends in code, a table or a quote takes it on a line of its own.
   const endsInText = ["paragraph_open", "heading_open", "bullet_list_open", "ordered_list_open"].includes(blocks.at(-1)?.tokens[0]?.type ?? "paragraph_open")
   return <div className={`ap-md${endsInText ? "" : " ap-ends-block"}`}>{blocks.map((block, index) => <MarkdownBlock key={index} streaming={streaming} writing={streaming && index === blocks.length - 1} {...block} />)}</div>
-}
+})
 
 // An agent asked for an inline chart often writes the <svg> element itself rather than a ```svg fence; one starting a line
 // outside any fence is drawn as that fence would be. While the reply streams, an element not yet closed is an open fence,
@@ -136,7 +136,7 @@ function namedPicture(markdown: MarkdownIt, inline: Token): readonly string[] | 
 }
 
 /** Renders a safe transcript link, upgrading matched `chariox-app://` or manifest external HTTPS URLs into an App chip. */
-function PaneLink({ href, label, children }: { readonly href: string; readonly label: string; readonly children: ReactNode }) {
+const PaneLink = memo(function PaneLink({ href, label, children }: { readonly href: string; readonly label: string; readonly children: ReactNode }) {
   const room = useContext(PaneMentionContext)
   const appLinks = useContext(PaneAppLinkContext)
   const scope = room?.kernelId || room?.roomId ? { kernelId: room.kernelId ?? null, roomId: room.roomId ?? null } : undefined
@@ -146,7 +146,7 @@ function PaneLink({ href, label, children }: { readonly href: string; readonly l
   const host = kiosk ? null : linkHost(href, label)
   const link = <ShellLink href={href} title={href} target="_blank" rel="noreferrer noopener">{children}</ShellLink>
   return host ? <>{link}<span className="ap-link-host"> · {host}</span></> : link
-}
+})
 
 /** The site a web link leads to, when its words do not already say it: "Git" leads to git-scm.com. */
 export function linkHost(href: string, label: string): string | null {
@@ -254,7 +254,7 @@ const WRAPPED_CELL_CHARS = 24
 const CELL_PADDING_EM = 0.8
 const TABLE_BUDGET_EM = 64
 
-function PaneTable({ children }: { readonly children: ReactNode[] }) {
+const PaneTable = memo(function PaneTable({ children }: { readonly children: ReactNode[] }) {
   const headers: string[] = []
   const cellChars: number[] = []
   // Which sides have columns scrolled out of the box; the frame fades the edge they are behind, so a cut column reads as more to scroll to.
@@ -310,7 +310,7 @@ function PaneTable({ children }: { readonly children: ReactNode[] }) {
   // Five to eight columns take the pane's width beside the reading column (see pane-styles).
   const wide = headers.length > 4 && !stacked
   return <div className={`ap-table-frame${wide ? " ap-wide-frame" : ""}`} data-more={more || undefined}><div ref={box} className={`ap-table-scroll${wide ? " ap-wide-scroll" : ""}`} role="region" aria-label="Table" tabIndex={0}><table className={`ap-table${headers.length > 4 ? " ap-wide" : ""}${stacked ? " ap-stacked" : ""}`}>{rows}</table></div></div>
-}
+})
 
 function plainText(nodes: readonly ReactNode[]): string {
   return nodes.map(node => {
@@ -416,7 +416,7 @@ const escapeMath = (value: string) => value.replace(/[&<>"']/g, character => `&#
  * One formula. Its content is only ever set as HTML: the lazy renderer writes KaTeX into the element by its key, and React
  * keeps that, as it sets the same HTML on its next render. The source, with its delimiters, shows until then or if it fails.
  */
-function PaneMath({ tex, markup, display, block }: { readonly tex: string; readonly markup: string; readonly display: boolean; readonly block: boolean }) {
+const PaneMath = memo(function PaneMath({ tex, markup, display, block }: { readonly tex: string; readonly markup: string; readonly display: boolean; readonly block: boolean }) {
   const key = mathKey(tex, display)
   const cached = cachedMath(key)
   useEffect(() => { if (cachedMath(key) === undefined) requestMath(key, tex, display) }, [key])
@@ -426,4 +426,4 @@ function PaneMath({ tex, markup, display, block }: { readonly tex: string; reado
     "data-math-state": typeof cached === "string" ? "done" : cached === null ? "error" : "pending",
     dangerouslySetInnerHTML: { __html: typeof cached === "string" ? cached : escapeMath(`${markup}${tex}${closingMarkup(markup)}`) },
   })
-}
+})

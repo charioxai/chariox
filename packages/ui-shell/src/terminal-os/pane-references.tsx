@@ -45,9 +45,9 @@ export const PaneOpenFileContext = createContext<{
   readonly locate: (agentId: string, reference: string) => PaneFileLocation | null
 } | undefined>(undefined)
 
-function CheckedFileReference({ target, link, children }: { readonly target: Exclude<PaneFileLocation, "known">; readonly link: ReactNode; readonly children: ReactNode }) {
+const CheckedFileReference = memo(function CheckedFileReference({ target, link, children }: { readonly target: Exclude<PaneFileLocation, "known">; readonly link: ReactNode; readonly children: ReactNode }) {
   return useFileExistence(target.files, target.path) ? link : children
-}
+})
 
 export const FileReference = memo(function FileReference({ path, children }: { readonly path: string; readonly children: ReactNode }) {
   const room = useContext(PaneMentionContext)

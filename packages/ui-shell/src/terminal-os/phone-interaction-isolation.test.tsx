@@ -15868,3 +15868,25 @@ test("1394 Wave 204: PhoneKeyboardHost, PhonePromptLayout, PromptSound, RoomTerm
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
 })
+
+test("1394 Wave 205: Pane markdown/link/table/math, CheckedFileReference, PendingTurn, PhonePromptLayoutSlot, AssistantName, and LockCardGlyph memoize", async () => {
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
+  const checks: readonly [string, RegExp][] = [
+    ["pane-content.tsx", /const MarkdownSource = memo\(function MarkdownSource/],
+    ["pane-content.tsx", /const ParsedMarkdown = memo\(function ParsedMarkdown/],
+    ["pane-content.tsx", /const PaneLink = memo\(function PaneLink/],
+    ["pane-content.tsx", /const PaneTable = memo\(function PaneTable/],
+    ["pane-content.tsx", /const PaneMath = memo\(function PaneMath/],
+    ["pane-references.tsx", /const CheckedFileReference = memo\(function CheckedFileReference/],
+    ["pending-prompts.tsx", /const PendingTurn = memo\(function PendingTurn/],
+    ["prompt-bar.tsx", /const PhonePromptLayoutSlot = memo\(function PhonePromptLayoutSlot/],
+    ["phone-assistant-window.tsx", /const AssistantName = memo\(function AssistantName/],
+    ["lock-screen.tsx", /const LockCardGlyph = memo\(function LockCardGlyph/],
+  ]
+  for (const [rel, pattern] of checks) {
+    const src = fs.readFileSync(path.join(root, rel), "utf8")
+    assert.match(src, pattern, `${rel} Wave 205 memoization must be present`)
+  }
+})
