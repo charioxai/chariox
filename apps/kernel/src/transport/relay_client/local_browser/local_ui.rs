@@ -39,6 +39,7 @@ pub(crate) const LOCAL_UI_TICKET_PATH: &str = "/v1/local-ui/ticket";
 pub(crate) const LOCAL_UI_LAUNCH_PATH: &str = "/v1/local-ui/launch";
 pub(crate) const LOCAL_UI_SESSION_PATH: &str = "/v1/local-ui/session";
 pub(crate) const LOCAL_UI_WS_NONCE_PATH: &str = "/v1/local-ui/ws-nonce";
+pub(crate) const LOCAL_UI_CALL_SCREEN_PATH: &str = "/v1/local-ui/call-screen";
 pub(crate) const LOCAL_UI_OWNER_HEADER: &str = "x-chariox-local-ui-owner";
 pub(crate) const LOCAL_UI_COOKIE_NAME: &str = "chariox_local_ui_session";
 
@@ -59,6 +60,14 @@ struct EndpointFileRecord {
     secret: String,
     kernel_id: String,
     daemon_public_key: String,
+}
+
+/// The page has drawn the ringing screen of this card, so many milliseconds ago.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CallScreenDrawn {
+    card: String,
+    ago_ms: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -294,6 +303,9 @@ pub(super) async fn handle_http(
         (&Method::POST, LOCAL_UI_SESSION_PATH) => handle_redeem_session(direct, state, req).await,
         (&Method::GET, LOCAL_UI_SESSION_PATH) => handle_get_session(direct, state, peer, &req),
         (&Method::POST, LOCAL_UI_WS_NONCE_PATH) => handle_mint_ws_nonce(direct, state, &req),
+        (&Method::POST, LOCAL_UI_CALL_SCREEN_PATH) => {
+            handle_call_screen_drawn(direct, state, req).await
+        }
         (&Method::GET, _) | (&Method::HEAD, _) => {
             handle_static_asset(state, &req, account_relay_origin(direct).as_deref())
         }
@@ -646,6 +658,32 @@ fn handle_get_session(
         session_bootstrap_payload(direct, state, None),
         None,
     )
+}
+
+/// Also from a locked page: it says nothing about the call and changes nothing, and the answer is the same for any card.
+async fn handle_call_screen_drawn(
+    direct: &LocalBrowserDirect,
+    state: &LocalUiState,
+    req: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    if let Err(reason) = check_exact_origin(&req, state.port) {
+        return plain_response(StatusCode::FORBIDDEN, reason);
+    }
+    if state.validate_session_cookie(&req).is_none() {
+        return plain_response(StatusCode::FORBIDDEN, "missing or invalid local ui session");
+    }
+    let drawn = Limited::new(req.into_body(), MAX_JSON_BODY_BYTES)
+        .collect()
+        .await
+        .ok()
+        .and_then(|body| serde_json::from_slice::<CallScreenDrawn>(&body.to_bytes()).ok());
+    let Some(drawn) = drawn else {
+        return plain_response(StatusCode::BAD_REQUEST, "invalid call screen report");
+    };
+    direct
+        .router
+        .call_screen_drawn(&drawn.card, drawn.ago_ms.into());
+    plain_response(StatusCode::OK, "ok")
 }
 
 fn handle_mint_ws_nonce(

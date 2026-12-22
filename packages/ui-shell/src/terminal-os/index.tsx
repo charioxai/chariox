@@ -155,6 +155,7 @@ import { newWorkflow, workflowRoomReady, type WorkflowRoom } from "./workflows/n
 import { useStartupTarget } from "./use-startup-target.js"
 import { Overlay as InviteOverlay } from "./overlay.js"
 import type { InviteHost } from "./startup-target.js"
+import type { CallScreenDrawn } from "./programs/phone/use-call-screen-drawn.js"
 import { AppsLauncher, DeskOverview, IncomingCallSurface, LazyOwnerViewIndicator, LocalUiContinuity, prefetchLazySurfaces, RoomWindow, RoomWindows, ShortcutHelp, WorkflowWindows } from "./lazy-surfaces.js"
 
 
@@ -193,6 +194,8 @@ export type TerminalOsOptions = {
   readonly look: LookHost
   /** The kernel running on this client's own device when known. */
   readonly localKernelId?: KernelId | null
+  /** Tells the kernel that serves this page that the ringing screen of a call is drawn; absent on every other page. */
+  readonly callScreenDrawn?: CallScreenDrawn
   /** Optional assistants controller override (used until Row 1134's kernel resource lands). */
   readonly assistants?: AssistantsController
 }
@@ -235,7 +238,7 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
   }
 }
 
-function TerminalOs({ data, look, localKernelId: local, assistants: providedAssistants, ownerViewTab, machines, remoteJobs, machineEnrollment, identity, storage, navigator, extensions, shellNotices, roomBrowser, promptCapture, promptNotes, invites, dictation, voicePlayer, voiceAudioDriver, linkCarriers, host, roomViews, onPrepared, href }: TerminalOsOptions & { readonly href: string; readonly host: HTMLElement; readonly roomViews: RoomViewRegistry; readonly onPrepared: () => void }) {
+function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assistants: providedAssistants, ownerViewTab, machines, remoteJobs, machineEnrollment, identity, storage, navigator, extensions, shellNotices, roomBrowser, promptCapture, promptNotes, invites, dictation, voicePlayer, voiceAudioDriver, linkCarriers, host, roomViews, onPrepared, href }: TerminalOsOptions & { readonly href: string; readonly host: HTMLElement; readonly roomViews: RoomViewRegistry; readonly onPrepared: () => void }) {
   useEffect(() => { prefetchLazySurfaces() }, [])
   useCloseShellRegistries(navigator)
   const filesRegistry = useShellFilesRegistry(navigator, data)
@@ -1087,6 +1090,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
           navigator={navigator}
           dictationRecorder={dictation}
           onOpenDictationSettings={openDictationSettings}
+          onCallScreenDrawn={callScreenDrawn}
           onAnswer={(entry, choiceId, onThisDevice) => {
             setAnsweringCalls(current => new Set(current).add(entry.key))
             const remoteCallId = !onThisDevice && choiceId === "answer" && entry.card.kind === "needs_you"

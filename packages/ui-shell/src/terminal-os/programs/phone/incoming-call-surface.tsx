@@ -21,6 +21,7 @@ import { PhoneWindow } from "./phone-window.js"
 import { CompactPersonCallBanner, personCallBannerStyles } from "./person-call-banner.js"
 import { CallBanners, CallDock, CallScreen } from "./call-layer.js"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
+import { useCallScreenDrawn, type CallScreenDrawn } from "./use-call-screen-drawn.js"
 import { memo, useEffect, useRef, useState, type FormEvent } from "react"
 import {
   insertDictatedWords,
@@ -589,6 +590,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   onGuideAgentCall,
   onClearClaimedRemoteCall,
   onRemoteAudioAction,
+  onCallScreenDrawn,
   now = Date.now,
 }: {
   readonly entries: readonly InboxEntry[]
@@ -616,6 +618,8 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   readonly onGuideAgentCall?: ((entry: ActiveAgentCallEntry, text: string) => void | Promise<unknown>) | undefined
   readonly onClearClaimedRemoteCall?: (() => void) | undefined
   readonly onRemoteAudioAction?: ((action: "mute" | "unmute" | "switch_to_phone" | "hangup") => void) | undefined
+  /** The full-screen ringing screen is drawn and its Answer button can be pressed. */
+  readonly onCallScreenDrawn?: CallScreenDrawn | undefined
   readonly now?: (() => number) | undefined
 }) {
   useHeadStyle("incoming-call-surface", incomingCallSurfaceStyles)
@@ -796,8 +800,13 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
     }
   }, [hasConnectedCall, now])
 
-  if (entries.length === 0 && agentCalls.length === 0 && answered.length === 0 && bannerRemoteCalls.length === 0) return null
   const activeFullIncoming = fullScreenIncoming[0] ?? null
+  useCallScreenDrawn(
+    activeFullIncoming?.answerable && activeFullIncoming.card.kind === "needs_you" ? activeFullIncoming.card.interaction.id : null,
+    onCallScreenDrawn,
+  )
+
+  if (entries.length === 0 && agentCalls.length === 0 && answered.length === 0 && bannerRemoteCalls.length === 0) return null
   const activeFullAgent = activeFullIncoming ? null : (fullScreenAgentCalls[0] ?? null)
   const currentMs = hasConnectedCall ? clockMs : now()
 

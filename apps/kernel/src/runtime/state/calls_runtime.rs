@@ -1545,6 +1545,27 @@ impl KernelRuntimeState {
         );
     }
 
+    /// The phone's own page has drawn the ringing screen with its buttons, `ago_ms` before now: one log line for each
+    /// call that still rings, to compare with the start of the ring sound. The page says when it drew, not that the
+    /// display was lit.
+    pub(crate) fn call_screen_drawn(&self, card: &str, ago_ms: u64) {
+        let drawn_at_ms = crate::session::unix_epoch_ms().saturating_sub(ago_ms);
+        let Some(call) = card
+            .strip_prefix(RINGING_CARD_PREFIX)
+            .and_then(|call_id| self.owned.calls.take_screen_drawn(call_id))
+        else {
+            return;
+        };
+        crate::logging::info_with_fields(
+            "calls.card",
+            "incoming_call drawn",
+            serde_json::json!({
+                "call_id": call.call_id, "card_id": card, "drawn_at_ms": drawn_at_ms,
+                "after_call_ms": drawn_at_ms.saturating_sub(call.started_at_ms),
+            }),
+        );
+    }
+
     /// The ringing card: Answer or Decline, from any client of the owner. The first answer wins; the card closes
     /// on every client when the call stops ringing.
     fn ring(&self, call: &CallSnapshot) {

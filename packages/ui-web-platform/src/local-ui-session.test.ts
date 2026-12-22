@@ -7,6 +7,7 @@ import {
   connectLocalUi,
   createLocalUiSocketOpener,
   extractAndStripLocalUiTicket,
+  reportCallScreenDrawn,
   type LocalUiHistoryLike,
 } from "./local-ui-session.js"
 import { isLocalUiBootCandidate, type LocalUiLocationLike } from "./local-ui-boot.js"
@@ -118,6 +119,23 @@ test("bootstrapLocalUiSession redeems ticket via POST /v1/local-ui/session and r
   assert.equal(calls.length, 2)
   assert.equal(calls[1]!.method, "GET")
   assert.equal(calls[1]!.url, "http://127.0.0.1:44123/v1/local-ui/session")
+})
+
+test("reportCallScreenDrawn posts the card and its age to the page's own kernel and never fails a call", async t => {
+  const calls: { url: string; init: RequestInit | undefined }[] = []
+  const warnings: string[] = []
+  t.mock.method(console, "warn", (text: string) => { warnings.push(text) })
+  const answers = [() => new Response("ok"), () => new Response("no session", { status: 403 }), () => { throw new Error("no kernel") }]
+  const fakeFetch: typeof fetch = async (input, init) => {
+    calls.push({ url: String(input), init })
+    return answers.shift()!()
+  }
+  for (let report = 0; report < 3; report += 1) await reportCallScreenDrawn("http://127.0.0.1:44123", "call-ring-c1", 3.6, fakeFetch)
+  assert.equal(calls[0]!.url, "http://127.0.0.1:44123/v1/local-ui/call-screen")
+  assert.equal(calls[0]!.init?.method, "POST")
+  assert.equal(calls[0]!.init?.credentials, "same-origin")
+  assert.equal(calls[0]!.init?.body, JSON.stringify({ card: "call-ring-c1", ago_ms: 4 }))
+  assert.deepEqual(warnings, ["the call screen report was not taken: 403", "the call screen report was not taken: Error: no kernel"])
 })
 
 class FakeLocalSocket extends EventTarget {

@@ -90,6 +90,7 @@ export async function mount(document: Document, local: Awaited<ReturnType<typeof
   const stopShell = startTerminalOs(document, {
     identity, storage, navigator, data, look, linkCarriers,
     localKernelId: connection.localKernelId,
+    callScreenDrawn: local?.callScreenDrawn,
     ownerViewTab: () => ownerViewTabIdentity(view),
     roomBrowser: roomBrowserHost({ open: openKernelLink, display }),
     clipboard: browserClipboard(view.navigator),

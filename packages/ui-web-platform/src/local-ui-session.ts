@@ -34,6 +34,7 @@ import { localUiPerson } from "./local-ui-person.js"
 
 const LOCAL_UI_SESSION_PATH = "/v1/local-ui/session"
 const LOCAL_UI_WS_NONCE_PATH = "/v1/local-ui/ws-nonce"
+const LOCAL_UI_CALL_SCREEN_PATH = "/v1/local-ui/call-screen"
 const HANDSHAKE_TIMEOUT_MS = 5_000
 
 export interface LocalUiBootstrap {
@@ -163,6 +164,22 @@ export async function mintLocalUiWsNonce(
     throw new Error("local UI websocket nonce response did not include ws_nonce")
   }
   return parsed as LocalUiBootstrap & { readonly wsNonce: string }
+}
+
+/** Tells the kernel that the ringing screen of this card is drawn, for its log. It works on a locked page too, and a call never waits for it. */
+export async function reportCallScreenDrawn(
+  origin: string,
+  card: string,
+  agoMs: number,
+  fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis),
+): Promise<void> {
+  const problem = await fetchImpl(`${origin}${LOCAL_UI_CALL_SCREEN_PATH}`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ card, ago_ms: Math.round(agoMs) }),
+  }).then(response => response.ok ? null : String(response.status), (error: unknown) => String(error))
+  if (problem) console.warn(`the call screen report was not taken: ${problem}`)
 }
 
 /**
@@ -366,5 +383,7 @@ export async function connectLocalUi(document: Document, openLink: typeof openBr
 
   const openKernelLink = (kernelId: KernelId) => kernelId === session.kernelId ? machines.useOwnLink(openOwnLink()) : links.open(kernelId)
 
-  return { identity, directory: machines.directory, openKernelLink, display, linkCarriers, accountOrigin: session.cloudOrigin, localKernelId: session.kernelId }
+  const callScreenDrawn = (card: string, agoMs: number) => { void reportCallScreenDrawn(win.location.origin, card, agoMs) }
+
+  return { identity, directory: machines.directory, openKernelLink, display, linkCarriers, callScreenDrawn, accountOrigin: session.cloudOrigin, localKernelId: session.kernelId }
 }

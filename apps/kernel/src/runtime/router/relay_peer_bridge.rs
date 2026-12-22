@@ -320,6 +320,11 @@ impl CommandRouter {
         self.config_projection.local_owner_user_id()
     }
 
+    /// The page this kernel serves has drawn the ringing screen of `card`, `ago_ms` before now.
+    pub(crate) fn call_screen_drawn(&self, card: &str, ago_ms: u64) {
+        self.runtime_state.call_screen_drawn(card, ago_ms);
+    }
+
     pub(crate) fn admit_local_ui_terminal(&self, thumbprint: &str) -> LocalUiTerminalAdmission {
         let mut table = self
             .local_ui_terminals
