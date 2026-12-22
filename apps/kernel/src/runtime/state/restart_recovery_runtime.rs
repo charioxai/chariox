@@ -1498,6 +1498,14 @@ impl KernelRuntimeState {
         if agent.remote_execution().is_some() {
             return Ok(None);
         }
+        // The held turn's settlement starts the queue; this path starts a provider before it
+        // claims the promotion.
+        if self
+            .owned
+            .local_queue_waits_for_ended_turn(session_id, agent_id)
+        {
+            return Ok(None);
+        }
         if self
             .owned
             .hold_queued_provider_turn(&session, agent_id, &prompt)?
