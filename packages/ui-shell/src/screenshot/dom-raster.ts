@@ -15,10 +15,13 @@ import {isScreenshotSurface} from './registry.js'
 import {modalCaptureRoot} from './dom-region-root.js'
 import {prepareProviderMasks} from './dom-provider-mask.js'
 import {resolvedBoxDimension,resolvedGridTracks} from './resolved-box-dimension.js'
-import {textareaContent} from './dom-textarea.js'
+import {textControlContent} from './dom-text-control.js'
+import {prepareWallpaper} from './dom-wallpaper.js'
 const protectedPaintSelector = protectedSelector.split(",").flatMap(selector => [selector, `${selector} *`]).join(",")
 export type CaptureOmission={reason:string;rect:Rect}
-export async function renderVisibleDom(region: Rect, options: {skipSurfaces?: boolean;onOmission?(omission:CaptureOmission):void} = captureRecord({skipSurfaces:false})): Promise<Blob> {
+/** A surface's own pixels, placed in its box in CSS pixels. */
+export type SurfacePicture=Rect&{url:string}
+export async function renderVisibleDom(region: Rect, options: {surfacePicture?(element:Element):SurfacePicture|undefined;onOmission?(omission:CaptureOmission):void} = captureRecord({})): Promise<Blob> {
   const p = domPrimitives
   if (!p) throw new Error("DOM capture needs a browser document")
   if (!p.finite(region.x) || !p.finite(region.y) || !p.finite(region.width) || !p.finite(region.height) || region.width <= 0 || region.height <= 0
@@ -29,7 +32,7 @@ export async function renderVisibleDom(region: Rect, options: {skipSurfaces?: bo
   const bounded=modalCaptureRoot(region)
   const sourceRoot=bounded?.root??p.root(document)
   const maskPaint=await prepareProviderMasks(sourceRoot,region,scale)
-  const policy=createPaintPolicy(e=>!!options.skipSurfaces && isScreenshotSurface(e),sourceRoot,region,maskPaint)
+  const policy=createPaintPolicy(e=>!!options.surfacePicture && isScreenshotSurface(e),sourceRoot,region,maskPaint,await prepareWallpaper())
   await loadDeclaredFonts()
   policy.verifyDocument()
   const fonts=await embedDocumentFonts(policy.fonts()),fontCss=fontFaceCss(fonts)
@@ -100,10 +103,11 @@ export async function renderVisibleDom(region: Rect, options: {skipSurfaces?: bo
       const name = p.attributeName(p.attributeAt(attributes,i)) as string
       if ((name[0]==="o" && name[1]==="n") || name==="src" || name==="srcset" || name==="href" || name==="value") p.remove(copy,name)
     }
+    const hidden=hiddenContent(element),paint=hidden ? policy.without : policy.embed
     let css = ""
     for(let i=0;i<p.styleCount(style);i++) {
       const key=p.styleAt(style,i),value=cssValue(style,key)
-      css+=key+":"+value+";"
+      css+=key+":"+(key==="background-image" ? paint(value) : value)+";"
     }
     // The hidden measurement document must lay out auto-visible content.
     // Retain its implicit containing block and paint containment explicitly.
@@ -189,7 +193,6 @@ export async function renderVisibleDom(region: Rect, options: {skipSurfaces?: bo
     // Scroll text and inline content together in a separate paint pass. Both
     // copies keep every node in its original parent and original layout slot.
     const textScroller=textScroll.has(element)
-    const hidden=hiddenContent(element)
     if(hidden)css+="visibility:hidden!important;"
     if(textScroller && element!==paintTarget)css+="color:transparent!important;-webkit-text-fill-color:transparent!important;text-shadow:none!important;text-decoration:none!important;-webkit-text-stroke-color:transparent!important;"
     if(element===paintTarget) {
@@ -208,12 +211,15 @@ export async function renderVisibleDom(region: Rect, options: {skipSurfaces?: bo
       p.set(copy,'style',css+'overflow:hidden!important;background:#292929!important;background-image:none!important;color:#ccc!important;')
       p.text(copy,`Omitted: ${policy.omission(element)}`)
     } else if(control) {
-      const content=textareaContent(element,copy,css,control.value,control.placeholder,`${pseudoIndex++}`,verification.fail)
+      const content=textControlContent(element,copy,css,control.value,control.placeholder,`${pseudoIndex++}`,verification.fail)
       pseudoRules+=content.placeholderRule
       verification.addControl(content)
     } else if(clipped) {const b=p.bounds(element);p.set(copy,'style',css+`box-sizing:border-box!important;width:${b.width}px!important;height:${b.height}px!important;${ghost?'opacity:0':'visibility:hidden'}!important;background:none!important;mask-image:none!important;border-image:none!important;list-style-image:none!important;`)}
     else if(opaque) p.set(copy,"style",css+"background:black!important;color:transparent!important;border-color:black!important;")
-    else if(surface)p.set(copy,"style",css+"background:transparent!important;")
+    else if(surface) {
+      const picture=hidden ? undefined : options.surfacePicture!(element)
+      if(picture)p.set(copy,"style",css+`background-image:url("${picture.url}")!important;background-position:${picture.x}px ${picture.y}px!important;background-size:${picture.width}px ${picture.height}px!important;background-repeat:no-repeat!important;background-origin:padding-box!important;`)
+    }
     else if(tag === "CANVAS") {
       const image=create("img");p.set(image,"style","display:block;width:100%;height:100%;");p.set(image,"src",policy.bitmap(element));p.append(copy,image)
     } else if(tag === "IMG")p.set(copy,"src",policy.bitmap(element))
@@ -222,7 +228,7 @@ export async function renderVisibleDom(region: Rect, options: {skipSurfaces?: bo
         const css=policy.pseudo(element,index)
         if(!css)return
         const box=create('span')
-        p.set(box,'style',css+'content:normal!important;animation:none!important;transition:none!important;')
+        p.set(box,'style',paint(css)+`content:normal!important;animation:none!important;transition:none!important;${hidden?'visibility:hidden!important;':''}`)
         p.text(box,policy.pseudoText(element,index))
         p.append(copy,box)
       }
@@ -240,7 +246,8 @@ export async function renderVisibleDom(region: Rect, options: {skipSurfaces?: bo
     let recordStart=verification.count()
     const root=clone(sourceRoot,0,0,null,!!bounded) as Element | null
     if(!root)throw new p.Error("Native capture root unavailable")
-    const serialize=(element: Element)=>`<svg xmlns="http://www.w3.org/2000/svg" width="${pixelWidth}" height="${pixelHeight}" viewBox="0 0 ${region.width} ${region.height}">${fontCss ? `<style>${fontCss}</style>` : ""}<foreignObject x="${-region.x}" y="${-region.y}" width="${width}" height="${height}">${p.serialize(new p.XMLSerializer(),element)}</foreignObject></svg>`
+    // The image keeps the page's own viewport, which a fixed background is placed against, and the canvas crops it to the region.
+    const serialize=(element: Element)=>`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">${fontCss ? `<style>${fontCss}</style>` : ""}<foreignObject width="${width}" height="${height}">${p.serialize(new p.XMLSerializer(),element)}</foreignObject></svg>`
     const rootPseudoStyle=addPseudoStyle(root)
     freezePositions(frame,root,positions,positionCount,()=>{verification.measure(recordStart);layers[layerCount++]=p.freeze(p.record({svg:serialize(root),clip:null,backdrop:null}))},rootPseudoStyle)
     const addModal=(element: Element)=>{
@@ -274,7 +281,7 @@ export async function renderVisibleDom(region: Rect, options: {skipSurfaces?: bo
     const clip=layer.clip
     p.save(context)
     if(clip) {p.begin(context);p.rectPath(context,clip.x-region.x,clip.y-region.y,clip.width>0 ? clip.width : 0,clip.height>0 ? clip.height : 0);p.clip(context)}
-    p.drawSized(context,image,0,0,region.width,region.height);p.restore(context)
+    p.drawSized(context,image,-region.x,-region.y,width,height);p.restore(context)
   }
   verification.verify()
   p.fillStyle(context,"black")

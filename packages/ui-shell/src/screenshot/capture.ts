@@ -3,16 +3,20 @@
 import { multidomainMinimumProtocol } from "@chariox/kernel-transport/multidomain-protocol"
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import { protectedCaptureRects, paintProtection } from "./protection.js"
-import { renderVisibleDom,type CaptureOmission } from "./dom-raster.js"
-import { intersection, visiblePixelRects, type Rect } from "./geometry.js"
+import { renderVisibleDom,type CaptureOmission,type SurfacePicture } from "./dom-raster.js"
+import { intersection, type Rect } from "./geometry.js"
 import { pauseScreenshotSurfaces, visibleScreenshotSurfaces, type CaptureSurface } from "./registry.js"
 import {coversCapture} from './surface-coverage.js'
+import {hiddenPaint} from './transparent-box.js'
 import {DomCaptureChanged,exactCaptureError} from "./dom-geometry-guard.js"
 import {assertCompositedSurface} from './dom-paint-policy.js'
 
 export type CaptureProvenance = {capture_id: string; captured_at_ms: number; sources: unknown[]}
 function canvasBlob(canvas: HTMLCanvasElement): Promise<Blob> {
   return new Promise((resolve,reject)=>canvas.toBlob(blob=>blob ? resolve(blob) : reject(new Error("Screenshot encoding failed")),"image/png"))
+}
+function dataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result as string);reader.onerror=()=>reject(reader.error);reader.readAsDataURL(blob)})
 }
 class CaptureChanged extends Error {}
 // A surface that is briefly unreadable (its page swaps paint mode) is still the same source: retry it.
@@ -122,23 +126,10 @@ async function captureRegionAttempt(region: Rect, deps: {
   const omissions:CaptureOmission[]=[]
   const surfaces=visibleScreenshotSurfaces()
   const complete=findCoveringSurface(surfaces,region)
-  if(complete) {
-    context.fillStyle=getComputedStyle(complete.element).backgroundColor;context.fillRect(0,0,region.width,region.height)
-  } else {
-    const native=await createImageBitmap(await renderVisibleDom(region,{skipSurfaces:true,onOmission:omission=>{omissions.push(omission);sources.push({kind:'omitted',...omission})}}))
-    context.drawImage(native,0,0,region.width,region.height);native.close()
-  }
+  const pictures=new Map<Element,SurfacePicture>()
   for (const {element,surface} of complete?[complete]:surfaces) {
     const overlap=intersection(region,surface.bounds)
-    if (!overlap) continue
-    deps.check()
-    const belongs=(x: number,y: number)=>{
-      const top=document.elementFromPoint(x,y)
-      return top !== null && (element === top || element.contains(top))
-    }
-    // Host DOM determines visibility. Hidden/occluded surfaces are never
-    // composited over a popup or another window the user actually sees.
-    let clips=coversCapture(element,overlap,surface.bounds)?[overlap]:visiblePixelRects(overlap,belongs)
+    if (!overlap || hiddenPaint(element)) continue
     const paintContext=assertCompositedSurface(element)
     const checkSurface=()=>{
       deps.check()
@@ -146,22 +137,17 @@ async function captureRegionAttempt(region: Rect, deps: {
       sameSource(current,surface)
       if(current.frameWidth!==surface.frameWidth || current.frameHeight!==surface.frameHeight
         || !sameRect(current.bounds,surface.bounds))throw new CaptureChanged("Capture changed; select the region again. Your draft is unchanged.")
-      if(!coversCapture(element,overlap,surface.bounds))throw new Error(exactCaptureError)
+      if(complete&&!coversCapture(element,overlap,surface.bounds))throw new Error(exactCaptureError)
       if(assertCompositedSurface(element)!==paintContext)throw new CaptureChanged("Capture changed; select the region again. Your draft is unchanged.")
-      // Full coverage already proves every clip pixel belongs to this source.
-      // Keep each pre/post-await proof, but do not walk the same pixels again.
-      clips=[overlap]
     }
-    if(!clips.length)continue
     checkSurface()
     recheckSurfaces.push(checkSurface)
-    let image: ImageBitmap
     if(surface.source.kind === "native_app") {
-      image=await createImageBitmap(await surface.capture!())
-      if(image.width !== surface.frameWidth || image.height !== surface.frameHeight){image.close();throw new Error("App viewport changed during capture")}
-      try {checkSurface()} catch(error){image.close();throw error}
-      context.save();context.beginPath();for(const r of clips)context.rect(r.x-region.x,r.y-region.y,r.width,r.height);context.clip()
-      context.drawImage(image,surface.bounds.x-region.x,surface.bounds.y-region.y,surface.bounds.width,surface.bounds.height);context.restore();image.close()
+      const blob=await surface.capture!(),image=await createImageBitmap(blob),{width,height}=image
+      image.close()
+      if(width !== surface.frameWidth || height !== surface.frameHeight)throw new Error("App viewport changed during capture")
+      checkSurface()
+      pictures.set(element,{url:await dataUrl(blob),x:0,y:0,width:surface.bounds.width,height:surface.bounds.height})
       sources.push({...surface.source,captured_at_ms:Date.now()})
     } else {
       const client=surface.client??deps.client
@@ -179,19 +165,31 @@ async function captureRegionAttempt(region: Rect, deps: {
         || !matchesSourceFields(source as Record<string,unknown>,capture.surface as Record<string,unknown>))throw new Error("Kernel refused or mismatched the capture")
       // Bounds are CSS coordinates; kernel crop dimensions are native device
       // pixels, independent of the preview or the viewer's fractional DPR.
-      const expectedWidth=Math.ceil(right*surface.frameWidth/viewportWidth)-Math.floor(x*surface.frameWidth/viewportWidth)
-      const expectedHeight=Math.ceil(bottom*surface.frameHeight/viewportHeight)-Math.floor(y*surface.frameHeight/viewportHeight)
+      const left=Math.floor(x*surface.frameWidth/viewportWidth),top=Math.floor(y*surface.frameHeight/viewportHeight)
+      const expectedWidth=Math.ceil(right*surface.frameWidth/viewportWidth)-left
+      const expectedHeight=Math.ceil(bottom*surface.frameHeight/viewportHeight)-top
       if(capture.width!==expectedWidth||capture.height!==expectedHeight)throw new Error("Screenshot dimensions did not match the verified region")
       const bytes=decodeBase64Bytes(capture.data_base64)
       const digest=hexDigest(await crypto.subtle.digest("SHA-256",bytes))
       if(digest!==capture.sha256)throw new Error("Screenshot digest mismatch")
-      image=await createImageBitmap(new Blob([bytes],{type:"image/png"}))
-      if(image.width!==capture.width || image.height!==capture.height || image.width*image.height>16*1024*1024){image.close();throw new Error("Invalid screenshot dimensions")}
-      try {checkSurface()} catch(error){image.close();throw error}
-      context.save();context.beginPath();for(const r of clips)context.rect(r.x-region.x,r.y-region.y,r.width,r.height);context.clip()
-      context.drawImage(image,overlap.x-region.x,overlap.y-region.y,overlap.width,overlap.height);context.restore();image.close()
+      const image=await createImageBitmap(new Blob([bytes],{type:"image/png"})),{width,height}=image
+      image.close()
+      if(width!==capture.width || height!==capture.height || width*height>16*1024*1024)throw new Error("Invalid screenshot dimensions")
+      checkSurface()
+      const scaleX=surface.bounds.width/surface.frameWidth,scaleY=surface.bounds.height/surface.frameHeight
+      pictures.set(element,{url:`data:image/png;base64,${capture.data_base64}`,x:left*scaleX,y:top*scaleY,width:width*scaleX,height:height*scaleY})
       sources.push({surface:capture.surface,captured_at_ms:capture.captured_at_ms,sha256:capture.sha256})
     }
+  }
+  if(complete) {
+    const picture=pictures.get(complete.element)!,{bounds}=complete.surface
+    context.fillStyle=getComputedStyle(complete.element).backgroundColor;context.fillRect(0,0,region.width,region.height)
+    const image=new Image();image.src=picture.url;await image.decode()
+    context.drawImage(image,bounds.x+picture.x-region.x,bounds.y+picture.y-region.y,picture.width,picture.height)
+  } else {
+    // The page's own copy holds each surface's picture in its place, so shadows, blurs and menus above it paint over it as on screen.
+    const native=await createImageBitmap(await renderVisibleDom(region,{surfacePicture:element=>pictures.get(element),onOmission:omission=>{omissions.push(omission);sources.push({kind:'omitted',...omission})}}))
+    context.drawImage(native,0,0,region.width,region.height);native.close()
   }
   deps.check()
   if(window.devicePixelRatio!==scale)throw new CaptureChanged("Capture changed; select the region again. Your draft is unchanged.")
