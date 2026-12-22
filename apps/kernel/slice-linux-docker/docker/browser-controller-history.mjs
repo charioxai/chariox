@@ -42,8 +42,8 @@ export async function navigateBrowserHistory({
   const initialUrl = frameUrl(initialFrame);
   let expectedEntry = null;
 
+  assertNotCancelled(signal);
   if (action === "reload") {
-    assertNotCancelled(signal);
     await connection.send("Page.reload", {}, sessionId);
   } else {
     const history = await connection.send("Page.getNavigationHistory", {}, sessionId);
@@ -63,7 +63,6 @@ export async function navigateBrowserHistory({
   const startedAt = now();
   // The navigation is dispatched: its physical result stays authoritative, so a late cancellation keeps observing it.
   while (now() - startedAt <= timeoutMs) {
-    assertNotCancelled(signal);
     let frameTree;
     try {
       frameTree = await connection.send("Page.getFrameTree", {}, sessionId);
