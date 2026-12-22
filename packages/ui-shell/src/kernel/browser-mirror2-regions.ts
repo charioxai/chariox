@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { BrowserBinding } from '../kernel-browser/display.js'
 import type { KernelBrowserInput } from './kernel-types-kernel-browser.js'
+import { Mirror2VideoMotion } from './browser-mirror2-video-motion.js'
 
 const isStaleDisplayReference = (error: unknown): boolean => {
   const code = typeof error === 'object' && error !== null && 'code' in error && typeof error.code === 'string' ? error.code : ''
@@ -37,6 +38,8 @@ export type Mirror2RegionSurface = {
 }
 export type Mirror2RegionSlot = {
   mirror_subscription_id: string; region_id: string; document_id: string; sequence: number; size: [number, number]; device_scale_factor: 1 | 2
+  /** The page's own `<video>`, not a canvas, plugin or framed page. */
+  readonly video?: boolean
   open(signal?: AbortSignal): Promise<Mirror2RegionSurface>
 }
 export type Mirror2RegionBinding = {
@@ -83,7 +86,8 @@ export class Mirror2RegionConsumer {
   // stops retries for that document only so subsequent navigations still bind region video (row 1218).
   private displayless = false
   private displaylessDocuments = new Set<string>()
-  constructor(private tab: BrowserBinding, private attach: (binding: BrowserBinding, canvas: HTMLCanvasElement, presented: (binding?: Mirror2RegionBinding, presentation?:Mirror2RegionPresentation) => void, sinkFactory?: () => WritableStream<VideoFrame>, beforeAck?: () => Promise<void> | void) => Promise<RegionDisplay>, private failure: (error: unknown) => void = () => {}) {}
+  private motion: Mirror2VideoMotion
+  constructor(private tab: BrowserBinding, private attach: (binding: BrowserBinding, canvas: HTMLCanvasElement, presented: (binding?: Mirror2RegionBinding, presentation?:Mirror2RegionPresentation) => void, sinkFactory?: () => WritableStream<VideoFrame>, beforeAck?: () => Promise<void> | void) => Promise<RegionDisplay>, private failure: (error: unknown) => void = () => {}, videoMoves: (moving: boolean) => void = () => {}) { this.motion = new Mirror2VideoMotion(videoMoves) }
   private backoffKey(slot: Mirror2RegionSlot): string { return `${slot.document_id}:${slot.region_id}` }
   private documentBlocked(slot: Mirror2RegionSlot): boolean { return this.displaylessDocuments.has(slot.document_id) }
   private slotSignature(slot: Mirror2RegionSlot): string {
@@ -195,6 +199,7 @@ export class Mirror2RegionConsumer {
         this.backoff.delete(this.backoffKey(slot))
         entry.geometry = geometry(binding ?? entry.display?.region, entry, this.tab)
         entry.surface!.present(entry.surface!.canvas, entry.geometry,presentation)
+        if (slot.video) this.motion.frame(slot, entry.geometry)
       }, entry.surface.sinkFactory, slot.device_scale_factor > 1 ? entry.surface.beforeAck : undefined)
       attaching = false
       if (!this.current(entry)) return
@@ -259,6 +264,7 @@ export class Mirror2RegionConsumer {
     }
   }
   private release(entry: Entry, { preserveFrame = false, skipRemote = false }: { preserveFrame?: boolean; skipRemote?: boolean } = {}): Promise<void> {
+    this.motion.drop(entry.slot)
     const display = entry.display; entry.display = undefined; entry.geometry = undefined
     // Stop presenting immediately, including while unsubscribe is in flight.
     const surface = entry.surface; entry.surface = undefined
@@ -278,6 +284,7 @@ export class Mirror2RegionConsumer {
   }
   async close(preserveFrame = false): Promise<void> {
     this.closed = true
+    this.motion.close()
     this.clearRetry()
     this.lastSlots = []
     for (const entry of this.entries.values()) this.retire(entry, preserveFrame)

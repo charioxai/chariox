@@ -73,12 +73,11 @@ test("row 1524: a playing page keeps the screen on only while it plays and is se
   assert.equal(held.size, 0, "a page that goes away holds nothing")
 })
 
-test("row 1524: only a live page that plays holds the screen", () => {
-  assert.equal(pageHoldsScreen("mirror", true, false), true, "a muted video")
-  assert.equal(pageHoldsScreen("mirror", false, false), false)
-  assert.equal(pageHoldsScreen("video", true, false), false, "what the mirror said before does not count")
-  assert.equal(pageHoldsScreen("video", false, true), true)
-  for (const mode of ["recovering", "unavailable", null] as const) assert.equal(pageHoldsScreen(mode, true, true), false)
+test("row 1524: only a live page that plays and shows a moving video holds the screen", () => {
+  assert.equal(pageHoldsScreen("mirror", true, true), true)
+  assert.equal(pageHoldsScreen("mirror", true, false), false, "sound alone")
+  assert.equal(pageHoldsScreen("mirror", false, true), false)
+  for (const mode of ["video", "recovering", "unavailable", null] as const) assert.equal(pageHoldsScreen(mode, true, true), false)
 })
 
 test("row 1524: a page's canvas painted through a video does not count as a playing video here", async t => {

@@ -125,6 +125,8 @@ export function startBrowserPage(options: {
   /** Row 486: the kernel's page plays video or audio (the mirror header `media_playing`, local 1015), muted or not. The
    *  last value stands while the hidden page has no stream: a Tab that played when it was hidden is kept warm. */
   onMediaPlaying?(playing: boolean): void
+  /** Row 1524: a `<video>` region of the shown mirror gets new pictures now. */
+  onVideoMoving?(moving: boolean): void
   /** Row 662: invoked when a mirrored page right-click was not consumed by the page itself. */
   onContextMenu?(request: Mirror2ContextMenuRequest): void
   /** Protocol 1024: pre-attached Mirror2 subscription returned inline by a foreground `open` command. */
@@ -166,6 +168,7 @@ export function startBrowserPage(options: {
   let stopMirror2=()=>{}
   let stopBgProbe=()=>{}
   let heldMirror:Mirror2|undefined
+  let movingMirrors=0
   // The live mirror's subscription, document and last packet: where typing that waited is sent again.
   let epoch:{tab_id:string;generation:number;document_id:string;subscription_id:string;sequence:number}|undefined
   const typingRequest=(request:unknown,sendOptions:NonNullable<Parameters<UserAppKernelClient['send']>[1]>)=>{
@@ -358,7 +361,9 @@ export function startBrowserPage(options: {
     }
     const regions = (options.client.localDaemonProtocolVersion ?? 0) >= pageRegionMinimumProtocolVersion ? new Mirror2RegionConsumer(options.binding,
       (binding, canvas, presented, sinkFactory, beforeAck) => adapters.display(options.client, binding, canvas, undefined, { presented, watched, sinkFactory, beforeAck }),
-      error => { if (active && current) diagnostic('mirror_region_still', error, { wire: 2 }) }) : undefined
+      error => { if (active && current) diagnostic('mirror_region_still', error, { wire: 2 }) },
+      // A mirror's last word can come after its replacement's first.
+      moving => { movingMirrors += moving ? 1 : -1; options.onVideoMoving?.(movingMirrors > 0) }) : undefined
     const present = (packet: Mirror2Packet) => {
       if (!active || !current || packet.fallback) return
       if (bgMode) {

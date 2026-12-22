@@ -98,8 +98,19 @@ test('Row 1449: Mirror2RegionSlots skips compositedSize layout reads for off-scr
     await new Promise(r => setTimeout(r, 200))
     const offSlot = latestSlots.find(s => s.region_id === 'off')
 
+    // Row 1524: a slot says whether it is the page's own video, so an animated canvas never counts as one.
+    const canvas = document.createElement('canvas')
+    canvas.style.cssText = 'position:absolute;top:2420px;left:400px;width:100px;height:100px'
+    document.body.append(canvas)
+    records.set('canvas', { id: 'canvas', kind: 'tile', tag: 'canvas', size: [100, 100] }); nodes.set('canvas', canvas); ids.set(canvas, 'canvas')
+    slots.add('canvas')
+    slots.apply(pkt(18, false, []))
+    await new Promise(r => setTimeout(r, 200))
+    const videoSlots = Object.fromEntries(latestSlots.map(s => [s.region_id, s.video]))
+
     slots.close()
     return {
+      videoSlots,
       offRectCallsDuringDeltas,
       onRectCallsDuringDeltas,
       onRectCallsWhileSuspended,
@@ -115,4 +126,5 @@ test('Row 1449: Mirror2RegionSlots skips compositedSize layout reads for off-scr
   assert.ok(out.onRectCallsDuringDeltas > 0, 'active visible video still updates on style deltas')
   assert.deepEqual(out.offSlotComposited, [360, 210], `scaled off-screen video must measure composited size [360, 210] when scrolled into view: ${JSON.stringify(out)}`)
   assert.deepEqual(out.offSlotSize, [360, 210])
+  assert.deepEqual(out.videoSlots, { off: true, canvas: false })
 })

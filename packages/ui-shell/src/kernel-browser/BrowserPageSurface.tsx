@@ -133,7 +133,8 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
   useEffect(()=>()=>playback.current?.end(),[view.attachmentRevision])
   const runtime=useRef<ReturnType<typeof startBrowserPage>|null>(null)
   const [mode,setMode]=useState<BrowserPaintMode|null>(null)
-  useScreenWake(host,pageHoldsScreen(mode,playing,view.tab.audible===true))
+  const [videoMoving,setVideoMoving]=useState(false)
+  useScreenWake(host,pageHoldsScreen(mode,playing,videoMoving))
   const [failure,setFailure]=useState("")
   const [contextMenu,setContextMenu]=useState<BrowserContextMenuRequest|null>(null)
   // Where the painted page sits in this surface, in px, and how many px one page CSS px takes.
@@ -291,7 +292,8 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     // Seed the mirror layout size before startBrowserPage() creates the first iframe so
     // initial snapshots and hidden handover frames never lay out at the 1280x800 fallback.
     seedMirrorFrameSize(root.getBoundingClientRect())
-    runtime.current=startBrowserPage({client:view.client,binding:{tab_id:view.tab.tab_id,generation:view.generation,device_scale_factor:view.deviceScaleFactor},container:element,displayRoot:root,fixedViewport:!!fixedViewport,canvas:screen,watched:watch,displayReady,retention,prefetch:view.warming===true,initialMirrorSubscription,onMediaPlaying:notePlaying,onContextMenu:request=>{if(active)setContextMenu(request)},inputAllowed:()=>(currentRef.current||!!fixedViewport),
+    setVideoMoving(false)
+    runtime.current=startBrowserPage({client:view.client,binding:{tab_id:view.tab.tab_id,generation:view.generation,device_scale_factor:view.deviceScaleFactor},container:element,displayRoot:root,fixedViewport:!!fixedViewport,canvas:screen,watched:watch,displayReady,retention,prefetch:view.warming===true,initialMirrorSubscription,onMediaPlaying:notePlaying,onVideoMoving:moving=>{if(active)setVideoMoving(moving)},onContextMenu:request=>{if(active)setContextMenu(request)},inputAllowed:()=>(currentRef.current||!!fixedViewport),
       // Protocol 482 renderers own wheel/selection handling inside the sandbox.
       onMirror:(mirror,wire)=>{if(!active)return;releaseWheel?.();releaseWheel=undefined;frame=mirror.renderer.frame;thumbs.attach(frame);releaseActivity?.();const noteActivity=()=>{if(active)activity.current?.(latest.current)};releaseActivity=watchMirrorActivity(frame,noteActivity);zoom?.attach();mirror.renderer.activity=()=>{zoom?.attach();unlockRemoteBrowserAudio();noteActivity()};if(wire===1&&frame.contentDocument)releaseWheel=guardMirrorWheel(frame.contentDocument);frame.title="Browser page";lastPlacedViewport="";resize()},
       // A navigation is page activity: the cached view (os-view-cache-page) never copies a page mid-navigation.
