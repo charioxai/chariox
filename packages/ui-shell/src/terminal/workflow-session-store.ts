@@ -261,6 +261,8 @@ export class WorkflowSessionStore {
     }
     const merged = new Map((previous.workflow_runs ?? []).map((run) => [run.id, run]))
     for (const run of workflowRuns) {
+      const existing = merged.get(run.id)
+      if (existing && workflowRunIsTerminal(existing) && !workflowRunIsTerminal(run)) continue
       merged.set(run.id, run)
     }
     return this.applyWorkflowRuns(sessionId, [...merged.values()])
@@ -277,6 +279,11 @@ export class WorkflowSessionStore {
     const runs = [...(previous.workflow_runs ?? [])]
     const existingIndex = runs.findIndex((run) => run.id === workflowRun.id)
     if (existingIndex >= 0) {
+      // Row 1576: a workflow run never moves from terminal back to non-terminal; an
+      // out-of-order snapshot diff from another attachment must not revert Stopped -> Running.
+      if (workflowRunIsTerminal(runs[existingIndex]!) && !workflowRunIsTerminal(workflowRun)) {
+        return "unchanged"
+      }
       runs[existingIndex] = workflowRun
     } else {
       runs.push(workflowRun)
@@ -526,7 +533,7 @@ function mergeWorkflowRouteAgents(
 
 function workflowRunIsTerminal(run: RuntimeWorkflowRunSummary): boolean {
   const status = run.status?.toLowerCase()
-  return status === "completed" || status === "failed" || status === "stopped"
+  return status === "completed" || status === "failed" || status === "stopped" || status === "cancelled"
 }
 
 function boundedWorkflowRuns(

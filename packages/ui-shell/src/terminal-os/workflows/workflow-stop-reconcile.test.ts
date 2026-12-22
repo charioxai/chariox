@@ -1,0 +1,139 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import assert from "node:assert/strict"
+import test from "node:test"
+import type { KernelLink } from "@chariox/terminal-domain"
+import type { RuntimeSessionSummary, RuntimeWorkflowRunSummary } from "@chariox/kernel-transport/runtime-types"
+import { WorkflowSessionStore } from "../../terminal/workflow-session-store.js"
+import { startWorkflowSession } from "./workflow-session.js"
+import { resolveActiveWorkflowRun } from "../../react/workflows/workflow-model.js"
+
+function makeRun(id: string, status: string): RuntimeWorkflowRunSummary {
+  return {
+    id,
+    workflow_id: "wf-1",
+    endpoint_id: "ep-1",
+    entry_node_id: "node-1",
+    status,
+    created_at_ms: 1000,
+    node_runs: [],
+  }
+}
+
+test("Row 1576: WorkflowSessionStore never reverts a terminal Stopped run back to Running on a stale event or history merge", () => {
+  const store = new WorkflowSessionStore(() => [])
+  store.applySessionState("room-1", {
+    id: "room-1",
+    workflows: [{ id: "wf-1", nodes: [], edges: [], endpoints: [] }],
+    workflow_runs: [makeRun("run-1", "Running")],
+  })
+  assert.equal(store.applyWorkflowRun("room-1", makeRun("run-1", "Stopped")), "changed")
+  assert.equal(store.applyWorkflowRun("room-1", makeRun("run-1", "Running")), "unchanged")
+  assert.equal(store.applyWorkflowRun("room-1", makeRun("run-1", "Paused")), "unchanged")
+  assert.equal(store.mergeWorkflowRunHistory("room-1", [makeRun("run-1", "Running")]), "unchanged")
+  assert.equal(store.findRouteSession("room-1")?.workflow_runs?.[0]?.status, "Stopped")
+})
+
+test("Row 1576: CancelWorkflowRun settles the workflow bar to Idle and saves Stopped to remembered even when GetSessionState omits workflow_runs and no event arrives", async () => {
+  const listeners = new Set<(event: Record<string, unknown>) => void>()
+  let serverRunStatus = "Running"
+  let listRunsCalls = 0
+  const saved: RuntimeSessionSummary[] = []
+  const link = {
+    kernelId: "kernel-1",
+    status: () => ({ state: "ready" }),
+    onStatus: () => () => {},
+    onEvent: (handler: (event: Record<string, unknown>) => void) => {
+      listeners.add(handler)
+      return () => { listeners.delete(handler) }
+    },
+    watchSession: async () => {},
+    unwatchSession: async () => {},
+    close: async () => {},
+    send: async (request: Record<string, unknown>) => {
+      if ("AttachToSession" in request) return { SessionAttached: { attachment: { id: "att-wf", session_id: "room-1" } } }
+      if ("DetachFromSession" in request) return {}
+      if ("GetSessionState" in request) {
+        // Real kernel strips session.workflow_runs (without_room_workflow_details), while room_workflows reflects active runs.
+        return {
+          SessionState: {
+            session: { id: "room-1", agents: [] },
+            room_workflows: {
+              revision: serverRunStatus === "Running" ? "rev-1" : "rev-2",
+              workflows: [{
+                workflow_id: "wf-1",
+                state: serverRunStatus === "Running" ? "running" : "idle",
+                runs: serverRunStatus === "Running" ? [{ run_id: "run-1", status: "Running" }] : [],
+              }],
+            },
+          },
+        }
+      }
+      if ("ListWorkflows" in request) {
+        return { WorkflowsListed: { workflows: [{ id: "wf-1", alias: "demo", nodes: [], edges: [], endpoints: [] }] } }
+      }
+      if ("ListWorkflowRuns" in request) {
+        listRunsCalls += 1
+        return { WorkflowRunsListed: { workflow_runs: [makeRun("run-1", serverRunStatus)] } }
+      }
+      if ("CancelWorkflowRun" in request) {
+        serverRunStatus = "Stopped"
+        // Real kernel archives the run out of session.workflow_runs and returns workflow_run: Stopped.
+        return {
+          WorkflowRunCancelled: {
+            workflow_run: makeRun("run-1", "Stopped"),
+            session: { id: "room-1", agents: [] },
+          },
+        }
+      }
+      return {}
+    },
+  } as unknown as KernelLink
+
+  const session = startWorkflowSession(link, "room-1", undefined, {
+    session: null,
+    save: snapshot => { saved.push(snapshot) },
+  })
+  try {
+    for (let i = 0; i < 40 && session.state.get().phase !== "ready"; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    assert.equal(session.state.get().phase, "ready")
+    assert.equal(resolveActiveWorkflowRun("wf-1", session.state.get().session?.workflow_runs ?? [])?.status, "Running")
+
+    // Press Stop once (no workflow_run_updated event emitted).
+    await session.request({ CancelWorkflowRun: { session_id: "room-1", workflow_run_ref: "run-1" } })
+    assert.equal(resolveActiveWorkflowRun("wf-1", session.state.get().session?.workflow_runs ?? []), null, "bar must settle to Idle after a single Stop")
+    const lastSaved = saved.at(-1)
+    assert.equal(resolveActiveWorkflowRun("wf-1", lastSaved?.workflow_runs ?? []), null, "remembered snapshot must persist Stopped so a page reload does not show Running")
+
+    // Even if a stale Running workflow_run_updated arrives late from another attachment, bar stays Idle.
+    for (const listener of listeners) {
+      listener({ event: "workflow_run_updated", session_id: "room-1", workflow_run: makeRun("run-1", "Running") })
+    }
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(resolveActiveWorkflowRun("wf-1", session.state.get().session?.workflow_runs ?? []), null, "late stale Running event must not re-activate Stopped run")
+
+    // Also verify reconciliation when a stale Running run is present without a direct Cancel reply (e.g. missed event).
+    const beforeRehydrateCalls = listRunsCalls
+    const session2 = startWorkflowSession(link, "room-1", undefined, {
+      session: {
+        id: "room-1",
+        workflows: [{ id: "wf-1", alias: "demo", nodes: [], edges: [], endpoints: [] }],
+        workflow_runs: [makeRun("run-1", "Running")],
+      },
+      save: snapshot => { saved.push(snapshot) },
+    })
+    try {
+      for (let i = 0; i < 40 && session2.state.get().phase !== "ready"; i += 1) {
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+      assert.ok(listRunsCalls > beforeRehydrateCalls)
+      assert.equal(resolveActiveWorkflowRun("wf-1", session2.state.get().session?.workflow_runs ?? []), null, "reloaded session reconciles stale remembered Running run to Stopped")
+    } finally {
+      await session2.close()
+    }
+  } finally {
+    await session.close()
+  }
+})
