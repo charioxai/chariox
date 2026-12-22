@@ -1,0 +1,111 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import { SelectedMachineContext } from "./selected-machine.js"
+import "./test-dom.js"
+import assert from "node:assert/strict"
+import test from "node:test"
+import { act } from "react"
+import { createRoot } from "react-dom/client"
+import { renderToStaticMarkup } from "react-dom/server"
+import { createDataStore, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { appInstallationsResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
+import { DataProvider } from "./data/data-context.js"
+import { AppsSettings } from "./settings-apps.js"
+
+test("row 1163: reopening Settings > Apps renders remembered installations on the first frame before effects run", async t => {
+  const kernelId = "k-1163" as KernelId
+  const kernel: OutlineKernel = {
+    id: kernelId,
+    name: "studio",
+    shared: false,
+    connectivity: { state: "connected", protocol: 1040 },
+    availability: { listed: true, machineUp: true },
+    roomList: { state: "ready" },
+    projects: [],
+    heartbeatAt: Date.now(),
+    lastSeenAt: Date.now(),
+  } as unknown as OutlineKernel
+  const store = createDataStore({ principal: "user-1", persistence: null })
+  store.put(appInstallationsResource, kernelId, undefined, [
+    {
+      installationId: "inst-bg",
+      appId: "com.chariox.github-events",
+      name: "GitHub Events",
+      hasView: false,
+      hasActiveRelease: true,
+      dataKept: true,
+      admissionPaused: false,
+      version: "1.0.0",
+    },
+    {
+      installationId: "inst-ui",
+      appId: "com.chariox.todo-demo",
+      name: "Todo Board",
+      hasView: true,
+      hasActiveRelease: true,
+      dataKept: true,
+      admissionPaused: false,
+      version: "1.2.0",
+    },
+  ])
+
+  let watchCalls = 0
+  const navigator = {
+    watchKernelResource: () => {
+      watchCalls++
+      return () => {}
+    },
+    // An older kernel: it refuses the App agent-permission list (row 1473) as unknown.
+    requestKernel: async () => { throw Error("unknown variant") },
+  } as unknown as Navigator
+
+  // 1) Synchronous first render (zero passive effects run): remembered rows are already present.
+  const firstFrameHtml = renderToStaticMarkup(
+    <DataProvider store={store}>
+      <SelectedMachineContext.Provider value={{ kernel, select: () => undefined }}>
+        <AppsSettings kernels={[kernel]} host={undefined} navigator={navigator} openApp={() => {}} />
+      </SelectedMachineContext.Provider>
+    </DataProvider>,
+  )
+  assert.equal(watchCalls, 0, "renderToStaticMarkup runs no effects")
+  assert.match(firstFrameHtml, /data-settings-installed-app="inst-bg"/)
+  assert.match(firstFrameHtml, /GitHub Events/)
+  assert.match(firstFrameHtml, /Background · Running/)
+  assert.match(firstFrameHtml, /data-settings-installed-app="inst-ui"/)
+  assert.match(firstFrameHtml, /Todo Board/)
+  assert.match(firstFrameHtml, /aria-label="Open Todo Board"/)
+  assert.doesNotMatch(firstFrameHtml, /aria-label="Open GitHub Events"/)
+
+  // 2) Mounted component still retains the feed subscription and reacts to subsequent store updates.
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <SelectedMachineContext.Provider value={{ kernel, select: () => undefined }}>
+          <AppsSettings kernels={[kernel]} host={undefined} navigator={navigator} openApp={() => {}} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+  assert.equal(watchCalls, 1, "mounted Settings > Apps retains the kernel resource feed subscription")
+  assert.equal(container.querySelectorAll("[data-settings-installed-app]").length, 2)
+
+  await act(async () => {
+    store.put(appInstallationsResource, kernelId, undefined, [
+      {
+        installationId: "inst-bg",
+        appId: "com.chariox.github-events",
+        name: "GitHub Events",
+        hasView: false,
+        hasActiveRelease: true,
+        dataKept: true,
+        admissionPaused: true,
+        version: "1.0.0",
+      },
+    ])
+  })
+  assert.equal(container.querySelector("[data-settings-installed-app='inst-bg']")?.getAttribute("data-app-state"), "Background · Paused")
+})
