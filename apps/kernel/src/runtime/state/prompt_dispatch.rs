@@ -1011,7 +1011,7 @@ impl KernelRuntimeState {
                         // A cold launch (first prompt after a restart) may need the
                         // locked Vault, e.g. for a Claude token: the card opens in the
                         // Room and the prompt waits for it in the queue (`vault_use`).
-                        let launched = self
+                        let started = self
                             .with_project_prompt_environment(
                                 &session_id,
                                 &target_agent_id,
@@ -1020,16 +1020,15 @@ impl KernelRuntimeState {
                                     // The app mutex can outlive the grant. Reauthorize only
                                     // after acquiring it, before launching a cold provider.
                                     authorize()?;
-                                    app.ensure_prompt_provider_run_for_turn(
+                                    app.start_prompt_provider_run_for_turn(
                                         &session_id,
                                         &target_agent_id,
                                         prepared.prompt.id(),
                                     )
-                                    .map(|_| ())
                                 },
                             )
                             .await;
-                        match launched {
+                        match started {
                             Err(error)
                                 if allow_queue
                                     && super::runtime_vault_unlock_state::is_vault_unlock_card_open(
@@ -1039,7 +1038,9 @@ impl KernelRuntimeState {
                                 authorize()?;
                                 return self.queue_prompt_for_vault_unlock(&prepared).await;
                             }
-                            launched => launched?,
+                            started => {
+                                self.finish_prompt_provider_start(started?).await?;
+                            }
                         }
                     };
                     authorize()?;

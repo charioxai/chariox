@@ -646,11 +646,12 @@ impl KernelRuntimeState {
         {
             return Ok(());
         }
-        self.with_project_prompt_environment(session_id, agent_id, vault_use, |app| {
-            app.ensure_prompt_provider_run_for_agent(session_id, agent_id)
-                .map(|_| ())
-        })
-        .await
+        let started = self
+            .with_project_prompt_environment(session_id, agent_id, vault_use, |app| {
+                app.start_prompt_provider_run_for_agent(session_id, agent_id)
+            })
+            .await?;
+        self.finish_prompt_provider_start(started).await.map(|_| ())
     }
 
     // Keep an Always-policy unlock alive through resolution, replacement and queue activation;

@@ -549,12 +549,20 @@ impl KernelRuntimeState {
         if queued_prompt_pending {
             let session_for_retry = session_id.to_owned();
             let agent_for_retry = agent_id.clone();
-            let started_next = match self
-                .retry_process_retirement(move |app| {
-                    app.ensure_prompt_provider_run_for_agent(&session_for_retry, &agent_for_retry)?;
+            let started_next = match async {
+                let (session, agent) = (session_for_retry.clone(), agent_for_retry.clone());
+                let started = self
+                    .retry_process_retirement(move |app| {
+                        app.start_prompt_provider_run_for_agent(&session, &agent)
+                    })
+                    .await?;
+                self.finish_prompt_provider_start(started).await?;
+                self.retry_process_retirement(move |app| {
                     app.advance_next_queued_prompt(&session_for_retry, &agent_for_retry)
                 })
                 .await
+            }
+            .await
             {
                 Ok(started) => started,
                 Err(error)

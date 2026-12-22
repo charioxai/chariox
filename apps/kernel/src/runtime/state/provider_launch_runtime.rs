@@ -575,6 +575,38 @@ impl KernelRuntimeState {
         }
     }
 
+    /// Runs the provider handshake of a run started for a turn without the app, so a provider
+    /// slow to answer holds back only that turn, then takes the run live under the app. It goes
+    /// on by itself when its caller goes away: a started run never stays Starting.
+    pub(super) async fn finish_prompt_provider_start(
+        &self,
+        started: crate::app::PromptProviderRun,
+    ) -> Result<String, DaemonError> {
+        if let crate::app::PromptProviderRun::Ready(provider_run_id) = started {
+            return Ok(provider_run_id);
+        }
+        let handshake_failed = |error: tokio::task::JoinError| DaemonError::LocalTransport {
+            operation: "initialize provider runtime",
+            message: error.to_string(),
+        };
+        let state = self.clone();
+        tokio::spawn(async move {
+            let _permit = state
+                .provider_runtime_lanes
+                .acquire(started.provider_run_id())
+                .await;
+            let handshake = started.handshake(state.owned.provider_store.spawn_gate());
+            let binding = tokio::task::spawn_blocking(handshake)
+                .await
+                .unwrap_or_else(|error| Err(handshake_failed(error)));
+            state
+                .with_app_side_effect(|app| app.finish_prompt_provider_run(started, binding))
+                .await
+        })
+        .await
+        .unwrap_or_else(|error| Err(handshake_failed(error)))
+    }
+
     /// Runs on a blocking thread; refused once the kernel stops (see the store's).
     pub(crate) fn initialize_provider_runtime_binding(
         &self,
