@@ -339,6 +339,55 @@ test("resolveInteractionChoiceKeyAction ignores releases and unrelated keys", ()
   })
 })
 
+test("interaction choice helpers guard negative/non-finite indices, chords, and non-digit names", () => {
+  const source = interaction()
+  assert.deepEqual(resolveInteractionChoiceSubmission({
+    interaction: source,
+    selectedIndex: -5,
+    customReply: "",
+  }), {
+    action: "submit",
+    selectedIndex: 0,
+    choiceId: "allow",
+    customReply: null,
+  })
+  assert.deepEqual(resolveInteractionChoiceSubmission({
+    interaction: source,
+    requestedIndex: Number.NaN,
+    customReply: "",
+  }), {
+    action: "submit",
+    selectedIndex: 0,
+    choiceId: "allow",
+    customReply: null,
+  })
+  assert.equal(nextInteractionChoiceIndex({ interaction: source, currentIndex: 0, delta: -5 }), 1)
+  assert.equal(nextInteractionChoiceIndex({ interaction: source, currentIndex: -3, delta: 0 }), 1)
+  assert.equal(nextInteractionChoiceIndex({ interaction: source, currentIndex: Number.NaN, delta: 1 }), 1)
+  assert.equal(appendInteractionCustomReply({ current: "ab", input: "c", maxLength: -1 }), "ab")
+  assert.deepEqual(resolveInteractionChoiceKeyAction({
+    interaction: source,
+    event: { name: "1", ctrl: true },
+    selectedIndex: 0,
+    customEditing: false,
+    customReply: "",
+  }), { action: "ignore" })
+  assert.deepEqual(resolveInteractionChoiceKeyAction({
+    interaction: source,
+    event: { name: "enter", meta: true },
+    selectedIndex: 0,
+    customEditing: false,
+    customReply: "",
+  }), { action: "ignore" })
+  assert.deepEqual(resolveInteractionChoiceKeyAction({
+    interaction: source,
+    event: { name: "1x" },
+    selectedIndex: 0,
+    customEditing: false,
+    customReply: "",
+  }), { action: "ignore" })
+})
+
 function interaction(overrides: Partial<Extract<RuntimeInteraction, { agent_id: string }>> = {}): RuntimeInteraction {
   return {
     id: "interaction-1",
