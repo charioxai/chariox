@@ -1939,6 +1939,17 @@ impl AppOAuthFlowRegistry {
         Ok(snapshot)
     }
 
+    #[cfg(test)]
+    pub(crate) fn flows_of(&self, owner: &str) -> Vec<OAuthFlowSnapshot> {
+        self.flows
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|flow| flow.owner == owner)
+            .map(|flow| flow.snapshot.clone())
+            .collect()
+    }
+
     /// Reads the sanitized status of an OAuth flow owned by `owner`.
     pub fn get_flow(&self, owner: &str, flow_id: &str) -> Option<OAuthFlowSnapshot> {
         let guard = self

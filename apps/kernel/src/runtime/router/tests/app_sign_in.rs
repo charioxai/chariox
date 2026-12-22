@@ -48,6 +48,7 @@ struct Machine {
     store: crate::durable_state::DurableKernelStateStore,
     room: String,
     agent: String,
+    agent_id: String,
     root: std::path::PathBuf,
     environment: Vec<(&'static str, Option<std::ffi::OsString>)>,
 }
@@ -138,6 +139,7 @@ impl Machine {
             store,
             room: session.id().into(),
             agent: token,
+            agent_id: agent.id().into(),
             root,
             environment,
         }
@@ -154,6 +156,21 @@ impl Machine {
             .await
             .map(|result| result.payload)
             .map_err(|error| error.to_string())
+    }
+
+    /// An action in Mail the owner's agent runs with its general App function.
+    async fn in_mail(&self, mail: &str, action: &str, input: Value) -> Value {
+        let result = self
+            .router
+            .dispatch_authenticated_runtime_tool_call(
+                &self.agent,
+                "chariox_app_view_invoke",
+                json!({ "view": mail, "action": action, "input": input }),
+            )
+            .await
+            .unwrap();
+        assert!(result.ok, "{action}: {}", result.payload);
+        result.payload
     }
 
     /// The person signs in on the provider's page: it calls back with a code.
@@ -186,6 +203,10 @@ impl Machine {
 
     /// The card that asks to connect the account, once it is open.
     async fn connect_card(&self) -> crate::session::RuntimeInteraction {
+        self.card("app_binding_permission").await
+    }
+
+    async fn card(&self, kind: &str) -> crate::session::RuntimeInteraction {
         tokio::time::timeout(std::time::Duration::from_secs(20), async {
             loop {
                 let card = self
@@ -196,7 +217,7 @@ impl Machine {
                     .session
                     .active_interactions()
                     .iter()
-                    .find(|card| card.card_type() == "app_binding_permission")
+                    .find(|card| card.card_type() == kind)
                     .cloned();
                 if let Some(card) = card {
                     return card;
@@ -205,7 +226,7 @@ impl Machine {
             }
         })
         .await
-        .expect("the card to connect the account opens")
+        .expect("the card opens")
     }
 
     async fn agent_allows(&self, card: &str) {
@@ -433,4 +454,187 @@ async fn a_confirmed_sign_in_of_a_built_in_app_needs_no_second_card() {
             "another App learns nothing about it"
         );
     }
+}
+
+/// Bundled Mail, from the repository's root:
+/// `node scripts/pack-builtin-mail.mjs --bundle-only --stage-out apps/mail/test-bundle`
+const MAIL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../mail");
+
+/// Signs the bundled Mail as a built-in App. Its Google servers get names that lead nowhere, so
+/// the made-up token never leaves this machine.
+fn pack_built_in_mail(apps: &std::path::Path) {
+    use base64::Engine as _;
+    let stand_in = |bytes: Vec<u8>| match String::from_utf8(bytes) {
+        Ok(text) => text
+            .replace("imap.gmail.com", "imap.gmail.test")
+            .replace("smtp.gmail.com", "smtp.gmail.test")
+            .into_bytes(),
+        Err(other) => other.into_bytes(),
+    };
+    fn read(dir: &std::path::Path, under: &str, files: &mut Vec<(String, Vec<u8>)>) {
+        for entry in std::fs::read_dir(dir).unwrap().map(Result::unwrap) {
+            let name = format!("{under}{}", entry.file_name().to_string_lossy());
+            if entry.path().is_dir() {
+                read(&entry.path(), &format!("{name}/"), files);
+            } else {
+                files.push((name, std::fs::read(entry.path()).unwrap()));
+            }
+        }
+    }
+    let source = std::path::Path::new(MAIL);
+    let mut files = Vec::new();
+    read(&source.join("test-bundle"), "", &mut files);
+    let files = files
+        .into_iter()
+        .map(|(name, bytes)| (name, stand_in(bytes)))
+        .collect();
+    let mut manifest: Value =
+        serde_json::from_slice(&stand_in(std::fs::read(source.join("app.json")).unwrap())).unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&[79; 32]);
+    manifest["publisher"] = json!({"id":"com.chariox","keyId":"test-key","name":"Chariox"});
+    let archive = chariox_app_package::v2::pack(
+        &serde_json::from_value(manifest).unwrap(),
+        &files,
+        &key,
+        &[],
+        &chariox_app_package::Limits::default(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(apps).unwrap();
+    std::fs::write(apps.join("com.chariox.mail.chariox-app"), archive).unwrap();
+    let public = base64::engine::general_purpose::STANDARD.encode(key.verifying_key().to_bytes());
+    std::fs::write(
+        apps.join("com.chariox.mail.publisher.json"),
+        json!({"publisher_id":"com.chariox","key_id":"test-key","public_key_base64":public})
+            .to_string(),
+    )
+    .unwrap();
+}
+
+/// The whole way in the real Mail, running as its own process: the agent names an address, the
+/// person confirms one card and signs in, and Mail keeps the account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Mail bundled in apps/mail/test-bundle and the built App worker"]
+async fn an_agent_adds_an_account_to_the_real_mail_with_one_card() {
+    let mut machine = Machine::new(json!({}));
+    let state = machine.router.runtime_state();
+    let apps = machine.root.join("apps");
+    pack_built_in_mail(&apps);
+    machine.environment.push((
+        "CHARIOX_BUILTIN_APPS_DIR",
+        std::env::var_os("CHARIOX_BUILTIN_APPS_DIR"),
+    ));
+    std::env::set_var("CHARIOX_BUILTIN_APPS_DIR", &apps);
+    let control = state.app_control().clone();
+    let (worker, node) =
+        crate::runtime::app_lifecycle::tests::node_v2::trusted_node_runtime(&machine.root);
+    control.fixture_node_runtime(worker, node);
+    crate::runtime::builtin_apps::ensure_builtin_apps_installed(
+        machine.store.clone(),
+        control.clone(),
+        OWNER.into(),
+        tokio::runtime::Handle::current(),
+    )
+    .await;
+    let mail = machine
+        .store
+        .list_app_installations(OWNER, None, 100)
+        .unwrap()
+        .installations
+        .into_iter()
+        .find(|app| app.app_id == "com.chariox.mail")
+        .expect("Mail is installed")
+        .installation_id;
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while control.active_app_lease(OWNER, &mail).is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("Mail runs");
+    state
+        .grant_agent_extension(
+            &machine.agent_id,
+            crate::extension::ExtensionGrant::app(&mail),
+            OWNER,
+        )
+        .await
+        .unwrap();
+
+    let address = "alice@example.test";
+    let asked = json!({"email": address, "provider": "google"});
+    let (started, ()) = tokio::join!(machine.in_mail(&mail, "mail_sign_in", asked), async {
+        let card = machine.card("app_view_confirmation").await;
+        let rows = card.app_confirmation().unwrap().preview.clone().unwrap();
+        let shown = rows
+            .iter()
+            .map(|row| row.value.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        for word in [address, "imap.gmail.test", "smtp.gmail.test"] {
+            assert!(shown.contains(word), "the card names {word}: {shown}");
+        }
+        assert!(control.oauth_flows().flows_of(OWNER).is_empty());
+        let _refused = machine
+            .as_agent(json!({"RespondToInteraction":{
+                "session_id":machine.room,"interaction_id":card.id(),"choice_id":"confirm"}}))
+            .await;
+        assert_eq!(
+            machine.card("app_view_confirmation").await.id(),
+            card.id(),
+            "an agent cannot answer it"
+        );
+        assert!(control.oauth_flows().flows_of(OWNER).is_empty());
+        state
+            .resolve_runtime_interaction(&machine.room, card.id(), "confirm", None)
+            .await
+            .unwrap();
+    });
+    assert_eq!(started["status"], "waiting_for_person", "{started}");
+
+    let flows = control.oauth_flows().flows_of(OWNER);
+    assert_eq!(flows.len(), 1, "one page for one sign-in");
+    machine
+        .person_signs_in(&json!({
+            "authorization_url": flows[0].authorization_url,
+            "redirect_uri": flows[0].redirect_uri,
+        }))
+        .await;
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let now = machine
+                .in_mail(&mail, "mail_sign_in_status", json!({}))
+                .await;
+            if now["signIns"][0]["status"] != "waiting_for_person" {
+                return now;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the sign-in ends");
+    assert_eq!(ended["signIns"][0]["status"], "connected", "{ended}");
+
+    let kept = machine.in_mail(&mail, "mail_accounts", json!({})).await;
+    assert!(kept.to_string().contains(address), "Mail keeps it: {kept}");
+    let bound = machine.store.app_accounts(OWNER, &mail).unwrap();
+    assert_eq!(bound.len(), 1);
+    let servers: Vec<_> = bound[0]
+        .tcp_endpoints
+        .iter()
+        .map(|endpoint| endpoint.host.as_str())
+        .collect();
+    assert_eq!(servers, ["imap.gmail.test", "smtp.gmail.test"]);
+    let open = state.session_snapshot_projection(&machine.room, 0).unwrap();
+    assert!(
+        open.session.active_interactions().is_empty(),
+        "one card was the only one"
+    );
+    for text in [&started, &ended, &kept] {
+        assert!(!text.to_string().contains("made-up"), "no token: {text}");
+    }
+    tokio::task::spawn_blocking(move || control.lifecycle().shutdown_blocking())
+        .await
+        .unwrap()
+        .unwrap();
 }

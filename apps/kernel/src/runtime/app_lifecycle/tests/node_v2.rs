@@ -46,6 +46,20 @@ fn stage_trusted_node_worker(scratch_dir: &Path) -> PathBuf {
     dest
 }
 
+/// The built App worker, staged under `dir`, and the Node.js a release would find for it.
+pub(crate) fn trusted_node_runtime(dir: &Path) -> (PathBuf, PathBuf) {
+    let worker = stage_trusted_node_worker(dir);
+    let node = chariox_app_runtime::worker_process::node::NodeRuntime::open_beside_dir(
+        worker.parent().unwrap(),
+        None,
+        std::env::var_os("PATH").as_deref(),
+    )
+    .expect("a supported Node.js on PATH")
+    .node_binary()
+    .to_path_buf();
+    (worker, node)
+}
+
 fn signed_node_v2_package() -> (Vec<u8>, TrustedPublisher) {
     let key = SigningKey::from_bytes(&[73; 32]);
     let publisher = TrustedPublisher {
