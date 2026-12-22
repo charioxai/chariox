@@ -309,8 +309,8 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
         }
       } else if (input.kind === "key") {
         const printable = typeof input.key === "string" && /^[^\p{C}]$/u.test(input.key);
-        // Shift only with focus/selection/scroll keys: Shift+Tab moves focus back, Shift+Space scrolls up, Shift+Arrow/Home/End/PageUp/PageDown extend the selection.
-        const shift = !printable && typeof input.key === "string" && /^Shift\+(Tab|Space|ArrowLeft|ArrowRight|ArrowUp|ArrowDown|Home|End|PageUp|PageDown)$/.test(input.key);
+        // Shift only with keys it gives another meaning: Shift+Enter breaks the line where Enter sends, Shift+Tab moves focus back, Shift+Space scrolls up, Shift+Arrow/Home/End/PageUp/PageDown extend the selection.
+        const shift = !printable && typeof input.key === "string" && /^Shift\+(Enter|Tab|Space|ArrowLeft|ArrowRight|ArrowUp|ArrowDown|Home|End|PageUp|PageDown)$/.test(input.key);
         // Ctrl only with word deletion (CDP only: the native path presses no Ctrl).
         const ctrl = !printable && typeof input.key === "string" && /^Ctrl\+(Backspace|Delete)$/.test(input.key);
         if (!printable && !shift && !ctrl && !["BrowserBack", "BrowserForward", "Tab", "Enter", "Space", "Escape", "Backspace", "Delete", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(input.key)) throw new Error("MD-2: unsupported key");

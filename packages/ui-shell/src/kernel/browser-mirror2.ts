@@ -151,7 +151,7 @@ const SPECIAL_KEYS = ['Tab', 'Enter', 'Escape', 'Backspace', 'Delete', 'ArrowLef
 const GRAPHEME_SEGMENTER = typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
   ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
   : null
-const SHIFTED_KEYS = ['Tab', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End']
+const SHIFTED_KEYS = ['Enter', 'Tab', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End']
 const SCROLL_KEYS = new Set(['Home', 'End', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '])
 // Syncing kernel scroll positions must bypass page CSS `scroll-behavior: smooth` so the viewer
 // does not start a smooth animation whose next-frame scroll event echoes back as user scroll.
@@ -167,11 +167,12 @@ const isEditableElement = (el: Element | null): boolean => {
   const host = el.closest('[contenteditable]')
   return !!host && host.getAttribute('contenteditable') !== 'false'
 }
-// A plain physical key as the kernel's native key; shift keeps its meaning for focus and selection keys (back-tab, extending a range).
+// A plain physical key as the kernel's native key; shift keeps its meaning where it has one: a line break where Enter sends, back-tab, extending a range.
 type FocusBoundary = { refusedThrough: number; error?: unknown }
 const unaddressed = (action: Mirror2Input): boolean => action.kind === 'key' || action.kind === 'text' && !action.node_id
 const keyAction = (key: string, shiftKey: boolean): Mirror2Action | null =>
   key === ' ' && shiftKey ? { kind: 'key', key: 'Shift+Space' } : /^[^\p{C}]$/u.test(key) ? { kind: 'key', key } : SPECIAL_KEYS.includes(key) ? { kind: 'key', key: shiftKey && SHIFTED_KEYS.includes(key) ? `Shift+${key}` : key } : null
+const touchFirst = (): boolean => globalThis.matchMedia?.('(pointer: coarse)').matches === true
 // Cloud undo/redo go to the kernel's editor as its own (Linux Chromium) chords, Control=2 and Shift=8,
 // as named mirror keys from protocol 530 (before: the document-bound display_input key with 517 modifiers).
 type Chord = { kind: 'key'; key: string; modifiers: number }
@@ -691,7 +692,7 @@ export class BrowserMirror2Renderer {
     const target = this.echoField(active)
     if (!target) return undefined
     const { id, field, local, start, end } = target
-    const char = action.key === 'Space' || action.key === 'Shift+Space' ? ' ' : action.key === 'Enter' && local === 'textarea' ? '\n' : /^[^\p{C}]$/u.test(action.key) ? action.key : null
+    const char = action.key === 'Space' || action.key === 'Shift+Space' ? ' ' : (action.key === 'Enter' || action.key === 'Shift+Enter') && local === 'textarea' ? '\n' : /^[^\p{C}]$/u.test(action.key) ? action.key : null
     const key = action.key
     const isDelete = key === 'Backspace' || key === 'Delete'
     const isCaret = key === 'ArrowLeft' || key === 'ArrowRight' || (local === 'input' && (key === 'Home' || key === 'End'))
@@ -2507,8 +2508,12 @@ export class BrowserMirror2Renderer {
       forwardStep(hit)
     })
     on('scroll', this.scrolled)
+    // An on-screen keyboard may report Shift while it only capitalises the next letter: there Shift+Enter needs a Shift key press.
+    let shiftPressed = false
+    on('keyup', event => { if ((event as KeyboardEvent).key === 'Shift') shiftPressed = false })
     on('keydown', event => {
       const { key, shiftKey, ctrlKey, metaKey, altKey, isComposing, keyCode } = event as KeyboardEvent
+      if (key === 'Shift') shiftPressed = true
       if (event.isTrusted && isPhoneKeyboardActive() && !ctrlKey && !metaKey && !altKey && (key.length === 1 || key === 'Backspace' || key === 'Escape')) {
         notifyBrowserHardwareKey(key)
       }
@@ -2551,7 +2556,7 @@ export class BrowserMirror2Renderer {
       // Ordinary physical keys use the existing native key path. Page keydown
       // handlers (including deferred search widgets) run before insertion.
       // Paste and IME keep beforeinput/composition's committed text path.
-      const action = keyAction(key, shiftKey)
+      const action = keyAction(key, shiftKey && (key !== 'Enter' || shiftPressed || !touchFirst()))
       if (action) {
         event.preventDefault()
         // Any forwarded key may scroll the kernel's page (Space, arrows, a focus jump): the kernel owns scroll from here.
