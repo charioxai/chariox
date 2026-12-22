@@ -194,12 +194,16 @@ function parseCatalogOptions(args: string[]):
   let limit = 20
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]
-    if (arg === "--category") category = args[++index]
-    else if (arg === "--verification") verification = args[++index]
-    else if (arg === "--cursor") cursor = args[++index]
-    else if (arg === "--limit") {
-      const value = Number.parseInt(args[++index] ?? "", 10)
-      if (!Number.isInteger(value) || value < 1 || value > 50) {
+    if (arg === "--category" || arg === "--verification" || arg === "--cursor") {
+      const value = args[++index]
+      if (!value?.trim() || value.startsWith("--")) return failure(`${arg} requires a value`)
+      if (arg === "--category") category = value
+      else if (arg === "--verification") verification = value
+      else cursor = value
+    } else if (arg === "--limit") {
+      const raw = args[++index] ?? ""
+      const value = /^\d+$/.test(raw) ? Number.parseInt(raw, 10) : Number.NaN
+      if (!Number.isSafeInteger(value) || value < 1 || value > 50) {
         return failure("--limit must be between 1 and 50")
       }
       limit = value
@@ -239,8 +243,14 @@ function failure(message: string): { ok: false; message: string } {
 }
 
 function expectVariant<T>(response: Record<string, unknown>, variant: string): T {
-  if (!(variant in response)) throw new Error(`unexpected response variant: expected ${variant}`)
-  return response[variant] as T
+  if (!response || typeof response !== "object" || !Object.prototype.hasOwnProperty.call(response, variant)) {
+    throw new Error(`unexpected response variant: expected ${variant}`)
+  }
+  const value = response[variant]
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`unexpected response variant: expected ${variant}`)
+  }
+  return value as T
 }
 
 function expectField<T>(
@@ -249,6 +259,6 @@ function expectField<T>(
   field: string,
 ): T {
   const payload = expectVariant<Record<string, unknown>>(response, variant)
-  if (!(field in payload)) throw new Error(`unexpected response shape: ${variant}.${field}`)
+  if (!Object.prototype.hasOwnProperty.call(payload, field)) throw new Error(`unexpected response shape: ${variant}.${field}`)
   return payload[field] as T
 }
