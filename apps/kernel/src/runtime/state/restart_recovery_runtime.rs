@@ -204,6 +204,18 @@ impl Drop for DurableRestartRecoveryTask {
 }
 
 impl KernelRuntimeOwnedState {
+    /// The agent runs here and its last turn's settlement, which starts the queue when it is
+    /// done, is not published yet.
+    fn local_queue_waits_for_ended_turn(&self, session_id: &str, agent_id: &str) -> bool {
+        self.prompt_state_owner
+            .held_ended_turn(session_id, agent_id)
+            .is_some()
+            && self
+                .agent_store
+                .get_agent(agent_id)
+                .is_ok_and(|agent| agent.remote_execution().is_none())
+    }
+
     /// The target is still its agent's active turn, runs locally, and its agent
     /// has no running provider run.
     fn recovered_prompt_has_no_live_run(
@@ -311,6 +323,17 @@ impl KernelRuntimeState {
             state
                 .resume_remote_prompt_settlements_after_restart(&idle_queue_agents)
                 .await;
+            // Where the turn before the queue is still held, its settlement starts the queue once
+            // that turn's end is published. Starting it here would launch the next turn's provider
+            // first, perhaps on the thread the settlement is about to retire.
+            let idle_queue_agents = idle_queue_agents
+                .into_iter()
+                .filter(|(session_id, agent_id)| {
+                    !state
+                        .owned
+                        .local_queue_waits_for_ended_turn(session_id, agent_id)
+                })
+                .collect::<BTreeSet<_>>();
             state.resume_idle_agent_trigger_queues(idle_queue_agents);
             for (session_id, agent_id, prompt_id) in uncertain_steer_targets {
                 state.spawn_remote_queued_steer_receipt_reconciliation(
