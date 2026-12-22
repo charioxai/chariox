@@ -1202,6 +1202,9 @@ async fn modem_selection_prefers_a_modem_with_a_sim_over_a_stale_sim_missing_mod
         added: Vec::new(),
         updated: Vec::new(),
         disconnects: 0,
+        packet_service: 2,
+        primary: "gsm",
+        modem_busy: false,
     })));
     phone
         ._modem_manager
