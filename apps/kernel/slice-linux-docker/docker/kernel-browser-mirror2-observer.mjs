@@ -1140,7 +1140,24 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const type = length.type(), literal = length instanceof CSSUnitValue;
       if (literal && length.unit === 'number') return length.value === 0 ? 0 : null;
       if (Object.keys(type).join() !== 'length' || type.length !== 1 || literal && length.value < 0) return null;
-      const view = node.ownerDocument.defaultView, key = `${view.innerWidth}x${view.innerHeight} ${text}`;
+      const view = node.ownerDocument.defaultView;
+      if (literal) {
+        const value = length.value;
+        switch (length.unit) {
+          case 'px': return Math.fround(value);
+          case 'vw': return Math.fround(value * view.innerWidth / 100);
+          case 'vh': return Math.fround(value * view.innerHeight / 100);
+          case 'vmin': return Math.fround(value * Math.min(view.innerWidth, view.innerHeight) / 100);
+          case 'vmax': return Math.fround(value * Math.max(view.innerWidth, view.innerHeight) / 100);
+          case 'in': return Math.fround(value * 96);
+          case 'cm': return Math.fround(value * 96 / 2.54);
+          case 'mm': return Math.fround(value * 96 / 25.4);
+          case 'q': return Math.fround(value * 96 / 101.6);
+          case 'pt': return Math.fround(value * 96 / 72);
+          case 'pc': return Math.fround(value * 16);
+        }
+      }
+      const key = `${view.innerWidth}x${view.innerHeight} ${text}`;
       if (!lengthCache.has(node.ownerDocument)) lengthCache.set(node.ownerDocument, new Map());
       const known = lengthCache.get(node.ownerDocument);
       if (!known.has(key)) known.set(key, Math.fround((threshold(view, 'min-width', text) + threshold(view, 'max-width', text)) / 2));
@@ -1161,8 +1178,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         let at = text.length;
         if (text.endsWith(')')) { let depth = 0; do { at--; if (text[at] === ')') depth++; else if (text[at] === '(') depth--; } while (at > 0 && depth); while (at > 0 && /[\w-]/.test(text[at - 1])) at--; }
         else at = text.search(/\S+$/);
-        const media = text.slice(0, at).trim(), size = lengthPx(text.slice(at), node);
-        if (size !== null && (!media || matchesMedia(media, density, node.ownerDocument))) return size;
+        const media = text.slice(0, at).trim();
+        if (media && !matchesMedia(media, density, node.ownerDocument)) continue;
+        const size = lengthPx(text.slice(at), node);
+        if (size !== null) return size;
       }
       return view.innerWidth;
     };
@@ -1183,6 +1202,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (set.src && !widths && !out.some(entry => entry.density === 1)) out.push({ url: set.src, density: 1 });
       return out.length ? out : null;
     };
+    // Whether another density can change an image's candidates: its or its picture's media conditions test it.
+    const testsDensity = node => [node, ...(node.parentElement?.localName === 'picture' ? node.parentElement.children : [])]
+      .some(element => /device-pixel-ratio|resolution/i.test(`${element.getAttribute('media')} ${element.getAttribute('sizes')}`));
     // The candidate at the viewer's density, loaded as the image's own document loads images (its cookies, referrer
     // policy and CORS mode), once the page's own candidate is drawn. Its bytes count only once that load drew it; a
     // failed load (an auth page, an error) leaves the image on the page's candidate.
@@ -1317,7 +1339,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const hostDpr = node.ownerDocument.defaultView?.devicePixelRatio || 1;
       const target = viewerDensity || hostDpr;
       const hostCandidates = imageCandidates(node, hostDpr);
-      const targetCandidates = target === hostDpr ? hostCandidates : imageCandidates(node, target);
+      const targetCandidates = target === hostDpr || !testsDensity(node) ? hostCandidates : imageCandidates(node, target);
       const rawOwn = node.currentSrc || node.src;
       const ownIntrinsic = (url, scale = 1) => url && node.complete ? intrinsicFormat(node.naturalWidth * scale, node.naturalHeight * scale) : null;
       if (!hostCandidates && !targetCandidates) {
@@ -1347,6 +1369,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return current;
     };
+    // For an attribute read that needs no image: choosing a candidate can be costly.
+    const NO_IMAGE_CHOICE = Object.freeze({ url: '', density: 1, intrinsic: null });
+    const imageKey = (node, choice) => choice.url ? resource(choice.url, node.baseURI, 'image') : null;
     // The `chariox-density` and `chariox-intrinsic` values each image record last sent.
     const densityOf = new Map(), intrinsicOf = new Map();
     const densityOp = (id, attrs, ops) => { const value = attrs['chariox-density'] ?? null; if (value === (densityOf.get(id) ?? null)) return; if (value) densityOf.set(id, value); else densityOf.delete(id); ops.push({ op: 'attr', id, name: 'chariox-density', value }); };
@@ -1441,7 +1466,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         seen.add(id);
         if (sentWaapi.get(id) === cssText) continue;
         sentWaapi.set(id, cssText);
-        const attrs = attributes(node, node.baseURI);
+        const attrs = attributes(node, node.baseURI, NO_IMAGE_CHOICE);
         ops.push({ op: 'attr', id, name: 'style', value: attrs.style ?? null });
       }
       for (const id of [...sentWaapi.keys()]) {
@@ -1449,7 +1474,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         sentWaapi.delete(id);
         const node = nodes.get(id);
         if (!node?.isConnected || mirrored(node) !== id || kindOf.get(id) === 'mask' || secretElement(node)) continue;
-        const attrs = attributes(node, node.baseURI);
+        const attrs = attributes(node, node.baseURI, NO_IMAGE_CHOICE);
         ops.push({ op: 'attr', id, name: 'style', value: attrs.style ?? null });
       }
       if (state.running) armWaapiTimer();
@@ -1492,7 +1517,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       else record.display = 'inline-block';
       shapes.set(record.id, { size: record.size, display: element ? record.display : null });
     };
-    const attributes = (node, base) => {
+    const attributes = (node, base, imgChoice = undefined) => {
       const attrs = {}, html = node.namespaceURI === HTML;
       for (const attribute of node.attributes) {
         // GATE-bytes: a tooltip shows far less than 1 KB (GitHub rows carry 64 KiB commit-message titles).
@@ -1526,7 +1551,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       const src = valueNames.has('src') ? node.getAttribute('src') : null;
       if (src !== null && src.length <= 1024 && !/javascript:|url\s*\(/i.test(src)) attrs['chariox-src'] = src;
-      if (html && node.localName === 'img') { const { density, intrinsic } = imageChoice(node); if (density !== 1) attrs['chariox-density'] = String(density); if (intrinsic) attrs['chariox-intrinsic'] = intrinsic; }
+      if (html && node.localName === 'img') { const { density, intrinsic } = imgChoice ?? imageChoice(node); if (density !== 1) attrs['chariox-density'] = String(density); if (intrinsic) attrs['chariox-intrinsic'] = intrinsic; }
       if (html && node.localName === 'input' && attrs.type !== undefined) {
         // Keep password inputs as type="text" (never emit type=password to the viewer, while preserving
         // login form input[type=text] rules); drop unknown types (e.g. type="query") instead of fabricating
@@ -1722,7 +1747,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       if (ns === HTML && !/^[a-z][a-z0-9-]*$/.test(tag)) { record.tag = 'span'; } else record.tag = tag;
       if (ns === SVG) record.ns = 'svg'; else if (ns === MATH) record.ns = 'math';
-      record.attrs = attributes(node, base); stampClocks(node, record.attrs);
+      const imgChoice = ns === HTML && tag === 'img' ? imageChoice(node) : undefined;
+      record.attrs = attributes(node, base, imgChoice); stampClocks(node, record.attrs);
       if (ns === HTML && tag === 'iframe') {
         let nested = null; try { nested = node.contentDocument; } catch {}
         // Cross-origin: the kernel mirrors it through the frame's own CDP session
@@ -1732,7 +1758,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         spend(64); remember(record, node);
         walk.then = { id, depth, nested }; return record;
       }
-      if (ns === HTML && tag === 'img' && imageSource(node)) { const key = resource(imageSource(node), base, 'image'); if (key) { record.res = key; resOf.set(id, key); } }
+      if (imgChoice) { const key = imageKey(node, imgChoice); if (key) { record.res = key; resOf.set(id, key); } }
       if (ns === HTML && tag === 'input' && node.type === 'image') { const key = inputImageKey(node); if (key) { record.res = key; resOf.set(id, key); } }
       if (record.attrs['chariox-density']) densityOf.set(id, record.attrs['chariox-density']);
       if (record.attrs['chariox-intrinsic']) intrinsicOf.set(id, record.attrs['chariox-intrinsic']);
@@ -2188,7 +2214,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const spriteKey = node => { const href = node.getAttribute('href') ?? node.getAttribute('xlink:href'), hash = href?.indexOf('#') ?? -1; return hash > 0 ? resource(href.slice(0, hash), node.baseURI, 'sprite') : null; };
     const posterKey = node => node.namespaceURI === HTML && node.localName === 'video' && node.getAttribute('poster') ? resource(node.getAttribute('poster'), node.baseURI, 'image') : null;
     const inputImageKey = node => { const src = node.namespaceURI === HTML && node.localName === 'input' && node.type === 'image' ? node.getAttribute('src')?.trim() : null; return src ? resource(src, node.baseURI, 'image') : null; };
-    const imageOp = (node, id, ops, key = imageSource(node) ? resource(imageSource(node), node.baseURI, 'image') : null) => { if ((key ?? null) === (resOf.get(id) ?? null)) return; if (key) resOf.set(id, key); else resOf.delete(id); ops.push({ op: 'res', id, res: key }); };
+    const imageOp = (node, id, ops, key) => { if ((key ?? null) === (resOf.get(id) ?? null)) return; if (key) resOf.set(id, key); else resOf.delete(id); ops.push({ op: 'res', id, res: key }); };
     // Morph (keystroke/typeahead bytes): a page that rebuilds a subtree with the
     // same shape (innerHTML of a suggestion list) keeps the viewer's nodes. A new
     // node of the same kind takes over a removed node's id; only attribute, text
@@ -2203,10 +2229,11 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       rebound.push(oldId);
       if (node.nodeType === 3) { if (node.data !== old.data) ops.push({ op: 'text', id: oldId, text: node.data }); }
       else {
-        const before = attributes(old, old.baseURI), after = attributes(node, node.baseURI);
+        const imgChoice = node.namespaceURI === HTML && node.localName === 'img' ? imageChoice(node) : undefined;
+        const before = attributes(old, old.baseURI, NO_IMAGE_CHOICE), after = attributes(node, node.baseURI, imgChoice);
         for (const name of new Set([...Object.keys(before), ...Object.keys(after)])) if (before[name] !== after[name] && name !== 'chariox-density' && name !== 'chariox-intrinsic') ops.push({ op: 'attr', id: oldId, name, value: after[name] ?? null });
         if (before.style !== after.style) { const w = waapiByNode.get(node); if (w) sentWaapi.set(oldId, w); else sentWaapi.delete(oldId); }
-        if (node.localName === 'img') { imageNodes.set(oldId, node); densityOp(oldId, after, ops); intrinsicOp(oldId, after, ops); imageOp(node, oldId, ops); }
+        if (imgChoice) { imageNodes.set(oldId, node); densityOp(oldId, after, ops); intrinsicOp(oldId, after, ops); imageOp(node, oldId, ops, imageKey(node, imgChoice)); }
         if (stateful(node)) dirty.state.add(node); else { stateNodes.delete(oldId); sentStates.delete(oldId); }
         if (node.scrollLeft || node.scrollTop) { scrolledIds.add(oldId); ops.push({ op: 'scroll', id: oldId, scroll: [node.scrollLeft, node.scrollTop] }); }
         else if (scrolledIds.delete(oldId)) ops.push({ op: 'scroll', id: oldId, scroll: [0, 0] });
@@ -2320,15 +2347,16 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if ((kind === 'mask') !== secretElement(node)) { dirty.replace.add(node); continue; }
         if (kind === 'mask') continue; // protected boxes retain only their admitted mask geometry
         if (styleNodes.has(id)) { dirty.sheets.add(node); continue; }
-        const image = node.localName === 'img' && (names.has('src') || names.has('srcset') || names.has('sizes'));
-        if (image) imageOp(node, id, ops);
+        const image = node.namespaceURI === HTML && node.localName === 'img' && (names.has('src') || names.has('srcset') || names.has('sizes'));
+        const imgChoice = image ? imageChoice(node) : NO_IMAGE_CHOICE;
+        if (image) imageOp(node, id, ops, imageKey(node, imgChoice));
         if (kind === 'tile' && node.localName === 'video' && names.has('poster')) imageOp(node, id, ops, posterKey(node));
         if (names.has('popover') || names.has('open')) { if (stateful(node)) dirty.state.add(node); else { stateNodes.delete(id); sentStates.delete(id); } }
         // A new input type, or a select gaining/losing `multiple` (its options become/stop being form controls), re-serializes.
         // Pages re-set the same type on every render (github.com): that keeps the viewer's node (and its focus/caret).
         if ((node.localName === 'input' && names.has('type') || node.localName === 'select' && names.has('multiple')) && controlShape(node) !== controlShapes.get(id)) { dirty.replace.add(node); continue; }
         if (node.namespaceURI === HTML && node.localName === 'input' && node.type === 'image' && names.has('src')) imageOp(node, id, ops, inputImageKey(node));
-        const attrs = attributes(node, node.baseURI);
+        const attrs = attributes(node, node.baseURI, imgChoice);
         if (image) { densityOp(id, attrs, ops); intrinsicOp(id, attrs, ops); }
         for (const name of names) {
           if (name === 'href' || name === 'xlink:href') {
