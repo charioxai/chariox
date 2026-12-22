@@ -10,6 +10,12 @@ import { useDataStore, useOptionalDataStore } from "./data-context.js"
 import { useDeviceFeed } from "./use-device-feed.js"
 import { useOptionalResource } from "./use-resource.js"
 
+/**
+ * The kernel could not save or read the Location switches. `issue` also carries receiver problems (no GPS receiver, no fix), where
+ * sending Off again changes nothing, so only a storage issue gets the retry.
+ */
+export const locationSaveFailed = (issue: string | null) => issue !== null && /\bCheck storage\b/.test(issue)
+
 export function registeredMobile(mobile: MobileState) {
   return mobile.sim.state === "ready" && (mobile.registration === "home" || mobile.registration === "roaming")
 }

@@ -2,7 +2,7 @@
 import { deviceLocationResource, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import { useAction } from "../data/use-action.js"
 import { useDeviceFeed } from "../data/use-device-feed.js"
-import { usePhoneControls } from "../data/use-phone-status.js"
+import { locationSaveFailed, usePhoneControls } from "../data/use-phone-status.js"
 
 export function LocationPanel({ navigator, kernelId, unavailableReason }: {
   navigator: Navigator; kernelId: KernelId; unavailableReason: string | null
@@ -41,7 +41,7 @@ export function LocationPanel({ navigator, kernelId, unavailableReason }: {
       </div>}
       {state.issue && <p role="alert">{state.issue}</p>}
       {/* Either Off command saves both switches. Never replay a grant from a stale view. */}
-      {state.issue && (!state.enabled || !state.allow_agents) && (
+      {locationSaveFailed(state.issue) && (!state.enabled || !state.allow_agents) && (
         <button type="button" className="button-secondary" data-retry-off
           disabled={device.busy || agents.busy}
           onClick={() => void (state.enabled ? agents : device).run(false)}>
