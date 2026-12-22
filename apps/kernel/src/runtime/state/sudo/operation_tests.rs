@@ -938,3 +938,95 @@ async fn sudo_operations_sms_send_skips_approval_while_live_and_restores_gate_af
     );
     assert_eq!(f.state.forwarding_grant_id(&reach, &text), reach);
 }
+
+/// Row 1336: the other kernel keeps a text's receipt under the window it was sent under. The agent
+/// that sent it reads it back as the same caller, during /sudo and after, and nothing is sent again.
+#[tokio::test]
+async fn a_text_sent_through_another_kernel_under_sudo_has_a_readable_receipt() {
+    use crate::transport::relay_client::forwarded_answer;
+    let f = fixture_with_options(None, true);
+    let window = running(&f);
+    let caller = format!(
+        "{}{}",
+        crate::runtime::state::reach::REACH_PREFIX,
+        f.run.id()
+    );
+
+    // The kernel with the phone.
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.daemon_id = "phone-kernel".into();
+    let app = crate::test_support::bootstrap_authenticated_app(config).unwrap();
+    let owner = crate::runtime::self_host_terminal_grants::owner_user_id(app.config());
+    let phone = crate::runtime::router::CommandRouter::with_interactive_capacity(
+        Arc::new(tokio::sync::Mutex::new(app)),
+        8,
+    );
+    let backend = Arc::new(crate::messages::sms_backend::MockSmsBackend::capable(
+        "mock-modem",
+    ));
+    phone
+        .runtime_state()
+        .set_messages_backend(Arc::clone(&backend) as _);
+    let forward = |command_id: &'static str, request: LocalDaemonRequest| {
+        let identity = f
+            .state
+            .forwarding_identity(&caller, "phone-kernel", command_id, &request);
+        let (phone, owner) = (&phone, owner.as_str());
+        async move { forwarded_answer(phone, owner, &identity, command_id, request).await }
+    };
+    let status_of = |command_id: &str| {
+        LocalDaemonRequest::GetGatewayCommandStatus(crate::local::GetGatewayCommandStatusRequest {
+            command_id: command_id.into(),
+        })
+    };
+
+    let sent = forward(
+        "text-1",
+        LocalDaemonRequest::Messages(crate::local::MessagesRequest {
+            command: crate::local::MessagesCommand::Send {
+                to: "+15550000424".into(),
+                body: "Through another kernel".into(),
+            },
+        }),
+    )
+    .await
+    .expect("a /sudo text is sent");
+    assert_eq!(sent["Messages"]["result"]["kind"], "sent", "{sent}");
+
+    let receipt = |answer: Result<serde_json::Value, String>| {
+        let answer = answer.expect("the sender reads its receipt");
+        let status = answer["GatewayCommandStatus"]["status"].clone();
+        assert_eq!(status["state"], "ran", "{status}");
+        status
+    };
+    let live = receipt(forward("status-1", status_of("text-1")).await);
+    assert!(
+        live.to_string().contains("Through another kernel"),
+        "{live}"
+    );
+    f.state
+        .revoke_sudo(None, Some(&window.entry_id), "test_done")
+        .unwrap();
+    assert_eq!(
+        receipt(forward("status-2", status_of("text-1")).await),
+        live
+    );
+    assert_eq!(
+        backend.sent_messages().len(),
+        1,
+        "a status read sends nothing"
+    );
+
+    // Only that command, for that caller, on that kernel.
+    for (id, kernel, command) in [
+        (caller.as_str(), "phone-kernel", "text-2"),
+        (caller.as_str(), "other-kernel", "text-1"),
+        ("reach:another-run", "phone-kernel", "text-1"),
+    ] {
+        assert_eq!(
+            f.state
+                .forwarding_identity(id, kernel, "status-3", &status_of(command)),
+            id
+        );
+    }
+}

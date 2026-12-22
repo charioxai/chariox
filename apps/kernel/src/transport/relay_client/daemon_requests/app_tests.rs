@@ -194,6 +194,39 @@ fn caller(owner: &str) -> RelayCallerIdentity {
     }
 }
 
+/// What another kernel of the owner answers a request forwarded under `grant_id`: its response,
+/// or the code of its refusal.
+pub(crate) async fn forwarded_answer(
+    router: &CommandRouter,
+    owner: &str,
+    grant_id: &str,
+    command_id: &str,
+    request: LocalDaemonRequest,
+) -> Result<serde_json::Value, String> {
+    let outcome = dispatch_on_behalf_of(
+        router,
+        &AtomicU64::new(1),
+        KernelCaller::for_relay_request(Some(caller(owner)))
+            .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+        request,
+        Some(command_id.to_owned()),
+        &CommandResultCache::default(),
+        &crate::local::OnBehalfOf {
+            origin_kernel: "origin-kernel".into(),
+            origin_name: None,
+            grant_id: grant_id.into(),
+            harness: "claude".into(),
+            assistant: false,
+        },
+        "paired-gateway-key",
+    )
+    .await;
+    match outcome {
+        RelayDispatchOutcome::Response(value) => Ok(value),
+        RelayDispatchOutcome::RelayError(error) => Err(error.code),
+    }
+}
+
 async fn dispatch(
     router: &CommandRouter,
     cache: &CommandResultCache,
