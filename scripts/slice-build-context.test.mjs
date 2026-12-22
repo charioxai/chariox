@@ -54,6 +54,12 @@ test('preflight rejects missing files, unmatched globs, ignored inputs and links
   }
 });
 
+test('the slice image carries the licence texts of what is compiled into it', async () => {
+  const dockerfile = await readFile(new URL(`../${SLICE_DOCKERFILE}`, import.meta.url), 'utf8');
+  const image = dockerfile.slice(dockerfile.lastIndexOf('\nFROM '));
+  assert.match(image, /^COPY LICENSE THIRD_PARTY_LICENSES\.md \/usr\/share\/doc\/chariox\/$/m);
+});
+
 // MP-08/MP-10/MP-11: Cargo reads every member even for a single-package build.
 test('slice Rust builder includes every workspace member manifest', async () => {
   const root = new URL('../', import.meta.url);

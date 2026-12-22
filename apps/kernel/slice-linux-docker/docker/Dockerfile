@@ -472,6 +472,9 @@ RUN chmod +x /opt/chariox-slice/browser-cdp.mjs \
     /opt/chariox-slice/start-runtime.sh \
     /opt/chariox-slice/validate-screen.sh
 
+# The licence texts of what is compiled into the binaries above.
+COPY LICENSE THIRD_PARTY_LICENSES.md /usr/share/doc/chariox/
+
 ARG CHARIOX_RELAY_PEER_PROTOCOL_VERSION=unknown
 ARG CHARIOX_RUNTIME_SOURCE_REVISION=unknown
 ARG CHARIOX_SELKIES_VERSION=0.0.0.dev0

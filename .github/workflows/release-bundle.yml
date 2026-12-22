@@ -561,7 +561,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          sha256sum install.sh chariox-"$VERSION"-* chariox-setup-"$VERSION"-* > SHA256SUMS
+          sha256sum install.sh chariox-"$VERSION"-* chariox-setup-"$VERSION"-* LICENSE THIRD_PARTY_LICENSES.md > SHA256SUMS
           gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "Chariox $VERSION" \
             --notes "Signed release bundles and Chariox Setup for linux-x64, linux-arm64 and darwin-arm64. Check a bundle with its install.sh --check or scripts/release-bundle.mjs verify and the published release key." \
-            install.sh chariox-"$VERSION"-* chariox-setup-"$VERSION"-* SHA256SUMS
+            install.sh chariox-"$VERSION"-* chariox-setup-"$VERSION"-* LICENSE THIRD_PARTY_LICENSES.md SHA256SUMS
