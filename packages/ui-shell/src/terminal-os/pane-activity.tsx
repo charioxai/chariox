@@ -148,8 +148,9 @@ function pinnedWaitSentence(events: readonly RoomWaitEvent[], now: number): stri
   const first = events[0]!
   const when = formatWaitItemTime(first, now)
   const suffix = when ? ` (${when})` : ""
-  if (events.length === 1) return `Waiting on ${first.label}${suffix}`
-  return `Waiting on ${first.label}${suffix} and ${events.length - 1} more`
+  const label = backgroundLabel(first)
+  if (events.length === 1) return `Waiting on ${label}${suffix}`
+  return `Waiting on ${label}${suffix} and ${events.length - 1} more`
 }
 
 /** Row 1256: the one Waiting row IN the agent pane transcript, pinned to the bottom of `.agent-terminal`
@@ -202,9 +203,10 @@ export const PinnedWaitRow = memo(function PinnedWaitRow({
     ? liveness.events.map((event, index) => ({ id: `liveness-${index}`, label: event.label, kind: event.kind, sinceMs: event.sinceMs, ...(event.dueAtMs !== undefined ? { dueAtMs: event.dueAtMs } : {}), taskId: "", waitStartedAtMs: 0 }))
     : []
   const listed = shown.length > 0 ? shown : fallbackEvents
-  const active = !allStoppedOptimistically && (listed.length > 0 || liveness?.stalled === true || waitReasonText(liveness, 0) !== undefined)
   const needsClock = !allStoppedOptimistically && (shown.some(event => event.dueAtMs === undefined && event.sinceMs !== undefined) || livenessNeedsClock(liveness))
   const now = usePaneNow(needsClock)
+  // A silent tool call has a reason only once it is quiet for long enough, so this asks with the present time.
+  const active = !allStoppedOptimistically && (listed.length > 0 || liveness?.stalled === true || waitReasonText(liveness, now) !== undefined)
   if (!active) return null
   const stalledOnly = listed.length === 0 && liveness?.stalled === true
   const summary = stalledOnly
@@ -225,7 +227,7 @@ export const PinnedWaitRow = memo(function PinnedWaitRow({
           <button type="button" className="ap-step-row" aria-expanded={open} onClick={() => setOpen(value => !value)}>
             {firstWait ? (
               <span className="ap-what ap-wait-summary" title={summary}>
-                <span className="ap-wait-primary">{`Waiting on ${firstWait.label}`}</span>
+                <span className="ap-wait-primary">{`Waiting on ${backgroundLabel(firstWait)}`}</span>
                 {firstWaitTime ? <span className={`ap-wait-due${moreCount > 0 ? " ap-wait-due-optional" : ""}`}>{` (${firstWaitTime})`}</span> : null}
                 {moreCount > 0 ? <span className="ap-wait-more">{` and ${moreCount} more`}</span> : null}
               </span>
