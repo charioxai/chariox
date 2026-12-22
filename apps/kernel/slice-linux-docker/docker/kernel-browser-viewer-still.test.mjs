@@ -54,7 +54,7 @@ function stillHost({ regions = [], origins = [{ pageX: 0, pageY: 300, scale: 1 }
 test('row 341 A: the viewer-density still is the protected, masked viewport through a clip at viewer/page scale', async () => {
   const { host, compositor, shots } = stillHost();
   const still = await viewerDensityStill({ host, tab: { tab_id: 't' }, compositor, stream: binding });
-  assert.deepEqual(shots, [{ clip: { x: 0, y: 300, width: 128, height: 64, scale: 2 }, protectedCapture: true, format: 'png', optimizeForSpeed: false, mask: true }]);
+  assert.deepEqual(shots, [{ clip: { x: 0, y: 0, width: 128, height: 64, scale: 2, origin: { pageX: 0, pageY: 300, scale: 1 } }, protectedCapture: true, format: 'png', optimizeForSpeed: false, mask: true }]);
   assert.equal(still.viewer_density, 2); assert.equal(still.width, 256); assert.equal(still.height, 128); assert.equal(still.device_scale_factor, 2);
 });
 

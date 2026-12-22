@@ -83,7 +83,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
    const sampled=typeof lease.pageOrigin==='function'?lease.pageOrigin():null;
    if(sampled&&!(sampled.scale===1&&Number.isFinite(sampled.pageX)&&Number.isFinite(sampled.pageY)))throw Object.assign(Error('MP-08: screencast region exact needs an unzoomed viewport'),{busy:true});
    const factor=scale/(host.scales.get(tab.tab_id)??1);
-   // The lease rect is in viewport coordinates, a CDP clip in page ones: offset by the visual viewport's page origin, read
+   // The lease rect is in viewport coordinates: the clip carries the visual viewport's page origin it was measured at, read
    // around the capture and verified against the co-sampled origin from the live region check; an unzoomed viewport only,
    // and one that moved before or during the capture refuses as `busy` so the refiner retries cleanly.
    const targetConn=getTarget();
@@ -91,8 +91,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
     if(!(v?.scale===1&&Number.isFinite(v.pageX)&&Number.isFinite(v.pageY)))throw Object.assign(Error('MP-08: screencast region exact needs an unzoomed viewport'),{busy:true});return v;};
    const before=await origin();
    if(sampled&&!originMatches(before,sampled))throw Object.assign(Error('MP-08: screencast region viewport origin moved before exact capture'),{busy:true});
-   const clipOrigin=sampled??before;
-   const {protected_regions=[],...shot}=await host.screenshot(tab,{x:clipOrigin.pageX+snapLeft/motion,y:clipOrigin.pageY+snapTop/motion,width:width/motion,height:height/motion,scale:factor},true,'png',false,true);
+   const {protected_regions=[],...shot}=await host.screenshot(tab,{x:snapLeft/motion,y:snapTop/motion,width:width/motion,height:height/motion,scale:factor,origin:sampled??before},true,'png',false,true);
    const after=await origin();
    if(after.pageX!==before.pageX||after.pageY!==before.pageY||(sampled&&!originMatches(after,sampled)))throw Object.assign(Error('MP-08: screencast region moved during its exact capture'),{busy:true});
    // Row 1301: a scroll performed inside requestAnimationFrame paints in that frame (visible to

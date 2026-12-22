@@ -10,6 +10,9 @@ import { subscribeScreencastRegion } from './kernel-browser-screencast-region.mj
 import { displayCredit, displayPushCredit } from './kernel-browser-display-credit.mjs';
 import { encodePng, decodePng } from './kernel-browser-pixels.mjs';
 
+// The box Chrome captures: the viewport box at the page origin it was measured at.
+const pageClip = ({ origin, ...box }) => ({ ...box, x: box.x + (origin?.pageX ?? 0), y: box.y + (origin?.pageY ?? 0) });
+
 function makeRegionHarness({ viewport, box, clip = null, composited = false, regionId = 'n1', videoSize = [1280, 720], objectFit = 'contain', objectPosition = '50% 50%' }) {
   const tab = { tab_id: 'tab-1', target_id: 'target-1', document_id: 'doc-1' };
   const listeners = new Set();
@@ -512,7 +515,7 @@ test('Row 1301 P2: scrolling a paused clipped video remeasures before exact read
   h.host.inputChangedAt = new Map();
   h.host.scrolling = new Map();
   h.host.compositorFor = async (_tab, s) => s.regionSource;
-  h.host.screenshot = async (_tab, clip) => {
+  h.host.screenshot = async (_tab, box) => { const clip = pageClip(box);
     screenshotClips.push({ ...clip });
     const w = Math.round(clip.width * clip.scale), ht = Math.round(clip.height * clip.scale);
     // Return distinct RGBA pixels: green (0,200,0) for video page y=80, red (220,0,0) for stale y!=80 outside video.
@@ -606,7 +609,7 @@ test('Row 1301 P2: scroll between live measurement and Page.getLayoutMetrics wit
   h.host.inputChangedAt = new Map();
   h.host.scrolling = new Map();
   h.host.compositorFor = async (_tab, s) => s.regionSource;
-  h.host.screenshot = async (_tab, clip) => {
+  h.host.screenshot = async (_tab, box) => { const clip = pageClip(box);
     const w = Math.round(clip.width * clip.scale), ht = Math.round(clip.height * clip.scale);
     // Video spans page y=80..323 (green); rows below y=323 are red page content.
     const pixels = Buffer.alloc(w * ht * 4);
@@ -708,7 +711,7 @@ test('Row 1301 P2: scroll-and-return between live region check and post-readback
   h.host.inputChangedAt = new Map();
   h.host.scrolling = new Map();
   h.host.compositorFor = async (_tab, s) => s.regionSource;
-  h.host.screenshot = async (_tab, clip) => {
+  h.host.screenshot = async (_tab, box) => { const clip = pageClip(box);
     screenshotClips.push({ ...clip });
     const w = Math.round(clip.width * clip.scale), ht = Math.round(clip.height * clip.scale);
     // Video spans page y=80..323 (green); rows below y=323 are red adjacent page content.
@@ -822,7 +825,7 @@ test('Row 1301 P2: pinned (fixed/sticky) video whose scroll reverses during retr
     h.host.inputChangedAt = new Map();
     h.host.scrolling = new Map();
     h.host.compositorFor = async (_tab, s) => s.regionSource;
-    h.host.screenshot = async (_tab, clip) => {
+    h.host.screenshot = async (_tab, box) => { const clip = pageClip(box);
       const w = Math.round(clip.width * clip.scale), ht = Math.round(clip.height * clip.scale);
       // Pinned video occupies page y in [pageY + 80, pageY + 323) at the instant Chrome captures; outside is red page.
       const videoTop = pageY + 80, videoBottom = pageY + 323;
@@ -1051,7 +1054,7 @@ test('Row 1301 P2: nested overflow:auto vertical container bounce and horizontal
     h.host.inputChangedAt = new Map();
     h.host.scrolling = new Map();
     h.host.compositorFor = async (_tab, s) => s.regionSource;
-    h.host.screenshot = async (_tab, clip) => {
+    h.host.screenshot = async (_tab, box) => { const clip = pageClip(box);
       const w = Math.round(clip.width * clip.scale), ht = Math.round(clip.height * clip.scale);
       const r = vmObs.video._rect;
       // Current video page-space rect at the instant Chrome renders the screenshot:
@@ -1192,7 +1195,7 @@ test('Row 1301 P2: cross-origin iframe internal scroller bounce advances combine
   h.host.inputChangedAt = new Map();
   h.host.scrolling = new Map();
   h.host.compositorFor = async (_tab, s) => s.regionSource;
-  h.host.screenshot = async (_tab, clip) => {
+  h.host.screenshot = async (_tab, box) => { const clip = pageClip(box);
     const w = Math.round(clip.width * clip.scale), ht = Math.round(clip.height * clip.scale);
     const vy0 = 40 + childVm.video._rect.y, vy1 = vy0 + childVm.video._rect.height;
     const pixels = Buffer.alloc(w * ht * 4);
@@ -1282,7 +1285,7 @@ test('Row 1301 P2: unrelated auto-scrolling sibling carousel next to a paused vi
   h.host.inputChangedAt = new Map();
   h.host.scrolling = new Map();
   h.host.compositorFor = async (_tab, s) => s.regionSource;
-  h.host.screenshot = async (_tab, clip) => {
+  h.host.screenshot = async (_tab, box) => { const clip = pageClip(box);
     shots++;
     vmObs.scrollUnrelated(++unrelatedTick);
     const w = Math.round(clip.width * clip.scale), ht = Math.round(clip.height * clip.scale);
@@ -1366,7 +1369,7 @@ test('Row 1301 P2: flushScroll skips busy unrelated sibling cross-origin iframes
     }
     return origSend(method, params, sessionId, opts);
   };
-  h.host.screenshot = async (_tab, clip) => {
+  h.host.screenshot = async (_tab, box) => { const clip = pageClip(box);
     const w = Math.round(clip.width * clip.scale), ht = Math.round(clip.height * clip.scale);
     return { document_id: 'doc-1', device_scale_factor: clip.scale, data_base64: makeSolidPng(w, ht, 0, 221, 0) };
   };
@@ -1543,7 +1546,7 @@ test('Row 1301 P2: light-DOM video projected through a shadow <slot> (including 
     h.host.inputChangedAt = new Map();
     h.host.scrolling = new Map();
     h.host.compositorFor = async (_tab, s) => s.regionSource;
-    h.host.screenshot = async (_tab, clip) => {
+    h.host.screenshot = async (_tab, box) => { const clip = pageClip(box);
       const w = Math.round(clip.width * clip.scale), ht = Math.round(clip.height * clip.scale);
       const vy0 = pageY + vmObs.video._rect.y, vy1 = vy0 + vmObs.video._rect.height;
       const pixels = Buffer.alloc(w * ht * 4);
@@ -1719,7 +1722,7 @@ test('Row 1301 P2: deep composed slot+wrapper tree exceeding 512 flat-tree steps
   h.host.inputChangedAt = new Map();
   h.host.scrolling = new Map();
   h.host.compositorFor = async (_tab, s) => s.regionSource;
-  h.host.screenshot = async (_tab, clip) => {
+  h.host.screenshot = async (_tab, box) => { const clip = pageClip(box);
     const w = Math.round(clip.width * clip.scale), ht = Math.round(clip.height * clip.scale);
     const vy0 = pageY + vmObs.video._rect.y, vy1 = vy0 + vmObs.video._rect.height;
     const pixels = Buffer.alloc(w * ht * 4);
