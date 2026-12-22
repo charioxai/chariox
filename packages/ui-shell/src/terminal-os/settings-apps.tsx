@@ -63,7 +63,7 @@ function AppAgentPermissions({ navigator, kernel, installationId, name }: {
   )
 }
 
-function InstalledAppRow({ kernel, app, navigator, openApp, onUninstallApp }: {
+const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, openApp, onUninstallApp }: {
   readonly kernel: OutlineKernel
   readonly app: AppInstallationRecord
   readonly navigator?: Navigator
@@ -116,9 +116,9 @@ function InstalledAppRow({ kernel, app, navigator, openApp, onUninstallApp }: {
     </div>
     {app.hasActiveRelease ? <AppAgentPermissions navigator={navigator} kernel={kernel} installationId={app.installationId} name={name} /> : null}
   </>)
-}
+})
 
-function KernelInstalledApps({ kernel, navigator, openApp, onUninstallApp }: {
+const KernelInstalledApps = memo(function KernelInstalledApps({ kernel, navigator, openApp, onUninstallApp }: {
   readonly kernel: OutlineKernel
   readonly navigator?: Navigator
   readonly openApp?: (kernelId: KernelId, app: RoomApp) => void
@@ -141,7 +141,7 @@ function KernelInstalledApps({ kernel, navigator, openApp, onUninstallApp }: {
       ))}
     </>
   )
-}
+})
 
 export const AppsSettings = memo(function AppsSettings({ kernels, host, navigator, openApp, onUninstallApp }: {
   readonly kernels: readonly OutlineKernel[]

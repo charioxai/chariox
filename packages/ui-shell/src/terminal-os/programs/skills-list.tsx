@@ -25,19 +25,19 @@ export interface SkillRowActions {
 }
 
 /** A skill's own state; one that only follows its default shows that default as the selected choice and offers no second copy of it. */
-function StateSelect({ label, value, inherited, set, disabled }: { readonly label: string; readonly value: SkillState; readonly inherited: boolean; readonly set: (state: SkillState | null) => void; readonly disabled: boolean }) {
+const StateSelect = memo(function StateSelect({ label, value, inherited, set, disabled }: { readonly label: string; readonly value: SkillState; readonly inherited: boolean; readonly set: (state: SkillState | null) => void; readonly disabled: boolean }) {
   return <select className={`ui-select ui-select-compact skills-state${inherited ? " inherited" : ""}`} aria-label={label} value={inherited ? "inherit" : value} disabled={disabled} onChange={event => set(stateChoice(event.target.value))}>
     {states.map(state => inherited && state === value ? <option key={state} value="inherit">{stateLabel(state)}</option> : <option key={state} value={state}>{stateLabel(state)}</option>)}
     {!inherited ? <option value="inherit">Reset to inherited</option> : null}
   </select>
-}
+})
 
 /** The state a row shows in a list: the owner's own in the Chariox list, what the Project resolved in a Project's. */
 const shownState = (projection: SkillProjection, scope: SkillScope): SkillState => scope.kind === "project" ? projection.effective_state : projection.skill.state_override ?? projection.skill.default_state
 
 const plural = (count: number) => `${count} ${count === 1 ? "skill" : "skills"}`
 
-function SkillRow({ projection, scope, other, actions }: { readonly projection: SkillProjection; readonly scope: SkillScope; readonly other: SkillScope | null; readonly actions: SkillRowActions }) {
+const SkillRow = memo(function SkillRow({ projection, scope, other, actions }: { readonly projection: SkillProjection; readonly scope: SkillScope; readonly other: SkillScope | null; readonly actions: SkillRowActions }) {
   const { skill } = projection
   const inProject = scope.kind === "project"
   const ownScope = skill.scope.kind === scope.kind
@@ -61,10 +61,10 @@ function SkillRow({ projection, scope, other, actions }: { readonly projection: 
       set={state => change([{ action: "set_state", skill_id: skill.id, state }])} /> : <span />}
     <ActionMenu label={`Actions for ${skill.name}`} disabled={actions.disabled} groups={[[{ label: "Details", choose: () => actions.inspect(skill.id) }, ...ownItems]]} />
   </li>
-}
+})
 
 /** One header for a group: a package has the summary of its skills' states and its own menu; skills outside a package have a name only. */
-function GroupHead({ group, scope, actions, own }: { readonly group: SkillGroup; readonly scope: SkillScope; readonly actions: SkillRowActions; /** The package belongs to this list, so it can be updated and removed here. */ readonly own: boolean }) {
+const GroupHead = memo(function GroupHead({ group, scope, actions, own }: { readonly group: SkillGroup; readonly scope: SkillScope; readonly actions: SkillRowActions; /** The package belongs to this list, so it can be updated and removed here. */ readonly own: boolean }) {
   const title = <span className="skills-title"><strong>{group.name}</strong><span className="skills-count">{plural(group.members.length)}</span></span>
   if (!group.package) return <header className="skills-group-head">{title}<span /><span /></header>
   const packageId = group.package.id
@@ -85,7 +85,7 @@ function GroupHead({ group, scope, actions, own }: { readonly group: SkillGroup;
       own ? [...(group.package.source_locator ? [{ label: "Update", choose: () => actions.updatePackage(packageId) }] : []), { label: "Remove package", choose: () => remove(false) }, { label: "Remove with skills", danger: true, choose: () => remove(true) }] : [],
     ]} />
   </header>
-}
+})
 
 export const SkillList = memo(function SkillList({ catalog, scope, other, actions }: { readonly catalog: SkillCatalogView; readonly scope: SkillScope; /** The scope a skill here can move to, when there is one. */ readonly other: SkillScope | null; readonly actions: SkillRowActions }) {
   const scopeKind = scope.kind
@@ -143,10 +143,10 @@ export const ProviderList = memo(function ProviderList({ entries, inspect, impor
   ))}</div>
 })
 
-function NativeRow({ entry, selection, inspect, importEntry }: { readonly entry: NativeSkillEntry; readonly selection: Extract<SkillSelection, { source: "native" }>; readonly inspect: (selection: SkillSelection) => void; readonly importEntry: (selection: Extract<SkillSelection, { source: "native" }>) => void }) {
+const NativeRow = memo(function NativeRow({ entry, selection, inspect, importEntry }: { readonly entry: NativeSkillEntry; readonly selection: Extract<SkillSelection, { source: "native" }>; readonly inspect: (selection: SkillSelection) => void; readonly importEntry: (selection: Extract<SkillSelection, { source: "native" }>) => void }) {
   return <li className="skills-row" data-native-skill={selection.entry_id}>
     <ActionControl action="skills.view"><button type="button" className="skills-row-main" onClick={event => {event.currentTarget.focus(); inspect(selection)}}><strong>${selection.name}</strong><span className="skills-note">{entry.description}</span></button></ActionControl>
     <span className="skills-state-text">{exposureText[entry.exposure]}</span>
     <ActionMenu label={`Actions for ${selection.name}`} groups={[[{ label: "Details", choose: () => inspect(selection) }, { label: "Import to Chariox", choose: () => importEntry(selection) }]]} />
   </li>
-}
+})

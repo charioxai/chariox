@@ -81,7 +81,7 @@ export const MessagesWindow = memo(function MessagesWindow(props: MessagesWindow
   return <KernelMessagesWindow key={props.client?.kernelId ?? props.initial} {...props} />
 })
 
-function KernelMessagesWindow({
+const KernelMessagesWindow = memo(function KernelMessagesWindow({
   navigator,
   client: injectedClient,
   initial,
@@ -768,4 +768,4 @@ function KernelMessagesWindow({
       ) : null}
     </div>
   )
-}
+})
