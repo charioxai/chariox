@@ -12,7 +12,7 @@ import { assertLinuxElfPortability } from './lib/linux-elf-portability.mjs'
 
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex')
 const ATTESTATION_SIG_NAME = 'chariox-build-attestation-signature'
-// The built-in App files a rented machine gets: no other file, and none missing.
+// The built-in App files of a boot release: no other file, and none missing.
 const BUILTIN_APP_FILES = [...bootArtifacts].filter(([, path]) => path.startsWith('/usr/local/share/chariox/apps/')).map(([name]) => name).sort()
 const SUPPORTED_TARGETS = new Set(['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu'])
 const SHARED_OPTIONS = [

@@ -94,7 +94,7 @@ async function directorySizeBytes(dir) {
   return total
 }
 
-test('a rented machine gets exactly Mail and Calendar: a missing, an unpaired and an extra App are refused', async (t) => {
+test('a boot release carries exactly Mail and Calendar: a missing, an unpaired and an extra App are refused', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'boot-release-apps-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const fx = await createFixture(root)

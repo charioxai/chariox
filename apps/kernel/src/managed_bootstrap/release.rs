@@ -28,7 +28,7 @@ const BUILD_ATTESTATION_SIGNATURE_PATH: &str = "/usr/lib/chariox/build-attestati
 const BUILDER_PUBLIC_KEY_PATH: &str = "/usr/lib/chariox/builder-public-key";
 const BUILTIN_APPS_ARTIFACT_NAME: &str = "chariox-builtin-apps";
 const BUILTIN_APPS_PATH: &str = "/usr/local/share/chariox/apps";
-/// The built-in Apps of a rented machine, which its boot release lists file by file: exactly
+/// The built-in Apps of a managed machine, which its boot release lists file by file: exactly
 /// these, in this order (`deploy/runtime-release/boot-release.mjs` holds the same list).
 const BOOT_BUILTIN_APP_ARTIFACT_NAMES: [&str; 4] = [
     "com.chariox.calendar.chariox-app",
