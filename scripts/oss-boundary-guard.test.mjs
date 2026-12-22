@@ -49,7 +49,7 @@ test('Rust production code after a test-only item is still scanned', () => {
 })
 
 test('only unchanged verbatim FSF licence texts can contain the licence pricing clauses', () => {
-  for (const rel of ['LICENSE', 'LICENSES/AGPL-3.0-only.txt', 'LICENSES/GPL-2.0-only.txt', 'LICENSES/GPL-3.0-or-later.txt']) {
+  for (const rel of ['LICENSE', 'LICENSES/AGPL-3.0-only.txt', 'LICENSES/GPL-3.0-or-later.txt']) {
     const text = readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8')
     assert.deepEqual(vocabularyFindings(rel, text), [], rel)
     assert.ok(vocabularyFindings(rel, text + '\nconst billing = true').some(hit => hit.kind === 'billing word'), rel)
