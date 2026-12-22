@@ -8,7 +8,7 @@ export const POINTER_CURSORS = new Set(['default', 'none', 'context-menu', 'help
 // Runs in a document's renderer: the hit element through open shadow roots and same-origin frames, and Chrome's `auto`
 // (an I-beam over selectable text and editable fields, else the arrow). A cross-origin frame's content is another
 // document: the answer is then `{ element, x, y }`, the frame element and the point in its own coordinates.
-function cursorAt(x, y) {
+export function cursorAt(x, y) {
   let doc = document, element = doc.elementFromPoint(x, y);
   for (let depth = 0; element && depth < 32; depth++) {
     const inner = element.shadowRoot?.elementFromPoint(x, y);
@@ -18,23 +18,48 @@ function cursorAt(x, y) {
     try { nested = frame ? element.contentDocument : null; } catch { nested = null; }
     if (!frame) break;
     // The frame's content box maps to its document at the frame's CSS scale (a scaled frame shows its document scaled).
-    const box = element.getBoundingClientRect(), style = getComputedStyle(element);
+    const box = element.getBoundingClientRect(), style = (element.ownerDocument?.defaultView ?? window).getComputedStyle(element);
     const sx = element.offsetWidth > 0 ? box.width / element.offsetWidth : 1, sy = element.offsetHeight > 0 ? box.height / element.offsetHeight : 1;
+    if (!(sx > 0) || !(sy > 0)) return 'default';
     x = (x - box.left - (element.clientLeft + (parseFloat(style.paddingLeft) || 0)) * sx) / sx; y = (y - box.top - (element.clientTop + (parseFloat(style.paddingTop) || 0)) * sy) / sy;
     if (!nested) return { element, x, y };
     doc = nested; element = doc.elementFromPoint(x, y);
   }
   if (!element) return 'default';
-  const view = element.ownerDocument.defaultView, style = view.getComputedStyle(element);
+  const view = element.ownerDocument?.defaultView;
+  if (!view) return 'default';
+  const hitsText = node => {
+    const range = element.ownerDocument.createRange(); range.selectNodeContents(node);
+    for (const rect of range.getClientRects()) if (x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom) return true;
+    return false;
+  };
+  let styled = element, slottedText = null;
+  if (element.shadowRoot) {
+    // Light-DOM text slotted into a shadow tree retargets elementFromPoint to the host; follow its assignedSlot chain so
+    // shadow-tree cursor, user-select, and contenteditable styles apply as in the rendered flat tree.
+    for (const node of element.childNodes) {
+      if (node.nodeType !== 3 || !node.assignedSlot || !hitsText(node)) continue;
+      let slot = node.assignedSlot;
+      for (let depth = 0; slot.assignedSlot && depth < 32; depth++) slot = slot.assignedSlot;
+      styled = slot; slottedText = node;
+      break;
+    }
+  }
+  const style = view.getComputedStyle(styled);
   const cursor = style.cursor.split(',').at(-1).trim();
   if (cursor !== 'auto') return cursor;
+  if (slottedText) {
+    if (styled.isContentEditable) return 'text';
+    if (style.userSelect === 'none') return 'default';
+    return slottedText.textContent.trim() ? 'text' : 'default';
+  }
   const textInput = element.localName === 'textarea' || element.localName === 'input' && !/^(button|checkbox|color|file|hidden|image|radio|range|reset|submit)$/.test(element.type);
   if (textInput || element.isContentEditable) return 'text';
   if (style.userSelect === 'none') return 'default';
-  for (const node of element.childNodes) {
-    if (node.nodeType !== 3 || !node.textContent.trim()) continue;
-    const range = element.ownerDocument.createRange(); range.selectNodeContents(node);
-    for (const rect of range.getClientRects()) if (x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom) return 'text';
+  if (!element.shadowRoot) {
+    for (const node of element.childNodes) {
+      if (node.nodeType === 3 && node.textContent.trim() && hitsText(node)) return 'text';
+    }
   }
   return 'default';
 }
