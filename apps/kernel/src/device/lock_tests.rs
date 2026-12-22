@@ -1735,3 +1735,239 @@ async fn pinless_lock_engages_via_router_and_autolock_and_unlocks_with_empty_pin
         .await
         .unwrap();
 }
+
+/// A phone whose kiosk session says through its file whether the screen is in use (row 1524). Time moves by hand.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+struct KioskPhone {
+    services: DeviceServices,
+    _watch: PanelWatch,
+    screen_file: std::path::PathBuf,
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+impl KioskPhone {
+    async fn start(dir: &std::path::Path, auto_lock_secs: u64) -> Self {
+        let services = DeviceServices::new(DeviceEnvironment {
+            runtime_dir: Some(dir.to_path_buf()),
+            ..DeviceEnvironment::without_buses(dir)
+        });
+        services
+            .handle(DeviceCommand::Lock(LockCommand::SetAutoLock {
+                seconds: Some(auto_lock_secs),
+            }))
+            .await
+            .unwrap();
+        let watch = services.follow(Followed::Area(DeviceArea::Lock));
+        Self {
+            services,
+            _watch: watch,
+            screen_file: dir.join("chariox-kiosk-screen.json"),
+        }
+    }
+
+    /// What `kiosk_screen.py` writes, put in place in one step as it does.
+    async fn kiosk_says(&self, state: serde_json::Value) {
+        let next = self.screen_file.with_extension("next");
+        std::fs::write(&next, state.to_string()).unwrap();
+        std::fs::rename(&next, &self.screen_file).unwrap();
+        self.settle().await;
+    }
+
+    async fn screen_in_use(&self, in_use: bool, uses: u64) {
+        self.kiosk_says(serde_json::json!({
+            "screen_blanked": false, "pid": std::process::id(), "in_use": in_use, "uses": uses,
+        }))
+        .await;
+    }
+
+    /// Real time for the kernel to take in a changed file, an ended process or a passed deadline.
+    async fn settle(&self) {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+
+    async fn pass(&self, secs: u64) {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(secs)).await;
+        tokio::time::resume();
+        self.settle().await;
+    }
+
+    async fn unlock(&self) {
+        let pin = DevicePin::new("");
+        self.services
+            .handle(DeviceCommand::Lock(LockCommand::Unlock { pin }))
+            .await
+            .unwrap();
+        self.settle().await;
+        assert!(!self.services.is_locked());
+    }
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_1524_every_use_of_the_kiosk_screen_starts_the_full_auto_lock_time_again() {
+    let temp = TestTempDir::new("device-lock-use");
+    let phone = KioskPhone::start(temp.path(), 60).await;
+
+    phone.screen_in_use(true, 1).await;
+    phone.pass(300).await;
+    assert!(!phone.services.is_locked(), "a screen in use never locks");
+
+    phone.screen_in_use(false, 1).await;
+    phone.pass(40).await;
+    assert!(!phone.services.is_locked(), "40 s without use");
+    // A tap that came and went before the kernel looked again.
+    phone.screen_in_use(false, 2).await;
+    phone.pass(40).await;
+    assert!(!phone.services.is_locked(), "40 s after the last tap");
+    phone.pass(25).await;
+    assert!(phone.services.is_locked(), "65 s after the last tap");
+
+    // An unlock is a use too: the old idle time does not lock it again at once.
+    phone.unlock().await;
+    phone.pass(40).await;
+    assert!(!phone.services.is_locked(), "40 s after the unlock");
+    phone.pass(25).await;
+    assert!(phone.services.is_locked(), "65 s after the unlock");
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_1524_an_open_call_holds_the_auto_lock_and_its_end_starts_the_full_time() {
+    let temp = TestTempDir::new("device-lock-call-hold");
+    let phone = KioskPhone::start(temp.path(), 60).await;
+    phone.screen_in_use(false, 1).await;
+    phone.pass(40).await;
+    phone.services.set_call_active(true);
+    phone.settle().await;
+    phone.pass(3600).await;
+    assert!(!phone.services.is_locked(), "an hour's call");
+    phone.services.set_call_active(false);
+    phone.settle().await;
+    phone.pass(40).await;
+    assert!(!phone.services.is_locked(), "40 s after the call");
+    phone.pass(25).await;
+    assert!(phone.services.is_locked(), "65 s after the call");
+
+    // Power locks at once, also during a call.
+    phone.unlock().await;
+    phone.services.set_call_active(true);
+    assert!(phone.services.lock.lock_from_power_or_sleep().await);
+    assert!(phone.services.is_locked());
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_1524_a_kiosk_that_cannot_say_whether_the_screen_is_used_still_locks() {
+    let temp = TestTempDir::new("device-lock-use-unknown");
+    let phone = KioskPhone::start(temp.path(), 60).await;
+    let own = std::process::id();
+    for (what, state) in [
+        (
+            "a compositor without idle notifications",
+            serde_json::json!({"screen_blanked": false, "pid": own}),
+        ),
+        (
+            "a file of a session that is gone",
+            serde_json::json!({"screen_blanked": false, "pid": 999_999_999, "in_use": true, "uses": 1}),
+        ),
+        (
+            "a file without its writer",
+            serde_json::json!({"screen_blanked": false, "in_use": true, "uses": 1}),
+        ),
+        ("a broken file", serde_json::json!("?")),
+    ] {
+        phone.screen_in_use(true, 1).await;
+        phone.pass(300).await;
+        assert!(!phone.services.is_locked(), "{what}: in use before");
+        phone.kiosk_says(state).await;
+        phone.pass(40).await;
+        assert!(!phone.services.is_locked(), "{what}: 40 s");
+        phone.pass(25).await;
+        assert!(phone.services.is_locked(), "{what}: 65 s");
+        phone.unlock().await;
+    }
+
+    phone.screen_in_use(true, 1).await;
+    std::fs::remove_file(&phone.screen_file).unwrap();
+    phone.settle().await;
+    phone.pass(65).await;
+    assert!(phone.services.is_locked(), "a file that vanished");
+    phone.unlock().await;
+
+    // The session dies while its file says "in use": nothing changes the file, the kernel sees the process end.
+    let mut session = std::process::Command::new("sleep")
+        .arg("600")
+        .spawn()
+        .unwrap();
+    phone
+        .kiosk_says(serde_json::json!({
+            "screen_blanked": false, "pid": session.id(), "in_use": true, "uses": 1,
+        }))
+        .await;
+    phone.pass(300).await;
+    assert!(!phone.services.is_locked(), "the session lives");
+    session.kill().unwrap();
+    phone.settle().await;
+    phone.pass(65).await;
+    assert!(phone.services.is_locked(), "the session died");
+    session.wait().unwrap();
+}
+
+/// The hold comes from the kernel's own calls, and a modem that goes away in a call does not hold the phone open.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_1524_the_kernels_calls_hold_the_auto_lock_until_the_call_or_its_modem_is_gone() {
+    use crate::calls::watcher::ModemSignal;
+    let harness = LockRouterHarness::new();
+    let state = harness.router.runtime_state();
+    let events = tokio::spawn({
+        let state = state.clone();
+        async move { state.run_device_events().await }
+    });
+    let modem = state.calls().test_parts().0;
+    let lock = &state.device_services().lock;
+    let auto_lock = |expected: bool, what: &'static str| async move {
+        // The calls reach the lock in another task; a lock that came too early is taken back.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            lock.set_shell_observation(Some(false), Some(true));
+            let locked = lock.lock_from_auto_timer().await;
+            if locked {
+                let pin = DevicePin::new("");
+                lock.run_command(LockCommand::Unlock { pin }, None, async { false })
+                    .await
+                    .unwrap();
+            }
+            if locked == expected {
+                return;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+
+    state.reconcile_calls(ModemSignal::Modems).await;
+    auto_lock(true, "no call").await;
+    let call = modem.simulate_incoming_call("0", "+491705550101").unwrap();
+    state.reconcile_calls(ModemSignal::Calls).await;
+    auto_lock(false, "a ringing call").await;
+    modem
+        .set_call_state("0", &call.id, crate::calls::ModemCallState::Active)
+        .unwrap();
+    state.reconcile_calls(ModemSignal::Calls).await;
+    auto_lock(false, "a call that is on").await;
+    modem
+        .set_call_state("0", &call.id, crate::calls::ModemCallState::Terminated)
+        .unwrap();
+    state.reconcile_calls(ModemSignal::Calls).await;
+    auto_lock(true, "the call ended").await;
+
+    modem.simulate_incoming_call("0", "+491705550102").unwrap();
+    state.reconcile_calls(ModemSignal::Calls).await;
+    auto_lock(false, "a second call").await;
+    modem.simulate_modem_gone();
+    state.reconcile_calls(ModemSignal::Modems).await;
+    auto_lock(true, "the modem went away in the call").await;
+    events.abort();
+}

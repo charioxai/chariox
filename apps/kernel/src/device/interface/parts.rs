@@ -151,8 +151,51 @@ impl Display for GenericDisplay {
 }
 
 /// The kiosk session's screen state file, `chariox-kiosk-screen.json` in the owner's runtime directory:
-/// `{"screen_blanked": bool, "pid": u32}`. It counts only while the process `pid` that wrote it lives.
+/// `{"screen_blanked": bool, "pid": u32, "in_use": bool, "uses": u64}`. It counts only while the process `pid` that
+/// wrote it lives.
 pub const KIOSK_SCREEN_STATE_FILE: &str = "chariox-kiosk-screen.json";
+
+#[derive(serde::Deserialize)]
+struct KioskScreenState {
+    #[serde(default)]
+    screen_blanked: bool,
+    #[serde(default)]
+    pid: Option<u32>,
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    #[serde(default)]
+    in_use: Option<bool>,
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    #[serde(default)]
+    uses: u64,
+}
+
+impl KioskScreenState {
+    /// A file without a `pid` has no writer to outlive.
+    fn writer_lives(&self) -> bool {
+        self.pid
+            .is_none_or(|pid| pid != 0 && Path::new(&format!("/proc/{pid}")).exists())
+    }
+}
+
+/// Whether a person uses the kiosk's screen (row 1524). The kiosk session learns it from its compositor, which sees
+/// every touch and key wherever it lands, and from the videos that ask to keep the screen on.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ScreenUse {
+    /// No kiosk session has run on this machine since it started.
+    #[default]
+    NoKiosk,
+    /// `uses` grows whenever a use starts, so a short one between two reads still counts.
+    InUse {
+        uses: u64,
+        pid: u32,
+    },
+    Idle {
+        uses: u64,
+    },
+    /// The kiosk session ended, or it cannot tell.
+    Unknown,
+}
 
 /// The generic screen state: the kiosk session's state file (documented in `docs/DEVICE_SERVICE_V1.md`).
 pub struct KioskScreenFile {
@@ -166,13 +209,6 @@ impl KioskScreenFile {
 
     /// Whether the file says the screen is blanked; a missing, unreadable or stale file says no.
     pub fn read_blanked(runtime_dir: Option<&Path>) -> bool {
-        #[derive(serde::Deserialize)]
-        struct KioskScreenState {
-            #[serde(default)]
-            screen_blanked: bool,
-            #[serde(default)]
-            pid: Option<u32>,
-        }
         let Some(dir) = runtime_dir else {
             return false;
         };
@@ -182,12 +218,33 @@ impl KioskScreenFile {
         let Ok(parsed) = serde_json::from_slice::<KioskScreenState>(&bytes) else {
             return false;
         };
-        if let Some(pid) = parsed.pid {
-            if pid == 0 || !Path::new(&format!("/proc/{pid}")).exists() {
-                return false;
+        parsed.screen_blanked && parsed.writer_lives()
+    }
+
+    /// Whether a person uses the screen. Only a live writer that says so counts as use.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub fn read_use(runtime_dir: Option<&Path>) -> ScreenUse {
+        let Some(dir) = runtime_dir else {
+            return ScreenUse::NoKiosk;
+        };
+        let bytes = match std::fs::read(dir.join(KIOSK_SCREEN_STATE_FILE)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return ScreenUse::NoKiosk;
             }
+            Err(_) => return ScreenUse::Unknown,
+        };
+        match serde_json::from_slice::<KioskScreenState>(&bytes) {
+            Ok(state) if state.writer_lives() => match (state.in_use, state.pid) {
+                (Some(true), Some(pid)) => ScreenUse::InUse {
+                    uses: state.uses,
+                    pid,
+                },
+                (Some(false), Some(_)) => ScreenUse::Idle { uses: state.uses },
+                _ => ScreenUse::Unknown,
+            },
+            _ => ScreenUse::Unknown,
         }
-        parsed.screen_blanked
     }
 }
 

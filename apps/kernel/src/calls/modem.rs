@@ -1412,6 +1412,12 @@ impl MockModemBackend {
         self.lock().modems[0].state = state.to_owned();
     }
 
+    /// ModemManager stopped or the modem is gone: its calls cannot be read any more.
+    #[cfg(test)]
+    pub fn simulate_modem_gone(&self) {
+        self.lock().modems.clear();
+    }
+
     fn lock(&self) -> MutexGuard<'_, MockModemState> {
         self.state
             .lock()

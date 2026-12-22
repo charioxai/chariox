@@ -103,12 +103,22 @@ impl KernelRuntimeState {
                 was_locked = locked;
             }
         };
+        // The person talks, or is about to: the screen must not lock itself under the call.
+        let call_hold = async {
+            let calls = &self.owned.calls;
+            loop {
+                let seen = calls.changes().sequence();
+                self.device_services().set_call_active(calls.call_open());
+                calls.changes().wait_for_change_after(seen).await;
+            }
+        };
         tokio::join!(
             watch,
             calls_watch,
             take,
             lock_watch,
             lock_cleanup,
+            call_hold,
             connectivity_recovery
         );
     }

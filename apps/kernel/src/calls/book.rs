@@ -164,6 +164,16 @@ impl CallService {
         calls
     }
 
+    /// Whether a call rings or is on. A modem that went away has none: its calls are ended only when it is back.
+    pub(crate) fn call_open(&self) -> bool {
+        let state = self.lock();
+        state.modem.is_some()
+            && state
+                .calls
+                .values()
+                .any(|tracked| !matches!(tracked.snapshot.state, CallState::Ended { .. }))
+    }
+
     pub fn open_call(&self, call_id: &str) -> Option<CallSnapshot> {
         self.lock()
             .calls
