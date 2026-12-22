@@ -100,6 +100,16 @@ export function extensionManagementUrl(url) {
 }
 
 
+// Chrome's built-in Hangouts Services component. The id is fixed by the public key in Chromium's
+// chrome/browser/resources/hangout_services/manifest_v2.json, and no installed extension can replace a component
+// (extensions/common/manifest.cc, GetLocationRank). Only its hidden background page passes, never a page or window.
+export const CHROME_HANGOUT_SERVICES_ID = "nkeimhogjdpnpccoofpliimaahmaaome";
+function chromeBuiltinBackgroundPage(target) {
+  if (target.type !== "background_page" || target.pendingUrl) return false;
+  const url = new URL(target.url);
+  return url.protocol === "chrome-extension:" && url.hostname === CHROME_HANGOUT_SERVICES_ID;
+}
+
 export const EXTENSIONS_REFUSED = "MP-11: extensions are the person's own; an agent cannot open the Web Store or chrome://extensions or act on them";
 
 // MP-11 review #1001 P1: Computer can click an unfocused window or a native install
@@ -119,6 +129,8 @@ export async function admitComputerMutation(host, command) {
       if (['browser', 'tab', 'service_worker', 'shared_worker', 'worker'].includes(target.type)) continue;
       // Row 1347: the kernel's own pinned offscreen document streams tab audio; it has no visible UI or page input surface.
       if (target.type === 'background_page' && target.url === `chrome-extension://${TAB_GROUPS_EXTENSION_ID}${TAB_AUDIO_OFFSCREEN_PATH}`) continue;
+      // Row 1591: Chrome's own component runs hidden for about 20 seconds after every start.
+      if (chromeBuiltinBackgroundPage(target)) continue;
       destinations++;
       // Empty/unparseable URLs occur while a target is being created. Do not input
       // through that transition. Worker targets include our tab-groups extension.
