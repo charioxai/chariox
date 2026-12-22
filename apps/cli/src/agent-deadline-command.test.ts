@@ -18,10 +18,14 @@ test("deadline resolves an agent and sends an absolute time or explicit clear", 
     await assert.rejects(runAgentDeadline("worker", value, undefined, send, 1000), /duration/)
   }
   await assert.rejects(runAgentDeadline("worker", "30m", undefined, send, Number.NaN), /duration/)
-  await assert.rejects(runAgentDeadline("", "none", undefined, send, 1000), /not found/)
-  await assert.rejects(runAgentDeadline("@", "none", undefined, send, 1000), /not found/)
+  await assert.rejects(runAgentDeadline("", "none", undefined, send, 1000), /cannot be empty/)
+  await assert.rejects(runAgentDeadline("@", "none", undefined, send, 1000), /cannot be empty/)
   await assert.rejects(
     runAgentDeadline("missing", "none", undefined, async () => ({})),
+    /expected SessionsListed/,
+  )
+  await assert.rejects(
+    runAgentDeadline("missing", "none", undefined, async () => ({ SessionsListed: { sessions: [] } })),
     /not found/,
   )
 })
