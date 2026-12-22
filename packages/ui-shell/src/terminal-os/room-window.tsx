@@ -101,8 +101,6 @@ function RoomTerminalSlot(props: RoomTerminalProps) {
 // The open Room's snapshot serves only a Delete confirmation, so its store loads after the Room paints; one shared import keeps publishes and clears in order.
 let openRoomSnapshot: Promise<typeof import("./open-room-snapshot.js")> | undefined
 const withOpenRoomSnapshot = (use: (module: typeof import("./open-room-snapshot.js")) => void) => { void (openRoomSnapshot ??= import("./open-room-snapshot.js")).then(use).catch(error => reportUiError("room.open-snapshot", error)) }
-/** The owner the kernel gives a Room made before the machine was enrolled; it opens such a Room's terminals to the person it is enrolled for. */
-const localRoomOwner = "local"
 /** The pane and row of an agent the kernel is still creating. */
 const isPendingSpawn = (id: string) => id.startsWith("pending-spawn:")
 
@@ -143,7 +141,7 @@ export type RoomViewActions = WorkflowActions & {
   readonly openApp: (installationId: string, name: string, windowMode?: AppWindowMode) => void
 }
 
-export const RoomWindow = memo(function RoomWindow({ favorite, prepared, navigator, tab, deskActive, focused, onTarget, onClose, onRenamed, roomBrowser, files, views, storage, principal, rememberedPrincipal = null, viewerUserId }: { /** The Room's star, offered in the gear menu once the Room is listed. */ readonly favorite?: RoomFavorite; readonly files?: FilesRegistryApi; readonly viewerUserId: string | null; readonly storage: ClientStorage | null; readonly principal: string | null; readonly rememberedPrincipal?: string | null; readonly prepared?: { readonly room: RoomSession; readonly workflows: WorkflowSession }; readonly onClose: () => void; readonly onRenamed: (title: string) => void; readonly navigator: Navigator; readonly tab: WindowTab; readonly deskActive: boolean; readonly focused: boolean; readonly onTarget: (agentId: string | null) => void; readonly roomBrowser: RoomBrowserHost | undefined; readonly views: RoomViewActions}) {
+export const RoomWindow = memo(function RoomWindow({ favorite, prepared, navigator, tab, deskActive, focused, onTarget, onClose, onRenamed, roomBrowser, files, views, storage, principal, rememberedPrincipal = null }: { /** The Room's star, offered in the gear menu once the Room is listed. */ readonly favorite?: RoomFavorite; readonly files?: FilesRegistryApi; readonly storage: ClientStorage | null; readonly principal: string | null; readonly rememberedPrincipal?: string | null; readonly prepared?: { readonly room: RoomSession; readonly workflows: WorkflowSession }; readonly onClose: () => void; readonly onRenamed: (title: string) => void; readonly navigator: Navigator; readonly tab: WindowTab; readonly deskActive: boolean; readonly focused: boolean; readonly onTarget: (agentId: string | null) => void; readonly roomBrowser: RoomBrowserHost | undefined; readonly views: RoomViewActions}) {
   const kernelId = typeof tab.kernel === "string" ? tab.kernel as KernelId : null
   const roomId = typeof tab.roomId === "string" ? tab.roomId : null
   const creating = creatingRoomOf(tab)
@@ -160,7 +158,7 @@ export const RoomWindow = memo(function RoomWindow({ favorite, prepared, navigat
   }, [navigator, kernelId, roomId, prepared, creating !== null])
   if (!kernelId || !roomId) return null
   const active = prepared?.room ?? (creating ? waiting : session ?? waiting)
-  return active ? <ConnectedRoom {...(favorite ? { favorite } : {})} preparedWorkflows={prepared?.workflows} onClose={onClose} onRenamed={onRenamed} navigator={navigator} session={active} kernelId={kernelId} roomId={roomId} live={creating === null} tab={tab} deskActive={deskActive} focused={focused} onTarget={onTarget} roomBrowser={roomBrowser} files={files} views={views} viewerUserId={viewerUserId} storage={storage} principal={principal} rememberedPrincipal={rememberedPrincipal} /> : null
+  return active ? <ConnectedRoom {...(favorite ? { favorite } : {})} preparedWorkflows={prepared?.workflows} onClose={onClose} onRenamed={onRenamed} navigator={navigator} session={active} kernelId={kernelId} roomId={roomId} live={creating === null} tab={tab} deskActive={deskActive} focused={focused} onTarget={onTarget} roomBrowser={roomBrowser} files={files} views={views} storage={storage} principal={principal} rememberedPrincipal={rememberedPrincipal} /> : null
 })
 
 type RoomKernelMap = Readonly<Record<string, ReturnType<Navigator["kernels"]["get"]>["byId"][KernelId] | undefined>>
@@ -189,12 +187,12 @@ function useRoomKernels(navigator: Navigator, kernelId: KernelId, remoteKernelId
   return useSyncExternalStore(navigator.kernels.subscribe, getSnapshot)
 }
 
-function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernelId, roomId, live, tab, deskActive, focused, onTarget, onClose, onRenamed, roomBrowser, files, views, storage, principal, rememberedPrincipal, viewerUserId }: { /** A page another window asked this Room to show: the Room opens its Browser on it and reports the request taken. */ readonly favorite?: RoomFavorite; readonly files?: FilesRegistryApi; readonly viewerUserId: string | null; readonly storage: ClientStorage | null; readonly principal: string | null; readonly rememberedPrincipal: string | null; readonly onClose: () => void; readonly onRenamed: (title: string) => void; readonly navigator: Navigator; readonly preparedWorkflows?: WorkflowSession; readonly session: RoomSession; readonly kernelId: KernelId; readonly roomId: string; readonly live: boolean; readonly tab: WindowTab; readonly deskActive: boolean; readonly focused: boolean; readonly onTarget: (agentId: string | null) => void; readonly roomBrowser: RoomBrowserHost | undefined; readonly views: RoomViewActions}) {
+function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernelId, roomId, live, tab, deskActive, focused, onTarget, onClose, onRenamed, roomBrowser, files, views, storage, principal, rememberedPrincipal }: { /** A page another window asked this Room to show: the Room opens its Browser on it and reports the request taken. */ readonly favorite?: RoomFavorite; readonly files?: FilesRegistryApi; readonly storage: ClientStorage | null; readonly principal: string | null; readonly rememberedPrincipal: string | null; readonly onClose: () => void; readonly onRenamed: (title: string) => void; readonly navigator: Navigator; readonly preparedWorkflows?: WorkflowSession; readonly session: RoomSession; readonly kernelId: KernelId; readonly roomId: string; readonly live: boolean; readonly tab: WindowTab; readonly deskActive: boolean; readonly focused: boolean; readonly onTarget: (agentId: string | null) => void; readonly roomBrowser: RoomBrowserHost | undefined; readonly views: RoomViewActions}) {
   const viewports = useMemo(() => workflowViewports(storage, principal), [storage, principal])
   const state = useStore(session.state)
-  // The kernel refuses a Room's terminals to everyone but its owner, so they are not offered to anyone else. The kernel stays the authority, but the owner's views are offered only once both ids are known and match, so a collaborator whose identity or Room state is still loading is never shown them. A Room made before enrollment (owned by the OS-local user) is opened by the kernel to the person it is enrolled for.
+  // The kernel says whether this viewer owns the Room and refuses the owner's views to anyone else. Until it has answered they are not offered, so a collaborator whose Room is still loading is never shown them.
   // The Terminal travels over the shell's browser host, so a shell composed without one (the standalone self-hosted shell) does not offer it.
-  const viewerOwnsRoom = viewerUserId !== null && state.ownerUserId !== null && (state.ownerUserId === viewerUserId || state.ownerUserId === localRoomOwner)
+  const viewerOwnsRoom = state.viewerOwnsRoom
   const terminalAllowed = roomBrowser !== undefined && viewerOwnsRoom
   // The Browser and Extensions views read the kernel's own browser and extension registry, which the kernel leaves to its owner as it does the Terminal, so a collaborator is offered none of them and the kernel is not asked.
   const browserHost = viewerOwnsRoom ? roomBrowser : undefined
@@ -780,7 +778,7 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
       case "history":
         return <RoomTaskHistoryChunk key={roomId} navigator={navigator} room={session} agents={state.agents} />
       case "collaborators":
-        return <RoomCollaboratorsChunk navigator={navigator} kernelId={kernelId} roomId={roomId} title={state.title} names={state.collaborators} canInvite={viewerOwnsRoom || (viewerUserId === null && !navigator.prompts.canInviteByLink)} inviteAvailable={navigator.prompts.canInviteByLink} />
+        return <RoomCollaboratorsChunk navigator={navigator} kernelId={kernelId} roomId={roomId} title={state.title} names={state.collaborators} canInvite={viewerOwnsRoom} inviteAvailable={navigator.prompts.canInviteByLink} />
       case "extensions":
         if (!viewerOwnsRoom) return <section className="workspace-surface workspace-extensions" />
         return <section className="workspace-surface workspace-extensions"><RoomExtensions navigator={navigator} kernelId={kernelId} roomId={roomId} agentId={selected} onChanged={refreshAudit} /></section>

@@ -62,7 +62,6 @@ test("row 1124: Mode A kiosk phone mounts status bar, lock screen, and SIM PIN p
     url: "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=32",
     localKernelId: id("phone-1"),
     principal: "local-ui:phone-1",
-    viewerUserId: () => null,
     kernels: [phone],
     entries: [phoneEntry],
   })
@@ -141,7 +140,6 @@ test("row 1124: Settings -> Machines hides Remove on local phone and omits Last 
     url: "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=32&machine=phone-1",
     localKernelId: id("phone-1"),
     principal: "local-ui:phone-1",
-    viewerUserId: () => null,
     kernels: [phone],
     entries: [phoneEntry],
   })
@@ -208,7 +206,6 @@ test("row 1124: startup-target URL cleanup preserves Mode A local_ui and kiosk q
     url: "http://127.0.0.1:44123/settings?local_ui=1&kiosk=1&top_inset=32&machine=phone-1",
     localKernelId: id("phone-1"),
     principal: "local-ui:phone-1",
-    viewerUserId: () => null,
     kernels: [phone],
     entries: [phoneEntry],
   })
@@ -228,7 +225,6 @@ test("row 1124: kioskPhone resolves live localKernelId before persisting local_w
     url: "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=32&local_wifi=1",
     localKernelId: id("phone-1"),
     principal: "local-ui:phone-1",
-    viewerUserId: () => null,
     kernels: [phone],
     entries: [phoneEntry],
     beforeStart: ({ doc: startDoc }) => {

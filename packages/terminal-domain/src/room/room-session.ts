@@ -44,8 +44,8 @@ export interface RoomState {
   readonly title: string
   /** The steps the kernel runs to set a new Room up (worktree, repository, publication); empty once they are done. */
   readonly setup: readonly RoomSetupStep[]
-  /** The id the kernel knows the Room's owner by; null until the kernel has answered. */
-  readonly ownerUserId: string | null
+  /** Whether the kernel says this viewer owns the Room; false until the kernel has answered. */
+  readonly viewerOwnsRoom: boolean
   /** The names of the Room's members other than its owner; null until the kernel has answered. */
   readonly collaborators: readonly string[] | null
   readonly agents: readonly RoomAgent[]
@@ -240,7 +240,7 @@ export function startRoomSession(deps: {
   }
   const stops = createStore<{ readonly waits: readonly string[]; readonly wakes: readonly string[] }>({ waits: [], wakes: [] })
   const stop = (kind: "waits" | "wakes", key: string, on: boolean) => stops.update(held => on ? { ...held, [kind]: [...held[kind].filter(item => item !== key), key] } : { ...held, [kind]: held[kind].filter(item => item !== key) })
-  const state = createStore<RoomState>({ refreshing: false, connectionLost: false, manualRetry: false, phase: "loading", title: deps.roomId, setup: [], ownerUserId: null, collaborators: null, agents: [], interactions: [], decisions: [], sudoWindows: [], transcripts: {}, error: null })
+  const state = createStore<RoomState>({ refreshing: false, connectionLost: false, manualRetry: false, phase: "loading", title: deps.roomId, setup: [], viewerOwnsRoom: false, collaborators: null, agents: [], interactions: [], decisions: [], sudoWindows: [], transcripts: {}, error: null })
   if (deps.preview) state.update(previous => ({ ...previous, title: deps.preview!.title, agents: deps.preview!.agents, transcripts: deps.preview!.transcripts }))
   const latestOutlineBases = new Map<string, SessionHistoryOutlineAgent>()
   let previewing = !!deps.preview

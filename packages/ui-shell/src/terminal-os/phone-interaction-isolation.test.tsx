@@ -8702,7 +8702,7 @@ test("1394 Wave 86: useAgentSettings narrows pendingSettings/afterTurn per agent
   const roomStateVal = {
     phase: "ready",
     title: "Room 1",
-    ownerUserId: null,
+    viewerOwnsRoom: false,
     agents: [
       { id: "a1", name: "Primary", provider: "codex", model: "gpt-5", hidden: false, status: "idle" as const, unread: false, banners: [] },
     ],
@@ -8825,7 +8825,6 @@ test("1394 Wave 86: useAgentSettings narrows pendingSettings/afterTurn per agent
             onRenamed={() => {}}
             onTarget={() => {}}
             storage={null}
-            viewerUserId={null}
             principal="u1"
             rememberedPrincipal="u1"
             views={{} as never}
