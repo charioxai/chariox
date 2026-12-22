@@ -333,6 +333,9 @@ pub(crate) fn is_repeatable(request: &crate::local::LocalDaemonRequest) -> bool 
     if let crate::local::LocalDaemonRequest::Messages(request) = request {
         return request.command.is_read();
     }
+    if let crate::local::LocalDaemonRequest::PersonContacts(request) = request {
+        return request.command.is_read();
+    }
     if let crate::local::LocalDaemonRequest::RunCommand(request) = request {
         use crate::local::RunCommandOperation as Op;
         return matches!(
@@ -489,6 +492,40 @@ mod tests {
             session_ref: "s".into(),
             workspace_id: None,
         })
+    }
+
+    #[test]
+    fn reading_the_persons_contacts_leaves_no_receipt_and_every_change_does() {
+        let contacts = |command: serde_json::Value| -> LocalDaemonRequest {
+            serde_json::from_value(json!({"PersonContacts": {"command": command}})).unwrap()
+        };
+        let details = json!({"name": "Anna Example", "favorite": false, "is_me": false});
+        for read in [
+            json!({"action": "list", "query": "Anna"}),
+            json!({"action": "get", "id": "one"}),
+            json!({"action": "by_number", "number": "+99 100 20001"}),
+            json!({"action": "maybe_one"}),
+            json!({"action": "preview_import", "path": "/home/person/contacts.vcf"}),
+            json!({"action": "export_vcard"}),
+            json!({"action": "book_status"}),
+        ] {
+            let request = contacts(read);
+            assert!(is_repeatable(&request) && !is_audited(&request));
+        }
+        for change in [
+            json!({"action": "create", "contact": details}),
+            json!({"action": "update", "id": "one", "now": details}),
+            json!({"action": "delete", "id": "one"}),
+            json!({"action": "answer_maybe_one", "one": "one", "other": "two", "same": true}),
+            json!({"action": "import_vcard", "path": "/home/person/contacts.vcf"}),
+            json!({"action": "undo_import", "batch_id": "imp-1"}),
+            json!({"action": "take_book_over"}),
+            json!({"action": "put_book_back"}),
+            json!({"action": "answer_book_gone", "deleted": false}),
+        ] {
+            let request = contacts(change);
+            assert!(!is_repeatable(&request) && is_audited(&request));
+        }
     }
 
     #[test]

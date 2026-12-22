@@ -1206,7 +1206,6 @@ fn should_persist_completed_result(fingerprint: &CommandFingerprint) -> bool {
             | "notes"
             // A reply to a contacts, location or messages request holds personal data;
             // contacts and messages keep their own durable stores, and location stays in memory only.
-            | "device.contacts"
             | "person_contacts"
             | "device.location"
             | "messages"

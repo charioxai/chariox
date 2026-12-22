@@ -26,13 +26,12 @@ The feed column names the subscription that supplies new data. A dash means the 
 | `app.folder_grants` | kernel | persist | kernel-request | — | app-view |
 | `browser.video_codec` | kernel | persist | kernel-poll | — | settings |
 | `component_updates` | kernel | persist | kernel-request | — | sidebar, settings |
-| `contacts.list` | kernel | memory | kernel-feed | device_area | contacts, phone, messages |
+| `contacts.list` | kernel | memory | kernel-feed | person_contacts | contacts, phone, messages |
 | `device.airplane` | kernel | memory | kernel-feed | device_area | settings |
 | `device.areas` | kernel | persist | kernel-feed | device_areas | settings |
 | `device.bluetooth` | kernel | memory | kernel-feed | device_area | settings |
 | `device.location` | kernel | memory | kernel-feed | device_area | settings |
 | `device.camera` | kernel | memory | kernel-feed | device_area | settings, app-view |
-| `device.contacts.mark` | kernel | memory | kernel-feed | device_area | contacts, phone, messages |
 | `device.display` | kernel | memory | kernel-feed | device_area | settings |
 | `device.lock` | kernel | memory | kernel-feed | device_area | settings |
 | `device.mobile` | kernel | memory | kernel-feed | device_area | settings |
@@ -61,6 +60,7 @@ The feed column names the subscription that supplies new data. A dash means the 
 | `owner_view` | kernel | memory | kernel-feed | owner_view | sidebar |
 | `pending_kernel_removals` | cloud | memory | cloud-directory | — | settings, machines |
 | `person_doc` | person | persist | client-copy | person_doc | settings |
+| `person_contacts` | kernel | memory | kernel-feed | person_contacts | contacts, phone, messages |
 | `person_inbox` | kernel | persist | kernel-feed | person_inbox | notifications, sidebar |
 | `person_subscriptions` | kernel | persist | kernel-poll | — | notifications |
 | `phone.history` | kernel | memory | kernel-feed | room_list | phone |

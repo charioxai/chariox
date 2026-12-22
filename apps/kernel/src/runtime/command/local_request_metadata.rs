@@ -787,11 +787,6 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         // Messages replies hold the person's SMS threads and bodies, which the command cache
         // keeps off the disk by this type.
         LocalDaemonRequest::Messages(_) => "messages",
-        // Contacts have a type of their own: their replies hold the person's contacts, which
-        // the command cache keeps off the disk by this type.
-        LocalDaemonRequest::Device(crate::local::DeviceRequest {
-            command: crate::local::DeviceCommand::Contacts(_),
-        }) => "device.contacts",
         // Location replies can hold coordinates, which stay in memory only and never enter
         // durable command results on disk.
         LocalDaemonRequest::Device(crate::local::DeviceRequest {

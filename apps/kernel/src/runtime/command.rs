@@ -322,47 +322,6 @@ fn local_request_payload(request: &LocalDaemonRequest) -> Value {
         // Contact data is the person's. A command record tells the step and the contact's id,
         // and a receipt's fingerprint is taken from this record, so no name or number can be
         // guessed from a stored hash.
-        LocalDaemonRequest::Device(crate::local::DeviceRequest {
-            command: crate::local::DeviceCommand::Contacts(command),
-        }) => {
-            use crate::local::ContactsCommand;
-            let command = match command {
-                ContactsCommand::List {
-                    query,
-                    limit,
-                    offset,
-                } => serde_json::json!({
-                    "op": "contacts", "action": "list",
-                    "query": query.as_ref().map(|_| "[redacted]"), "limit": limit, "offset": offset
-                }),
-                ContactsCommand::Create { .. } => serde_json::json!({
-                    "op": "contacts", "action": "create", "contact": "[redacted]"
-                }),
-                ContactsCommand::Update { id, .. } => serde_json::json!({
-                    "op": "contacts", "action": "update", "id": id, "contact": "[redacted]"
-                }),
-                ContactsCommand::Get { id } => serde_json::json!({
-                    "op": "contacts", "action": "get", "id": id
-                }),
-                ContactsCommand::Delete { id } => serde_json::json!({
-                    "op": "contacts", "action": "delete", "id": id
-                }),
-                ContactsCommand::PreviewImport { .. } => serde_json::json!({
-                    "op": "contacts", "action": "preview_import", "vcard": "[redacted]"
-                }),
-                ContactsCommand::ImportVcard { .. } => serde_json::json!({
-                    "op": "contacts", "action": "import_vcard", "vcard": "[redacted]"
-                }),
-                ContactsCommand::UndoImport { batch_id } => serde_json::json!({
-                    "op": "contacts", "action": "undo_import", "batch_id": batch_id
-                }),
-                ContactsCommand::ExportVcard { ids } => serde_json::json!({
-                    "op": "contacts", "action": "export_vcard",
-                    "ids_count": ids.as_ref().map(Vec::len)
-                }),
-            };
-            serde_json::json!({ "Device": { "command": command } })
-        }
         LocalDaemonRequest::PersonContacts(request) => serde_json::json!({
             "PersonContacts": { "command": request.command.without_contact() }
         }),
@@ -830,108 +789,10 @@ mod tests {
     }
 
     #[test]
-    fn redacts_contact_data() {
-        let contact = [
-            "Ana",
-            "García",
-            "612 345",
-            "ana@example.org",
-            "harbour",
-            "Harbour",
-        ];
-        let device = |command: serde_json::Value| -> LocalDaemonRequest {
-            serde_json::from_value(serde_json::json!({"Device": {"command": command}})).unwrap()
-        };
-        let fields = serde_json::json!({
-            "name": "Ana García",
-            "phones": [{"number": "+34 612 345 678", "label": "mobile"}],
-            "emails": [{"address": "ana@example.org"}],
-            "note": "met at the harbour",
-            "organization": "Harbour Ltd",
-        });
-        let mut create = fields.clone();
-        create["op"] = "contacts".into();
-        create["action"] = "create".into();
-        let mut update = create.clone();
-        update["action"] = "update".into();
-        update["id"] = "pas-id-1".into();
-        for (request, payload) in [
-            (
-                device(create),
-                serde_json::json!({"op": "contacts", "action": "create", "contact": "[redacted]"}),
-            ),
-            (
-                device(update),
-                serde_json::json!({
-                    "op": "contacts", "action": "update", "id": "pas-id-1", "contact": "[redacted]"
-                }),
-            ),
-            (
-                device(serde_json::json!({
-                    "op": "contacts", "action": "list", "query": "García", "limit": 20
-                })),
-                serde_json::json!({
-                    "op": "contacts", "action": "list", "query": "[redacted]", "limit": 20, "offset": null
-                }),
-            ),
-            (
-                device(serde_json::json!({"op": "contacts", "action": "list", "offset": 50})),
-                serde_json::json!({
-                    "op": "contacts", "action": "list", "query": null, "limit": null, "offset": 50
-                }),
-            ),
-            (
-                device(serde_json::json!({"op": "contacts", "action": "get", "id": "pas-id-1"})),
-                serde_json::json!({"op": "contacts", "action": "get", "id": "pas-id-1"}),
-            ),
-            (
-                device(serde_json::json!({"op": "contacts", "action": "delete", "id": "pas-id-1"})),
-                serde_json::json!({"op": "contacts", "action": "delete", "id": "pas-id-1"}),
-            ),
-            (
-                device(serde_json::json!({
-                    "op": "contacts", "action": "preview_import",
-                    "vcard_text": "BEGIN:VCARD\r\nFN:Ana García\r\nTEL:+1 555 0101\r\nEND:VCARD"
-                })),
-                serde_json::json!({"op": "contacts", "action": "preview_import", "vcard": "[redacted]"}),
-            ),
-            (
-                device(serde_json::json!({
-                    "op": "contacts", "action": "import_vcard",
-                    "path": "/home/Ana/García/harbour.vcf"
-                })),
-                serde_json::json!({"op": "contacts", "action": "import_vcard", "vcard": "[redacted]"}),
-            ),
-            (
-                device(serde_json::json!({
-                    "op": "contacts", "action": "undo_import", "batch_id": "imp-1"
-                })),
-                serde_json::json!({"op": "contacts", "action": "undo_import", "batch_id": "imp-1"}),
-            ),
-            (
-                device(serde_json::json!({
-                    "op": "contacts", "action": "export_vcard", "ids": ["pas-id-1"]
-                })),
-                serde_json::json!({"op": "contacts", "action": "export_vcard", "ids_count": 1}),
-            ),
-        ] {
-            let command = KernelCommand::from_local_request("contacts-1", None, None, &request);
-
-            assert_eq!(command.command_type, "device.contacts");
-            assert_eq!(command.payload["Device"]["command"], payload);
-            let debug = format!("{request:?} {command:?}");
-            for word in contact {
-                assert!(!debug.contains(word), "{word} in {debug}");
-            }
-        }
-    }
-
-    #[test]
     fn redacts_contacts_in_the_debug_text_of_a_reply() {
         let response: crate::local::LocalDaemonResponse =
             serde_json::from_value(serde_json::json!({
-                "Device": {"result": {"op": "contacts", "contacts": {"kind": "contact", "contact": {
-                    "id": "pas-id-1",
+                "PersonContacts": {"contacts": {"kind": "contact", "contact": {"id": "one", "details": {
                     "name": "Ana García",
                     "phones": [{"number": "+34 612 345 678", "label": "mobile"}],
                     "emails": [{"address": "ana@example.org"}],
@@ -939,14 +800,13 @@ mod tests {
                     "organization": "Harbour Ltd",
                     "favorite": true,
                     "is_me": true,
-                    "photo_data_url": "data:image/png;base64,SECRETPHOTOBASE64"
+                    "photo": "SECRETPHOTO"
                 }}}}
             }))
             .unwrap();
 
         let debug = format!("{response:?}");
 
-        assert!(debug.contains("pas-id-1"), "{debug}");
         for word in [
             "Ana",
             "García",
@@ -954,18 +814,18 @@ mod tests {
             "ana@example.org",
             "harbour",
             "Harbour",
-            "SECRETPHOTOBASE64",
+            "SECRETPHOTO",
         ] {
             assert!(!debug.contains(word), "{word} in {debug}");
         }
 
         let exported: crate::local::LocalDaemonResponse =
             serde_json::from_value(serde_json::json!({
-                "Device": {"result": {"op": "contacts", "contacts": {
+                "PersonContacts": {"contacts": {
                     "kind": "exported",
                     "vcard_text": "BEGIN:VCARD\r\nFN:Ana García\r\nTEL:+1 555 0101\r\nEND:VCARD",
                     "count": 1
-                }}}
+                }}
             }))
             .unwrap();
         let exported_debug = format!("{exported:?}");
@@ -975,7 +835,7 @@ mod tests {
 
         let preview: crate::local::LocalDaemonResponse =
             serde_json::from_value(serde_json::json!({
-                "Device": {"result": {"op": "contacts", "contacts": {
+                "PersonContacts": {"contacts": {
                     "kind": "import_preview",
                     "total_in_file": 1,
                     "new_count": 0,
@@ -991,7 +851,7 @@ mod tests {
                         "emails": [{"address": "ana@example.org"}],
                         "has_photo": true
                     }]
-                }}}
+                }}
             }))
             .unwrap();
         let preview_debug = format!("{preview:?}");

@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::device::Followed;
 use crate::durable_state::person_contacts::{BookExchange, ContactChange};
 use crate::error::DaemonError;
-use crate::local::{ContactBookState, DeviceArea};
+use crate::local::ContactBookState;
 use crate::person_contacts::{
     book_copy, changes_from_book, changes_to_book, sha256_of, vcard, BookCards, CardNow, CardsGone,
     ManyCardsGone,
@@ -227,10 +227,7 @@ impl KernelRuntimeState {
     /// address book back.
     async fn follow_address_book(&self, shutdown: &mut tokio::sync::watch::Receiver<bool>) -> bool {
         // Before the first exchange, so no change falls in between.
-        let mut book = self
-            .owned
-            .device
-            .follow(Followed::Area(DeviceArea::Contacts));
+        let mut book = self.owned.device.follow(Followed::AddressBook);
         loop {
             let contacts = self.person_contacts_change_sequence();
             let running = self.owned.address_book.running.lock().await;

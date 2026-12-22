@@ -232,7 +232,7 @@ impl FeedResource {
                     .and_then(|area| serde_json::from_value(area.clone()).ok())
                     .ok_or((
                         "invalid_params",
-                        "`area` must be one of network, bluetooth, modem, sound, display, power, contacts and lock".into(),
+                        "`area` must be one of network, bluetooth, modem, sound, display, power and lock".into(),
                     ))?;
                 Ok(Self::DeviceArea { area })
             }
@@ -776,40 +776,25 @@ impl Feed {
                 .await
             }
             FeedResource::DeviceAreas => self.read_device(DeviceCommand::Areas).await,
-            FeedResource::DeviceArea { area } => match DeviceCommand::status_of(*area) {
-                Some(status) => {
-                    if *area == DeviceArea::Network && self.is_locked_screen() {
-                        let req = LocalDaemonRequest::Device(DeviceRequest {
-                            command: status.clone(),
-                        });
-                        let _ = self.authorize_locked_feed_read(&req)?;
-                        let mut result = self.router.runtime_state().device_request(status).await?;
-                        if let crate::local::DeviceResult::Wifi { wifi } = &mut result {
-                            wifi.networks.retain(|net| net.connected);
-                            for net in &mut wifi.networks {
-                                net.ssid.clear();
-                            }
+            FeedResource::DeviceArea { area } => {
+                let status = DeviceCommand::status_of(*area);
+                if *area == DeviceArea::Network && self.is_locked_screen() {
+                    let req = LocalDaemonRequest::Device(DeviceRequest {
+                        command: status.clone(),
+                    });
+                    let _ = self.authorize_locked_feed_read(&req)?;
+                    let mut result = self.router.runtime_state().device_request(status).await?;
+                    if let crate::local::DeviceResult::Wifi { wifi } = &mut result {
+                        wifi.networks.retain(|net| net.connected);
+                        for net in &mut wifi.networks {
+                            net.ssid.clear();
                         }
-                        Self::project(&crate::local::LocalDaemonResponse::Device { result })
-                    } else {
-                        self.read_device(status).await
                     }
+                    Self::project(&crate::local::LocalDaemonResponse::Device { result })
+                } else {
+                    self.read_device(status).await
                 }
-                // The address book has no one state to show and its contacts travel in no
-                // feed: the resource is a mark that moves when a contact may have changed,
-                // and the client lists again with its own query.
-                None => {
-                    if self.is_locked_screen() {
-                        return Err(DaemonError::MachineRequest {
-                            code: "device_locked".into(),
-                            message: "This device is locked. Enter your PIN to unlock.".into(),
-                        });
-                    }
-                    Ok(serde_json::json!({
-                        "mark": self.router.runtime_state().device_services().contacts_mark(),
-                    }))
-                }
-            },
+            }
             FeedResource::Messages => {
                 if self.is_locked_screen() {
                     let req = LocalDaemonRequest::Messages(MessagesRequest {

@@ -1741,28 +1741,6 @@ mod device {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn contacts_are_a_mark_that_moves_for_a_client_that_was_away_and_carry_no_contact() {
-        let kernel = Kernel::new();
-        let (inbox, mut events) = watching(&kernel, area("contacts", None)).await;
-        let (held, body) = next_change(&mut events).await;
-        let data = body["snapshot"]["data"].as_object().unwrap();
-        assert_eq!(data.keys().collect::<Vec<_>>(), ["mark"]);
-
-        // A second tab while the first still watches: the address book was followed all along.
-        let (_second, mut second_events) = watching(&kernel, area("contacts", Some(&held))).await;
-        let (_, body) = next_change(&mut second_events).await;
-        assert_eq!(body, json!({ "unchanged": {} }));
-        drop((inbox, events, _second, second_events));
-        tokio::time::sleep(Duration::from_millis(300)).await;
-
-        // Nobody watched for a while: whoever comes back lists the contacts again.
-        let (_inbox, mut events) = watching(&kernel, area("contacts", Some(&held))).await;
-        let (after, body) = next_change(&mut events).await;
-        assert_ne!(after, held);
-        assert!(body["snapshot"]["data"]["mark"].is_string());
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_areas_are_a_resource_and_an_area_the_machine_lacks_refuses_its_watch() {
         let kernel = Kernel::new();
         let (inbox, mut events) = kernel.feed();
@@ -1898,7 +1876,7 @@ mod device {
             vec![
                 area("lock", None),
                 watch("vault_entries", None),
-                area("contacts", None),
+                watch("person_contacts", None),
             ],
             device_screen.clone(),
         )
@@ -1912,7 +1890,7 @@ mod device {
             refused_codes,
             [
                 ("vault_entries", "device_locked"),
-                ("device_area", "device_locked"),
+                ("person_contacts", "device_locked"),
             ]
         );
         let (_, body) = next_change(&mut phone_events).await;
@@ -3130,8 +3108,9 @@ fn feed_resource_read_request(resource: &FeedResource) -> Option<LocalDaemonRequ
         FeedResource::DeviceAreas => Some(LocalDaemonRequest::Device(DeviceRequest {
             command: DeviceCommand::Areas,
         })),
-        FeedResource::DeviceArea { area } => DeviceCommand::status_of(*area)
-            .map(|command| LocalDaemonRequest::Device(DeviceRequest { command })),
+        FeedResource::DeviceArea { area } => Some(LocalDaemonRequest::Device(DeviceRequest {
+            command: DeviceCommand::status_of(*area),
+        })),
         FeedResource::Messages => Some(LocalDaemonRequest::Messages(MessagesRequest {
             command: MessagesCommand::Status,
         })),

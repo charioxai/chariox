@@ -6000,7 +6000,7 @@ Allocated 1040 (relay peer unchanged) adds the `Device` request and reply: devic
 system controls on the Linux services its shell uses, so the shell's quick settings and Chariox
 always show the same state. `Device { command }` names the area in `op` and the step in `action`;
 the reply is `Device { result }` with the state after the command. `areas` lists `network`,
-`bluetooth`, `modem`, `sound`, `display`, `power` and `contacts`, each `available` with its
+`bluetooth`, `modem`, `sound`, `display` and `power`, each `available` with its
 `service` or `absent` with a `reason` (off Linux every area is absent: "Device services need
 Linux."). `wifi` (NetworkManager): `status`, `set_enabled { enabled }`, `scan`,
 `connect { ssid, selection_id?, password_ref?, request_password? }` (1041) and `forget { ssid }` answer `{ enabled, radio_available, networks }`,
@@ -6034,31 +6034,11 @@ files and set through logind on the foreground session of the kernel's user): `s
 on_external_power, warning, not_charging_reason? }`, where `state` is `charging`, `discharging`, `full`, `not_charging`
 or `unknown`, `warning` is `none`, `low`, `critical` or `shutdown_imminent`, and `not_charging_reason`
 (omitted while charging, unplugged, or when no cause is identified) is `thermal`, `charge_limit`,
-`paused`, `weak_charger` or `full`. `contacts`
-(evolution-data-server on the session bus, the address book GNOME Contacts, Calls and Chatty
-read): `list { query?, limit?, offset? }` (`limit` 1 to 2000, 50 when absent; `offset` 0 when absent) answers
-`{ kind: "list", contacts, total, next_offset? }`, the contacts as `{ id, name, phones, emails, organization?, favorite, is_me, photo_data_url? }` sorted by name,
-`total` counting every match and `next_offset` present when more contacts remain beyond the page; `query` keeps the contacts whose name, organization or email address contains
-it or one of whose phone numbers it is, where spaces, dashes and brackets do not count and a
-national number finds its `+` country-code form. `get { id }`,
-`create { name, phones, emails, note?, organization?, favorite?, is_me? }` and `update { id, name, phones, emails,
-note?, organization?, favorite?, is_me? }` answer `{ kind: "contact", contact }`, the contact with its `note`,
-`organization`, `favorite` (`X-FOLKS-FAVOURITE`), `is_me` (`X-CHARIOX-MY-CARD`, atomically cleared on all other contacts when set true) and inline `photo_data_url` (validated JPEG/PNG/WebP/GIF up to 256 KiB); `delete { id }` answers `{ kind: "deleted", id }`. A phone is `{ number, label? }`
-with `label` `mobile`, `home`, `work` or `other`; an email is `{ address, label? }` with `label`
-`home`, `work` or `other`. `update` replaces these fields and leaves every other line of the
-contact's vCard (photo, addresses, `X-` fields) as it was. Protocol 1041 (row 1145) adds
-`preview_import { vcard_text?, path? }` (read-only dry run returning `{ kind: "import_preview", total_in_file, new_count, merge_count, unchanged_count, skipped_count, items }`),
-`import_vcard { vcard_text?, path? }` (imports vCard 2.1/3.0/4.0, merges duplicates by normalized phone or case-insensitive email, stores a memory-only undo batch, and returns `{ kind: "imported", batch_id, total_in_file, created, merged, unchanged, skipped }`),
-`undo_import { batch_id }` (removes created contacts and restores merged contacts byte-for-byte, returning `{ kind: "import_undone", batch_id, removed, restored }`),
-and `export_vcard { ids? }` (read-only export of all contacts or named ids returning `{ kind: "exported", vcard_text, count }`). `device-contacts-1041.json` pins the 1041 shapes (Rust hash test `device_1041_contacts_snapshot`).
+`paused`, `weak_charger` or `full`.
 The target kernel resolves the Wi-Fi entry locally and passes its value only to NetworkManager.
 The SIM `pin`, `puk` and `new_pin` exist only in the request. The kernel hands them to
 the SIM, redacts them in command records and keeps them out of receipt
-fingerprints. Contact data is the person's: a contacts command record (type `device.contacts`)
-holds the step and the contact's `id` only, the contact fields, `vcard_text`/`path` and a `query` are redacted in it and
-so in receipt fingerprints, the reply to a contacts change is kept in the command cache's memory
-and never in its file, `Debug` output shows ids and counts, and the kernel logs no contact text.
-The reads (`areas`, each `status`, and the contacts `list`, `get`, `preview_import` and `export_vcard`) run again on a retry and are
+fingerprints. The reads (`areas` and each `status`) run again on a retry and are
 neither cached nor audited; every other command is a change with a receipt. A gateway caller waits 120 s longer for
 a Wi-Fi `connect` and 75 s longer for a Bluetooth `pair` or `connect`. Refusals are machine request
 errors with a `code` and a message saying what to do next: `device_bus_unavailable`,
@@ -6074,9 +6054,7 @@ errors with a `code` and a message saying what to do next: `device_bus_unavailab
 `sim_puk_required`, `sim_puk_invalid`, `sim_puk_wrong`, `sim_puk_blocked`, `sim_carrier_locked`; `sound_absent`, `sound_no_device`, `sound_device_unknown`,
 `sound_volume_invalid`, `sound_refused`, `sound_unavailable`; `display_absent`,
 `display_no_session`, `display_screen_off`, `display_brightness_invalid`, `display_refused`,
-`display_unavailable`; `power_no_battery`, `power_unavailable`; `contacts_absent`,
-`contacts_not_found`, `contacts_invalid`, `contacts_limit_invalid`, `contacts_refused` and
-`contacts_unavailable`. `device-1040.json` pins the shape (Rust hash test
+`display_unavailable`; `power_no_battery` and `power_unavailable`. `device-1040.json` pins the shape (Rust hash test
 `device_1040_snapshot`). `device-sim-puk-1040.json` pins the PUK request in
 `device_1040_sim_puk_snapshot`. Older kernels refuse the request; clients feature-detect 1040. Agents
 send it through `chariox.kernel_request` (guide `device/phone-settings`).
@@ -6099,13 +6077,10 @@ as long as the condition lasts: raised when it begins or is found at start, remo
 
 1040 serves a machine's device settings as kernel resources (section 4.1.1), so no settings
 panel reads them on a timer. `device_areas` (no params) is the `areas` reply. `device_area`
-(`{ area }`, one of `network`, `bluetooth`, `modem`, `sound`, `display`, `power`, `contacts`,
+(`{ area }`, one of `network`, `bluetooth`, `modem`, `sound`, `display`, `power`,
 `lock`) is the reply of that area's `status` request, `{ result: { op, ... } }`, read through the router as
 the watching caller; a client paints the copy it holds and is answered `unchanged` or the
-snapshot, as for every resource. `contacts` is the exception: its data is `{ mark }` and holds no
-contact, and a client lists again with its own query when the revision moves. The mark is not
-kept across kernel starts and moves whenever nobody watched for a while, so a client that was
-away always lists again. A status the machine cannot give (`power_no_battery`, `mobile_absent`,
+snapshot, as for every resource. A status the machine cannot give (`power_no_battery`, `mobile_absent`,
 `device_bus_unavailable`, ...) refuses the watch with the request's own code; `device_areas`
 tells when to watch again. Unlike the other resources, these are never read to find a change:
 the device services follow each watched area and the feed reads it when they say it changed,
@@ -6115,10 +6090,9 @@ while at least one client watches the area and not otherwise: NetworkManager, Bl
 ModemManager and UPower by the D-Bus signals of the properties the panel shows (a Wi-Fi
 strength or a modem signal quality counts once it moved 5 points); sound by one
 `pw-dump --monitor` process; the screen by inotify on the backlight's files, which the Linux
-backlight class notifies on every change; the address book by an EDS book view
-(`ObjectsAdded`, `ObjectsModified`, `ObjectsRemoved`). A change made through the `Device`
+backlight class notifies on every change. A change made through the `Device`
 request is told to the same follower, so the snapshot follows the reply. Off Linux `device_areas`
-answers every area absent and each `device_area` but `contacts` is refused with
+answers every area absent and each `device_area` is refused with
 `device_unsupported`.
 
 Allocated 1040 adds `DeviceArea::Lock` (`op: "lock"`) and
@@ -7490,6 +7464,54 @@ requests share the batch's commit/sync time. Response size measures the JSON res
 Metrics contain no request payloads, identifiers, paths or credentials. The health
 response samples timing entries when necessary, with the full kind count in
 `sample_counts.request_timings`. Relay peer shapes are unchanged.
+
+### Contacts
+
+`PersonContacts { command }` (local 1052, relay peer unchanged) reads and changes the person's contacts, which every
+machine the person owns keeps, with or without a phone's address book. Only the kernel's owner may send it (`not_owner`),
+and a locked phone refuses it (`device_locked`). It replaces the `contacts` area of `Device`, which no longer exists. The
+step is in `action`, and the reply is `PersonContacts { contacts }`, told apart by `kind`.
+
+A contact is `{ id, details }`. `details` has a `name` (empty for one saved with a number or an address only), `phones`
+(`{ number, label? }` with `mobile`, `home`, `work` or `other`), `emails` (`{ address, label? }` with `home`, `work` or
+`other`), `aliases` (other names), `handles` (`{ namespace, value }`, what a service knows the person by), `note`,
+`organization`, `photo` (the sha256 of a person asset, read with `ReadPersonAsset`), `favorite` and `is_me`. What a
+contact does not have is left out.
+
+- `list { query?, limit?, offset? }` answers `list { contacts, total, next_offset? }` by name; `limit` is 1 to 2000, 50
+  when absent. `query` keeps those with it in a name, the organization, an address or a handle, and those whose number it
+  is, however it is written. `by_number { number }` answers everyone who has the number, and `get { id }` one `contact`.
+- `create { contact }`, `update { id, was?, now }` and `delete { id }`. An update changes what differs between `was`, the
+  contact as the editor opened it, and `now`, so what another machine changed meanwhile stays; without `was` the contact
+  says afterwards what `now` says. A client with an editor sends `was`.
+- Two contacts are shown as one only when they share a number or an address and their names are equal or one has none.
+  `maybe_one` answers the other pairs that may be one person, and `answer_maybe_one { one, other, same }` takes the
+  person's answer: they become one contact, or are not asked about again. No client and no agent answers for the person.
+- `preview_import { vcard_text? | path? }` says what an import of a vCard 2.1, 3.0 or 4.0 text or file of at most 16 MiB
+  would do, `import_vcard` does it, and `undo_import { batch_id }` takes one of the latest eight imports back until the
+  kernel stops. `kept` counts contacts that were changed since and stay. `export_vcard { ids?, offset? }` answers vCard
+  text in parts; the parts in their order, each asked for with the `next_offset` before it, are the file.
+- On a machine with a phone's address book (evolution-data-server), the kernel takes every contact of it over at its first
+  start, after it wrote a private copy and read it back, and keeps both the same from then on. `book_status` answers how it
+  stands: `no_address_book`, `not_taken_over`, `taking_over`, `take_over_failed` (nothing was changed, and it is tried
+  again), `taken_over { since_ms }`, `many_gone { since_ms, known, gone }` or `put_back`. Until the contacts are taken
+  over, names of callers still come from the phone's address book. `take_book_over` tries again at once or starts again
+  after `put_book_back`, which makes the address book as the copy has it and ends the exchange; the contacts here stay.
+  When many contacts were gone from the address book at once, nothing goes on until `answer_book_gone { deleted }`.
+
+The kernel resource `person_contacts` (no parameters) is `{ sequence, book }` and holds no contact: `sequence` moves with
+every change, whoever made it, and a client reads its list again then. `list`, `get`, `by_number`, `maybe_one`,
+`preview_import`, `export_vcard` and `book_status` are reads; they run again on a retry and are neither cached nor audited.
+Every other command is a change with a receipt.
+
+Contact data is the person's. A command record holds the step and ids only, so do receipt fingerprints; an answer is never
+in the command cache's file, `Debug` output shows counts, and the kernel logs no contact. Refusals are machine request
+errors: `contacts_not_found`, `contacts_invalid`, `contacts_limit_invalid`, `contacts_import_not_found`,
+`contacts_absent`, `contacts_unavailable`, `contacts_refused`, `contacts_book_not_taken_over`, `contacts_book_copy_failed`
+and `contacts_photos_failed`. `person-contacts-1052.json` pins the shapes (Rust test `person_contacts_1052_snapshot`).
+
+Minimum-client decision: a client that shows contacts requires 1052 (`contactsMinimumProtocolVersion`) and says that an
+older machine needs an update.
 
 ### Room state, finished tasks and machine resources
 

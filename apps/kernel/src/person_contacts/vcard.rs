@@ -667,43 +667,22 @@ impl Card {
             .any(|line| is_truthy(&line.text()))
     }
 
-    /// Removes `X-CHARIOX-MY-CARD` from the card. Returns `true` if the card changed.
-    pub(crate) fn clear_is_me(&mut self) -> bool {
-        let before = self.lines.len();
-        self.lines.retain(|line| line.name != "X-CHARIOX-MY-CARD");
-        self.lines.len() != before
-    }
-
-    /// Extracts validated inline base64 photo as `data:image/<subtype>;base64,<clean_b64>`.
-    pub(crate) fn photo_data_url(&self) -> Option<String> {
-        self.named("PHOTO").find_map(|line| {
-            let (subtype, bytes) = inline_photo(line)?;
-            Some(format!(
-                "data:image/{subtype};base64,{}",
-                base64_text(&bytes)
-            ))
-        })
-    }
-
     /// Builds a clean vCard 3.0 `PHOTO;ENCODING=b;TYPE=<SUBTYPE>:<b64>` line if this card has a
     /// valid inline photo.
     pub(crate) fn normalized_photo_line(&self) -> Option<Line> {
-        self.named("PHOTO").find_map(|line| {
-            let (_, bytes) = inline_photo(line)?;
-            Some(photo_line(&bytes))
-        })
+        self.named("PHOTO")
+            .find_map(|line| Some(photo_line(&inline_photo(line)?)))
     }
 
     /// The photo that is on the card itself.
     pub(crate) fn photo_on_card(&self) -> Option<Vec<u8>> {
-        self.named("PHOTO")
-            .find_map(|line| inline_photo(line).map(|(_, bytes)| bytes))
+        self.named("PHOTO").find_map(inline_photo)
     }
 
     /// The photo's bytes, from the card or from the file evolution-data-server moved them to.
     pub(crate) fn photo_bytes(&self) -> Option<Vec<u8>> {
         self.named("PHOTO").find_map(|line| {
-            inline_photo(line).map(|(_, bytes)| bytes).or_else(|| {
+            inline_photo(line).or_else(|| {
                 let bytes = read_photo_file(&photo_file(line)?, MAX_PHOTO_BYTES).ok()?;
                 is_photo(&bytes).then_some(bytes)
             })
@@ -724,11 +703,6 @@ impl Card {
     pub(crate) fn has_photo_line(&self) -> bool {
         self.named("PHOTO")
             .any(|line| !line.value.trim().is_empty())
-    }
-
-    /// Appends or replaces the card's `PHOTO` line with `photo`.
-    pub(crate) fn set_photo_line(&mut self, photo: Line) {
-        self.replace("PHOTO", Some(photo));
     }
 
     /// Reads all Chariox-managed fields from the card.
@@ -980,12 +954,12 @@ pub(crate) fn read_photo_file(path: &Path, limit: usize) -> std::io::Result<Vec<
     Ok(bytes)
 }
 
-fn inline_photo(line: &Line) -> Option<(&'static str, Vec<u8>)> {
+fn inline_photo(line: &Line) -> Option<Vec<u8>> {
     let raw_value = line.value.trim();
     if raw_value.is_empty() {
         return None;
     }
-    let (declared_subtype, payload) = if let Some(rest) = raw_value
+    let payload = if let Some(rest) = raw_value
         .get(..5)
         .filter(|head| head.eq_ignore_ascii_case("data:"))
         .and_then(|_| raw_value.get(5..))
@@ -993,27 +967,19 @@ fn inline_photo(line: &Line) -> Option<(&'static str, Vec<u8>)> {
         let (meta, data) = rest.split_once(',')?;
         let mut meta_parts = meta.split(';');
         let mime = meta_parts.next()?.trim();
-        let is_b64 = meta_parts.any(|part| part.trim().eq_ignore_ascii_case("base64"));
-        if !is_b64 {
+        if !meta_parts.any(|part| part.trim().eq_ignore_ascii_case("base64"))
+            || !mime.to_ascii_lowercase().starts_with("image/")
+        {
             return None;
         }
-        if !mime.to_ascii_lowercase().starts_with("image/") {
-            return None;
-        }
-        let subtype = normalize_image_subtype(mime)?;
-        (Some(subtype), data)
+        normalize_image_subtype(mime)?;
+        data
     } else if line.is_base64() {
-        let mut declared = None;
-        if let Some(media) = line.mediatype.as_deref() {
-            declared = Some(normalize_image_subtype(media)?);
+        let kinds = line.types.iter().filter(|kind| *kind != "PREF");
+        for kind in kinds.chain(line.mediatype.as_ref()) {
+            normalize_image_subtype(kind)?;
         }
-        for kind in &line.types {
-            if kind == "PREF" {
-                continue;
-            }
-            declared = Some(normalize_image_subtype(kind)?);
-        }
-        (declared, raw_value)
+        raw_value
     } else {
         return None;
     };
@@ -1029,11 +995,8 @@ fn inline_photo(line: &Line) -> Option<(&'static str, Vec<u8>)> {
     if decoded.is_empty() || decoded.len() > MAX_PHOTO_BYTES {
         return None;
     }
-    let sniffed = sniff_image_subtype(&decoded)?;
-    // If declared subtype was valid and matches or differs, prefer actual magic bytes so the
-    // data URL always matches the image payload.
-    let _ = declared_subtype;
-    Some((sniffed, decoded))
+    sniff_image_subtype(&decoded)?;
+    Some(decoded)
 }
 
 fn decode_hex_nibble(byte: u8) -> Option<u8> {

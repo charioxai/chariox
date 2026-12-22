@@ -192,15 +192,14 @@ async fn room_run_command_reaches_calls_contacts_notifications_and_settings_and_
         set_pin.payload
     );
 
-    // 5. Contacts command routes cleanly to Device::Contacts (may return Device absent in test env,
-    // never command-unrouted/admission-denied)
+    // 5. Contacts command routes cleanly to PersonContacts
     let contacts = room.run_cmd("contacts search Ana").await;
     let payload_str = contacts.payload.to_string();
     assert!(
         !payload_str.contains("not registered")
             && !payload_str.contains("room_tool_denied")
             && !payload_str.contains("Usage: contacts"),
-        "contacts search should route to Device::Contacts, got: {payload_str}"
+        "contacts search should route to PersonContacts, got: {payload_str}"
     );
 }
 
@@ -262,6 +261,13 @@ fn contacts_update_accepts_positional_id_and_json_id() {
     .expect("contacts command")
     .expect("json id update should parse");
     assert_eq!(positional, embedded);
+    assert_eq!(
+        positional["request"]["PersonContacts"]["command"],
+        serde_json::json!({
+            "action": "update", "id": "c-42",
+            "now": { "name": "Ana", "favorite": false, "is_me": false }
+        })
+    );
 }
 
 #[test]

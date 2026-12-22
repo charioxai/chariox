@@ -28,9 +28,6 @@ async fn areas_report_the_services_this_phone_runs() {
     let _modem = system.serve("org.freedesktop.ModemManager1").await;
     let _power = system.serve("org.freedesktop.UPower").await;
     let _logind = system.serve("org.freedesktop.login1").await;
-    let _contacts = session
-        .serve("org.gnome.evolution.dataserver.AddressBook10")
-        .await;
     let backlight = temp.path().join("backlight");
     std::fs::create_dir_all(backlight.join("ae94000.dsi.0")).unwrap();
     let runtime = temp.path().join("runtime");
@@ -73,7 +70,6 @@ async fn areas_report_the_services_this_phone_runs() {
                 available("logind backlight ae94000.dsi.0")
             ),
             (DeviceArea::Power, available("UPower")),
-            (DeviceArea::Contacts, available("evolution-data-server")),
             (DeviceArea::Lock, available("Chariox lock (logind)")),
             (DeviceArea::Airplane, available("NetworkManager and BlueZ")),
             (DeviceArea::Notifications, available("Chariox")),
@@ -132,10 +128,6 @@ async fn a_server_without_phone_services_says_what_is_missing() {
             (DeviceArea::Display, "This machine has no screen backlight."),
             (DeviceArea::Power, "UPower is not running on this machine."),
             (
-                DeviceArea::Contacts,
-                "evolution-data-server is not installed for this kernel's user."
-            ),
-            (
                 DeviceArea::Lock,
                 "This machine has no screen lock or backlight."
             ),
@@ -169,7 +161,6 @@ async fn a_machine_without_a_bus_names_the_missing_bus() {
         let expected = match area {
             DeviceArea::Sound => "PipeWire is not running for this kernel's user.",
             DeviceArea::Display => "This machine has no screen backlight.",
-            DeviceArea::Contacts => "This machine has no D-Bus session bus.",
             DeviceArea::Camera => "No camera detected on this machine.",
             _ => "This machine has no D-Bus system bus.",
         };

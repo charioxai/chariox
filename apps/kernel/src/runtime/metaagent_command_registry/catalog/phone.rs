@@ -27,17 +27,18 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
     MetaCommandDoc {
         name: "contacts",
         aliases: &[],
-        usage: "contacts <list|search|get|create|update|delete> [query|id] ['<json>']",
+        usage: "contacts <list|search|number|get|create|update|delete|duplicates> [query|number|id] ['<json>']",
         examples: &[
             "contacts list",
             "contacts search Ana",
+            "contacts number +34612345678",
             "contacts get <id>",
-            "contacts create '{\"name\":\"Ana\",\"phones\":[{\"number\":\"+34612345678\",\"label\":\"mobile\"}],\"emails\":[]}'",
+            "contacts create '{\"name\":\"Ana\",\"phones\":[{\"number\":\"+34612345678\",\"label\":\"mobile\"}]}'",
         ],
         tags: &["contacts", "phonebook", "address", "people", "number", "phone"],
         intents: &[
             "look up a contact's phone number or email",
-            "search the phone address book",
+            "search the address book",
             "add, update, or remove a contact",
         ],
         scope: "kernel",
@@ -45,7 +46,7 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         policy: MetaCommandPolicy::Allow,
         authority: "kernel owner access",
         routed: true,
-        description: "Read, search, create, update, or delete contacts in the phone's address book. Pass `kernel` in JSON for another machine.",
+        description: "Read, search, create, update, or delete the person's contacts, or list the pairs that may be one person. Works on every machine; pass `kernel` in JSON for another one.",
     },
     MetaCommandDoc {
         name: "settings",

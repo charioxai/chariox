@@ -173,10 +173,6 @@ impl DeviceServices {
         }
     }
 
-    pub(crate) fn contacts_mark(&self) -> String {
-        self.panels.mark(Followed::Area(DeviceArea::Contacts))
-    }
-
     pub(crate) async fn handle_asking<F>(
         &self,
         command: DeviceCommand,
@@ -272,7 +268,6 @@ impl DeviceServices {
             | DeviceCommand::Sound(_)
             | DeviceCommand::Display(_)
             | DeviceCommand::Power(_)
-            | DeviceCommand::Contacts(_)
             | DeviceCommand::Location(_)
             | DeviceCommand::Camera(_) => Err(DaemonError::MachineRequest {
                 code: "device_unsupported".to_owned(),

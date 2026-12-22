@@ -682,7 +682,10 @@ mod tests {
             include_str!("../device/sound.rs"),
             include_str!("../device/display.rs"),
             include_str!("../device/power.rs"),
-            include_str!("../device/contacts.rs"),
+            include_str!("../device/address_book.rs"),
+            include_str!("router/person_contacts.rs"),
+            include_str!("router/person_contacts/import.rs"),
+            include_str!("state/address_book.rs"),
             include_str!("../device/unsupported.rs"),
         ] {
             // A code is a whole string literal, so it stands alone between two quotes.

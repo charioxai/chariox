@@ -1,5 +1,5 @@
 //! Cards as other apps write them: what Chariox reads of them and what a change leaves alone.
-use super::vcard::{Card, Fields};
+use super::vcard::{Card, Fields, MAX_PHOTO_BYTES};
 use crate::local::{ContactPhone, ContactPhoneLabel};
 
 fn fields(name: &str, numbers: &[&str]) -> Fields {
@@ -146,10 +146,7 @@ fn vcard_21_quoted_printable_and_blank_line_terminated_base64_photo_parse_cleanl
     assert_eq!(card.phones(), fields("", &["+44 7700 900123"]).phones);
     assert_eq!(card.note().as_deref(), Some("Line one\nLine two ✓"));
     assert_eq!(card.organization().as_deref(), Some("Café GmbH"));
-    assert_eq!(
-        card.photo_data_url().as_deref(),
-        Some(format!("data:image/jpeg;base64,{jpeg_b64}").as_str())
-    );
+    assert_eq!(card.photo_on_card(), Some(photo_of(&jpeg_b64)));
 }
 
 #[test]
@@ -210,10 +207,7 @@ fn apple_grouped_labels_and_vcard_40_uri_properties_parse_cleanly() {
             },
         ]
     );
-    assert_eq!(
-        card.photo_data_url().as_deref(),
-        Some(format!("data:image/png;base64,{png_b64}").as_str())
-    );
+    assert_eq!(card.photo_on_card(), Some(photo_of(&png_b64)));
 }
 
 #[test]
@@ -221,14 +215,14 @@ fn photo_validation_rejects_svg_non_images_uris_and_oversized_payloads() {
     use base64::Engine as _;
     let svg =
         Card::parse("BEGIN:VCARD\r\nPHOTO:data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=\r\nEND:VCARD");
-    assert_eq!(svg.photo_data_url(), None);
+    assert_eq!(svg.photo_on_card(), None);
 
     let fake_jpeg =
         Card::parse("BEGIN:VCARD\r\nPHOTO;ENCODING=b;TYPE=JPEG:PHNjcmlwdD4=\r\nEND:VCARD");
-    assert_eq!(fake_jpeg.photo_data_url(), None);
+    assert_eq!(fake_jpeg.photo_on_card(), None);
 
     let uri = Card::parse("BEGIN:VCARD\r\nPHOTO;VALUE=uri:file:///tmp/photo.jpg\r\nEND:VCARD");
-    assert_eq!(uri.photo_data_url(), None);
+    assert_eq!(uri.photo_on_card(), None);
 
     let mut oversized = vec![0xFF, 0xD8, 0xFF, 0xE0];
     oversized.resize(MAX_PHOTO_BYTES + 1, 0x42);
@@ -236,7 +230,7 @@ fn photo_validation_rejects_svg_non_images_uris_and_oversized_payloads() {
     let too_big = Card::parse(&format!(
         "BEGIN:VCARD\r\nPHOTO;ENCODING=b;TYPE=JPEG:{oversized_b64}\r\nEND:VCARD"
     ));
-    assert_eq!(too_big.photo_data_url(), None);
+    assert_eq!(too_big.photo_on_card(), None);
 
     let mut at_limit = vec![0xFF, 0xD8, 0xFF, 0xE0];
     at_limit.resize(MAX_PHOTO_BYTES, 0x42);
@@ -244,7 +238,86 @@ fn photo_validation_rejects_svg_non_images_uris_and_oversized_payloads() {
     let ok = Card::parse(&format!(
         "BEGIN:VCARD\r\nPHOTO;ENCODING=b;TYPE=JPEG:{at_limit_b64}\r\nEND:VCARD"
     ));
-    assert!(ok
-        .photo_data_url()
-        .is_some_and(|url| url.starts_with("data:image/jpeg;base64,")));
+    assert_eq!(ok.photo_on_card(), Some(at_limit));
+}
+
+fn photo_of(text: &str) -> Vec<u8> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .unwrap()
+}
+
+#[test]
+fn a_changed_card_keeps_every_line_that_was_not_changed() {
+    use crate::person_contacts::{details_on_card, BookCards, Cards as _};
+    let before = [
+        "BEGIN:VCARD",
+        "VERSION:3.0",
+        "UID:pas-id-7",
+        "FN:Ana García",
+        "N:García;Ana;María;Dr.;",
+        "TEL;TYPE=CELL:+34 612 345 678",
+        "ORG:Harbour Ltd;Pilots",
+        "NOTE:met at the harbour",
+        "X-PHONE-RINGTONE:waves",
+        "END:VCARD",
+    ]
+    .join("\r\n");
+    let mut details = details_on_card(&before);
+    details.name = "Ana García López".into();
+    details.note = None;
+    details.favorite = true;
+    let after = BookCards(&|_| None).with_details(Some(&before), &details, "a", false);
+    assert_eq!(
+        after,
+        [
+            "BEGIN:VCARD",
+            "VERSION:3.0",
+            "UID:pas-id-7",
+            "FN:Ana García López",
+            "N:López;Ana García;;;",
+            "TEL;TYPE=CELL:+34 612 345 678",
+            "ORG:Harbour Ltd;Pilots",
+            "X-PHONE-RINGTONE:waves",
+            "X-FOLKS-FAVOURITE:true",
+            "END:VCARD",
+        ]
+        .join("\r\n")
+    );
+    // Taking the star off clears Evolution's too.
+    let starred = after.replace("X-FOLKS-FAVOURITE:true", "X-EVOLUTION-STARRED:true");
+    let mut details = details_on_card(&starred);
+    assert!(details.favorite);
+    details.favorite = false;
+    let plain = BookCards(&|_| None).with_details(Some(&starred), &details, "a", false);
+    assert!(
+        !plain.contains("STARRED") && !plain.contains("FAVOURITE"),
+        "{plain}"
+    );
+}
+
+#[test]
+fn text_of_every_alphabet_is_written_whole_and_reads_back() {
+    use crate::person_contacts::{details_on_card, BookCards, Cards as _, Details, Item};
+    let details = Details {
+        name: "Núñez, María; José".into(),
+        organization: Some("Núñez, Hijos; Cía.".into()),
+        note: Some(format!(
+            "Gate code: 4711\nring twice, then wait\\knock; Καλημέρα, 你好; مرحبا {}",
+            "Ω, ".repeat(60).trim()
+        )),
+        items: vec![
+            Item::Email(crate::local::ContactEmail {
+                address: "王小明@example.org".into(),
+                label: Some(crate::local::ContactEmailLabel::Home),
+            }),
+            Item::Alias("One, Two".into()),
+        ],
+        ..Details::default()
+    };
+    let card = BookCards(&|_| None).with_details(None, &details, "a", true);
+    // A long line is folded inside vCard's width and never inside a character.
+    assert!(card.lines().all(|line| line.len() <= 75), "{card}");
+    assert!(details_on_card(&card) == details, "{card}");
 }

@@ -40,10 +40,11 @@ pub enum PersonContactsCommand {
         contact: ContactDetails,
     },
     /// Changes what differs between `was`, the contact as the editor opened it, and `now`. What another machine
-    /// changed in between stays.
+    /// changed in between stays. Without `was` the contact says afterwards what `now` says.
     Update {
         id: String,
-        was: ContactDetails,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        was: Option<ContactDetails>,
         now: ContactDetails,
     },
     Delete {
@@ -111,6 +112,20 @@ impl fmt::Debug for PersonContactsCommand {
 }
 
 impl PersonContactsCommand {
+    /// A read changes no contact, so it may simply run again.
+    pub fn is_read(&self) -> bool {
+        matches!(
+            self,
+            Self::List { .. }
+                | Self::Get { .. }
+                | Self::ByNumber { .. }
+                | Self::MaybeOne
+                | Self::PreviewImport { .. }
+                | Self::ExportVcard { .. }
+                | Self::BookStatus
+        )
+    }
+
     /// The command as logs and command records tell it.
     pub(crate) fn without_contact(&self) -> serde_json::Value {
         match self {
@@ -321,4 +336,91 @@ pub enum ContactBookState {
         known: u32,
         gone: u32,
     },
+}
+
+/// One phone number of a contact, written as the person wrote it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactPhone {
+    pub number: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<ContactPhoneLabel>,
+}
+
+impl fmt::Debug for ContactPhone {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ContactPhone([REDACTED])")
+    }
+}
+
+/// The labels the phone's contacts app shows for a number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactPhoneLabel {
+    Mobile,
+    Home,
+    Work,
+    /// Another kind of number, such as a fax.
+    Other,
+}
+
+/// One email address of a contact.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactEmail {
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<ContactEmailLabel>,
+}
+
+impl fmt::Debug for ContactEmail {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ContactEmail([REDACTED])")
+    }
+}
+
+/// The labels the phone's contacts app shows for an email address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactEmailLabel {
+    Home,
+    Work,
+    Other,
+}
+
+/// What importing one vCard entry would do to the address book.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactImportAction {
+    Create,
+    Merge,
+    Unchanged,
+}
+
+/// One non-skipped contact in a vCard import preview. `Debug` tells the action, target id and counts only.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContactImportPreviewItem {
+    pub action: ContactImportAction,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_name: Option<String>,
+    pub phones: Vec<ContactPhone>,
+    pub emails: Vec<ContactEmail>,
+    pub has_photo: bool,
+}
+
+impl fmt::Debug for ContactImportPreviewItem {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ContactImportPreviewItem")
+            .field("action", &self.action)
+            .field("existing_id", &self.existing_id)
+            .field("phones", &self.phones.len())
+            .field("emails", &self.emails.len())
+            .field("has_photo", &self.has_photo)
+            .finish_non_exhaustive()
+    }
 }

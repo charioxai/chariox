@@ -107,12 +107,23 @@ pub(crate) fn people<'a>(records: impl IntoIterator<Item = &'a ContactRecord>) -
     People { people, maybe_one }
 }
 
-/// Whether one name is the other with something left out, as `anna` is of `anna example`.
+/// Whether one name is the other with something left out or cut short, as `anna` and `a. example` are of
+/// `anna example`.
 fn is_part_of(one: &str, other: &str) -> bool {
-    let words =
-        |name: &str| -> BTreeSet<String> { name.split_whitespace().map(str::to_owned).collect() };
+    let words = |name: &str| -> Vec<String> {
+        name.split_whitespace()
+            .map(|word| word.trim_end_matches('.').to_owned())
+            .filter(|word| !word.is_empty())
+            .collect()
+    };
     let (one, other) = (words(one), words(other));
-    !one.is_empty() && !other.is_empty() && (one.is_subset(&other) || other.is_subset(&one))
+    let is_in = |short: &[String], long: &[String]| {
+        !short.is_empty()
+            && short
+                .iter()
+                .all(|word| long.iter().any(|whole| whole.starts_with(word.as_str())))
+    };
+    is_in(&one, &other) || is_in(&other, &one)
 }
 
 struct Contact<'a> {

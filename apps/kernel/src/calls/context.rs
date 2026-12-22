@@ -642,10 +642,13 @@ mod tests {
 
     #[test]
     fn row_1371_contacts_directory_sorts_favorites_first_and_caps_at_limit() {
+        let ids: Vec<String> = (0..MAX_BRIEF_CONTACTS + 10)
+            .map(|i| format!("c-{i}"))
+            .collect();
         let mut contacts = Vec::new();
-        for i in 0..(MAX_BRIEF_CONTACTS + 10) {
+        for (i, id) in ids.iter().enumerate() {
             contacts.push(contact(
-                &format!("c-{i}"),
+                id,
                 &format!("Contact {i:03}"),
                 &[(&format!("+35840000{i:04}"), ContactPhoneLabel::Mobile)],
                 None,

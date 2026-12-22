@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Device services: a phone's system controls (Wi-Fi, Bluetooth, mobile data, sound, brightness,
-//! battery, contacts) on the standard Linux services the desktop shell uses, so Chariox and the
+//! battery) on the standard Linux services the desktop shell uses, so Chariox and the
 //! phone's own apps always see the same state. Clients and agents reach them through one kernel
 //! request (`LocalDaemonRequest::Device`).
 use crate::error::DaemonError;
@@ -19,6 +19,8 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 use zbus::{fdo::DBusProxy, names::BusName, Connection};
 
 mod address_book;
+#[cfg(test)]
+mod address_book_tests;
 mod airplane;
 #[cfg(test)]
 mod airplane_tests;
@@ -36,9 +38,6 @@ mod camera_tests;
 mod camera_thermal;
 mod camera_viewfinder;
 pub(crate) mod connectivity_guard;
-mod contacts;
-#[cfg(test)]
-mod contacts_tests;
 mod display;
 #[cfg(test)]
 mod display_tests;
@@ -308,7 +307,6 @@ pub struct DeviceServices {
     environment: DeviceEnvironment,
     buses: Arc<BusPool>,
     bluetooth_scan: bluetooth::Scan,
-    contacts_undo: contacts::ImportUndoStore,
     connectivity_guard: connectivity_guard::ConnectivityGuard,
     connectivity_persist_lock: tokio::sync::Mutex<()>,
     lock: lock::LockController,
@@ -318,14 +316,8 @@ pub struct DeviceServices {
     radio_lock: tokio::sync::Mutex<()>,
     notification_lock: tokio::sync::Mutex<()>,
     #[cfg(test)]
-    test_contacts: std::sync::Mutex<Option<TestContacts>>,
-    #[cfg(test)]
     pub(crate) test_data_cut: std::sync::atomic::AtomicBool,
 }
-
-/// A test's address book: `None` while it does not answer yet; a dropped sender is one that failed.
-#[cfg(test)]
-type TestContacts = tokio::sync::watch::Receiver<Option<Vec<crate::local::ContactSummary>>>;
 
 /// How long a ringing call waits to learn whether it cut this machine's mobile data.
 const DATA_CUT_WAIT: Duration = Duration::from_millis(150);
@@ -336,10 +328,7 @@ const BLUETOOTH: (&str, &str) = ("org.bluez", "BlueZ");
 const MODEM: (&str, &str) = ("org.freedesktop.ModemManager1", "ModemManager");
 const POWER: (&str, &str) = ("org.freedesktop.UPower", "UPower");
 const LOGIND: &str = "org.freedesktop.login1";
-const ADDRESS_BOOK: (&str, &str) = (
-    "org.gnome.evolution.dataserver.AddressBook10",
-    "evolution-data-server",
-);
+const ADDRESS_BOOK: &str = "org.gnome.evolution.dataserver.AddressBook10";
 
 impl DeviceServices {
     pub fn new(environment: DeviceEnvironment) -> Self {
@@ -353,7 +342,6 @@ impl DeviceServices {
         ));
         Self {
             bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
-            contacts_undo: contacts::ImportUndoStore::new(),
             connectivity_guard: connectivity_guard::ConnectivityGuard::new(),
             connectivity_persist_lock: tokio::sync::Mutex::new(()),
             lock,
@@ -364,8 +352,6 @@ impl DeviceServices {
             panels: Panels::new(),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
-            #[cfg(test)]
-            test_contacts: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_data_cut: Default::default(),
         }
@@ -380,7 +366,6 @@ impl DeviceServices {
         );
         Self {
             bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
-            contacts_undo: contacts::ImportUndoStore::new(),
             connectivity_guard: connectivity_guard::ConnectivityGuard::new(),
             connectivity_persist_lock: tokio::sync::Mutex::new(()),
             lock,
@@ -391,7 +376,6 @@ impl DeviceServices {
             panels: Panels::new(),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
-            test_contacts: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_data_cut: Default::default(),
         }
@@ -410,7 +394,6 @@ impl DeviceServices {
         );
         Self {
             bluetooth_scan: bluetooth::Scan::lasting(environment.waits.bluetooth_scan),
-            contacts_undo: contacts::ImportUndoStore::new(),
             connectivity_guard: connectivity_guard::ConnectivityGuard::new(),
             connectivity_persist_lock: tokio::sync::Mutex::new(()),
             lock,
@@ -421,28 +404,9 @@ impl DeviceServices {
             panels: Panels::new(),
             radio_lock: tokio::sync::Mutex::new(()),
             notification_lock: tokio::sync::Mutex::new(()),
-            test_contacts: std::sync::Mutex::new(None),
             #[cfg(test)]
             test_data_cut: Default::default(),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_test_contacts(&self, list: Vec<crate::local::ContactSummary>) {
-        self.hold_test_contacts().send_replace(Some(list));
-    }
-
-    /// The address book answers once the returned sender gives it its contacts.
-    #[cfg(test)]
-    pub(crate) fn hold_test_contacts(
-        &self,
-    ) -> tokio::sync::watch::Sender<Option<Vec<crate::local::ContactSummary>>> {
-        let (sender, contacts) = tokio::sync::watch::channel(None);
-        *self
-            .test_contacts
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(contacts);
-        sender
     }
 
     #[cfg(test)]
@@ -867,12 +831,6 @@ impl DeviceServices {
         })
     }
 
-    /// A mark of the address book that moves whenever a contact may have changed. It stands
-    /// for the contacts in a feed, which carries none of them.
-    pub(crate) fn contacts_mark(&self) -> String {
-        self.panels.mark(Followed::Area(DeviceArea::Contacts))
-    }
-
     /// Whether the network has taken away the mobile data this machine reaches the internet over. Asked while a call
     /// rings, so services that do not answer at once count as "not known": `false`.
     pub(crate) async fn mobile_data_cut(&self) -> bool {
@@ -954,40 +912,6 @@ impl DeviceServices {
                     .await?;
                 Ok(DeviceResult::Power { power })
             }
-            DeviceCommand::Contacts(command) => {
-                #[cfg(test)]
-                if let crate::local::ContactsCommand::List { .. } = &command {
-                    let book = self
-                        .test_contacts
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .clone();
-                    if let Some(mut book) = book {
-                        let contacts = book
-                            .wait_for(Option::is_some)
-                            .await
-                            .map_err(|_| DaemonError::LocalTransport {
-                                operation: "read test contacts",
-                                message: "the address book did not answer".into(),
-                            })?
-                            .clone()
-                            .unwrap_or_default();
-                        let total = contacts.len() as u32;
-                        return Ok(DeviceResult::Contacts {
-                            contacts: crate::local::ContactsResult::List {
-                                contacts,
-                                total,
-                                next_offset: None,
-                            },
-                        });
-                    }
-                }
-                let session = self.request_bus(Bus::Session, waits.call).await?;
-                let contacts = contacts::Contacts::new(&session, Some(&self.contacts_undo))
-                    .run(command)
-                    .await?;
-                Ok(DeviceResult::Contacts { contacts })
-            }
             DeviceCommand::Lock(command) => {
                 let system = self.connect(Bus::System, waits.call).await.ok();
                 let session = self.connect(Bus::Session, waits.call).await.ok();
@@ -1063,7 +987,6 @@ impl DeviceServices {
                     },
                     Err(missing) => absent(missing.reason()),
                 },
-                DeviceArea::Contacts => installed(&session, ADDRESS_BOOK).await,
                 DeviceArea::Lock => self.lock_availability(&system, &session).await,
                 DeviceArea::Camera => self.camera.availability().await,
                 DeviceArea::Location => location::availability(&system).await,
@@ -1204,9 +1127,9 @@ async fn follow_source(
         Followed::Area(DeviceArea::Display) => {
             display::follow(&environment.backlight_dir, tell).await;
         }
-        Followed::Area(DeviceArea::Contacts) => {
+        Followed::AddressBook => {
             if let Ok(session) = buses.connect_watch(environment, Bus::Session).await {
-                contacts::follow(&session, tell).await;
+                address_book::follow(&session, tell).await;
             }
         }
         Followed::Area(DeviceArea::Lock) => {
@@ -1375,37 +1298,6 @@ fn could_not_ask(service: &str, error: &zbus::fdo::Error) -> DeviceAvailability 
     absent(format!(
         "D-Bus did not say whether {service} is there. Try again."
     ))
-}
-
-/// A session service started on demand counts once it is installed, running or not.
-async fn installed(
-    bus: &Result<DBusProxy<'static>, String>,
-    (name, service): (&str, &str),
-) -> DeviceAvailability {
-    let bus = match bus {
-        Ok(bus) => bus,
-        Err(reason) => return absent(reason.clone()),
-    };
-    match bus.name_has_owner(bus_name(name)).await {
-        Ok(true) => {
-            return DeviceAvailability::Available {
-                service: service.into(),
-            }
-        }
-        Ok(false) => {}
-        Err(error) => return could_not_ask(service, &error),
-    }
-    match bus.list_activatable_names().await {
-        Ok(names) if names.iter().any(|candidate| candidate.as_str() == name) => {
-            DeviceAvailability::Available {
-                service: service.into(),
-            }
-        }
-        Ok(_) => absent(format!(
-            "{service} is not installed for this kernel's user."
-        )),
-        Err(error) => could_not_ask(service, &error),
-    }
 }
 
 fn bus_name(name: &str) -> BusName<'_> {

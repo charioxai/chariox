@@ -21,8 +21,6 @@ pub enum DeviceArea {
     Display,
     /// Battery and charging (UPower).
     Power,
-    /// The address book shared with the phone's own apps (evolution-data-server).
-    Contacts,
     /// Screen lock (Chariox PIN lock and the desktop shell's lock state).
     Lock,
     Airplane,
@@ -33,14 +31,13 @@ pub enum DeviceArea {
 }
 
 impl DeviceArea {
-    pub const ALL: [DeviceArea; 12] = [
+    pub const ALL: [DeviceArea; 11] = [
         DeviceArea::Network,
         DeviceArea::Bluetooth,
         DeviceArea::Modem,
         DeviceArea::Sound,
         DeviceArea::Display,
         DeviceArea::Power,
-        DeviceArea::Contacts,
         DeviceArea::Lock,
         DeviceArea::Airplane,
         DeviceArea::Notifications,
@@ -66,8 +63,6 @@ pub enum DeviceCommand {
     Display(DisplayCommand),
     /// Battery and charging through UPower; read only.
     Power(PowerCommand),
-    /// The person's address book through evolution-data-server, the one the phone's own apps use.
-    Contacts(ContactsCommand),
     /// Screen lock on this device: Chariox PIN lock and shell lock state.
     Lock(LockCommand),
     Airplane(AirplaneCommand),
@@ -107,12 +102,6 @@ impl DeviceCommand {
                 | Self::Power(PowerCommand::Status)
                 | Self::Airplane(AirplaneCommand::Status)
                 | Self::Notifications(NotificationsCommand::Status)
-                | Self::Contacts(
-                    ContactsCommand::List { .. }
-                        | ContactsCommand::Get { .. }
-                        | ContactsCommand::PreviewImport { .. }
-                        | ContactsCommand::ExportVcard { .. },
-                )
                 | Self::Lock(LockCommand::Status)
                 | Self::Location(
                     LocationCommand::Status {}
@@ -138,7 +127,6 @@ impl DeviceCommand {
             Self::Sound(_) => DeviceArea::Sound,
             Self::Display(_) => DeviceArea::Display,
             Self::Power(_) => DeviceArea::Power,
-            Self::Contacts(_) => DeviceArea::Contacts,
             Self::Lock(_) => DeviceArea::Lock,
             Self::Airplane(_) => DeviceArea::Airplane,
             Self::Notifications(_) => DeviceArea::Notifications,
@@ -147,23 +135,21 @@ impl DeviceCommand {
         })
     }
 
-    /// The read that answers everything the settings panel of `area` shows. The address book
-    /// has none: its list depends on what the person searches for.
-    pub fn status_of(area: DeviceArea) -> Option<Self> {
-        Some(match area {
+    /// The read that answers everything the settings panel of `area` shows.
+    pub fn status_of(area: DeviceArea) -> Self {
+        match area {
             DeviceArea::Network => Self::Wifi(WifiCommand::Status {}),
             DeviceArea::Bluetooth => Self::Bluetooth(BluetoothCommand::Status),
             DeviceArea::Modem => Self::Mobile(MobileCommand::Status),
             DeviceArea::Sound => Self::Sound(SoundCommand::Status),
             DeviceArea::Display => Self::Display(DisplayCommand::Status),
             DeviceArea::Power => Self::Power(PowerCommand::Status),
-            DeviceArea::Contacts => return None,
             DeviceArea::Lock => Self::Lock(LockCommand::Status),
             DeviceArea::Airplane => Self::Airplane(AirplaneCommand::Status),
             DeviceArea::Notifications => Self::Notifications(NotificationsCommand::Status),
             DeviceArea::Location => Self::Location(LocationCommand::Status {}),
             DeviceArea::Camera => Self::Camera(CameraCommand::Status {}),
-        })
+        }
     }
 
     /// How long the command may wait for a network or another device before it answers; zero
@@ -292,201 +278,6 @@ pub enum DisplayCommand {
 pub enum PowerCommand {
     /// The battery's charge, whether it charges, and whether the machine is on external power.
     Status,
-}
-
-/// How many contacts `list` answers with when the request names no `limit`.
-pub const CONTACTS_LIST_LIMIT: u16 = 50;
-/// The most contacts one `list` answers with.
-pub const CONTACTS_LIST_LIMIT_MAX: u16 = 2000;
-
-/// Contact data is the person's: `Debug` tells the step, the contact's id and counts only.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ContactsCommand {
-    /// The contacts sorted by name. `query` keeps those whose name, organization or an email
-    /// address contains it, or one of whose phone numbers it is: spaces, dashes and brackets do
-    /// not count, and a national number finds its `+` country-code form. `limit` is 1 to 2000,
-    /// 50 when absent.
-    List {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        query: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        limit: Option<u16>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        offset: Option<u32>,
-    },
-    /// One contact with its note, organization, favorite/My Card flags and photo.
-    Get { id: String },
-    /// Adds a contact; it needs a name, a phone number or an email address.
-    Create {
-        name: String,
-        phones: Vec<ContactPhone>,
-        emails: Vec<ContactEmail>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        note: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        organization: Option<String>,
-        #[serde(default)]
-        favorite: bool,
-        #[serde(default)]
-        is_me: bool,
-    },
-    /// Replaces these fields of a contact: a phone, an email, the note or the organization left
-    /// out is removed. Everything else the address book holds about the contact, such as its
-    /// photo and addresses, stays as it is.
-    Update {
-        id: String,
-        name: String,
-        phones: Vec<ContactPhone>,
-        emails: Vec<ContactEmail>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        note: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        organization: Option<String>,
-        #[serde(default)]
-        favorite: bool,
-        #[serde(default)]
-        is_me: bool,
-    },
-    /// Removes a contact from the address book, for the phone's own apps too.
-    Delete { id: String },
-    /// Dry-run preview of importing a vCard 2.1/3.0/4.0 file or inline text; mutates nothing.
-    PreviewImport {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        vcard_text: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        path: Option<String>,
-    },
-    /// Imports a vCard 2.1/3.0/4.0 file or inline text, merging duplicates and recording an
-    /// in-memory undo batch.
-    ImportVcard {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        vcard_text: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        path: Option<String>,
-    },
-    /// Reverts a recent `import_vcard` batch, removing created contacts and restoring merged ones.
-    UndoImport { batch_id: String },
-    /// Exports all contacts (when `ids` is absent or empty) or the named contacts as vCard text.
-    ExportVcard {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        ids: Option<Vec<String>>,
-    },
-}
-
-impl fmt::Debug for ContactsCommand {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::List {
-                query,
-                limit,
-                offset,
-            } => formatter
-                .debug_struct("List")
-                .field("query", &query.as_ref().map(|_| "[REDACTED]"))
-                .field("limit", limit)
-                .field("offset", offset)
-                .finish(),
-            Self::Get { id } => formatter.debug_struct("Get").field("id", id).finish(),
-            Self::Create {
-                phones,
-                emails,
-                favorite,
-                is_me,
-                ..
-            } => formatter
-                .debug_struct("Create")
-                .field("phones", &phones.len())
-                .field("emails", &emails.len())
-                .field("favorite", favorite)
-                .field("is_me", is_me)
-                .finish_non_exhaustive(),
-            Self::Update {
-                id,
-                phones,
-                emails,
-                favorite,
-                is_me,
-                ..
-            } => formatter
-                .debug_struct("Update")
-                .field("id", id)
-                .field("phones", &phones.len())
-                .field("emails", &emails.len())
-                .field("favorite", favorite)
-                .field("is_me", is_me)
-                .finish_non_exhaustive(),
-            Self::Delete { id } => formatter.debug_struct("Delete").field("id", id).finish(),
-            Self::PreviewImport { vcard_text, path } => formatter
-                .debug_struct("PreviewImport")
-                .field("has_vcard_text", &vcard_text.is_some())
-                .field("has_path", &path.is_some())
-                .finish(),
-            Self::ImportVcard { vcard_text, path } => formatter
-                .debug_struct("ImportVcard")
-                .field("has_vcard_text", &vcard_text.is_some())
-                .field("has_path", &path.is_some())
-                .finish(),
-            Self::UndoImport { batch_id } => formatter
-                .debug_struct("UndoImport")
-                .field("batch_id", batch_id)
-                .finish(),
-            Self::ExportVcard { ids } => formatter
-                .debug_struct("ExportVcard")
-                .field("ids_count", &ids.as_ref().map(Vec::len))
-                .finish(),
-        }
-    }
-}
-
-/// One phone number of a contact, written as the person wrote it.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ContactPhone {
-    pub number: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<ContactPhoneLabel>,
-}
-
-impl fmt::Debug for ContactPhone {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("ContactPhone([REDACTED])")
-    }
-}
-
-/// The labels the phone's contacts app shows for a number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ContactPhoneLabel {
-    Mobile,
-    Home,
-    Work,
-    /// Another kind of number, such as a fax.
-    Other,
-}
-
-/// One email address of a contact.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ContactEmail {
-    pub address: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<ContactEmailLabel>,
-}
-
-impl fmt::Debug for ContactEmail {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("ContactEmail([REDACTED])")
-    }
-}
-
-/// The labels the phone's contacts app shows for an email address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ContactEmailLabel {
-    Home,
-    Work,
-    Other,
 }
 
 /// A SIM PIN the person typed. Redacted in `Debug`, request logs and replays; zeroed on drop.
@@ -648,10 +439,6 @@ pub enum DeviceResult {
     /// The battery's state.
     Power {
         power: PowerState,
-    },
-    /// What the contacts command found or left in the address book.
-    Contacts {
-        contacts: ContactsResult,
     },
     /// The device screen-lock state after the command.
     Lock {
@@ -912,225 +699,6 @@ pub enum BatteryWarning {
     Critical,
     /// So low that the machine is about to shut down or hibernate by itself.
     ShutdownImminent,
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ContactsResult {
-    /// The answer to `list`: the first `limit` matching contacts by name, then by id. `total`
-    /// counts every match, so it is larger than the list when the limit cut it.
-    List {
-        contacts: Vec<ContactSummary>,
-        total: u32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        next_offset: Option<u32>,
-    },
-    /// The answer to `get`, `create` and `update`: the contact as the address book holds it now.
-    Contact { contact: Contact },
-    /// The answer to `delete`: the contact with this id is gone.
-    Deleted { id: String },
-    /// The answer to `preview_import`: what importing this vCard payload would create or merge.
-    ImportPreview {
-        total_in_file: u32,
-        new_count: u32,
-        merge_count: u32,
-        unchanged_count: u32,
-        skipped_count: u32,
-        items: Vec<ContactImportPreviewItem>,
-    },
-    /// The answer to `import_vcard`: what was created or merged and the batch id for undo.
-    Imported {
-        batch_id: String,
-        total_in_file: u32,
-        created: u32,
-        merged: u32,
-        unchanged: u32,
-        skipped: u32,
-    },
-    /// The answer to `undo_import`: how many contacts were removed and restored.
-    ImportUndone {
-        batch_id: String,
-        removed: u32,
-        restored: u32,
-    },
-    /// The answer to `export_vcard`: vCard text for the exported contacts.
-    Exported { vcard_text: String, count: u32 },
-}
-
-impl fmt::Debug for ContactsResult {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::List {
-                contacts,
-                total,
-                next_offset,
-            } => formatter
-                .debug_struct("List")
-                .field("contacts", contacts)
-                .field("total", total)
-                .field("next_offset", next_offset)
-                .finish(),
-            Self::Contact { contact } => formatter
-                .debug_struct("Contact")
-                .field("contact", contact)
-                .finish(),
-            Self::Deleted { id } => formatter.debug_struct("Deleted").field("id", id).finish(),
-            Self::ImportPreview {
-                total_in_file,
-                new_count,
-                merge_count,
-                unchanged_count,
-                skipped_count,
-                items,
-            } => formatter
-                .debug_struct("ImportPreview")
-                .field("total_in_file", total_in_file)
-                .field("new_count", new_count)
-                .field("merge_count", merge_count)
-                .field("unchanged_count", unchanged_count)
-                .field("skipped_count", skipped_count)
-                .field("items", &items.len())
-                .finish(),
-            Self::Imported {
-                batch_id,
-                total_in_file,
-                created,
-                merged,
-                unchanged,
-                skipped,
-            } => formatter
-                .debug_struct("Imported")
-                .field("batch_id", batch_id)
-                .field("total_in_file", total_in_file)
-                .field("created", created)
-                .field("merged", merged)
-                .field("unchanged", unchanged)
-                .field("skipped", skipped)
-                .finish(),
-            Self::ImportUndone {
-                batch_id,
-                removed,
-                restored,
-            } => formatter
-                .debug_struct("ImportUndone")
-                .field("batch_id", batch_id)
-                .field("removed", removed)
-                .field("restored", restored)
-                .finish(),
-            Self::Exported { vcard_text, count } => formatter
-                .debug_struct("Exported")
-                .field("bytes", &vcard_text.len())
-                .field("count", count)
-                .finish(),
-        }
-    }
-}
-
-/// What importing one vCard entry would do to the address book.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ContactImportAction {
-    Create,
-    Merge,
-    Unchanged,
-}
-
-/// One non-skipped contact in a vCard import preview. `Debug` tells the action, target id and counts only.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ContactImportPreviewItem {
-    pub action: ContactImportAction,
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub existing_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub existing_name: Option<String>,
-    pub phones: Vec<ContactPhone>,
-    pub emails: Vec<ContactEmail>,
-    pub has_photo: bool,
-}
-
-impl fmt::Debug for ContactImportPreviewItem {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ContactImportPreviewItem")
-            .field("action", &self.action)
-            .field("existing_id", &self.existing_id)
-            .field("phones", &self.phones.len())
-            .field("emails", &self.emails.len())
-            .field("has_photo", &self.has_photo)
-            .finish_non_exhaustive()
-    }
-}
-
-/// A contact as a list shows it. `Debug` tells its id and counts only.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ContactSummary {
-    /// The address book's own id of the contact; `get`, `update` and `delete` name it by this.
-    pub id: String,
-    /// The name the phone's apps show; empty for a contact saved with a number or address only.
-    pub name: String,
-    pub phones: Vec<ContactPhone>,
-    pub emails: Vec<ContactEmail>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub organization: Option<String>,
-    #[serde(default)]
-    pub favorite: bool,
-    #[serde(default)]
-    pub is_me: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub photo_data_url: Option<String>,
-}
-
-impl fmt::Debug for ContactSummary {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ContactSummary")
-            .field("id", &self.id)
-            .field("phones", &self.phones.len())
-            .field("emails", &self.emails.len())
-            .field("favorite", &self.favorite)
-            .field("is_me", &self.is_me)
-            .field("has_photo", &self.photo_data_url.is_some())
-            .finish_non_exhaustive()
-    }
-}
-
-/// A contact with everything Chariox reads of it. `Debug` tells its id and counts only.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Contact {
-    /// The address book's own id of the contact; `get`, `update` and `delete` name it by this.
-    pub id: String,
-    /// The name the phone's apps show; empty for a contact saved with a number or address only.
-    pub name: String,
-    pub phones: Vec<ContactPhone>,
-    pub emails: Vec<ContactEmail>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub note: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub organization: Option<String>,
-    #[serde(default)]
-    pub favorite: bool,
-    #[serde(default)]
-    pub is_me: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub photo_data_url: Option<String>,
-}
-
-impl fmt::Debug for Contact {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Contact")
-            .field("id", &self.id)
-            .field("phones", &self.phones.len())
-            .field("emails", &self.emails.len())
-            .field("favorite", &self.favorite)
-            .field("is_me", &self.is_me)
-            .field("has_photo", &self.photo_data_url.is_some())
-            .finish_non_exhaustive()
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]

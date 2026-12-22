@@ -1,5 +1,5 @@
 //! Protocol 1040: device services, a phone's Wi-Fi, Bluetooth, mobile, sound, brightness and
-//! battery controls and its address book, the `device` notification source of the machine's
+//! battery controls, the `device` notification source of the machine's
 //! own events, and the kernel resources `device_areas` and `device_area` a settings panel watches.
 use super::*;
 
@@ -11,7 +11,7 @@ fn device_1040_snapshot() {
     let bytes = include_bytes!("device-1040.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "9354807f69af53a080cc2a0a1966d7c6acf95eea61232aee04615a5737b4dff1"
+        "4fabede89f407801b13387d3b67bcc8d28629d7627da8139c2d7d629923453c5"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     for key in [
@@ -45,13 +45,6 @@ fn device_1040_snapshot() {
         "display_status_request",
         "display_set_brightness_request",
         "power_status_request",
-        "contacts_list_request",
-        "contacts_list_query_request",
-        "contacts_get_request",
-        "contacts_create_request",
-        "contacts_create_number_only_request",
-        "contacts_update_request",
-        "contacts_delete_request",
         "device_resources_watch_request",
     ] {
         let request: crate::local::LocalDaemonRequest =
@@ -83,11 +76,6 @@ fn device_1040_snapshot() {
         "power_state_not_charging",
         "power_state_critical",
         "power_state_shutdown_imminent",
-        "contacts_list",
-        "contacts_list_empty",
-        "contacts_contact",
-        "contacts_contact_number_only",
-        "contacts_deleted",
         "device_notification_sources",
     ] {
         let response: LocalDaemonResponse = serde_json::from_value(snapshot[key].clone()).unwrap();
@@ -98,12 +86,11 @@ fn device_1040_snapshot() {
         );
     }
     // What a watched device resource is answered and pushed with. A snapshot's data is the
-    // reply of the request it stands for; the address book's is a mark and no contact.
+    // reply of the request it stands for.
     for (key, reply) in [
         ("device_areas_changed_event", Some("areas")),
         ("device_area_changed_event", Some("power_state")),
         ("device_area_unchanged_event", None),
-        ("device_contacts_changed_event", None),
     ] {
         let event: crate::transport::kernel_protocol::KernelEvent =
             serde_json::from_value(snapshot[key].clone()).unwrap();
@@ -115,10 +102,6 @@ fn device_1040_snapshot() {
             );
         }
     }
-    assert_eq!(
-        snapshot["device_contacts_changed_event"]["body"]["snapshot"]["data"],
-        serde_json::json!({"mark": "1796926877495-3"})
-    );
 }
 
 #[test]
@@ -234,72 +217,8 @@ fn device_1040_sim_puk_snapshot() {
 }
 
 #[test]
-fn device_1041_contacts_snapshot() {
-    const {
-        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1041);
-    };
-    let bytes = include_bytes!("device-contacts-1041.json");
-    assert_eq!(
-        format!("{:x}", Sha256::digest(bytes)),
-        "90c6a03ce882f9728880674b950218eed08e9096213a3c6d07405780f2bf3149"
-    );
-    let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
-    for key in [
-        "contacts_list_paginated_request",
-        "contacts_create_favorite_me_request",
-        "contacts_update_favorite_me_request",
-        "contacts_preview_import_text_request",
-        "contacts_preview_import_path_request",
-        "contacts_import_vcard_text_request",
-        "contacts_import_vcard_path_request",
-        "contacts_undo_import_request",
-        "contacts_export_vcard_all_request",
-        "contacts_export_vcard_ids_request",
-    ] {
-        let request: crate::local::LocalDaemonRequest =
-            serde_json::from_value(snapshot[key].clone()).unwrap();
-        assert_eq!(
-            serde_json::to_value(request).unwrap(),
-            snapshot[key],
-            "{key}"
-        );
-    }
-    for key in [
-        "contacts_list_paginated",
-        "contacts_contact_extended",
-        "contacts_import_preview",
-        "contacts_imported",
-        "contacts_import_undone",
-        "contacts_exported",
-    ] {
-        let response: LocalDaemonResponse = serde_json::from_value(snapshot[key].clone()).unwrap();
-        assert_eq!(
-            serde_json::to_value(response).unwrap(),
-            snapshot[key],
-            "{key}"
-        );
-    }
-}
-
-#[test]
 fn device_rejects_unknown_operations_and_fields() {
     for invalid in [
-        serde_json::json!({"Device": {"command": {"op": "contacts"}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "status"}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "list", "limit": -1}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "list", "name": "Ana"}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "get"}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "create", "name": "Ana"}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "create", "name": "Ana", "phones": ["+34 612 345 678"], "emails": []}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "create", "name": "Ana", "phones": [{"number": "+34 612 345 678", "label": "fax"}], "emails": []}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "create", "name": "Ana", "phones": [], "emails": [{"address": "ana@example.org", "label": "mobile"}]}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "create", "name": "Ana", "phones": [], "emails": [], "photo": "ana.jpg"}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "update", "name": "Ana", "phones": [], "emails": []}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "list", "offset": -1}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "preview_import", "extra": true}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "import_vcard", "extra": true}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "undo_import"}}}),
-        serde_json::json!({"Device": {"command": {"op": "contacts", "action": "export_vcard", "extra": true}}}),
         serde_json::json!({"Device": {"command": {"op": "sound"}}}),
         serde_json::json!({"Device": {"command": {"op": "sound", "action": "set_volume", "percent": 40}}}),
         serde_json::json!({"Device": {"command": {"op": "sound", "action": "set_volume", "target": "speaker", "percent": 40}}}),

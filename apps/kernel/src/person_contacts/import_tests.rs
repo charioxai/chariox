@@ -232,3 +232,142 @@ fn the_persons_own_card_stays_the_one_it_is() {
         .collect();
     assert_eq!(own, ["Me"]);
 }
+
+#[test]
+fn files_of_an_iphone_an_old_phone_and_todays_are_read() {
+    let mut contacts = Contacts::new();
+    // Tiny valid JPEG and PNG headers.
+    let jpeg_b64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkS";
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+    // What is there has lines nobody else reads; they stay.
+    let existing_ana = file(&[&[
+        "VERSION:3.0",
+        "FN:Ana García",
+        "N:García;Ana;;;",
+        "TEL;TYPE=CELL:+44 7700 900101",
+        "EMAIL;TYPE=HOME:ana@example.org",
+        "ADR;TYPE=HOME:;;Calle del Puerto 3;Cádiz;;11001;España",
+        "BDAY:1984-03-09",
+        "X-PHONE-RINGTONE:waves",
+    ]]);
+    let existing_unchanged = file(&[&[
+        "VERSION:3.0",
+        "FN:Clara Diaz",
+        "TEL;TYPE=CELL:+44 7700 900103",
+        "EMAIL:clara@example.org",
+    ]]);
+    contacts.import(&format!("{existing_ana}{existing_unchanged}"));
+
+    // Real iPhone/iCloud 3.0 + Android 2.1 + vCard 4.0 + within-file duplicate + blank card.
+    let vcf = format!(
+        "\u{FEFF}BEGIN:VCARD\r\n\
+VERSION:3.0\r\n\
+PRODID:-//Apple Inc.//iPhone OS 18.0//EN\r\n\
+UID:icloud-ana-001\r\n\
+FN:Ana García\r\n\
+item1.TEL;type=pref:07700 900101\r\n\
+item1.X-ABLabel:_$!<Mobile>!$_\r\n\
+item2.TEL:+44 20 7946 0102\r\n\
+item2.X-ABLabel:_$!<Work>!$_\r\n\
+item3.EMAIL;type=INTERNET:ANA@EXAMPLE.ORG\r\n\
+item3.X-ABLabel:_$!<Home>!$_\r\n\
+item4.EMAIL:ana@harbour.example\r\n\
+item4.X-ABLabel:_$!<Work>!$_\r\n\
+ORG:Harbour Ltd;Pilots\r\n\
+NOTE:from iCloud\r\n\
+X-FOLKS-FAVOURITE:true\r\n\
+PHOTO;ENCODING=b;TYPE=JPEG:{jpeg_b64}\r\n\
+END:VCARD\r\n\
+\r\n\
+BEGIN:VCARD\r\n\
+VERSION:2.1\r\n\
+N;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:M=C3=BCller;J=C3=B6rg;;;\r\n\
+FN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:J=C3=B6rg=\r\n\
+=20M=C3=BCller\r\n\
+TEL;CELL:+44 7700 900104\r\n\
+BDAY:1979-11-02\r\n\
+PHOTO;ENCODING=BASE64;JPEG:\r\n\
+/9j/4AAQSkZJRgABAQAAAQABAAD/\r\n\
+2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkS\r\n\
+\r\n\
+END:VCARD\r\n\
+BEGIN:VCARD\r\n\
+VERSION:4.0\r\n\
+FN:Jörg Müller\r\n\
+TEL;TYPE=cell,voice;VALUE=uri:tel:07700 900104\r\n\
+EMAIL;TYPE=work:joerg@werkstatt.example\r\n\
+END:VCARD\r\n\
+BEGIN:VCARD\r\n\
+VERSION:4.0\r\n\
+FN:Elena Vance\r\n\
+TEL;TYPE=cell,voice;VALUE=uri:tel:+1-555-0100\r\n\
+PHOTO:data:image/png;base64,{png_b64}\r\n\
+END:VCARD\r\n\
+BEGIN:VCARD\r\n\
+VERSION:3.0\r\n\
+FN:Clara Diaz\r\n\
+TEL;TYPE=CELL:+44 7700 900103\r\n\
+EMAIL:clara@example.org\r\n\
+END:VCARD\r\n\
+BEGIN:VCARD\r\n\
+VERSION:3.0\r\n\
+NOTE:empty contact should be skipped\r\n\
+END:VCARD\r\n"
+    );
+
+    let (cards, skipped) = read(&vcf);
+    assert_eq!((cards.len(), skipped), (5, 1));
+    let has_photo: Vec<bool> = cards.iter().map(|card| card.photo.is_some()).collect();
+    assert_eq!(has_photo, [true, true, false, true, false]);
+    let done = contacts.import(&vcf);
+    assert_eq!(becomes(&done), [More, New, More, New, Nothing]);
+    assert_eq!(done.cards[0].name.as_deref(), Some("Ana García"));
+    assert!(done.cards[0].id.is_some() && done.cards[2].id.is_none());
+
+    let shown = contacts.shown();
+    let found = |name: &str| {
+        let person = shown.people().iter().find(|p| p.details.name == name);
+        &person.unwrap().details
+    };
+    let said = |details: &Details| crate::local::ContactDetails::from(details);
+    let ana = found("Ana García");
+    assert_eq!(ana.organization.as_deref(), Some("Harbour Ltd"));
+    assert_eq!(ana.note.as_deref(), Some("from iCloud"));
+    assert!(ana.favorite && ana.photo.is_some());
+    let numbers = |details: &Details| -> Vec<String> {
+        let phones = said(details).phones.into_iter();
+        phones.map(|phone| phone.number).collect()
+    };
+    // The same number with and without its country code is one.
+    assert_eq!(numbers(ana), ["+44 7700 900101", "+44 20 7946 0102"]);
+    assert_eq!(said(ana).emails.len(), 2);
+    let lines = |details: &Details, line: &str| {
+        let mut items = details.items.iter();
+        items.any(|item| matches!(item, Item::CardLine(held) if held.starts_with(line)))
+    };
+    for line in ["ADR", "BDAY:1984-03-09", "X-PHONE-RINGTONE:waves"] {
+        assert!(lines(ana, line), "{line}");
+    }
+    // Two cards of the file are one contact.
+    let joerg = found("Jörg Müller");
+    assert_eq!(numbers(joerg), ["+44 7700 900104"]);
+    assert_eq!(said(joerg).emails[0].address, "joerg@werkstatt.example");
+    assert!(joerg.photo.is_some() && lines(joerg, "BDAY:1979-11-02"));
+    assert_eq!(numbers(found("Elena Vance")), ["+1-555-0100"]);
+
+    let undo = done.undo.plan(&contacts.records());
+    assert_eq!((undo.removed, undo.restored, undo.kept), (2, 1, 0));
+}
+
+#[test]
+fn a_name_cut_short_with_the_same_number_is_asked_about() {
+    let mut contacts = Contacts::new();
+    contacts.import(&file(&[
+        &["FN:Ana García", "TEL:+99 100 20001"],
+        &["FN:Ana G.", "TEL:+99 100 20001"],
+        &["FN:Bert", "TEL:+99 100 20001"],
+    ]));
+    assert_eq!(contacts.names(), ["Ana G.", "Ana García", "Bert"]);
+    assert_eq!(contacts.shown().maybe_one().count(), 1);
+}

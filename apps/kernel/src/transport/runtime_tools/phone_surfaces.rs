@@ -4,9 +4,9 @@
 //! giving Assistants and Room agents full parity with the person's phone surfaces.
 use crate::error::DaemonError;
 use crate::local::{
-    CallCommand, CallRequest, ContactsCommand, DeviceCommand, DeviceRequest, GetPersonInboxRequest,
-    InboxCardChange, LocalDaemonRequest, LockCommand, SetInboxCardStateRequest,
-    SetInboxMuteRequest, CALL_HISTORY_MAX_LIMIT,
+    CallCommand, CallRequest, DeviceCommand, DeviceRequest, GetPersonInboxRequest, InboxCardChange,
+    LocalDaemonRequest, LockCommand, PersonContactsCommand, PersonContactsRequest,
+    SetInboxCardStateRequest, SetInboxMuteRequest, CALL_HISTORY_MAX_LIMIT,
 };
 use crate::transport::runtime_tools::RuntimeToolResult;
 use serde_json::{json, Map, Value};
@@ -28,7 +28,9 @@ pub(crate) fn redact_command(tokens: &[String]) -> Option<String> {
             }
             let sub = tokens[1].to_lowercase();
             match sub.as_str() {
-                "list" if tokens.len() == 2 => Some(format!("{} {}", tokens[0], tokens[1])),
+                "list" | "duplicates" if tokens.len() == 2 => {
+                    Some(format!("{} {}", tokens[0], tokens[1]))
+                }
                 "get" | "delete"
                     if tokens.len() == 3 && !tokens[2].trim_start().starts_with('{') =>
                 {
@@ -270,7 +272,7 @@ fn parse_calls(rest: &[String]) -> Result<Value, DaemonError> {
 }
 
 fn parse_contacts(rest: &[String]) -> Result<Value, DaemonError> {
-    let usage = "Usage: contacts <list|search|get|create|add|update|delete> [arg] ['<json>'] (optional kernel in JSON)";
+    let usage = "Usage: contacts <list|search|number|get|create|add|update|delete|duplicates> [arg] ['<json>'] (optional kernel in JSON)";
     let action = rest.first().map(String::as_str).unwrap_or("list");
     let (canonical_action, mut obj) = match action {
         "list" => {
@@ -314,6 +316,23 @@ fn parse_contacts(rest: &[String]) -> Result<Value, DaemonError> {
                 ("list", obj)
             }
         }
+        "number" => {
+            if rest.len() < 2 {
+                return Err(invalid(usage));
+            }
+            let mut map = Map::new();
+            map.insert("number".into(), Value::String(rest[1..].join(" ")));
+            ("by_number", map)
+        }
+        "duplicates" => {
+            if rest.len() > 2 {
+                return Err(invalid(usage));
+            }
+            (
+                "maybe_one",
+                parse_optional_json(rest.get(1).map(String::as_str), usage)?,
+            )
+        }
         "get" | "delete" => {
             let obj = match rest.len() {
                 2 if rest[1].trim_start().starts_with('{') => {
@@ -344,7 +363,13 @@ fn parse_contacts(rest: &[String]) -> Result<Value, DaemonError> {
             if rest.len() != 2 {
                 return Err(invalid(usage));
             }
-            ("create", parse_optional_json(Some(&rest[1]), usage)?)
+            let mut details = parse_optional_json(Some(&rest[1]), usage)?;
+            let mut obj = Map::new();
+            if let Some(kernel) = details.remove("kernel") {
+                obj.insert("kernel".into(), kernel);
+            }
+            obj.insert("contact".into(), Value::Object(details));
+            ("create", obj)
         }
         "update" => {
             let obj = match rest.len() {
@@ -365,18 +390,31 @@ fn parse_contacts(rest: &[String]) -> Result<Value, DaemonError> {
             {
                 return Err(invalid(usage));
             }
+            // The contact as it is to be, or both ends of the change.
+            let mut fields = obj;
+            let mut obj = Map::new();
+            for name in ["kernel", "id", "was", "now"] {
+                if let Some(value) = fields.remove(name) {
+                    obj.insert(name.into(), value);
+                }
+            }
+            if obj.contains_key("now") {
+                if !fields.is_empty() {
+                    return Err(invalid(usage));
+                }
+            } else {
+                obj.insert("now".into(), Value::Object(fields));
+            }
             ("update", obj)
         }
         _ => return Err(invalid(usage)),
     };
     let kernel = obj.remove("kernel");
     obj.insert("action".into(), Value::String(canonical_action.into()));
-    let cmd: ContactsCommand =
+    let command: PersonContactsCommand =
         serde_json::from_value(Value::Object(obj)).map_err(|_| invalid(usage))?;
     wrap_kernel_request(
-        LocalDaemonRequest::Device(DeviceRequest {
-            command: DeviceCommand::Contacts(cmd),
-        }),
+        LocalDaemonRequest::PersonContacts(PersonContactsRequest { command }),
         kernel,
         usage,
     )

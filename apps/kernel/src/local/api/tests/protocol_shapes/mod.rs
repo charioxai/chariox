@@ -74,6 +74,7 @@ mod native_spawn_slice;
 mod notes;
 mod panes_history;
 mod peer_workflow_start;
+mod person_contacts;
 mod program_stdin;
 mod project_environment;
 mod prompt_receipts;

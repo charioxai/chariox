@@ -70,11 +70,11 @@ async fn run(
             Ok(contact(known(&shown, &id)?))
         }
         PersonContactsCommand::Update { id, was, now } => {
-            let was = Details::from(was);
             let now = checked(now)?;
             let shown = state.change_person_contacts(|shown| {
                 let person = known(shown, &id)?;
-                Ok(changes_of(person, was, now))
+                let was = was.unwrap_or_else(|| ContactDetails::from(&person.details));
+                Ok(changes_of(person, was.into(), now))
             })?;
             Ok(contact(known(&shown, &id)?))
         }
@@ -88,7 +88,10 @@ async fn run(
             })?;
             Ok(PersonContactsResult::Deleted { id })
         }
-        PersonContactsCommand::MaybeOne => Ok(maybe_one(&state.person_contacts()?)),
+        PersonContactsCommand::MaybeOne => {
+            let shown = state.person_contacts()?;
+            Ok(maybe_one(&shown))
+        }
         PersonContactsCommand::AnswerMaybeOne { one, other, same } => {
             let shown = state.change_person_contacts(|shown| {
                 let (one, other) = (known(shown, &one)?, known(shown, &other)?);

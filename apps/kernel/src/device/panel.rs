@@ -18,10 +18,12 @@ pub(crate) enum Followed {
     /// Which areas this machine has.
     Areas,
     Area(DeviceArea),
+    /// The phone's own address book.
+    AddressBook,
 }
 
 impl Followed {
-    const COUNT: usize = DeviceArea::ALL.len() + 1;
+    const COUNT: usize = DeviceArea::ALL.len() + 2;
 
     fn index(self) -> usize {
         match self {
@@ -32,6 +34,7 @@ impl Followed {
                     .position(|known| *known == area)
                     .expect("every area is listed")
             }
+            Self::AddressBook => 1 + DeviceArea::ALL.len(),
         }
     }
 }
