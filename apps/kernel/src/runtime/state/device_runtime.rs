@@ -744,7 +744,9 @@ impl KernelRuntimeState {
         let id = format!("{BLUETOOTH_PAIR_CARD_PREFIX}{:016x}", rand::random::<u64>());
         let message = match &question.ask {
             PairingAsk::Pair => copy("bluetooth_pair_message"),
+            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
             PairingAsk::Compare(code) => copy("bluetooth_pair_compare").replace("{code}", code),
+            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
             PairingAsk::TypeOnDevice(code) => copy("bluetooth_pair_type").replace("{code}", code),
             PairingAsk::EnterCode => copy("bluetooth_pair_enter"),
         };
@@ -764,8 +766,11 @@ impl KernelRuntimeState {
             // The code is typed into the card: its reply is the yes.
             PairingAsk::EnterCode => vec![decline],
             // The device answers once the code is typed on it; the person can only stop it.
+            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
             PairingAsk::TypeOnDevice(_) => vec![decline],
-            PairingAsk::Pair | PairingAsk::Compare(_) => vec![pair, decline],
+            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+            PairingAsk::Compare(_) => vec![pair, decline],
+            PairingAsk::Pair => vec![pair, decline],
         };
         let mut interaction = RuntimeInteraction::for_kernel_operation(
             &id,

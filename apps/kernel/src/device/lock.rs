@@ -145,6 +145,7 @@ impl LockController {
         self.lock_runtime().locked_since_ms
     }
 
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) fn is_pin_configured(&self) -> bool {
         self.lock_runtime().persisted.pin_configured()
     }
