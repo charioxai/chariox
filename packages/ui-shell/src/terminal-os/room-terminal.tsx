@@ -218,6 +218,7 @@ function TerminalScreen({ terminal, roomId, clientRef, tabs, shown, phone }: { r
   }
   useEffect(() => { if (!shown || !phone) arm(false) }, [shown, phone])
   const stopClaiming = useRef(() => {})
+  const themeDirty = useRef(false)
   const latest = useRef({ shown, terminal })
   latest.current = { shown, terminal }
   // Showing a screen says its size to the kernel again, even when it is the size sent last: another client may have changed it since.
@@ -273,14 +274,39 @@ function TerminalScreen({ terminal, roomId, clientRef, tabs, shown, phone }: { r
         onSummary: summary => { if (summary.status.state === "ended") void made.screen.write(hideCursor) },
         tabs,
       })
-      const syncVisibility = () => session.current?.setVisible(latest.current.shown && element.ownerDocument.visibilityState !== "hidden")
+      const isHidden = () => !latest.current.shown || element.ownerDocument.hidden || element.closest("[hidden]") !== null
+      const syncVisibility = () => {
+        const visible = latest.current.shown && element.ownerDocument.visibilityState !== "hidden"
+        session.current?.setVisible(visible)
+        if (visible && themeDirty.current && element.closest("[hidden]") === null) {
+          themeDirty.current = false
+          made.applyTheme()
+        }
+      }
       syncVisibility()
       element.ownerDocument.addEventListener("visibilitychange", syncVisibility)
       session.current.start()
       const view = element.ownerDocument.defaultView!
-      const sized = typeof view.ResizeObserver === "function" ? new view.ResizeObserver(() => fit()) : null
+      const sized = typeof view.ResizeObserver === "function" ? new view.ResizeObserver(entries => {
+        if (isHidden()) return
+        const rect = entries[entries.length - 1]?.contentRect
+        if (rect && (rect.width <= 0 || rect.height <= 0)) return
+        if (themeDirty.current) {
+          themeDirty.current = false
+          made.applyTheme()
+        }
+        fit()
+      }) : null
       sized?.observe(element)
-      const themed = new view.MutationObserver(() => made.applyTheme())
+      const themed = new view.MutationObserver(() => {
+        // Hidden retained phone windows defer xterm theme recalculation until revealed (Row 1394).
+        if (isHidden()) {
+          themeDirty.current = true
+          return
+        }
+        themeDirty.current = false
+        made.applyTheme()
+      })
       const shell = element.closest(".terminal-os") ?? document.documentElement
       for (const target of new Set([shell, document.documentElement])) themed.observe(target, { attributes: true, attributeFilter: ["data-theme", "data-look", "class"] })
       stopObserving = () => { unregisterKeyboard(); sized?.disconnect(); themed.disconnect(); element.ownerDocument.removeEventListener("visibilitychange", syncVisibility) }
@@ -292,6 +318,7 @@ function TerminalScreen({ terminal, roomId, clientRef, tabs, shown, phone }: { r
   useEffect(() => {
     session.current?.setVisible(shown && surface.current?.ownerDocument.visibilityState !== "hidden")
     if (!shown || !emulator.current) return
+    themeDirty.current = false
     emulator.current.applyTheme()
     fit(true)
     stopClaiming.current()

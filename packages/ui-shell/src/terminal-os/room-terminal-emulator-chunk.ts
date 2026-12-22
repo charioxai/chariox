@@ -16,13 +16,14 @@ function ensureStyles(): void {
 
 export const createRoomTerminalEmulator: CreateRoomTerminalEmulator = (host, handlers) => {
   ensureStyles()
+  const hostStyle = getComputedStyle(host)
   const terminal = new Terminal({
     cursorBlink: true,
     fontFamily: '"SFMono-Regular", Consolas, monospace',
-    fontSize: parseFloat(getComputedStyle(host).getPropertyValue("--ui-text")),
+    fontSize: parseFloat(hostStyle.getPropertyValue("--ui-text")),
     scrollback: 5000,
     allowProposedApi: true,
-    theme: terminalTheme(getComputedStyle(host)),
+    theme: terminalTheme(hostStyle),
   })
   const fitAddon = new FitAddon()
   terminal.loadAddon(fitAddon)

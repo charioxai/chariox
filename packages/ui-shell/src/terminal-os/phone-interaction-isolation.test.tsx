@@ -13113,3 +13113,208 @@ test("1394 Wave 141: CalendarPopover fast-taps and caches month cells, TileMenu 
     host.remove()
   }
 })
+
+test("1394 Wave 142: RoomTerminal defers hidden theme/fit work until reveal and PromptSettings reuses one hidden-guarded ResizeObserver", async () => {
+  const { default: RoomTerminal } = await import("./room-terminal.js")
+  const { setRoomTerminalEmulatorForTests } = await import("./room-terminal-emulator.js")
+  const { PromptSettings } = await import("./prompt-settings.js")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { createDataStore } = await import("@chariox/terminal-domain")
+
+  const prevRO = window.ResizeObserver
+  const prevMatchMedia = window.matchMedia
+  const prevScrollIntoView = window.HTMLElement.prototype.scrollIntoView
+  window.HTMLElement.prototype.scrollIntoView = () => {}
+  let roCreated = 0
+  const roCallbacks: Array<{ cb: ResizeObserverCallback; targets: Set<Element> }> = []
+  class TrackingRO {
+    private entry: { cb: ResizeObserverCallback; targets: Set<Element> }
+    constructor(cb: ResizeObserverCallback) {
+      roCreated += 1
+      this.entry = { cb, targets: new Set() }
+      roCallbacks.push(this.entry)
+    }
+    observe(target: Element) { this.entry.targets.add(target) }
+    unobserve(target: Element) { this.entry.targets.delete(target) }
+    disconnect() { this.entry.targets.clear() }
+  }
+  window.ResizeObserver = TrackingRO as unknown as typeof ResizeObserver
+  window.matchMedia = ((query: string) => ({
+    matches: false,
+    media: query,
+    onchange: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  const shell = document.createElement("div")
+  shell.className = "terminal-os"
+  const frame = document.createElement("div")
+  frame.className = "window-frame"
+  shell.appendChild(frame)
+  document.body.appendChild(shell)
+  const root = createRoot(frame)
+
+  let fitCalls = 0
+  let applyThemeCalls = 0
+  setRoomTerminalEmulatorForTests(() => ({
+    screen: {
+      reset() {},
+      ready() {},
+      write: async () => {},
+    },
+    fit() {
+      fitCalls += 1
+      return { cols: 80, rows: 24 }
+    },
+    focus() {},
+    applyTheme() { applyThemeCalls += 1 },
+    dispose() {},
+  }))
+
+  const terminalSummary = {
+    terminal_id: "term-1",
+    title: "Shell",
+    status: { state: "running" as const },
+    driver: { state: "free" as const },
+  }
+  const fakeClient = {
+    send: async (request: { RoomTerminal?: { operation?: { operation?: string } } }) => {
+      const op = request?.RoomTerminal?.operation?.operation
+      if (op === "list") return { RoomTerminal: { result: { result: "listed", terminals: [terminalSummary], unavailable: [] } } }
+      if (op === "snapshot") {
+        return { RoomTerminal: { result: { result: "snapshot", terminal: terminalSummary, data_base64: "", start_offset: 0, next_offset: 0, truncated: false } } }
+      }
+      return { RoomTerminal: { result: { result: "resized", terminal: terminalSummary } } }
+    },
+    followRoomTerminal: () => ({ close() {} }),
+  }
+  const fakeHost = {
+    open: () => ({
+      client: Promise.resolve(fakeClient),
+      close: async () => {},
+    }),
+  } as unknown as Parameters<typeof RoomTerminal>[0]["host"]
+
+  try {
+    await act(async () => {
+      root.render(
+        <RoomTerminal
+          host={fakeHost}
+          kernelId={"k1" as never}
+          roomId="r1"
+          name="Room 1"
+          agents={[]}
+          selectedAgent={null}
+          machineOf={() => null}
+          visible={true}
+        />,
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    assert.ok(frame.querySelector("[data-room-terminal-screen='term-1']"), "RoomTerminal screen must render")
+
+    // Hide the retained phone window frame; theme mutations and 0x0 resize callbacks must be deferred.
+    frame.hidden = true
+    applyThemeCalls = 0
+    fitCalls = 0
+    await act(async () => {
+      shell.setAttribute("data-theme", "dark")
+      await Promise.resolve()
+      for (const entry of roCallbacks) {
+        if (entry.targets.size > 0) {
+          entry.cb([{ contentRect: { width: 0, height: 0 } } as ResizeObserverEntry], {} as ResizeObserver)
+        }
+      }
+    })
+    assert.equal(applyThemeCalls, 0, "hidden RoomTerminal must defer applyTheme until revealed")
+    assert.equal(fitCalls, 0, "hidden RoomTerminal must ignore 0x0 ResizeObserver callbacks")
+
+    // Reveal the window frame and deliver visible ResizeObserver geometry -> deferred theme + fit run immediately.
+    frame.hidden = false
+    await act(async () => {
+      for (const entry of roCallbacks) {
+        if (entry.targets.size > 0) {
+          entry.cb([{ contentRect: { width: 360, height: 500 } } as ResizeObserverEntry], {} as ResizeObserver)
+        }
+      }
+    })
+    assert.equal(applyThemeCalls, 1, "revealed RoomTerminal must flush deferred applyTheme once")
+    assert.equal(fitCalls, 1, "revealed RoomTerminal must fit once with visible geometry")
+
+    // 2) PromptSettings: reuses one ResizeObserver across config updates and skips hidden layout reads.
+    roCreated = 0
+    roCallbacks.length = 0
+    const dataStore = createDataStore({ principal: "p1", persistence: null })
+    const kernelsSnap = { order: ["k1"], byId: { k1: { id: "k1", name: "Phone", availability: { listed: true, shown: true, state: "ready" }, connectivity: { state: "connected", protocol: 1041 } } } }
+    const launchSnap = { byKernel: {} }
+    const emptyArr: readonly never[] = []
+    const emptyObj = {}
+    const navigator = {
+      kernels: { get: () => kernelsSnap, subscribe: () => () => {} },
+      launch: { get: () => launchSnap, subscribe: () => () => {} },
+      prompts: {
+        settingRefusals: { get: () => emptyArr, subscribe: () => () => {} },
+        pending: { get: () => emptyArr, subscribe: () => () => {} },
+        pendingSettings: { get: () => emptyObj, subscribe: () => () => {} },
+        afterTurn: { get: () => emptyObj, subscribe: () => () => {} },
+        configurationChanges: { get: () => null, subscribe: () => () => {} },
+        configurationSnapshot: () => null,
+        configuration: async () => null,
+        withPendingSettings: (_agent: unknown, c: unknown) => c,
+      },
+      data: dataStore,
+      observeResource: () => () => {},
+    } as unknown as Parameters<typeof PromptSettings>[0]["navigator"]
+    const agent = { kernelId: "k1" as never, sessionId: "r1", agentId: "a1" }
+
+    frame.hidden = true
+    await act(async () => {
+      root.render(
+        <DataProvider store={dataStore}>
+          <PromptSettings navigator={navigator} agent={agent} kernelName="Phone" working={false} reported={{ provider: "codex", model: "gpt-5" } as never} />
+        </DataProvider>,
+      )
+    })
+    assert.equal(roCreated, 1, "PromptSettings must create one ResizeObserver")
+
+    const row = frame.querySelector<HTMLElement>(".prompt-settings")!
+    const full = frame.querySelector<HTMLElement>(".prompt-settings-full")!
+    let widthReads = 0
+    Object.defineProperty(row, "clientWidth", { configurable: true, get() { widthReads += 1; return 120 } })
+    Object.defineProperty(full, "offsetWidth", { configurable: true, get() { widthReads += 1; return 240 } })
+
+    await act(async () => {
+      for (const entry of roCallbacks) entry.cb([], {} as ResizeObserver)
+    })
+    assert.equal(widthReads, 0, "hidden PromptSettings must not read clientWidth/offsetWidth")
+
+    // Re-rendering with a new reported config must reuse the existing ResizeObserver without recreating it.
+    await act(async () => {
+      root.render(
+        <DataProvider store={dataStore}>
+          <PromptSettings navigator={navigator} agent={agent} kernelName="Phone" working={false} reported={{ provider: "codex", model: "gpt-5.1" } as never} />
+        </DataProvider>,
+      )
+    })
+    assert.equal(roCreated, 1, "PromptSettings must keep one stable ResizeObserver across config updates")
+
+    frame.hidden = false
+    await act(async () => {
+      for (const entry of roCallbacks) entry.cb([], {} as ResizeObserver)
+    })
+    assert.equal(widthReads, 2, "visible PromptSettings must measure widths when revealed")
+  } finally {
+    setRoomTerminalEmulatorForTests(null)
+    window.HTMLElement.prototype.scrollIntoView = prevScrollIntoView
+    window.ResizeObserver = prevRO
+    window.matchMedia = prevMatchMedia
+    await act(async () => { root.unmount() })
+    shell.remove()
+  }
+})

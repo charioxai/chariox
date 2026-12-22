@@ -121,6 +121,7 @@ function DesktopPromptSettings({ navigator, agent, kernelName, route, workspaceL
     const row = root.current, content = full.current, view = row?.ownerDocument.defaultView
     if (!row || !content || !view) return
     const sync = () => {
+      if (row.ownerDocument.hidden || row.closest("[hidden]")) return
       const rowWidth = row.clientWidth
       const contentWidth = content.offsetWidth
       if (rowWidth <= 0 || contentWidth <= 0) return
@@ -131,6 +132,15 @@ function DesktopPromptSettings({ navigator, agent, kernelName, route, workspaceL
     const resize = new view.ResizeObserver(sync)
     resize.observe(row); resize.observe(content)
     return () => resize.disconnect()
+  }, [])
+  useLayoutEffect(() => {
+    const row = root.current, content = full.current, view = row?.ownerDocument.defaultView
+    if (!row || !content || !view || typeof view.ResizeObserver === "function") return
+    if (row.ownerDocument.hidden || row.closest("[hidden]")) return
+    const rowWidth = row.clientWidth
+    const contentWidth = content.offsetWidth
+    if (rowWidth <= 0 || contentWidth <= 0) return
+    setCollapsed(Math.ceil(contentWidth) > Math.floor(rowWidth))
   }, [settings.config, readOnly])
   const kernel = <button type="button" className="prompt-setting prompt-setting-kernel" data-prompt-config-field="kernel" data-tooltip={`Machine: ${kernelName}`} aria-label={routeView.label} aria-haspopup={assistantMode ? undefined : "menu"} aria-expanded={assistantMode ? undefined : kernelMenu !== null} disabled={readOnly || assistantMode} onClick={event => { if (assistantMode) return; settings.close(); setKernelMenu(kernelMenu ? null : event.currentTarget) }}><>{routeView.targetReachable !== null ? <KernelStatus connectivity={kernels.byId[executionRoute?.target_kernel_id ?? agent.kernelId]?.connectivity ?? null} /> : null}<span>{routeView.target}</span>{machineNote ? <><Icon name="history" /><span className="prompt-machine-note">{machineNote}</span></> : null}{routeView.via ? <><span className="prompt-route-via">via</span><KernelStatus connectivity={executionRoute?.via_kernel_id ? kernels.byId[executionRoute.via_kernel_id]?.connectivity ?? null : null} /><span>{routeView.via}</span></> : null}</></button>
   // The workspace, and in a git repository the worktree too; the kernel moves an agent only between its turns.

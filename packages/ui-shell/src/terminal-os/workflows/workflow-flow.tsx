@@ -80,15 +80,27 @@ export function WorkflowFlow({ graph, viewKey, viewports, inspect, select, move,
   }, [viewKey, viewports, onReady])
   useEffect(() => {
     const element = viewport.current, view = element?.ownerDocument.defaultView
-    if (!element || !view) return
-    let width = element.clientWidth, height = element.clientHeight
-    const observer = typeof view.ResizeObserver === "function" ? new view.ResizeObserver(() => {
-      if (width === element.clientWidth && height === element.clientHeight) return
-      width = element.clientWidth; height = element.clientHeight
+    if (!element || !view || typeof view.ResizeObserver !== "function") return
+    let width = -1, height = -1, hidden = false
+    const observer = new view.ResizeObserver(entries => {
+      const rect = entries[entries.length - 1]?.contentRect
+      const nextWidth = rect ? Math.round(rect.width) : element.clientWidth
+      const nextHeight = rect ? Math.round(rect.height) : element.clientHeight
+      // Retained hidden phone windows report 0x0; skip hidden fitView calls and remember the hide so reveal fits pending nodes.
+      if (nextWidth <= 0 || nextHeight <= 0) { hidden = true; return }
+      const revealed = hidden
+      hidden = false
+      if (width < 0) {
+        width = nextWidth; height = nextHeight
+        if (revealed && awaitingMeasurement.current) fit()
+        return
+      }
+      if (!revealed && width === nextWidth && height === nextHeight) return
+      width = nextWidth; height = nextHeight
       if (awaitingMeasurement.current) fit()
-    }) : null
-    observer?.observe(element)
-    return () => { observer?.disconnect(); if (fitFrame.current !== null) view.cancelAnimationFrame(fitFrame.current) }
+    })
+    observer.observe(element)
+    return () => { observer.disconnect(); if (fitFrame.current !== null) view.cancelAnimationFrame(fitFrame.current) }
   }, [fit])
   const [nodes, setNodes] = useState(graph.nodes)
   useEffect(() => {
