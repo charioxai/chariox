@@ -21,16 +21,29 @@ if(!isMainThread){
  });
 }
 export class PixelWorker {
- constructor(){this.worker=null;this.pending=new Map();this.next=0;this.closed=false;}
+ constructor({createWorker=()=>new Worker(new URL(import.meta.url))}={}){this.createWorker=createWorker;this.worker=null;this.pending=new Map();this.next=0;this.closed=false;this.closing=null;}
  run(kind,parameters){
   if(this.closed||this.pending.size>=8)return Promise.reject(Error('MD-DISPLAY: pixel queue unavailable'));
   if(!this.worker){
-   this.worker=new Worker(new URL(import.meta.url));
-   this.worker.on('message',({id,result,error})=>{const p=this.pending.get(id);if(!p)return;this.pending.delete(id);clearTimeout(p.timer);if(error)p.reject(Error(error));else{if(result?.pixels)result.pixels=Buffer.from(result.pixels.buffer,result.pixels.byteOffset,result.pixels.byteLength);p.resolve(result)}});
-   const fail=()=>{for(const p of this.pending.values()){clearTimeout(p.timer);p.reject(Error('MD-DISPLAY: pixel worker exited'))}this.pending.clear();this.closed=true};
-   this.worker.on('error',fail);this.worker.on('exit',fail);this.worker.unref();
+   const worker=this.createWorker();
+   this.worker=worker;
+   worker.on('message',({id,result,error})=>{const p=this.pending.get(id);if(!p)return;this.pending.delete(id);clearTimeout(p.timer);if(error)p.reject(Error(error));else{if(result?.pixels)result.pixels=Buffer.from(result.pixels.buffer,result.pixels.byteOffset,result.pixels.byteLength);p.resolve(result)}});
+   const fail=(terminate)=>{const owned=this.worker===worker;if(owned)this.worker=null;this.closed=true;for(const p of this.pending.values()){clearTimeout(p.timer);p.reject(Error('MD-DISPLAY: pixel worker exited'))}this.pending.clear();if(terminate&&owned)void worker.terminate?.().catch(()=>{})};
+   worker.on('error',()=>fail(true));worker.on('exit',()=>fail(false));worker.unref?.();
   }
-  return new Promise((resolve,reject)=>{const id=++this.next,timer=setTimeout(()=>{this.pending.delete(id);reject(Error('MD-DISPLAY: pixel worker timeout'));void this.close()},5000);this.pending.set(id,{resolve,reject,timer});this.worker.postMessage({id,kind,...parameters})});
+  return new Promise((resolve,reject)=>{
+   const id=++this.next,timer=setTimeout(()=>{this.pending.delete(id);reject(Error('MD-DISPLAY: pixel worker timeout'));void this.close()},5000);
+   this.pending.set(id,{resolve,reject,timer});
+   try{this.worker.postMessage({id,kind,...parameters})}
+   catch(error){clearTimeout(timer);this.pending.delete(id);reject(error)}
+  });
  }
- async close(){this.closed=true;for(const p of this.pending.values()){clearTimeout(p.timer);p.reject(Error('MD-DISPLAY: pixel worker closed'))}this.pending.clear();if(this.worker){const worker=this.worker;this.worker=null;await worker.terminate()}}
+ close(){
+  return this.closing??=(async()=>{
+   this.closed=true;
+   for(const p of this.pending.values()){clearTimeout(p.timer);p.reject(Error('MD-DISPLAY: pixel worker closed'))}
+   this.pending.clear();
+   if(this.worker){const worker=this.worker;this.worker=null;await worker.terminate()}
+  })();
+ }
 }
