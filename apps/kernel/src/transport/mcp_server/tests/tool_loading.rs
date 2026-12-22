@@ -67,6 +67,18 @@ impl std::ops::Deref for TestRouter {
 }
 
 fn provider_router(provider: &str, model: &str, sub_agent: bool, token: &str) -> TestRouter {
+    provider_router_in_turn(provider, model, sub_agent, token, None)
+}
+
+/// With `prompt`, the agent is in that turn, as whenever it calls a tool: an idle run whose
+/// catalog changes is reloaded, which ends its token.
+fn provider_router_in_turn(
+    provider: &str,
+    model: &str,
+    sub_agent: bool,
+    token: &str,
+    prompt: Option<&str>,
+) -> TestRouter {
     let root = crate::test_support::TestTempDir::new("tool-loading");
     let mut config = DaemonConfig::for_tests();
     config.room_agent_tools = true;
@@ -98,6 +110,27 @@ fn provider_router(provider: &str, model: &str, sub_agent: bool, token: &str) ->
     ))
     .with_sub_agent(sub_agent);
     insert_run_for_request(&mut app, "provider-run-tool-loading", &request);
+    if let Some(prompt) = prompt {
+        let attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::new(
+                session.id(),
+                "tool-loading",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .expect("client should attach");
+        app.prompt_owner_submit_prepared_prompt(
+            session.id(),
+            crate::session::PromptQueueItem::new(
+                "tool-loading-prompt",
+                attachment.id(),
+                agent.id(),
+                prompt,
+                crate::session::PromptStatus::Queued,
+            ),
+            false,
+        )
+        .expect("prompt should start");
+    }
     TestRouter {
         router: Arc::new(CommandRouter::with_interactive_capacity(
             Arc::new(Mutex::new(app)),
@@ -676,7 +709,8 @@ pub(super) async fn call_text(
 async fn a_lean_run_lists_and_calls_what_the_browser_and_computer_loaders_loaded() {
     for (provider, model) in [("claude", "sonnet"), ("codex", "gpt-5.4")] {
         let token = format!("{provider}-loader-token");
-        let router = provider_router(provider, model, false, &token);
+        let router =
+            provider_router_in_turn(provider, model, false, &token, Some("use my browser"));
         let mut listed = listed_names(&listing(&router, &token).await.1);
         for (loader, tool) in [
             ("chariox.load_kernel_computer", "chariox.kernel_computer"),
