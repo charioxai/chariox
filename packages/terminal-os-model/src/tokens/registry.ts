@@ -158,6 +158,8 @@ export const phoneMediaQuery = "(max-width: 700px)"
 /** Fixed non-themeable structural constants: base geometry/motion units, the phone touch target, monospace stack, interactive cursors, and background grid opacity. */
 export const structure = {
   "px": "1px",
+  // Laid over whatever a control already shows while it is held down.
+  "press-shade": "color-mix(in srgb, currentColor 14%, transparent)",
   // A phone control is at least 44 CSS px; rem is 14 px here (html font), so this is not a rem.
   "touch-target": "44px",
   "ms": "1ms",
