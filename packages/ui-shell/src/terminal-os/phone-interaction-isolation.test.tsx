@@ -14878,3 +14878,28 @@ test("1394 Wave 165: revealLine waits via MutationObserver without 60 FPS pollin
   const popoutsSrc = readFileSync(new URL("../../src/terminal-os/use-window-popouts.ts", import.meta.url), "utf8")
   assert.match(popoutsSrc, /view\.document\.addEventListener\("visibilitychange", onVisibility\)/, "useWindowPopouts 1 Hz interval must pause while document is hidden")
 })
+
+test("1394 Wave 166: UiSurface coalesces resizes and skips hidden publishes, and SubAgents/SkillPicker/PromptWorkspace/PhoneModePage memoize", async () => {
+  const { readFileSync } = await import("node:fs")
+  const { UiSurface } = await import("./data/ui-surface.js")
+  const { SubAgentsCardBody, RoomSubAgentTree } = await import("./sub-agent-ui.js")
+  const { SkillPickerMenu, SkillChips } = await import("./skill-picker.js")
+  const { PromptWorkspace } = await import("./prompt-workspace.js")
+  const { PhoneModePage } = await import("./phone-settings-modes.js")
+
+  for (const [name, comp] of [
+    ["UiSurface", UiSurface],
+    ["SubAgentsCardBody", SubAgentsCardBody],
+    ["RoomSubAgentTree", RoomSubAgentTree],
+    ["SkillPickerMenu", SkillPickerMenu],
+    ["SkillChips", SkillChips],
+    ["PromptWorkspace", PromptWorkspace],
+    ["PhoneModePage", PhoneModePage],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+
+  const surfaceSrc = readFileSync(new URL("../../src/terminal-os/data/ui-surface.ts", import.meta.url), "utf8")
+  assert.match(surfaceSrc, /if \(view\.document\.hidden\) return/, "UiSurface must skip resize/publish while document is hidden")
+  assert.match(surfaceSrc, /requestAnimationFrame\(flushResize\)/, "UiSurface resize handler must coalesce via rAF")
+})

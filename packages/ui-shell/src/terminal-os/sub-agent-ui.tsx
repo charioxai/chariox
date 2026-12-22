@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy-loaded sub-agent UI: popup card body (with hover-frozen ordering, state icons, and move menu),
 // Room panel inheritance tree, and sub-agent styles. Loaded only on first open of the popup or Sub-agents view.
-import { useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react"
+import { memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react"
 import { createPortal } from "react-dom"
 import { agentsOfRoom, type AgentRef, type AgentSummary, type Navigator } from "@chariox/terminal-domain"
 import { Icon } from "./icon.js"
@@ -64,7 +64,7 @@ export interface SubAgentsCardHostDeps {
   readonly reportError: (scope: string, error: unknown) => void
 }
 
-export function SubAgentsCardBody({
+export const SubAgentsCardBody = memo(function SubAgentsCardBody({
   navigator,
   room,
   rows,
@@ -108,7 +108,7 @@ export function SubAgentsCardBody({
       </div>
     </div>
   )
-}
+})
 
 function SubAgentList({
   navigator,
@@ -267,7 +267,7 @@ export interface SubAgentFallbackItem {
   readonly label: string
 }
 
-export function RoomSubAgentTree({
+export const RoomSubAgentTree = memo(function RoomSubAgentTree({
   roots,
   fallbackRows,
   selectedSubAgentId,
@@ -380,7 +380,7 @@ export function RoomSubAgentTree({
       )}
     </div>
   )
-}
+})
 
 function SubAgentTreeBranch({
   rows,

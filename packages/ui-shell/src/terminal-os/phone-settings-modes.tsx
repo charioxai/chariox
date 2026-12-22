@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { memo } from "react"
 import { IconMoon, IconPlane } from "@tabler/icons-react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { useAction } from "./data/use-action.js"
@@ -10,7 +11,7 @@ export const phoneModes = [
 ] as const
 export type PhoneMode = typeof phoneModes[number]["id"]
 
-export function PhoneModePage({ mode, enabled, navigator, kernel }: {
+export const PhoneModePage = memo(function PhoneModePage({ mode, enabled, navigator, kernel }: {
   mode: typeof phoneModes[number]; enabled: boolean; navigator: Navigator; kernel: KernelId
 }) {
   const controls = usePhoneControls(navigator, kernel)
@@ -27,4 +28,4 @@ export function PhoneModePage({ mode, enabled, navigator, kernel }: {
       <p className="settings-accounts-note">{mode.description}</p>
     </div>
   </div>
-}
+})
