@@ -8,6 +8,9 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 
+#[path = "local_ui_sign_in_tests.rs"]
+mod sign_in;
+
 fn make_ui_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("ui tempdir");
     std::fs::write(

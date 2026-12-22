@@ -672,10 +672,12 @@ fn session_bootstrap_payload(
     ws_nonce: Option<&str>,
 ) -> serde_json::Value {
     let config = direct.router.relay_config_snapshot();
-    let cloud_origin = config
-        .cloud_relay
-        .as_ref()
-        .and_then(|profile| paired_cloud_origin(&profile.api_url));
+    // The linked Cloud, or the one this page may sign in to while no account is linked.
+    let cloud_origin = match config.cloud_relay.as_ref() {
+        Some(profile) => paired_cloud_origin(&profile.api_url),
+        None if crate::runtime::self_host_terminal_grants::required(&config) => None,
+        None => config.cloud_sign_in_origin,
+    };
     let mut payload = serde_json::json!({
         "kernel_id": config.daemon_id,
         "daemon_public_key": config.relay_public_key,

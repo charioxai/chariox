@@ -92,6 +92,13 @@ impl Kernel {
         self.direct.refresh_authority();
     }
 
+    pub(super) fn update_config(&self, change: impl FnOnce(&mut DaemonConfig)) {
+        let mut config = self.projection.snapshot();
+        change(&mut config);
+        self.projection.update(config);
+        self.direct.refresh_authority();
+    }
+
     pub(super) fn configure_self_hosted_relay(&self) {
         let mut config = self.projection.snapshot();
         config.cloud_relay = None;
@@ -119,9 +126,17 @@ impl Kernel {
         )
     }
 
+    /// A kernel no account was ever linked to, started with this Cloud address.
+    pub(super) fn never_linked(cloud_sign_in_origin: String) -> Self {
+        let mut config = DaemonConfig::for_tests();
+        config.cloud_sign_in_origin = Some(cloud_sign_in_origin);
+        let rtc = rtc::RtcEndpoint::new(Some(0), Arc::new(rtc::host_addresses));
+        Self::start(config, Some(0), rtc)
+    }
+
     fn build_with_rtc(paired_at_start: bool, port: Option<u16>, rtc: rtc::RtcEndpoint) -> Self {
         let mut config = DaemonConfig::for_tests();
-        config.cloud_relay = Some(PersistedCloudRelayProfile {
+        let profile = PersistedCloudRelayProfile {
             kernel_credential: None,
             kernel_id: None,
             kernel_public_key_thumbprint: None,
@@ -143,17 +158,25 @@ impl Kernel {
             kernel_removal_pending: false,
             token_expires_at_ms: None,
             direct_lease_public_key: None,
-        });
+        };
+        if paired_at_start {
+            config.cloud_relay = Some(profile);
+            return Self::start(config, port, rtc);
+        }
+        let kernel = Self::start(config, port, rtc);
+        let mut paired = kernel.projection.snapshot();
+        paired.cloud_relay = Some(profile);
+        kernel.projection.update(paired);
+        kernel
+    }
+
+    fn start(config: DaemonConfig, port: Option<u16>, rtc: rtc::RtcEndpoint) -> Self {
         let scratch = Scratch(
             std::path::PathBuf::from(config.user_config.state.path.as_ref().unwrap())
                 .parent()
                 .unwrap()
                 .to_path_buf(),
         );
-        let profile = config.cloud_relay.clone();
-        if !paired_at_start {
-            config.cloud_relay = None;
-        }
         let daemon_id = config.daemon_id.clone();
         let daemon_public_key = config.relay_public_key.clone();
         let app = DaemonApp::bootstrap(config).unwrap();
@@ -172,11 +195,6 @@ impl Kernel {
             port,
             rtc,
         );
-        if !paired_at_start {
-            let mut paired = projection.snapshot();
-            paired.cloud_relay = profile;
-            projection.update(paired);
-        }
         Self {
             direct,
             projection,
@@ -1535,7 +1553,7 @@ fn every_retry_of_a_pending_command_is_answered_when_it_finishes() {
 
 // MP-08/MP-11: an ordinary paired CLI identity may outlive its explicit
 // terminal lease. Only authenticated relay renewal extends that short lease.
-async fn terminal_request(
+pub(super) async fn terminal_request(
     kernel: &Kernel,
     terminal: &Browser,
     identity: RelayCallerIdentity,

@@ -36,6 +36,7 @@ mod dispatch;
 pub(crate) mod event_connection_lifecycle;
 mod kernel_access;
 pub(crate) use kernel_access::is_human_frontend_request;
+mod local_page_sign_in;
 pub(crate) mod local_ui_state;
 mod managed_context_bridge;
 mod pane_feed;
