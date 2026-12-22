@@ -97,9 +97,15 @@ impl PrivateBus {
 
     /// Owns `name` on this bus for as long as the returned connection lives, like the real service.
     pub(crate) async fn serve(&self, name: &str) -> Connection {
+        let service = self.connect().await;
+        service.request_name(name).await.unwrap();
+        service
+    }
+
+    /// A service without its name yet. Whoever follows the bus reads a service as soon as it has
+    /// its name, so a stand-in adds its objects before it asks for the name (`request_name`).
+    pub(crate) async fn connect(&self) -> Connection {
         zbus::connection::Builder::address(self.address.as_str())
-            .unwrap()
-            .name(name)
             .unwrap()
             .build()
             .await

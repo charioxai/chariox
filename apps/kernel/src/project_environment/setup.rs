@@ -1021,9 +1021,13 @@ mod tests {
         let earlier = OtherKernelRun::spawn(&format!("chariox-{}", rand::random::<u32>()), command);
         saved_running(&dir, "op-pinned", Some(earlier.path.clone()));
         Run::withhold_kill_for_test(earlier.child.id(), true);
-        let started = std::time::Instant::now();
+        // The run cannot end before the kernel start returns, so a start that waited for it
+        // would ask it to end again and again. How long one ask takes says only how busy the
+        // machine is.
+        assert!(!Run::request_end_recorded(&earlier.path));
+        let one_ask = Run::kills_withheld_for_test(earlier.child.id());
         let after = SetupRuns::new(&dir.0, super::super::OperationChanges::new());
-        let took = started.elapsed();
+        let start_asks = Run::kills_withheld_for_test(earlier.child.id()) - one_ask;
         let view = after.get("op-pinned").unwrap().unwrap();
         let busy = after.start(spec(&dir, "op-early", "true")).is_err();
         Run::withhold_kill_for_test(earlier.child.id(), false);
@@ -1038,9 +1042,10 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
         drop(earlier);
-        assert!(
-            took < std::time::Duration::from_millis(200),
-            "the kernel start waited {took:?} for a Setup run that stayed"
+        assert!(one_ask > 0, "an ask to end is a kill the run outlived");
+        assert_eq!(
+            start_asks, one_ask,
+            "the kernel start asks a Setup run that stays to end once and does not wait for it"
         );
         assert_eq!(view.state, EnvironmentOperationState::Running);
         assert_eq!(view.reason.as_deref(), Some(RECONCILING));

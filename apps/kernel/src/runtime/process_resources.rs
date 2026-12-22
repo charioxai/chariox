@@ -471,10 +471,17 @@ impl Run {
     pub(crate) fn withhold_kill_for_test(pid: u32, withheld: bool) {
         let mut pids = cgroup::WITHHELD.lock().unwrap_or_else(|e| e.into_inner());
         if withheld {
-            pids.insert(pid);
+            pids.insert(pid, 0);
         } else {
             pids.remove(&pid);
         }
+    }
+
+    /// How many kills of its run `pid` outlived since they are withheld.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn kills_withheld_for_test(pid: u32) -> usize {
+        let pids = cgroup::WITHHELD.lock().unwrap_or_else(|e| e.into_inner());
+        pids[&pid]
     }
 
     /// Asks the record for an end (`RunRecord::request_end`); never blocks.
