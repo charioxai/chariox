@@ -417,6 +417,18 @@ impl KernelRuntimeState {
         })
     }
 
+    /// The id of the machine `machine_ref` names among those forgotten on this kernel: its id, or
+    /// a display name no other forgotten machine shares.
+    #[cfg(test)]
+    pub(crate) fn forgotten_remote_machine_id(&self, machine_ref: &str) -> Result<String, String> {
+        let map = self
+            .owned
+            .forgotten_remote_machines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        forgotten_key(&map, machine_ref)
+    }
+
     pub(crate) fn scrub_parity_error(&self, room: &str, error: DaemonError) -> DaemonError {
         self.owned
             .room_secret_observations

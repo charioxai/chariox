@@ -419,6 +419,11 @@ impl DeviceServices {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(list);
     }
 
+    #[cfg(test)]
+    pub(crate) fn device_environment_settings_dir(&self) -> &std::path::Path {
+        &self.environment.settings_dir
+    }
+
     pub(crate) fn connectivity_revert_wait(&self) -> Duration {
         self.environment.waits.connectivity_revert
     }
