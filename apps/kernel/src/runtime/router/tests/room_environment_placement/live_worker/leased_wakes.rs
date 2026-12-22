@@ -221,7 +221,7 @@ async fn leased_delegate_completion_wakes_the_home_delegator(worker_completes: b
     let _tools = with_room_tools();
     let mut fixture = LiveWorker::start().await;
     let room = fixture.rooms[0].clone();
-    let (child, attachment) = spawn_leased(&mut fixture, &room, "terminal-echo-a").await;
+    let (child, attachment) = spawn_leased(&mut fixture, &room, "native-tui-idle").await;
     let parent = local_agent(&fixture, &room, &child).await;
     let store = store(&fixture).await;
     delegator_waiting_on(&store, &room, &parent, &child);
@@ -422,7 +422,7 @@ async fn leased_requested_reply_carries_worker_answer() {
     let _tools = with_room_tools();
     let mut fixture = LiveWorker::start().await;
     let room = fixture.rooms[0].clone();
-    let (child, _) = spawn_leased(&mut fixture, &room, "terminal-echo-a").await;
+    let (child, _) = spawn_leased(&mut fixture, &room, "native-tui-idle").await;
     let parent = local_agent(&fixture, &room, &child).await;
     let store = store(&fixture).await;
     let task = delegator_waiting_on(&store, &room, &parent, "unused-source");
@@ -717,7 +717,12 @@ async fn inline_parent_brief_steered_into_a_busy_leased_turn_counts_as_read() {
 /// Starts a leased turn that stays running; returns its room, agent and home prompt.
 async fn start_busy_leased_turn(fixture: &mut LiveWorker) -> (String, String, String) {
     let room = fixture.rooms[0].clone();
-    let (leased, attachment) = spawn_leased(fixture, &room, "terminal-echo-a").await;
+    // Row 1593: use the silent idle stub instead of `terminal-echo-a`. An echoing
+    // non-structured stub triggers the worker's 50 ms quiet-output auto-completion
+    // (`settle_quiet_leased_prompt_if_needed`), which can clear
+    // `active_worker_provider_run_id` before this helper polls it while leaving the
+    // stub shell process `Running`.
+    let (leased, attachment) = spawn_leased(fixture, &room, "native-tui-idle").await;
     run_turn(fixture, &room, &attachment, &leased, "MP-10 A10 busy turn").await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while binding(fixture, &leased)
@@ -741,6 +746,45 @@ async fn start_busy_leased_turn(fixture: &mut LiveWorker) -> (String, String, St
             .to_string()
     };
     (room, leased, running)
+}
+
+#[test]
+fn row_1593_busy_leased_turn_stays_active_past_quiet_output_window() {
+    run_test(busy_leased_turn_stays_active_past_quiet_output_window);
+}
+
+async fn busy_leased_turn_stays_active_past_quiet_output_window() {
+    let _tools = with_room_tools();
+    let mut fixture = LiveWorker::start().await;
+    let (room, leased, running) = start_busy_leased_turn(&mut fixture).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let worker_run_id = binding(&fixture, &leased)
+        .await
+        .active_worker_provider_run_id;
+    let active_prompt = {
+        let app = fixture.home.app.lock().await;
+        let session = app.sessions().get_session(&room).unwrap();
+        app.prompt_state_owner()
+            .active_prompt_for_agent(&session, &leased)
+            .map(|prompt| prompt.id().to_string())
+    };
+    fixture
+        .worker
+        .app
+        .lock()
+        .await
+        .teardown_provider_processes(Some("managed-dev-stub"), true)
+        .unwrap();
+    fixture.stop().await;
+    assert!(
+        worker_run_id.is_some(),
+        "busy leased turn must keep its active worker run id past the quiet-output window"
+    );
+    assert_eq!(
+        active_prompt.as_deref(),
+        Some(running.as_str()),
+        "busy leased turn must stay active until steered or completed"
+    );
 }
 
 fn urgent_message(
