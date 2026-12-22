@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The machine's Extensions, Skills and Slices as Settings sections: the same views their windows had, for the machine
 // selected in the top-bar machine chip, the one machine every Settings section shows.
+import { memo } from "react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import type { ShellState } from "@chariox/terminal-os-model"
 
@@ -18,7 +19,7 @@ export type SettingsPrograms = {
   readonly openApp: (kernelId: KernelId, app: RoomApp) => void
 }
 
-export function KernelProgramSection({ program, title, programs, kernelId }: {
+export const KernelProgramSection = memo(function KernelProgramSection({ program, title, programs, kernelId }: {
   readonly program: "extensions" | "skills"
   readonly title: string
   readonly programs: SettingsPrograms
@@ -31,6 +32,6 @@ export function KernelProgramSection({ program, title, programs, kernelId }: {
       : program === "extensions" ? <ExtensionsWindow key={kernelId} navigator={programs.navigator} shell={programs.shell} kernelId={kernelId} title={title} current={programs.current} cachedKind="settings" open={app => programs.openApp(kernelId, app)} />
       : <SkillsWindow key={kernelId} navigator={programs.navigator} shell={programs.shell} kernelId={kernelId} title={title} current={programs.current} cachedKind="settings" />}
   </div>
-}
+})
 
-export const SlicesSection = () => <PlaceholderView icon="slices" title="Slices" line="A slice gives a Room an isolated workspace. Choose Slice when creating a Room to set one up." data-settings-program="slices" />
+export const SlicesSection = memo(function SlicesSection() { return <PlaceholderView icon="slices" title="Slices" line="A slice gives a Room an isolated workspace. Choose Slice when creating a Room to set one up." data-settings-program="slices" /> })

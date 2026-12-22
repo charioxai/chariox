@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useRef, type ReactNode } from "react"
+import { memo, useEffect, useRef, type ReactNode } from "react"
 import type { DataStore, FilesRegistryApi, Navigator } from "@chariox/terminal-domain"
 import { ChunkLoadFailed } from "../chunk-load-failed.js"
 import { deferredChunk, useDeferredChunk } from "../deferred-chunk.js"
@@ -62,15 +62,15 @@ function renderChunk<M>(state: M | "loading" | "failed", cached: CachedWindowKin
 }
 
 /** Settings loads in its own lightweight chunk so opening Settings on phone never waits on the full windows bundle. */
-export function SettingsChunkedWindow({ cached, render }: { readonly cached?: CachedWindowKind; readonly render: (entry: SettingsEntry) => ReactNode }) {
+export const SettingsChunkedWindow = memo(function SettingsChunkedWindow({ cached, render }: { readonly cached?: CachedWindowKind; readonly render: (entry: SettingsEntry) => ReactNode }) {
   return renderChunk(useDeferredChunk(settings), cached, render)
-}
+})
 /**
  * A window whose code is in the windows chunk: the loading mark until the chunk is in, and a reload to offer if the load failed.
  * A window the first-paint cache keeps (`cached`) marks its loading body as that view, not yet holding its content, so a reload keeps the cached copy over it;
  * the failure is what the window holds, so the cached copy gives way to it.
  */
-export function ChunkedWindow({ cached, preload, render }: { readonly cached?: CachedWindowKind; readonly preload?: () => void; readonly render: (windows: Windows) => ReactNode }) {
+export const ChunkedWindow = memo(function ChunkedWindow({ cached, preload, render }: { readonly cached?: CachedWindowKind; readonly preload?: () => void; readonly render: (windows: Windows) => ReactNode }) {
   // Files and Notifications load a second chunk: start it alongside the windows chunk so cold opens avoid a serial waterfall.
   if (cached === "files" && filesBrowserChunk.state() === "loading") void filesBrowserChunk.load().catch(() => {})
   else if (cached === "notifications" && !readyNotificationCenter()) void loadNotificationCenter().catch(() => {})
@@ -81,7 +81,7 @@ export function ChunkedWindow({ cached, preload, render }: { readonly cached?: C
     return <LoadingMark {...(cached ? cachedViewMarks(cached, false) : {})} />
   }
   return renderChunk(state, cached, render)
-}
+})
 
 /** Loads the windows chunk (and hot phone surfaces on compact viewports) once the shell is idle after first paint. */
 export function useIdleWindowsLoad(host: HTMLElement, warm?: readonly (() => Promise<unknown>)[]) {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useCallback, useEffect, useRef, type ReactNode } from "react"
+import { memo, useCallback, useEffect, useRef, type ReactNode } from "react"
 
 type SharedObserver = {
   readonly ctor: typeof ResizeObserver
@@ -16,6 +16,7 @@ function getSharedResizeObserver(view: Window): SharedObserver | null {
   if (existing && existing.ctor === Ctor) return existing
   const elements = new WeakSet<Element>()
   const observer = new Ctor(entries => {
+    if (view.document.hidden) return
     // Phase 1: read layout geometry for all resized cards before writing any data-overflow-bottom
     // attributes so opening or hydrating Notification Center never forces interleaved reflows (Row 1394).
     const updates: Array<readonly [HTMLElement, boolean]> = []
@@ -39,7 +40,7 @@ function getSharedResizeObserver(view: Window): SharedObserver | null {
 }
 
 /** Scrollable Notification Center card message area with a soft bottom-edge fade while content overflows below. */
-export function ScrollableMessage({ contentKey, children }: { readonly contentKey?: string | null; readonly children?: ReactNode }) {
+export const ScrollableMessage = memo(function ScrollableMessage({ contentKey, children }: { readonly contentKey?: string | null; readonly children?: ReactNode }) {
   const ref = useRef<HTMLDivElement | null>(null)
   const hasContent = children !== null && children !== undefined && children !== false
 
@@ -85,4 +86,4 @@ export function ScrollableMessage({ contentKey, children }: { readonly contentKe
       {children}
     </div>
   )
-}
+})

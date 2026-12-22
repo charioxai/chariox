@@ -8,7 +8,7 @@ import { Icon } from "./icon.js"
 
 export const totalsLabel = (totals: PersonAgentTotals) => `Agents: ${totals.working} working, ${totals.waiting} waiting, ${totals.blocked} blocked, ${totals.done} done, ${totals.idle} idle`
 
-export function AgentTotalsMarks({ totals, className }: { readonly totals: PersonAgentTotals; readonly className: string }) {
+export const AgentTotalsMarks = memo(function AgentTotalsMarks({ totals, className }: { readonly totals: PersonAgentTotals; readonly className: string }) {
   return (
     <span className={className} aria-hidden="true">
       <span className={`room-agent-summary-item${totals.working ? "" : " zero"}`} data-total="working"><span className="room-card-state working" aria-hidden="true" /><strong>{totals.working}</strong></span>
@@ -17,7 +17,7 @@ export function AgentTotalsMarks({ totals, className }: { readonly totals: Perso
       <span className={`room-agent-summary-item${totals.done ? "" : " zero"}`} data-total="done"><span className="room-agent-summary-dot done" aria-hidden="true" /><strong>{totals.done}</strong></span>
     </span>
   )
-}
+})
 
 export const StartButton = memo(function StartButton({ totals, open, onClick, variant = "dock" }: {
   readonly totals: PersonAgentTotals

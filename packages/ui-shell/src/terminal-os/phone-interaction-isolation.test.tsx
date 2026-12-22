@@ -15100,3 +15100,31 @@ test("1394 Wave 174: TabArrangementPopover, VoiceModelMenu, MachineRenameRow, ma
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
 })
+
+test("1394 Wave 175: AgentTotalsMarks, Markup, ScrollableMessage, SourcesPane, KernelProgramSection, PaymentDetail, and chunked window wrappers memoize", async () => {
+  const { readFileSync } = await import("node:fs")
+  const { AgentTotalsMarks } = await import("./start-button.js")
+  const { Markup } = await import("./markup.js")
+  const { ScrollableMessage } = await import("./notification-center/scrollable-message.js")
+  const { SourcesPane } = await import("./notification-center/sources-pane.js")
+  const { KernelProgramSection, SlicesSection } = await import("./settings-kernel-programs.js")
+  const { PaymentDetail } = await import("./payment-approval-card.js")
+  const { SettingsChunkedWindow, ChunkedWindow } = await import("./programs/program-windows-chunk.js")
+
+  for (const [name, comp] of [
+    ["AgentTotalsMarks", AgentTotalsMarks],
+    ["Markup", Markup],
+    ["ScrollableMessage", ScrollableMessage],
+    ["SourcesPane", SourcesPane],
+    ["KernelProgramSection", KernelProgramSection],
+    ["SlicesSection", SlicesSection],
+    ["PaymentDetail", PaymentDetail],
+    ["SettingsChunkedWindow", SettingsChunkedWindow],
+    ["ChunkedWindow", ChunkedWindow],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+
+  const scrollSrc = readFileSync(new URL("../../src/terminal-os/notification-center/scrollable-message.tsx", import.meta.url), "utf8")
+  assert.match(scrollSrc, /if \(view\.document\.hidden\) return/, "ScrollableMessage shared ResizeObserver must skip hidden documents")
+})
