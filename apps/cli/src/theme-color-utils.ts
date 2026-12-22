@@ -66,7 +66,11 @@ function rgbToHex(red: number, green: number, blue: number) {
 }
 
 function parseRgb(value: string): [number, number, number] {
-  const normalized = value.replace("#", "")
+  const valid = optionalHex(value)
+  if (!valid) {
+    return [0, 0, 0]
+  }
+  const normalized = valid.slice(1)
   return [
     Number.parseInt(normalized.slice(0, 2), 16),
     Number.parseInt(normalized.slice(2, 4), 16),

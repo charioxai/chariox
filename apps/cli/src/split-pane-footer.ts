@@ -51,13 +51,13 @@ export type SplitPaneFooterPart = PromptMetaPart | {
 }
 
 export function reflectedDistance(index: number, length: number, frame: number): number {
-  if (length <= 1) {
+  if (!Number.isFinite(length) || length <= 1 || !Number.isFinite(index) || !Number.isFinite(frame)) {
     return 0
   }
 
   const span = length - 1
   const cycle = span * 2
-  const position = frame % cycle
+  const position = ((Math.trunc(frame) % cycle) + cycle) % cycle
   const highlight = position <= span ? position : cycle - position
   return Math.abs(index - highlight)
 }
@@ -141,7 +141,7 @@ function footerLocationPart(locationLabel: string | null | undefined): SplitPane
 }
 
 function footerSubstitutePart(agent: SplitPaneFooterAgent): SplitPaneFooterPart | null {
-  const substitutes = agent.substitutes ?? []
+  const substitutes = Array.isArray(agent.substitutes) ? agent.substitutes : []
   if (substitutes.length === 0) {
     return null
   }

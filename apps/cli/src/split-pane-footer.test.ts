@@ -170,3 +170,9 @@ test("formatSplitPaneFooterParts counts per-turn substitutes", () => {
     ],
   )
 })
+
+test("reflectedDistance handles negative and non-finite frames cleanly", () => {
+  assert.equal(reflectedDistance(1, 5, -1), 0)
+  assert.equal(reflectedDistance(0, 5, Number.NaN), 0)
+  assert.equal(reflectedDistance(Number.NaN, 5, 2), 0)
+})

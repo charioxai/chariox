@@ -55,3 +55,21 @@ test("mergeDirectoryTreeEntries merges a lazily loaded subtree", () => {
     ["", "apps", "apps/cli", "apps/README.md"],
   )
 })
+
+test("tree view normalizes slashed base paths and promotes ancestor entries to directories", () => {
+  let state = createDirectoryTreeState("/repo", [
+    { relative_path: "src", kind: "file" },
+  ])
+  state = mergeDirectoryTreeEntries(state, "/src/", [
+    { relative_path: "/index.ts", kind: "file" },
+  ])
+  assert.equal(isDirectoryTreePathLoaded(state, "src"), true)
+  assert.deepEqual(
+    buildDirectoryTreeRows({ ...state, expandedPaths: ["", "src"] }).map((row) => [row.id, row.kind]),
+    [
+      ["", "root"],
+      ["src", "directory"],
+      ["src/index.ts", "file"],
+    ],
+  )
+})
