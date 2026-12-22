@@ -11,6 +11,7 @@ import { SOURCE_PREFIX, SOURCE_SUFFIX } from '../../../packages/app-view-host/bu
 import { TRUSTED_HOST_CSP } from '../../../packages/app-view-host/document.mjs';
 import { packView } from '../../../packages/app-view-host/pack.mjs';
 import { buildHostHtml, hostPolicyOf } from '../../../packages/app-view-host/test/host-document.mjs';
+import { chromeDevToolsEndpoint } from './chrome-ready.mjs';
 
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
 const pkgRoot = join(repoRoot, 'packages/app-view-host');
@@ -64,19 +65,6 @@ async function connectCdp(wsUrl) {
     onEvent: (fn) => listeners.add(fn),
     close: () => { try { ws.close(); } catch {} },
   };
-}
-
-async function waitForDevToolsEndpoint(chrome, stderrBuf) {
-  const deadline = Date.now() + 15000;
-  while (Date.now() < deadline) {
-    const match = stderrBuf.text.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-    if (match) return match[1];
-    if (chrome.exitCode !== null) {
-      throw new Error(`Chrome exited early (${chrome.exitCode}): ${stderrBuf.text}`);
-    }
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  throw new Error(`Timed out waiting for Chrome DevTools endpoint: ${stderrBuf.text}`);
 }
 
 test('row 1051: packed Mail view renders in the trusted App host with 0 console/CSP errors in real Chromium', { skip: !chromePath }, async (t) => {
@@ -257,7 +245,6 @@ window.__viewReady = view.ready.then(() => 'mounted');
   t.after(() => stop(server));
 
   const profileDir = join(workDir, 'p');
-  const stderrBuf = { text: '' };
   const chromeEnv = chromeTmp.length <= 60 ? { ...process.env, TMPDIR: chromeTmp } : { ...process.env };
   chrome = spawn(
     chromePath,
@@ -275,9 +262,8 @@ window.__viewReady = view.ready.then(() => 'mounted');
       stdio: ['ignore', 'ignore', 'pipe'],
     },
   );
-  chrome.stderr.on('data', (chunk) => { stderrBuf.text += chunk.toString('utf8'); });
 
-  const browserWsUrl = await waitForDevToolsEndpoint(chrome, stderrBuf);
+  const browserWsUrl = await chromeDevToolsEndpoint(chrome);
   browserCdp = await connectCdp(browserWsUrl);
 
   const { targetInfos } = await browserCdp.send('Target.getTargets');
