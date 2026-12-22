@@ -12,7 +12,7 @@ import { KioskWifiContext } from "./shell-link.js"
 import { LocalWifiButton } from "./local-wifi.js"
 import { useEdgeSwipe } from "./use-edge-swipe.js"
 
-function Tile({ name, subtitle, icon, enabled, change, open }: {
+const Tile = memo(function Tile({ name, subtitle, icon, enabled, change, open }: {
   name: string; subtitle?: string; icon: ReactNode; enabled: boolean; change: (on: boolean) => Promise<void>; open: () => void
 }) {
   const action = useAction("phone.quick-settings.toggle", change)
@@ -45,11 +45,11 @@ function Tile({ name, subtitle, icon, enabled, change, open }: {
     onClick={event => { if (event.detail === 0) void action.run(!enabled) }}>
     {icon}<span>{name}<small>{subtitle ?? (enabled ? "On" : "Off")}</small></span>
   </Button>
-}
+})
 
 // Keep the thumb under the finger. Only commit the final position, so a slow
 // device cannot apply an intermediate value after the person lets go.
-function Level({ name, icon, value, min, change }: {
+const Level = memo(function Level({ name, icon, value, min, change }: {
   name: string; icon: ReactNode; value: number; min: number; change: (percent: number) => Promise<void>
 }) {
   const [draft, setDraft] = useState<number | null>(null)
@@ -72,7 +72,7 @@ function Level({ name, icon, value, min, change }: {
         if (!dragging.current) void commit(percent)
       }} />
   </label>
-}
+})
 
 const QUICK_SLOTS = ["network", "bluetooth", "modem", "airplane", "notifications"] as const
 type QuickSlot = (typeof QUICK_SLOTS)[number]

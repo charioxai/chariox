@@ -57,10 +57,10 @@ interface Props {
 
 const dockKey = (name: string) => clientStorageChoiceKey<FloatingDock>("chariox.phone-floating." + name, ["top", "bottom"])
 
-function Back({ dismiss }: { dismiss: () => void }) {
+const Back = memo(function Back({ dismiss }: { dismiss: () => void }) {
   usePhoneScreenBack(dismiss)
   return null
-}
+})
 
 /** One floating phone window over everything: mini, full screen, or a tab on any edge (rows 1136, voice pill). */
 const PhoneFloatingWindow = memo(function PhoneFloatingWindow({ name, storage, className, label, openSequence, parkSequence = 0, onClose, labels, title, aside, dismissInner, innerOpen = false, contentClassName, contentKey, children }: Props) {

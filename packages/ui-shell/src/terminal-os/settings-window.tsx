@@ -116,10 +116,10 @@ type CustomizeModule = typeof import("./appearance/customize.js")
 const LazyWifiSettings = lazy(() => import("./wifi-settings.js").then(module => ({ default: module.WifiSettingsPage })))
 type DeviceSettingsModule = typeof import("./device-settings/device-settings-page.js")
 
-function PhoneBackTrap({ onBack }: { readonly onBack: () => void }) {
+const PhoneBackTrap = memo(function PhoneBackTrap({ onBack }: { readonly onBack: () => void }) {
   usePhoneScreenBack(onBack)
   return null
-}
+})
 
 const OVERLAY_FOCUS_SELECTOR = '[role="menu"], [role="dialog"], [role="alertdialog"], [role="listbox"], [aria-modal="true"], .account-menu-layer, .provider-menu, .session-flyout-panel, .app-popup-layer'
 

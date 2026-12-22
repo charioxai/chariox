@@ -19,33 +19,33 @@ import { cameraIndicatorLabel } from "./camera-indicator.js"
 
 const LazyPhoneSimUnlockPrompt = lazy(() => import("./sim-unlock-sheet.js"))
 
-function Signal({ percent }: { percent: number }) {
+const Signal = memo(function Signal({ percent }: { percent: number }) {
   const bars = Math.ceil(percent / 25)
   return <svg role="img" aria-label={`Mobile signal ${percent} percent, ${bars} of 4 bars`} width="15" height="14" fill="currentColor">
     {[4, 7, 10, 13].map((h, i) => <rect key={h} x={4 * i} y={14 - h} width="3" height={h} rx=".7" opacity={i < bars ? 1 : .25} />)}
   </svg>
-}
+})
 
-function SimMissingIcon() {
+const SimMissingIcon = memo(function SimMissingIcon() {
   return <svg role="img" aria-label="No SIM card" width="15" height="14" viewBox="0 0 15 14">
     <path d="M4 2H9L12 5V12H4Z M2 2L13 12" />
   </svg>
-}
+})
 
-function SimLockedIcon({ label }: { label: string }) {
+const SimLockedIcon = memo(function SimLockedIcon({ label }: { label: string }) {
   return <svg role="img" aria-label={label} width="15" height="14" viewBox="0 0 15 14">
     <path d="M4.5 6.5V4.5a3 3 0 0 1 6 0v2 M3.5 6.5H11.5V12.5H3.5Z" />
   </svg>
-}
+})
 
-function Wifi({ strength }: { strength: number }) {
+const Wifi = memo(function Wifi({ strength }: { strength: number }) {
   const bars = Math.ceil(strength / 25)
   return <svg role="img" aria-label={`Wi-Fi ${strength} percent`} width="16" height="14" viewBox="0 0 16 14">
     <circle cx="8" cy="12" r="1.5" fill="currentColor" />
     {["M5.5 9Q8 7 10.5 9", "M3 6.5Q8 2.8 13 6.5", "M.7 4Q8 -1.6 15.3 4"].map((d, i) =>
       <path key={d} d={d} opacity={i + 1 < bars ? 1 : .25} />)}
   </svg>
-}
+})
 
 export default memo(function PhoneStatusBar({ navigator, kernel, height, locked = false, onDesk, onSettings, onSimNotice, cards, calendar, openApp }: {
   calendar?: MachineAppEntry; openApp: (app: MachineAppEntry) => void

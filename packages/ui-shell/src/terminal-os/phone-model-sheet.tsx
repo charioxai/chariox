@@ -681,7 +681,7 @@ const SheetBody = memo(function SheetBody({
   )
 })
 
-function RoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "room" }>) {
+const RoomSheet = memo(function RoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "room" }>) {
   const { navigator, agent, settings, kernelName, route, workspaceLocation, working, host, onClose } = props
   const kernels = useKernelRoster(navigator.kernels)
   const launch = useSyncExternalStore(
@@ -822,9 +822,9 @@ function RoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "room" 
       onClose={onClose}
     />
   )
-}
+})
 
-function NewRoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "newRoom" }>) {
+const NewRoomSheet = memo(function NewRoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "newRoom" }>) {
   const { navigator, kernel, selection, change, picked, openNewRoom, host, onClose } = props
   const present = useSyncExternalStore(
     navigator.kernels.subscribe,
@@ -948,7 +948,7 @@ function NewRoomSheet(props: Extract<PhoneModelSheetProps, { readonly mode: "new
       onClose={onClose}
     />
   )
-}
+})
 
 const PhoneModelSheet = memo(function PhoneModelSheet(props: PhoneModelSheetProps) {
   return props.mode === "room" ? <RoomSheet {...props} /> : <NewRoomSheet {...props} />
