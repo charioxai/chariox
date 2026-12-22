@@ -192,7 +192,7 @@ export function formatRemoteCallCopy(call: CallSnapshot): { readonly primary: st
   return { primary: formattedNumber || "Unknown caller", subtitle: null }
 }
 
-function CallGuidanceComposer({
+const CallGuidanceComposer = memo(function CallGuidanceComposer({
   variant,
   targetKey,
   placeholder,
@@ -421,18 +421,18 @@ function CallGuidanceComposer({
       {note ? <p className="call-guidance-note" role="status" data-call-guidance-note><span>{note}</span></p> : null}
     </div>
   )
-}
+})
 
-function AgentTranscript({ entry, openViewLink }: {
+const AgentTranscript = memo(function AgentTranscript({ entry, openViewLink }: {
   readonly entry: ActiveAgentCallEntry
   readonly openViewLink: Navigator["openViewLink"] | undefined
 }) {
   const client = useMachinePhoneClient(openViewLink, entry.kernel.id)
   const lines = useCallTranscript(client, entry.call)
   return <CallTranscript lines={lines} />
-}
+})
 
-function ActiveAgentCallScreen({
+const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
   entry,
   currentMs,
   pending,
@@ -554,7 +554,7 @@ function ActiveAgentCallScreen({
       </div>
     </CallScreen>
   )
-}
+})
 
 const incomingCallSurfaceStyles = notificationCenterStyles + incomingCallStyles + conversationMaterial + personCallBannerStyles + callVoiceFallbackStyles
 warmHeadStyle("incoming-call-surface", incomingCallSurfaceStyles)
