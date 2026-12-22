@@ -2458,9 +2458,12 @@ mod security_tests {
                 last = error.to_string();
             }
         }
-        assert!(owned.child.id() > 1);
-        let _ = owned.child.kill();
-        let _ = owned.child.wait();
+        // Its whole run: with only the leader killed this early, the inner half
+        // of a sandbox that is still starting stays behind for good.
+        assert!(crate::runtime::process_health::terminate_process_tree(
+            owned.child.id()
+        ));
+        owned.child.wait().unwrap();
         assert!(
             last.contains("process_lost"),
             "supervision must leave endless retry after a bound: {last}"
