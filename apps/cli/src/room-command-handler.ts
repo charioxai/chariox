@@ -277,7 +277,7 @@ export async function handleRoomSlashCommand(
         minimumProtocolVersion: roomEnvironmentStateMinimumProtocolVersion,
       },
     )
-    if (!response || typeof response !== "object" || !("RoomEnvironmentState" in response)) {
+    if (!response || typeof response !== "object" || !response.RoomEnvironmentState?.environment) {
       throw new Error("Room Environment state response is malformed")
     }
     const environment = response.RoomEnvironmentState.environment
@@ -342,7 +342,7 @@ export async function handleRoomSlashCommand(
         minimumProtocolVersion: roomEnvironmentActionHistoryMinimumProtocolVersion,
       },
     )
-    if (!response || typeof response !== "object" || !("RoomEnvironmentActionHistoryListed" in response)) {
+    if (!response || typeof response !== "object" || !response.RoomEnvironmentActionHistoryListed?.page || !Array.isArray(response.RoomEnvironmentActionHistoryListed.page.actions)) {
       throw new Error("Room Environment action history response is malformed")
     }
     deps.appendNotice(formatRoomEnvironmentActionHistory(response.RoomEnvironmentActionHistoryListed.page))
@@ -557,11 +557,17 @@ function parseActionHistoryArgs(
   args: string[],
 ): { limit: number; beforeSequence: number | null } | string {
   if (args.length > 2) return roomActionsUsage()
-  const limit = Number(args[0] ?? "20")
-  const beforeSequence = args[1] == null ? null : Number(args[1])
+  const rawLimit = args[0] ?? "20"
+  if (!/^\d+$/.test(rawLimit)) return roomActionsUsage()
+  const limit = Number(rawLimit)
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) return roomActionsUsage()
-  if (beforeSequence != null && (!Number.isSafeInteger(beforeSequence) || beforeSequence < 1)) {
-    return roomActionsUsage()
+  let beforeSequence: number | null = null
+  if (args[1] != null) {
+    if (!/^\d+$/.test(args[1])) return roomActionsUsage()
+    beforeSequence = Number(args[1])
+    if (!Number.isSafeInteger(beforeSequence) || beforeSequence < 1) {
+      return roomActionsUsage()
+    }
   }
   return { limit, beforeSequence }
 }
@@ -586,7 +592,9 @@ function parseStartViewport(args: string[]): RoomEnvironmentViewportRequest | st
   if (args.length > 2) return roomStartUsage()
   const dimensions = args[0] ?? "1280x800"
   const match = /^(\d+)x(\d+)$/i.exec(dimensions)
-  const scale = Number(args[1] ?? "1")
+  const rawScale = args[1] ?? "1"
+  if (!/^\d+$/.test(rawScale)) return roomStartUsage()
+  const scale = Number(rawScale)
   if (!match || !isU32(scale)) return roomStartUsage()
   const cssWidth = Number(match[1])
   const cssHeight = Number(match[2])

@@ -536,3 +536,28 @@ test("MP-08 MP-10 controller recovery is actionable when a TUI attaches after th
   assert.ok(notice)
   assert.match(notice, /browser_controller ready.*retry interrupted browser actions/)
 })
+
+test("Room activity guards null event kinds and missing input_ownership/health collections", async () => {
+  const badEnv = { ...roomEnvironment(), input_ownership: null as never }
+  const badHarness = activityHarness([{ RoomEnvironmentState: { environment: badEnv } }])
+  await assert.rejects(() => badHarness.controller.synchronize(), /collections are malformed/)
+
+  const okHarness = activityHarness([
+    { RoomEnvironmentState: { environment: roomEnvironment() } },
+    {
+      RoomEnvironmentEvents: {
+        replay: {
+          Events: {
+            events: [roomEvent(5, null as never), roomEvent(6, "HealthChanged")],
+            next_cursor: 6,
+          },
+        },
+      },
+    },
+    { RoomEnvironmentState: { environment: roomEnvironment({ eventCursor: 6 }) } },
+  ])
+  await okHarness.controller.synchronize()
+  okHarness.notices.length = 0
+  await okHarness.controller.synchronize()
+  assert.deepEqual(okHarness.notices, ["Room health: ready"])
+})
