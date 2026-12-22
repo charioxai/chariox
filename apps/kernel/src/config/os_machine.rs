@@ -6,11 +6,14 @@
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 use std::fs;
+#[cfg(not(test))]
 use std::sync::Mutex;
+#[cfg(not(test))]
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
+#[cfg(not(test))]
 const NAME_CACHE_TTL: Duration = Duration::from_secs(2);
 
 /// The ID is a one-way digest of the OS machine ID: systemd documents the raw
@@ -70,7 +73,7 @@ fn read_os_machine_id() -> Result<String, String> {
     Err("/etc/machine-id is missing or empty; run systemd-machine-id-setup".to_string())
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 fn parse_ioplatform_uuid(output: &str) -> Option<String> {
     output.lines().find_map(|line| {
         let (key, value) = line.split_once('=')?;
@@ -82,7 +85,7 @@ fn parse_ioplatform_uuid(output: &str) -> Option<String> {
     })
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg(any(target_os = "windows", test))]
 fn parse_machine_guid(output: &str) -> Option<String> {
     output.lines().find_map(|line| {
         let mut words = line.split_whitespace();
@@ -95,7 +98,7 @@ fn parse_machine_guid(output: &str) -> Option<String> {
 }
 
 /// The OS's official name for this computer, read at most every two seconds.
-#[cfg_attr(test, allow(dead_code))]
+#[cfg(not(test))]
 pub(crate) fn machine_name() -> Option<String> {
     static CACHE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
     let mut cache = CACHE
@@ -111,13 +114,12 @@ pub(crate) fn machine_name() -> Option<String> {
     name
 }
 
-#[cfg(target_os = "macos")]
-#[cfg_attr(test, allow(dead_code))]
+#[cfg(all(not(test), target_os = "macos"))]
 fn read_os_machine_name() -> Option<String> {
     command_output("scutil", &["--get", "ComputerName"])
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(not(test), target_os = "windows"))]
 fn read_os_machine_name() -> Option<String> {
     std::env::var("COMPUTERNAME")
         .ok()
@@ -125,7 +127,7 @@ fn read_os_machine_name() -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(all(not(test), not(any(target_os = "macos", target_os = "windows"))))]
 fn read_os_machine_name() -> Option<String> {
     fs::read_to_string("/etc/machine-info")
         .ok()
@@ -139,7 +141,7 @@ fn read_os_machine_name() -> Option<String> {
         .or_else(|| command_output("hostname", &[]))
 }
 
-#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
 fn parse_pretty_hostname(machine_info: &str) -> Option<String> {
     machine_info.lines().find_map(|line| {
         let value = line.trim().strip_prefix("PRETTY_HOSTNAME=")?;
@@ -148,13 +150,7 @@ fn parse_pretty_hostname(machine_info: &str) -> Option<String> {
     })
 }
 
-#[cfg_attr(
-    any(
-        test,
-        not(any(target_os = "macos", target_os = "windows", target_os = "linux"))
-    ),
-    allow(dead_code)
-)]
+#[cfg(any(target_os = "macos", target_os = "windows", not(test)))]
 fn command_output(command: &str, args: &[&str]) -> Option<String> {
     use crate::runtime::bounded_process::BoundedCommandExt as _;
     let output = crate::process_spawn::command(command)
