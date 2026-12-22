@@ -16,17 +16,25 @@ const notch = (delta: number): boolean => delta !== 0 && (delta % 120 === 0 || M
 type Axis = 'x' | 'y'
 type Glide = { el: Element; x: number; y: number; rx: number; ry: number; tau: number; last: number }
 
-const bodyPropagates = (doc: Document): boolean => {
-  const html = doc.documentElement ? doc.defaultView?.getComputedStyle(doc.documentElement) : null
-  return !html || html.overflowX === 'visible' && html.overflowY === 'visible'
+// CSS Overflow §3.1, Containment 2: <body> overflow reaches the viewport only when <html> is visible on both axes, <body> has
+// a box, and neither is contained, a size query container or skipped by content-visibility. Otherwise (e.g. html { overflow:
+// hidden|clip } body { overflow-y: auto }), <body> is an independent scroll container scrolled via body.scrollTo, not window.
+function stopsBodyPropagation(style: CSSStyleDeclaration): boolean {
+  const contain = style.contain
+  if (contain && contain !== 'none') return true
+  const containerType = (style as CSSStyleDeclaration & { containerType?: string }).containerType
+  if (containerType && /\b(?:inline-)?size\b/.test(containerType)) return true
+  const contentVisibility = (style as CSSStyleDeclaration & { contentVisibility?: string }).contentVisibility
+  return contentVisibility === 'auto' || contentVisibility === 'hidden'
 }
-// CSS Overflow §3.1: <body> overflow propagates to the viewport only when <html> is
-// visible on both axes (or when <body> is document.scrollingElement in quirks mode).
-// Otherwise (e.g. html { overflow: hidden|clip } body { overflow-y: auto }), <body> is
-// an independent element scroll container scrolled via body.scrollTo, not window.
+const bodyPropagates = (html: CSSStyleDeclaration, body: CSSStyleDeclaration): boolean =>
+  (!html.overflowX || html.overflowX === 'visible') && (!html.overflowY || html.overflowY === 'visible')
+  && body.display !== 'contents' && body.display !== 'none'
+  && !stopsBodyPropagation(html) && !stopsBodyPropagation(body)
 const root = (el: Element): boolean => {
   const doc = el.ownerDocument
-  return el === doc.scrollingElement || el === doc.documentElement || el === doc.body && bodyPropagates(doc)
+  if (el === doc.scrollingElement || el === doc.documentElement) return true
+  return el === doc.body && bodyPropagates(view(el).getComputedStyle(doc.documentElement), view(el).getComputedStyle(el))
 }
 const view = (el: Element): Window => el.ownerDocument.defaultView!
 const position = (el: Element): [number, number] => root(el) ? [view(el).scrollX, view(el).scrollY] : [el.scrollLeft, el.scrollTop]
@@ -108,7 +116,7 @@ export class Mirror2Wheel {
       const at = axis === 'x' ? (glide ? glide.x + glide.rx : px) : (glide ? glide.y + glide.ry : py), max = axis === 'x' ? mx : my
       return d > 0 ? at < max - 0.5 : d < 0 ? at > 0.5 : false
     }
-    for (let el: Element | null = target; el; el = el.parentElement ?? ((el.getRootNode() as ShadowRoot).host ?? null)) {
+    for (let el: Element | null = target; el; el = el.assignedSlot ?? el.parentElement ?? ((el.getRootNode() as ShadowRoot).host ?? null)) {
       if (root(el)) continue
       const style = view(el).getComputedStyle(el)
       // Native scrolling owns signed or reversed ranges (RTL, vertical writing, reversed flex).
@@ -122,7 +130,7 @@ export class Mirror2Wheel {
     if (!top) return null
     const html = view(top).getComputedStyle(doc.documentElement), body = doc.body ? view(top).getComputedStyle(doc.body) : null
     if (html.direction === 'rtl' || html.writingMode !== 'horizontal-tb') { this.cancel(top); return null }
-    const propagates = !!body && html.overflowX === 'visible' && html.overflowY === 'visible'
+    const propagates = !!body && bodyPropagates(html, body)
     const overflow = (axis: 'overflowX' | 'overflowY'): string => propagates ? body![axis] : html[axis]
     if (html.scrollSnapType !== 'none' || ['hidden', 'clip'].includes(overflow('overflowX')) && dx || ['hidden', 'clip'].includes(overflow('overflowY')) && dy) return null
     return can(top, 'x', dx) || can(top, 'y', dy) ? top : null
