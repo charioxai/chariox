@@ -80,6 +80,12 @@ fn refused_shapes() -> Vec<LocalDaemonRequest> {
         LocalDaemonRequest::OwnerVault(crate::local::OwnerVaultRequest::Reveal {
             id: "cred-1".into(),
         }),
+        // The person's own answer about an App, like the card it stands in for.
+        LocalDaemonRequest::SetAppAgentPermission(crate::local::SetAppAgentPermissionRequest {
+            installation_id: "todo".into(),
+            agent_id: "agent-planner".into(),
+            decision: crate::local::AppAgentPromptDecision::Always,
+        }),
     ]
 }
 

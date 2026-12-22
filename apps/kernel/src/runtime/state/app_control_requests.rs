@@ -55,6 +55,7 @@ impl KernelRuntimeState {
             | LocalDaemonRequest::ListAppStanding(_)
             | LocalDaemonRequest::ListAppAgentPermissions(_)
             | LocalDaemonRequest::RevokeAppAgentPermission(_)
+            | LocalDaemonRequest::SetAppAgentPermission(_)
             | LocalDaemonRequest::InspectAppConfirmationInput(_)
             | LocalDaemonRequest::RevokeAppFileGrants(_)
             | LocalDaemonRequest::OpenAppExternalFiles(_)
@@ -271,6 +272,7 @@ impl KernelRuntimeState {
             LocalDaemonRequest::ListAppStanding(request) => &request.installation_id,
             LocalDaemonRequest::ListAppAgentPermissions(request) => &request.installation_id,
             LocalDaemonRequest::RevokeAppAgentPermission(request) => &request.installation_id,
+            LocalDaemonRequest::SetAppAgentPermission(request) => &request.installation_id,
             LocalDaemonRequest::RevokeAppFileGrants(request) => &request.installation_id,
             LocalDaemonRequest::OpenAppExternalFiles(request) => &request.installation_id,
             LocalDaemonRequest::ListAppFolderGrants(request) => &request.installation_id,
@@ -604,7 +606,8 @@ impl KernelRuntimeState {
                     .await;
             }
             request @ (LocalDaemonRequest::ListAppAgentPermissions(_)
-            | LocalDaemonRequest::RevokeAppAgentPermission(_)) => {
+            | LocalDaemonRequest::RevokeAppAgentPermission(_)
+            | LocalDaemonRequest::SetAppAgentPermission(_)) => {
                 return self
                     .app_agent_permission_request(owner, installation, request)
                     .await;

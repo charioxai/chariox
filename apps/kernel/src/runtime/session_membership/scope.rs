@@ -863,6 +863,7 @@ pub(crate) fn request_session_scope(
         | LocalDaemonRequest::ListAppStanding(_)
         | LocalDaemonRequest::ListAppAgentPermissions(_)
         | LocalDaemonRequest::RevokeAppAgentPermission(_)
+        | LocalDaemonRequest::SetAppAgentPermission(_)
         | LocalDaemonRequest::GrantAppFile(_)
         | LocalDaemonRequest::SaveAppFileExport(_)
         | LocalDaemonRequest::CreateSession(_)

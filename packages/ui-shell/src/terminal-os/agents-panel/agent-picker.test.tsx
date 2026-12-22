@@ -3,7 +3,7 @@
 import "../test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
-import { cleanup, fireEvent, render } from "@testing-library/react"
+import { act, cleanup, fireEvent, render } from "@testing-library/react"
 import { createDataStore, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import { DataProvider } from "../data/data-context.js"
 import { createAppChromeBridge, type AppPickedAgent } from "../programs/app-view-chrome-bridge.js"
@@ -22,7 +22,22 @@ const room = (kernelId: KernelId, id: string, title: string) =>
 const assistant = (id: string, name: string, agentId: string) =>
   ({ assistant_id: id, name, is_default: true, provider: "claude", model: "m", created_at_ms: 1, thread: { session_id: `room-of-${id}`, agent_id: agentId } })
 
+const kept = new Map<string, "always" | "deny">()
+const sent: Record<string, unknown>[] = []
+let refuses = false
+const answers = async (_kernel: KernelId, request: Record<string, any>) => {
+  const set = request.SetAppAgentPermission
+  if (set) {
+    sent.push(set)
+    if (refuses) throw new Error("the machine is gone")
+    kept.set(set.agent_id, set.decision)
+  }
+  return { AppAgentPermissions: { installation_id: "app-todo", permissions: [...kept].map(([agent_id, decision]) => ({ agent_id, agent_name: "", decision, decided_at_ms: 1 })) } }
+}
+test.beforeEach(() => { kept.clear(); sent.length = 0; refuses = false })
+
 const navigator = {
+  requestKernel: answers,
   directoryPhase: still({ state: "ready" }),
   kernels: still({ order: [here, away], byId: { [here]: kernel(here, "Laptop"), [away]: kernel(away, "Server") } }),
   rooms: still({
@@ -38,9 +53,12 @@ const navigator = {
 } as unknown as Navigator
 const store = createDataStore({ principal: "person-1", persistence: null })
 
+const click = (selector: string) => fireEvent.click(document.querySelector(selector)!)
+const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+
 function open() {
   const chosen: (AppPickedAgent | null)[] = []
-  render(<DataProvider store={store}><AgentPicker navigator={navigator} kernelId={here} appName="Todo" phone={false} done={agent => chosen.push(agent)} /></DataProvider>)
+  render(<DataProvider store={store}><AgentPicker navigator={navigator} kernelId={here} installationId="app-todo" appName="Todo" phone={false} done={agent => chosen.push(agent)} /></DataProvider>)
   const names = () => [...document.querySelectorAll("[data-agent] strong, [data-assistant] strong")].map(name => name.textContent)
   return { chosen, names }
 }
@@ -51,16 +69,56 @@ test("the list holds the agents and Assistants of the App's own machine, without
   assert.deepEqual(names().sort(), ["Ada", "Planner", "Writer"])
 })
 
-test("search narrows the list, and a click gives the App that one agent", () => {
+test("search narrows the list, and a click gives the App that one agent", async () => {
+  kept.set("a2", "always")
   const { chosen, names } = open()
+  await settle()
   fireEvent.input(document.querySelector(".agents-search input")!, { target: { value: "wri" } })
   assert.deepEqual(names(), ["Writer"])
   fireEvent.click(document.querySelector("[data-agent]")!)
-  assert.deepEqual(chosen, [{ id: "a2", kind: "agent", name: "Writer", roomId: "r1", roomName: "Launch" }])
+  assert.deepEqual(chosen, [{ id: "a2", kind: "agent", name: "Writer", roomId: "r1", roomName: "Launch" }], "allowed before: nothing is asked again")
+  assert.deepEqual(sent, [])
 })
 
-test("an Assistant is chosen by the agent behind it", () => {
+test("the first time an agent is chosen the person is asked, and Allow gives the App that agent", async () => {
+  kept.set("a1", "deny")
   const { chosen } = open()
+  await settle()
+  click('[data-agent="a1"], [data-agent]')
+  const question = document.querySelector("[data-agent-pick-question]")!
+  assert.equal(document.querySelector("[data-agent-picker]"), null)
+  assert.match(question.textContent!, /^Let Todo message Planner in Launch\?Todo can then send Planner messages without asking again\. You can change this in Settings > Apps\./)
+  assert.equal(chosen.length, 0, "nothing goes to the App before the answer")
+
+  refuses = true
+  click('[data-action="agent-pick-allow"]')
+  await settle()
+  assert.equal(document.querySelector("[role=alert]")?.textContent, "Your answer couldn’t be saved. Try again.")
+  assert.equal(chosen.length, 0)
+
+  refuses = false
+  click('[data-action="agent-pick-allow"]')
+  await settle()
+  assert.deepEqual(sent.at(-1), { installation_id: "app-todo", agent_id: "a1", decision: "always" })
+  assert.deepEqual(chosen.map(agent => agent?.id), ["a1"])
+})
+
+test("Don’t allow is kept and gives the App nobody; closing the question decides nothing", async () => {
+  const { chosen } = open()
+  await settle()
+  click("[data-assistant]")
+  assert.match(document.querySelector("[data-agent-pick-question]")!.textContent!, /^Let Todo message Ada\?/)
+  fireEvent.keyDown(document.body, { key: "Escape" })
+  assert.deepEqual([chosen, sent], [[null], []])
+  click('[data-action="agent-pick-deny"]')
+  await settle()
+  assert.deepEqual([chosen, sent], [[null, null], [{ installation_id: "app-todo", agent_id: "a-ada", decision: "deny" }]])
+})
+
+test("an Assistant is chosen by the agent behind it", async () => {
+  kept.set("a-ada", "always")
+  const { chosen } = open()
+  await settle()
   fireEvent.click(document.querySelector("[data-assistant]")!)
   assert.deepEqual(chosen, [{ id: "a-ada", kind: "assistant", name: "Ada", roomId: "room-of-s1", roomName: "" }])
 })
@@ -76,7 +134,7 @@ test("the App's call waits for the person, a second one is refused, and closing 
   let pickAgent!: () => Promise<AppPickedAgent | null>
   let returned = 0
   function Window() {
-    const pick = useAppAgentPick({ navigator, kernelId: here, appName: "Todo", phone: false, onClosed: () => { returned += 1 } })
+    const pick = useAppAgentPick({ navigator, kernelId: here, installationId: "app-todo", appName: "Todo", phone: false, onClosed: () => { returned += 1 } })
     pickAgent = pick.pickAgent
     return pick.agentPicker
   }
@@ -84,9 +142,11 @@ test("the App's call waits for the person, a second one is refused, and closing 
   const callbacks = { onSetFooter: () => {}, onSetAgentPane: () => {} }
   const call = createAppChromeBridge({ ...callbacks, onPickAgent: () => pickAgent() }).wrapCall(async method => { throw new Error(`${method} left the window`) })
 
+  kept.set("a1", "always")
   const first = call("chariox.ui.pickAgent", {})
   await assert.rejects(call("chariox.ui.pickAgent", {}), { code: "AGENT_PICK_OPEN" })
   await view.findByRole("dialog")
+  await settle()
   fireEvent.click(document.querySelector("[data-agent]")!)
   assert.equal((await first as { agent: AppPickedAgent }).agent.id, "a1")
   assert.equal(document.querySelector("[role=dialog]"), null)

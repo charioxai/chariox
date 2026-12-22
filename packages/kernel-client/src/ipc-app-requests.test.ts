@@ -257,10 +257,11 @@ test("an owner binds, lists and revokes the accounts an App calls a service with
   assert.match(refused.message ?? "", /must declare this credential/)
 })
 
-test("the person lists and ends what they kept about an App messaging their agents", async () => {
-  const { listAppAgentPermissionsRequest, revokeAppAgentPermissionRequest } = await import("./ipc-app-requests.js")
+test("the person gives, lists and ends an answer about an App messaging their agents", async () => {
+  const { listAppAgentPermissionsRequest, revokeAppAgentPermissionRequest, setAppAgentPermissionRequest } = await import("./ipc-app-requests.js")
   assert.deepEqual(listAppAgentPermissionsRequest("todo"), { ListAppAgentPermissions: { installation_id: "todo" } })
   assert.deepEqual(revokeAppAgentPermissionRequest("todo", "agent-planner"), { RevokeAppAgentPermission: { installation_id: "todo", agent_id: "agent-planner" } })
+  assert.deepEqual(setAppAgentPermissionRequest("todo", "agent-planner", "always"), { SetAppAgentPermission: { installation_id: "todo", agent_id: "agent-planner", decision: "always" } })
 })
 
 test("an owner gives, lists and ends a standing permission, 30 days unless told otherwise", async () => {

@@ -1,3 +1,5 @@
+import type { AppAgentPermissionSummary } from "./kernel-types-apps.js"
+
 export function beginAppDevPushRequest(options: { sessionId: string; requestId: string; directory: string }) {
   return { BeginAppDevPush: { session_id: options.sessionId, request_id: options.requestId, directory: options.directory } }
 }
@@ -244,6 +246,11 @@ export function listAppAgentPermissionsRequest(installationId: string) {
 /** Ends a kept Always or Deny; the App's next message to that agent asks the person again. */
 export function revokeAppAgentPermissionRequest(installationId: string, agentId: string) {
   return { RevokeAppAgentPermission: { installation_id: installationId, agent_id: agentId } }
+}
+
+/** Issue 467 (local 1054): the person's answer about an App messaging one agent, given while they choose that agent for the App. */
+export function setAppAgentPermissionRequest(installationId: string, agentId: string, decision: AppAgentPermissionSummary["decision"]) {
+  return { SetAppAgentPermission: { installation_id: installationId, agent_id: agentId, decision } }
 }
 
 export function removeAppInboxRouteRequest(installationId: string, routeId: string) {

@@ -1,5 +1,5 @@
 {
-  "local_protocol": 1051,
+  "local_protocol": 1054,
   "requests": [
     {
       "ListAppAgentPermissions": {
@@ -10,6 +10,13 @@
       "RevokeAppAgentPermission": {
         "installation_id": "todo",
         "agent_id": "agent-planner"
+      }
+    },
+    {
+      "SetAppAgentPermission": {
+        "installation_id": "todo",
+        "agent_id": "agent-planner",
+        "decision": "always"
       }
     }
   ],

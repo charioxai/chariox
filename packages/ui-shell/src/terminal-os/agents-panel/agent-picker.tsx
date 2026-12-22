@@ -2,11 +2,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // "Choose one": the agents panel over an App's window, for an App that needs one of the person's agents (`chariox.ui.pickAgent`).
 // The rows, search and filters are the panel's own; what changes, opens or makes something is left out. Its own chunk.
+// The first time the person chooses an agent for this App, they are asked here whether the App may message it (issue 467), so
+// nothing has to be asked later, when the App has something to say.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
   defaultAgentsPanelChoices, personAssistantRows,
   type AgentsPanelChoices, type KernelId, type Navigator, type PersonAgents, type PersonAgentStatus,
 } from "@chariox/terminal-domain"
+import { listAppAgentPermissionsRequest, setAppAgentPermissionRequest } from "@chariox/kernel-client/notifications"
+import { appAgentPermissionsFromReply } from "@chariox/terminal-domain/dist/data/app-agent-permissions-resource.js"
 import { usePersonAgents } from "../data/use-person-agents.js"
 import { useHeadStyle } from "../head-style.js"
 import { LoadingMark } from "../loading-mark.js"
@@ -21,6 +25,13 @@ const agentPickerStyles = `
 .terminal-os .shell .workspace-app-view .agents-panel.agent-picker[data-phone-start-panel]::before { display: none; }
 .terminal-os .agent-picker[data-phone-start-panel] .agents-list { padding-bottom: var(--phone-prompt-reserve, var(--density-gap)); }
 .terminal-os .agent-picker :is([data-action="pin-panel"], [data-action="panel-width"], [data-action="new-assistant"], [data-action="open-new-room"], [data-section="archive"], .assistants-machine-chip, .agents-section-actions, .room-agent-menu-trigger) { display: none; }
+.terminal-os .shell .workspace-app-view .agent-pick-question { position: absolute; inset: auto auto auto 50%; top: 50%; z-index: calc(var(--z-dropdown) + var(--z-overlay) + var(--z-raised)); display: grid; gap: calc(var(--density-gap) * 1.25); width: min(var(--panel-compact), calc(100% - var(--density-gap) * 2)); padding: calc(var(--density-gap) * 2); translate: -50% -50%; border: var(--rule); border-radius: calc(var(--density-radius) + var(--density-pad-block)); outline: 0; background: var(--panel); color: var(--ink); }
+.terminal-os .agent-pick-question p { margin: 0; overflow-wrap: anywhere; }
+.terminal-os .agent-pick-question .agent-pick-title { font-weight: 600; }
+.terminal-os .agent-pick-question .agent-pick-note { color: var(--muted); }
+.terminal-os .agent-pick-question [role="alert"] { color: var(--danger); }
+.terminal-os .agent-pick-question .dialog-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (max-width: 700px) { .terminal-os .agent-pick-question .dialog-actions > button { min-height: calc(var(--density-row) + var(--density-gap) + var(--density-pad-block)); } }
 `
 
 const nothing = () => {}
@@ -45,9 +56,10 @@ function innermostFrame(frame: HTMLIFrameElement): HTMLIFrameElement {
   return inner?.tagName === "IFRAME" ? innermostFrame(inner as HTMLIFrameElement) : frame
 }
 
-export function AgentPicker({ navigator, kernelId, appName, phone, done }: {
+export function AgentPicker({ navigator, kernelId, installationId, appName, phone, done }: {
   readonly navigator: Navigator
   readonly kernelId: KernelId
+  readonly installationId: string
   readonly appName: string
   readonly phone: boolean
   /** The person's choice, or null when they closed the list. */
@@ -67,6 +79,28 @@ export function AgentPicker({ navigator, kernelId, appName, phone, done }: {
   const [choices, setChoices] = useState<AgentsPanelChoices>(defaultAgentsPanelChoices)
   const [search, setSearch] = useState("")
   const [collapsed, setCollapsed] = useState<readonly PersonAgentStatus[]>([])
+  const [allowed, setAllowed] = useState<ReadonlySet<string>>(new Set())
+  const [asked, setAsked] = useState<AppPickedAgent | null>(null)
+  const [answer, setAnswer] = useState<"none" | "saving" | "failed">("none")
+  useEffect(() => {
+    let live = true
+    // Without the list the person is asked once more; that changes nothing they decided.
+    navigator.requestKernel(kernelId, listAppAgentPermissionsRequest(installationId)).then(reply => {
+      const kept = appAgentPermissionsFromReply(reply)
+      if (live && kept) setAllowed(new Set(kept.filter(entry => entry.decision === "always").map(entry => entry.agentId)))
+    }, () => {})
+    return () => { live = false }
+  }, [navigator, kernelId, installationId])
+  const choose = (agent: AppPickedAgent) => { if (allowed.has(agent.id)) done(agent); else setAsked(agent) }
+  const decide = async (agent: AppPickedAgent, decision: "always" | "deny") => {
+    setAnswer("saving")
+    try {
+      if (!appAgentPermissionsFromReply(await navigator.requestKernel(kernelId, setAppAgentPermissionRequest(installationId, agent.id, decision)))) throw new Error("not confirmed")
+      done(decision === "always" ? agent : null)
+    } catch {
+      setAnswer("failed")
+    }
+  }
   const close = useRef(done)
   close.current = done
   const place = useMemo<AgentsPanelPlace>(() => ({
@@ -103,6 +137,22 @@ export function AgentPicker({ navigator, kernelId, appName, phone, done }: {
     doc.addEventListener("keydown", onKeyDown)
     return () => doc.removeEventListener("keydown", onKeyDown)
   }, [])
+  // The row that had the keyboard is gone with the list; the question takes it, without a button Enter would press.
+  useEffect(() => { if (asked) dialog.current?.focus({ preventScroll: true }) }, [asked])
+  if (asked) return (
+    <>
+      <div className="agent-picker-scrim" data-agent-picker-scrim onClick={() => done(null)} />
+      <div ref={dialog} className="agent-pick-question" role="dialog" aria-modal="true" tabIndex={-1} aria-label={`Let ${appName} message ${asked.name}?`} data-agent-pick-question={asked.id}>
+        <p className="agent-pick-title">Let {appName} message {asked.name}{asked.roomName ? ` in ${asked.roomName}` : ""}?</p>
+        <p className="agent-pick-note">{appName} can then send {asked.name} messages without asking again. You can change this in Settings &gt; Apps.</p>
+        {answer === "failed" ? <p role="alert">Your answer couldn’t be saved. Try again.</p> : null}
+        <div className="dialog-actions">
+          <button type="button" className="button-secondary" data-action="agent-pick-deny" disabled={answer === "saving"} onClick={() => void decide(asked, "deny")}>Don’t allow</button>
+          <button type="button" className="button-inverted" data-action="agent-pick-allow" disabled={answer === "saving"} onClick={() => void decide(asked, "always")}>Allow</button>
+        </div>
+      </div>
+    </>
+  )
   return (
     <>
       <div className="agent-picker-scrim" data-agent-picker-scrim onClick={() => done(null)} />
@@ -112,8 +162,8 @@ export function AgentPicker({ navigator, kernelId, appName, phone, done }: {
             choices={choices} change={setChoices} search={search} onSearch={setSearch}
             collapsedStatuses={collapsed} onToggleStatus={status => setCollapsed(current => current.includes(status) ? current.filter(entry => entry !== status) : [...current, status])}
             selected={null} takeFocus={!phone} startButton={() => null}
-            onOpen={row => done({ id: row.agent_id, kind: "agent", name: row.name, roomId: row.room_id, roomName: row.room_name })}
-            onOpenAssistant={row => done({ id: row.agent_id!, kind: "assistant", name: row.name, roomId: row.session_id!, roomName: "" })}
+            onOpen={row => choose({ id: row.agent_id, kind: "agent", name: row.name, roomId: row.room_id, roomName: row.room_name })}
+            onOpenAssistant={row => choose({ id: row.agent_id!, kind: "assistant", name: row.name, roomId: row.session_id!, roomName: "" })}
             changeRoom={async () => false} onSeeArchive={nothing} favoriteRooms={noRooms} toggleFavorite={nothing} pinnedProjects={noRooms} toggleProjectPin={nothing}
             onBack={phone ? () => done(null) : undefined} />
         )}

@@ -627,8 +627,9 @@ impl KernelRuntimeState {
 }
 
 impl KernelRuntimeState {
-    /// `ListAppAgentPermissions` and `RevokeAppAgentPermission`: what the person kept for one App,
-    /// listed for Settings > Apps, and ended there. Only the owner reaches this (`app_control_requests`).
+    /// `ListAppAgentPermissions`, `RevokeAppAgentPermission` and `SetAppAgentPermission`: what the
+    /// person kept for one App, listed for Settings > Apps and ended there, and the answer they give
+    /// while choosing an agent for the App. Only the owner reaches this (`app_control_requests`).
     pub(crate) async fn app_agent_permission_request(
         &self,
         owner: String,
@@ -642,6 +643,15 @@ impl KernelRuntimeState {
         let revoke = match request {
             LocalDaemonRequest::RevokeAppAgentPermission(request) => Some(request.agent_id),
             LocalDaemonRequest::ListAppAgentPermissions(_) => None,
+            LocalDaemonRequest::SetAppAgentPermission(request) => {
+                let decision = match request.decision {
+                    Wire::Always => AgentPromptDecision::Always,
+                    Wire::Deny => AgentPromptDecision::Deny,
+                };
+                self.set_app_agent_permission(&owner, &installation, request.agent_id, decision)
+                    .await?;
+                None
+            }
             _ => return Err(AppRequestErrorCode::InvalidRequest),
         };
         let store = self.owned.durable_state_store.clone();
@@ -685,6 +695,62 @@ impl KernelRuntimeState {
             installation_id: installation,
             permissions,
         })
+    }
+}
+
+impl KernelRuntimeState {
+    /// The person's answer before the App has anything to send. Messages that already wait on the
+    /// first-use card for this agent follow it, and the card closes.
+    async fn set_app_agent_permission(
+        &self,
+        owner: &str,
+        installation: &str,
+        agent_id: String,
+        decision: AgentPromptDecision,
+    ) -> Result<(), crate::local::AppRequestErrorCode> {
+        use crate::local::AppRequestErrorCode;
+        self.resolve_app_prompt_target(owner, &agent_id, None)
+            .map_err(|_| AppRequestErrorCode::NotFound)?;
+        let store = self.owned.durable_state_store.clone();
+        let permit = self.app_control().try_admit()?;
+        let key = (owner.to_owned(), installation.to_owned(), agent_id);
+        let (owner, installation, agent_id) = key.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            store
+                .active_app_release_trust_binding(&owner, &installation)
+                .map_err(|_| AppRequestErrorCode::NotFound)?;
+            store
+                .app_agent_permission_command(AgentPermissionCommand::Keep {
+                    owner,
+                    installation,
+                    permission: AgentPromptPermission {
+                        agent_id,
+                        decision,
+                        decided_at_ms: crate::session::unix_epoch_ms(),
+                    },
+                })
+                .map_err(|_| AppRequestErrorCode::StorageUnavailable)
+        })
+        .await
+        .map_err(|_| AppRequestErrorCode::StorageUnavailable)??;
+        let open = self.app_agent_prompts.cards.lock().ok().and_then(|cards| {
+            cards
+                .get(&key)
+                .map(|open| (open.card_id.clone(), open.session_id.clone()))
+        });
+        if let Some((card_id, session_id)) = open {
+            let choice = match decision {
+                AgentPromptDecision::Always => ALWAYS,
+                AgentPromptDecision::Deny => DENY,
+            };
+            self.resolve_card(&key, &card_id, CardOutcome::Answered(choice.to_owned()))
+                .await;
+            let _ = self
+                .owned
+                .timeout_runtime_interaction(&session_id, &card_id);
+        }
+        Ok(())
     }
 }
 

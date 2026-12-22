@@ -657,6 +657,17 @@ pub struct RevokeAppAgentPermissionRequest {
     pub agent_id: String,
 }
 
+/// Issue 467 (local 1054): the person decides about an App messaging one of their agents while they
+/// choose that agent for the App, before the App has anything to send. The answer is kept like one
+/// on the first-use card, and messages already waiting on that card follow it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetAppAgentPermissionRequest {
+    pub installation_id: String,
+    pub agent_id: String,
+    pub decision: AppAgentPromptDecision,
+}
+
 /// What the person decided once about an App messaging one of their agents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

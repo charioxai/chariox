@@ -548,6 +548,8 @@ pub(crate) fn restricted_request(request: &LocalDaemonRequest) -> bool {
                         )
                 })
                 | LocalDaemonRequest::SetCredentialVaultUnlockAtStart(_)
+                // The person's own answer about an App, like the card it stands in for (`app_agent_prompt`).
+                | LocalDaemonRequest::SetAppAgentPermission(_)
                 // Single-entry credential fetches can carry literal injection headers; listing
                 // returns metadata only (and external_response redacts literal headers/keys).
                 | LocalDaemonRequest::GetCredential(_)

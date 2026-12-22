@@ -1221,6 +1221,67 @@ mod tests {
         panic!("an answered message still waits");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_given_while_choosing_the_agent_is_kept_and_frees_waiting_messages() {
+        use crate::local::{
+            AppAgentPromptDecision, AppRequestErrorCode, LocalDaemonRequest,
+            SetAppAgentPermissionRequest,
+        };
+        use crate::runtime::app_scheduled_events_runtime::tests::install_scheduled_test_app;
+        let (_dir, state, room, agent) = runtime_with_agent().await;
+        let owner = room.owner_user_id().to_owned();
+        let (broker, _host) = broker_for(&state, &owner, vec![AssetAccess::Activate]);
+        let answer = |agent_id: &str, decision| {
+            let request = LocalDaemonRequest::SetAppAgentPermission(SetAppAgentPermissionRequest {
+                installation_id: "inst-todo-1".into(),
+                agent_id: agent_id.to_owned(),
+                decision,
+            });
+            state.app_agent_permission_request(owner.clone(), "inst-todo-1".into(), request)
+        };
+        assert!(matches!(
+            answer(agent.id(), AppAgentPromptDecision::Always).await,
+            Err(AppRequestErrorCode::NotFound)
+        ));
+        install_scheduled_test_app(state.durable_state_store(), &owner, "inst-todo-1");
+        assert!(matches!(
+            answer("agent-gone", AppAgentPromptDecision::Always).await,
+            Err(AppRequestErrorCode::NotFound)
+        ));
+
+        // A message waits on the card; the person then chooses the agent and allows it there.
+        let (_s1, waiting) = prompt_request(agent.id(), "Buy milk");
+        assert_eq!(
+            broker.dispatch(waiting).await.unwrap()["awaiting"],
+            "person"
+        );
+        let kept = answer(agent.id(), AppAgentPromptDecision::Always)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&kept, LocalDaemonResponse::AppAgentPermissions { permissions, .. }
+                if permissions.len() == 1 && permissions[0].decision == AppAgentPromptDecision::Always),
+            "{kept:?}"
+        );
+        assert!(open_cards(&state, room.id()).await.is_empty());
+        let sent = sent_prompts(&state, room.id(), agent.id(), 1).await;
+        assert!(sent[0].prompt().contains("Buy milk"));
+
+        // From then on nothing asks when the App has something to say.
+        let (_s2, next) = prompt_request(agent.id(), "Call Ana");
+        assert!(broker.dispatch(next).await.unwrap()["promptId"].is_string());
+        assert!(open_cards(&state, room.id()).await.is_empty());
+
+        answer(agent.id(), AppAgentPromptDecision::Deny)
+            .await
+            .unwrap();
+        let (_s3, refused) = prompt_request(agent.id(), "Water plants");
+        assert_eq!(
+            broker.dispatch(refused).await.unwrap_err().code,
+            "PERMISSION_DENIED"
+        );
+    }
+
     #[tokio::test]
     async fn always_and_deny_are_kept_per_app_and_agent_until_the_person_revokes_them() {
         use crate::local::{LocalDaemonRequest, LocalDaemonResponse};

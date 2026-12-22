@@ -11,9 +11,10 @@ type Pick = { readonly Picker: Picker; readonly done: (agent: AppPickedAgent | n
 
 const pickerChunk = deferredChunk("agent-picker.load", () => import("../agents-panel/agent-picker.js"))
 
-export function useAppAgentPick({ navigator, kernelId, appName, phone, onClosed }: {
+export function useAppAgentPick({ navigator, kernelId, installationId, appName, phone, onClosed }: {
   readonly navigator: Navigator
   readonly kernelId: KernelId
+  readonly installationId: string
   readonly appName: string
   readonly phone: boolean
   /** The list closed: the App's page, inert while it was open, takes the keyboard back. */
@@ -54,6 +55,6 @@ export function useAppAgentPick({ navigator, kernelId, appName, phone, onClosed 
   return {
     pickAgent,
     closeAgentPick,
-    agentPicker: pick ? <pick.Picker navigator={navigator} kernelId={kernelId} appName={appName} phone={phone} done={pick.done} /> : null,
+    agentPicker: pick ? <pick.Picker navigator={navigator} kernelId={kernelId} installationId={installationId} appName={appName} phone={phone} done={pick.done} /> : null,
   }
 }

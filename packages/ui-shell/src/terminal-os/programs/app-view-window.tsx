@@ -231,7 +231,7 @@ export const AppViewWindow = memo(function AppViewWindow({
     else dictation.cancel()
   }
   const { pickAgent, closeAgentPick, agentPicker } = useAppAgentPick({
-    navigator, kernelId, appName: title, phone,
+    navigator, kernelId, installationId, appName: title, phone,
     onClosed: () => { if (foreground.current && surface.current) focusAppContent(surface.current) },
   })
   const prevDictationRef = useRef({ phase: dictation.phase, partialText: dictation.partialText })
