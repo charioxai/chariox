@@ -195,6 +195,30 @@ test("MP-08/MP-10: the cursor inside a CSS-scaled frame (same-origin and cross-o
   }, {
     "/halves": { type: "text/html", body: '<!doctype html><body style="margin:0;display:flex"><div style="width:100px;height:40px;cursor:zoom-in"></div><div style="width:100px;height:40px;cursor:help"></div>' },
   }));
+test("MP-08/MP-10 Row 1449: pointer_cursor resolves slotted shadow text cursors, user-select:none, and vertical writing-mode text", () => mirrored(
+  `<body style="margin:0;font:16px/20px sans-serif">
+    <my-link id="ml" style="position:absolute;left:20px;top:20px;display:inline-block;cursor:move">Open Article</my-link>
+    <my-nested id="mn" style="position:absolute;left:20px;top:70px;display:inline-block">Nested Grab</my-nested>
+    <my-noselect id="mns" style="position:absolute;left:20px;top:120px;display:inline-block">No Select</my-noselect>
+    <div id="vtext" style="position:absolute;left:20px;top:170px;writing-mode:vertical-rl;height:120px">Vertical</div>
+    <script>
+      const ml = document.getElementById('ml');
+      ml.attachShadow({ mode: 'open' }).innerHTML = '<a href="/x" style="display:inline-block;padding:8px"><slot></slot></a>';
+      const mn = document.getElementById('mn');
+      const sr1 = mn.attachShadow({ mode: 'open' });
+      sr1.innerHTML = '<my-inner><slot></slot></my-inner>';
+      sr1.querySelector('my-inner').attachShadow({ mode: 'open' }).innerHTML = '<div style="cursor:grab;padding:8px"><slot></slot></div>';
+      const mns = document.getElementById('mns');
+      mns.attachShadow({ mode: 'open' }).innerHTML = '<div style="user-select:none;padding:8px"><slot></slot></div>';
+    </script>
+  </body>`,
+  async ({ host, tab_id, generation }) => {
+    const at = async (x, y) => (await host.request({ op: "pointer_cursor", tab_id, generation, x, y })).cursor;
+    assert.deepEqual(
+      [await at(40, 36), await at(40, 86), await at(40, 136), await at(30, 195)],
+      ["pointer", "grab", "default", "vertical-text"],
+    );
+  }));
 test("MP-10: a node added and removed before the drain sends no children op", () => mirrored("<p>page</p>", async ({ next, evaluate }) => {
   assert.equal((await next()).reset, true);
   await evaluate("const t=document.createElement('div');document.body.append(t);t.remove();true");
