@@ -34,6 +34,8 @@ const SECRET_HOME_FOLDERS: &[&str] = &[
     "sessions",
     "kernels",
     "vault",
+    // The local page's owner secret: whoever reads it opens that page as the owner.
+    "private",
 ];
 
 /// Launch environment that names the agent's own folders.
