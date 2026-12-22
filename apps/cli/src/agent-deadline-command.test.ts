@@ -14,9 +14,16 @@ test("deadline resolves an agent and sends an absolute time or explicit clear", 
   assert.deepEqual(calls.at(-1), { SetAgentDeadline: { session_id: "room", agent_id: "agent", deadline_ms: 1801000 } })
   await runAgentDeadline("a1", "none", "room", send, 1000)
   assert.deepEqual(calls.at(-1), { SetAgentDeadline: { session_id: "room", agent_id: "agent", deadline_ms: null } })
-  for (const value of ["0m", "later", "-1h", "999999999999999999d"]) {
+  for (const value of ["0m", "later", "-1h", "999999999999999999d", "100000000d"]) {
     await assert.rejects(runAgentDeadline("worker", value, undefined, send, 1000), /duration/)
   }
+  await assert.rejects(runAgentDeadline("worker", "30m", undefined, send, Number.NaN), /duration/)
+  await assert.rejects(runAgentDeadline("", "none", undefined, send, 1000), /not found/)
+  await assert.rejects(runAgentDeadline("@", "none", undefined, send, 1000), /not found/)
+  await assert.rejects(
+    runAgentDeadline("missing", "none", undefined, async () => ({})),
+    /not found/,
+  )
 })
 
 test("deadline refuses an ambiguous alias before changing anything", async () => {
