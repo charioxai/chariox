@@ -4,10 +4,10 @@ import { useEffect, type RefObject } from "react"
 import type { BrowserPaintMode } from "./page-runtime.js"
 import { watchElement } from "./watched.js"
 
-/** Whether a page's playback keeps the screen on: only while the page is live, so a lost kernel holds nothing. The mirror
- * says what plays; a page shown as video has no mirror and says it by its sound alone. */
-export const pageHoldsScreen = (mode: BrowserPaintMode | null, playing: boolean, audible: boolean): boolean =>
-  mode === "mirror" ? playing : mode === "video" && audible
+/** Whether a page's playback keeps the screen on: the kernel says the page plays, and a video it shows here moves. Sound
+ * alone does not. A page shown as one whole picture cannot tell a video from an animation, so it lets the screen lock. */
+export const pageHoldsScreen = (mode: BrowserPaintMode | null, playing: boolean, moving: boolean): boolean =>
+  mode === "mirror" && playing && moving
 
 /** Keeps the screen on while `playing` and a person can see the element (row 1524). The page's video plays in the kernel's
  * browser, so this device's own browser does not know of it. The browser takes the lock back whenever the document hides. */

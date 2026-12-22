@@ -2,6 +2,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { startBrowserPage } from "./page-runtime.js"
+import { pageHoldsScreen } from "./screen-wake.js"
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import type { Watched } from "./watched.js"
 
@@ -182,4 +183,83 @@ test("Row 1449: hiding a foreground tab before the 200ms warm timer fires cancel
   watched.set(true)
   await new Promise(resolve => setTimeout(resolve, 260))
   assert.equal(displayCalls, 1, "returning to the tab should warm its display")
+})
+
+test("row 1524: only a video that moves in the shown page holds the screen, never its sound alone", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] })
+  let now = 1_000
+  t.mock.method(performance, "now", () => now)
+  const { container, canvas } = makeFakeDom()
+  type Callbacks = { packet?(packet: unknown): void; regions?(slots: unknown[]): void }
+  let mirror!: Callbacks, playing = false, moving = false
+  const frames = new Map<string, () => void>()
+  const page = startBrowserPage({
+    client: { localDaemonProtocolVersion: 1100, send: async () => ({ KernelBrowser: { result: {} } }) } as unknown as UserAppKernelClient,
+    binding: { tab_id: "t-bg", generation: 1, device_scale_factor: 1 },
+    container, canvas, watched: makeWatched(true), onMode() {}, onError() {}, onMirror() {},
+    onMediaPlaying: value => { playing = value }, onVideoMoving: value => { moving = value },
+  }, {
+    mirror: async () => { throw Error("v1 unused") },
+    mirror2: async (_client, _container, _binding, callbacks) => {
+      mirror = callbacks as Callbacks
+      return { renderer: { frame: { inert: false, focus() {} }, painted: true, documentId: "doc-1" }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} } as never
+    },
+    display: async (_client, binding, _canvas, _load, callbacks) => {
+      const target = (binding as { target?: { region_id: string } }).target
+      const [width, height] = target?.region_id === "pixel" ? [1, 1] : [640, 360]
+      const region = { source_kind: "region", binding_id: "b", generation: 1, document_id: "doc-1", sequence: 1, device_scale_factor: 1, css_width: width, css_height: height, region_offset: { x: 0, y: 0 } }
+      if (target) frames.set(target.region_id, () => callbacks?.presented?.(region as never))
+      let end = () => {}
+      const ended = new Promise((_resolve, reject) => { end = () => reject(Error("closed")) })
+      ended.catch(() => {})
+      return { region, next: () => ended, close: async () => end(), park: async () => {} } as never
+    },
+    preloadDisplay: () => {},
+  })
+  t.after(() => page.close())
+  const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve)) }
+  const slot = (id: string, video: boolean) => ({
+    mirror_subscription_id: "sub-1", region_id: id, document_id: "doc-1", sequence: 1, size: [640, 360], device_scale_factor: 1, video,
+    open: async () => ({ canvas: {}, present() {}, close() {} }),
+  })
+  const show = async (...slots: unknown[]) => { mirror.regions!(slots); await settle() }
+  const run = (id: string, count: number) => { for (let i = 0; i < count; i++) { now += 40; frames.get(id)!() } }
+  const wait = (seconds: number) => { for (let i = 0; i < seconds; i++) { now += 1_000; t.mock.timers.tick(1_000) } }
+  const says = (media_playing: boolean) => mirror.packet!({ ...completePacket, media_playing })
+  const holds = () => pageHoldsScreen("mirror", playing, moving)
+  await settle()
+
+  says(true)
+  assert.equal(holds(), false, "sound only")
+  const advert = slot("advert", false), pixel = slot("pixel", true)
+  await show(advert, pixel)
+  run("advert", 50)
+  run("pixel", 50)
+  assert.equal(holds(), false, "sound beside an animation and a video too small to watch")
+
+  const video = slot("video", true)
+  await show(video)
+  run("video", 3)
+  assert.equal(holds(), false, "a paused video's pictures when it is shown")
+  run("video", 10)
+  assert.equal(holds(), true, "a video with sound")
+  for (let i = 0; i < 30; i++) { wait(1); run("video", 25) }
+  assert.equal(holds(), true, "for as long as it plays")
+
+  wait(12)
+  assert.equal(holds(), false, "the video is paused, the sound beside it goes on")
+  run("video", 10)
+  assert.equal(holds(), true)
+  says(false)
+  assert.equal(holds(), false, "the sound is another tab's: this page plays nothing")
+
+  says(true)
+  await show()
+  wait(1)
+  assert.equal(holds(), false, "the video is scrolled away")
+  await show(slot("video", true))
+  run("video", 10)
+  assert.equal(moving, true)
+  await page.close()
+  assert.equal(moving, false, "a page that ends holds nothing")
 })

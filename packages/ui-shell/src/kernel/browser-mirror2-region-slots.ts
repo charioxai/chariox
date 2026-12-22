@@ -213,7 +213,7 @@ export class Mirror2RegionSlots {
       old.sequence = meta.sequence
       return
     }
-    const slot: LayoutSlot = { layout, composited, mirror_subscription_id: this.subscription, region_id: id, document_id: meta.document_id, sequence: meta.sequence, size: composited ?? layout, device_scale_factor: meta.device_scale_factor,
+    const slot: LayoutSlot = { layout, composited, mirror_subscription_id: this.subscription, region_id: id, document_id: meta.document_id, sequence: meta.sequence, size: composited ?? layout, device_scale_factor: meta.device_scale_factor, video: element.localName === 'video',
       // Decided when the surface opens (the kernel retires a lease when the region's compositing changes): a
       // composited region is a patch at its on-screen box, sized to it.
       open: signal => {
