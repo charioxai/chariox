@@ -2053,3 +2053,71 @@ async fn undo_import_preserves_batch_on_refusal_and_succeeds_on_retry() {
         .unwrap_err();
     assert_eq!(code(second).0, "contacts_not_found");
 }
+
+#[tokio::test]
+async fn the_exchange_adds_changes_and_removes_cards_and_leaves_one_that_moved_on() {
+    use crate::durable_state::person_contacts::ContactChange;
+    use crate::person_contacts::BookStep;
+
+    let machine = phone().await;
+    machine.seed(&[
+        card(&["FN:Person A"]),
+        card(&["FN:Person B"]),
+        card(&["FN:Person C"]),
+    ]);
+    let cards = machine.services.address_book_cards().await.unwrap();
+    assert_eq!(cards.len(), 3);
+    let held = |name: &str| {
+        cards
+            .iter()
+            .find(|held| held.card.contains(&format!("FN:{name}")))
+            .unwrap()
+    };
+    let change = |name: &str, before: &str| BookStep::Change {
+        uid: held(name).uid.clone(),
+        contact_id: name.to_owned(),
+        before: before.to_owned(),
+        card: held(name).card.replace("FN:Person", "FN:Changed"),
+    };
+    let mut agreed = Vec::new();
+    machine
+        .services
+        .address_book_steps(
+            vec![
+                change("Person A", &held("Person A").card),
+                // The phone's own app changed this one after it was read.
+                change("Person B", "an earlier card"),
+                BookStep::Remove {
+                    uid: held("Person C").uid.clone(),
+                    before: held("Person C").card.clone(),
+                },
+                BookStep::Add {
+                    contact_id: "new".into(),
+                    card: card(&["FN:Person N"]),
+                },
+            ],
+            |change| {
+                agreed.push(match change {
+                    ContactChange::AgreeOnCard(card) => card.contact_id,
+                    ContactChange::ForgetCard { .. } => "forgotten".into(),
+                    _ => unreachable!("a step agrees or forgets"),
+                });
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(agreed, ["Person A", "forgotten", "new"]);
+    let mut names: Vec<String> = machine
+        .services
+        .address_book_cards()
+        .await
+        .unwrap()
+        .iter()
+        .flat_map(|held| held.card.lines())
+        .filter_map(|line| line.strip_prefix("FN:"))
+        .map(|name| name.trim().to_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["Changed A", "Person B", "Person N"]);
+}

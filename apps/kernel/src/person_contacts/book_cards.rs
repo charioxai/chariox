@@ -1,6 +1,6 @@
 //! Contacts of the store as cards of the phone's address book, and back.
 use super::vcard::{Card, Fields};
-use crate::person_contacts::{Cards, Details, Item};
+use super::{Cards, Details, Item};
 
 pub(crate) struct BookCards;
 

@@ -29,10 +29,21 @@ pub(crate) struct CardNow {
 }
 
 /// Why nothing was taken over from the address book.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ManyCardsGone {
     pub(crate) known: usize,
     pub(crate) gone: usize,
+}
+
+/// What cards mean that are gone from the address book.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CardsGone {
+    /// Deleted contacts, or for many at once a question to the person.
+    AskWhenMany,
+    /// The person said they were deleted.
+    Delete,
+    /// The person said the address book lost them: it gets them again.
+    AddAgain,
 }
 
 /// The address book's changes since the last agreement, as changes to the store. `new_id` names a contact that is
@@ -41,7 +52,8 @@ pub(crate) fn changes_from_book(
     cards: &impl Cards,
     book: &[CardNow],
     agreed: &[BookCard],
-    records: &[ContactRecord],
+    records: &BTreeMap<String, ContactRecord>,
+    when_gone: CardsGone,
     mut new_id: impl FnMut() -> String,
 ) -> Result<Vec<ContactChange>, ManyCardsGone> {
     let present: BTreeSet<&str> = book.iter().map(|card| card.uid.as_str()).collect();
@@ -49,7 +61,8 @@ pub(crate) fn changes_from_book(
         .iter()
         .filter(|card| !present.contains(card.uid.as_str()))
         .collect();
-    if gone.len() >= MANY_GONE && gone.len() * 4 >= agreed.len() {
+    let many = gone.len() >= MANY_GONE && gone.len() * 4 >= agreed.len();
+    if many && when_gone == CardsGone::AskWhenMany {
         return Err(ManyCardsGone {
             known: agreed.len(),
             gone: gone.len(),
@@ -60,47 +73,53 @@ pub(crate) fn changes_from_book(
         .map(|card| (card.uid.as_str(), card))
         .collect();
     let mut linked: BTreeSet<&str> = agreed.iter().map(|card| card.contact_id.as_str()).collect();
-    let stored: BTreeMap<&str, &ContactRecord> =
-        records.iter().map(|record| (record.id(), record)).collect();
+    let mut same_here = SameHere::new(
+        book.iter()
+            .any(|card| !by_uid.contains_key(card.uid.as_str())),
+        records,
+        &linked,
+    );
 
     let mut changes = Vec::new();
     for now in book {
-        let contact_id = match by_uid.get(now.uid.as_str()) {
-            Some(before) if before.card == now.card => continue,
-            Some(before) => {
-                changes.push(ContactChange::Write {
-                    id: before.contact_id.clone(),
-                    was: cards.details(&before.card),
-                    now: cards.details(&now.card),
-                });
-                before.contact_id.clone()
-            }
-            // Written from here, and stopped before that was noted: the contact is there already.
-            None => match cards
-                .contact_id(&now.card)
-                .and_then(|id| stored.get_key_value(id.as_str()))
-                .filter(|(id, _)| !linked.contains(*id))
-            {
-                Some((id, record)) => {
-                    linked.insert(id);
-                    // As it was written from here, so only what the phone's apps changed since then counts.
-                    let written = cards.with_details(None, &record.details(), id);
-                    changes.push(ContactChange::Write {
-                        id: (*id).to_owned(),
-                        was: cards.details(&written),
-                        now: cards.details(&now.card),
-                    });
-                    (*id).to_owned()
-                }
-                None => {
-                    let id = new_id();
-                    changes.push(ContactChange::Create {
-                        id: id.clone(),
-                        details: cards.details(&now.card),
-                    });
-                    id
-                }
-            },
+        let details = || cards.details(&now.card);
+        let before = by_uid.get(now.uid.as_str());
+        if before.is_some_and(|before| before.card == now.card) {
+            continue;
+        }
+        // Written from here, and stopped before that was noted: the contact is there already.
+        let written_here = || {
+            let (id, record) = records.get_key_value(&cards.contact_id(&now.card)?)?;
+            (!linked.contains(id.as_str())).then_some((id, record))
+        };
+        let contact_id = if let Some(before) = before {
+            changes.push(ContactChange::Write {
+                id: before.contact_id.clone(),
+                was: cards.details(&before.card),
+                now: details(),
+            });
+            before.contact_id.clone()
+        } else if let Some((id, record)) = written_here() {
+            linked.insert(id);
+            // As it was written from here, so only what the phone's apps changed since then counts.
+            let written = cards.with_details(None, &record.details(), id);
+            changes.push(ContactChange::Write {
+                id: id.clone(),
+                was: cards.details(&written),
+                now: details(),
+            });
+            id.clone()
+        } else if let Some(id) = same_here.take(&details()) {
+            // Taken over before, or arrived from another machine: the same contact, not a second one.
+            linked.insert(id);
+            id.to_owned()
+        } else {
+            let id = new_id();
+            changes.push(ContactChange::Create {
+                id: id.clone(),
+                details: details(),
+            });
+            id
         };
         changes.push(ContactChange::AgreeOnCard(BookCard {
             uid: now.uid.clone(),
@@ -111,10 +130,10 @@ pub(crate) fn changes_from_book(
     for card in gone {
         // Whoever deleted the card had not seen a change that was still to go there: the contact stays, and its
         // card is added again.
-        let had_seen_all = stored.get(card.contact_id.as_str()).is_some_and(|record| {
+        let had_seen_all = records.get(&card.contact_id).is_some_and(|record| {
             on_a_card(&record.details()) == on_a_card(&cards.details(&card.card))
         });
-        if had_seen_all {
+        if had_seen_all && when_gone != CardsGone::AddAgain {
             changes.push(ContactChange::Delete {
                 id: card.contact_id.clone(),
             });
@@ -151,14 +170,14 @@ pub(crate) enum BookStep {
 pub(crate) fn changes_to_book(
     cards: &impl Cards,
     agreed: &[BookCard],
-    records: &[ContactRecord],
+    records: &BTreeMap<String, ContactRecord>,
 ) -> Vec<BookStep> {
     let by_contact: BTreeMap<&str, &BookCard> = agreed
         .iter()
         .map(|card| (card.contact_id.as_str(), card))
         .collect();
     records
-        .iter()
+        .values()
         .filter_map(|record| {
             let held = by_contact.get(record.id());
             match (held, record.is_deleted()) {
@@ -206,5 +225,36 @@ fn on_a_card(details: &Details) -> Details {
         photo: None,
         items,
         ..details.clone()
+    }
+}
+
+/// The contacts here that no card belongs to yet, to find the one that says exactly what a card says.
+struct SameHere<'a>(BTreeMap<String, Vec<(&'a str, Details)>>);
+
+impl<'a> SameHere<'a> {
+    fn new(
+        needed: bool,
+        records: &'a BTreeMap<String, ContactRecord>,
+        linked: &BTreeSet<&str>,
+    ) -> Self {
+        let mut by_text = BTreeMap::<String, Vec<(&str, Details)>>::new();
+        for (id, record) in records.iter().filter(|_| needed) {
+            if !record.is_deleted() && !linked.contains(id.as_str()) {
+                let details = on_a_card(&record.details());
+                by_text
+                    .entry(details.name.clone())
+                    .or_default()
+                    .push((id, details));
+            }
+        }
+        Self(by_text)
+    }
+
+    /// Each contact is found once: two equal cards are two contacts.
+    fn take(&mut self, card: &Details) -> Option<&'a str> {
+        let card = on_a_card(card);
+        let named = self.0.get_mut(&card.name)?;
+        let found = named.iter().position(|(_, details)| *details == card)?;
+        Some(named.swap_remove(found).0)
     }
 }

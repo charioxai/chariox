@@ -56,6 +56,19 @@ pub enum PersonContactsCommand {
         other: String,
         same: bool,
     },
+    /// How it stands with the phone's own address book on this machine.
+    BookStatus,
+    /// Takes every contact of the phone's address book over and keeps both the same from then on. A private copy of
+    /// the address book is made first.
+    TakeBookOver,
+    /// Makes the phone's address book as it was before it was taken over, and ends the exchange. The contacts here
+    /// stay.
+    PutBookBack,
+    /// The person's answer when many contacts were gone from the phone's address book at once: deleted there on
+    /// purpose, or lost and to be added again.
+    AnswerBookGone {
+        deleted: bool,
+    },
 }
 
 impl fmt::Debug for PersonContactsCommand {
@@ -95,6 +108,12 @@ impl PersonContactsCommand {
             Self::AnswerMaybeOne { one, other, same } => serde_json::json!({
                 "action": "answer_maybe_one", "one": one, "other": other, "same": same,
             }),
+            Self::BookStatus => serde_json::json!({ "action": "book_status" }),
+            Self::TakeBookOver => serde_json::json!({ "action": "take_book_over" }),
+            Self::PutBookBack => serde_json::json!({ "action": "put_book_back" }),
+            Self::AnswerBookGone { deleted } => {
+                serde_json::json!({ "action": "answer_book_gone", "deleted": deleted })
+            }
         }
     }
 }
@@ -184,4 +203,22 @@ pub enum PersonContactsResult {
     Deleted { id: String },
     /// The answer to `maybe_one` and to an answer that keeps two apart: what is still open.
     MaybeOne { pairs: Vec<MaybeOneContact> },
+    /// The answer to the commands about the phone's address book.
+    Book { book: ContactBookState },
+}
+
+/// The phone's own address book beside the contacts here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ContactBookState {
+    /// It stands by itself.
+    NotTakenOver,
+    /// Both are kept the same.
+    TakenOver { since_ms: u64 },
+    /// `gone` of the `known` contacts are not in it any more. Nothing goes on until `answer_book_gone`.
+    ManyGone {
+        since_ms: u64,
+        known: u32,
+        gone: u32,
+    },
 }

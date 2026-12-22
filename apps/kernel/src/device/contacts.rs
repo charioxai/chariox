@@ -6,13 +6,13 @@
 //! Contact data is the person's. Nothing of it is logged: unlike the other device services,
 //! which write what a service said, the log here tells the name of a refusal and never its
 //! text, which could quote a contact.
-use super::vcard::{self, Card, Fields, Line};
 use super::{error_name, log_debug, log_warn, refusal_name, timed_out, uncached, Tell};
 use crate::error::DaemonError;
 use crate::local::{
     Contact, ContactEmail, ContactImportAction, ContactImportPreviewItem, ContactPhone,
     ContactSummary, ContactsCommand, ContactsResult, CONTACTS_LIST_LIMIT, CONTACTS_LIST_LIMIT_MAX,
 };
+use crate::person_contacts::vcard::{self, Card, Fields, Line};
 use futures_util::stream::{select, BoxStream};
 use futures_util::StreamExt as _;
 use std::collections::{HashMap, VecDeque};
@@ -28,12 +28,12 @@ const SOURCE: &str = "org.gnome.evolution.dataserver.Source";
 /// saves there.
 const LOCAL_BOOK: &str = "system-address-book";
 /// Every contact, as EDS's own client library asks for them.
-const EVERY_CONTACT: &str = r#"(contains "x-evolution-any-field" "")"#;
+pub(super) const EVERY_CONTACT: &str = r#"(contains "x-evolution-any-field" "")"#;
 /// A view that tells what changes from now on, without first listing every contact.
 const VIEW_FLAGS_NONE: u32 = 0;
 const VIEW: &str = "org.gnome.evolution.dataserver.AddressBookView";
 /// No conflict handling: the local address book has no server copy to conflict with.
-const NO_FLAGS: u32 = 0;
+pub(super) const NO_FLAGS: u32 = 0;
 /// Maximum vCard import payload or file size (16 MiB).
 const MAX_IMPORT_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum recent import batches kept in memory for undo.
@@ -146,7 +146,7 @@ trait Factory {
 }
 
 #[zbus::proxy(interface = "org.gnome.evolution.dataserver.AddressBook")]
-trait Book {
+pub(super) trait Book {
     /// Loads the address book; every other call is refused before it.
     fn open(&self) -> zbus::Result<Vec<String>>;
     fn close(&self) -> zbus::Result<()>;
@@ -287,7 +287,7 @@ impl<'a> Contacts<'a> {
     }
 
     /// The phone's own address book, loaded.
-    async fn open(&self) -> Result<BookProxy<'a>, DaemonError> {
+    pub(super) async fn open(&self) -> Result<BookProxy<'a>, DaemonError> {
         let sources = SourcesProxy::new(self.bus).await.map_err(refused)?;
         let sources = sources.get_managed_objects().await.map_err(refused)?;
         fn text<'s>(source: &'s Properties, name: &str) -> &'s str {
@@ -1312,7 +1312,7 @@ fn batch_not_found() -> DaemonError {
     )
 }
 
-fn is_contact_not_found(error: &zbus::Error) -> bool {
+pub(super) fn is_contact_not_found(error: &zbus::Error) -> bool {
     refusal_name(error)
         .as_deref()
         .is_some_and(|name| CONTACT_NOT_FOUND.contains(&name))
@@ -1334,7 +1334,7 @@ fn opening(error: zbus::Error) -> DaemonError {
 }
 
 /// EDS's refusal in plain words.
-fn refused(error: zbus::Error) -> DaemonError {
+pub(super) fn refused(error: zbus::Error) -> DaemonError {
     if timed_out(&error) {
         return failure(
             "contacts_unavailable",

@@ -20,19 +20,19 @@ const BASE64_LENIENT: GeneralPurpose = GeneralPurpose::new(
 
 /// The fields Chariox writes of a contact, trimmed; a blank note or organization is `None`.
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct Fields {
-    pub(super) name: String,
-    pub(super) phones: Vec<ContactPhone>,
-    pub(super) emails: Vec<ContactEmail>,
-    pub(super) note: Option<String>,
-    pub(super) organization: Option<String>,
-    pub(super) favorite: bool,
-    pub(super) is_me: bool,
+pub(crate) struct Fields {
+    pub(crate) name: String,
+    pub(crate) phones: Vec<ContactPhone>,
+    pub(crate) emails: Vec<ContactEmail>,
+    pub(crate) note: Option<String>,
+    pub(crate) organization: Option<String>,
+    pub(crate) favorite: bool,
+    pub(crate) is_me: bool,
 }
 
 /// One content line of a card: `[group.]NAME[;parameter]*:value`.
 #[derive(Clone)]
-pub(super) struct Line {
+pub(crate) struct Line {
     /// The line as it is written out: as the address book sent it, folds included, or folded
     /// here for a line Chariox wrote.
     text: String,
@@ -355,7 +355,7 @@ fn email_head(label: Option<ContactEmailLabel>) -> &'static str {
 
 /// Splits a multi-contact `.vcf` text into individual `BEGIN:VCARD` .. `END:VCARD` blocks,
 /// ignoring BOM, blank lines and text outside cards.
-pub(super) fn split_vcards(text: &str) -> Vec<String> {
+pub(crate) fn split_vcards(text: &str) -> Vec<String> {
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let mut cards = Vec::new();
     let mut current: Option<Vec<&str>> = None;
@@ -385,13 +385,13 @@ pub(super) fn split_vcards(text: &str) -> Vec<String> {
 
 /// One contact's card: the lines between `BEGIN:VCARD` and `END:VCARD`, in their order.
 #[derive(Clone)]
-pub(super) struct Card {
+pub(crate) struct Card {
     lines: Vec<Line>,
 }
 
 impl Card {
     /// A card for a contact that is not in the address book yet; the address book gives it its id.
-    pub(super) fn new(fields: &Fields) -> Self {
+    pub(crate) fn new(fields: &Fields) -> Self {
         let mut card = Self {
             lines: vec![Line::written("VERSION", "3.0")],
         };
@@ -402,7 +402,7 @@ impl Card {
     /// Reads a card leniently, as the phone's own apps do: what is no content line is skipped.
     /// Supports RFC 2425/6350 folding, vCard 2.1 `QUOTED-PRINTABLE` soft line breaks, and
     /// vCard 2.1 base64 `PHOTO` continuation blocks.
-    pub(super) fn parse(text: &str) -> Self {
+    pub(crate) fn parse(text: &str) -> Self {
         let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
         // Each line as it came and as it reads with its folds taken out. A fold is a line break
         // followed by one blank, which belongs to the fold and not to the value.
@@ -473,7 +473,7 @@ impl Card {
     }
 
     /// The card as the address book takes it.
-    pub(super) fn to_text(&self) -> String {
+    pub(crate) fn to_text(&self) -> String {
         let mut text = String::from("BEGIN:VCARD\r\n");
         for line in &self.lines {
             text.push_str(&line.text);
@@ -486,7 +486,7 @@ impl Card {
     /// Builds a clean vCard 3.0 card ready to be created in EDS from an imported card,
     /// preserving normalized inline photo and non-managed extra properties (addresses, birthday,
     /// custom `X-` lines) while stripping source `UID`/`REV`/`X-ABLabel`.
-    pub(super) fn to_imported_vcard3(&self, sanitized: &Fields) -> Self {
+    pub(crate) fn to_imported_vcard3(&self, sanitized: &Fields) -> Self {
         let mut out = Self::new(sanitized);
         if let Some(photo_line) = self.normalized_photo_line() {
             out.lines.push(photo_line);
@@ -520,7 +520,7 @@ impl Card {
     }
 
     /// The other names of the contact.
-    pub(super) fn aliases(&self) -> Vec<String> {
+    pub(crate) fn aliases(&self) -> Vec<String> {
         self.named("NICKNAME")
             .flat_map(|line| split_unescaped(&line.value, ','))
             .map(|alias| unescape(&alias).trim().to_owned())
@@ -528,7 +528,7 @@ impl Card {
             .collect()
     }
 
-    pub(super) fn set_aliases(&mut self, aliases: &[String]) {
+    pub(crate) fn set_aliases(&mut self, aliases: &[String]) {
         if self.aliases() != aliases {
             let value: Vec<String> = aliases.iter().map(|alias| escape(alias)).collect();
             let line = (!value.is_empty()).then(|| Line::structured("NICKNAME", &value.join(",")));
@@ -538,7 +538,7 @@ impl Card {
 
     /// The lines Chariox reads nothing from, as they came: an address, a birthday, what another app added. Not
     /// among them is what the address book itself writes on every card, and the photo.
-    pub(super) fn other_lines(&self) -> Vec<String> {
+    pub(crate) fn other_lines(&self) -> Vec<String> {
         self.lines
             .iter()
             .filter(|line| is_other(line))
@@ -547,7 +547,7 @@ impl Card {
     }
 
     /// Makes the card hold these other lines; one it holds already stays in its place.
-    pub(super) fn set_other_lines(&mut self, wanted: &[String]) {
+    pub(crate) fn set_other_lines(&mut self, wanted: &[String]) {
         self.lines
             .retain(|line| !is_other(line) || wanted.contains(&line.text));
         let held = self.other_lines();
@@ -557,11 +557,11 @@ impl Card {
     }
 
     /// The id of the contact this card was written for from here.
-    pub(super) fn chariox_id(&self) -> Option<String> {
+    pub(crate) fn chariox_id(&self) -> Option<String> {
         self.value(CHARIOX_ID).map(Line::text)
     }
 
-    pub(super) fn set_chariox_id(&mut self, id: &str) {
+    pub(crate) fn set_chariox_id(&mut self, id: &str) {
         self.replace(CHARIOX_ID, Some(Line::written(CHARIOX_ID, id)));
     }
 
@@ -589,13 +589,13 @@ impl Card {
     }
 
     /// The address book's id of the contact.
-    pub(super) fn id(&self) -> Option<String> {
+    pub(crate) fn id(&self) -> Option<String> {
         self.value("UID").map(Line::text)
     }
 
     /// The name the phone's apps show: the formatted name, or for a card that has none its
     /// structured name in reading order. Empty for a card saved with a number or address only.
-    pub(super) fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         if let Some(formatted) = self.value("FN") {
             return formatted.text();
         }
@@ -613,7 +613,7 @@ impl Card {
             .join(" ")
     }
 
-    pub(super) fn phones(&self) -> Vec<ContactPhone> {
+    pub(crate) fn phones(&self) -> Vec<ContactPhone> {
         let ab_labels = self.ab_labels();
         self.named("TEL")
             .map(|line| line.phone_with_labels(&ab_labels))
@@ -621,7 +621,7 @@ impl Card {
             .collect()
     }
 
-    pub(super) fn emails(&self) -> Vec<ContactEmail> {
+    pub(crate) fn emails(&self) -> Vec<ContactEmail> {
         let ab_labels = self.ab_labels();
         self.named("EMAIL")
             .map(|line| line.email_with_labels(&ab_labels))
@@ -629,12 +629,12 @@ impl Card {
             .collect()
     }
 
-    pub(super) fn note(&self) -> Option<String> {
+    pub(crate) fn note(&self) -> Option<String> {
         self.value("NOTE").map(Line::text)
     }
 
     /// The organization's name; its departments, which follow in the same value, are not read.
-    pub(super) fn organization(&self) -> Option<String> {
+    pub(crate) fn organization(&self) -> Option<String> {
         self.named("ORG")
             .filter_map(|line| line.components().into_iter().next())
             .map(|name| name.trim().to_owned())
@@ -643,7 +643,7 @@ impl Card {
 
     /// Whether the contact is starred / favourite (GNOME Contacts `X-FOLKS-FAVOURITE` or
     /// Evolution `X-EVOLUTION-STARRED`).
-    pub(super) fn favorite(&self) -> bool {
+    pub(crate) fn favorite(&self) -> bool {
         let mut saw_folks = false;
         let mut folks_true = false;
         for line in self.named("X-FOLKS-FAVOURITE") {
@@ -660,20 +660,20 @@ impl Card {
     }
 
     /// Whether this contact is the owner's My Card (`X-CHARIOX-MY-CARD`).
-    pub(super) fn is_me(&self) -> bool {
+    pub(crate) fn is_me(&self) -> bool {
         self.named("X-CHARIOX-MY-CARD")
             .any(|line| is_truthy(&line.text()))
     }
 
     /// Removes `X-CHARIOX-MY-CARD` from the card. Returns `true` if the card changed.
-    pub(super) fn clear_is_me(&mut self) -> bool {
+    pub(crate) fn clear_is_me(&mut self) -> bool {
         let before = self.lines.len();
         self.lines.retain(|line| line.name != "X-CHARIOX-MY-CARD");
         self.lines.len() != before
     }
 
     /// Extracts validated inline base64 photo as `data:image/<subtype>;base64,<clean_b64>`.
-    pub(super) fn photo_data_url(&self) -> Option<String> {
+    pub(crate) fn photo_data_url(&self) -> Option<String> {
         self.named("PHOTO").find_map(|line| {
             let (subtype, clean_b64) = parse_inline_photo(line)?;
             Some(format!("data:image/{subtype};base64,{clean_b64}"))
@@ -682,7 +682,7 @@ impl Card {
 
     /// Builds a clean vCard 3.0 `PHOTO;ENCODING=b;TYPE=<SUBTYPE>:<b64>` line if this card has a
     /// valid inline photo.
-    pub(super) fn normalized_photo_line(&self) -> Option<Line> {
+    pub(crate) fn normalized_photo_line(&self) -> Option<Line> {
         self.named("PHOTO").find_map(|line| {
             let (subtype, clean_b64) = parse_inline_photo(line)?;
             let head = format!("PHOTO;ENCODING=b;TYPE={}", subtype.to_ascii_uppercase());
@@ -691,18 +691,18 @@ impl Card {
     }
 
     /// Whether this card already carries any non-empty `PHOTO` line (inline or URI).
-    pub(super) fn has_photo_line(&self) -> bool {
+    pub(crate) fn has_photo_line(&self) -> bool {
         self.named("PHOTO")
             .any(|line| !line.value.trim().is_empty())
     }
 
     /// Appends or replaces the card's `PHOTO` line with `photo`.
-    pub(super) fn set_photo_line(&mut self, photo: Line) {
+    pub(crate) fn set_photo_line(&mut self, photo: Line) {
         self.replace("PHOTO", Some(photo));
     }
 
     /// Reads all Chariox-managed fields from the card.
-    pub(super) fn fields(&self) -> Fields {
+    pub(crate) fn fields(&self) -> Fields {
         Fields {
             name: self.name(),
             phones: self.phones(),
@@ -718,7 +718,7 @@ impl Card {
     /// they came, with whatever else they carry: a number's own parameters, a name's structure,
     /// an organization's departments. Lines of other properties (including `PHOTO`) are never
     /// touched.
-    pub(super) fn set(&mut self, fields: &Fields) {
+    pub(crate) fn set(&mut self, fields: &Fields) {
         if self.name() != fields.name {
             let name = (!fields.name.is_empty()).then_some(fields.name.as_str());
             self.replace("FN", name.map(|name| Line::written("FN", name)));

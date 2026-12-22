@@ -1,7 +1,6 @@
 //! The bridge's rules against an address book in memory that behaves as evolution-data-server does: it gives each
 //! card its uid and notes the time of every change on it. Made-up contacts only.
 use super::*;
-use crate::device::BookCards;
 use crate::durable_state::person_contacts::ContactChange;
 use crate::durable_state::DurableKernelStateStore;
 use crate::local::ContactPhone;
@@ -51,7 +50,23 @@ impl Phone {
     }
 
     /// One exchange. `steps` is after how many steps, counted over both sides, the machine stops.
-    fn exchange(&mut self, mut steps: usize) -> Result<bool, ManyCardsGone> {
+    fn exchange(&mut self, steps: usize) -> Result<bool, ManyCardsGone> {
+        self.exchange_when(steps, CardsGone::AskWhenMany)
+    }
+
+    fn records(&self) -> BTreeMap<String, ContactRecord> {
+        let records = self.store.person_contacts().unwrap().records;
+        records
+            .into_iter()
+            .map(|record| (record.id().to_owned(), record))
+            .collect()
+    }
+
+    fn exchange_when(
+        &mut self,
+        mut steps: usize,
+        when_gone: CardsGone,
+    ) -> Result<bool, ManyCardsGone> {
         let book: Vec<CardNow> = self
             .book
             .iter()
@@ -61,9 +76,9 @@ impl Phone {
             })
             .collect();
         let agreed = self.store.person_contacts_book_cards().unwrap();
-        let records = self.store.person_contacts().unwrap().records;
+        let records = self.records();
         let mut ids = self.ids;
-        let changes = changes_from_book(&BookCards, &book, &agreed, &records, || {
+        let changes = changes_from_book(&BookCards, &book, &agreed, &records, when_gone, || {
             ids += 1;
             format!("contact-{ids:05}")
         })?;
@@ -78,7 +93,7 @@ impl Phone {
         }
         self.change(changes);
         let agreed = self.store.person_contacts_book_cards().unwrap();
-        let records = self.store.person_contacts().unwrap().records;
+        let records = self.records();
         for step in changes_to_book(&BookCards, &agreed, &records) {
             if !go_on() {
                 return Ok(false);
@@ -313,4 +328,93 @@ fn an_emptied_address_book_deletes_nothing() {
         })
     );
     assert_eq!(phone.names().len(), 40);
+
+    // The person says the address book lost them.
+    let lost = BTreeMap::new();
+    phone.book = lost;
+    phone
+        .exchange_when(usize::MAX, CardsGone::AddAgain)
+        .unwrap();
+    assert_eq!(phone.names_in_book(), phone.names());
+    assert_eq!(phone.names().len(), 40);
+    // And the next time that they were deleted.
+    phone.book.clear();
+    phone.exchange_when(usize::MAX, CardsGone::Delete).unwrap();
+    assert!(phone.names().is_empty() && phone.book.is_empty());
+}
+
+#[test]
+fn the_way_back_restores_every_card_and_a_second_take_over_doubles_none() {
+    let mut phone = Phone::new();
+    for index in 0..50 {
+        let tel = format!("TEL;TYPE=CELL:+99 100 {index:05}");
+        // Each card twice, as some address books have it.
+        phone.save(
+            None,
+            &card(&format!("Person {}", index / 2), &[&tel, "BDAY:2000-01-01"]),
+        );
+    }
+    let before = phone.book.clone();
+    let cards = |book: &BTreeMap<String, String>| -> Vec<CardNow> {
+        book.iter()
+            .map(|(uid, card)| CardNow {
+                uid: uid.clone(),
+                card: card.clone(),
+            })
+            .collect()
+    };
+    let dir = TestTempDir::new("contacts-copy");
+    let copy = book_copy::keep(dir.path(), "before", &cards(&before)).unwrap();
+    assert!(
+        book_copy::keep(dir.path(), "before", &[]).is_err(),
+        "written over"
+    );
+    phone.exchange(usize::MAX).unwrap();
+    phone.edit("contact-00001", |c| c.name = "Changed".into());
+    phone.change(vec![ContactChange::Delete {
+        id: "contact-00002".into(),
+    }]);
+    phone.exchange(usize::MAX).unwrap();
+    assert!(phone.book != before);
+
+    let copy = book_copy::read(&copy).unwrap();
+    for step in book_copy::steps_back(&copy, &cards(&phone.book)) {
+        match step {
+            BookStep::Add { card, .. } => {
+                phone.save(None, &card);
+            }
+            BookStep::Change { uid, card, .. } => {
+                phone.save(Some(&uid), &card);
+            }
+            BookStep::Remove { uid, .. } => {
+                phone.book.remove(&uid);
+            }
+        }
+    }
+    // The address book itself gives a card its uid and the time of its change; all else is as it was.
+    let as_it_was = |book: &BTreeMap<String, String>| {
+        let mut cards: Vec<String> = book
+            .values()
+            .map(|card| {
+                card.split("\r\n")
+                    .filter(|line| !line.starts_with("UID:") && !line.starts_with("REV:"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .collect();
+        cards.sort();
+        cards
+    };
+    assert!(as_it_was(&phone.book) == as_it_was(&before));
+
+    phone.change(vec![ContactChange::EndExchange]);
+    let restored = phone.book.clone();
+    phone.exchange(usize::MAX).unwrap();
+    phone.exchange(usize::MAX).unwrap();
+    // The 48 untouched ones are known again. The changed and the deleted one come back beside what is here now.
+    assert_eq!(phone.names().len(), 51);
+    assert_eq!(phone.book.len(), 51);
+    assert!(restored
+        .iter()
+        .all(|(uid, card)| phone.book.get(uid) == Some(card)));
 }

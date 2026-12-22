@@ -154,6 +154,25 @@ impl DeviceServices {
         self.panels.follow(followed, |_tell| async {})
     }
 
+    pub(crate) async fn address_book_cards(
+        &self,
+    ) -> Result<Vec<crate::person_contacts::CardNow>, DaemonError> {
+        Err(no_address_book())
+    }
+
+    pub(crate) async fn address_book_steps(
+        &self,
+        steps: Vec<crate::person_contacts::BookStep>,
+        _agreed: impl FnMut(crate::durable_state::person_contacts::ContactChange) -> Result<(), DaemonError>
+            + Send,
+    ) -> Result<(), DaemonError> {
+        if steps.is_empty() {
+            Ok(())
+        } else {
+            Err(no_address_book())
+        }
+    }
+
     pub(crate) fn contacts_mark(&self) -> String {
         self.panels.mark(Followed::Area(DeviceArea::Contacts))
     }
@@ -413,5 +432,13 @@ mod tests {
             DaemonError::MachineRequest { code, message }
                 if code == "device_unsupported" && message == "Device services need Linux."
         ));
+    }
+}
+
+fn no_address_book() -> DaemonError {
+    DaemonError::MachineRequest {
+        code: "contacts_absent".into(),
+        message: "This machine has no address book of a phone's. Contacts work here without one."
+            .into(),
     }
 }
