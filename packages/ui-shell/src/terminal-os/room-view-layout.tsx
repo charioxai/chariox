@@ -2,7 +2,7 @@
 // A Room window's workspace as the prototype draws it (room-views.js): the main view, and beside it the secondary
 // views as tiles whose tabs stack several views. Tiles can be dragged together or apart, resized, expanded and closed.
 // What each view shows, and what its tab is called, comes from the window; the arrangement is the window's state.
-import { useEffect, useLayoutEffect, useRef, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from "react"
+import { memo, useEffect, useLayoutEffect, useRef, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from "react"
 import { maximumViewRatio, minimumViewRatio, roomLayoutOf, roomViewDropIntent, roomViewSize, type DropOptions, type RoomWindow, type WindowTab } from "@chariox/terminal-os-model"
 
 import { Icon } from "./icon.js"
@@ -33,9 +33,9 @@ function sides(handle: HTMLElement) {
   return { first, second, vertical }
 }
 
-function Separator({ type }: { readonly type: Split }) {
+const Separator = memo(function Separator({ type }: { readonly type: Split }) {
   return <div className="room-view-separator" data-room-view-split={type} role="separator" tabIndex={0} aria-label="Resize views" aria-orientation={type === "main" ? "vertical" : "horizontal"} aria-valuemin={12.5} aria-valuemax={87.5} aria-valuenow={50} />
-}
+})
 
 const surfaceClass = (secondary: boolean, focused: boolean) => `workspace-surface room-view-surface ${secondary ? "secondary-view" : "main-view"}${focused ? " view-focused" : ""}`
 
@@ -61,7 +61,7 @@ export function useRoomLayoutTerminal(ref: RefObject<HTMLElement | null>) {
   }, [ref])
 }
 
-export function RoomViewLayout({ tab, views, content, heading, tiles, phoneServiceLayout }: {
+export const RoomViewLayout = memo(function RoomViewLayout({ tab, views, content, heading, tiles, phoneServiceLayout }: {
   readonly tab: WindowTab
   readonly views: Readonly<Record<string, ViewLabel>>
   readonly content: (id: string) => ReactNode
@@ -288,7 +288,7 @@ export function RoomViewLayout({ tab, views, content, heading, tiles, phoneServi
       ) : null}
     </div>
   )
-}
+})
 
 /** A tile with the separator above it, when another tile is above. */
 function Row({ first, children }: { readonly first: boolean; readonly children: ReactNode }) {

@@ -1147,7 +1147,7 @@ export const AppViewWindow = memo(function AppViewWindow({
                   >
                     <span
                       className="app-view-progress-bar"
-                      style={determinatePercent !== null ? { width: `${determinatePercent}%` } : undefined}
+                      style={determinatePercent !== null ? { transform: `scaleX(${determinatePercent / 100})` } : undefined}
                     />
                   </div>
                 </PlaceholderView>

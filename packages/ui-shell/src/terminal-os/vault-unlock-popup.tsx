@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Vault passphrase popup: the shared unlock form in an overlay, naming the machine whose Vault it opens. A machine with no Vault gets the creation form instead, with a button for each other open Vault to reuse its passphrase.
 // A refusal shows inside the popup and leaves the field empty and focused.
-import { useEffect, useRef, useState } from "react"
+import { memo, useEffect, useRef, useState } from "react"
 
 import { copyWording, type UnlockOutcome, type VaultUnlockDuration, type VaultUnlockOptions } from "@chariox/terminal-domain"
 
@@ -15,7 +15,7 @@ export interface VaultCreation {
   readonly sources: readonly { readonly machine: string; readonly use: () => Promise<UnlockOutcome> }[]
 }
 
-export function VaultUnlockPopup({ machine, options, submit: unlock, onClose, creation }: { readonly machine: string; readonly options: VaultUnlockOptions; readonly submit: (passphrase: string, duration: VaultUnlockDuration) => Promise<UnlockOutcome>; readonly onClose: () => void; readonly creation?: VaultCreation }) {
+export const VaultUnlockPopup = memo(function VaultUnlockPopup({ machine, options, submit: unlock, onClose, creation }: { readonly machine: string; readonly options: VaultUnlockOptions; readonly submit: (passphrase: string, duration: VaultUnlockDuration) => Promise<UnlockOutcome>; readonly onClose: () => void; readonly creation?: VaultCreation }) {
   const compact = useCompact()
   const dialog = creation ? copyWording.create.dialog : copyWording.unlock.dialog
   const label = copyWording.unlock.machineLabel(machine)
@@ -40,4 +40,4 @@ export function VaultUnlockPopup({ machine, options, submit: unlock, onClose, cr
       <div className="app-popup-body">{form}</div>
     </Overlay>
   )
-}
+})

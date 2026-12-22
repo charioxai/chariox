@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useLayoutEffect, useRef, type KeyboardEvent } from "react"
+import { memo, useLayoutEffect, useRef, type KeyboardEvent } from "react"
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import { useCompact } from "./use-compact.js"
@@ -9,12 +9,12 @@ export const loadPhoneSheetControls = controls.load
 
 type SheetProps = { back?: (() => void) | undefined; opener?: HTMLElement | null; deferFocus?: boolean | undefined }
 
-export function PhoneSheet(props: SheetProps) {
+export const PhoneSheet = memo(function PhoneSheet(props: SheetProps) {
   const phone = useCompact()
   return phone ? <SheetControls {...props} /> : null
-}
+})
 
-function SheetControls(props: SheetProps) {
+const SheetControls = memo(function SheetControls(props: SheetProps) {
   usePhoneScreenBack(props.back)
   const placeholder = useRef<HTMLSpanElement>(null)
   const pendingSheet = useRef<HTMLElement | null>(null)
@@ -41,7 +41,7 @@ function SheetControls(props: SheetProps) {
   if (chunk === "loading") return <span ref={placeholder} hidden />
   if (chunk === "failed") return props.back ? <button type="button" className="nav-row" data-sheet-back onClick={props.back}>Back</button> : null
   return <chunk.default {...props} />
-}
+})
 
 /** Esc abandons this edit before the enclosing phone sheet's dismissal sees the key. */
 export function cancelPhoneField(event: KeyboardEvent, cancel: () => void): boolean {

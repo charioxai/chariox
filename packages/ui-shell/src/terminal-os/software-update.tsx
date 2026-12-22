@@ -77,7 +77,7 @@ function countSummary(readyCount: number, applyingCount: number): string {
   return "Updating…"
 }
 
-export function SoftwareUpdate({ updates }: { readonly updates: ComponentUpdates }) {
+export const SoftwareUpdate = memo(function SoftwareUpdate({ updates }: { readonly updates: ComponentUpdates }) {
   // The one machine the top-bar chip selected; another machine's updates are read by selecting it there.
   const selectedKernelId = useSelectedMachine().kernel?.id ?? null
   const { view, outcomes, check, apply, skip, ownMachinesCount, machineIdForKernel, reportedForMachine } = updates
@@ -306,4 +306,4 @@ export function SoftwareUpdate({ updates }: { readonly updates: ComponentUpdates
       )}
     </div>
   )
-}
+})

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useRef, useState, type ReactNode } from "react"
+import { memo, useEffect, useRef, useState, type ReactNode } from "react"
 
 // The phone shell observes this button expanding and presents its own Wi-Fi
 // panel. Only the open gesture crosses the boundary, never network or Vault data.
-export function LocalWifiButton({ quick, children }: { quick?: boolean; children: ReactNode }) {
+export const LocalWifiButton = memo(function LocalWifiButton({ quick, children }: { quick?: boolean; children: ReactNode }) {
   const button = useRef<HTMLButtonElement>(null)
   const [state, setState] = useState<"closed" | "opening" | "failed">("closed")
   useEffect(() => {
@@ -25,4 +25,4 @@ export function LocalWifiButton({ quick, children }: { quick?: boolean; children
       onClick={() => setState("opening")}>{children}</button>
     {state === "failed" && <small role="alert">Wi-Fi settings didn’t open. Tap Wi-Fi to try again.</small>}
   </>
-}
+})

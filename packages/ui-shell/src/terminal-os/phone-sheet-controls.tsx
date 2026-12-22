@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useLayoutEffect, useRef } from "react"
+import { memo, useEffect, useLayoutEffect, useRef } from "react"
 import { ensureHeadStyle, warmHeadStyle } from "./head-style.js"
 import { createSheetDrag } from "./phone-sheet-drag.js"
 import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
@@ -54,7 +54,7 @@ function coverBackground() {
 }
 
 /** The existing dialog or picker keeps its contents, actions and caller. Only the top sheet takes keyboard input. */
-export default function PhoneSheetControls({ back, opener, deferFocus = false }: { back?: (() => void) | undefined; opener?: HTMLElement | null; deferFocus?: boolean | undefined }) {
+const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, deferFocus = false }: { back?: (() => void) | undefined; opener?: HTMLElement | null; deferFocus?: boolean | undefined }) {
   const grip = useRef<HTMLDivElement>(null)
   const scrimRef = useRef<HTMLDivElement | null>(null)
   const backRef = useRef(back)
@@ -212,4 +212,5 @@ export default function PhoneSheetControls({ back, opener, deferFocus = false }:
       onLostPointerCapture={dragRef.current.onLostPointerCapture}>
       {back && <button type="button" aria-label="Back" data-sheet-back onClick={back}><Icon name="chevron" />Back</button>}
     </div>
-}
+})
+export default PhoneSheetControls

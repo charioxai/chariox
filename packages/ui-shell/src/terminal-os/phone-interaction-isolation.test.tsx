@@ -14926,3 +14926,32 @@ test("1394 Wave 167: AgentPresence, ChoiceRow, UsageLimitStripe, RoomCollaborato
   const carrySrc = readFileSync(new URL("../../src/terminal-os/carry-pane.tsx", import.meta.url), "utf8")
   assert.match(carrySrc, /if \(carried\.mode !== "token" && gesture === null\) return/, "CarriedPane must not attach document pointermove when resting in panel mode")
 })
+
+test("1394 Wave 168: AppView progress bar animates via composited scaleX and secondary view/dialog controls memoize", async () => {
+  const { readFileSync } = await import("node:fs")
+  const { SoftwareUpdate } = await import("./software-update.js")
+  const { RemoteJobPolicyOption } = await import("./remote-job-policy.js")
+  const { LocalWifiButton } = await import("./local-wifi.js")
+  const { VaultUnlockPopup } = await import("./vault-unlock-popup.js")
+  const { PhoneSheet } = await import("./phone-sheet.js")
+  const { NewRoomDialog } = await import("./new-room-dialog.js")
+  const { RoomViewLayout } = await import("./room-view-layout.js")
+  const { appViewStyles } = await import("./programs/app-view-styles.js")
+
+  for (const [name, comp] of [
+    ["SoftwareUpdate", SoftwareUpdate],
+    ["RemoteJobPolicyOption", RemoteJobPolicyOption],
+    ["LocalWifiButton", LocalWifiButton],
+    ["VaultUnlockPopup", VaultUnlockPopup],
+    ["PhoneSheet", PhoneSheet],
+    ["NewRoomDialog", NewRoomDialog],
+    ["RoomViewLayout", RoomViewLayout],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+
+  assert.match(appViewStyles, /\.app-view-progress-bar\s*\{[^}]*transform-origin:\s*left center[^}]*transition:\s*transform\b/, "AppView progress bar must transition transform instead of width")
+  assert.doesNotMatch(appViewStyles, /\.app-view-progress-bar\s*\{[^}]*transition:\s*width\b/, "AppView progress bar must not transition layout width")
+  const appViewSrc = readFileSync(new URL("../../src/terminal-os/programs/app-view-window.tsx", import.meta.url), "utf8")
+  assert.match(appViewSrc, /transform:\s*`scaleX\(\$\{determinatePercent \/ 100\}\)`/, "AppView determinate progress bar must scale via transform scaleX")
+})
