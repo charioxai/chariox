@@ -878,6 +878,8 @@ async fn run_slice_screen_command_inner_with_output_policy(
         }
         if stdin.is_some() {
             command.stdin(std::process::Stdio::piped());
+        } else {
+            command.stdin(std::process::Stdio::null());
         }
         #[cfg(unix)]
         if cancellation.is_some() {
@@ -1910,5 +1912,67 @@ mod tests {
         std::env::remove_var("CHARIOX_SLICE_SCREEN_TOOL");
         std::env::remove_var("CHARIOX_SLICE_SCREEN_TOOL_TIMEOUT_MS");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slice_screen_command_without_stdin_disconnects_inherited_stdin() {
+        const PROBE: &str = "CHARIOX_SLICE_NO_STDIN_PROBE";
+        if std::env::var_os(PROBE).is_some() {
+            let _guard = crate::env_lock::lock();
+            let worktree = crate::test_support::TestWorktree::new("slice-no-stdin");
+            let script = worktree.path().join("slice-screen-cat.sh");
+            std::fs::write(&script, "#!/bin/sh\ncat >/dev/null\nprintf 'ok\\n'\n")
+                .expect("helper script should write");
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+                .expect("helper script should be executable");
+            std::env::set_var("CHARIOX_SLICE_SCREEN_TOOL", &script);
+            std::env::set_var("CHARIOX_SLICE_SCREEN_TOOL_TIMEOUT_MS", "2000");
+            let result = run_slice_screen_command(vec!["status".to_string()]).await;
+            std::env::remove_var("CHARIOX_SLICE_SCREEN_TOOL");
+            std::env::remove_var("CHARIOX_SLICE_SCREEN_TOOL_TIMEOUT_MS");
+            let output = result.expect("helper with stdin=None must not block on parent stdin");
+            assert_eq!(output.status_code, Some(0));
+            assert_eq!(output.stdout.trim(), "ok");
+            return;
+        }
+        let name = std::thread::current()
+            .name()
+            .expect("test thread should have a name")
+            .to_string();
+        let scratch = crate::test_support::TestTempDir::new("slice-no-stdin-probe");
+        let stdout_path = scratch.path().join("stdout");
+        let stderr_path = scratch.path().join("stderr");
+        let mut child = std::process::Command::new(
+            std::env::current_exe().expect("test binary should resolve"),
+        )
+        .args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"])
+        .env(PROBE, "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::from(
+            std::fs::File::create(&stdout_path).unwrap(),
+        ))
+        .stderr(std::process::Stdio::from(
+            std::fs::File::create(&stderr_path).unwrap(),
+        ))
+        .spawn()
+        .expect("probe child should spawn");
+        // Keep the write end of stdin open while the child executes the helper.
+        let _open_stdin = child.stdin.take().expect("piped stdin should exist");
+        let status =
+            wait_timeout::ChildExt::wait_timeout(&mut child, std::time::Duration::from_secs(15))
+                .expect("wait_timeout should succeed");
+        if status.is_none() {
+            // The std Child handle still owns this unreaped child.
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let stdout = std::fs::read_to_string(&stdout_path).unwrap_or_default();
+        let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+        assert!(
+            status.is_some_and(|s| s.success()),
+            "slice screen command without stdin blocked on open parent stdin ({status:?}):\n{stdout}\n{stderr}"
+        );
     }
 }
