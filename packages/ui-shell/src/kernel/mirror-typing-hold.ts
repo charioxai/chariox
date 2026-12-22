@@ -18,6 +18,8 @@ export type NodeLocator = {
   path: number[]; type: number; name: string; id?: string
   /** What an element without an id of its own looks like (its identifying attributes, or a text node's start). */
   sig?: string
+  /** An id several elements had when this one was located, and how many. */
+  sharedId?: { id: string; count: number }
   /** How many siblings looked like it (identical signature): a shifted neighbour among fewer or more twins is not it. */
   twins?: number
   /** Its identifying attributes matched just one element in the original tree. */

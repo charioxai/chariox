@@ -63,15 +63,12 @@ function escapeCssString(value: string): string {
     return `\\${ch.charCodeAt(0).toString(16)} `
   })
 }
+function countById(tree: Document | ShadowRoot, id: string): number {
+  return tree.querySelectorAll(`[id="${escapeCssString(id)}"]`).length
+}
 function findUniqueById(tree: Document | ShadowRoot | undefined, id: string): Element | null {
   const first = tree?.getElementById?.(id) ?? null
-  if (!first) return null
-  if (typeof tree?.querySelectorAll !== 'function') return first
-  try {
-    return tree.querySelectorAll(`[id="${escapeCssString(id)}"]`).length === 1 ? first : null
-  } catch {
-    return first
-  }
+  return tree && first && countById(tree, id) === 1 ? first : null
 }
 function nodeAtPath(root: Node, path: readonly number[]): Node | null {
   let node: Node | null | undefined = root
@@ -84,7 +81,8 @@ function describe(at: Node, path: number[]): NodeLocator {
   if (own && findUniqueById(tree, own) === at) return { path, type: at.nodeType, name: at.nodeName, id: own }
   const sig = signature(at)
   const unique = CONTROL_TAG.test(at.nodeName) && hasIdentifyingSig(sig) && findUniqueControl(tree, at.nodeName, sig) !== null
-  return { path, type: at.nodeType, name: at.nodeName, sig, twins: twins(at, sig), ...(unique ? { unique: true } : {}) }
+  const sharedId = own && tree?.querySelectorAll ? { id: own, count: countById(tree, own) } : null
+  return { path, type: at.nodeType, name: at.nodeName, sig, twins: twins(at, sig), ...(unique ? { unique: true } : {}), ...(sharedId ? { sharedId } : {}) }
 }
 /** The node's path inside its own tree, and for a shadow root or child document where that root's host sits. */
 export function locateNode(doc: Node, at: Node, depth = 0): NodeLocator | null {
@@ -123,13 +121,18 @@ export function findNode(doc: Node, locator: NodeLocator): Node | null {
     const unique = findUniqueById(root as Document | ShadowRoot, locator.id)
     return unique && unique.nodeType === locator.type && unique.nodeName === locator.name ? unique : null
   }
+  // An id several elements shared cannot name one of them, but the element at that position must still carry it, among as many.
+  const shared = locator.sharedId
+  if (shared && countById(root as Document | ShadowRoot, shared.id) !== shared.count) return null
+  const keepsId = (found: Node | null): boolean => !shared || (found as Element | null)?.getAttribute('id') === shared.id
   const node = nodeAtPath(root, locator.path)
   if (node && node.nodeType === locator.type && node.nodeName === locator.name) {
     const sig = signature(node)
-    if (sig === locator.sig && twins(node, sig) === locator.twins) return node
+    if (sig === locator.sig && twins(node, sig) === locator.twins && keepsId(node)) return node
   }
   // A header may acquire a wrapper while the link is down. An identified field
   // can move, but an anonymous control or two matching replacements cannot.
   if (locator.type !== 1 || !locator.unique || !hasIdentifyingSig(locator.sig)) return null
-  return findUniqueControl(root as Document | ShadowRoot, locator.name, locator.sig!)
+  const moved = findUniqueControl(root as Document | ShadowRoot, locator.name, locator.sig!)
+  return keepsId(moved) ? moved : null
 }

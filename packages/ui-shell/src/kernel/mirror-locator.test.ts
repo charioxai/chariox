@@ -26,6 +26,21 @@ test('mirror-locator falls back to structural path/signature for duplicate ids a
   assert.equal(findNode(doc, uniqueLoc), null)
 })
 
+test('mirror-locator refuses the position of a duplicate id once another element holds it or another copy appears', () => {
+  const doc = new JSDOM('<!doctype html><html><body></body></html>').window.document
+  const field = (id: string) => `<div><input id="${id}"></div>`
+  doc.body.innerHTML = field('q') + field('q')
+  const loc = locateNode(doc, doc.querySelectorAll('input')[1]!)
+  assert.ok(loc)
+
+  doc.body.innerHTML = field('q') + field('q')
+  assert.equal(findNode(doc, loc), doc.querySelectorAll('input')[1])
+  doc.body.innerHTML = field('q') + field('card') + field('q')
+  assert.equal(findNode(doc, loc), null, 'another field moved into the position')
+  doc.body.innerHTML = field('q') + field('q') + field('q')
+  assert.equal(findNode(doc, loc), null, 'the position may now hold another copy')
+})
+
 test('mirror-locator handles special characters in unique ids and deeply nested shadow roots', () => {
   const dom = new JSDOM('<!doctype html><html><body><input id=\'a"b\\c\n1\' name="special"><div id="host-root"></div></body></html>')
   const doc = dom.window.document
