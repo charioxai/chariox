@@ -6,13 +6,14 @@ import { PhoneSheet, loadPhoneSheetControls } from "./phone-sheet.js"
 import { ensureHeadStyle, useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
-import { lazy, memo, Suspense, useCallback, useEffect, Fragment, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
+import { memo, useCallback, useEffect, Fragment, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { activeTabForFrame, tabsForFrame, visibleDeskWindows, type Desk, type WindowFrame, type WindowTab } from "@chariox/terminal-os-model"
 import { PhoneRoomMenu, type RoomMenuVisit } from "./phone-room-menu.js"
 import { PhoneWindowSwitcher, type PhoneWindowSwitcherProps } from "./phone-window-switcher.js"
 import { usePhoneNavigation } from "./use-phone-navigation.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { featureId } from "./programs/open-program.js"
+import { PhoneKeyboardHost } from "./lazy-surfaces.js"
 import { windowTitle } from "./window-title.js"
 import { Icon } from "./icon.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
@@ -22,7 +23,6 @@ import type { OutlineKernel, PersonAgentTotals, RoomsState, Store } from "@chari
 import { phoneShellStyles } from "./phone-shell-styles.js"
 import type { TopBarExtensionItem, TopBarSlotContext } from "./extensions.js"
 
-const PhoneKeyboardHost = lazy(() => import("./phone-keyboard/keyboard-view.js"))
 warmHeadStyle("phone-shell", phoneShellStyles)
 
 const emptyRoomsState: RoomsState = {}
@@ -209,7 +209,7 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
     </div>}
     {switcherPhase !== "closed" && desk && <PhoneSwitcherWithRooms prewarm={switcherPhase === "prewarm"} desk={desk} name={name} dismiss={dismissSwitcher} onDesk={handleSwitcherDesk}
       onChoose={handleSwitcherChoose} closeWindow={onClose} start={handleSwitcherStart} totals={totals} rooms={rooms} roomsStore={roomsStore} />}
-    <Suspense fallback={null}><PhoneKeyboardHost /></Suspense>
+    <PhoneKeyboardHost />
   </>
 })
 

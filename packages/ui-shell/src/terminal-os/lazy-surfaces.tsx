@@ -7,6 +7,7 @@ import type { AgentRef, PromptService } from "@chariox/terminal-domain"
 import { memo, useEffect, useSyncExternalStore, type ComponentProps, type ReactNode } from "react"
 import { loadCarriedPane } from "./carry-layer.js"
 import { ChunkLoadFailed } from "./chunk-load-failed.js"
+import { withWindowDecoders } from "./data/window-decoders.js"
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
 import { loadMarkdownLibrary } from "./markdown-library-chunk.js"
 import { loadNotificationCenter } from "./notification-center/notification-center-chunk.js"
@@ -153,6 +154,14 @@ const variantChooser = openedSurface("variant-chooser.load", () => import("./var
 const kernelChooser = openedSurface("kernel-chooser.load", () => import("./kernel-choices.js"), (module, props: KernelChooserProps) => <module.KernelChooser {...props} />, props => failedOverlay("Machine", props.close), props => <DismissWhileLoading anchor={props.anchor} onClose={props.close} />)
 const optionChooser = openedSurface("option-chooser.load", () => import("./option-chooser.js"), (module, props: OptionChooserProps) => <module.OptionChooser {...props} />, props => failedOverlay(props.label, props.onClose), props => <DismissWhileLoading anchor={props.anchor} onClose={props.onClose} />)
 const ownerViewIndicator = openedSurface("owner-view-indicator.load", () => import("./owner-view-indicator.js"), (module, props: OwnerViewIndicatorProps) => <module.OwnerViewIndicator {...props} />, () => null)
+
+type IncomingCallSurfaceProps = ComponentProps<typeof import("./programs/phone/incoming-call-surface.js")["IncomingCallSurface"]>
+const incomingCallSurface = openedSurface("incoming-call-surface.load", () => withWindowDecoders(import("./programs/phone/incoming-call-surface.js")), (module, props: IncomingCallSurfaceProps) => <module.IncomingCallSurface {...props} />, () => <ChunkLoadFailed message="The call screen did not load." />)
+export const IncomingCallSurface = incomingCallSurface.Surface
+
+type PhoneSimUnlockPromptProps = ComponentProps<typeof import("./sim-unlock-sheet.js")["default"]>
+export const PhoneSimUnlockPrompt = openedSurface("sim-unlock-sheet.load", () => import("./sim-unlock-sheet.js"), (module, props: PhoneSimUnlockPromptProps) => <module.default {...props} />, props => failedOverlay("SIM unlock", props.onClose)).Surface
+export const PhoneKeyboardHost = openedSurface("phone-keyboard.load", () => import("./phone-keyboard/keyboard-view.js"), (module, props: object) => <module.default {...props} />, () => null).Surface
 
 export const InteractionCards = interactionCards.Surface
 export const OfferNotices = offerNotices.Surface

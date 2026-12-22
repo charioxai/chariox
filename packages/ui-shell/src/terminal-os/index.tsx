@@ -155,7 +155,7 @@ import { newWorkflow, workflowRoomReady, type WorkflowRoom } from "./workflows/n
 import { useStartupTarget } from "./use-startup-target.js"
 import { Overlay as InviteOverlay } from "./overlay.js"
 import type { InviteHost } from "./startup-target.js"
-import { AppsLauncher, DeskOverview, LazyOwnerViewIndicator, LocalUiContinuity, prefetchLazySurfaces, RoomWindow, RoomWindows, ShortcutHelp, WorkflowWindows } from "./lazy-surfaces.js"
+import { AppsLauncher, DeskOverview, IncomingCallSurface, LazyOwnerViewIndicator, LocalUiContinuity, prefetchLazySurfaces, RoomWindow, RoomWindows, ShortcutHelp, WorkflowWindows } from "./lazy-surfaces.js"
 
 
 export type TerminalOsOptions = {
@@ -196,8 +196,6 @@ export type TerminalOsOptions = {
   /** Optional assistants controller override (used until Row 1134's kernel resource lands). */
   readonly assistants?: AssistantsController
 }
-
-const LazyIncomingCallSurface = lazy(() => withWindowDecoders(import("./programs/phone/incoming-call-surface.js")).then(module => ({ default: module.IncomingCallSurface })))
 
 export function startTerminalOs(document: Document, options: TerminalOsOptions): () => void {
   const app = document.getElementById("app")
@@ -1072,7 +1070,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
         : (incomingCalls.length > 0 || activeAgentCalls.entries.length > 0 || activeAgentCalls.answered.length > 0 || claimedRemoteCall !== null)
       ) ? (
         <Suspense fallback={null}>
-          <LazyIncomingCallSurface
+          <IncomingCallSurface
             entries={enforcedLock ? incomingCalls.filter(entry => entry.kernel.id === enforcedLock.kernel.id) : incomingCalls}
             agentCalls={enforcedLock ? [] : activeAgentCalls.entries}
             answered={enforcedLock ? activeAgentCalls.answered.filter(entry => entry.kernel.id === enforcedLock.kernel.id) : activeAgentCalls.answered}

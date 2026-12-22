@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { lazy, memo, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { IconMoon, IconPlane } from "@tabler/icons-react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import type { SimState } from "@chariox/kernel-client/device"
@@ -18,8 +18,7 @@ import { registeredMobile, usePhoneStatus } from "./data/use-phone-status.js"
 import { carrierDisplayName } from "./data/use-device-settings.js"
 import { LocationIndicator } from "./location-indicator.js"
 import { cameraIndicatorLabel } from "./camera-indicator.js"
-
-const LazyPhoneSimUnlockPrompt = lazy(() => import("./sim-unlock-sheet.js"))
+import { PhoneSimUnlockPrompt } from "./lazy-surfaces.js"
 
 const Signal = memo(function Signal({ percent }: { percent: number }) {
   const bars = Math.ceil(percent / 25)
@@ -216,14 +215,12 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
       />
     )}
     {showSimPrompt && kernel && lockedSim ? (
-      <Suspense fallback={null}>
-        <LazyPhoneSimUnlockPrompt
-          navigator={navigator}
-          kernelId={kernel}
-          sim={lockedSim}
-          onClose={() => setDismissedSimState(lockedSim.state)}
-        />
-      </Suspense>
+      <PhoneSimUnlockPrompt
+        navigator={navigator}
+        kernelId={kernel}
+        sim={lockedSim}
+        onClose={() => setDismissedSimState(lockedSim.state)}
+      />
     ) : null}
     <div className="phone-home-edge" aria-hidden ref={bottom} />
     <div
