@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import vm from 'node:vm';
-import {nativeFontRequirements} from './kernel-browser-mirror2-fonts.mjs';
+import {nativeFontRequirements, nativeAbsentFonts} from './kernel-browser-mirror2-fonts.mjs';
 import {BrowserPageFonts, scriptFontsBinding, scriptFontsCss} from './browser-page-fonts.mjs';
 import {installScriptFontRecorder} from './browser-page-font-recorder.mjs';
 const hash=value=>createHash('sha256').update(value).digest('hex');
@@ -123,4 +123,38 @@ test('installScriptFontRecorder records valid CSS.registerProperty calls while p
  assert.equal(reports[1].faces.length,1);
  assert.equal(reports[1].faces[0].family,'Custom');
  assert.equal(reports[1].properties.length,2);
+});
+
+test('nativeAbsentFonts scans open shadow roots, skips non-text tags, and caches baseline monospace/serif widths',()=>{
+ let gcsCalls=0, measureCalls=0;
+ const shadowP={localName:'p',fontFamily:'"MissingShadowA", "MissingShadowB", sans-serif'};
+ const host={localName:'my-card',fontFamily:'sans-serif',shadowRoot:{querySelectorAll:()=>[shadowP]}};
+ const lightEls=[
+  {localName:'head',fontFamily:'sans-serif'},
+  {localName:'style',fontFamily:'sans-serif'},
+  ...Array.from({length:50},()=>({localName:'path',fontFamily:'sans-serif'})),
+  {localName:'body',fontFamily:'sans-serif'},
+  host,
+ ];
+ const fakeCtx={
+  font:'',
+  measureText(){
+   measureCalls++;
+   if(this.font.includes('monospace')) return {width:100};
+   if(this.font.includes('serif')) return {width:110};
+   return {width:100};
+  }
+ };
+ const fakeRoot={
+  fonts:new Set(),
+  defaultView:{getComputedStyle(el){gcsCalls++;return {fontFamily:el.fontFamily};}},
+  getElementsByTagName:()=>lightEls,
+  createElement:()=>({getContext:()=>fakeCtx}),
+ };
+ const absent=nativeAbsentFonts(fakeRoot,new Map());
+ assert.deepEqual(absent,['missingshadowa','missingshadowb']);
+ // Only body, host, and shadowP (3 elements), skipping head, style, and all 50 <path> elements.
+ assert.equal(gcsCalls,3);
+ // 2 baseline measurements (monospace + serif) + 2 probes per missing family = 6 (instead of 8 without caching).
+ assert.equal(measureCalls,6);
 });

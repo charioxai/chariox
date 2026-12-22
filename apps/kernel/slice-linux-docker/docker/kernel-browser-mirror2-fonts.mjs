@@ -21,20 +21,35 @@ export function nativeAbsentFonts(root, installed) {
   const view = root.defaultView;
   if (!view || root.fonts.size > 4096) return [];
   const generic = new Set(['serif', 'sans-serif', 'monospace', 'cursive', 'fantasy', 'system-ui', 'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded', 'math', 'emoji', 'fangsong', '-webkit-body', 'inherit', 'initial', 'unset']);
+  const skip = new Set(['head', 'meta', 'link', 'style', 'script', 'noscript', 'template', 'title', 'base', 'param', 'source', 'track', 'br', 'hr', 'wbr', 'path', 'circle', 'ellipse', 'rect', 'line', 'polyline', 'polygon', 'defs', 'clippath', 'lineargradient', 'radialgradient', 'stop', 'use', 'g', 'mask', 'symbol', 'marker', 'pattern', 'filter']);
   const faces = new Set();
   for (const font of root.fonts) faces.add(font.family.replace(/^(['"])(.*)\1$/, '$2').trim().toLowerCase());
-  const stacks = new Set(), all = root.getElementsByTagName('*'), deadline = performance.now() + 30;
-  for (let i = 0; i < all.length && i < 4000 && stacks.size < 256; i++) {
-    if ((i & 63) === 63 && performance.now() > deadline) break;
-    stacks.add(view.getComputedStyle(all[i]).fontFamily);
+  const stacks = new Set(), deadline = performance.now() + 30, roots = [root];
+  let visited = 0, scanned = 0;
+  for (let r = 0; r < roots.length && visited < 4000 && scanned < 16000 && stacks.size < 256; r++) {
+    const scope = roots[r];
+    const all = typeof scope.getElementsByTagName === 'function' ? scope.getElementsByTagName('*') : typeof scope.querySelectorAll === 'function' ? scope.querySelectorAll('*') : [];
+    for (let i = 0; i < all.length && visited < 4000 && scanned < 16000 && stacks.size < 256; i++) {
+      if ((scanned++ & 63) === 63 && performance.now() > deadline) { visited = 4000; break; }
+      const el = all[i];
+      if (el.shadowRoot && roots.length < 256) roots.push(el.shadowRoot);
+      const tag = el.localName?.toLowerCase();
+      if (tag && skip.has(tag)) continue;
+      visited++;
+      stacks.add(view.getComputedStyle(el).fontFamily);
+    }
   }
-  let context = null;
+  let context = null, contextReady = false, monoWidth = 0, serifWidth = 0;
   const width = family => { context.font = `64px ${family}`; return context.measureText('mmmmmmmmmmlliWi@#').width; };
   const present = name => {
     if (!installed.has(name)) {
-      context ??= root.createElement('canvas').getContext('2d');
+      if (!contextReady) {
+        contextReady = true;
+        context = root.createElement('canvas').getContext('2d');
+        if (context) { monoWidth = width('monospace'); serifWidth = width('serif'); }
+      }
       const quoted = JSON.stringify(name);
-      installed.set(name, !context || width(`${quoted}, monospace`) !== width('monospace') || width(`${quoted}, serif`) !== width('serif'));
+      installed.set(name, !context || width(`${quoted}, monospace`) !== monoWidth || width(`${quoted}, serif`) !== serifWidth);
     }
     return installed.get(name);
   };
