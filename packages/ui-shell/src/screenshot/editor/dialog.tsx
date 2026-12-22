@@ -58,8 +58,14 @@ function Editor({ input, check, apply, finish }: { input: ScreenshotVersion; che
     if (editor) void editor.load(input.original, check).then(() => { if (active) { setOpened(history.current); setReady(true); setRevision(value => value + 1) } }).catch(e => {
       if (active) { if (e instanceof ImageEditingLimitError) setViewOnlyReason(e.message); else fail(e) }
     })
-    const timer = setInterval(() => { try { check() } catch { history.discardFork(); finish() } }, 100)
-    return () => { active = false; clearInterval(timer); editor?.dispose(); model.current = null }
+    let timer: ReturnType<typeof setInterval> | undefined
+    const tick = () => { try { check() } catch { history.discardFork(); finish() } }
+    const startTimer = () => { if (timer === undefined && !document.hidden) timer = setInterval(tick, 100) }
+    const stopTimer = () => { if (timer !== undefined) { clearInterval(timer); timer = undefined } }
+    const onVisibility = () => { if (document.hidden) stopTimer(); else { tick(); startTimer() } }
+    document.addEventListener("visibilitychange", onVisibility)
+    startTimer()
+    return () => { active = false; document.removeEventListener("visibilitychange", onVisibility); stopTimer(); editor?.dispose(); model.current = null }
   }, [input, check, finish, history])
   useEffect(() => {
     if (!viewOnlyReason) return

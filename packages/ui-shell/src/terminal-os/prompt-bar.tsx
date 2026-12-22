@@ -1496,17 +1496,30 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   useEffect(() => {
     noteTarget.current.client = null
     if (!notes) return
-    let current = true, delay = noteRetryFirstMs, timer: ReturnType<typeof setTimeout> | undefined
+    let current = true, delay = noteRetryFirstMs, timer: ReturnType<typeof setTimeout> | undefined, pendingRetry = false
+    const schedule = () => {
+      if (!current) return
+      if (typeof document !== "undefined" && document.hidden) { pendingRetry = true; return }
+      pendingRetry = false
+      timer = setTimeout(prepare, delay); delay = Math.min(delay * 2, noteRetryMaxMs)
+    }
     const prepare = () => {
+      timer = undefined
       navigator.prompts.prepare(target)
         .then(prepared => { if (current) noteTarget.current.client = prepared?.link ?? null })
-        .catch(() => {
-          if (!current) return
-          timer = setTimeout(prepare, delay); delay = Math.min(delay * 2, noteRetryMaxMs)
-        })
+        .catch(() => { schedule() })
     }
+    const onVisibility = () => {
+      if (typeof document === "undefined" || document.hidden) {
+        if (timer !== undefined) { clearTimeout(timer); timer = undefined; pendingRetry = true }
+      } else if (pendingRetry) {
+        pendingRetry = false
+        prepare()
+      }
+    }
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility)
     prepare()
-    return () => { current = false; clearTimeout(timer) }
+    return () => { current = false; if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility); clearTimeout(timer) }
   }, [notes, id])
   const captureRegion = async (event: Event) => {
     if (!capture) return

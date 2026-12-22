@@ -54,20 +54,33 @@ export function CarryProvider({ state, change, navigator, controlsRef, children 
   }
   const bounds = () => ({ pointer: currentPointer(), viewport: viewport(), workspace: workspace() })
   const dispatch = (action: CarryAction) => setCarried(current => carryTransition(current, action))
+  const boundsRef = useRef(bounds); boundsRef.current = bounds
+  const hasCarried = carried !== null
+  const carriedFocused = Boolean(carried?.focused)
   useEffect(() => {
-    // Holding Control freezes the follower where it is, so it can be reached and clicked.
-    const move = (event: PointerEvent) => { if (!event.ctrlKey) { pointer.current.x = event.clientX; pointer.current.y = event.clientY; pointerReady.current = true } }
+    // Holding Control freezes the follower where it is, so it can be reached and clicked; touch drags never hover a cursor.
+    const move = (event: PointerEvent) => { if (!event.ctrlKey && event.pointerType !== "touch") { pointer.current.x = event.clientX; pointer.current.y = event.clientY; pointerReady.current = true } }
+    document.addEventListener("pointermove", move, { passive: true })
+    return () => { document.removeEventListener("pointermove", move) }
+  }, [])
+  useEffect(() => {
+    if (!carriedFocused) return
     const release = (event: PointerEvent) => {
       if (!latest.current?.focused) return
       if (!(event.target as Element).closest?.(".carry-panel, .carry-token, .prompt-bar, [data-carried-options]")) dispatch({ type: "focus", focused: false })
     }
+    document.addEventListener("pointerdown", release, { passive: true })
+    return () => { document.removeEventListener("pointerdown", release) }
+  }, [carriedFocused])
+  useEffect(() => {
+    if (!hasCarried) return
     const resize = () => {
       if (!latest.current) return
-      dispatch({ type: "resize", ...bounds() })
+      dispatch({ type: "resize", ...boundsRef.current() })
     }
-    document.addEventListener("pointermove", move, { passive: true }); document.addEventListener("pointerdown", release, { passive: true }); window.addEventListener("resize", resize)
-    return () => { document.removeEventListener("pointermove", move); document.removeEventListener("pointerdown", release); window.removeEventListener("resize", resize) }
-  }, [])
+    window.addEventListener("resize", resize)
+    return () => { window.removeEventListener("resize", resize) }
+  }, [hasCarried])
   const controls = useMemo<CarryControls>(() => ({
     carried: carried && session.current ? { ...carried, session: session.current, interactionBrowser: interactionBrowser.current, canControlGoal: canControlGoal.current } : null, navigator, pointer,
     start: (target, tab, room, browser, ownerCanControlGoal = false) => {

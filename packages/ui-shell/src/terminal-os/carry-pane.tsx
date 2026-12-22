@@ -76,7 +76,7 @@ export const CarriedPane = memo(function CarriedPane({ carry, carried, shortcut 
       carry.move(start.edge ? resizeCarryRect(start.rect, start.edge, delta, viewport) : clampCarryRect({ ...start.rect, x: start.rect.x + delta.x, y: start.rect.y + delta.y }, viewport))
     }
     const stop = () => { movement.current = null; setGesture(null) }
-    document.addEventListener("pointermove", move, { passive: true }); document.addEventListener("pointerup", stop); document.addEventListener("pointercancel", stop)
+    document.addEventListener("pointermove", move, { passive: true }); document.addEventListener("pointerup", stop, { passive: true }); document.addEventListener("pointercancel", stop, { passive: true })
     return () => { document.removeEventListener("pointermove", move); document.removeEventListener("pointerup", stop); document.removeEventListener("pointercancel", stop) }
   }, [carry, carried.mode, gesture])
   if (!agent) return null
