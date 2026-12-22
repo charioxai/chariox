@@ -185,3 +185,27 @@ test('Row 1449: failed fetch that still returns a stream handle closes IO stream
   await assert.rejects(f.save(), { reason: 'save_fetch_failed' });
   assert.equal(f.calls.filter(call => call.method === 'IO.close').length, 1, 'failed fetch must release returned stream handle');
 }, { resource: { success: false, stream: 'stream-failed' } }));
+
+test('Row 1449: planWorkspaceFile rejects non-directory parent and non-file final target before fence/rename', async () => {
+  const { planWorkspaceFile } = await import('./kernel-browser-workspace-file.mjs');
+  const root = await mkdtemp(path.join(tmpdir(), 'kernel-workspace-file-'));
+  try {
+    await writeFile(path.join(root, 'blocker'), 'not a dir');
+    await assert.rejects(
+      planWorkspaceFile([root], 'blocker/child.png'),
+      error => error?.reason === 'save_path_invalid',
+    );
+
+    const plan = await planWorkspaceFile([root], 'nested/out.png');
+    await mkdir(path.join(root, 'nested/out.png'), { recursive: true });
+    let fenced = false;
+    await assert.rejects(
+      plan.commit(Buffer.from('hi'), async () => { fenced = true; }),
+      error => error?.reason === 'save_path_invalid',
+    );
+    assert.equal(fenced, false, 'fence must not run when final target is a directory');
+    assert.deepEqual(await readdir(path.join(root, 'nested')), ['out.png']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
