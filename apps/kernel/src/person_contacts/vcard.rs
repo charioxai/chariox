@@ -536,11 +536,15 @@ impl Card {
         out
     }
 
-    /// The other names of the contact.
+    /// The other names of the contact. The address book holds them as one text and escapes the commas between them, so
+    /// every comma parts two names.
     pub(crate) fn aliases(&self) -> Vec<String> {
         self.named("NICKNAME")
-            .flat_map(|line| split_unescaped(&line.value, ','))
-            .map(|alias| unescape(&alias).trim().to_owned())
+            .flat_map(|line| {
+                let names = line.text();
+                names.split(',').map(str::to_owned).collect::<Vec<_>>()
+            })
+            .map(|alias| alias.trim().to_owned())
             .filter(|alias| !alias.is_empty())
             .collect()
     }

@@ -64,6 +64,17 @@ fn a_card_is_the_same_however_the_address_book_writes_it_down() {
 }
 
 #[test]
+fn two_other_names_stay_two_after_the_address_book_escaped_the_comma() {
+    let mut card = Card::new(&fields("Person A", &[]));
+    let names = ["One".to_owned(), "Two".to_owned()];
+    card.set_aliases(&names);
+    let written = card.to_text();
+    assert!(written.contains("NICKNAME:One,Two"));
+    let kept = Card::parse(&written.replace("One,Two", "One\\,Two"));
+    assert_eq!(kept.aliases(), names);
+}
+
+#[test]
 fn a_card_that_is_not_changed_is_written_as_it_came() {
     let came = [
         "BEGIN:VCARD",
