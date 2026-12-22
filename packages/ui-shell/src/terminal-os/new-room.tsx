@@ -18,6 +18,8 @@ import { KeepMachineQuestion } from "./machines/keep-machine-question.js"
 import { Overlay } from "./overlay.js"
 import { ProviderIcon } from "./provider-icon.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
+import { useCompact } from "./use-compact.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { listedRoomSelection, pickNewRoomOption } from "./new-room-selection.js"
 import { useSelectedMachine } from "./selected-machine.js"
@@ -40,6 +42,7 @@ export interface NewRoomRetry extends NewRoomDraft {
 }
 
 export function NewRoom({ navigator, storage, principal, preferred, chooseMachine, initialPicks, restored, begin, close, openAccounts, setupActions, autoCreate = false, landed, initialNames }: {readonly initialNames?: { readonly alias: string; readonly agentName: string };  readonly setupActions?: MachineSetupActions; readonly autoCreate?: boolean; /** The Project a Cloud machine launch carried to its kernel, which that kernel confirmed. */ readonly landed?: PreparedProject; readonly navigator: Navigator; readonly storage: ClientStorage; readonly principal: string; readonly preferred: KernelId | null; /** The machine the dialog shows is the prompt bar's too: it follows every change made here. */ readonly chooseMachine?: (kernel: KernelId) => void; readonly initialPicks?: NewRoomPicks; readonly restored: NewRoomRetry | null; readonly begin: (kernel: KernelId, options: NewRoomOptions, projectName: string | null, draft: NewRoomDraft) => void; readonly close: () => void; readonly openAccounts: (kernel: KernelId) => void }) {
+  const compact = useCompact()
   const setupDescription = useContext(MachineContributionsContext)?.setupDescription
   const kernels = useKernelRoster(navigator.kernels)
   const directoryState = useSyncExternalStore(navigator.directoryPhase.subscribe, () => navigator.directoryPhase.get().state)
@@ -236,6 +239,7 @@ export function NewRoom({ navigator, storage, principal, preferred, chooseMachin
   const dismissChoice = () => { if (editor) commitEditor(editor); choice?.trigger.focus(); setChoice(null); setPerson(null) }
   const backChoice = () => { if (person && menu.current?.hasAttribute("data-phone-sheet")) setPerson(null); else dismissChoice() }
   useChoiceMenu(choice ? choice.trigger : null, menu, backChoice, choiceOptions.length, "auto", !editingWorkspace)
+  useFastTouchTap(menu, compact && choice !== null && !editingWorkspace, 'button[role="menuitemradio"]:not(:disabled), button[role="menuitem"]:not(:disabled)', ".agent-option-submenu, .agent-option-choices")
   const selectChoice = (value: string) => {
     if (!choice) return
     if (choice.key === "collaborations") {
@@ -257,7 +261,7 @@ export function NewRoom({ navigator, storage, principal, preferred, chooseMachin
   const worktree = form.rows.find(row => row.key === "worktree")
   return (
     <>
-    <Overlay label="New Room" className="app-popup new-room-popup" layer="app-popup-layer" onClose={closeDialog}>
+    <Overlay label="New Room" className="app-popup new-room-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={closeDialog}>
       <form data-new-room className="app-popup-body" onSubmit={event => { event.preventDefault(); create() }}
         onKeyDown={event => { if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && !choice) { event.preventDefault(); create() } }}>
         <div className="room-setup-list">
@@ -308,7 +312,7 @@ export function NewRoom({ navigator, storage, principal, preferred, chooseMachin
           ) : null}
         </div>
         {picks.project === "new" ? <label className="work-editor-field"><span>Name</span><input aria-label="Name" value={picks.projectName ?? ""} onChange={event => { setPicks({ ...picks, projectName: event.target.value }) }} onKeyDown={event => { if (event.key === "Enter" || event.key === "Escape") { event.preventDefault(); event.stopPropagation(); event.currentTarget.blur() } }} /></label> : null}
-        {choice?.trigger.closest(".shell-overlay") ? createPortal(<div data-new-room-choices ref={menu} className="provider-menu agent-option-submenu" role="menu" aria-label={person ? `Collaboration level for ${person.name}` : `Choose ${choiceRow?.label.toLowerCase()}`}>{!editingWorkspace && <PhoneSheet back={backChoice} opener={choice.trigger} />}<div className="agent-option-choices">{choice.key === "collaborations" && navigator.prompts.canInviteByLink && !person && !people.length && peopleRead ? <button type="button" role="menuitem" className="agent-option-choice" disabled><span>No collaborators</span></button> : null}{choiceOptions.map(option => <button key={option.value} type="button" role="menuitemradio" aria-checked={option.value === (choice.key === "machine" ? (pendingMachine ? newManagedMachine : machine) : person ? picks.collaborators?.find(item => item.userId === person.userId)?.level : choiceRow?.value)} data-value={option.value} data-tooltip={option.label} data-tooltip-overflow="span"
+        {choice?.trigger.closest(".shell-overlay") ? createPortal(<div data-new-room-choices ref={menu} className="provider-menu agent-option-submenu" role="menu" aria-label={person ? `Collaboration level for ${person.name}` : `Choose ${choiceRow?.label.toLowerCase()}`}>{!editingWorkspace && <PhoneSheet back={backChoice} opener={choice.trigger} deferFocus={compact} />}<div className="agent-option-choices">{choice.key === "collaborations" && navigator.prompts.canInviteByLink && !person && !people.length && peopleRead ? <button type="button" role="menuitem" className="agent-option-choice" disabled><span>No collaborators</span></button> : null}{choiceOptions.map(option => <button key={option.value} type="button" role="menuitemradio" aria-checked={option.value === (choice.key === "machine" ? (pendingMachine ? newManagedMachine : machine) : person ? picks.collaborators?.find(item => item.userId === person.userId)?.level : choiceRow?.value)} data-value={option.value} data-tooltip={option.label} data-tooltip-overflow="span"
           disabled={option.disabled === true} className={`agent-option-choice${option.value === (choice.key === "machine" ? (pendingMachine ? newManagedMachine : machine) : person ? picks.collaborators?.find(item => item.userId === person.userId)?.level : choiceRow?.value) ? " selected" : ""}`} onClick={() => selectChoice(option.value)}>{choice.key === "provider" ? <ProviderIcon provider={option.value} /> : choice.key === "permission" && option.value === "yolo" ? <Icon name="unlock" /> : "icon" in option && typeof option.icon === "string" ? <Icon name={option.icon} /> : null}{option.detail ? <span className="kernel-choice-name"><span>{option.label}</span><small>{option.detail}</small></span> : <span>{option.label}</span>}</button>)}{choice.key === "account" ? <button type="button" role="menuitem" className="agent-option-choice" onClick={setupAccounts}><span>Link a new account</span></button> : null}</div></div>, (editingWorkspace && choice.trigger.closest("[data-phone-sheet]")) || choice.trigger.closest(".shell-overlay")!) : null}
         {setupActions?.refusal ? <p className="machine-setup-error" role="alert">{setupActions.refusal.message}</p> : pendingMachine && setupActions?.busy ? <p className="machine-setup-error" role="alert">Another new machine is already starting. Wait for it or cancel it first.</p> : null}
         {!pendingMachine && launch.catalog !== null && launch.refreshing ? <p className="new-room-status" data-new-room-status="refreshing">Refreshing…</p> : null}
@@ -317,7 +321,7 @@ export function NewRoom({ navigator, storage, principal, preferred, chooseMachin
       </form>
     </Overlay>
     {leavingMachine && setupActions?.leaveUnfinished ? <KeepMachineQuestion note={setupActions.keepQuestion} name={leavingMachine} onDelete={() => setupActions.leaveUnfinished!("delete").then(left => { setLeavingMachine(null); const next = pendingCreate; setPendingCreate(null); if (left) { if (next) next(); else close() } })} onKeep={() => void setupActions.leaveUnfinished!("keep").then(left => { setLeavingMachine(null); const next = pendingCreate; setPendingCreate(null); if (left) { if (next) next(); else close() } })} onClose={() => { setLeavingMachine(null); setPendingCreate(null) }} /> : null}
-    {confirmSavedRetry ? <Overlay label={`A Room may already exist on ${confirmSavedRetry}`} className="health-confirmation" layer="app-popup-layer" onClose={() => { setConfirmSavedRetry(null); setPendingCreate(null) }}><p><strong>A Room may already exist on {confirmSavedRetry}.</strong></p><p>Check the Sidebar first so you do not create a duplicate Room. The saved machine will stay intact.</p><div className="health-confirmation-actions"><button type="button" className="workflow-settings-button" onClick={() => { setConfirmSavedRetry(null); setPendingCreate(null) }}>Cancel</button><button type="button" className="button-inverted" onClick={() => { const next = pendingCreate; setConfirmSavedRetry(null); setPendingCreate(null); next?.() }}>Create another Room</button></div></Overlay> : null}
+    {confirmSavedRetry ? <Overlay label={`A Room may already exist on ${confirmSavedRetry}`} className="health-confirmation" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => { setConfirmSavedRetry(null); setPendingCreate(null) }}><p><strong>A Room may already exist on {confirmSavedRetry}.</strong></p><p>Check the Sidebar first so you do not create a duplicate Room. The saved machine will stay intact.</p><div className="health-confirmation-actions"><button type="button" className="workflow-settings-button" onClick={() => { setConfirmSavedRetry(null); setPendingCreate(null) }}>Cancel</button><button type="button" className="button-inverted" onClick={() => { const next = pendingCreate; setConfirmSavedRetry(null); setPendingCreate(null); next?.() }}>Create another Room</button></div></Overlay> : null}
     </>
   )
 }

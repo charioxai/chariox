@@ -319,7 +319,7 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
       copy={copy} cut={cutSelection} paste={() => paste()} download={() => download()} upload={() => upload.current?.click()} pasteRef={setPasteButton}
       activeSync={currentSync} showSyncControl={showSyncControl} syncOpen={syncAnchor !== null} toggleSync={button => { setSyncAnchor(anchor => { const opening = anchor === null; if (opening) void files.refreshFolderSyncs().catch(() => { /* older kernels without folder sync stay quiet */ }); return opening ? button : null }) }}
       hasTransfers={rows.length > 0} progress={runningProgress(rows)} transfersOpen={transfersAnchor !== null} toggleTransfers={button => setTransfersAnchor(anchor => anchor ? null : button)} />
-    {phone && locations && <Overlay label="Files navigation" className="phone-files-navigation" onClose={() => setLocations(false)}>
+    {phone && locations && <Overlay label="Files navigation" className="phone-files-navigation" deferFocus="after-transition" onClose={() => setLocations(false)}>
       {picker}
       {(folder || startRefusal) && <nav aria-label="Folders">{pathChain(folder ?? "/").map(path => <button key={path} type="button" className="nav-row" aria-current={path === folder ? "location" : undefined} onClick={() => {
         if (folder) go(path)

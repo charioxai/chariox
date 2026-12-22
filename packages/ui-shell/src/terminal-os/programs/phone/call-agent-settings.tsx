@@ -9,6 +9,7 @@ import {
 } from "@chariox/terminal-domain"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
 import { ChoiceRow } from "../../choice-row.js"
+import { formatEnUsInteger } from "../../locale-format.js"
 import {
   useCallAgentSettings,
   type CallAgentOption,
@@ -286,7 +287,7 @@ export const CallAgentSettingsView = memo(function CallAgentSettingsView({
                 data-call-agent-prompt-count
                 data-over-limit={activeValidation.chars > activeValidation.maxChars ? "true" : undefined}
               >
-                {activeValidation.chars.toLocaleString("en-US")} / {activeValidation.maxChars.toLocaleString("en-US")}
+                {formatEnUsInteger(activeValidation.chars)} / {formatEnUsInteger(activeValidation.maxChars)}
               </span>
             </div>
             <textarea

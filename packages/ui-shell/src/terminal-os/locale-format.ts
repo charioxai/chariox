@@ -3,6 +3,8 @@
 
 let dateTimeFormatter: Intl.DateTimeFormat | null = null
 let timeFormatter: Intl.DateTimeFormat | null = null
+let shortTimeFormatter: Intl.DateTimeFormat | null = null
+let enUsIntegerFormatter: Intl.NumberFormat | null = null
 const currencyFormatters = new Map<string, Intl.NumberFormat>()
 const MAX_CURRENCY_FORMATTERS = 32
 
@@ -23,6 +25,17 @@ export function formatLocaleTime(ms: number): string {
     minute: "2-digit",
     second: "2-digit",
   })).format(ms)
+}
+
+export function formatLocaleShortTime(ms: number): string {
+  return (shortTimeFormatter ??= new Intl.DateTimeFormat(undefined, {
+    hour: "2-digit",
+    minute: "2-digit",
+  })).format(ms)
+}
+
+export function formatEnUsInteger(value: number): string {
+  return (enUsIntegerFormatter ??= new Intl.NumberFormat("en-US")).format(value)
 }
 
 export function formatLocaleCurrency(currency: string, value: number): string | null {

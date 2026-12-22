@@ -6,12 +6,14 @@ import { useKeyedAction } from "./data/use-action.js"
 import { useResource } from "./data/use-resource.js"
 import { KernelRestartButton } from "./kernel-restart-button.js"
 import { KernelStatus } from "./kernel-status.js"
+import { formatLocaleDateTime } from "./locale-format.js"
 import { Overlay } from "./overlay.js"
+import { useCompact } from "./use-compact.js"
 
 export function SettingsKernelLastSeen({ kernel, now }: { readonly kernel: OutlineKernel; readonly now: number }) {
   const { label } = kernelManagementStatus(kernel)
   const heartbeat = kernel.heartbeatAt ?? null
-  const moment = heartbeat === null ? undefined : new Date(heartbeat).toLocaleString()
+  const moment = heartbeat === null ? undefined : formatLocaleDateTime(heartbeat)
   return <small title={moment}>{label} · {kernelLastSeenText(heartbeat, now)}</small>
 }
 
@@ -23,6 +25,7 @@ export const SettingsKernelInventory = memo(function SettingsKernelInventory({ k
   /** Row 551: restart a kernel (a hot reload of it); absent where the page cannot reach kernels. */
   readonly restart?: ((id: KernelId) => Promise<void>) | undefined
 }) {
+  const compact = useCompact()
   const [showOffline, setShowOffline] = useState(false)
   // The line says what did not happen; Try again is the action itself, and the cause goes to the log.
   const [failure, setFailure] = useState<{ readonly text: string; readonly again: { readonly kind: "remove"; readonly kernel: OutlineKernel } | { readonly kind: "undo"; readonly entry: PendingKernelRemoval } } | null>(null)
@@ -81,7 +84,7 @@ export const SettingsKernelInventory = memo(function SettingsKernelInventory({ k
           onClick={() => { void undoRemoval.run(entry) }}>Undo Remove</button>
       </div>)}
     </> : null}
-    {confirmation ? <Overlay label="Confirm remove" className="app-popup" layer="app-popup-layer" onClose={() => setConfirmation(null)}>
+    {confirmation ? <Overlay label="Confirm remove" className="app-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => setConfirmation(null)}>
       <div className="app-popup-body">
         <p>{confirmation.warning}</p>
         <p>{kernelRemovalIdentityText(confirmation.kernel.id, kernelManagementStatus(confirmation.kernel).connected, confirmation.kernel.heartbeatAt ?? null, Date.now())}</p>

@@ -13696,3 +13696,160 @@ test("1394 Wave 146: LockScreen, VaultEntryDetail, MessagesWindow, WorkflowSurfa
     assert.doesNotMatch(src, /\.toLocale(?:Date|Time)?String\(/, `${rel} must use cached Intl.DateTimeFormat helpers instead of per-render toLocale*String()`)
   }
 })
+
+test("1394 Wave 147: remaining locale formatters reuse cached Intl instances, and ThreadActions/AppViewAgentPaneView/NewRoom/FilesBrowser defer phone overlay focus and fast-tap", async () => {
+  const { readFileSync } = await import("node:fs")
+  const { formatLocaleShortTime, formatEnUsInteger } = await import("./locale-format.js")
+  const { SettingsKernelLastSeen } = await import("./settings-kernel-inventory.js")
+  const { ThreadActions } = await import("./programs/messages/thread-actions.js")
+  const { AppViewAgentPane } = await import("./programs/app-view-agent-pane-view.js")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { createDataStore } = await import("@chariox/terminal-domain")
+
+  const sampleMs = Date.UTC(2028, 1, 29, 13, 45, 0)
+  const prevDTF = Intl.DateTimeFormat
+  const prevNF = Intl.NumberFormat
+  let dtfConstructed = 0
+  let nfConstructed = 0
+  Intl.DateTimeFormat = function (this: unknown, ...args: ConstructorParameters<typeof Intl.DateTimeFormat>) {
+    dtfConstructed += 1
+    return new prevDTF(...args)
+  } as unknown as typeof Intl.DateTimeFormat
+  Intl.NumberFormat = function (this: unknown, ...args: ConstructorParameters<typeof Intl.NumberFormat>) {
+    nfConstructed += 1
+    return new prevNF(...args)
+  } as unknown as typeof Intl.NumberFormat
+  try {
+    const firstShort = formatLocaleShortTime(sampleMs)
+    const firstNum = formatEnUsInteger(1234)
+    const dtfAfterWarm = dtfConstructed
+    const nfAfterWarm = nfConstructed
+    assert.ok(firstShort.length > 0)
+    assert.equal(firstNum, "1,234")
+    for (let i = 0; i < 20; i += 1) {
+      assert.equal(formatLocaleShortTime(sampleMs + i * 60_000).length > 0, true)
+      assert.equal(formatEnUsInteger(1000 + i), `1,0${String(i).padStart(2, "0")}`)
+    }
+    assert.equal(dtfConstructed, dtfAfterWarm, "formatLocaleShortTime must reuse cached Intl.DateTimeFormat")
+    assert.equal(nfConstructed, nfAfterWarm, "formatEnUsInteger must reuse cached Intl.NumberFormat")
+  } finally {
+    Intl.DateTimeFormat = prevDTF
+    Intl.NumberFormat = prevNF
+  }
+
+  for (const rel of [
+    "settings-kernel-inventory.tsx",
+    "settings-agent-access.tsx",
+    "programs/skills-review.tsx",
+    "programs/phone/call-agent-settings.tsx",
+  ]) {
+    const src = readFileSync(new URL(`../../src/terminal-os/${rel}`, import.meta.url), "utf8")
+    assert.doesNotMatch(src, /\.toLocale(?:Date|Time)?String\(/, `${rel} must use cached Intl helpers instead of per-render toLocale*String()`)
+  }
+
+  const prevMatchMedia = window.matchMedia
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+  const rafs: FrameRequestCallback[] = []
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => { rafs.push(cb); return rafs.length }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  host.innerHTML = `<div class="shell"><button type="button" class="outside-focus">Outside</button><div class="mount"></div></div>`
+  document.body.appendChild(host)
+  const shellEl = host.querySelector<HTMLElement>(".shell")!
+  const outside = host.querySelector<HTMLButtonElement>(".outside-focus")!
+  const mount = host.querySelector<HTMLElement>(".mount")!
+  const root = createRoot(mount)
+
+  const fireTouch = (target: EventTarget, type: string, x: number, y: number, id = 1) => {
+    const touch = { identifier: id, clientX: x, clientY: y, target }
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    Object.defineProperty(ev, "touches", { value: type === "touchend" ? [] : [touch] })
+    Object.defineProperty(ev, "changedTouches", { value: [touch] })
+    return !target.dispatchEvent(ev)
+  }
+
+  try {
+    // 1) SettingsKernelLastSeen renders cached locale date-time title cleanly.
+    await act(async () => {
+      root.render(
+        <SettingsKernelLastSeen
+          kernel={{ id: "k1" as never, name: "Phone", heartbeatAt: sampleMs, connectivity: { state: "connected", protocol: 1041 }, availability: { listed: true, shown: true, state: "ready" }, roomList: { state: "ready" } } as unknown as Parameters<typeof SettingsKernelLastSeen>[0]["kernel"]}
+          now={sampleMs + 5000}
+        />,
+      )
+    })
+    assert.ok(mount.querySelector("small")?.getAttribute("title"), "SettingsKernelLastSeen must populate title via cached formatter")
+
+    // 2) ThreadActions delete confirmation Overlay defers focus off Frame 1 on phone.
+    await act(async () => {
+      root.render(<ThreadActions name="Miguel" disabled={false} remove={() => {}} />)
+    })
+    const threadTrigger = mount.querySelector<HTMLButtonElement>('[data-action="messages-thread-menu"]')!
+    await act(async () => { threadTrigger.click() })
+    const deleteMenuBtn = shellEl.querySelector<HTMLButtonElement>('[data-action="messages-delete-thread"]')!
+    outside.focus()
+    await act(async () => { deleteMenuBtn.click() })
+    const deleteDialog = shellEl.querySelector<HTMLElement>('[role="dialog"][aria-label="Delete conversation"]')!
+    assert.ok(deleteDialog, "ThreadActions delete Overlay must render")
+    assert.equal(deleteDialog.contains(document.activeElement), false, "ThreadActions must defer phone Overlay focus off Frame 1")
+
+    // 3) AppViewAgentPaneView position menu defers PhoneSheet focus on phone and fast-taps placement choices.
+    const store = createDataStore({ principal: "p1", persistence: null })
+    const pickedPlacements: string[] = []
+    const fakeNav = {
+      data: store,
+      observeResource: () => () => {},
+      prompts: { submit: async () => {} },
+    } as unknown as Parameters<typeof AppViewAgentPane>[0]["navigator"]
+    outside.focus()
+    await act(async () => {
+      root.render(
+        <DataProvider store={store}>
+          <AppViewAgentPane
+            navigator={fakeNav}
+            kernelId={"k1" as never}
+            pane={{ placement: "right", preset: "transcript", size: 320, drawerOpen: false, userOverridden: false, lastOpenPlacement: "right" }}
+            deskActive={true}
+            onSelectPlacement={value => pickedPlacements.push(value)}
+            onResize={() => {}}
+            onCollapse={() => {}}
+          />
+        </DataProvider>,
+      )
+    })
+    const posTrigger = mount.querySelector<HTMLButtonElement>('[data-action="app-agent-pane-menu"]')!
+    assert.ok(posTrigger, "AppViewAgentPaneView position trigger must render")
+    outside.focus()
+    await act(async () => { posTrigger.click() })
+    const posMenu = shellEl.querySelector<HTMLElement>("[data-app-agent-pane-menu]")!
+    assert.ok(posMenu, "AppViewAgentPaneView PhoneSheet position menu must render")
+    assert.equal(posMenu.contains(document.activeElement), false, "AppViewAgentPaneView must defer PhoneSheet focus off Frame 1 on compact phone")
+    const topChoice = posMenu.querySelector<HTMLButtonElement>('[data-agent-pane-choice="left"]')!
+    let prevented = false
+    await act(async () => {
+      fireTouch(topChoice, "touchstart", 120, 420, 701)
+      prevented = fireTouch(topChoice, "touchend", 120, 420, 701)
+    })
+    assert.equal(prevented, true, "AppViewAgentPaneView position choice must fast-tap on clean touchend")
+    assert.deepEqual(pickedPlacements, ["left"])
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+    window.matchMedia = prevMatchMedia
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+  }
+})

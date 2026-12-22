@@ -13,6 +13,7 @@ import { useOptionalResource } from "../data/use-resource.js"
 import { PaneMarkdown } from "../pane-content.js"
 import { Icon } from "../icon.js"
 import { useCompact } from "../use-compact.js"
+import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { PhoneSheet } from "../phone-sheet.js"
 import { useChoiceMenu } from "../use-choice-menu.js"
 import { panelResizeKey, usePanelResize } from "../use-panel-resize.js"
@@ -156,6 +157,7 @@ export function AppViewAgentPane({
   }, [visible, menuOpen])
 
   useChoiceMenu(menuOpen && visible ? menuTriggerRef.current : null, menuPanelRef, () => setMenuOpen(false), pane.placement, "auto", true, true)
+  useFastTouchTap(menuPanelRef, phone && menuOpen && visible, 'button[role="menuitemradio"]:not(:disabled)', ".app-view-agent-menu, .agent-option-choices")
 
   // Prompt submission goes strictly through `useAction` and the user's trusted Chariox navigator; the App has no path here.
   const localSendPrompt = useAction("app-view.agent-prompt", async (text: string, submittedRev: number, submittedText: string) => {
@@ -245,7 +247,7 @@ export function AppViewAgentPane({
       aria-label="Agent pane position"
       data-app-agent-pane-menu
     >
-      <PhoneSheet back={() => setMenuOpen(false)} opener={menuTriggerRef.current} />
+      <PhoneSheet back={() => setMenuOpen(false)} opener={menuTriggerRef.current} deferFocus={phone} />
       <div className="agent-option-choices" role="group">
         {PLACEMENT_CHOICES.map(({ value, label }) => {
           const displayLabel = phone && value === "left" ? "Top" : phone && value === "right" ? "Bottom" : label

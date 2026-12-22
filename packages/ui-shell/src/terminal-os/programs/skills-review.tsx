@@ -3,10 +3,11 @@
 import { providerLabel, type SkillCatalogView, type SkillLoadRecord } from "@chariox/terminal-domain"
 
 import type { SkillDetailView, SkillReview } from "../data/use-skills.js"
+import { formatLocaleShortTime } from "../locale-format.js"
 import { useProviderRegistry } from "../use-provider-registry.js"
 import { deliveryText, describeAction, loadedText } from "./skills-text.js"
 
-const expiry = (expiresAtMs: number) => new Date(expiresAtMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+const expiry = (expiresAtMs: number) => formatLocaleShortTime(expiresAtMs)
 
 export function ReviewPanel({ review, busy, confirm, cancel }: { readonly review: SkillReview; readonly busy: boolean; readonly confirm: () => void; readonly cancel: () => void }) {
   const { mutation, preview } = review
