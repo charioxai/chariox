@@ -4,16 +4,35 @@
 export async function captureBackgroundRenderer(connection, targetId) {
   const { sessionId } = await connection.send('Target.attachToTarget', { targetId, flatten: true });
   let closed = false;
-  const off = connection.subscribe(message => {
-    if (closed || message.method !== 'Page.screencastFrame' || message.sessionId !== sessionId) return;
+  let closing = null;
+  let off = null;
+  const detachListener = () => {
+    const unsub = off;
+    off = null;
+    unsub?.();
+  };
+  off = connection.subscribe(message => {
+    if (closed) return;
+    if (message.method === 'Chariox.browserDisconnected'
+      || (message.method === 'Target.detachedFromTarget' && message.params?.sessionId === sessionId)) {
+      closed = true;
+      detachListener();
+      return;
+    }
+    if (message.method !== 'Page.screencastFrame' || message.sessionId !== sessionId) return;
     const frame = message.params?.sessionId;
     if (Number.isSafeInteger(frame)) void connection.send('Page.screencastFrameAck', { sessionId: frame }, sessionId).catch(() => {});
   });
-  const close = async () => {
-    if (closed) return;
-    closed = true; off();
-    try { await connection.send('Page.stopScreencast', {}, sessionId); }
-    finally { await connection.send('Target.detachFromTarget', { sessionId }); }
+  const close = () => {
+    if (closing) return closing;
+    if (closed) return Promise.resolve();
+    closed = true;
+    detachListener();
+    closing = (async () => {
+      try { await connection.send('Page.stopScreencast', {}, sessionId); }
+      finally { await connection.send('Target.detachFromTarget', { sessionId }); }
+    })();
+    return closing;
   };
   try {
     await connection.send('Page.startScreencast', { format: 'jpeg', quality: 1, maxWidth: 16, maxHeight: 16, everyNthFrame: 1 }, sessionId);

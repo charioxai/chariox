@@ -26,3 +26,44 @@ for(const failed of [false,true])test(`MP-08/MP-09/MP-10/MP-11 background captur
   assert.equal(sent.filter(c=>c.method==='Target.detachFromTarget').length,1);
   assert.ok(!sent.some(c=>c.method==='Target.activateTarget'));
 });
+
+test('Row 1449: concurrent close() shares in-flight teardown and target detach/disconnect unsubscribes listener', async () => {
+  let releaseStop;
+  const stopGate = new Promise(r => { releaseStop = r; });
+  const listeners = new Set();
+  const sent = [];
+  const connection = {
+    subscribe: handler => { listeners.add(handler); return () => listeners.delete(handler); },
+    async send(method, params, session) {
+      sent.push({ method, params, session });
+      if (method === 'Target.attachToTarget') return { sessionId: 'bg-1' };
+      if (method === 'Page.stopScreencast') { await stopGate; return {}; }
+      return {};
+    },
+  };
+  const close = await captureBackgroundRenderer(connection, 'target-1');
+  assert.equal(listeners.size, 1);
+
+  // Two concurrent close() calls must both await full detach before resolving.
+  let secondResolved = false;
+  const p1 = close();
+  const p2 = close().then(() => { secondResolved = true; });
+  await new Promise(r => setImmediate(r));
+  assert.equal(secondResolved, false, 'second close() must wait for in-flight stopScreencast/detachFromTarget');
+  releaseStop();
+  await Promise.all([p1, p2]);
+  assert.equal(secondResolved, true);
+  assert.equal(sent.filter(c => c.method === 'Target.detachFromTarget').length, 1);
+
+  // Target detach or browser disconnect must immediately unsubscribe the listener without waiting for close().
+  for (const ev of [
+    { method: 'Target.detachedFromTarget', params: { sessionId: 'bg-1' } },
+    { method: 'Chariox.browserDisconnected', params: {} },
+  ]) {
+    const close2 = await captureBackgroundRenderer(connection, 'target-2');
+    assert.equal(listeners.size, 1);
+    for (const fn of [...listeners]) fn(ev);
+    assert.equal(listeners.size, 0, `${ev.method} must unsubscribe screencast listener`);
+    await close2();
+  }
+});
