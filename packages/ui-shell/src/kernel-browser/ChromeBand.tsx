@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { browserCanvasProjection } from "./browser-page-geometry.js"
-import { useEffect, useRef } from "react"
+import { memo, useEffect, useRef } from "react"
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import type { KernelBrowserInput } from "../kernel/kernel-types-kernel-browser.js"
 import { attachBrowserDisplay } from "./display.js"
@@ -39,7 +39,7 @@ function matchToolbar(screen: HTMLCanvasElement): void {
  * streamed as the protocol 519 `browser_chrome` region. The kernel binds the window,
  * crops the band and routes its input to the natively active Tab; this canvas only
  * paints it and forwards the person's clicks, wheel and keys. */
-export function ChromeBand({ client, tabId, generation, deviceScaleFactor, windowGeneration, unscaled=false, fitWidth, holdKeys, displayReady, onViewport, onUnavailable, onInputError, onReply, onInput, attachDisplay = attachBrowserDisplay }: {
+export const ChromeBand = memo(function ChromeBand({ client, tabId, generation, deviceScaleFactor, windowGeneration, unscaled=false, fitWidth, holdKeys, displayReady, onViewport, onUnavailable, onInputError, onReply, onInput, attachDisplay = attachBrowserDisplay }: {
   client: UserAppKernelClient; tabId: string; generation: number; deviceScaleFactor: 1 | 2; windowGeneration: number
   /** An Enter in the band is swapping the Tab's document: typed keys wait for the new document (see BandKeyHold). */
   unscaled?: boolean
@@ -197,4 +197,4 @@ export function ChromeBand({ client, tabId, generation, deviceScaleFactor, windo
     return () => { active = false; abort.abort(); watched.close(); interruption.healed(); releaseKeys(); releaseWheel(); releaseGestures(); void display?.close({ preserveFrame: true }).catch(() => {}) }
   }, [client, tabId, generation, deviceScaleFactor, windowGeneration, unscaled, displayReady, onViewport])
   return <canvas ref={canvas} className="kernel-browser-band" tabIndex={0} role="img" aria-label="Browser tab strip and address bar" />
-}
+})

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useRef, useState } from "react"
+import { memo, useEffect, useRef, useState } from "react"
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import type { KernelBrowserInput } from "../kernel/kernel-types-kernel-browser.js"
 import type { ChromePopup } from "./controller.js"
@@ -25,12 +25,12 @@ export function isTabHoverCard(popup: ChromePopup): boolean {
   return popup.y >= TAB_STRIP_HEIGHT - 4 && popup.y <= TAB_STRIP_HEIGHT + 16 && popup.height > 0 && popup.height <= 150 && popup.width <= 420
 }
 
-export function ChromePopups({ popups, scale, ...props }: {
+export const ChromePopups = memo(function ChromePopups({ popups, scale, ...props }: {
   client: UserAppKernelClient; tabId: string; generation: number; deviceScaleFactor: 1 | 2; windowGeneration: number
   popups: ChromePopup[]; scale: number; displayReady?: DisplayReadiness; onInputError(message: string): void; onReply?(reply: unknown, input: KernelBrowserInput): void
 }) {
   return <>{popups.filter(popup => !isTabHoverCard(popup)).map(popup => <ChromePopupView key={popup.auxiliary_id} {...props} popup={popup} scale={scale} />)}</>
-}
+})
 
 /** A popup that just closed or changed size (the omnibox list grows as suggestions arrive; a new
  * popup replaces it) took nothing (stale reference): no lasting notice, the person clicks again. */
@@ -71,7 +71,7 @@ export async function followPopupDisplay<D extends PopupDisplay>(attach: () => P
   }
 }
 
-function ChromePopupView({ client, tabId, generation, deviceScaleFactor, windowGeneration, popup, scale, displayReady, onInputError, onReply }: {
+const ChromePopupView = memo(function ChromePopupView({ client, tabId, generation, deviceScaleFactor, windowGeneration, popup, scale, displayReady, onInputError, onReply }: {
   client: UserAppKernelClient; tabId: string; generation: number; deviceScaleFactor: 1 | 2; windowGeneration: number; popup: ChromePopup; scale: number
   displayReady?: DisplayReadiness; onInputError(message: string): void; onReply?(reply: unknown, input: KernelBrowserInput): void
 }) {
@@ -121,4 +121,4 @@ function ChromePopupView({ client, tabId, generation, deviceScaleFactor, windowG
     <canvas ref={canvas} className="kernel-browser-band" tabIndex={visible ? 0 : -1} aria-hidden={!visible || undefined} role="img" aria-label="Browser menu"
       style={streamHeight && streamHeight > popup.height ? { height: streamHeight * scale } : undefined} />
   </div>
-}
+})

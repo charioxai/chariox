@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { defaultThemeId, themeById, themeDeclarations } from "@chariox/terminal-os-model"
 import type { KernelBrowserDialog } from "@chariox/kernel-client/kernel-browser"
 import { Button, Input } from "../design-system/index.js"
@@ -24,7 +24,7 @@ const requester = (origin: string) => {
 }
 
 /** The popup presents the kernel's shared dialog over its Browser viewport; an answer never closes it locally. */
-export function BrowserDialog({ dialog, controller, viewport = null }: { readonly dialog: KernelBrowserDialog; readonly controller: KernelBrowserController; readonly viewport?: HTMLElement | null }) {
+export const BrowserDialog = memo(function BrowserDialog({ dialog, controller, viewport = null }: { readonly dialog: KernelBrowserDialog; readonly controller: KernelBrowserController; readonly viewport?: HTMLElement | null }) {
   const [reply, setReply] = useState(() => dialog.default_prompt ?? "")
   const [edited, setEdited] = useState(false)
   const [host, setHost] = useState<HTMLElement | null>(null)
@@ -94,4 +94,4 @@ export function BrowserDialog({ dialog, controller, viewport = null }: { readonl
       <div className="app-popup-body">{body}<div className="work-editor-actions">{actions}</div></div>
     </div>
   </Overlay></div>
-}
+})

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import type { BrowserView } from "./controller.js"
 import { startBrowserPage, type BrowserPaintMode } from "./page-runtime.js"
 import { FOLLOW_GRACE_MS, pageFollowWatchdog } from "./page-follow.js"
@@ -29,7 +29,7 @@ import { BrowserContextMenu, type BrowserContextMenuActions, type BrowserContext
 const placeholderCounts = new WeakMap<HTMLElement, number>()
 
 /** Renders a `.kernel-browser-page-placeholder` and toggles `data-has-placeholder` on its enclosing `.kernel-browser-page` so styles avoid `:has()`. */
-export function BrowserPagePlaceholder({ className, role, children }: { readonly className?: string; readonly role?: string; readonly children?: ReactNode }) {
+export const BrowserPagePlaceholder = memo(function BrowserPagePlaceholder({ className, role, children }: { readonly className?: string; readonly role?: string; readonly children?: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
     const page = ref.current?.closest<HTMLElement>(".kernel-browser-page")
@@ -48,7 +48,7 @@ export function BrowserPagePlaceholder({ className, role, children }: { readonly
     }
   }, [])
   return <div ref={ref} className={className ? `kernel-browser-page-placeholder ${className}` : "kernel-browser-page-placeholder"} role={role}>{children}</div>
-}
+})
 
 // The native window takes even sizes (video needs them), so the mirror is laid out at that same even size.
 const even=(value:number,min:number,max:number)=>Math.floor(Math.min(max,Math.max(min,Math.round(value)))/2)*2
@@ -79,7 +79,7 @@ export class SurfacePlayback {
   end():void{if(!this.last)return;this.last=false;this.onPlaying?.(this.view,false)}
 }
 
-export function BrowserPageSurface({view,anchor="center",current=true,covered=false,layoutSettled=true,pointer=null,quiet=false,fixedViewport,displayReady,retention,resizeCache,track,registerHistoryPreview,contextMenuActions,onMode,onError,onGeneration,onPainted,onViewport,onNavigation,onPlaying,onActivity}: {
+export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor="center",current=true,covered=false,layoutSettled=true,pointer=null,quiet=false,fixedViewport,displayReady,retention,resizeCache,track,registerHistoryPreview,contextMenuActions,onMode,onError,onGeneration,onPainted,onViewport,onNavigation,onPlaying,onActivity}: {
   /** "top": the page hangs from the Chrome band above it instead of floating centred in a taller panel. */
   view: BrowserView; anchor?: "center"|"top"
   /** The shown, interactive Tab: it takes the person's input and sizes the shared browser window; a retained Tab follows when it becomes current. */
@@ -309,4 +309,4 @@ export function BrowserPageSurface({view,anchor="center",current=true,covered=fa
     {pointer&&placed?<AgentPointer pointer={pointer} left={placed.left+pointer.x*placed.scale} top={placed.top+pointer.y*placed.scale} />:null}
     {contextMenu&&current?<BrowserContextMenu request={contextMenu} readOnly={false} actions={contextMenuActions} dismissDocuments={mirrorDocs} onRestoreFocus={()=>{if(currentRef.current)runtime.current?.focusPage()}} onCut={()=>runtime.current?.deleteSelection()} onPaste={(text,targetNodeId)=>runtime.current?.pasteText(text,targetNodeId)} onSelectAll={target=>runtime.current?.selectAll(target)} onError={message=>onError(message,view)} onClose={()=>setContextMenu(null)} />:null}
   </div>
-}
+})
