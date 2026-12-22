@@ -13,6 +13,7 @@ its phone shell, and gives the phone's kernel the cellular call audio (`call-aud
 | `test/lockdown-container-test.sh` | `lockdown.sh` against scratch Debian trixie roots in containers: dry run changes nothing, first run applies, second run changes nothing, both profiles; off brings a dev lockdown back to the state before it; the keymap without Ctrl+Alt+Fn switching; GRUB's command line; shellcheck. |
 | `test/camera-access-container-test.sh` | `camera/camera-access.sh` in a Debian trixie container: dry run changes nothing, first run adds the user to the groups, second run changes nothing, a missing group is skipped, `--check` fails for a user outside a group and tells a running kernel that started before the group (exit 3) from one that holds it; provisioning calls it and refuses a bundle without it. |
 | `call-audio/` | Kernel patches (GPL-2.0), the module build, install/remove and the live call test. See its README. |
+| `dev/` | Dev-only diagnostics (not packed into `chariox-phone-arm64.tar.xz`): `chariox-dev-call-recorder.py` and `chariox-dev-call-recorder.service` subscribe to ModemManager1 D-Bus signals (`CallAdded`/`CallDeleted`/`StateChanged`) with zero polling. Tested by `test/dev-call-recorder-test.py`. |
 
 ## Build an image
 
