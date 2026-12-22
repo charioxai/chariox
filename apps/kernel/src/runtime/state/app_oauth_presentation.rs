@@ -1182,6 +1182,7 @@ mod tests {
                     kind: crate::local::UiSurfaceKind::Phone,
                     registrations,
                     state: serde_json::json!({ "focused_at_ms": 100 }),
+                    resume_surface_id: None,
                 },
             )
             .expect("register phone ui surface");
@@ -1571,6 +1572,7 @@ done
                     kind: crate::local::UiSurfaceKind::Phone,
                     registrations,
                     state: serde_json::json!({ "focused_at_ms": 100 }),
+                    resume_surface_id: None,
                 },
             )
             .expect("register phone ui surface");

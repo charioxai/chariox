@@ -105,6 +105,7 @@ type KernelLease = {
 type KernelState = {
   cooldownUntilMs: number
   cooldownMs: number
+  speedDemotions: number
   /** Until then the kernel is back from a hot reload any moment: failures wait only `kernelReloadCooldownMs`. */
   kernelReloadUntilMs: number
   /** A direct connection to this kernel has worked since this page loaded. */
@@ -224,14 +225,23 @@ export class BrowserKernelLocalDirect {
     return { rttMs: state.relayRttMs, atMs: state.relayRttAtMs }
   }
 
-  /** Direct connected but measured slower than the relay: stay on relay until the next re-check or network change. */
+  /** Direct connected but measured slower than the relay: stay on relay with exponential backoff until the next re-check, faster direct check, or network change. */
   demoteForSpeed(kernelRef: string, cooldownMs = directSpeedDemotionCooldownMs): void {
     const state = this.kernels.get(kernelRef) ?? freshState()
     this.kernels.set(kernelRef, state)
-    state.cooldownMs = cooldownMs
-    state.cooldownUntilMs = Math.max(state.cooldownUntilMs, this.nowMs() + cooldownMs)
+    const waitMs = Math.min(cooldownMs * (2 ** state.speedDemotions), maximumCooldownMs)
+    state.speedDemotions += 1
+    state.cooldownMs = waitMs
+    state.cooldownUntilMs = Math.max(state.cooldownUntilMs, this.nowMs() + waitMs)
     this.setStatus(state, "relay")
     this.notify()
+  }
+
+  /** Direct beat or matched relay speed: reset repeated speed-demotion backoff. */
+  noteDirectFast(kernelRef: string): void {
+    const state = this.kernels.get(kernelRef)
+    if (!state || state.speedDemotions === 0) return
+    state.speedDemotions = 0
   }
 
   /** Measures end-to-end relay RTT to the kernel using the exact same encrypted `GetDaemonHealth` RPC timing boundaries and sample policy as direct probes. */
@@ -707,6 +717,7 @@ export class BrowserKernelLocalDirect {
       if ((only !== undefined && kernelRef !== only) || state.blockedReason || !this.consented(kernelRef)) continue
       state.cooldownUntilMs = 0
       state.cooldownMs = 0
+      state.speedDemotions = 0
     }
     this.notify()
   }
@@ -764,5 +775,5 @@ type LocalHandshakeFrame =
   }
 
 function freshState(): KernelState {
-  return { cooldownUntilMs: 0, cooldownMs: 0, kernelReloadUntilMs: 0, proven: false, blockedReason: null, lastStatus: "relay", opening: 0, relayRttMs: null, relayRttAtMs: 0 }
+  return { cooldownUntilMs: 0, cooldownMs: 0, speedDemotions: 0, kernelReloadUntilMs: 0, proven: false, blockedReason: null, lastStatus: "relay", opening: 0, relayRttMs: null, relayRttAtMs: 0 }
 }

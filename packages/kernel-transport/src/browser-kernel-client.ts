@@ -890,6 +890,7 @@ export class BrowserKernelClient {
             () => carrierStillAllowsDirect() && stagedStillValid(),
             () => {
               this.pathSpeed.reset()
+              if (kernelRef) this.localDirect?.noteDirectFast(kernelRef)
             },
           )
         })
@@ -1060,6 +1061,10 @@ export class BrowserKernelClient {
     }
     if (!stillSameDirect()) return
     const decision = this.pathSpeed.evaluateActiveDirect(directRttMs, relayRttMs)
+    if (decision === "keep" && relayRttMs !== null) {
+      this.localDirect?.noteDirectFast(kernelRef)
+      return
+    }
     if (decision === "confirm") {
       if (this.directSpeedConfirmTimer === null) {
         this.directSpeedConfirmTimer = setTimeout(() => {

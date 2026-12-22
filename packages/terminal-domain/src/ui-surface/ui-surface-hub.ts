@@ -70,6 +70,9 @@ const defaultRetryDelaysMs = [2_000, 4_000, 8_000, 15_000] as const
 const defaultStateDelayMs = 150
 const permanentRefusalCodes = new Set(["ui_action_mismatch", "invalid_ui_surface", "ui_surface_unsupported", "ui_surface_relay_only"])
 
+/** The first local protocol whose kernel takes `RegisterUiSurface` with `resume_surface_id` (row 1523). */
+export const uiSurfaceResumeMinimumProtocolVersion = 1052
+
 type Surface = {
   readonly kernelId: KernelId
   readonly protocol: number | null
@@ -78,6 +81,7 @@ type Surface = {
   surfaceId: string | null
   revision: number
   registering: boolean
+  pendingResume: boolean
   refused: boolean
   failures: number
   stopRetry: (() => void) | null
@@ -127,11 +131,18 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
     surface.running.clear()
   }
 
-  const register = (surface: Surface) => {
-    if (closed || surface.registering || surface.refused || surfaces.get(surface.kernelId) !== surface) return
+  const register = (surface: Surface, resumeSurfaceId?: string | null) => {
+    if (closed || surface.refused || surfaces.get(surface.kernelId) !== surface) return
+    if (surface.registering) {
+      if (resumeSurfaceId !== undefined) surface.pendingResume = true
+      return
+    }
     surface.registering = true
+    surface.pendingResume = false
     surface.stopRetry?.()
     surface.stopRetry = null
+    const canResume = Boolean(resumeSurfaceId)
+      && (surface.protocol === null || surface.protocol >= uiSurfaceResumeMinimumProtocolVersion)
     void (async () => {
       const subscriptionId = await surface.link.openUiSurface!()
       const registrations = await deps.host.declarations()
@@ -142,6 +153,7 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
           kind: deps.identity.kind,
           registrations,
           state,
+          ...(canResume ? { resume_surface_id: resumeSurfaceId } : {}),
         },
       })
       const surfaceId = stringField(reply.UiSurfaceRegistered?.surface_id)
@@ -149,11 +161,20 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
       return surfaceId
     })().then(surfaceId => {
       surface.registering = false
+      const previousSurfaceId = surface.surfaceId
+      const resumed = Boolean(resumeSurfaceId && surfaceId === resumeSurfaceId)
       surface.surfaceId = surfaceId
       // Released while the kernel was registering it: `end` kept the lease for this answer, so the new surface is unregistered.
       if (surfaces.get(surface.kernelId) !== surface) { giveBack(surface); return }
-      surface.revision = 0
+      if (!resumed) {
+        if (previousSurfaceId !== null && previousSurfaceId !== surfaceId) giveUpRunning(surface)
+        surface.revision = 0
+      }
       surface.failures = 0
+      if (surface.pendingResume) {
+        surface.pendingResume = false
+        register(surface, surface.surfaceId)
+      }
     }, error => {
       surface.registering = false
       if (surfaces.get(surface.kernelId) !== surface) { giveBack(surface); return }
@@ -168,7 +189,8 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
       }
       const delay = retryDelays[Math.min(surface.failures, retryDelays.length - 1)] ?? 15_000
       surface.failures += 1
-      surface.stopRetry = schedule(() => { surface.stopRetry = null; register(surface) }, delay)
+      const retryResumeId = surface.surfaceId
+      surface.stopRetry = schedule(() => { surface.stopRetry = null; register(surface, retryResumeId) }, delay)
     })
   }
 
@@ -196,10 +218,9 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
   const onEvent = (surface: Surface) => (event: KernelEventRecord) => {
     const record = event as unknown as Readonly<Record<string, unknown>>
     if (record.event === "transport_resumed" && record.session_id === uiSurfaceSentinel) {
-      // The kernel ended the old surface with its subscription, and every call on it: none of them may run now.
-      giveUpRunning(surface)
-      surface.surfaceId = null
-      register(surface)
+      // Try to resume the same surface on the new link so in-flight actions finish and answer once.
+      // If the kernel already expired the surface, it returns a new surface_id and register() aborts stale calls.
+      register(surface, surface.surfaceId)
       return
     }
     if (record.event === "ui_action_cancelled") {
@@ -256,7 +277,7 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
       if (!surface) {
         const link = deps.openLink(kernelId)
         if (!link.openUiSurface) { void link.close().catch(() => {}); return () => {} }
-        const created: Surface = { kernelId, protocol: normalizedProtocol, link, users: 0, surfaceId: null, revision: 0, registering: false, refused: false, failures: 0, stopRetry: null, running: new Map(), stopEvents: () => {} }
+        const created: Surface = { kernelId, protocol: normalizedProtocol, link, users: 0, surfaceId: null, revision: 0, registering: false, pendingResume: false, refused: false, failures: 0, stopRetry: null, running: new Map(), stopEvents: () => {} }
         const stopEvents = link.onEvent(onEvent(created))
         surface = Object.assign(created, { stopEvents })
         surfaces.set(kernelId, surface)

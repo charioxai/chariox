@@ -649,6 +649,10 @@ pub(super) async fn handle_relay_unsubscribe(
         remove_relay_subscription_task_by_relay_id(subscription_tasks, &relay_subscription_id)
             .await;
     if let Some(task) = existing {
+        router
+            .runtime_state()
+            .ui_surfaces()
+            .end_subscription(&relay_subscription_id);
         task.handle.abort();
         if let Some(pump) = &task.display_pump {
             pump.stop_on(subscription_tasks);

@@ -212,6 +212,7 @@ impl World {
                     kind: UiSurfaceKind::Desktop,
                     registrations,
                     state: json!({"focused_at_ms": 1}),
+                    resume_surface_id: None,
                 },
             )
             .unwrap();
@@ -1583,6 +1584,7 @@ fn row_883_hidden_assistant_thread_uses_ui_tools_with_phone_origin_and_desktop_t
                     kind: UiSurfaceKind::Phone,
                     registrations: registrations.clone(),
                     state: json!({"focused_at_ms": 10}),
+                    resume_surface_id: None,
                 },
             )
             .unwrap();
@@ -1598,6 +1600,7 @@ fn row_883_hidden_assistant_thread_uses_ui_tools_with_phone_origin_and_desktop_t
                     kind: UiSurfaceKind::Desktop,
                     registrations,
                     state: json!({"focused_at_ms": 20}),
+                    resume_surface_id: None,
                 },
             )
             .unwrap();
@@ -1717,6 +1720,7 @@ fn p1_kernel_refuses_person_only_actions_and_carries_the_rest_to_the_screen() {
                     kind: UiSurfaceKind::Desktop,
                     registrations,
                     state: json!({"focused_at_ms": 1}),
+                    resume_surface_id: None,
                 },
             )
             .unwrap();
@@ -1991,6 +1995,7 @@ impl World {
                     kind: UiSurfaceKind::Desktop,
                     registrations,
                     state,
+                    resume_surface_id: None,
                 },
             )
             .unwrap();

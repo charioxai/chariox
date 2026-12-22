@@ -269,3 +269,61 @@ test("Row 1466: permanent refusal persists per (kernelId, protocol) across relea
   release3()
   hub.close()
 })
+
+test("row 1523 (#405): resuming the same surface across transport_resumed keeps an in-flight call running and answers once", async () => {
+  const sent: Record<string, unknown>[] = []
+  let subs = 0
+  let listener: ((event: KernelEventRecord) => void) | null = null
+  const link = {
+    openUiSurface: async () => `sub-${++subs}`,
+    send: async <T,>(request: Record<string, unknown>): Promise<T> => {
+      sent.push(request)
+      if ("RegisterUiSurface" in request) {
+        const body = request.RegisterUiSurface as { readonly resume_surface_id?: string }
+        return { UiSurfaceRegistered: { surface_id: body.resume_surface_id ?? "uis-1" } } as T
+      }
+      return {} as T
+    },
+    onEvent: (next: (event: KernelEventRecord) => void) => { listener = next; return () => { listener = null } },
+    status: () => ({ state: "ready" }),
+    onStatus: () => () => {},
+    close: async () => {},
+  } as unknown as KernelLink
+
+  let aborted = 0
+  let runs = 0
+  let finishCall!: (value: unknown) => void
+  const hub = createUiSurfaceHub({
+    openLink: () => link,
+    identity,
+    host: {
+      declarations: async () => [],
+      run: (_call, signal) => {
+        runs += 1
+        signal.addEventListener("abort", () => { aborted += 1 })
+        return new Promise(resolve => { finishCall = resolve })
+      },
+    },
+  })
+  hub.retain(kernelId, 1052)
+  await settle()
+  listener!(requested("uis-1", "uic-1"))
+  await settle()
+  assert.equal(runs, 1)
+
+  // Carrier switches while uic-1 is still running on the page:
+  listener!({ event: "transport_resumed", session_id: uiSurfaceSentinel, resumed_from_event_id: null } as unknown as KernelEventRecord)
+  await settle(); await settle()
+  assert.equal(aborted, 0, "resumed surface must not abort the running action")
+  const regs = ofKind(sent, "RegisterUiSurface")
+  assert.equal(regs.length, 2)
+  assert.equal(regs[1]?.subscription_request_id, "sub-2")
+  assert.equal(regs[1]?.resume_surface_id, "uis-1")
+
+  // Action completes and answers once on the new link:
+  finishCall({ room: "opened" })
+  await settle(); await settle()
+  assert.equal(runs, 1, "action must never run twice")
+  assert.deepEqual(ofKind(sent, "AnswerUiAction"), [{ call_id: "uic-1", ok: true, value: { room: "opened" } }])
+  hub.close()
+})

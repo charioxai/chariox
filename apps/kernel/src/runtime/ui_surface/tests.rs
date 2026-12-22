@@ -26,6 +26,7 @@ fn registration(
         kind,
         registrations: vec![declared("app.open"), declared("room.open")],
         state: json!({"focused_at_ms": focused_at_ms, "windows": []}),
+        resume_surface_id: None,
     }
 }
 
@@ -1157,4 +1158,196 @@ async fn row908_browser_chrome_actions_are_declared_registered_and_schema_checke
         .unwrap();
     let outcome = caller.await.unwrap().unwrap();
     assert_eq!(outcome, json!({"tab_id": "tab-1"}));
+}
+
+#[tokio::test]
+async fn switching_links_mid_call_keeps_the_surface_delivers_the_answer_and_runs_the_next_step_once(
+) {
+    let surfaces = UiSurfaces::with_detach_grace(Duration::from_secs(2));
+    let mut old_stream = open(&surfaces, "sub-1", "client-a");
+    let surface = surfaces
+        .register(
+            &ui_client("client-a"),
+            registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1),
+        )
+        .unwrap();
+
+    // First action starts on sub-1, second waits in the surface's queue (like room.open -> room.star).
+    let call_one = tokio::spawn({
+        let surfaces = surfaces.clone();
+        let surface = surface.clone();
+        async move {
+            surfaces
+                .call(
+                    &surface,
+                    agent(),
+                    "room.open",
+                    json!({"room": "alpha"}),
+                    CALL_DEADLINE,
+                    never(),
+                )
+                .await
+        }
+    });
+    let (call_one_id, call_one_action) = next_call(&mut old_stream).await;
+    assert_eq!(call_one_action, "room.open");
+
+    let call_two = tokio::spawn({
+        let surfaces = surfaces.clone();
+        let surface = surface.clone();
+        async move {
+            surfaces
+                .call(
+                    &surface,
+                    agent(),
+                    "app.open",
+                    json!({"app": "files"}),
+                    CALL_DEADLINE,
+                    never(),
+                )
+                .await
+        }
+    });
+
+    // Old link closes while room.open is running on the page.
+    drop(old_stream);
+
+    // Page finishes room.open and answers on the new control link before ui_surface finishes resuming.
+    surfaces
+        .answer(
+            &ui_client("client-a"),
+            answer_ok(&call_one_id, json!({"opened": true})),
+        )
+        .unwrap();
+    assert_eq!(
+        call_one.await.unwrap().unwrap(),
+        json!({"opened": true}),
+        "in-flight action gets its real answer instead of UI_CLIENT_GONE"
+    );
+
+    // Page opens sub-2 and resumes the same surface.
+    let mut new_stream = open(&surfaces, "sub-2", "client-a");
+    let mut resume_req = registration("sub-2", "Mac · Chrome", UiSurfaceKind::Desktop, 2);
+    resume_req.resume_surface_id = Some(surface.clone());
+    let resumed = surfaces
+        .register(&ui_client("client-a"), resume_req)
+        .unwrap();
+    assert_eq!(
+        resumed, surface,
+        "surface id is preserved across link switch"
+    );
+
+    // Second queued action is pushed once on the new link (never re-pushing room.open).
+    let (call_two_id, call_two_action) = next_call(&mut new_stream).await;
+    assert_eq!(call_two_action, "app.open");
+    assert_ne!(call_two_id, call_one_id);
+    surfaces
+        .answer(
+            &ui_client("client-a"),
+            answer_ok(&call_two_id, json!({"app": "files"})),
+        )
+        .unwrap();
+    assert_eq!(call_two.await.unwrap().unwrap(), json!({"app": "files"}));
+    assert!(new_stream.events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn make_before_break_resume_transfers_surface_before_old_stream_drops() {
+    let surfaces = UiSurfaces::with_detach_grace(Duration::from_millis(50));
+    let mut old_stream = open(&surfaces, "sub-old", "client-a");
+    let surface = surfaces
+        .register(
+            &ui_client("client-a"),
+            registration("sub-old", "Mac · Chrome", UiSurfaceKind::Desktop, 1),
+        )
+        .unwrap();
+    let call = tokio::spawn({
+        let surfaces = surfaces.clone();
+        let surface = surface.clone();
+        async move {
+            surfaces
+                .call(
+                    &surface,
+                    agent(),
+                    "room.open",
+                    json!({"room": "beta"}),
+                    CALL_DEADLINE,
+                    never(),
+                )
+                .await
+        }
+    });
+    let (call_id, _) = next_call(&mut old_stream).await;
+
+    // New link subscribes and resumes BEFORE old_stream drops.
+    let _new_stream = open(&surfaces, "sub-new", "client-a");
+    let mut resume_req = registration("sub-new", "Mac · Chrome", UiSurfaceKind::Desktop, 2);
+    resume_req.resume_surface_id = Some(surface.clone());
+    assert_eq!(
+        surfaces
+            .register(&ui_client("client-a"), resume_req)
+            .unwrap(),
+        surface
+    );
+
+    // Dropping old_stream now must NOT detach or end the transferred surface.
+    drop(old_stream);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    surfaces
+        .answer(
+            &ui_client("client-a"),
+            answer_ok(&call_id, json!({"ok": 1})),
+        )
+        .unwrap();
+    assert_eq!(call.await.unwrap().unwrap(), json!({"ok": 1}));
+}
+
+#[tokio::test]
+async fn detached_surface_expires_when_page_does_not_return_and_foreign_client_cannot_resume_it() {
+    let surfaces = UiSurfaces::with_detach_grace(Duration::from_millis(80));
+    let mut stream = open(&surfaces, "sub-1", "client-a");
+    let _foreign = open(&surfaces, "sub-b", "client-b");
+    let surface = surfaces
+        .register(
+            &ui_client("client-a"),
+            registration("sub-1", "Mac · Chrome", UiSurfaceKind::Desktop, 1),
+        )
+        .unwrap();
+    let call = tokio::spawn({
+        let surfaces = surfaces.clone();
+        let surface = surface.clone();
+        async move {
+            surfaces
+                .call(
+                    &surface,
+                    agent(),
+                    "room.open",
+                    json!({"room": "gamma"}),
+                    CALL_DEADLINE,
+                    never(),
+                )
+                .await
+        }
+    });
+    let _ = next_call(&mut stream).await;
+    drop(stream);
+
+    // Another client cannot resume client-a's detached surface.
+    let mut stolen = registration("sub-b", "Stolen", UiSurfaceKind::Desktop, 2);
+    stolen.resume_surface_id = Some(surface.clone());
+    assert_eq!(
+        surfaces
+            .register(&ui_client("client-b"), stolen)
+            .unwrap_err()
+            .code,
+        "ui_surface_not_yours"
+    );
+
+    // After detach grace expires without client-a returning, the call ends UI_CLIENT_GONE.
+    let ended = tokio::time::timeout(Duration::from_secs(2), call)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ended.unwrap_err().code, "UI_CLIENT_GONE");
+    assert_eq!(clients(&surfaces, None), json!([]));
 }
