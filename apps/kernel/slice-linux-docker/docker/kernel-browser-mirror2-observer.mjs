@@ -2503,7 +2503,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // iframe absolute in the root): the region covers that ink, as opaqueBoxes reports it.
       // The host's own box stays the origin (element offset, input); only the captured area grows to the root's ink.
       const clipsOverflow = v => v === 'hidden' || v === 'clip' || v === 'auto' || v === 'scroll';
-      const createsContainingBlock = s => (s.transform && s.transform !== 'none')
+      const createsContainingBlock = s =>
+        (s.transform && s.transform !== 'none')
         || (s.translate && s.translate !== 'none')
         || (s.rotate && s.rotate !== 'none')
         || (s.scale && s.scale !== 'none')
@@ -2512,12 +2513,12 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         || (s.backdropFilter && s.backdropFilter !== 'none')
         || /\b(?:paint|layout|strict|content)\b/.test(s.contain ?? '')
         || s.contentVisibility === 'auto' || s.contentVisibility === 'hidden'
-        || /\b(?:transform|translate|rotate|scale|filter|backdrop-filter|perspective)\b/.test(s.willChange ?? '');
+        || /(?:^|[\s,])(?:transform|translate|rotate|scale|filter|perspective|backdrop-filter|contain)(?=$|[\s,])/.test(s.willChange ?? '');
       const axisAlignedScale = el => {
         for (let at = el, depth = 0; at && depth < DEPTH; depth++, at = at.assignedSlot ?? at.parentElement ?? (at.getRootNode?.()?.nodeType === 11 ? at.getRootNode().host : null) ?? at.ownerDocument?.defaultView?.frameElement) {
           if (at.nodeType !== 1) continue;
           const s = at.ownerDocument?.defaultView?.getComputedStyle(at);
-          if (!s) continue;
+          if (!s || (at !== el && s.display === 'contents')) continue;
           if (s.rotate && s.rotate !== 'none') return false;
           if (s.scale && s.scale !== 'none') {
             const parts = s.scale.trim().split(/\s+/).map(Number);
@@ -2534,28 +2535,23 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const clipAncestors = (target, rect) => {
         if (closedRoots.has(target) || topLayer(target)) return rect;
         const doc = target.ownerDocument, view = doc?.defaultView;
-        let curPos = view?.getComputedStyle(target).position ?? 'static';
+        let pos = view?.getComputedStyle(target).position ?? 'static';
         const step = el => el.assignedSlot ?? el.parentElement ?? (el.getRootNode?.()?.nodeType === 11 ? el.getRootNode().host : null);
         for (let at = step(target), depth = 0; at && depth < DEPTH; depth++, at = step(at)) {
           if (at.nodeType !== 1 || at === doc.documentElement || at === doc.body) continue;
           const s = view?.getComputedStyle(at);
           if (!s || s.display === 'contents') continue;
-          const isTopLayer = topLayer(at);
-          const fixedCb = createsContainingBlock(s);
-          if (curPos === 'fixed') {
-            if (!fixedCb) {
-              if (isTopLayer) break;
+          const ancestorTopLayer = topLayer(at);
+          if (pos === 'fixed') {
+            if (!createsContainingBlock(s)) {
+              if (ancestorTopLayer) break;
               continue;
             }
-            curPos = s.position || 'static';
-          } else if (curPos === 'absolute') {
-            if (s.position === 'static' && !fixedCb) {
-              if (isTopLayer) break;
+          } else if (pos === 'absolute') {
+            if (s.position === 'static' && !createsContainingBlock(s)) {
+              if (ancestorTopLayer) break;
               continue;
             }
-            curPos = s.position || 'static';
-          } else {
-            curPos = s.position || 'static';
           }
           if (s.display !== 'inline') {
             const cx = clipsOverflow(s.overflowX), cy = clipsOverflow(s.overflowY);
@@ -2573,7 +2569,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
               }
             }
           }
-          if (isTopLayer) break;
+          if (ancestorTopLayer) break;
+          pos = s.position || 'static';
         }
         return rect;
       };
