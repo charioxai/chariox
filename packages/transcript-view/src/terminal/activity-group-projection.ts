@@ -44,7 +44,11 @@ export function terminalTurnActivitySummary(entries: readonly TerminalOutputEntr
 
 function terminalToolCallIdOf(entry: TerminalOutputEntry): string | null {
   try {
-    const id = (JSON.parse(entry.sourceText ?? entry.text) as { id?: unknown }).id
+    const parsed = JSON.parse(entry.sourceText ?? entry.text) as unknown
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Object.hasOwn(parsed, "id")) {
+      return null
+    }
+    const id = (parsed as { id?: unknown }).id
     return typeof id === "string" && id ? id : null
   } catch {
     return null
@@ -67,7 +71,8 @@ function toolActivityKind(rawTitle: string): string {
 
 function editedFileCount(entry: TerminalOutputEntry): number {
   const match = parseToolDisplay(entry)?.title.match(/^(?:.* · )?Edit(?:ed|ing) (\d+) files\b/)
-  return match ? Number.parseInt(match[1]!, 10) : 1
+  const parsed = match ? Number.parseInt(match[1]!, 10) : 1
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 1
 }
 
 function activityKindPhrase(kind: string, count: number): string {
@@ -87,11 +92,15 @@ function activityKindPhrase(kind: string, count: number): string {
 
 function parseToolDisplay(entry: TerminalOutputEntry): ToolDisplay | null {
   try {
-    const parsed = JSON.parse(entry.sourceText ?? entry.text) as Record<string, unknown>
-    if (!parsed || (typeof parsed.id !== "string" && typeof parsed.tool !== "string")) {
+    const parsed = JSON.parse(entry.sourceText ?? entry.text) as unknown
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return null
     }
-    return formatToolDisplay({ ...parsed, id: String(parsed.id ?? "") } as Parameters<typeof formatToolDisplay>[0])
+    const record = parsed as Record<string, unknown>
+    if (typeof record.id !== "string" && typeof record.tool !== "string") {
+      return null
+    }
+    return formatToolDisplay({ ...record, id: typeof record.id === "string" ? record.id : "" } as Parameters<typeof formatToolDisplay>[0])
   } catch {
     return null
   }
