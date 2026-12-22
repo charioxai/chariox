@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Vault form every unlock and creation uses, including the agent card popup: the passphrase, how long the Vault stays open, and Unlock.
 // A machine with no Vault gets the same form with a second passphrase field and no duration. The passphrase is read once on submit and the field is cleared at once.
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react"
+import { memo, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react"
 
 import { vaultUnlockDurationKey, vaultUnlockDurationLabel, type VaultUnlockDuration, type VaultUnlockOptions } from "@chariox/terminal-domain"
 
@@ -9,7 +9,7 @@ type Step =
   | { readonly options: VaultUnlockOptions; readonly onUnlock: (passphrase: string, duration: VaultUnlockDuration) => void; readonly create?: undefined }
   | { readonly create: { readonly confirm: string; readonly mismatch: string; readonly onCreate: (passphrase: string) => void }; readonly options?: undefined; readonly onUnlock?: undefined }
 
-export function VaultUnlockForm({ label, action, busy, notice, focus = true, children, ...step }: Step & {
+export const VaultUnlockForm = memo(function VaultUnlockForm({ label, action, busy, notice, focus = true, children, ...step }: Step & {
   readonly label: string
   readonly action: string
   readonly busy: boolean
@@ -53,4 +53,4 @@ export function VaultUnlockForm({ label, action, busy, notice, focus = true, chi
       </footer>
     </form>
   )
-}
+})

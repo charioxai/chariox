@@ -2,7 +2,7 @@
 import { ShellLink, KioskLinkContext } from "./shell-link.js"
 import { runtimeCardClass } from "@chariox/kernel-client/runtime-card-types"
 // What an App's offer left behind when the browser could not carry it out: the payload with a control that works on a fresh click.
-import { useContext, useEffect, useMemo } from "react"
+import { memo, useContext, useEffect, useMemo } from "react"
 import type { OfferNotice } from "./app-offers.js"
 
 function FileLink({ notice }: { readonly notice: Extract<OfferNotice, { kind: "file" }> }) {
@@ -11,7 +11,7 @@ function FileLink({ notice }: { readonly notice: Extract<OfferNotice, { kind: "f
   return <ShellLink className="work-icon-action work-choice primary" data-action="save-offered-file" href={url} download={notice.name}>Save {notice.name}</ShellLink>
 }
 
-export function OfferNotices({ notices, onDismiss, copy }: { readonly notices: readonly OfferNotice[]; readonly onDismiss: (id: string) => void; readonly copy: (text: string) => void }) {
+export const OfferNotices = memo(function OfferNotices({ notices, onDismiss, copy }: { readonly notices: readonly OfferNotice[]; readonly onDismiss: (id: string) => void; readonly copy: (text: string) => void }) {
   const kioskLink = useContext(KioskLinkContext)
   return (
     <>
@@ -39,4 +39,4 @@ export function OfferNotices({ notices, onDismiss, copy }: { readonly notices: r
       })}
     </>
   )
-}
+})

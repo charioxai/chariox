@@ -15030,3 +15030,27 @@ test("1394 Wave 171: PhoneWindowSwitcher, PhoneSwitcherWithRooms, SettingsRow, T
   const tooltipSrc = readFileSync(new URL("../../src/terminal-os/tooltip.tsx", import.meta.url), "utf8")
   assert.match(tooltipSrc, /addEventListener\("pointerdown", hide, \{ passive: true \}\)/, "Tooltip pointerdown listener must be passive")
 })
+
+test("1394 Wave 172: PendingPrompts, InteractionStripes, PromptAttachmentTiles, RoomCollaboratorsChunk, Splitter, RoomRoute, OfferNotices, and VaultUnlockForm memoize", async () => {
+  const { PendingPrompts } = await import("./pending-prompts.js")
+  const { InteractionStripes } = await import("./interaction-stripes.js")
+  const { PromptAttachmentTiles } = await import("./prompt-attachment-tiles.js")
+  const { RoomCollaboratorsChunk } = await import("./room-collaborators-chunk.js")
+  const { Splitter } = await import("./splitter.js")
+  const { RoomRoute } = await import("./room-machine.js")
+  const { OfferNotices } = await import("./offer-notices.js")
+  const { VaultUnlockForm } = await import("./vault-unlock-form.js")
+
+  for (const [name, comp] of [
+    ["PendingPrompts", PendingPrompts],
+    ["InteractionStripes", InteractionStripes],
+    ["PromptAttachmentTiles", PromptAttachmentTiles],
+    ["RoomCollaboratorsChunk", RoomCollaboratorsChunk],
+    ["Splitter", Splitter],
+    ["RoomRoute", RoomRoute],
+    ["OfferNotices", OfferNotices],
+    ["VaultUnlockForm", VaultUnlockForm],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+})

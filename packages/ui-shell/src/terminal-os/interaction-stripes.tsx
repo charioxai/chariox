@@ -3,7 +3,7 @@
 // controls, and a passkey prompt that no request card answers. The kernel owns each one, so
 // every client of the Room (and the TUI) sees the same stripe. Requests themselves are cards
 // in the transcript (interaction-cards).
-import { useState } from "react"
+import { memo, useState } from "react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
 import { reportUiError } from "./ui-error.js"
 import type { RoomInteraction, RoomSudoWindow } from "@chariox/terminal-domain"
@@ -45,7 +45,7 @@ export type InteractionActions = {
   readonly showPage?: (tabId: string, card?: { readonly interactionId: string; readonly generation: number }) => void
 }
 
-export function InteractionStripes({ sudoWindows, passkeys, actions }: { readonly sudoWindows: readonly RoomSudoWindow[]; /** Passkey prompts of this Room that no request card answers (sudo, access). */ readonly passkeys: readonly PasskeyPopupEntry[]; readonly actions: InteractionActions }) {
+export const InteractionStripes = memo(function InteractionStripes({ sudoWindows, passkeys, actions }: { readonly sudoWindows: readonly RoomSudoWindow[]; /** Passkey prompts of this Room that no request card answers (sudo, access). */ readonly passkeys: readonly PasskeyPopupEntry[]; readonly actions: InteractionActions }) {
   return (
     <>
       {sudoWindows.map(window => <SudoStripe key={window.entryId} window={window} actions={actions} />)}
@@ -61,7 +61,7 @@ export function InteractionStripes({ sudoWindows, passkeys, actions }: { readonl
       })}
     </>
   )
-}
+})
 
 /** The deadline reads in minutes and the kernel owns it, so this only counts down what the kernel last said. */
 function SudoStripe({ window, actions }: { readonly window: RoomSudoWindow; readonly actions: InteractionActions }) {
