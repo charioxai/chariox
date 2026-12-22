@@ -15,7 +15,7 @@ const hour = 3_600_000
 const levels: readonly { readonly level: CollaborationLevel; readonly name: string; readonly line: string }[] = [
   { level: "private", name: "Private", line: "They get their own agents here and cannot see yours." },
   { level: "transparent", name: "Transparent", line: "They can watch your agents work; only you send prompts." },
-  { level: "full", name: "Full", line: "They can watch and prompt your agents, like you." },
+  { level: "full", name: "Full", line: "They can watch and prompt your agents using your accounts, like you." },
 ]
 const expiries = [{ ms: hour, label: "1 hour" }, { ms: 24 * hour, label: "1 day" }, { ms: 7 * 24 * hour, label: "7 days" }] as const
 
