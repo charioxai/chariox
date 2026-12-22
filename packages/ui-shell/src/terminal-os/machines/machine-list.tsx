@@ -15,7 +15,7 @@ export const MachineState = memo(function MachineState({ row, waiting }: { reado
     <span>{row.node.state} · {waiting} waiting</span></span>
 })
 
-export function RowMenu<Action extends string>({ label, actions, busy, onPick, labels }: {
+function RowMenuImpl<Action extends string>({ label, actions, busy, onPick, labels }: {
   readonly label: string
   readonly actions: readonly Action[]
   readonly busy: boolean
@@ -28,3 +28,5 @@ export function RowMenu<Action extends string>({ label, actions, busy, onPick, l
       disabled={busy} onClick={() => { close(); onPick(action) }}>{labels?.[action] ?? action[0]!.toUpperCase() + action.slice(1)}</button></ActionControl>
   )}</MachineRowMenu>
 }
+
+export const RowMenu = memo(RowMenuImpl) as typeof RowMenuImpl

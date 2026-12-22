@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { Fragment, useEffect, useMemo, useRef, useState } from "react"
+import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react"
 import type { KernelId, KernelsState, Navigator } from "@chariox/terminal-domain"
 import { DataTable, sortRows, type DataTableColumn, type SortState } from "../data-table.js"
 import { useCompact } from "../use-compact.js"
@@ -49,12 +49,12 @@ export interface MachineTreeProps<Row, Offline> {
   readonly notify: (message: string) => void
 }
 
-export function MachineTree({onAction, ...props}: MachineTreeProps<MachineRow, OfflineRow> & {
+export const MachineTree = memo(function MachineTree({onAction, ...props}: MachineTreeProps<MachineRow, OfflineRow> & {
   readonly onAction: (row: MachineRow, action: RowAction) => void
 }) {
   return <MachineTable {...props} detail={machineDetail} state={(row, waiting) => <MachineState row={row} waiting={waiting}/>}
     menu={row => <RowMenu label={row.name} actions={row.actions} busy={props.busy.has(row.id)} onPick={action => onAction(row, action)}/>}/>
-}
+})
 
 /** One table and phone drill-down for machine rows from either host. */
 export function MachineTable<Row extends TableRow, Offline extends OfflineRow & { readonly kind?: string }>({

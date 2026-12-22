@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { memo } from "react"
 import { IconArrowUpRight, IconLine, IconCrop, IconRectangle, IconOval, IconTypography, IconBlur, IconEraser, IconPointer, IconPencil, IconHighlight, IconSquareFilled, IconArrowBackUp, IconArrowForwardUp } from "@tabler/icons-react"
 import { Button, Tooltip } from "../../design-system/index.js"
 import type { EditorTool } from "./raster.js"
@@ -25,7 +26,7 @@ const toolGroups = groups.map(group => ({
   items: editorTools.filter(item => item.group === group),
 }))
 const macPlatformPattern = /Mac|iPhone|iPad/
-export function ScreenshotEditorToolbar({ tool, color, width, disabled, canUndo, canRedo, choose, restyle, undo, redo }: {
+export const ScreenshotEditorToolbar = memo(function ScreenshotEditorToolbar({ tool, color, width, disabled, canUndo, canRedo, choose, restyle, undo, redo }: {
   tool: Tool; color: string; width: number; disabled: boolean; canUndo: boolean; canRedo: boolean
   choose(value: Tool): void; restyle(style: { color?: string; width?: number }): void; undo(): void; redo(): void
 }) {
@@ -49,4 +50,4 @@ export function ScreenshotEditorToolbar({ tool, color, width, disabled, canUndo,
       <Button size="sm" aria-label={`Stroke ${value}`} aria-pressed={width === value} disabled={disabled} onClick={() => restyle({ width: value })}><IconLine aria-hidden="true" size={20} stroke={value / 2} /></Button>
     </Tooltip>)}</div>
   </div>
-}
+})

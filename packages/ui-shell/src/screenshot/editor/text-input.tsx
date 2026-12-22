@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useLayoutEffect, useRef, useState } from "react"
+import { memo, useLayoutEffect, useRef, useState } from "react"
 import { shapeBounds, type Annotation } from "./shapes.js"
 
-export function ScreenshotTextInput({ shape, canvas, change, commit, cancel }: {
+export const ScreenshotTextInput = memo(function ScreenshotTextInput({ shape, canvas, change, commit, cancel }: {
   shape: Annotation; canvas: HTMLCanvasElement; change(text: string): void; commit(): void; cancel(): void
 }) {
   const field = useRef<HTMLTextAreaElement>(null), [scale, setScale] = useState(1)
@@ -24,4 +24,4 @@ export function ScreenshotTextInput({ shape, canvas, change, commit, cancel }: {
       if (event.key === "Escape") { event.preventDefault(); cancel() }
       else if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); commit(); canvas.focus() }
     }} />
-}
+})
