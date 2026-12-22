@@ -89,6 +89,23 @@ test('observer point/clip honors CSS containing blocks, top-layer popovers/modal
   // 7. Genuine in-flow child clipped outside overflow:hidden wrapper -> clipped
   const flowClippedBtn = makeNode('button', staticWrap, { x: 40, y: 220, width: 100, height: 30 }, {}, { id: 'flowClippedBtn' });
 
+  // 8. Row 1449: will-change token boundaries & contain + :fullscreen top-layer escape
+  const originWrap = makeNode('div', body, { x: 20, y: 20, width: 200, height: 60 }, { overflowX: 'hidden', overflowY: 'hidden', willChange: 'transform-origin' });
+  const originFixedBtn = makeNode('button', originWrap, { x: 320, y: 40, width: 100, height: 30 }, { position: 'fixed' }, { id: 'originFixedBtn' });
+
+  const perspWrap = makeNode('div', body, { x: 20, y: 20, width: 200, height: 60 }, { overflowX: 'hidden', overflowY: 'hidden', willChange: 'perspective-origin' });
+  const perspAbsBtn = makeNode('button', perspWrap, { x: 320, y: 40, width: 100, height: 30 }, { position: 'absolute' }, { id: 'perspAbsBtn' });
+
+  const cisWrap = makeNode('div', body, { x: 20, y: 20, width: 200, height: 60 }, { overflowX: 'hidden', overflowY: 'hidden', willChange: 'contain-intrinsic-size' });
+  const cisFixedBtn = makeNode('button', cisWrap, { x: 320, y: 40, width: 100, height: 30 }, { position: 'fixed' }, { id: 'cisFixedBtn' });
+
+  const wcContainWrap = makeNode('div', body, { x: 20, y: 20, width: 200, height: 60 }, { overflowX: 'hidden', overflowY: 'hidden', willChange: 'opacity, contain' });
+  const wcContainFixedBtn = makeNode('button', wcContainWrap, { x: 320, y: 40, width: 100, height: 30 }, { position: 'fixed' }, { id: 'wcContainFixedBtn' });
+
+  const fsWrap = makeNode('div', body, { x: 20, y: 180, width: 100, height: 60 }, { position: 'relative', overflowX: 'hidden', overflowY: 'hidden', transform: 'matrix(1, 0, 0, 1, 0, 0)' });
+  const fsBox = makeNode('div', fsWrap, { x: 0, y: 0, width: 1280, height: 800 }, {}, { matches: (sel) => sel.includes(':fullscreen') });
+  const fsChildBtn = makeNode('button', fsBox, { x: 500, y: 300, width: 100, height: 40 }, { position: 'absolute' }, { id: 'fsChildBtn' });
+
   const win = {
     document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
     AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
@@ -127,7 +144,22 @@ test('observer point/clip honors CSS containing blocks, top-layer popovers/modal
   assert.throws(() => obs.point({ node_id: idByAttr('overflowXBtn'), x: 50, y: 15 }), /mirror2 offscreen node/, 'horizontal overflow still clips under overflow-x:clip');
   assert.throws(() => obs.point({ node_id: idByAttr('flowClippedBtn'), x: 50, y: 15 }), /mirror2 offscreen node/, 'in-flow overflow inside overflow:hidden stays clipped');
 
+  // Row 1449: hyphenated will-change tokens do not create containing blocks; will-change:contain does; :fullscreen escapes ancestor clip.
+  const ptOrigin = obs.point({ node_id: idByAttr('originFixedBtn'), x: 50, y: 15 });
+  assert.deepEqual([ptOrigin.x, ptOrigin.y], [370, 55], 'position:fixed escapes overflow:hidden with will-change:transform-origin');
+
+  const ptPersp = obs.point({ node_id: idByAttr('perspAbsBtn'), x: 50, y: 15 });
+  assert.deepEqual([ptPersp.x, ptPersp.y], [370, 55], 'position:absolute escapes overflow:hidden with will-change:perspective-origin');
+
+  const ptCis = obs.point({ node_id: idByAttr('cisFixedBtn'), x: 50, y: 15 });
+  assert.deepEqual([ptCis.x, ptCis.y], [370, 55], 'position:fixed escapes overflow:hidden with will-change:contain-intrinsic-size');
+
+  assert.throws(() => obs.point({ node_id: idByAttr('wcContainFixedBtn'), x: 50, y: 15 }), /mirror2 offscreen node/, 'position:fixed inside will-change:contain overflow:hidden stays clipped');
+
+  const ptFs = obs.point({ node_id: idByAttr('fsChildBtn'), x: 50, y: 20 });
+  assert.deepEqual([ptFs.x, ptFs.y], [550, 320], 'descendant inside :fullscreen top-layer element escapes transformed overflow:hidden ancestor');
+
   // Keep references used
-  assert.ok(fixedBtn && trappedFixedBtn && escapedAbsBtn && clippedAbsBtn && popBtn && transPopFixedBtn && overflowYBtn && overflowXBtn && flowClippedBtn);
+  assert.ok(fixedBtn && trappedFixedBtn && escapedAbsBtn && clippedAbsBtn && popBtn && transPopFixedBtn && overflowYBtn && overflowXBtn && flowClippedBtn && originFixedBtn && perspAbsBtn && cisFixedBtn && wcContainFixedBtn && fsChildBtn);
   obs.dispose();
 });
