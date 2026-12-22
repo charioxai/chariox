@@ -152,4 +152,27 @@ class FillProofTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'Vault fill field unavailable'):
                 fill.begin(10,'public-disposable-canary')
 
+    def test_mp11_symlink_or_malformed_store_and_truncated_stat_fail_closed(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {'XDG_RUNTIME_DIR': root, 'DISPLAY': ':test'}, clear=True):
+            store = fill.store_path()
+            decoy = Path(root) / 'decoy.json'
+            decoy.write_text('[]'); decoy.chmod(0o600)
+            store.symlink_to(decoy)
+            with self.assertRaises(OSError):
+                fill.read()
+            store.unlink()
+            for payload in ('{}', '["not-a-dict"]', 'null'):
+                store.write_text(payload); store.chmod(0o600)
+                with self.assertRaisesRegex(ValueError, 'private native fill registration required'):
+                    fill.read()
+            store.write_text('[]'); store.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, 'private native fill registration required'):
+                fill.read()
+        for bad_stat in ('', '42 (truncated', '42 (app) S ' + '0 ' * 18, '42 (app) S ' + '0 ' * 18 + 'nan'):
+            with self.assertRaisesRegex(ValueError, 'Vault fill field unavailable'):
+                fill.parse_proc_started(bad_stat)
+        for bad_pid in (0, 1, -1, True, '42'):
+            with self.assertRaisesRegex(ValueError, 'Vault fill field unavailable'):
+                fill.identity(SimpleNamespace(get_process_id=lambda p=bad_pid: p, path='/entry'))
+
 if __name__=='__main__':unittest.main()

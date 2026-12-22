@@ -36,23 +36,56 @@ def store_path():
 
 def read():
     path = store_path()
-    if path is None or not path.exists(): return []
-    return json.loads(path.read_text())
+    if path is None: return []
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return []
+    try:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077 or metadata.st_size > 262144:
+            raise ValueError('private native fill registration required')
+        with os.fdopen(fd, 'r') as source:
+            raw = source.read(262145)
+        fd = None
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if len(raw) > 262144:
+        raise ValueError('private native fill registration required')
+    targets = json.loads(raw)
+    if not isinstance(targets, list) or not all(isinstance(item, dict) for item in targets):
+        raise ValueError('private native fill registration required')
+    return targets
 
 
 def write(targets):
     path = store_path()
     if path is None: return
     temporary = path.with_suffix('.new')
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'w') as output: json.dump(targets, output)
     os.replace(temporary, path)
 
 
+def parse_proc_started(text):
+    if not isinstance(text, str):
+        raise ValueError('Vault fill field unavailable')
+    end = text.rfind(') ')
+    if end < 0:
+        raise ValueError('Vault fill field unavailable')
+    fields = text[end + 2:].split()
+    if len(fields) <= 19 or not (fields[19].isascii() and fields[19].isdigit()):
+        raise ValueError('Vault fill field unavailable')
+    return fields[19]
+
+
 def identity(node):
     pid = node.get_process_id()
-    stat = Path('/proc/' + str(pid) + '/stat').read_text()
-    return {'pid': pid, 'started': stat[stat.rfind(')')+2:].split()[19], 'path': node.path}
+    if type(pid) is not int or pid <= 1:
+        raise ValueError('Vault fill field unavailable')
+    text = Path('/proc/' + str(pid) + '/stat').read_text()
+    return {'pid': pid, 'started': parse_proc_started(text), 'path': node.path}
 
 
 def field_value(node):
@@ -63,7 +96,7 @@ def field_value(node):
 def update(change):
     path = store_path()
     if path is None: return
-    fd = os.open(path.with_suffix('.lock'), os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(path.with_suffix('.lock'), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         write(change(read()))
