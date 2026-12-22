@@ -89,6 +89,35 @@ test("a feed-less416 connection refuses KA dispatch; target/version fence observ
 })
 
 
+test("a card is answered without the passkey feed, as a ringing call on a page loaded while the device is locked", async () => {
+  const client = new BrowserKernelClient(bootstrap)
+  const sender = (client as unknown as { requestSender: { send: unknown; sendTracked: unknown } }).requestSender
+  let sent: string[] = []
+  sender.send = sender.sendTracked = async (request: { RespondToInteraction: { choice_id: string } }, options: BrowserKernelRequestOptions) => {
+    options.beforeSend?.({ connectionId: "current", target: { daemon_id: "k" } })
+    sent.push(request.RespondToInteraction.choice_id)
+    return { ok: true }
+  }
+  const answers = ["answer", "decline", "agent_answers"]
+  const answerAll = async () => {
+    sent = []
+    for (const send of [client.send.bind(client), client.sendWithRelayTarget.bind(client)]) {
+      for (const choice_id of answers) await send({ RespondToInteraction: { session_id: "kernel-access", interaction_id: "call-ring-1", choice_id, custom_reply: null } })
+      await assert.rejects(send({ ListKernelAccessGrants: {} }), /Wait for the passkey feed/, "a request without a card still waits for the feed")
+    }
+    assert.deepEqual(sent, [...answers, ...answers])
+  }
+  assert.equal(client.passkeyPopupsAvailable, false)
+  await answerAll()
+  // Signing in again forgets the feed; a locked screen does not get it back.
+  emit(client, { event: "passkey_prompts_changed", prompts: [] })
+  assert.equal(client.passkeyPopupsAvailable, true)
+  await client.recoverAfterAuthentication().catch(() => {})
+  assert.equal(client.passkeyPopupsAvailable, false)
+  await answerAll()
+  await client.close()
+})
+
 test("a sent KA command replays and settles before the event feed resubscribes", async () => {
   const client = new BrowserKernelClient(bootstrap)
   const pending = (client as unknown as { pendingRequests: import("./browser-kernel-request-correlation.js").BrowserKernelRequestCorrelation }).pendingRequests

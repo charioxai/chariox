@@ -1322,16 +1322,18 @@ export class BrowserKernelClient {
   private kernelAccessOptions(request: unknown, options: BrowserKernelRequestOptions): BrowserKernelRequestOptions {
     const minimum = kernelAccessRequestMinimum(request)
     if (minimum === null) return options
-    this.requireKernelAccess(minimum)
+    // The card a reply answers came from this kernel, so the reply needs no feed. A locked device screen gets a ringing call's card but no feed.
+    const needsFeed = !("RespondToInteraction" in (request as object))
+    this.requireKernelAccess(minimum, needsFeed)
     return { ...options, beforeSend: binding => {
-      this.requireKernelAccess(minimum)
+      this.requireKernelAccess(minimum, needsFeed)
       options.beforeSend?.(binding)
     } }
   }
 
-  private requireKernelAccess(minimum: number): void {
+  private requireKernelAccess(minimum: number, needsFeed: boolean): void {
     requireKernelAccessProtocol(this.localDaemonProtocolVersion, minimum)
-    if (!this.passkeyPopupsAvailable) {
+    if (needsFeed && !this.passkeyPopupsAvailable) {
       throw new Error("Kernel access is not available on this connection yet. Wait for the passkey feed after connecting; if the kernel lacks kernel access support, upgrade it and reconnect.")
     }
   }
