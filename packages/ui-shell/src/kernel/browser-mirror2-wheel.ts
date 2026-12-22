@@ -332,8 +332,8 @@ export class Mirror2Wheel {
       const propagate = Boolean(body && isVisible(html.overflowX) && isVisible(html.overflowY) && body.display !== 'contents' && body.display !== 'none' && !stopsBodyPropagation(html) && !stopsBodyPropagation(body))
       const overflow = (axis: 'overflowX' | 'overflowY'): string => propagate ? body![axis] : html[axis]
       if (html.scrollSnapType !== 'none') return 'native'
-      // A body that scrolls on its own (the document's overflow is hidden) is the viewer's to scroll.
-      if (body && body !== html && !hiddenVisibility(body) && (scrollable(body.overflowX) && doc.body.scrollWidth > doc.body.clientWidth || scrollable(body.overflowY) && doc.body.scrollHeight > doc.body.clientHeight)) return 'native'
+      // A body that scrolls on its own (overflow did not propagate to the viewport and it is not itself the scrollingElement) is handled natively.
+      if (body && !propagate && doc.body !== top && !hiddenVisibility(body) && (scrollable(body.overflowX) && doc.body.scrollWidth > doc.body.clientWidth || scrollable(body.overflowY) && doc.body.scrollHeight > doc.body.clientHeight)) return 'native'
       const hiddenX = hiddenOverflow(overflow('overflowX'))
       const hiddenY = hiddenOverflow(overflow('overflowY'))
       const canX = !hiddenX && can(top, 'x', dx)
