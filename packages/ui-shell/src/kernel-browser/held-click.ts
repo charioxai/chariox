@@ -5,10 +5,70 @@
 // revalidated). It is delivered only to an element that matches the fingerprint; a page that changed drops it.
 const INTERACTIVE = 'a,button,input,select,textarea,summary,label,[role=button],[role=link],[role=tab],[role=menuitem],[role=option],[tabindex]'
 const MAX_AGE_MS = 15_000
+const MAX_SHADOW_DEPTH = 64
+const MAX_SHADOW_ROOTS = 256
 export const WINDOW_CLICK_MAX_AGE_MS = 60_000
-const text = (element: Element): string => (element.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 80)
+function composedText(node: Node, depth = 0): string {
+  if (depth > 32) return ''
+  if (node.nodeType === 3) return node.textContent ?? ''
+  if (node.nodeType !== 1) return ''
+  const el = node as Element
+  if (el.localName === 'slot' && typeof (el as HTMLSlotElement).assignedNodes === 'function') {
+    const assigned = (el as HTMLSlotElement).assignedNodes({ flatten: true })
+    if (assigned.length) return assigned.map(child => composedText(child, depth + 1)).join('')
+  }
+  let out = ''
+  for (let child = el.firstChild; child; child = child.nextSibling) out += composedText(child, depth + 1)
+  return out
+}
+const text = (element: Element): string => {
+  const raw = typeof element.querySelector === 'function' && element.querySelector('slot') ? composedText(element) : (element.textContent ?? '')
+  return raw.replace(/\s+/g, ' ').trim().slice(0, 80)
+}
 export type HeldClick = { x: number; y: number; tag: string; text: string; href: string | null; label: string | null; id: string | null; at: number; src?: 'incoming' | 'shown'; point?: true }
-const aimed = (hit: Element | null): Element | null => !hit || hit.localName === 'html' || hit.localName === 'body' ? null : hit.closest(INTERACTIVE) ?? hit
+const flatParent = (element: Element): Element | null =>
+  element.assignedSlot ?? element.parentElement ?? (typeof element.getRootNode === 'function' ? ((element.getRootNode() as ShadowRoot | null)?.host ?? null) : null)
+function closestInteractive(element: Element): Element | null {
+  if (typeof element.matches !== 'function') return element.closest?.(INTERACTIVE) ?? null
+  for (let cur: Element | null = element, depth = 0; cur && depth < 512; cur = flatParent(cur), depth++) {
+    if (cur.matches(INTERACTIVE)) return cur
+  }
+  return null
+}
+function deepElementFromPoint(doc: Document, x: number, y: number): Element | null {
+  let hit = doc.elementFromPoint(x, y)
+  for (let depth = 0; hit && depth < MAX_SHADOW_DEPTH; depth++) {
+    const shadow = hit.shadowRoot as (ShadowRoot & { elementFromPoint?: (x: number, y: number) => Element | null }) | null | undefined
+    if (!shadow || typeof shadow.elementFromPoint !== 'function') break
+    const inner = shadow.elementFromPoint(x, y)
+    if (!inner || inner === hit) break
+    hit = inner
+  }
+  return hit
+}
+function forEachMatchingTag(doc: Document, tag: string, visit: (element: Element) => boolean | void): boolean {
+  const roots: Array<Document | ShadowRoot> = [doc]
+  const seen = new Set<Document | ShadowRoot>(roots)
+  let truncated = false
+  for (let r = 0; r < roots.length; r++) {
+    const root = roots[r]!
+    if (typeof root.querySelectorAll !== 'function') continue
+    for (const element of root.querySelectorAll('*')) {
+      if (element.localName === tag && visit(element) === true) return truncated
+      const shadow = element.shadowRoot
+      if (shadow && !seen.has(shadow)) {
+        if (seen.size < MAX_SHADOW_ROOTS) {
+          seen.add(shadow)
+          roots.push(shadow)
+        } else {
+          truncated = true
+        }
+      }
+    }
+  }
+  return truncated
+}
+const aimed = (hit: Element | null): Element | null => !hit || hit.localName === 'html' || hit.localName === 'body' ? null : closestInteractive(hit) ?? hit
 const same = (element: Element, held: HeldClick): boolean => element.localName === held.tag
   && element.getAttribute('id') === held.id && element.getAttribute('href') === held.href && element.getAttribute('aria-label') === held.label && text(element) === held.text
 
@@ -27,7 +87,7 @@ function captureClickOn(frame: HTMLIFrameElement | undefined, event: MouseEvent,
   const rect = frame?.getBoundingClientRect()
   if (!frame?.contentDocument || !rect?.width || !rect.height) return null
   const x = (event.clientX - rect.left) * frame.offsetWidth / rect.width, y = (event.clientY - rect.top) * frame.offsetHeight / rect.height
-  const element = aimed(frame.contentDocument.elementFromPoint(x, y))
+  const element = aimed(deepElementFromPoint(frame.contentDocument, x, y))
   if (!element) return null
   return { x, y, tag: element.localName, text: text(element), href: element.getAttribute('href'), label: element.getAttribute('aria-label'), id: element.getAttribute('id'), at: now }
 }
@@ -46,11 +106,11 @@ export function heldClickState(frame: HTMLIFrameElement | undefined, held: HeldC
   const doc = frame?.contentDocument
   if (!doc) return `src=${held.src};page=none`
   if (held.point) return 'src=window;point=pending'
-  const under = aimed(doc.elementFromPoint(held.x, held.y))
+  const under = aimed(deepElementFromPoint(doc, held.x, held.y))
   let sameCount = 0
-  for (const element of doc.querySelectorAll(held.tag)) {
+  forEachMatchingTag(doc, held.tag, element => {
     if (same(element, held)) sameCount += 1
-  }
+  })
   return `src=${held.src};under=${under ? (same(under, held) ? 'same' : 'other') : 'none'};same=${sameCount}`
 }
 
@@ -70,17 +130,19 @@ export function replayHeldClick(frame: HTMLIFrameElement | undefined, held: Held
     const aimed = captureClickOn(frame, { button: 0, clientX: held.x, clientY: held.y, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false } as MouseEvent, now)
     return !!aimed && replayHeldClick(frame, aimed, now)
   }
-  const under = aimed(doc.elementFromPoint(held.x, held.y))
+  const under = aimed(deepElementFromPoint(doc, held.x, held.y))
   // The page may have shifted: a unique element with the same fingerprint is still what the user aimed at.
   let target: Element | undefined
   if (under && same(under, held)) {
     target = under
   } else {
-    for (const element of doc.querySelectorAll(held.tag)) {
-      if (!same(element, held)) continue
-      if (target) return false
+    let ambiguous = false
+    const truncated = forEachMatchingTag(doc, held.tag, element => {
+      if (!same(element, held)) return
+      if (target) { ambiguous = true; return true }
       target = element
-    }
+    })
+    if (ambiguous || truncated) return false
   }
   if (!target) return false
   const box = target.getBoundingClientRect()
