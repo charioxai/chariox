@@ -22,11 +22,21 @@ export function nativeAbsentFonts(root, installed) {
   if (!view || root.fonts.size > 4096) return [];
   const generic = new Set(['serif', 'sans-serif', 'monospace', 'cursive', 'fantasy', 'system-ui', 'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded', 'math', 'emoji', 'fangsong', '-webkit-body', 'inherit', 'initial', 'unset']);
   const faces = new Set();
-  for (const font of root.fonts) faces.add(font.family.replace(/^(['"])(.*)\1$/, '$2').trim().toLowerCase());
-  const stacks = new Set(), all = root.getElementsByTagName('*'), deadline = performance.now() + 30;
-  for (let i = 0; i < all.length && i < 4000 && stacks.size < 256; i++) {
-    if ((i & 63) === 63 && performance.now() > deadline) break;
-    stacks.add(view.getComputedStyle(all[i]).fontFamily);
+  for (const font of root.fonts) {
+    if (font.status === 'error') continue;
+    faces.add(font.family.replace(/^(['"])(.*)\1$/, '$2').trim().toLowerCase());
+  }
+  const stacks = new Set(), roots = [root], deadline = performance.now() + 30;
+  let scanned = 0;
+  while (roots.length && scanned < 4000 && stacks.size < 256) {
+    const scope = roots.pop();
+    const all = typeof scope.getElementsByTagName === 'function' ? scope.getElementsByTagName('*') : scope.querySelectorAll('*');
+    for (let i = 0; i < all.length && scanned < 4000 && stacks.size < 256; i++, scanned++) {
+      if ((scanned & 63) === 63 && performance.now() > deadline) { roots.length = 0; break; }
+      const element = all[i];
+      stacks.add(view.getComputedStyle(element).fontFamily);
+      if (element.shadowRoot && roots.length < 256) roots.push(element.shadowRoot);
+    }
   }
   let context = null;
   const width = family => { context.font = `64px ${family}`; return context.measureText('mmmmmmmmmmlliWi@#').width; };
@@ -40,8 +50,8 @@ export function nativeAbsentFonts(root, installed) {
   };
   const absent = new Set();
   for (const stack of stacks) {
-    for (const [, quoted, bare] of stack.matchAll(/"((?:[^"\\]|\\.)*)"|([^,\s][^,]*)/g)) {
-      const name = (quoted ?? bare).trim().toLowerCase();
+    for (const [, dbl, sgl, bare] of stack.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^,\s][^,]*)/g)) {
+      const name = (dbl ?? sgl ?? bare).trim().toLowerCase();
       if (!/^[^\x00-\x1f"'\\{}<>;`]{1,128}$/.test(name) || generic.has(name) || faces.has(name) || absent.has(name)) continue;
       if (!present(name)) absent.add(name);
       if (absent.size >= 64) return [...absent].sort();
