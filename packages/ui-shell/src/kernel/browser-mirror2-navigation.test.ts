@@ -177,3 +177,12 @@ test('Mirror2Navigation.present stops coverage grid early once meaningful hits a
     nav.close()
   }
 })
+
+test('hasVisibleMirrorContent sees text and colour of the body itself, where the point hits the body', () => {
+  const withText = makeDoc(() => withText.doc.body as unknown as FakeNode, [])
+  assert.equal(hasVisibleMirrorContent(withText.doc), false, 'an empty body shows nothing')
+  makeText('Not found', withText.doc.body as unknown as FakeNode)
+  assert.equal(hasVisibleMirrorContent(withText.doc), true)
+  ;(withText.doc.body as unknown as FakeNode).style = { opacity: '0' }
+  assert.equal(hasVisibleMirrorContent(withText.doc), false)
+})

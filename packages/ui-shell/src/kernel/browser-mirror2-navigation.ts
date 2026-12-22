@@ -53,7 +53,8 @@ export function hasVisibleMirrorContent(doc: Document): boolean {
     const x = Math.max(0, Math.min(view.innerWidth - 1, (Math.max(0, rect.left) + Math.min(view.innerWidth, rect.right)) / 2))
     const y = Math.max(0, Math.min(view.innerHeight - 1, (Math.max(0, rect.top) + Math.min(view.innerHeight, rect.bottom)) / 2))
     if (inTransparentAncestor(element, view)) return false
-    const hit = elementsAt(doc, x, y).at(-1)
+    // Text and colour of the body itself: there the point hits the body, which elementsAt leaves out.
+    const hit = elementsAt(doc, x, y).at(-1) ?? doc.elementFromPoint(x, y)
     return !!hit && composedContains(element, hit)
   }
   const content = (element: Element): boolean => {
