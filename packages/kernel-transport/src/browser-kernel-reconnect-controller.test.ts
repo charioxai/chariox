@@ -795,6 +795,91 @@ test("reconnect controller starts the backoff over once a link stayed up for a m
   assert.equal(harness.timer.scheduled.at(-1)!.delayMs, 250)
 })
 
+/** A phone page as it is on its own screen: the Room list, and the feed with the lock and the calls, share one lane. */
+function lockablePhone() {
+  let now = 1_000_000
+  const phone = { locked: false, wait: (ms: number) => { now += ms } }
+  const harness = reconnectHarness({
+    nowMs: () => now,
+    sendRelaySubscribe: async (subscription) => {
+      if (phone.locked && subscription.scope !== "kernel_resources") {
+        throw new BrowserKernelRequestError({ message: "This device is locked. Enter your PIN to unlock.", code: "device_locked", retryable: false })
+      }
+      harness.directory.bindRelay(subscription, fakeRelayKeypair(), "sender")
+    },
+  })
+  harness.directory.set(inventorySubscription())
+  harness.directory.set(sessionSubscription({ key: "kernel_resources", sessionId: "__kernel_resources__", attachmentId: "__kernel_resources__", scope: "kernel_resources" }))
+  const end = async (message: string, options?: { readonly subscriptionEnded: true }) => {
+    harness.controller.handleEventSocketClosed(
+      { lane: "inventory_event", message, recoverable: true, pendingRequestCount: 0, diagnostic: { code: 4000, wasClean: false } }, options)
+    const waited = harness.timer.scheduled.at(-1)!.delayMs
+    await fireScheduled(harness)
+    return waited
+  }
+  return {
+    wait: phone.wait,
+    start: () => harness.controller.resumeKernelSubscriptions(),
+    /** How long the page waits before it asks for the lock screen. */
+    lock: () => { phone.locked = true; return end("kernel subscription ended", { subscriptionEnded: true }) },
+    unlock: async () => { phone.locked = false; harness.controller.linkRestored(); await fireScheduled(harness) },
+    subscriptionEnds: () => end("kernel subscription ended", { subscriptionEnded: true }),
+    linkDrops: () => end("closed"),
+    lockedAtNextAsk: () => { phone.locked = true },
+  }
+}
+
+test("row 1617: a phone locked again and again within a minute asks for its lock screen without a growing wait", async () => {
+  const phone = lockablePhone()
+  await phone.start()
+  const waits: number[] = []
+  for (let i = 0; i < 7; i++) {
+    phone.wait(2_000)
+    waits.push(await phone.lock())
+    phone.wait(1_500)
+    await phone.unlock()
+  }
+  assert.deepEqual(waits, [250, 250, 250, 250, 250, 250, 250])
+})
+
+test("row 1617: locks in between do not make a relay that keeps dropping the link be asked more often", async () => {
+  const phone = lockablePhone()
+  await phone.start()
+  const waits: number[] = []
+  for (let i = 0; i < 6; i++) {
+    phone.wait(2_000)
+    waits.push(await phone.linkDrops())
+    phone.wait(2_000)
+    await phone.lock()
+    await phone.unlock()
+  }
+  assert.deepEqual(waits, [250, 1_000, 2_000, 4_000, 8_000, 16_000])
+})
+
+test("row 1617: a link that drops while the phone gets locked still counts as a dropped link", async () => {
+  const phone = lockablePhone()
+  await phone.start()
+  phone.wait(2_000)
+  await phone.linkDrops()
+  phone.wait(2_000)
+  phone.lockedAtNextAsk()
+  await phone.linkDrops()
+  await phone.unlock()
+  phone.wait(2_000)
+  assert.equal(await phone.linkDrops(), 2_000)
+})
+
+test("row 1617: a subscription that the kernel ends again and again without a lock keeps backing off", async () => {
+  const phone = lockablePhone()
+  await phone.start()
+  const waits: number[] = []
+  for (let i = 0; i < 6; i++) {
+    phone.wait(2_000)
+    waits.push(await phone.subscriptionEnds())
+  }
+  assert.deepEqual(waits, [250, 1_000, 2_000, 4_000, 8_000, 16_000])
+})
+
 /** Runs the pending reconnect timer, as the browser would, and waits for the resume it starts. */
 async function fireScheduled(harness: ReturnType<typeof reconnectHarness>): Promise<void> {
   harness.timer.scheduled.at(-1)!.callback()
