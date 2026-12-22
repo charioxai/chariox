@@ -306,6 +306,11 @@ test("queued prompt status helpers normalize queue vocabulary", () => {
   assert.equal(queuedPromptMetaLabel({ status: "dispatching", attachmentCount: 1 }), "dispatching · 1 file")
   assert.equal(queuedPromptMetaLabel({ status: "queued", attachmentCount: 2 }), "queued · 2 files")
   assert.equal(queuedPromptMetaLabel({ status: null, attachmentCount: -1 }), "queued")
+  assert.equal(queuedPromptMetaLabel({ status: "queued", attachmentCount: Number.NaN }), "queued")
+  assert.equal(queuedPromptMetaLabel({ status: "queued", attachmentCount: Number.POSITIVE_INFINITY }), "queued")
+  assert.equal(queuedPromptTitleLabel(Number.NaN, false), "QUEUE • 0 prompts")
+  assert.equal(queuedPromptControlForPrompt({}, "toString"), null)
+  assert.equal(queuedPromptControlForPrompt({}, "constructor"), null)
 })
 
 test("queued prompt strip labels use compact focused controls", () => {
