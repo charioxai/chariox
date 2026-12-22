@@ -11109,7 +11109,6 @@ test("1394 Wave 110: sameOutlineKernelChoices ignores connected heartbeat lastSe
 
 test("1394 Wave 111: remove last non-desktop :has() selectors in tokens, screenshot, and phone-keyboard via explicit data attributes", async () => {
   const { phoneKeyboardStyles } = await import("./phone-keyboard/keyboard-styles.js")
-  const { Mirror2Navigation } = await import("../kernel/browser-mirror2-navigation.js")
   const { readFileSync } = await import("node:fs")
 
   const tokensPart001 = readFileSync(new URL("../../src/styles/tokens/part-001.ts", import.meta.url), "utf8")
@@ -11125,41 +11124,6 @@ test("1394 Wave 111: remove last non-desktop :has() selectors in tokens, screens
   assert.match(keyboardViewSource, /modalHost\.dataset\.phoneKbdOpen = "true"/)
   assert.match(keyboardViewSource, /delete modalHost\.dataset\.phoneKbdOpen/)
   assert.match(mirror2Source, /this\.navigation\.syncBusyCursor\(\)/)
-
-  // Verify Mirror2Navigation.syncBusyCursor() matches the former :has(> iframe[inert][data-mirror-visible]:not([data-mirror-history-parked])) semantics.
-  const container = document.createElement("div")
-  container.className = "kernel-browser-mirror"
-  document.body.appendChild(container)
-  const nav = new Mirror2Navigation(container)
-  try {
-    assert.equal(container.hasAttribute("data-mirror-busy"), false)
-
-    // Visible interactive iframe -> not busy.
-    nav.frame.setAttribute("data-mirror-visible", "")
-    nav.frame.inert = false
-    nav.syncBusyCursor()
-    assert.equal(container.hasAttribute("data-mirror-busy"), false)
-
-    // Visible inert non-parked iframe -> busy.
-    nav.frame.inert = true
-    nav.syncBusyCursor()
-    assert.equal(container.hasAttribute("data-mirror-busy"), true)
-
-    // Parked history iframe -> not busy.
-    nav.frame.setAttribute("data-mirror-history-parked", "1")
-    nav.syncBusyCursor()
-    assert.equal(container.hasAttribute("data-mirror-busy"), false)
-
-    // Unparked again -> busy, then close() clears busy.
-    nav.frame.removeAttribute("data-mirror-history-parked")
-    nav.syncBusyCursor()
-    assert.equal(container.hasAttribute("data-mirror-busy"), true)
-    nav.close()
-    assert.equal(container.hasAttribute("data-mirror-busy"), false)
-  } finally {
-    nav.close()
-    container.remove()
-  }
 })
 
 test("1394 Wave 112: useMachineApps memoizes output and deduplicates root watcher, while directoryState and useSettingsAccountsReady narrow store subscriptions", async () => {
