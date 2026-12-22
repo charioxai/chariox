@@ -15423,7 +15423,7 @@ test("1394 Wave 188: carry-state, choice-menu, splitter, terminal, app-view pane
     ["programs/app-view-agent-pane-view.tsx", /doc\.addEventListener\("pointerdown", onPointerDown, \{ passive: true \}\)/],
     ["programs/contacts/contacts-view.tsx", /document\.addEventListener\("pointerdown", onPointerDown, \{ passive: true \}\)/],
     ["programs/files/files-splitter.tsx", /document\.addEventListener\("pointermove", move, \{ passive: true \}\)[\s\S]*document\.addEventListener\("pointerup", end, \{ passive: true \}\)[\s\S]*document\.addEventListener\("pointercancel", end, \{ passive: true \}\)/],
-    ["carry-state.tsx", /document\.addEventListener\("pointermove", move, \{ passive: true \}\); document\.addEventListener\("pointerdown", release, \{ passive: true \}\)/],
+    ["carry-state.tsx", /document\.addEventListener\("pointermove", move, \{ passive: true \}\)[\s\S]*document\.addEventListener\("pointerdown", release, \{ passive: true \}\)/],
     ["strip-handles.tsx", /win\.addEventListener\("pointermove", move, \{ passive: true \}\); win\.addEventListener\("pointerup", up, \{ passive: true \}\); win\.addEventListener\("pointercancel", up, \{ passive: true \}\)/],
   ]
   for (const [rel, pattern] of checks) {
@@ -15613,4 +15613,24 @@ test("1394 Wave 196: phone keyboard, browser navigation/mirror/canvas pointer li
   ] as const) {
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
+})
+
+test("1394 Wave 197: CarryProvider gates global listeners, CarryPane uses passive pointerup/cancel, screenshot editor/notes pause when hidden, and PhoneModelSheet memoizes", async () => {
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+  const root = path.join(process.cwd(), "packages/ui-shell/src")
+  const checks: readonly [string, RegExp][] = [
+    ["terminal-os/carry-state.tsx", /event\.pointerType !== "touch"/],
+    ["terminal-os/carry-state.tsx", /if \(!carriedFocused\) return/],
+    ["terminal-os/carry-state.tsx", /if \(!hasCarried\) return/],
+    ["terminal-os/carry-pane.tsx", /document\.addEventListener\("pointerup", stop, \{ passive: true \}\); document\.addEventListener\("pointercancel", stop, \{ passive: true \}\)/],
+    ["screenshot/editor/dialog.tsx", /if \(timer === undefined && !document\.hidden\) timer = setInterval\(tick, 100\)/],
+    ["terminal-os/prompt-bar.tsx", /if \(typeof document !== "undefined" && document\.hidden\) \{ pendingRetry = true; return \}/],
+  ]
+  for (const [rel, pattern] of checks) {
+    const src = fs.readFileSync(path.join(root, rel), "utf8")
+    assert.match(src, pattern, `${rel} Wave 197 optimization must be present`)
+  }
+  const { PhoneModelSheet } = await import("./phone-model-sheet-lazy.js")
+  assert.equal((PhoneModelSheet as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "PhoneModelSheet must be memoized")
 })
