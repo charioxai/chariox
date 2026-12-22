@@ -77,12 +77,13 @@ export function bindPageZoom(root: HTMLElement) {
     }
     glide = owner.requestAnimationFrame(step)
   }
-  /** Zooms to the text column under the finger, or back. A page that turned double tap off keeps it off. */
+  /** Zooms to the text column under the finger, or back. A button keeps both its presses, and a page that turned double tap off keeps it off. */
   const doubleTap = (view: Window, touch: Touch, target: Element | null): boolean => {
-    if (scale > 1) { settle(1, 0, 0); return true }
     const line = lineage(target)
     // The video of a page has no elements to tell apart.
-    if (!target || view !== owner && line.some(element => element.matches(INTERACTIVE) || styleOf(element).touchAction !== "auto")) return false
+    if (view !== owner && line.some(element => element.matches(INTERACTIVE) || styleOf(element).touchAction !== "auto")) return false
+    if (scale > 1) { settle(1, 0, 0); return true }
+    if (!target) return false
     const block = line.find(element => !/^(inline|contents)/.test(styleOf(element).display)) ?? target, box = block.getBoundingClientRect()
     const from = inSurface(view, { x: box.left, y: box.top }), to = inSurface(view, { x: box.right, y: box.bottom }), at = inSurface(view, { x: touch.clientX, y: touch.clientY })
     const width = root.clientWidth, fits = width / (to.x - from.x + 2 * COLUMN_MARGIN), column = fits >= 1.2, next = column ? Math.min(fits, 3) : 2
