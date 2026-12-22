@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Searchable unified Provider + Model menu, shared by Room and New Room prompt footers.
-import { useEffect, useMemo, useRef, useState } from "react"
+import { memo, useEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { normalizeBackendProviderId, providerModelChoices, type BackendProviderId, type KernelLaunch, type ProviderModelChoice } from "@chariox/terminal-domain"
 
@@ -13,7 +13,7 @@ function matchesQuery(choice: ProviderModelChoice, tokens: readonly string[]): b
   return tokens.every(token => choice.searchText.includes(token))
 }
 
-export function ModelChooser({
+export const ModelChooser = memo(function ModelChooser({
   anchor,
   label = "Choose model",
   launch,
@@ -166,4 +166,4 @@ export function ModelChooser({
     </div>,
     host,
   )
-}
+})

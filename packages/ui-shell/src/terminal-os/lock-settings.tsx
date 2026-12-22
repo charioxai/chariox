@@ -2,7 +2,7 @@
 // Settings → Lock screen page (Row 1013 / plan 3c).
 // Lazy-loaded when a connected >= 1035 kernel exists and the person opens Lock screen.
 // PIN inputs are uncontrolled refs cleared immediately on submit — never stored in React state, DataStore, or browser storage.
-import { useEffect, useRef, useState, type FormEvent } from "react"
+import { memo, useEffect, useRef, useState, type FormEvent } from "react"
 import type { ClientStorage, Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import { ChoiceRow } from "./choice-row.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
@@ -40,7 +40,7 @@ function autoLockLabel(seconds: number | undefined): string {
 
 type PinSheetMode = "set" | "change" | "clear"
 
-export function LockSettingsPage({
+export const LockSettingsPage = memo(function LockSettingsPage({
   navigator,
   kernels,
   storage,
@@ -346,6 +346,6 @@ export function LockSettingsPage({
       ) : null}
     </div>
   )
-}
+})
 
 export default LockSettingsPage

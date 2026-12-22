@@ -15249,3 +15249,24 @@ test("1394 Wave 180: InteractionCards, PlanCard, FileReference/ReferenceText, Im
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
 })
+
+test("1394 Wave 181: ModelChooser, AgentSettingRows/ReadOnlySettingRows, DictationModelMenu, LockSettingsPage, KernelRows, and DetailsMenu memoize", async () => {
+  const { ModelChooser } = await import("./model-chooser.js")
+  const { AgentSettingRows, ReadOnlySettingRows } = await import("./agent-setting-rows.js")
+  const { DictationModelMenu } = await import("./dictation-model-menu.js")
+  const { LockSettingsPage } = await import("./lock-settings.js")
+  const { KernelRows } = await import("./kernel-choices.js")
+  const { DetailsMenu } = await import("./details-menu.js")
+
+  for (const [name, comp] of [
+    ["ModelChooser", ModelChooser],
+    ["AgentSettingRows", AgentSettingRows],
+    ["ReadOnlySettingRows", ReadOnlySettingRows],
+    ["DictationModelMenu", DictationModelMenu],
+    ["LockSettingsPage", LockSettingsPage],
+    ["KernelRows", KernelRows],
+    ["DetailsMenu", DetailsMenu],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+})
