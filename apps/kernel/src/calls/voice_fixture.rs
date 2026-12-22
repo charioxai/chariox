@@ -17,6 +17,7 @@ use super::agent_call::{CallVoiceKit, CallVoiceParts};
 use super::agent_loop::{BufferCallAudioSink, CallAudioSink, CallFuture, CallTranscriber};
 use super::alsa_bridge::CallAudioCapture;
 use super::bridge::BridgeHandle;
+use super::caller_voice::CallerVoiceCheck;
 
 /// Agent words become 0.4 s of tone per sentence at 16 kHz.
 const TTS_SAMPLES: usize = 6_400;
@@ -51,6 +52,7 @@ pub struct ScriptedVoiceKit {
     pub tts: Arc<RecordingTts>,
     opened: Mutex<usize>,
     held: Arc<Mutex<Option<Held>>>,
+    pub voice_check: Mutex<Option<Arc<dyn CallerVoiceCheck>>>,
 }
 
 impl Default for ScriptedVoiceKit {
@@ -63,6 +65,7 @@ impl Default for ScriptedVoiceKit {
             tts: Arc::new(RecordingTts::default()),
             opened: Mutex::new(0),
             held: Arc::default(),
+            voice_check: Mutex::new(None),
         }
     }
 }
@@ -190,6 +193,7 @@ impl CallVoiceKit for ScriptedVoiceKit {
             transcriber: Arc::new(ScriptedTranscriber(self.script.clone())),
             tts: self.tts.clone(),
             voice_dir: PathBuf::from("/nonexistent/voice"),
+            voice_check: self.voice_check.lock().unwrap().clone(),
         })
     }
 }

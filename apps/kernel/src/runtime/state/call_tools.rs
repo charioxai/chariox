@@ -383,6 +383,9 @@ impl KernelRuntimeState {
                 let (heard, spoken) = conversation.speak(&text, wait).await;
                 let not_said = spoken == 0 && !text.trim().is_empty();
                 let mut payload = heard_payload(heard, spoken, conversation.take_voice_lines());
+                if let Some(hint) = conversation.take_voice_hint() {
+                    payload["caller_voice"] = serde_json::json!(hint);
+                }
                 if not_said {
                     payload["not_said"] = serde_json::json!(NOT_SAID);
                 }

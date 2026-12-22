@@ -9,6 +9,7 @@ pub mod alsa_bridge;
 mod book;
 pub mod bridge;
 pub mod callaudiod;
+pub mod caller_voice;
 pub mod context;
 pub mod dsp_bridge;
 pub mod emergency;
@@ -36,6 +37,8 @@ mod agent_call_tests;
 mod agent_loop_tests;
 #[cfg(test)]
 mod book_tests;
+#[cfg(test)]
+mod caller_voice_tests;
 #[cfg(test)]
 mod dsp_bridge_tests;
 #[cfg(test)]

@@ -25,6 +25,7 @@ use super::agent_loop::{
 use super::alsa_bridge::CallAudioCapture;
 use super::bridge::BridgeHandle;
 use super::bridge::CallAudioBridge;
+use super::caller_voice::{CallerVoiceCheck, CallerVoiceWatch, VoiceMatch};
 use super::live_voice::{run_live_voice, LiveCall, LiveEnd};
 use super::turn_timing::TurnTimer;
 
@@ -112,6 +113,8 @@ pub struct CallVoiceParts {
     pub transcriber: Arc<dyn CallTranscriber>,
     pub tts: Arc<dyn TtsEngine>,
     pub voice_dir: PathBuf,
+    /// Set when the owner switched on that calls from their own number are compared with their voice print.
+    pub voice_check: Option<Arc<dyn CallerVoiceCheck>>,
 }
 
 /// Opens the voice of a call whose audio path the bridge holds.
@@ -168,6 +171,7 @@ impl CallVoiceKit for PhoneVoiceKit {
             )),
             tts: self.tts.clone(),
             voice_dir: self.voice_dir.clone(),
+            voice_check: None,
         })
     }
 }
@@ -241,6 +245,12 @@ struct ConversationState {
     voice_lines: Vec<String>,
     /// Where the answer to the live voice's open question goes.
     question: Option<tokio::sync::oneshot::Sender<String>>,
+    /// Compares the caller's voice on a call from the owner's number.
+    voice_watch: Option<CallerVoiceWatch>,
+    /// What the comparison means for the agent, until its next `speak` result.
+    voice_hint: Option<String>,
+    /// The same for the live voice, until it was sent.
+    quiet_guidance: Option<String>,
     timer: TurnTimer,
     /// The agent is hanging up: its last words are said without waiting for a pause and are never dropped.
     farewell: bool,
@@ -857,6 +867,68 @@ impl AgentConversation {
         }
     }
 
+    /// Compares the caller's voice with the owner's from now on.
+    pub(super) fn watch_caller_voice(&self, check: Arc<dyn CallerVoiceCheck>, owner: &str) {
+        self.lock().voice_watch = Some(CallerVoiceWatch::new(check, owner.to_owned()));
+    }
+
+    /// One frame of the caller's side. A comparison runs beside the call; no reply waits for it.
+    pub(super) fn caller_sound(self: &Arc<Self>, frame: &[u8], voiced: bool) {
+        let compare = {
+            let mut state = self.lock();
+            // The agent's own words can come back on the caller's side.
+            if state.agent_speaking {
+                return;
+            }
+            let Some(watch) = state.voice_watch.as_mut() else {
+                return;
+            };
+            watch.frame(frame, voiced)
+        };
+        let Some(compare) = compare else {
+            return;
+        };
+        let conversation = Arc::clone(self);
+        tokio::spawn(async move {
+            let result = compare.await.unwrap_or_else(|error| {
+                crate::logging::warn_with_fields(
+                    "calls.voice",
+                    "the caller's voice could not be compared; the call goes on",
+                    serde_json::json!({ "call_id": conversation.call_id, "error": error.to_string() }),
+                );
+                VoiceMatch::NotSure
+            });
+            conversation.caller_compared(result);
+        });
+    }
+
+    fn caller_compared(&self, result: VoiceMatch) {
+        let change = {
+            let mut state = self.lock();
+            let change = state
+                .voice_watch
+                .as_mut()
+                .and_then(|watch| watch.compared(result));
+            if let Some(change) = &change {
+                state.voice_hint = Some(change.agent.clone());
+                state.quiet_guidance = Some(change.agent.clone());
+            }
+            change
+        };
+        if let Some(change) = change {
+            self.note(change.person);
+        }
+    }
+
+    /// What the agent has to know about the caller's voice since it last heard.
+    pub fn take_voice_hint(&self) -> Option<String> {
+        self.lock().voice_hint.take()
+    }
+
+    pub(super) fn take_quiet_guidance(&self) -> Option<String> {
+        self.lock().quiet_guidance.take()
+    }
+
     /// What the live voice said since the agent last heard.
     pub fn take_voice_lines(&self) -> Vec<String> {
         std::mem::take(&mut self.lock().voice_lines)
@@ -975,6 +1047,10 @@ impl DuplexConversation for LoopHook {
 
     fn speech_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
         Some(Arc::clone(&self.0.speech_ready))
+    }
+
+    fn on_caller_sound(&mut self, frame: &[u8], voiced: bool) {
+        self.0.caller_sound(frame, voiced);
     }
 
     fn on_stage(&mut self, stage: LoopStage) {

@@ -15,7 +15,7 @@ use super::agent_call::{
 use super::agent_loop::{CallAgentConfig, CallAudioDebugConfig};
 use super::book::{PlaceOutcome, TrackedCall};
 use super::bridge::CallAudioUse;
-use super::context::CallContext;
+use super::context::{CallContext, CallParty};
 use super::emergency::{is_emergency_number, normalize_dial_number};
 use super::live_voice::LiveVoiceBrief;
 use super::modem::ModemCallDirection;
@@ -298,9 +298,10 @@ impl CallService {
         greeting: String,
         engine: CallVoiceEngine,
         owner_id: &str,
+        context: &CallContext,
     ) -> Result<std::thread::JoinHandle<()>, DaemonError> {
         let opened = self.open_parts(tracked, owner_id).await;
-        let (parts, config) = match opened {
+        let (mut parts, config) = match opened {
             Ok(opened) => opened,
             Err(error) => {
                 engine.close().await;
@@ -328,6 +329,9 @@ impl CallService {
             });
         });
         conversation.set_muted(tracked.snapshot.audio.muted);
+        if let (Some(check), CallParty::Owner) = (parts.voice_check.take(), &context.party) {
+            conversation.watch_caller_voice(check, context.owner_label());
+        }
         start_voice(
             Arc::clone(conversation),
             parts,
@@ -506,6 +510,7 @@ impl CallService {
                 greeting.clone(),
                 engine,
                 &binding.owner_id,
+                &binding.context,
             )
             .await
         {
@@ -706,7 +711,14 @@ impl CallService {
             return;
         }
         match self
-            .open_voice(&tracked, &conversation, greeting, engine, &owner_id)
+            .open_voice(
+                &tracked,
+                &conversation,
+                greeting,
+                engine,
+                &owner_id,
+                &context,
+            )
             .await
         {
             Ok(voice) => {
@@ -1048,6 +1060,7 @@ impl CallService {
                 greeting.clone(),
                 engine,
                 &binding.owner_id,
+                &binding.context,
             )
             .await
         {

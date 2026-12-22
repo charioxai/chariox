@@ -15,16 +15,16 @@ use crate::local::{
 };
 use crate::test_temp_dir::TestTempDir;
 
-struct Phone {
+pub(super) struct Phone {
     dir: TestTempDir,
-    service: Arc<CallService>,
+    pub(super) service: Arc<CallService>,
     modem: Arc<MockModemBackend>,
     bridge: Arc<LoopbackCallBridge>,
-    voice: Arc<ScriptedVoiceKit>,
+    pub(super) voice: Arc<ScriptedVoiceKit>,
 }
 
 impl Phone {
-    async fn new(name: &str) -> Self {
+    pub(super) async fn new(name: &str) -> Self {
         let dir = TestTempDir::new(name);
         let service = CallService::with_test_modem(dir.path().join("calls"));
         let (modem, bridge) = service.test_parts();
@@ -39,7 +39,7 @@ impl Phone {
         }
     }
 
-    async fn ring(&self, number: &str) -> (crate::local::CallSnapshot, String) {
+    pub(super) async fn ring(&self, number: &str) -> (crate::local::CallSnapshot, String) {
         let incoming = self.modem.simulate_incoming_call("0", number).unwrap();
         let ringing = self.service.reconcile(12 * 60).await.unwrap().remove(0);
         (ringing, incoming.id)
@@ -62,7 +62,7 @@ impl Phone {
     }
 
     /// Waits until the agent's voice has said `text` (its TTS got it).
-    async fn until_spoken(&self, text: &str) {
+    pub(super) async fn until_spoken(&self, text: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !self.voice.spoken().iter().any(|said| said.contains(text)) {
             assert!(
@@ -102,7 +102,7 @@ impl Phone {
         );
     }
 
-    async fn until_quiet(&self, conversation: &AgentConversation) {
+    pub(super) async fn until_quiet(&self, conversation: &AgentConversation) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while conversation.is_agent_speaking() {
             assert!(
@@ -114,7 +114,7 @@ impl Phone {
     }
 }
 
-fn binding(instruction: &str, opening: Option<&str>) -> AgentBinding {
+pub(super) fn binding(instruction: &str, opening: Option<&str>) -> AgentBinding {
     AgentBinding {
         owner_id: "owner-1".into(),
         live_voice: Default::default(),
@@ -127,7 +127,7 @@ fn binding(instruction: &str, opening: Option<&str>) -> AgentBinding {
     }
 }
 
-fn person() -> CallActor {
+pub(super) fn person() -> CallActor {
     CallActor::Person {
         client: "phone".into(),
     }
