@@ -90,3 +90,16 @@ test('document retirement and grant cancellation fence the physical upload', () 
   await assert.rejects(f.upload({}, { signal: cancelled.signal, inputGuard() { cancelled.abort(); } }), { code: 'browser_action_cancelled' });
   assert.equal(f.dispatched(), 0);
 }));
+
+test('Row 1449: uploadHostFiles rejects unsafe-integer node_ref with public reason and blocks backslash traversal', () => fixture(async f => {
+  await assert.rejects(
+    f.upload({ target: 'backend:9999999999999999' }),
+    error => publicUploadFailure(error)?.message === 'upload requires a snapshot node_ref as target',
+  );
+  await assert.rejects(
+    f.upload({ path: '..\\outside.txt' }),
+    { code: 'user_domain_not_granted' },
+  );
+  assert.equal(f.dispatched(), 0);
+  assert.equal(f.staged(), 0);
+}));
