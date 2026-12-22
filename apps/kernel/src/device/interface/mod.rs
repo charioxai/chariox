@@ -232,6 +232,23 @@ impl DeviceRegistry {
         }
     }
 
+    /// The file the pack writes the outcome of its repair of lost calls to.
+    pub fn telephony_health_file(&self) -> Option<PathBuf> {
+        let file: PathBuf = self.data_value(Service::Telephony, "health_file")?;
+        let direct = file.is_absolute()
+            && !file
+                .components()
+                .any(|part| part == std::path::Component::ParentDir);
+        if !direct {
+            crate::logging::warn_with_fields(
+                "device.packs",
+                "the pack's telephony health file must be an absolute path without `..`; it is not used",
+                serde_json::json!({ "file": file }),
+            );
+        }
+        direct.then_some(file)
+    }
+
     pub fn telephony(&self) -> TelephonyDetection {
         match self.providers.get(&Service::Telephony) {
             Some((_, source)) => TelephonyDetection::Declared(source.clone()),

@@ -185,6 +185,10 @@ fn the_reference_phone_manifest_carries_the_values_the_kernel_had_built_in() {
         registry.telephony(),
         TelephonyDetection::Declared(ServiceSource::Builtin(builtin::MODEMMANAGER.into()))
     );
+    assert_eq!(
+        registry.telephony_health_file(),
+        Some("/run/chariox/modem-health.json".into())
+    );
     let profile: crate::calls::DspProfile = registry
         .data_value(Service::Audio, "q6_dsp")
         .expect("q6 profile");
