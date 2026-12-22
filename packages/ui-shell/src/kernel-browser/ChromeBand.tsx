@@ -186,7 +186,7 @@ export const ChromeBand = memo(function ChromeBand({ client, tabId, generation, 
             if (!painted && !rebinding && !unavailableDisplay) { active = false; unavailable.current(); return }
           }
         }
-        finally { ready = false; deadline?.close(); deadline = undefined; const skipRemote = unavailableDisplay || retiredDisplay; await display?.close({ preserveFrame: active, suspend: active && !skipRemote, ...(skipRemote ? { skipRemote: true } : {}) }).catch(() => {}); display = undefined }
+        finally { ready = false; if (active) outbox.away(); deadline?.close(); deadline = undefined; const skipRemote = unavailableDisplay || retiredDisplay; await display?.close({ preserveFrame: active, suspend: active && !skipRemote, ...(skipRemote ? { skipRemote: true } : {}) }).catch(() => {}); display = undefined }
         if (!active) return
         if (unavailableDisplay) {
           await waitUntilDisplayReady({ client, ready: displayReady, requireWindow: true, signal: abort.signal, active: () => active })
@@ -197,7 +197,7 @@ export const ChromeBand = memo(function ChromeBand({ client, tabId, generation, 
       }
     })()
     // A re-bind (live resize, another Tab) keeps the last band frame on this same canvas until the new binding paints.
-    return () => { active = false; abort.abort(); watched.close(); interruption.healed(); releaseKeys(); releaseWheel(); releaseGestures(); void display?.close({ preserveFrame: true }).catch(() => {}) }
+    return () => { active = false; outbox.away(); abort.abort(); watched.close(); interruption.healed(); releaseKeys(); releaseWheel(); releaseGestures(); void display?.close({ preserveFrame: true }).catch(() => {}) }
   }, [client, tabId, generation, deviceScaleFactor, windowGeneration, unscaled, displayReady, onViewport])
   return <canvas ref={canvas} className="kernel-browser-band" tabIndex={0} role="img" aria-label="Browser tab strip and address bar" />
 })
