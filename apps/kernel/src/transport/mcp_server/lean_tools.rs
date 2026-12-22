@@ -1,5 +1,6 @@
 //! Progressive tool discovery for every provider: a run lists only its upfront tools
-//! (`agent_upfront_tools.json`) and `chariox.tools.find`. Finding a tool adds it to that run's
+//! (`agent_upfront_tools.json`), `chariox.tools.find` and the Browser and Computer tools its agent
+//! loaded with their own loader. Finding a tool adds it to that run's
 //! listing and emits the standard `notifications/tools/list_changed`, while `call:{name,arguments}`
 //! executes newly discovered tools immediately in the same turn. The loaded set lives and dies
 //! with the run's token: a new run starts lean again.
@@ -128,6 +129,7 @@ impl LeanListing {
     fn lists(&self, token: &str, name: &str) -> bool {
         // A live call cannot wait for a second discovery round.
         name.starts_with("chariox.call.")
+            || crate::runtime::state::listed_once_loaded(name)
             || self.upfront().iter().any(|upfront| upfront == name)
             || upfront_names(&self.provider, "workflow_turn")
                 .iter()

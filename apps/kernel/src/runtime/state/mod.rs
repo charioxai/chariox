@@ -2233,7 +2233,9 @@ mod turn_start_waits;
 #[cfg(test)]
 mod workflow_blocked_claim_retry_tests;
 // MD-3: typed internal seam for display integration; public protocol remains coordinator-owned.
-pub(crate) use kernel_browser_runtime::{KernelBrowserDisplayRequest, KernelBrowserPushCredit};
+pub(crate) use kernel_browser_runtime::{
+    listed_once_loaded, KernelBrowserDisplayRequest, KernelBrowserPushCredit,
+};
 
 #[cfg(test)]
 type DiskVolumeProbe = fn(&std::path::Path) -> Option<(u64, u64, u64)>;
