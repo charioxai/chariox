@@ -80,7 +80,7 @@ export default function PhoneSheetControls({ back, opener, deferFocus = false }:
     // so opening a phone sheet never forces a synchronous UpdateLayoutTree + Layout flush before first paint.
     let lastTop = "", lastHeight = ""
     const resize = () => {
-      if (!viewport) return
+      if (!viewport || doc.hidden) return
       // Only mutate custom properties when visualViewport differs from the CSS 100dvh default (e.g. OS soft keyboard open),
       // avoiding redundant Frame-2 inline style invalidations in the middle of the slide-up animation.
       const nextTop = viewport.offsetTop > 0 ? viewport.offsetTop + "px" : ""

@@ -14537,3 +14537,43 @@ test("1394 Wave 155: CallScreen/CallDock memoize and cache geometry, incoming-ca
     Object.defineProperty(window, "visualViewport", { configurable: true, value: prevVV })
   }
 })
+
+test("1394 Wave 156: RoomAgentMenu skips phone-sheet desktop placement/ResizeObserver, RoomContentsFlyout memoizes + rAF-coalesces scroll, flyout-position batches reads without redundant writes, and status/sheet resize guards hidden documents", async () => {
+  const { readFileSync } = await import("node:fs")
+  const { RoomContentsFlyout } = await import("./room-contents-flyout.js")
+  const { position } = await import("./flyout-position.js")
+
+  assert.equal((RoomContentsFlyout as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "RoomContentsFlyout must be memoized")
+
+  const menuSrc = readFileSync(new URL("../../src/terminal-os/room-agent-menu.tsx", import.meta.url), "utf8")
+  assert.match(menuSrc, /isPhoneSheetMenu/, "RoomAgentMenu usePlaced must skip desktop anchor placement and ResizeObserver on phone sheets")
+  const flyoutSrc = readFileSync(new URL("../../src/terminal-os/room-contents-flyout.tsx", import.meta.url), "utf8")
+  assert.match(flyoutSrc, /requestAnimationFrame\(place\)/, "RoomContentsFlyout scroll/resize placement must be rAF-coalesced")
+  const statusSrc = readFileSync(new URL("../../src/terminal-os/phone-status-bar.tsx", import.meta.url), "utf8")
+  assert.match(statusSrc, /host\.ownerDocument\.hidden/, "PhoneStatusBar viewport resize must skip when document is hidden")
+  const sheetSrc = readFileSync(new URL("../../src/terminal-os/phone-sheet-controls.tsx", import.meta.url), "utf8")
+  assert.match(sheetSrc, /!viewport \|\| doc\.hidden/, "PhoneSheetControls viewport resize must skip when document is hidden")
+
+  // Verify position() batches offsetWidth + offsetHeight reads before writing left/top and skips identical writes.
+  const panel = document.createElement("div")
+  const ops: string[] = []
+  let leftVal = ""
+  let topVal = ""
+  Object.defineProperty(panel, "offsetWidth", { configurable: true, get: () => { ops.push("read:w"); return 120 } })
+  Object.defineProperty(panel, "offsetHeight", { configurable: true, get: () => { ops.push("read:h"); return 80 } })
+  Object.defineProperty(panel.style, "left", {
+    configurable: true,
+    get() { return leftVal },
+    set(v: string) { leftVal = v; ops.push(`write:l=${v}`) },
+  })
+  Object.defineProperty(panel.style, "top", {
+    configurable: true,
+    get() { return topVal },
+    set(v: string) { topVal = v; ops.push(`write:t=${v}`) },
+  })
+  position(panel, 40, 60, { innerWidth: 400, innerHeight: 800 } as Window)
+  assert.deepEqual(ops, ["read:w", "read:h", "write:l=40px", "write:t=60px"], "position() must batch both dimension reads before writing inline styles")
+  ops.length = 0
+  position(panel, 40, 60, { innerWidth: 400, innerHeight: 800 } as Window)
+  assert.deepEqual(ops, ["read:w", "read:h"], "position() must skip redundant inline style writes when placement is unchanged")
+})

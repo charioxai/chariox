@@ -5,8 +5,13 @@ import type { KeyboardEvent as ReactKeyboardEvent } from "react"
 export function position(panel: HTMLElement, left: number, top: number, view: Window) {
   const safeLeft = Number.isFinite(left) ? left : 8
   const safeTop = Number.isFinite(top) ? top : 8
-  panel.style.left = `${Math.max(8, Math.min(Math.max(8, view.innerWidth - panel.offsetWidth - 8), safeLeft))}px`
-  panel.style.top = `${Math.max(8, Math.min(Math.max(8, view.innerHeight - panel.offsetHeight - 8), safeTop))}px`
+  // Batch both dimension reads before writing inline styles so flyout placement never triggers read-write-read layout thrash.
+  const panelWidth = panel.offsetWidth
+  const panelHeight = panel.offsetHeight
+  const nextLeft = `${Math.max(8, Math.min(Math.max(8, view.innerWidth - panelWidth - 8), safeLeft))}px`
+  const nextTop = `${Math.max(8, Math.min(Math.max(8, view.innerHeight - panelHeight - 8), safeTop))}px`
+  if (panel.style.left !== nextLeft) panel.style.left = nextLeft
+  if (panel.style.top !== nextTop) panel.style.top = nextTop
 }
 
 export function moveMenuFocus(event: ReactKeyboardEvent<HTMLElement>) {

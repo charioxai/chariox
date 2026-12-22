@@ -15,31 +15,58 @@ import { useFastTouchTap } from "./use-fast-touch-tap.js"
 const edge = 8
 const gap = 4
 
+/** True when CSS owns fixed bottom-sheet geometry for this menu on a phone viewport. */
+function isPhoneSheetMenu(element: HTMLElement, view: Window): boolean {
+  return element.hasAttribute("data-phone-sheet") || (element.matches(".provider-menu[role=menu]") && (view.matchMedia?.("(max-width: 700px)")?.matches ?? false))
+}
+
 /** Puts a menu beside an anchor, on the other side when it does not fit, and keeps it inside the window. */
 function usePlaced(menu: React.RefObject<HTMLElement | null>, anchor: HTMLElement, below: boolean) {
   useLayoutEffect(() => {
-    const view = anchor.ownerDocument.defaultView!
+    const view = anchor.ownerDocument.defaultView
+    if (!view) return
     const place = (size?: { readonly width: number; readonly height: number }) => {
       const element = menu.current
-      if (!element) return
+      if (!element || element.ownerDocument.hidden || isPhoneSheetMenu(element, view)) return
       const rect = anchor.getBoundingClientRect()
       const width = size ? size.width : element.offsetWidth
       const height = size ? size.height : element.offsetHeight
       const right = below ? rect.left : rect.right + gap
       const left = right + width <= view.innerWidth - edge ? right : Math.max(edge, (below ? rect.right : rect.left - gap) - width)
       const top = Math.max(edge, Math.min(view.innerHeight - height - edge, below ? rect.bottom + gap : rect.top))
-      element.style.left = `${left}px`
-      element.style.top = `${top}px`
+      const nextLeft = `${left}px`
+      const nextTop = `${top}px`
+      if (element.style.left !== nextLeft) element.style.left = nextLeft
+      if (element.style.top !== nextTop) element.style.top = nextTop
     }
-    const onWindowResize = () => place()
-    place()
-    const observer = typeof view.ResizeObserver === "function" ? new view.ResizeObserver(entries => {
-      const box = entries[entries.length - 1]?.borderBoxSize?.[0]
-      place(box && box.inlineSize > 0 && box.blockSize > 0 ? { width: box.inlineSize, height: box.blockSize } : undefined)
-    }) : null
-    if (menu.current) observer?.observe(menu.current)
+    let observer: ResizeObserver | null = null
+    const attachDesktop = () => {
+      const element = menu.current
+      if (!observer && element && typeof view.ResizeObserver === "function") {
+        observer = new view.ResizeObserver(entries => {
+          const box = entries[entries.length - 1]?.borderBoxSize?.[0]
+          place(box && box.inlineSize > 0 && box.blockSize > 0 ? { width: box.inlineSize, height: box.blockSize } : undefined)
+        })
+        observer.observe(element)
+      }
+    }
+    const detachDesktop = () => {
+      observer?.disconnect()
+      observer = null
+    }
+    const onWindowResize = () => {
+      const element = menu.current
+      if (!element || isPhoneSheetMenu(element, view)) { detachDesktop(); return }
+      attachDesktop()
+      place()
+    }
+    const current = menu.current
+    if (current && !isPhoneSheetMenu(current, view)) {
+      place()
+      attachDesktop()
+    }
     view.addEventListener("resize", onWindowResize)
-    return () => { observer?.disconnect(); view.removeEventListener("resize", onWindowResize) }
+    return () => { detachDesktop(); view.removeEventListener("resize", onWindowResize) }
   }, [anchor, menu, below])
 }
 

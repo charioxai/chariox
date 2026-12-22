@@ -104,7 +104,7 @@ export default memo(function PhoneStatusBar({ navigator, kernel, height, locked 
     const viewport = host.ownerDocument.defaultView?.visualViewport
     let lastContentHeight = ""
     const resize = () => {
-      if (!viewport) return
+      if (!viewport || host.ownerDocument.hidden) return
       const view = host.ownerDocument.defaultView
       const next = view && Math.abs(viewport.height - view.innerHeight) < 1 ? "" : Math.max(0, viewport.height - height) + "px"
       if (next === lastContentHeight) return
