@@ -944,6 +944,17 @@ fn provider_tool_entry_is_terminal(entry: &crate::history::SessionHistoryEntry) 
     matches!(status, Some("completed" | "error" | "failed" | "cancelled"))
 }
 
+/// `chariox.tools.find` can run another tool through `call`. That call is a catalog loader
+/// when the tool it runs is one; `None` when `arguments` only search for tools.
+fn nested_call_is_catalog_loader(arguments: &serde_json::Value) -> Option<bool> {
+    let call = arguments.get("call").filter(|call| !call.is_null())?;
+    Some(
+        call.get("name")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|name| is_catalog_loader_tool(name.trim())),
+    )
+}
+
 pub(in crate::runtime::state) fn provider_tool_entry_is_catalog_loader(
     entry: &crate::history::SessionHistoryEntry,
 ) -> bool {
@@ -964,7 +975,7 @@ pub(in crate::runtime::state) fn provider_tool_entry_is_catalog_loader(
             return false;
         };
         if runtime_tool_catalog_key(target).ends_with("tools_find") {
-            let has_call = input
+            let nested = input
                 .get("Arguments")
                 .or_else(|| input.get("arguments"))
                 .and_then(|args| match args {
@@ -973,20 +984,17 @@ pub(in crate::runtime::state) fn provider_tool_entry_is_catalog_loader(
                     }
                     other => Some(other.clone()),
                 })
-                .is_some_and(|args| args.get("call").is_some_and(|v| !v.is_null()));
-            if has_call {
-                return false;
+                .and_then(|args| nested_call_is_catalog_loader(&args));
+            if let Some(is_loader) = nested {
+                return is_loader;
             }
         }
         return is_catalog_loader_tool(target);
     }
-    if runtime_tool_catalog_key(raw_tool).ends_with("tools_find")
-        && value
-            .get("input")
-            .and_then(|input| input.get("call"))
-            .is_some_and(|v| !v.is_null())
-    {
-        return false;
+    if runtime_tool_catalog_key(raw_tool).ends_with("tools_find") {
+        if let Some(is_loader) = value.get("input").and_then(nested_call_is_catalog_loader) {
+            return is_loader;
+        }
     }
     is_catalog_loader_tool(raw_tool)
 }
