@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Voice is a single Settings section holding both Dictation and Speech output.
 // Its controls reuse the window's existing ChoiceRow and the Work editor's key field.
-import { lazy, memo, Suspense, useEffect, useRef, useState, type FormEvent, type RefObject } from "react"
+import { memo, useEffect, useRef, useState, type FormEvent, type RefObject } from "react"
+import { VoiceCallsSettings } from "./lazy-surfaces.js"
 import {
   type ClientStorage,
   type DictationProvider,
@@ -111,8 +112,6 @@ const voiceLabel = (status: VoiceStatus | null): string => {
 
 const formatSize = (bytes: number) => `${Math.round(bytes / 1_048_576)} MiB`
 
-const VoiceCallsSettings = lazy(() => import("./voice-calls-settings.js").then(m => ({ default: m.VoiceCallsSettings })))
-
 export const DictationSettings = memo(function DictationSettings({ dictation, voice, voiceNavigator, storage, principal, vaults, kernels, focus }: {
   readonly dictation: KernelDictation
   readonly voice?: KernelVoice | undefined
@@ -137,7 +136,7 @@ export const DictationSettings = memo(function DictationSettings({ dictation, vo
     {kernel ? <>
       <KernelSettings key={`dictation:${kernel.id}`} root={root} dictation={dictation} vaults={vaults} kernel={kernel} focus={focus} />
       {voice ? <KernelVoiceSettings key={`voice:${kernel.id}`} voice={voice} vaults={vaults} kernel={kernel} /> : null}
-      {voiceNavigator ? <Suspense fallback={null}><VoiceCallsSettings key={kernel.id} voiceNavigator={voiceNavigator} kernel={kernel} /></Suspense> : null}
+      {voiceNavigator ? <VoiceCallsSettings key={kernel.id} voiceNavigator={voiceNavigator} kernel={kernel} /> : null}
     </> : null}
     {voice && storage && principal ? <>
       <hr className="settings-window-rule" />

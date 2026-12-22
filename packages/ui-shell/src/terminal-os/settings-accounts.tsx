@@ -5,7 +5,8 @@ import { useCompact } from "./use-compact.js"
 // Settings → Accounts: a kernel's provider accounts grouped by provider, with each one's sign-in state and Default.
 // The kernel owns the accounts; the domain's account model keeps one list per kernel, so the last list shows at once
 // when the section reopens or the kernel changes and the kernel's answer replaces it in place.
-import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
+import { memo, useEffect, useMemo, useRef, useState, type FormEvent } from "react"
+import { AccountMenu } from "./lazy-surfaces.js"
 import { reportBackgroundReadError, reportUiError } from "./ui-error.js"
 
 import {
@@ -30,7 +31,6 @@ import { sendUsageAlert, usageAlertLabel } from "./data/use-usage-alert.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { useStore } from "./use-store.js"
 
-const LazyAccountMenu = lazy(() => import("./settings-account-menu.js").then(m => ({ default: m.AccountMenu })))
 
 export type AccountsServices = {
   readonly registry: ProviderAccountsRegistry
@@ -230,9 +230,9 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
                   services.refreshUsageKernel?.(kernel.id)
                 }
               : undefined
-        return <Suspense fallback={null}><LazyAccountMenu trigger={menu.trigger} name={menu.account.identity.label} chosen={menu.account.chosen} usable={menu.account.authState === "authenticated" || menu.account.authState === "unknown"} alert={alert} alertUnit={alertUnit} copyTargets={copyTargets} onChoose={choice => choose(menu.account, choice)} onCopyTo={targetId => { const account = menu.account; setMenu(null); void copyAccountTo(account, targetId) }} onClose={() => setMenu(null)}
+        return <AccountMenu trigger={menu.trigger} name={menu.account.identity.label} chosen={menu.account.chosen} usable={menu.account.authState === "authenticated" || menu.account.authState === "unknown"} alert={alert} alertUnit={alertUnit} copyTargets={copyTargets} onChoose={choice => choose(menu.account, choice)} onCopyTo={targetId => { const account = menu.account; setMenu(null); void copyAccountTo(account, targetId) }} onClose={() => setMenu(null)}
           onSetAlert={saveAccountAlert}
-          onRename={label => { const account = menu.account; setMenu(null); void model.rename(account.identity, label).catch(error => reportUiError("accounts.rename", error)) }} /></Suspense>
+          onRename={label => { const account = menu.account; setMenu(null); void model.rename(account.identity, label).catch(error => reportUiError("accounts.rename", error)) }} />
       })() : null}
       {dialog?.kind === "add" ? <AddDialog model={model} kernel={kernel} provider={dialog.provider} onClose={() => setDialog(null)} onStarted={(account, login, method) => {
         let current = account

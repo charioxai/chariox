@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { PhoneSheet } from "./phone-sheet.js"
-import { AgentTriggerMenu, DictationBanner, DictationModelMenu, DictationWaveform, NewRoomPromptSettings, PromptNotificationSourceMenu } from "./lazy-surfaces.js"
+import { AgentTriggerMenu, AgentUsageMenu, DictationBanner, DictationModelMenu, DictationWaveform, NewRoomPromptSettings, PromptNotificationSourceMenu } from "./lazy-surfaces.js"
 import { createWorktreeValue, defaultKernel, kernelEntrySupportsServiceTier, kernelEntrySupportsUsageAlert, launchOf, notificationInventory, createNotificationAgentTrigger, kernelIsListed, listedKernelIds, shownKernelIds, promptFailureCause, readNewRoomPicks, rememberCreatedRoom, rememberPromptPicks, resolveNewRoom, type LaunchState, type NewRoomPicks, type PromptFailureCause } from "@chariox/terminal-domain"
 import { createPortal, flushSync } from "react-dom"
 import { reportUiError } from "./ui-error.js"
@@ -69,7 +69,6 @@ import { useAgentUsage } from "./use-usage-reference.js"
 
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
 
-const LazyAgentUsageMenu = lazy(() => import("./agent-usage-menu.js"))
 const phonePromptLayoutChunk = deferredChunk("phone-prompt-layout", () => import("./phone-prompt-layout.js"))
 const PhonePromptLayoutSlot = memo(function PhonePromptLayoutSlot(props: import("./phone-field-dictation.js").PhoneFieldDictationProps) {
   const state = useDeferredChunk(phonePromptLayoutChunk)
@@ -1896,7 +1895,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     </div>, plus.current!.closest(".shell")!) : null}
     {panel === "plus" && triggerMenu?.kind === "notifications" && agent ? <PromptNotificationSourceMenu anchor={triggerMenu.anchor} beside returnFocus={phone.active ? undefined : plusOrigin === "slash" ? input.current : plus.current} close={() => { const returnTo = plusOrigin === "slash" ? input.current : plus.current; setTriggerMenu(null); if (!phone.active) { setPanel(null); returnTo?.focus() } }} load={async () => (await notificationInventory(value => navigator.requestKernel(agent.kernelId, value), agent.sessionId)).sources} choose={async source => { const response = await navigator.requestKernel(agent.kernelId, createNotificationAgentTrigger(agent.sessionId, agent.agentId, source.source)); if (!response.AgentTriggerCreated) throw Error("The machine did not create the notification trigger. Refresh and try again."); if (phone.active) setPanel(null) }} navigator={navigator} homeKernel={agent.kernelId} /> : null}
     {panel === "plus" && triggerMenu && triggerMenu.kind !== "notifications" && agent ? <AgentTriggerMenu key={triggerMenu.kind} kind={triggerMenu.kind} anchor={triggerMenu.anchor} returnFocus={phone.active ? undefined : plusOrigin === "slash" ? input.current : plus.current} agent={agent} preview={value => navigator.requestKernel(agent.kernelId, value)} create={async value => { if (!(await navigator.requestKernel(agent.kernelId, value)).AgentTriggerCreated) throw Error("The machine did not create the trigger. Refresh and try again."); if (phone.active) setPanel(null) }} close={() => { const returnTo = plusOrigin === "slash" ? input.current : plus.current; setTriggerMenu(null); if (!phone.active) { setPanel(null); returnTo?.focus() } }} /> : null}
-    {panel === "usage" && usageButton.current && hasUsage ? <Suspense fallback={null}><LazyAgentUsageMenu key={agent ? `${agent.kernelId}:${agent.sessionId}:${agent.agentId}` : "none"} anchor={usageButton.current} context={context} consumption={usage?.consumption} alert={usage?.alert} navigator={navigator} agent={agent} alertsSupported={kernelEntrySupportsUsageAlert(agent ? kernels.byId[agent.kernelId] : undefined)} onSaved={refreshUsage} onClose={() => { setPanel(null); usageButton.current?.focus() }} /></Suspense> : null}
+    {panel === "usage" && usageButton.current && hasUsage ? <AgentUsageMenu key={agent ? `${agent.kernelId}:${agent.sessionId}:${agent.agentId}` : "none"} anchor={usageButton.current} context={context} consumption={usage?.consumption} alert={usage?.alert} navigator={navigator} agent={agent} alertsSupported={kernelEntrySupportsUsageAlert(agent ? kernels.byId[agent.kernelId] : undefined)} onSaved={refreshUsage} onClose={() => { setPanel(null); usageButton.current?.focus() }} /> : null}
     {panel === "dictation" && dictationKernel && microphone.current ? <DictationModelMenu trigger={microphone.current} ready={() => notify("Dictation on this machine is ready.")} dictation={navigator.dictation} kernelId={dictationKernel} close={() => { setPanel(null); input.current?.focus() }} chosen={chooseDictationSetup} settings={() => { setPanel(null); openDictationSettings(dictationKernel) }} /> : null}
     {panel === "newRoom" ? (() => {
       const dialogPendingMachine = machineRoom.pendingMachineFor(dialogDraftKey)

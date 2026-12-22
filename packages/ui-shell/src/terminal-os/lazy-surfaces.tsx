@@ -231,3 +231,16 @@ type LocalUiContinuityProps = ComponentProps<typeof import("./data/use-local-ui-
 const localUiContinuity = openedSurface("local-ui-continuity.load", () => import("./data/use-local-ui-continuity.js"), (module, props: LocalUiContinuityProps) => <module.LocalUiContinuity {...props} />, () => null)
 /** Keeps the Desk and drafts on the page's own machine; a page without one never loads it. */
 export const LocalUiContinuity = localUiContinuity.Surface
+
+type AgentUsageMenuProps = ComponentProps<typeof import("./agent-usage-menu.js")["AgentUsageMenu"]>
+type AccountMenuProps = ComponentProps<typeof import("./settings-account-menu.js")["AccountMenu"]>
+type UninstallAppConfirmProps = ComponentProps<typeof import("./uninstall-app-confirm.js")["default"]>
+type VoiceCallsSettingsProps = ComponentProps<typeof import("./voice-calls-settings.js")["VoiceCallsSettings"]>
+const agentUsageMenu = openedSurface("agent-usage-menu.load", () => import("./agent-usage-menu.js"), (module, props: AgentUsageMenuProps) => <module.AgentUsageMenu {...props} />, props => failedOverlay("Usage", props.onClose), props => <DismissWhileLoading anchor={props.anchor} onClose={props.onClose} />)
+const accountMenu = openedSurface("account-menu.load", () => import("./settings-account-menu.js"), (module, props: AccountMenuProps) => <module.AccountMenu {...props} />, props => failedOverlay("Account", props.onClose), props => <DismissWhileLoading anchor={props.trigger} onClose={props.onClose} />)
+const uninstallAppConfirm = openedSurface("uninstall-app-confirm.load", () => import("./uninstall-app-confirm.js"), (module, props: UninstallAppConfirmProps) => <module.default {...props} />, props => failedOverlay("Uninstall", props.onClose))
+const voiceCallsSettings = openedSurface("voice-calls-settings.load", () => import("./voice-calls-settings.js"), (module, props: VoiceCallsSettingsProps) => <module.VoiceCallsSettings {...props} />, () => <ChunkLoadFailed message="Voice call settings did not load." />)
+export const AgentUsageMenu = agentUsageMenu.Surface
+export const AccountMenu = accountMenu.Surface
+export const UninstallAppConfirm = uninstallAppConfirm.Surface
+export const VoiceCallsSettings = voiceCallsSettings.Surface

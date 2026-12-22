@@ -157,7 +157,7 @@ import { useStartupTarget } from "./use-startup-target.js"
 import { Overlay as InviteOverlay } from "./overlay.js"
 import type { InviteHost } from "./startup-target.js"
 import type { CallScreenDrawn } from "./programs/phone/use-call-screen-drawn.js"
-import { AppsLauncher, DeskOverview, IncomingCallSurface, LazyOwnerViewIndicator, LocalUiContinuity, prefetchLazySurfaces, RoomWindow, RoomWindows, ShortcutHelp, WorkflowWindows } from "./lazy-surfaces.js"
+import { AppsLauncher, DeskOverview, IncomingCallSurface, LazyOwnerViewIndicator, LocalUiContinuity, prefetchLazySurfaces, RoomWindow, RoomWindows, ShortcutHelp, UninstallAppConfirm, WorkflowWindows } from "./lazy-surfaces.js"
 
 
 export type TerminalOsOptions = {
@@ -1370,13 +1370,13 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
         onDeleteApp={requestAppUninstall} modalOpen={uninstallTarget !== null}
         onClose={opened => { setOverlayQuery(undefined); setOverlay(null); if (opened) openShellAppView(opened.kernelId, opened.installationId, opened.name) }} /> : null}
       {session.status === "ready" && overlay === "rooms" ? <RoomWindows state={session.state} navigator={navigator} outline={outline} close={closeOverlay} newRoom={openNewRoomFromOverlay} choose={chooseOverviewWindow} openRoom={openRoomFromOverlay} /> : null}
-      {uninstallTarget ? <Suspense fallback={null}><UninstallAppConfirm navigator={navigator} target={uninstallTarget} host={host} onClose={() => setUninstallTarget(null)} onUninstalled={(target, watchReinstall) => {
+      {uninstallTarget ? <UninstallAppConfirm navigator={navigator} target={uninstallTarget} host={host} onClose={() => setUninstallTarget(null)} onUninstalled={(target, watchReinstall) => {
         setUninstallTarget(null)
         const dockId = installedAppDockId(target.kernelId, target.installationId)
         if (dock.preferences.kept.includes(dockId)) dock.remove(dockId)
         change?.(current => closeAppViewTabs(current, target.kernelId, target.installationId))
         recordAnnouncement(previous => ({ message: `${target.name} uninstalled`, sequence: (previous?.sequence ?? 0) + 1, watchReinstall }))
-      }} /></Suspense> : null}
+      }} /> : null}
       {inviteUnavailable && <InviteOverlay label="Invite" className="app-popup work-editor-popup" layer="app-popup-layer" onClose={dismissInvite}><PlaceholderView icon="link" title="Invite links are unavailable" line="This build does not accept invite links." /></InviteOverlay>}
       {windowClose.confirmation}
       {uiSurface}
@@ -1459,7 +1459,6 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
 const PhoneStatusBar = lazy(() => withWindowDecoders(import("./phone-status-bar.js")))
 const LazyBrowserAudioPill = lazy(() => import("./browser-audio-indicator.js").then(m => ({ default: m.BrowserAudioPill })))
 const LazyDeviceLockScreen = lazy(() => import("./lock-screen.js"))
-const UninstallAppConfirm = lazy(() => import("./uninstall-app-confirm.js"))
 const phoneAssistantHost = deferredChunk("phone-assistant-host", () => import("./phone-assistant-host.js"))
 export const loadPhoneAssistantHost = phoneAssistantHost.load
 const PhoneAssistantHostSlot = memo(function PhoneAssistantHostSlot(props: Omit<ComponentProps<typeof import("./phone-assistant-host.js")["default"]>, "waitingSessions">) {
