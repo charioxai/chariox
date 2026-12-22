@@ -207,7 +207,26 @@ type AdoptedSheetSlot = { raw: string; rendered: string; sheet: CSSStyleSheet }
 type Styled = { kind: 'css' | 'attr'; raw: string; node: Element; keys: string[]; fontStyle?: Mirror2FontStyle } | { kind: 'adopted'; raw: string[]; node: Document | ShadowRoot; keys: string[]; adopted?: AdoptedSheetSlot[] }
 // The kernel's still for a canvas proven clear (kernel-browser-mirror2.mjs CLEAR_STILL: a 1x1 transparent PNG).
 const CLEAR_STILL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII='
-const PENDING_IMAGE = 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%220%22 height=%220%22/%3E'
+const PENDING_IMAGE_START = 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%22'
+const PENDING_IMAGE = `${PENDING_IMAGE_START}0%22 height=%220%22/%3E`
+const INTRINSIC_IMAGE_SIZE = /^(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)$/
+/** A well-formed `chariox-intrinsic` ("240x160", CSS px), or null. */
+function intrinsicSize(intrinsic?: string): [number, number] | null {
+  const match = intrinsic ? INTRINSIC_IMAGE_SIZE.exec(intrinsic) : null
+  if (!match) return null
+  const width = Number(match[1]), height = Number(match[2])
+  return width >= 0.001 && height >= 0.001 && width <= 65536 && height <= 65536 ? [width, height] : null
+}
+function pendingImageUrl(intrinsic?: string): string {
+  const size = intrinsicSize(intrinsic)
+  return size ? `${PENDING_IMAGE_START}${size[0]}%22 height=%22${size[1]}%22 viewBox=%220 0 ${size[0]} ${size[1]}%22/%3E` : PENDING_IMAGE
+}
+/** The shown picture lays out like the pending one, to the pixel its own size was rounded to (a low-quality preview is tiny). */
+function sameShape(image: HTMLImageElement, intrinsic?: string): boolean {
+  const size = intrinsicSize(intrinsic), { naturalWidth, naturalHeight } = image
+  if (!size) return true
+  return Math.abs(naturalWidth - naturalHeight * size[0] / size[1]) <= 1 || Math.abs(naturalHeight - naturalWidth * size[1] / size[0]) <= 1
+}
 
 /** What a reply put on the wire: its deflated body and the base64 of the resources and tiles beside it. */
 function wireBytes(packet: Mirror2WirePacket): number {
@@ -505,6 +524,7 @@ export class BrowserMirror2Renderer {
   private deferredRoot: [number, number] | null = null
   private lastKernelRootScroll: [number, number] | null = null
   private deferredFlushTimer: ReturnType<typeof setTimeout> | undefined
+  private atRestAnchor: { base: [number, number]; timer: ReturnType<typeof setTimeout> } | null = null
   private scrollCooldownSuppressed = false // after a click/key handoff: the in-flight scroll_to answer ends viewer ownership at once
   private wheel = new Mirror2Wheel(fn => requestAnimationFrame(fn), handle => cancelAnimationFrame(handle))
   private scrollPendingForDoc(): boolean {
@@ -1878,6 +1898,71 @@ export class BrowserMirror2Renderer {
   }
   private targetScrolling(target: Node): boolean { return this.targetScrollRemainingMs(target) > 0 }
   private rootScrolling(): boolean { return this.doc ? this.targetScrolling(this.doc) : performance.now() - this.localRootScrollAt < 500 || !this.kernelOwnsScroll && ([...this.rootScrollReplies].some(q => q.epoch.document_id === this.documentId) || this.queue.some(q => q.action.kind === 'scroll_to' && q.action.node_id === null && q.epoch.document_id === this.documentId)) }
+  // While the viewer owns root scroll, capture topmost in-flow viewport anchors before applying DOM/CSS deltas
+  // so above-the-fold insertions or resizes (e.g. ads) keep visible content stationary like native scroll anchoring.
+  private pickScrollAnchors(doc: Document, packetOps?: readonly Mirror2Op[]): Array<{ el: Element; top: number }> {
+    const view = doc.defaultView, html = doc.documentElement, body = doc.body
+    if (!view || !html || !body || view.scrollY <= 0) return []
+    const htmlId = this.ids.get(html), htmlAuthored = htmlId ? this.styled.get(`${htmlId}#style`) : undefined
+    if (htmlAuthored?.kind === 'attr' && /\boverflow-anchor\s*:\s*none\b/i.test(htmlAuthored.raw)) return []
+    const vw = view.innerWidth, vh = view.innerHeight
+    if (!(vw > 0 && vh > 0) || typeof doc.elementsFromPoint !== 'function') return []
+    const packetScrollTargets = new Set<Element>()
+    for (const op of packetOps ?? []) {
+      if (op.op === 'scroll') {
+        const node = this.dom.get(op.id)
+        if (node?.nodeType === 1) packetScrollTargets.add(node as Element)
+      }
+    }
+    const isNestedScroller = (node: Element, st: CSSStyleDeclaration): boolean => {
+      if (node === html || node === body) return false
+      if (this.deferred.has(node) || packetScrollTargets.has(node)) return true
+      const oy = st.overflowY
+      if (oy === 'scroll') return true
+      if ((oy === 'auto' || oy === 'overlay') && (node.scrollTop !== 0 || node.scrollHeight > node.clientHeight + 1)) return true
+      if (oy === 'hidden' && node.scrollTop !== 0) return true
+      return false
+    }
+    const anchors: Array<{ el: Element; top: number }> = [], seen = new Set<Element>()
+    html.style.removeProperty('overflow-anchor')
+    try {
+      if (view.getComputedStyle(html).overflowAnchor === 'none') return []
+      const yRatios = [0.1, 0.22, 0.36, 0.52], xRatios = [0.5, 0.25, 0.75]
+      for (const yr of yRatios) {
+        if (anchors.length >= 3) break
+        const py = Math.min(vh - 1, Math.max(1, Math.round(vh * yr)))
+        for (const xr of xRatios) {
+          if (anchors.length >= 3) break
+          const px = Math.min(vw - 1, Math.max(1, Math.round(vw * xr)))
+          for (const el of doc.elementsFromPoint(px, py)) {
+            if (el === html || el === body) continue
+            // Keep root anchors outside independently scrolling descendants by stepping up to the
+            // outermost nested scroller box so inner feed scrolls do not look like root layout shifts.
+            let candidate = el
+            for (let up = el.parentElement, depth = 0; up && up !== html && up !== body && depth < 64; up = up.parentElement, depth++) {
+              if (isNestedScroller(up, view.getComputedStyle(up))) candidate = up
+            }
+            if (seen.has(candidate)) break
+            let excluded = false
+            for (let cur: Element | null = candidate, depth = 0; cur && cur !== html && depth < 64; cur = cur.parentElement, depth++) {
+              const st = view.getComputedStyle(cur)
+              if (st.overflowAnchor === 'none' || st.position === 'fixed' || st.position === 'sticky' || st.position === 'absolute') { excluded = true; break }
+            }
+            if (excluded) continue
+            const rect = candidate.getBoundingClientRect()
+            if (!(rect.width > 0 && rect.height > 0) || rect.bottom <= 0 || rect.top >= vh) continue
+            seen.add(candidate)
+            anchors.push({ el: candidate, top: rect.top })
+            break
+          }
+        }
+      }
+    } finally {
+      html.style.setProperty('overflow-anchor', 'none', 'important')
+    }
+    anchors.sort((a, b) => (a.top >= 0 ? 0 : 1) - (b.top >= 0 ? 0 : 1) || (a.top >= 0 ? a.top - b.top : b.top - a.top))
+    return anchors
+  }
   private clearDeferredScrollFlush(): void {
     if (this.deferredFlushTimer !== undefined) { clearTimeout(this.deferredFlushTimer); this.deferredFlushTimer = undefined }
   }
@@ -1887,6 +1972,26 @@ export class BrowserMirror2Renderer {
     if (!rootDoc || el.ownerDocument === rootDoc) return null
     const frame = el.ownerDocument.defaultView?.frameElement as Element | null
     return frame && frame.ownerDocument !== el.ownerDocument ? frame : null
+  }
+  private clearAtRestAnchor(): void {
+    if (this.atRestAnchor) { clearTimeout(this.atRestAnchor.timer); this.atRestAnchor = null }
+  }
+  private holdAtRestAnchor(base: [number, number]): void {
+    this.clearAtRestAnchor()
+    const timer = setTimeout(() => {
+      if (!this.atRestAnchor || this.atRestAnchor.timer !== timer) return
+      this.atRestAnchor = null
+      if (this.disposed || !this.doc || this.targetScrolling(this.doc) || !this.lastKernelRootScroll) return
+      const view = this.frame.contentWindow
+      if (!view) return
+      const [kx, ky] = this.lastKernelRootScroll
+      if (Math.abs(view.scrollX - kx) >= 1 || Math.abs(view.scrollY - ky) >= 1) {
+        const prev = this.applying; this.applying = true
+        try { scrollInstantly(view, kx, ky); this.applied.set(this.doc, [view.scrollX, view.scrollY]) }
+        finally { this.applying = prev }
+      }
+    }, 180)
+    this.atRestAnchor = { base: [base[0], base[1]], timer }
   }
   private wheelOwner(hitTarget: Element | null, doc: Document, dx: number, dy: number): Element | null {
     const view = doc.defaultView
@@ -2610,7 +2715,7 @@ export class BrowserMirror2Renderer {
     this.applied.delete(target)
     // The viewer's own scroll is the last writer of this scroller.
     this.deferred.delete(target); if (target.nodeType === 9) this.deferred.delete((target as Document).documentElement)
-    if (target === this.doc) this.deferredRoot = null
+    if (target === this.doc) { this.deferredRoot = null; this.clearAtRestAnchor() }
     const at = performance.now()
     this.localScrollAt = at; this.kernelOwnsScroll = false; this.scrollCooldownSuppressed = false; this.scrollTargets.add(target)
     this.localScrollByTarget.set(target, at); this.kernelOwnsByTarget.set(target, false)
@@ -2974,20 +3079,23 @@ export class BrowserMirror2Renderer {
     return url || null
   }
   // An image with a source but no bytes here yet (in flight, or a lazy image the page has not loaded) shows an empty
-  // image of no intrinsic size, laid out like the kernel's pending image: without a src Chromium draws its alt text.
+  // image, since without a src Chromium draws its alt text. It takes the size the source already decoded
+  // (`chariox-intrinsic`), or none while the source is pending or broken there too.
   // One that already shows a picture keeps it until the bytes of the next arrive, as Chromium does, so a density or
-  // source upgrade never collapses its box.
+  // source upgrade never collapses its box. Only a next picture the source already shows in another shape replaces
+  // it at once: its box would be wrong.
   private image(id: string, element: Element, key: string | null): void {
     const url = key ? this.resources.get(key) ?? null : null
     const shown = element.getAttribute(element.namespaceURI === NS.svg ? 'href' : 'src')
-    if (url || !key || !shown || shown === PENDING_IMAGE) this.showImage(id, element, key, url)
+    const replaced = element.localName === 'img' && !sameShape(element as HTMLImageElement, this.records.get(id)?.attrs?.['chariox-intrinsic'])
+    if (url || !key || !shown || shown.startsWith(PENDING_IMAGE_START) || replaced) this.showImage(id, element, key, url)
     const record = this.records.get(id); if (record) { if (key) record.res = key; else delete record.res }
     if (record?.kind === 'tile' && element.localName === 'video') this.tilePoster(record, element as HTMLElement)
   }
   private showImage(id: string, element: Element, key: string | null, url: string | null): void {
     // A candidate at another density (`chariox-density`, the kernel's pick for this viewer) keeps that intrinsic size.
     if (element.localName === 'img') {
-      const density = Number(this.records.get(id)?.attrs?.['chariox-density'] ?? 1)
+      const attrs = this.records.get(id)?.attrs, density = Number(attrs?.['chariox-density'] ?? 1)
       if (url && Number.isFinite(density) && density > 0 && density !== 1) {
         // Width descriptors (`w` + `sizes`) omit `src` from HTML srcset candidate selection, so keeping `src`
         // satisfies `:not([src])` / `[src=""]` selectors (e.g. wired.com) while preserving exact density at any DPR.
@@ -3001,7 +3109,7 @@ export class BrowserMirror2Renderer {
         element.removeAttribute('sizes')
         // Re-setting the same `src` URL after removing `srcset` keeps Blink's cached candidate density unless cleared first.
         if (hadSrcset && url) element.removeAttribute('src')
-        if (url || key) element.setAttribute('src', url ?? PENDING_IMAGE); else element.removeAttribute('src')
+        if (url || key) element.setAttribute('src', url ?? pendingImageUrl(attrs?.['chariox-intrinsic'])); else element.removeAttribute('src')
       }
     }
     else if (element.localName === 'input' && (element as HTMLInputElement).type === 'image') { if (url || key) element.setAttribute('src', url ?? PENDING_IMAGE); else element.removeAttribute('src') }
@@ -3458,7 +3566,7 @@ export class BrowserMirror2Renderer {
       this.releasePointer()
     }
     const savedRange = packet.reset && packet.document_id === this.documentId && (this.pointerDown || this.selectionHold) ? rememberMirror2Range(this.doc, node => this.ids.has(node)) : null
-    let rangeRestored = false
+    let rangeRestored = false, anchoredRoot: [number, number] | null = null
     this.regionSlots?.restoreLayout(packet)
     // When a warm BFCache history preview iframe is already on screen, wait two animation frames (bounded by 50ms for
     // backgrounded tabs) so Chromium commits and paints it before synchronous reset DOM construction occupies the main thread.
@@ -3484,6 +3592,10 @@ export class BrowserMirror2Renderer {
       if (viewport !== this.gutterViewport) { this.gutterViewport = viewport; this.gutterStale = true }
       if (packet.reset) { this.resetSerial++; this.gutterStale = true; this.gutterSheetsStale = true; this.clearFrameCursor(); this.clearPickedHolds(); this.reset(packet, scrolls); this.focusSent = null; this.pointerFocus = null; this.clearFocusHold(); this.focusWithheld = undefined; this.selectionWithheld = undefined; this.clearEditableCaret(); this.selectionSent = ''; this.selectionHold = null; this.selectionFailure = false }
       mark('apply_build')
+      const hasDomLayoutOps = !packet.reset && (packet.ops ?? []).some(op => op.op === 'children' || op.op === 'attr' || op.op === 'css' || op.op === 'adopted' || op.op === 'size' || op.op === 'text')
+      const hasLayoutOps = hasDomLayoutOps || (!packet.reset && complete.length > 0)
+      const canAnchorAtRest = this.currentSettled && packet.snapshot_complete !== false && hasDomLayoutOps
+      const scrollAnchors = !this.navigation.holding && (this.targetScrolling(this.doc) ? hasLayoutOps : canAnchorAtRest) ? this.pickScrollAnchors(this.doc, packet.ops) : []
       for (const op of packet.ops ?? []) this.op(op, scrolls)
       mark('apply_ops')
       if (!packet.reset && complete.length > 0) {
@@ -3519,7 +3631,7 @@ export class BrowserMirror2Renderer {
       // Release kept boxes and attach fonts before settling gutters and scroll positions so scroll clamping sees the final layout
       // height and initial resets avoid laying out twice.
       if (packet.snapshot_complete === true) this.releaseKept()
-      if (packet.reset) { this.deferred.clear(); this.deferredRoot = null; this.clearDeferredScrollFlush(); this.wheel.cancel() }
+      if (packet.reset) { this.deferred.clear(); this.deferredRoot = null; this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.wheel.cancel() }
       for (const [element, x, y] of scrolls) {
         const doc = (element as Node).nodeType === 9 ? element as unknown as Document : element === element.ownerDocument.documentElement ? element.ownerDocument : null
         const target: Node = doc ?? element
@@ -3539,15 +3651,43 @@ export class BrowserMirror2Renderer {
         const view = this.frame.contentWindow!, position = rootScroll ?? packet.scroll, prevRoot = this.applied.get(this.doc)
         const kernelRootChanged = !prevKernelRoot || prevKernelRoot[0] !== packet.scroll[0] || prevKernelRoot[1] !== packet.scroll[1]
         const freshAtOrigin = force && packet.document_id !== this.documentId && !prevRoot && !rootScroll && position[0] === 0 && position[1] === 0
+        const applyScrollAnchor = (syncKernel: boolean): boolean => {
+          if (!scrollAnchors.length) return false
+          const chosen = scrollAnchors.find(a => a.el.isConnected && a.el.getBoundingClientRect().height > 0)
+          const dy = chosen ? chosen.el.getBoundingClientRect().top - chosen.top : 0
+          if (Math.abs(dy) < 1) return false
+          const beforeY = view.scrollY
+          scrollInstantly(view, view.scrollX, Math.max(0, beforeY + dy))
+          const actualDy = view.scrollY - beforeY
+          if (Math.abs(actualDy) < 0.5) return false
+          this.wheel.shift(this.doc!, 0, actualDy)
+          this.applied.set(this.doc!, [view.scrollX, view.scrollY])
+          if (syncKernel && (Math.abs(view.scrollX - packet.scroll[0]!) >= 1 || Math.abs(view.scrollY - packet.scroll[1]!) >= 1)) {
+            anchoredRoot = [view.scrollX, view.scrollY]
+          }
+          return true
+        }
         if (force || !this.targetScrolling(this.doc)) {
           this.deferredRoot = null
+          if (force || rootScroll || kernelRootChanged) this.clearAtRestAnchor()
+          const holdBase = this.atRestAnchor?.base
+          const holdActive = !!holdBase && !kernelRootChanged && holdBase[0] === packet.scroll[0] && holdBase[1] === packet.scroll[1]
           if (freshAtOrigin) {
             this.applied.set(this.doc, [0, 0])
+          } else if (!force && !rootScroll && !kernelRootChanged && applyScrollAnchor(false)) {
+            this.holdAtRestAnchor([packet.scroll[0]!, packet.scroll[1]!])
+          } else if (holdActive) {
+            // Keep the bounded speculative at-rest anchor across interleaved non-shifting packets
+            // until Blink's deferred scroll reconciliation arrives or the timer reconciles back.
           } else if (force || rootScroll || !prevRoot || prevRoot[0] !== position[0] || prevRoot[1] !== position[1]) {
             scrollInstantly(view, position[0]!, position[1]!); this.applied.set(this.doc, [view.scrollX, view.scrollY])
           }
-        } else if (kernelRootChanged && !this.targetScrollPending(this.doc)) {
-          this.deferredRoot = [position[0]!, position[1]!]
+        } else {
+          this.clearAtRestAnchor()
+          if (applyScrollAnchor(true)) this.deferredRoot = null
+          else if (kernelRootChanged && !this.targetScrollPending(this.doc)) {
+            this.deferredRoot = [position[0]!, position[1]!]
+          }
         }
         this.scheduleDeferredScrollFlush()
       }
@@ -3591,6 +3731,7 @@ export class BrowserMirror2Renderer {
     if (this.typeAhead.length) this.flushTypeAhead()
     if (rangeRestored) this.syncSelection(this.doc)
     if (rootScroll && (rootScroll[0] !== packet.scroll[0] || rootScroll[1] !== packet.scroll[1])) this.enqueue({kind:'scroll_to',node_id:null,x:rootScroll[0]!,y:rootScroll[1]!})
+    else if (anchoredRoot && this.acceptsInput) this.enqueue({kind:'scroll_to',node_id:null,x:anchoredRoot[0],y:anchoredRoot[1]})
     Object.assign(this.frame.dataset, { mirrorSequence: String(packet.sequence), mirrorDocument: packet.document_id, mirrorRegions: String(this.counts.tile), mirrorMasks: String(this.counts.mask), mirrorCssWidth: String(packet.css_width), mirrorCssHeight: String(packet.css_height) })
     this.regionSlots?.apply(packet)
     this.timed(packet.reset ? 'apply_reset' : 'apply_delta', started)
@@ -3736,6 +3877,7 @@ export class BrowserMirror2Renderer {
         if (op.name === 'style' && element === element.ownerDocument.documentElement) (element as HTMLElement).style.setProperty('overflow-anchor', 'none', 'important')
         if (op.name === 'href' && record.res !== undefined && element.localName === 'use') this.image(op.id, element, record.res) // its sprite file + the new fragment
         if (op.name === 'chariox-density' && record.res !== undefined && element.localName === 'img') this.image(op.id, element, record.res)
+        if (op.name === 'chariox-intrinsic' && record.res !== undefined && element.localName === 'img' && !this.resources.has(record.res)) this.image(op.id, element, record.res)
         if (op.name !== 'style' && record.kind === 'tile' && this.tileUrls.has(op.id)) this.paintTile(op.id, element as HTMLElement)
         break
       }
@@ -3856,7 +3998,7 @@ export class BrowserMirror2Renderer {
     this.clearAllCheckedHolds()
     this.cancelPendingMove(); if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
     this.previewUrl = undefined
-    this.regionSlots?.close(Boolean(options?.preserveFrame)); this.cursorAsk?.close(); this.cursorRegion = null; this.disposed = true; this.clearDeferredScrollFlush(); this.deferredRoot = null; this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.clearPickedHolds(); this.releasePointer(); this.queue=[]; this.pendingInputs=0; this.progressed(); this.wheel.close(); this.scrollTargets.clear(); if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
+    this.regionSlots?.close(Boolean(options?.preserveFrame)); this.cursorAsk?.close(); this.cursorRegion = null; this.disposed = true; this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.deferredRoot = null; this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.clearPickedHolds(); this.releasePointer(); this.queue=[]; this.pendingInputs=0; this.progressed(); this.wheel.close(); this.scrollTargets.clear(); if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
     const owner = this.container.ownerDocument
     owner.removeEventListener('keydown', this.holdKeys, true)
     owner.removeEventListener('pointerdown', this.arrestWheelOnThumb, true)
