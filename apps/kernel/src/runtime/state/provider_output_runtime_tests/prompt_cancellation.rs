@@ -1410,13 +1410,18 @@ async fn assert_claude_stream_json_cancellation_settles(
     )
     .with_agent_id(agent.id());
     let script = r#"import os,sys,time,signal
+def write_pid(path,pid):
+ tmp=path+'.tmp'
+ with open(tmp,'w') as f:
+  f.write(str(pid))
+ os.replace(tmp,path)
 if not os.path.exists(sys.argv[1]):
- open(sys.argv[3],'w').write(str(os.getpid()))
+ write_pid(sys.argv[3],os.getpid())
  pid=os.fork()
  if pid==0:
   os.setsid()
   signal.signal(signal.SIGINT,signal.SIG_IGN)
-  open(sys.argv[1],'w').write(str(os.getpid()))
+  write_pid(sys.argv[1],os.getpid())
   while os.path.exists(sys.argv[2]): time.sleep(.01)
   os._exit(0)
 for line in sys.stdin: pass
@@ -1472,21 +1477,25 @@ for line in sys.stdin: pass
         run_id: run.id().into(),
         marker: marker.clone(),
     };
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while !tool_pid_file.exists() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the real stream-json child must start its detached tool");
-    let tool_pid: u32 = std::fs::read_to_string(&tool_pid_file)
-        .unwrap()
-        .parse()
-        .unwrap();
-    let root_pid: u32 = std::fs::read_to_string(&root_pid_file)
-        .unwrap()
-        .parse()
-        .unwrap();
+    let (tool_pid, root_pid): (u32, u32) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let (Ok(tool_raw), Ok(root_raw)) = (
+                    std::fs::read_to_string(&tool_pid_file),
+                    std::fs::read_to_string(&root_pid_file),
+                ) {
+                    if let (Ok(tool_pid), Ok(root_pid)) = (
+                        tool_raw.trim().parse::<u32>(),
+                        root_raw.trim().parse::<u32>(),
+                    ) {
+                        return (tool_pid, root_pid);
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the real stream-json child must start its detached tool");
     let busy_process = busy_actor.then(|| {
         runtime
             .owned
@@ -1675,7 +1684,10 @@ for line in sys.stdin: pass
                                 .is_some_and(|end| !matches!(bytes.get(end + 2), Some(b'Z' | b'X')))
                         })
                 };
-                if !live(root_pid) && !live(tool_pid) {
+                let abort_context_captured = busy_process.as_ref().is_none_or(|process| {
+                    process.prompt_abort_context().as_deref() == Some(cancelled_prompt_id.as_str())
+                });
+                if !live(root_pid) && !live(tool_pid) && abort_context_captured {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
