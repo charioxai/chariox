@@ -129,7 +129,6 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .phone-cards[data-dragging] { scroll-snap-type: none; }
   .terminal-os .phone-card { position: relative; display: flex; flex-direction: column; gap: var(--density-gap); flex: 0 0 72vw; height: 68dvh; scroll-snap-align: center; contain: layout style; will-change: transform, translate, opacity; transition: translate calc(var(--desk-slide-duration) * 0.18) ease-out, opacity calc(var(--desk-slide-duration) * 0.18) ease-out; }
   .terminal-os .phone-card[data-swiping-up="true"] { transition: none; }
-  .terminal-os .phone-card[data-swiping-up="true"] .phone-card-screen { box-shadow: none !important; }
   .terminal-os .phone-card-head { display: flex; align-items: center; gap: var(--density-gap); min-width: 0; padding-inline: var(--density-pad-block); text-align: left; }
   .terminal-os .phone-card-icon { display: grid; place-items: center; flex: none; width: var(--density-row); height: var(--density-row); border: var(--rule); border-radius: var(--density-radius); background: var(--panel); color: var(--ink); }
   .terminal-os .phone-card-icon .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); }
@@ -198,7 +197,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .phone-bar-menu button { min-height: var(--touch-target); width: 100%; }
   .terminal-os .phone-bar-menu :is(.machine-chip, [data-window-start]) { display: flex; align-items: center; gap: var(--density-gap); margin: 0; max-width: none; }
   .terminal-os .phone-bar .provider-usage-menu { position: fixed; top: var(--system-row-h); right: var(--density-radius); left: auto; max-width: calc(100vw - var(--overlay-scrollbar-gutter)); }
-  .terminal-os .shell > .dock { inset: auto 0 0; flex-direction: row; align-items: center; gap: 0.25rem; width: auto; height: calc(var(--phone-dock-height) + env(safe-area-inset-bottom)); padding: 0 max(0.25rem, env(safe-area-inset-right)) env(safe-area-inset-bottom) max(0.25rem, env(safe-area-inset-left)); background: var(--chrome); border-top: var(--rule); transform: translate3d(0, 0, 0); will-change: transform; transition: transform calc(var(--desk-slide-duration) * 0.18) cubic-bezier(.22, 1, .36, 1); }
+  .terminal-os .shell > .dock { inset: auto 0 0; flex-direction: row; align-items: center; gap: 0.25rem; width: auto; height: calc(var(--phone-dock-height) + env(safe-area-inset-bottom)); padding: 0 max(0.25rem, env(safe-area-inset-right)) env(safe-area-inset-bottom) max(0.25rem, env(safe-area-inset-left)); background: var(--chrome); border-top: var(--rule); transform: none; transition: transform calc(var(--desk-slide-duration) * 0.18) cubic-bezier(.22, 1, .36, 1); }
   .terminal-os .shell[data-phone-window="true"] > .dock { transform: translate3d(0, 100%, 0); opacity: 0; pointer-events: none; }
   .terminal-os .shell[data-phone-window="true"] > .dock:not([data-home-dragging="true"]) { content-visibility: hidden; }
   .terminal-os .dock-edge, .terminal-os .shell .window-resize-handle, .terminal-os .shell .inner-panel-width-splitter, .terminal-os .shell .desktop-tile-separator, .terminal-os .shell .window-header, .terminal-os .agents-panel :is([data-action="pin-panel"],[data-action="panel-width"]) { display: none; }

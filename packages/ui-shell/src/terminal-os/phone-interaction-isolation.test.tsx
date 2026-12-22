@@ -16146,8 +16146,16 @@ test("1394 Wave 210: RoomTranscript streaming activity, tool, blob, prompt, fail
   }
 })
 
-test("Row 1394: the resting phone prompt bar holds no graphics layer of its own", () => {
-  const rules = [...phonePromptStyles.matchAll(/([^{}]*\.prompt-bar[^{}]*)\{([^{}]*)\}/g)]
-  assert.ok(rules.some(([, selector, body]) => selector!.trim() === ".terminal-os .shell > .prompt-bar" && /transition: transform/.test(body!)), "the bar still slides")
-  for (const [, selector, body] of rules) assert.doesNotMatch(body!, /will-change/, selector)
+test("Row 1394: the resting phone prompt bar and dock hold no graphics layer of their own", () => {
+  // Chrome gives an element its own layer for will-change and for any 3D transform, also translate3d with no depth.
+  const resting = [
+    [phonePromptStyles, ".terminal-os .shell > .prompt-bar"],
+    [phonePromptStyles, '.terminal-os .shell[data-phone-window="true"] > .prompt-bar'],
+    [phoneShellStyles, ".terminal-os .shell > .dock"],
+  ] as const
+  for (const [styles, selector] of resting) {
+    const bodies = [...styles.matchAll(/([^{}]*)\{([^{}]*)\}/g)].filter(([, rule]) => rule!.trim() === selector).map(([, , body]) => body!)
+    assert.ok(bodies.some((body) => /transform: (?:none|translateY)/.test(body)), `${selector} sets its resting place`)
+    for (const body of bodies) assert.doesNotMatch(body, /will-change|translate3d|translateZ/, selector)
+  }
 })
