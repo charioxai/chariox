@@ -183,8 +183,13 @@ export class NotesController {
     ++this.refreshId
     if (this.selection) { this.selection = null; this.changed() }
   }
+  /** True while the overlay owns a bubble, composer, in-flight read, dismissal, or local clear that target/selection changes must retire. */
+  hasLiveState(): boolean {
+    return Boolean(this.selection || this.composing || this.composePending || this.selectionFlight || this.dismissed || this.locallyCleared)
+  }
   /** Mirror packets clear an existing bubble without waiting for the capture poll. */
   syncSelection() {
+    if (!this.hasLiveState()) return
     try {
       if (this.context().surface.hasSelection === false && !this.composing && !this.composePending) {
         this.locallyCleared = false
@@ -195,7 +200,10 @@ export class NotesController {
   }
   /** The kernel selection read in flight, if any (read fresh: other reads start while this one waits). */
   private readInFlight() { return this.selectionFlight }
-  syncTarget() { try { this.context() } catch { /* Context clears private state before rejecting. */ } }
+  syncTarget() {
+    if (!this.hasLiveState()) return
+    try { this.context() } catch { /* Context clears private state before rejecting. */ }
+  }
   private async capture(command: Parameters<typeof notesRequest>[0], c: ReturnType<NotesController["context"]>) {
     const flight = this.send(command, c)
     this.selectionFlight = flight
