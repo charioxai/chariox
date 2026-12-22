@@ -22,7 +22,8 @@ export function createPromptSurfaceMouseController<TimerHandle, MouseEvent exten
       copyPending = false
       // MP-08 / MP-10: the renderer completes selection synchronously before
       // dispatching later edits in this stdin chunk. Retain only its text.
-      if (text) deps.scheduleTimer(() => { deps.copyText(text) }, deps.delayMs)
+      const delayMs = Number.isFinite(deps.delayMs) && deps.delayMs > 0 ? deps.delayMs : 0
+      if (text) deps.scheduleTimer(() => { deps.copyText(text) }, delayMs)
     },
     handleMouseUp(event) {
       if (!deps.isPrimaryButton(event)) {
