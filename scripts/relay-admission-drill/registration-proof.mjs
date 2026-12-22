@@ -3,22 +3,23 @@
 // challenge; the impersonator is refused and never displaces it; the kernel registers again after a relay restart.
 // Usage: RELAY_BIN=<chariox-relay> KERNEL_BIN=<chariox-kernel> DRILL_STATE=<empty scratch dir> DRILL_EVIDENCE=<dir>
 //   node scripts/relay-admission-drill/registration-proof.mjs
-// Every token and HMAC secret is minted here for this run and never printed.
+// Every token and signing key is minted here for this run and never printed.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { appendFileSync, mkdirSync, openSync } from 'node:fs'
-import { createHash, createHmac, generateKeyPairSync, randomBytes, sign } from 'node:crypto'
+import { appendFileSync, mkdirSync, openSync, readFileSync } from 'node:fs'
+import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto'
 import { createRequire } from 'node:module'
 import net from 'node:net'
+import { relayTestIssuer } from '../lib/relay-test-issuer.mjs'
 
 const repo = new URL('../..', import.meta.url).pathname.replace(/\/$/, '')
 const WebSocket = createRequire(`${repo}/packages/kernel-client/package.json`)('ws')
 const { RELAY_BIN, KERNEL_BIN, DRILL_STATE, DRILL_EVIDENCE } = process.env
 assert.ok(RELAY_BIN && KERNEL_BIN && DRILL_STATE && DRILL_EVIDENCE, 'set RELAY_BIN, KERNEL_BIN, DRILL_STATE and DRILL_EVIDENCE')
+const LOCAL_PROTOCOL = JSON.parse(readFileSync(`${repo}/fixtures/protocol-versions.json`, 'utf8')).local
 const KERNEL_ID = 'drill-kernel', REALM = 'drill-realm', ISSUER = 'drill-cloud'
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const sha256hex = text => createHash('sha256').update(text).digest('hex')
-const b64url = value => Buffer.from(value).toString('base64url')
 const record = entry => {
   console.log(JSON.stringify(entry))
   appendFileSync(`${DRILL_EVIDENCE}/registration-proof.jsonl`, JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n')
@@ -46,12 +47,10 @@ async function stop(child) {
   await exited
 }
 
-// A scoped relay token as Cloud issues it (HS256 over the hosted claims).
-function relayToken(secret, claims) {
+// A relay grant as Cloud issues it, signed for this relay only.
+function relayGrant(issuer, claims) {
   const now = Math.floor(Date.now() / 1000)
-  const body = { iss: ISSUER, realm_id: REALM, iat: now, exp: now + 3600, jti: randomBytes(8).toString('hex'), ...claims }
-  const input = `${b64url('{"alg":"HS256","typ":"JWT"}')}.${b64url(JSON.stringify(body))}`
-  return `${input}.${createHmac('sha256', secret).update(input).digest('base64url')}`
+  return issuer.sign({ iss: ISSUER, realm_id: REALM, iat: now, exp: now + 3600, jti: randomBytes(8).toString('hex'), ...claims })
 }
 
 function open(url) {
@@ -137,13 +136,13 @@ try {
   await stop(kernelProcess); await stop(relayProcess)
 
   // Hosted relay: the kernel's token is bound to its key, as Cloud issues it.
-  const secret = randomBytes(32).toString('hex')
-  const scoped = { CHARIOX_RELAY_SCOPED_ISSUER: ISSUER, CHARIOX_RELAY_SCOPED_HMAC_SECRET: secret }
-  const kernelToken = relayToken(secret, {
+  const issuer = relayTestIssuer({ audience: url, realms: REALM })
+  const scoped = { CHARIOX_RELAY_SCOPED_ISSUER: ISSUER, ...issuer.env }
+  const kernelToken = relayGrant(issuer, {
     sub: KERNEL_ID, subject_kind: 'kernel', allowed_actions: ['daemon.register', 'daemon.heartbeat'],
     public_key_thumbprint: sha256hex(kernelKey),
   })
-  const clientToken = relayToken(secret, {
+  const clientToken = relayGrant(issuer, {
     sub: 'drill-client', subject_kind: 'client', allowed_actions: ['client.connect'], allowed_targets: [KERNEL_ID],
   })
   relayProcess = await relay(port, scoped)
@@ -155,7 +154,7 @@ try {
   const ownPublicKey = impersonatorKey.publicKey.export({ format: 'der', type: 'spki' }).subarray(-65).toString('base64')
   const registration = {
     auth_token: kernelToken, daemon_id: KERNEL_ID, machine_id: 'impersonator-machine', os_name: 'Linux',
-    kernel_started_at_ms: Date.now(), public_key: kernelKey,
+    kernel_started_at_ms: Date.now(), public_key: kernelKey, local_protocol: LOCAL_PROTOCOL,
   }
   const asKernel = await impersonate(url, registration, impersonatorKey.privateKey)
   check('impersonator_with_kernel_public_key_refused',
