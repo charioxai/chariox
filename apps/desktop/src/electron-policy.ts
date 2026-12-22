@@ -5,6 +5,7 @@
 // https sign-in page that the control plane redirects the app's own load to), never embeds a
 // general-purpose browser, and fences renderer permissions away from untrusted/srcdoc frames.
 
+import { join } from "node:path"
 import { DEFAULT_CONTROL_PLANE_URL } from "@chariox/kernel-client/default-control-plane"
 
 export const DEFAULT_CLOUD_CONTROL_PLANE_URL = DEFAULT_CONTROL_PLANE_URL
@@ -290,6 +291,14 @@ export function buildContextMenuSpec(params: {
     return [{ role: "copy" }]
   }
   return []
+}
+
+/**
+ * The folder that holds a person's sign-in and local data. Electron derives it from the app name, so the
+ * name people see ("Chariox") would start them in an empty one. An explicit `--user-data-dir` still wins.
+ */
+export function pinnedUserDataPath(appDataPath: string, hasUserDataDirSwitch: boolean): string | null {
+  return hasUserDataDirSwitch ? null : join(appDataPath, "@chariox", "desktop")
 }
 
 export function isBenignLoadAbort(error: unknown): boolean {

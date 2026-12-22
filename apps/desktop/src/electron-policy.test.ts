@@ -20,6 +20,7 @@ import {
   MAX_SIGN_IN_HOP_MS,
   MAX_SIGN_IN_HOP_STEPS,
   parseElectronLaunchOptions,
+  pinnedUserDataPath,
   resolveActivateMode,
   resolveElectronLaunchTarget,
   sanitizeDisplayUrl,
@@ -460,4 +461,12 @@ test("tracker#390 (c): default Cloud address without configuration points to the
   assert.equal(DEFAULT_CLOUD_CONTROL_PLANE_URL, "https://staging.chariox.com")
   const opts = parseElectronLaunchOptions([], {})
   assert.equal(opts.controlPlaneUrl.href, "https://staging.chariox.com/terminal")
+})
+
+test("tracker#392: the app is named Chariox and keeps the data folder people already have", () => {
+  const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { productName?: string }
+  // Electron reads the menu's app name (About, Hide, Quit) from productName, and packagers name the bundle after it.
+  assert.equal(manifest.productName, "Chariox")
+  assert.equal(pinnedUserDataPath("/data", false), "/data/@chariox/desktop")
+  assert.equal(pinnedUserDataPath("/data", true), null, "an explicit --user-data-dir wins")
 })

@@ -12,6 +12,7 @@ import {
   formatLoadErrorMessage,
   isBenignLoadAbort,
   parseElectronLaunchOptions,
+  pinnedUserDataPath,
   resolveActivateMode,
   resolveElectronLaunchTarget,
   shouldRecoverLocalReload,
@@ -21,6 +22,12 @@ import {
   type ElectronWebContentsGuard,
 } from "./electron-policy.js"
 import { machineAddress } from "./local-launch.js"
+
+// Before anything reads the profile: the app name decides this folder unless it is set here.
+const userDataPath = pinnedUserDataPath(app.getPath("appData"), app.commandLine.hasSwitch("user-data-dir"))
+if (userDataPath !== null) app.setPath("userData", userDataPath)
+// macOS otherwise names the About panel after the bundle, which is "Electron" when run from source.
+app.setAboutPanelOptions({ applicationName: app.name })
 
 const WINDOW_WEB_PREFERENCES = {
   sandbox: true,
