@@ -121,6 +121,51 @@ test("actionability accepts a hit inside the target's own shadow tree", () => {
   assert.equal(actionabilityFunction.call(target).state, "ready");
 });
 
+test("actionability accepts slotted light-DOM hits inside shadow targets and detects composed inert ancestors", () => {
+  const ownerWindow = {
+    getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+  };
+  ownerWindow.top = ownerWindow;
+
+  // Slotted light-DOM span projected into a Shadow DOM button's <slot>.
+  const shadowButton = {
+    isConnected: true,
+    scrollIntoView: () => {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 32 }),
+    matches: () => false,
+    closest: () => null,
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    contains: () => false,
+    isContentEditable: false,
+  };
+  const slot = { parentElement: shadowButton, hasAttribute: () => false, matches: () => false };
+  const slottedSpan = { assignedSlot: slot, hasAttribute: () => false, matches: () => false };
+  shadowButton.ownerDocument = {
+    defaultView: ownerWindow,
+    elementFromPoint: () => slottedSpan,
+  };
+  assert.equal(actionabilityFunction.call(shadowButton).state, "ready");
+
+  // Shadow DOM button inside an inert host reports disabled rather than obscured/ready.
+  const inertHost = { hasAttribute: (n) => n === "inert", matches: (s) => s === "[inert]" };
+  const inertShadow = { host: inertHost };
+  const inertBtn = {
+    ...shadowButton,
+    getRootNode: () => inertShadow,
+  };
+  assert.equal(actionabilityFunction.call(inertBtn).state, "disabled");
+
+  // Light-DOM button slotted inside an inert Shadow DOM container reports disabled.
+  const inertDiv = { hasAttribute: (n) => n === "inert", matches: (s) => s === "[inert]" };
+  const inertSlot = { parentElement: inertDiv, hasAttribute: () => false, matches: () => false };
+  const slottedInInert = {
+    ...shadowButton,
+    assignedSlot: inertSlot,
+  };
+  assert.equal(actionabilityFunction.call(slottedInInert).state, "disabled");
+});
+
 test("actionability converts nested-frame coordinates through border and padding insets", () => {
   const topWindow = {
     getComputedStyle: () => ({ paddingLeft: "4px", paddingTop: "5px" }),
