@@ -30,6 +30,7 @@ const upstreamTexts = { ittapi: 'ittapi.txt', 'ittapi-sys': 'ittapi.txt' }
 const native = [
   { name: 'Bun, the runtime inside chariox and chariox-setup', version: '1.4.2', licence: 'MIT, with LGPL-2.0 JavaScriptCore', source: 'https://github.com/oven-sh/bun/tree/bun-v1.4.2', file: 'bun.md' },
   { name: 'OpenH264, downloaded from Cisco on first use', version: '2.6.0', licence: 'BSD-2-Clause, with Cisco\'s AVC/H.264 conditions', source: 'https://www.openh264.org', file: 'openh264.txt' },
+  { name: 'LobeHub icons, the Antigravity mark', version: '1.106.0', licence: 'MIT', source: 'https://github.com/lobehub/lobe-icons', file: 'lobe-icons.txt' },
   { name: 'Rust standard library', version: 'of the pinned toolchain', licence: 'MIT OR Apache-2.0', source: 'https://github.com/rust-lang/rust', file: 'rust-std.txt' },
   { name: 'libwebp', version: 'of the build system', licence: 'BSD-3-Clause', source: 'https://github.com/webmproject/libwebp', file: 'libwebp.txt' },
   { name: 'libyuv', version: 'of the build system', licence: 'BSD-3-Clause', source: 'https://chromium.googlesource.com/libyuv/libyuv', file: 'libyuv.txt' },
@@ -91,7 +92,7 @@ const text = renderNotices([
   'Each keeps its own licence; the numbers point to the texts that follow the lists.',
   'The display codec libraries carry their notices beside them, and built-in Apps',
   'carry theirs inside the App package.',
-], [['Rust crates', rustPackages()], ['npm packages', npmPackages()], ['Native code', native]],
+], [['Rust crates', rustPackages()], ['npm packages', npmPackages()], ['Native code and artwork', native]],
 name => readFileSync(join(root, 'LICENSES', `${name}.txt`), 'utf8'))
 
 if (!process.argv.includes('--check')) writeFileSync(output, text)
