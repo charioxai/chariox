@@ -2736,14 +2736,36 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // MP-10 wheel bytes: images (by element) near the viewport, with their CSS
     // size; element images elsewhere wait until the view comes near them.
     const nearImages = margin => {
-      const near = [], all = [];
+      const near = [], visible = [], all = [];
       for (const [id, key] of resOf) {
         const node = nodes.get(id); if (!node?.isConnected) continue;
         if (!cssKeys.has(key)) all.push(key);
         const r = node.getBoundingClientRect(), view = node.ownerDocument.defaultView ?? window;
-        if (r.width > 0 && r.height > 0 && r.bottom > -margin && r.top < view.innerHeight + margin && r.right > -margin && r.left < view.innerWidth + margin) near.push([key, Math.ceil(r.width), Math.ceil(r.height)]);
+        if (r.width > 0 && r.height > 0 && r.bottom > -margin && r.top < view.innerHeight + margin && r.right > -margin && r.left < view.innerWidth + margin) {
+          near.push([key, Math.ceil(r.width), Math.ceil(r.height)]);
+          if (r.bottom > 0 && r.top < view.innerHeight && r.right > 0 && r.left < view.innerWidth) {
+            let shown = true;
+            for (let at = node, depth = 0; at && depth < 32; depth++) {
+              const atView = at.ownerDocument?.defaultView ?? view;
+              const style = atView?.getComputedStyle?.(at);
+              if (style && ((at === node && style.visibility !== 'visible') || Number(style.opacity) === 0 || (at !== node && style.contentVisibility === 'hidden'))) { shown = false; break; }
+              const root = at.getRootNode?.();
+              at = at.assignedSlot ?? at.parentElement ?? (root?.nodeType === 11 ? root.host ?? null : null);
+            }
+            if (shown && view !== window) {
+              for (let cur = view, hop = 0; cur && cur !== window && hop < 16; cur = cur.parent, hop++) {
+                const frame = cur.frameElement;
+                if (!frame) { shown = false; break; }
+                const fr = frame.getBoundingClientRect(), pv = frame.ownerDocument?.defaultView ?? window;
+                const fs = pv?.getComputedStyle?.(frame);
+                if (!(fr.width > 0 && fr.height > 0 && fr.bottom > 0 && fr.top < pv.innerHeight && fr.right > 0 && fr.left < pv.innerWidth) || (fs && (fs.visibility !== 'visible' || Number(fs.opacity) === 0))) { shown = false; break; }
+              }
+            }
+            if (shown) visible.push(key);
+          }
+        }
       }
-      return { near, all };
+      return { near, visible, all };
     };
     // Protocol 501: an external sprite file as the viewer may use it: its SVG shapes, paint servers and styles
     // rebuilt element by element (no scripts, foreign content, images, links or animation; url() only to
