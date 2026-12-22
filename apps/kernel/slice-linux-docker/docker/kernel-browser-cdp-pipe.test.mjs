@@ -81,6 +81,27 @@ test('MP-08/MP-10 an oversized CDP reply fails only its own request', async () =
  await connection.close();
 });
 
+test('MP-08/MP-10 an oversized flat-session CDP reply with sessionId before id fails only its own request', async () => {
+ const { input, output, connection } = pipe();
+ const longSession = '0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF';
+ const big = connection.send('DOMSnapshot.captureSnapshot', { computedStyles: [] }, longSession);
+ const rejected = assert.rejects(big, /exceeds/);
+ await Promise.resolve();
+ const wire = JSON.parse(input.read().toString().slice(0, -1));
+ const head = Buffer.from(`{"sessionId":"${longSession}","id":${wire.id},"result":{"strings":["`);
+ output.write(head);
+ for (let n = 0; n < 17; n++) output.write(Buffer.alloc(1024 * 1024, 65));
+ output.write(Buffer.from('"]}}\0'));
+ await rejected;
+ assert.equal(connection.isOpen(), true, 'oversized flat-session reply must not kill the whole CDP pipe');
+ const next = connection.send('Browser.getVersion');
+ await Promise.resolve();
+ const again = JSON.parse(input.read().toString().slice(0, -1));
+ output.write(JSON.stringify({ id: again.id, result: { product: 'Chrome' } }) + '\0');
+ assert.deepEqual(await next, { product: 'Chrome' });
+ await connection.close();
+});
+
 // MP-08/MP-10/MP-11: an App handler owns its request until reply or connection loss.
 test('private CDP can wait for a handler beyond the default round trip', async () => {
  const {input,output,connection}=pipe();
