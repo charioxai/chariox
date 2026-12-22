@@ -24,9 +24,19 @@ import { useAction } from "../data/use-action.js"
 import { renameMachineThrough } from "../data/rename-machine-through.js"
 import { findProcessPath, jobDestinations, queuedLaunches, type MachineNode } from "./process-tree.js"
 import { ActionControl } from "../action-control.js"
+import { failMachineEnvelope, mergeMachineDetail, useMachineCommands } from "./machine-commands.js"
 
 const waitingCount = (node: MachineNode): number => node.rows !== null ? node.rows.filter(row => row.state.kind !== "running").length + queuedLaunches(node) : node.launch ? 1 : node.children.reduce((sum, child) => sum + waitingCount(child), 0)
 const toggle = (before: ReadonlySet<string>, id: string) => { const next = new Set(before); next.has(id) ? next.delete(id) : next.add(id); return next }
+
+type TreeChange = "expand" | "collapse" | "toggle"
+const changed = (before: ReadonlySet<string>, id: string, open: boolean) => { const next = new Set(before); open ? next.add(id) : next.delete(id); return next }
+
+/** The rows from a machine down to each node that `matches`. */
+const pathsTo = (node: MachineNode, matches: (node: MachineNode) => boolean, above: readonly MachineNode[] = []): readonly (readonly MachineNode[])[] => {
+  const path = [...above, node]
+  return [...(above.length > 0 && matches(node) ? [path] : []), ...node.children.flatMap(child => pathsTo(child, matches, path))]
+}
 
 interface TableRow {
   readonly id: string
@@ -103,6 +113,61 @@ export function MachineTable<Row extends TableRow, Offline extends OfflineRow & 
     table.current?.querySelector('[data-focused="true"]')?.scrollIntoView?.({block: "nearest"})
     setScrollToFocus(false)
   }, [scrollToFocus])
+  const changeTree = (target: string, change: TreeChange): { readonly name: string } | { readonly code: string; readonly message: string } => {
+    const same = (name: string) => name.trim().toLowerCase() === target.trim().toLowerCase()
+    if (same("offline") && !rows.some(row => same(row.name))) {
+      if (offline.length === 0) return { code: "offline_empty", message: "There are no offline machines to expand or collapse." }
+      setOfflineOpen(open => change === "toggle" ? !open : change === "expand")
+      return { name: "Offline" }
+    }
+    const find = (matchesRow: (row: Row) => boolean, matches: (node: MachineNode) => boolean) => rows.flatMap(row => [
+      ...(matchesRow(row) ? [{ row, path: [row.node] as readonly MachineNode[] }] : []),
+      ...pathsTo(row.node, matches).map(path => ({ row, path })),
+    ])
+    const byId = find(row => row.id === target || row.node.id === target, node => node.id === target || node.kernelId === target)
+    const byName = byId.length > 0 ? byId : find(row => same(row.name), node => same(node.label))
+    // A machine and the kernel on it may share a name: the outermost row is the one meant.
+    const depth = Math.min(...byName.map(found => found.path.length))
+    const found = byName.filter(match => match.path.length === depth)
+    if (!found[0]) return { code: "node_not_found", message: `No machine or tree row "${target}".` }
+    if (found.length > 1) return { code: "node_ambiguous", message: `${found.length} rows are named "${target}"; use one of these ids: ${found.map(match => depth === 1 ? match.row.id : match.path[depth - 1]!.id).join(", ")}.` }
+    const { row, path } = found[0], node = path[depth - 1]!, name = depth === 1 ? row.name : node.label
+    if (phone) {
+      // On a phone a row opens as its own page, one per level.
+      setPhonePath(before => {
+        const open = path.every((step, at) => before[at] === step.id)
+        return (change === "toggle" ? !open : change === "expand") ? open ? before : path.map(step => step.id) : open ? before.slice(0, depth - 1) : before
+      })
+      return { name }
+    }
+    if (node.children.length === 0) return { code: "nothing_to_expand", message: `"${name}" has no rows below it.` }
+    if (depth === 1) setExpanded(before => changed(before, row.id, change === "toggle" ? !before.has(row.id) : change === "expand"))
+    else {
+      if (change === "expand") setExpanded(before => changed(before, row.id, true))
+      setCollapsed(before => change === "expand" ? path.reduce((next, step) => changed(next, step.id, false), before)
+        : changed(before, node.id, change === "collapse" || !before.has(node.id)))
+    }
+    return { name }
+  }
+  useMachineCommands(table, envelope => {
+    if (envelope.command.kind !== "view") return
+    // A phone page would cover the other tab.
+    if (envelope.command.tab === "images") setPhonePath([])
+    // A command that names a tab belongs to the window, which passes the rest on once that tab shows.
+    if (envelope.command.tab !== undefined || table.current?.closest("[role='tabpanel'][hidden]")) return
+    for (const change of ["expand", "collapse", "toggle"] as const) {
+      const target = envelope.command[change]
+      if (target === undefined) continue
+      const result = changeTree(target, change)
+      if ("code" in result) return failMachineEnvelope(envelope, result.code, result.message)
+      envelope.handled = true
+      mergeMachineDetail(envelope, { [change]: result.name })
+    }
+    if (envelope.command.sortByDisk === undefined) return
+    setSort(envelope.command.sortByDisk ? { key: "disk", direction: "descending" } : null)
+    envelope.handled = true
+    mergeMachineDetail(envelope, { sort_by_disk: envelope.command.sortByDisk })
+  })
   const [killAll, setKillAll] = useState<MachineNode | null>(null)
   const perform = async (id: string, failureMessage: string, action: () => Promise<void>) => {
     setBusy(before => new Set([...before, id])); setKillAll(null)

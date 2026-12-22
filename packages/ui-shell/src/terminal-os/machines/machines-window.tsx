@@ -12,6 +12,7 @@ import { reportUiError } from "../ui-error.js"
 import { useStore } from "../use-store.js"
 import { machineRows, RowOrder, type MachineRow, type RowAction } from "./machine-rows.js"
 import { MachineTree } from "./machine-tree.js"
+import { runMachinesTabCommand, useMachineCommands, type MachinesTabs } from "./machine-commands.js"
 import { machinesStyles } from "./machines-styles.js"
 import { offlineRows, type OfflineRow } from "./offline-machines.js"
 import { machineTree, TreeOrder, type MachineNode } from "./process-tree.js"
@@ -26,12 +27,16 @@ type Confirmation =
 /** A waiting command the person asked to see: each request has its own sequence so asking again re-opens the row. */
 export interface MachinesFocus { readonly processId: string; readonly sequence: number }
 
+const onlyMachinesTab: MachinesTabs = { tabs: ["machines"], shown: () => "machines", select: () => {} }
+
 export function MachinesWindow({ navigator, outline, notify, focus = null }: {
   readonly focus?: MachinesFocus | null
   readonly navigator: Navigator
   readonly outline: readonly OutlineKernel[]
   readonly notify: (message: string) => void
 }) {
+  const viewRef = useRef<HTMLDivElement>(null)
+  useMachineCommands(viewRef, envelope => runMachinesTabCommand(envelope, viewRef.current!.ownerDocument, onlyMachinesTab))
   const feed = useProcessSamples(navigator, outline)
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set())
   const [confirm, setConfirm] = useState<Confirmation | null>(null)
@@ -82,7 +87,7 @@ export function MachinesWindow({ navigator, outline, notify, focus = null }: {
   }, [focus])
 
   return (
-    <div className="machines-view workflow-settings" data-machines-view {...cachedViewMarks("machines", true)}>
+    <div ref={viewRef} className="machines-view workflow-settings" data-machines-view {...cachedViewMarks("machines", true)}>
       <style>{machinesStyles}</style>
       <div className="view-tabs machines-tabs">
         <div className="machines-tablist" role="tablist" aria-label="Machines">

@@ -119,6 +119,44 @@ export async function sendMachineCommand(scope: Document | HTMLElement | null, c
   return { ok: true, ...(detail.detail ? { detail: detail.detail } : {}) }
 }
 
+export type MachinesTab = "machines" | "images"
+type MachineViewCommand = Extract<MachineCommand, { readonly kind: "view" }>
+
+/** What a Machines window tells the view command about its tabs. */
+export interface MachinesTabs {
+  readonly tabs: readonly MachinesTab[]
+  /** The tab whose content shows now; null while another view covers it. */
+  readonly shown: () => MachinesTab | null
+  readonly select: (tab: MachinesTab) => void
+}
+
+/**
+ * The window's half of a view command. It switches the tab, and hands what is left to the machine table once the table shows:
+ * a table that is not on screen has no listener yet.
+ */
+export function runMachinesTabCommand(envelope: MachineCommandEnvelope, doc: Document, window: MachinesTabs): void {
+  if (envelope.command.kind !== "view") return
+  const { tab, ...rest } = envelope.command as MachineViewCommand
+  const forTable = rest.expand !== undefined || rest.collapse !== undefined || rest.toggle !== undefined || rest.sortByDisk !== undefined
+  if (tab === undefined) {
+    if (window.shown() !== "machines") failMachineEnvelope(envelope, "machine_list_hidden", "The machine list is not showing; add \"tab\":\"machines\" to show it.")
+    return
+  }
+  if (!window.tabs.includes(tab)) return failMachineEnvelope(envelope, "tab_unavailable", `This Machines window has no ${tab === "images" ? "Images" : "Machines"} tab.`)
+  if (tab === "images" && forTable) return failMachineEnvelope(envelope, "invalid_input", "expand, collapse, toggle and sort_by_disk work on the Machines tab, not on Images.")
+  envelope.handled = true
+  attachMachinePending(envelope, (async () => {
+    if (window.shown() !== tab) window.select(tab)
+    for (let turn = 0; turn < 20 && window.shown() !== tab; turn++) await new Promise(resolve => setTimeout(resolve, 50))
+    if (window.shown() !== tab) return failMachineEnvelope(envelope, "tab_not_shown", "The tab has not changed: Rent a machine is open and first asks what to do with the new machine. The tab opens once that question is answered.")
+    mergeMachineDetail(envelope, { tab })
+    if (!forTable) return
+    const result = await sendMachineCommand(doc, rest)
+    if (result.ok) mergeMachineDetail(envelope, result.detail ?? {})
+    else failMachineEnvelope(envelope, result.code, result.message)
+  })())
+}
+
 /** Listens for Machines & Kernels commands on the owning document while the component's element is mounted. */
 export function useMachineCommands(ref: RefObject<HTMLElement | null>, run: (envelope: MachineCommandEnvelope) => void): void {
   useEffect(() => {
