@@ -6,6 +6,7 @@ import { setFlagsFromString } from 'node:v8'
 import { runInNewContext } from 'node:vm'
 import { validateMirror2Packet, validateMirror2Record, validateMirror2Css, mirror2SandboxCsp, decodeMirror2Records, resolveMirror2Sheets } from './browser-mirror2-security.js'
 import { Mirror2Inflater, browserMirror2MinimumProtocolVersion, attachBrowserMirror2, BrowserMirror2Renderer, kernelScriptingCss, kernelScriptingMedia } from './browser-mirror2.js'
+import { Mirror2Navigation } from './browser-mirror2-navigation.js'
 import { RelayFrameReceiver } from './relay-frame-transport.js'
 import type { Mirror2Packet, Mirror2Record } from './browser-mirror2-types.js'
 
@@ -838,4 +839,56 @@ test('MP-08/MP-10/MP-11 native font requirements are bounded and target a known 
  assert.throws(()=>validateMirror2Packet(base(nodes,{ops:[{op:'fonts',id:'n1',required:[],family:'unexpected'}]}as any),new Map()),/unsafe mirror fonts/)
  validateMirror2Packet(base(nodes,{ops:[{op:'fonts',id:'n1',required:[],absent:['-apple-system','segoe ui']}]}),new Map())
  for(const absent of ['x',[1],['a"b'],['a\\b'],['a{b'],[''],['x'.repeat(129)],['a','a'],Array.from({length:65},(_,i)=>`f${i}`)])assert.throws(()=>validateMirror2Packet(base(nodes,{ops:[{op:'fonts',id:'n1',required:[],absent}]}as any),new Map()),/unsafe mirror fonts/)
+})
+
+test('MP-08/MP-10/MP-11 Mirror2Navigation never appends a spare iframe or reveals after close() or preserve()', async () => {
+ const fakeContainer = () => {
+  const frames: any[] = []
+  const container = {
+   frames,
+   append(frame: any) { frames.push(frame) },
+   ownerDocument: {
+    createElement() {
+     const listeners = new Map<string, Set<() => void>>()
+     const frame: any = {
+      inert: false,
+      style: { cssText: '', display: 'block', visibility: 'hidden', pointerEvents: '' },
+      contentDocument: { body: {}, defaultView: { innerHeight: 800, innerWidth: 1280 }, scrollingElement: { scrollHeight: 1600, scrollWidth: 1280 } },
+      setAttribute() {},
+      addEventListener(type: string, fn: () => void) { (listeners.get(type) ?? listeners.set(type, new Set()).get(type)!).add(fn) },
+      removeEventListener(type: string, fn: () => void) { listeners.get(type)?.delete(fn) },
+      remove() { const idx = frames.indexOf(frame); if (idx >= 0) frames.splice(idx, 1) },
+     }
+     return frame
+    },
+   },
+  }
+  return container
+ }
+
+ // Scenario 1: hold() -> present() -> close() -> late release() / present() / prepare() must not leak a spare iframe
+ const c1 = fakeContainer()
+ const nav1 = new Mirror2Navigation(c1 as unknown as HTMLElement)
+ nav1.hold()
+ nav1.present(true)
+ assert.equal(nav1.readyToPresent, true)
+ nav1.close()
+ assert.equal(c1.frames.length, 0)
+ nav1.release()
+ nav1.present(true)
+ assert.equal(nav1.viewportFilled(), false)
+ await nav1.prepare()
+ assert.equal(c1.frames.length, 0, 'closed navigation must not append a spare or replacement iframe')
+ assert.equal(nav1.painted, false)
+
+ // Scenario 2: hold() -> present() -> preserve() -> late release() must not append a spare iframe
+ const c2 = fakeContainer()
+ const nav2 = new Mirror2Navigation(c2 as unknown as HTMLElement)
+ nav2.hold()
+ nav2.present(true)
+ nav2.preserve()
+ assert.equal(c2.frames.length, 1)
+ nav2.release()
+ assert.equal(c2.frames.length, 1, 'preserved navigation must not append a spare iframe on late release()')
+ assert.equal(nav2.frame.style.visibility, 'hidden')
 })

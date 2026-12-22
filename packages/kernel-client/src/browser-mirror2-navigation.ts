@@ -79,6 +79,7 @@ export class Mirror2Navigation {
   loaded: Promise<void>
   painted = false
   readyToPresent = false
+  private closed = false
   private filled = false
   private filledAt = 0
   private deferred = false
@@ -109,8 +110,9 @@ export class Mirror2Navigation {
     return [frame, loaded]
   }
   async prepare(): Promise<void> {
+    if (this.closed) return
     this.cancelEmpty(); this.cancelSparse()
-    this.cancelLoad?.()
+    this.cancelLoad?.(); this.cancelLoad = undefined
     if (this.painted) { this.held?.remove(); this.held = this.frame; this.held.inert = true }
     else this.frame.remove() // a second navigation retires only its unpainted prefix
     this.painted = false; this.readyToPresent = false; this.filled = false; this.filledAt = 0
@@ -122,6 +124,7 @@ export class Mirror2Navigation {
     await this.loaded
   }
   present(complete = false): void {
+    if (this.closed) return
     if (!complete) this.cancelEmpty()
     // Native video owns paint while incomplete continuation records arrive.
     // Defer visibility/layout until completion can actually release that view.
@@ -134,7 +137,7 @@ export class Mirror2Navigation {
         const frame = this.frame
         this.emptyTimer = setTimeout(() => {
           this.emptyTimer = undefined
-          if (this.frame === frame && frame.contentDocument?.body) { this.reveal(); this.onEmptyPaint?.() }
+          if (!this.closed && this.frame === frame && frame.contentDocument?.body) { this.reveal(); this.onEmptyPaint?.() }
         }, 2000)
       }
       return
@@ -146,7 +149,7 @@ export class Mirror2Navigation {
         const frame = this.frame
         this.sparseTimer = setTimeout(() => {
           this.sparseTimer = undefined
-          if (this.frame === frame && !this.painted && frame.contentDocument && hasVisibleMirrorContent(frame.contentDocument)) { this.reveal(); this.onEmptyPaint?.() }
+          if (!this.closed && this.frame === frame && !this.painted && frame.contentDocument && hasVisibleMirrorContent(frame.contentDocument)) { this.reveal(); this.onEmptyPaint?.() }
         }, SPARSE_HOLD_MS)
       }
       return
@@ -156,6 +159,7 @@ export class Mirror2Navigation {
   // A held, still-parsing document is ready once content continues below the fold (so the viewport is fully
   // serialized, in document order) and covers the viewport. Evaluated at most every 250 ms: it lays out a growing tree.
   viewportFilled(): boolean {
+    if (this.closed) return false
     if (this.filled) return true
     const doc = this.frame.contentDocument, view = doc?.defaultView, now = performance.now()
     if (!this.deferred || !doc || !view || now - this.filledAt < 250) return false
@@ -165,9 +169,10 @@ export class Mirror2Navigation {
     return true
   }
   get holding(): boolean { return this.deferred }
-  hold(): void { this.deferred = true }
-  release(): void { this.deferred = false; if (this.readyToPresent) this.reveal() }
+  hold(): void { if (!this.closed) this.deferred = true }
+  release(): void { if (this.closed) return; this.deferred = false; if (this.readyToPresent) this.reveal() }
   private reveal(): void {
+    if (this.closed) return
     this.readyToPresent = true
     if (this.deferred) return
     this.cancelEmpty(); this.cancelSparse()
@@ -180,11 +185,12 @@ export class Mirror2Navigation {
     this.spare?.[0].remove(); this.spare = undefined
   }
   preserve(): void {
+    this.closed = true; this.readyToPresent = false; this.deferred = false
     this.dropSpare()
     this.cancelEmpty(); this.cancelSparse()
-    this.cancelLoad?.()
+    this.cancelLoad?.(); this.cancelLoad = undefined
     if (this.held) { this.frame.remove(); this.frame = this.held; this.held = undefined; this.painted = true }
     this.frame.inert = true; this.frame.style.pointerEvents = 'none'
   }
-  close(): void { this.dropSpare(); this.cancelEmpty(); this.cancelSparse(); this.cancelLoad?.(); this.frame.remove(); this.held?.remove(); this.held = undefined }
+  close(): void { this.closed = true; this.readyToPresent = false; this.deferred = false; this.painted = false; this.dropSpare(); this.cancelEmpty(); this.cancelSparse(); this.cancelLoad?.(); this.cancelLoad = undefined; this.frame.remove(); this.held?.remove(); this.held = undefined }
 }
