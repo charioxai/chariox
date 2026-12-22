@@ -333,6 +333,10 @@ fn any_order_of_merging_gives_the_same_contacts() {
 }
 
 fn shown(contacts: &[(&str, Details)]) -> Vec<Person> {
+    joined(contacts).people
+}
+
+fn joined(contacts: &[(&str, Details)]) -> People {
     let mut copy = Copy::new(1, NOW);
     for (id, details) in contacts {
         copy.create(id, details);
@@ -388,6 +392,46 @@ fn the_same_name_alone_or_a_short_number_joins_nobody() {
 }
 
 #[test]
+fn what_is_in_doubt_stays_apart_and_is_offered() {
+    let number = phone("+99 100 20001");
+    let with = |name: &str| named(name, std::slice::from_ref(&number));
+    let offered = |contacts: &[(&str, Details)]| {
+        let joined = joined(contacts);
+        assert_eq!(joined.people.len(), contacts.len(), "nothing is joined");
+        joined
+            .maybe_one
+            .into_iter()
+            .map(|(one, other)| format!("{one}{other}"))
+            .collect::<Vec<_>>()
+    };
+    // The same name, and nothing in common.
+    let other = named("Anna Example", &[phone("+99 100 20002")]);
+    assert_eq!(
+        offered(&[("a", with("Anna Example")), ("b", other)]),
+        ["ab"]
+    );
+    // A shared number, and one name is part of the other.
+    assert_eq!(
+        offered(&[("a", with("Anna")), ("b", with("Anna Example"))]),
+        ["ab"]
+    );
+    // A number alone that two people have. The two themselves are not in doubt.
+    assert_eq!(
+        offered(&[("a", with("Anna")), ("b", with("Bert")), ("c", with(""))]),
+        ["ac", "bc"]
+    );
+}
+
+#[test]
+fn one_person_saved_twice_is_joined_and_not_offered() {
+    let number = phone("+99 100 20001");
+    let with = |name: &str| named(name, std::slice::from_ref(&number));
+    let joined = joined(&[("a", with("Anna")), ("b", with("anna")), ("c", with(""))]);
+    assert_eq!(joined.people.len(), 1);
+    assert!(joined.maybe_one.is_empty());
+}
+
+#[test]
 fn only_the_card_named_last_is_the_persons_own() {
     let own = |name: &str| Details {
         is_me: true,
@@ -409,7 +453,7 @@ fn a_number_taken_out_of_a_joined_person_does_not_come_back_in_its_other_spellin
         "a",
         &named("Person A", &[phone("0100 20001"), phone("+99 100 20001")]),
     );
-    let shown = people(copy.records.values()).remove(0).details;
+    let shown = people(copy.records.values()).people.remove(0).details;
     assert_eq!(shown.items.len(), 1);
     let mut wanted = shown.clone();
     wanted.items.clear();
@@ -434,7 +478,7 @@ fn five_thousand_contacts_stay_five_thousand() {
         );
     }
     let started = std::time::Instant::now();
-    assert_eq!(people(copy.records.values()).len(), 5000);
+    assert_eq!(people(copy.records.values()).people.len(), 5000);
     println!("people() of 5000 contacts: {:?}", started.elapsed());
 }
 

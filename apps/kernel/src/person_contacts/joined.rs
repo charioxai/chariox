@@ -22,10 +22,18 @@ impl std::fmt::Debug for Person {
     }
 }
 
+/// The people a copy's contacts are.
+#[derive(Debug)]
+pub(crate) struct People {
+    pub(crate) people: Vec<Person>,
+    /// Two people, by the ids they are known by, who may be one. Nothing joins them but the person.
+    pub(crate) maybe_one: BTreeSet<(String, String)>,
+}
+
 /// The people these contacts are; every copy with the same contacts answers the same. Two contacts are one person
 /// when they share a number or an address and have the same name. One without a name joins the only name it shares a
-/// number or an address with; when that could be two people, it stays by itself.
-pub(crate) fn people<'a>(records: impl IntoIterator<Item = &'a ContactRecord>) -> Vec<Person> {
+/// number or an address with. What is in doubt stays apart and is named in `maybe_one`.
+pub(crate) fn people<'a>(records: impl IntoIterator<Item = &'a ContactRecord>) -> People {
     let mut contacts: Vec<Contact> = records
         .into_iter()
         .filter(|record| !record.is_deleted())
@@ -47,8 +55,12 @@ pub(crate) fn people<'a>(records: impl IntoIterator<Item = &'a ContactRecord>) -
             groups.join(one, other);
         }
     }
+    let mut in_doubt = Vec::new();
     let mut named_neighbours = BTreeMap::<usize, BTreeSet<usize>>::new();
     for &(one, other) in &pairs {
+        if is_part_of(&contacts[one].name, &contacts[other].name) {
+            in_doubt.push((one, other));
+        }
         for (unnamed, named) in [(one, other), (other, one)] {
             if contacts[unnamed].name.is_empty() && !contacts[named].name.is_empty() {
                 let unnamed = groups.first(unnamed);
@@ -58,10 +70,27 @@ pub(crate) fn people<'a>(records: impl IntoIterator<Item = &'a ContactRecord>) -
         }
     }
     for (unnamed, named) in named_neighbours {
-        if let (Some(named), 1) = (named.first(), named.len()) {
-            groups.join(unnamed, *named);
+        match (named.first(), named.len()) {
+            (Some(named), 1) => groups.join(unnamed, *named),
+            _ => in_doubt.extend(named.into_iter().map(|named| (unnamed, named))),
         }
     }
+    let mut first_of_name = BTreeMap::<&str, usize>::new();
+    for (index, contact) in contacts.iter().enumerate() {
+        if !contact.name.is_empty() {
+            let first = *first_of_name.entry(&contact.name).or_insert(index);
+            in_doubt.push((first, index));
+        }
+    }
+    let maybe_one = in_doubt
+        .into_iter()
+        .map(|(one, other)| (groups.first(one), groups.first(other)))
+        .filter(|(one, other)| one != other)
+        .map(|(one, other)| {
+            let id = |index: usize| contacts[index].record.id().to_owned();
+            (id(one.min(other)), id(one.max(other)))
+        })
+        .collect();
 
     let mut members = BTreeMap::<usize, Vec<&Contact>>::new();
     for (index, contact) in contacts.iter().enumerate() {
@@ -72,7 +101,15 @@ pub(crate) fn people<'a>(records: impl IntoIterator<Item = &'a ContactRecord>) -
     }
     let mut people: Vec<Person> = members.into_values().map(|members| one(&members)).collect();
     keep_latest_own_card(&mut people, &contacts);
-    people
+    People { people, maybe_one }
+}
+
+/// Whether one name is the other with something left out, as `anna` is of `anna example`.
+fn is_part_of(one: &str, other: &str) -> bool {
+    let words =
+        |name: &str| -> BTreeSet<String> { name.split_whitespace().map(str::to_owned).collect() };
+    let (one, other) = (words(one), words(other));
+    !one.is_empty() && !other.is_empty() && (one.is_subset(&other) || other.is_subset(&one))
 }
 
 struct Contact<'a> {

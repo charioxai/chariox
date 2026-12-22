@@ -7,7 +7,7 @@ mod joined;
 mod record;
 
 pub(crate) use details::{ContactHandle, Details, Item};
-pub(crate) use joined::{people, Person};
+pub(crate) use joined::{people, People, Person};
 pub(crate) use record::ContactRecord;
 
 #[cfg(test)]

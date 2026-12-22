@@ -190,7 +190,7 @@ fn five_thousand_contacts_are_stored_and_read() {
     let records = store.all().records;
     println!("5000 contacts read: {:?}", started.elapsed());
     let started = Instant::now();
-    assert_eq!(people(&records).len(), 5000);
+    assert_eq!(people(&records).people.len(), 5000);
     println!("5000 contacts made ready to show: {:?}", started.elapsed());
     let started = Instant::now();
     store
