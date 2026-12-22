@@ -528,8 +528,23 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
   const nextDirectoryPollMs = () => jitter(directoryFirstPollsMs[directoryPolls++] ?? directoryPollMs)
   /** The pause after this many failed attempts in a row. */
   const pauseFor = (attempt: number, minimum = 0) => jitter(Math.max(minimum, retryDelays[Math.min(attempt, retryDelays.length - 1)] ?? 10_000))
-  const schedule = deps.schedule ?? defaultSchedule
+  const rawSchedule = deps.schedule ?? defaultSchedule
   let closed = false
+  const activeTimers = new Set<() => void>()
+  const schedule = (run: () => void, delayMs: number): (() => void) => {
+    if (closed) return () => {}
+    let cancel: (() => void) | null = null
+    const stop = () => {
+      if (!activeTimers.delete(stop)) return
+      cancel?.()
+    }
+    activeTimers.add(stop)
+    cancel = rawSchedule(() => {
+      if (!activeTimers.delete(stop) || closed) return
+      run()
+    }, delayMs)
+    return stop
+  }
   const closeHooks = new Set<() => void | Promise<void>>()
   let syncing: Promise<void> | null = null
   let syncAgain = false
@@ -1605,6 +1620,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       displayedSnapshots.clear()
       for (const { cancel } of retries.values()) cancel()
       retries.clear()
+      for (const stop of [...activeTimers]) stop()
     },
   }
   return navigator
