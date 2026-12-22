@@ -29,8 +29,11 @@ export function completePane(element: Element | null | undefined, sync = true) {
 /** Within this many pixels of the content's end the reader counts as being at the end. */
 export const END_GAP = 24
 
-/** Whether the pane has a box to scroll: hidden (display: none, under a fullscreen view, a Room kept mounted behind another), squeezed to nothing, or in a page that is in the background, it has none. */
-export const hasLayout = (pane: HTMLElement) => pane.clientHeight > 0 && pane.clientWidth > 0 && pane.ownerDocument.visibilityState !== "hidden"
+/** Whether the pane has a box: hidden (display: none, under a fullscreen view, a Room kept mounted behind another) or squeezed to nothing, it has none. A page in the background keeps its panes' boxes. */
+export const hasBox = (pane: HTMLElement) => pane.clientHeight > 0 && pane.clientWidth > 0
+
+/** Whether the pane has a box to scroll: a pane in a page that is in the background has none, either. */
+export const hasLayout = (pane: HTMLElement) => hasBox(pane) && pane.ownerDocument.visibilityState !== "hidden"
 
 const SCROLL_KEYS = new Set(["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " "])
 
