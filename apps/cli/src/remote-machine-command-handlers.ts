@@ -54,22 +54,42 @@ export async function handleRemoteMachineSlashCommand(
   const args = command.args
   const subcommand = args[0]
   if (subcommand === "add") {
+    if (args.length > 1) {
+      deps.flashFooter("usage: /machine add", "error", "toast")
+      return
+    }
     await enrollOwnMachine(deps)
     return
   }
   if (subcommand === "list") {
+    if (args.length > 1) {
+      deps.flashFooter("usage: /machine list", "error", "toast")
+      return
+    }
     await listRemoteMachines(deps)
     return
   }
   if (subcommand === "kernels") {
+    if (args.length > 2) {
+      deps.flashFooter("usage: /machine kernels <machine-ref>", "error", "toast")
+      return
+    }
     await listRemoteMachineKernels(deps, args[1])
     return
   }
   if (subcommand === "approve") {
+    if (args.length > 2) {
+      deps.flashFooter("usage: /machine approve <machine-ref>", "error", "toast")
+      return
+    }
     await approveRemoteMachine(deps, args[1])
     return
   }
   if (subcommand === "forget") {
+    if (args.length > 2) {
+      deps.flashFooter("usage: /machine forget <machine-ref>", "error", "toast")
+      return
+    }
     await forgetRemoteMachine(deps, args[1])
     return
   }
@@ -81,7 +101,8 @@ async function listRemoteMachines(deps: RemoteMachineCommandHandlerDeps): Promis
     deps.flashFooter("remote machine discovery is unavailable in this build", "error", "toast")
     return
   }
-  const machines = await deps.listRemoteMachines()
+  const rawMachines = await deps.listRemoteMachines()
+  const machines = Array.isArray(rawMachines) ? rawMachines : []
   if (machines.length === 0) {
     deps.flashFooter("no live remote machines available through relay", "info")
     return
@@ -91,7 +112,8 @@ async function listRemoteMachines(deps: RemoteMachineCommandHandlerDeps): Promis
 
 function formatRemoteMachineSummary(machine: RemoteMachineSummary): string {
   const next = remoteMachineNextAction(machine)
-  return `${machine.display_name ?? machine.machine_alias ?? "-"} id=${machine.machine_id} status=${machine.trust_status ?? "pending"}${machine.online === false ? ",offline" : ""} kernels=${machine.kernel_count} providers=${(machine.available_providers ?? []).join(",") || "-"}${next ? ` next: ${next}` : ""}`
+  const providers = Array.isArray(machine.available_providers) ? machine.available_providers : []
+  return `${machine.display_name ?? machine.machine_alias ?? "-"} id=${machine.machine_id} status=${machine.trust_status ?? "pending"}${machine.online === false ? ",offline" : ""} kernels=${machine.kernel_count} providers=${providers.join(",") || "-"}${next ? ` next: ${next}` : ""}`
 }
 
 async function listRemoteMachineKernels(
@@ -102,13 +124,15 @@ async function listRemoteMachineKernels(
     deps.flashFooter("remote machine discovery is unavailable in this build", "error", "toast")
     return
   }
-  if (!machineRef) {
+  const normalizedRef = typeof machineRef === "string" ? machineRef.trim() : ""
+  if (!normalizedRef) {
     deps.flashFooter("usage: /machine kernels <machine-ref>", "error", "toast")
     return
   }
-  const kernels = await deps.listRemoteMachineKernels(machineRef)
+  const rawKernels = await deps.listRemoteMachineKernels(normalizedRef)
+  const kernels = Array.isArray(rawKernels) ? rawKernels : []
   if (kernels.length === 0) {
-    deps.flashFooter(`no live kernels found for machine ${machineRef}`, "info")
+    deps.flashFooter(`no live kernels found for machine ${normalizedRef}`, "info")
     return
   }
   deps.flashFooter(kernels.map(formatRemoteMachineKernelSummary).join("\n"), "info", "toast")
@@ -121,7 +145,8 @@ function formatRemoteMachineKernelSummary(kernel: RemoteMachineKernelSummary): s
       ? ` kernel_alias=${kernel.kernel_alias}`
       : ""
   const next = remoteKernelNextAction(kernel)
-  return `${displayName} id=${kernel.kernel_id}${kernelAlias} machine=${kernel.machine_alias ?? kernel.machine_id} readiness=${remoteKernelReadiness(kernel)} providers=${(kernel.available_providers ?? []).join(",") || "-"} accepting_remote_leases=${formatAcceptingRemoteLeases(kernel.accepting_remote_leases)} leased_agents=${kernel.leased_agent_count ?? 0} local_sessions=${kernel.local_session_count ?? 0}${next ? ` next: ${next}` : ""}`
+  const providers = Array.isArray(kernel.available_providers) ? kernel.available_providers : []
+  return `${displayName} id=${kernel.kernel_id}${kernelAlias} machine=${kernel.machine_alias ?? kernel.machine_id} readiness=${remoteKernelReadiness(kernel)} providers=${providers.join(",") || "-"} accepting_remote_leases=${formatAcceptingRemoteLeases(kernel.accepting_remote_leases)} leased_agents=${kernel.leased_agent_count ?? 0} local_sessions=${kernel.local_session_count ?? 0}${next ? ` next: ${next}` : ""}`
 }
 
 function formatAcceptingRemoteLeases(value: boolean | undefined): string {
@@ -177,11 +202,12 @@ async function approveRemoteMachine(
     deps.flashFooter("remote machine registration is unavailable in this build", "error", "toast")
     return
   }
-  if (!machineRef) {
+  const normalizedRef = typeof machineRef === "string" ? machineRef.trim() : ""
+  if (!normalizedRef) {
     deps.flashFooter("usage: /machine approve <machine-ref>", "error", "toast")
     return
   }
-  const machine = await deps.approveRemoteMachine(machineRef)
+  const machine = await deps.approveRemoteMachine(normalizedRef)
   await applyRemoteMachineCommandPatch(deps, machine, "upsert")
   deps.flashFooter(`approved remote machine ${machine.display_name ?? machine.machine_id}`, "info")
 }
@@ -194,11 +220,12 @@ async function forgetRemoteMachine(
     deps.flashFooter("remote machine registration is unavailable in this build", "error", "toast")
     return
   }
-  if (!machineRef) {
+  const normalizedRef = typeof machineRef === "string" ? machineRef.trim() : ""
+  if (!normalizedRef) {
     deps.flashFooter("usage: /machine forget <machine-ref>", "error", "toast")
     return
   }
-  const machine = await deps.forgetRemoteMachine(machineRef)
+  const machine = await deps.forgetRemoteMachine(normalizedRef)
   await applyRemoteMachineCommandPatch(deps, machine, "remove")
   deps.flashFooter(`forgot remote machine ${machine.display_name ?? machine.machine_id}`, "info")
 }
@@ -213,7 +240,8 @@ async function applyRemoteMachineCommandPatch(
     return
   }
 
-  const current = deps.getRemoteMachines()
+  const rawCurrent = deps.getRemoteMachines()
+  const current = Array.isArray(rawCurrent) ? rawCurrent : []
   const next = mode === "remove"
     ? current.filter((candidate) => candidate.machine_id !== machine.machine_id)
     : upsertRemoteMachine(current, machine)
@@ -227,13 +255,23 @@ function upsertRemoteMachine(
 ): RemoteMachineSummary[] {
   const index = current.findIndex((candidate) => candidate.machine_id === machine.machine_id)
   if (index === -1) {
-    return [{
-      ...machine,
-      kernel_count: 0,
-    }]
+    return [
+      ...current,
+      {
+        ...machine,
+        pending: machine.trust_status === "approved" ? false : true,
+        kernel_count: 0,
+      },
+    ]
   }
   return current.map((candidate, candidateIndex) =>
-    candidateIndex === index ? { ...candidate, ...machine } : candidate
+    candidateIndex === index
+      ? {
+          ...candidate,
+          ...machine,
+          ...(machine.trust_status === "approved" ? { pending: false } : {}),
+        }
+      : candidate
   )
 }
 
