@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { ReactNode } from "react"
+import { memo, type ReactNode } from "react"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { pinKeypadTypeStyles } from "./phone-type-styles.js"
 
 // The owner of the input handles each key. The pad never holds the PIN.
 const letters = ["", "ABC", "DEF", "GHI", "JKL", "MNO", "PQRS", "TUV", "WXYZ"]
 
-export function PinKeypad({ disabled, press, left, right }: {
+export const PinKeypad = memo(function PinKeypad({ disabled, press, left, right }: {
   readonly disabled: boolean
   readonly press: (digit: string) => void
   readonly left: ReactNode
@@ -27,7 +27,7 @@ export function PinKeypad({ disabled, press, left, right }: {
     {key("0", "")}
     {right}
   </div>
-}
+})
 
 export const pinPadStyles = pinKeypadTypeStyles + `
 .terminal-os :is(.shell, .device-lock-screen) .device-lock-keypad {

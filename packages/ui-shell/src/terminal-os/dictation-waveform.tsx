@@ -2,13 +2,14 @@
 // Shared neutral bottom-row live audio waveform for active dictation (phone & desktop).
 // Renders a flat dotted line when silent and neutral vertical level bars driven strictly by real mic audio.
 // No font-size declarations (TS1), no red/danger tokens, no opaque solid fills, registry tokens only.
+import { memo } from "react"
 import { Icon } from "./icon.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import type { DictationPhase } from "./use-dictation.js"
 
 export const dictationWaveformStyles = `
 .terminal-os .dictation-waveform { display: flex; align-items: center; justify-content: flex-end; gap: calc(var(--px) * 3); flex: 1 1 auto; min-width: calc(var(--px) * 44); height: calc(var(--px) * 24); padding: 0 calc(var(--px) * 6); overflow: hidden; }
-.terminal-os .dictation-waveform-bar { width: calc(var(--px) * 2); min-height: calc(var(--px) * 2); border-radius: calc(var(--px) * 999); background: color-mix(in srgb, var(--ink) 26%, transparent); flex: 0 0 auto; transition: height calc(80 * var(--ms)) ease-out, background-color calc(80 * var(--ms)) ease-out; }
+.terminal-os .dictation-waveform-bar { width: calc(var(--px) * 2); height: calc(var(--px) * 20); border-radius: calc(var(--px) * 999); background: color-mix(in srgb, var(--ink) 26%, transparent); flex: 0 0 auto; transform-origin: center; will-change: transform; transition: transform calc(80 * var(--ms)) ease-out, background-color calc(80 * var(--ms)) ease-out; }
 .terminal-os .dictation-waveform-bar[data-active="true"] { background: var(--ink); }
 .terminal-os .dictation-waveform[data-dictation-waveform="transcribing"] .dictation-waveform-bar { background: color-mix(in srgb, var(--ink) 20%, transparent); }
 .terminal-os .dictation-inline { display: flex; align-items: center; gap: var(--density-gap); padding: calc(var(--px) * 4) calc(var(--px) * 8); border-radius: var(--density-radius); border: var(--rule); border-color: color-mix(in srgb, var(--ink) 16%, transparent); background: color-mix(in srgb, var(--panel) 94%, transparent); color: var(--ink); box-shadow: var(--window-shadow); }
@@ -22,7 +23,7 @@ export const dictationWaveformStyles = `
 `
 warmHeadStyle("dictation-waveform", dictationWaveformStyles)
 
-export function DictationWaveform({
+export const DictationWaveform = memo(function DictationWaveform({
   phase,
   levels,
 }: {
@@ -44,22 +45,23 @@ export function DictationWaveform({
         {levels.map((raw, index) => {
           const level = phase === "transcribing" ? 0 : Math.max(0, Math.min(1, raw))
           const active = level > 0.01
-          const barHeight = active ? Math.round((2 + level * 18) * 10) / 10 : 2
+          // Scale a fixed 20px bar on the compositor instead of animating layout height every audio frame.
+          const scale = active ? Math.round((0.1 + level * 0.9) * 1000) / 1000 : 0.1
           return (
             <span
               key={index}
               className="dictation-waveform-bar"
               data-active={active ? "true" : "false"}
-              style={{ height: barHeight }}
+              style={{ transform: `scaleY(${scale})` }}
             />
           )
         })}
       </div>
     </>
   )
-}
+})
 
-export function DictationInlineControls({
+export const DictationInlineControls = memo(function DictationInlineControls({
   phase,
   levels,
   cancelAction,
@@ -105,6 +107,6 @@ export function DictationInlineControls({
       ) : null}
     </div>
   )
-}
+})
 
 export default DictationWaveform
