@@ -15,7 +15,13 @@ type Binding = { tab_id: string; generation: number; device_scale_factor: 1 | 2 
 async function digest(bytes: Uint8Array): Promise<string> {
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes as Uint8Array<ArrayBuffer>)),b=>b.toString(16).padStart(2,'0')).join('')
 }
-const bytesOf=(data:string):Uint8Array=>Uint8Array.from(atob(data),c=>c.charCodeAt(0))
+const nativeFromBase64 = (Uint8Array as Uint8ArrayConstructor & { fromBase64?: (input: string) => Uint8Array<ArrayBuffer> }).fromBase64
+function bytesOf(data:string):Uint8Array<ArrayBuffer>{
+  if(typeof nativeFromBase64==='function')return nativeFromBase64.call(Uint8Array,data)
+  const raw=atob(data),out=new Uint8Array(raw.length)
+  for(let i=0;i<raw.length;i++)out[i]=raw.charCodeAt(i)
+  return out
+}
 function blobUrl(data:string,mime:string):string {return URL.createObjectURL(new Blob([bytesOf(data) as Uint8Array<ArrayBuffer>],{type:mime}))}
 export class BrowserMirrorRenderer {
   readonly timings:Array<{stage:string;duration_ms:number;started_ms:number;ended_ms:number}>=[]
