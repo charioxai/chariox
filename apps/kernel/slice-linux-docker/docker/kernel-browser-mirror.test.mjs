@@ -153,6 +153,15 @@ test('MP-11: CSS initial probe always closes its trusted blank target',async()=>
  }
 });
 
+test('Row 1449: mirrorInitialStyles preserves primary error and valid styles when Target.closeTarget fails',async()=>{
+ const {mirrorInitialStyles}=await import('./kernel-browser-mirror-styles.mjs');
+ const makeConn=()=>({async send(method){if(method==='Target.createTarget')return {targetId:'blank-css'};if(method==='Target.closeTarget')throw Error('CDP connection closed');return {};}});
+ const failBrowser={async resolvePageTarget(){throw Error('primary probe error');}};
+ await assert.rejects(mirrorInitialStyles(failBrowser,makeConn()),/primary probe error/);
+ const okBrowser={async resolvePageTarget(){return {sessionId:'s',connection:{async send(){return {result:{value:{display:'block'}}};}}};}};
+ assert.deepEqual(await mirrorInitialStyles(okBrowser,makeConn()),{display:'block'});
+});
+
 test('MP-10/MP-11: MP-11 foreign/closed regions display compositor pixels',async()=>{
  for(const reason of ['cross_origin_frame','opaque_shadow']){
   const {service,state,host}=fixture();state.snapshot.nodes[1]={id:'n2',parent:'n1',children:[],kind:'tile',tag:'img',box:{x:5,y:5,width:30,height:20},reason};
