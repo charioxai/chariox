@@ -19,8 +19,8 @@ const machine = (id: string, name: string, children: readonly MachineNode[]): Ma
 const studio = machine("m-studio", "Studio", [node("k-studio", "kernel", "Studio", [node("room-1", "room", "Deploy", [node("p-1", "process", "pnpm lint")])])])
 const twins = [machine("m-a", "Twin", [node("k-a", "kernel", "Kernel A")]), machine("m-b", "Twin", [node("k-b", "kernel", "Kernel B")])]
 
-function Table({ hidden = false, offline = true }: { readonly hidden?: boolean; readonly offline?: boolean }) {
-  return <div role="tabpanel" hidden={hidden}><MachineTree rows={[studio, ...twins, machine("m-empty", "Empty", [])]} machines={[]}
+function Table({ hidden = false, offline = true, more = [] }: { readonly hidden?: boolean; readonly offline?: boolean; readonly more?: readonly MachineRow[] }) {
+  return <div role="tabpanel" hidden={hidden}><MachineTree rows={[studio, ...twins, machine("m-empty", "Empty", []), ...more]} machines={[]}
     offline={offline ? [{ machineId: "m-old", name: "Old laptop", lastSeenMs: 0 }] : []} kernels={{ order: [], byId: {} } as unknown as KernelsState}
     navigator={{} as Navigator} busy={new Set()} onAction={() => {}} onRemove={() => {}} onRemoveKernel={() => {}} notify={() => {}}/></div>
 }
@@ -93,6 +93,24 @@ test("a row that is not there, is not alone or holds nothing is refused with the
   assert.equal(code(await table.view({ expand: "Empty" })), "nothing_to_expand")
   assert.equal(code(await table.view({ expand: "offline" })), "offline_empty")
   assert.deepEqual(table.shown(), ["node:m-studio", "node:m-a", "node:m-b", "node:m-empty"], "a refusal changes nothing")
+})
+
+test("equal names on different machines or branches are refused at every depth, and an id still works", async t => {
+  const other = machine("m-other", "Other", [
+    node("k-other", "kernel", "Studio", [node("room-2", "room", "Notes", [node("a-1", "owner", "Ada", [node("p-2", "process", "vim")])])]),
+    node("k-ada", "kernel", "Ada", [node("room-3", "room", "Empty")]),
+  ])
+  const table = await show(t, <Table more={[other]}/>)
+  await table.view({ expand: "m-studio" })
+  await table.view({ expand: "m-other" })
+  const before = table.shown()
+  const refused = async (name: string) => { const result = await table.view({ collapse: name }); assert.ok(!result.ok && result.code === "node_ambiguous", name); return result.message }
+  assert.match(await refused("Studio"), /^2 rows .*: m-studio, k-other\.$/, "a machine and another machine's kernel")
+  assert.match(await refused("Ada"), /^2 rows .*: a-1, k-ada\.$/, "a kernel and an agent on another branch")
+  assert.match(await refused("Empty"), /^2 rows .*: m-empty, room-3\.$/, "a machine and another machine's Room")
+  assert.deepEqual(table.shown(), before, "a refusal changes nothing")
+  assert.deepEqual(await table.view({ collapse: "k-other" }), { ok: true, detail: { collapse: "Studio" } })
+  assert.ok(table.shown().includes("k-studio") && !table.shown().includes("room-2"))
 })
 
 for (const phone of [false, true]) test(`a tab and a row in one command: the tab first, then the row once (${phone ? "table kept hidden" : "table not there"})`, async t => {
