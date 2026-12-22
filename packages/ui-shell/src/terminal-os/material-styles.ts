@@ -207,6 +207,26 @@ ${shell} .agent-pane.pane-active {
     pointer-events: none;
   }
   ${shell} .desktop-home[inert] + .window-layer > .window-frame:not([data-floating]) { backdrop-filter: none; }
+  /* Row 1448: a live blur reads past its own edge, so a video playing beside the pinned agents panel or the prompt
+     box made the browser blur both again for every picture. Only the wallpaper lies behind them: paint one still copy.
+     An expanded or unpinned panel lies over the windows and keeps the live blur. */
+  ${shell} :is(.agents-panel.pinned:not([data-width="expanded"]),.prompt-bar .prompt-box) { isolation: isolate; backdrop-filter: none; --still-tint: var(--glass); }
+  ${shell} .prompt-bar .prompt-box { position: relative; --still-curve: calc(13 * var(--px)); }
+  :root[data-theme="light"] ${shell} .agents-panel.pinned:not([data-width="expanded"]) { --still-tint: color-mix(in srgb, var(--panel) 22%, var(--glass)); }
+  :root[data-theme="light"] ${shell} .prompt-bar .prompt-box { --still-tint: color-mix(in srgb, var(--panel) 58%, var(--glass)); }
+  ${shell} :is(.agents-panel.pinned:not([data-width="expanded"]),.prompt-bar .prompt-box)::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    /* The copy reaches past the edge by three blur radii and is cut there: a blur fades out at its own edge. */
+    --still-reach: calc(36 * var(--px));
+    inset: calc(-1 * var(--still-reach));
+    background: linear-gradient(var(--still-tint), var(--still-tint)), var(--wall), var(--desktop);
+    background-attachment: fixed;
+    filter: var(--frost);
+    clip-path: inset(calc(var(--still-reach) + var(--px)) var(--still-reach) var(--still-reach) round var(--still-curve, 0));
+    pointer-events: none;
+  }
   .terminal-os[data-look="original"] .shell {
     --wall: radial-gradient(ellipse 32% 20% at 40% 34%, color-mix(in srgb, var(--tint) 48%, transparent) 35%, transparent),
       var(--landscape, none) center / cover no-repeat;
