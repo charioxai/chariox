@@ -86,6 +86,19 @@ test('a screen loads OpenH264 only for a viewer that takes H.264, and one source
   await display.close();
 });
 
+test('a viewer that joins while the switch goes off gets a source without OpenH264',async()=>{
+  const {host,display,sources}=desktop({videoLibrary:async()=>true});
+  await display.subscribe(screen(['avc1.420033']),'first');
+  const watched=[...host.displays.values()][0],close=watched.close.bind(watched);
+  let closed;const slow=new Promise(resolve=>{closed=resolve;});
+  watched.close=async()=>{await slow;await close();};
+  host.h264=false;
+  const removed=display.remove(watched);
+  await display.subscribe(screen(['vp8']),'second');
+  closed();await removed;
+  assert.deepEqual(sources.map(source=>[source.h264,source.closed]),[[true,true],[false,false]]);
+  await display.close();
+});
 test('with H.264 off a screen without the Python video library says what the person can do',async()=>{
   const {host,display,sources}=desktop({videoLibrary:async()=>false});host.h264=false;
   const refused=await display.subscribe(screen(['vp8']),'a').then(()=>null,error=>error);
