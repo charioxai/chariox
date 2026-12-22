@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Pure launch, navigation, popup, and permission policy for the Chariox Electron host.
 // Keeps Electron strictly on Chariox's own local kernel UI or configured Cloud control plane
-// (with bounded OIDC/WorkOS/Auth0 redirect tracking during /auth/ sign-in), never embeds a
+// (with bounded OIDC/WorkOS/Auth0 redirect tracking during /auth/ sign-in, and one bounded
+// https sign-in page that the control plane redirects the app's own load to), never embeds a
 // general-purpose browser, and fences renderer permissions away from untrusted/srcdoc frames.
 
 import { DEFAULT_CONTROL_PLANE_URL } from "@chariox/kernel-client/default-control-plane"
 
 export const DEFAULT_CLOUD_CONTROL_PLANE_URL = DEFAULT_CONTROL_PLANE_URL
 export const MAX_AUTH_ORIGIN_HOPS = 6
+export const MAX_SIGN_IN_HOP_STEPS = 20
+export const MAX_SIGN_IN_HOP_MS = 15 * 60_000
 export const ELECTRON_ERR_ABORTED = -3
 export const ELECTRON_ERR_CONNECTION_REFUSED = -102
 export const LOAD_ERROR_RETRY_PREFIX = "https://retry.chariox.invalid/"
@@ -114,17 +117,23 @@ export async function resolveElectronLaunchTarget(
   }
 }
 
-export type ElectronNavigationDecision = "allow" | "open-external" | "deny"
-export type ElectronWindowOpenDecision = "allow-app-window" | "open-external" | "deny"
+/** `"stop-sign-in"`: block the step and show the in-window error; the sign-in hop cannot continue. */
+export type ElectronNavigationDecision = "allow" | "open-external" | "deny" | "stop-sign-in"
+export type ElectronWindowOpenDecision = "allow-app-window" | "open-external" | "deny" | "stop-sign-in"
+
+export type SignInStopReason = "other-address" | "too-long" | "too-many-steps"
 
 export interface ElectronWebContentsGuard {
+  /** The host calls this right before its own `loadURL`; pages cannot reach it. */
+  onAppLoad(url: string): void
   onDidStartNavigation(url: string): void
-  onDidFailLoad(): void
   onWillRedirect(currentUrl: string, nextUrl: string): "allow" | "deny"
   onWillNavigate(currentUrl: string, nextUrl: string): ElectronNavigationDecision
   onDidNavigate(url: string): void
   onWindowOpen(nextUrl: string): ElectronWindowOpenDecision
   readonly activeAuthOrigin: string | null
+  /** Why the current sign-in hop was stopped, or null when none was. */
+  readonly signInStopReason: SignInStopReason | null
 }
 
 export interface ElectronSecurityPolicy {
@@ -132,7 +141,7 @@ export interface ElectronSecurityPolicy {
   getLocalOrigin(): string | null
   isTrustedAppOrigin(rawUrl: string | null | undefined): boolean
   evaluatePermission(permission: string, requestingUrl: string | null | undefined, topLevelUrl?: string | null): boolean
-  createWebContentsGuard(): ElectronWebContentsGuard
+  createWebContentsGuard(now?: () => number): ElectronWebContentsGuard
 }
 
 export type ElectronMenuAction = "openLocal" | "openCloud"
@@ -346,6 +355,35 @@ export function formatLoadErrorMessage(
   return { title, message, detail }
 }
 
+/** Error text for a server redirect or sign-in step the guard blocked. Shows hosts only, never paths or queries. */
+export function formatBlockedNavigation(params: {
+  readonly reason: SignInStopReason | null
+  readonly signInOrigin: string | null
+  readonly blockedUrl: string
+}): { readonly title: string; readonly message: string; readonly detail: string } {
+  const blockedOrigin = originOf(params.blockedUrl)
+  const detail = blockedOrigin ? `Blocked: ${blockedOrigin}` : "Blocked an address that is not a web page"
+  if (params.reason === "too-long") {
+    return { title: "Sign-in stopped", message: "Sign-in took too long. Try again.", detail }
+  }
+  if (params.reason === "too-many-steps") {
+    return { title: "Sign-in stopped", message: "Sign-in took too many steps. Try again.", detail }
+  }
+  if (params.reason === "other-address") {
+    return {
+      title: "Sign-in stopped",
+      message: `Sign-in must stay on ${params.signInOrigin ?? "one address"} and then return to Chariox. `
+        + "Try again and choose a sign-in method that does not open another site.",
+      detail,
+    }
+  }
+  return {
+    title: "Page blocked",
+    message: "Chariox was sent to an address it does not open in this window. Try again.",
+    detail,
+  }
+}
+
 function escapeHtml(raw: string): string {
   return raw
     .replaceAll("&", "&amp;")
@@ -465,26 +503,18 @@ function isControlPlaneAuthStart(rawUrl: string, controlPlaneOrigin: string): bo
   return parsed.pathname === "/auth" || parsed.pathname.startsWith("/auth/") || parsed.pathname === "/login"
 }
 
-const HOSTED_ACCESS_GATE_HOST_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.cloudflareaccess\.com$/
-const HOSTED_ACCESS_GATE_AUXILIARY_ORIGINS = new Set<string>([
-  "https://dash.cloudflare.com",
-  "https://oauth-callbacks.cloudflareaccess.com",
-])
-
-function isHostedAccessGateLoginUrl(rawUrl: string, controlPlaneOrigin: string): boolean {
+function httpsOriginOf(rawUrl: string): string | null {
   const parsed = URL.parse(rawUrl)
-  const controlPlane = URL.parse(controlPlaneOrigin)
-  if (!parsed || !controlPlane) return false
-  if (parsed.protocol !== "https:" || parsed.username || parsed.password) return false
-  const gateHost = parsed.hostname.toLowerCase()
-  if (!HOSTED_ACCESS_GATE_HOST_RE.test(gateHost)) return false
-  const targetHost = controlPlane.hostname.toLowerCase()
-  const prefix = `/cdn-cgi/access/login/${targetHost}`
-  return parsed.pathname === prefix || parsed.pathname.startsWith(`${prefix}/`)
+  if (!parsed || parsed.protocol !== "https:" || parsed.username || parsed.password) return null
+  return parsed.origin
 }
 
-function isHostedAccessGateOriginAllowed(nextOrigin: string, gateOrigin: string): boolean {
-  return nextOrigin === gateOrigin || HOSTED_ACCESS_GATE_AUXILIARY_ORIGINS.has(nextOrigin)
+/** A sign-in page in front of the control plane: one https origin, entered by redirect, left only by returning. */
+interface SignInHop {
+  readonly origin: string
+  readonly startedAt: number
+  steps: number
+  stopReason: SignInStopReason | null
 }
 
 export function createElectronSecurityPolicy(initial: {
@@ -514,17 +544,19 @@ export function createElectronSecurityPolicy(initial: {
       if (topLevelUrl !== undefined && topLevelUrl !== null && !isTrustedAppOrigin(topLevelUrl)) return false
       return true
     },
-    createWebContentsGuard() {
+    createWebContentsGuard(now = Date.now) {
       let authOrigin: string | null = null
-      let hostedAccessGateOrigin: string | null = null
       let pendingAuthRedirect = false
-      let pendingNavigationOrigin: string | null = null
       let authOriginHops = 0
+      let signInHop: SignInHop | null = null
+      let announcedAppLoad: string | null = null
+      // True only while a load the host itself started has not left the control plane yet.
+      let appLoadOnControlPlane = false
 
       const resetAuth = (url: string): void => {
         authOrigin = null
-        hostedAccessGateOrigin = null
         authOriginHops = 0
+        signInHop = null
         pendingAuthRedirect = isControlPlaneAuthStart(url, controlPlaneOrigin)
       }
 
@@ -536,110 +568,97 @@ export function createElectronSecurityPolicy(initial: {
         return true
       }
 
+      const stepSignInHop = (hop: SignInHop, nextUrl: string): "allow" | "stop-sign-in" => {
+        if (originOf(nextUrl) === controlPlaneOrigin) {
+          resetAuth(nextUrl)
+          return "allow"
+        }
+        if (hop.stopReason !== null) return "stop-sign-in"
+        hop.steps += 1
+        if (httpsOriginOf(nextUrl) !== hop.origin) hop.stopReason = "other-address"
+        else if (now() - hop.startedAt > MAX_SIGN_IN_HOP_MS) hop.stopReason = "too-long"
+        else if (hop.steps > MAX_SIGN_IN_HOP_STEPS) hop.stopReason = "too-many-steps"
+        else return "allow"
+        return "stop-sign-in"
+      }
+
       return {
         get activeAuthOrigin() {
-          return authOrigin
+          return signInHop?.origin ?? authOrigin
+        },
+        get signInStopReason() {
+          return signInHop?.stopReason ?? null
+        },
+        onAppLoad(url) {
+          announcedAppLoad = URL.parse(url)?.href ?? null
         },
         onDidStartNavigation(url) {
-          const nextOrigin = originOf(url)
-          pendingNavigationOrigin = nextOrigin
-          if (isTrustedAppOrigin(url)) {
-            resetAuth(url)
-          }
-        },
-        onDidFailLoad() {
-          pendingNavigationOrigin = null
+          // Electron reports the start before `will-navigate`, so a page's own navigation must not
+          // end or start anything here: only the load the host announced does.
+          const isAppLoad = announcedAppLoad !== null && URL.parse(url)?.href === announcedAppLoad
+          announcedAppLoad = null
+          appLoadOnControlPlane = isAppLoad && originOf(url) === controlPlaneOrigin
+          if (isAppLoad) resetAuth(url)
         },
         onWillRedirect(currentUrl, nextUrl) {
-          const sourceOrigin = pendingNavigationOrigin ?? originOf(currentUrl)
-          const parsedNext = URL.parse(nextUrl)
-          const nextOrigin = parsedNext && parsedNext.origin !== "null" ? parsedNext.origin : null
-
-          if (hostedAccessGateOrigin !== null) {
-            if (nextOrigin === controlPlaneOrigin) {
-              resetAuth(nextUrl)
-              pendingNavigationOrigin = nextOrigin
-              return "allow"
-            }
-            if (parsedNext?.protocol === "https:" && nextOrigin !== null
-              && isHostedAccessGateOriginAllowed(nextOrigin, hostedAccessGateOrigin)
-              && stepAuthOrigin(nextOrigin)) {
-              pendingNavigationOrigin = nextOrigin
-              return "allow"
-            }
-            return "deny"
+          if (signInHop !== null) {
+            return stepSignInHop(signInHop, nextUrl) === "allow" ? "allow" : "deny"
           }
-
+          const redirectsAppLoad = appLoadOnControlPlane
           if (isTrustedAppOrigin(nextUrl)) {
+            appLoadOnControlPlane = redirectsAppLoad && originOf(nextUrl) === controlPlaneOrigin
             resetAuth(nextUrl)
-            pendingNavigationOrigin = nextOrigin
             return "allow"
           }
-
-          if (sourceOrigin === controlPlaneOrigin
-            && isHostedAccessGateLoginUrl(nextUrl, controlPlaneOrigin)
-            && nextOrigin !== null) {
-            pendingAuthRedirect = false
-            hostedAccessGateOrigin = nextOrigin
-            authOrigin = nextOrigin
-            authOriginHops = 1
-            pendingNavigationOrigin = nextOrigin
+          appLoadOnControlPlane = false
+          const nextOrigin = httpsOriginOf(nextUrl)
+          if (nextOrigin === null) return "deny"
+          if (redirectsAppLoad && !pendingAuthRedirect) {
+            signInHop = { origin: nextOrigin, startedAt: now(), steps: 0, stopReason: null }
             return "allow"
           }
-
-          if (parsedNext?.protocol === "https:" && nextOrigin !== null
-            && (pendingAuthRedirect || isControlPlaneAuthStart(currentUrl, controlPlaneOrigin) || authOrigin !== null)) {
+          if (pendingAuthRedirect || isControlPlaneAuthStart(currentUrl, controlPlaneOrigin) || authOrigin !== null) {
             pendingAuthRedirect = false
-            if (stepAuthOrigin(nextOrigin)) {
-              pendingNavigationOrigin = nextOrigin
-              return "allow"
-            }
-            return "deny"
+            return stepAuthOrigin(nextOrigin) ? "allow" : "deny"
           }
           return "deny"
         },
         onWillNavigate(currentUrl, nextUrl) {
+          announcedAppLoad = null
+          appLoadOnControlPlane = false
           if (nextUrl.startsWith(LOAD_ERROR_RETRY_PREFIX)) {
             return "deny"
           }
-          const parsedNext = URL.parse(nextUrl)
-          const nextOrigin = parsedNext && parsedNext.origin !== "null" ? parsedNext.origin : null
-
-          if (hostedAccessGateOrigin !== null) {
-            if (nextOrigin === controlPlaneOrigin) {
-              resetAuth(nextUrl)
-              return "allow"
-            }
-            if (parsedNext?.protocol === "https:" && nextOrigin !== null
-              && isHostedAccessGateOriginAllowed(nextOrigin, hostedAccessGateOrigin)
-              && stepAuthOrigin(nextOrigin)) {
-              return "allow"
-            }
-            return parsedNext?.protocol === "https:" ? "open-external" : "deny"
-          }
-
+          if (signInHop !== null) return stepSignInHop(signInHop, nextUrl)
           if (isTrustedAppOrigin(nextUrl)) {
             resetAuth(nextUrl)
             return "allow"
           }
-          if (parsedNext?.protocol === "https:" && nextOrigin !== null) {
+          const parsedNext = URL.parse(nextUrl)
+          if (parsedNext?.protocol === "https:") {
             if (pendingAuthRedirect || isControlPlaneAuthStart(currentUrl, controlPlaneOrigin) || authOrigin !== null) {
               pendingAuthRedirect = false
-              return stepAuthOrigin(nextOrigin) ? "allow" : "open-external"
+              return stepAuthOrigin(parsedNext.origin) ? "allow" : "open-external"
             }
             return "open-external"
           }
           return "deny"
         },
         onDidNavigate(url) {
-          pendingNavigationOrigin = null
+          appLoadOnControlPlane = false
           if (isTrustedAppOrigin(url)) {
             resetAuth(url)
+          } else if (signInHop !== null && originOf(url) !== signInHop.origin) {
+            signInHop = null
           }
         },
         onWindowOpen(nextUrl) {
           if (nextUrl.startsWith(LOAD_ERROR_RETRY_PREFIX)) {
             return "deny"
+          }
+          if (signInHop !== null) {
+            signInHop.stopReason = "other-address"
+            return "stop-sign-in"
           }
           if (isTrustedAppOrigin(nextUrl)) {
             return "allow-app-window"

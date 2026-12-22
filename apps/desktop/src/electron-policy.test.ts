@@ -13,9 +13,12 @@ import {
   DEFAULT_CLOUD_CONTROL_PLANE_URL,
   ELECTRON_ERR_ABORTED,
   ELECTRON_ERR_CONNECTION_REFUSED,
+  formatBlockedNavigation,
   formatLoadErrorMessage,
   isBenignLoadAbort,
   MAX_AUTH_ORIGIN_HOPS,
+  MAX_SIGN_IN_HOP_MS,
+  MAX_SIGN_IN_HOP_STEPS,
   parseElectronLaunchOptions,
   resolveActivateMode,
   resolveElectronLaunchTarget,
@@ -308,70 +311,149 @@ test("tracker#390 (a): load failures render an in-window error page with Retry a
   assert.ok(dataUrl.startsWith("data:text/html;charset=utf-8,"))
 })
 
-test("tracker#390 (b): hosted Cloudflare Access sign-in gate is allowed only as a bounded redirect from Cloud and only back to Cloud", () => {
-  const policy = createElectronSecurityPolicy({
-    localOrigin: "http://127.0.0.1:41234",
-    controlPlaneOrigin: "https://staging.chariox.com",
-  })
-  const gateOrigin = "https://crimson-night-6bcd.cloudflareaccess.com"
-  const gateLoginUrl = `${gateOrigin}/cdn-cgi/access/login/staging.chariox.com?kid=abc&redirect_url=%2Fterminal`
-  const gateVerifyUrl = `${gateOrigin}/cdn-cgi/access/verify-code/staging.chariox.com?kid=abc&redirect_url=%2Fterminal`
-  const cfIdpUrl = "https://dash.cloudflare.com/oauth2/auth?client_id=123&redirect_uri=https%3A%2F%2Foauth-callbacks.cloudflareaccess.com%2Fcdn-cgi%2Faccess%2Foutbound-oauth-callback"
-  const cfCallbackUrl = "https://oauth-callbacks.cloudflareaccess.com/cdn-cgi/access/outbound-oauth-callback?code=ok"
-  const gateCallbackUrl = `${gateOrigin}/cdn-cgi/access/callback?code=ok`
-  const returnAuthorizedUrl = "https://staging.chariox.com/cdn-cgi/access/authorized?nonce=xyz"
+const CLOUD = "https://staging.chariox.com"
+const CLOUD_TERMINAL = `${CLOUD}/terminal`
+const LOCAL_TERMINAL = "http://127.0.0.1:41234/terminal"
+const GATE = "https://gate.example.test"
+const GATE_LOGIN = `${GATE}/sign-in?return=%2Fterminal`
+const GATE_VERIFY = `${GATE}/verify`
+const IDP_LOGIN = "https://idp.example.net/authorize"
 
-  // Open navigation or popup to the sign-in gate is NOT allowed without a Cloud redirect.
-  const openNavGuard = policy.createWebContentsGuard()
-  assert.equal(openNavGuard.onWillNavigate("https://staging.chariox.com/terminal", gateLoginUrl), "open-external")
-  assert.equal(openNavGuard.onWindowOpen(gateLoginUrl), "open-external")
-  // Redirect from local kernel or untrusted origin to Cloudflare Access is DENIED.
-  assert.equal(openNavGuard.onWillRedirect("http://127.0.0.1:41234/terminal", gateLoginUrl), "deny")
-  assert.equal(openNavGuard.onWillRedirect("https://evil.example/", gateLoginUrl), "deny")
-  // Redirect from Cloud to a Cloudflare Access gate for a DIFFERENT hostname is DENIED.
-  openNavGuard.onDidStartNavigation("https://staging.chariox.com/terminal")
-  assert.equal(
-    openNavGuard.onWillRedirect("", `${gateOrigin}/cdn-cgi/access/login/other.example.com?redirect_url=%2F`),
-    "deny",
-  )
-  // Redirect from Cloud to an unrelated host is still DENIED.
-  openNavGuard.onDidStartNavigation("https://staging.chariox.com/terminal")
-  assert.equal(openNavGuard.onWillRedirect("", "https://evil.example/phish"), "deny")
+function signInPolicy() {
+  return createElectronSecurityPolicy({ localOrigin: "http://127.0.0.1:41234", controlPlaneOrigin: CLOUD })
+}
 
-  // Initial Cloud load (contents.getURL() === "") redirected by staging.chariox.com to Cloudflare Access:
-  const guard = policy.createWebContentsGuard()
-  guard.onDidStartNavigation("https://staging.chariox.com/terminal")
-  assert.equal(guard.onWillRedirect("", gateLoginUrl), "allow")
-  assert.equal(guard.activeAuthOrigin, gateOrigin)
-  // Permissions remain fenced on the sign-in gate origin.
-  assert.equal(policy.evaluatePermission("media", gateLoginUrl, gateLoginUrl), false)
-  // Same-origin PIN submission on the gate is allowed.
-  guard.onDidNavigate(gateLoginUrl)
-  assert.equal(guard.onWillNavigate(gateLoginUrl, gateVerifyUrl), "allow")
-  // While on the gate, arbitrary external origins and local kernel are NOT allowed.
-  assert.equal(guard.onWillRedirect(gateLoginUrl, "https://evil.example/phish"), "deny")
-  assert.equal(guard.onWillNavigate(gateLoginUrl, "https://evil.example/phish"), "open-external")
-  assert.equal(guard.onWillRedirect(gateLoginUrl, "http://127.0.0.1:41234/terminal"), "deny")
-  assert.equal(guard.onWillNavigate(gateLoginUrl, "http://127.0.0.1:41234/terminal"), "deny")
-  // Returning back to our Cloud address is allowed and immediately ends the gate hop.
-  assert.equal(guard.onWillRedirect(gateVerifyUrl, returnAuthorizedUrl), "allow")
+function guardOnGate(now?: () => number) {
+  const guard = signInPolicy().createWebContentsGuard(now)
+  guard.onAppLoad(CLOUD_TERMINAL)
+  guard.onDidStartNavigation(CLOUD_TERMINAL)
+  assert.equal(guard.onWillRedirect("", GATE_LOGIN), "allow")
+  guard.onDidNavigate(GATE_LOGIN)
+  assert.equal(guard.activeAuthOrigin, GATE)
+  return guard
+}
+
+test("tracker#390 (b): the app's own Cloud load may be redirected to one https sign-in page and back", () => {
+  const guard = guardOnGate()
+  assert.equal(signInPolicy().evaluatePermission("media", GATE_LOGIN, GATE_LOGIN), false)
+  guard.onDidStartNavigation(GATE_VERIFY)
+  assert.equal(guard.onWillNavigate(GATE_LOGIN, GATE_VERIFY), "allow")
+  assert.equal(guard.onWillRedirect(GATE_LOGIN, `${CLOUD}/authorized?nonce=xyz`), "allow")
   assert.equal(guard.activeAuthOrigin, null)
-  guard.onDidNavigate("https://staging.chariox.com/terminal")
-  assert.equal(guard.onWillNavigate("https://staging.chariox.com/terminal", gateLoginUrl), "open-external")
+  assert.equal(guard.onWillRedirect(GATE_LOGIN, CLOUD_TERMINAL), "allow")
+  // The hop ended with the return: the control plane cannot bounce the window out again.
+  assert.equal(guard.onWillRedirect(GATE_LOGIN, GATE_LOGIN), "deny")
+  guard.onDidNavigate(CLOUD_TERMINAL)
+  assert.equal(guard.onWillNavigate(CLOUD_TERMINAL, GATE_LOGIN), "open-external")
 
-  // Switching from local window -> Cloud load (contents.getURL() still localOrigin during 302):
-  const switchGuard = policy.createWebContentsGuard()
-  switchGuard.onDidStartNavigation("https://staging.chariox.com/terminal")
-  assert.equal(switchGuard.onWillRedirect("http://127.0.0.1:41234/terminal", gateLoginUrl), "allow")
-  // Cloudflare IdP OAuth hop from the active Cloudflare Access gate -> callback -> back to staging:
-  switchGuard.onDidNavigate(gateLoginUrl)
-  assert.equal(switchGuard.onWillNavigate(gateLoginUrl, cfIdpUrl), "allow")
-  assert.equal(switchGuard.onWillRedirect(cfIdpUrl, cfCallbackUrl), "allow")
-  assert.equal(switchGuard.onWillRedirect(cfCallbackUrl, gateCallbackUrl), "allow")
-  assert.equal(switchGuard.onWillRedirect(gateCallbackUrl, returnAuthorizedUrl), "allow")
-  assert.equal(switchGuard.activeAuthOrigin, null)
-  switchGuard.onDidNavigate("https://staging.chariox.com/terminal")
-  assert.equal(switchGuard.onWillNavigate("https://staging.chariox.com/terminal", cfIdpUrl), "open-external")
+  // Same from a window that still shows the local UI, and after a redirect inside the control plane.
+  const switched = signInPolicy().createWebContentsGuard()
+  switched.onAppLoad(CLOUD_TERMINAL)
+  switched.onDidStartNavigation(CLOUD_TERMINAL)
+  assert.equal(switched.onWillRedirect(LOCAL_TERMINAL, `${CLOUD}/start`), "allow")
+  assert.equal(switched.onWillRedirect(LOCAL_TERMINAL, GATE_LOGIN), "allow")
+})
+
+test("tracker#390 (b): links, scripts, popups and other redirects cannot start the sign-in hop", () => {
+  const start = (prepare: (guard: ReturnType<ReturnType<typeof signInPolicy>["createWebContentsGuard"]>) => void) => {
+    const guard = signInPolicy().createWebContentsGuard()
+    prepare(guard)
+    return guard.onWillRedirect(CLOUD_TERMINAL, GATE_LOGIN)
+  }
+  // A link or script to a control-plane address that redirects out. Electron reports start, then will-navigate.
+  assert.equal(start(guard => {
+    guard.onDidStartNavigation(`${CLOUD}/go`)
+    assert.equal(guard.onWillNavigate(CLOUD_TERMINAL, `${CLOUD}/go`), "allow")
+  }), "deny")
+  // The page races the app's own load, with the very same address.
+  assert.equal(start(guard => {
+    guard.onAppLoad(CLOUD_TERMINAL)
+    guard.onDidStartNavigation(CLOUD_TERMINAL)
+    guard.onWillNavigate(CLOUD_TERMINAL, CLOUD_TERMINAL)
+  }), "deny")
+  assert.equal(start(guard => {
+    guard.onAppLoad(CLOUD_TERMINAL)
+    guard.onDidStartNavigation(`${CLOUD}/go`)
+  }), "deny")
+  // A finished app load leaves nothing behind.
+  assert.equal(start(guard => {
+    guard.onAppLoad(CLOUD_TERMINAL)
+    guard.onDidStartNavigation(CLOUD_TERMINAL)
+    guard.onDidNavigate(CLOUD_TERMINAL)
+  }), "deny")
+  // A popup window, or a reload or history step, was never announced by the host.
+  assert.equal(start(guard => { guard.onDidStartNavigation(CLOUD_TERMINAL) }), "deny")
+  // A local load is not a Cloud load.
+  assert.equal(start(guard => {
+    guard.onAppLoad(LOCAL_TERMINAL)
+    guard.onDidStartNavigation(LOCAL_TERMINAL)
+  }), "deny")
+
+  const guard = signInPolicy().createWebContentsGuard()
+  assert.equal(guard.onWillNavigate(CLOUD_TERMINAL, GATE_LOGIN), "open-external")
+  assert.equal(guard.onWindowOpen(GATE_LOGIN), "open-external")
+  for (const bad of ["http://gate.example.test/", "https://user:pass@gate.example.test/", "file:///etc/passwd"]) {
+    guard.onAppLoad(CLOUD_TERMINAL)
+    guard.onDidStartNavigation(CLOUD_TERMINAL)
+    assert.equal(guard.onWillRedirect("", bad), "deny", bad)
+  }
+})
+
+test("tracker#390 (b): a sign-in hop that leaves its host is stopped, including to an identity provider", () => {
+  for (const other of [IDP_LOGIN, LOCAL_TERMINAL, "http://gate.example.test/", "https://gate.example.test:8443/", "file:///etc/passwd"]) {
+    const byRedirect = guardOnGate()
+    assert.equal(byRedirect.onWillRedirect(GATE_LOGIN, other), "deny", other)
+    assert.equal(byRedirect.signInStopReason, "other-address")
+
+    const byPage = guardOnGate()
+    // Electron reports the start first; it must not end the hop by itself.
+    byPage.onDidStartNavigation(other)
+    assert.equal(byPage.onWillNavigate(GATE_LOGIN, other), "stop-sign-in", other)
+    // A stopped hop stays stopped until the error page or a Retry replaces it.
+    assert.equal(byPage.onWillNavigate(GATE_LOGIN, GATE_VERIFY), "stop-sign-in")
+    byPage.onDidNavigate("data:text/html,error")
+    assert.equal(byPage.signInStopReason, null)
+    assert.equal(byPage.activeAuthOrigin, null)
+
+    assert.equal(guardOnGate().onWindowOpen(other), "stop-sign-in", other)
+  }
+
+  const text = formatBlockedNavigation({
+    reason: "other-address",
+    signInOrigin: GATE,
+    blockedUrl: `${IDP_LOGIN}?secret=1`,
+  })
+  assert.equal(text.title, "Sign-in stopped")
+  assert.match(text.message, /must stay on https:\/\/gate\.example\.test/)
+  assert.equal(text.detail, "Blocked: https://idp.example.net")
+})
+
+test("tracker#390 (b): a sign-in hop is bounded by time and by number of steps, but may always return", () => {
+  let now = 1_000
+  const slow = guardOnGate(() => now)
+  now += MAX_SIGN_IN_HOP_MS
+  assert.equal(slow.onWillNavigate(GATE_LOGIN, GATE_VERIFY), "allow")
+  now += 1
+  assert.equal(slow.onWillNavigate(GATE_LOGIN, GATE_VERIFY), "stop-sign-in")
+  assert.equal(slow.signInStopReason, "too-long")
+
+  const looping = guardOnGate()
+  for (let step = 0; step < MAX_SIGN_IN_HOP_STEPS; step += 1) {
+    assert.equal(looping.onWillRedirect(GATE_LOGIN, GATE_VERIFY), "allow")
+  }
+  assert.equal(looping.onWillRedirect(GATE_LOGIN, GATE_VERIFY), "deny")
+  assert.equal(looping.signInStopReason, "too-many-steps")
+  assert.equal(looping.onWillRedirect(GATE_LOGIN, CLOUD_TERMINAL), "allow")
+})
+
+test("tracker#390 (b): a Cloud load that starts /auth/ keeps the multi-provider sign-in path", () => {
+  const guard = signInPolicy().createWebContentsGuard()
+  guard.onAppLoad(CLOUD_TERMINAL)
+  guard.onDidStartNavigation(CLOUD_TERMINAL)
+  assert.equal(guard.onWillRedirect("", `${CLOUD}/auth/login`), "allow")
+  assert.equal(guard.onWillRedirect("", "https://id.example.org/login"), "allow")
+  assert.equal(guard.onWillNavigate("https://id.example.org/login", IDP_LOGIN), "allow")
+  assert.equal(guard.onWillRedirect(IDP_LOGIN, `${CLOUD}/auth/callback?code=ok`), "allow")
 })
 
 test("tracker#390 (c): default Cloud address without configuration points to the live Cloud origin", () => {

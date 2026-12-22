@@ -8,6 +8,7 @@ import {
   createElectronSecurityPolicy,
   createLoadErrorRetryHref,
   ELECTRON_ERR_ABORTED,
+  formatBlockedNavigation,
   formatLoadErrorMessage,
   isBenignLoadAbort,
   parseElectronLaunchOptions,
@@ -17,6 +18,7 @@ import {
   type ElectronMenuAction,
   type ElectronMenuItemSpec,
   type ElectronSecurityPolicy,
+  type ElectronWebContentsGuard,
 } from "./electron-policy.js"
 import { machineAddress } from "./local-launch.js"
 
@@ -54,10 +56,31 @@ function guardWebContents(
       target: WebContents,
       params: { readonly errorCode: number; readonly errorDescription: string; readonly validatedUrl: string },
     ) => void
+    readonly handleBlockedNavigation: (
+      target: WebContents,
+      params: {
+        readonly mode: "local" | "cloud"
+        readonly text: { readonly title: string; readonly message: string; readonly detail: string }
+      },
+    ) => void
   },
-): void {
+): ElectronWebContentsGuard {
   const guard = policy.createWebContentsGuard()
   let retriedLocalReload = false
+  let startedUrl = ""
+  const showBlocked = (blockedUrl: string): void => {
+    const text = formatBlockedNavigation({
+      reason: guard.signInStopReason,
+      signInOrigin: guard.activeAuthOrigin,
+      blockedUrl,
+    })
+    const startedLocally = guard.signInStopReason === null
+      && policy.getLocalOrigin() !== null
+      && URL.parse(startedUrl)?.origin === policy.getLocalOrigin()
+    const mode = startedLocally ? "local" : "cloud"
+    // Electron is still inside the blocked navigation's event; load the error page after it.
+    setImmediate(() => { hooks.handleBlockedNavigation(contents, { mode, text }) })
+  }
   // Electron never embeds a general-purpose browser or <webview>; Room browser tabs render
   // the shared kernel browser feed inside @chariox/ui identically to web and phone.
   contents.on("will-attach-webview", event => {
@@ -65,12 +88,14 @@ function guardWebContents(
   })
   contents.on("did-start-navigation", (_event, url, isInPlace, isMainFrame) => {
     if (!isMainFrame || isInPlace) return
+    startedUrl = url
     guard.onDidStartNavigation(url)
   })
   contents.on("will-redirect", (event, nextUrl) => {
     if (!event.isMainFrame) return
     if (guard.onWillRedirect(contents.getURL(), nextUrl) !== "allow") {
       event.preventDefault()
+      showBlocked(nextUrl)
     }
   })
   contents.on("will-navigate", (event, nextUrl) => {
@@ -83,6 +108,8 @@ function guardWebContents(
     event.preventDefault()
     if (decision === "open-external") {
       void shell.openExternal(nextUrl)
+    } else if (decision === "stop-sign-in") {
+      showBlocked(nextUrl)
     }
   })
   contents.on("did-navigate", (_event, url) => {
@@ -94,7 +121,6 @@ function guardWebContents(
   })
   contents.on("did-fail-load", (_event, errorCode, errorDescription, validatedUrl, isMainFrame) => {
     if (!isMainFrame) return
-    guard.onDidFailLoad()
     if (errorCode === ELECTRON_ERR_ABORTED) return
     if (shouldRecoverLocalReload({
       isMainFrame,
@@ -134,9 +160,12 @@ function guardWebContents(
     }
     if (decision === "open-external") {
       void shell.openExternal(url)
+    } else if (decision === "stop-sign-in") {
+      showBlocked(url)
     }
     return { action: "deny" }
   })
+  return guard
 }
 
 function installSessionPermissionGuards(policy: ElectronSecurityPolicy): void {
@@ -177,6 +206,11 @@ async function startDesktopApp(): Promise<void> {
     localOrigin: null,
     controlPlaneOrigin: launchOptions.controlPlaneUrl.origin,
   })
+  const guards = new WeakMap<WebContents, ElectronWebContentsGuard>()
+  const loadAppUrl = (contents: WebContents, url: URL): Promise<void> => {
+    guards.get(contents)?.onAppLoad(url.href)
+    return contents.loadURL(url.href)
+  }
   const loadStates = new WeakMap<WebContents, ContentsLoadState>()
   const stateFor = (contents: WebContents): ContentsLoadState => {
     let state = loadStates.get(contents)
@@ -204,13 +238,14 @@ async function startDesktopApp(): Promise<void> {
       readonly mode: "local" | "cloud"
       readonly targetUrl?: string | null
       readonly error: unknown
+      readonly text?: { readonly title: string; readonly message: string; readonly detail: string }
       readonly retry: () => Promise<void>
     },
   ): Promise<void> => {
     if (target.isDestroyed()) return
     const state = stateFor(target)
     const retryHref = createLoadErrorRetryHref(randomBytes(16).toString("hex"))
-    const formatted = formatLoadErrorMessage(params.error, params.mode)
+    const formatted = params.text ?? formatLoadErrorMessage(params.error, params.mode)
     const dataUrl = buildLoadErrorDataUrl({
       title: formatted.title,
       message: formatted.message,
@@ -247,7 +282,7 @@ async function startDesktopApp(): Promise<void> {
     state.managedLoadCount += 1
     let loadError: unknown = null
     try {
-      await win.loadURL(url.href)
+      await loadAppUrl(win.webContents, url)
     } catch (error) {
       if (!isBenignLoadAbort(error)) {
         loadError = error
@@ -318,12 +353,12 @@ async function startDesktopApp(): Promise<void> {
 
   installSessionPermissionGuards(policy)
   app.on("web-contents-created", (_event, contents) => {
-    guardWebContents(contents, policy, {
+    guards.set(contents, guardWebContents(contents, policy, {
       recoverLocalReload: async targetContents => {
         const freshUrl = await machineAddress()
         policy.setLocalOrigin(freshUrl.origin)
         if (!targetContents.isDestroyed()) {
-          await targetContents.loadURL(freshUrl.href).catch(error => {
+          await loadAppUrl(targetContents, freshUrl).catch(error => {
             if (!isBenignLoadAbort(error)) throw error
           })
         }
@@ -368,7 +403,17 @@ async function startDesktopApp(): Promise<void> {
           },
         })
       },
-    })
+      handleBlockedNavigation: (targetContents, { mode, text }) => {
+        if (targetContents.isDestroyed() || stateFor(targetContents).showingErrorPage) return
+        const win = BrowserWindow.fromWebContents(targetContents) ?? undefined
+        void showLoadErrorInContents(targetContents, {
+          mode,
+          error: null,
+          text,
+          retry: () => (mode === "local" ? openLocal(win) : openCloud(win)),
+        })
+      },
+    }))
   })
 
   installApplicationMenu({
