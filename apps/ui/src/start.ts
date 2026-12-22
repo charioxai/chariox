@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { isLocalUiBootCandidate, connectLocalUi } from "@chariox/ui-web-platform/local-ui-session"
+import { isLocalUiBootCandidate } from "@chariox/ui-web-platform/local-ui-boot"
+import { connectLocalUi } from "@chariox/ui-web-platform/local-ui-session"
 
 export async function startTerminalOs(document: Document, onFailure = showTerminalStartupFailure): Promise<void> {
   const local = isLocalUiBootCandidate(document.location, document.documentElement)
