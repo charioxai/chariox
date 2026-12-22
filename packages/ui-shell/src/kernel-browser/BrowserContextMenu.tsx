@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react"
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react"
 import { createPortal } from "react-dom"
 import { overlayParent } from "../notes/overlay-parent.js"
 import { excludeCaptureNode } from "../screenshot/capture-exclusions.js"
@@ -40,7 +40,7 @@ export function clampMenuPosition(
   }
 }
 
-export function BrowserContextMenu({
+export const BrowserContextMenu = memo(function BrowserContextMenu({
   request,
   readOnly,
   actions,
@@ -372,4 +372,4 @@ export function BrowserContextMenu({
     </div>,
     overlayParent(document, document.querySelector<HTMLElement>(".shell")),
   )
-}
+})

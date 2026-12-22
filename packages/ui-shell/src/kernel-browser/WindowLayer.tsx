@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { browserCanvasProjection } from "./browser-page-geometry.js"
 import type { BrowserViewport } from "./input.js"
-import { useEffect, useRef } from "react"
+import { memo, useEffect, useRef } from "react"
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import { attachBrowserDisplay } from "./display.js"
 import { browserFailureReason, emitBrowserDiagnostic } from "./diagnostics.js"
@@ -24,7 +24,7 @@ export function watchWindowLayer(screen: Element, wanted: () => boolean) {
   return watchElement(screen, { retain: wanted })
 }
 
-export function WindowLayer({ client, tabId, generation, deviceScaleFactor, windowGeneration, unscaled=false, wanted, immediate=false, displayReady, onPainted }: {
+export const WindowLayer = memo(function WindowLayer({ client, tabId, generation, deviceScaleFactor, windowGeneration, unscaled=false, wanted, immediate=false, displayReady, onPainted }: {
   client: UserAppKernelClient; tabId: string; generation: number; deviceScaleFactor: 1 | 2; windowGeneration: number
   /** A Tab is opening or changing: Chrome's window is what the person should see. */
   unscaled?: boolean
@@ -97,4 +97,4 @@ export function WindowLayer({ client, tabId, generation, deviceScaleFactor, wind
     return () => { active = false; abort.abort(); watched.close(); wake.current(); painted.current(false); void display?.close().catch(() => {}) }
   }, [client, tabId, generation, deviceScaleFactor, windowGeneration, unscaled, displayReady])
   return <canvas ref={canvas} className="kernel-browser-window-layer" aria-hidden="true" />
-}
+})

@@ -15429,3 +15429,32 @@ test("1394 Wave 190: kernel-browser modal/page/card-popup intervals pause while 
     assert.match(src, pattern, `${rel} Wave 190 guard must be present`)
   }
 })
+
+test("1394 Wave 191: kernel-browser surfaces memoize and useAgentPointer pauses polling while hidden", async () => {
+  const { BrowserPagePlaceholder, BrowserPageSurface } = await import("../kernel-browser/BrowserPageSurface.js")
+  const { ChromeBand } = await import("../kernel-browser/ChromeBand.js")
+  const { ChromePopups } = await import("../kernel-browser/ChromePopups.js")
+  const { WindowLayer } = await import("../kernel-browser/WindowLayer.js")
+  const { BrowserDialog } = await import("../kernel-browser/BrowserDialog.js")
+  const { BrowserContextMenu } = await import("../kernel-browser/BrowserContextMenu.js")
+  const { AgentPointer } = await import("../kernel-browser/AgentPointer.js")
+  const { TabText } = await import("../kernel-browser/tab-text.js")
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+
+  for (const [name, comp] of [
+    ["BrowserPagePlaceholder", BrowserPagePlaceholder],
+    ["BrowserPageSurface", BrowserPageSurface],
+    ["ChromeBand", ChromeBand],
+    ["ChromePopups", ChromePopups],
+    ["WindowLayer", WindowLayer],
+    ["BrowserDialog", BrowserDialog],
+    ["BrowserContextMenu", BrowserContextMenu],
+    ["AgentPointer", AgentPointer],
+    ["TabText", TabText],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+  const pointerSrc = fs.readFileSync(path.join(process.cwd(), "packages/ui-shell/src/kernel-browser/AgentPointer.tsx"), "utf8")
+  assert.match(pointerSrc, /document\.addEventListener\("visibilitychange", onVisibility\)/, "useAgentPointer must pause polling while hidden")
+})
