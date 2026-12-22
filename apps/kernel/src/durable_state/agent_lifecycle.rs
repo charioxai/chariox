@@ -29,6 +29,8 @@ pub(crate) use deadline_clock::WorkerHeldDeadline;
 pub(in crate::durable_state) use deadlines::DeadlineClockState;
 pub(crate) use leased_processes::LeasedProcessMutation;
 #[cfg(test)]
+mod cancelled_delegate_wait_tests;
+#[cfg(test)]
 mod inbox_lookup_tests;
 #[cfg(test)]
 mod unread_steer_tests;
