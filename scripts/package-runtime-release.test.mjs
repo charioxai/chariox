@@ -70,12 +70,15 @@ async function createFixture(root) {
     await writeFile(filePath, elfKind ? createMinimalLinuxElfFixture('linux-x64', elfKind, `synthetic-${name}`) : `synthetic-${name}\n`)
     flags.push(`--${flag}`, filePath)
   }
-  await writeFile(join(builtinApps, 'com.chariox.mail.chariox-app'), 'synthetic-mail-archive\n')
-  await writeFile(join(builtinApps, 'com.chariox.mail.publisher.json'), '{"id":"com.chariox"}\n')
+  for (const app of ['calendar', 'mail']) {
+    await writeFile(join(builtinApps, `com.chariox.${app}.chariox-app`), `synthetic-${app}-archive\n`)
+    await writeFile(join(builtinApps, `com.chariox.${app}.publisher.json`), '{"id":"com.chariox"}\n')
+  }
   flags.push('--builtin-apps-dir', builtinApps, '--source', source)
 
   return {
     source,
+    builtinApps,
     signingKeyPath,
     trustedPublicKeyPath,
     publicBase64,
@@ -90,6 +93,41 @@ async function directorySizeBytes(dir) {
   }
   return total
 }
+
+test('a rented machine gets exactly Mail and Calendar: a missing, an unpaired and an extra App are refused', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'boot-release-apps-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const fx = await createFixture(root)
+  const run = (name) => runNode([packager, ...fx.sharedFlags, '--signing-key', fx.signingKeyPath, '--output', join(root, name)])
+
+  const complete = run('complete')
+  assert.equal(complete.status, 0, complete.stderr)
+  const manifest = JSON.parse(await readFile(join(root, 'complete/release-manifest.json')))
+  const apps = manifest.artifacts.filter(({ path }) => path.startsWith('/usr/local/share/chariox/apps/'))
+  assert.deepEqual(apps.map(({ name }) => name), [
+    'com.chariox.calendar.chariox-app', 'com.chariox.calendar.publisher.json',
+    'com.chariox.mail.chariox-app', 'com.chariox.mail.publisher.json',
+  ])
+
+  const refused = async (name, files, change) => {
+    const kept = new Map(await Promise.all(files.map(async file => [file, await readFile(join(fx.builtinApps, file)).catch(() => null)])))
+    await change()
+    const result = run(name)
+    assert.notEqual(result.status, 0, name)
+    assert.match(result.stderr, /must be a flat directory containing exactly com\.chariox\.calendar\.chariox-app/, name)
+    for (const [file, bytes] of kept) {
+      if (bytes) await writeFile(join(fx.builtinApps, file), bytes)
+      else await rm(join(fx.builtinApps, file))
+    }
+  }
+  for (const app of ['calendar', 'mail']) {
+    const files = [`com.chariox.${app}.chariox-app`, `com.chariox.${app}.publisher.json`]
+    await refused(`without-${app}`, files, () => Promise.all(files.map(file => rm(join(fx.builtinApps, file)))))
+    for (const file of files) await refused(`without-${file}`, [file], () => rm(join(fx.builtinApps, file)))
+  }
+  const camera = ['com.chariox.camera.chariox-app', 'com.chariox.camera.publisher.json']
+  await refused('with-camera', camera, () => Promise.all(camera.map(file => writeFile(join(fx.builtinApps, file), 'camera\n'))))
+})
 
 test('row993 split boot release prepare -> offline KB sign -> assemble matches inline output byte-for-byte', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'boot-release-split-'))

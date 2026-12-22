@@ -28,7 +28,11 @@ const BUILD_ATTESTATION_SIGNATURE_PATH: &str = "/usr/lib/chariox/build-attestati
 const BUILDER_PUBLIC_KEY_PATH: &str = "/usr/lib/chariox/builder-public-key";
 const BUILTIN_APPS_ARTIFACT_NAME: &str = "chariox-builtin-apps";
 const BUILTIN_APPS_PATH: &str = "/usr/local/share/chariox/apps";
-const BUILTIN_MAIL_ARTIFACT_NAMES: [&str; 2] = [
+/// The built-in Apps of a rented machine, which its boot release lists file by file: exactly
+/// these, in this order (`deploy/runtime-release/boot-release.mjs` holds the same list).
+const BOOT_BUILTIN_APP_ARTIFACT_NAMES: [&str; 4] = [
+    "com.chariox.calendar.chariox-app",
+    "com.chariox.calendar.publisher.json",
     "com.chariox.mail.chariox-app",
     "com.chariox.mail.publisher.json",
 ];
@@ -362,19 +366,24 @@ pub(super) fn verify_release_evidence_with_kernel_manifest_path(
         .artifacts
         .iter()
         .any(|artifact| artifact.name == BUILTIN_APPS_ARTIFACT_NAME);
-    let boot_mail_count = manifest
+    let mut boot_apps = manifest
         .artifacts
         .iter()
-        .filter(|artifact| BUILTIN_MAIL_ARTIFACT_NAMES.contains(&artifact.name.as_str()))
-        .count();
-    if has_builtin_apps_tree && boot_mail_count > 0 {
+        .filter(|artifact| {
+            artifact.name != BUILTIN_APPS_ARTIFACT_NAME
+                && artifact.path.starts_with(BUILTIN_APPS_PATH)
+        })
+        .map(|artifact| artifact.name.as_str())
+        .collect::<Vec<_>>();
+    boot_apps.sort_unstable();
+    if has_builtin_apps_tree && !boot_apps.is_empty() {
         return Err(release_error(
             "release manifest built-in Apps artifact layout is ambiguous",
         ));
     }
-    if !has_builtin_apps_tree && boot_mail_count != BUILTIN_MAIL_ARTIFACT_NAMES.len() {
+    if !has_builtin_apps_tree && boot_apps != BOOT_BUILTIN_APP_ARTIFACT_NAMES {
         return Err(release_error(
-            "release manifest is missing required built-in Apps artifacts",
+            "release manifest must list exactly the built-in Apps com.chariox.calendar and com.chariox.mail",
         ));
     }
     let mut expected_names = vec![
@@ -459,7 +468,7 @@ pub(super) fn verify_release_evidence_with_kernel_manifest_path(
                     &actual_tree_digest,
                 )?;
             } else {
-                for name in BUILTIN_MAIL_ARTIFACT_NAMES {
+                for name in BOOT_BUILTIN_APP_ARTIFACT_NAMES {
                     read_pinned_release_artifact(
                         &manifest,
                         name,
