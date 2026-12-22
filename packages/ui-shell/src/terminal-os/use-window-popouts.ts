@@ -215,7 +215,7 @@ export function useWindowPopouts(session: ShellSession, href: string, content?: 
       const frame = current.current.session ? frameIn(current.current.session.state, deskId, frameId) : undefined
       if (frame && current.current.content) post({ kind: "report", deskId, frameId, content: current.current.content.read(frame) })
     }
-    const tick = view.setInterval(() => {
+    const runTick = () => {
       if (target) { announce(); report(target.deskId, target.frameId); return }
       const ready = current.current.session
       if (!ready) return
@@ -231,8 +231,27 @@ export function useWindowPopouts(session: ShellSession, href: string, content?: 
         // Not reattached yet after the opener's start: ask it to answer (its message handler runs even when its timers are throttled).
         else post({ kind: "probe", deskId, frameId })
       }
-    }, windowPopoutReportMs)
-    return () => { view.clearInterval(tick) }
+    }
+    let tick: number | null = null
+    const stop = () => {
+      if (tick === null) return
+      view.clearInterval(tick)
+      tick = null
+    }
+    const start = () => {
+      if (tick !== null || view.document.hidden) return
+      tick = view.setInterval(runTick, windowPopoutReportMs)
+    }
+    const onVisibility = () => {
+      if (view.document.hidden) stop()
+      else { runTick(); start() }
+    }
+    view.document.addEventListener("visibilitychange", onVisibility)
+    start()
+    return () => {
+      view.document.removeEventListener("visibilitychange", onVisibility)
+      stop()
+    }
   }, [principal, source, target, hasPoppedOut, view])
   useEffect(() => {
     if (!target || !received || session.status !== "ready") return

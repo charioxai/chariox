@@ -40,14 +40,14 @@ function scrollParent(element: HTMLElement): HTMLElement | null {
 export const DetailOpen = createContext(true)
 
 /** The row under an entry: it grows from nothing when it opens and shrinks back when another entry takes its place, then leaves. */
-function DetailRow({ open, onGone, children }: { readonly open: boolean; readonly onGone: () => void; readonly children: ReactNode }) {
+const DetailRow = memo(function DetailRow({ open, onGone, children }: { readonly open: boolean; readonly onGone: () => void; readonly children: ReactNode }) {
   const [grown, setGrown] = useState(false)
   useEffect(() => {
     if (open) { const frame = window.requestAnimationFrame(() => setGrown(true)); return () => window.cancelAnimationFrame(frame) }
     setGrown(false)
   }, [open])
   return <tr className="vault-detail-row" data-vault-detail-row data-state={open ? "open" : "closing"}><td colSpan={7}><div className={`vault-expand${grown ? " grown" : ""}`} onTransitionEnd={event => { if (event.target === event.currentTarget && !open) onGone() }}><div className="vault-expand-clip"><DetailOpen.Provider value={open}>{children}</DetailOpen.Provider></div></div></td></tr>
-}
+})
 
 export const VaultSecretTable = memo(function VaultSecretTable({ entries, kernel, expanded, choose, newRow, detail, close }: { readonly close: () => void; readonly newRow?: ReactNode; readonly entries: readonly VaultEntry[]; readonly kernel: OutlineKernel; /** The entry whose detail is open under its row; choosing it again closes it. */ readonly expanded: string | null; readonly choose: (id: string, action: VaultEntryAction) => void; readonly detail: (entry: VaultEntry) => ReactNode }) {
   const phone = useCompact()
@@ -64,10 +64,17 @@ export const VaultSecretTable = memo(function VaultSecretTable({ entries, kernel
   useLayoutEffect(() => {
     const held = anchor.current
     if (!held || phone) { anchor.current = null; return }
+    let cachedRow: HTMLElement | null = null
+    let cachedParent: HTMLElement | null = null
     const follow = () => {
-      const row = nameButton(held.id)
-      const parent = row && scrollParent(row)
-      if (row && parent) parent.scrollTop += row.getBoundingClientRect().top - held.top
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return
+      if (!cachedRow?.isConnected) {
+        cachedRow = nameButton(held.id) ?? null
+        cachedParent = cachedRow ? scrollParent(cachedRow) : null
+      } else if (!cachedParent?.isConnected) {
+        cachedParent = scrollParent(cachedRow)
+      }
+      if (cachedRow && cachedParent) cachedParent.scrollTop += cachedRow.getBoundingClientRect().top - held.top
     }
     follow()
     const moving = [...(scroller.current?.querySelectorAll(".vault-expand") ?? [])]
@@ -75,9 +82,24 @@ export const VaultSecretTable = memo(function VaultSecretTable({ entries, kernel
     const observer = new window.ResizeObserver(follow)
     for (const element of moving) observer.observe(element)
     // The animation has already moved by the time a frame's callbacks run, so holding the row there also keeps it out of that frame's paint.
-    let frame = window.requestAnimationFrame(function again() { follow(); frame = window.requestAnimationFrame(again) })
-    const done = window.setTimeout(() => { observer.disconnect(); window.cancelAnimationFrame(frame); if (anchor.current === held) anchor.current = null }, 320)
-    return () => { observer.disconnect(); window.cancelAnimationFrame(frame); window.clearTimeout(done) }
+    let frame: number | null = null
+    const again = () => {
+      frame = null
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return
+      follow()
+      frame = window.requestAnimationFrame(again)
+    }
+    frame = window.requestAnimationFrame(again)
+    const done = window.setTimeout(() => {
+      observer.disconnect()
+      if (frame !== null) { window.cancelAnimationFrame(frame); frame = null }
+      if (anchor.current === held) anchor.current = null
+    }, 320)
+    return () => {
+      observer.disconnect()
+      if (frame !== null) { window.cancelAnimationFrame(frame); frame = null }
+      window.clearTimeout(done)
+    }
   }, [expanded, phone])
   const pick = (id: string, action: VaultEntryAction) => {
     if (phone) { anchor.current = null; choose(id, action); return }

@@ -851,8 +851,26 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   }
   useEffect(() => {
     if (!recovering.size) return
-    const retry = setInterval(() => { if (recovering.size) recoverDraft(id); else clearInterval(retry) }, 500)
-    return () => clearInterval(retry)
+    let retry: ReturnType<typeof setInterval> | undefined
+    const stop = () => {
+      if (!retry) return
+      clearInterval(retry)
+      retry = undefined
+    }
+    const start = () => {
+      if (retry || !recovering.size || (typeof document !== "undefined" && document.hidden)) return
+      retry = setInterval(() => { if (recovering.size) recoverDraft(id); else stop() }, 500)
+    }
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && document.hidden) stop()
+      else { if (recovering.size) recoverDraft(id); start() }
+    }
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility)
+    start()
+    return () => {
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility)
+      stop()
+    }
   }, [storage, principal, id, recovering])
   // A refusal belongs to the draft that was sent; with that draft gone there is nothing left to say.
   const draftEmpty = !current.text && current.attachments.length === 0

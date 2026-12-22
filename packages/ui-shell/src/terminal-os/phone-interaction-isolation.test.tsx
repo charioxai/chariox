@@ -14817,3 +14817,64 @@ test("1394 Wave 164: DictationWaveform animates GPU scaleY instead of layout hei
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
 })
+
+test("1394 Wave 165: revealLine waits via MutationObserver without 60 FPS polling, VaultSecretTable caches scrollParent, and hidden intervals pause", async () => {
+  const { readFileSync } = await import("node:fs")
+  const { revealLine } = await import("./agents-panel/reveal-line.js")
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  let rafIdSeq = 0
+  const pendingRafs = new Map<number, FrameRequestCallback>()
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+    const id = ++rafIdSeq
+    pendingRafs.set(id, cb)
+    return id
+  }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = ((id: number) => {
+    pendingRafs.delete(id)
+  }) as typeof window.cancelAnimationFrame
+
+  try {
+    revealLine(host, "agent-1", "hello world", "hello", 42)
+    assert.equal(pendingRafs.size, 1, "revealLine schedules one initial check rAF")
+    const first = [...pendingRafs.entries()][0]!
+    pendingRafs.delete(first[0])
+    first[1](16)
+    assert.equal(pendingRafs.size, 0, "revealLine must not spin idle rAF polling when target line is absent")
+
+    // Mount the matching line — MutationObserver must schedule one check rAF and mark it.
+    const pane = document.createElement("div")
+    pane.setAttribute("data-strip-pane", "agent-1")
+    const row = document.createElement("div")
+    row.setAttribute("data-seq", "42")
+    const p = document.createElement("p")
+    p.textContent = "hello world"
+    let scrolled = 0
+    p.scrollIntoView = () => { scrolled += 1 }
+    row.appendChild(p)
+    pane.appendChild(row)
+    host.appendChild(pane)
+
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.equal(pendingRafs.size, 1, "DOM mutation schedules one coalesced rAF check")
+    const second = [...pendingRafs.entries()][0]!
+    pendingRafs.delete(second[0])
+    second[1](32)
+    assert.ok(p.classList.contains("agents-found"), "revealLine marks the matched line once mounted")
+    assert.equal(scrolled, 1, "revealLine scrolls visible matched line into view")
+  } finally {
+    host.remove()
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+  }
+
+  const vaultSrc = readFileSync(new URL("../../src/terminal-os/programs/vault-secret-table.tsx", import.meta.url), "utf8")
+  assert.match(vaultSrc, /cachedParent/, "VaultSecretTable must cache scrollParent during expansion instead of walking getComputedStyle per frame")
+  const promptSrc = readFileSync(new URL("../../src/terminal-os/prompt-bar.tsx", import.meta.url), "utf8")
+  assert.match(promptSrc, /if \(typeof document !== "undefined"\) document\.addEventListener\("visibilitychange", onVisibility\)/, "PromptBar draft recovery interval must pause while document is hidden")
+  const popoutsSrc = readFileSync(new URL("../../src/terminal-os/use-window-popouts.ts", import.meta.url), "utf8")
+  assert.match(popoutsSrc, /view\.document\.addEventListener\("visibilitychange", onVisibility\)/, "useWindowPopouts 1 Hz interval must pause while document is hidden")
+})

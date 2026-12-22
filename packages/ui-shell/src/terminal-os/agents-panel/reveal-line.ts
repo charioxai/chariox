@@ -5,6 +5,7 @@
 const waitMs = 5_000
 /** The newest reveal asked of each Room window (its root); a reveal that is no longer the newest stops looking. */
 const latest = new WeakMap<Document | Element, number>()
+const activeCleanup = new WeakMap<Document | Element, () => void>()
 const markTimers = new WeakMap<HTMLElement, number>()
 const markMs = 2_400
 /** Characters of the line kept on each side of the searched text: enough to tell the line from others that hold the same text. */
@@ -21,7 +22,8 @@ function findLine(root: Document | Element, agentId: string, needle: string, seq
   if (!Number.isSafeInteger(sequence) || sequence < 0) return null
   const own = root.querySelector<HTMLElement>(`[data-strip-pane="${escapeAttr(agentId)}"]`)?.querySelector<HTMLElement>(`[data-seq~="${sequence}"]`)
   if (!own) return null
-  const walker = own.ownerDocument.createTreeWalker(own, NodeFilter.SHOW_TEXT)
+  const showText = own.ownerDocument.defaultView?.NodeFilter?.SHOW_TEXT ?? 4
+  const walker = own.ownerDocument.createTreeWalker(own, showText)
   const wanted = needle.toLowerCase()
   let newest: HTMLElement | null = null
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
@@ -41,33 +43,70 @@ function needleOf(line: string, query: string): string {
 /** `root` is the Room window the hit was sent to (another window may show the same agent). `sequence` is the hit's history sequence (`AgentSearchHit.sequence`), the row its line was stored as. A hit restored from storage has
  *  no `line` (conversation text is never stored): the searched text in that row's entry then marks it. */
 export function revealLine(root: Document | Element, agentId: string, line: string | undefined, query: string, sequence: number): void {
-  // The newest hit asked of a Room window is the one it goes to: an older one still waiting for its entry stops.
+  // The newest hit asked of a Room window is the one it goes to: an older one still waiting for its entry stops immediately.
+  activeCleanup.get(root)?.()
+  activeCleanup.delete(root)
   const request = (latest.get(root) ?? 0) + 1
   latest.set(root, request)
   const needle = line === undefined ? query.trim() : needleOf(line, query.trim())
   if (!needle || ("isConnected" in root && !root.isConnected)) return
-  const view = (root.ownerDocument ?? (root as Document)).defaultView
+  const doc = root.ownerDocument ?? (root as Document)
+  const view = doc.defaultView
   if (!view) return
-  const began = view.performance.now()
-  const look = () => {
-    if (latest.get(root) !== request || ("isConnected" in root && !root.isConnected)) return
-    const found = findLine(root, agentId, needle, sequence)
-    if (found) {
-      const prior = markTimers.get(found)
-      if (prior !== undefined) view.clearTimeout(prior)
-      found.scrollIntoView({ block: "center" })
-      found.classList.add("agents-found")
-      const timer = view.setTimeout(() => {
-        if (markTimers.get(found) === timer) {
-          markTimers.delete(found)
-          found.classList.remove("agents-found")
-        }
-      }, markMs)
-      markTimers.set(found, timer)
-      return
-    }
-    // Not shown (yet): the pane is still loading its turns, or the entry is older than what it holds; then the pane stays at its latest turn.
-    if (view.performance.now() - began < waitMs) view.requestAnimationFrame(look)
+
+  let rafId: number | null = null
+  let observer: MutationObserver | null = null
+  let deadlineTimer: number | null = null
+  const cleanup = () => {
+    if (rafId !== null) { view.cancelAnimationFrame(rafId); rafId = null }
+    if (observer) { observer.disconnect(); observer = null }
+    if (deadlineTimer !== null) { view.clearTimeout(deadlineTimer); deadlineTimer = null }
+    if (activeCleanup.get(root) === cleanup) activeCleanup.delete(root)
   }
-  view.requestAnimationFrame(look)
+  activeCleanup.set(root, cleanup)
+
+  const check = (): boolean => {
+    if (latest.get(root) !== request || ("isConnected" in root && !root.isConnected)) {
+      cleanup()
+      return true
+    }
+    const found = findLine(root, agentId, needle, sequence)
+    if (!found) return false
+    cleanup()
+    const prior = markTimers.get(found)
+    if (prior !== undefined) view.clearTimeout(prior)
+    if (doc.visibilityState !== "hidden" && !found.closest("[hidden], [aria-hidden='true'], [data-phone-off-desk='true'], [data-phone-retained-hidden='true']")) {
+      found.scrollIntoView?.({ block: "center" })
+    }
+    found.classList.add("agents-found")
+    const timer = view.setTimeout(() => {
+      if (markTimers.get(found) === timer) {
+        markTimers.delete(found)
+        found.classList.remove("agents-found")
+      }
+    }, markMs)
+    markTimers.set(found, timer)
+    return true
+  }
+
+  const scheduleCheck = () => {
+    if (rafId !== null) return
+    rafId = view.requestAnimationFrame(() => {
+      rafId = null
+      check()
+    })
+  }
+
+  // Wait for DOM mutations instead of spinning at 60 FPS for 5 seconds when the target line has not mounted yet.
+  rafId = view.requestAnimationFrame(() => {
+    rafId = null
+    if (check()) return
+    const ObserverCtor = view.MutationObserver ?? (typeof MutationObserver !== "undefined" ? MutationObserver : null)
+    if (!ObserverCtor) { cleanup(); return }
+    const target = root === doc ? doc.body : root
+    if (!target) { cleanup(); return }
+    observer = new ObserverCtor(scheduleCheck)
+    observer.observe(target, { childList: true, subtree: true })
+    deadlineTimer = view.setTimeout(cleanup, waitMs)
+  })
 }
