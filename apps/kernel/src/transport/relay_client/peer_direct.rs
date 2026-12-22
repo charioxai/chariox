@@ -62,7 +62,7 @@ impl Admission {
 }
 
 const PEER_DIRECT_GRANT_TTL_MS: u64 = 30_000;
-const PEER_DIRECT_RENEW_INTERVAL: Duration = Duration::from_secs(10);
+pub(super) const PEER_DIRECT_RENEW_INTERVAL: Duration = Duration::from_secs(10);
 const PEER_DIRECT_COOLDOWN: Duration = Duration::from_secs(30);
 const PEER_DIRECT_SPEED_COOLDOWN: Duration = Duration::from_secs(15);
 const PEER_DIRECT_PROMOTE_TOLERANCE_MS: f64 = 15.0;

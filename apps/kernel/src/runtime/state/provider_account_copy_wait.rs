@@ -10,7 +10,7 @@ use std::sync::Mutex as SyncMutex;
 use tokio::time::Instant as Timer;
 
 pub(super) const COPY_UNLOCK_WAIT: Duration = Duration::from_secs(600);
-const COPY_RETRY_INTERVAL: Duration = Duration::from_secs(3);
+pub(crate) const COPY_RETRY_INTERVAL: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Default)]
 pub(super) struct AccountCopyWaits {
