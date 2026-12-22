@@ -13,7 +13,7 @@ export const rebaseId = (id, slot) => slot ? `n${slot * FRAME_SLOT + Number(id.s
 export const rebaseKey = (key, slot) => slot ? `r${slot * KEY_SLOT + Number(key.slice(1))}` : key;
 export const slotOf = id => Math.floor(Number(id.slice(1)) / FRAME_SLOT);
 export const localId = id => `n${Number(id.slice(1)) % FRAME_SLOT}`;
-const rebaseCss = (text, slot) => text.replace(/mr:r([0-9]{1,6})/g, (_, n) => `mr:${rebaseKey(`r${n}`, slot)}`);
+const rebaseCss = (text, slot) => text.replace(/mr:r([0-9]{1,6})(?![0-9])/g, (_, n) => `mr:${rebaseKey(`r${n}`, slot)}`);
 
 // Schema-driven rebasing (audit 2026-10-10 step 5): every field of a child record, op and delta is
 // named here with how it carries ids, resource keys or CSS; an unnamed field is refused, so a new
@@ -60,14 +60,36 @@ export class MirrorFrames {
     const find = node => node.frame.id === world.frame?.id ? node : (node.childFrames ?? []).map(find).find(Boolean);
     const below = node => (node.childFrames ?? []).flatMap(child => [child.frame, ...below(child)]);
     const { targetInfos = [] } = await world.connection.send('Target.getTargets');
-    const candidates = [...below(find(frameTree) ?? frameTree), ...targetInfos.filter(t => t.type === 'iframe').map(t => ({ id: t.targetId, url: t.url, oopif: true }))];
+    const seen = new Set();
+    const unique = list => list.filter(frame => frame?.id && !seen.has(frame.id) && (seen.add(frame.id), true));
+    const inProcess = unique(below(find(frameTree) ?? frameTree));
+    const browser = this.mirror?.host?.browser;
+    const tabTargetId = browser?.targetsBySession?.get?.(world.sessionId)
+      ?? browser?.frameSessions?.sessions?.get?.(world.sessionId)?.targetId ?? null;
+    const sameTabOopif = [], otherOopif = [];
+    for (const target of targetInfos) {
+      if (target?.type !== 'iframe' || !target.targetId || seen.has(target.targetId)) continue;
+      seen.add(target.targetId);
+      const entry = { id: target.targetId, url: target.url, oopif: true };
+      const ownerTarget = tabTargetId ? browser?.targetsByFrame?.get?.(target.targetId) : null;
+      if (tabTargetId && ownerTarget === tabTargetId) sameTabOopif.push(entry);
+      else if (tabTargetId && ownerTarget && ownerTarget !== tabTargetId) continue;
+      else otherOopif.push(entry);
+    }
+    const candidates = [...inProcess, ...sameTabOopif, ...otherOopif];
     const owners = new Map();
-    for (const frame of candidates.slice(0, 64)) {
+    for (const frame of candidates.slice(0, 256)) {
+      if (owners.size >= 64) break;
       try {
         const { backendNodeId } = await world.connection.send('DOM.getFrameOwner', { frameId: frame.id }, world.sessionId);
         const { object } = await world.connection.send('DOM.resolveNode', { backendNodeId, executionContextId: world.contextId }, world.sessionId);
-        const reply = await world.connection.send('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: `function(){return ${world.ref}.idOfNode.call(this)}`, returnByValue: true }, world.sessionId, { timeoutMs: world.patience?.() });
-        await world.connection.send('Runtime.releaseObject', { objectId: object.objectId }, world.sessionId).catch(() => {});
+        if (!object?.objectId) continue;
+        let reply;
+        try {
+          reply = await world.connection.send('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: `function(){return ${world.ref}.idOfNode.call(this)}`, returnByValue: true }, world.sessionId, { timeoutMs: world.patience?.() });
+        } finally {
+          await world.connection.send('Runtime.releaseObject', { objectId: object.objectId }, world.sessionId).catch(() => {});
+        }
         const id = reply.result?.value;
         if (typeof id === 'string' && /^n[1-9][0-9]*$/.test(id)) owners.set(id, frame); else this.failed('owner_id', id);
       } catch (error) { if (!frame.oopif) this.failed('owner', error); }
