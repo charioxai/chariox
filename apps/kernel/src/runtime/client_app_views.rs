@@ -699,13 +699,7 @@ impl ClientAppViews {
     /// Trusted only when the verified signature is a Chariox publisher key: the signer is the key
     /// the package verified against, so a manifest naming a Chariox publisher proves nothing.
     fn tier(&self, package: &VerifiedPackageV2<'_>) -> ClientAppViewTier {
-        let signer = package.signer();
-        let chariox = self.chariox_publishers.iter().any(|key| {
-            key.public_key == signer.public_key
-                && key.publisher_id == signer.publisher_id
-                && key.key_id == signer.key_id
-        });
-        if !chariox {
+        if !super::builtin_apps::signed_by(&self.chariox_publishers, package.signer()) {
             return ClientAppViewTier::Untrusted;
         }
         ClientAppViewTier::Trusted {

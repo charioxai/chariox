@@ -16,7 +16,7 @@ use crate::runtime::app_operation_budget::AppOperationBudget;
 use crate::runtime::app_package_preparation::PreparationSource;
 use crate::runtime::command::KernelCommand;
 use base64::Engine;
-use chariox_app_package::{TrustedPublisher, VerificationPolicy, VerifiedApp};
+use chariox_app_package::{AssetAccess, TrustedPublisher, VerificationPolicy, VerifiedApp};
 use chariox_app_runtime::installation::{CapabilityApproval, CapabilityDecision};
 use chariox_app_runtime::publisher_trust::TrustDecision;
 use ed25519_dalek::VerifyingKey;
@@ -115,6 +115,34 @@ pub(crate) fn chariox_publisher_keys() -> Vec<TrustedPublisher> {
     builtin_apps_dir()
         .map(|dir| publisher_pins_in(&dir))
         .unwrap_or_default()
+}
+
+/// Whether the key a package verified against is one of `keys`. The publisher a manifest names
+/// proves nothing; the key does.
+pub(crate) fn signed_by(keys: &[TrustedPublisher], signer: &TrustedPublisher) -> bool {
+    keys.iter().any(|key| {
+        key.public_key == signer.public_key
+            && key.publisher_id == signer.publisher_id
+            && key.key_id == signer.key_id
+    })
+}
+
+/// Whether a package names one of this release's Chariox publishers as its own. Only a claim: it
+/// picks the words of a refusal and never grants anything.
+pub(crate) fn names_chariox(publisher_id: &str) -> bool {
+    chariox_publisher_keys()
+        .iter()
+        .any(|key| key.publisher_id == publisher_id)
+}
+
+/// The agent rights this package really has. Prompting the person's agents is reserved for Apps
+/// Chariox distributes, so a package signed by any other key has none, whatever it declares.
+pub(crate) fn agent_rights(package: &impl VerifiedApp) -> Vec<AssetAccess> {
+    let declared = &package.manifest().capabilities.agents;
+    if declared.is_empty() || !signed_by(&chariox_publisher_keys(), package.signer()) {
+        return Vec::new();
+    }
+    declared.clone()
 }
 
 fn publisher_pins_in(dir: &Path) -> Vec<TrustedPublisher> {

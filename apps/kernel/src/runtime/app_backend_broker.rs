@@ -166,7 +166,7 @@ fn build(
                 .wasm()
                 .and_then(|manifest| manifest.display_name.clone())
                 .unwrap_or_else(|| package.manifest().app_id.to_owned()),
-            package.manifest().capabilities.agents.clone(),
+            super::builtin_apps::agent_rights(package),
             routing_host.clone(),
         ),
         workspace: super::app_workspace_broker::AppWorkspaceBroker::new(

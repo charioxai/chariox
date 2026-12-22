@@ -48,6 +48,11 @@ pub(crate) enum PreparationError {
     PackageRejected(ErrorCode),
     LegacyNodePackage,
     NodeRuntimeUnavailable,
+    /// Only Apps Chariox distributes may declare `capabilities.agents`.
+    AgentsRightReserved,
+    /// The package names Chariox as its publisher, but none of this release's Chariox keys
+    /// signed it: an old copy, a release older than the key, or somebody else's App.
+    CharioxKeyUnknown,
     InsufficientStorage,
     UnsafeRelease,
     ArchiveMismatch,
@@ -348,7 +353,13 @@ impl AppPackagePreparation {
                         .trusted_app_publisher(owner, &claimed.id, &claimed.key_id)
                         .map_err(publisher_error)?
                 } else {
-                    return Err(PreparationError::PublisherNotEnrolled);
+                    return Err(
+                        if crate::runtime::builtin_apps::names_chariox(&claimed.id) {
+                            PreparationError::CharioxKeyUnknown
+                        } else {
+                            PreparationError::PublisherNotEnrolled
+                        },
+                    );
                 }
             }
             Err(other) => return Err(publisher_error(other)),
@@ -361,6 +372,17 @@ impl AppPackagePreparation {
             verify(bytes, &policy).map_err(|e| PreparationError::PackageRejected(e.code))?;
         if verified.package_digest() != expected_digest {
             return Err(PreparationError::UploadDigestMismatch);
+        }
+        if !verified.manifest().capabilities.agents.is_empty()
+            && crate::runtime::builtin_apps::agent_rights(&verified).is_empty()
+        {
+            return Err(
+                if crate::runtime::builtin_apps::names_chariox(&claimed.id) {
+                    PreparationError::CharioxKeyUnknown
+                } else {
+                    PreparationError::AgentsRightReserved
+                },
+            );
         }
         if portable_only && matches!(verified, chariox_app_package::VerifiedAppPackage::Node(_)) {
             return Err(PreparationError::LegacyNodePackage);

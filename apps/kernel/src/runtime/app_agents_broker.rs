@@ -252,7 +252,7 @@ impl AppAgentsBroker {
         if !self.allows_list() {
             return Err(error(
                 "CAPABILITY_DENIED",
-                "App manifest must declare capabilities.agents to list agents",
+                "Only an App from Chariox that declares capabilities.agents may list agents",
                 false,
             ));
         }
@@ -370,7 +370,7 @@ impl AppAgentsBroker {
         if !self.allows_prompt() {
             return Err(error(
                 "CAPABILITY_DENIED",
-                "App manifest must declare capabilities.agents with \"activate\" to prompt agents",
+                "Only an App from Chariox that declares capabilities.agents with \"activate\" may prompt agents",
                 false,
             ));
         }

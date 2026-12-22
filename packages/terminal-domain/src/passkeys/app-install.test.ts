@@ -157,6 +157,8 @@ test("a rejected runtime names the repair and never suggests repeating the same 
 test("install refusals give a specific next step without exposing codes", () => {
   for (const [code, action] of [
     ["app_install_node_package_requires_rebuild", /publisher/i],
+    ["app_install_agents_right_reserved", /only Apps from Chariox.*publisher/i],
+    ["app_install_chariox_key_unknown", /Update Chariox, then install the App again from the Store/],
     ["app_install_package_invalid_signature", /publisher/i],
     ["app_install_package_incompatible_protocol", /update Chariox/i],
     ["app_install_package_integrity_mismatch", /new copy/i],

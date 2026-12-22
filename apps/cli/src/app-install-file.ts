@@ -350,6 +350,8 @@ const installFailures: Record<string, string> = {
   app_lifecycle_notification: "The App did not complete preparation for the update; the installed version is unchanged (app_lifecycle_notification).",
   app_install_publisher_not_enrolled: "This publisher must be enrolled in the kernel before installation.",
   app_install_publisher_revoked: "This publisher has been revoked in the kernel.",
+  app_install_agents_right_reserved: "Only Apps from Chariox can send messages to your agents. Remove capabilities.agents from app.json and rebuild the App.",
+  app_install_chariox_key_unknown: "This App names Chariox as its publisher, but it is not signed with a key this version of Chariox knows. Update Chariox, then install the App again from the Store.",
   app_install_package_rejected: "The kernel rejected the package contents.",
   app_install_node_package_requires_rebuild: "This App uses the Node backend. Rebuild it as a portable Apps v2 .cxapp. Node private files are not migrated to v2; export and restore them separately.",
   // One message per stable package error code (V-PKG-03).

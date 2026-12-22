@@ -21,6 +21,10 @@ export function appInstallFailureReason(code: string | null): string {
     case "app_install_package_import_not_allowed":
     case "app_install_package_incompatible_resource_policy":
       return "This App needs features this machine doesn't allow. Ask the publisher for a compatible version."
+    case "app_install_agents_right_reserved":
+      return "Only Apps from Chariox can send messages to your agents. Ask the publisher for a version without this."
+    case "app_install_chariox_key_unknown":
+      return "This copy of the App doesn't carry Chariox's current signature. Update Chariox, then install the App again from the Store."
     case "app_install_package_invalid_signature":
     case "app_install_package_invalid_developer_key":
       return "Chariox couldn't verify the App's signature. Ask the publisher for a signed copy."
