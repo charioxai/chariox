@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { feedsGutter, feedsGutterSheets, nativeScrollbarStyle, nodeFeedsGutter, ownsSheet, recordFeedsGutter, RelationalGutter, syncNativeScrollbarGutter } from './browser-mirror2-scrollbar.js'
 import { forwardsDrag, pageDragPoint, pointerFocusTarget, type MirrorPageDrag } from './browser-mirror2-drag.js'
+import { BLANK_FONT_WAIT_MS, Mirror2FontWait, PREVIEW_FONT_WAIT_MS } from './browser-mirror2-font-wait.js'
 import { mirror2AbsentFont, Mirror2FontStyle, patchMirror2FontSheet, mirror2RenderedFontReady, mirror2DocumentFontsReady, mirror2FontsHold, mirror2FontsWithin, mirror2HandoverOverdue } from './browser-mirror2-fonts.js'
 import { Mirror2SheetCache } from './browser-mirror2-sheets.js'
 import { Mirror2FontCache } from './browser-mirror2-font-cache.js'
@@ -537,7 +538,7 @@ export class BrowserMirror2Renderer {
   constructor(private container: HTMLElement, private send: (action: Mirror2Input, epoch: { sequence: number; document_id: string }, onWritten?: () => void, retried?: boolean) => Promise<unknown>, _failure?: (error: unknown) => void, private retention?: Mirror2Retention) {
     this.sheetCache = retention?.sheets ?? new Mirror2SheetCache(); this.fontCache = retention?.fonts ?? new Mirror2FontCache()
     this.absentFont = URL.createObjectURL(mirror2AbsentFont())
-    this.navigation = new Mirror2Navigation(container, () => { if (!this.disposed) { this.navigationPaint(); this.onEmptyPaint?.() } })
+    this.navigation = new Mirror2Navigation(container, () => { if (!this.disposed) { this.navigationPaint(); this.onEmptyPaint?.() } }, doc => this.fontWait.until(doc, BLANK_FONT_WAIT_MS))
     const owner = container.ownerDocument
     owner.addEventListener('keydown', this.holdKeys, true)
     owner.addEventListener('pointerdown', this.arrestWheelOnThumb, { capture: true, passive: true })
@@ -3441,12 +3442,22 @@ export class BrowserMirror2Renderer {
     }
     this.kept.clear()
   }
-  /** `progressive`: a navigation's handover shows the page as soon as its DOM text and sheets are applied; images, fonts and resource slices
-   * keep arriving into the live copy (fallback fonts swap when theirs come), as they do in the native page. */
+  // Whether the fonts the kernel's page uses are here; null while that page loads fonts itself.
+  private fontWait = new Mirror2FontWait(doc => {
+    const required = this.fontRequirements.get(this.ids.get(doc) ?? '')
+    if (!required?.length) return required !== null
+    return mirror2DocumentFontsReady(doc, required, this.nativeFontFailures).then(fonts => fonts.ready)
+  })
+  /** `progressive`: a navigation's handover shows the page as soon as its DOM text and sheets are applied and its fonts are here (or were
+   * waited for); images and resource slices keep arriving into the live copy, as they do in the native page. */
   async readyForHandover(hurry = false, progressive = false): Promise<boolean> {
     const doc = this.doc, documentId = this.documentId, proofSequence = this.sequence
     if (!doc || !this.navigation.readyToPresent) { this.handoverDiagnostic('wait_content'); return false }
-    if (progressive) { this.handoverDiagnostic('ready'); return !this.disposed && this.doc === doc }
+    if (progressive) {
+      const fonts = this.fontWait.until(doc, hurry ? BLANK_FONT_WAIT_MS : PREVIEW_FONT_WAIT_MS)
+      if (fonts) { this.handoverDiagnostic('wait_fonts'); await fonts }
+      this.handoverDiagnostic('ready'); return !this.disposed && this.doc === doc
+    }
     // The quiet windows below re-arm on every arriving resource: a page that never stops loading would hold forever.
     const overdue = mirror2HandoverOverdue(performance.now(), this.documentAt, hurry)
     if (!overdue && this.slices.size) { this.handoverDiagnostic('wait_slices'); return false }
@@ -3698,6 +3709,7 @@ export class BrowserMirror2Renderer {
       }
       mark('apply_scroll')
       this.navigation.present(packet.snapshot_complete === true || packet.snapshot_viewport_complete === true)
+      if (!this.navigation.painted) this.fontWait.arrived(this.doc)
       mark('apply_present')
       this.navigationPaint()
       this.frame.inert = !this.interactive
