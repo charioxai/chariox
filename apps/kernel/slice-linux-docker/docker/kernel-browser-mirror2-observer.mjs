@@ -766,6 +766,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           clickFocusTimer = setTimeout(moved, hold);
         };
         listen('focusin', soon);
+        listen('focusout', soon);
         // A key (or a press) can turn the focused element's ring on (off) without moving the focus.
         listen('keydown', () => { clickedAt = -Infinity; later(); });
         listen('pointerup', () => { pressedAt = -Infinity; later(); });
