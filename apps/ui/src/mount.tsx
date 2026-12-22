@@ -58,7 +58,7 @@ export async function mount(document: Document, local: Awaited<ReturnType<typeof
       store: globalThis.indexedDB ? { database: personDocDatabase() } : null })
   })
   const accountUrl = new URL("/terminal", local?.accountOrigin ?? DEFAULT_CONTROL_PLANE_URL)
-  return startTerminalOs(document, {
+  const stopShell = startTerminalOs(document, {
     identity, storage, navigator, data, look, linkCarriers,
     localKernelId: connection.localKernelId,
     ownerViewTab: () => ownerViewTabIdentity(view),
@@ -75,4 +75,5 @@ export async function mount(document: Document, local: Awaited<ReturnType<typeof
       }] },
     },
   })
+  return () => { stopShell(); void navigator.close() }
 }

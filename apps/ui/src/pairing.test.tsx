@@ -158,8 +158,9 @@ test("WT-03: a machine paired earlier opens the shell without the Settings first
   assert.ok(page.opened.includes("kernel-1"))
 })
 
-test("the page without a local session does not offer a Room's Terminal, which has no transport there", async t => {
+for (const owner of [true, false]) test(`row 1508: a paired machine's Room ${owner ? "offers its owner" : "does not offer a guest"} the Terminal, without a local session`, async t => {
   const kernel = new FakeKernel("kernel-1" as KernelId)
+  kernel.viewerOwnsRoom = owner
   const page = await openPage(t, kernel, { paired: true })
   await act(async () => { kernel.setStatus({ state: "ready", protocol: 572 }) })
   await settle()
@@ -168,7 +169,7 @@ test("the page without a local session does not offer a Room's Terminal, which h
   await page.click("[data-action='open-room-view']")
   const items = [...page.doc.querySelectorAll(".room-view-open-menu [role='menuitem']")].map(item => item.textContent)
   assert.ok(items.length > 0, "the Open menu is drawn")
-  assert.ok(!items.includes("Terminal"), `the Open menu offers ${items.join(", ")}`)
+  assert.equal(items.includes("Terminal"), owner, `the Open menu offers ${items.join(", ")}`)
 })
 
 test("row 1372: the Browser App shows the paired machine's own browser, not a placeholder", async t => {
