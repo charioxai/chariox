@@ -1187,6 +1187,13 @@ async fn run_daemon_relay_connector_inner(
                 };
                 match registration {
                     None => {
+                        // The relay may have read the registration already.
+                        write_last_close(
+                            &outgoing_tx,
+                            &mut writer_done_rx,
+                            crate::hot_reload::handing_over(),
+                        )
+                        .await;
                         writer_task.abort();
                         break 'connector;
                     }
