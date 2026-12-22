@@ -6,6 +6,13 @@ import { WebSocketServer } from "ws"
 import { LocalIpcClient } from "./ipc.js"
 import { RelayClientIdentity, createRelayKeypair } from "./relay-crypto.js"
 
+// Keep stand-in relay renewal tests on the relay carrier even when a chariox-kernel binary is available on the host.
+class RelayOnlyIpcClient extends LocalIpcClient {
+  protected override remoteDirectEligible(): boolean {
+    return false
+  }
+}
+
 // Signed-token verification belongs to the real relay tests. This fixture
 // exercises the shared SDK's encrypted issuer calls and both retained lanes.
 for (const outcome of ["renew", "framed", "revoked", "wrong-key", "transient", "target-lost", "reauth-denied", "legacy", "legacy-busy", "machine-only"] as const) {
@@ -62,7 +69,7 @@ for (const outcome of ["renew", "framed", "revoked", "wrong-key", "transient", "
       })
     })
     const diagnostics: {cause: string; operation?: string; code?: string | null; retryable?: boolean}[]=[]
-    const client=new LocalIpcClient(`ws://127.0.0.1:${address.port}`,{relayAuthToken:token(),targetDaemonId:"kernel",relayIdentity:identity,kernelPingIntervalMs:60_000,controlRequestRetryDeadlineMs:0,onTransportDiagnostic:diagnostic=>diagnostics.push(diagnostic)})
+    const client=new RelayOnlyIpcClient(`ws://127.0.0.1:${address.port}`,{relayAuthToken:token(),targetDaemonId:"kernel",relayIdentity:identity,kernelPingIntervalMs:60_000,controlRequestRetryDeadlineMs:0,onTransportDiagnostic:diagnostic=>diagnostics.push(diagnostic)})
     const closed: string[]=[], notices: string[]=[]
     client.onKernelEvent(event=>{if(event.event==="transport_closed")closed.push(event.message);else {if(event.event==="runtime_notices") for(const notice of event.notices)if(typeof notice.message==="string")notices.push(notice.message);events++}})
     try {
