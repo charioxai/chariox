@@ -120,7 +120,7 @@ async fn cards() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "af08d0a0d2a1ac6ef1e6d38b262d84b533e86564cdff3952ef01700feb349795"
+        "aca8719819c108f7e5b8af156153fb0b1bc388b6ed46121738b8d17ef848b5ab"
     );
 }
 

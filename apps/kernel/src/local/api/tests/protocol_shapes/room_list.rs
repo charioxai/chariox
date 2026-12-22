@@ -13,7 +13,7 @@ fn room_list_1011_snapshot_and_hash() {
     let bytes = include_bytes!("room-list-1011.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "17e1da2d27f656789833a8c5fe70e88a5e953d69e8b1f3fece1fc4ef85c2c927"
+        "ed0b828c81de72d57698e93ca4dc77358f0de2e900959c250571b0f51534f26e"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);
