@@ -21,27 +21,35 @@ export function nativeAbsentFonts(root, installed) {
   const view = root.defaultView;
   if (!view || typeof view.getComputedStyle !== 'function' || root.fonts.size > 4096) return [];
   const generic = new Set(['serif', 'sans-serif', 'monospace', 'cursive', 'fantasy', 'system-ui', 'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded', 'math', 'emoji', 'fangsong', '-webkit-body', 'inherit', 'initial', 'unset']);
+  // Elements that draw no text of their own: their style read is the scan's cost.
+  const skip = new Set(['head', 'meta', 'link', 'style', 'script', 'noscript', 'template', 'title', 'base', 'param', 'source', 'track', 'br', 'hr', 'wbr', 'path', 'circle', 'ellipse', 'rect', 'line', 'polyline', 'polygon', 'defs', 'clippath', 'lineargradient', 'radialgradient', 'stop', 'use', 'g', 'mask', 'symbol', 'marker', 'pattern', 'filter']);
   const faces = new Set();
   for (const font of root.fonts) faces.add(font.family.replace(/^(['"])(.*)\1$/, '$2').trim().toLowerCase());
-  const stacks = new Set(), roots = [root], deadline = performance.now() + 30;
-  let seen = 0;
-  for (let r = 0; r < roots.length && seen < 4000 && stacks.size < 256; r++) {
-    if (performance.now() > deadline) break;
-    const list = typeof roots[r].getElementsByTagName === 'function' ? roots[r].getElementsByTagName('*') : typeof roots[r].querySelectorAll === 'function' ? roots[r].querySelectorAll('*') : [];
-    for (let i = 0; i < list.length && seen < 4000 && stacks.size < 256; i++, seen++) {
-      if ((seen & 63) === 63 && performance.now() > deadline) break;
-      const el = list[i];
-      stacks.add(view.getComputedStyle(el).fontFamily);
+  const stacks = new Set(), deadline = performance.now() + 30, roots = [root];
+  let read = 0, scanned = 0;
+  scan: for (let r = 0; r < roots.length; r++) {
+    const scope = roots[r];
+    const all = typeof scope.getElementsByTagName === 'function' ? scope.getElementsByTagName('*') : typeof scope.querySelectorAll === 'function' ? scope.querySelectorAll('*') : [];
+    for (const el of all) {
+      if (read >= 4000 || scanned >= 16000 || stacks.size >= 256) break scan;
+      if ((scanned++ & 63) === 63 && performance.now() > deadline) break scan;
       if (el.shadowRoot && roots.length < 256) roots.push(el.shadowRoot);
+      if (skip.has(el.localName?.toLowerCase())) continue;
+      read++;
+      stacks.add(view.getComputedStyle(el).fontFamily);
     }
   }
-  let context = null;
+  let context = null, contextReady = false, monoWidth = 0, serifWidth = 0;
   const width = family => { context.font = `64px ${family}`; return context.measureText('mmmmmmmmmmlliWi@#').width; };
   const present = name => {
     if (!installed.has(name)) {
-      context ??= root.createElement('canvas').getContext('2d');
+      if (!contextReady) {
+        contextReady = true;
+        context = root.createElement('canvas').getContext('2d');
+        if (context) { monoWidth = width('monospace'); serifWidth = width('serif'); }
+      }
       const quoted = JSON.stringify(name);
-      installed.set(name, !context || width(`${quoted}, monospace`) !== width('monospace') || width(`${quoted}, serif`) !== width('serif'));
+      installed.set(name, !context || width(`${quoted}, monospace`) !== monoWidth || width(`${quoted}, serif`) !== serifWidth);
     }
     return installed.get(name);
   };
