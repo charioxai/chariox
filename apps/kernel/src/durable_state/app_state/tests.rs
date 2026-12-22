@@ -94,7 +94,7 @@ pub(super) fn install_package(
     let trust = store
         .trusted_app_publisher(owner, "com.example", "state-key")
         .unwrap();
-    let package = verify(
+    let package = chariox_app_package::verify_app(
         &bytes,
         &VerificationPolicy::new(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION, vec![publisher]),
     )
@@ -309,6 +309,39 @@ fn package_variant(
 /// occurrence, or just `text`).
 pub(super) fn inbox_package() -> (Vec<u8>, TrustedPublisher) {
     package_build(false, false, "1.0.0", 0, true, false)
+}
+/// A node App that may open mail connections, with the given extra capabilities.
+pub(super) fn mail_client_package(extra: serde_json::Value) -> (Vec<u8>, TrustedPublisher) {
+    let mut capabilities =
+        json!({"tcp":{"allowedPorts":[443,465,993],"allowDynamicHosts":true,"requireTls":true}});
+    capabilities
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let mut manifest: chariox_app_package::v2::ManifestV2 = serde_json::from_value(json!({
+        "schema":"chariox.app.v2","appId":"com.example.mailclient","version":"1.0.0","displayName":"Letters",
+        "publisher":{"id":"com.example","keyId":"state-key","name":"Developer"},
+        "appContractVersion":2,"resourcePolicy":"chariox.app.resources.v1","brokerContract":"1.2.0",
+        "requiredFeatures":[],"runtime":{"engine":"node","entry":"runtime/index.mjs"},
+        "build":{"language":"javascript","toolchain":"node-lts@24","sdkVersion":"0.1.0"},
+        "ui":{"entry":"ui/index.html"},"capabilities":capabilities
+    }))
+    .unwrap();
+    manifest.required_features = manifest.derive_features();
+    let files = BTreeMap::from([
+        (
+            "runtime/index.mjs".into(),
+            b"export default function register() {}".to_vec(),
+        ),
+        (
+            "ui/index.html".into(),
+            b"<!doctype html><title>Letters</title>".to_vec(),
+        ),
+    ]);
+    let key = SigningKey::from_bytes(&[71; 32]);
+    let bytes =
+        chariox_app_package::v2::pack(&manifest, &files, &key, &[], &Limits::default()).unwrap();
+    (bytes, publisher())
 }
 pub(super) fn host_package() -> (Vec<u8>, TrustedPublisher) {
     package_build(false, false, "1.0.0", 0, false, true)

@@ -1689,8 +1689,17 @@ pub struct AppOAuthFlowRegistry {
     http: Arc<dyn OAuthTokenHttpClient>,
 }
 
+/// The stand-in token endpoint of the kernels a test starts while it is set.
+#[cfg(test)]
+pub(crate) static TEST_TOKEN_ENDPOINT: Mutex<Option<Arc<dyn OAuthTokenHttpClient>>> =
+    Mutex::new(None);
+
 impl Default for AppOAuthFlowRegistry {
     fn default() -> Self {
+        #[cfg(test)]
+        if let Some(http) = TEST_TOKEN_ENDPOINT.lock().unwrap().clone() {
+            return Self::new(http);
+        }
         Self::new(Arc::new(UreqOAuthHttpClient::from_env()))
     }
 }

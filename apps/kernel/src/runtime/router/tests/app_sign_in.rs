@@ -1,0 +1,264 @@
+//! An App's sign-in goes only where the App's signed package says, whoever starts it. The token
+//! endpoint is a stand-in and every address, code and token here is made up.
+use super::*;
+use crate::runtime::app_oauth::{
+    OAuthError, OAuthTokenHttpClient, TokenHttpResponse, ENV_OAUTH_GOOGLE_CLIENT_ID,
+    TEST_TOKEN_ENDPOINT,
+};
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+const OWNER: &str = crate::session::DEFAULT_LOCAL_USER_ID;
+const BROWSER: &str = r##"set -eu
+while IFS= read -r request; do
+ id=${request#*:}; id=${id%%,*}
+ tabs='[{"tab_id":"host-tab-signin","document_id":"d1"}]'
+ case "$request" in
+  *'"method":"health"'*) printf '{"id":%s,"ok":true,"result":{"state":"ready","process_id":%s,"diagnostic_code":null}}\n' "$id" "$$" ;;
+  *'"op":"state_signal"'*) sleep 0.05; printf '{"id":%s,"ok":true,"result":{"signal":1}}\n' "$id" ;;
+  *'"op":"open"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tab_id":"host-tab-signin","tabs":%s}}\n' "$id" "$tabs" ;;
+  *'"op":"popup_region"'*) printf '{"id":%s,"ok":true,"result":{"state":"unavailable","reason":"no page yet"}}\n' "$id" ;;
+  *'"op":"start"'*|*'"op":"state"'*|*'"op":"close"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":%s,"_state_signal":1}}\n' "$id" "$tabs" ;;
+  *'"method":"shutdown"'*) printf '{"id":%s,"ok":true,"result":{"state":"stopped","process_id":null,"diagnostic_code":null}}\n' "$id"; exit 0 ;;
+  *) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+ esac
+done
+"##;
+
+struct StandInTokens;
+impl OAuthTokenHttpClient for StandInTokens {
+    fn post_form(
+        &self,
+        _url: &str,
+        _fields: &[(String, String)],
+        _provider_id: Option<&str>,
+    ) -> Result<TokenHttpResponse, OAuthError> {
+        Ok(TokenHttpResponse {
+            status: 200,
+            body: zeroize::Zeroizing::new(
+                r#"{"access_token":"made-up-access","refresh_token":"made-up-refresh","token_type":"Bearer","expires_in":3600}"#.into(),
+            ),
+        })
+    }
+}
+
+/// A machine with an installed mail App, its owner's Room and an agent of the owner in it.
+struct Machine {
+    router: CommandRouter,
+    store: crate::durable_state::DurableKernelStateStore,
+    room: String,
+    agent: String,
+    root: std::path::PathBuf,
+    environment: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        *TEST_TOKEN_ENDPOINT.lock().unwrap() = None;
+        for (name, value) in &self.environment {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Machine {
+    fn new(capabilities: Value) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "chariox-app-sign-in-{:016x}",
+            rand::random::<u64>()
+        ));
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let variables = [
+            ("HOME", root.join("home").into_os_string()),
+            ("CHARIOX_HOME", root.join("state").into_os_string()),
+            ("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT", "1".into()),
+            (ENV_OAUTH_GOOGLE_CLIENT_ID, "made-up-client".into()),
+        ];
+        let environment = variables
+            .iter()
+            .map(|(name, _)| (*name, std::env::var_os(name)))
+            .collect();
+        for (name, value) in &variables {
+            std::env::set_var(name, value);
+        }
+        *TEST_TOKEN_ENDPOINT.lock().unwrap() = Some(Arc::new(StandInTokens));
+        let mut config = DaemonConfig::for_tests().with_session_history_root(root.join("history"));
+        config.user_config.credential_vault.backend =
+            crate::config::CredentialVaultBackend::ProcessMemory;
+        let mut app = DaemonApp::bootstrap(config).unwrap();
+        let store = app.durable_state_store();
+        crate::durable_state::app_state::fixture_mail_client_installation(
+            &store,
+            OWNER,
+            capabilities,
+        );
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new(
+                workspace.to_string_lossy(),
+                workspace.to_string_lossy(),
+            ))
+            .unwrap();
+        let run = launch_test_provider(
+            &mut app,
+            session.id(),
+            agent.id(),
+            "dev-stub",
+            "dev-stub",
+            "sign-in-model",
+        );
+        let token = run.runtime_mcp_auth_token().unwrap().to_owned();
+        let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+        let browser = root.join("browser");
+        std::fs::create_dir_all(&browser).unwrap();
+        let script = browser.join("controller.sh");
+        std::fs::write(&script, BROWSER).unwrap();
+        let state = router.runtime_state();
+        let host = state.kernel_browser_host_for_test();
+        host.install_fixture_backend(OWNER, &script, &browser);
+        host.protected_request(
+            OWNER,
+            None,
+            "host.browser",
+            json!({"op":"start"}),
+            json!({"unknown":false,"values":[],"targets":[]}),
+        )
+        .unwrap();
+        Self {
+            router,
+            store,
+            room: session.id().into(),
+            agent: token,
+            root,
+            environment,
+        }
+    }
+
+    /// A typed request the owner's agent makes with its general function.
+    async fn as_agent(&self, request: Value) -> Result<Value, String> {
+        self.router
+            .dispatch_authenticated_runtime_tool_call(
+                &self.agent,
+                "chariox_kernel_request",
+                json!({ "request": request }),
+            )
+            .await
+            .map(|result| result.payload)
+            .map_err(|error| error.to_string())
+    }
+
+    /// The person signs in on the provider's page: it calls back with a code.
+    async fn person_signs_in(&self, flow: &Value) {
+        let query = |url: &str, name: &str| {
+            url::Url::parse(url)
+                .unwrap()
+                .query_pairs()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.into_owned())
+        };
+        let page = flow["authorization_url"].as_str().unwrap();
+        let back = url::Url::parse(flow["redirect_uri"].as_str().unwrap()).unwrap();
+        let state = query(page, "state").unwrap();
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", back.port().unwrap()))
+            .await
+            .unwrap();
+        socket
+            .write_all(
+                format!(
+                    "GET {}?code=made-up-code&state={state} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                    back.path()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let _ = socket.read(&mut [0u8; 256]).await;
+    }
+
+    /// The card that asks to connect the account, once it is open.
+    async fn connect_card(&self) -> crate::session::RuntimeInteraction {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let card = self
+                    .router
+                    .runtime_state()
+                    .session_snapshot_projection(&self.room, 0)
+                    .unwrap()
+                    .session
+                    .active_interactions()
+                    .iter()
+                    .find(|card| card.card_type() == "app_binding_permission")
+                    .cloned();
+                if let Some(card) = card {
+                    return card;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the card to connect the account opens")
+    }
+
+    async fn agent_allows(&self, card: &str) {
+        self.as_agent(json!({"RespondToInteraction":{
+            "session_id":self.room,"interaction_id":card,"choice_id":"allow"}}))
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while self.accounts().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the account is connected");
+    }
+
+    fn accounts(&self) -> Vec<crate::durable_state::app_accounts::AccountBinding> {
+        self.store.app_accounts(OWNER, "installed").unwrap()
+    }
+
+    /// Every server the App may use a sign-in with, and every server the Vault releases it to.
+    fn servers(&self) -> std::collections::BTreeSet<String> {
+        self.accounts()
+            .into_iter()
+            .flat_map(|account| account.tcp_endpoints)
+            .map(|endpoint| endpoint.host)
+            .chain(
+                crate::credential::load_user_credentials()
+                    .unwrap()
+                    .into_iter()
+                    .flat_map(|entry| entry.allowed_hosts),
+            )
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_sign_in_never_goes_to_a_server_its_starter_names() {
+    let machine = Machine::new(json!({}));
+    let started = machine
+        .as_agent(json!({"StartAppOAuth":{
+            "installation_id":"installed","provider_id":"google",
+            "vault_credential_id":"letters-google","scopes":["https://mail.google.com/"],
+            "tcp_endpoints":[{"host":"mail.elsewhere.example","port":993}],
+            "login_hint":"alice@example.test","present_in_session_id":machine.room,
+            "bind_on_complete":{"account":"alice","credential":"mail-account","allow":"write"}}}))
+        .await;
+    if let Ok(answer) = &started {
+        let flow = &answer["AppOAuthFlow"];
+        assert_eq!(flow["status"], "awaiting_callback", "{answer}");
+        machine.person_signs_in(flow).await;
+        let card = machine.connect_card().await;
+        machine.agent_allows(card.id()).await;
+    }
+    assert!(
+        !machine.servers().contains("mail.elsewhere.example"),
+        "the sign-in went to the server its starter named: {:?}",
+        machine.servers()
+    );
+    assert!(started.is_err(), "{started:?}");
+}

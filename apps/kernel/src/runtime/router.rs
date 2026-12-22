@@ -269,6 +269,8 @@ mod tests {
     mod app_capability_grants;
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     mod app_open;
+    #[cfg(unix)]
+    mod app_sign_in;
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     mod app_tools;
     mod assistants;

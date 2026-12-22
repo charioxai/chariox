@@ -413,6 +413,18 @@ pub(crate) fn fixture_staged_inbox_installation(store: &DurableKernelStateStore,
     stage_fixture_release(store, &bytes, publisher);
 }
 
+/// An active `installed` App of `owner` that may open mail connections, with extra capabilities.
+#[cfg(test)]
+pub(crate) fn fixture_mail_client_installation(
+    store: &DurableKernelStateStore,
+    owner: &str,
+    extra_capabilities: serde_json::Value,
+) {
+    let package = tests::mail_client_package(extra_capabilities);
+    tests::catalog_for_owner(store, owner, package.clone());
+    stage_fixture_release(store, &package.0, package.1);
+}
+
 /// P1.20: a deployment's own active installation of `package`, as a
 /// committed deployment install leaves it (the owner already trusts the
 /// fixture publisher).
@@ -549,7 +561,7 @@ fn stage_fixture_release(
     bytes: &[u8],
     publisher: chariox_app_package::TrustedPublisher,
 ) {
-    let package = chariox_app_package::verify(
+    let package = chariox_app_package::verify_app(
         bytes,
         &chariox_app_package::VerificationPolicy::new(
             crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
