@@ -10,7 +10,11 @@ export const promptBarStyles = `
 .terminal-os .variant-a:not(.browser-popout-shell)[data-has-toast="true"] { grid-template-rows: var(--system-row-h) auto minmax(0, 1fr) auto; }
 }
 .terminal-os .prompt-bar { background: transparent; border-top: 0; padding: var(--density-pad-block) var(--density-gap) var(--density-gap); gap: 0; }
-.terminal-os .prompt-bar .prompt-box { display: flex; flex-direction: column; gap: 6px; height: auto; min-height: 0; padding: 10px 10px 8px 12px; border: var(--rule); border-radius: 14px; background: var(--panel); box-shadow: 0 2px 10px color-mix(in srgb, var(--ink) 8%, transparent), 0 1px 2px color-mix(in srgb, var(--ink) 5%, transparent) !important; }
+.terminal-os .prompt-bar .prompt-box { position: relative; display: flex; flex-direction: column; gap: 6px; height: auto; min-height: 0; padding: 10px 10px 8px 12px; border: var(--rule); border-radius: 14px; background: var(--panel); box-shadow: 0 2px 10px color-mix(in srgb, var(--ink) 8%, transparent), 0 1px 2px color-mix(in srgb, var(--ink) 5%, transparent) !important; }
+.terminal-os .prompt-bar .prompt-resize-handle { position: absolute; top: calc(-5 * var(--px)); left: calc(18 * var(--px)); right: calc(18 * var(--px)); height: calc(12 * var(--px)); display: flex; align-items: center; justify-content: center; cursor: var(--cursor-ns-resize); touch-action: none; z-index: var(--z-raised); border-radius: calc(999 * var(--px)); outline: none; }
+.terminal-os .prompt-bar .prompt-resize-handle::before { content: ""; width: calc(32 * var(--px)); height: calc(3 * var(--px)); border-radius: calc(999 * var(--px)); background: color-mix(in srgb, var(--ink) 18%, transparent); transition: opacity calc(var(--desk-slide-duration) / 2) ease, transform calc(var(--desk-slide-duration) / 2) ease; opacity: 0.72; }
+.terminal-os .prompt-bar .prompt-resize-handle:hover::before, .terminal-os .prompt-bar .prompt-resize-handle[data-dragging="true"]::before, .terminal-os .prompt-bar .prompt-resize-handle:focus-visible::before { transform: scaleX(1.35); opacity: 1; background: color-mix(in srgb, var(--ink) 48%, transparent); }
+.terminal-os .prompt-bar .prompt-resize-handle:focus-visible { outline: calc(2 * var(--px)) solid var(--accent); outline-offset: var(--px); }
 .terminal-os .prompt-bar .prompt-box > .prompt-files { height: auto; padding-bottom: 2px; }
 .terminal-os .prompt-bar .prompt-box > .skill-chips { padding: 0 0 2px; }
 .terminal-os .prompt-bar .prompt-box > .prompt-bar-note { margin: 0; padding: 0; }
@@ -70,6 +74,7 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-controls-settings { display: none; }
 .terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-toolbar { flex-wrap: nowrap; }
 .terminal-os .prompt-bar[data-phone-expanded="true"] .prompt-box { display: flex; flex-direction: column; gap: 8px; padding: 10px 8px 7px 12px; border-radius: 16px; }
+.terminal-os .prompt-bar[data-phone-expanded="true"] .prompt-resize-handle { top: calc(-7 * var(--px)); height: calc(18 * var(--px)); }
 .terminal-os .prompt-bar[data-phone-expanded="true"] .prompt-plus { margin-left: -2px; }
 .terminal-os .prompt-bar .phone-model-trigger:has(> .prompt-model-mode) { display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: auto auto; align-items: center; align-content: center; column-gap: var(--density-gap); row-gap: 0; padding: 0 var(--density-pad-block); border-radius: var(--density-radius); text-align: left; }
 .terminal-os .prompt-bar .phone-model-trigger:has(> .prompt-model-mode) > .provider-icon { grid-column: 1; grid-row: 1 / -1; }

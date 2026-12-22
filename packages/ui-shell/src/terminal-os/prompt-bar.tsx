@@ -7,7 +7,7 @@ import { createPortal, flushSync } from "react-dom"
 import { reportUiError } from "./ui-error.js"
 import { notifyPromptDraftChanged, subscribeHydratedPromptDrafts } from "./data/use-local-ui-continuity.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
-import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react"
+import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject } from "react"
 import type { VoicePlayer } from "@chariox/ui-web-platform/browser-voice-player"
 import { keyboardWasLast, watchInputModality } from "../kernel-browser/input-modality.js"
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
@@ -58,7 +58,7 @@ import { promptRecalls } from "./prompt-recall.js"
 import { PromptSettings } from "./prompt-settings.js"
 import { useCompact } from "./use-compact.js"
 import { startTalkEvent, unfoldPromptEvent, usePhonePrompt } from "./use-phone-prompt.js"
-import { useComposerSize } from "./use-composer-size.js"
+import { DESKTOP_AUTO_MAX_ROWS, measureComposerDragBounds, PHONE_AUTO_MAX_ROWS, useComposerSize } from "./use-composer-size.js"
 import { useDictation, type VoicePlaybackBridge } from "./use-dictation.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { useAgentUsage } from "./use-usage-reference.js"
@@ -164,6 +164,9 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
   const selectedMachine = useSelectedMachine().kernel?.id ?? null
   const prevSelectedMachine = useRef<KernelId | null>(selectedMachine)
   const [promptFocused, setPromptFocused] = useState(false)
+  const composerId = useId()
+  const [manualHeights, setManualHeights] = useState<ReadonlyMap<string, number>>(() => new Map())
+  const [resizingPrompt, setResizingPrompt] = useState(false)
   const drafts = useRef(new Map<string, PromptDraft>())
   const loading = useRef(new Set<string>())
   const dictationActiveRef = useRef(false)
@@ -241,6 +244,35 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
   const heldAssistant = recipientShown?.kind === "removed" || recipientShown?.kind === "pending" ? recipientShown : null
   const removedRoom = recipientShown?.kind === "shell" && recipientShown.gone
   const firstDefaultAssistantMode = recipientShown?.kind === "initialAssistant" && onEnsureDefaultAssistant !== undefined
+  const promptWindowKey = panel === "newRoom"
+    ? "panel:newRoom"
+    : assistantFocus
+      ? `assistant:${assistantFocus.key}`
+      : desk.focusedWindowId
+        ? `window:${desk.id}:${desk.focusedWindowId}`
+        : `desk:${desk.id}`
+  const promptWindowKeyRef = useRef(promptWindowKey)
+  promptWindowKeyRef.current = promptWindowKey
+  const manualHeight = manualHeights.get(promptWindowKey) ?? null
+  const setPromptManualHeight = useCallback((key: string, nextHeight: number | null) => {
+    setManualHeights(prev => {
+      if (nextHeight === null) {
+        if (!prev.has(key)) return prev
+        const next = new Map(prev)
+        next.delete(key)
+        return next
+      }
+      if (prev.get(key) === nextHeight) return prev
+      const next = new Map(prev)
+      next.set(key, nextHeight)
+      return next
+    })
+  }, [])
+  const resetPromptHeight = useCallback((key = promptWindowKeyRef.current) => {
+    setPromptManualHeight(key, null)
+  }, [setPromptManualHeight])
+  const resizeCleanupRef = useRef<(() => void) | null>(null)
+  useEffect(() => () => { resizeCleanupRef.current?.(); resizeCleanupRef.current = null }, [])
   const target: PromptTarget = activeAssistant
     ? activeAssistant.session_id && activeAssistant.agent_id
       ? { kind: "agent", agent: { kernelId: activeAssistant.kernel_id, sessionId: activeAssistant.session_id, agentId: activeAssistant.agent_id }, source: "explicit" }
@@ -777,6 +809,7 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
     shouldFocusSubmitted: () => boolean = () => false,
     // Given: this is a first prompt holding its machine's line; it waits only for what was ahead of it there.
     firstAhead?: Promise<unknown>,
+    sourceWindowKey: string = promptWindowKeyRef.current,
   ) => {
     const key = submittedAssistant ? assistantDraftId(submittedAssistant) : promptDraftId(target)
     const edits = draftEdits.current.get(key) ?? 0
@@ -832,6 +865,7 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
     if (!preserveDraft && dictationAnchor.current?.id === key) dictationAnchor.current = null
     const shouldClearDraft = !preserveDraft && (draftEdits.current.get(key) ?? 0) === edits
     const clearedSaved = shouldClearDraft && put(key, { text: "", attachments: [] }, false)
+    if (shouldClearDraft) resetPromptHeight(sourceWindowKey)
     if (preserveDraft) {
       const kept = drafts.current.get(key) ?? preservedDraft
       if (kept && (kept.text || kept.attachments.length > 0)) {
@@ -989,6 +1023,7 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
       }
     }
     if (!draft.text.trim() && draft.attachments.length === 0) return
+    const sourceWindowKey = promptWindowKeyRef.current
     const liveTarget = latest.current.target
     if (liveTarget.kind === "newRoom") {
       const currentRecipient = recipientState.current.recipient
@@ -1018,7 +1053,8 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
             ensuringAssistant.current = false
           }
           redraw(value => value + 1)
-          await deliver({ kind: "agent", agent: { kernelId: deskDefault.kernel_id, sessionId: deskDefault.session_id, agentId: deskDefault.agent_id }, source: "explicit" }, draft, deskDefault, preserveDraft, () => shouldFocusAssistant(deskDefault))
+          resetPromptHeight(sourceWindowKey)
+          await deliver({ kind: "agent", agent: { kernelId: deskDefault.kernel_id, sessionId: deskDefault.session_id, agentId: deskDefault.agent_id }, source: "explicit" }, draft, deskDefault, preserveDraft, () => shouldFocusAssistant(deskDefault), undefined, sourceWindowKey)
           return
         }
       }
@@ -1055,16 +1091,16 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
                   : before
               return recipientState.current !== before
             },
-            clearIfUntouched: edits => { if (draftAccess.edits(sourceDraftKey) === edits) put(sourceDraftKey, { text: "", attachments: [] }) },
+            clearIfUntouched: edits => { if (draftAccess.edits(sourceDraftKey) === edits) { put(sourceDraftKey, { text: "", attachments: [] }); resetPromptHeight(sourceWindowKey) } },
             handoff: (row, pendingSend) => handoffDraftToAssistant(sourceDraftKey, row, pendingSend),
             redraw: () => redraw(value => value + 1),
-            deliver: (row, sent, preserveDraft, after) => deliver({ kind: "agent", agent: { kernelId: row.kernel_id, sessionId: row.session_id!, agentId: row.agent_id! }, source: "explicit" }, sent, row, preserveDraft, () => shouldFocusAssistant(row), after),
+            deliver: (row, sent, preserveDraft, after) => deliver({ kind: "agent", agent: { kernelId: row.kernel_id, sessionId: row.session_id!, agentId: row.agent_id! }, source: "explicit" }, sent, row, preserveDraft, () => shouldFocusAssistant(row), after, sourceWindowKey),
           }).finally(() => { if (firstPromptInFlight.current === inFlight) firstPromptInFlight.current = null })
           return
         }
       }
       const outcome = startFromFooter()
-      if (outcome === "started") { setPendingNewRoomSend(null); return }
+      if (outcome === "started") { setPendingNewRoomSend(null); resetPromptHeight(sourceWindowKey); return }
       if (outcome === "warming") { setPendingNewRoomSend({ key: id, edits: draftEdits.current.get(id) ?? 0 }); return }
       setPendingNewRoomSend(null)
       setActiveReturnedDraftId(null)
@@ -1075,7 +1111,7 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
     }
     if (liveTarget.kind === "none") return
     const liveAssistant = latest.current.activeAssistant
-    await deliver(liveTarget, draft, liveAssistant, false, liveAssistant ? () => shouldFocusAssistant(liveAssistant) : () => false)
+    await deliver(liveTarget, draft, liveAssistant, false, liveAssistant ? () => shouldFocusAssistant(liveAssistant) : () => false, undefined, sourceWindowKey)
   }
   sendLatest.current = send
   // The capture overlay outlives renders, so it reads the prompt's current target through this ref.
@@ -1367,7 +1403,61 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
       }
     }
   }, [id, current.text, revision, phone.active])
-  useComposerSize(input, displayedText, current.attachments.length > 0, phone.active, expanded, skills.chips.length > 0, storageUnavailable)
+  useComposerSize(input, displayedText, current.attachments.length > 0, phone.active, expanded, skills.chips.length > 0, storageUnavailable, manualHeight)
+  const onResizePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 && event.pointerType !== "touch") return
+    const element = input.current
+    const view = element?.ownerDocument.defaultView
+    if (!element || !view) return
+    event.preventDefault()
+    event.stopPropagation()
+    const key = promptWindowKeyRef.current
+    const bounds = measureComposerDragBounds(element, phone.active, current.attachments.length > 0)
+    const startHeight = Number.parseFloat(element.style.height) || element.getBoundingClientRect().height || bounds.lineHeight
+    const startY = event.clientY
+    const handleEl = event.currentTarget
+    try { handleEl.setPointerCapture?.(event.pointerId) } catch { /* synthetic/JSDOM pointer events have no active pointer id */ }
+    setResizingPrompt(true)
+    const onMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== event.pointerId) return
+      const raw = startHeight + (startY - moveEvent.clientY)
+      const clamped = Math.round(Math.max(bounds.minHeight, Math.min(bounds.maxHeight, raw)))
+      setPromptManualHeight(key, clamped)
+    }
+    const finish = (endEvent?: PointerEvent) => {
+      if (endEvent && endEvent.pointerId !== event.pointerId) return
+      view.removeEventListener("pointermove", onMove)
+      view.removeEventListener("pointerup", finish)
+      view.removeEventListener("pointercancel", finish)
+      resizeCleanupRef.current = null
+      setResizingPrompt(false)
+    }
+    resizeCleanupRef.current?.()
+    resizeCleanupRef.current = () => finish()
+    view.addEventListener("pointermove", onMove)
+    view.addEventListener("pointerup", finish)
+    view.addEventListener("pointercancel", finish)
+  }
+  const onResizeKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const element = input.current
+    if (!element) return
+    const key = promptWindowKeyRef.current
+    const bounds = measureComposerDragBounds(element, phone.active, current.attachments.length > 0)
+    const currentHeight = manualHeight ?? (Number.parseFloat(element.style.height) || bounds.lineHeight)
+    let next: number | null | undefined
+    if (event.key === "ArrowUp") next = Math.min(bounds.maxHeight, currentHeight + bounds.lineHeight)
+    else if (event.key === "ArrowDown") next = Math.max(bounds.minHeight, currentHeight - bounds.lineHeight)
+    else if (event.key === "PageUp") next = Math.min(bounds.maxHeight, currentHeight + bounds.lineHeight * 3)
+    else if (event.key === "PageDown") next = Math.max(bounds.minHeight, currentHeight - bounds.lineHeight * 3)
+    else if (event.key === "Home") next = bounds.minHeight
+    else if (event.key === "End") next = bounds.maxHeight
+    else if (event.key === "Escape" || event.key === "0") next = null
+    if (next === undefined) return
+    event.preventDefault()
+    event.stopPropagation()
+    setPromptManualHeight(key, next === null ? null : Math.round(next))
+  }
+  const showResizeHandle = !phone.active || phoneExpanded
   return <div ref={phone.bar} role="region" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setPendingNewRoomSend(null); setPanel(null); input.current?.focus() } }} data-prompt-bar data-composer-recipient={recipientShown ? recipientLabel(recipientShown) : "room"} data-dictating={dictation.phase !== "idle" ? "true" : undefined} data-draft-revision={revision} data-phone-expanded={compact ? String(phoneExpanded) : undefined} data-phone-folded={phone.active && phone.folded} data-phone-typing={phone.active && phone.focused} className="prompt-bar" aria-label="Prompt bar" {...cachedViewMarks("prompt-bar", true)}
     onPointerDownCapture={event => {
       // Keep the keyboard and the tapped control in place until its click opens the picker or sends; mic taps collapse the phone keyboard.
@@ -1382,13 +1472,13 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
       className={`prompt-box${keyboardFocus ? " keyboard-focus" : ""}`}
       onPointerDown={event => {
         if (!event.currentTarget.contains(event.target as Node | null)) return
-        if ((event.target as Element | null)?.closest("textarea, input")) return
+        if ((event.target as Element | null)?.closest("textarea, input, [data-prompt-resize-handle]")) return
         clearPointerRelease()
         pointerInPromptBox.current = true
       }}
       onMouseDown={event => {
         if (!event.currentTarget.contains(event.target as Node | null)) return
-        if ((event.target as Element | null)?.closest("textarea, input")) return
+        if ((event.target as Element | null)?.closest("textarea, input, [data-prompt-resize-handle]")) return
         clearPointerRelease()
         pointerInPromptBox.current = true
         // Keep the phone card expanded while WebKit/Safari resolves a tap on a non-focusable button.
@@ -1406,11 +1496,12 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
       }}
       onBlur={event => { if (!pointerInPromptBox.current && !event.currentTarget.contains(event.relatedTarget as Node | null)) setPromptFocused(false) }}
     >
+      {showResizeHandle ? <div role="separator" aria-orientation="horizontal" aria-label="Resize prompt input" aria-controls={composerId} aria-valuemin={1} aria-valuemax={phone.active ? PHONE_AUTO_MAX_ROWS : DESKTOP_AUTO_MAX_ROWS} aria-valuenow={1} aria-valuetext="1 line" tabIndex={0} className="prompt-resize-handle" data-prompt-resize-handle data-dragging={resizingPrompt ? "true" : undefined} onPointerDown={onResizePointerDown} onKeyDown={onResizeKeyDown} onDoubleClick={() => resetPromptHeight()} /> : null}
       {current.attachments.length > 0 ? <PromptAttachmentTiles attachments={current.attachments} onEdit={capture || notes ? (index, tile) => { void editAttachment(index, tile).catch(error => reportUiError("prompt-bar.edit-attachment", error)) } : undefined} onRemove={index => put(id, { ...current, attachments: current.attachments.filter((_, i) => i !== index) })} /> : null}
       <SkillChips chips={skills.chips} />
       {target.kind === "none" && (heldAssistant?.kind === "removed" || removedRoom) ? <p className="prompt-bar-note" role="status" data-recipient-removed>{target.reason}. Choose another.</p> : null}
       {storageUnavailable ? <p className="prompt-bar-note" role="status" data-prompt-unsaved-note>This browser does not allow saving, so drafts are lost if the page reloads.</p> : null}
-      <textarea ref={input} data-prompt-input data-dictation-partial={dictation.partialText ? "true" : undefined} className="prompt-composer" aria-label="Prompt" enterKeyHint={(!phone.active || activeAssistant !== null || firstDefaultAssistantMode || deskAssistantFallback) ? "send" : "enter"} readOnly={heldAssistant?.kind === "pending"} rows={1} placeholder={placeholder} onFocus={event => { touchRecipient(); phone.setFocused(true); setKeyboardFocus(keyboardWasLast(event.currentTarget.ownerDocument)) }} onBlur={() => { phone.setFocused(false); setKeyboardFocus(false) }} onPointerDown={() => setKeyboardFocus(false)} onInput={event => change(event.currentTarget.value, event.currentTarget.selectionStart)} onKeyUp={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }} onClick={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }}
+      <textarea id={composerId} ref={input} data-prompt-input data-dictation-partial={dictation.partialText ? "true" : undefined} className="prompt-composer" aria-label="Prompt" enterKeyHint={(!phone.active || activeAssistant !== null || firstDefaultAssistantMode || deskAssistantFallback) ? "send" : "enter"} readOnly={heldAssistant?.kind === "pending"} rows={1} placeholder={placeholder} onFocus={event => { touchRecipient(); phone.setFocused(true); setKeyboardFocus(keyboardWasLast(event.currentTarget.ownerDocument)) }} onBlur={() => { phone.setFocused(false); setKeyboardFocus(false) }} onPointerDown={() => setKeyboardFocus(false)} onInput={event => change(event.currentTarget.value, event.currentTarget.selectionStart)} onKeyUp={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }} onClick={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }}
         onPaste={event => { const files = Array.from(event.clipboardData.files); if (files.length) { event.preventDefault(); void addFiles(files) } }}
         onKeyDown={event => {
           if ((!phone.active || event.key === "Escape") && skills.key(event)) return
