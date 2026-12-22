@@ -93,7 +93,7 @@ const DictationSection = memo(function DictationSection({ services, programs, ke
     )
   }, [hasRoomStores, callKernelId, rooms, agents, callKernel])
   return <>
-    <DictationSettings key={dictationRequest?.sequence ?? "dictation"} dictation={services.dictation} voice={voice} voiceNavigator={services.voiceNavigator} storage={services.storage} principal={services.principal} vaults={services.accounts.registry} kernels={services.kernels} focus={dictationRequest !== null} />
+    <DictationSettings key={dictationRequest?.sequence ?? "dictation"} dictation={services.dictation} voice={voice} voiceNavigator={services.voiceNavigator} microphone={services.microphone} storage={services.storage} principal={services.principal} vaults={services.accounts.registry} kernels={services.kernels} focus={dictationRequest !== null} />
     {services.callNavigator ? <Suspense fallback={null}><LazyCallAgentSettings navigator={services.callNavigator} kernelId={callKernelId} machineName={callKernel?.name ?? null} openVault={callKernel ? () => services.accounts.openVault(callKernel) : undefined} agents={callAgents} /></Suspense> : null}
   </>
 })

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Kernel voice (P1 Speak): the kernel the person is connected to owns speech synthesis,
 // model downloads, spoken-version extraction, and Vault keys. Clients stay thin audio endpoints.
+import { uploadRecording } from "../dictation/dictation-requests.js"
 import type { KernelId, KernelLink, KernelRequest } from "../platform/kernel-link.js"
 
 export type VoiceProvider = "local" | "openai" | "elevenlabs"
@@ -32,6 +33,8 @@ export interface VoiceStatus {
   readonly voice: string | null
   /** ISO 639-1 code, or null for the kernel default. */
   readonly language: string | null
+  /** The person's own voice on calls from their number; null on a machine that cannot check it. */
+  readonly ownerVoice: { readonly recordedAtMs: number | null } | null
 }
 
 export type VoiceServiceFailure =
@@ -44,6 +47,9 @@ export type VoiceServiceFailure =
   | "kernelOutdated"
   | "kernelUnreachable"
   | "synthesisFailed"
+  | "ownVoiceTooShort"
+  | "ownVoiceUnclear"
+  | "ownVoiceFailed"
 
 export class VoiceServiceError extends Error {
   constructor(readonly failure: VoiceServiceFailure, message: string) {
@@ -91,6 +97,9 @@ export interface VoiceCalls {
   saveKey(vaultKey: string, value: string): Promise<VoiceStatus>
   setVoice(voice: string | null): Promise<VoiceStatus>
   setLanguage(language: string | null): Promise<VoiceStatus>
+  /** Records how the person sounds from 16 kHz mono s16le PCM of their microphone; the machine does not keep the recording. */
+  recordOwnerVoice(pcm: Uint8Array): Promise<VoiceStatus>
+  deleteOwnerVoice(): Promise<VoiceStatus>
   speakText(text: string, options?: { readonly raw?: boolean; readonly context?: VoiceContext }): Promise<VoiceUtterance>
   speakAgentAnswer(sessionId: string, agentId: string, promptId?: string | null): Promise<VoiceUtterance>
   readAudioChunk(utteranceId: string, offset: number): Promise<VoiceAudioChunk>
@@ -108,6 +117,8 @@ export interface KernelVoice {
   saveKey(kernelId: KernelId, vaultKey: string, value: string): Promise<VoiceStatus>
   setVoice(kernelId: KernelId, voice: string | null): Promise<VoiceStatus>
   setLanguage(kernelId: KernelId, language: string | null): Promise<VoiceStatus>
+  recordOwnerVoice(kernelId: KernelId, pcm: Uint8Array): Promise<VoiceStatus>
+  deleteOwnerVoice(kernelId: KernelId): Promise<VoiceStatus>
   speakText(kernelId: KernelId, text: string, options?: { readonly raw?: boolean; readonly context?: VoiceContext }): Promise<VoiceUtterance>
   speakAgentAnswer(kernelId: KernelId, sessionId: string, agentId: string, promptId?: string | null): Promise<VoiceUtterance>
   readAudioChunk(kernelId: KernelId, utteranceId: string, offset: number): Promise<VoiceAudioChunk>
@@ -128,6 +139,8 @@ export type VoiceModelView =
 // Cloud TTS may prompt for Vault passphrase + lease (60s each) before synthesis completes.
 const speakTimeoutMs = 120_000 + 2 * 60_000
 const modelPollMs = 500
+// The first recording also fetches the 28 MB model.
+const recordOwnerVoiceTimeoutMs = 5 * 60_000
 
 function abortError(): Error {
   const error = new Error("Speech playback was aborted.")
@@ -170,8 +183,11 @@ function failureOf(error: unknown): VoiceServiceError {
     voice_bad_key: "badKey",
     voice_quota: "quota",
     voice_network: "network",
+    owner_voice_too_short: "ownVoiceTooShort",
+    owner_voice_unclear: "ownVoiceUnclear",
   }
   if (code && mapped[code]) return new VoiceServiceError(mapped[code], message)
+  if (code?.startsWith("owner_voice_")) return new VoiceServiceError("ownVoiceFailed", message)
   if (code?.startsWith("voice_")) return new VoiceServiceError("synthesisFailed", message)
   if (/unknown variant|Voice/i.test(message) && !/timed out|unreachable/i.test(message)) {
     return new VoiceServiceError("kernelOutdated", message)
@@ -201,6 +217,7 @@ function statusOf(reply: unknown): VoiceStatus {
   const keyStates = { not_required: "notRequired", locked: "locked", missing: "missing", saved: "saved" } as const
   const keyState = keyStates[status?.key_state as keyof typeof keyStates]
   if (!keyState) throw new VoiceServiceError("kernelOutdated", "The machine reported an unknown voice key state.")
+  const ownerVoice = status?.owner_voice as { recorded_at_ms?: number | null } | null | undefined
   const common = {
     configured: status.configured,
     keyState,
@@ -211,6 +228,7 @@ function statusOf(reply: unknown): VoiceStatus {
     modelSizeBytes,
     voice: typeof status?.voice === "string" ? status.voice : null,
     language: typeof status?.language === "string" ? status.language : null,
+    ownerVoice: ownerVoice ? { recordedAtMs: ownerVoice.recorded_at_ms ?? null } : null,
   } as const
   switch (model.state) {
     case "not_downloaded": return { ...common, model: { state: "notDownloaded" } }
@@ -385,6 +403,11 @@ export function voiceCalls(send: Send): VoiceCalls {
     },
     setVoice: async voice => statusOf(await command({ op: "set_voice", voice })),
     setLanguage: async language => statusOf(await command({ op: "set_language", language })),
+    async recordOwnerVoice(pcm) {
+      const uploadId = await uploadRecording(send, pcm).catch(error => { throw failureOf(error) })
+      return statusOf(await command({ op: "record_owner_voice", upload_id: uploadId }, recordOwnerVoiceTimeoutMs))
+    },
+    deleteOwnerVoice: async () => statusOf(await command({ op: "delete_owner_voice" })),
     speakText,
     speakAgentAnswer,
     readAudioChunk,
@@ -420,6 +443,8 @@ export function startKernelVoice(open: (kernelId: KernelId) => KernelLink): Kern
     saveKey: (kernelId, vaultKey, value) => use(kernelId, calls => calls.saveKey(vaultKey, value)),
     setVoice: (kernelId, voice) => use(kernelId, calls => calls.setVoice(voice)),
     setLanguage: (kernelId, language) => use(kernelId, calls => calls.setLanguage(language)),
+    recordOwnerVoice: (kernelId, pcm) => use(kernelId, calls => calls.recordOwnerVoice(pcm)),
+    deleteOwnerVoice: kernelId => use(kernelId, calls => calls.deleteOwnerVoice()),
     speakText: (kernelId, text, options) => use(kernelId, calls => calls.speakText(text, options)),
     speakAgentAnswer: (kernelId, sessionId, agentId, promptId) => use(kernelId, calls => calls.speakAgentAnswer(sessionId, agentId, promptId)),
     readAudioChunk: (kernelId, utteranceId, offset) => use(kernelId, calls => calls.readAudioChunk(utteranceId, offset)),

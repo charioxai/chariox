@@ -6,6 +6,7 @@ import { lazy, memo, Suspense, useEffect, useRef, useState, type FormEvent, type
 import {
   type ClientStorage,
   type DictationProvider,
+  type DictationRecorder,
   type DictationStatus,
   type KernelDictation,
   type KernelId,
@@ -111,12 +112,14 @@ const voiceLabel = (status: VoiceStatus | null): string => {
 
 const formatSize = (bytes: number) => `${Math.round(bytes / 1_048_576)} MiB`
 
+const OwnerVoiceSettings = lazy(() => import("./owner-voice-settings.js").then(m => ({ default: m.OwnerVoiceSettings })))
 const VoiceCallsSettings = lazy(() => import("./voice-calls-settings.js").then(m => ({ default: m.VoiceCallsSettings })))
 
-export const DictationSettings = memo(function DictationSettings({ dictation, voice, voiceNavigator, storage, principal, vaults, kernels, focus }: {
+export const DictationSettings = memo(function DictationSettings({ dictation, voice, voiceNavigator, microphone, storage, principal, vaults, kernels, focus }: {
   readonly dictation: KernelDictation
   readonly voice?: KernelVoice | undefined
   readonly voiceNavigator?: Pick<Navigator, "openViewLink"> | undefined
+  readonly microphone?: DictationRecorder | undefined
   readonly storage?: ClientStorage | undefined
   readonly principal?: string | null | undefined
   readonly vaults: ProviderAccountsRegistry
@@ -136,7 +139,7 @@ export const DictationSettings = memo(function DictationSettings({ dictation, vo
     <h3 className="settings-window-section">Voice</h3>
     {kernel ? <>
       <KernelSettings key={`dictation:${kernel.id}`} root={root} dictation={dictation} vaults={vaults} kernel={kernel} focus={focus} />
-      {voice ? <KernelVoiceSettings key={`voice:${kernel.id}`} voice={voice} vaults={vaults} kernel={kernel} /> : null}
+      {voice ? <KernelVoiceSettings key={`voice:${kernel.id}`} voice={voice} microphone={microphone} vaults={vaults} kernel={kernel} /> : null}
       {voiceNavigator ? <Suspense fallback={null}><VoiceCallsSettings key={kernel.id} voiceNavigator={voiceNavigator} kernel={kernel} /></Suspense> : null}
     </> : null}
     {voice && storage && principal ? <>
@@ -290,7 +293,7 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
   </>
 })
 
-const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, vaults, kernel }: { readonly voice: KernelVoice; readonly vaults: ProviderAccountsRegistry; readonly kernel: OutlineKernel }) {
+const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, microphone, vaults, kernel }: { readonly voice: KernelVoice; readonly microphone: DictationRecorder | undefined; readonly vaults: ProviderAccountsRegistry; readonly kernel: OutlineKernel }) {
   const kernelId = kernel.id
   const { status, unreadable, setStatus, pause, refresh } = useSpeechStatus(voice, kernelId, "voice.status")
   const [predictedService, setPredictedService] = useState<{ readonly configured: boolean; readonly service: VoiceProvider | null } | null>(null)
@@ -368,6 +371,7 @@ const KernelVoiceSettings = memo(function KernelVoiceSettings({ voice, vaults, k
         <label className="work-editor-field"><span>API key</span><input name="apiKey" type="password" autoComplete="off" spellCheck={false} disabled={busy} data-voice-key /></label>
         <div className="dialog-actions"><button type="submit" className="button-inverted" disabled={busy}>Save to Vault</button></div>
       </form> : null}
+    {status?.ownerVoice ? <Suspense fallback={null}><OwnerVoiceSettings voice={voice} microphone={microphone} kernel={kernel} recordedAtMs={status.ownerVoice.recordedAtMs} pause={pause} refresh={refresh} changed={setStatus} /></Suspense> : null}
     {unlockPopup}
   </>
 })

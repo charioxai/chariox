@@ -71,6 +71,16 @@ function statusOf(reply: unknown): DictationStatus {
   }
 }
 
+/** Sends a finished recording in parts and returns the id it has on the machine. */
+export async function uploadRecording(send: Send, pcm: Uint8Array): Promise<string> {
+  const uploadId = `dictation-${Date.now().toString(36)}-${++recordings}`
+  for (let offset = 0; offset < pcm.length; offset += chunkBytes) {
+    const append = { op: "append_audio", upload_id: uploadId, offset, pcm_base64: base64(pcm.subarray(offset, offset + chunkBytes)) }
+    await send({ Dictation: { command: append } }, { timeoutMs: appendTimeoutMs })
+  }
+  return uploadId
+}
+
 type Send = (request: KernelRequest, options?: { readonly timeoutMs?: number }) => Promise<unknown>
 
 /** Dictation over any way of sending one kernel a request; failures arrive as `DictationServiceError`. */
@@ -97,10 +107,7 @@ export function dictationCalls(send: Send): DictationCalls {
     },
     setLanguages: async (languages, autoDetect) => statusOf(await command({ op: "set_languages", languages: [...languages], auto_detect: autoDetect })),
     async transcribe(pcm, context) {
-      const uploadId = `dictation-${Date.now().toString(36)}-${++recordings}`
-      for (let offset = 0; offset < pcm.length; offset += chunkBytes) {
-        await command({ op: "append_audio", upload_id: uploadId, offset, pcm_base64: base64(pcm.subarray(offset, offset + chunkBytes)) }, appendTimeoutMs)
-      }
+      const uploadId = await uploadRecording(send, pcm).catch(error => { throw failureOf(error) })
       const reply = await command({ op: "transcribe", upload_id: uploadId, ...(context ? { context: { session_id: context.sessionId, agent_id: context.agentId } } : {}) }, transcribeTimeoutMs) as { Dictation?: { result?: { event?: string; text?: string } } }
       const result = reply.Dictation?.result
       if (result?.event !== "transcript" || typeof result.text !== "string") throw new DictationServiceError("transcriptionFailed", "The machine did not return a transcript.")

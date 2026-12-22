@@ -141,6 +141,7 @@ pub struct PhoneVoiceKit {
     dictation: Arc<crate::dictation::DictationService>,
     voice_dir: PathBuf,
     tts: Arc<super::PersistentPiperEngine>,
+    owner_voice: Option<Arc<super::owner_voice::OwnerVoice>>,
 }
 
 impl PhoneVoiceKit {
@@ -149,12 +150,14 @@ impl PhoneVoiceKit {
         state_root: &std::path::Path,
         dictation: Arc<crate::dictation::DictationService>,
         bridge: Arc<dyn CallAudioBridge>,
+        owner_voice: Option<Arc<super::owner_voice::OwnerVoice>>,
     ) -> Self {
         Self {
             bridge,
             dictation,
             voice_dir: state_root.join("voice"),
             tts: Arc::new(super::PersistentPiperEngine::new()),
+            owner_voice,
         }
     }
 }
@@ -171,7 +174,10 @@ impl CallVoiceKit for PhoneVoiceKit {
             )),
             tts: self.tts.clone(),
             voice_dir: self.voice_dir.clone(),
-            voice_check: None,
+            voice_check: self
+                .owner_voice
+                .as_ref()
+                .and_then(|voice| voice.check_for(owner)),
         })
     }
 }

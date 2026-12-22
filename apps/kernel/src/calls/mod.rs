@@ -17,6 +17,7 @@ pub mod generic_bridge;
 pub mod live_voice;
 pub mod mixer;
 pub mod modem;
+pub mod owner_voice;
 pub mod piper_worker;
 pub mod playback_pacer;
 pub mod policy;
@@ -43,6 +44,8 @@ mod caller_voice_tests;
 mod dsp_bridge_tests;
 #[cfg(test)]
 mod live_voice_tests;
+#[cfg(test)]
+pub(crate) mod owner_voice_tests;
 #[cfg(test)]
 mod qmi_voice_tests;
 #[cfg(test)]
@@ -217,6 +220,8 @@ pub struct CallService {
     voice_kit: Arc<dyn agent_call::CallVoiceKit>,
     /// The live voice models an agent call can talk through instead (row 1053).
     live_voice: live_voice::LiveVoiceKit,
+    /// How the owner sounds (row 1409); `None` on a machine without the phone's speech runtime.
+    owner_voice: Option<Arc<owner_voice::OwnerVoice>>,
     /// This service, for work that outlives a request (an agent's voice that stops by itself).
     me: std::sync::Weak<CallService>,
     /// Calls the kernel ended by itself (an agent's voice stopped), for the next publish to store and show.
@@ -368,10 +373,12 @@ impl CallService {
             .unwrap_or_else(|| dir.clone());
         let parts = MachineCallParts::for_devices(devices);
         let mut service = Self::build(dir, parts.backend, parts.bridge.clone());
+        service.owner_voice = owner_voice::OwnerVoice::for_phone(&state_root);
         service.voice_kit = Arc::new(agent_call::PhoneVoiceKit::new(
             &state_root,
             dictation,
             parts.bridge,
+            service.owner_voice.clone(),
         ));
         service.live_voice.vault = Some(vault);
         if matches!(parts.telephony, CallTelephony::ModemManager { .. }) {
@@ -384,6 +391,10 @@ impl CallService {
     /// The live voice engine; agent calls and the person's voice conversations share it (row 1248).
     pub fn live_voice_sessions(&self) -> &Arc<crate::voice_capabilities::DuplexSessionManager> {
         &self.live_voice.sessions
+    }
+
+    pub fn owner_voice(&self) -> Option<&Arc<owner_voice::OwnerVoice>> {
+        self.owner_voice.as_ref()
     }
 
     pub fn follows_modem_manager(&self) -> bool {
@@ -418,6 +429,8 @@ impl CallService {
         service.voice_kit = voice.clone();
         service.test_voice = Some(voice);
         service.live_voice.sessions = sessions;
+        let state_root = service.dir.parent().unwrap_or(&service.dir).to_path_buf();
+        service.owner_voice = Some(owner_voice_tests::test_service(&state_root).0);
         service.live_voice.start_retry_backoffs = vec![
             std::time::Duration::from_millis(10),
             std::time::Duration::from_millis(20),
@@ -542,6 +555,7 @@ impl CallService {
             }),
             changes: Default::default(),
             voice_kit: Arc::new(agent_call::NoCallVoice),
+            owner_voice: None,
             live_voice: live_voice::LiveVoiceKit {
                 sessions: crate::voice_capabilities::DuplexSessionManager::new(),
                 vault: None,

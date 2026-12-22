@@ -952,6 +952,10 @@ mod voice_settings_admission_tests {
                 offset: 0,
             }),
             voice(VoiceCommand::CancelSpeak { utterance_id: None }),
+            voice(VoiceCommand::RecordOwnerVoice {
+                upload_id: "u".into(),
+            }),
+            voice(VoiceCommand::DeleteOwnerVoice),
             voice(VoiceCommand::Capabilities),
             voice(VoiceCommand::BindAppProvider {
                 installation_id: "i".into(),

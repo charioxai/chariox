@@ -53,6 +53,11 @@ pub enum VoiceCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         utterance_id: Option<String>,
     },
+    /// Records how the person sounds, from a recording sent with `DictationCommand::AppendAudio`, so their assistant
+    /// notices a call from their number with another voice. Kept on this machine only; the recording is not kept.
+    RecordOwnerVoice { upload_id: String },
+    /// Deletes what `RecordOwnerVoice` kept and turns the check off.
+    DeleteOwnerVoice,
     /// Lists registered voice providers, their `listen`/`speak`/`duplex` capability tags, and configured state.
     Capabilities,
     /// Binds a configured voice provider to a specific App installation without mutating global TTS.
