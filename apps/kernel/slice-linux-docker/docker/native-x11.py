@@ -14,7 +14,10 @@ import threading
 def open_display(display_module):
     if sys.platform != 'linux' or os.environ.get('CHARIOX_OWNED_VIRTUAL_DISPLAY') != '1':
         return display_module.Display()
-    transport=importlib.import_module(display_module.__package__+'.support.unix_connect')
+    package=getattr(display_module,'__package__',None)
+    if not isinstance(package,str) or not package:
+        raise ValueError('MP-11: invalid X11 display module')
+    transport=importlib.import_module(package+'.support.unix_connect')
     # Helpers can load this file by path independently. Share the lock on the
     # actual library transport so nested native/clipboard reads serialize.
     lock=transport.__dict__.setdefault('_chariox_owned_socket_lock',threading.RLock())
