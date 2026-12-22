@@ -156,11 +156,12 @@ export async function executeAppCommand(
     const check = action === "uninstall" ? `app status ${rest[0]}` : `app worker ${rest[0]}`
     return { ok: false, message: `The kernel did not answer, so the ${action} may still happen. Check with ${check} before trying again.` }
   }
-  if (response.AppRequestFailed) return appFailure(response, action === "connection" || action === "account" || action === "standing" || action === "file" ? `${action} ${rest[0]}` : action)
-  if (response.AppLogs) {
+  if (hasOwn(response, "AppRequestFailed") && response.AppRequestFailed) return appFailure(response, action === "connection" || action === "account" || action === "standing" || action === "file" ? `${action} ${rest[0]}` : action)
+  if (hasOwn(response, "AppLogs") && response.AppLogs) {
     const data = expect<{ installation_id: string; entries: AppLogEntry[] }>(response, "AppLogs")
-    const lines = data.entries.map(formatLogEntry)
-    const last = data.entries.at(-1)
+    const entries = Array.isArray(data.entries) ? data.entries : []
+    const lines = entries.map(formatLogEntry)
+    const last = entries.at(-1)
     if (last) lines.push(`More: app logs ${data.installation_id} --after ${last.sequence}`)
     return { ok: true, message: lines.join("\n") || "No App log entries.", data }
   }
@@ -173,7 +174,8 @@ export async function executeAppCommand(
   }
   if (action === "list") {
     const page = expect<{ installations: AppInstallationSummary[]; next_cursor: string | null }>(response, "AppInstallationsListed")
-    const lines = page.installations.map(formatInstallation)
+    const installations = Array.isArray(page.installations) ? page.installations : []
+    const lines = installations.map(formatInstallation)
     if (page.next_cursor) lines.push(`Next page: app list --after ${JSON.stringify(page.next_cursor)}`)
     return { ok: true, message: lines.join("\n") || "No App installations.", data: page }
   }
@@ -181,39 +183,43 @@ export async function executeAppCommand(
     const data = expect<{ installation: AppInstallationSummary }>(response, "AppInstallation")
     return { ok: true, message: formatInstallation(data.installation), data }
   }
-  if (response.AppViewInspected) {
+  if (hasOwn(response, "AppViewInspected") && response.AppViewInspected) {
     const data = expect<AppViewInspection>(response, "AppViewInspected")
     return { ok: true, message: catalogJson ? appViewCatalogJson(data) : formatAppViewInspection(data), data }
   }
-  if (response.AppViewOpened) {
+  if (hasOwn(response, "AppViewOpened") && response.AppViewOpened) {
     const data = expect<{ installation_id: string; target_id: string; origin: string; bound_agent_id?: string | null }>(response, "AppViewOpened")
     const bound = data.bound_agent_id ? ` Its tools are available to the focus agent (${data.bound_agent_id}).` : ""
     return { ok: true, message: `Opened ${data.installation_id} as a Room browser Tab (${data.origin}). Use /room view to see it.${bound}`, data }
   }
-  if (response.AppConnections) {
+  if (hasOwn(response, "AppConnections") && response.AppConnections) {
     const data = expect<{ installation_id: string; connections: AppConnectionSummary[] }>(response, "AppConnections")
-    const lines = data.connections.map((connection) =>
-      `${connection.connection_id} · ${connection.generator_id} · actions: ${connection.actions.join(", ") || "none declared"}`)
+    const connections = Array.isArray(data.connections) ? data.connections : []
+    const lines = connections.map((connection) =>
+      `${connection.connection_id} · ${connection.generator_id} · actions: ${(Array.isArray(connection.actions) ? connection.actions : []).join(", ") || "none declared"}`)
     return { ok: true, message: lines.join("\n") || "No connections granted to this App.", data }
   }
-  if (response.AppAccounts) {
+  if (hasOwn(response, "AppAccounts") && response.AppAccounts) {
     const data = expect<{ installation_id: string; credentials: AppCredentialSummary[]; accounts: AppAccountSummary[] }>(response, "AppAccounts")
-    const wants = data.credentials.map((c) => `${c.credential} · ${c.origin} · ${c.routes} routes up to ${c.safety}`)
-    const bound = data.accounts.map((a) => {
+    const credentials = Array.isArray(data.credentials) ? data.credentials : []
+    const accounts = Array.isArray(data.accounts) ? data.accounts : []
+    const wants = credentials.map((c) => `${c.credential} · ${c.origin} · ${c.routes} routes up to ${c.safety}`)
+    const bound = accounts.map((a) => {
       const extras: string[] = []
       if (a.auth_kind && a.auth_kind !== "http_bearer") extras.push(a.auth_kind)
-      if (a.tcp_endpoints?.length) extras.push(`tcp ${a.tcp_endpoints.map((ep) => `${ep.host}:${ep.port}`).join(",")}`)
+      if (Array.isArray(a.tcp_endpoints) && a.tcp_endpoints.length) extras.push(`tcp ${a.tcp_endpoints.map((ep) => `${ep.host}:${ep.port}`).join(",")}`)
       if (a.vault_binding_id) extras.push(`binding ${a.vault_binding_id}`)
       return `${a.account} · ${a.credential} · entry ${a.vault_credential_id} · allows ${a.allow}${extras.length ? ` · ${extras.join(" · ")}` : ""}`
     })
     return { ok: true, message: [...wants.map((line) => `needs ${line}`), ...bound].join("\n") || "This App declares no credentialed destination.", data }
   }
-  if (response.AppStanding) {
+  if (hasOwn(response, "AppStanding") && response.AppStanding) {
     const data = expect<{ installation_id: string; standing: AppStandingSummary[] }>(response, "AppStanding")
-    const lines = data.standing.map((s) => `${s.standing_id} · ${s.repo} · ${s.class} · account ${s.account} · ${s.expires_at_ms === undefined ? "until revoked" : `until ${new Date(s.expires_at_ms).toISOString()}`} · used ${s.uses}×`)
+    const standing = Array.isArray(data.standing) ? data.standing : []
+    const lines = standing.map((s) => `${s.standing_id} · ${s.repo} · ${s.class} · account ${s.account} · ${s.expires_at_ms === undefined ? "until revoked" : `until ${formatSafeIsoTimestamp(s.expires_at_ms)}`} · used ${s.uses}×`)
     return { ok: true, message: lines.join("\n") || "No standing permissions for this App.", data }
   }
-  if (response.AppFileGrantsRevoked) {
+  if (hasOwn(response, "AppFileGrantsRevoked") && response.AppFileGrantsRevoked) {
     const data = expect<{ installation_id: string; requests: number; files: number }>(response, "AppFileGrantsRevoked")
     if (data.requests === 0) return { ok: true, message: `No open file requests or unused grants for ${data.installation_id}.`, data }
     const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`
@@ -221,40 +227,44 @@ export async function executeAppCommand(
       + `${plural(data.files, "granted file")} the App had not imported ${data.files === 1 ? "was" : "were"} dropped. `
       + "Files it already imported stay in its data.", data }
   }
-  if (response.AppSet) {
+  if (hasOwn(response, "AppSet") && response.AppSet) {
     const data = expect<{ schema: string; installations: Array<{ installation_id: string; app_id: string;
       release: { version: string }; automations: unknown[]; inbox_routes: unknown[]; connections: unknown[] }> }>(response, "AppSet")
     const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`
-    const lines = data.installations.map((installation) => `${installation.installation_id} · ${installation.app_id} v${installation.release.version} · `
-      + `${plural(installation.automations.length, "automation")}, ${plural(installation.inbox_routes.length, "inbox route")}, `
-      + `${plural(installation.connections.length, "connection")}`)
-    return { ok: true, message: [`App set (${data.schema}): ${plural(data.installations.length, "active installation")}`, ...lines].join("\n"), data }
+    const installations = Array.isArray(data.installations) ? data.installations : []
+    const lines = installations.map((installation) => `${installation.installation_id} · ${installation.app_id} v${installation.release.version} · `
+      + `${plural(Array.isArray(installation.automations) ? installation.automations.length : 0, "automation")}, ${plural(Array.isArray(installation.inbox_routes) ? installation.inbox_routes.length : 0, "inbox route")}, `
+      + `${plural(Array.isArray(installation.connections) ? installation.connections.length : 0, "connection")}`)
+    return { ok: true, message: [`App set (${data.schema}): ${plural(installations.length, "active installation")}`, ...lines].join("\n"), data }
   }
-  if (response.AppWorker) {
+  if (hasOwn(response, "AppWorker") && response.AppWorker) {
     const data = expect<{ worker: AppWorkerSummary }>(response, "AppWorker")
     return { ok: true, message: formatWorker(data.worker, defaults.appCommandPrefix ?? "app"), data }
   }
-  if (response.AppAutomations) {
+  if (hasOwn(response, "AppAutomations") && response.AppAutomations) {
     const data = expect<{ installation_id: string; automations: AppAutomationSummary[] }>(response, "AppAutomations")
-    return { ok: true, message: data.automations.map(formatAutomation).join("\n") || "No App automations.", data }
+    const automations = Array.isArray(data.automations) ? data.automations : []
+    return { ok: true, message: automations.map(formatAutomation).join("\n") || "No App automations.", data }
   }
-  if (response.AppInboxRoutes) {
+  if (hasOwn(response, "AppInboxRoutes") && response.AppInboxRoutes) {
     const data = expect<{ installation_id: string; routes: AppInboxRouteSummary[] }>(response, "AppInboxRoutes")
-    return { ok: true, message: data.routes.map(formatInboxRoute).join("\n") || "No App inbox routes.", data }
+    const routes = Array.isArray(data.routes) ? data.routes : []
+    return { ok: true, message: routes.map(formatInboxRoute).join("\n") || "No App inbox routes.", data }
   }
-  if (response.AppInboxOccurrenceAccepted) {
+  if (hasOwn(response, "AppInboxOccurrenceAccepted") && response.AppInboxOccurrenceAccepted) {
     const data = expect<{ route_id: string; occurrence_id: string; duplicate: boolean }>(response, "AppInboxOccurrenceAccepted")
     const note = data.duplicate ? "was already accepted" : "accepted; the App receives it shortly"
     return { ok: true, message: `Occurrence ${data.occurrence_id} on ${data.route_id} ${note}.`, data }
   }
-  if (response.AppAutomation) {
+  if (hasOwn(response, "AppAutomation") && response.AppAutomation) {
     const data = expect<{ installation_id: string; automation: AppAutomationSummary }>(response, "AppAutomation")
     return { ok: true, message: formatAutomation(data.automation), data }
   }
   const data = expect<{ installation_id: string; updates: AppUpdateSummary[] }>(response, "AppInstallationJournal")
+  const updates = Array.isArray(data.updates) ? data.updates : []
   return {
     ok: true,
-    message: data.updates.map(update => `Generation ${update.generation}: ${update.release.version} · ${update.phase} · ${update.decision}`).join("\n") || "No retained App updates.",
+    message: updates.map(update => `Generation ${update.generation}: ${update.release.version} · ${update.phase} · ${update.decision}`).join("\n") || "No retained App updates.",
     data,
   }
 }
@@ -264,10 +274,14 @@ function automationRequest(args: string[]): Record<string, unknown> | null {
   if (!installation) return null
   if (verb === "list" && rest.length === 0) return listAppAutomationsRequest(installation)
   if (verb === "disable" && rest.length === 2 && /^\d+$/.test(rest[1] ?? "")) {
-    return disableAppAutomationRequest(installation, rest[0] ?? "", Number(rest[1]))
+    const rev = Number(rest[1])
+    if (!Number.isSafeInteger(rev)) return null
+    return disableAppAutomationRequest(installation, rest[0] ?? "", rev)
   }
   if (verb === "pause" && rest.length === 2 && /^\d+$/.test(rest[1] ?? "")) {
-    return pauseAppAutomationRequest(installation, rest[0] ?? "", Number(rest[1]))
+    const rev = Number(rest[1])
+    if (!Number.isSafeInteger(rev)) return null
+    return pauseAppAutomationRequest(installation, rest[0] ?? "", rev)
   }
   if (verb !== "add" || rest.length < 4) return null
   const [automationId, eventName, sessionId, publicationRef, ...flags] = rest
@@ -279,7 +293,7 @@ function automationRequest(args: string[]): Record<string, unknown> | null {
     const value = flags[index + 1]
     if (flag === "--scheduled") scheduled = true
     else if (flag === "--queue" && value && queueRef === undefined) { queueRef = value; index += 1 }
-    else if (flag === "--revision" && value && /^\d+$/.test(value)) { expectedRevision = Number(value); index += 1 }
+    else if (flag === "--revision" && value && /^\d+$/.test(value) && Number.isSafeInteger(Number(value))) { expectedRevision = Number(value); index += 1 }
     else return null
   }
   return configureAppAutomationRequest({
@@ -386,14 +400,24 @@ function uninstallFlags(args: string[]): { generation?: string; deleteData: bool
   return flags
 }
 
+function hasOwn(record: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(record, key)
+}
+
+function formatSafeIsoTimestamp(timestampMs: number): string {
+  if (typeof timestampMs !== "number" || !Number.isFinite(timestampMs)) return "unknown-time"
+  const date = new Date(timestampMs)
+  return Number.isNaN(date.getTime()) ? "unknown-time" : date.toISOString()
+}
+
 function expect<T>(response: Record<string, unknown>, variant: string): T {
-  const value = response[variant]
+  const value = hasOwn(response, variant) ? response[variant] : undefined
   if (value == null || typeof value !== "object" || Array.isArray(value)) throw new Error(`Expected ${variant} response`)
   return value as T
 }
 
 function appFailure(response: Record<string, unknown>, action?: string): ShellCommandResult {
-  const failure = (response.AppRequestFailed ?? { code: "unexpected" }) as { code?: string }
+  const failure = (hasOwn(response, "AppRequestFailed") && response.AppRequestFailed ? response.AppRequestFailed : { code: "unexpected" }) as { code?: string }
   const messages: Record<string, string> = {
     unauthorized: "This connection is not authorized to access Apps.",
     not_found: action === "automation"
@@ -420,7 +444,8 @@ function appFailure(response: Record<string, unknown>, action?: string): ShellCo
     conflict: "The request conflicts with the App's current state (for example a stale revision). Refresh and try again.",
     limit_exceeded: "An App limit was reached.",
   }
-  return { ok: false, message: messages[failure.code ?? ""] ?? "App request failed.", data: failure }
+  const code = typeof failure.code === "string" ? failure.code : ""
+  return { ok: false, message: hasOwn(messages, code) ? messages[code]! : "App request failed.", data: failure }
 }
 
 type AppLogEntry = { sequence: string; at_ms: number; level: string; message: string; fields: Record<string, unknown> }
@@ -429,8 +454,8 @@ type AppLogEntry = { sequence: string; at_ms: number; level: string; message: st
 // never interpreted (U+009B is CSI in 8-bit terminals such as xterm.js).
 function formatLogEntry(entry: AppLogEntry): string {
   const safe = (value: string) => value.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`)
-  const fields = Object.keys(entry.fields ?? {}).length ? ` ${safe(JSON.stringify(entry.fields))}` : ""
-  return `${new Date(entry.at_ms).toISOString()} ${entry.level.toUpperCase().padEnd(5)} ${safe(entry.message)}${fields}`
+  const fields = entry.fields && typeof entry.fields === "object" && Object.keys(entry.fields).length ? ` ${safe(JSON.stringify(entry.fields))}` : ""
+  return `${formatSafeIsoTimestamp(entry.at_ms)} ${String(entry.level ?? "").toUpperCase().padEnd(5)} ${safe(String(entry.message ?? ""))}${fields}`
 }
 
 /** Kept compact so the DEV panel can show the exact catalog JSON bytes. */
@@ -439,7 +464,19 @@ export function appViewCatalogJson(view: AppViewInspection): string {
   return view.catalog_json
 }
 export function formatAppViewInspection(view: AppViewInspection): string {
-  const catalog = JSON.parse(appViewCatalogJson(view)) as AppViewCatalog
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(appViewCatalogJson(view))
+  } catch {
+    throw new Error("The kernel returned an invalid App catalog")
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("The kernel returned an invalid App catalog")
+  }
+  const catalog = parsed as Partial<AppViewCatalog>
+  if (!Array.isArray(catalog.actions) || !Array.isArray(catalog.registrations) || !Array.isArray(catalog.warnings)) {
+    throw new Error("The kernel returned an invalid App catalog")
+  }
   const text = (value: string) => value.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu,
     char => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"))
   const lines = [`${view.development ? "DEV " : ""}App ${text(view.installation_id)} · generation ${text(view.generation)} · Tab ${text(view.target_id)}`, "Signed actions:"]
