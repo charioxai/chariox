@@ -37,6 +37,9 @@ export function runtimeProviderRunForAgent(
 }
 
 export function sameProviderRun(left: RuntimeProviderRun, right: RuntimeProviderRun): boolean {
+  if (!left || !right || typeof left !== "object" || typeof right !== "object") {
+    return left === right
+  }
   return left.id === right.id
     && left.session_id === right.session_id
     && left.agent_instance_id === right.agent_instance_id
@@ -76,39 +79,44 @@ function sameProviderRunControlCapabilities(
   left: RuntimeProviderRun["control_capabilities"],
   right: RuntimeProviderRun["control_capabilities"],
 ): boolean {
-  if (!left || !right) {
+  if (!Array.isArray(left) || !Array.isArray(right)) {
     return left === right
   }
   return left.length === right.length
     && left.every((capability, index) =>
-      capability.operation === right[index]?.operation
-      && capability.mode === right[index]?.mode)
+      capability?.operation === right[index]?.operation
+      && capability?.mode === right[index]?.mode)
 }
 
 function sameProviderRunExternalImport(
   left: RuntimeProviderRun["external_provider_import"],
   right: RuntimeProviderRun["external_provider_import"],
 ): boolean {
-  if (!left || !right) {
+  if (!left || !right || typeof left !== "object" || typeof right !== "object") {
     return left === right
   }
+  const leftCursor = left.observed_cursor
+  const rightCursor = right.observed_cursor
+  const sameCursor = (!leftCursor || !rightCursor)
+    ? leftCursor === rightCursor
+    : leftCursor.last_observed_turn_id === rightCursor.last_observed_turn_id
+      && leftCursor.last_observed_at_ms === rightCursor.last_observed_at_ms
+      && leftCursor.last_observed_merge_key === rightCursor.last_observed_merge_key
+      && sameStringArray(
+        leftCursor.chariox_owned_observed_prompt_turn_ids,
+        rightCursor.chariox_owned_observed_prompt_turn_ids,
+      )
   return left.external_provider_session_id === right.external_provider_session_id
     && left.external_provider === right.external_provider
     && left.external_provider_session_provider_id === right.external_provider_session_provider_id
     && left.imported_at_ms === right.imported_at_ms
     && left.last_observed_turn_id === right.last_observed_turn_id
     && left.last_observed_at_ms === right.last_observed_at_ms
-    && left.observed_cursor.last_observed_turn_id === right.observed_cursor.last_observed_turn_id
-    && left.observed_cursor.last_observed_at_ms === right.observed_cursor.last_observed_at_ms
-    && left.observed_cursor.last_observed_merge_key === right.observed_cursor.last_observed_merge_key
-    && sameStringArray(
-      left.observed_cursor.chariox_owned_observed_prompt_turn_ids,
-      right.observed_cursor.chariox_owned_observed_prompt_turn_ids,
-    )
+    && sameCursor
 }
 
 function sameStringArray(left?: readonly string[], right?: readonly string[]): boolean {
-  if (!left || !right) {
+  if (!Array.isArray(left) || !Array.isArray(right)) {
     return left === right
   }
   return left.length === right.length
