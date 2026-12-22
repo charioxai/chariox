@@ -46,7 +46,7 @@ export type ProviderRegistryEntry = {
 let providerRegistry: readonly ProviderRegistryEntry[] = []
 
 export function setProviderRegistry(entries: readonly ProviderRegistryEntry[]) {
-  providerRegistry = entries
+  providerRegistry = [...entries]
 }
 
 export function hasProviderRegistry(): boolean {
@@ -104,22 +104,29 @@ export function providerCatalogIsLocalFallback(catalog: ProviderCatalog) {
   return catalog.source === "local_fallback"
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
 export function catalogModelOptions(catalog: ProviderCatalog, backendProviderId?: BackendProviderId) {
-  const connectedProviderIds = new Set(catalog.connected)
-  return catalog.all
+  const connectedProviderIds = new Set(Array.isArray(catalog.connected) ? catalog.connected : [])
+  const allProviders = Array.isArray(catalog.all) ? catalog.all : []
+  return allProviders
     .filter((provider) => (
-      connectedProviderIds.has(provider.id)
+      isPlainObject(provider)
+      && typeof provider.id === "string"
+      && connectedProviderIds.has(provider.id)
       && providerBelongsToBackend(provider.id, backendProviderId)
     ))
     .flatMap((provider) =>
-      Object.values(provider.models)
-        .filter((model) => model.status !== "deprecated")
+      (isPlainObject(provider.models) ? Object.values(provider.models) : [])
+        .filter((model) => isPlainObject(model) && typeof model.id === "string" && model.status !== "deprecated")
         .map((model) => ({
           id: `${provider.id}/${model.id}`,
           providerId: provider.id,
           providerName: providerDisplayName(provider),
           label: model.name || model.id,
-          variants: Object.keys(model.variants ?? {}),
+          variants: isPlainObject(model.variants) ? Object.keys(model.variants) : [],
         })),
     )
     .sort((left, right) => {
@@ -131,7 +138,8 @@ export function catalogModelOptions(catalog: ProviderCatalog, backendProviderId?
 }
 
 export function providerDisplayName(provider: ProviderInfo) {
-  const remoteAliases = (provider.remote_machine_aliases ?? [])
+  const remoteAliases = (Array.isArray(provider.remote_machine_aliases) ? provider.remote_machine_aliases : [])
+    .filter((alias): alias is string => typeof alias === "string")
     .map((alias) => alias.trim())
     .filter(Boolean)
   if (remoteAliases.length === 0) {
@@ -163,12 +171,16 @@ export function selectConfiguredModel(
   if (aliased) {
     return aliased
   }
-  for (const provider of catalog.all) {
-    if (!providerBelongsToBackend(provider.id, backendProviderId)) {
+  const defaults = isPlainObject(catalog.default) ? catalog.default : {}
+  for (const provider of Array.isArray(catalog.all) ? catalog.all : []) {
+    if (!isPlainObject(provider) || typeof provider.id !== "string" || !providerBelongsToBackend(provider.id, backendProviderId)) {
       continue
     }
-    const modelId = catalog.default[provider.id]
-    if (!modelId) {
+    if (!Object.prototype.hasOwnProperty.call(defaults, provider.id)) {
+      continue
+    }
+    const modelId = defaults[provider.id]
+    if (typeof modelId !== "string" || !modelId) {
       continue
     }
     const match = options.find((option) => option.id === `${provider.id}/${modelId}`)
@@ -183,7 +195,11 @@ export function selectConfiguredModel(
 function claudeAliasOption(options: ReturnType<typeof catalogModelOptions>, configured: string) {
   const alias = configured.replace(/^(claude|claude-p|claude-headless)\//, "")
   if (!/^(haiku|sonnet|opus|fable)$/.test(alias)) return null
-  const version = (id: string) => id.slice(`claude-${alias}`.length).split("-").filter(Boolean).map(Number)
+  const version = (id: string) => id
+    .slice(`claude-${alias}`.length)
+    .split("-")
+    .filter((part) => /^\d+$/.test(part))
+    .map(Number)
   const newer = (left: number[], right: number[]) => {
     for (let index = 0; index < Math.max(left.length, right.length); index++) {
       const difference = (left[index] ?? 0) - (right[index] ?? 0)
