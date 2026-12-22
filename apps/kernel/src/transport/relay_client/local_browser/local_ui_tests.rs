@@ -1082,3 +1082,117 @@ fn phone_timing_requires_opt_in_and_an_authenticated_local_session() {
         );
     });
 }
+
+/// Sends one request on an open page and returns the kernel's answer.
+async fn page_request(
+    socket: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    browser: &Browser,
+    kernel: (&str, &str),
+    request_id: &str,
+    request: &LocalDaemonRequest,
+) -> Result<LocalDaemonResponse, RelayError> {
+    let (kernel_id, public_key) = kernel;
+    let frame = RelayEnvelope::ClientRequest {
+        request_id: request_id.to_owned(),
+        target: ClientTarget {
+            daemon_id: Some(kernel_id.to_owned()),
+            daemon_alias: None,
+        },
+        encrypted_request: relay_crypto::encrypt_payload_for_peer(
+            &browser.private_key,
+            public_key,
+            &serde_json::to_vec(request).unwrap(),
+        )
+        .unwrap(),
+    };
+    socket
+        .send(Message::Text(serde_json::to_string(&frame).unwrap().into()))
+        .await
+        .unwrap();
+    loop {
+        let Message::Text(text) = socket.next().await.expect("page answer").expect("ws ok") else {
+            continue;
+        };
+        if let RelayEnvelope::ClientResponse {
+            request_id: answered,
+            encrypted_response,
+            error,
+        } = serde_json::from_str(&text).unwrap()
+        {
+            assert_eq!(answered, request_id);
+            return match error {
+                Some(error) => Err(error),
+                None => Ok(serde_json::from_slice(
+                    &relay_crypto::decrypt_payload_for_private_key(
+                        &browser.private_key,
+                        &encrypted_response.unwrap(),
+                    )
+                    .unwrap()
+                    .plaintext,
+                )
+                .unwrap()),
+            };
+        }
+    }
+}
+
+// Row 1128: the page opened after a sign-out shows the Rooms the person made while linked.
+#[test]
+fn the_page_opened_after_a_sign_out_shows_the_rooms_made_while_linked() {
+    large_stack(async {
+        let kernel = Kernel::new();
+        let linked = kernel.projection.snapshot().cloud_relay;
+        let ui_dir = make_ui_dir();
+        let endpoint_dir = tempfile::tempdir().expect("endpoint tempdir");
+        let handle = kernel
+            .direct
+            .enable_local_ui(
+                ui_dir.path().to_path_buf(),
+                endpoint_dir.path().join("local-ui.json"),
+            )
+            .await
+            .expect("enable local ui");
+        let port = handle.port();
+        let folder = tempfile::tempdir().expect("room folder");
+        let folder = folder.path().to_str().unwrap();
+        let mut create = crate::session::CreateSessionRequest::new(folder, folder);
+        create.no_default_agent = true;
+        let mut room = None;
+        for (step, profile, signed_out) in [
+            ("linked", linked.clone(), None),
+            ("signed out", None, Some("user-1")),
+            ("linked again", linked, None),
+        ] {
+            let mut config = kernel.projection.snapshot();
+            config.cloud_relay = profile;
+            config.signed_out_owner_user_id = signed_out.map(str::to_owned);
+            kernel.projection.update(config);
+            kernel.direct.refresh_authority();
+            let ticket = mint_ticket(port, handle.owner_secret()).await;
+            let (cookie, bootstrap) = redeem_ticket(port, &ticket).await;
+            let text = |key: &str| bootstrap[key].as_str().unwrap().to_owned();
+            let (kernel_id, public_key) = (text("kernel_id"), text("daemon_public_key"));
+            let browser = Browser::new();
+            let (mut socket, verdict) =
+                connect_mode_a_ws(port, &cookie, &text("ws_nonce"), &browser, &public_key).await;
+            assert_eq!(verdict["kind"], "local_connected", "{step}: {verdict}");
+            let kernel_key = (kernel_id.as_str(), public_key.as_str());
+            if room.is_none() {
+                let create = LocalDaemonRequest::CreateSession(create.clone());
+                let created =
+                    page_request(&mut socket, &browser, kernel_key, "create", &create).await;
+                let Ok(LocalDaemonResponse::SessionCreated { session, .. }) = created else {
+                    panic!("expected a new Room: {created:?}");
+                };
+                room = Some(session.id().to_owned());
+            }
+            let list = LocalDaemonRequest::ListSessions(crate::local::ListSessionsRequest);
+            let listed = page_request(&mut socket, &browser, kernel_key, "list", &list).await;
+            let Ok(LocalDaemonResponse::SessionsListed { sessions }) = listed else {
+                panic!("{step}: expected the Room list: {listed:?}");
+            };
+            let listed: Vec<_> = sessions.iter().map(|room| room.id()).collect();
+            assert_eq!(listed, [room.as_deref().unwrap()], "{step}");
+        }
+    });
+}

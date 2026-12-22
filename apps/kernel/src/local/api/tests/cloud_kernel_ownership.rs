@@ -710,6 +710,191 @@ fn poll_cloud_relay_login_with_dev_stub_rejects_before_persisting_enrolling_or_n
     drop(harness);
 }
 
+/// Row 1128: the Rooms this computer's own terminal lists.
+fn rooms_of_this_computer(harness: &LocalRouterTestHarness) -> std::collections::BTreeSet<String> {
+    let LocalDaemonResponse::SessionsListed { sessions } = harness
+        .dispatch_from_this_computer(LocalDaemonRequest::ListSessions(
+            crate::local::ListSessionsRequest,
+        ))
+        .unwrap()
+    else {
+        panic!("expected the Room list");
+    };
+    sessions.iter().map(|room| room.id().to_owned()).collect()
+}
+
+/// Row 1128: a Room the person makes on this computer.
+fn new_room(harness: &LocalRouterTestHarness, label: &str) -> String {
+    let LocalDaemonResponse::SessionCreated { session, .. } = harness
+        .dispatch_from_this_computer(LocalDaemonRequest::CreateSession(
+            harness.fixture_session_request(label),
+        ))
+        .unwrap()
+    else {
+        panic!("expected a new Room");
+    };
+    session.id().to_owned()
+}
+
+/// Row 1128: requests that name a Room by its id, reading it and changing it.
+fn requests_by_room_id(room: &str) -> Vec<LocalDaemonRequest> {
+    vec![
+        LocalDaemonRequest::GetSessionState(crate::local::GetSessionStateRequest {
+            session_id: room.into(),
+        }),
+        LocalDaemonRequest::GetSessionHistoryOutline(
+            crate::local::GetSessionHistoryOutlineRequest {
+                session_id: room.into(),
+                agent_ids: None,
+                latest_prompt_count: Some(4),
+                cursor: None,
+                after_sequence: None,
+                include_prefetched_content: true,
+            },
+        ),
+        LocalDaemonRequest::AliasSession(crate::local::AliasSessionRequest {
+            session_id: room.into(),
+            alias: format!("renamed-{}", rand::random::<u32>()),
+        }),
+    ]
+}
+
+// Row 1128: signing out keeps the person's Rooms usable on their own computer, before and after a
+// restart and without Cloud. Whose Rooms a linked account sees stays as it was.
+#[test]
+fn rooms_stay_usable_after_sign_out_and_a_restart_without_cloud() {
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let temp = crate::test_support::TestTempDir::new("row1128-signed-out-rooms");
+    std::env::set_var("CHARIOX_HOME", temp.path());
+    let mut config = DaemonConfig::for_tests();
+    config.daemon_id = "kernel-row1128".into();
+    config.host_machine_id = "machine-row1128".into();
+    config.user_config.state.path = Some(temp.path().join("a/state.db").to_string_lossy().into());
+    let account = |name: &str| crate::config::PersistedCloudRelayProfile {
+        // Nothing listens here: Cloud is down for the whole test.
+        api_url: "http://127.0.0.1:1".into(),
+        relay_url: "wss://relay.example.test".into(),
+        account_id: format!("account-{name}"),
+        user_id: format!("person-{name}"),
+        realm_id: format!("realm-{name}"),
+        machine_id: Some("machine-row1128".into()),
+        kernel_id: Some("kernel-row1128".into()),
+        kernel_credential: Some(format!("synthetic-grant-{name}")),
+        ..Default::default()
+    };
+    let link = |harness: &LocalRouterTestHarness, name: &str| {
+        harness
+            .block_on(
+                harness
+                    .runtime_state()
+                    .persist_cloud_relay_profile(Some(account(name))),
+            )
+            .unwrap();
+    };
+    let sign_out = |harness: &LocalRouterTestHarness| {
+        harness
+            .dispatch_from_this_computer(LocalDaemonRequest::LogoutCloudRelay(
+                LogoutCloudRelayRequest {
+                    revoke_client: false,
+                    revoke_machine: false,
+                },
+            ))
+            .unwrap();
+    };
+    // A new kernel process: it knows only what the last one stored.
+    let restart = |harness: LocalRouterTestHarness| {
+        drop(harness);
+        let mut config = config.clone();
+        config.try_load_kernel_cloud_state(false).unwrap();
+        LocalRouterTestHarness::with_config(config)
+    };
+    let usable = |harness: &LocalRouterTestHarness, rooms: &[&String], when: &str| {
+        let listed = rooms_of_this_computer(harness);
+        assert_eq!(
+            listed,
+            rooms.iter().map(|room| (*room).clone()).collect(),
+            "{when}"
+        );
+        for room in rooms {
+            for request in requests_by_room_id(room) {
+                let name = format!("{request:?}");
+                harness
+                    .dispatch_from_this_computer(request)
+                    .unwrap_or_else(|error| panic!("{when}: {name}: {error}"));
+            }
+        }
+    };
+
+    // A computer that was never linked gives its Rooms to the first account.
+    let harness = LocalRouterTestHarness::with_config(config.clone());
+    let before = new_room(&harness, "row1128-before");
+    link(&harness, "a");
+    let during = new_room(&harness, "row1128-during");
+    usable(&harness, &[&before, &during], "while linked");
+
+    sign_out(&harness);
+    usable(&harness, &[&before, &during], "after sign-out");
+    let after = new_room(&harness, "row1128-after");
+    let harness = restart(harness);
+    let first = [&before, &during, &after];
+    usable(&harness, &first, "after sign-out and a restart");
+
+    // The owner is remembered, the right to use Cloud is not.
+    harness.with_app(|app| assert_eq!(app.config().cloud_relay, None));
+    assert!(harness
+        .dispatch_from_this_computer(LocalDaemonRequest::ConnectCloudRelay(
+            ConnectCloudRelayRequest,
+        ))
+        .unwrap_err()
+        .to_string()
+        .contains("cloud relay profile missing"));
+
+    // As before this change, another account does not see what the first one had while linked.
+    link(&harness, "b");
+    let refused = |harness: &LocalRouterTestHarness, when: &str| {
+        let listed = rooms_of_this_computer(harness);
+        for room in [&before, &during] {
+            assert!(!listed.contains(room), "{when}: listed");
+            for request in requests_by_room_id(room) {
+                let name = format!("{request:?}");
+                assert!(
+                    harness.dispatch_from_this_computer(request).is_err(),
+                    "{when}: {name}"
+                );
+            }
+        }
+    };
+    refused(&harness, "the second account");
+    let harness = restart(harness);
+    refused(&harness, "the second account after a restart");
+    let second = new_room(&harness, "row1128-second");
+    sign_out(&harness);
+    usable(&harness, &[&second], "after the second account signed out");
+    refused(&harness, "after the second account signed out");
+
+    // The first account comes back to its own Rooms.
+    link(&harness, "a");
+    usable(&harness, &first, "the first account again");
+    let harness = restart(harness);
+    usable(&harness, &first, "the first account again after a restart");
+
+    // Removed in Cloud, with nobody signing out here: the person keeps their Rooms all the same.
+    harness
+        .block_on(
+            harness.runtime_state().mark_cloud_kernel_removal(
+                account("a"),
+                crate::config::CloudKernelRemoval::Permanent,
+            ),
+        )
+        .unwrap();
+    usable(&harness, &first, "after a removal in Cloud");
+    let harness = restart(harness);
+    usable(&harness, &first, "after a removal in Cloud and a restart");
+    sign_out(&harness);
+    usable(&harness, &first, "after a removal in Cloud and a sign-out");
+}
+
 /// Row 61: a kernel linked to a Cloud fixture that acknowledges one unlink.
 fn row_61_linked_kernel(
     root: &crate::test_temp_dir::TestTempDir,

@@ -125,6 +125,18 @@ impl LocalRouterTestHarness {
         )
     }
 
+    /// The owner's own terminal on this computer, with the identity the kernel gives it.
+    pub(crate) fn dispatch_from_this_computer(
+        &self,
+        request: LocalDaemonRequest,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
+        let caller = self.block_on(self.router.local_command_caller(
+            crate::runtime::command::KernelCommandSource::LocalCli,
+            crate::local::KernelConnectionClass::Terminal,
+        ));
+        self.dispatch_with_caller(request, caller)
+    }
+
     pub(crate) fn dispatch_as_user(
         &self,
         user_id: &str,

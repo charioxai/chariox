@@ -196,6 +196,7 @@ impl DaemonConfig {
             cloud_store_url: None,
             persisted_cloud_kernel_id: None,
             former_cloud_kernel_id: None,
+            signed_out_owner_user_id: None,
             relay_public_key: runtime_identity.relay_public_key,
             relay_private_key: runtime_identity.relay_private_key,
             relay_heartbeat_ms: env::var("CHARIOX_RELAY_HEARTBEAT_MS")

@@ -63,10 +63,9 @@ pub(crate) fn pairing_transport_token(token: String) -> String {
 /// needs the Cloud realm on the selected Cloud transport.
 pub(crate) fn owner_user_id(config: &DaemonConfig) -> String {
     config
-        .cloud_relay
-        .as_ref()
-        .map(|profile| profile.user_id.clone())
-        .unwrap_or_else(|| crate::session::DEFAULT_LOCAL_USER_ID.to_string())
+        .owner_user_id()
+        .unwrap_or(crate::session::DEFAULT_LOCAL_USER_ID)
+        .to_owned()
 }
 
 pub(crate) fn required(config: &DaemonConfig) -> bool {
