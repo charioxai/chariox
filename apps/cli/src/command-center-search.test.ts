@@ -26,6 +26,16 @@ test("command center search ranks the shorter of two equal matches first, whatev
   assert.deepEqual(filterCommandCenterItems([direct, nested], "cancel").map((item) => item.id), ["app-cancel", "app-publisher-cancel"])
 })
 
+test("command center search normalizes uppercase and padded queries and preserves all items for whitespace queries", () => {
+  const items: CommandCenterItem[] = [
+    commandItem("direct", "Launch direct", "/launch"),
+    commandItem("other", "Other", "/other"),
+  ]
+
+  assert.deepEqual(filterCommandCenterItems(items, "  LAUNCH ").map((item) => item.id), ["direct"])
+  assert.deepEqual(filterCommandCenterItems(items, "   ").map((item) => item.id), ["direct", "other"])
+})
+
 function commandItem(id: string, label: string, value: string, searchAliases: string[] = []): CommandCenterItem {
   return {
     id,
