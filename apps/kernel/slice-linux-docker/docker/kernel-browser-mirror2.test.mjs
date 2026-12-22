@@ -2362,6 +2362,64 @@ test('discoverClosedHosts batches closedChecked and skips idOfNode when no close
  assert.equal(calls.filter(c => c === 'Runtime.releaseObjectGroup').length, 1);
 });
 
+test('discoverClosedHosts skips scanning and cloning source.nodes and source.ops when no closed shadow roots exist', async () => {
+ const { discoverClosedHosts } = await import('./kernel-browser-mirror2-closed.mjs');
+ const connection = {
+  async send(method) {
+   if (method === 'Runtime.evaluate') return { result: { objectId: 'arr-1' } };
+   if (method === 'Runtime.getProperties') return { result: [{ name: '0', value: { objectId: 'h0' } }] };
+   if (method === 'DOM.describeNode') return { node: { shadowRoots: [{ shadowRootType: 'open', backendNodeId: 11 }] } };
+   if (method === 'Runtime.callFunctionOn') return { result: { value: true } };
+   return {};
+  },
+ };
+ const mirror = { evaluate: async () => 1 };
+ let nodeIterated = 0;
+ const nodes = [{ id: 'n1', tag: 'div' }, { id: 'n2', tag: 'x-open' }];
+ Object.defineProperty(nodes, Symbol.iterator, {
+  value() { nodeIterated++; return Array.prototype[Symbol.iterator].call(this); },
+ });
+ const ops = [{ op: 'children', id: 'n1', nodes: [{ id: 'n3' }], children: ['n3'] }];
+ const source = { nodes, ops };
+ const published = await discoverClosedHosts(mirror, { connection, sessionId: 's', contextId: 1, ref: 'm' }, source);
+ assert.equal(published, 0);
+ assert.equal(nodeIterated, 0, 'source.nodes must not be iterated when no closed shadow roots exist');
+ assert.equal(source.nodes, nodes, 'source.nodes reference must be preserved when no closed shadow roots exist');
+ assert.equal(source.ops, ops, 'source.ops reference must be preserved when no closed shadow roots exist');
+ assert.equal(source.opaque, undefined);
+
+ // Positive path: when a closed shadow root is discovered, freshIds() runs lazily and patches source.
+ let freshArg = null;
+ const closedConnection = {
+  async send(method, params) {
+   if (method === 'Runtime.evaluate') return { result: { objectId: 'arr-2' } };
+   if (method === 'Runtime.getProperties') return { result: [{ name: '0', value: { objectId: 'h0' } }] };
+   if (method === 'DOM.describeNode') return { node: { shadowRoots: [{ shadowRootType: 'closed', backendNodeId: 22 }] } };
+   if (method === 'DOM.resolveNode') return { object: { objectId: 'sr-22' } };
+   if (method === 'Runtime.callFunctionOn') {
+    if (params.functionDeclaration.includes('idOfNode')) return { result: { value: ['n2'] } };
+    if (params.functionDeclaration.includes('markClosedHost')) {
+     freshArg = params.arguments[0].value;
+     return { result: { value: { record: { id: 'n2', tag: 'x-closed', opaque: true }, removed: ['n3'] } } };
+    }
+    return { result: { value: true } };
+   }
+   return {};
+  },
+ };
+ const closedSource = {
+  nodes: [{ id: 'n1', tag: 'div' }, { id: 'n2', tag: 'x-closed' }, { id: 'n3', tag: 'span' }],
+  ops: [{ op: 'children', id: 'n1', nodes: [{ id: 'n3', tag: 'span' }], children: ['n2', 'n3'] }],
+ };
+ const closedPublished = await discoverClosedHosts(mirror, { connection: closedConnection, sessionId: 's', contextId: 1, ref: 'm' }, closedSource);
+ assert.equal(closedPublished, 0);
+ assert.equal(freshArg, true);
+ assert.deepEqual(closedSource.nodes.map(n => n.id), ['n1', 'n2']);
+ assert.equal(closedSource.nodes[1].opaque, true);
+ assert.deepEqual(closedSource.ops[0].children, ['n2']);
+ assert.equal(closedSource.opaque, true);
+});
+
 test('large background resource batches are paced to one unacked batch in flight and wake on viewer ack', async () => {
  const policy = { targets: [] }, tab = { tab_id: 't', target_id: 'T', document_id: 'D1' };
  const connection = { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'D1' } } }) };
