@@ -187,7 +187,8 @@ export class BrowserDisplayPresenter {
         } else if (!this.decoder || frame.key) {
           if (this.decoder?.state !== 'closed') this.decoder?.close();
           this.decoder = new VideoDecoder({ output: value => (this.decoded ? this.decoded.resolve(value) : value.close()), error: error => this.decoded?.reject(error) });
-          this.decoder.configure({ codec:frame.codec, codedWidth:frame.width, codedHeight:frame.height, optimizeForLatency:true, ...(frame.codec.startsWith('avc1.')?{colorSpace:{primaries:'bt709',transfer:'bt709',matrix:'smpte170m',fullRange:false}}:{}) });
+          const colorSpace=frame.codec.startsWith('avc1.')?{primaries:'bt709',transfer:'bt709',matrix:'smpte170m',fullRange:false}:frame.codec==='vp8'?{primaries:'bt709',transfer:'bt709',matrix:'bt709',fullRange:false}:undefined;
+          this.decoder.configure({ codec:frame.codec, codedWidth:frame.width, codedHeight:frame.height, optimizeForLatency:true, ...(colorSpace?{colorSpace}:{}) });
           this.videoSequence = null;
         }
         if (!frame.key && (this.videoSequence === null || this.sequence !== frame.sequence-1 || !nextBinding.tab_display && this.documentId !== frame.document_id)) { this.discardPrepared(frame); throw Error('MD-DISPLAY: video base lost; subscribe afresh'); }
