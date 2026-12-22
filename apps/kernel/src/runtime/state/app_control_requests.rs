@@ -983,7 +983,9 @@ impl KernelRuntimeState {
         let Ok(Ok(bound)) = bound else {
             return failed(AppRequestErrorCode::StorageUnavailable);
         };
-        let entries = crate::credential::load_user_credentials().unwrap_or_default();
+        let Ok(entries) = crate::credential::load_user_credentials() else {
+            return failed(AppRequestErrorCode::StorageUnavailable);
+        };
         let kept = entries.iter().find(|entry| entry.id == credential_id);
         let another_address = |entry: &crate::config::UserCredentialConfig| {
             matches!(&entry.injection, crate::config::UserCredentialInjectionConfig::Basic { username }
@@ -1264,27 +1266,33 @@ impl crate::runtime::app_oauth::OAuthVaultFlowStore for KernelVaultOAuthFlowStor
                 ..Default::default()
             }),
         };
-        registry
-            .store_sign_in(config.clone())
-            .and_then(|_| {
-                service.upsert_vault_backed_credential_with_secret(
-                    &registry,
-                    config,
-                    serialized.as_str(),
-                    true,
+        let stored = registry.get(credential_id).and_then(|previous| {
+            registry.store_sign_in(config.clone())?;
+            let stored = service.upsert_vault_backed_credential_with_secret(
+                &registry,
+                config,
+                serialized.as_str(),
+                true,
+            );
+            if stored.is_err() {
+                // The value was not kept (a locked Vault): neither is what was written about it.
+                let _ = match previous {
+                    Some(previous) => registry.store_sign_in(previous),
+                    None => registry.remove(credential_id),
+                };
+            }
+            stored
+        });
+        stored.map(|_| ()).map_err(|e| {
+            let msg = e.to_string();
+            if msg.to_ascii_lowercase().contains("lock") {
+                OAuthError::vault_locked(
+                    "Chariox Vault is locked; unlock Vault to save OAuth token",
                 )
-            })
-            .map(|_| ())
-            .map_err(|e| {
-                let msg = e.to_string();
-                if msg.to_ascii_lowercase().contains("lock") {
-                    OAuthError::vault_locked(
-                        "Chariox Vault is locked; unlock Vault to save OAuth token",
-                    )
-                } else {
-                    OAuthError::account_unavailable(msg)
-                }
-            })
+            } else {
+                OAuthError::account_unavailable(msg)
+            }
+        })
     }
 
     fn delete_oauth_credential(
