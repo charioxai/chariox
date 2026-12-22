@@ -265,6 +265,31 @@ impl KernelRuntimeOwnedState {
         Ok(())
     }
 
+    /// Names the caller on a call card that still waits for the person. Answers and closures take the card out under
+    /// the same lock, so a card that is gone does not come back; its identity, choices, message and deadline stay.
+    pub(in crate::runtime::state) fn rename_call_card(
+        &self,
+        id: &str,
+        title: String,
+        call: crate::local::CallCard,
+    ) {
+        let Ok(_mutation) = self.pending_interactions.mutation.lock() else {
+            return;
+        };
+        let mut pending = self.pending_interactions.write();
+        let Some(card) = pending
+            .get_mut(id)
+            .filter(|pending| pending.belongs_to(&self.session_store))
+            .and_then(|pending| pending.kernel_wide_interaction.as_mut())
+            .filter(|card| card.call().is_some_and(|shown| *shown != call))
+        else {
+            return;
+        };
+        *card = card.clone().with_title(title).with_call(call);
+        drop(pending);
+        self.person_inbox_changes.record_change();
+    }
+
     pub(super) fn register_kernel_wide_access_interaction(
         &self,
         kind: super::InteractionSurface,

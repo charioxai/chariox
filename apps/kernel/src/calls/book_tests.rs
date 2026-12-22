@@ -537,10 +537,19 @@ async fn row_1371_contact_lookup_runs_at_most_once_per_unknown_caller() {
         .place("+491709999999", person("phone"))
         .await
         .unwrap();
-    assert!(phone.service.needs_contact_lookup(&placed.call_id));
+    assert!(phone.service.begin_contact_lookup(&placed.call_id));
+    assert!(
+        !phone.service.begin_contact_lookup(&placed.call_id),
+        "one lookup at a time"
+    );
+    phone.service.retry_contact_lookup(&placed.call_id);
+    assert!(
+        phone.service.begin_contact_lookup(&placed.call_id),
+        "an address book that did not answer is asked again"
+    );
     phone.service.record_contact_lookup(&placed.call_id, None);
     assert!(
-        !phone.service.needs_contact_lookup(&placed.call_id),
+        !phone.service.begin_contact_lookup(&placed.call_id),
         "unknown caller must not trigger repeated Contacts fetches on subsequent call updates"
     );
     assert_eq!(
@@ -557,11 +566,11 @@ async fn row_1371_contact_lookup_runs_at_most_once_per_unknown_caller() {
         .place("+491708888888", person("phone"))
         .await
         .unwrap();
-    assert!(phone.service.needs_contact_lookup(&known.call_id));
+    assert!(phone.service.begin_contact_lookup(&known.call_id));
     phone
         .service
         .record_contact_lookup(&known.call_id, Some("Ana Silva"));
-    assert!(!phone.service.needs_contact_lookup(&known.call_id));
+    assert!(!phone.service.begin_contact_lookup(&known.call_id));
     assert_eq!(
         phone
             .service

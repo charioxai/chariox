@@ -59,7 +59,7 @@ const CALL_AGENT_NAME: &str = "Call agent";
 const MAX_INSTRUCTION_CHARS: usize = 500;
 /// The ringing card's answers in the audit row.
 const RINGING_CARD_CLIENT: &str = "ringing card";
-/// Bounded wait for EDS Contacts lookup so a cold or stalled bus never delays ringing or pickup.
+/// Bounded wait for EDS Contacts lookup so a cold or stalled bus never delays pickup by the agent.
 const CONTACTS_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(750);
 
 /// Human-readable peer label for notifications: `"Name (number)"`, `"Name"`, `"number"`, or `"an unknown caller"`.
@@ -938,6 +938,15 @@ impl KernelRuntimeState {
     }
 
     async fn fetch_call_contacts(&self) -> Vec<crate::local::ContactSummary> {
+        tokio::time::timeout(CONTACTS_LOOKUP_TIMEOUT, self.read_call_contacts())
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    /// The person's contacts, or `None` when the address book did not answer.
+    async fn read_call_contacts(&self) -> Option<Vec<crate::local::ContactSummary>> {
         let request = self.device_request(crate::local::DeviceCommand::Contacts(
             crate::local::ContactsCommand::List {
                 query: None,
@@ -945,11 +954,52 @@ impl KernelRuntimeState {
                 offset: None,
             },
         ));
-        match tokio::time::timeout(CONTACTS_LOOKUP_TIMEOUT, request).await {
-            Ok(Ok(crate::local::DeviceResult::Contacts {
+        match request.await {
+            Ok(crate::local::DeviceResult::Contacts {
                 contacts: crate::local::ContactsResult::List { contacts, .. },
-            })) => contacts,
-            _ => Vec::new(),
+            }) => Some(contacts),
+            _ => None,
+        }
+    }
+
+    /// Looks up the caller's name beside the call, so a cold address book never holds back the ringing card. The
+    /// name is then on the open call, and on its card while that still waits for the person.
+    fn look_up_caller(&self, call_id: &str) {
+        if !self.owned.calls.begin_contact_lookup(call_id) {
+            return;
+        }
+        let state = self.clone();
+        let call_id = call_id.to_owned();
+        tokio::spawn(async move {
+            let calls = &state.owned.calls;
+            let Some(contacts) = state.read_call_contacts().await else {
+                return calls.retry_contact_lookup(&call_id);
+            };
+            let Some(call) = calls.open_call(&call_id) else {
+                return;
+            };
+            let context = crate::calls::CallContext::from_contacts(
+                &contacts,
+                &state.modem_own_numbers(),
+                call.number.as_deref(),
+            );
+            if let Some(name) = context.peer_display_name() {
+                calls.record_contact_lookup(&call_id, Some(name));
+                state.name_ringing_card(&call_id);
+                calls.changes().record_change();
+            }
+        });
+    }
+
+    /// Puts the open call's contact name on its ringing card; a card that was answered or closed stays gone.
+    fn name_ringing_card(&self, call_id: &str) {
+        let Some(call) = self.owned.calls.open_call(call_id) else {
+            return;
+        };
+        if call.contact_name.is_some() {
+            let card = crate::local::CallCard::new(&call, &self.owned.config_projection.snapshot());
+            self.owned
+                .rename_call_card(&card_id(call_id), card.title(CALL_CARD_TYPE), card);
         }
     }
 
@@ -1427,39 +1477,10 @@ impl KernelRuntimeState {
         if changed.is_empty() {
             return;
         }
-        let needs_contacts = changed.iter().any(|call| {
-            call.contact_name.is_none()
-                && call.number.is_some()
-                && self.owned.calls.needs_contact_lookup(&call.call_id)
-        });
-        let (contacts, own_numbers) = if needs_contacts {
-            (self.fetch_call_contacts().await, self.modem_own_numbers())
-        } else {
-            (Vec::new(), Vec::new())
-        };
         for call in &changed {
             let mut call = call.clone();
-            if call.contact_name.is_none()
-                && call.number.is_some()
-                && self.owned.calls.needs_contact_lookup(&call.call_id)
-            {
-                let resolved_name = if contacts.is_empty() {
-                    None
-                } else {
-                    crate::calls::CallContext::from_contacts(
-                        &contacts,
-                        &own_numbers,
-                        call.number.as_deref(),
-                    )
-                    .peer_display_name()
-                    .map(str::to_owned)
-                };
-                if let Some(name) = resolved_name.as_deref() {
-                    call.contact_name = Some(name.to_owned());
-                }
-                self.owned
-                    .calls
-                    .record_contact_lookup(&call.call_id, resolved_name.as_deref());
+            if call.contact_name.is_none() {
+                self.look_up_caller(&call.call_id);
             }
             if matches!(call.state, CallState::Ended { .. }) {
                 call.audit.tools_used = self.owned.calls.agent_tools_used(&call.call_id);
@@ -1605,6 +1626,8 @@ impl KernelRuntimeState {
                 &call_id,
                 state.owned.calls.open_call(&call_id).map(|call| call.state),
             );
+            // The name may have come while the card opened.
+            state.name_ringing_card(&call_id);
             let Ok(resolution) = answer.await else {
                 return log_card_closed(&call_id, "withdrawn");
             };

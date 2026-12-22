@@ -673,13 +673,20 @@ impl CallService {
         self.lock().active_calls.values().cloned().collect()
     }
 
-    /// Returns whether this open call has not yet had a Contacts lookup attempted.
-    pub fn needs_contact_lookup(&self, call_id: &str) -> bool {
-        self.lock().calls.get(call_id).is_some_and(|tracked| {
-            !tracked.contact_lookup_attempted
-                && tracked.snapshot.contact_name.is_none()
+    /// Whether the caller now looks this open call's number up in Contacts: only the first one does.
+    pub fn begin_contact_lookup(&self, call_id: &str) -> bool {
+        self.lock().calls.get_mut(call_id).is_some_and(|tracked| {
+            tracked.snapshot.contact_name.is_none()
                 && tracked.snapshot.number.is_some()
+                && !std::mem::replace(&mut tracked.contact_lookup_attempted, true)
         })
+    }
+
+    /// Contacts did not answer: the call's next change looks its number up again.
+    pub fn retry_contact_lookup(&self, call_id: &str) {
+        if let Some(tracked) = self.lock().calls.get_mut(call_id) {
+            tracked.contact_lookup_attempted = false;
+        }
     }
 
     /// Records the result of a Contacts lookup for an open call and marks it attempted so
