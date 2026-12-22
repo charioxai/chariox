@@ -6,21 +6,25 @@ import { DataTable, type DataTableColumn } from "../data-table.js"
 import { PhoneSheet } from "../phone-sheet.js"
 import { Overlay } from "../overlay.js"
 import { useCompact } from "../use-compact.js"
+import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { Icon } from "../icon.js"
 import { useChoiceMenu } from "../use-choice-menu.js"
 
 export type VaultEntryAction = "details" | "activity" | "replace" | "delete"
-const date = (value: number | null) => value === null ? "—" : new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(value)
+const entryDateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" })
+const date = (value: number | null) => value === null ? "—" : entryDateFormat.format(value)
 
-function RowActions({ entry, choose }: { readonly entry: VaultEntry; readonly choose: (action: VaultEntryAction) => void }) {
+const RowActions = memo(function RowActions({ entry, choose }: { readonly entry: VaultEntry; readonly choose: (action: VaultEntryAction) => void }) {
+  const compact = useCompact()
   const trigger = useRef<HTMLButtonElement>(null), panel = useRef<HTMLDivElement>(null)
   const [open, setOpen] = useState(false)
   useChoiceMenu(open ? trigger.current : null, panel, () => setOpen(false))
+  useFastTouchTap(panel, compact && open, 'button[role="menuitem"]:not(:disabled)', ".vault-row-actions, .agent-option-choices")
   return <>
     <button ref={trigger} type="button" className="window-action" data-vault-menu={entry.id} aria-label={`Actions for ${entry.name}`} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(value => !value)}><Icon name="more-vertical" /></button>
-    {open && trigger.current ? createPortal(<div ref={panel} className="provider-menu vault-row-actions" role="menu" aria-label={`Actions for ${entry.name}`}><PhoneSheet back={() => setOpen(false)} opener={trigger.current} /><div className="agent-option-choices">{(entry.paymentCard || entry.wifiSsid ? ["activity", "delete"] as const : ["activity", "replace", "delete"] as const).map(action => <button type="button" key={action} role="menuitem" className={`agent-option-choice${action === "delete" ? " vault-danger" : ""}`} data-vault-entry-action={action} disabled={action === "replace" && !entry.vaultKey && !entry.ownerCreated} onClick={() => { setOpen(false); choose(action) }}>{action === "activity" ? "Activity" : action === "replace" ? "Replace" : "Delete"}</button>)}</div></div>, trigger.current.closest(".shell") ?? trigger.current.ownerDocument.body) : null}
+    {open && trigger.current ? createPortal(<div ref={panel} className="provider-menu vault-row-actions" role="menu" aria-label={`Actions for ${entry.name}`}><PhoneSheet back={() => setOpen(false)} opener={trigger.current} deferFocus={compact} /><div className="agent-option-choices">{(entry.paymentCard || entry.wifiSsid ? ["activity", "delete"] as const : ["activity", "replace", "delete"] as const).map(action => <button type="button" key={action} role="menuitem" className={`agent-option-choice${action === "delete" ? " vault-danger" : ""}`} data-vault-entry-action={action} disabled={action === "replace" && !entry.vaultKey && !entry.ownerCreated} onClick={() => { setOpen(false); choose(action) }}>{action === "activity" ? "Activity" : action === "replace" ? "Replace" : "Delete"}</button>)}</div></div>, trigger.current.closest(".shell") ?? trigger.current.ownerDocument.body) : null}
   </>
-}
+})
 
 const reducedMotion = () => typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches
 
@@ -107,7 +111,7 @@ export const VaultSecretTable = memo(function VaultSecretTable({ entries, kernel
       tabIndex: 0,
       role: "region",
       ariaLabel: "Secrets",
-      afterTable: phone && (newRow || selected) ? <Overlay label={newRow ? "New secret" : selected!.name} className="vault-phone-detail workflow-settings" onClose={close}>
+      afterTable: phone && (newRow || selected) ? <Overlay label={newRow ? "New secret" : selected!.name} className="vault-phone-detail workflow-settings" deferFocus="after-transition" onClose={close}>
         {newRow ?? detail(selected!)}
       </Overlay> : null,
     }}

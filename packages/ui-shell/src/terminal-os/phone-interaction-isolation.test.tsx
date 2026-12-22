@@ -13539,3 +13539,120 @@ test("1394 Wave 144: ActionMenu, FilesContextMenu, and FilesConflictPopup are me
     window.matchMedia = prevMatchMedia
   }
 })
+
+test("1394 Wave 145: VaultSecretTable RowActions fast-taps on compact phone, ServicePage defers Frame-1 focus, and AppsLauncher defers phone focus", async () => {
+  const { VaultSecretTable } = await import("./programs/vault-secret-table.js")
+  const { ServicePage } = await import("./service-inspector.js")
+  const { AppsLauncher } = await import("./apps-launcher.js")
+
+  const prevMatchMedia = window.matchMedia
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+  const rafs: FrameRequestCallback[] = []
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => { rafs.push(cb); return rafs.length }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+
+  const fireTouch = (target: EventTarget, type: string, x: number, y: number, id = 1) => {
+    const touch = { identifier: id, clientX: x, clientY: y, target }
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    Object.defineProperty(ev, "touches", { value: type === "touchend" ? [] : [touch] })
+    Object.defineProperty(ev, "changedTouches", { value: [touch] })
+    return !target.dispatchEvent(ev)
+  }
+
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  host.innerHTML = `<div class="shell"><button type="button" class="outside">Outside</button></div>`
+  document.body.appendChild(host)
+  const shellEl = host.querySelector<HTMLElement>(".shell")!
+  const outside = shellEl.querySelector<HTMLButtonElement>(".outside")!
+  outside.focus()
+  const mount = document.createElement("div")
+  shellEl.appendChild(mount)
+  const root = createRoot(mount)
+
+  try {
+    // 1) VaultSecretTable RowActions: compact phone fast-taps Activity on touchend.
+    const picked: Array<{ id: string; action: string }> = []
+    const entry = {
+      id: "sec-1",
+      name: "API key",
+      kind: "api_key",
+      usage: "API",
+      hosts: ["example.com"],
+      createdAt: 1700000000000,
+      ownerCreated: true,
+      vaultKey: true,
+    } as unknown as Parameters<typeof VaultSecretTable>[0]["entries"][number]
+    await act(async () => {
+      root.render(
+        <VaultSecretTable
+          kernel={{ id: "k1" as never, name: "Phone" } as never}
+          entries={[entry]}
+          expanded={null}
+          choose={(id, action) => { picked.push({ id, action }) }}
+          close={() => {}}
+          newRow={null}
+          detail={() => <div>Detail</div>}
+        />,
+      )
+    })
+    const rowMenuBtn = mount.querySelector<HTMLButtonElement>('[data-vault-menu="sec-1"]')!
+    assert.ok(rowMenuBtn, "VaultSecretTable row menu button must render")
+    await act(async () => { rowMenuBtn.click() })
+    const activityBtn = shellEl.querySelector<HTMLButtonElement>('[data-vault-entry-action="activity"]')!
+    assert.ok(activityBtn, "VaultSecretTable RowActions menu must render")
+    let prevented = false
+    await act(async () => {
+      fireTouch(activityBtn, "touchstart", 120, 300, 1451)
+      prevented = fireTouch(activityBtn, "touchend", 120, 300, 1451)
+    })
+    assert.equal(prevented, true, "VaultSecretTable RowActions item must fast-tap on compact phone")
+    assert.deepEqual(picked, [{ id: "sec-1", action: "activity" }])
+
+    // 2) ServicePage defers phone Overlay focus off Frame 1.
+    outside.focus()
+    await act(async () => {
+      root.render(
+        <ServicePage label="Display" back={() => {}}>
+          <button type="button" data-autofocus>Brightness</button>
+        </ServicePage>,
+      )
+    })
+    const serviceDialog = shellEl.querySelector<HTMLElement>('[role="dialog"][aria-label="Display"]')!
+    assert.ok(serviceDialog, "ServicePage phone Overlay must render")
+    assert.equal(serviceDialog.contains(document.activeElement), false, "ServicePage must defer phone Overlay focus off Frame 1")
+
+    // 3) AppsLauncher defers phone Overlay focus off Frame 1.
+    const { DataProvider } = await import("./data/data-context.js")
+    const { createDataStore } = await import("@chariox/terminal-domain")
+    const appsStore = createDataStore({ principal: "p1", persistence: null })
+    outside.focus()
+    await act(async () => {
+      root.render(
+        <DataProvider store={appsStore}>
+          <AppsLauncher kernel={null} kept={[]} badges={{}} open={new Set()} openApp={() => {}} keep={() => {}} remove={() => {}} onClose={() => {}} />
+        </DataProvider>,
+      )
+    })
+    const appsDialog = shellEl.querySelector<HTMLElement>('[role="dialog"][aria-label="Apps"]')!
+    assert.ok(appsDialog, "AppsLauncher phone Overlay must render")
+    assert.equal(appsDialog.contains(document.activeElement), false, "AppsLauncher must defer phone Overlay focus off Frame 1")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+    window.matchMedia = prevMatchMedia
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+  }
+})

@@ -84,7 +84,7 @@ export const AppsLauncher = memo(function AppsLauncher({ kernel, kept, badges, o
   const choose = (app: DockApp) => { onClose(null); openApp(app) }
   const openInstalled = (app: MachineAppEntry) => onClose({ kernelId: app.kernelId, installationId: app.installationId, name: app.name })
   const menuId = menu ? dockMenuId(menu) : null
-  return <Overlay label="Apps" className="shortcut-sheet apps-launcher-sheet" layer="apps-launcher" onClose={() => { if (!menu && !modalOpen) onClose(null) }}>
+  return <Overlay label="Apps" className="shortcut-sheet apps-launcher-sheet" layer="apps-launcher" deferFocus={compact ? "after-transition" : false} onClose={() => { if (!menu && !modalOpen) onClose(null) }}>
     <label className="command-search"><Icon name="search" /><input data-autofocus type="search" aria-label="Search apps" placeholder="Search apps" value={query} onInput={event => setQuery(event.currentTarget.value)} /></label>
     <div ref={grid} className="desktop-icon-grid apps-launcher-grid" aria-label="Apps">
       {builtins.map(app => <div key={app.id} className="desktop-tile desktop-app-tile desktop-builtin-tile" data-launcher-builtin={app.id} data-kept={app.id === settingsApp.id || kept.includes(app.id)} role="button" tabIndex={0} aria-label={`Open ${tileLabel(app, badges[app.id] ?? 0, false, app.shortLabel ?? app.label)}`}

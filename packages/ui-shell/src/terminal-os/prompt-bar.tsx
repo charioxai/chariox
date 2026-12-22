@@ -5,6 +5,7 @@ import { createWorktreeValue, defaultKernel, kernelEntrySupportsServiceTier, ker
 import { createPortal, flushSync } from "react-dom"
 import { reportUiError } from "./ui-error.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { lazy, memo, startTransition, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type RefObject } from "react"
 import type { VoicePlayer } from "@chariox/ui-web-platform/browser-voice-player"
 import { keyboardWasLast, watchInputModality } from "../kernel-browser/input-modality.js"
@@ -718,6 +719,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   useChoiceMenu(panel === "plus" && !triggerMenu ? plus.current : null, plusMenu, () => setPanel(null), null, "auto", plusOrigin !== "slash", false, plusOrigin === "slash" ? input.current : null)
   const fileInput = useRef<HTMLInputElement | null>(null)
   const phone = usePhonePrompt(storage, principal)
+  useFastTouchTap(plusMenu, phone.active && panel === "plus", 'button[role="menuitem"]:not(:disabled)', ".prompt-plus-menu")
   const focusWhenShown = useRef(false)
   const talkWhenShown = useRef(false)
   const startTalkRef = useRef<() => void>(() => {})
@@ -1715,7 +1717,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       })}</p>
     })()}
     {panel === "plus" ? createPortal(<div ref={plusMenu} className="provider-menu prompt-plus-menu" role="menu" aria-label="Add to the prompt">
-      <PhoneSheet opener={plus.current} back={() => setPanel(null)} />
+      <PhoneSheet opener={plus.current} back={() => setPanel(null)} deferFocus={phone.active} />
       {phone.active ? <button type="button" className="nav-row nav-row-primary" role="menuitem" data-action="hide-prompt" onClick={() => { setPanel(null); input.current?.blur(); phone.fold(true); phone.bar.current?.ownerDocument.defaultView?.requestAnimationFrame(() => phone.bar.current?.querySelector<HTMLButtonElement>(".phone-show-prompt")?.focus()) }}>Hide prompt</button> : null}
       <button type="button" className="nav-row nav-row-primary" role="menuitem" data-action="attach-file" disabled={loading.current.has(id)} onClick={() => { setPanel(null); fileInput.current?.click() }}><Icon name="paperclip" /><span>Add files</span></button>
       {capture ? <button type="button" className="nav-row nav-row-primary" role="menuitem" data-action="capture-region" onClick={event => { void captureRegion(event.nativeEvent) }}><Icon name="focus" /><span>Capture region</span></button> : null}
