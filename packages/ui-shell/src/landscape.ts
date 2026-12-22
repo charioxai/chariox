@@ -8,12 +8,12 @@ const base = typeof __CHARIOX_LANDSCAPE_BASE__ === "string" ? __CHARIOX_LANDSCAP
 
 // Original is in the public shell cache. Keep selected crops available offline
 // even when the first selection preceded service worker activation.
-async function selectedCrop(path: string, signal: AbortSignal): Promise<string> {
+async function selectedCrop(path: string, signal: AbortSignal): Promise<Blob> {
   let cache: Cache | undefined
   try {
     cache = await window.caches?.open("chariox-landscapes-v1")
     const hit = await cache?.match(path)
-    if (hit) return URL.createObjectURL(await hit.blob())
+    if (hit) return await hit.blob()
   } catch (error) {
     console.warn("Landscape storage unavailable", error)
   }
@@ -24,11 +24,12 @@ async function selectedCrop(path: string, signal: AbortSignal): Promise<string> 
   }
   const blob = await response.blob()
   if (cache) void cache.put(path, new Response(blob)).catch(error => console.warn("Cannot save landscape", error))
-  return URL.createObjectURL(blob)
+  return blob
 }
 
-/** The wallpaper on screen. A region capture embeds its pixels, and refuses every other image background. */
-let shown: string | undefined
+/** The wallpaper on screen, with its file when that is not at the URL. A region capture embeds it, and refuses every other image background. */
+export type ShownLandscape = { readonly url: string; readonly file: Blob | undefined }
+let shown: ShownLandscape | undefined
 export const shownLandscape = () => shown
 
 export function mountLandscape(host: HTMLElement) {
@@ -54,14 +55,15 @@ export function mountLandscape(host: HTMLElement) {
     async function show(name: string, cached: boolean) {
       let url: string | undefined
       try {
-        url = cached ? await selectedCrop(base + name, signal) : base + name
+        const file = cached ? await selectedCrop(base + name, signal) : undefined
+        url = file ? URL.createObjectURL(file) : base + name
         signal.throwIfAborted()
         const image = new Image()
         image.src = url
         await image.decode()
         signal.throwIfAborted()
         host.style.setProperty("--landscape", 'url("' + url + '")')
-        shown = image.src
+        shown = { url: image.src, file }
         if (current) URL.revokeObjectURL(current)
         current = url
       } catch (error) {
