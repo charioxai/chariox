@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
 set -Eeuo pipefail
 
 ROOT="${CHARIOX_SLICE_ROOT:-/opt/chariox-slice}"
