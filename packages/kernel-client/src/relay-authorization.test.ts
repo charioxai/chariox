@@ -70,3 +70,18 @@ test("an unavailable issuer retries and resumes across multiple original expirie
     assert(successes >= 3, "admission survives several original lifetimes after recovery")
   } finally { renewal.stop() }
 })
+
+test("MP-11 renewal rejects action escalation via duplicate allowed_actions and does not overflow 32-bit setTimeout on long grants", async () => {
+  const dupPrev = { ...original, allowed_actions: ["client.connect", "client.connect"] }
+  assert.throws(
+    () => requireRenewedRelayAuthorization(dupPrev, token({ ...dupPrev, exp: dupPrev.exp + 10, allowed_actions: ["client.connect", "admin.escalate"] }), "kernel"),
+    /invalid identity, key or scope/,
+  )
+  // A grant expiring > 24.85 days (> 2^31-1 ms) in the future must not overflow setTimeout to 1 ms and expire immediately.
+  let refused = 0
+  const renewal = new RelayAuthorizationRenewal(Date.now() + 30 * 86_400_000, async () => Date.now() + 30 * 86_400_000, () => { refused++ })
+  try {
+    await sleep(60)
+    assert.equal(refused, 0, "long-lived grant must not expire immediately due to 32-bit timer overflow")
+  } finally { renewal.stop() }
+})

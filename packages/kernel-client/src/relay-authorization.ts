@@ -45,7 +45,7 @@ export function relayAuthorization(token: string | null): RelayAuthorization | n
   if (parts.length !== 3) return null
   try {
     const claims = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8"))
-    if (claims.subject_kind !== "client" || typeof claims.sub !== "string" || !claims.sub || typeof claims.realm_id !== "string" || !claims.realm_id || !Number.isFinite(claims.exp) || !/^[0-9a-f]{64}$/.test(claims.public_key_thumbprint) || !Array.isArray(claims.allowed_actions) || !claims.allowed_actions.every((action: unknown) => typeof action === "string") || claims.allowed_targets != null && (!Array.isArray(claims.allowed_targets) || !claims.allowed_targets.every((target: unknown) => typeof target === "string"))) return null
+    if (!claims || typeof claims !== "object" || Array.isArray(claims) || claims.subject_kind !== "client" || typeof claims.sub !== "string" || !claims.sub || typeof claims.realm_id !== "string" || !claims.realm_id || !Number.isFinite(claims.exp) || !/^[0-9a-f]{64}$/.test(claims.public_key_thumbprint) || !Array.isArray(claims.allowed_actions) || !claims.allowed_actions.every((action: unknown) => typeof action === "string") || claims.allowed_targets != null && (!Array.isArray(claims.allowed_targets) || !claims.allowed_targets.every((target: unknown) => typeof target === "string"))) return null
     return claims as RelayAuthorization
   } catch { return null }
 }
@@ -61,12 +61,16 @@ export function requireRenewedRelayAuthorization(previous: RelayAuthorization, t
     && next.sub === `machine-client:${hash(next.machine_id)}:${hash(previous.sub)}` && next.client_id === next.sub
   const expected = machineMapped ? {...previous, sub: next!.sub, client_id: next!.client_id, machine_id: next!.machine_id} : previous
   const identity = ["sub", "subject_kind", "realm_id", "account_id", "user_id", "machine_id", "client_id", "session_id", "public_key_thumbprint"] as const
-  if (!next || identity.some(key => next[key] !== expected[key]) || next.exp * 1000 <= Date.now() || next.exp <= previous.exp || next.allowed_actions.length !== previous.allowed_actions.length || previous.allowed_actions.some(action => !next.allowed_actions.includes(action)) || previous.allowed_targets != null && (next.allowed_targets == null || next.allowed_targets.some(value => !previous.allowed_targets!.includes(value))) || next.allowed_targets != null && !next.allowed_targets.includes(target)) {
+  const prevActions = new Set(previous.allowed_actions)
+  const nextActions = new Set(next?.allowed_actions ?? [])
+  if (!next || identity.some(key => next[key] !== expected[key]) || next.exp * 1000 <= Date.now() || next.exp <= previous.exp || nextActions.size !== prevActions.size || [...nextActions].some(action => !prevActions.has(action)) || previous.allowed_targets != null && (next.allowed_targets == null || next.allowed_targets.some(value => !previous.allowed_targets!.includes(value))) || next.allowed_targets != null && !next.allowed_targets.includes(target)) {
     throw new LocalIpcError("renew relay authorization", "Relay authorization renewal returned an invalid identity, key or scope", "authorization_denied", false)
   }
   if (machineMapped) throw new LocalIpcError("renew relay authorization", `This machine-only target cannot renew an account-issued terminal grant. The current connection remains valid until ${new Date(previous.exp * 1000).toISOString()}. Obtain a fresh grant from the account-linked issuing kernel.`, "relay_renewal_authority_unavailable", false)
   return next
 }
+
+const MAX_TIMER_DELAY_MS = 2_147_483_647
 
 export class RelayAuthorizationRenewal {
   private timer?: ReturnType<typeof setTimeout>
@@ -77,7 +81,13 @@ export class RelayAuthorizationRenewal {
   stop() { this.stopped = true; if (this.timer) clearTimeout(this.timer); if (this.expiryTimer) clearTimeout(this.expiryTimer) }
   private armExpiry() {
     if (this.expiryTimer) clearTimeout(this.expiryTimer)
-    this.expiryTimer = setTimeout(() => { if (!this.stopped) this.expire() }, Math.max(0, this.expiresAtMs - Date.now()))
+    const remaining = this.expiresAtMs - Date.now()
+    if (remaining <= 0) { this.expire(); return }
+    if (remaining > MAX_TIMER_DELAY_MS) {
+      this.expiryTimer = setTimeout(() => { if (!this.stopped) this.armExpiry() }, MAX_TIMER_DELAY_MS)
+    } else {
+      this.expiryTimer = setTimeout(() => { if (!this.stopped) this.expire() }, remaining)
+    }
     this.expiryTimer.unref?.()
   }
   private schedule(retry = false) {
@@ -85,7 +95,11 @@ export class RelayAuthorizationRenewal {
     const remaining = this.expiresAtMs - Date.now()
     if (remaining <= 0) { this.expire(); return }
     const delay = retry ? Math.min(1_000, Math.max(25, remaining / 4)) : Math.max(0, remaining - Math.min(60_000, Math.max(1_000, remaining / 5)))
-    this.timer = setTimeout(() => void this.run(), delay)
+    if (delay > MAX_TIMER_DELAY_MS) {
+      this.timer = setTimeout(() => { if (!this.stopped) this.schedule(retry) }, MAX_TIMER_DELAY_MS)
+    } else {
+      this.timer = setTimeout(() => void this.run(), delay)
+    }
     this.timer.unref?.()
   }
   private async run() {
