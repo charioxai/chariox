@@ -91,7 +91,19 @@ class StripeTests(unittest.TestCase):
   pixels[0]=255;second=e.encode(pixels,128,128,8000000,False,"vp8")
   self.assertEqual([r['row'] for r in second],[0]);d.decode(av.Packet(base64.b64decode(second[0]['data_base64'])))
  def test_bounds(self):
+  import array
   e=s.StripeEncoder()
-  for width,height in [(127,80),(128,79),(2562,80)]:
-   with self.assertRaises(ValueError):e.encode(bytes(width*height*4),width,height,8000000)
+  try:
+   for width,height in [(127,80),(128,79),(2562,80),(128,14),(128,True),(128,80.0)]:
+    with self.assertRaises(ValueError):e.encode(bytes(128*80*4),width,height,8000000)
+   for bad_bitrate in [0,-100,float('nan'),float('inf'),True,'8000000',None]:
+    with self.assertRaises(ValueError):e.encode(bytes(128*128*4),128,128,bad_bitrate)
+   for bad_reset in [123,'01',{0:1}]:
+    with self.assertRaises(ValueError):e.encode(bytes(128*128*4),128,128,8000000,bad_reset)
+   with self.assertRaises(ValueError):e.encode([0]*(128*128*4),128,128,8000000)
+   with self.assertRaises(ValueError):e.encode(memoryview(array.array('I',[0]*(128*128))),128,128,8000000)
+   conv=s.BgrConverter(False)
+   for bad_args in [(bytearray(16*2*4),16,2),(bytes(16*2*4),True,2),(bytes(16*2*4),16,2.0)]:
+    with self.assertRaises(ValueError):conv.convert(*bad_args)
+  finally:e.close()
 if __name__=='__main__':unittest.main()
