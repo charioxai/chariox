@@ -55,6 +55,8 @@ export interface SettingsSubsectionContribution {
 export interface SettingsExtensions {
   readonly sections?: readonly SettingsSectionContribution[]
   readonly subsections?: readonly SettingsSubsectionContribution[]
+  /** Optional control rendered in Software Update for outdated machines (for example Cloud's Setup --upgrade dialog). */
+  readonly renderOutdatedUpgrade?: ((kernel: OutlineKernel) => ReactNode) | undefined
 }
 
 export interface MachinesWindowSlotProps {
