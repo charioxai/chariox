@@ -47,6 +47,8 @@ export interface MachineTreeProps<Row, Offline> {
   readonly onRemove: (row: Offline) => void
   readonly onRemoveKernel: (node: MachineNode) => void
   readonly notify: (message: string) => void
+  /** Rows a host adds at the end of the table, after the Offline group. */
+  readonly afterRows?: React.ReactNode
 }
 
 export const MachineTree = memo(function MachineTree({onAction, ...props}: MachineTreeProps<MachineRow, OfflineRow> & {
@@ -59,7 +61,7 @@ export const MachineTree = memo(function MachineTree({onAction, ...props}: Machi
 /** One table and phone drill-down for machine rows from either host. */
 function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { readonly kind?: string }>({
   focus = null, onFocusApplied, rows, offline, machines, kernels, navigator, busy: machineBusy,
-  onRemove, onRemoveKernel, notify, detail, state, menu, updateAdvice, jobTargets = machines,
+  onRemove, onRemoveKernel, notify, detail, state, menu, updateAdvice, jobTargets = machines, afterRows,
 }: MachineTreeProps<Row, Offline> & {
   readonly detail: (row: Row) => string
   readonly state: (row: Row, waiting: number) => React.ReactNode
@@ -261,7 +263,7 @@ function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { r
       onSortChange={setSort}
       hasActions
       renderRow={machine}
-      afterRows={offlineGroup}
+      afterRows={<>{offlineGroup}{afterRows}</>}
     />
     {phoneDetails}
     {killAll && <Overlay label="Confirm action" className="app-popup" layer="app-popup-layer" deferFocus={phone ? "after-transition" : false} onClose={() => setKillAll(null)}><div className="app-popup-body"><p>Kill all processes of {killAll.label}?</p><div className="dialog-actions"><ActionControl action="machine.process"><button type="button" className="button-secondary" data-autofocus onClick={() => setKillAll(null)}>Cancel</button></ActionControl><ActionControl action="machine.process"><button type="button" className="button-danger" data-solid="true" data-action="confirm-action" onClick={() => void stop(killAll)}>Kill all</button></ActionControl></div></div></Overlay>}
