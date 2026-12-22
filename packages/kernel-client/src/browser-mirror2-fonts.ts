@@ -1,12 +1,25 @@
 // An empty TrueType face mapped only to the Unicode noncharacter U+10FFFF. Its valid
 // bytes keep missing-family shadows from failing and exposing viewer-only system fonts.
+const absentFontBase64 = 'AAEAAAAKAIAAAwAgT1MvMkTfQ5sAAAEoAAAAYGNtYXAAPQCxAAABkAAAAFBnbHlmAAAAAAAAAegAAAABaGVhZFdhoeAAAACsAAAANmhoZWEDIf86AAAA5AAAACRobXR4AAAAAAAAAYgAAAAGbG9jYQAAAAAAAAHgAAAABm1heHAAAwACAAABCAAAACBuYW1lyF5UQAAAAewAAADYcG9zdG52ed4AAALEAAAALAABAAAAAQAA+Kk0lF8PPPUAAwPoAAAAAHwlsIAAAAAAfCWwgAAAAAAAAAAAAAAAAwACAAAAAAAAAAEAAAMg/zgAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAEAAAACAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAwAAAZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAPz8/PwAA/////wMg/zgAAAMgAMgAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAMAAAADAAAAHAADAAEAAAAcAAMACgAAADQABAAYAAAAAgACAAAAAP//AAD//wABAAAADAAAAAAAHAAAAAAAAAABABD//wAQ//8AAAABAAAAAAAAAAAAAAAAAAAACgB+AAEAAAAAAAEADAAAAAEAAAAAAAIABwAMAAEAAAAAAAMADAAAAAEAAAAAAAQADAAAAAEAAAAAAAYACwATAAMAAQQJAAEAGAAeAAMAAQQJAAIADgA2AAMAAQQJAAMAGAAeAAMAAQQJAAQAGAAeAAMAAQQJAAYAFgBETWlycm9yIEVtcHR5UmVndWxhck1pcnJvckVtcHR5AE0AaQByAHIAbwByACAARQBtAHAAdAB5AFIAZQBnAHUAbABhAHIATQBpAHIAcgBvAHIARQBtAHAAdAB5AAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAQIFZW1wdHk='
+let cachedAbsentFontBytes: Uint8Array<ArrayBuffer> | null = null
+
 export function mirror2AbsentFont(): Blob {
-  return new Blob([Uint8Array.from(atob('AAEAAAAKAIAAAwAgT1MvMkTfQ5sAAAEoAAAAYGNtYXAAPQCxAAABkAAAAFBnbHlmAAAAAAAAAegAAAABaGVhZFdhoeAAAACsAAAANmhoZWEDIf86AAAA5AAAACRobXR4AAAAAAAAAYgAAAAGbG9jYQAAAAAAAAHgAAAABm1heHAAAwACAAABCAAAACBuYW1lyF5UQAAAAewAAADYcG9zdG52ed4AAALEAAAALAABAAAAAQAA+Kk0lF8PPPUAAwPoAAAAAHwlsIAAAAAAfCWwgAAAAAAAAAAAAAAAAwACAAAAAAAAAAEAAAMg/zgAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAEAAAACAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAwAAAZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAPz8/PwAA/////wMg/zgAAAMgAMgAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAMAAAADAAAAHAADAAEAAAAcAAMACgAAADQABAAYAAAAAgACAAAAAP//AAD//wABAAAADAAAAAAAHAAAAAAAAAABABD//wAQ//8AAAABAAAAAAAAAAAAAAAAAAAACgB+AAEAAAAAAAEADAAAAAEAAAAAAAIABwAMAAEAAAAAAAMADAAAAAEAAAAAAAQADAAAAAEAAAAAAAYACwATAAMAAQQJAAEAGAAeAAMAAQQJAAIADgA2AAMAAQQJAAMAGAAeAAMAAQQJAAQAGAAeAAMAAQQJAAYAFgBETWlycm9yIEVtcHR5UmVndWxhck1pcnJvckVtcHR5AE0AaQByAHIAbwByACAARQBtAHAAdAB5AFIAZQBnAHUAbABhAHIATQBpAHIAcgBvAHIARQBtAHAAdAB5AAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAQIFZW1wdHk='), char => char.charCodeAt(0))], { type: 'font/ttf' })
+  if (!cachedAbsentFontBytes) {
+    const decoded = atob(absentFontBase64)
+    const bytes = new Uint8Array(decoded.length)
+    for (let i = 0; i < decoded.length; i += 1) bytes[i] = decoded.charCodeAt(i)
+    cachedAbsentFontBytes = bytes
+  }
+  return new Blob([cachedAbsentFontBytes], { type: 'font/ttf' })
 }
 
 // MP-08/MP-10/MP-11: preserve font-face objects when unrelated image URLs hydrate
 // or pruned first-paint stylesheets backfill their remaining rules.
 // CSSOM edits keep the source style node, cascade order and DOM selectors intact.
+// Chromium serializes a var() shorthand partially overridden by a longhand (for example
+// `mask: var(--un-icon) no-repeat; mask-size: 100% 100%`) as empty longhands (`mask-image: ;`
+// or `-webkit-mask-position-x: ;`). Writing that lossy cssText back through CSSOM drops the
+// shorthand declaration, and identical lossy cssText hides URL updates inside it.
 const LOSSY_CSSOM = /(?:^|[;{])\s*(?!--)[a-z-][a-z0-9-]*:\s*;/i
 const UNPATCHABLE_AT_RULE = /@(?:import|namespace)\b/i
 const MAX_PATCH_RULES = 8000
@@ -316,8 +329,13 @@ export function mirror2RenderedFontReady(element: Element, style: CSSStyleDeclar
     if (!text.trim() || font.display === 'none' || font.visibility !== 'visible' || Number(font.opacity) === 0) return true
     try { return !!font.font && doc.fonts.check(font.font, text) } catch { return false }
   }
-  let text = [...element.childNodes].filter(node => node.nodeType === 3).map(node => node.textContent ?? '').join('')
-  if (['input', 'textarea'].includes(element.localName)) {
+  let text = ''
+  const children = element.childNodes
+  for (let i = 0; i < children.length; i += 1) {
+    const node = children[i]!
+    if (node.nodeType === 3) text += node.textContent ?? ''
+  }
+  if (element.localName === 'input' || element.localName === 'textarea') {
     const control = element as HTMLInputElement | HTMLTextAreaElement
     text += control.value || control.placeholder || ''
   }
@@ -338,10 +356,23 @@ export function mirror2FontDescriptor(font: FontFace): string {
 }
 
 const fontDigests = new WeakMap<FontFace, { descriptor: string; digest: Promise<string> }>()
+const sharedFontEncoder = new TextEncoder()
+const hexAlphabet = '0123456789abcdef'
+
+function bytesToHex(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer)
+  let out = ''
+  for (let i = 0; i < bytes.length; i += 1) {
+    const b = bytes[i]!
+    out += hexAlphabet[b >> 4]! + hexAlphabet[b & 0x0f]!
+  }
+  return out
+}
+
 function fontDigest(font: FontFace): Promise<string> {
   const descriptor = mirror2FontDescriptor(font), cached = fontDigests.get(font)
   if (cached?.descriptor === descriptor) return cached.digest
-  const digest = crypto.subtle.digest('SHA-256', new TextEncoder().encode(descriptor)).then(bytes => Array.from(new Uint8Array(bytes), value => value.toString(16).padStart(2, '0')).join(''))
+  const digest = crypto.subtle.digest('SHA-256', sharedFontEncoder.encode(descriptor)).then(bytesToHex)
   fontDigests.set(font, { descriptor, digest }); return digest
 }
 
@@ -349,23 +380,54 @@ function fontDigest(font: FontFace): Promise<string> {
 // complete font-family list would also test unused fallbacks, including ones
 // that failed transiently before the primary font's bytes arrived.
 export async function mirror2DocumentFontsReady(doc: Document, required: string[] | null | undefined, nativeFailures: ReadonlySet<string>): Promise<{ ready: boolean; checkRendered: boolean }> {
+  // A frame document without a font set (a detached or sandboxed frame) has no font to wait for.
+  if (!doc.fonts) return { ready: true, checkRendered: false }
   if (required === null) return { ready: false, checkRendered: false }
   await doc.fonts.ready
   const fonts = [...doc.fonts]
   if (fonts.length > 4096) return { ready: false, checkRendered: false }
   if (required === undefined) {
-    const failures = await Promise.all(fonts.filter(font => font.status === 'error').map(fontDigest))
-    return { ready: true, checkRendered: failures.some(signature => !nativeFailures.has(signature)) }
+    const errorDigests: Promise<string>[] = []
+    for (let i = 0; i < fonts.length; i += 1) {
+      if (fonts[i]!.status === 'error') errorDigests.push(fontDigest(fonts[i]!))
+    }
+    const failures = await Promise.all(errorDigests)
+    for (let i = 0; i < failures.length; i += 1) {
+      if (!nativeFailures.has(failures[i]!)) return { ready: true, checkRendered: true }
+    }
+    return { ready: true, checkRendered: false }
   }
-  const entries = await Promise.all(fonts.map(async font => ({ font, descriptor: mirror2FontDescriptor(font), digest: await fontDigest(font) })))
-  const needed = required.flatMap(signature => entries.filter(entry => entry.digest === signature))
-  if (required.some(signature => !entries.some(entry => entry.digest === signature))) return { ready: false, checkRendered: false }
+  type FontEntry = { font: FontFace; descriptor: string; digest: string }
+  const entryPromises = new Array<Promise<FontEntry>>(fonts.length)
+  for (let i = 0; i < fonts.length; i += 1) {
+    const font = fonts[i]!
+    entryPromises[i] = fontDigest(font).then(digest => ({ font, descriptor: mirror2FontDescriptor(font), digest }))
+  }
+  const entries = await Promise.all(entryPromises)
+  const byDigest = new Map<string, FontEntry[]>()
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!
+    let bucket = byDigest.get(entry.digest)
+    if (!bucket) { bucket = []; byDigest.set(entry.digest, bucket) }
+    bucket.push(entry)
+  }
+  const needed: FontEntry[] = []
+  for (let i = 0; i < required.length; i += 1) {
+    const bucket = byDigest.get(required[i]!)
+    if (!bucket) return { ready: false, checkRendered: false }
+    for (let j = 0; j < bucket.length; j += 1) needed.push(bucket[j]!)
+  }
   // A source-loaded face can be offscreen in this viewer. Load its already
   // kernel-materialized URL explicitly, rather than waiting for local layout.
-  const loaded = await Promise.all(needed.map(async entry => {
-    if (!doc.fonts.has(entry.font) || mirror2FontDescriptor(entry.font) !== entry.descriptor) return false
-    try { await entry.font.load() } catch { return false }
-    return doc.fonts.has(entry.font) && entry.font.status === 'loaded' && mirror2FontDescriptor(entry.font) === entry.descriptor
-  }))
+  const loadPromises = new Array<Promise<boolean>>(needed.length)
+  for (let i = 0; i < needed.length; i += 1) {
+    const entry = needed[i]!
+    loadPromises[i] = (async () => {
+      if (!doc.fonts.has(entry.font) || mirror2FontDescriptor(entry.font) !== entry.descriptor) return false
+      try { await entry.font.load() } catch { return false }
+      return doc.fonts.has(entry.font) && entry.font.status === 'loaded' && mirror2FontDescriptor(entry.font) === entry.descriptor
+    })()
+  }
+  const loaded = await Promise.all(loadPromises)
   return { ready: loaded.every(Boolean), checkRendered: false }
 }
