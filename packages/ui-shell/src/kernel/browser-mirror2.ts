@@ -2972,8 +2972,16 @@ export class BrowserMirror2Renderer {
   }
   // An image with a source but no bytes here yet (in flight, or a lazy image the page has not loaded) shows an empty
   // image of no intrinsic size, laid out like the kernel's pending image: without a src Chromium draws its alt text.
+  // One that already shows a picture keeps it until the bytes of the next arrive, as Chromium does, so a density or
+  // source upgrade never collapses its box.
   private image(id: string, element: Element, key: string | null): void {
     const url = key ? this.resources.get(key) ?? null : null
+    const shown = element.getAttribute(element.namespaceURI === NS.svg ? 'href' : 'src')
+    if (url || !key || !shown || shown === PENDING_IMAGE) this.showImage(id, element, key, url)
+    const record = this.records.get(id); if (record) { if (key) record.res = key; else delete record.res }
+    if (record?.kind === 'tile' && element.localName === 'video') this.tilePoster(record, element as HTMLElement)
+  }
+  private showImage(id: string, element: Element, key: string | null, url: string | null): void {
     // A candidate at another density (`chariox-density`, the kernel's pick for this viewer) keeps that intrinsic size.
     if (element.localName === 'img') {
       const density = Number(this.records.get(id)?.attrs?.['chariox-density'] ?? 1)
@@ -2996,8 +3004,6 @@ export class BrowserMirror2Renderer {
     else if (element.localName === 'input' && (element as HTMLInputElement).type === 'image') { if (url || key) element.setAttribute('src', url ?? PENDING_IMAGE); else element.removeAttribute('src') }
     else if (element.localName === 'use') { const file = url && key ? this.sprite(key) : null; if (file) element.setAttribute('href', `${file}${this.records.get(id)?.attrs?.href ?? ''}`); else element.removeAttribute('href') }
     else if (element.namespaceURI === NS.svg) { if (url) element.setAttribute('href', url); else element.removeAttribute('href') }
-    const record = this.records.get(id); if (record) { if (key) record.res = key; else delete record.res }
-    if (record?.kind === 'tile' && element.localName === 'video') this.tilePoster(record, element as HTMLElement)
   }
   // A video tile without a still (a transformed or cross-origin video: airbnb's icons) shows its poster, what Chrome draws
   // before playback, over the page's own background for it; with a still the still alone shows (a playing video never shows a frozen poster).
