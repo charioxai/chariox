@@ -22,10 +22,28 @@ const subpixelSame = (a, b, scale) => {
 };
 function regionInSubtree(stream, scrollerId, regionId) {
   if (!scrollerId) return true;
-  const target = stream.regionRecords?.get(scrollerId);
+  const records = stream.regionRecords;
+  const target = records?.get(scrollerId);
   if (!target || target.kind === 'document' && target.parent === null) return true;
-  for (let at = regionId, depth = 0; at && depth < 4096; depth++, at = stream.regionRecords?.get(at)?.parent) {
+  // A scroller inside a ShadowRoot can scroll light-DOM regions (and their nested shadow regions)
+  // projected from any enclosing Shadow host, without affecting sibling regions in the same ShadowRoot.
+  let shadowOfHost = null;
+  for (let at = scrollerId, depth = 0; at && depth < 4096; depth++) {
+    const rec = records.get(at);
+    if (!rec) break;
+    if (rec.kind === 'shadow' && rec.parent) {
+      shadowOfHost ??= new Map();
+      if (!shadowOfHost.has(rec.parent)) shadowOfHost.set(rec.parent, at);
+    }
+    at = rec.parent;
+  }
+  for (let at = regionId, prev = null, depth = 0; at && depth < 4096; depth++) {
     if (at === scrollerId) return true;
+    if (shadowOfHost && shadowOfHost.has(at) && shadowOfHost.get(at) !== prev) return true;
+    const rec = records.get(at);
+    if (!rec) break;
+    prev = at;
+    at = rec.parent;
   }
   return false;
 }
