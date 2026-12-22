@@ -86,3 +86,23 @@ test("a kernel refusal that names who needs the account (the kernel's own wordin
   ] as const
   for (const [reason, expected] of cases) assert.equal(promptFailureText(failure("send", { kind: "refused", reason })).what, expected, reason)
 })
+
+test("a provider account's usage refusal keeps the kernel's whole sentence, with its meter and reset time, however long", () => {
+  const reason = "kernel transport `handle kernel response` failed: agent `agent-1` (using the default antigravity account) needs antigravity account `antigravity-1`: usage allowance is exhausted (Gemini weekly) and resets Dec 20, 9:07pm (UTC); select another account in Provider Accounts (code=provider_profile_usage_exhausted retryable=false)"
+  const text = promptFailureText(failure("send", { kind: "refused", reason }))
+  assert.equal(text.what, "studio did not take this prompt: Agent `agent-1` (using the default antigravity account) needs antigravity account `antigravity-1`: usage allowance is exhausted (Gemini weekly) and resets Dec 20, 9:07pm (UTC); select another account in Provider Accounts.")
+  assert.equal(text.todo, "Your draft is still in the Prompt bar. Change it or send it again.")
+  assert.doesNotMatch(text.what, /credits/i)
+  // A long refusal that does not name an account is still left to the log.
+  const long = `kernel transport \`handle kernel response\` failed: ${"the provider stopped answering and ".repeat(6)}gave up (code=provider_failed retryable=false)`
+  assert.equal(promptFailureText(failure("send", { kind: "refused", reason: long })).what, "studio did not take this prompt.")
+})
+
+test("a usage refusal naming an agent or account with underscores keeps its meter and reset time; raw machine codes still fall back", () => {
+  const reason = "kernel transport `handle kernel response` failed: agent `row_1229_exhausted_meter` needs antigravity account `work_account`: usage allowance is exhausted (Gemini weekly) and resets Dec 20, 9:07pm (UTC); select another account in Provider Accounts (code=provider_profile_usage_exhausted retryable=false)"
+  assert.equal(promptFailureText(failure("send", { kind: "refused", reason })).what, "studio did not take this prompt: Agent `row_1229_exhausted_meter` needs antigravity account `work_account`: usage allowance is exhausted (Gemini weekly) and resets Dec 20, 9:07pm (UTC); select another account in Provider Accounts.")
+  for (const machine of [
+    "kernel transport `handle kernel response` failed: codex account `work`: kernel_browser_failed while reading usage (code=provider_failed retryable=false)",
+    "kernel transport `handle kernel response` failed: the app_wasm_runtime stopped with stderr_bytes 512 (code=app_failed retryable=false)",
+  ]) assert.equal(promptFailureText(failure("send", { kind: "refused", reason: machine })).what, "studio did not take this prompt.", machine)
+})

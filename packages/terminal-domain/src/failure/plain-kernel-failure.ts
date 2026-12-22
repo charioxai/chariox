@@ -31,6 +31,8 @@ export function isKernelAwayMessage(message: string): boolean {
   return /^Reconnecting to the (?:kernel|machine)(?:…|\.\.\.)?$/i.test(unwrapped) || isKernelTargetAwayMessage(message) || /websocket (?:closed|error)/i.test(message)
 }
 
+const namedEntity = /\b(?:agent|account|profile|session|room)\s+`[^`]*`/gi
+
 // What marks a message as machine text: a snake_case code, a file position, a transport or controller name, a process outcome, braces or a stack.
 const machineText = [
   /\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/,
@@ -48,11 +50,14 @@ const machineText = [
 /**
  * What a person reads for a failure: the failure's own sentence when it reads as one, otherwise the plain `fallback` the caller
  * wrote for that action (a state and what to do next). The raw text never reaches the person; the caller logs it.
+ * A sentence longer than `maxLength` reads as a dump, not a sentence.
  */
-export function plainFailureText(error: unknown, fallback: string): string {
+export function plainFailureText(error: unknown, fallback: string, maxLength = 200): string {
   const raw = error instanceof Error ? error.message : typeof error === "string" ? error : ""
   const text = plainKernelFailure(raw).trim()
   if (isKernelAwayMessage(raw)) return text
-  if (!text || text.length > 200 || text.includes("\n") || !/\s/.test(text)) return fallback
-  return machineText.some(pattern => pattern.test(text)) ? fallback : text
+  if (!text || text.length > maxLength || text.includes("\n") || !/\s/.test(text)) return fallback
+  // A name the person or the kernel gave (agent `row_1`, account `work_account`) is not machine text, whatever its characters.
+  const unnamed = text.replace(namedEntity, "")
+  return machineText.some(pattern => pattern.test(unnamed)) ? fallback : text
 }

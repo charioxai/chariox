@@ -17,6 +17,7 @@ const sentence = (reason: string) => reason
 
 // The account is named at the start, or after the kernel's "<requester> needs " ("agent `x` needs codex account `y`: …"; a substitute, the new agent or the Room's default agent likewise).
 const accountNamed = /^(?:.*?\bneeds\s+)?(?:selected\s+)?(\w+) account\b/i
+const accountRefusalMaxLength = 400
 const accountNotAuthenticated = /^(?:.*?\bneeds\s+)?(?:selected\s+)?(\w+) account\b(?:`[^`]*`|[^:`])*:\s*(?:is\s+)?not authenticated\b/i
 
 /** Recognizes an unauthenticated provider refusal (even inside a transport wrapper) and names the provider when present. */
@@ -67,8 +68,9 @@ export function promptFailureText(failure: PromptFailure): PromptFailureText {
           : `${subject} is signed out, so ${words.missed}.`
         return { what, todo: words.again }
       }
-      // The kernel's own sentence stays when it reads as one; machine text is left to the log.
-      const why = plainFailureText(cause.reason, "")
+      // The kernel's own sentence stays when it reads as one; machine text is left to the log. A provider account's refusal names
+      // the account and what it waits for (an exhausted meter and when it resets), so it may run longer than other sentences.
+      const why = plainFailureText(cause.reason, "", accountNamed.test(sentence(cause.reason)) ? accountRefusalMaxLength : undefined)
       return { what: why ? `${kernelName} ${words.refused}: ${sentence(why)}.` : `${kernelName} ${words.refused}.`, todo: words.again }
     }
   }
