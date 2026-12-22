@@ -3,6 +3,8 @@
 use super::support::*;
 use crate::config::{CredentialVaultBackend, PersistedCloudRelayProfile};
 use crate::runtime::router::CommandRouter;
+use crate::runtime::state::COPY_RETRY_INTERVAL;
+use crate::transport::relay_client::peer_direct::PEER_DIRECT_RENEW_INTERVAL;
 use chariox_relay::auth::{
     RelayAction, RelayAuthVerifier, RelaySubjectKind, RelayTokenClaims, ScopedTokenVerifier,
 };
@@ -715,6 +717,18 @@ fn account_copy_repaired_relay_failure_rearms_the_same_wait() {
 }
 
 #[test]
+fn account_copy_reports_a_lost_relay_once_its_direct_link_ends() {
+    crate::test_support::isolated_env_test!();
+    run_account_copy_drill(CopyScenario::DirectLinkEnds);
+}
+
+#[test]
+fn account_copy_finishes_over_a_direct_link_after_the_relay_is_gone() {
+    crate::test_support::isolated_env_test!();
+    run_account_copy_drill(CopyScenario::DirectLinkFinishes);
+}
+
+#[test]
 fn account_copy_verification_allows_unrelated_profile_operations() {
     crate::test_support::isolated_env_test!();
     run_account_copy_drill(CopyScenario::RegistryAccess);
@@ -753,6 +767,8 @@ enum CopyScenario {
     Serial,
     RecoverableRetry,
     RecoverableRelay,
+    DirectLinkEnds,
+    DirectLinkFinishes,
     RegistryAccess,
     ChangedProfile,
     Bidirectional,
@@ -769,6 +785,7 @@ fn run_account_copy_drill(scenario: CopyScenario) {
             "CHARIOX_CLAUDE_BIN",
             "CHARIOX_CODEX_BIN",
             "CHARIOX_LOG_DIR",
+            "CHARIOX_KERNEL_DIRECT_UDP_PORT",
         ];
         let _restore = Environment(
             names
@@ -778,6 +795,11 @@ fn run_account_copy_drill(scenario: CopyScenario) {
         );
         std::env::set_var("HOME", root.join("native-home"));
         std::env::set_var("CHARIOX_LOG_DIR", root.join("logs"));
+        if scenario == CopyScenario::RecoverableRelay {
+            // An open direct link carries the copy for up to 10 s after the relay is gone.
+            // This drill is about a machine that only the relay can reach.
+            std::env::set_var("CHARIOX_KERNEL_DIRECT_UDP_PORT", "off");
+        }
         let fake = root.join("claude");
         std::fs::write(&fake, format!(r#"#!/bin/sh
 if [ "$1" = --version ]; then echo 2.2.0; exit 0; fi
@@ -1914,7 +1936,21 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"num_turns
                 })
                 .unwrap_or_default()
         };
-        if scenario == CopyScenario::RecoverableRelay {
+        let direct_link = matches!(
+            scenario,
+            CopyScenario::DirectLinkEnds | CopyScenario::DirectLinkFinishes
+        );
+        if direct_link || scenario == CopyScenario::RecoverableRelay {
+            let direct = Arc::clone(&source_state.read().await.peer_direct);
+            if direct_link {
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    while !direct.has_active_link(&target.daemon_id) {
+                        sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("both kernels must open a direct link");
+            }
             stop_source.send(true).unwrap();
             tokio::time::timeout(Duration::from_secs(5), &mut source_task)
                 .await
@@ -1935,10 +1971,27 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"num_turns
             })
             .await
             .expect("the source peer must leave the relay");
-            tokio::time::timeout(Duration::from_secs(12), async {
+            if scenario == CopyScenario::DirectLinkFinishes {
+                source_request(&target_router, serde_json::json!({"UnlockCredentialVault": {
+                    "passphrase": "fixture-pass", "duration":{"kind":"until_kernel_stops"}, "surface":"vault_window"
+                }})).await.unwrap();
+            }
+            // Without the relay a direct link ends at its next renewal, and the next retry of the
+            // copy reports it. The drill's own limit allows one more retry than that.
+            let limit = if direct_link {
+                PEER_DIRECT_RENEW_INTERVAL + 2 * COPY_RETRY_INTERVAL
+            } else {
+                Duration::from_secs(12)
+            };
+            tokio::time::timeout(limit, async {
                 loop {
                     let copy = progress(read_progress().await.unwrap(), "copy-3");
-                    if copy["status"] == "failed" {
+                    if scenario == CopyScenario::DirectLinkFinishes {
+                        assert_ne!(copy["status"], "failed", "{copy}");
+                        if copy["status"] == "installed" {
+                            break;
+                        }
+                    } else if copy["status"] == "failed" {
                         assert_eq!(copy["code"], "provider_account_copy_unavailable");
                         break;
                     }
@@ -1946,7 +1999,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"num_turns
                 }
             })
             .await
-            .expect("the waiting copy must report its disconnected relay");
+            .expect("the waiting copy must finish or report its disconnected relay");
             stop_source.send_replace(false);
             source_task = tokio::spawn(run_daemon_relay_connector_with_router_and_static_relay(
                 source_router.clone(),
@@ -1966,11 +2019,13 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"num_turns
             })
             .await
             .expect("the source must acknowledge its repaired relay connection");
-            let resumed = source_request(&source_router, request.clone())
-                .await
-                .expect("repair must let the SAME operation resume its original unlock wait");
-            assert_eq!(resumed, waiting, "retry must preserve the original expiry");
-            assert_eq!(notices(read_vault().await.unwrap()).len(), 1);
+            if scenario != CopyScenario::DirectLinkFinishes {
+                let resumed = source_request(&source_router, request.clone())
+                    .await
+                    .expect("repair must let the SAME operation resume its original unlock wait");
+                assert_eq!(resumed, waiting, "retry must preserve the original expiry");
+                assert_eq!(notices(read_vault().await.unwrap()).len(), 1);
+            }
         }
         source_request(&target_router, serde_json::json!({"UnlockCredentialVault": {
             "passphrase": "fixture-pass", "duration":{"kind":"until_kernel_stops"}, "surface":"vault_window"
