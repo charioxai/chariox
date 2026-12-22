@@ -62,7 +62,11 @@ export async function transferWindowed<T extends { length: number }>(input: {
   accept: (answer: T) => Promise<void>
 }): Promise<void> {
   const { size, now, request, accept } = input
-  const sizer = new WindowSizer(Math.max(input.roundTripMs, 1))
+  if (!Number.isSafeInteger(size) || size < 0 || !Number.isSafeInteger(input.from) || input.from < 0) {
+    throw new CommandFailure("file_io_failed", `Invalid transfer bounds (${input.from}..${size})`)
+  }
+  const safeRoundTripMs = Number.isFinite(input.roundTripMs) ? Math.max(input.roundTripMs, 1) : 1
+  const sizer = new WindowSizer(safeRoundTripMs)
   const issued: Issued<T>[] = []
   let next = input.from
   const settleAll = async () => { await Promise.allSettled(issued.map(item => item.reply)) }
@@ -78,7 +82,9 @@ export async function transferWindowed<T extends { length: number }>(input: {
       }
       const head = issued.shift()!
       const answer = await head.reply
-      if (answer.length > head.length) throw new CommandFailure("file_io_failed", `The kernel moved ${answer.length} bytes for a request of ${head.length} at ${head.offset}; run the same command again to continue`)
+      if (!Number.isSafeInteger(answer.length) || answer.length < 1 || answer.length > head.length) {
+        throw new CommandFailure("file_io_failed", `The kernel moved ${answer.length} bytes for a request of ${head.length} at ${head.offset}; run the same command again to continue`)
+      }
       sizer.completed(now(), answer.length)
       if (answer.length < head.length) {
         // The source gave less than asked: what was requested beyond it would leave a gap.

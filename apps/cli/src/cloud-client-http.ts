@@ -11,8 +11,23 @@ export function cloudErrorCode(body: { error?: { code?: unknown; details?: { rea
 }
 
 export async function cloudClientRequest<T>(apiUrl: string, pathname: string, options: { body?: unknown; accessToken?: string } = {}): Promise<T> {
-  const url = new URL(pathname, apiUrl)
-  if (url.username || url.password || (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))) throw new CloudClientAuthError("insecure_auth_endpoint")
+  if (typeof pathname !== "string" || !pathname.startsWith("/") || pathname.startsWith("//")) {
+    throw new CloudClientAuthError("insecure_auth_endpoint")
+  }
+  let base: URL
+  let url: URL
+  try {
+    base = new URL(apiUrl)
+    url = new URL(pathname, base)
+  } catch {
+    throw new CloudClientAuthError("insecure_auth_endpoint")
+  }
+  if (
+    url.origin !== base.origin
+    || url.username
+    || url.password
+    || (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))
+  ) throw new CloudClientAuthError("insecure_auth_endpoint")
   const response = await fetch(url, {
     method: options.body === undefined ? "GET" : "POST", redirect: "error",
     headers: { "content-type": "application/json", ...(options.accessToken ? { authorization: `Bearer ${options.accessToken}` } : {}) },
@@ -22,5 +37,10 @@ export async function cloudClientRequest<T>(apiUrl: string, pathname: string, op
     const code = cloudErrorCode(await response.json().catch(() => null))
     throw new CloudClientAuthError(typeof code === "string" && /^[a-z_]{1,64}$/.test(code) ? code : `http_${response.status}`)
   }
-  return (response.status === 204 ? undefined : await response.json()) as T
+  if (response.status === 204) return undefined as T
+  try {
+    return (await response.json()) as T
+  } catch {
+    throw new CloudClientAuthError("invalid_auth_response")
+  }
 }
