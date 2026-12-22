@@ -1901,6 +1901,10 @@ impl KernelRuntimeState {
         self.owned.config_projection.snapshot().daemon_id
     }
 
+    pub(in crate::runtime) fn config_projection_snapshot(&self) -> crate::config::DaemonConfig {
+        self.owned.config_projection.snapshot()
+    }
+
     pub(in crate::runtime) fn current_cloud_enrollment(&self) -> Option<(String, String, String)> {
         let cloud = self.owned.config_projection.snapshot().cloud_relay?;
         let credential = cloud.kernel_credential.filter(|v| !v.trim().is_empty())?;

@@ -262,6 +262,7 @@ fn test_export_request() -> KernelContextExportRequest {
         target_kernel_id: vault.target_kernel_id.clone(),
         target_key_thumbprint: vault.target_key_thumbprint.clone(),
         vault: Some(vault),
+        allowed_claude_provider_credential_ids: None,
     }
 }
 
@@ -1389,4 +1390,85 @@ fn kernel_context_exports_beyond_the_old_snapshot_byte_total() {
     // Old total: 128 MiB of serialized snapshot; 14 scripts x 9 MiB is over 168 MiB once base64 encoded.
     let snapshot = export_beyond_old_totals(14, 9 * 1024 * 1024);
     assert_eq!(snapshot.payload.extensions.len(), 14);
+}
+
+#[test]
+fn kernel_context_export_omits_unselected_claude_provider_credentials() {
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let root = test_root(format!(
+        "chariox-kernel-context-claude-filter-{:016x}",
+        rand::random::<u64>()
+    ));
+    let isolation = root.join("capabilities");
+    std::env::set_var("CHARIOX_CAPABILITY_ISOLATION_ROOT", &isolation);
+    std::env::set_var("CHARIOX_HOME", root.join("home"));
+
+    let registry = crate::credential::CharioxCredentialRegistry::user().unwrap();
+    let claude_a = crate::provider::provider_account_credential_id("owner", "claude", "work");
+    let claude_b = crate::provider::provider_account_credential_id("owner", "claude", "personal");
+    let make_cred = |id: &str, provider: Option<&str>| crate::config::UserCredentialConfig {
+        id: id.to_string(),
+        description: None,
+        source: crate::config::UserCredentialSourceConfig::Vault {
+            key: id.to_string(),
+        },
+        allowed_hosts: Vec::new(),
+        allowed_uses: vec![crate::config::UserCredentialUse::Provider],
+        injection: crate::config::UserCredentialInjectionConfig::Provider,
+        metadata: provider.map(|p| crate::config::UserCredentialMetadataConfig {
+            payment_card: None,
+            use_binding: None,
+            created_by_kind: Some("provider_account_profile".to_string()),
+            created_by_id: Some("work".to_string()),
+            session_id: None,
+            provider: Some(p.to_string()),
+            provider_run_id: None,
+            vault_key: Some(id.to_string()),
+            created_at_ms: Some(1),
+            updated_at_ms: Some(1),
+            copied_from: None,
+        }),
+    };
+    registry
+        .upsert(make_cred(&claude_a, Some("claude")))
+        .unwrap();
+    registry
+        .upsert(make_cred(&claude_b, Some("claude")))
+        .unwrap();
+    registry.upsert(make_cred("api-token", None)).unwrap();
+
+    // Leave Claude out completely -> only api-token exported.
+    let mut req_none = test_export_request();
+    req_none.allowed_claude_provider_credential_ids = Some(BTreeSet::new());
+    let snap_none = export_kernel_context(req_none).unwrap();
+    let exported_none: Vec<String> = snap_none
+        .payload
+        .dependencies
+        .iter()
+        .filter_map(|dep| match dep {
+            KernelExtensionDependency::Credential { credential } => Some(credential.id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(exported_none, vec!["api-token".to_string()]);
+
+    // Allow only claude_a -> claude_a + api-token exported; claude_b omitted.
+    let mut req_a = test_export_request();
+    req_a.allowed_claude_provider_credential_ids = Some([claude_a.clone()].into_iter().collect());
+    let snap_a = export_kernel_context(req_a).unwrap();
+    let exported_a: BTreeSet<String> = snap_a
+        .payload
+        .dependencies
+        .iter()
+        .filter_map(|dep| match dep {
+            KernelExtensionDependency::Credential { credential } => Some(credential.id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(exported_a.contains(&claude_a));
+    assert!(exported_a.contains("api-token"));
+    assert!(!exported_a.contains(&claude_b));
+
+    fs::remove_dir_all(&root).unwrap();
 }

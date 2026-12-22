@@ -3386,35 +3386,15 @@ impl ProviderAccountProfileRegistry {
             .map_err(AccountMaterializationExportError::Other)?;
         let mut files = Vec::new();
         match &stored.locator {
-            ProviderAccountLocator::Claude {
-                claude_config_dir,
-                ambient_default,
-            } => {
-                validate_materialization_root(claude_config_dir)
-                    .map_err(AccountMaterializationExportError::Other)?;
-                collect_optional_file_bounded_checked(
-                    claude_config_dir,
-                    ".credentials.json",
-                    ".credentials.json",
-                    &mut files,
-                    MAX_MANAGED_CONTEXT_MATERIALIZATION_BYTES,
-                )?;
-                discard_nonportable_claude_credentials(&mut files);
-                if !materialization_has_file(&files, ".credentials.json") {
-                    collect_claude_keychain_credentials_for_scope(
-                        claude_config_dir,
-                        ambient_default == &Some(true),
-                        &mut files,
-                    )
-                    .map_err(AccountMaterializationExportError::Other)?;
-                }
-                require_managed_materialization_file(
-                    &files,
-                    ".credentials.json",
-                    provider,
-                    profile_id,
-                )
-                .map_err(AccountMaterializationExportError::Other)?;
+            ProviderAccountLocator::Claude { .. } => {
+                // #457: Claude accounts travel to rented machines only as a Vault setup token,
+                // never as a full login file (.credentials.json or macOS Keychain).
+                return Err(AccountMaterializationExportError::Other(registry_error(
+                    "export managed context provider account",
+                    format!(
+                        "selected {provider} provider account `{profile_id}` has no transferable credentials; create a Claude setup token in Provider Accounts first"
+                    ),
+                )));
             }
             locator => {
                 let paths = collect_native_login_files_bounded_checked(
@@ -3819,6 +3799,12 @@ impl ProviderAccountProfileRegistry {
         package_sha256: &str,
         materialization: &ProviderAccountMaterialization,
     ) -> Result<ManagedContextProviderAccountReceipt, DaemonError> {
+        if normalize_provider(&materialization.profile.provider)? == "claude" {
+            return Err(registry_error(
+                "materialize managed context provider account",
+                "Claude accounts transfer to rented machines only via a Vault setup token",
+            ));
+        }
         let materialization_sha256 = provider_account_materialization_sha256(materialization)?;
         let mut target_materialization = materialization.clone();
         if materialization.profile.is_default {
@@ -10295,34 +10281,33 @@ mod tests {
         )
         .expect("write provider-owned credential fixture");
 
-        let materialization = source
+        let export_error = source
             .export_managed_context_materialization("owner-a", "claude", &profile.profile_id)
-            .expect("Claude refresh credentials should transfer to managed contexts");
-        assert_eq!(materialization.files.len(), 1);
-        assert_eq!(materialization.files[0].relative_path, ".credentials.json");
+            .expect_err("Claude full login files must never export to managed contexts");
+        assert!(
+            export_error.to_string().contains("setup token"),
+            "{export_error}"
+        );
 
+        let raw_materialization = source
+            .export_materialization("owner-a", "claude", &profile.profile_id)
+            .expect("ordinary local materialization");
         let (target_root, target) = fixture();
-        let receipt = target
+        let import_error = target
             .materialize_managed_context_replica(
                 "owner-a",
                 "context-claude",
                 &"a".repeat(64),
-                &materialization,
+                &raw_materialization,
             )
-            .expect("materialize Claude refresh credentials");
-        let target_environment = target
-            .resolve_environment("owner-a", "claude", &profile.profile_id)
-            .expect("resolve target Claude account");
-        let target_credentials =
-            Path::new(&target_environment["CLAUDE_CONFIG_DIR"]).join(".credentials.json");
-        assert_eq!(
-            fs::read_to_string(&target_credentials).expect("read target Claude credentials"),
-            r#"{"claudeAiOauth":{"refreshToken":"secret"}}"#
+            .expect_err("managed context must refuse Claude file materializations");
+        assert!(
+            import_error.to_string().contains("setup token"),
+            "{import_error}"
         );
-        target
-            .rollback_managed_context_replica("owner-a", &receipt)
-            .expect("roll back Claude credentials");
-        assert!(!target_credentials.exists());
+        assert!(target
+            .get("owner-a", "claude", &profile.profile_id)
+            .is_err());
 
         let _ = fs::remove_dir_all(source_root);
         let _ = fs::remove_dir_all(target_root);
@@ -10341,7 +10326,7 @@ mod tests {
         )
         .unwrap();
         let valid = source
-            .export_managed_context_materialization("owner-a", "claude", &profile.profile_id)
+            .export_materialization("owner-a", "claude", &profile.profile_id)
             .unwrap();
 
         let mut empty = valid.clone();
@@ -10361,23 +10346,15 @@ mod tests {
                 contents_base64: base64::engine::general_purpose::STANDARD.encode(b"{}"),
             });
 
-        for (context_id, materialization, expected) in [
-            ("context-claude-empty", empty, "no transferable credentials"),
+        for (context_id, materialization) in [
+            ("context-claude-valid", valid),
+            ("context-claude-empty", empty),
             (
                 "context-claude-whitespace-refresh-token",
                 whitespace_refresh_token,
-                "no transferable credentials",
             ),
-            (
-                "context-claude-nonrefreshable",
-                nonrefreshable,
-                "no transferable credentials",
-            ),
-            (
-                "context-claude-extra",
-                with_extra_file,
-                "provider homes transfer credentials only",
-            ),
+            ("context-claude-nonrefreshable", nonrefreshable),
+            ("context-claude-extra", with_extra_file),
         ] {
             let (target_root, target) = fixture();
             let registry_path = target_root.join("accounts.json");
@@ -10389,8 +10366,8 @@ mod tests {
                     &"a".repeat(64),
                     &materialization,
                 )
-                .expect_err("invalid Claude credentials must fail before provisioning");
-            assert!(error.to_string().contains(expected), "{error}");
+                .expect_err("Claude file materializations must fail before provisioning");
+            assert!(error.to_string().contains("setup token"), "{error}");
             assert!(target
                 .get("owner-a", "claude", &profile.profile_id)
                 .is_err());
