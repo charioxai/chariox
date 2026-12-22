@@ -23,9 +23,16 @@ function composedParent(el: Element): Element | null {
 function closestComposed(target: Element, selector: string): Element | null {
   if (typeof target.matches !== 'function') return target.closest?.(selector) ?? null
   for (let el: Element | null = target, depth = 0; el && depth < 512; el = composedParent(el), depth++) {
-    if (el.matches(selector)) return el
+    if (el.matches?.(selector)) return el
   }
   return null
+}
+
+function composedContains(ancestor: Element, target: Element): boolean {
+  for (let el: Element | null = target, depth = 0; el && depth < 512; el = composedParent(el), depth++) {
+    if (el === ancestor) return true
+  }
+  return false
 }
 
 /** Nearest mouse-focusable element for a prevented pointerdown, matching Chrome's native press focus target. */
@@ -79,6 +86,7 @@ function isDraggable(target: Element): boolean {
 function shadowRootsOf(target: Element): ShadowRoot[] {
   const roots: ShadowRoot[] = []
   for (let el: Element | null = target, depth = 0; el && depth < 512; el = composedParent(el), depth++) {
+    if (el.shadowRoot && !roots.includes(el.shadowRoot)) roots.push(el.shadowRoot)
     const root = el.getRootNode()
     if (root && root.nodeType === 11 && !roots.includes(root as ShadowRoot)) roots.push(root as ShadowRoot)
   }
@@ -117,7 +125,7 @@ export function forwardsDrag(doc: Document, target: Element, x: number, y: numbe
     const fontSize = Number.parseFloat(textStyle?.fontSize ?? '') || 16
     const lineHeight = Number.parseFloat(textStyle?.lineHeight ?? '') || fontSize * 1.2
     const padX = Math.max(12, Math.min(24, fontSize * 0.75))
-    const onTextElement = parent !== null && (target === parent || parent.contains(target))
+    const onTextElement = parent !== null && composedContains(parent, target)
     const hits = (rect: DOMRect): boolean => {
       const padY = Math.max(4, Math.min(24, (lineHeight - rect.height) / 2))
       if (y < rect.top - padY || y > rect.bottom + padY) return false
