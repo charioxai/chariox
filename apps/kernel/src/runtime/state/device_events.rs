@@ -1,7 +1,7 @@
 //! This machine's device events in the notification centre. The device services watch the
 //! machine's own system services (`device::events`); what they report becomes occurrences of
 //! one notification source, `device`, that the owner's agents and workflows subscribe to like
-//! any other, and the two conditions only the person can end become Inbox notices. A machine
+//! any other, and the conditions only the person can end become Inbox notices. A machine
 //! without those services has no source and costs nothing.
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
@@ -63,6 +63,9 @@ impl KernelRuntimeState {
     /// a machine without one.
     pub(crate) async fn run_device_events(&self) {
         let (signals, mut reported) = mpsc::channel(SIGNALS_QUEUED);
+        let calls_watch = self
+            .device_services()
+            .watch_telephony_health(signals.clone());
         let watch = self.device_services().watch_events(signals);
         let take = async {
             while let Some(signal) = reported.recv().await {
@@ -97,7 +100,7 @@ impl KernelRuntimeState {
                 was_locked = locked;
             }
         };
-        tokio::join!(watch, take, lock_watch, lock_cleanup);
+        tokio::join!(watch, calls_watch, take, lock_watch, lock_cleanup);
     }
 
     /// Puts one report of the device services where it belongs.

@@ -66,6 +66,9 @@ mod signals;
 mod sound;
 #[cfg(test)]
 mod sound_tests;
+mod telephony_health;
+#[cfg(test)]
+mod telephony_health_tests;
 #[cfg(test)]
 pub(crate) mod test_bus;
 #[cfg(test)]

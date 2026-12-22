@@ -217,6 +217,12 @@ pub(crate) use event_kinds::{DeviceCondition, DeviceEvent, DeviceSignal};
 #[cfg(test)]
 impl DeviceServices {
     pub(crate) async fn watch_events(&self, _signals: tokio::sync::mpsc::Sender<DeviceSignal>) {}
+
+    pub(crate) async fn watch_telephony_health(
+        &self,
+        _signals: tokio::sync::mpsc::Sender<DeviceSignal>,
+    ) {
+    }
 }
 
 /// Freedesktop notification urgency level (mirror of `device::shell` on non-Linux targets).

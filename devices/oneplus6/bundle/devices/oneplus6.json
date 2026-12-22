@@ -8,6 +8,7 @@
     "lock": "builtin:kiosk-screen"
   },
   "data": {
+    "telephony": { "health_file": "/run/chariox/modem-health.json" },
     "audio": {
       "q6_dsp": {
         "card": "0",

@@ -191,6 +191,20 @@ comes from the pack's data. The kernel's tests use fakes for every part: `device
 | `camera.flash_leds` | `["white:flash", ..]`, LED class names under `/sys/class/leds` | flash and torch (generic default: `white:flash`, `yellow:flash`) |
 | `camera.colour` | `{path_prefix, ipa_config_dir?}` | colour calibration for the device's uncalibrated sensors (libcamera tuning directory, `CHARIOX_CAMERA_COLOUR_PROPS_<SENSOR>`, `CHARIOX_CAMERA_VIDEOBALANCE_<SENSOR>`) |
 | `display.panel` | `Panel` (section 4) | the display service's `panel` |
+| `telephony.health_file` | absolute path without `..` of a file the pack writes | the Inbox notice for calls that stopped ringing (below) |
+
+**`telephony.health_file`.** A modem can lose incoming calls while it looks registered. A pack that repairs this by
+itself reports the outcome in one JSON object of at most 4 KiB, replaced by a rename:
+
+```json
+{"version": 1, "notify": true, "state": "failed", "reason": "incoming_calls_lost", "updated_at": 1797931000}
+```
+
+`notify` is true once the pack gave up and the person has to act, and false otherwise. The kernel raises one Inbox
+notice when it turns true and removes it when it turns false; a repair that worked says nothing. The kernel reads
+only `version` and `notify`; the other fields are for people who look into a fault, and must hold no phone or card
+numbers. The kernel follows the file without polling and never writes it. A missing file, or one it cannot use,
+changes nothing.
 
 ## 7. The kiosk contract
 
