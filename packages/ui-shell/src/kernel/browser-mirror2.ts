@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { feedsGutter, feedsGutterSheets, nativeScrollbarStyle, RelationalGutter, syncNativeScrollbarGutter } from './browser-mirror2-scrollbar.js'
+import { feedsGutter, feedsGutterSheets, nativeScrollbarStyle, nodeFeedsGutter, ownsSheet, recordFeedsGutter, RelationalGutter, syncNativeScrollbarGutter } from './browser-mirror2-scrollbar.js'
 import { forwardsDrag, pageDragPoint, pointerFocusTarget, type MirrorPageDrag } from './browser-mirror2-drag.js'
 import { mirror2AbsentFont, Mirror2FontStyle, patchMirror2FontSheet, mirror2RenderedFontReady, mirror2DocumentFontsReady, mirror2FontsHold, mirror2FontsWithin, mirror2HandoverOverdue } from './browser-mirror2-fonts.js'
 import { Mirror2SheetCache } from './browser-mirror2-sheets.js'
@@ -3478,10 +3478,11 @@ export class BrowserMirror2Renderer {
       for (const op of packet.ops ?? []) this.op(op, scrolls)
       mark('apply_ops')
       if (!packet.reset && complete.length > 0) {
+        // A resolved resource URL in a sheet cannot change its scrollbar-gutter rules: the gutter stays as read.
         const completeKeys = new Set(complete.map(resource => resource.key))
         for (const entry of this.styled.values()) {
           if (!entry.keys.some(key => completeKeys.has(key))) continue
-          this.restyle(entry); this.gutterStale = true; this.gutterSheetsStale = true
+          this.restyle(entry)
         }
         for (const [id, record] of this.records) {
           if (!record.res || !completeKeys.has(record.res)) continue
@@ -3635,12 +3636,15 @@ export class BrowserMirror2Renderer {
         const frames: Array<{ frame: HTMLIFrameElement; id: string }> = []
         // A frame's child is its document: rebuild the frame's own document.
         if (this.records.get(op.id)?.kind === 'frame') {
+          this.gutterStale = true; this.gutterSheetsStale = true
           const nested = (node as HTMLIFrameElement).contentDocument
           if (nested) this.forgetTree(nested)
           this.hydrateFrames([{ frame: node as HTMLIFrameElement, id: op.id }], op.nodes, scrolls)
           break
         }
         const doc = node.nodeType === 9 ? node as Document : node.ownerDocument!
+        const wasBodyEmpty = node === doc.body && node.childNodes.length === 0
+        let sheetsTouched = node.nodeType === 9 || node === doc.documentElement || node.nodeType === 1 && ownsSheet(node as Element) || op.nodes.some(recordFeedsGutter)
         const fresh = this.build(op.nodes, doc, frames, scrolls)
         const container: Node = node
         const desired: Node[] = [], shadowIds: string[] = []
@@ -3656,7 +3660,10 @@ export class BrowserMirror2Renderer {
           while (ancestor && ancestor !== container) ancestor = ancestor.parentNode
             ?? (ancestor.nodeType === 11 ? (ancestor as ShadowRoot).host ?? null
               : ancestor.nodeType === 9 ? (ancestor as Document).defaultView?.frameElement ?? null : null)
-          if (ancestor === container && child.parentNode !== container) container.appendChild(child)
+          if (ancestor === container && child.parentNode !== container) {
+            sheetsTouched ||= nodeFeedsGutter(child)
+            container.appendChild(child)
+          }
           const record = this.records.get(this.ids.get(child) ?? ''); if (record) record.parent = op.id
         }
         const keep = new Set(desired)
@@ -3667,10 +3674,14 @@ export class BrowserMirror2Renderer {
         for (const child of Array.from(container.childNodes)) {
           if (keep.has(child) || isRegionOverlay(child) || isTileInk(child)) continue
           if (!this.ids.has(child) && child.nodeType === 1 && (child as Element).matches?.('meta[http-equiv], style[data-chariox-native-scrollbar]')) { headPrefix.push(child); continue }
+          sheetsTouched ||= nodeFeedsGutter(child)
           this.forgetTree(child); container.removeChild(child)
         }
         const ordered = headPrefix.length ? [...headPrefix, ...desired] : desired
-        for (let i = 0; i < ordered.length; i++) if (container.childNodes[i] !== ordered[i]) container.insertBefore(ordered[i]!, container.childNodes[i] ?? null)
+        for (let i = 0; i < ordered.length; i++) if (container.childNodes[i] !== ordered[i]) {
+          if (i >= headPrefix.length) sheetsTouched ||= nodeFeedsGutter(ordered[i]!)
+          container.insertBefore(ordered[i]!, container.childNodes[i] ?? null)
+        }
         for (const id of shadowIds) { const record = this.records.get(id)!; const fragment = fresh.get(id); if (fragment && node.nodeType === 1) this.attachShadow(node as Element, record, fragment as DocumentFragment) }
         const ownerDoc = node.nodeType === 9 ? node as Document : node.ownerDocument
         if (ownerDoc && (node.nodeType === 9 || node === ownerDoc.documentElement) && ownerDoc.documentElement) {
@@ -3681,6 +3692,8 @@ export class BrowserMirror2Renderer {
         const select = node.nodeType === 1 ? (node as Element).closest('select') : null, selected = select && this.records.get(this.ids.get(select) ?? '')?.form
         if (selected) this.form(select!, selected)
         this.hydrateFrames(frames, op.nodes, scrolls)
+        if (sheetsTouched) { this.gutterStale = true; this.gutterSheetsStale = true }
+        else if (node === doc.body && wasBodyEmpty !== (node.childNodes.length === 0)) this.gutterStale = true
         break
       }
       case 'attr': {
@@ -3715,7 +3728,6 @@ export class BrowserMirror2Renderer {
       case 'fragment': { const record = this.records.get(op.id)!; if (op.fragment === null) delete record.fragment; else record.fragment = op.fragment; break }
       case 'state': { const record = this.records.get(op.id)!; record.state = { ...record.state, ...op.state }; this.states.push(node as Element); break }
     }
-    if (op.op === 'children' && feedsGutter(op, node)) { this.gutterStale = true; this.gutterSheetsStale = true } // a style or link it added
   }
   // Opaque region pixels paint as the element's own background: they scroll and
   // reflow with the mirrored layout instead of floating at a stale viewport box.

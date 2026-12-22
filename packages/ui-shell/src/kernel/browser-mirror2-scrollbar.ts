@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { Mirror2Op } from './browser-mirror2-types.js'
+import type { Mirror2Op, Mirror2Record } from './browser-mirror2-types.js'
 // BUX-1 / elpais: a page in the kernel's Chrome takes no room for scrollbars (Emulation.setScrollbarsHidden on every page,
 // browser-controller-cdp.mjs), so a page sized to 100vw fits and a banner's close control stays in view. A mirrored page is laid
 // out the same way, whatever scrollbar style it asks for: a skin, scrollbar-width or scrollbar-color would otherwise give it a
@@ -51,29 +51,30 @@ type RootGutter = 'none' | 'thin' | 'classic' | 'skin' | number
 // (style and link elements, sheet text, adopted sheets), the page size and the frame documents inside it (their elements' attributes
 // and sizes). Any other mutation, such as a scroll
 // animation's inline transforms, cannot change it, unless a relational rule makes the root's or the body's style follow the
-// elements below them (RelationalGutter). A `children` op is asked before and after it runs (a style or link removed or added
-// below its node).
+// elements below them (RelationalGutter). A `children` op is judged by the nodes it touches (nodeFeedsGutter, recordFeedsGutter).
 export function feedsGutter(op: Mirror2Op, node: Node): boolean {
   switch (op.op) {
     case 'css': case 'adopted': return true
-    case 'attr': { const element = node as Element, doc = element.ownerDocument; return element === doc.documentElement || element === doc.body || sheetElement(element) || element.localName === 'iframe' }
+    case 'attr': { const element = node as Element, doc = element.ownerDocument; return element === doc.documentElement || element === doc.body || ownsSheet(element) }
     case 'size': return (node as Element).localName === 'iframe'
     case 'text': return node.parentNode?.nodeName === 'STYLE'
-    case 'children': return node.nodeType === 9 || node.nodeType === 1 && ((node as Element) === node.ownerDocument!.documentElement || (node as Element).localName === 'head' || (node as Element) === node.ownerDocument!.body || sheetElement(node as Element) || (node as Element).querySelector('style, link, iframe') !== null)
     default: return false
   }
 }
 export function feedsGutterSheets(op: Mirror2Op, node: Node): boolean {
   switch (op.op) {
     case 'css': case 'adopted': return true
-    case 'attr': { const element = node as Element; return sheetElement(element) || element.localName === 'iframe' }
+    case 'attr': return ownsSheet(node as Element)
     case 'size': return (node as Element).localName === 'iframe'
     case 'text': return node.parentNode?.nodeName === 'STYLE'
-    case 'children': return feedsGutter(op, node)
     default: return false
   }
 }
-const sheetElement = (element: Element) => element.localName === 'style' || element.localName === 'link'
+/** An element that carries a sheet, or a document with its own. */
+export const ownsSheet = (element: Element): boolean => element.localName === 'style' || element.localName === 'link' || element.localName === 'iframe'
+/** Nodes whose arrival, removal or move changes the gutter rules or what they apply to. */
+export const recordFeedsGutter = (record: Mirror2Record): boolean => record.kind === 'frame' || record.tag === 'style' || record.tag === 'link' || record.tag === 'iframe' || record.tag === 'body'
+export const nodeFeedsGutter = (node: Node): boolean => node.nodeType === 1 && (ownsSheet(node as Element) || (node as Element).localName === 'body' || (node as Element).querySelector('style, link, iframe, body') !== null)
 type SheetScan = {
   hasStableRule: boolean
   hasHideRule: boolean
@@ -400,8 +401,9 @@ export function syncNativeScrollbarGutter(doc: Document, sheetsChanged = true, f
 // when it starts or stops matching the root or the body, so after element changes the viewer asks matches() for each of them
 // (no style recalc), and reads the gutter again only when an answer flipped. joinmarble.ai's own sheet has
 // html:has(.hero-motion-section){scrollbar-color:...}: its scroll animations stay free of gutter reads. Rules that set a
-// scrollbar property, display (the body's skin is ignored without a box), a custom property, or a scrollbar skin count; other
-// :has() rules (`.card:has(img)`) do not. A selector matches() cannot answer makes every element change read the gutter again.
+// scrollbar property, display (the body's skin is ignored without a box), a custom property, a scrollbar skin, or a canvas
+// gutter background input (background, background-color, color-scheme, direction) count; other :has() rules (`.card:has(img)`)
+// do not. A selector matches() cannot answer makes every element change read the gutter again.
 // A sheet the viewer cannot read (cssRules throws) gives no rules. A nested rule counts with the selector it applies with
 // (`html:has(.compact){ & {scrollbar-width:thin} }`, or a declaration inside a nested @media).
 export class RelationalGutter {
@@ -555,7 +557,10 @@ function gutterRule(selector: string, style: CSSStyleDeclaration): boolean {
   if (selector.includes('-webkit-scrollbar')) return true
   // The `all` shorthand resets scrollbar-width, scrollbar-color and display too.
   if (style.getPropertyValue('all')) return true
-  for (let i = 0; i < style.length; i++) { const name = stylePropertyName(style, i); if (name && (name.startsWith('scrollbar-') || name === 'display' || name === 'all' || name.startsWith('--'))) return true }
+  for (let i = 0; i < style.length; i++) {
+    const name = stylePropertyName(style, i)
+    if (name.startsWith('scrollbar-') || name.startsWith('--') || name === 'display' || name === 'all' || (INLINE_BG_PROPS as readonly string[]).includes(name)) return true
+  }
   return false
 }
 
