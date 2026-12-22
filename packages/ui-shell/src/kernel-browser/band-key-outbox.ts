@@ -30,6 +30,12 @@ export class BandKeyOutbox {
 
   clear(): void { this.held = []; this.lost = undefined }
 
+  /** The band's display is gone: a pause from here on says nothing until the next drain. */
+  away(): void {
+    this.prune()
+    if (this.lost) this.lost = { at: this.lost.at }
+  }
+
   private evict(count: number): void {
     if (count <= 0) return
     const limit = Math.min(count, this.held.length)
