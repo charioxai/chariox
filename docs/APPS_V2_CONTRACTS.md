@@ -389,6 +389,22 @@ takes no connection, token or Room):
 `PauseAppAutomation` and `SetAppInboxRoutePaused` give the owner the same pause
 (`/app automation pause`, `/app inbox pause|resume`).
 
+## 12. Contacts (`capabilities.contacts: "read"`)
+
+An App that shows or picks people declares `"contacts": "read"`; there is no other value. `AuthoritySet`
+counts it, so an update that newly asks for it asks the owner again. A v1 manifest refuses the
+capability. A Node App calls the module `chariox:app/contacts@1.2.0`:
+
+- `search(query, limit)`: the people whose name, address or number matches, 20 unless `limit` says
+  otherwise and never more than 50.
+- `get(id)`: one person, or `null`.
+- `lookup({email})` or `lookup({number})`: everyone who has that address or number.
+
+A person is `{id, name, organization?, otherNames, emails: [{address, label?}], phones, isMe}`. An App
+gets no note and no photo and cannot change a contact. Only an App of the machine's owner can read
+(`CAPABILITY_DENIED` otherwise); `UNAVAILABLE` means "try again". An `id` stays valid when two
+contacts are joined. Do not store what was read: ask again, so that a deleted contact is gone.
+
 ## A4 inspection (MP-08 / MP-10 / MP-11)
 
 `InspectAppView` (local 933; peer 381) reads an **existing** Room App Tab.
