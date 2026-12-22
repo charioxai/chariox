@@ -41,19 +41,22 @@ export function truncateToolBlob(text: string) {
 }
 
 export function collapseMiddleLines(text: string, visibleLines: number) {
+  const safeVisibleLines = Number.isFinite(visibleLines) ? Math.max(0, Math.floor(visibleLines)) : 0
   const lines = text.split(/\r?\n/)
-  if (lines.length <= visibleLines * 2 + 1) {
+  if (safeVisibleLines === 0) {
+    return lines.length <= 1 ? trimTrailingNewlines(text) : "..."
+  }
+  if (lines.length <= safeVisibleLines * 2 + 1) {
     return trimTrailingNewlines(text)
   }
 
-  const headCount = visibleLines
-  const tailCount = visibleLines
-  return [...lines.slice(0, headCount), "...", ...lines.slice(-tailCount)].join("\n")
+  return [...lines.slice(0, safeVisibleLines), "...", ...lines.slice(-safeVisibleLines)].join("\n")
 }
 
 export function displayGrepPath(filePath: string, rootPath?: string) {
-  if (rootPath && filePath.startsWith(`${rootPath}/`)) {
-    return filePath.slice(rootPath.length + 1)
+  const normalizedRoot = rootPath?.replace(/\/+$/, "")
+  if (normalizedRoot && filePath.startsWith(`${normalizedRoot}/`)) {
+    return filePath.slice(normalizedRoot.length + 1)
   }
   return filePath
 }
