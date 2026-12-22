@@ -117,7 +117,8 @@ pub(crate) use provider_output_claude_native::{
 };
 #[cfg(test)]
 pub(crate) use provider_output_claude_native::{
-    finish_claude_workspace_trust_resolution, ProviderOutputClaudeNativeBridge,
+    finish_claude_workspace_trust_resolution, write_claude_hook_context_rejection,
+    write_claude_permission_payload, ProviderOutputClaudeNativeBridge,
 };
 pub(crate) use provider_tool_close::{
     background_calls, ended_background_call_ids, ended_background_provider_tool_rows,

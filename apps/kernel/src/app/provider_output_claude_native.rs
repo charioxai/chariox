@@ -42,6 +42,8 @@ pub(crate) use cancel_fence::fence_cancelled_claude_turn;
 pub(crate) use context_delivery::clear_claude_context_delivery_for_settled_prompt;
 pub(crate) use permission::write_claude_hook_context_response;
 pub(crate) use permission::{claude_permission_title, format_claude_permission_message};
+#[cfg(test)]
+pub(crate) use permission::{write_claude_hook_context_rejection, write_claude_permission_payload};
 pub(crate) use start_screen::{
     claude_headless_owner_decision_pending, claude_headless_prompt_written,
     claude_headless_stuck_screen_line,
