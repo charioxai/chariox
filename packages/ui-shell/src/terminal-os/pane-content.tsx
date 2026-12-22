@@ -261,6 +261,8 @@ function PaneTable({ children }: { readonly children: ReactNode[] }) {
     const element = box.current, view = element?.ownerDocument.defaultView
     if (!element || !view) return
     const measure = () => {
+      // Hidden retained phone windows have no visible scroll box; skip layout reads and state churn until revealed.
+      if (element.ownerDocument.hidden || element.closest("[hidden]") || (element.clientWidth === 0 && element.scrollWidth === 0)) return
       const left = element.scrollLeft > 1, right = element.scrollLeft + element.clientWidth < element.scrollWidth - 1
       setMore(left && right ? "both" : left ? "left" : right ? "right" : "")
     }

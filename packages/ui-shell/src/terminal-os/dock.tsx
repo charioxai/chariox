@@ -249,6 +249,7 @@ export function TileMenu({ menu, host, kept, removable, open, onOpen, onKeep, on
     return () => { menu.anchor.removeAttribute("data-tile-menu-open") }
   }, [menu])
   useMenuKeys(menu.anchor, panel, onClose)
+  useFastTouchTap(panel, compact, 'button[role="menuitem"]:not(:disabled)', ".dock-tile-menu")
   const choose = (action: () => void) => () => { onClose(); action() }
   return createPortal(<div ref={panel} className="provider-menu agent-options-menu agent-row-options-menu dock-tile-menu" role="menu" aria-label={`${label} options`} style={place}>
     <div className="agent-option-list">

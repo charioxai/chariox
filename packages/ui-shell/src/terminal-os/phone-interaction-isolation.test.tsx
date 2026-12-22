@@ -12963,3 +12963,153 @@ test("1394 Wave 140b: TextPane defers hidden-window page height reads and resume
     frame.remove()
   }
 })
+
+test("1394 Wave 141: CalendarPopover fast-taps and caches month cells, TileMenu fast-taps on compact phone, and PaneTable skips hidden layout reads", async () => {
+  const { CalendarPopover } = await import("./calendar-popover.js")
+  const { TileMenu } = await import("./dock.js")
+  const { PaneMarkdown } = await import("./pane-content.js")
+  const { loadMarkdownLibrary } = await import("./markdown-library-chunk.js")
+  await loadMarkdownLibrary()
+
+  const prevMatchMedia = window.matchMedia
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+
+  const fireTouch = (target: EventTarget, type: string, x: number, y: number, id = 1) => {
+    const touch = { identifier: id, clientX: x, clientY: y, target }
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    Object.defineProperty(ev, "touches", { value: type === "touchend" ? [] : [touch] })
+    Object.defineProperty(ev, "changedTouches", { value: [touch] })
+    return !target.dispatchEvent(ev)
+  }
+
+  // 1) CalendarPopover: clean touch tap on a day button fires immediately on touchend (preventDefault) and updates selection.
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  let loadCalls = 0
+  const loadEvents = async () => { loadCalls += 1; return [] }
+  try {
+    await act(async () => {
+      root.render(
+        <div className="shell">
+          <button type="button">Clock</button>
+          <CalendarPopover now={new Date(2028, 1, 29, 13, 0)} loadEvents={loadEvents} openCalendar={() => {}} onDismiss={() => {}} />
+        </div>,
+      )
+    })
+    const dialog = host.querySelector<HTMLElement>('[role="dialog"][aria-label="Calendar"]')!
+    assert.ok(dialog, "CalendarPopover dialog must render")
+    const day15 = Array.from(dialog.querySelectorAll<HTMLButtonElement>("button")).find(btn => btn.textContent === "15")!
+    assert.ok(day15, "day 15 button must exist")
+
+    let prevented = false
+    await act(async () => {
+      fireTouch(day15, "touchstart", 120, 200, 1411)
+      prevented = fireTouch(day15, "touchend", 120, 200, 1411)
+    })
+    assert.equal(prevented, true, "CalendarPopover day button must fast-tap on compact phone")
+    assert.equal(day15.getAttribute("aria-pressed"), "true", "day 15 must become selected synchronously on fast tap")
+
+    // Re-rendering with a minute tick on the same day keeps loadEvents stable.
+    await act(async () => {
+      root.render(
+        <div className="shell">
+          <button type="button">Clock</button>
+          <CalendarPopover now={new Date(2028, 1, 29, 13, 1)} loadEvents={loadEvents} openCalendar={() => {}} onDismiss={() => {}} />
+        </div>,
+      )
+    })
+    assert.equal(loadCalls, 1, "same-day minute tick must not reload CalendarPopover events")
+
+    // 2) TileMenu: clean touch tap on Open fires onOpen + onClose synchronously on touchend.
+    const anchor = document.createElement("button")
+    host.appendChild(anchor)
+    let opened = 0
+    let closed = 0
+    const menu = { kind: "builtin" as const, app: { id: "settings", label: "Settings", icon: "settings" as const }, x: 40, y: 80, anchor } as unknown as Parameters<typeof TileMenu>[0]["menu"]
+    await act(async () => {
+      root.render(
+        <TileMenu
+          menu={menu}
+          host={host}
+          kept={true}
+          removable={true}
+          open={false}
+          onOpen={() => { opened += 1 }}
+          onKeep={() => {}}
+          onRemove={() => {}}
+          onClose={() => { closed += 1 }}
+        />,
+      )
+    })
+    const openBtn = host.querySelector<HTMLButtonElement>('.dock-tile-menu [data-action="tile-open"]')!
+    assert.ok(openBtn, "TileMenu open button must render")
+    await act(async () => {
+      fireTouch(openBtn, "touchstart", 80, 100, 1412)
+      prevented = fireTouch(openBtn, "touchend", 80, 100, 1412)
+    })
+    assert.equal(prevented, true, "TileMenu option must fast-tap on compact phone")
+    assert.equal(opened, 1, "TileMenu onOpen must run synchronously on fast tap")
+    assert.equal(closed, 1, "TileMenu onClose must run synchronously on fast tap")
+
+    // 3) PaneTable: hidden [hidden] ancestor skips layout reads on ResizeObserver, then measures cleanly when revealed.
+    const prevRO = window.ResizeObserver
+    const roCallbacks: ResizeObserverCallback[] = []
+    class TableRO {
+      private cb: ResizeObserverCallback
+      constructor(cb: ResizeObserverCallback) { this.cb = cb; roCallbacks.push(cb) }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    window.ResizeObserver = TableRO as unknown as typeof ResizeObserver
+    try {
+      await act(async () => {
+        root.render(
+          <div className="window-frame" hidden>
+            <PaneMarkdown text={"| A | B |\n| --- | --- |\n| 1 | 2 |"} />
+          </div>,
+        )
+      })
+      const frame = host.querySelector<HTMLElement>(".window-frame")!
+      const tableFrame = host.querySelector<HTMLElement>(".ap-table-frame")!
+      const scroller = host.querySelector<HTMLElement>(".ap-table-scroll")!
+      assert.ok(frame && tableFrame && scroller, "PaneTable must render inside PaneMarkdown")
+      let scrollWidthReads = 0
+      Object.defineProperty(scroller, "scrollLeft", { configurable: true, get: () => 0 })
+      Object.defineProperty(scroller, "clientWidth", { configurable: true, get: () => 200 })
+      Object.defineProperty(scroller, "scrollWidth", {
+        configurable: true,
+        get() { scrollWidthReads += 1; return 500 },
+      })
+      await act(async () => {
+        for (const cb of roCallbacks) cb([], {} as ResizeObserver)
+      })
+      assert.equal(scrollWidthReads, 0, "hidden PaneTable must not read scrollWidth on ResizeObserver")
+      assert.equal(tableFrame.getAttribute("data-more"), null, "hidden PaneTable must not churn data-more")
+
+      frame.hidden = false
+      await act(async () => {
+        for (const cb of roCallbacks) cb([], {} as ResizeObserver)
+      })
+      assert.equal(scrollWidthReads, 1, "visible PaneTable must measure scrollWidth on reveal")
+      assert.equal(tableFrame.getAttribute("data-more"), "right", "visible overflowing PaneTable must set data-more=right")
+    } finally {
+      window.ResizeObserver = prevRO
+    }
+  } finally {
+    window.matchMedia = prevMatchMedia
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
+})
