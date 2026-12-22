@@ -74,6 +74,24 @@ impl Phone {
         }
     }
 
+    /// Waits until the call has carried the agent's first sound. Its voice getting a sentence
+    /// comes earlier, and a caller cannot interrupt a greeting that has not started.
+    async fn until_audible(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.voice.sink.total_bytes_written() == 0 {
+            assert!(Instant::now() < deadline, "the agent was never heard");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn until_interrupted(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.voice.sink.stop_count() == 0 {
+            assert!(Instant::now() < deadline, "playback never stopped");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     async fn caller_starts(&self, conversation: &AgentConversation) {
         self.until_spoken(DISCLOSURE_INCOMING).await;
         self.until_quiet(conversation).await;
@@ -287,6 +305,8 @@ async fn incoming_greeting_waits_for_words_after_an_empty_transcription() {
 #[tokio::test]
 async fn incoming_greeting_interrupted_by_noise_does_not_mark_later_words_as_an_interruption() {
     let phone = Phone::new("calls-greeting-noise").await;
+    // The greeting cannot end before the noise reaches it.
+    let greeting = phone.voice.tts.hold("May I take a message?");
     let (_, _, conversation) = phone
         .agent_answers(
             "+491701234567",
@@ -294,10 +314,11 @@ async fn incoming_greeting_interrupted_by_noise_does_not_mark_later_words_as_an_
             Some("May I take a message?"),
         )
         .await;
-    phone.until_spoken(DISCLOSURE_INCOMING).await;
+    phone.until_audible().await;
     phone.voice.caller_says("");
+    phone.until_interrupted().await;
+    drop(greeting);
     phone.until_quiet(&conversation).await;
-    assert!(phone.voice.sink.stop_count() > 0);
     phone.voice.caller_says("Good morning.");
     let (heard, _) = conversation.speak("", true).await;
     assert_eq!(heard, Heard::Reply("Good morning.".into()));
