@@ -36,6 +36,8 @@ async function openTerminal(t) {
   await page.goto(origin + "/terminal")
   await page.locator('[data-terminal-boot="ready"]').waitFor({ state: "attached", timeout: 15_000 })
   await page.waitForFunction(() => getComputedStyle(document.querySelector(".shell")).backgroundImage.includes("url("))
+  // Settings loads after the desktop; a picture taken before that shows its loading mark.
+  await page.getByText("Connect an account").waitFor()
   return page
 }
 
@@ -154,6 +156,17 @@ const captureAlone = area => shell.captureTerminalRegion(area, { client: {}, att
 
 for (const shape of ["round", "squircle", "bevel", "scoop", "notch", "square", "superellipse(0.55)", "superellipse(-3)"]) test(`corners keep their shape (${shape})`, async t => {
   const page = await openPage(t, route => route.fulfill({ contentType: "text/html", body: cornerPage(shape) }))
+  if (!page) return
+  await loadCapture(page)
+  assert.equal(await page.evaluate(captureAlone, cornerArea), "saved")
+  const differing = await difference(page, await page.screenshot(), cornerArea)
+  assert.ok(differing < 1, `${differing.toFixed(2)}% of the saved picture differs from the screen`)
+})
+
+// Chrome 158 added text-decoration-inset to every element's computed style; earlier versions ignore it here.
+test("an underline keeps its inset", async t => {
+  const page = await openPage(t, route => route.fulfill({ contentType: "text/html", body: `<!doctype html><body style="margin:0;background:#fff">
+    <div style="position:absolute;left:20px;top:20px;width:160px;height:120px;color:transparent;font:40px/120px sans-serif;text-decoration:underline 12px #36c;text-decoration-inset:30px">nnnnnn</div>` }))
   if (!page) return
   await loadCapture(page)
   assert.equal(await page.evaluate(captureAlone, cornerArea), "saved")
