@@ -3,7 +3,7 @@
 // The machine chip: the one place that picks the machine every machine service shows. The System bar and the phone bar both draw it.
 // It shows the selected machine (central connection dot, name, chevron), opens the standard machine list menu (with per-row inline rename),
 // and shows a small amber warning icon when the focused agent runs on another machine; nothing switches by itself.
-import { useState } from "react"
+import { useContext, useState } from "react"
 
 import type { Desk } from "@chariox/terminal-os-model"
 import { activeTabForFrame } from "@chariox/terminal-os-model"
@@ -13,6 +13,7 @@ import { renameMachineThrough } from "./data/rename-machine-through.js"
 import { useAction } from "./data/use-action.js"
 import { Icon } from "./icon.js"
 import { KernelStatusOf, machineChipPhoneStatus } from "./kernel-status.js"
+import { LocalDeviceKernelContext } from "./use-dictation.js"
 import { KernelChooser } from "./lazy-surfaces.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { useStore } from "./use-store.js"
@@ -33,7 +34,8 @@ export function MachineChip({ navigator, kernels: outline, desk, updateBadge, co
   const selectedAgentId = focusedTab?.promptAgentId === null || typeof focusedTab?.promptAgentId === "string" ? focusedTab.promptAgentId : focusedTab?.agentId
   const focusedAgent = (selectedAgentId ? roomAgents.find(agent => agent.id === selectedAgentId) : undefined) ?? roomAgents[0]
   const warningText = agentMachine && selected ? `${focusedAgent?.name || "This agent"} runs on ${agentMachine.name}, not ${selected.name}.\nSome features may be limited.` : undefined
-  const phoneStatus = compact && selected ? machineChipPhoneStatus(kernels, selected.id) : null
+  const thisPhone = useContext(LocalDeviceKernelContext)
+  const phoneStatus = compact && selected ? machineChipPhoneStatus(kernels, selected.id, thisPhone) : null
   return <>
     {selected ? <button type="button" className="sidebar-kernel-chooser prompt-setting machine-chip" data-machine-chip={selected.id} data-connectivity-state={phoneStatus?.kind} data-agent-elsewhere={agentMachine ? "true" : undefined} aria-label={phoneStatus ? `Machine ${selected.name}, ${phoneStatus.hint}` : `Machine ${selected.name}`} title={phoneStatus ? `${selected.name} — ${phoneStatus.hint}` : undefined} aria-haspopup="menu" aria-expanded={chooser !== null}
       onClick={event => setChooser(chooser ? null : event.currentTarget)}>
