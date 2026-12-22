@@ -303,7 +303,19 @@ export function suggestNamedWorktreePath(baseDirectory: string, branch: string, 
   return resolvePath(dirname(baseDirectory), defaultWorktreeDirectoryBase(basename(baseDirectory), branch))
 }
 
+function assertSafeGitName(value: string, kind: "branch name" | "ref"): void {
+  if (!value || value.startsWith("-") || /[\s\x00-\x1f\x7f]/.test(value)) {
+    throw new Error(`invalid git ${kind}: ${value}`)
+  }
+}
+
 async function defaultPrepareLocalGitWorktree(options: LocalGitWorktreeOptions): Promise<string> {
+  if (options.branch !== undefined) {
+    assertSafeGitName(options.branch, "branch name")
+  }
+  if (options.fromRef !== undefined) {
+    assertSafeGitName(options.fromRef, "ref")
+  }
   const baseDirectory = resolvePath(options.baseDirectory)
   const repoRoot = (await runGit(baseDirectory, ["rev-parse", "--show-toplevel"])).trim()
   if (!repoRoot) {
@@ -311,6 +323,7 @@ async function defaultPrepareLocalGitWorktree(options: LocalGitWorktreeOptions):
   }
 
   const fromRef = options.fromRef ?? (await defaultWorktreeBaseRef(repoRoot))
+  assertSafeGitName(fromRef, "ref")
   const targetDirectory = options.targetDirectory
     ? resolvePath(baseDirectory, options.targetDirectory)
     : resolvePath(dirname(repoRoot), defaultWorktreeDirectoryBase(basename(repoRoot), options.branch ?? fromRef))
@@ -408,7 +421,7 @@ function slugifyGitBranch(value: string): string {
   const slug = value
     .trim()
     .replace(/[^A-Za-z0-9._-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
+    .replace(/^[.-]+|[.-]+$/g, "")
   if (!slug || slug === "." || slug === ".." || /^\.+$/.test(slug)) {
     return "worktree"
   }

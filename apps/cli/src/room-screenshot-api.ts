@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto"
+import { createHash, randomBytes } from "node:crypto"
 import { mkdir, open, rename, rm } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -54,8 +54,8 @@ export async function downloadRoomEnvironmentScreenshot(
   validateArtifact(artifact)
   await mkdir(options.outputRoot, { recursive: true, mode: 0o700 })
   const outputPath = path.join(options.outputRoot, path.basename(artifact.display_name))
-  const partialPath = `${outputPath}.partial-${process.pid}`
-  const file = await open(partialPath, "w", 0o600)
+  const partialPath = `${outputPath}.partial-${process.pid}-${randomBytes(8).toString("hex")}`
+  const file = await open(partialPath, "wx", 0o600)
   const hasher = createHash("sha256")
   let offset = 0
   try {
@@ -78,7 +78,10 @@ export async function downloadRoomEnvironmentScreenshot(
       if (!response || typeof response !== "object" || !("RoomEnvironmentScreenshotChunk" in response)) {
         throw new Error("Room Environment screenshot chunk response is malformed")
       }
-      const chunk = response.RoomEnvironmentScreenshotChunk.chunk
+      const chunk = response.RoomEnvironmentScreenshotChunk?.chunk
+      if (!chunk || typeof chunk !== "object" || Array.isArray(chunk) || typeof chunk.data_base64 !== "string") {
+        throw new Error("Room Environment screenshot chunk response is malformed")
+      }
       if (chunk.artifact_id !== artifact.artifact_id || chunk.offset !== offset) {
         throw new Error("Room Environment screenshot chunk does not match the requested artifact offset")
       }
@@ -118,9 +121,11 @@ function validateArtifact(artifact: RoomEnvironmentScreenshotArtifact): void {
     || !Number.isSafeInteger(artifact.size_bytes)
     || artifact.size_bytes <= 0
     || artifact.size_bytes > MAX_SCREENSHOT_BYTES
+    || typeof artifact.display_name !== "string"
     || !artifact.display_name
     || artifact.display_name === "."
     || artifact.display_name === ".."
+    || /[/\\\0\x00-\x1f\x7f]/.test(artifact.display_name)
     || path.basename(artifact.display_name) !== artifact.display_name
   ) {
     throw new Error("Room Environment screenshot artifact metadata is invalid")

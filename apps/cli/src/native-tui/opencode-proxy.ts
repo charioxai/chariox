@@ -101,6 +101,19 @@ export async function startOpenCodeProxy(options: OpenCodeProxyOptions): Promise
   }
 }
 
+const MAX_PROXY_BODY_BYTES = 64 * 1024 * 1024
+
+function resolveUpstreamTarget(rawPath: string, upstreamBaseUrl: string): URL | null {
+  if (!rawPath.startsWith("/") || rawPath.startsWith("//")) return null
+  try {
+    const base = new URL(upstreamBaseUrl)
+    const target = new URL(rawPath, base)
+    return target.origin === base.origin ? target : null
+  } catch {
+    return null
+  }
+}
+
 async function handleProxyRequest(
   request: IncomingMessage,
   response: ServerResponse,
@@ -109,11 +122,17 @@ async function handleProxyRequest(
 ): Promise<void> {
   const method = request.method ?? "GET"
   const path = request.url ?? "/"
+  const target = resolveUpstreamTarget(path, options.upstreamBaseUrl)
+  if (!target) {
+    response.writeHead(400, { "content-type": "application/json" })
+    response.end(JSON.stringify({ error: "Invalid proxy request URL" }))
+    return
+  }
   const isKernelRequest = request.headers["x-chariox-provider-client"] === "kernel"
   options.debug("request", { method, path })
   const promptMatch = method === "POST" ? path.match(/^\/session\/([^/]+)\/(?:message|prompt_async)(?:\?.*)?$/) : null
   if (promptMatch && isKernelRequest) {
-    await proxyToOpenCode(request, response, options.upstreamBaseUrl, options.debug, false)
+    await proxyToOpenCode(request, response, target, options.debug, false)
     return
   }
   if (promptMatch) {
@@ -220,24 +239,23 @@ async function handleProxyRequest(
     return
   }
 
-  if (!isKernelRequest && method === "GET" && new URL(path, options.upstreamBaseUrl).pathname === "/event") {
+  if (!isKernelRequest && method === "GET" && target.pathname === "/event") {
     await proxyOpenCodeEventsForNativeTui(request, response, options.upstreamBaseUrl, state, options.debug)
     return
   }
 
-  await proxyToOpenCode(request, response, options.upstreamBaseUrl, options.debug, !isKernelRequest, state.initialModel)
+  await proxyToOpenCode(request, response, target, options.debug, !isKernelRequest, state.initialModel)
 }
 
 async function proxyToOpenCode(
   request: IncomingMessage,
   response: ServerResponse,
-  upstreamBaseUrl: string,
+  target: URL,
   debug: OpenCodeProxyDebug,
   redactForNativeTui = false,
   initialModel: string | null = null,
 ): Promise<void> {
   const method = request.method ?? "GET"
-  const target = new URL(request.url ?? "/", upstreamBaseUrl)
   const headers = requestHeadersForFetch(request)
   const init: RequestInit = {
     method,
@@ -269,7 +287,10 @@ async function proxyToOpenCode(
   // configuration from the admitted run so the first prompt cannot replace
   // an explicit launch model with the provider's unrelated default.
   if (redactForNativeTui && initialModel && method === "GET" && target.pathname === "/config" && upstream.ok) {
-    const config = await upstream.json() as Record<string, unknown>
+    const parsedConfig = await upstream.json() as unknown
+    const config = parsedConfig && typeof parsedConfig === "object" && !Array.isArray(parsedConfig)
+      ? parsedConfig as Record<string, unknown>
+      : {}
     response.end(JSON.stringify(redactHiddenInstructionsFromJson({ ...config, model: initialModel })))
     return
   }
@@ -320,14 +341,20 @@ async function readRequestJson<T>(request: IncomingMessage): Promise<T> {
 
 async function readRequestBuffer(request: IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = []
+  let totalBytes = 0
   for await (const chunk of request) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    totalBytes += buf.byteLength
+    if (totalBytes > MAX_PROXY_BODY_BYTES) {
+      throw new Error(`request body exceeds maximum size of ${MAX_PROXY_BODY_BYTES} bytes`)
+    }
+    chunks.push(buf)
   }
   return Buffer.concat(chunks)
 }
 
 function expectVariant<T>(response: Record<string, unknown>, variant: string): T {
-  if (!(variant in response)) {
+  if (!response || typeof response !== "object" || Array.isArray(response) || !(variant in response)) {
     throw new Error(`unexpected response variant: expected ${variant}`)
   }
   return response[variant] as T

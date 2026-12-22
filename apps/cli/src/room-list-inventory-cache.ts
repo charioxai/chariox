@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto"
+import { createHash, randomBytes } from "node:crypto"
 import {
   chmodSync,
   mkdirSync,
@@ -91,9 +91,15 @@ export function createRoomListInventoryCache(
     }
     const inventories = files.slice(0, maximumCachedKernels).reverse().flatMap(({ path }) => {
       try {
-        const cached = JSON.parse(readFileSync(path, "utf8")) as CachedRoomListInventory
+        const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown
+        const cached = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+          ? parsed as Partial<CachedRoomListInventory>
+          : null
         if (
-          cached.cacheSchemaVersion !== cacheSchemaVersion
+          !cached
+          || cached.cacheSchemaVersion !== cacheSchemaVersion
+          || typeof cached.savedAtMs !== "number"
+          || !Number.isFinite(cached.savedAtMs)
           || now - cached.savedAtMs > cacheRetentionMs
           || !validInventory(cached.inventory)
         ) {
@@ -109,6 +115,11 @@ export function createRoomListInventoryCache(
         rememberKernel(cacheKey)
         return [cached.inventory]
       } catch {
+        try {
+          unlinkSync(path)
+        } catch {
+          // Best-effort removal of unreadable cache entry.
+        }
         return []
       }
     })
@@ -155,15 +166,24 @@ export function createRoomListInventoryCache(
       mkdirSync(directory, { recursive: true, mode: 0o700 })
       chmodSync(directory, 0o700)
       const path = join(directory, `${currentScopeFingerprint}-${safeKernelId(inventory.kernelId)}.json`)
-      const temporaryPath = `${path}.${process.pid}.tmp`
-      writeFileSync(temporaryPath, JSON.stringify({
-        cacheSchemaVersion,
-        scopeFingerprint: currentScopeFingerprint,
-        savedAtMs: nowMs(),
-        inventory,
-      } satisfies CachedRoomListInventory), { mode: 0o600 })
-      chmodSync(temporaryPath, 0o600)
-      renameSync(temporaryPath, path)
+      const temporaryPath = `${path}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`
+      try {
+        writeFileSync(temporaryPath, JSON.stringify({
+          cacheSchemaVersion,
+          scopeFingerprint: currentScopeFingerprint,
+          savedAtMs: nowMs(),
+          inventory,
+        } satisfies CachedRoomListInventory), { mode: 0o600, flag: "wx" })
+        chmodSync(temporaryPath, 0o600)
+        renameSync(temporaryPath, path)
+      } catch (error) {
+        try {
+          unlinkSync(temporaryPath)
+        } catch {
+          // Best-effort cleanup of temporary cache file.
+        }
+        throw error
+      }
       const cacheKey = scopedKernelKey(currentScopeFingerprint, inventory.kernelId)
       versions.set(cacheKey, versionKey(inventory))
       structuralVersions.set(cacheKey, inventory.structuralVersion)
@@ -222,7 +242,10 @@ function safeKernelId(kernelId: string): string {
 }
 
 function newestSessionAt(inventory: KernelInventory): number {
-  return Math.max(0, ...inventory.sessions.map((session) => session.last_activity_at_ms ?? session.created_at_ms ?? 0))
+  return Math.max(0, ...inventory.sessions.map((session) => {
+    const candidate = session?.last_activity_at_ms ?? session?.created_at_ms ?? 0
+    return typeof candidate === "number" && Number.isFinite(candidate) ? candidate : 0
+  }))
 }
 
 function cacheFiles(directory: string): string[] {
