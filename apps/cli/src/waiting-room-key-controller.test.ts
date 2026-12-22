@@ -83,6 +83,7 @@ test("waiting room key controller activates on enter", () => {
 
   assert.equal(harness.controller.handleKey({ name: "enter", eventType: "press" }), true)
 
+  harness.controller.handleKey({ name: "enter", eventType: "release" })
   assert.deepEqual(harness.calls(), ["activate"])
 })
 

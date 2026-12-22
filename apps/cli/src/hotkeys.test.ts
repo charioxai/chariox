@@ -67,11 +67,14 @@ test("shouldHandleRoomListKeyEvent yields to prompt-owned command input", () => 
     commandCenterQuery: "/cloud status",
   }), false)
 
-  assert.equal(shouldHandleRoomListKeyEvent({ name: "enter" }, {
-    attached: false,
-    hotkeysOpen: false,
-    promptFocused: false,
-    commandCenterOpen: false,
-    commandCenterQuery: "",
-  }), true)
+  // A release reaches the room list too: it ends the held-arrow state there.
+  for (const event of [{ name: "enter" }, { name: "enter", eventType: "release" }]) {
+    assert.equal(shouldHandleRoomListKeyEvent(event, {
+      attached: false,
+      hotkeysOpen: false,
+      promptFocused: false,
+      commandCenterOpen: false,
+      commandCenterQuery: "",
+    }), true)
+  }
 })

@@ -67,7 +67,8 @@ export function shouldCycleFocusOnTabEvent(
   if (!context.attached || context.hotkeysOpen) {
     return false
   }
-  if (context.promptFocused && (context.commandCenterOpen || context.commandCenterQuery.startsWith("/"))) {
+  const query = typeof context.commandCenterQuery === "string" ? context.commandCenterQuery : ""
+  if (context.promptFocused && (context.commandCenterOpen || query.startsWith("/"))) {
     return false
   }
   return true
@@ -83,7 +84,8 @@ export function shouldHandleRoomListKeyEvent(
   if (context.commandCenterOpen) {
     return false
   }
-  if (context.promptFocused && context.commandCenterQuery.trim().length > 0) {
+  const query = typeof context.commandCenterQuery === "string" ? context.commandCenterQuery : ""
+  if (context.promptFocused && query.trim().length > 0) {
     return false
   }
   return true
