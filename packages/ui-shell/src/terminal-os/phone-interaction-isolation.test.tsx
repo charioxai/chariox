@@ -14903,3 +14903,26 @@ test("1394 Wave 166: UiSurface coalesces resizes and skips hidden publishes, and
   assert.match(surfaceSrc, /if \(view\.document\.hidden\) return/, "UiSurface must skip resize/publish while document is hidden")
   assert.match(surfaceSrc, /requestAnimationFrame\(flushResize\)/, "UiSurface resize handler must coalesce via rAF")
 })
+
+test("1394 Wave 167: AgentPresence, ChoiceRow, UsageLimitStripe, RoomCollaborators, and CarriedPane memoize and CarriedPane skips idle pointermove", async () => {
+  const { readFileSync } = await import("node:fs")
+  const { AgentPresenceLayer, AgentPresencePill } = await import("./ui-actions/agent-presence.js")
+  const { ChoiceRow } = await import("./choice-row.js")
+  const { UsageLimitStripe } = await import("./usage-limit-stripe.js")
+  const { RoomCollaborators } = await import("./room-collaborators.js")
+  const { CarriedPane } = await import("./carry-pane.js")
+
+  for (const [name, comp] of [
+    ["AgentPresenceLayer", AgentPresenceLayer],
+    ["AgentPresencePill", AgentPresencePill],
+    ["ChoiceRow", ChoiceRow],
+    ["UsageLimitStripe", UsageLimitStripe],
+    ["RoomCollaborators", RoomCollaborators],
+    ["CarriedPane", CarriedPane],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+
+  const carrySrc = readFileSync(new URL("../../src/terminal-os/carry-pane.tsx", import.meta.url), "utf8")
+  assert.match(carrySrc, /if \(carried\.mode !== "token" && gesture === null\) return/, "CarriedPane must not attach document pointermove when resting in panel mode")
+})
