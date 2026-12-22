@@ -8,6 +8,7 @@ import { validateMirror2Packet, validateMirror2Record, validateMirror2Css, mirro
 import { Mirror2Inflater, browserMirror2MinimumProtocolVersion, attachBrowserMirror2, BrowserMirror2Renderer, kernelScriptingCss, kernelScriptingMedia, mirror2TileMime } from './browser-mirror2.js'
 import { Mirror2Navigation } from './browser-mirror2-navigation.js'
 import { mirror2RenderedFontReady } from './browser-mirror2-fonts.js'
+import { restoreMirror2Range } from './browser-mirror2-selection.js'
 import { RelayFrameReceiver } from './relay-frame-transport.js'
 import type { Mirror2Packet, Mirror2Record } from './browser-mirror2-types.js'
 
@@ -989,4 +990,38 @@ test('MP-08/MP-10/MP-11 mirror2RenderedFontReady unquotes CSS pseudo content, sk
  // Empty input with undefined value/placeholder must not synthesize "undefined"
  assert.equal(mirror2RenderedFontReady(makeElement('input', { value: undefined, placeholder: undefined }), style), true)
  assert.deepEqual(checked, [])
+})
+
+test('MP-11 restoreMirror2Range refuses protected ancestors, missing documentElement, and negative offsets', () => {
+ let restoredCalls = 0
+ const textNode: any = { nodeType: 3, textContent: 'secret', childNodes: [] }
+ const maskedSpan: any = { nodeType: 1, childNodes: [textNode], parentNode: null }
+ const root: any = { nodeType: 1, childNodes: [maskedSpan], parentNode: null }
+ textNode.parentNode = maskedSpan
+ maskedSpan.parentNode = root
+ const doc: any = {
+  documentElement: root,
+  createRange() {
+   return {
+    commonAncestorContainer: textNode,
+    setStart() {},
+    setEnd() {},
+    toString() { return 'sec' },
+    intersectsNode() { return true },
+   }
+  },
+  createTreeWalker(start: any) { return { currentNode: start, nextNode: () => null } },
+  getSelection() { return { setBaseAndExtent() { restoredCalls++ } } },
+ }
+ const saved = { anchor: { path: [0, 0], text: 'secret', offset: 0 }, focus: { path: [0, 0], text: 'secret', offset: 3 }, text: 'sec' }
+ // Common ancestor is the text node inside a protected ancestor: must refuse restoration
+ assert.equal(restoreMirror2Range(doc, saved, () => true, node => node === maskedSpan), false)
+ assert.equal(restoredCalls, 0)
+ // Same text node when no ancestor or descendant is protected: restores cleanly
+ assert.equal(restoreMirror2Range(doc, saved, () => true, () => false), true)
+ assert.equal(restoredCalls, 1)
+ // Negative offset must return false cleanly without throwing
+ assert.equal(restoreMirror2Range(doc, { ...saved, anchor: { ...saved.anchor, offset: -1 } }, () => true, () => false), false)
+ // Missing documentElement must return false cleanly
+ assert.equal(restoreMirror2Range({ ...doc, documentElement: null }, saved, () => true, () => false), false)
 })
