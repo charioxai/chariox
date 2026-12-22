@@ -396,6 +396,9 @@ const STORE_CSS = `
   stroke-width: calc(var(--px) * 3);
   stroke-linecap: round;
 }
+.store-progress-ring:not([data-indeterminate]) .store-progress-fill {
+  transition: stroke-dashoffset calc(var(--ms) * 400) linear;
+}
 @keyframes store-progress-spin {
   from { transform: rotate(-90deg); }
   to { transform: rotate(270deg); }

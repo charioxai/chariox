@@ -9068,6 +9068,20 @@ Client minimums do not change: no web or native client offers the header. Focuse
 and `cargo test -p chariox-kernel --lib -- framed_plaintext relay_upload kernel_gateway::link`;
 the measurement is `node scripts/relay-load-proof/file-share.mjs` (see its README).
 
+### Store install progress: measured bytes and steps — local 1057
+
+`Store { action: "progress" }` -> `Store { result: { kind: "progress", installs } }` lists the
+owner's running Store installs and those that ended in the last five minutes. The kernel answers
+from its own memory and the durable install operation, never from the Store, so it also answers
+while the Store is unreachable.
+
+- `received_bytes` is what arrived. `total_bytes` is the package's signed length and appears once
+  the Store has answered the download; before that it is absent, and a client shows no fraction.
+- `step`: `downloading`, `checking`, `preparing`, `awaiting_approval`, `queued`, `starting`, then
+  `installed`, `cancelled` or `failed` (with the error code in `failure`).
+- An install runs apart from the request that started it: a client that disconnects or reloads
+  during the download finds the same install again. A kernel restart ends a running download.
+
 ### App install approval: one prompt for the owner's terminals that waits — local 1003
 
 An App install, update or reinstall that waits for its owner is now a prompt of the passkey feed

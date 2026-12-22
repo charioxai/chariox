@@ -482,8 +482,8 @@ pub use api::{
 };
 
 pub use api::{
-    StoreAppDetail, StoreAppInstallStatus, StoreAppSummary, StorePublisherSummary, StoreRequest,
-    StoreResponse,
+    StoreAppDetail, StoreAppInstallStatus, StoreAppSummary, StoreInstallProgress, StoreInstallStep,
+    StorePublisherSummary, StoreRequest, StoreResponse,
 };
 
 pub use api::{

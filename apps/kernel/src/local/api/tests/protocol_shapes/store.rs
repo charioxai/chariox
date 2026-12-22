@@ -1,7 +1,7 @@
 use super::*;
 use crate::local::{
-    StoreAppDetail, StoreAppInstallStatus, StoreAppSummary, StorePublisherSummary, StoreRequest,
-    StoreResponse,
+    StoreAppDetail, StoreAppInstallStatus, StoreAppSummary, StoreInstallProgress, StoreInstallStep,
+    StorePublisherSummary, StoreRequest, StoreResponse,
 };
 
 #[test]
@@ -140,5 +140,53 @@ fn store_request_and_response_shapes_roundtrip_and_reject_uninstall() {
     assert_eq!(
         serde_json::from_value::<LocalDaemonResponse>(not_configured_json).unwrap(),
         not_configured
+    );
+}
+
+#[test]
+fn store_install_progress_leaves_an_unknown_size_out() {
+    let request = LocalDaemonRequest::Store(StoreRequest::Progress);
+    let json = serde_json::json!({ "Store": { "action": "progress" } });
+    assert_eq!(serde_json::to_value(&request).unwrap(), json);
+    assert_eq!(
+        serde_json::from_value::<LocalDaemonRequest>(json).unwrap(),
+        request
+    );
+
+    let mut install = StoreInstallProgress {
+        app_id: "com.chariox.todo".into(),
+        version: "2.0.0".into(),
+        request_id: "store-req-1".into(),
+        step: StoreInstallStep::Downloading,
+        received_bytes: 0,
+        total_bytes: None,
+        failure: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&install).unwrap(),
+        serde_json::json!({
+            "app_id": "com.chariox.todo", "version": "2.0.0", "request_id": "store-req-1",
+            "step": "downloading", "received_bytes": 0
+        })
+    );
+    install.step = StoreInstallStep::AwaitingApproval;
+    install.received_bytes = 12_345;
+    install.total_bytes = Some(12_345);
+    let response = LocalDaemonResponse::Store {
+        result: StoreResponse::Progress {
+            installs: vec![install],
+        },
+    };
+    let json = serde_json::to_value(&response).unwrap();
+    assert_eq!(
+        json["Store"]["result"],
+        serde_json::json!({ "kind": "progress", "installs": [{
+            "app_id": "com.chariox.todo", "version": "2.0.0", "request_id": "store-req-1",
+            "step": "awaiting_approval", "received_bytes": 12_345, "total_bytes": 12_345
+        }] })
+    );
+    assert_eq!(
+        serde_json::from_value::<LocalDaemonResponse>(json).unwrap(),
+        response
     );
 }

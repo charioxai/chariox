@@ -21,20 +21,22 @@ const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
 const INDETERMINATE_OFFSET = RING_CIRCUMFERENCE * 0.72
 
 /**
- * The install ring in place of Get/Install: always indeterminate (spinning) while the kernel works. The kernel's Store
- * install contract reports a lifecycle phase but no measured progress, so the ring shows no fraction or percentage; the
- * phase wording is its accessible label.
+ * The install ring in place of Get/Install. It fills from what the kernel measured (bytes, then finished steps) and shows
+ * no number; while nothing is measured, for example before the Store answers, it turns without a fraction.
  */
 function StoreInstallRing({ busy }: { readonly busy: StoreInstallTracker }) {
+  const { fraction } = busy
+  const measured = fraction !== null
   return (
     <span
       className="store-install-progress"
       role="progressbar"
       aria-label={busy.label}
-      data-store-install-progress="indeterminate"
+      {...(measured ? { "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": Math.round(fraction * 100) } : {})}
+      data-store-install-progress={measured ? "measured" : "indeterminate"}
       onClick={event => event.stopPropagation()}
     >
-      <svg className="store-progress-ring" viewBox="0 0 36 36" aria-hidden="true" data-indeterminate="true">
+      <svg className="store-progress-ring" viewBox="0 0 36 36" aria-hidden="true" data-indeterminate={measured ? undefined : "true"}>
         <circle className="store-progress-track" cx="18" cy="18" r={RING_RADIUS} />
         <circle
           className="store-progress-fill"
@@ -42,7 +44,7 @@ function StoreInstallRing({ busy }: { readonly busy: StoreInstallTracker }) {
           cy="18"
           r={RING_RADIUS}
           strokeDasharray={RING_CIRCUMFERENCE}
-          strokeDashoffset={INDETERMINATE_OFFSET}
+          strokeDashoffset={measured ? RING_CIRCUMFERENCE * (1 - fraction) : INDETERMINATE_OFFSET}
         />
       </svg>
     </span>
@@ -90,7 +92,7 @@ export const StoreWindow = memo(function StoreWindow({
   const [query, setQuery] = useState("")
   const [filter, setFilter] = useState<FilterTab>("all")
   const [selectedAppId, setSelectedAppId] = useState<string | null>(null)
-  const { apps, notConfigured, loading, error, actionError, detail, detailLoading, installing, startInstall, retry } = useAppStore(
+  const { apps, notConfigured, loading, error, actionError, detail, detailLoading, installs, installing, startInstall, retry } = useAppStore(
     navigator,
     selectedKernelId,
     selectedAppId,
@@ -134,7 +136,7 @@ export const StoreWindow = memo(function StoreWindow({
   }, [apps, query, filter])
 
   const activeBusyFor = (appId: string): StoreInstallTracker | null =>
-    installing && installing.appId === appId && installing.kernelId === selectedKernelId ? installing : null
+    installs.find(install => install.appId === appId && install.kernelId === selectedKernelId) ?? null
 
   return (
     <div ref={windowRef} className="store-window" data-store-window data-compact={compact ? "true" : "false"}>
@@ -255,7 +257,7 @@ export const StoreWindow = memo(function StoreWindow({
                       type="button"
                       className="button-inverted"
                       data-store-action="update"
-                      disabled={Boolean(installing)}
+                      disabled={installing}
                       onClick={() => void startInstall(detail)}
                     >
                       {`Update on ${targetKernel.name}`}
@@ -265,7 +267,7 @@ export const StoreWindow = memo(function StoreWindow({
                       type="button"
                       className="button-inverted"
                       data-store-action="install"
-                      disabled={Boolean(installing)}
+                      disabled={installing}
                       onClick={() => void startInstall(detail)}
                     >
                       {`Install on ${targetKernel.name}`}
@@ -377,7 +379,7 @@ export const StoreWindow = memo(function StoreWindow({
                             type="button"
                             className="button-inverted store-status-pill"
                             data-store-card-action="update"
-                            disabled={Boolean(installing)}
+                            disabled={installing}
                             onClick={event => {
                               event.stopPropagation()
                               void startInstall(app)
@@ -390,7 +392,7 @@ export const StoreWindow = memo(function StoreWindow({
                             type="button"
                             className="button-inverted store-status-pill"
                             data-store-card-action="install"
-                            disabled={Boolean(installing)}
+                            disabled={installing}
                             onClick={event => {
                               event.stopPropagation()
                               void startInstall(app)
