@@ -14,7 +14,23 @@ const ATTRS = ['id', 'name', 'type', 'role', 'aria-label', 'placeholder', 'for',
 const INTERACTIVE = 'a,button,input,select,textarea,summary,label,[role=button],[role=link],[role=tab],[role=menuitem],[role=option],[tabindex]'
 const CONTROLS = new Set(['input', 'textarea', 'select', 'option', 'button'])
 const WHITESPACE_RUN = /\s+/g
-const text = (element: Element): string => (element.textContent ?? '').replace(WHITESPACE_RUN, ' ').trim().slice(0, 80)
+const TEXT_LENGTH = 80
+const UNSHOWN_TEXT = new Set(['style', 'script', 'template'])
+/** The start of the text the person reads in an element: through its shadow root and slots, where its label often is. */
+function text(element: Element): string {
+  let out = ''
+  const add = (node: Node, depth: number): void => {
+    if (depth > 32 || out.length > TEXT_LENGTH) return
+    if (node.nodeType === 3) { out = (out + (node.nodeValue ?? '')).replace(WHITESPACE_RUN, ' ').trimStart(); return }
+    const { localName, shadowRoot } = node as Element
+    if (UNSHOWN_TEXT.has(localName)) return
+    const assigned = localName === 'slot' ? (node as HTMLSlotElement).assignedNodes({ flatten: true }) : []
+    const children: ArrayLike<Node> = assigned.length ? assigned : (shadowRoot ?? node).childNodes
+    for (let i = 0; i < children.length; i++) add(children[i]!, depth + 1)
+  }
+  add(element, 0)
+  return out.trimEnd().slice(0, TEXT_LENGTH)
+}
 function print(element: Element): Print {
   const attrs: Array<readonly [string, string | null]> = new Array(ATTRS.length)
   for (let i = 0; i < ATTRS.length; i++) {
@@ -44,14 +60,17 @@ function closestInteractive(element: Element): Element | null {
   return null
 }
 
-function frameGeometry(frame: HTMLIFrameElement): { left: number; top: number; padLeft: number; padTop: number; scaleX: number; scaleY: number } {
-  const box = frame.getBoundingClientRect()
+/** The frame's box, its scale on each axis, and how far its document starts inside it (border and padding). */
+function frameGeometry(frame: HTMLIFrameElement): { left: number; top: number; scaleX: number; scaleY: number; insetX: number; insetY: number } {
+  const { left, top, width, height } = frame.getBoundingClientRect()
   const style = frame.ownerDocument.defaultView?.getComputedStyle(frame)
-  const padLeft = style ? parseFloat(style.paddingLeft) || 0 : 0
-  const padTop = style ? parseFloat(style.paddingTop) || 0 : 0
-  const scaleX = frame.offsetWidth ? box.width / frame.offsetWidth : 1
-  const scaleY = frame.offsetHeight ? box.height / frame.offsetHeight : 1
-  return { left: box.left, top: box.top, padLeft, padTop, scaleX: scaleX || 1, scaleY: scaleY || 1 }
+  return {
+    left, top,
+    scaleX: frame.offsetWidth && width ? width / frame.offsetWidth : 1,
+    scaleY: frame.offsetHeight && height ? height / frame.offsetHeight : 1,
+    insetX: frame.clientLeft + (parseFloat(style?.paddingLeft ?? '') || 0),
+    insetY: frame.clientTop + (parseFloat(style?.paddingTop ?? '') || 0),
+  }
 }
 
 function scopeAndCoords(element: Element, x: number, y: number, topDoc?: Document | null): { at: readonly [number, number]; scopes: ScopeStep[] } {
@@ -74,8 +93,8 @@ function scopeAndCoords(element: Element, x: number, y: number, topDoc?: Documen
       if (!frame) return { at: [px, py], scopes: [DETACHED_SCOPE] }
       scopes.push({ kind: 'frame', host: print(frame) })
       const g = frameGeometry(frame)
-      px = g.left + (px + frame.clientLeft + g.padLeft) * g.scaleX
-      py = g.top + (py + frame.clientTop + g.padTop) * g.scaleY
+      px = g.left + (px + g.insetX) * g.scaleX
+      py = g.top + (py + g.insetY) * g.scaleY
       root = typeof frame.getRootNode === 'function' ? frame.getRootNode() : frame.ownerDocument
       continue
     }
@@ -100,16 +119,20 @@ function resolveScope(doc: Document, scopes: readonly ScopeStep[]): Document | S
   for (const step of scopes) {
     if (!step.host.tag) return null
     const candidates = elementsInRoot(current, step.host.tag)
-    let host: Element | null = null, count = 0
-    for (let i = 0; i < candidates.length && count < 2; i++) {
+    // The only host with these attributes, whatever it says now; among several, the only one with the same text.
+    let host: Element | null = null, count = 0, textHost: Element | null = null, textCount = 0
+    for (let i = 0; i < candidates.length && textCount < 2; i++) {
       const el = candidates[i]!
       if (!sameAttrs(el, step.host)) continue
       let opens = false
       if (step.kind === 'shadow') opens = Boolean(el.shadowRoot)
       else try { opens = Boolean((el as HTMLIFrameElement).contentDocument) } catch { opens = false }
-      if (opens) { host = el; count++ }
+      if (!opens) continue
+      host = el; count++
+      if (step.host.text && text(el) === step.host.text) { textHost = el; textCount++ }
     }
-    if (count !== 1 || !host) return null
+    if (count !== 1) host = textCount === 1 ? textHost : null
+    if (!host) return null
     const next: Document | ShadowRoot | null = step.kind === 'shadow' ? host.shadowRoot : (host as HTMLIFrameElement).contentDocument
     if (!next) return null
     current = next
@@ -130,10 +153,9 @@ function hitAtPoint(doc: Document, pointX: number, pointY: number): { hit: Eleme
       let nested: Document | null = null
       try { nested = (hit as HTMLIFrameElement).contentDocument } catch { nested = null }
       if (nested && typeof nested.elementFromPoint === 'function') {
-        const frame = hit as HTMLIFrameElement
-        const g = frameGeometry(frame)
-        x = (x - g.left) / g.scaleX - frame.clientLeft - g.padLeft
-        y = (y - g.top) / g.scaleY - frame.clientTop - g.padTop
+        const g = frameGeometry(hit as HTMLIFrameElement)
+        x = (x - g.left) / g.scaleX - g.insetX
+        y = (y - g.top) / g.scaleY - g.insetY
         curDoc = nested
         hit = curDoc.elementFromPoint(x, y)
         continue
