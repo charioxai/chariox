@@ -1,14 +1,15 @@
 // MP-08/MP-10/MP-11: one worker, eight repair chains and a <=3 video queue.
 const inWorker=typeof WorkerGlobalScope!=='undefined'&&globalThis instanceof WorkerGlobalScope;
 if(inWorker){
- const channels=new Map();let writer=null,writing=Promise.resolve(),lastTimestamp=0,lastSinkFrame=null,lastWriteAt=-Infinity;
+ const channels=new Map();let writer=null,offscreen=null,offscreenCtx=null,writing=Promise.resolve(),lastTimestamp=0,lastSinkFrame=null,lastWriteAt=-Infinity;
  const recentWrites=[];
  const now=()=>globalThis.performance?performance.timeOrigin+performance.now():Date.now();
  const mono=()=>globalThis.performance?performance.now():Date.now();
  const retire=channel=>{const state=channels.get(channel);channels.delete(channel);if(state?.decoder?.state!=='closed')state?.decoder?.close();return state;};
  const fail=channel=>{const state=retire(channel);for(const job of state?.pending?.values()??[])self.postMessage({id:job.id,error:'MD-DISPLAY: worker decode failed'});};
  self.onmessage=({data})=>{
-  if(data.op==='sink'){lastSinkFrame?.close();lastSinkFrame=null;lastWriteAt=-Infinity;recentWrites.length=0;writer=data.writable.getWriter();return;}
+  if(data.op==='sink'){lastSinkFrame?.close();lastSinkFrame=null;lastWriteAt=-Infinity;recentWrites.length=0;offscreen=null;offscreenCtx=null;writer=data.writable.getWriter();return;}
+  if(data.op==='canvas'){lastSinkFrame?.close();lastSinkFrame=null;writer=null;offscreen=data.canvas??null;offscreenCtx=offscreen?offscreen.getContext('2d',data.options??{alpha:false,willReadFrequently:true}):null;return;}
   if(data.op==='last'){const f=lastSinkFrame?lastSinkFrame.clone():null;if(f)self.postMessage({id:data.id,frame:f},[f]);else self.postMessage({id:data.id,frame:null});return;}
   if(data.op==='write'){const f=data.frame;if(writer&&f){const ts=Math.max(Math.round(mono()*1000),lastTimestamp+1);lastTimestamp=ts;let out=f;try{if(typeof VideoFrame!=='undefined'){out=new VideoFrame(f,{timestamp:ts});f.close();}}catch{out=f;}writing=writing.then(async()=>{try{await writer.ready;await writer.write(out);}catch{}finally{out.close();}});}else f?.close();return;}
   const {id,codec,key,sequence,width,height,bytes}=data,channel=data.channel??0;
@@ -34,6 +35,17 @@ if(inWorker){
       if(channels.get(channel)!==current){frame.close();return;}
       let image=frame,writtenAt;
       try{
+       if(job.sink&&offscreenCtx&&!writer){
+        if(offscreen.width!==job.width)offscreen.width=job.width;
+        if(offscreen.height!==job.height)offscreen.height=job.height;
+        offscreenCtx.drawImage(frame,0,0,job.width,job.height);
+        const committedAt=now();
+        lastSinkFrame?.close();lastSinkFrame=frame.clone();
+        frame.close();
+        current.pending.delete(timestamp);
+        self.postMessage({id:job.id,frame:null,decodedAt,committedAt,timestamp});
+        return;
+       }
        if(job.sink&&writer){
         if(job.noReturn){
          // Prevent TCP-coalesced frames during sustained 60fps motion from overwriting each other
@@ -80,10 +92,11 @@ export class WorkerVideoDecoder {
  constructor(WorkerClass=globalThis.Worker){
   this.jobs=new Map();this.channels=new Map();this.next=0;this.closed=false;
   this.worker=new WorkerClass(new URL('./decoder-worker.mjs',import.meta.url),{type:'module',name:'MD-DISPLAY decoder'});
-  this.worker.onmessage=({data})=>{const p=this.jobs.get(data.id);if(!p){data.frame?.close();return}clearTimeout(p.timer);this.jobs.delete(data.id);if(p.channel>=0)this.channels.set(p.channel,(this.channels.get(p.channel)??1)-1);if(data.error)p.reject(Error(data.error));else p.resolve(p.sink?{image:data.frame??null,decodedAt:data.decodedAt,writtenAt:data.writtenAt,timestamp:data.timestamp}:data.frame)};
+  this.worker.onmessage=({data})=>{const p=this.jobs.get(data.id);if(!p){data.frame?.close();return}clearTimeout(p.timer);this.jobs.delete(data.id);if(p.channel>=0)this.channels.set(p.channel,(this.channels.get(p.channel)??1)-1);if(data.error)p.reject(Error(data.error));else p.resolve(p.sink?{image:data.frame??null,decodedAt:data.decodedAt,writtenAt:data.writtenAt,committedAt:data.committedAt,timestamp:data.timestamp}:data.frame)};
   this.worker.onerror=()=>this.close();
  }
  setSink(writable){this.worker.postMessage({op:'sink',writable},[writable]);}
+ setCanvas(canvas,options){this.worker.postMessage({op:'canvas',canvas,options},canvas?[canvas]:[]);}
  writeSink(frame){if(!this.closed)this.worker.postMessage({op:'write',frame},[frame]);else frame?.close?.();}
  lastSinkFrame(){
   if(this.closed)return Promise.resolve(null);

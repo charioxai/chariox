@@ -3,8 +3,8 @@
 // No producer or protection-policy changes.
 const SUSTAINED_FRAMES=8,SUSTAINED_MS=250,SUSTAINED_WAITING=3,FIRST_PRESENT_MS=250;
 export class VideoSink {
- constructor(canvas,onTiming,{direct=false,paced=false,skipDraw=false,sinkWritable=null,sinkFactory=null}={}){
-  this.canvas=canvas;this.onTiming=onTiming;this.overlayRevision=0;this.direct=direct;this.paced=paced&&direct;this.skipDraw=Boolean(skipDraw);this.sinkWritable=sinkWritable??null;this.sinkFactory=typeof sinkFactory==='function'?sinkFactory:null;this.externalSink=false;this.canvasFull=false;this.skippedDraw=false;this.frameDrawn=false;this.pending=[];this.closed=false;this.overlayActive=false;this.presentationJobs=new Map();this.presentationMarks=new Map();this.lastPresentedTimestamp=-Infinity;
+ constructor(canvas,onTiming,{direct=false,paced=false,offscreen=false,skipDraw=false,sinkWritable=null,sinkFactory=null}={}){
+  this.canvas=canvas;this.onTiming=onTiming;this.overlayRevision=0;this.direct=direct;this.paced=paced&&direct;this.offscreen=Boolean(offscreen)&&direct&&!this.paced;this.workerCanvas=false;this.skipDraw=Boolean(skipDraw);this.sinkWritable=sinkWritable??null;this.sinkFactory=typeof sinkFactory==='function'?sinkFactory:null;this.externalSink=false;this.canvasFull=false;this.skippedDraw=false;this.frameDrawn=false;this.pending=[];this.closed=false;this.overlayActive=false;this.presentationJobs=new Map();this.presentationMarks=new Map();this.lastPresentedTimestamp=-Infinity;
   this.visibility=()=>{if(canvas.ownerDocument?.hidden){if(this.raf!==undefined)this.cancelRaf?.(this.raf);this.endFrame();this.commitPending(false);}};
   canvas.ownerDocument?.addEventListener?.('visibilitychange',this.visibility);
  }
@@ -29,14 +29,22 @@ export class VideoSink {
   }
   const video=document.createElement(track?'video':'canvas');
   // MP-08/MP-10/MP-11: video pixels use this sibling, not the repair overlay.
-  // Paced page crops stay compositor-synchronized (no desynchronized front-buffer tearing on scroll).
-  if(this.direct&&!this.paced&&!track)video.getContext?.('2d',{desynchronized:true});
+  // Interactive Tab displays render directly onto a worker-owned OffscreenCanvas (avoiding main-thread
+  // 1920x1080 drawImage and rAF stalls); paced page crops stay vsync-synced; Chrome UI keeps desynchronized:true.
+  let workerCanvas=false;
+  if(this.offscreen&&!track&&typeof video.transferControlToOffscreen==='function'&&typeof decoder?.setCanvas==='function'){
+   try{const transferred=video.transferControlToOffscreen();decoder.setCanvas(transferred,{alpha:false,willReadFrequently:true});workerCanvas=true;}
+   catch{workerCanvas=false;}
+  }
+  this.workerCanvas=workerCanvas;
+  if(this.direct&&!this.paced&&!track&&!workerCanvas)video.getContext?.('2d',{desynchronized:true});
   this.track=track;this.video=video;
   if(this.canvas.dataset){delete this.canvas.dataset.displayPresentedSequence;delete this.canvas.dataset.displayCommittedAt;}
   if(track){video.muted=true;video.autoplay=true;video.playsInline=true;video.srcObject=new MediaStream([track]);}
   video.setAttribute?.('aria-hidden','true');
-  if(this.canvas.dataset)this.canvas.dataset.displaySink=track?'track':'canvas';
-  if(video.dataset)video.dataset.displaySink=track?'track':'canvas';
+  const sinkKind=track?'track':workerCanvas?'worker-canvas':'canvas';
+  if(this.canvas.dataset)this.canvas.dataset.displaySink=sinkKind;
+  if(video.dataset)video.dataset.displaySink=sinkKind;
   Object.assign(video.style,{position:'absolute',pointerEvents:'none'});
   if(document.defaultView?.getComputedStyle(parent).position==='static'){this.parent=parent;this.parentPosition=parent.style.position;parent.style.position='relative';}
   this.canvasOpacity=this.canvas.style.opacity;this.canvasBackground=this.canvas.style.background;this.canvas.style.background='transparent';
@@ -105,7 +113,7 @@ export class VideoSink {
   this.onTiming('client_present',job.outcome.writtenAt,{sequence:job.sequence,...mark,decodedAt:job.outcome.decodedAt,writtenAt:job.outcome.writtenAt,mediaTimestamp:timestamp});
   for(const [older,pending]of this.presentationJobs)if(older<timestamp){this.presentationJobs.delete(older);this.onTiming('client_present_drop',pending.outcome.decodedAt,{sequence:pending.sequence});}
  }
- stopTrack(){if(this.videoCallback!==undefined)this.video?.cancelVideoFrameCallback?.(this.videoCallback);this.videoCallback=undefined;this.presentationJobs.clear();this.presentationMarks.clear();this.lastPresentedTimestamp=-Infinity;this.resize?.disconnect();this.mutation?.disconnect();this.resize=null;this.mutation=null;this.track?.stop();this.track=null;if(this.video){this.video.pause?.();this.video.srcObject=null;this.video.remove();this.video=null;}this.restoreStyle();}
+ stopTrack(){if(this.videoCallback!==undefined)this.video?.cancelVideoFrameCallback?.(this.videoCallback);this.videoCallback=undefined;this.presentationJobs.clear();this.presentationMarks.clear();this.lastPresentedTimestamp=-Infinity;this.resize?.disconnect();this.mutation?.disconnect();this.resize=null;this.mutation=null;this.track?.stop();this.track=null;this.workerCanvas=false;if(this.video){this.video.pause?.();this.video.srcObject=null;this.video.remove();this.video=null;}this.restoreStyle();}
  // Called only after the ordered video job passed the worker geometry check.
  async commit(result,frame){
   const image=result.image??result;
@@ -129,6 +137,17 @@ export class VideoSink {
     while(this.presentationJobs.size>32)this.presentationJobs.delete(this.presentationJobs.keys().next().value);
    }
    return outcome;
+  }
+  if(result.committedAt!==undefined){
+   this.canvasFull=false;
+   this.last?.close();this.last=null;
+   if(this.awaitingFirst&&this.video){
+    this.firstRevision=this.overlayRevision;this.firstTimer??=setTimeout(()=>this.firstPresented(),FIRST_PRESENT_MS);
+    const view=this.canvas.ownerDocument?.defaultView;
+    if(view?.requestAnimationFrame)view.requestAnimationFrame(()=>view.requestAnimationFrame(()=>this.firstPresented()));
+    else this.firstPresented();
+   }else this.retireOverlay();
+   return {decodedAt,committedAt:result.committedAt,drawn:true};
   }
   return new Promise(resolve=>{
    this.pending.push({image,frame,decodedAt,resolve});
@@ -208,7 +227,7 @@ export class VideoSink {
  ensureExternalSink(getDecoder){if(!this.closed&&(!this.externalSink||!this.decoder||this.decoder.closed)&&(this.sinkFactory||this.sinkWritable)&&typeof getDecoder==='function')this.setup(getDecoder());}
  writeExternalFrame(frame){if(!this.closed&&this.externalSink&&this.decoder?.writeSink)this.decoder.writeSink(frame);else frame?.close?.();}
  async syncLast(){
-  if(this.closed||!this.externalSink||this.canvasFull||this.last||!this.decoder?.lastSinkFrame)return;
+  if(this.closed||(!this.externalSink&&!this.workerCanvas)||this.canvasFull||this.last||!this.decoder?.lastSinkFrame)return;
   const frame=await this.decoder.lastSinkFrame();
   if(this.closed){frame?.close?.();return;}
   if(frame){this.last?.close();this.last=frame;}

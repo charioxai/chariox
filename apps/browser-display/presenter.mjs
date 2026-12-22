@@ -63,8 +63,8 @@ export class BrowserDisplayPresenter {
     this.busy = false; this.closed = false;
     this.onTiming = onTiming;
     // MP-08/MP-10/MP-11: request the low-latency compositor path before the
-    // first Chrome UI draw. Paced page crops and full-page/desktop streams stay vsync-synchronized.
-    if(videoOptions.direct&&!videoOptions.paced&&!videoOptions.skipDraw)canvas.getContext?.('2d',{desynchronized:true});
+    // first Chrome UI draw. Paced page crops, worker-canvas Tab displays and full-page/desktop streams stay vsync-synchronized.
+    if(videoOptions.direct&&!videoOptions.paced&&!videoOptions.skipDraw&&!videoOptions.offscreen)canvas.getContext?.('2d',{desynchronized:true});
     this.videoSink=new VideoSink(canvas,onTiming,videoOptions);this.prepared=new WeakMap();this.outcomes=new WeakMap();this.deferredVideo=new WeakMap();
     // Start the single module fetch while source navigation/capture is pending.
     if(warmDecoder&&!warmDecoder.closed)this.workerDecoder=warmDecoder;
@@ -358,6 +358,7 @@ export async function attachBrowserDisplay(canvas, transport, tab, options = {})
      // Interactive Tab displays and Chrome UI bands draw immediately (no 3-frame rAF FIFO queue);
      // only embedded mirror region crops and legacy non-Tab visible page crops stay paced.
      paced:!options.desktop&&!tabDisplay&&(options.target?options.target.kind==='region':binding.source_kind==='region'),
+     offscreen:!options.desktop&&tabDisplay,
      skipDraw:options.skipDraw===true,
      ...(options.sinkWritable?{sinkWritable:options.sinkWritable}:{}),
      ...(options.sinkFactory?{sinkFactory:options.sinkFactory}:{})});
