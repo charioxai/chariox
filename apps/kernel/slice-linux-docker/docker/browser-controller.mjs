@@ -100,7 +100,7 @@ async function handleBrowserControllerRequestInner(
     if (request.method === "browser.snapshot") {
       return successResponse(
         request.id,
-        await browser.snapshot(request.params),
+        await browser.snapshot(request.params, { signal }),
       );
     }
     if (request.method === "browser.tab") {
