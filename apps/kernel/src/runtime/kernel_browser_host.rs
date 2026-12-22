@@ -59,6 +59,8 @@ struct HostState {
     #[cfg(test)]
     purge_paused: Option<Arc<dyn Fn() + Send + Sync>>,
     presence: BTreeMap<(String, String), presence::AgentPresence>,
+    /// Row 1547: durable per-account Browser profile ownership for the machine owner.
+    account_owner: account_owner::BrowserAccountOwner,
     actors: BTreeMap<String, Arc<Mutex<KernelBrowserActors>>>,
     loaded: BTreeSet<(String, String, KernelBrowserCapability)>,
     download_sessions: BTreeMap<String, BTreeSet<String>>,
@@ -270,6 +272,7 @@ impl KernelBrowserHost {
         Ok(Self {
             inner: Arc::new(Mutex::new(HostState {
                 loaded: presence::read_loaded(&root),
+                account_owner: account_owner::read_account_owner(&root),
                 ..HostState::default()
             })),
             root,
@@ -342,8 +345,18 @@ impl KernelBrowserHost {
         Ok(())
     }
 
+    fn profile_root_with_owner(
+        &self,
+        user: &str,
+        owner: &account_owner::BrowserAccountOwner,
+    ) -> PathBuf {
+        let effective = account_owner::profile_user_key(user, owner);
+        self.root.join(Self::profile_key(&effective))
+    }
+
     pub(crate) fn profile_root(&self, user: &str) -> PathBuf {
-        self.root.join(Self::profile_key(user))
+        let state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        self.profile_root_with_owner(user, &state.account_owner)
     }
     pub(crate) fn update_web_bot_auth_policy(
         &self,
@@ -500,7 +513,9 @@ impl KernelBrowserHost {
                 vec![
                     script.display().to_string(),
                     "stdio".into(),
-                    self.profile_root(user).display().to_string(),
+                    self.profile_root_with_owner(user, &state.account_owner)
+                        .display()
+                        .to_string(),
                     self.app_storage_root.display().to_string(),
                 ],
                 Duration::from_secs(20),
@@ -1431,13 +1446,16 @@ impl KernelBrowserHost {
         if !state.actors.contains_key(user) && state.actors.len() >= 16 {
             return Err("MD-3: browser user limit reached".into());
         }
+        let opener_path = self
+            .profile_root_with_owner(user, &state.account_owner)
+            .join("chariox-tab-openers.json");
         Ok(state
             .actors
             .entry(user.into())
             .or_insert_with(|| {
                 let mut model = KernelBrowserActors::default();
                 // Row 548: a hot reload or restart rebuilds this model; the agents' Tabs stay theirs.
-                model.persist_tab_openers(self.profile_root(user).join("chariox-tab-openers.json"));
+                model.persist_tab_openers(opener_path);
                 for (_, viewer) in leases.keys().filter(|(leased, _)| leased == user) {
                     model.viewer_connected(EnvironmentActor::new(
                         viewer,
@@ -2467,6 +2485,7 @@ mod restart_tests;
 #[cfg(test)]
 mod shutdown_tests;
 
+mod account_owner;
 mod person_input;
 mod presence;
 mod profile_cleanup;

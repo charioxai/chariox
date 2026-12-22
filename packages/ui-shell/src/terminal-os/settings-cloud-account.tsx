@@ -42,7 +42,7 @@ export const CloudAccount = memo(function CloudAccount({ account }: { readonly a
         <div className="inner-list-row status-row"><Icon name="cloud" /><span className="settings-kernel-name">{state.email}</span><small className="nav-row-count">Signed in</small></div>
         {state.problem ? <p role="alert">{state.problem}</p> : null}
         {asking && !state.problem ? <>
-          <p>Sign out on this device? Its Rooms and agents stay and keep working. Your other machines are no longer shown here. Signing out also deletes the website sign-ins in this device's Browser app.</p>
+          <p>Sign out on this device? Its Rooms, agents and website sign-ins stay and keep working. Your other machines are no longer shown here.</p>
           <div className="settings-account-login-links">
             <button type="button" className="button-inverted" data-action="confirm-sign-out" onClick={() => { void account.signOut() }}>Sign out</button>
             <button type="button" className="button-secondary" data-action="keep-account" onClick={() => setAsking(false)}>Cancel</button>

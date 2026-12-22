@@ -479,8 +479,8 @@ impl DaemonApp {
             active_turns: ActiveTurnStore::default(),
             prompt_activity: PromptActivityStore::default(),
             runtime_tool_call_activity: crate::runtime::state::RuntimeToolCallActivity::default(),
-            kernel_browser_host:
-                crate::runtime::kernel_browser_host::KernelBrowserHost::for_database(
+            kernel_browser_host: {
+                let host = crate::runtime::kernel_browser_host::KernelBrowserHost::for_database(
                     config.private_runtime_state_root(),
                     &config.durable_state_path(),
                     config.user_config.browser.h264,
@@ -488,7 +488,12 @@ impl DaemonApp {
                 .map_err(|_| DaemonError::InvalidConfig {
                     field: "durable_state_path",
                     message: "must be an absolute file path for private App storage",
-                })?,
+                })?;
+                if let Err(error) = host.sync_cloud_owner(config.owner_user_id()) {
+                    tracing::warn!(%error, "Row 1547: failed to align browser profile owner on startup");
+                }
+                host
+            },
             // A test kernel has a simulated voice modem; tests drive its calls.
             #[cfg(test)]
             calls: crate::calls::CallService::with_test_modem(

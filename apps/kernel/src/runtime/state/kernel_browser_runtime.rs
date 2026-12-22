@@ -208,9 +208,46 @@ impl KernelRuntimeState {
         self.owned.kernel_browser_host.profile_root(user)
     }
 
+    /// Row 1547: stop running browsers on local Cloud sign-out while keeping the person's
+    /// website sign-ins on disk.
+    pub(crate) async fn stop_kernel_browser_for_sign_out(&self) -> Result<(), DaemonError> {
+        let host = self.owned.kernel_browser_host.clone();
+        let retired = tokio::task::spawn_blocking(move || host.retire_browsers_for_sign_out())
+            .await
+            .unwrap_or_else(|error| {
+                Err(format!(
+                    "Row 1547: browser sign-out shutdown stopped: {error}"
+                ))
+            });
+        if let Err(error) = retired {
+            tracing::warn!(%error, "Row 1547: browser shutdown on sign-out reported an error");
+        }
+        Ok(())
+    }
+
+    /// Row 1547: align the active owner's browser profile namespace with the linked Cloud account.
+    pub(crate) async fn sync_kernel_browser_cloud_owner(
+        &self,
+        user_id: Option<String>,
+    ) -> Result<(), DaemonError> {
+        let host = self.owned.kernel_browser_host.clone();
+        let synced = tokio::task::spawn_blocking(move || host.sync_cloud_owner(user_id.as_deref()))
+            .await
+            .unwrap_or_else(|error| {
+                Err(format!("Row 1547: browser account sync stopped: {error}"))
+            });
+        synced.map_err(|error| {
+            tracing::error!(%error, "Row 1547: failed to align browser profile for Cloud account");
+            DaemonError::LocalTransport {
+                operation: "align kernel browser account profile",
+                message: error,
+            }
+        })
+    }
+
     /// Row 61: stop the kernel's browsers and remove their profiles once `done` (what already
-    /// happened, for example the unlink) is final. A failure leaves `done` in place and tells the
-    /// caller which browser data is still on disk.
+    /// happened, for example permanent remote removal) is final. A failure leaves `done` in place
+    /// and tells the caller which browser data is still on disk.
     pub(crate) async fn purge_kernel_browser_profiles(
         &self,
         done: &str,

@@ -960,34 +960,35 @@ fn row_61_linked_kernel(
 }
 
 #[test]
-fn row_61_unlink_and_permanent_removal_purge_kernel_browser_profiles() {
+fn row_1547_sign_out_keeps_browser_sign_ins_isolates_other_account_and_permanent_removal_purges() {
     crate::test_support::isolated_env_test!();
     let _guard = crate::env_lock::lock();
-    let root = crate::test_temp_dir::TestTempDir::new("row61-unlink-router");
+    let root = crate::test_temp_dir::TestTempDir::new("row1547-signout-browser");
     let (harness, fixture) = row_61_linked_kernel(&root);
 
-    let browser_profile = harness
+    let account_a_profile = harness
         .runtime_state()
         .kernel_browser_profile_root(crate::session::DEFAULT_LOCAL_USER_ID);
-    fs::create_dir_all(&browser_profile).unwrap();
-    fs::write(browser_profile.join("tabs.json"), b"[]").unwrap();
+    fs::create_dir_all(&account_a_profile).unwrap();
+    fs::write(account_a_profile.join("tabs.json"), b"[\"account-a-site\"]").unwrap();
 
     // 1. Reversible Pending removal preserves the browser profile for Undo Remove.
-    let persisted = harness
+    let persisted_a = harness
         .with_app(|app| app.config().cloud_relay.clone())
         .expect("enrolled cloud profile");
     harness
         .block_on(harness.runtime_state().mark_cloud_kernel_removal(
-            persisted.clone(),
+            persisted_a.clone(),
             crate::config::CloudKernelRemoval::Pending,
         ))
         .unwrap();
     assert!(
-        browser_profile.exists(),
+        account_a_profile.exists(),
         "pending removal must preserve browser profile for Undo Remove"
     );
 
-    // 2. Explicit LogoutCloudRelay (/cloud unlink) purges the browser profile.
+    // 2. Row 1547: Explicit LogoutCloudRelay (signing out on the device) keeps Account A's
+    // website sign-ins on disk and active while signed out.
     harness
         .dispatch(LocalDaemonRequest::LogoutCloudRelay(
             LogoutCloudRelayRequest {
@@ -996,22 +997,66 @@ fn row_61_unlink_and_permanent_removal_purge_kernel_browser_profiles() {
             },
         ))
         .unwrap();
-    assert!(
-        !browser_profile.exists(),
-        "LogoutCloudRelay must remove kernel browser profile directory"
+    assert_eq!(
+        harness
+            .runtime_state()
+            .kernel_browser_profile_root(crate::session::DEFAULT_LOCAL_USER_ID),
+        account_a_profile,
+        "signed-out device keeps Account A's browser profile active"
+    );
+    assert_eq!(
+        fs::read_to_string(account_a_profile.join("tabs.json")).unwrap(),
+        "[\"account-a-site\"]",
+        "LogoutCloudRelay must keep Account A's website sign-ins"
     );
 
-    // 3. Stale/mismatched Permanent removal does NOT purge the active account's browser profile.
-    fs::create_dir_all(&browser_profile).unwrap();
-    fs::write(browser_profile.join("tabs.json"), b"[]").unwrap();
+    // 3. A different Cloud account (Account B) linking later gets a fresh isolated profile
+    // and does NOT see Account A's website sign-ins.
+    let mut persisted_b = persisted_a.clone();
+    persisted_b.user_id = "user-account-b".into();
+    persisted_b.account_id = "acct-account-b".into();
     harness
         .block_on(
             harness
                 .runtime_state()
-                .persist_cloud_relay_profile(Some(persisted.clone())),
+                .persist_cloud_relay_profile(Some(persisted_b.clone())),
         )
         .unwrap();
-    let mut stale = persisted.clone();
+    let account_b_profile = harness
+        .runtime_state()
+        .kernel_browser_profile_root(crate::session::DEFAULT_LOCAL_USER_ID);
+    assert_ne!(
+        account_b_profile, account_a_profile,
+        "Account B must get a separate browser profile from Account A"
+    );
+    assert!(
+        !account_b_profile.join("tabs.json").exists(),
+        "Account B must not inherit Account A's browser sign-ins"
+    );
+    fs::create_dir_all(&account_b_profile).unwrap();
+    fs::write(account_b_profile.join("tabs.json"), b"[\"account-b-site\"]").unwrap();
+
+    // 4. Signing back into Account A restores Account A's original profile without Account B's data.
+    harness
+        .block_on(
+            harness
+                .runtime_state()
+                .persist_cloud_relay_profile(Some(persisted_a.clone())),
+        )
+        .unwrap();
+    assert_eq!(
+        harness
+            .runtime_state()
+            .kernel_browser_profile_root(crate::session::DEFAULT_LOCAL_USER_ID),
+        account_a_profile
+    );
+    assert_eq!(
+        fs::read_to_string(account_a_profile.join("tabs.json")).unwrap(),
+        "[\"account-a-site\"]"
+    );
+
+    // 5. Stale/mismatched Permanent removal does NOT purge active browser profiles.
+    let mut stale = persisted_a.clone();
     stale.kernel_credential = Some("stale-grant".into());
     harness
         .block_on(
@@ -1021,21 +1066,22 @@ fn row_61_unlink_and_permanent_removal_purge_kernel_browser_profiles() {
         )
         .unwrap();
     assert!(
-        browser_profile.exists(),
-        "stale/mismatched Permanent removal must not purge active browser profile"
+        account_a_profile.exists() && account_b_profile.exists(),
+        "stale/mismatched Permanent removal must not purge browser profiles"
     );
 
-    // 4. Matching Permanent remote removal purges the browser profile on disk.
+    // 6. Matching Permanent remote removal purges ALL browser profiles on disk.
     harness
         .block_on(
-            harness
-                .runtime_state()
-                .mark_cloud_kernel_removal(persisted, crate::config::CloudKernelRemoval::Permanent),
+            harness.runtime_state().mark_cloud_kernel_removal(
+                persisted_a,
+                crate::config::CloudKernelRemoval::Permanent,
+            ),
         )
         .unwrap();
     assert!(
-        !browser_profile.exists(),
-        "Permanent kernel removal must remove kernel browser profile directory"
+        !account_a_profile.exists() && !account_b_profile.exists(),
+        "Permanent kernel removal must remove all kernel browser profile directories"
     );
 
     let _ = fixture.join().unwrap();
@@ -1043,10 +1089,10 @@ fn row_61_unlink_and_permanent_removal_purge_kernel_browser_profiles() {
 }
 
 #[test]
-fn row_61_unlink_and_permanent_removal_report_browser_profile_deletion_failures() {
+fn row_61_permanent_removal_reports_browser_profile_deletion_failures() {
     crate::test_support::isolated_env_test!();
     let _guard = crate::env_lock::lock();
-    let root = crate::test_temp_dir::TestTempDir::new("row61-unlink-failure");
+    let root = crate::test_temp_dir::TestTempDir::new("row61-permanent-removal-failure");
     let (harness, fixture) = row_61_linked_kernel(&root);
     let browser_profile = harness
         .runtime_state()
@@ -1069,32 +1115,24 @@ fn row_61_unlink_and_permanent_removal_report_browser_profile_deletion_failures(
         .with_app(|app| app.config().cloud_relay.clone())
         .expect("enrolled cloud profile");
 
-    // 1. The unlink stands, and its caller learns that the browser data stayed.
-    let unlink = harness
+    // 1. Local sign-out keeps the browser profile on disk and succeeds cleanly.
+    harness
         .dispatch(LocalDaemonRequest::LogoutCloudRelay(
             LogoutCloudRelayRequest {
                 revoke_client: false,
                 revoke_machine: false,
             },
         ))
-        .expect_err("a browser profile that stayed on disk must not read as removed")
-        .to_string();
-    assert!(
-        unlink.contains("This kernel was unlinked from Cloud.")
-            && unlink.contains("browser data was not fully removed")
-            && unlink.contains(&browser_profile.display().to_string())
-            && unlink.contains(&observations.display().to_string()),
-        "{unlink}"
-    );
+        .expect("Row 1547: sign-out keeps browser profile instead of deleting it");
     assert!(browser_profile.join("tabs.json").exists());
     assert!(
         harness
             .with_app(|app| app.config().cloud_relay.clone())
             .is_none(),
-        "the unlink is not undone"
+        "the sign-out stands"
     );
 
-    // 2. A permanent removal from Cloud reports the same failure with the removal message.
+    // 2. A permanent removal from Cloud still purges and reports browser data it could not remove.
     harness
         .block_on(
             harness
@@ -1112,7 +1150,9 @@ fn row_61_unlink_and_permanent_removal_report_browser_profile_deletion_failures(
         .to_string();
     assert!(
         removal.contains(crate::runtime::cloud_relay_control::CLOUD_KERNEL_UNLINKED_MESSAGE)
-            && removal.contains("browser data was not fully removed"),
+            && removal.contains("browser data was not fully removed")
+            && removal.contains(&browser_profile.display().to_string())
+            && removal.contains(&observations.display().to_string()),
         "{removal}"
     );
     assert!(browser_profile.join("tabs.json").exists());
@@ -1125,6 +1165,97 @@ fn row_61_unlink_and_permanent_removal_report_browser_profile_deletion_failures(
 
     let _ = fixture.join().unwrap();
     drop(harness);
+}
+
+// Row 1547: crash recovery on daemon bootstrap — restarting while signed out keeps Account A's
+// website sign-ins, and restarting after config switched to Account B (before account-owner.json
+// could update) still isolates Account B onto its own profile.
+#[test]
+fn browser_account_owner_survives_restart_while_signed_out_and_recovers_if_crash_switched_account()
+{
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let temp = crate::test_support::TestTempDir::new("kauth-browser-crash-recovery");
+    let root = temp.path();
+    std::env::set_var("CHARIOX_HOME", root);
+
+    let mut base_config = DaemonConfig::for_tests();
+    base_config.daemon_id = "kernel-a".into();
+    base_config.host_machine_id = "machine-fixture".into();
+    base_config.user_config.state.path = Some(root.join("a/state.db").to_string_lossy().into());
+
+    let make_config = |owner: Option<&str>| {
+        let mut config = base_config.clone();
+        config.cloud_relay = owner.map(|user_id| crate::config::PersistedCloudRelayProfile {
+            api_url: "https://cloud.example.test".into(),
+            relay_url: "wss://relay.example.test".into(),
+            issuer_id: "fixture".into(),
+            account_id: format!("acct-{user_id}"),
+            user_id: user_id.into(),
+            email: format!("{user_id}@example.test"),
+            account_slug: "fixture".into(),
+            realm_id: format!("realm-{user_id}"),
+            client_id: None,
+            client_alias: None,
+            machine_id: Some("machine-fixture".into()),
+            machine_credential: None,
+            kernel_id: Some("kernel-a".into()),
+            kernel_credential: Some("synthetic-kernel-grant".into()),
+            kernel_unlinked: false,
+            kernel_removal_pending: false,
+            kernel_public_key_thumbprint: None,
+            cloud_session_token: None,
+            cloud_session_expires_at_ms: None,
+            token_expires_at_ms: None,
+            direct_lease_public_key: None,
+        });
+        config
+    };
+
+    // 1. Account A boots and saves a website sign-in in the default local profile.
+    let harness_a = LocalRouterTestHarness::with_config(make_config(Some("owner-a")));
+    let account_a_profile = harness_a
+        .runtime_state()
+        .kernel_browser_profile_root(crate::session::DEFAULT_LOCAL_USER_ID);
+    fs::create_dir_all(&account_a_profile).unwrap();
+    fs::write(account_a_profile.join("tabs.json"), b"[\"account-a-site\"]").unwrap();
+    drop(harness_a);
+
+    // 2. Restarting while signed out (cloud_relay = None) keeps Account A's profile active.
+    let harness_signed_out = LocalRouterTestHarness::with_config(make_config(None));
+    assert_eq!(
+        harness_signed_out
+            .runtime_state()
+            .kernel_browser_profile_root(crate::session::DEFAULT_LOCAL_USER_ID),
+        account_a_profile,
+        "restarting while signed out must keep Account A's website sign-ins active"
+    );
+    assert_eq!(
+        fs::read_to_string(account_a_profile.join("tabs.json")).unwrap(),
+        "[\"account-a-site\"]"
+    );
+    drop(harness_signed_out);
+
+    // 3. Simulate a crash where config.toml already switched to Account B while account-owner.json
+    // still names Account A: bootstrap must route Account B to its own isolated profile.
+    let harness_b = LocalRouterTestHarness::with_config(make_config(Some("owner-b")));
+    let account_b_profile = harness_b
+        .runtime_state()
+        .kernel_browser_profile_root(crate::session::DEFAULT_LOCAL_USER_ID);
+    assert_ne!(
+        account_b_profile, account_a_profile,
+        "Account B after crash recovery must not inherit Account A's profile"
+    );
+    assert!(
+        !account_b_profile.join("tabs.json").exists(),
+        "Account B must start with a fresh browser profile"
+    );
+    assert_eq!(
+        fs::read_to_string(account_a_profile.join("tabs.json")).unwrap(),
+        "[\"account-a-site\"]",
+        "Account A's profile files must remain intact on disk"
+    );
+    drop(harness_b);
 }
 
 fn device_start() -> serde_json::Value {

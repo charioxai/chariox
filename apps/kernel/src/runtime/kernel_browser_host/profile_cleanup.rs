@@ -6,6 +6,129 @@ use std::path::Path;
 const LINUX_BROWSER_HOME_BASE: &str = "/var/lib/chariox-browser";
 
 impl KernelBrowserHost {
+    /// Stop all running browser controllers cleanly without removing any profile files on disk
+    /// (Row 1547: signing out of Cloud on a device keeps the person's Browser website sign-ins).
+    pub(crate) fn retire_browsers_for_sign_out(&self) -> Result<(), String> {
+        let (browsers, gates, _roots) = self.take_active_controllers_under_fence(false)?;
+        let _fence = PurgeFence(&self.inner);
+        for gate in gates {
+            drop(gate.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        let mut errors = Vec::new();
+        for (_, browser) in browsers {
+            let mut backend = browser
+                .lock()
+                .map_err(|_| "MD-2: browser operation lock poisoned")?;
+            if let Err(error) = backend.retire() {
+                errors.push(error);
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    /// Row 1547: align the owner Browser profile namespace with the linked Cloud account.
+    /// The first linked account claims `"local"` (keeping pre-link sign-ins). Any other account
+    /// gets its own isolated profile directory; switching accounts retires running browsers first
+    /// under the admission fence so no live Chromium crosses accounts. Signing out (`None`) keeps
+    /// the last active owner in place.
+    pub(crate) fn sync_cloud_owner(&self, user_id: Option<&str>) -> Result<(), String> {
+        let Some(user_id) = user_id.map(str::trim).filter(|id| !id.is_empty()) else {
+            return Ok(());
+        };
+        let (current, next, profile_changed) = {
+            let state = self
+                .inner
+                .lock()
+                .map_err(|_| "MD-2: browser host lock poisoned")?;
+            let current = state.account_owner.clone();
+            let next = account_owner::next_owner_for_cloud_user(&current, user_id);
+            let old_key =
+                account_owner::profile_user_key(crate::session::DEFAULT_LOCAL_USER_ID, &current);
+            let new_key =
+                account_owner::profile_user_key(crate::session::DEFAULT_LOCAL_USER_ID, &next);
+            (current, next, old_key != new_key)
+        };
+        if !profile_changed && current == next {
+            return Ok(());
+        }
+        let (browsers, gates, _roots) = if profile_changed {
+            self.take_active_controllers_under_fence(false)?
+        } else {
+            (BTreeMap::new(), Vec::new(), BTreeSet::new())
+        };
+        let _fence = profile_changed.then(|| PurgeFence(&self.inner));
+        for gate in gates {
+            drop(gate.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        let mut errors = Vec::new();
+        for (_, browser) in browsers {
+            let mut backend = browser
+                .lock()
+                .map_err(|_| "MD-2: browser operation lock poisoned")?;
+            if let Err(error) = backend.retire() {
+                errors.push(error);
+            }
+        }
+        if !next.corrupt {
+            account_owner::write_account_owner(&self.root, &next).map_err(|error| {
+                format!("Row 1547: failed to persist browser account owner: {error}")
+            })?;
+        }
+        {
+            let mut state = self
+                .inner
+                .lock()
+                .map_err(|_| "MD-2: browser host lock poisoned")?;
+            state.account_owner = next;
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    fn take_active_controllers_under_fence(
+        &self,
+        reset_account_owner: bool,
+    ) -> Result<
+        (
+            BTreeMap<String, Arc<Mutex<BrowserControllerProcessStdioBackend>>>,
+            Vec<Arc<Mutex<()>>>,
+            BTreeSet<PathBuf>,
+        ),
+        String,
+    > {
+        let mut gates = Vec::new();
+        let mut state = self
+            .inner
+            .lock()
+            .map_err(|_| "MD-2: browser host lock poisoned")?;
+        for presence in std::mem::take(&mut state.presence).into_values() {
+            presence.fence.request_cancel();
+            gates.push(presence.gate);
+        }
+        state.purges += 1;
+        let mut roots = BTreeSet::new();
+        for user in state.browsers.keys().chain(state.actors.keys()) {
+            roots.insert(self.profile_root_with_owner(user, &state.account_owner));
+        }
+        state.loaded.clear();
+        state.retire_lanes.clear();
+        state.shutdown_handles.clear();
+        state.actors.clear();
+        state.stopped_by_request.clear();
+        state.download_sessions.clear();
+        if reset_account_owner {
+            state.account_owner = account_owner::BrowserAccountOwner::default();
+        }
+        Ok((std::mem::take(&mut state.browsers), gates, roots))
+    }
+
     /// Stop all running browser controllers and remove this kernel's browser profile directories
     /// (both under `<state_dir>/kernel-browser` and, on root Linux, matching verified entries under
     /// `/var/lib/chariox-browser/<sha256(profile_root)>`). Leaves the host usable if re-linked later.
@@ -27,29 +150,8 @@ impl KernelBrowserHost {
         linux_base: Option<&Path>,
         owner_uid: u32,
     ) -> Result<(), String> {
-        let mut gates = Vec::new();
-        let (browsers, mut profile_roots) = {
-            let mut state = self
-                .inner
-                .lock()
-                .map_err(|_| "MD-2: browser host lock poisoned")?;
-            for presence in std::mem::take(&mut state.presence).into_values() {
-                presence.fence.request_cancel();
-                gates.push(presence.gate);
-            }
-            state.purges += 1;
-            let mut roots = BTreeSet::new();
-            for user in state.browsers.keys().chain(state.actors.keys()) {
-                roots.insert(self.profile_root(user));
-            }
-            state.loaded.clear();
-            state.retire_lanes.clear();
-            state.shutdown_handles.clear();
-            state.actors.clear();
-            state.stopped_by_request.clear();
-            state.download_sessions.clear();
-            (std::mem::take(&mut state.browsers), roots)
-        };
+        let (browsers, gates, mut profile_roots) =
+            self.take_active_controllers_under_fence(true)?;
         // Admission stays closed until every old controller is retired and its files are gone:
         // a controller admitted in between would reopen the profile being removed.
         let _fence = PurgeFence(&self.inner);
