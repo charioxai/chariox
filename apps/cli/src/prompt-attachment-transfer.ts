@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url"
 import type { PromptAttachmentPart } from "./cli-types.js"
 
 const MAX_INLINE_ATTACHMENT_BYTES = 32 * 1024 * 1024
+const READ_CHUNK_BYTES = 64 * 1024
 
 export type PromptAttachmentTransferOptions = {
   inlineLocalFiles: boolean
@@ -30,22 +31,32 @@ async function inlineAttachmentContents(attachment: PromptAttachmentPart): Promi
   if (attachment.contents_base64) return attachment
   const localPath = localAttachmentPath(attachment.url)
   if (!localPath) return attachment
-  const handle = await open(localPath, constants.O_RDONLY | constants.O_NONBLOCK)
+  const handle = await open(localPath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
   try {
-    const stat = await handle.stat()
-    if (!stat.isFile()) {
-      throw new Error(`prompt attachment ${localPath} must be a regular file`)
+    const info = await handle.stat()
+    if (!info.isFile()) {
+      throw new Error(`Prompt attachment must be a regular file: ${localPath}`)
     }
-    if (stat.size > MAX_INLINE_ATTACHMENT_BYTES) {
-      throw new Error(`prompt attachment ${localPath} exceeds maximum inline size of ${MAX_INLINE_ATTACHMENT_BYTES} bytes`)
+    if (info.size > MAX_INLINE_ATTACHMENT_BYTES) {
+      throw new Error(`Prompt attachment exceeds maximum inline size of ${MAX_INLINE_ATTACHMENT_BYTES} bytes: ${localPath}`)
     }
-    const bytes = await handle.readFile()
-    if (bytes.byteLength > MAX_INLINE_ATTACHMENT_BYTES) {
-      throw new Error(`prompt attachment ${localPath} exceeds maximum inline size of ${MAX_INLINE_ATTACHMENT_BYTES} bytes`)
+    // Read until EOF rather than trusting stat.size: virtual regular files like /proc/* report size 0.
+    const chunks: Buffer[] = []
+    let total = 0
+    while (true) {
+      const remaining = MAX_INLINE_ATTACHMENT_BYTES + 1 - total
+      const chunk = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, remaining))
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null)
+      if (bytesRead === 0) break
+      total += bytesRead
+      if (total > MAX_INLINE_ATTACHMENT_BYTES) {
+        throw new Error(`Prompt attachment exceeds maximum inline size of ${MAX_INLINE_ATTACHMENT_BYTES} bytes: ${localPath}`)
+      }
+      chunks.push(bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead))
     }
     return {
       ...attachment,
-      contents_base64: bytes.toString("base64"),
+      contents_base64: Buffer.concat(chunks, total).toString("base64"),
     }
   } finally {
     await handle.close()
