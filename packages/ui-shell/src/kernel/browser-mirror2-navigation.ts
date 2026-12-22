@@ -10,13 +10,9 @@ const CONTENT_TAGS = new Set(['input', 'textarea', 'select', 'button', 'img', 's
 const SAMPLE_Y = [8, 24, 64, 160, 320, 600] as const
 const SAMPLE_X = [8, 64, 160, 320, 640, 960, 1200] as const
 
-function hasNonEmptyTextChild(element: Element): boolean {
-  const children = element.childNodes
-  for (let i = 0; i < children.length; i += 1) {
-    const child = children[i]!
-    if (child.nodeType === 3 && child.textContent!.trim()) return true
-  }
-  return false
+// The text nodes an element shows itself: its own, and the direct ones of its open shadow root.
+function* ownTexts(element: Element): Generator<Node> {
+  for (const container of [element, element.shadowRoot]) for (const child of container?.childNodes ?? []) if (child.nodeType === 3 && child.textContent!.trim()) yield child
 }
 
 function composedParent(node: Node): Element | null {
@@ -67,7 +63,7 @@ export function hasVisibleMirrorContent(doc: Document): boolean {
       || opaque || style.backgroundImage !== 'none' || element.scrollHeight > element.clientHeight || element.scrollWidth > element.clientWidth) && visible(element, element.getBoundingClientRect())
   }
   const text = (node: Node): boolean => {
-    const parent = node.parentElement
+    const parent = node.parentElement ?? (node.parentNode as ShadowRoot | null)?.host
     if (!parent || parent.localName === 'style' || parent.localName === 'script' || !node.textContent?.trim()) return false
     const range = doc.createRange(); range.selectNodeContents(node)
     return visible(parent, range.getBoundingClientRect())
@@ -93,10 +89,10 @@ export function hasVisibleMirrorContent(doc: Document): boolean {
       const px = Math.min(SAMPLE_X[xi]!, view.innerWidth - 1)
       for (const element of elementsAt(doc, px, py)) {
         if (content(element)) return true
-        const children = element.childNodes
-        for (let ci = 0; ci < Math.min(children.length, 32); ci += 1) {
-          const child = children[ci]!
-          if (child.nodeType === 3 && text(child)) return true
+        let count = 0
+        for (const node of ownTexts(element)) {
+          if (text(node)) return true
+          if (++count === 32) break
         }
       }
     }
@@ -117,7 +113,7 @@ export function mirrorContentCoverage(doc: Document): number {
       if (Number(style.opacity) === 0 || inTransparentAncestor(element, view)) break
       if (style.visibility === 'visible' && (CONTENT_TAGS.has(element.localName) || style.backgroundImage !== 'none'
         || style.backgroundColor !== 'rgba(0, 0, 0, 0)' && style.backgroundColor !== 'rgb(255, 255, 255)'
-        || hasNonEmptyTextChild(element))) { hits++; break }
+        || !ownTexts(element).next().done)) { hits++; break }
     }
   }
   return hits / 160
