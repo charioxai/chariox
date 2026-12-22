@@ -4102,6 +4102,7 @@ fn row_1281_per_agent_additions_override_default_choice_and_person_call_omits_pr
     assert_eq!(person_answered.audit.system_prompt_version, None);
 }
 
+#[test]
 fn row_1425_hand_to_agent_transitions_person_call_to_call_agent_and_take_over_returns_it() {
     crate::test_support::isolated_env_test!();
     let rig = Rig::new("call-agent-1425-hand-to-agent");

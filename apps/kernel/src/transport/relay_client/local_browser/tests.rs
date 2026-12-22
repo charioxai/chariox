@@ -2905,6 +2905,7 @@ fn direct_renew_uses_the_open_screen_and_rechecks_its_authority() {
 
 mod screen_signal;
 
+#[test]
 fn local_browser_revocation_uses_config_watch_without_250ms_poll() {
     let source = std::fs::read_to_string(
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))

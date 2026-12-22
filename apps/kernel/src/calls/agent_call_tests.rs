@@ -1069,6 +1069,7 @@ async fn take_over_while_dialing_or_ringing_out_hands_microphone_to_person_and_s
     }
 }
 
+#[tokio::test]
 async fn row_1425_hand_to_agent_cuts_handset_mic_switches_handler_and_round_trips_with_take_over() {
     let phone = Phone::new("calls-1425-hand-to-agent").await;
     let (ringing, modem_call_id) = phone.ring("+491701234567").await;
