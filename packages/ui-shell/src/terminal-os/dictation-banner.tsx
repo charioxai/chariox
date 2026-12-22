@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shared inline dictation error banner (including one-tap Unmute when muted), lazy-loaded out of the initial bundle.
 // Active listening uses the neutral bottom-row DictationWaveform instead of a top status banner. No font-size declarations (TS1).
+import { memo } from "react"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 
 export const dictationBannerStyles = `
@@ -13,7 +14,7 @@ export const dictationBannerStyles = `
 `
 warmHeadStyle("dictation-banner", dictationBannerStyles)
 
-export function DictationBanner({
+export const DictationBanner = memo(function DictationBanner({
   problem,
   actionLabel,
   actionBusy,
@@ -37,6 +38,6 @@ export function DictationBanner({
       <button type="button" className="dictation-dismiss" data-action="dismiss-dictation-error" aria-label="Dismiss dictation error" onMouseDown={event => event.preventDefault()} onPointerDown={event => event.preventDefault()} onClick={onDismiss}>×</button>
     </div>
   )
-}
+})
 
 export default DictationBanner

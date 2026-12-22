@@ -613,7 +613,7 @@ export const promptHasCode = (text: string) => PROMPT_CODE.test(text) && !agentM
 const PROMPT_FENCE = /^```([^\n`]*)\n([\s\S]*?)\n?```[ \t]*$/gm
 
 /** The person's prompt with its code as code: a fenced block as the replies draw it, `inline` spans in code type; the rest as typed. */
-export function PromptWithCode({ text }: { readonly text: string }) {
+export const PromptWithCode = memo(function PromptWithCode({ text }: { readonly text: string }) {
   const parts: ReactNode[] = []
   const words = (value: string, key: number) => value.trim() ? <p key={key}>{value.replace(/^\n+|\n+$/g, "").split(/(`[^`\n]+`)/).map((part, index) => /^`[^`\n]+`$/.test(part) ? <code key={index} className="inline">{part.slice(1, -1)}</code> : part)}</p> : null
   let from = 0
@@ -625,7 +625,7 @@ export function PromptWithCode({ text }: { readonly text: string }) {
   }
   parts.push(words(text.slice(from), from))
   return <>{parts}</>
-}
+})
 
 /** A turn's entries in kernel order, with long messages joined from their blobs and the blobs they leave. */
 function turnContent(turn: SessionHistoryOutlineTurn, transcript: Transcript, agentId: string) {

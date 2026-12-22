@@ -14955,3 +14955,29 @@ test("1394 Wave 168: AppView progress bar animates via composited scaleX and sec
   const appViewSrc = readFileSync(new URL("../../src/terminal-os/programs/app-view-window.tsx", import.meta.url), "utf8")
   assert.match(appViewSrc, /transform:\s*`scaleX\(\$\{determinatePercent \/ 100\}\)`/, "AppView determinate progress bar must scale via transform scaleX")
 })
+
+test("1394 Wave 169: shell banners, presence chunk, kernel status, overview, setup rows, PromptWithCode, and AssistantThread memoize", async () => {
+  const { AgentPresenceLayer, AgentPresencePill } = await import("./ui-actions/agent-presence-chunk.js")
+  const { DictationBanner } = await import("./dictation-banner.js")
+  const { NotificationBanner } = await import("./notification-banner.js")
+  const { KernelStatusOf, KernelStatusLine } = await import("./kernel-status.js")
+  const { RoomSetupRows } = await import("./room-setup.js")
+  const { PaneOverview } = await import("./pane-overview.js")
+  const { PromptWithCode } = await import("./room-transcript.js")
+  const { AssistantThread } = await import("./assistants/assistant-thread.js")
+
+  for (const [name, comp] of [
+    ["AgentPresenceLayer (chunk)", AgentPresenceLayer],
+    ["AgentPresencePill (chunk)", AgentPresencePill],
+    ["DictationBanner", DictationBanner],
+    ["NotificationBanner", NotificationBanner],
+    ["KernelStatusOf", KernelStatusOf],
+    ["KernelStatusLine", KernelStatusLine],
+    ["RoomSetupRows", RoomSetupRows],
+    ["PaneOverview", PaneOverview],
+    ["PromptWithCode", PromptWithCode],
+    ["AssistantThread", AssistantThread],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+})

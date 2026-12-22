@@ -93,11 +93,11 @@ export const KernelStatus = memo(function KernelStatus({ connectivity, name, bus
 })
 
 /** Renders the central status dot for a kernel id from the store without views reading connection state. */
-export function KernelStatusOf({ kernels, id, name }: { readonly kernels: { readonly byId: Readonly<Record<string, { readonly connectivity: KernelConnectivity; readonly machinePresence?: KernelsState["byId"][string]["machinePresence"]; readonly link?: KernelsState["byId"][string]["link"]; readonly failedAttempts?: number } | undefined>> }; readonly id: string; readonly name?: string }) {
+export const KernelStatusOf = memo(function KernelStatusOf({ kernels, id, name }: { readonly kernels: { readonly byId: Readonly<Record<string, { readonly connectivity: KernelConnectivity; readonly machinePresence?: KernelsState["byId"][string]["machinePresence"]; readonly link?: KernelsState["byId"][string]["link"]; readonly failedAttempts?: number } | undefined>> }; readonly id: string; readonly name?: string }) {
   const item = kernels.byId[id]
   const connectivity = item ? (item.machinePresence !== undefined ? kernelConnectivity({ connectivity: item.connectivity, machinePresence: item.machinePresence, link: item.link, failedAttempts: item.failedAttempts }) : item.connectivity) : null
   return <KernelStatus connectivity={connectivity} name={name} />
-}
+})
 
 /** Primitive signature for KernelConnectivity so stores ignore healthy heartbeat churn that leaves connectivity unchanged. */
 export function kernelConnectivitySignature(connectivity: KernelConnectivity | null): string {
@@ -163,7 +163,7 @@ export const LiveKernelStatus = memo(function LiveKernelStatus({ kernelsStore, i
 })
 
 /** The indicator with its words, for a row that names the kernel's state; a kernel that needs an update also says how to update it. */
-export function KernelStatusLine({ source, name, updateAdvice = "Update Chariox on that machine and restart it.", detail }: { readonly source: { readonly connectivity?: KernelConnectivity | null }; readonly name?: string; readonly updateAdvice?: string; /** Words that stay readable on hover beside the status, such as the relay's own error. */ readonly detail?: string | null }) {
+export const KernelStatusLine = memo(function KernelStatusLine({ source, name, updateAdvice = "Update Chariox on that machine and restart it.", detail }: { readonly source: { readonly connectivity?: KernelConnectivity | null }; readonly name?: string; readonly updateAdvice?: string; /** Words that stay readable on hover beside the status, such as the relay's own error. */ readonly detail?: string | null }) {
   if (!source.connectivity) return null
   return <span className="machines-status" data-tooltip={detail ?? undefined} data-tooltip-placement={detail ? "bottom" : undefined}><KernelStatus connectivity={source.connectivity} name={name} /><span>{connectivityLabel(source.connectivity)}{source.connectivity.state === "needs-update" && <span className="machines-step"> · {updateAdvice}</span>}</span></span>
-}
+})

@@ -214,12 +214,13 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
     recordBannerArrival(entry, soundedArrivals.current)
     if (audible) playNotificationChime()
   }, [hidden, entry, quiet, audible])
+  const openEntry = useCallback((item: InboxEntry) => openBannerTarget(item, targets), [targets])
   // Checked again as the banner draws: the queue catches up with a Do Not Disturb change one render later.
   if (hidden || !entry || quiet) return null
-  return <NotificationBanner entry={entry} compact={compact} audible={audible} onOpen={item => openBannerTarget(item, targets)} onClose={dismiss} />
+  return <NotificationBanner entry={entry} compact={compact} audible={audible} onOpen={openEntry} onClose={dismiss} />
 })
 
-export function NotificationBanner({
+export const NotificationBanner = memo(function NotificationBanner({
   entry,
   compact,
   audible = true,
@@ -306,4 +307,4 @@ export function NotificationBanner({
         </div>
       </div>
   )
-}
+})
