@@ -190,7 +190,22 @@ export function providerAccountWarning(
   return `${selected?.label ?? accountProfileId ?? "Default account"} ${requirement}${alternative ? `, or select signed-in account ${alternative.label}` : ""}.`
 }
 
-const FREE_OPENCODE_MODEL_LEAVES = new Set(["big-pickle", "gpt-5-nano"])
+/**
+ * The warning for an account that is signed out, for a provider nobody chose: a new Room or Assistant does not
+ * start on it by default. Unchecked, signed-in and exhausted accounts, and free OpenCode models, have none.
+ */
+export function signedOutAccountWarning(
+  provider: string,
+  profiles: readonly ProviderAccountProfile[],
+  accountProfileId: string,
+  model?: string | null,
+): string | null {
+  const selected = providerAccountProfilesForProvider(provider, profiles).find((profile) => profile.profile_id === accountProfileId)
+  if (!selected || selected.auth_state === "authenticated" || selected.auth_state === "unknown") return null
+  return providerAccountWarning(provider, profiles, accountProfileId, null, model)
+}
+
+const FREE_OPENCODE_MODEL_LEAVES =new Set(["big-pickle", "gpt-5-nano"])
 
 /** Account row label shown when a free OpenCode model runs without any signed-in account. */
 export const FREE_OPENCODE_ACCOUNT_LABEL = "Free model · no sign-in needed"

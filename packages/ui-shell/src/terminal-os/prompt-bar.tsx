@@ -1144,6 +1144,7 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
               formRows: footerNewRoom?.kernel === machineId ? footerNewRoom.form.rows : undefined,
               picks: footerNewRoom?.kernel === machineId ? newRoomSelection.picks : {},
               ensure: onEnsureDefaultAssistant,
+              refuse: notify,
             }),
             adopt: (req, row) => {
               const before = recipientState.current

@@ -657,8 +657,11 @@ fn update_agent_profile_refreshes_stale_catalog_and_accepts_upgraded_cli_model()
         };
         let key =
             crate::runtime::provider_catalog_control::provider_catalog_cache_key(owner, &request);
-        // Prime stale entry with matching binary revision but old model list.
-        let current_rev = crate::provider::provider_catalog_executables_revision(Some("codex"));
+        // Prime stale entry with matching binary and account revision but old model list.
+        let registry = app.lock().await.provider_account_profile_registry();
+        let current_rev = crate::runtime::provider_catalog_control::provider_catalog_revision(
+            &registry, &request,
+        );
         let generation = projection.invalidation_generation();
         let old_catalog = OpenCodeProviderCatalog {
             all: vec![OpenCodeProviderInfo {

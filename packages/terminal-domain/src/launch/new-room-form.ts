@@ -6,7 +6,7 @@
 import type { KernelLaunch } from "../navigator/launch-store.js"
 import type { KernelId } from "../platform/kernel-link.js"
 import type { Collaborator, CollaborationLevel } from "../control-plane/control-plane.js"
-import { FREE_OPENCODE_ACCOUNT_LABEL, isFreeOpenCodeModel, providerAccountOptionLabel, providerAccountProfilesForProvider, type ProviderAccountProfile } from "./account-options.js"
+import { FREE_OPENCODE_ACCOUNT_LABEL, isFreeOpenCodeModel, providerAccountOptionLabel, providerAccountProfilesForProvider, signedOutAccountWarning, type ProviderAccountProfile } from "./account-options.js"
 import { catalogModelNamedBy, catalogModelOptions, formatBackendProviderLabel, isAlternateBackendProvider, modelIdForBackend, modelOptionServiceLabel, modelVariants, providerCatalogBackendOptions, providerHostsThirdPartyModels, recognizedBackendProviderId, selectConfiguredModel, selectConfiguredVariant, type BackendProviderId } from "./provider-catalog.js"
 import { launchCatalogScopeKey, type LaunchWorktree } from "./launch-data.js"
 
@@ -150,6 +150,8 @@ export function resolveNewRoom(input: NewRoomFormInput): NewRoomForm {
     : picks.provider && providerOptions.includes(picks.provider as BackendProviderId) ? picks.provider as BackendProviderId
     : configuredProvider ? (providerOptions.includes(configuredProvider) ? configuredProvider : defaultProviderOptions[0] ?? null)
     : signedIn ?? defaultProviderOptions[0] ?? null
+  // No one chose this provider and none in the reply is signed in: its account must not be a signed-out one (tracker#387).
+  const fallbackProvider = provider !== null && provider !== picks.provider && provider !== configuredProvider && signedIn === undefined
 
   const profiles: readonly ProviderAccountProfile[] = provider && accounts ? providerAccountProfilesForProvider(provider, accounts) : []
   // A kernel that reports no accounts with its catalog (before protocol 534) takes the account `default` it names itself.
@@ -269,6 +271,10 @@ export function resolveNewRoom(input: NewRoomFormInput): NewRoomForm {
     if (accounts !== null && profiles.length === 0 && !freeOpenCodeNoAccount) return `${formatBackendProviderLabel(provider)} has no account on this machine. Sign in to it there first`
     if (modelCatalog === null) return provider && account ? launch.accountCatalogProblems?.[launchCatalogScopeKey({ provider, account })] ?? "Reading this account’s models…" : "Reading this account’s models…"
     if (model === null) return `${formatBackendProviderLabel(provider)} offers no model on this machine`
+    if (fallbackProvider && accounts !== null && account !== null && picks.account === undefined) {
+      const signedOut = signedOutAccountWarning(provider, accounts, account, model.id)
+      if (signedOut) return signedOut
+    }
     if (!workspaceId || !worktree) return "This machine has no workspace ready for a new Room"
     if (account === null) return `Connecting to ${input.kernelName}…`
     return null
