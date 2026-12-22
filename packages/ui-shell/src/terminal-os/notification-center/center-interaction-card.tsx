@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, type ReactNode } from "react"
-import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
+import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { isStoppedWork, sudoCardContent, type RoomInteraction } from "@chariox/terminal-domain"
 import { ActionControl } from "../action-control.js"
 import type { InteractionActions } from "../interaction-stripes.js"

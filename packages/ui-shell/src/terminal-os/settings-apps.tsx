@@ -3,7 +3,7 @@
 // Settings > Apps: installed Chariox Apps (including background/headless Apps with their state and Uninstall)
 // and the selected machine's browser restart & signed-in sites controls in one uniform row layout.
 import { memo, useEffect, useRef, useState } from "react"
-import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
+import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { appDisplayName, isSystemAppId, kernelSupportsBrowserH264, kernelSupportsBrowserRestart, kernelSupportsBrowserSignedInSites, type AppInstallationRecord, type KernelBrowserH264, type KernelId, type Navigator, type OutlineKernel, type RoomApp } from "@chariox/terminal-domain"
 import { appInstallationsResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"

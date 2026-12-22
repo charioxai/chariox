@@ -159,7 +159,7 @@ Per `docs/RUNTIME_CARD_RULES.md`, only individually registered types in `docs/ru
 | Vault locked during sync / send / setup | Vault card | `vault_unlock` |
 | Redacted app-password entry / browser secret capture | Vault card | `vault_secret_request`, `credential_secret_capture`, `credential_enrollment` |
 | Owner approval to bind a newly authenticated mail account to `com.chariox.mail` during agent setup | App binding card | `app_binding_permission` |
-| Agent invoking `mail_send` (when no standing grant or `/sudo`) or `mail_delete_permanent` | Confirmation card (`APP-CONFIRM-01`) | `app_view_confirmation` (M1 registers static action copy `copy.inspect_full_input = "Inspect full input"` on `app_view_confirmation` in `docs/runtime-card-types.json` and regenerates `packages/kernel-client/src/runtime-card-types.ts`; clients consume `runtimeCardCopy.app_view_confirmation.inspect_full_input` directly) |
+| Agent invoking `mail_send` (when no standing grant or `/sudo`) or `mail_delete_permanent` | Confirmation card (`APP-CONFIRM-01`) | `app_view_confirmation` (M1 registers static action copy `copy.inspect_full_input = "Inspect full input"` on `app_view_confirmation` in `docs/runtime-card-types.json` and regenerates `packages/kernel-client/src/runtime-card-copy.ts`; clients consume `runtimeCardCopy.app_view_confirmation.inspect_full_input` directly) |
 | Agent invoking `mail_unsubscribe` | Action approval card | `app_view_action` |
 | Agent asking owner to decide next step during setup (e.g. M365 tenant blocks IMAP -> ask admin vs switch account; untrusted server certificate) | Agent question card | `Question` |
 | Agent notifying owner of mail triage result when asked | Notice | `notify_person_notice_origin_agent` |

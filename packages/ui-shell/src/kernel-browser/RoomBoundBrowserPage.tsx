@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import {runtimeCardCopy} from "@chariox/kernel-client/runtime-card-types"
+import {runtimeCardCopy} from "@chariox/kernel-client/runtime-card-copy"
 import {memo,useEffect,useRef,useState} from "react"
 import {retryDelayAfter} from "@chariox/terminal-domain"
 import type {KernelId,RoomBrowserBinding,RoomBrowserRegion,RoomEnvironmentSnapshot} from "@chariox/terminal-domain"

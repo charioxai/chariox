@@ -4,7 +4,7 @@
 // The App's own preview of the exact input sits directly on the card when its backend serves structured rows and no browser region is
 // required; raw JSON input stays tucked under Technical details by default while remaining inspectable.
 import { memo, useState } from "react"
-import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
+import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { hasInlineAppConfirmationPreview, type AppConfirmation, type RoomInteraction, type RoomInteractionChoice } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
 
