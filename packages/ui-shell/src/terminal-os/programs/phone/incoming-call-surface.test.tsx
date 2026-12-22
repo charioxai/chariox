@@ -189,6 +189,56 @@ test("row 1546 a card answered just as the caller's name arrives does not come b
   assert.ok(screen(), "a call that could not be declined rings on")
 })
 
+for (const locked of [false, true]) {
+  test(`row 1546 ${locked ? "a locked" : "an open"} phone tells its kernel once for each call that the ringing screen is drawn`, async t => {
+    const phoneKernel = new FakeKernel(id("phone-1"))
+    const entries: KernelEntry[] = [
+      { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+    ]
+    const reports: string[] = []
+    const shell = await mount(t, { kernels: [phoneKernel], entries, compact: true, localKernelId: id("phone-1"), callScreenDrawn: (card, agoMs) => {
+      assert.ok(shell.doc.querySelector(`[data-incoming-call-fullscreen='${card}'] [data-choice-id='answer']:not(:disabled)`))
+      assert.ok(agoMs >= 0 && agoMs < 1000, String(agoMs))
+      reports.push(card)
+    } })
+    await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1041 }) })
+    if (locked) {
+      const lock = { pin_configured: true, pin_length: 4, locked: true, chariox_locked: true, shell_locked: false, screen_blanked: false, failed_attempts: 0, enforced_for_client: true }
+      await act(async () => phoneKernel.emit({
+        event: "kernel_resource_changed", resource: "device_area", params: { area: "lock" }, revision: "locked",
+        body: { snapshot: { data: { result: { op: "lock", lock } } } },
+      }))
+    }
+    const show = async (...cards: ReturnType<typeof incomingCallInteraction>[]) => {
+      phoneKernel.kernelAccessInteractions = cards
+      await act(async () => { await phoneKernel.pushResources([{ resource: "person_inbox", params: {}, known_revision: null }]) })
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 100)) })
+    }
+    await show(incomingCallInteraction("c1"))
+    assert.equal(shell.doc.querySelector("[data-incoming-call-fullscreen]")?.getAttribute("data-over-lock") ?? null, locked ? "true" : null)
+    assert.deepEqual(reports, ["call-ring-c1"])
+    await show(incomingCallInteraction("c1", "+491705550101", "Anna"))
+    assert.deepEqual(reports, ["call-ring-c1"], "the name is no new screen")
+    await show()
+    await show(incomingCallInteraction("c2"))
+    assert.deepEqual(reports, ["call-ring-c1", "call-ring-c2"])
+  })
+}
+
+test("row 1546 a page that only shows the banner of another machine's call tells nothing", async t => {
+  const phoneKernel = new FakeKernel(id("phone-1"))
+  const entries: KernelEntry[] = [
+    { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+  ]
+  phoneKernel.kernelAccessInteractions = [incomingCallInteraction("c1")]
+  const reports: string[] = []
+  const shell = await mount(t, { kernels: [phoneKernel], entries, compact: false, callScreenDrawn: card => { reports.push(card) } })
+  await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1041 }) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 100)) })
+  assert.ok(shell.doc.querySelector("[data-incoming-call-banner='call-ring-c1']"))
+  assert.deepEqual(reports, [])
+})
+
 for (const [where, compact, surfaceName] of [["on the phone", true, "fullscreen"], ["on another device", false, "banner"]] as const) {
   test(`row 1568 a call that cuts the phone's internet says ${where} why the agent cannot answer and offers only Answer and Decline`, async t => {
     const why = "Incoming call. There’s no internet during this call, so your agent can’t answer"

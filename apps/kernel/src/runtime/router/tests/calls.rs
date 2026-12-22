@@ -589,6 +589,64 @@ fn ringing_card_info_log_traces_the_winning_choice_and_external_closures_without
 }
 
 #[test]
+fn row_1546_the_first_drawn_ringing_screen_of_each_call_is_logged_once_with_its_time() {
+    crate::test_support::isolated_env_test!();
+    let path = crate::logging::init_process_logger("calls-test").unwrap();
+    let harness = LocalRouterTestHarness::new();
+    let state = harness.runtime_state();
+    signal(&harness, ModemSignal::Modems);
+    let drawn = || {
+        drop(crate::logging::ProcessLogGuard);
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|row| row["message"] == "incoming_call drawn")
+            .collect::<Vec<_>>()
+    };
+
+    let call_of = |card: &RuntimeInteraction| {
+        let call_id = card.id().strip_prefix("call-ring-").unwrap();
+        call_id.to_owned()
+    };
+    let (_, scope, card) = ring(&harness, "+491705550101");
+    let call_id = call_of(&card);
+    for other in ["call-ring-another", call_id.as_str(), ""] {
+        state.call_screen_drawn(other, 0);
+    }
+    assert!(drawn().is_empty(), "only the card of a ringing call counts");
+
+    let before = crate::session::unix_epoch_ms();
+    state.call_screen_drawn(card.id(), 40);
+    let after = crate::session::unix_epoch_ms();
+    // The page was loaded again while it rang.
+    state.call_screen_drawn(card.id(), 0);
+    let rows = drawn();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["component"], "calls.card");
+    assert_eq!(rows[0]["call_id"], call_id);
+    assert_eq!(rows[0]["card_id"], card.id());
+    let at = rows[0]["drawn_at_ms"].as_u64().unwrap();
+    assert!((before - 40..=after - 40).contains(&at));
+    let started = state.calls().open_call(&call_id).unwrap().started_at_ms;
+    assert_eq!(rows[0]["after_call_ms"], at.saturating_sub(started));
+    assert!(!rows[0].to_string().contains("491705550101"));
+
+    tap(&harness, &scope, &card, "decline");
+    wait_until(&harness, "the call to end", || {
+        ringing_cards(&harness, "phone").is_empty()
+    });
+    let (_, scope, card) = ring(&harness, "+491705550102");
+    let second = call_of(&card);
+    tap(&harness, &scope, &card, "decline");
+    wait_until(&harness, "the second call to end", || {
+        state.calls().open_call(&second).is_none()
+    });
+    state.call_screen_drawn(card.id(), 0);
+    assert_eq!(drawn().len(), 1, "a call that ended first is not logged");
+}
+
+#[test]
 fn cell_1_a_ringing_call_reaches_every_client_and_is_answered_or_declined_from_any_with_the_history_right(
 ) {
     let mut config = crate::DaemonConfig::for_tests();

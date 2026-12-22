@@ -1142,6 +1142,62 @@ fn phone_timing_requires_opt_in_and_an_authenticated_local_session() {
     });
 }
 
+#[test]
+fn a_call_screen_report_needs_this_pages_origin_and_session_and_answers_the_same_for_any_card() {
+    large_stack(async {
+        let kernel = Kernel::new();
+        let ui_dir = make_ui_dir();
+        let endpoint_dir = tempfile::tempdir().unwrap();
+        let handle = kernel
+            .direct
+            .enable_local_ui(
+                ui_dir.path().to_path_buf(),
+                endpoint_dir.path().join("local-ui.json"),
+            )
+            .await
+            .unwrap();
+        let port = handle.port();
+        let (cookie, _) =
+            redeem_ticket(port, &mint_ticket(port, handle.owner_secret()).await).await;
+        let own = format!("http://127.0.0.1:{port}");
+        let report = r#"{"card":"call-ring-none","ago_ms":3}"#;
+        for (origin, cookie, body, status) in [
+            (own.as_str(), cookie.as_str(), report, 200),
+            (own.as_str(), "", report, 403),
+            ("http://127.0.0.1:1", cookie.as_str(), report, 403),
+            ("https://example.test", cookie.as_str(), report, 403),
+            (
+                own.as_str(),
+                cookie.as_str(),
+                r#"{"card":"call-ring-none"}"#,
+                400,
+            ),
+            (
+                own.as_str(),
+                cookie.as_str(),
+                r#"{"card":"c","ago_ms":-1}"#,
+                400,
+            ),
+            (
+                own.as_str(),
+                cookie.as_str(),
+                r#"{"card":"c","ago_ms":1,"number":"1"}"#,
+                400,
+            ),
+        ] {
+            let request = format!(
+                "POST {LOCAL_UI_CALL_SCREEN_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            );
+            assert_eq!(
+                parse_http_status(&raw_http(port, &request).await),
+                status,
+                "{origin} {body}"
+            );
+        }
+    });
+}
+
 /// Sends one request on an open page and returns the kernel's answer.
 async fn page_request(
     socket: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,

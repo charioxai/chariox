@@ -30,6 +30,8 @@ pub(super) struct TrackedCall {
     /// True while a Contacts lookup runs for this call and once one was answered, so unknown callers
     /// are not re-queried on every mute/speaker/state update.
     pub(super) contact_lookup_attempted: bool,
+    /// The phone's own page has said that it drew the ringing screen; later reports of this call are repeats.
+    pub(super) screen_drawn: bool,
 }
 
 /// What a `Place` request led to.
@@ -183,6 +185,17 @@ impl CallService {
             .map(|tracked| tracked.snapshot.clone())
     }
 
+    /// Takes the first report that the ringing screen of this call is drawn. None once it was told, and for a call
+    /// that does not ring here.
+    pub(crate) fn take_screen_drawn(&self, call_id: &str) -> Option<CallSnapshot> {
+        let mut state = self.lock();
+        let tracked = state.calls.get_mut(call_id).filter(|tracked| {
+            tracked.snapshot.state == CallState::RingingIn && !tracked.screen_drawn
+        })?;
+        tracked.screen_drawn = true;
+        Some(tracked.snapshot.clone())
+    }
+
     /// The person's "Agent answers" could not be done: the call keeps ringing and shows why.
     pub fn mark_agent_unavailable(&self, call_id: &str, reason: &str) -> Option<CallSnapshot> {
         let mut state = self.lock();
@@ -306,6 +319,7 @@ impl CallService {
                                 acting: false,
                                 routing: false,
                                 contact_lookup_attempted: false,
+                                screen_drawn: false,
                             },
                         );
                     }
@@ -329,6 +343,7 @@ impl CallService {
                                 acting: false,
                                 routing: false,
                                 contact_lookup_attempted: false,
+                                screen_drawn: false,
                             },
                         );
                     }
@@ -489,6 +504,7 @@ impl CallService {
                 acting: false,
                 routing: false,
                 contact_lookup_attempted: false,
+                screen_drawn: false,
             },
         );
         snapshot
@@ -1101,6 +1117,7 @@ impl CallService {
                 acting: true,
                 routing: false,
                 contact_lookup_attempted,
+                screen_drawn: false,
             },
         );
         (snapshot, false)
