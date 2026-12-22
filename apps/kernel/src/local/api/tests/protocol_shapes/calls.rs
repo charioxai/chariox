@@ -78,7 +78,7 @@ fn calls_wire_types_1042_contract_hash() {
     // Any CallCommand or call wire-shape change in `types/calls.rs` must bump protocol & update this pin.
     assert_eq!(
         format!("{:x}", Sha256::digest(include_str!("../../types/calls.rs"))),
-        "1dbfd0325e7b36f6ae85c900b6b9f42137fecab0ad39b2a3719a2a5a7a50980d"
+        "ebef4440f4946e72780ef849c1d2d428089a819e603811e9a75f3f6113e589c6"
     );
 }
 

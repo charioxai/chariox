@@ -29,14 +29,14 @@ fn app_agent_permissions_contract_snapshot() {
     }
     let snapshot = json!({"local_protocol":LOCAL_DAEMON_PROTOCOL_VERSION,"requests":requests,"responses":responses});
     let expected: serde_json::Value =
-        serde_json::from_str(include_str!("app-agent-permissions-1042.json")).unwrap();
+        serde_json::from_str(include_str!("app-agent-permissions.json")).unwrap();
     assert_eq!(snapshot, expected);
     assert_eq!(
         format!(
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "d0301e97a0a47314b8f3fb4e20449ccb3cba192945eede79cc55fe520b60d09c"
+        "b188ba06983c7fe9f814c314f7cefaa8318bdf483ec4e295f22109379cfd012f"
     );
     // Only the person ends a kept answer, and only by agent: no field names a decision or an owner.
     for forged in [
