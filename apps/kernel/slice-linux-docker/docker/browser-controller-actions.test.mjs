@@ -781,3 +781,97 @@ test("MP-08/MP-10/MP-11 owner code without a document URL cannot fall back to na
   }));
   assert.equal(f.connection.calls.some(call => call.method.startsWith("Input.")), false);
 });
+
+test("Row 1449: dispatchMouseEvent cancels dialogWaiter when Input.dispatchMouseEvent rejects", async () => {
+  let cancelled = 0;
+  let waitCreated = 0;
+  const connection = {
+    async send(method) {
+      if (method === "Page.getFrameTree") return { frameTree: { frame: { loaderId: "loader-a" } } };
+      if (method === "DOM.resolveNode") return { object: { objectId: "obj-1" } };
+      if (method === "Runtime.callFunctionOn") {
+        return { result: { value: { state: "ready", x: 30, y: 20, width: 40, height: 20 } } };
+      }
+      if (method === "Input.dispatchMouseEvent") {
+        throw Object.assign(new Error("target closed"), { code: "browser_cdp_command_failed" });
+      }
+      if (method === "Runtime.releaseObject") return {};
+      throw new Error(`unexpected ${method}`);
+    },
+    waitForEvent() {
+      waitCreated += 1;
+      return {
+        promise: new Promise(() => {}),
+        cancel() { cancelled += 1; },
+      };
+    },
+  };
+  await assert.rejects(
+    performBrowserAction({
+      connection,
+      sessionId: "s1",
+      targetId: "t1",
+      documentId: "loader-a",
+      nodeRef: "backend:10",
+      action: { kind: "click" },
+      sleep: async () => {},
+    }),
+    /target closed/,
+  );
+  assert.equal(waitCreated, 1, "dialog waiter was created");
+  assert.equal(cancelled, 1, "dialog waiter must be cancelled on command rejection");
+});
+
+test("Row 1449: default performBrowserAction poll sleep wakes immediately on AbortSignal", async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  const origSetTimeout = globalThis.setTimeout;
+  let scheduledMs = 0;
+  let cleared = false;
+  globalThis.setTimeout = (fn, ms) => {
+    scheduledMs = ms;
+    const handle = origSetTimeout(fn, 2000);
+    return handle;
+  };
+  const origClearTimeout = globalThis.clearTimeout;
+  globalThis.clearTimeout = (handle) => {
+    cleared = true;
+    return origClearTimeout(handle);
+  };
+  try {
+    const connection = {
+      async send(method) {
+        if (method === "Page.getFrameTree") return { frameTree: { frame: { loaderId: "loader-a" } } };
+        if (method === "DOM.resolveNode") return { object: { objectId: "obj-1" } };
+        if (method === "Runtime.callFunctionOn") {
+          calls += 1;
+          return { result: { value: { state: "not_visible" } } };
+        }
+        if (method === "Runtime.releaseObject") return {};
+        throw new Error(`unexpected ${method}`);
+      },
+    };
+    const started = performance.now();
+    const pending = performBrowserAction({
+      connection,
+      sessionId: "s1",
+      targetId: "t1",
+      documentId: "loader-a",
+      nodeRef: "backend:10",
+      action: { kind: "click" },
+      signal: controller.signal,
+    });
+    // Wait briefly for the first poll to enter the inter-poll sleep, then abort.
+    await new Promise(r => origSetTimeout(r, 10));
+    controller.abort();
+    await assert.rejects(pending, { code: "browser_action_cancelled" });
+    const elapsed = performance.now() - started;
+    assert.equal(calls, 1);
+    assert.equal(scheduledMs, 50);
+    assert.equal(cleared, true, "inter-poll sleep timer cleared on abort");
+    assert.ok(elapsed < 500, `aborted poll exited immediately (elapsed ${elapsed.toFixed(1)} ms)`);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+  }
+});
