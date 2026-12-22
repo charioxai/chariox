@@ -188,19 +188,25 @@ export function cssImports(text) {
   const out = []; let rest = text, layers = '';
   for (let i = 0; i < 64; i++) {
     // Layer statements may only lead (an @import after a later one is ignored); they fix the layer order first.
-    const lead = (i ? /^(?:\s+|\/\*[\s\S]*?\*\/)*/ : /^(?:\s+|\/\*[\s\S]*?\*\/|@charset\s+"[^"]*"\s*;|@layer\s+[^;{}]*;)*/i).exec(rest)[0];
+    const lead = (i ? /^(?:\s+|\/\*[\s\S]*?\*\/)*/ : /^(?:\s+|\/\*[\s\S]*?\*\/|@charset\s*"[^"]*"\s*;|@layer\s+[^;{}]*;)*/i).exec(rest)[0];
     if (!i) layers = lead.replace(/\/\*[\s\S]*?\*\//g, '').match(/@layer\s+[^;{}]*;/gi)?.join('') ?? '';
     rest = rest.slice(lead.length);
-    const match = /^@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s"']*))\s*\)|"([^"]*)"|'([^']*)')([^;]*);/i.exec(rest);
+    const match = /^@import(?:\s*(?:\/\*[\s\S]*?\*\/\s*)*(?:"([^"]*)"|'([^']*)')|(?:\s+|(?:\/\*[\s\S]*?\*\/\s*)+)url\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s"']*))\s*\))([^;]*);/i.exec(rest);
     if (!match) break;
     rest = rest.slice(match[0].length);
-    let condition = match[6].trim(), open = '', close = '';
+    let condition = match[6].replace(/\/\*[\s\S]*?\*\//g, ' ').trim(), open = '', close = '';
     if (/[{}]/.test(condition)) continue;
-    const layer = /^layer(?:\(([^()]*)\))?(?=\s|$)/i.exec(condition);
+    const layer = /^layer(?:\(([^()]*)\)|(?=\s|$))/i.exec(condition);
     if (layer) { open += `@layer ${layer[1]?.trim() ?? ''}{`; close += '}'; condition = condition.slice(layer[0].length).trim(); }
     if (/^supports\(/i.test(condition)) {
-      let depth = 0, end = -1;
-      for (let j = 9; j < condition.length && end < 0; j++) if (condition[j] === '(') depth++; else if (condition[j] === ')') { if (depth) depth--; else end = j; }
+      let depth = 0, quote = '', end = -1;
+      for (let j = 9; j < condition.length && end < 0; j++) {
+        const c = condition[j];
+        if (quote) { if (c === '\\') j++; else if (c === quote) quote = ''; }
+        else if (c === '"' || c === "'") quote = c;
+        else if (c === '(') depth++;
+        else if (c === ')') { if (depth) depth--; else end = j; }
+      }
       if (end < 0) continue;
       open += `@supports (${condition.slice(9, end)}){`; close += '}'; condition = condition.slice(end + 1).trim();
     }

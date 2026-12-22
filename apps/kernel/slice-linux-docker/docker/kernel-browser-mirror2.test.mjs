@@ -364,6 +364,19 @@ test("MP-10: review #941-4 leading @import rules keep their layer/supports/media
   ] });
   // Review #941-4: only leading layer statements precede imports; Chrome ignores an @import after a later one.
   assert.deepEqual(cssImports('/* @layer z; */@layer a;\n@layer b, c;@import "x.css" layer(c);@layer d;@import "y.css";'), { layers: "@layer a;@layer b, c;", imports: [{ url: "x.css", open: "@layer c{", close: "}" }] });
+  // Row 1449: minified @charset/@import strings and tightly packed layer()/supports()/(media) conditions.
+  assert.deepEqual(
+    cssImports('@charset"utf-8";@layer base;@import"a.css"layer(base)supports(display:grid)(min-width:1px);@import\'b.css\'supports(content:")")screen;@import/*c*/url(c.css)layer(x)print;'),
+    {
+      layers: '@layer base;',
+      imports: [
+        { url: 'a.css', open: '@layer base{@supports (display:grid){@media (min-width:1px){', close: '}}}' },
+        { url: 'b.css', open: '@supports (content:")"){@media screen{', close: '}}' },
+        { url: 'c.css', open: '@layer x{@media print{', close: '}}' },
+      ],
+    },
+  );
+  assert.deepEqual(cssImports('@importurl("bad.css");'), { layers: '', imports: [] });
 });
 
 // Audit 2026-10-10 step 5: a child frame's delta is rebased by schema, field by field; an unnamed field is refused.
