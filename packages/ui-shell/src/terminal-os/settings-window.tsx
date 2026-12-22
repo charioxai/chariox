@@ -26,6 +26,7 @@ import { areaStatusOf, useDeviceSettingsHost } from "./data/use-device-settings.
 import { sortedSettingsSections, type SettingsExtensions, type SettingsSlotContext } from "./extensions.js"
 
 import { Icon } from "./icon.js"
+import { LoadingMark } from "./loading-mark.js"
 import { TileBadge } from "./dock.js"
 import type { AccountsServices } from "./settings-accounts.js"
 import type { KernelSetup } from "./kernel-setup.js"
@@ -398,11 +399,11 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
             {!mode && effectiveSection === "appearance" ? <span hidden data-phone-service-subtitle>Appearance</span> : null}
             <PhoneLocalButton data-phone-local="settings-back" type="button" className="nav-row" ref={back} data-phone-page-back onClick={() => { entered.current = false; returned.current = "sections"; setDetail(false) }}><Icon name="chevron" />Settings</PhoneLocalButton>
           </>)}
-        {showWorkspace ? <section className="workspace-surface settings-view"><Suspense fallback={<div className="settings-window"><small className="nav-row-count">Loading…</small></div>}>{editor ? <editor.CustomizePage look={services.look} node={node} onNode={selectNode} Chooser={OptionChooser} phone={phone} PhoneBack={phoneBack} /> : activeExtensionSection ? activeExtensionSection.render(settingsSlotContext) : mode && phoneKernel ? <PhoneModePage key={mode.id} mode={mode} enabled={mode.enabled} navigator={programs.navigator} kernel={phoneKernel} /> : isDeviceSettingsSection(effectiveSection) && selectedKernel ? (deviceModule ? <deviceModule.DeviceSettingsPage section={effectiveSection} navigator={programs.navigator} host={deviceHost} renderWifi={services.renderWifi ?? (context => (
-          <Suspense fallback={<div className="settings-window" data-wifi-settings role="status">Checking Wi-Fi…</div>}>
+        {showWorkspace ? <section className="workspace-surface settings-view"><Suspense fallback={<LoadingMark />}>{editor ? <editor.CustomizePage look={services.look} node={node} onNode={selectNode} Chooser={OptionChooser} phone={phone} PhoneBack={phoneBack} /> : activeExtensionSection ? activeExtensionSection.render(settingsSlotContext) : mode && phoneKernel ? <PhoneModePage key={mode.id} mode={mode} enabled={mode.enabled} navigator={programs.navigator} kernel={phoneKernel} /> : isDeviceSettingsSection(effectiveSection) && selectedKernel ? (deviceModule ? <deviceModule.DeviceSettingsPage section={effectiveSection} navigator={programs.navigator} host={deviceHost} renderWifi={services.renderWifi ?? (context => (
+          <Suspense fallback={<div className="settings-window" data-wifi-settings role="status"><LoadingMark /></div>}>
             <LazyWifiSettings key={context.kernelId} {...context} active={programs.current && (!phone || detail)} openVault={() => services.accounts.openVault(selectedKernel)} />
           </Suspense>
-        ))} /> : <div className="settings-window"><small className="nav-row-count">Loading…</small></div>) : <LazySettingsSectionPage section={effectiveSection} services={services} programs={programs} kernels={kernels} selectedKernel={selectedKernel} selectedTargets={selectedTargets} shown={shown} phone={phone} PhoneBack={phoneBack} onCustomize={openCustomize} updateRequest={updateRequest} dictationRequest={dictationRequest} voice={voice} voiceKernel={voiceKernel} archived={archived} />}</Suspense></section> : null}
+        ))} /> : <LoadingMark />) : <LazySettingsSectionPage section={effectiveSection} services={services} programs={programs} kernels={kernels} selectedKernel={selectedKernel} selectedTargets={selectedTargets} shown={shown} phone={phone} PhoneBack={phoneBack} onCustomize={openCustomize} updateRequest={updateRequest} dictationRequest={dictationRequest} voice={voice} voiceKernel={voiceKernel} archived={archived} />}</Suspense></section> : null}
       </div>
     </section>
   )

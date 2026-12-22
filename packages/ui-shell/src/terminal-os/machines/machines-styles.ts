@@ -41,6 +41,7 @@ export const machinesStyles = inventoryTableStyles + machinesDialogStyles + `
 .terminal-os .machines-removed-row small { color:var(--muted); }
 .terminal-os .machines-menu-slot { display:block; width:23px; height:23px; }
 .terminal-os .machines-status { display:flex; align-items:center; gap:var(--density-gap); }
+.terminal-os .machines-renewing { margin:0 0 0 auto; color:var(--muted); }
 .terminal-os .machines-status .kernel-status-dot { margin-right:0; }
 .terminal-os .machines-status .kernel-status-dot.connecting { color:var(--ink); }
 .terminal-os .machines-step { color:var(--muted); min-width:0; }

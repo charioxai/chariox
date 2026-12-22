@@ -101,9 +101,9 @@ export const MachinesWindow = memo(function MachinesWindow({ navigator, outline,
         <div className="machines-tablist" role="tablist" aria-label="Machines">
           <ActionControl action="machine.view"><button type="button" className="view-tab" role="tab" data-machines-tab="machines" aria-selected="true">Machines</button></ActionControl>
         </div>
+        {machines.phase === "known" && machines.renewing && <p className="machines-status machines-renewing" role="status" data-machines-renewing>Updating the machine list…</p>}
       </div>
       <div className="inventory-table-scroll" role="tabpanel">
-        {machines.phase === "known" && machines.renewing && <p className="machines-status" role="status" data-machines-renewing>Updating the machine list…</p>}
         <MachineTree
           focus={focus?.sequence === appliedFocus ? null : focus}
           onFocusApplied={setAppliedFocus}
