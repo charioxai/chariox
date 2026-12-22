@@ -50,7 +50,7 @@ export const WorkflowSurface = memo(function WorkflowSurface({ markedRun = null,
   </div>
 })
 
-function WorkflowCode({ workflow, controller, roomId, run }: { readonly workflow: RuntimeWorkflowSummary; readonly controller: WorkflowSession; readonly roomId: string; readonly run: (action: () => Promise<unknown>) => void }) {
+const WorkflowCode = memo(function WorkflowCode({ workflow, controller, roomId, run }: { readonly workflow: RuntimeWorkflowSummary; readonly controller: WorkflowSession; readonly roomId: string; readonly run: (action: () => Promise<unknown>) => void }) {
   const [source, setSource] = useState("")
   const [notice, setNotice] = useState<string | null>(null)
   const mounted = useRef(true)
@@ -80,4 +80,4 @@ function WorkflowCode({ workflow, controller, roomId, run }: { readonly workflow
     <p className="workflow-settings-notice" role="status" hidden={!notice}>{notice}</p>
     <footer><ActionControl action="workflow.code"><button type="button" className="button-secondary button-compact" disabled={!code} onClick={rebuild}>Rebuild from source</button></ActionControl><ActionControl action="workflow.code"><button type="button" className="button-secondary button-compact" disabled={!code} onClick={() => run(() => controller.request(updateWorkflowCodeSourceFromWorkflowRequest(roomId, workflow.id, workflow.revision ?? 0)))}>Update code from workflow</button></ActionControl><ActionControl action="workflow.code"><button type="button" className="button-secondary button-compact" disabled={!source} onClick={() => run(() => globalThis.navigator.clipboard.writeText(source))}>Copy</button></ActionControl><ActionControl action="workflow.code"><button type="button" className="button-secondary button-compact" disabled={!source} onClick={() => { downloadWorkflowCode(workflow, source) }}>Download</button></ActionControl></footer>
   </>
-}
+})

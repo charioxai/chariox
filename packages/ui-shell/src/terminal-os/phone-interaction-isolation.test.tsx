@@ -15800,3 +15800,25 @@ test("1394 Wave 201: Settings Accounts, VaultLease, Files PathField, AppConnectF
     assert.match(src, pattern, `${rel} Wave 201 memoization must be present`)
   }
 })
+
+test("1394 Wave 202: Files Switch, WorkflowCode/NoticeLine/Parameter/WorkflowWorkbench, and Customize NodeIcon/TokenField memoize", async () => {
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
+  const checks: readonly [string, RegExp][] = [
+    ["programs/files/files-toolbar.tsx", /const Switch = memo\(SwitchImpl\) as typeof SwitchImpl/],
+    ["workflows/workflow-surfaces.tsx", /const WorkflowCode = memo\(function WorkflowCode/],
+    ["workflows/node-settings.tsx", /const NoticeLine = memo\(function NoticeLine/],
+    ["workflows/node-settings.tsx", /const Parameter = memo\(function Parameter/],
+    ["workflows/workflow-workbench.tsx", /const DeferredWorkflowPhonePicker = memo\(function DeferredWorkflowPhonePicker/],
+    ["workflows/workflow-workbench.tsx", /const WorkflowWorkbench = memo\(function WorkflowWorkbench/],
+    ["appearance/customize.tsx", /const NodeIcon = memo\(function NodeIcon/],
+    ["appearance/customize.tsx", /const TokenField = memo\(function TokenField/],
+  ]
+  for (const [rel, pattern] of checks) {
+    const src = fs.readFileSync(path.join(root, rel), "utf8")
+    assert.match(src, pattern, `${rel} Wave 202 memoization must be present`)
+  }
+  const { default: WorkflowWorkbench } = await import("./workflows/workflow-workbench.js")
+  assert.equal((WorkflowWorkbench as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "WorkflowWorkbench must be memoized")
+})

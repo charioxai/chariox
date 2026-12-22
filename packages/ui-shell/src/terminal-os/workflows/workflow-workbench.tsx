@@ -11,7 +11,7 @@ import { Overlay } from "../overlay.js"
 import { ServiceInspector, ServicePage } from "../service-inspector.js"
 import { formatLocaleTime } from "../locale-format.js"
 import { useCompact } from "../use-compact.js"
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from "react"
 import type { KernelId, Navigator, RoomSession, WorkflowDesignNodePatch, WorkflowPromptNode, WorkflowScheduleBuilderMode, WorkflowScheduleIntervalUnit, WorkflowScheduleOverlapPolicy } from "@chariox/terminal-domain"
 import type { WindowTab } from "@chariox/terminal-os-model"
 import {
@@ -71,12 +71,12 @@ export const workflowWorkbenchStyles = `${baseWorkflowWorkbenchStyles}\n${workfl
 const workflowPhonePicker = deferredChunk("workflow-phone-picker.load", () => import("./workflow-phone-picker.js"))
 type WorkflowPhonePickerProps = ComponentProps<typeof import("./workflow-phone-picker.js")["default"]>
 
-function DeferredWorkflowPhonePicker(props: WorkflowPhonePickerProps) {
+const DeferredWorkflowPhonePicker = memo(function DeferredWorkflowPhonePicker(props: WorkflowPhonePickerProps) {
   const state = useDeferredChunk(workflowPhonePicker)
   if (state === "loading") return null
   if (state === "failed") return <Overlay label="Select by name" className="overview-sheet" onClose={props.close}><ChunkLoadFailed message="Workflow picker did not load." autoFocus /></Overlay>
   return <state.default {...props} />
-}
+})
 
 export interface WorkflowActions {
   readonly workflow: (id: string) => void
@@ -86,7 +86,7 @@ export interface WorkflowActions {
   readonly surface: (surface: string) => void
 }
 
-export default function WorkflowWorkbench({ controller, navigator, kernelId, roomId, tab, room, deskActive, actions, create, creatingWorkflow = false, viewports }: {
+const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigator, kernelId, roomId, tab, room, deskActive, actions, create, creatingWorkflow = false, viewports }: {
   readonly create?: () => void; readonly creatingWorkflow?: boolean
   readonly controller: WorkflowSession; readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly tab: WindowTab
   readonly room: RoomSession; readonly deskActive: boolean; readonly actions: WorkflowActions
@@ -759,7 +759,9 @@ export default function WorkflowWorkbench({ controller, navigator, kernelId, roo
     </div>
     <footer className={`workflow-console${logs ? " open" : ""}`}><ActionControl action="workflow.logs"><button type="button" className="workflow-console-toggle" data-phone-section="workflow-logs" aria-label="Machine logs" aria-expanded={logs} onClick={() => setLogs(value => !value)}><Icon name="code" /><span>Logs</span><small>{outputLogs.length}</small><span className="workflow-console-chevron">{logs ? "⌄" : "⌃"}</span></button></ActionControl>{logs ? <ServicePage label="Machine logs" back={() => setLogs(false)}><div className="workflow-console-body"><header><span>Machine logs</span><small>inputs / outputs / events</small></header>{outputLogs.map(entry => <div key={entry.id} className="workflow-console-row"><span>{formatLocaleTime(entry.atMs)}</span><span>{entry.event}</span><span>{entry.label}</span><span>{entry.detail}</span></div>)}</div></ServicePage> : null}</footer>
   </div></>
-}
+})
+
+export default WorkflowWorkbench
 
 function sampleSchemaValue(schema: unknown, depth = 0): unknown {
   if (!schema || typeof schema !== "object" || depth > 20) return null

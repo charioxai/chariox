@@ -45,9 +45,9 @@ const changedIn = (record: PersonDocRecord, node: CustomizeNode) => {
 
 const usePersonDoc = () => { const view = useResource(personDocResource, null, undefined); return view.state === "data" ? view.data : null }
 
-function NodeIcon({ node }: { readonly node: CustomizeNode }) {
+const NodeIcon = memo(function NodeIcon({ node }: { readonly node: CustomizeNode }) {
   return node.icon === "layers" ? <AppearanceIcon name="layers" /> : <Icon name={node.icon} />
-}
+})
 
 export const CustomizeTree = memo(function CustomizeTree({ node, onNode, onBack, phone = false }: { readonly look: LookHost; readonly node: string; readonly onNode: (node: string) => void; readonly onBack: () => void; readonly phone?: boolean }) {
   useHeadStyle("appearance-customize", customizeStyles)
@@ -158,7 +158,7 @@ const TokenRow = memo(function TokenRow({ Chooser, look, record, painted, token,
 })
 
 /** A value edited in place, in the value's own slot: Enter confirms a value of the token's type, Esc cancels only this field. */
-function TokenField({ token, label, initial, submitRef, onDone }: { readonly token: Token; readonly label: string; readonly initial: string; readonly submitRef: MutableRefObject<(() => void) | null>; readonly onDone: (value: string | null) => void }) {
+const TokenField = memo(function TokenField({ token, label, initial, submitRef, onDone }: { readonly token: Token; readonly label: string; readonly initial: string; readonly submitRef: MutableRefObject<(() => void) | null>; readonly onDone: (value: string | null) => void }) {
   const [draft, setDraft] = useState(initial)
   const [wrong, setWrong] = useState(false)
   const submit = () => {
@@ -175,7 +175,7 @@ function TokenField({ token, label, initial, submitRef, onDone }: { readonly tok
     submit()
   }
   return <input autoFocus data-token-field aria-label={label} aria-invalid={wrong || undefined} value={draft} onChange={event => { setDraft(event.target.value); setWrong(false) }} onKeyDown={keys} onBlur={event => { if (!(event.relatedTarget as Element | null)?.closest("[data-action='save-token']")) onDone(null) }} />
-}
+})
 
 /** Inline bar for saving the active built-in theme (and its changes) as a new own theme while keeping the built-in clean. */
 const SaveAsNewBar = memo(function SaveAsNewBar({ look, themeName }: { readonly look: LookHost; readonly themeName: string }) {
