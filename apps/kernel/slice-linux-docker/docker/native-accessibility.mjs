@@ -59,10 +59,12 @@ export class NativeAccessibility {
     if(!target || observed.revision!==command.tree_revision)throw new UserDomainRefusal('stale_reference');
     if(target.protected || !target.actions.includes(command.action))throw new UserDomainRefusal('not_granted');
     const {digest,binding,processes,rawDigest}=await this.read(policy,signal);
+    if(this.observers.get(observer)!==observed)throw new UserDomainRefusal('stale_reference');
     if(digest!==observed.digest){this.observers.delete(observer);throw new UserDomainRefusal('stale_reference');}
     // MP-11: dispatch may apply an effect and then fail. Consume before sending.
     this.observers.delete(observer);
     const browser_processes=await binding.browserProcesses?.();
+    if(signal?.aborted || this.binding()!==binding)throw new Error('MP-11: accessibility action cancelled');
     const result=await this.execute({op:'accessibility_action',processes,...(browser_processes?{browser_processes}:{}),path:target.path,pid:target.pid,started:target.started,action:command.action,expected_tree_digest:rawDigest},binding.environment,signal);
     if(signal?.aborted || this.binding()!==binding)throw new Error('MP-11: accessibility action cancelled');
     return result;
