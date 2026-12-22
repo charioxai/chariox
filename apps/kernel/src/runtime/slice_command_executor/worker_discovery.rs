@@ -104,6 +104,7 @@ mod tests {
             kernel_unlinked: false,
             kernel_removal_pending: false,
             token_expires_at_ms: Some(1),
+            direct_lease_public_key: None,
         }
     }
 

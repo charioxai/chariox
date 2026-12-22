@@ -690,6 +690,7 @@ fn relay_url_uses_cloud_profile_tolerates_spacing_and_trailing_slashes() {
         kernel_unlinked: false,
         kernel_removal_pending: false,
         token_expires_at_ms: Some(42),
+        direct_lease_public_key: None,
     });
 
     assert!(config.relay_url_uses_cloud_profile(" wss://relay.example.test "));

@@ -22,7 +22,7 @@ use super::request_errors::relay_error;
 use super::*;
 
 mod admission;
-mod direct_renew;
+pub(super) mod direct_renew;
 mod leases;
 pub(crate) mod local_ui;
 pub(super) mod port_mapping;

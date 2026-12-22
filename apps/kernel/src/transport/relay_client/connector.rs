@@ -193,6 +193,22 @@ fn should_refresh_cloud_relay(config: &crate::config::DaemonConfig) -> bool {
     crate::runtime::cloud_relay_control::cloud_relay_transport_selected(config)
 }
 
+/// The grant to renew although it has not run out: one the relay refused or, once per start, one
+/// saved before Cloud sent its direct screen key. A machine that updated with such a grant would
+/// otherwise refuse direct screens until the grant runs out.
+fn grant_to_replace<'a>(
+    refused: Option<&'a RefusedCredentials>,
+    config: &'a crate::config::DaemonConfig,
+    fetch_lease_key: &mut bool,
+) -> Option<&'a str> {
+    if let Some(refused) = refused {
+        return Some(&refused.token);
+    }
+    let saved = config.relay_token.as_deref()?;
+    (std::mem::take(fetch_lease_key) && local_browser::direct_renew::awaits_issuer_key(config))
+        .then_some(saved)
+}
+
 fn missing_relay_config_disposition(
     config: &crate::config::DaemonConfig,
 ) -> MissingRelayConfigDisposition {
@@ -803,6 +819,7 @@ async fn run_daemon_relay_connector_inner(
     let mut refused: Option<RefusedCredentials> = None;
     let mut refused_failures = 0_u32;
     let mut refresh_error: Option<String> = None;
+    let mut fetch_lease_key = true;
     let mut drop_backoff = DropBackoff::default();
     let mut registration_backoff = registration::RefusalBackoff::default();
 
@@ -842,9 +859,11 @@ async fn run_daemon_relay_connector_inner(
             if should_refresh_cloud_relay(&config) {
                 let cloud_refresh_started = Instant::now();
                 match bounded_cloud_relay_refresh(
-                    router.ensure_cloud_relay_connection_replacing(
-                        refused.as_ref().map(|refused| refused.token.as_str()),
-                    ),
+                    router.ensure_cloud_relay_connection_replacing(grant_to_replace(
+                        refused.as_ref(),
+                        &config,
+                        &mut fetch_lease_key,
+                    )),
                     CLOUD_RELAY_TOKEN_REFRESH_TIMEOUT,
                 )
                 .await
