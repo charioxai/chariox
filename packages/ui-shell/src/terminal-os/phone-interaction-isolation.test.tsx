@@ -14589,7 +14589,8 @@ test("1394 Wave 157: useComposerSize rAF-coalesces and skips hidden resizes, use
   assert.match(paneScrollSrc, /pane\.ownerDocument\.hidden \|\| pane\.closest\("\[hidden\]"\)/, "usePaneScroll remember() must skip hidden panes")
 
   const panePlaceSrc = readFileSync(new URL("../../src/terminal-os/use-pane-place.ts", import.meta.url), "utf8")
-  assert.match(panePlaceSrc, /requestAnimationFrame\(capturePlace\)/, "usePanePlace must rAF-coalesce scroll position measurement")
+  assert.match(panePlaceSrc, /requestAnimationFrame\(capturePending\)/, "usePanePlace must rAF-coalesce burst scroll position measurements")
+  assert.match(panePlaceSrc, /pane\.ownerDocument\.addEventListener\("visibilitychange", onVisibilityChange\)/, "usePanePlace must flush pending scroll capture when document hides")
 
   const kbdSrc = readFileSync(new URL("../../src/terminal-os/use-phone-keyboard.ts", import.meta.url), "utf8")
   assert.match(kbdSrc, /if \(doc\.hidden\) return/, "usePhoneKeyboard must guard hidden documents")
@@ -14636,6 +14637,122 @@ test("1394 Wave 157: useComposerSize rAF-coalesces and skips hidden resizes, use
   } finally {
     await act(async () => { root.unmount() })
     host.remove()
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+  }
+})
+
+test("1394 Wave 157 follow-up: usePanePlace preserves pending scroll capture across unmount, pagehide, and hide before rAF", async () => {
+  const { PanePlaceContext, usePanePlace } = await import("./use-pane-place.js")
+  const { readPanePlace } = await import("@chariox/terminal-os-model")
+
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  const prevHiddenDesc = Object.getOwnPropertyDescriptor(document, "hidden")
+  const rafQueue: FrameRequestCallback[] = []
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => { rafQueue.push(cb); return rafQueue.length }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+
+  const store = new Map<string, string>()
+  const storage: ClientStorage = {
+    read(key) {
+      const raw = store.get(key.name)
+      return raw === undefined ? undefined : key.parse(raw)
+    },
+    write(key, value) {
+      store.set(key.name, key.serialize(value))
+      return { saved: true }
+    },
+  }
+  const address = { kernelId: "k1" as import("@chariox/terminal-domain").KernelId, roomId: "r1", agentId: "a1" }
+
+  const runScenario = async (mode: "unmount" | "pagehide" | "hidden-pane") => {
+    store.clear()
+    rafQueue.length = 0
+    let docHidden = false
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => docHidden })
+
+    const host = document.createElement("div")
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    let paneEl: HTMLDivElement | null = null
+    let t1El: HTMLDivElement | null = null
+    let t2El: HTMLDivElement | null = null
+    let scrollTopVal = 0
+
+    function PaneProbe() {
+      const area = useRef<HTMLDivElement>(null)
+      const moved = useRef<(() => void) | null>(null)
+      usePanePlace(area, () => false, moved, address, true, "t1,t2", "whole", () => {}, () => true)
+      return (
+        <div ref={node => { area.current = node; paneEl = node }}>
+          <div ref={node => { t1El = node }} data-turn-id="t1" />
+          <div ref={node => { t2El = node }} data-turn-id="t2" />
+        </div>
+      )
+    }
+
+    try {
+      await act(async () => {
+        root.render(
+          <PanePlaceContext.Provider value={{ storage, principal: "p1" }}>
+            <PaneProbe />
+          </PanePlaceContext.Provider>,
+        )
+      })
+      assert.ok(paneEl && t1El && t2El)
+      const pane = paneEl as HTMLDivElement
+      const t1 = t1El as HTMLDivElement
+      const t2 = t2El as HTMLDivElement
+      Object.defineProperty(pane, "clientHeight", { configurable: true, get: () => (pane.isConnected && !pane.hidden ? 400 : 0) })
+      Object.defineProperty(pane, "clientWidth", { configurable: true, get: () => (pane.isConnected && !pane.hidden ? 360 : 0) })
+      Object.defineProperty(pane, "scrollHeight", { configurable: true, get: () => 2000 })
+      Object.defineProperty(pane, "scrollTop", { configurable: true, get: () => scrollTopVal, set(v: number) { scrollTopVal = v } })
+      pane.getBoundingClientRect = () => ({ top: 0, bottom: pane.isConnected && !pane.hidden ? 400 : 0, left: 0, right: 360, width: pane.isConnected && !pane.hidden ? 360 : 0, height: pane.isConnected && !pane.hidden ? 400 : 0, x: 0, y: 0, toJSON() {} })
+      t1.getBoundingClientRect = () => ({ top: -scrollTopVal, bottom: 200 - scrollTopVal, left: 0, right: 360, width: 360, height: 200, x: 0, y: -scrollTopVal, toJSON() {} })
+      t2.getBoundingClientRect = () => ({ top: 200 - scrollTopVal, bottom: 500 - scrollTopVal, left: 0, right: 360, width: 360, height: 300, x: 0, y: 200 - scrollTopVal, toJSON() {} })
+
+      // First scroll captures leading position at t1 (offset 40) and queues 1 trailing rAF.
+      scrollTopVal = 40
+      pane.dispatchEvent(new window.Event("scroll"))
+      assert.equal(rafQueue.length, 1, "leading scroll should arm a single trailing rAF")
+
+      if (mode === "hidden-pane") {
+        // Pane loses layout via [hidden] before rAF runs; leading capture must survive flush on unmount.
+        pane.hidden = true
+        await act(async () => { root.unmount() })
+        assert.deepEqual(readPanePlace(storage, "p1", address), { turnId: "t1", offset: 40 })
+        return
+      }
+
+      // Second scroll in same frame moves to t2 (offset 60) without queueing a second rAF.
+      scrollTopVal = 260
+      pane.dispatchEvent(new window.Event("scroll"))
+      assert.equal(rafQueue.length, 1, "burst scroll in same frame must coalesce into existing rAF")
+
+      if (mode === "unmount") {
+        // Unmount before queued rAF runs: layout-effect cleanup must capture and persist t2 before detachment.
+        await act(async () => { root.unmount() })
+        assert.deepEqual(readPanePlace(storage, "p1", address), { turnId: "t2", offset: 60 })
+      } else {
+        // pagehide while document.hidden is already true before queued rAF runs must still capture and persist t2.
+        docHidden = true
+        window.dispatchEvent(new window.Event("pagehide"))
+        assert.deepEqual(readPanePlace(storage, "p1", address), { turnId: "t2", offset: 60 })
+        await act(async () => { root.unmount() })
+      }
+    } finally {
+      host.remove()
+      if (prevHiddenDesc) Object.defineProperty(document, "hidden", prevHiddenDesc)
+      else delete (document as unknown as Record<string, unknown>).hidden
+    }
+  }
+
+  try {
+    await runScenario("unmount")
+    await runScenario("pagehide")
+    await runScenario("hidden-pane")
+  } finally {
     window.requestAnimationFrame = prevRAF
     window.cancelAnimationFrame = prevCAF
   }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, type RefObject } from "react"
+import { createContext, useContext, useLayoutEffect, useMemo, useReducer, useRef, type RefObject } from "react"
 
 import type { ClientStorage } from "@chariox/terminal-domain"
 import { placeOfReader, readPanePlace, savePanePlace, scrollTopOfPlace, type PaneAddress, type PanePlace, type TurnBox } from "@chariox/terminal-os-model"
@@ -108,16 +108,17 @@ export function usePanePlace(area: RefObject<HTMLElement | null>, place: (where:
     return () => clearTimeout(hide.current)
   }, [area, identity, laidOut])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const pane = area.current, view = pane?.ownerDocument.defaultView
     if (!pane || !view || !memory || !address) return
     let latest: PanePlace | null = null
     let timer: ReturnType<typeof setTimeout> | undefined
     let scrollFrame = 0
-    const capturePlace = () => {
-      scrollFrame = 0
+    let dirty = false
+    const capturePlace = (allowHiddenDocument = false) => {
+      dirty = false
       // A pane that is not laid out (hidden, or not drawn yet) reports no position worth keeping.
-      if (!visit.current.settled || visit.current.keeping || pane.ownerDocument.hidden || pane.closest("[hidden]") || !hasLayout(pane)) return
+      if (!visit.current.settled || visit.current.keeping || (!allowHiddenDocument && pane.ownerDocument.hidden) || pane.closest("[hidden]") || !hasLayout(pane)) return
       const distanceFromEnd = pane.scrollHeight - pane.scrollTop - pane.clientHeight
       if (distanceFromEnd <= END_GAP) {
         latest = "end"
@@ -127,24 +128,37 @@ export function usePanePlace(area: RefObject<HTMLElement | null>, place: (where:
         latest = placeOfReader(distanceFromEnd, END_GAP, first ? [first] : [])
       }
     }
+    const capturePending = () => {
+      scrollFrame = 0
+      if (dirty) capturePlace()
+    }
     const flush = () => {
       clearTimeout(timer)
       timer = undefined
       if (scrollFrame) {
         if (typeof view.cancelAnimationFrame === "function") view.cancelAnimationFrame(scrollFrame)
-        capturePlace()
+        scrollFrame = 0
+        if (dirty) capturePlace(true)
       }
       if (latest === null) return
       const saved = savePanePlace(memory.storage, memory.principal, address, latest)
       latest = null
       if (!saved.saved) reportUiError("pane-place.save", saved.reason)
     }
+    const onVisibilityChange = () => {
+      if (pane.ownerDocument.hidden) flush()
+    }
     const scrolled = () => {
       if (!visit.current.settled || visit.current.keeping || pane.ownerDocument.hidden || pane.closest("[hidden]")) return
-      if (typeof view.requestAnimationFrame === "function") {
-        if (!scrollFrame) scrollFrame = view.requestAnimationFrame(capturePlace)
-      } else {
+      if (!scrollFrame) {
+        // Capture immediately on the leading scroll while the pane still has layout,
+        // then coalesce any further scroll events in the same frame into one trailing rAF.
         capturePlace()
+        if (typeof view.requestAnimationFrame === "function") {
+          scrollFrame = view.requestAnimationFrame(capturePending)
+        }
+      } else {
+        dirty = true
       }
       clearTimeout(timer)
       timer = setTimeout(flush, SAVE_AFTER_MS)
@@ -172,7 +186,14 @@ export function usePanePlace(area: RefObject<HTMLElement | null>, place: (where:
     }
     pane.addEventListener("scroll", scrolled, { passive: true })
     view.addEventListener("pagehide", flush)
-    return () => { view.cancelAnimationFrame(frame); if (scrollFrame && typeof view.cancelAnimationFrame === "function") view.cancelAnimationFrame(scrollFrame); pane.removeEventListener("scroll", scrolled); view.removeEventListener("pagehide", flush); flush() }
+    pane.ownerDocument.addEventListener("visibilitychange", onVisibilityChange)
+    return () => {
+      view.cancelAnimationFrame(frame)
+      pane.removeEventListener("scroll", scrolled)
+      view.removeEventListener("pagehide", flush)
+      pane.ownerDocument.removeEventListener("visibilitychange", onVisibilityChange)
+      flush()
+    }
   }, [area, identity])
   return !visit.current.settled
 }
