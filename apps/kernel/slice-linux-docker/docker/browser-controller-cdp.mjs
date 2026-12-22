@@ -1857,6 +1857,7 @@ export class BrowserCdpClient {
         this.pagePermissions?.dropTarget(targetId);
         this.passwordCapture?.dropTarget(targetId);
         this.pageFonts.dropTarget(targetId);
+        this.visitedLinks?.dropTarget(targetId);
         this.dialogDefaults.delete(targetId);
         this.documentHttpStatusByTarget.delete(targetId);
         this.openNavigationOutcomesByTarget.delete(targetId);
