@@ -20,6 +20,7 @@ export async function processIdentity(pid, parent = process.pid) {
   return item?.parent === parent ? item : null;
 }
 export async function descendants(roots, { read = readFile, list = readdir } = {}) {
+  if (!roots.length) return [];
   const processes = (await Promise.all((await list('/proc')).filter(name => /^\d+$/.test(name)).map(name => identity(Number(name), read)))).filter(Boolean);
   const owned = new Map(roots.filter(item=>processes.some(current=>current.pid===item.pid && current.started===item.started && (current.parent===item.parent || (item.parent>1 && current.parent===1)))).map(item => [item.pid, item]));
   for (let changed = true; changed;) {
