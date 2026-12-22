@@ -47,16 +47,27 @@ type ComposedSelection = Selection & {
   getComposedRanges?: (options?: { shadowRoots?: ShadowRoot[] }) => StaticRange[]
 }
 
+function composedParentNode(node: Node): Node | null {
+  if ('assignedSlot' in node && (node as Element).assignedSlot) return (node as Element).assignedSlot
+  if (node.parentNode) return node.parentNode
+  return node.nodeType === 11 ? (node as ShadowRoot).host ?? null : null
+}
+
+function flatContains(ancestor: Element, node: Node | null): boolean {
+  for (let at: Node | null = node, depth = 0; at && depth < 512; at = composedParentNode(at), depth++) {
+    if (at === ancestor) return true
+  }
+  return false
+}
+
 function shadowRootsOf(el: Element): ShadowRoot[] {
   const roots: ShadowRoot[] = []
-  for (let at: Element | null = el, depth = 0; at && depth < 512; depth++) {
+  if (el.shadowRoot) roots.push(el.shadowRoot)
+  for (let at: Node | null = el, depth = 0; at && depth < 512; at = composedParentNode(at), depth++) {
     const root = at.getRootNode()
     if (root && root.nodeType === 11) {
       const sr = root as ShadowRoot
       if (!roots.includes(sr)) roots.push(sr)
-      at = sr.host ?? null
-    } else {
-      at = at.assignedSlot ?? null
     }
   }
   return roots
@@ -71,11 +82,12 @@ export function selectionOverlaps(selection: Selection | null, el: Element): boo
   const ranges = (selection as ComposedSelection).getComposedRanges?.({ shadowRoots: roots })
   const r = ranges?.[0]
   if (!r || r.collapsed) return false
+  if (flatContains(el, r.startContainer) || flatContains(el, r.endContainer)) return true
   if (r.startContainer.getRootNode() === r.endContainer.getRootNode()) {
     const live = el.ownerDocument.createRange()
     live.setStart(r.startContainer, r.startOffset)
     live.setEnd(r.endContainer, r.endOffset)
     return live.intersectsNode(el)
   }
-  return el.contains(r.startContainer) || el.contains(r.endContainer)
+  return false
 }
