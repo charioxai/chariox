@@ -21,7 +21,7 @@ import type { connectLocalUi } from "@chariox/ui-web-platform/local-ui-session"
 import { readRememberedRecords } from "@chariox/ui-web-platform/remembered-records"
 import { roomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 
-function pairedMachines(storage: ClientStorage) {
+function pairedMachines(storage: ClientStorage, openLinks: typeof browserKernelLinks) {
   const host = (globalThis as {
     __charioxDesktopHost?: { kind: string; controlPlane: string; localKernel?: Omit<StoredKernel, "admission"> }
   }).__charioxDesktopHost
@@ -32,7 +32,7 @@ function pairedMachines(storage: ClientStorage) {
     if (!result.saved) throw new Error(result.reason)
   }
   const controlPlane = createSelfHostedControlPlane(storage)
-  const links = browserKernelLinks(controlPlane.relayAccess, browserRelayKeyStore(globalThis.indexedDB))
+  const links = openLinks(controlPlane.relayAccess, browserRelayKeyStore(globalThis.indexedDB))
   const setup = createKernelSetup({ controlPlane, openKernelLink: links.open, publicKeyThumbprint: links.publicKeyThumbprint })
   return {
     identity: controlPlane.identity, directory: controlPlane.kernelDirectory, openKernelLink: links.open,
@@ -41,10 +41,11 @@ function pairedMachines(storage: ClientStorage) {
   }
 }
 
-export async function mount(document: Document, local: Awaited<ReturnType<typeof connectLocalUi>> | null) {
+/** Starts the shell on the local kernel's session, or without one on the machines this browser paired, whose links `openLinks` opens. Returns its stop. */
+export async function mount(document: Document, local: Awaited<ReturnType<typeof connectLocalUi>> | null, openLinks: typeof browserKernelLinks = browserKernelLinks) {
   const view = document.defaultView!
   const storage = browserClientStorage()
-  const connection = local ?? pairedMachines(storage)
+  const connection = local ?? pairedMachines(storage, openLinks)
   const { identity, directory, openKernelLink, linkCarriers, display } = connection
   const principal = await identity.principal()
   const remembered = await readRememberedRecords(principal)
@@ -57,7 +58,7 @@ export async function mount(document: Document, local: Awaited<ReturnType<typeof
       store: globalThis.indexedDB ? { database: personDocDatabase() } : null })
   })
   const accountUrl = new URL("/terminal", local?.accountOrigin ?? DEFAULT_CONTROL_PLANE_URL)
-  startTerminalOs(document, {
+  return startTerminalOs(document, {
     identity, storage, navigator, data, look, linkCarriers,
     localKernelId: connection.localKernelId,
     ownerViewTab: () => ownerViewTabIdentity(view),
