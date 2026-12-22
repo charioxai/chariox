@@ -719,14 +719,15 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
       case "agents":
         return (
           <section className="workspace-surface workspace-agents">
-            <PaneStrip strip={strip} agents={[...shownDisplay.map(agent => agent.id), ...pendingAgents.map(agent => agent.id)]} label="Agents" overviewAgents={overviewAgents}
-              renderPane={id => {
+            <PaneStrip strip={strip} ready={state.phase === "ready"} agents={[...shownDisplay.map(agent => agent.id), ...pendingAgents.map(agent => agent.id)]} label="Agents" overviewAgents={overviewAgents}
+              renderPane={(id, drawn) => {
                 if (isPendingSpawn(id)) return (
                   <article key={id} className={`agent-pane${id === selected ? " pane-active" : ""}`} data-room-pane={id} data-pending-agent-pane onPointerDown={() => chooseAgent(id)}>
                     <header className="agent-head"><strong className="agent-inline-pending" aria-hidden="true">reviewer</strong><span className="agent-config"><AgentDot status="idle" /></span></header>
                     <div className="agent-terminal ap ap-column" role="log" aria-live="off" aria-label="Creating agent"><p className="pane-transcript-progress" role="status">Creating agent…</p></div>
                   </article>
                 )
+                if (!drawn) return <article key={id} className="agent-pane" data-room-pane={id} />
                 const agent = shownDisplay.find(candidate => candidate.id === id)!
                 return (
                   <AgentPane openWorkflowRun={views.run} interactionBrowser={interactionBrowser} deskActive={deskActive} creation={creating} tab={tab} key={agent.id} onHide={hide ? () => hide(agent) : undefined} navigator={navigator} kernelId={kernelId} roomId={roomId} agent={agent} mentions={roomAgents} onMention={reveal} decisions={decisions[agent.id] ?? []} subAgents={subAgentsOf(agent.id)} showPage={showPage} transcript={state.transcripts[agent.id]} session={session} audit={audit[agent.id] ?? []} active={agent.id === selected} canControlGoal={viewerOwnsRoom}
@@ -738,7 +739,7 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
       case subAgentsView:
         return (
           <section ref={subAgentCanvas} className="workspace-surface workspace-agents workspace-sub-agents" data-sub-agents-surface>
-            <PaneStrip strip={subAgentStrip} agents={subAgentPanes.map(({ agent }) => agent.id)} label="Sub-agents" overviewAgents={subAgentOverviewAgents}
+            <PaneStrip strip={subAgentStrip} ready={subAgentsRead} agents={subAgentPanes.map(({ agent }) => agent.id)} label="Sub-agents" overviewAgents={subAgentOverviewAgents}
               renderPane={paneId => {
                 const entry = subAgentPanes.find(candidate => candidate.agent.id === paneId)
                 if (!entry) return null

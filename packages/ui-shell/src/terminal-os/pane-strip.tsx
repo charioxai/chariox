@@ -7,6 +7,7 @@ import { memo, useMemo, useState, type ReactNode } from "react"
 import { overviewMetrics } from "@chariox/terminal-os-model"
 import { PaneOverview, type OverviewAgent } from "./pane-overview.js"
 import { StripHandles } from "./strip-handles.js"
+import { useDrawnPanes } from "./use-drawn-panes.js"
 import { useStripDrag } from "./use-strip-drag.js"
 import { useStripWheel } from "./use-strip-wheel.js"
 import type { RoomStrip } from "./use-room-strip.js"
@@ -20,11 +21,14 @@ function hasSinglePane(layout: RoomStrip["layout"]): boolean {
   return count === 1
 }
 
-export const PaneStrip = memo(function PaneStrip({ strip, agents, renderPane, label, overviewAgents }: {
+export const PaneStrip = memo(function PaneStrip({ strip, agents, ready, renderPane, label, overviewAgents }: {
   readonly strip: RoomStrip
   /** The agents whose panes the strip draws, in the Room's order. */
   readonly agents: readonly string[]
-  readonly renderPane: (agentId: string) => ReactNode
+  /** Whether the Room's conversations are read, so the panes out of view can be drawn ahead. */
+  readonly ready: boolean
+  /** Draws an agent's pane; `drawn` is false while it waits out of view for the page to be idle, and an empty frame holds its place. */
+  readonly renderPane: (agentId: string, drawn: boolean) => ReactNode
   readonly label: string
   readonly overviewAgents: ReadonlyMap<string, OverviewAgent>
 }) {
@@ -55,6 +59,9 @@ export const PaneStrip = memo(function PaneStrip({ strip, agents, renderPane, la
     }
     return visible
   }, [layout, geometry, overview, strip.selected])
+  // Before the view is measured only the selected agent is known to be in it; the Overview shows them all.
+  const inView = useMemo(() => overview ? new Set(agents) : measured ? shown : new Set([strip.selected]), [overview, agents, measured, shown, strip.selected])
+  const drawn = useDrawnPanes(agents, inView, ready && measured, strip.view)
   return (
     <div ref={strip.view} className={classes} data-panes={agents.length} role="group" aria-label={label} onPointerDown={startDrag}>
       <div className="strip-inner" style={overview && metrics ? { transform: `translate(${metrics.x}px, ${metrics.y}px) scale(${metrics.scale})` } : undefined}>
@@ -63,7 +70,7 @@ export const PaneStrip = memo(function PaneStrip({ strip, agents, renderPane, la
           const off = measured && !overview && !shown.has(id)
           return (
             <div key={id} className="strip-pane" data-strip-pane={id} style={box ? { left: box.x, top: box.y, width: box.w, height: box.h } : { display: "none" }} inert={off || undefined} aria-hidden={off || undefined}>
-              {renderPane(id)}
+              {renderPane(id, drawn(id))}
             </div>
           )
         })}
