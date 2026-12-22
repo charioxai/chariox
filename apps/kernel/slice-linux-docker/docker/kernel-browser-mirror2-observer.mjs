@@ -727,8 +727,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // (state pseudo-classes and pseudo-elements ignored; an unparseable selector is kept); every other rule
     // (@font-face, @keyframes, ...) stays. The kernel asks for the full text once the page is quiet.
     // Match backslash escapes first so escaped class names (e.g. `.hover\:bg-sky-500`, `.before\:absolute`)
-    // are preserved verbatim while unescaped dynamic pseudo-classes/pseudo-elements are stripped.
-    const DYNAMIC = /\\[\s\S]|(::?(?:before|after|marker|placeholder|selection|first-line|first-letter|backdrop|file-selector-button|-webkit-[\w-]+|-moz-[\w-]+)|:(?:hover|active|focus-visible|focus-within|focus|visited|target)(?![\w-]))/g;
+    // and quoted values are preserved verbatim while unescaped dynamic pseudo-classes/pseudo-elements are stripped.
+    const DYNAMIC = /\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|(::?(?:before|after|marker|placeholder|selection|first-line|first-letter|backdrop|file-selector-button|-webkit-[\w-]+|-moz-[\w-]+)(?![\w-])|:(?:hover|active|focus-visible|focus-within|focus|visited|target)(?![\w-]))/gi;
     const stripDynamic = selector => selector.replace(DYNAMIC, (match, dynamic) => (dynamic ? '' : match));
     const skipCssEscape = (text, i) => {
       if (/[0-9a-fA-F]/.test(text[i + 1] ?? '')) {
@@ -753,6 +753,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       out.push(text.slice(start)); return out;
     };
+    const IDENT = /(?:[\w-]|[^\x00-\x7f]|\\[\s\S])+/y;
     // The document's classes, ids and tags (per root, until the next mutation) reject most unused selectors
     // without a query: a member whose rightmost compound names one the document lacks cannot match. The index also
     // lists the elements per class, id and tag, so a member is checked against the few elements its rightmost compound
@@ -767,10 +768,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       const { classes, ids, tags, cache } = usedIndex;
       // The shortest element list the member's rightmost compound names, [] when the document lacks one of its names,
-      // or null when only a query can tell (hex-escaped, non-ASCII, or namespaced names, quirks mode, no tag, class or id).
+      // or null when only a query can tell (hex-escaped or namespaced names, quirks mode, no tag, class or id).
       const candidates = member => {
-        const last = split(member, c => c === ' ' || c === '>' || c === '+' || c === '~').at(-1);
-        if (/\\[0-9a-fA-F]|\||[^\x20-\x7e]/.test(last) || root.compatMode === 'BackCompat') return null;
+        const last = split(member, c => /\s/.test(c) || c === '>' || c === '+' || c === '~').at(-1);
+        if (!last || /\\[0-9a-fA-F]|\|/.test(last) || (root.ownerDocument ?? root).compatMode === 'BackCompat') return null;
         let flat = '', depth = 0, quote = '';
         for (let i = 0; i < last.length; i++) {
           const c = last[i];
@@ -778,17 +779,37 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           if (quote) { if (c === quote) quote = ''; continue; }
           if (c === '"' || c === "'") { quote = c; continue; }
           if (c === '(' || c === '[') depth++;
-          else if (c === ')' || c === ']') { depth = Math.max(0, depth - 1); continue; }
-          if (!depth) flat += c;
+          else if (c === ')' || c === ']') depth = Math.max(0, depth - 1);
+          else if (!depth) flat += c;
         }
-        const name = token => token.replace(/\\([\s\S])/g, '$1'), tag = /^[a-zA-Z][\w-]*/.exec(flat)?.[0];
-        if (tag && flat[tag.length] === '\\') return null;
-        let best = null;
+        if (depth || quote) return null;
+        const name = token => token.replace(/\\([\s\S])/g, '$1');
+        let best = null, pos = 0;
         const narrow = list => { if (!list) return false; if (!best || list.length < best.length) best = list; return true; };
-        if (tag && !narrow(tags.get(tag.toLowerCase()))) return [];
-        for (const [, sigil, token] of flat.matchAll(/\\[\s\S]|([.#])((?:[\w-]|\\[\s\S])+)/g)) {
-          if (!sigil) continue;
-          if (!narrow((sigil === '.' ? classes : ids).get(name(token)))) return [];
+        if (pos < flat.length && !'.#:*'.includes(flat[pos])) {
+          IDENT.lastIndex = 0;
+          const tag = IDENT.exec(flat)?.[0];
+          if (!tag) return null;
+          if (!narrow(tags.get(name(tag).toLowerCase()))) return [];
+          pos = IDENT.lastIndex;
+        }
+        while (pos < flat.length) {
+          const ch = flat[pos];
+          if (ch === '.' || ch === '#') {
+            IDENT.lastIndex = ++pos;
+            const token = IDENT.exec(flat)?.[0];
+            if (!token) return null;
+            if (!narrow((ch === '.' ? classes : ids).get(name(token)))) return [];
+            pos = IDENT.lastIndex;
+          } else if (ch === ':') {
+            while (flat[pos] === ':') pos++;
+            IDENT.lastIndex = pos;
+            if (IDENT.exec(flat)) pos = IDENT.lastIndex;
+          } else if (ch === '*') {
+            pos++;
+          } else {
+            return null;
+          }
         }
         return best;
       };
