@@ -800,59 +800,82 @@ fn device_reads_are_answered_again_and_device_changes_keep_a_receipt() {
     assert!(request_is_cacheable(&device(
         serde_json::json!({"op": "display", "action": "set_brightness", "percent": 40})
     )));
+}
+
+#[test]
+fn contact_reads_are_answered_again_and_contact_changes_keep_a_receipt() {
+    let contacts = |command: serde_json::Value| -> LocalDaemonRequest {
+        serde_json::from_value(serde_json::json!({"PersonContacts": {"command": command}})).unwrap()
+    };
     for read in [
-        serde_json::json!({"op": "contacts", "action": "list", "query": "Ana"}),
-        serde_json::json!({"op": "contacts", "action": "get", "id": "pas-id-1"}),
+        serde_json::json!({"action": "list", "query": "Ana"}),
+        serde_json::json!({"action": "get", "id": "one"}),
+        serde_json::json!({"action": "by_number", "number": "+34 612 345 678"}),
+        serde_json::json!({"action": "export_vcard"}),
     ] {
-        assert!(!request_is_cacheable(&device(read)));
+        assert!(!request_is_cacheable(&contacts(read)));
     }
-    assert!(request_is_cacheable(&device(
-        serde_json::json!({"op": "contacts", "action": "delete", "id": "pas-id-1"})
-    )));
+    for change in [
+        serde_json::json!({"action": "delete", "id": "one"}),
+        serde_json::json!({"action": "import_vcard", "path": "/home/person/contacts.vcf"}),
+    ] {
+        assert!(request_is_cacheable(&contacts(change)));
+    }
 }
 
 #[test]
 fn a_contact_never_enters_the_persisted_cache() {
     let fingerprint = |command: serde_json::Value| {
         let request: LocalDaemonRequest =
-            serde_json::from_value(serde_json::json!({"Device": {"command": command}})).unwrap();
+            serde_json::from_value(serde_json::json!({"PersonContacts": {"command": command}}))
+                .unwrap();
         let fingerprint = CommandResultCache::fingerprint_for_test(&request);
         // The reply to a change holds the contact, so it is kept in memory only.
         assert!(!should_persist_completed_result(&fingerprint));
         CommandResultCache::request_hash_for_test(&fingerprint)
     };
-    let save = |action: &str, id: Option<&str>, name: &str, number: &str| {
-        let mut command = serde_json::json!({
-            "op": "contacts", "action": action, "name": name,
-            "phones": [{"number": number}], "emails": [],
-        });
-        if let Some(id) = id {
-            command["id"] = id.into();
-        }
-        fingerprint(command)
+    let details = |name: &str, number: &str| {
+        serde_json::json!({
+            "name": name, "phones": [{"number": number}], "favorite": false, "is_me": false,
+        })
     };
+    let create = |name: &str, number: &str| {
+        fingerprint(serde_json::json!({"action": "create", "contact": details(name, number)}))
+    };
+    let update = |id: &str, name: &str, number: &str| {
+        fingerprint(serde_json::json!({
+            "action": "update", "id": id, "was": details(name, "+34 600 000 000"),
+            "now": details(name, number),
+        }))
+    };
+    let import =
+        |text: &str| fingerprint(serde_json::json!({"action": "import_vcard", "vcard_text": text}));
 
     // No hash on disk tells one contact from another.
     assert_eq!(
-        save("create", None, "Ana García", "+34 612 345 678"),
-        save("create", None, "Ben Okafor", "+44 20 7946 0018")
+        create("Ana García", "+34 612 345 678"),
+        create("Ben Okafor", "+44 20 7946 0018")
     );
     assert_eq!(
-        save("update", Some("pas-id-1"), "Ana García", "+34 612 345 678"),
-        save("update", Some("pas-id-1"), "Ana García", "+34 699 000 111")
+        update("one", "Ana García", "+34 612 345 678"),
+        update("one", "Ben Okafor", "+34 699 000 111")
+    );
+    assert_eq!(
+        import("BEGIN:VCARD\r\nFN:Ana García\r\nEND:VCARD"),
+        import("BEGIN:VCARD\r\nFN:Ben Okafor\r\nEND:VCARD")
     );
     // What is not the person's still tells two requests apart.
     assert_ne!(
-        save("update", Some("pas-id-1"), "Ana García", "+34 612 345 678"),
-        save("update", Some("pas-id-2"), "Ana García", "+34 612 345 678")
+        update("one", "Ana García", "+34 612 345 678"),
+        update("two", "Ana García", "+34 612 345 678")
     );
     assert_ne!(
-        save("create", None, "Ana García", "+34 612 345 678"),
-        save("update", Some("pas-id-1"), "Ana García", "+34 612 345 678")
+        create("Ana García", "+34 612 345 678"),
+        update("one", "Ana García", "+34 612 345 678")
     );
     assert_ne!(
-        fingerprint(serde_json::json!({"op": "contacts", "action": "delete", "id": "pas-id-1"})),
-        fingerprint(serde_json::json!({"op": "contacts", "action": "delete", "id": "pas-id-2"}))
+        fingerprint(serde_json::json!({"action": "delete", "id": "one"})),
+        fingerprint(serde_json::json!({"action": "delete", "id": "two"}))
     );
 }
 
