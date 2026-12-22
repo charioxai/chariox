@@ -145,6 +145,20 @@ const NEAR_PX = 800, SETTLE_MS = 150, QUIET_MS = 1000, PREVIEW_MIN_BASE64 = 256 
 // Trusted admission error: never constructed from page/CDP error strings.
 export class MirrorInputEpochRefusal extends Error { constructor() { super('MP-11: stale mirror input epoch'); } }
 
+const isAvif = bytes => {
+  if (bytes.length < 12 || bytes.toString('ascii', 4, 8) !== 'ftyp') return false;
+  const major = bytes.toString('ascii', 8, 12);
+  if (major === 'avif' || major === 'avis') return true;
+  const boxSize = bytes.readUInt32BE(0);
+  const boxEnd = boxSize === 0 ? bytes.length : Math.min(bytes.length, boxSize);
+  if (boxEnd < 20) return false;
+  for (let offset = 16; offset + 4 <= Math.min(boxEnd, 128); offset += 4) {
+    const brand = bytes.toString('ascii', offset, offset + 4);
+    if (brand === 'avif' || brand === 'avis') return true;
+  }
+  return false;
+};
+
 // Bounded media type sniffing; decoded size is bounded before any client decoder.
 export function mirrorResourceType(bytes, kind) {
   const text = bytes.subarray(0, 512).toString('utf8').replace(/^﻿/, '').trimStart();
@@ -153,7 +167,7 @@ export function mirrorResourceType(bytes, kind) {
     if (bytes.length >= 10 && ['GIF87a', 'GIF89a'].includes(bytes.toString('ascii', 0, 6))) return 'image/gif';
     if (bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return 'image/jpeg';
     if (bytes.length >= 16 && bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
-    if (bytes.length >= 12 && bytes.toString('ascii', 4, 12) === 'ftypavif') return 'image/avif';
+    if (isAvif(bytes)) return 'image/avif';
     if (/^(<\?xml[^>]*>\s*)?(<!--[\s\S]*?-->\s*)*(<!DOCTYPE[^>]*>\s*)?<svg[\s>]/i.test(text)) return 'image/svg+xml';
     return null;
   }
@@ -164,11 +178,13 @@ export function mirrorResourceType(bytes, kind) {
 }
 
 const JXL_CONTAINER = Buffer.from([0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0a]);
-// Formats Chrome 155 accepts from CDNs (e.g. JPEG XL) that are not universal across viewers:
+// Formats Chrome 155 accepts (e.g. JPEG XL, ICO, BMP) that are not universal across viewers:
 // decoded inside the kernel's isolated world and re-encoded as wire-safe WebP before sniffing.
 export function transcodableImageType(bytes) {
   if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0x0a) return 'image/jxl';
   if (bytes.length >= 12 && bytes.subarray(0, 12).equals(JXL_CONTAINER)) return 'image/jxl';
+  if (bytes.length >= 22 && bytes[0] === 0x00 && bytes[1] === 0x00 && bytes[2] === 0x01 && bytes[3] === 0x00 && bytes.readUInt16LE(4) > 0) return 'image/x-icon';
+  if (bytes.length >= 26 && bytes[0] === 0x42 && bytes[1] === 0x4d) return 'image/bmp';
   return null;
 }
 
