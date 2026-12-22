@@ -4,6 +4,21 @@ import path from "node:path"
 import { mkdir, readFile, writeFile, rename, chmod } from "node:fs/promises"
 import type { ThemeName } from "./theme-registry.js"
 
+const FORBIDDEN_RECORD_KEYS = new Set(["__proto__", "constructor", "prototype"])
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function isSafeRecordKey(key: string): boolean {
+  return typeof key === "string" && key.length > 0 && !FORBIDDEN_RECORD_KEYS.has(key)
+}
+
+function ownEntry<T>(record: Record<string, T> | undefined, key: string): T | undefined {
+  if (!record || !isSafeRecordKey(key) || !Object.hasOwn(record, key)) return undefined
+  return record[key]
+}
+
 export type CharioxPreferences = {
   providers?: Record<string, ProviderPreferences>
   relay?: RelayPreferences
@@ -80,12 +95,14 @@ export function mergeSessionPromptHistory(
   sessionId: string,
   entries: readonly string[],
 ): CharioxPreferences {
+  if (!isSafeRecordKey(sessionId)) return current
+  const existing = ownEntry(current.sessions, sessionId)
   return {
     ...current,
     sessions: {
       ...(current.sessions ?? {}),
       [sessionId]: {
-        ...(current.sessions?.[sessionId] ?? {}),
+        ...(existing ?? {}),
         promptHistory: normalizePromptHistoryEntries(entries),
       },
     },
@@ -100,13 +117,15 @@ export function mergeSessionPromptState(
     promptDraft?: string | null
   },
 ): CharioxPreferences {
+  if (!isSafeRecordKey(sessionId)) return current
+  const existing = ownEntry(current.sessions, sessionId)
   const promptDraft = normalizePromptDraftEntry(next.promptDraft)
   return {
     ...current,
     sessions: {
       ...(current.sessions ?? {}),
       [sessionId]: {
-        ...(current.sessions?.[sessionId] ?? {}),
+        ...(existing ?? {}),
         ...(next.promptHistory ? { promptHistory: normalizePromptHistoryEntries(next.promptHistory) } : {}),
         ...(next.promptDraft !== undefined ? { promptDraft: promptDraft ?? "" } : {}),
       },
@@ -118,22 +137,22 @@ export function sessionPromptHistoryEntries(
   current: CharioxPreferences,
   sessionId: string,
 ): string[] {
-  return normalizePromptHistoryEntries(current.sessions?.[sessionId]?.promptHistory ?? [])
+  return normalizePromptHistoryEntries(ownEntry(current.sessions, sessionId)?.promptHistory ?? [])
 }
 
 export function sessionPromptDraftEntry(
   current: CharioxPreferences,
   sessionId: string,
 ): string {
-  return normalizePromptDraftEntry(current.sessions?.[sessionId]?.promptDraft) ?? ""
+  return normalizePromptDraftEntry(ownEntry(current.sessions, sessionId)?.promptDraft) ?? ""
 }
 
 export async function loadPreferences() {
   try {
     const filePath = preferencesPath()
-    const parsed = JSON.parse(await readFile(filePath, "utf8")) as CharioxPreferences
-    const safe = sanitizePreferences(parsed)
-    if (JSON.stringify(parsed) !== JSON.stringify(safe)) await writePreferences(filePath, safe)
+    const raw = JSON.parse(await readFile(filePath, "utf8")) as unknown
+    const safe = sanitizePreferences(raw)
+    if (JSON.stringify(raw) !== JSON.stringify(safe)) await writePreferences(filePath, safe)
     await chmod(filePath, 0o600)
     return safe
   } catch {
@@ -142,12 +161,13 @@ export async function loadPreferences() {
 }
 
 export async function saveProviderPreferences(provider: string, next: ProviderPreferences) {
+  if (!isSafeRecordKey(provider)) return
   await updatePreferences((current) => ({
     ...current,
     providers: {
       ...(current.providers ?? {}),
       [provider]: {
-        ...(current.providers?.[provider] ?? {}),
+        ...(ownEntry(current.providers, provider) ?? {}),
         ...next,
       },
     },
@@ -241,19 +261,19 @@ function normalizePromptDraftEntry(entry: unknown) {
 }
 
 export function publicRelayCloudProfile(profile: RelayCloudProfile | null | undefined): RelayCloudProfile | null {
-  if (!profile || typeof profile !== "object" || Array.isArray(profile)) return null
+  if (!isPlainRecord(profile)) return null
   const keys = ["apiUrl", "email", "accountId", "userId", "accountSlug", "realmId", "relayUrl", "issuerId", "clientId", "clientAlias", "machineId", "kernelId", "kernelEnrolled", "tokenExpiresAtMs"] as const
-  return Object.fromEntries(keys.filter(key => profile[key] !== undefined).map(key => [key, profile[key]])) as RelayCloudProfile
+  return Object.fromEntries(keys.filter(key => Object.hasOwn(profile, key) && profile[key] !== undefined).map(key => [key, profile[key]])) as RelayCloudProfile
 }
 function sanitizePreferences(current: unknown): CharioxPreferences {
-  if (!current || typeof current !== "object" || Array.isArray(current)) return {}
-  const record = current as CharioxPreferences
-  if (record.relay === undefined) return record
-  if (!record.relay || typeof record.relay !== "object" || Array.isArray(record.relay)) {
-    const { relay: _ignored, ...rest } = record
+  if (!isPlainRecord(current)) return {}
+  const preferences = current as CharioxPreferences
+  if (preferences.relay === undefined) return preferences
+  if (!isPlainRecord(preferences.relay)) {
+    const { relay: _malformed, ...rest } = preferences
     return rest
   }
-  return { ...record, relay: { ...record.relay, cloud: publicRelayCloudProfile(record.relay.cloud) } }
+  return { ...preferences, relay: { ...preferences.relay, cloud: publicRelayCloudProfile(preferences.relay.cloud) } }
 }
 async function writePreferences(filePath: string, preferences: CharioxPreferences) {
   await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 })
@@ -268,6 +288,7 @@ async function writePreferences(filePath: string, preferences: CharioxPreference
 }
 
 export async function saveRoomWorkflowPaneDismissed(key: string, closed: boolean) {
+  if (!isSafeRecordKey(key)) return
   await updatePreferences(current => {
     const dismissed = { ...current.roomWorkflowPaneDismissed }
     if (closed) dismissed[key] = true

@@ -35,9 +35,27 @@ export async function probeKernel(socket: string | undefined, timeoutSeconds = P
   try { return await sendWithin(client.send({ ListGatewayKernels: {} }), timeoutSeconds) } finally { await client.close() }
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function ownRecord(value: unknown, key: string): Record<string, unknown> | undefined {
+  if (!isPlainRecord(value) || !Object.hasOwn(value, key)) return undefined
+  const child = value[key]
+  return isPlainRecord(child) ? child : undefined
+}
+
+function expectOwnProperty(value: unknown, key: string): unknown {
+  if (!isPlainRecord(value) || !Object.hasOwn(value, key)) {
+    throw new CommandFailure("kernel_error", `the kernel returned an unexpected ${key} response`)
+  }
+  return value[key]
+}
+
 /** Repeated `--kernel`: none is this kernel, one is that kernel (or "all"), several are a list. */
 export function kernelTargetOf(named: readonly string[]): KernelTarget | undefined {
   if (named.length === 0) return undefined
+  if (named.some(name => !name.trim())) throw new CommandFailure("usage", "--kernel must not be empty")
   if (named.length === 1) return named[0]
   if (named.includes("all")) throw new CommandFailure("usage", "--kernel all is every kernel; do not repeat it with other kernels")
   return [...new Set(named)]
@@ -70,6 +88,9 @@ export function parseRequestBody(text: string): Record<string, unknown> {
 
 function parseTimeout(value: string | true | undefined): number {
   if (value === undefined) return DEFAULT_TIMEOUT_SECONDS
+  if (typeof value !== "string" || !/^(?:\d+\.?\d*|\.\d+)$/.test(value)) {
+    throw new CommandFailure("usage", "--timeout needs a positive number of seconds")
+  }
   const seconds = Number(value)
   if (!Number.isFinite(seconds) || seconds <= 0) throw new CommandFailure("usage", "--timeout needs a positive number of seconds")
   return seconds
@@ -88,8 +109,10 @@ async function requireKernelGateway(socket: string | undefined, timeoutSeconds: 
   const unsupported = new CommandFailure("kernel_not_available", "This computer's Chariox kernel cannot forward to other kernels; update it.")
   const client = kernelClientFor(socket)
   try {
-    const response = await sendWithin(client.send<{ RelayStatus?: { status?: { capabilities?: unknown } } }>({ RelayStatus: null }), timeoutSeconds)
-    const capabilities = response.RelayStatus?.status?.capabilities
+    const response = await sendWithin(client.send<unknown>({ RelayStatus: null }), timeoutSeconds)
+    const relayStatus = ownRecord(response, "RelayStatus")
+    const status = ownRecord(relayStatus, "status")
+    const capabilities = status && Object.hasOwn(status, "capabilities") ? status.capabilities : undefined
     if (!Array.isArray(capabilities) || !capabilities.includes("kernel_gateway_v1")) throw unsupported
   } catch (error) {
     if (lostInFlight(error)) {
@@ -210,9 +233,11 @@ export function sendRequest(
 export function eventsMcpRoutes(send: SendRequest, socket: string | undefined, timeoutSeconds: number): KernelRoutes {
   return {
     isLocal: async kernel => {
-      const status = (await send({ RelayStatus: null }) as { RelayStatus?: { status?: { daemon_id?: string } } }).RelayStatus?.status
-      if (!status?.daemon_id) throw new CommandFailure("kernel_not_available", "This computer's Chariox kernel did not report its id; update it.")
-      return status.daemon_id === kernel
+      const response = await send({ RelayStatus: null })
+      const status = ownRecord(ownRecord(response, "RelayStatus"), "status")
+      const daemonId = status && Object.hasOwn(status, "daemon_id") && typeof status.daemon_id === "string" ? status.daemon_id : ""
+      if (!daemonId) throw new CommandFailure("kernel_not_available", "This computer's Chariox kernel did not report its id; update it.")
+      return daemonId === kernel
     },
     sendTo: (kernel, request) => sendRequest(request, { socket, kernel, timeoutSeconds }),
   }
@@ -254,6 +279,9 @@ export async function watchKernel(
 
 function parseEventId(value: string | true | undefined): number | null {
   if (value === undefined) return null
+  if (typeof value !== "string" || !/^\d+$/.test(value)) {
+    throw new CommandFailure("usage", "--from needs an event id: a whole number from 0")
+  }
   const id = Number(value)
   if (!Number.isSafeInteger(id) || id < 0) throw new CommandFailure("usage", "--from needs an event id: a whole number from 0")
   return id
@@ -348,8 +376,9 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
         const options: JobsOptions = { verb: "run", command: program, directory: flags.get("--directory") as string | undefined, timeoutSeconds: flags.has("--timeout") ? parseTimeout(flags.get("--timeout")) : undefined }
         const answer = await withKernel({ socket, kernel: kernel ?? undefined, timeoutSeconds: DEFAULT_TIMEOUT_SECONDS }, send => runJobsVerb(options, send))
         console.log(JSON.stringify(answer))
-        const id = (answer.job as { job_id: string }).job_id
-        process.stderr.write(`chariox: started job ${id}; it runs on after this call. Read it with chariox jobs show ${id}${kernel ? ` --kernel ${kernel}` : ""}\n`)
+        const job = ownRecord(answer, "job")
+        const id = job && Object.hasOwn(job, "job_id") && typeof job.job_id === "string" ? job.job_id : ""
+        if (id) process.stderr.write(`chariox: started job ${id}; it runs on after this call. Read it with chariox jobs show ${id}${kernel ? ` --kernel ${kernel}` : ""}\n`)
         return true
       }
       if (positionals.length || program.length === 0 || (flags.has("--session") && flags.has("--workspace")) || (flags.has("--host-agent") && !flags.has("--session")) || (inRoom && flags.has("--directory"))) {
@@ -383,37 +412,41 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
           { stdin: process.stdin.isTTY ? undefined : process.stdin, stdout: process.stdout, stderr: process.stderr, signals: process }))
     } else if (command === "whats-new") {
       kernel = (flags.get("--kernel") as string | undefined) ?? null
-      const response = await sendRequest({ GetAgentReleaseNotes: {} }, { socket, kernel: kernel ?? undefined, timeoutSeconds: DEFAULT_TIMEOUT_SECONDS }) as { AgentReleaseNotes?: { text: string } }
-      if (!response.AgentReleaseNotes) throw new CommandFailure("kernel_not_available", "Update this kernel to read its agent release notes.")
-      process.stdout.write(response.AgentReleaseNotes.text)
+      const response = await sendRequest({ GetAgentReleaseNotes: {} }, { socket, kernel: kernel ?? undefined, timeoutSeconds: DEFAULT_TIMEOUT_SECONDS })
+      const notes = ownRecord(response, "AgentReleaseNotes")
+      if (!notes || !Object.hasOwn(notes, "text") || typeof notes.text !== "string") {
+        throw new CommandFailure("kernel_not_available", "Update this kernel to read its agent release notes.")
+      }
+      process.stdout.write(notes.text)
     } else if (command === "guide") {
       console.log(guideText())
     } else if (kernelsVerb === "restart") {
       kernel = (flags.get("--kernel") as string | undefined) ?? null
       if (flags.has("--browser")) {
-        const response = await sendRequest({ KernelBrowser: { command: { op: "restart" } } }, { socket, kernel: kernel ?? undefined, timeoutSeconds: parseTimeout(flags.get("--timeout")) + 60 }) as { KernelBrowser?: { result: unknown } }
-        console.log(JSON.stringify(response.KernelBrowser?.result ?? response))
+        const response = await sendRequest({ KernelBrowser: { command: { op: "restart" } } }, { socket, kernel: kernel ?? undefined, timeoutSeconds: parseTimeout(flags.get("--timeout")) + 60 })
+        const browser = ownRecord(response, "KernelBrowser")
+        console.log(JSON.stringify(browser && Object.hasOwn(browser, "result") ? browser.result : response))
       } else {
-        const response = await sendRequest({ RestartKernel: {} }, { socket, kernel: kernel ?? undefined, timeoutSeconds: parseTimeout(flags.get("--timeout")) }) as { KernelRestarting?: unknown }
+        const response = await sendRequest({ RestartKernel: {} }, { socket, kernel: kernel ?? undefined, timeoutSeconds: parseTimeout(flags.get("--timeout")) })
         console.log(JSON.stringify(response))
       }
     } else if (kernelsVerb === "unlink") {
-      if (positionals.length !== 1) throw new CommandFailure("usage", usageOf("kernels unlink"))
-      const response = await sendRequest({ CloudAccountKernels: { action: "unlink", target_id: positionals[0]! } }, { socket, timeoutSeconds: parseTimeout(flags.get("--timeout")) }) as { AccountKernelUnlinked: unknown }
-      console.log(JSON.stringify(response.AccountKernelUnlinked))
+      if (positionals.length !== 1 || !positionals[0]?.trim()) throw new CommandFailure("usage", usageOf("kernels unlink"))
+      const response = await sendRequest({ CloudAccountKernels: { action: "unlink", target_id: positionals[0]! } }, { socket, timeoutSeconds: parseTimeout(flags.get("--timeout")) })
+      console.log(JSON.stringify(expectOwnProperty(response, "AccountKernelUnlinked")))
     } else if (kernelsVerb === "undo-unlink") {
-      if (positionals.length !== 1) throw new CommandFailure("usage", usageOf("kernels undo-unlink"))
-      const response = await sendRequest({ CloudAccountKernels: { action: "undo_unlink", target_id: positionals[0]! } }, { socket, timeoutSeconds: parseTimeout(flags.get("--timeout")) }) as { AccountKernelRemovalUndone: unknown }
-      console.log(JSON.stringify(response.AccountKernelRemovalUndone))
+      if (positionals.length !== 1 || !positionals[0]?.trim()) throw new CommandFailure("usage", usageOf("kernels undo-unlink"))
+      const response = await sendRequest({ CloudAccountKernels: { action: "undo_unlink", target_id: positionals[0]! } }, { socket, timeoutSeconds: parseTimeout(flags.get("--timeout")) })
+      console.log(JSON.stringify(expectOwnProperty(response, "AccountKernelRemovalUndone")))
     } else if (command === "kernels") {
       if (positionals.length > 0) throw new CommandFailure("usage", usageOf(kernelsVerb ? `kernels ${kernelsVerb}` : "kernels"))
       const timeoutSeconds = parseTimeout(flags.get("--timeout"))
       if (flags.has("--all")) {
-        const listed = await sendRequest({ CloudAccountKernels: { action: "list" } }, { socket, timeoutSeconds }) as { AccountKernelsListed: unknown }
-        console.log(JSON.stringify(listed.AccountKernelsListed))
+        const listed = await sendRequest({ CloudAccountKernels: { action: "list" } }, { socket, timeoutSeconds })
+        console.log(JSON.stringify(expectOwnProperty(listed, "AccountKernelsListed")))
       } else {
-        const listed = await sendRequest({ ListGatewayKernels: {} }, { socket, timeoutSeconds }) as { GatewayKernelsListed: unknown }
-        console.log(JSON.stringify(listed.GatewayKernelsListed))
+        const listed = await sendRequest({ ListGatewayKernels: {} }, { socket, timeoutSeconds })
+        console.log(JSON.stringify(expectOwnProperty(listed, "GatewayKernelsListed")))
       }
     } else if (command === "watch") {
       // Stopping a watch is the normal way to end it, not a failure.
@@ -476,8 +509,8 @@ export async function runKernelsCommand(argv: string[]): Promise<boolean> {
       const timeoutSeconds = parseTimeout(flags.get("--timeout"))
       const commandId = flags.get("--command-id") as string | undefined
       if (flags.has("--no-subscribe")) {
-        const variant = ["CreateSession", "SpawnAgent", "SpawnAgents"].find(name => name in body)
-        if (!variant || !body[variant] || typeof body[variant] !== "object") throw new CommandFailure("usage", "--no-subscribe applies to CreateSession, SpawnAgent or SpawnAgents")
+        const variant = ["CreateSession", "SpawnAgent", "SpawnAgents"].find(name => Object.hasOwn(body, name))
+        if (!variant || !isPlainRecord(body[variant])) throw new CommandFailure("usage", "--no-subscribe applies to CreateSession, SpawnAgent or SpawnAgents")
         ;(body[variant] as Record<string, unknown>).no_subscribe = true
       }
       const response = await sendRequest(body, { socket, timeoutSeconds, kernel: target, commandId })
