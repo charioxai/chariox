@@ -2471,6 +2471,8 @@ mod tests {
             use base64::Engine;
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
                 serde_json::json!({
+                    "realm_id": "realm-1475",
+                    "aud": "wss://relay.example.test/",
                     "public_key_thumbprint": key_thumbprint,
                     "exp": 4102444800_u64
                 })
@@ -2483,7 +2485,7 @@ mod tests {
             "userId": "owner-1475",
             "accountSlug": "owner-1475",
             "realmId": "realm-1475",
-            "relayUrl": "wss://relay.example.test",
+            "relayUrl": "wss://relay.example.test/",
             "issuerId": "issuer-1475",
             "kernelId": "kernel-unlinked-1475",
             "machineId": "machine-unlinked-1475",
