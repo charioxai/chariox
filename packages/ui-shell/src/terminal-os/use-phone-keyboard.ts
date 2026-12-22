@@ -94,6 +94,7 @@ export function usePhoneKeyboard(host: HTMLElement) {
     }
     const fit = () => {
       frame = 0
+      if (doc.hidden) return
       syncBaseline()
       if (inPrompt(doc.activeElement)) { release(); return }
       const active = typing()
@@ -109,7 +110,7 @@ export function usePhoneKeyboard(host: HTMLElement) {
       const box = active.getBoundingClientRect()
       const top = box.top + currentShift, bottom = box.bottom + currentShift + clearance
       const inlineStatus = host.style.getPropertyValue("--phone-status-height").trim()
-      const status = parseFloat(inlineStatus || view.getComputedStyle(host).getPropertyValue("--phone-status-height")) || 0
+      const status = parseFloat(inlineStatus || (host.dataset.phoneStatusBar === "true" ? view.getComputedStyle(host).getPropertyValue("--phone-status-height") : "")) || 0
       const minTop = Math.max(viewport.offsetTop, status)
       shifted = surface
         ? Math.max(0, Math.min(bottom - (viewport.offsetTop + viewport.height), top - minTop))
@@ -140,6 +141,7 @@ export function usePhoneKeyboard(host: HTMLElement) {
       settle = view.setTimeout(() => { settle = 0; if (!typing()) release() }, settleMs)
     }
     const onViewportEvent = () => {
+      if (doc.hidden) return
       syncBaseline()
       if (!hasActiveState() && !typing()) return
       schedule()

@@ -113,17 +113,11 @@ export function usePanePlace(area: RefObject<HTMLElement | null>, place: (where:
     if (!pane || !view || !memory || !address) return
     let latest: PanePlace | null = null
     let timer: ReturnType<typeof setTimeout> | undefined
-    const flush = () => {
-      clearTimeout(timer)
-      timer = undefined
-      if (latest === null) return
-      const saved = savePanePlace(memory.storage, memory.principal, address, latest)
-      latest = null
-      if (!saved.saved) reportUiError("pane-place.save", saved.reason)
-    }
-    const scrolled = () => {
+    let scrollFrame = 0
+    const capturePlace = () => {
+      scrollFrame = 0
       // A pane that is not laid out (hidden, or not drawn yet) reports no position worth keeping.
-      if (!visit.current.settled || visit.current.keeping || !hasLayout(pane)) return
+      if (!visit.current.settled || visit.current.keeping || pane.ownerDocument.hidden || pane.closest("[hidden]") || !hasLayout(pane)) return
       const distanceFromEnd = pane.scrollHeight - pane.scrollTop - pane.clientHeight
       if (distanceFromEnd <= END_GAP) {
         latest = "end"
@@ -131,6 +125,26 @@ export function usePanePlace(area: RefObject<HTMLElement | null>, place: (where:
         const top = pane.getBoundingClientRect().top
         const first = firstVisibleTurnBox(pane.querySelectorAll<HTMLElement>("[data-turn-id]"), top)
         latest = placeOfReader(distanceFromEnd, END_GAP, first ? [first] : [])
+      }
+    }
+    const flush = () => {
+      clearTimeout(timer)
+      timer = undefined
+      if (scrollFrame) {
+        if (typeof view.cancelAnimationFrame === "function") view.cancelAnimationFrame(scrollFrame)
+        capturePlace()
+      }
+      if (latest === null) return
+      const saved = savePanePlace(memory.storage, memory.principal, address, latest)
+      latest = null
+      if (!saved.saved) reportUiError("pane-place.save", saved.reason)
+    }
+    const scrolled = () => {
+      if (!visit.current.settled || visit.current.keeping || pane.ownerDocument.hidden || pane.closest("[hidden]")) return
+      if (typeof view.requestAnimationFrame === "function") {
+        if (!scrollFrame) scrollFrame = view.requestAnimationFrame(capturePlace)
+      } else {
+        capturePlace()
       }
       clearTimeout(timer)
       timer = setTimeout(flush, SAVE_AFTER_MS)
@@ -143,6 +157,7 @@ export function usePanePlace(area: RefObject<HTMLElement | null>, place: (where:
       if (!current.keeping || !saved || saved === "end") return
       if (current.settled && (current.target === null || Date.now() > current.until)) return
       frame = view.requestAnimationFrame(restored)
+      if (pane.ownerDocument.hidden || pane.closest("[hidden]")) return
       const box = findTurnById(pane, saved.turnId)
       const target = current.target?.()
       if (!box || target === null || target === undefined || !turnLoaded.current(saved.turnId)) { current.seen = null; return }
@@ -157,7 +172,7 @@ export function usePanePlace(area: RefObject<HTMLElement | null>, place: (where:
     }
     pane.addEventListener("scroll", scrolled, { passive: true })
     view.addEventListener("pagehide", flush)
-    return () => { view.cancelAnimationFrame(frame); pane.removeEventListener("scroll", scrolled); view.removeEventListener("pagehide", flush); flush() }
+    return () => { view.cancelAnimationFrame(frame); if (scrollFrame && typeof view.cancelAnimationFrame === "function") view.cancelAnimationFrame(scrollFrame); pane.removeEventListener("scroll", scrolled); view.removeEventListener("pagehide", flush); flush() }
   }, [area, identity])
   return !visit.current.settled
 }

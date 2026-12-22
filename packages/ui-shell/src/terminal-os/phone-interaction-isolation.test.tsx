@@ -14577,3 +14577,66 @@ test("1394 Wave 156: RoomAgentMenu skips phone-sheet desktop placement/ResizeObs
   position(panel, 40, 60, { innerWidth: 400, innerHeight: 800 } as Window)
   assert.deepEqual(ops, ["read:w", "read:h"], "position() must skip redundant inline style writes when placement is unchanged")
 })
+
+test("1394 Wave 157: useComposerSize rAF-coalesces and skips hidden resizes, usePanePlace rAF-coalesces scroll capture, usePaneScroll skips hidden anchors, and phone keyboard/prompt hooks guard hidden documents", async () => {
+  const { readFileSync } = await import("node:fs")
+  const { useComposerSize } = await import("./use-composer-size.js")
+  const composerSrc = readFileSync(new URL("../../src/terminal-os/use-composer-size.ts", import.meta.url), "utf8")
+  assert.match(composerSrc, /closest\("\[hidden\]"\)/, "useComposerSize must skip hidden composer resize/observer layout reads")
+  assert.match(composerSrc, /requestAnimationFrame/, "useComposerSize must rAF-coalesce viewport resize callbacks")
+
+  const paneScrollSrc = readFileSync(new URL("../../src/terminal-os/use-pane-scroll.ts", import.meta.url), "utf8")
+  assert.match(paneScrollSrc, /pane\.ownerDocument\.hidden \|\| pane\.closest\("\[hidden\]"\)/, "usePaneScroll remember() must skip hidden panes")
+
+  const panePlaceSrc = readFileSync(new URL("../../src/terminal-os/use-pane-place.ts", import.meta.url), "utf8")
+  assert.match(panePlaceSrc, /requestAnimationFrame\(capturePlace\)/, "usePanePlace must rAF-coalesce scroll position measurement")
+
+  const kbdSrc = readFileSync(new URL("../../src/terminal-os/use-phone-keyboard.ts", import.meta.url), "utf8")
+  assert.match(kbdSrc, /if \(doc\.hidden\) return/, "usePhoneKeyboard must guard hidden documents")
+  assert.match(kbdSrc, /host\.dataset\.phoneStatusBar === "true"/, "usePhoneKeyboard must avoid getComputedStyle when no phone status bar is mounted")
+
+  const promptSrc = readFileSync(new URL("../../src/terminal-os/use-phone-prompt.ts", import.meta.url), "utf8")
+  assert.match(promptSrc, /if \(view\.document\.hidden\) return/, "usePhonePrompt must guard hidden documents")
+
+  // Behavioral check: useComposerSize skips hidden resizes and coalesces burst resize events into 1 rAF measurement.
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  const rafQueue: FrameRequestCallback[] = []
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => rafQueue.push(cb)) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  try {
+    let textarea: HTMLTextAreaElement | null = null
+    function ComposerProbe() {
+      const ref = useRef<HTMLTextAreaElement>(null)
+      useComposerSize(ref, "hello", false, true, false, false, false)
+      return <textarea ref={node => { ref.current = node; textarea = node }} defaultValue="hello" />
+    }
+    await act(async () => { root.render(<ComposerProbe />) })
+    assert.ok(textarea)
+    let scrollHeightReads = 0
+    Object.defineProperty(textarea, "scrollHeight", { configurable: true, get: () => { scrollHeightReads += 1; return 44 } })
+
+    // While hidden, resize events must schedule 0 rAFs and read 0 scrollHeight.
+    host.hidden = true
+    window.dispatchEvent(new window.Event("resize"))
+    assert.equal(rafQueue.length, 0, "hidden useComposerSize must not schedule rAF on resize")
+    assert.equal(scrollHeightReads, 0, "hidden useComposerSize must not read scrollHeight on resize")
+
+    // When visible, burst resize events coalesce into a single queued rAF.
+    host.hidden = false
+    window.dispatchEvent(new window.Event("resize"))
+    window.dispatchEvent(new window.Event("resize"))
+    window.dispatchEvent(new window.Event("resize"))
+    assert.equal(rafQueue.length, 1, "useComposerSize must coalesce burst resize events into 1 rAF")
+    assert.equal(scrollHeightReads, 0, "useComposerSize resize must wait for rAF instead of forcing sync layout")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+  }
+})

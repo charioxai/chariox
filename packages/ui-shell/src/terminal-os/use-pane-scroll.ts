@@ -65,7 +65,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
   const remember = () => {
     if (Date.now() < anchorUntil.current && anchor.current?.element.isConnected) return
     const pane = area.current
-    if (!pane) return
+    if (!pane || pane.ownerDocument.hidden || pane.closest("[hidden]")) return
     const top = pane.getBoundingClientRect().top
     // A turn wholly above the pane holds no anchor, and reading a box inside a turn the browser skips (content-visibility) would lay it out.
     const turns = pane.getElementsByClassName("ap-turn")
@@ -389,7 +389,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
   // The nearest prompt above the viewport that is not fully on screen; a reader inside the first turn goes to the start of the chat.
   const previousPrompt = () => {
     const pane = area.current
-    if (!pane) return
+    if (!pane || pane.ownerDocument.hidden || pane.closest("[hidden]")) return
     const top = pane.getBoundingClientRect().top
     const prompts = [...pane.querySelectorAll<HTMLElement>("[data-turn-prompt]")]
     const index = promptAbove(prompts.map(prompt => (prompt.closest<HTMLElement>(".ap-turn") ?? prompt).getBoundingClientRect().top - top))

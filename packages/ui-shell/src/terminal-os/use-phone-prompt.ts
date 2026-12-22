@@ -78,7 +78,7 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
     const view = bar.current?.ownerDocument.defaultView
     if (!phone || !view) return
     winHeightRef.current = view.innerHeight
-    const onResize = () => { winHeightRef.current = view.innerHeight }
+    const onResize = () => { if (!view.document.hidden) winHeightRef.current = view.innerHeight }
     view.addEventListener("resize", onResize)
     return () => view.removeEventListener("resize", onResize)
   }, [phone])
@@ -100,6 +100,7 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
     }
     let lastInset = ""
     const update = (readWindowHeight = false) => {
+      if (view.document.hidden) return
       const winH = readWindowHeight || winHeightRef.current <= 0 ? (winHeightRef.current = view.innerHeight) : winHeightRef.current
       const px = Math.max(0, winH - viewport.offsetTop - viewport.height)
       const next = px > 0 ? px + "px" : ""
