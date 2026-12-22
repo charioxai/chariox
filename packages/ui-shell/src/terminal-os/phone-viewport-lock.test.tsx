@@ -22,6 +22,11 @@ test("Row 1432: phone shell disables pinch-zoom touch-action, and hides desktop 
     /touch-action:\s*(?:manipulation|[^;]*pinch-zoom)/,
     "phone shell styles must never opt into manipulation or pinch-zoom",
   )
+  assert.match(
+    phoneShellStyles,
+    /\.terminal-os \.screenshot-kernel-browser-surface\s*\{\s*touch-action:\s*none;\s*\}/,
+    "a page shown as video zooms in its own surface (page-zoom), never with the whole screen",
+  )
   assert.doesNotMatch(
     dockStyles,
     /touch-action:\s*(?:manipulation|[^;]*pinch-zoom)/,
