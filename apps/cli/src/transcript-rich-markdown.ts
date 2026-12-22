@@ -114,18 +114,21 @@ function escapeLinkText(value: string): string {
   if (!/[\[\]\\`*_<>~]/.test(value)) return value
   // A code span keeps filenames/alt labels literal without visible escapes
   // or extra Markdown token blocks around escaped brackets.
-  const runs = [...value.matchAll(/`+/g)].map(match => match[0].length)
-  const fence = "`".repeat(Math.max(0, ...runs) + 1)
+  let maxRun = 0
+  for (const match of value.matchAll(/`+/g)) {
+    if (match[0].length > maxRun) maxRun = match[0].length
+  }
+  const fence = "`".repeat(maxRun + 1)
   return `${fence} ${value} ${fence}`
 }
 
 function safeUrl(value: string): URL | null {
   try {
-    const url = new URL(value)
-    if (url.protocol !== "http:" && url.protocol !== "https:") {
+    const parsed = new URL(value)
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       return null
     }
-    return url
+    return parsed
   } catch {
     return null
   }

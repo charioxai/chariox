@@ -209,6 +209,12 @@ export async function checkpointDeploymentSetup(
   profile: RelayCloudProfile,
   input: CheckpointDeploymentSetupInput,
 ): Promise<DeploymentSetupResult> {
+  if (!Number.isInteger(input.expectedVersion) || input.expectedVersion < 0) {
+    throw new Error("deployment setup expectedVersion must be a non-negative integer")
+  }
+  if (typeof input.operationKey !== "string" || input.operationKey.trim().length === 0) {
+    throw new Error("deployment setup operationKey must not be empty")
+  }
   return postJson(profile, `${setupPath(input.setupId)}/checkpoints`, {
     accountId: profile.accountId,
     expectedVersion: input.expectedVersion,
@@ -218,7 +224,7 @@ export async function checkpointDeploymentSetup(
 }
 
 function setupPath(setupId: string): string {
-  const trimmed = setupId.trim()
+  const trimmed = typeof setupId === "string" ? setupId.trim() : ""
   if (!trimmed) {
     throw new Error("deployment setup ID is required")
   }
