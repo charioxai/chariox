@@ -52,13 +52,30 @@ def read_lines(path):
         return parse_lines(handle)
 
 
+def _parse_int(value, default=None):
+    if value is None or value == "":
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def parse_lines(handle):
     lines = {}
     for row in csv.DictReader(handle, delimiter="\t"):
         if not (row.get("text") or "").strip():
             continue
-        key = tuple(int(row.get(field) or 0)
+        key = tuple(_parse_int(row.get(field), 0)
                     for field in ("page_num", "block_num", "par_num", "line_num"))
+        word_num = _parse_int(row.get("word_num"), 0)
+        left = _parse_int(row.get("left"))
+        top = _parse_int(row.get("top"))
+        width = _parse_int(row.get("width"))
+        height = _parse_int(row.get("height"))
+        if (None in key or word_num is None or left is None or top is None
+                or width is None or height is None or width <= 0 or height <= 0):
+            continue
         lines.setdefault(key, []).append(row)
     return [
         sorted(rows, key=lambda row: int(row.get("word_num") or 0))
@@ -105,6 +122,8 @@ def same_target(a, b):
     # MP-08/MP-10/MP-11: segmentation passes may disagree on word bounds.
     # Coalesce the same label at nearly the same place, never a broad label
     # containing a second query hit or two substantially shifted occurrences.
+    if a["width"] <= 0 or a["height"] <= 0 or b["width"] <= 0 or b["height"] <= 0:
+        return False
     if normalized_text(a["text"]) != normalized_text(b["text"]):
         return False
     width = max(0, min(a["left"] + a["width"], b["left"] + b["width"]) - max(a["left"], b["left"]))
@@ -115,6 +134,8 @@ def same_target(a, b):
 
 
 def find_matches(query, lines):
+    if not isinstance(query, str) or not query:
+        return []
     matches = []
     seen_boxes = set()
     for words in lines:

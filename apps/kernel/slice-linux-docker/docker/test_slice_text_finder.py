@@ -250,6 +250,27 @@ class SliceTextFinderTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(len(completed.stdout.splitlines()), 2, completed.stdout)
 
+    def test_empty_query_does_not_loop_and_malformed_tsv_rows_are_skipped(self):
+        import io
+        finder = load_finder()
+        tsv = (
+            "\t".join(TSV_FIELDS) + "\n"
+            "5\tbad\t1\t1\t1\t1\t10\t20\t40\t20\t95\tCorruptPage\n"
+            "5\t1\t1\t1\t1\t1\t10\t20\t0\t20\t95\tZeroWidth\n"
+            "5\t1\t1\t1\t1\t2\t10\t20\t40\t-5\t95\tNegHeight\n"
+            "5\t1\t1\t1\t1\t3\t10\t20\t40\t20\t95\tValid\n"
+        )
+        lines = finder.parse_lines(io.StringIO(tsv))
+        self.assertEqual(len(lines), 1)
+        self.assertEqual([r["text"] for r in lines[0]], ["Valid"])
+        self.assertEqual(finder.find_matches("", lines), [])
+        self.assertEqual(finder.find_matches(None, lines), [])
+        self.assertEqual(len(finder.find_matches("valid", lines)), 1)
+        self.assertFalse(finder.same_target(
+            {"text": "a", "left": 0, "top": 0, "width": 0, "height": 10},
+            {"text": "a", "left": 0, "top": 0, "width": 10, "height": 10},
+        ))
+
 
 def word(line, number, left, top, width, height, text):
     return {
