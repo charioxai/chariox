@@ -31,6 +31,7 @@ pub(crate) const SECRET_FILES: &[&str] = &[
     "kernels/kernel-1/state.db",
     "history/operational.db",
     "sessions/room-1.jsonl",
+    "private/local-ui.json",
 ];
 
 impl DummyKernelHome {
