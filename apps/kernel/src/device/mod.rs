@@ -320,8 +320,12 @@ pub struct DeviceServices {
     radio_lock: tokio::sync::Mutex<()>,
     notification_lock: tokio::sync::Mutex<()>,
     #[cfg(test)]
-    test_contacts: std::sync::Mutex<Option<Vec<crate::local::ContactSummary>>>,
+    test_contacts: std::sync::Mutex<Option<TestContacts>>,
 }
+
+/// A test's address book: `None` while it does not answer yet; a dropped sender is one that failed.
+#[cfg(test)]
+type TestContacts = tokio::sync::watch::Receiver<Option<Vec<crate::local::ContactSummary>>>;
 
 /// The system service behind each bus-backed area: its bus name and the name a person knows.
 const NETWORK: (&str, &str) = ("org.freedesktop.NetworkManager", "NetworkManager");
@@ -416,10 +420,20 @@ impl DeviceServices {
 
     #[cfg(test)]
     pub(crate) fn set_test_contacts(&self, list: Vec<crate::local::ContactSummary>) {
+        self.hold_test_contacts().send_replace(Some(list));
+    }
+
+    /// The address book answers once the returned sender gives it its contacts.
+    #[cfg(test)]
+    pub(crate) fn hold_test_contacts(
+        &self,
+    ) -> tokio::sync::watch::Sender<Option<Vec<crate::local::ContactSummary>>> {
+        let (sender, contacts) = tokio::sync::watch::channel(None);
         *self
             .test_contacts
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(list);
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(contacts);
+        sender
     }
 
     #[cfg(test)]
@@ -916,12 +930,21 @@ impl DeviceServices {
             DeviceCommand::Contacts(command) => {
                 #[cfg(test)]
                 if let crate::local::ContactsCommand::List { .. } = &command {
-                    if let Some(contacts) = self
+                    let book = self
                         .test_contacts
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .clone()
-                    {
+                        .clone();
+                    if let Some(mut book) = book {
+                        let contacts = book
+                            .wait_for(Option::is_some)
+                            .await
+                            .map_err(|_| DaemonError::LocalTransport {
+                                operation: "read test contacts",
+                                message: "the address book did not answer".into(),
+                            })?
+                            .clone()
+                            .unwrap_or_default();
                         let total = contacts.len() as u32;
                         return Ok(DeviceResult::Contacts {
                             contacts: crate::local::ContactsResult::List {

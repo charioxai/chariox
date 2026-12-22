@@ -3418,7 +3418,11 @@ fn row_1371_known_contact_appointment_request_delivers_named_notice_and_keeps_gu
         .set_test_contacts(row_1371_sample_contacts());
 
     let ringing = rig.ring("+49305550199");
-    assert_eq!(ringing.contact_name.as_deref(), Some("Dr. Weber"));
+    rig.until("the caller's name beside the ringing call", || {
+        rig.open_calls()
+            .iter()
+            .any(|call| call.contact_name.as_deref() == Some("Dr. Weber"))
+    });
     let CallResult::Call { call: answered, .. } = rig.call(CallCommand::Answer {
         call_id: ringing.call_id.clone(),
         handler: CallHandlerChoice::Agent {

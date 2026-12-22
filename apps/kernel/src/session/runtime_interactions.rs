@@ -1062,6 +1062,11 @@ impl RuntimeInteraction {
         self.title.as_deref()
     }
 
+    pub(crate) fn with_title(mut self, title: String) -> Self {
+        self.title = Some(title);
+        self
+    }
+
     pub(crate) fn with_message(mut self, message: String) -> Self {
         self.message = message;
         self
