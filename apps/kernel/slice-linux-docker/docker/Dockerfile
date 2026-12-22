@@ -263,6 +263,7 @@ RUN printf '%s\n' 'deb [check-valid-until=no] https://snapshot.debian.org/archiv
     protobuf-compiler \
     pulseaudio \
     python3 \
+    python3-av \
     python3-cairo \
     python3-gi \
     python3-venv \
@@ -435,7 +436,7 @@ COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/slice-keyboard.py
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/slice-text-finder.py /opt/chariox-slice/slice-text-finder.py
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/slice-observation-mask.py apps/kernel/slice-linux-docker/docker/room-native-protection.py /opt/chariox-slice/
 # MP-11: import the installed native helpers (not the bind-mounted source) so a missing sibling fails the build.
-RUN cd / && PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -c 'import importlib.util as u,sys; [(s:=u.spec_from_file_location(n.replace("-","_"),"/opt/chariox-slice/"+n+".py")).loader.exec_module(u.module_from_spec(s)) for n in sys.argv[1:]]' native-x11 native-clipboard native-accessibility slice-keyboard room-native-protection native-computer
+RUN cd / && PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -c 'import av, importlib.util as u,sys; [(s:=u.spec_from_file_location(n.replace("-","_"),"/opt/chariox-slice/"+n+".py")).loader.exec_module(u.module_from_spec(s)) for n in sys.argv[1:]]' native-x11 native-clipboard native-accessibility slice-keyboard room-native-protection native-computer
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/browser-observation-regions.mjs /opt/chariox-slice/browser-observation-regions.mjs
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/start-providers.sh /opt/chariox-slice/start-providers.sh
 COPY --chown=slice:slice apps/kernel/slice-linux-docker/docker/start-runtime.sh /opt/chariox-slice/start-runtime.sh

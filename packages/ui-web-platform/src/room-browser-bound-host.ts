@@ -42,7 +42,7 @@ export function openBoundRoomBrowser(links: Pick<ReturnType<typeof browserKernel
       const attachmentId = context.attachment()
       if (!slice || !attachmentId) throw Error("The Room's browser attachment is not ready")
       const viewer = await links.display.binding(kernelId)
-      const response = await client.send<{SliceDisplayEndpoint:{endpoint:{slice_id:string;url:string;stream_protocol:string;stream_id:string;peer_public_key:string;shared_display?:BrowserRoomDisplayEndpoint["sharedDisplay"]}}}>(getSliceDisplayEndpointRequest(slice, {sessionId:binding.session_id,attachmentId,viewerPublicKey:viewer.viewerPublicKey,sharedDisplay:{codecs:["avc1.420033"],bitrate:8_000_000,device_scale_factor:canvas.ownerDocument.defaultView!.devicePixelRatio>=2?2:1}}))
+      const response = await client.send<{SliceDisplayEndpoint:{endpoint:{slice_id:string;url:string;stream_protocol:string;stream_id:string;peer_public_key:string;shared_display?:BrowserRoomDisplayEndpoint["sharedDisplay"]}}}>(getSliceDisplayEndpointRequest(slice, {sessionId:binding.session_id,attachmentId,viewerPublicKey:viewer.viewerPublicKey,sharedDisplay:{codecs:["avc1.420033","vp8"],bitrate:8_000_000,device_scale_factor:canvas.ownerDocument.defaultView!.devicePixelRatio>=2?2:1}}))
       const endpoint = response.SliceDisplayEndpoint?.endpoint
       if (!endpoint || endpoint.slice_id !== slice || !endpoint.shared_display || endpoint.stream_protocol !== "CXD1" || !endpoint.stream_id || !endpoint.peer_public_key || new URL(endpoint.url).protocol !== "wss:") throw Error("The Room returned no admitted shared browser display")
       try {
