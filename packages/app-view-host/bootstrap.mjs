@@ -1251,6 +1251,11 @@ export function bootstrap() {
     dictationListeners.add(fn);
     return () => { dictationListeners.delete(fn); };
   };
+  // Chariox shows its own list; the page learns only the one agent the person chose, or null when they closed it.
+  const pickAgent = async () => {
+    const { agent } = await call('chariox.ui.pickAgent');
+    return agent ? Object.freeze({ ...agent }) : null;
+  };
   const ui = Object.freeze({
     setFooter,
     onFooterAction,
@@ -1259,6 +1264,7 @@ export function bootstrap() {
     onExternalFiles,
     dictation,
     onDictation,
+    pickAgent,
   });
 
   const onNavigate = fn => {

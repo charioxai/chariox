@@ -58,6 +58,7 @@ import { ActionControl } from "../action-control.js"
 import { InstalledAppIcon } from "../dock.js"
 import { useScreenBlanked, useScreenLocked } from "../screen-lock-context.js"
 import { useCompact } from "../use-compact.js"
+import { useAppAgentPick } from "./use-app-agent-pick.js"
 import { useDictation } from "../use-dictation.js"
 import { reportUiError } from "../ui-error.js"
 import { ensureHeadStyle, useHeadStyle, warmHeadStyle } from "../head-style.js"
@@ -229,6 +230,10 @@ export const AppViewWindow = memo(function AppViewWindow({
     else if (action === "stop") void dictation.finish()
     else dictation.cancel()
   }
+  const { pickAgent, closeAgentPick, agentPicker } = useAppAgentPick({
+    navigator, kernelId, appName: title, phone,
+    onClosed: () => { if (foreground.current && surface.current) focusAppContent(surface.current) },
+  })
   const prevDictationRef = useRef({ phase: dictation.phase, partialText: dictation.partialText })
   useEffect(() => {
     const prev = prevDictationRef.current
@@ -355,6 +360,7 @@ export const AppViewWindow = memo(function AppViewWindow({
       void bootCall.finally(() => revealContent(token))
     }
     wasReadyRef.current = false
+    closeAgentPick()
     clearContentTimers()
     activeMountTokenRef.current += 1
     contentReadySignaledRef.current = false
@@ -404,6 +410,7 @@ export const AppViewWindow = memo(function AppViewWindow({
           onDictation: (action: AppDictationAction) => {
             if (isActive()) dictationActionRef.current(action)
           },
+          onPickAgent: () => isActive() ? pickAgent() : Promise.resolve(null),
         } : {}),
         onPrepareReady: input => {
           if (isActive()) sessionRef.current?.completePrepare(input)
@@ -601,6 +608,7 @@ export const AppViewWindow = memo(function AppViewWindow({
         setLoadProgress(null)
         const promoted = stagedBridgeRef.current
         if (promoted) {
+          closeAgentPick()
           stagedBridgeRef.current = null
           activeBridgeRef.current = promoted
           setActiveViewId(promoted.viewId ?? null)
@@ -1114,7 +1122,7 @@ export const AppViewWindow = memo(function AppViewWindow({
       ) : null}
       <div className={`app-view-workspace placement-${agentPane.placement}`} data-app-view-workspace>
         {agentPane.placement === "left" ? agentPaneElement : null}
-        <div className="app-view-stage" inert={fenced || undefined}>
+        <div className="app-view-stage" inert={fenced || Boolean(agentPicker) || undefined}>
           <div
             ref={slot0Ref}
             className={activeSlot === 0 ? "app-view-frame" : "app-view-frame app-view-frame-staged"}
@@ -1239,6 +1247,7 @@ export const AppViewWindow = memo(function AppViewWindow({
           onClose={() => setFoldersOpen(false)}
         />
       ) : null}
+      {agentPicker}
       {agentPane.placement === "inline-prompt" ? agentPaneElement : null}
       {appId === CAMERA_APP_ID && phone && footer.items.length === 0 && !devModeOpen && !foldersOpen ? (
         <button

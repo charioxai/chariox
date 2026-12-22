@@ -28,10 +28,21 @@ export type AppChromeOutgoingEvent =
   | { readonly type: "handoff-input"; readonly handoffId: string; readonly seq: number; readonly payload: unknown }
   | { readonly type: "handoff-abort"; readonly handoffId: string }
 
+/** The one agent the person chose for an App; the page never gets the list it came from. */
+export interface AppPickedAgent {
+  readonly id: string
+  readonly kind: "assistant" | "agent"
+  readonly name: string
+  readonly roomId: string
+  readonly roomName: string
+}
+
 export interface AppChromeBridgeCallbacks {
   readonly onSetFooter: (footer: AppFooterState) => void
   readonly onSetAgentPane: (config: AppAgentPaneConfig) => void
   readonly onDictation?: (action: AppDictationAction) => void | Promise<void>
+  /** Lets the person choose one of their agents; null when they closed the list. */
+  readonly onPickAgent?: () => Promise<AppPickedAgent | null>
   readonly onPrepareReady?: (input: unknown) => void | Promise<void>
   readonly onHandoffApplied?: (input: unknown) => void | Promise<void>
   readonly onDraftConflict?: (input: unknown) => void | Promise<void>
@@ -177,6 +188,12 @@ export function createAppChromeBridge(callbacks: AppChromeBridgeCallbacks): AppC
       }
       await callbacks.onDictation(raw)
       return { ok: true }
+    }
+    if (method === "chariox.ui.pickAgent") {
+      if (!callbacks.onPickAgent) {
+        throw Object.assign(new Error("Only an App from Chariox can ask for one of the person's agents"), { code: "AGENT_PICK_NOT_ALLOWED" })
+      }
+      return { agent: await callbacks.onPickAgent() }
     }
     if (method === "chariox.view.prepareReady") {
       await callbacks.onPrepareReady?.(input)

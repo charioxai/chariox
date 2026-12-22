@@ -93,9 +93,9 @@ export interface AgentsPanelProps {
   /** The Rooms the person starred, as the shell's favorites keep them (`favoriteRoomKey`). */
   readonly favoriteRooms: readonly string[]
   readonly toggleFavorite: (room: AgentsPanelRoomRef) => void
-  /** A Room's or Project's header opens it: the way to a Room with no agents yet and to a Project not pinned to the Desktop. */
-  readonly openRoom: (room: AgentsPanelRoomRef) => void
-  readonly openProject: (project: AgentsPanelProjectRef) => void
+  /** A Room's or Project's header opens it, or is plain text without these: the way to a Room with no agents yet and to a Project not pinned to the Desktop. */
+  readonly openRoom?: (room: AgentsPanelRoomRef) => void
+  readonly openProject?: (project: AgentsPanelProjectRef) => void
   /** The Projects pinned to the Desktop (`kernel/project`), which a Project header's star adds to and takes from. */
   readonly pinnedProjects: readonly string[]
   readonly toggleProjectPin: (project: AgentsPanelProjectRef) => void
@@ -394,7 +394,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
               <section key={section.key} className="agents-section" data-section={section.key}>
                 <header className="agents-section-header">
                   <SectionTitle label={section.label} count={section.rows.length} hidden={section.hidden} collapsible={isStatus} collapsed={collapsed} onToggle={toggleSection}
-                    openKind={section.project ? "project" : section.room ? "room" : undefined} onOpen={() => { if (section.room) openRoom(section.room); else if (section.project) openProject(section.project) }} />
+                    openKind={section.project ? openProject && "project" : section.room ? openRoom && "room" : undefined} onOpen={() => { if (section.room) openRoom?.(section.room); else if (section.project) openProject?.(section.project) }} />
                   {section.project ? <span className="agents-section-actions">
                     <FavoriteButton kind="project" name={section.project.name} favorite={pinnedProjects.includes(`${section.project.kernel_id}/${section.project.project_id}`)} toggle={() => toggleProjectPin(section.project!)} />
                   </span> : null}
@@ -521,8 +521,8 @@ function ExpandedAgentsTable({
   readonly agentUsage: Readonly<Record<string, AgentListUsage>>
   readonly favoriteRooms: readonly string[]
   readonly pinnedProjects: readonly string[]
-  readonly openRoom: (room: AgentsPanelRoomRef) => void
-  readonly openProject: (project: AgentsPanelProjectRef) => void
+  readonly openRoom?: (room: AgentsPanelRoomRef) => void
+  readonly openProject?: (project: AgentsPanelProjectRef) => void
   readonly toggleFavorite: (room: AgentsPanelRoomRef) => void
   readonly toggleProjectPin: (project: AgentsPanelProjectRef) => void
   readonly onRoomMenu: (menu: RoomMenu) => void
@@ -558,7 +558,7 @@ function ExpandedAgentsTable({
               <td colSpan={columns.length}>
                 <div className="agents-section-header">
                   <SectionTitle label={section.label} count={section.rows.length} hidden={section.hidden} collapsible={isStatus} collapsed={collapsed} onToggle={toggleSection}
-                    openKind={section.project ? "project" : section.room ? "room" : undefined} onOpen={() => { if (section.room) openRoom(section.room); else if (section.project) openProject(section.project) }} />
+                    openKind={section.project ? openProject && "project" : section.room ? openRoom && "room" : undefined} onOpen={() => { if (section.room) openRoom?.(section.room); else if (section.project) openProject?.(section.project) }} />
                   {section.project ? <span className="agents-section-actions">
                     <FavoriteButton kind="project" name={section.project.name} favorite={pinnedProjects.includes(`${section.project.kernel_id}/${section.project.project_id}`)} toggle={() => toggleProjectPin(section.project!)} />
                   </span> : null}

@@ -63,7 +63,7 @@ test('window.chariox is a frozen surface of the call, change feed, chrome UI, na
   assert.equal(Object.isFrozen(chariox), true);
   assert.equal(Object.isFrozen(chariox.ui), true);
   assert.equal(Object.isFrozen(chariox.view), true);
-  assert.deepEqual(Object.keys(chariox.ui), ['setFooter', 'onFooterAction', 'setAgentPane', 'setAgentPanel', 'onExternalFiles', 'dictation', 'onDictation']);
+  assert.deepEqual(Object.keys(chariox.ui), ['setFooter', 'onFooterAction', 'setAgentPane', 'setAgentPanel', 'onExternalFiles', 'dictation', 'onDictation', 'pickAgent']);
   assert.deepEqual(Object.keys(chariox.view), ['initialDraft', 'beforeUpdate', 'beforeClose', 'setUnsavedChanges', 'onHandoff', 'onHandoffRestore', 'onHandoffInput', 'onHandoffAbort', 'handoffApplied', 'draftConflict']);
   assert.equal(chariox.view.initialDraft, null);
   assert.equal(Object.getOwnPropertyDescriptor(sandbox, 'chariox').configurable, false);
@@ -591,6 +591,30 @@ test('row 1360: chariox.ui.dictation and onDictation round-trip actions and host
       { phase: 'idle', error: 'No speech was heard.' },
     ]);
     off();
+  } finally {
+    channel.port1.close(); channel.port2.close();
+  }
+});
+
+test('chariox.ui.pickAgent gives the page the one chosen agent, or null when the person closed the list', async () => {
+  const { chariox, parent, deliver } = page();
+  const channel = new MessageChannel();
+  try {
+    const agent = { id: 'agent-1', kind: 'agent', name: 'Planner', roomId: 'room-1', roomName: 'Ops' };
+    const answers = [{ ok: true, result: { agent } }, { ok: true, result: { agent: null } }, { ok: false, error: { code: 'AGENT_PICK_NOT_ALLOWED', message: 'No' } }];
+    const calls = [];
+    channel.port1.onmessage = event => {
+      calls.push([event.data.method, event.data.input]);
+      channel.port1.postMessage({ type: 'chariox.app-view.result', id: event.data.id, ...answers.shift() });
+    };
+    deliver(parent, portMessage, [channel.port2]);
+
+    const picked = await chariox.ui.pickAgent();
+    assert.deepEqual({ ...picked }, agent);
+    assert.equal(Object.isFrozen(picked), true);
+    assert.equal(await chariox.ui.pickAgent(), null);
+    await assert.rejects(chariox.ui.pickAgent(), error => error.code === 'AGENT_PICK_NOT_ALLOWED');
+    assert.deepEqual(calls, Array(3).fill(['chariox.ui.pickAgent', {}]));
   } finally {
     channel.port1.close(); channel.port2.close();
   }

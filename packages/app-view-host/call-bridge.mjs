@@ -321,6 +321,7 @@ export function validateReservedCall(method, input) {
   if (method === 'chariox.ui.dictation') {
     return { method: 'chariox.ui.dictation', input: parseDictationInput(input) };
   }
+  if (method === 'chariox.ui.pickAgent') return { method, input: {} };
   if (method === 'chariox.view.prepareReady') {
     if (!plain(input)) throw coded('INVALID_HANDOFF', 'prepareReady requires an object');
     if (input.handoff_id !== undefined && (typeof input.handoff_id !== 'string' || !SAFE_ID_PATTERN.test(input.handoff_id))) {
