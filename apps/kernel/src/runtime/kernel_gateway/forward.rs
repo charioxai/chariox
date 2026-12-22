@@ -23,6 +23,12 @@ pub(crate) async fn forward_audited(
     }
     let started = std::time::Instant::now();
     let gateway = router.kernel_gateway();
+    let origin = &Origin {
+        grant_id: router
+            .runtime_state()
+            .forwarding_grant_id(&origin.grant_id, request),
+        harness: origin.harness.clone(),
+    };
     if matches!(request, LocalDaemonRequest::RequestKernelSudo(_))
         || matches!(request, LocalDaemonRequest::RunCommand(command) if matches!(command.operation, crate::local::RunCommandOperation::ExecOpen { .. }))
     {

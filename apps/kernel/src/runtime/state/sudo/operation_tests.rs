@@ -899,6 +899,23 @@ async fn sudo_operations_sms_send_skips_approval_while_live_and_restores_gate_af
     assert_eq!(backend.sent_messages().len(), 1);
     assert_eq!(backend.sent_messages()[0].2, "Sent under sudo");
 
+    // A text to another kernel's phone leaves under the window, so that kernel knows the person
+    // approved it; any other request keeps the agent's own identity.
+    let reach = format!(
+        "{}{}",
+        crate::runtime::state::reach::REACH_PREFIX,
+        f.run.id()
+    );
+    let text = LocalDaemonRequest::Messages(crate::local::MessagesRequest {
+        command: crate::local::MessagesCommand::Send {
+            to: "+15550000424".into(),
+            body: "Through another kernel".into(),
+        },
+    });
+    let list = LocalDaemonRequest::ListSessions(crate::local::ListSessionsRequest);
+    assert_eq!(f.state.forwarding_grant_id(&reach, &text), turn.entry_id);
+    assert_eq!(f.state.forwarding_grant_id(&reach, &list), reach);
+
     // Once /sudo ends, the sms_reply_approval gate returns immediately.
     f.state
         .revoke_sudo(None, Some(&turn.entry_id), "test_done")
@@ -919,4 +936,5 @@ async fn sudo_operations_sms_send_skips_approval_while_live_and_restores_gate_af
         1,
         "post-sudo send must not bypass approval"
     );
+    assert_eq!(f.state.forwarding_grant_id(&reach, &text), reach);
 }

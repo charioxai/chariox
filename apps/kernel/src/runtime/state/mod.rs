@@ -119,9 +119,9 @@ mod critical_approval_passkey;
 pub(in crate::runtime) mod kernel_access;
 #[cfg(test)]
 pub(crate) use kernel_access::force_open_access_decision_error_for_test;
-pub(crate) use kernel_access::is_agent_messages_write;
 pub(crate) use kernel_access::reach;
 pub(crate) use kernel_access::AccessSubmission;
+pub(crate) use kernel_access::{is_agent_messages_write, is_sms_send};
 mod outside_events;
 use outside_events::InteractionPhase;
 pub(crate) use outside_events::{is_outside_event_request, source_not_available, OutsideWaitGuard};

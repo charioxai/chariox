@@ -109,6 +109,11 @@ impl KernelRuntimeState {
                 .messages_request(&user, command, SmsSenderKind::Person, None, None)
                 .await;
         }
+        if let Some(grant_id) = caller.external_grant_id() {
+            return self
+                .messages_for_grant(&user, &grant_id, &caller.command_id, command)
+                .await;
+        }
         // The CLI socket and kernel requests carry the live run's reach identity.
         // Never let an agent send as a person or skip an incoming Ask me decision.
         let reach = caller
@@ -121,6 +126,69 @@ impl KernelRuntimeState {
         let agent = self.owned.agent_store.get_agent(&reach.agent_id)?;
         let session = self.owned.session_store.get_session(agent.session_id())?;
         self.messages_agent_request(&session, &agent, command).await
+    }
+
+    /// Messages under authority the person already gave: a /sudo window acts as its agent, an
+    /// approved external agent as itself. Neither needs a Send card (row 1336).
+    async fn messages_for_grant(
+        &self,
+        user: &str,
+        grant_id: &str,
+        command_id: &str,
+        command: MessagesCommand,
+    ) -> Result<MessagesResult, DaemonError> {
+        let not_granted = DaemonError::UserDomainRefused {
+            reason: crate::error::UserDomainRefusalReason::NotGranted,
+        };
+        if grant_id.starts_with("sudo:") {
+            let window = self.sudo_window_bound(grant_id)?;
+            if window.owner_user_id != user {
+                return Err(not_granted);
+            }
+            let agent = self.owned.agent_store.get_agent(&window.agent_id)?;
+            let session = self.owned.session_store.get_session(agent.session_id())?;
+            return self.messages_agent_request(&session, &agent, command).await;
+        }
+        self.sweep_kernel_access();
+        if self
+            .access_grant_summary(grant_id)
+            .is_none_or(|grant| grant.owner_user_id != user)
+        {
+            return Err(not_granted);
+        }
+        let MessagesCommand::Send { to, body } = &command else {
+            return self.messages_for_approved_agent(user, command).await;
+        };
+        let send =
+            self.messages_service()
+                .approved_send(format!("{grant_id}:{command_id}"), to, body)?;
+        let mut sent = send.sent.lock().await;
+        if let Some(result) = sent.as_ref() {
+            return Ok(result.clone());
+        }
+        let result = self.messages_for_approved_agent(user, command).await?;
+        *sent = Some(result.clone());
+        Ok(result)
+    }
+
+    /// An agent the person approved, here or on the kernel that forwarded its request, which has
+    /// already been admitted (`authorize_external_request`, `authorize_on_behalf_of_request`).
+    /// Its texts are recorded as an agent's, never as the person's.
+    pub(crate) async fn messages_for_approved_agent(
+        &self,
+        user: &str,
+        command: MessagesCommand,
+    ) -> Result<MessagesResult, DaemonError> {
+        // The phone and its texts are the kernel owner's.
+        if !self.is_gateway_owner(user) {
+            return Err(crate::messages::refuse(
+                "messages_owner_only",
+                "Only the phone owner's agents can access cellular SMS messages.",
+                false,
+            ));
+        }
+        self.messages_request(user, command, SmsSenderKind::Agent, None, None)
+            .await
     }
 
     pub(super) async fn messages_agent_request(
