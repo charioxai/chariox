@@ -78,12 +78,15 @@ export function useEnforcedScreenBlanked(outline: readonly OutlineKernel[]): boo
 /**
  * Engages the kernel-owned device lock (row 1156) when either:
  * 1. The hardware Power key reaches the shell (`KeyboardEvent.key === "Power"`), or
- * 2. The user is idle on this device screen for `auto_lock_secs` (with or without a PIN configured).
+ * 2. The user is idle on this device screen for `auto_lock_secs` (with or without a PIN configured). A kiosk phone's
+ *    kernel counts that time itself (row 1524): its compositor also sees the use of web pages and Apps, which this page
+ *    does not, and it knows of calls and videos.
  * Zero polling: uses one resettable timer driven by passive user activity events.
  */
 export function useDeviceAutoLock(
   navigator: Navigator,
   outline: readonly OutlineKernel[],
+  kiosk: boolean,
 ): void {
   const store = useDataStore()
   const holders = useHolders(deviceLockResource)
@@ -100,7 +103,7 @@ export function useDeviceAutoLock(
   }, [outline, holders])
 
   const targetKernelId = target?.kernelId ?? null
-  const autoLockSecs = target?.autoLockSecs ?? null
+  const autoLockSecs = kiosk ? null : target?.autoLockSecs ?? null
 
   useEffect(() => {
     if (!targetKernelId) return

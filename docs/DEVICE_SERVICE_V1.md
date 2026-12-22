@@ -220,9 +220,14 @@ Linux-phone code. Its interfaces with the kernel and the web app are part of thi
   stops carrying a device's numbers in CSS when it reads them from there (Row 1250).
 - **On-screen keyboard sentinel**: while the app's own keyboard is active, the document title carries U+2060 WORD
   JOINER; `kiosk-osk-gate` stops squeekboard while the active Wayland toplevel's title carries it.
-- **Screen state file**: `$XDG_RUNTIME_DIR/chariox-kiosk-screen.json`, `{"screen_blanked": bool, "pid": u32}`,
-  written by the kiosk's screen controller (`kiosk_screen.py`). It counts only while process `pid` lives. It is the
-  generic `lock` service; a pack that serves `lock` replaces it.
+- **Screen state file**: `$XDG_RUNTIME_DIR/chariox-kiosk-screen.json`,
+  `{"screen_blanked": bool, "pid": u32, "in_use": bool, "uses": u64}`, written by the kiosk's screen controller
+  (`kiosk_screen.py`). It counts only while process `pid` lives. `screen_blanked` is the generic `lock` service; a pack
+  that serves `lock` replaces it.
+- **Auto-lock**: `in_use` is true while someone touches the screen or types (the compositor's `ext_idle_notifier_v1`, so
+  also in web pages and Apps) and while a video plays (Chromium's `org.freedesktop.ScreenSaver` hold); `uses` counts the
+  starts. The file holds no time, no key and no content. The kernel locks after the set time without use, never while a
+  call is open. Without `in_use`, or once `pid` is gone, the use is unknown and the kernel locks after the set time.
 - **Wi-Fi panel pipe**: the kiosk's Wi-Fi panel runs `chariox --kiosk-wifi` with one request per private pipe
   (`docs/DEVICE_SETTINGS.md`).
 

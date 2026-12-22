@@ -23,6 +23,7 @@ import { browserResizeFailure } from "./failure-wording.js"
 import type { DisplayReadiness } from "./display-readiness.js"
 import { browserPageGeometry, browserMirrorProjection } from "./browser-page-geometry.js"
 import { AgentPointer, type AgentPointerShown } from "./AgentPointer.js"
+import { pageHoldsScreen, useScreenWake } from "./screen-wake.js"
 import { watchElement } from "./watched.js"
 import { createMirrorScrollThumbs } from "./mirror-scroll-thumbs.js"
 import { lastBrowserPicture } from "./last-picture.js"
@@ -125,11 +126,14 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
   // media). The last value stands while the page is hidden without a stream; a view that goes away plays nothing.
   // A new view object for the same attachment (a retained Tab selected again) keeps it; another attachment or unmount ends it.
   const playback=useRef<SurfacePlayback|null>(null)
-  playback.current??=new SurfacePlayback(view,onPlaying);playback.current.rebind(view,onPlaying)
+  const [playing,setPlaying]=useState(false)
+  const reportPlaying=(played:BrowserView,value:boolean)=>{setPlaying(value);onPlaying?.(played,value)}
+  playback.current??=new SurfacePlayback(view,reportPlaying);playback.current.rebind(view,reportPlaying)
   const notePlaying=useCallback((playing:boolean)=>playback.current?.note(playing),[])
   useEffect(()=>()=>playback.current?.end(),[view.attachmentRevision])
   const runtime=useRef<ReturnType<typeof startBrowserPage>|null>(null)
   const [mode,setMode]=useState<BrowserPaintMode|null>(null)
+  useScreenWake(host,pageHoldsScreen(mode,playing,view.tab.audible===true))
   const [failure,setFailure]=useState("")
   const [contextMenu,setContextMenu]=useState<BrowserContextMenuRequest|null>(null)
   // Where the painted page sits in this surface, in px, and how many px one page CSS px takes.

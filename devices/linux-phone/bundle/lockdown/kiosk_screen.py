@@ -60,15 +60,23 @@ def _wl_message(obj_id, opcode, payload=b""):
     return struct.pack("=II", obj_id, (size << 16) | opcode) + payload
 
 
-class OutputPowerClient:
-    """Minimal zero-dependency Wayland client for zwlr_output_power_manager_v1."""
+EXT_IDLE_NOTIFIER = "ext_idle_notifier_v1"
+# A use lasts until this long after the last touch or key: long enough that typing is one use, not one write per key.
+USE_PAUSE_MS = 1000
+SCREEN_SAVER = "org.freedesktop.ScreenSaver"
+SCREEN_SAVER_XML = """<node><interface name="org.freedesktop.ScreenSaver">
+<method name="Inhibit"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="u" direction="out"/></method>
+<method name="UnInhibit"><arg type="u" direction="in"/></method>
+</interface></node>"""
+
+
+class WaylandClient:
+    """Minimal zero-dependency Wayland connection."""
 
     def __init__(self, socket_path=None):
         self._socket_path = socket_path
         self._sock = None
         self._next_id = 2
-        self._manager_id = None
-        self._output_powers = []
         self._rx = bytearray()
 
     def _resolve_socket_path(self):
@@ -97,95 +105,113 @@ class OutputPowerClient:
                 pass
             self._sock = None
         self._next_id = 2
-        self._manager_id = None
-        self._output_powers = []
         self._rx.clear()
 
     def _send(self, data):
         self._sock.sendall(data)
 
+    def _on_event(self, obj_id, opcode, payload):
+        """One event of the compositor; raise OSError to give the connection up."""
+
+    def _next_event(self):
+        """The next complete event in the buffer as (object, opcode, payload), or None."""
+        if len(self._rx) < 8:
+            return None
+        obj_id, size_op = struct.unpack_from("=II", self._rx, 0)
+        size = size_op >> 16
+        if size < 8:
+            raise OSError("Malformed Wayland message header")
+        if len(self._rx) < size:
+            return None
+        payload = bytes(self._rx[8:size])
+        del self._rx[:size]
+        if obj_id == 1 and size_op & 0xFFFF == 0:
+            raise OSError("Wayland display error event")
+        return obj_id, size_op & 0xFFFF, payload
+
+    def _receive(self):
+        chunk = self._sock.recv(4096)
+        if not chunk:
+            raise OSError("Wayland socket closed")
+        self._rx.extend(chunk)
+
     def _roundtrip(self, on_event=None):
         cb_id = self._alloc_id()
         self._send(_wl_message(1, 0, struct.pack("=I", cb_id)))
         while True:
-            while len(self._rx) >= 8:
-                obj_id, size_op = struct.unpack_from("=II", self._rx, 0)
-                size = size_op >> 16
-                opcode = size_op & 0xFFFF
-                if size < 8:
-                    raise OSError("Malformed Wayland message header")
-                if len(self._rx) < size:
-                    break
-                payload = bytes(self._rx[8:size])
-                del self._rx[:size]
-                if obj_id == cb_id and opcode == 0:
+            while (event := self._next_event()) is not None:
+                if event[:2] == (cb_id, 0):
                     return
-                if obj_id == 1 and opcode == 0:
-                    raise OSError("Wayland display error event")
-                if obj_id in self._output_powers and opcode == 1:
-                    raise OSError("zwlr_output_power_v1 failed")
+                self._on_event(*event)
                 if on_event is not None:
-                    on_event(obj_id, opcode, payload)
-            chunk = self._sock.recv(4096)
-            if not chunk:
-                raise OSError("Wayland socket closed")
-            self._rx.extend(chunk)
+                    on_event(*event)
+            self._receive()
+
+    def _connect(self):
+        """Connect and return (registry id, {interface: [(name, version), ...]}), or None without a compositor."""
+        path = self._resolve_socket_path()
+        if not path or not os.path.exists(path):
+            return None
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._sock.settimeout(2.0)
+        self._sock.connect(path)
+        registry_id = self._alloc_id()
+        self._send(_wl_message(1, 1, struct.pack("=I", registry_id)))
+        offered = {}
+
+        def on_global(obj_id, opcode, payload):
+            if obj_id != registry_id or opcode != 0 or len(payload) < 8:
+                return
+            name = struct.unpack_from("=I", payload, 0)[0]
+            iface, pos = _wl_unpack_string(payload, 4)
+            if pos + 4 <= len(payload):
+                offered.setdefault(iface, []).append((name, struct.unpack_from("=I", payload, pos)[0]))
+
+        self._roundtrip(on_global)
+        return registry_id, offered
+
+    def _bind(self, registry_id, name, iface, version):
+        obj_id = self._alloc_id()
+        self._send(_wl_message(
+            registry_id,
+            0,
+            struct.pack("=I", name) + _wl_string(iface) + struct.pack("=II", version, obj_id),
+        ))
+        return obj_id
+
+
+class OutputPowerClient(WaylandClient):
+    """Switches the outputs with zwlr_output_power_manager_v1."""
+
+    def __init__(self, socket_path=None):
+        super().__init__(socket_path)
+        self._output_powers = []
+
+    def close(self):
+        super().close()
+        self._output_powers = []
+
+    def _on_event(self, obj_id, opcode, payload):
+        if obj_id in self._output_powers and opcode == 1:
+            raise OSError("zwlr_output_power_v1 failed")
 
     def _ensure_connected(self):
         if self._sock is not None and self._output_powers:
             return True
         self.close()
-        path = self._resolve_socket_path()
-        if not path or not os.path.exists(path):
-            return False
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(2.0)
         try:
-            sock.connect(path)
-            self._sock = sock
-            registry_id = self._alloc_id()
-            self._send(_wl_message(1, 1, struct.pack("=I", registry_id)))
-            power_mgr_global = None
-            outputs = []
-
-            def on_global(obj_id, opcode, payload):
-                nonlocal power_mgr_global
-                if obj_id != registry_id or opcode != 0 or len(payload) < 8:
-                    return
-                name = struct.unpack_from("=I", payload, 0)[0]
-                iface, pos = _wl_unpack_string(payload, 4)
-                if pos + 4 > len(payload):
-                    return
-                version = struct.unpack_from("=I", payload, pos)[0]
-                if iface == WLR_OUTPUT_POWER_MANAGER:
-                    power_mgr_global = (name, version)
-                elif iface == "wl_output":
-                    outputs.append((name, version))
-
-            self._roundtrip(on_global)
-            if not power_mgr_global or not outputs:
+            connected = self._connect()
+            if connected is None:
+                return False
+            registry_id, offered = connected
+            managers = offered.get(WLR_OUTPUT_POWER_MANAGER)
+            outputs = offered.get("wl_output")
+            if not managers or not outputs:
                 self.close()
                 return False
-
-            mgr_id = self._alloc_id()
-            mgr_ver = min(power_mgr_global[1], 1)
-            self._send(_wl_message(
-                registry_id,
-                0,
-                struct.pack("=I", power_mgr_global[0])
-                + _wl_string(WLR_OUTPUT_POWER_MANAGER)
-                + struct.pack("=II", mgr_ver, mgr_id),
-            ))
-            self._manager_id = mgr_id
+            mgr_id = self._bind(registry_id, managers[-1][0], WLR_OUTPUT_POWER_MANAGER, 1)
             for out_name, out_ver in outputs:
-                out_id = self._alloc_id()
-                self._send(_wl_message(
-                    registry_id,
-                    0,
-                    struct.pack("=I", out_name)
-                    + _wl_string("wl_output")
-                    + struct.pack("=II", min(out_ver, 2), out_id),
-                ))
+                out_id = self._bind(registry_id, out_name, "wl_output", min(out_ver, 2))
                 pwr_id = self._alloc_id()
                 self._send(_wl_message(mgr_id, 0, struct.pack("=II", pwr_id, out_id)))
                 self._output_powers.append(pwr_id)
@@ -210,6 +236,98 @@ class OutputPowerClient:
                 if attempt == 1:
                     return False
         return False
+
+
+class IdleClient(WaylandClient):
+    """Hears from ext_idle_notifier_v1 whether anyone uses the seat: the compositor sees every touch, pointer and key,
+    whichever page or App it goes to, and says only that there was one."""
+
+    def __init__(self, on_active, socket_path=None):
+        super().__init__(socket_path)
+        self._on_active = on_active
+        self._notification_id = None
+
+    def fileno(self):
+        return self._sock.fileno()
+
+    def start(self):
+        """False when the compositor does not offer idle notifications."""
+        try:
+            connected = self._connect()
+            if connected is not None:
+                registry_id, offered = connected
+                notifiers = offered.get(EXT_IDLE_NOTIFIER)
+                seats = offered.get("wl_seat")
+                if notifiers and seats:
+                    notifier_id = self._bind(registry_id, notifiers[0][0], EXT_IDLE_NOTIFIER, 1)
+                    seat_id = self._bind(registry_id, seats[0][0], "wl_seat", 1)
+                    self._notification_id = self._alloc_id()
+                    self._send(_wl_message(
+                        notifier_id,
+                        1,
+                        struct.pack("=III", self._notification_id, USE_PAUSE_MS, seat_id),
+                    ))
+                    self._roundtrip()
+                    return True
+        except OSError:
+            pass
+        self.close()
+        return False
+
+    def dispatch(self):
+        """Take in what the compositor sent; raises OSError once it is gone."""
+        self._receive()
+        while (event := self._next_event()) is not None:
+            self._on_event(*event)
+
+    def _on_event(self, obj_id, opcode, payload):
+        if obj_id == self._notification_id and opcode in (0, 1):  # idled, resumed
+            self._on_active(opcode == 1)
+
+
+class ScreenUse:
+    """Whether the screen is in use: someone touches it or types, or a video keeps it on. `uses` counts the starts, so
+    the kernel also sees a use that was over before it looked. Unknown until the compositor says so."""
+
+    def __init__(self, changed):
+        self._changed = changed
+        self._active = None
+        self._videos = {}
+        self._last_cookie = 0
+        self._in_use = None
+        self.uses = 0
+
+    def state(self):
+        """The fields for the state file: none while unknown, so the kernel then locks after the set time."""
+        return {} if self._in_use is None else {"in_use": self._in_use, "uses": self.uses}
+
+    def _update(self):
+        in_use = None if self._active is None else self._active or bool(self._videos)
+        if in_use == self._in_use:
+            return
+        self._in_use = in_use
+        if in_use:
+            self.uses += 1
+        self._changed()
+
+    def on_active(self, active):
+        self._active = active
+        self._update()
+
+    def video_starts(self, owner):
+        self._last_cookie += 1
+        self._videos[self._last_cookie] = owner
+        self._update()
+        return self._last_cookie
+
+    def video_ends(self, owner, cookie):
+        if self._videos.get(cookie) == owner:
+            del self._videos[cookie]
+            self._update()
+
+    def owner_gone(self, owner):
+        self._videos = {cookie: who for cookie, who in self._videos.items() if who != owner}
+        self._update()
 
 
 def has_capability_bit(hex_mask, bit, bits_per_word=None):
@@ -278,10 +396,10 @@ def parse_lock_state_file(path):
     return chariox_locked, pin_configured
 
 
-def write_screen_state_file(path, blanked, pid=None):
+def write_screen_state_file(path, blanked, pid=None, use=None):
     """Atomically write kiosk screen state JSON for the kernel to observe."""
     target = Path(path)
-    payload = {"screen_blanked": bool(blanked)}
+    payload = {"screen_blanked": bool(blanked), **(use or {})}
     if pid is not None:
         payload["pid"] = int(pid)
     data = (json.dumps(payload) + "\n").encode("utf-8")
@@ -608,8 +726,80 @@ def _default_screen_state_path():
     return Path(runtime) / "chariox-kiosk-screen.json"
 
 
+class UseWatch:
+    """Feeds a ScreenUse from the compositor and from the session bus."""
+
+    def __init__(self, Gio, GLib, use):
+        self._Gio = Gio
+        self._GLib = GLib
+        self._use = use
+        self._watched = {}
+        self._source = None
+        self._idle = IdleClient(use.on_active)
+        if self._idle.start():
+            use.on_active(True)
+            self._source = GLib.io_add_watch(
+                self._idle.fileno(),
+                GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR,
+                self._compositor_says,
+            )
+        else:
+            print("The compositor does not say whether the screen is in use", file=sys.stderr)
+        # Chromium asks the session's screen saver to stay away while a page shows a playing video, and says when the
+        # video stops.
+        self._name = Gio.bus_own_name(
+            Gio.BusType.SESSION, SCREEN_SAVER, Gio.BusNameOwnerFlags.NONE, self._serve, None, None
+        )
+
+    def close(self):
+        if self._source is not None:
+            self._GLib.source_remove(self._source)
+            self._source = None
+        self._idle.close()
+        self._Gio.bus_unown_name(self._name)
+        for watch in self._watched.values():
+            self._Gio.bus_unwatch_name(watch)
+        self._watched.clear()
+
+    def _compositor_says(self, _fd, _condition):
+        try:
+            self._idle.dispatch()
+            return True
+        except OSError:
+            self._source = None
+            self._idle.close()
+            self._use.on_active(None)
+            return False
+
+    def _serve(self, bus, _name):
+        interface = self._Gio.DBusNodeInfo.new_for_xml(SCREEN_SAVER_XML).interfaces[0]
+        for path in ("/org/freedesktop/ScreenSaver", "/ScreenSaver"):
+            bus.register_object(path, interface, self._call, None, None)
+
+    def _call(self, bus, owner, _path, _interface, method, args, invocation):
+        if method != "Inhibit":
+            self._use.video_ends(owner, args.unpack()[0])
+            invocation.return_value(None)
+            return
+        if owner not in self._watched:
+            # A crashed app never says that its video stopped.
+            self._watched[owner] = self._Gio.bus_watch_name_on_connection(
+                bus, owner, self._Gio.BusNameWatcherFlags.NONE, None, self._owner_gone
+            )
+        cookie = self._use.video_starts(owner)
+        invocation.return_value(self._GLib.Variant("(u)", (cookie,)))
+
+    def _owner_gone(self, _bus, owner):
+        self._Gio.bus_unwatch_name(self._watched.pop(owner))
+        self._use.owner_gone(owner)
+
+
 class ScreenGuard:
     """GTK/GLib integration for Rows 1385 & 1387 inside kiosk-start."""
+
+    use = None
+    _use_watch = None
+    _blanked = False
 
     def __init__(self, *, lock_state_path=None, screen_state_path=None):
         from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell as Layer
@@ -647,12 +837,20 @@ class ScreenGuard:
             schedule_cover_release=self._schedule_cover_release,
             cancel_cover_release=self._cancel_cover_release,
         )
-        write_screen_state_file(self.screen_state_path, False, pid=os.getpid())
+        self.use = ScreenUse(self._write_state)
+        self._write_state()
         locked, pin_configured = parse_lock_state_file(self.lock_state_path)
         self.controller.set_initial_lock(locked, pin_configured, time.monotonic())
         self._watch_lock_file()
         self._attach_input_devices()
         self._watch_incoming_calls()
+        self._use_watch = UseWatch(Gio, GLib, self.use)
+
+    def _write_state(self, blanked=None):
+        if blanked is not None:
+            self._blanked = blanked
+        use = self.use.state() if self.use else None
+        write_screen_state_file(self.screen_state_path, self._blanked, pid=os.getpid(), use=use)
 
     def _make_cover(self):
         Gtk = self._Gtk
@@ -769,10 +967,10 @@ class ScreenGuard:
     def _set_display_power(self, on):
         if on:
             ok = self.output_power.set_power(True)
-            write_screen_state_file(self.screen_state_path, False, pid=os.getpid())
+            self._write_state(False)
             return ok
         ok = self.output_power.set_power(False)
-        write_screen_state_file(self.screen_state_path, bool(ok), pid=os.getpid())
+        self._write_state(bool(ok))
         return ok
 
     def _sync_lock_file(self, *_):
@@ -1003,6 +1201,9 @@ class ScreenGuard:
         self._file_monitors.clear()
         if self.controller.display_off or self.controller.screen_off:
             self.output_power.set_power(True)
-        write_screen_state_file(self.screen_state_path, False, pid=os.getpid())
+        if self._use_watch is not None:
+            self._use_watch.close()
+        self.use = None
+        self._write_state(False)
         self.output_power.close()
         self.window.destroy()

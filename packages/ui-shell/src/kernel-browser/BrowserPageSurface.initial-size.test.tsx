@@ -311,6 +311,18 @@ test("Row 1449: BrowserPageSurface updates --mirror-frame-width/height while pai
     assert.equal(container.style.getPropertyValue("--mirror-frame-width"), "640px", "hidden mirror container must track pane size while paintMode is video")
     assert.equal(container.style.getPropertyValue("--mirror-frame-height"), "720px")
 
+    // Row 1524: a page that plays holds the screen on, and lets go when it stops.
+    let held = 0
+    Object.defineProperty(env.dom.window.navigator, "wakeLock", { configurable: true, value: {
+      request: async () => { held += 1; return { released: false, release: async () => { held -= 1 } } },
+    } })
+    for (const audible of [true, false]) {
+      await act(async () => {
+        root.render(<BrowserPageSurface view={{ ...view, tab: { ...view.tab, audible } }} onMode={() => {}} onError={() => {}} />)
+      })
+      assert.equal(held, audible ? 1 : 0)
+    }
+
     // Legacy kernels (< live-resize protocol) must not set --mirror-frame-width/height from BrowserPageSurface.
     const legacyView = {
       ...view,
