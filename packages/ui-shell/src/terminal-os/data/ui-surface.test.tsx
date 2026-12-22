@@ -55,6 +55,7 @@ test("Row 1466: UiSurface diffs retain/release per kernel so outline churn never
   const registers = new Map<string, number>()
   const unregisters = new Map<string, number>()
   const navigator = {
+    roomNotice: createStore<string | null>(null),
     openViewLink(kernelId: KernelId): KernelLink {
       return {
         openUiSurface: async () => "sub-1",
