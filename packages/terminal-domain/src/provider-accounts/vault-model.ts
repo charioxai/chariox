@@ -85,7 +85,8 @@ export class KernelVaultModel {
     }
   }
 
-  async cancelCopyUnlock(interactionId: string): Promise<VaultChange> {
+  async cancelCopyUnlock(interactionId: string, options: { readonly onSlow?: () => void } = {}): Promise<VaultChange> {
+    try { await this.port.whenReady?.(options) } catch (error) { return { ok: false, message: error instanceof Error ? error.message : String(error) } }
     try {
       const reply = await this.port.send({ AnswerUserDomainInteraction: { interaction_id: interactionId, choice_id: "cancel" } })
       if (!("UserDomainInteractionAnswered" in reply)) throw Error("The machine did not confirm the cancellation.")

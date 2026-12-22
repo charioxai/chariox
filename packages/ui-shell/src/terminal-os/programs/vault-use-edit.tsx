@@ -5,7 +5,7 @@ import { suggestsApiKey, vaultUseErrors, type VaultChange, type VaultEntry } fro
 import { VaultKindUseFields, editableVaultKinds } from "./vault-kind-use-fields.js"
 
 /** Changes an entry's Kind and Use in place: same entry, same saved value, effective at once. */
-export const VaultUseEdit = memo(function VaultUseEdit({ entry, busy, connected, save, cancel }: { readonly entry: VaultEntry; readonly busy: boolean; readonly connected: boolean; readonly save: (kind: string, use: { readonly usage: string; readonly variable: string }) => Promise<VaultChange>; readonly cancel: () => void }) {
+export const VaultUseEdit = memo(function VaultUseEdit({ entry, busy, connected = true, save, cancel }: { readonly entry: VaultEntry; readonly busy: boolean; readonly connected?: boolean; readonly save: (kind: string, use: { readonly usage: string; readonly variable: string }) => Promise<VaultChange>; readonly cancel: () => void }) {
   const [kind, setKind] = useState(entry.kind === "Generated password" ? "Password" : entry.kind)
   const [use, setUse] = useState(entry.editableUse ?? { usage: "", variable: "" }), [refused, setRefused] = useState(false), [notice, setNotice] = useState<string | null>(null)
   const errors = vaultUseErrors(kind, use.usage, use.variable)

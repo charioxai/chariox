@@ -33,6 +33,8 @@ export type ProviderLoginStatus = {
 
 export interface ProviderAccountRequestPort {
   send(request: unknown): Promise<Record<string, unknown>>
+  /** Resolves when the kernel's link is up, or rejects with the words for a kernel out of reach; an action the person takes waits on it, a read does not. */
+  readonly whenReady?: (options?: { readonly onSlow?: () => void }) => Promise<void>
 }
 
 /** A request sequence stays attached to the kernel where the user began it. */
@@ -40,8 +42,6 @@ export interface ProviderAccountPort extends ProviderAccountRequestPort {
   readonly kernelRef: string
   readonly currentKernelRef: () => string
   readonly protocolVersion?: number
-  /** Resolves when the kernel's link is up, or rejects with the words for a kernel out of reach; an action the person takes waits on it, a read does not. */
-  readonly whenReady?: (options?: { readonly onSlow?: () => void }) => Promise<void>
 }
 
 export interface ProviderAccountView {
