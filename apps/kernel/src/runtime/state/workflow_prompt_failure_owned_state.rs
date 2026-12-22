@@ -4667,6 +4667,29 @@ mod tests {
             Vec::<String>::new(),
             "no provider starts for the next turn before the ended one is settled"
         );
+        // Row 1525: nor when a queued prompt is recovered, or when the task sweep finds it.
+        fixture
+            .runtime
+            .recover_queue_head_after_restart(&session_id, &agent_id)
+            .expect("the queue head waits");
+        assert_eq!(
+            agent_runs(),
+            Vec::<String>::new(),
+            "a recovered queue head starts no provider before the ended turn is settled"
+        );
+        assert!(
+            fixture
+                .runtime
+                .advance_project_queued_prompt_after_settlement(&session_id, &agent_id)
+                .await
+                .is_none(),
+            "the queue is not promoted yet"
+        );
+        assert_eq!(
+            agent_runs(),
+            Vec::<String>::new(),
+            "a promotion starts no provider before the ended turn is settled"
+        );
         assert!(
             agent_prompt_ids(&fixture, &agent_id).contains(&next_id),
             "the next prompt still waits"

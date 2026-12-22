@@ -25,6 +25,9 @@ impl PromptStateOwner {
             .contains(&PromptStateKey::new(session_id, agent_id))
     }
 
+    /// Refused while the agent's last turn waits for its settlement, before a provider is started
+    /// for the queue: that settlement promotes it once the turn's end is published. A removal
+    /// still being written does not refuse: one that finds no turn promotes nothing afterwards.
     pub(crate) fn try_claim_idle_queue_promotion(
         &self,
         session: &RuntimeSession,
@@ -37,6 +40,7 @@ impl PromptStateOwner {
         if owner.execution_transition_pending(&key)
             || owner.agent_profile_waiting_for_settlement(agent_id)
             || owner.queue_promotions.contains(&key)
+            || self.held_ended_turn(session.id(), agent_id).is_some()
         {
             return None;
         }
@@ -148,6 +152,59 @@ mod tests {
         assert!(owner
             .try_claim_idle_queue_promotion(&session, "agent")
             .is_some());
+    }
+
+    // Row 1525: after a restart the task sweep started the next turn's provider while the turn
+    // before it was still waiting for its settlement.
+    #[test]
+    fn an_ended_turn_waiting_for_its_settlement_holds_the_queue() {
+        let owner = PromptStateOwner::default();
+        let session = RuntimeSession::new(
+            "room",
+            crate::session::ProjectId::test(),
+            None,
+            "workspace",
+            "worktree",
+            "machine",
+            "kernel",
+        );
+        for id in ["ended", "next"] {
+            owner
+                .submit_prepared_prompt(
+                    &session,
+                    PromptQueueItem::new(id, "client", "agent", id, PromptStatus::Queued),
+                    false,
+                )
+                .unwrap();
+        }
+        let ended = owner
+            .begin_turn_removal(&session, "agent", None, TurnTake::Any, |taken| {
+                crate::durable_prompt_state::EndedTurnSettlement {
+                    prompt: taken.clone(),
+                    provider_run_id: None,
+                    workflow_step: None,
+                    failure: None,
+                    failed_thread: None,
+                    provider_termination: None,
+                }
+            })
+            .expect("the first prompt runs")
+            .commit();
+        assert!(
+            owner
+                .try_claim_idle_queue_promotion(&session, "agent")
+                .is_none(),
+            "nothing starts for the queue before the ended turn is settled"
+        );
+        owner
+            .release_ended_turn(session.id(), "agent", ended.prompt.id())
+            .expect("the ended turn was held");
+        assert!(
+            owner
+                .try_claim_idle_queue_promotion(&session, "agent")
+                .is_some(),
+            "its settlement starts the queue"
+        );
     }
 
     #[test]
