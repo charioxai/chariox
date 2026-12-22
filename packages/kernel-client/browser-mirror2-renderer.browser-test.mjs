@@ -1662,6 +1662,65 @@ test('MP-08/MP-10/MP-11 required font bytes hydrate a previously failed face and
  }finally{await page.close()}
 });
 
+test('Row 1449: unheld mirror-to-mirror navigation holds reveal while required native fonts arrive to prevent visible FOUT CLS, with bounded expiry',async()=>{
+ const page=await viewer();try{
+  const bytes=await readFile(process.env.MIRROR_LAB_FONT??'/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf');
+  const signature=createHash('sha256').update(JSON.stringify(['requirednav','normal','400','100%','U+0-10FFFF'])).digest('hex');
+  await page.evaluate(()=>window.r.requireNativeFonts(true));
+  // 1. Initial painted document (mirror mode already active, not holding for video handover).
+  await apply(page,{...snapshot(page2([{id:'n4',parent:'n3',kind:'text',text:'page one'}])),document_id:'doc-one',sequence:1,ops:[{op:'fonts',id:'n1',required:[]}]});
+  assert.equal(await page.evaluate(()=>window.r.painted),true,'page with no required web fonts paints synchronously');
+
+  // 2. Navigate to doc-two whose PKT 1 names a required native font with resources: [] (kernel-browser-mirror2.mjs:904).
+  const nodes=[
+   {id:'n1',parent:null,kind:'document'},
+   {id:'n2',parent:'n1',kind:'element',tag:'html'},
+   {id:'n3',parent:'n2',kind:'element',tag:'head'},
+   {id:'n4',parent:'n3',kind:'element',tag:'style',css:'@font-face{font-family:RequiredNav;src:url("mr:r1") format("truetype")}body{margin:0;font-family:RequiredNav,sans-serif;font-size:32px}'},
+   {id:'n5',parent:'n2',kind:'element',tag:'body'},
+   {id:'n6',parent:'n5',kind:'element',tag:'h1'},
+   {id:'n7',parent:'n6',kind:'text',text:'PostgreSQL: The World Most Advanced Open Source Relational Database'},
+  ];
+  await apply(page,{...snapshot(nodes),document_id:'doc-two',sequence:2,ops:[{op:'fonts',id:'n1',required:[signature]}]});
+  // Before PKT 2 delivers font bytes, doc-two must stay hidden (previous doc-one stays visible) to avoid FOUT CLS.
+  assert.deepEqual(await page.evaluate(()=>({painted:window.r.painted,vis:getComputedStyle(window.r.frame).visibility})),{painted:false,vis:'hidden'},'unheld navigation must hold reveal until required native font bytes arrive');
+
+  // Attach a layout-shift observer to doc-two before PKT 2 arrives.
+  await page.evaluate(()=>{
+   window.__navShifts=[];
+   const w=window.r.frame.contentWindow;
+   new w.PerformanceObserver(list=>{for(const e of list.getEntries()) if(!e.hadRecentInput) window.__navShifts.push(e.value);}).observe({type:'layout-shift',buffered:true});
+  });
+
+  // PKT 2 delivers the font bytes: doc-two loads the face and reveals cleanly with 0 visible FOUT CLS.
+  await apply(page,{...delta(3),document_id:'doc-two',resources:[{key:'r1',resource_id:createHash('sha256').update(bytes).digest('hex'),mime_type:'font/ttf',data_base64:bytes.toString('base64')}]});
+  await page.waitForFunction(()=>window.r.painted,{},{timeout:1500});
+  const after=await page.evaluate(()=>({
+   vis:getComputedStyle(window.r.frame).visibility,
+   status:[...window.r.frame.contentDocument.fonts][0]?.status,
+   cls:window.__navShifts.reduce((a,b)=>a+b,0),
+  }));
+  assert.equal(after.vis,'visible');
+  assert.equal(after.status,'loaded');
+  assert.equal(after.cls,0,'zero visible FOUT CLS when reveal waits for required native font bytes');
+
+  // 3. Bounded expiry: if a required font never arrives, navigation still reveals cleanly within FONT_PAINT_HOLD_MS.
+  const neverSig=createHash('sha256').update(JSON.stringify(['neverarrives','normal','400','100%','U+0-10FFFF'])).digest('hex');
+  const nodes3=[
+   {id:'n1',parent:null,kind:'document'},
+   {id:'n2',parent:'n1',kind:'element',tag:'html'},
+   {id:'n3',parent:'n2',kind:'element',tag:'head'},
+   {id:'n4',parent:'n3',kind:'element',tag:'style',css:'@font-face{font-family:NeverArrives;src:url("mr:r1") format("truetype")}body{font-family:NeverArrives,sans-serif}'},
+   {id:'n5',parent:'n2',kind:'element',tag:'body'},
+   {id:'n6',parent:'n5',kind:'text',text:'Still reveals after bounded hold'},
+  ];
+  await apply(page,{...snapshot(nodes3),document_id:'doc-three',sequence:4,ops:[{op:'fonts',id:'n1',required:[neverSig]}]});
+  assert.equal(await page.evaluate(()=>window.r.painted),false,'holds initially while waiting for required font');
+  await page.waitForFunction(()=>window.r.painted,{},{timeout:1500});
+  assert.equal(await page.evaluate(()=>getComputedStyle(window.r.frame).visibility),'visible','reveals after bounded hold expires');
+ }finally{await page.close()}
+});
+
 test('MP-08/MP-10/MP-11 a packet received during image decoding invalidates the font handover proof',async()=>{
  const page=await viewer();try{
   await apply(page,snapshot(page2([{id:'n4',parent:'n3',kind:'text',text:'old page'}])));await page.evaluate(()=>window.r.holdForHandover());
