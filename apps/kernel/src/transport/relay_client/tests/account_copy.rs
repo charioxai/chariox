@@ -1977,9 +1977,9 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"num_turns
                 }})).await.unwrap();
             }
             // Without the relay a direct link ends at its next renewal, and the next retry of the
-            // copy reports it. The drill's own limit allows one more retry than that.
+            // copy reports it. The second on top is for doing both, not for waiting.
             let limit = if direct_link {
-                PEER_DIRECT_RENEW_INTERVAL + 2 * COPY_RETRY_INTERVAL
+                PEER_DIRECT_RENEW_INTERVAL + COPY_RETRY_INTERVAL + Duration::from_secs(1)
             } else {
                 Duration::from_secs(12)
             };

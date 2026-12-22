@@ -92,13 +92,13 @@ mod app_wake_pump_runtime;
 mod workflow_publication_app_copy;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod workflow_publication_apps_runtime;
+#[cfg(test)]
+pub(crate) use provider_account_copy_wait::COPY_RETRY_INTERVAL;
 #[cfg(all(
     test,
     any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
 ))]
 pub(crate) use workflow_publication_app_copy::fixture_copy_request_id;
-#[cfg(test)]
-pub(crate) use provider_account_copy_wait::COPY_RETRY_INTERVAL;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_deployment_consent_runtime;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
