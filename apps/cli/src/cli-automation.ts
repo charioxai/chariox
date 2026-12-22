@@ -70,14 +70,14 @@ export type CliAutomationSnapshot = {
 
 export type CliAutomationServer = NetServer
 
-const MAX_AUTOMATION_LINE_BYTES = 1024 * 1024
-
 type StartCliAutomationServerOptions = {
   socketPath: string
   handleRequest: (request: CliAutomationRequest) => Promise<unknown> | unknown
   formatError: (error: unknown) => string
   onListening?: (socketPath: string) => void
 }
+
+const MAX_AUTOMATION_LINE_BYTES = 4 * 1024 * 1024
 
 export function automationSnapshotMatches(
   snapshot: CliAutomationSnapshot,
@@ -101,8 +101,10 @@ export function automationSnapshotMatches(
   if (typeof request.workflowAlias === "string" && !(snapshot.workflows ?? []).some((workflow) => workflow.alias === request.workflowAlias)) {
     return false
   }
-  if (typeof request.shellEntryCount === "number" && (snapshot.shell?.entries?.length ?? 0) < request.shellEntryCount) {
-    return false
+  if (typeof request.shellEntryCount === "number") {
+    if (!Number.isFinite(request.shellEntryCount) || (snapshot.shell?.entries?.length ?? 0) < request.shellEntryCount) {
+      return false
+    }
   }
   return true
 }
@@ -119,8 +121,10 @@ export async function startCliAutomationServer({
     }
   })
   const server = createServer((socket) => {
-    socket.on("error", () => {})
     socket.setEncoding("utf8")
+    socket.on("error", () => {
+      socket.destroy()
+    })
     let buffer = ""
     socket.on("data", (chunk) => {
       buffer += chunk
@@ -187,7 +191,8 @@ function dispatchAutomationLine(
     return
   }
   const request = parsed as CliAutomationRequest
-  const id = typeof request.id === "string" || typeof request.id === "number" ? request.id : null
+  const rawId = Object.hasOwn(request, "id") ? request.id : undefined
+  const id = typeof rawId === "string" || (typeof rawId === "number" && Number.isFinite(rawId)) ? rawId : null
   void Promise.resolve(handleRequest(request))
     .then((data) => sendAutomationResponse(socket, { id, ok: true, data }))
     .catch((error) => sendAutomationResponse(socket, { id, ok: false, error: formatError(error) }))
