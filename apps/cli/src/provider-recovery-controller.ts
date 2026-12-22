@@ -49,6 +49,8 @@ export function createProviderRecoveryController<TSession, TProviderRun>(
       }
 
       inFlight = true
+      const sessionId = options.getSessionId()
+      const stillCurrent = () => options.isAttached() && options.getSessionId() === sessionId
       try {
         const launchDecision = resolvePromptRecoveryProviderLaunch(
           options.getSessionStateSnapshot(),
@@ -60,22 +62,32 @@ export function createProviderRecoveryController<TSession, TProviderRun>(
           return false
         }
         const providerRun = await options.launchProviderRun({
-          sessionId: options.getSessionId(),
+          sessionId,
           provider: launchDecision.launch.provider,
           accountProfile: resolveAgentLaunchAccountProfile(launchDecision.targetAgent, options.getAccountProfile()),
           model: launchDecision.launch.model,
           effort: launchDecision.launch.effort,
           targetAgentId: launchDecision.targetAgentId,
         })
+        if (!stillCurrent()) {
+          return false
+        }
         options.applyProviderRun(providerRun)
-        options.applySession(
-          options.projectSession(await options.getSessionState(options.getSessionId()), providerRun),
-        )
-        await options.resizeSession(options.getSessionId())
+        const nextSession = await options.getSessionState(sessionId)
+        if (!stillCurrent()) {
+          return false
+        }
+        options.applySession(options.projectSession(nextSession, providerRun))
+        await options.resizeSession(sessionId)
+        if (!stillCurrent()) {
+          return false
+        }
         options.onRecovered(reason)
         return true
       } catch (error) {
-        options.onRecoveryFailed(reason, error)
+        if (stillCurrent()) {
+          options.onRecoveryFailed(reason, error)
+        }
         return false
       } finally {
         inFlight = false

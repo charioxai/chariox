@@ -216,3 +216,33 @@ test("recover skips local launch for remote-backed focused agents", async () => 
   assert.equal(skipped, "remote_backed_agent")
   assert.equal(controller.isInFlight(), false)
 })
+
+test("recover aborts cleanly without mutating the new Room when session changes mid-launch", async () => {
+  const deferred = createDeferred<TestProviderRun>()
+  let sessionId = "session-1"
+  const applied: string[] = []
+  const controller = createProviderRecoveryController<TestSession, TestProviderRun>({
+    isAttached: () => true,
+    getSessionId: () => sessionId,
+    getSessionStateSnapshot: () => makeSession({ id: sessionId }),
+    getFallbackLaunch: () => ({ provider: "opencode", model: "default", effort: "" }),
+    getAccountProfile: () => "default",
+    getTargetAgentId: () => null,
+    launchProviderRun: async () => deferred.promise,
+    getSessionState: async (id) => { applied.push(`get-state:${id}`); return { id } },
+    projectSession: (session) => session,
+    applyProviderRun: (run) => { applied.push(`apply-run:${run.id}`) },
+    applySession: (session) => { applied.push(`apply-session:${session.id}`) },
+    resizeSession: async (id) => { applied.push(`resize:${id}`) },
+    onRecovered: (reason) => { applied.push(`recovered:${reason}`) },
+    onRecoverySkipped: () => {},
+    onRecoveryFailed: () => { applied.push("failed") },
+  })
+
+  const pending = controller.recover("silent_poll")
+  sessionId = "session-2"
+  deferred.resolve({ id: "stale-run" })
+  assert.equal(await pending, false)
+  assert.deepEqual(applied, [])
+  assert.equal(controller.isInFlight(), false)
+})
