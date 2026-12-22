@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useCallback, useContext } from "react"
+import { memo, useCallback, useContext } from "react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import { useOwnerView } from "./data/use-owner-view.js"
 import { LinkCarriersContext } from "./link-developer-panel.js"
 
-export function OwnerViewIndicator({ navigator, kernelIds, principal, host, tabIdentity }: {
+export const OwnerViewIndicator = memo(function OwnerViewIndicator({ navigator, kernelIds, principal, host, tabIdentity }: {
   readonly navigator: Navigator
   readonly kernelIds: string
   readonly principal: string | null
@@ -26,4 +26,4 @@ export function OwnerViewIndicator({ navigator, kernelIds, principal, host, tabI
       ))}
     </aside>
   )
-}
+})

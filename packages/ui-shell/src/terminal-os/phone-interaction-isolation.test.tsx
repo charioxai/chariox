@@ -15292,3 +15292,27 @@ test("1394 Wave 182: DictationSettings, RoomInvite, RoomTaskHistory, AgentChoice
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
 })
+
+test("1394 Wave 183: PhoneBattery, Overlay, OwnerViewIndicator, CarryLayer/CarriedPaneChunk, LoadingMark, AgentPath, and ServiceInspector/ServicePage memoize", async () => {
+  const { PhoneBattery } = await import("./phone-battery.js")
+  const { Overlay } = await import("./overlay.js")
+  const { OwnerViewIndicator } = await import("./owner-view-indicator.js")
+  const { CarryLayer, CarriedPaneChunk } = await import("./carry-layer.js")
+  const { LoadingMark } = await import("./loading-mark.js")
+  const { AgentPath } = await import("./agent-path.js")
+  const { ServiceInspector, ServicePage } = await import("./service-inspector.js")
+
+  for (const [name, comp] of [
+    ["PhoneBattery", PhoneBattery],
+    ["Overlay", Overlay],
+    ["OwnerViewIndicator", OwnerViewIndicator],
+    ["CarryLayer", CarryLayer],
+    ["CarriedPaneChunk", CarriedPaneChunk],
+    ["LoadingMark", LoadingMark],
+    ["AgentPath", AgentPath],
+    ["ServiceInspector", ServiceInspector],
+    ["ServicePage", ServicePage],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+})
