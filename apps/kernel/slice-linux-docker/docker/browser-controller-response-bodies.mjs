@@ -10,6 +10,8 @@ export const responseBufferLimits = Object.freeze({
 });
 const key = (...parts) => JSON.stringify(parts);
 const url = value => typeof value === 'string' && value.length <= 8192 && /^https?:\/\//.test(value);
+const cacheableStatus = status => status === undefined || (status >= 200 && status < 300 && status !== 204 && status !== 205 && status !== 206) || status === 304;
+const cacheableMethod = method => method !== 'HEAD' && method !== 'OPTIONS';
 export class BrowserResponseBodies {
   constructor() { this.requests = new Map(); this.loaded = new Map(); }
   clear() { this.requests.clear(); this.loaded.clear(); }
@@ -25,6 +27,8 @@ export class BrowserResponseBodies {
       const entry = this.requests.get(id) ?? { sessionId, requestId: p.requestId, urls: new Set() };
       const address = p.request?.url ?? p.response?.url;
       if (url(address) && entry.urls.size < 8) entry.urls.add(address);
+      if (typeof p.request?.method === 'string') entry.method = p.request.method.toUpperCase();
+      if (typeof p.response?.status === 'number') entry.status = p.response.status;
       if (typeof p.frameId === 'string') entry.frameId = p.frameId;
       if (typeof p.loaderId === 'string') entry.loaderId = p.loaderId;
       if (typeof p.type === 'string') entry.type = p.type;
@@ -32,7 +36,7 @@ export class BrowserResponseBodies {
       if (this.requests.size > MAX) this.requests.delete(this.requests.keys().next().value);
     } else if (method === 'Network.loadingFinished') {
       const entry = this.requests.get(id); this.requests.delete(id);
-      if (!entry || !entry.frameId || !entry.loaderId) return;
+      if (!entry || !entry.frameId || !entry.loaderId || !cacheableMethod(entry.method) || !cacheableStatus(entry.status)) return;
       for (const address of entry.urls) {
         const lookup = key(sessionId, entry.frameId, entry.loaderId, address);
         this.loaded.delete(lookup); this.loaded.set(lookup, entry);
