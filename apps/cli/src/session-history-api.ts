@@ -31,6 +31,9 @@ export async function getSessionHistoryOutline(
     getSessionHistoryOutlineRequest(sessionId, agentIds, latestPromptCount, cursor, true),
   )
   const outline = expectVariant<SessionHistoryOutline>(response, "SessionHistoryOutline")
+  if (!Array.isArray(outline.agents)) {
+    throw new Error("The kernel returned an unexpected session history outline.")
+  }
   return {
     ...outline,
     agents: await Promise.all(outline.agents.map(async (agent) => ({
@@ -56,7 +59,9 @@ export async function getSessionHistoryBlobContents(
     const ids = blobIds.slice(offset, offset + 64)
     try {
       const response = await client.send<Record<string, unknown>>(getSessionHistoryBlobContentsRequest(sessionId, agentId, ids))
-      contents.push(...expectVariant<{ blobs: SessionHistoryBlobContent[] }>(response, "SessionHistoryBlobContents").blobs)
+      const payload = expectVariant<{ blobs: SessionHistoryBlobContent[] }>(response, "SessionHistoryBlobContents")
+      if (!Array.isArray(payload.blobs)) throw new Error("unexpected blob batch")
+      contents.push(...payload.blobs)
     } catch {
       if (!fallback) continue
       // A pre-508 kernel rejects the batch. Preserve its sequential load path.
@@ -84,6 +89,9 @@ export async function getPromptInputHistory(
   afterSequence: number | null = null,
   limit = 5000,
 ): Promise<PromptInputHistoryPage> {
+  if (!Number.isSafeInteger(limit) || limit < 1) {
+    throw new Error("prompt input history limit must be a positive integer")
+  }
   const response = await client.send<Record<string, unknown>>(
     getPromptInputHistoryRequest(sessionId, afterSequence, limit),
   )

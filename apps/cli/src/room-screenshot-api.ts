@@ -35,6 +35,16 @@ export function defaultRoomScreenshotOutputRoot(): string {
   return path.join(os.homedir(), "Downloads", "Chariox")
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function ownRecord(value: unknown, key: string): Record<string, unknown> | undefined {
+  if (!isPlainRecord(value) || !Object.hasOwn(value, key)) return undefined
+  const child = value[key]
+  return isPlainRecord(child) ? child : undefined
+}
+
 export async function downloadRoomEnvironmentScreenshot(
   options: DownloadRoomEnvironmentScreenshotOptions,
 ): Promise<DownloadedRoomEnvironmentScreenshot> {
@@ -47,10 +57,11 @@ export async function downloadRoomEnvironmentScreenshot(
       minimumProtocolVersion: roomEnvironmentScreenshotMinimumProtocolVersion,
     },
   )
-  if (!captured || typeof captured !== "object" || !("RoomEnvironmentScreenshotCaptured" in captured)) {
+  const capturedEnvelope = ownRecord(captured, "RoomEnvironmentScreenshotCaptured")
+  if (!capturedEnvelope || !Object.hasOwn(capturedEnvelope, "artifact")) {
     throw new Error("Room Environment screenshot response is malformed")
   }
-  const artifact = captured.RoomEnvironmentScreenshotCaptured.artifact
+  const artifact = capturedEnvelope.artifact as RoomEnvironmentScreenshotArtifact
   validateArtifact(artifact)
   await mkdir(options.outputRoot, { recursive: true, mode: 0o700 })
   const outputPath = path.join(options.outputRoot, path.basename(artifact.display_name))
@@ -75,13 +86,12 @@ export async function downloadRoomEnvironmentScreenshot(
           minimumProtocolVersion: roomEnvironmentScreenshotMinimumProtocolVersion,
         },
       )
-      if (!response || typeof response !== "object" || !("RoomEnvironmentScreenshotChunk" in response)) {
+      const chunkEnvelope = ownRecord(response, "RoomEnvironmentScreenshotChunk")
+      const chunkRecord = ownRecord(chunkEnvelope, "chunk")
+      if (!chunkRecord || !Object.hasOwn(chunkRecord, "data_base64") || typeof chunkRecord.data_base64 !== "string") {
         throw new Error("Room Environment screenshot chunk response is malformed")
       }
-      const chunk = response.RoomEnvironmentScreenshotChunk?.chunk
-      if (!chunk || typeof chunk !== "object" || Array.isArray(chunk) || typeof chunk.data_base64 !== "string") {
-        throw new Error("Room Environment screenshot chunk response is malformed")
-      }
+      const chunk = chunkRecord as unknown as RoomEnvironmentScreenshotChunkResponse["RoomEnvironmentScreenshotChunk"]["chunk"]
       if (chunk.artifact_id !== artifact.artifact_id || chunk.offset !== offset) {
         throw new Error("Room Environment screenshot chunk does not match the requested artifact offset")
       }
@@ -114,15 +124,15 @@ export async function downloadRoomEnvironmentScreenshot(
 
 function validateArtifact(artifact: RoomEnvironmentScreenshotArtifact): void {
   if (
-    !artifact
+    !isPlainRecord(artifact)
     || artifact.media_type !== "image/png"
-    || !artifact.artifact_id
-    || !/^[a-f0-9]{64}$/.test(artifact.sha256)
+    || typeof artifact.artifact_id !== "string" || !artifact.artifact_id.trim()
+    || typeof artifact.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(artifact.sha256)
     || !Number.isSafeInteger(artifact.size_bytes)
     || artifact.size_bytes <= 0
     || artifact.size_bytes > MAX_SCREENSHOT_BYTES
     || typeof artifact.display_name !== "string"
-    || !artifact.display_name
+    || !artifact.display_name.trim()
     || artifact.display_name === "."
     || artifact.display_name === ".."
     || /[/\\\0\x00-\x1f\x7f]/.test(artifact.display_name)
