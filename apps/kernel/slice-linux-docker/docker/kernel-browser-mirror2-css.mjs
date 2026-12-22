@@ -5,7 +5,9 @@
 // in every observer instance of its frame's isolated world, which wakes the
 // waiting credit. Disabled toggles and media lists stay with the per-drain
 // signature (Chrome reports `disabled` as removal, media edits not at all).
+import { randomUUID } from 'node:crypto';
 const MARK = 'function(){return globalThis.__charioxMirror2?.sheetChanged(this) ?? false}';
+const FLUSH_BATCH = 8;
 
 export class MirrorCssEvents {
   constructor() { this.sessions = new Map(); }
@@ -62,6 +64,7 @@ export class MirrorCssEvents {
   // same-origin child document, observed by an ancestor's world) is marked in every world of the session:
   // only the world mirroring that document knows the owner.
   async flush(entry) {
+    if (entry.stopped) { entry.changed.clear(); return; }
     const marks = new Map();
     for (const id of entry.changed) {
       const header = entry.headers.get(id); if (!header) continue;
@@ -72,14 +75,32 @@ export class MirrorCssEvents {
       }
     }
     entry.changed.clear();
+    const tasks = [];
+    for (const [contextId, owners] of marks) for (const owner of owners) tasks.push([contextId, owner]);
+    if (!tasks.length) return;
     const send = (method, params) => entry.connection.send(method, params, entry.sessionId);
-    for (const [contextId, owners] of marks) for (const owner of owners) {
+    const objectGroup = `chariox-mirror2-css:${randomUUID()}`;
+    let resolvedAny = false;
+    const markOwner = async ([contextId, owner]) => {
+      if (entry.stopped) return;
       try {
-        if (typeof owner === 'string') { await send('Runtime.evaluate', { expression: `globalThis.__charioxMirror2?.sheetChanged(${JSON.stringify(owner)})`, contextId, returnByValue: true }); continue; }
-        const { object } = await send('DOM.resolveNode', { backendNodeId: owner, executionContextId: contextId });
+        if (typeof owner === 'string') {
+          await send('Runtime.evaluate', { expression: `globalThis.__charioxMirror2?.sheetChanged(${JSON.stringify(owner)})`, contextId, returnByValue: true });
+          return;
+        }
+        const { object } = await send('DOM.resolveNode', { backendNodeId: owner, executionContextId: contextId, objectGroup });
+        if (!object?.objectId) return;
+        resolvedAny = true;
+        if (entry.stopped) return;
         await send('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: MARK, returnByValue: true });
-        await send('Runtime.releaseObject', { objectId: object.objectId }).catch(() => {});
-      } catch {} // a departed node or world: its next snapshot reads the sheet anyway
+      } catch { /* a departed node or world: its next snapshot reads the sheet anyway */ }
+    };
+    try {
+      for (let i = 0; i < tasks.length && !entry.stopped; i += FLUSH_BATCH) {
+        await Promise.allSettled(tasks.slice(i, i + FLUSH_BATCH).map(markOwner));
+      }
+    } finally {
+      if (resolvedAny) await send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => { /* best-effort remote object group cleanup */ });
     }
   }
 }
