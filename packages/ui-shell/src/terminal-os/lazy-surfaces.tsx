@@ -159,6 +159,10 @@ type IncomingCallSurfaceProps = ComponentProps<typeof import("./programs/phone/i
 const incomingCallSurface = openedSurface("incoming-call-surface.load", () => withWindowDecoders(import("./programs/phone/incoming-call-surface.js")), (module, props: IncomingCallSurfaceProps) => <module.IncomingCallSurface {...props} />, () => <ChunkLoadFailed message="The call screen did not load." />)
 export const IncomingCallSurface = incomingCallSurface.Surface
 
+type PhoneSimUnlockPromptProps = ComponentProps<typeof import("./sim-unlock-sheet.js")["default"]>
+export const PhoneSimUnlockPrompt = openedSurface("sim-unlock-sheet.load", () => import("./sim-unlock-sheet.js"), (module, props: PhoneSimUnlockPromptProps) => <module.default {...props} />, props => failedOverlay("SIM unlock", props.onClose)).Surface
+export const PhoneKeyboardHost = openedSurface("phone-keyboard.load", () => import("./phone-keyboard/keyboard-view.js"), (module, props: object) => <module.default {...props} />, () => null).Surface
+
 export const InteractionCards = interactionCards.Surface
 export const OfferNotices = offerNotices.Surface
 export const NoticeRow = noticeRow.Surface
