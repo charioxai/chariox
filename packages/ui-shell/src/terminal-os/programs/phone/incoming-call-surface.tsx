@@ -146,6 +146,7 @@ export const incomingCallStyles = `
 .terminal-os .incoming-call-screen .call-phone-prompt .prompt-icon-button[data-action="cancel-call-dictation"],
 .terminal-os .center-view.incoming-call-banners .call-banner-guidance .prompt-icon-button[data-action="cancel-call-dictation"] { border: var(--rule); border-color: color-mix(in srgb, var(--ink) 16%, transparent); background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); }
 .terminal-os .call-guidance-note { margin: var(--density-pad-block) 0 0; color: var(--muted); text-align: center; }
+.terminal-os .call-guidance-note[role="alert"] { color: var(--danger); font-weight: 500; }
 
 .terminal-os .center-view.incoming-call-banners { --call-banners-top: calc(var(--system-row-h) + var(--density-gap) * 1.5); position: fixed; margin: 0; padding: 0; border: 0; inset: auto; overflow-x: visible; overflow-y: auto; overscroll-behavior: contain; max-height: calc(100dvh - var(--call-banners-top) - var(--density-gap) * 1.5); background: transparent; color: var(--ink); z-index: calc(var(--z-toast) + 1); top: var(--call-banners-top); right: calc(var(--density-gap) * 1.5); display: grid; align-content: start; gap: var(--density-gap); width: min(calc(var(--px) * 380), calc(100vw - var(--density-gap) * 3)); pointer-events: none; }
 .terminal-os .shell[data-has-call-dock="true"] .center-view.incoming-call-banners,
@@ -579,6 +580,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   lockPlacingEmergency = false,
   localKernelId = null,
   pendingKeys,
+  incomingActionErrors,
   pendingAgentCallKeys = new Set(),
   navigator,
   dictationRecorder,
@@ -607,6 +609,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   readonly lockPlacingEmergency?: boolean | undefined
   readonly localKernelId?: KernelId | null | undefined
   readonly pendingKeys: ReadonlySet<string>
+  readonly incomingActionErrors?: ReadonlyMap<string, string> | undefined
   readonly pendingAgentCallKeys?: ReadonlySet<string> | undefined
   readonly navigator?: Partial<Pick<Navigator, "dictation" | "openViewLink" | "requestKernel" | "watchKernelFeed" | "kernels">> | undefined
   readonly dictationRecorder?: DictationRecorder | undefined
@@ -881,6 +884,11 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
               </div>
             </div>
             <div className="incoming-call-screen-bottom">
+              {incomingActionErrors?.get(activeFullIncoming.key) ? (
+                <p className="call-guidance-note" role="alert" data-call-action-error>
+                  {incomingActionErrors.get(activeFullIncoming.key)}
+                </p>
+              ) : null}
               <div className="incoming-call-screen-actions" data-incoming-call-actions>
                 {ordered.map(choice => {
                   const isDanger = choice.style === "danger" || choice.id === "decline"
@@ -988,6 +996,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
             const machine = interaction.call?.machineName ?? entry.kernel.name
             const status = `${interaction.message} on ${machine}`
             const pending = pendingKeys.has(entry.key) || !entry.answerable
+            const actionError = incomingActionErrors?.get(entry.key)
             return (
               <div key={entry.key} className="incoming-call-banner-wrap" data-incoming-call-banner={interaction.id}>
                 {renderCenterInteractionCard(
@@ -1012,22 +1021,31 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                         <small className="call-banner-status">{status}</small>
                       </span>
                     ),
-                    footer: offersCallAgent(interaction) ? (
-                      <CallGuidanceComposer
-                        variant="banner"
-                        targetKey={`incoming-banner:${entry.key}`}
-                        placeholder="Tell the call agent…"
-                        disabled={pending}
-                        kernelId={entry.kernel.id}
-                        navigator={dictationNavigator}
-                        dictationRecorder={dictationRecorder}
-                        onOpenDictationSettings={onOpenDictationSettings}
-                        onSubmit={text =>
-                          onGuideIncoming
-                            ? onGuideIncoming(entry, text, false)
-                            : onAnswer(entry, "agent_answers", false)
-                        }
-                      />
+                    footer: (actionError || offersCallAgent(interaction)) ? (
+                      <>
+                        {actionError ? (
+                          <p className="call-guidance-note" role="alert" data-call-action-error>
+                            {actionError}
+                          </p>
+                        ) : null}
+                        {offersCallAgent(interaction) ? (
+                          <CallGuidanceComposer
+                            variant="banner"
+                            targetKey={`incoming-banner:${entry.key}`}
+                            placeholder="Tell the call agent…"
+                            disabled={pending}
+                            kernelId={entry.kernel.id}
+                            navigator={dictationNavigator}
+                            dictationRecorder={dictationRecorder}
+                            onOpenDictationSettings={onOpenDictationSettings}
+                            onSubmit={text =>
+                              onGuideIncoming
+                                ? onGuideIncoming(entry, text, false)
+                                : onAnswer(entry, "agent_answers", false)
+                            }
+                          />
+                        ) : null}
+                      </>
                     ) : null,
                   },
                 )}

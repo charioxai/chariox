@@ -2955,3 +2955,162 @@ test("Row 1364: taking over a voice-fallback agent call and tapping Fix in Setti
   await act(async () => { expandHead.click() })
   assert.ok(host.querySelector('dialog.call-layer[aria-label="Phone call"]'), "tapping docked bar restores full-screen person call")
 })
+
+test("row 1553 failed Answer or Decline shows a plain-language alert on the phone call screen and clears on retry", async t => {
+  const phoneKernel = new FakeKernel(id("phone-1"))
+  const entries: KernelEntry[] = [
+    { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+  ]
+  phoneKernel.kernelAccessInteractions = [incomingCallInteraction("c-err-1", "+491705550101", "Anna")]
+  let failMessage: string | null = "The modem is busy"
+  const send = phoneKernel.send.bind(phoneKernel)
+  phoneKernel.send = (async (request: KernelRequest) => {
+    if ("RespondToInteraction" in request && failMessage) {
+      throw new Error(failMessage)
+    }
+    return send(request)
+  }) as typeof phoneKernel.send
+
+  const shell = await mount(t, { kernels: [phoneKernel], entries, compact: true })
+  await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1037 }) })
+  await settle()
+
+  const screen = () => shell.doc.querySelector<HTMLElement>("[data-incoming-call-fullscreen='call-ring-c-err-1']")
+  assert.ok(screen())
+  assert.equal(screen()!.querySelector("[data-call-action-error]"), null)
+
+  // Failed Answer keeps the call screen open and shows the reason in plain words.
+  await shell.click("[data-incoming-call-fullscreen='call-ring-c-err-1'] [data-choice-id='answer']")
+  await settle()
+  assert.ok(screen(), "call screen comes back when Answer fails")
+  const answerAlert = screen()!.querySelector<HTMLElement>("[data-call-action-error]")
+  assert.ok(answerAlert, "failed Answer shows an error alert on the call screen")
+  assert.equal(answerAlert.getAttribute("role"), "alert")
+  assert.match(answerAlert.textContent ?? "", /Couldn’t answer the call.*modem is busy/i)
+  assert.doesNotMatch(answerAlert.textContent ?? "", /\bkernel\b/i)
+
+  // Failed Decline updates the alert on the call screen.
+  failMessage = "Call could not be declined"
+  await shell.click("[data-incoming-call-fullscreen='call-ring-c-err-1'] [data-choice-id='decline']")
+  await settle()
+  const declineAlert = screen()!.querySelector<HTMLElement>("[data-call-action-error]")
+  assert.ok(declineAlert, "failed Decline shows an error alert on the call screen")
+  assert.match(declineAlert.textContent ?? "", /Couldn’t decline the call.*Call could not be declined/i)
+
+  // Succeeding on retry closes the call screen cleanly.
+  failMessage = null
+  await shell.click("[data-incoming-call-fullscreen='call-ring-c-err-1'] [data-choice-id='answer']")
+  await settle()
+  assert.equal(screen(), null, "call screen closes once Answer succeeds")
+})
+
+test("row 1553 failed Decline over the lock screen shows the error on the locked call screen", async t => {
+  const phoneKernel = new FakeKernel(id("phone-1"))
+  const entries: KernelEntry[] = [
+    { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+  ]
+  phoneKernel.kernelAccessInteractions = [incomingCallInteraction("c-lock-err", "+491705550101", "Anna")]
+  const send = phoneKernel.send.bind(phoneKernel)
+  phoneKernel.send = (async (request: KernelRequest) => {
+    if ("Device" in request) {
+      const cmd = (request.Device as { command?: { op?: string; action?: string } }).command
+      if (cmd?.op === "lock" && cmd.action === "status") {
+        return {
+          Device: {
+            result: {
+              op: "lock",
+              lock: {
+                pin_configured: true,
+                locked: true,
+                chariox_locked: true,
+                shell_locked: false,
+                screen_blanked: false,
+                auto_lock_secs: 300,
+                failed_attempts: 0,
+                enforced_for_client: true,
+                do_not_disturb: false,
+              },
+            },
+          },
+        } as never
+      }
+    }
+    if ("RespondToInteraction" in request) {
+      throw new Error("Permission refused")
+    }
+    return send(request)
+  }) as typeof phoneKernel.send
+
+  const shell = await mount(t, { kernels: [phoneKernel], entries, compact: true, localKernelId: id("phone-1") })
+  await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1040 }) })
+  await settle()
+
+  const screen = () => shell.doc.querySelector<HTMLElement>("[data-incoming-call-fullscreen='call-ring-c-lock-err']")
+  assert.ok(screen())
+  assert.equal(screen()!.dataset.overLock, "true", "incoming call renders over the lock screen")
+  await shell.click("[data-incoming-call-fullscreen='call-ring-c-lock-err'] [data-choice-id='decline']")
+  await settle()
+  const alert = screen()?.querySelector<HTMLElement>("[data-call-action-error]")
+  assert.ok(alert, "failed Decline shows its alert directly on the locked call screen")
+  assert.match(alert.textContent ?? "", /Couldn’t decline the call.*Permission refused/i)
+})
+
+test("row 1553 failed Decline on another device's incoming call banner shows the alert even without a call agent", async t => {
+  const phoneKernel = new FakeKernel(id("phone-1"))
+  const entries: KernelEntry[] = [
+    { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+  ]
+  const baseCard = incomingCallInteraction("c-banner-err", "+491705550101", "Anna")
+  phoneKernel.kernelAccessInteractions = [{ ...baseCard, choices: baseCard.choices.filter(choice => choice.id !== "agent_answers") }]
+  const send = phoneKernel.send.bind(phoneKernel)
+  phoneKernel.send = (async (request: KernelRequest) => {
+    if ("RespondToInteraction" in request) throw new Error("Timed out")
+    return send(request)
+  }) as typeof phoneKernel.send
+
+  const desktop = await mount(t, { kernels: [phoneKernel], entries, compact: false })
+  await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1037 }) })
+  await settle()
+
+  const banner = () => desktop.doc.querySelector<HTMLElement>("[data-incoming-call-banner='call-ring-c-banner-err']")
+  assert.ok(banner())
+  await desktop.click("[data-incoming-call-banner='call-ring-c-banner-err'] [data-choice-id='decline']")
+  await settle()
+  const alert = banner()?.querySelector<HTMLElement>("[data-call-action-error]")
+  assert.ok(alert, "failed Decline shows an alert on the incoming-call banner")
+  assert.match(alert.textContent ?? "", /Couldn’t decline the call.*didn’t answer in time/i)
+})
+
+test("row 1553 failed incoming-call guidance keeps the text and shows the error instead of claiming it was sent", async t => {
+  const phoneKernel = new FakeKernel(id("phone-1"))
+  const entries: KernelEntry[] = [
+    { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+  ]
+  phoneKernel.kernelAccessInteractions = [incomingCallInteraction("c-guide-err", "+491705550101", "Anna")]
+  const send = phoneKernel.send.bind(phoneKernel)
+  phoneKernel.send = (async (request: KernelRequest) => {
+    if ("RespondToInteraction" in request) throw new Error("No call agent set")
+    return send(request)
+  }) as typeof phoneKernel.send
+
+  const shell = await mount(t, { kernels: [phoneKernel], entries, compact: true })
+  await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1037 }) })
+  await settle()
+
+  const screen = shell.doc.querySelector<HTMLElement>("[data-incoming-call-fullscreen='call-ring-c-guide-err']")!
+  const input = screen.querySelector<HTMLInputElement>("[data-phone-call-prompt] input")!
+  const setVal = Object.getOwnPropertyDescriptor(input.ownerDocument.defaultView!.HTMLInputElement.prototype, "value")!.set!
+  await act(async () => {
+    setVal.call(input, "take a message")
+    input.dispatchEvent(new input.ownerDocument.defaultView!.Event("input", { bubbles: true }))
+  })
+  await act(async () => {
+    screen.querySelector<HTMLButtonElement>("[data-action='send-call-guidance']")!.click()
+  })
+  await settle()
+  const afterScreen = shell.doc.querySelector<HTMLElement>("[data-incoming-call-fullscreen='call-ring-c-guide-err']")!
+  const note = afterScreen.querySelector<HTMLElement>("[data-call-guidance-note], [data-call-action-error]")
+  assert.ok(note, "failed guidance shows an error on the call screen")
+  assert.doesNotMatch(note.textContent ?? "", /Sent to call agent/i)
+  assert.match(note.textContent ?? "", /Couldn’t hand the call to your agent.*No call agent set/i)
+})

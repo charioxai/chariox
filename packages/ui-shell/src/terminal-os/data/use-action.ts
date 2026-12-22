@@ -99,6 +99,7 @@ export function useOptimisticResourceAction<T, P, A extends readonly unknown[]>(
     readonly send: (...args: A) => Promise<T | void>
     readonly failureMessage?: string | ((...args: A) => string)
     readonly failureDetails?: (previous: T | undefined, ...args: A) => RollbackNoticeDetails | undefined
+    readonly onFailure?: (message: string, ...args: A) => void
     readonly notify?: ActionFailureNotifier
   },
 ) {
@@ -136,6 +137,7 @@ export function useOptimisticMultiResourceAction<T, P, A extends readonly unknow
     readonly reflected?: (confirmed: T | undefined, ...args: A) => boolean
     readonly failureMessage?: string | ((...args: A) => string)
     readonly failureDetails?: (previous: T | undefined, ...args: A) => RollbackNoticeDetails | undefined
+    readonly onFailure?: (message: string, ...args: A) => void
     readonly notify?: ActionFailureNotifier
   },
 ) {
@@ -156,7 +158,9 @@ export function useOptimisticMultiResourceAction<T, P, A extends readonly unknow
       } catch (error) {
         reportUiError(name, error)
         const fallback = typeof options.failureMessage === "function" ? options.failureMessage(...args) : (options.failureMessage ?? "Couldn’t save that change")
-        ;(options.notify ?? shellNotify)?.(formatRollbackReason(fallback, error, options.failureDetails?.(previous, ...args)))
+        const message = formatRollbackReason(fallback, error, options.failureDetails?.(previous, ...args))
+        options.onFailure?.(message, ...args)
+        ;(options.notify ?? shellNotify)?.(message)
         return false
       }
     },

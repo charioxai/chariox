@@ -282,13 +282,44 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
   const inbox = useMemo(() => cards.filter(entry => entry.card.kind !== "needs_you" ||
     (entry.card.interaction.cardType !== "incoming_call" && !activeAgentCalls.entries.some(call => call.handover === entry))), [cards, activeAgentCalls.entries])
   const inboxCardState = useInboxCardState(navigator, announce)
-  const inboxAnswer = useInboxAnswer(navigator)
+  const [incomingCallErrors, setIncomingCallErrors] = useState<ReadonlyMap<string, string>>(() => new Map())
+  const clearIncomingCallError = useCallback((key: string) => {
+    setIncomingCallErrors(current => {
+      if (!current.has(key)) return current
+      const next = new Map(current)
+      next.delete(key)
+      return next
+    })
+  }, [])
+  const inboxAnswer = useInboxAnswer(navigator, {
+    onFailure: (message, entry) => {
+      if (entry.card.kind === "needs_you" && entry.card.interaction.cardType === "incoming_call") {
+        setIncomingCallErrors(current => new Map(current).set(entry.key, message))
+      }
+    },
+  })
   const [answeringCalls, setAnsweringCalls] = useState<ReadonlySet<string>>(() => new Set())
   const [claimedRemoteCall, setClaimedRemoteCall] = useState<{ readonly kernelId: KernelId; readonly callId: string; readonly streamId?: string } | null>(null)
   const incomingCalls = useMemo(
     () => cards.filter(entry => !entry.reconnecting && entry.card.kind === "needs_you" && entry.card.interaction.cardType === "incoming_call"),
     [cards],
   )
+  useEffect(() => {
+    if (incomingCallErrors.size === 0) return
+    const activeKeys = new Set(incomingCalls.map(entry => entry.key))
+    setIncomingCallErrors(current => {
+      let changed = false
+      for (const key of current.keys()) {
+        if (!activeKeys.has(key) && !answeringCalls.has(key)) { changed = true; break }
+      }
+      if (!changed) return current
+      const next = new Map<string, string>()
+      for (const [key, value] of current) {
+        if (activeKeys.has(key) || answeringCalls.has(key)) next.set(key, value)
+      }
+      return next
+    })
+  }, [incomingCalls, answeringCalls, incomingCallErrors.size])
   const { capable, nonSms, total: messagesUnread } = useMessagesUnread(navigator, kernelChoicesOutline)
   const stores = useReachableStores(navigator, kernelChoicesOutline)
   const smsKernels = useMemo(() => capable.size === 0 ? [] : kernelChoicesOutline.filter(k => capable.has(k.id)), [kernelChoicesOutline, capable])
@@ -1088,12 +1119,14 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
           lockPlacingEmergency={screenLocked && lockEmergencyCall.placing}
           localKernelId={localKernelId}
           pendingKeys={answeringCalls}
+          incomingActionErrors={incomingCallErrors}
           pendingAgentCallKeys={activeAgentCalls.pending}
           navigator={navigator}
           dictationRecorder={dictation}
           onOpenDictationSettings={openDictationSettings}
           onCallScreenDrawn={callScreenDrawn}
           onAnswer={(entry, choiceId, onThisDevice) => {
+            clearIncomingCallError(entry.key)
             setAnsweringCalls(current => new Set(current).add(entry.key))
             const remoteCallId = !onThisDevice && choiceId === "answer" && entry.card.kind === "needs_you"
               ? /^call-ring-(.+)$/.exec(entry.card.interaction.id.trim())?.[1]?.trim() ?? null
@@ -1107,9 +1140,11 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
             })
           }}
           onGuideIncoming={async (entry, text) => {
+            clearIncomingCallError(entry.key)
             setAnsweringCalls(current => new Set(current).add(entry.key))
             try {
-              await inboxAnswer.run(entry, "agent_answers", text)
+              const answered = await inboxAnswer.run(entry, "agent_answers", text)
+              if (!answered) throw new Error("Couldn’t hand the call to your agent.")
             } finally {
               setAnsweringCalls(current => { const next = new Set(current); next.delete(entry.key); return next })
             }
