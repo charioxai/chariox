@@ -2002,6 +2002,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         else if (scrolledIds.delete(oldId)) ops.push({ op: 'scroll', id: oldId, scroll: [0, 0] });
       }
       ids.delete(old); ids.set(node, oldId); nodes.set(oldId, node);
+      if (node.localName === 'img') imageNodes.set(oldId, node);
       if (node.nodeType === 1) {
         // Children pair by position; the rest serialize fresh / are forgotten.
         const previous = kids.get(oldId) ?? [], list = [], out = [];
@@ -2064,14 +2065,25 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const urgent = records.length > 0 || Object.values(dirty).some(set => set.size > 0);
       if (!continuation) budget = { nodes: nodes.size, bytes: 0 };
       const batch = records; records = [];
+      const markPictureImages = (picture, extra = []) => {
+        if (picture?.namespaceURI !== HTML || picture.localName !== 'picture') return;
+        for (const child of [...(picture.children ?? []), ...extra]) {
+          if (child?.isConnected && child.namespaceURI === HTML && child.localName === 'img') {
+            if (!dirty.attrs.has(child)) dirty.attrs.set(child, new Set());
+            dirty.attrs.get(child).add('srcset');
+          }
+        }
+      };
       for (const record of batch) {
         const target = record.target;
         if (record.type === 'childList') {
           if (target.localName === 'style' || target.parentNode?.localName === 'style') { dirty.sheets.add(target.localName === 'style' ? target : target.parentNode); continue; }
+          if (target.namespaceURI === HTML && target.localName === 'picture') markPictureImages(target, record.removedNodes ?? []);
           dirty.children.add(target);
         } else if (record.type === 'attributes') {
           if (!dirty.attrs.has(target)) dirty.attrs.set(target, new Set());
           dirty.attrs.get(target).add(record.attributeName);
+          if (target.namespaceURI === HTML && target.localName === 'source' && ['srcset', 'sizes', 'media', 'type'].includes(record.attributeName?.toLowerCase())) markPictureImages(target.parentElement);
         } else if (record.type === 'characterData') {
           if (target.parentNode?.localName === 'style') dirty.sheets.add(target.parentNode); else dirty.text.add(target);
         }
