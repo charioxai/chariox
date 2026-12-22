@@ -9,7 +9,7 @@ import { JSDOM } from "jsdom"
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
 test("notes overlay draws zero rAF frames and zero idle polls when no note surface or selection is active", async t => {
-  const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "https://app.test/terminal" })
+  const dom = new JSDOM("<!doctype html><html><body></body></html>", { url: "https://app.test/terminal", pretendToBeVisual: true })
   const prev = {
     window: globalThis.window,
     document: globalThis.document,
