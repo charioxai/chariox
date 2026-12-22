@@ -44,8 +44,8 @@ export class RelayFrameReceiver {
     if (active.bytes === total) {
       const assembled = new Uint8Array(total); let cursor = 0
       for (const part of active.parts) { assembled.set(part, cursor); cursor += part.length }
-      if (assembled[0] === 67 && assembled[1] === 88 && assembled[2] === 66 && assembled[3] === 49) throw Error("nested transport frame")
       this.binaryActive.delete(id); this.reserved -= total
+      if (assembled[0] === 67 && assembled[1] === 88 && assembled[2] === 66 && assembled[3] === 49) throw Error("nested transport frame")
       completed = assembled.buffer
     }
     receipt(JSON.stringify({kind:"transport_ack",transfer_id:id,offset:active.bytes}))
@@ -73,7 +73,7 @@ export class RelayFrameReceiver {
     if (bytes === 0) throw Error("invalid transport chunk bounds")
     if (this.binaryActive.has(id)) throw Error("transport payload type changed")
     if (!this.active.has(id)) {
-      if (offset !== 0 || id <= this.lastId || this.active.size + this.binaryActive.size >= relayMaxTransfers
+      if (offset !== 0 || id <= this.lastId || bytes > total || this.active.size + this.binaryActive.size >= relayMaxTransfers
           || total > relayMaxAssemblyBytes - this.reserved) throw Error("invalid transport transfer start")
       this.lastId = id; this.reserved += total
       this.active.set(id, { total, bytes: 0, parts: [] })
@@ -89,10 +89,11 @@ export class RelayFrameReceiver {
     let completed: string | null = null
     if (active.bytes === total) {
       completed = active.parts.join("")
-      const parsed: unknown = JSON.parse(completed)
+      this.active.delete(id); this.reserved -= total
+      let parsed: unknown
+      try { parsed = JSON.parse(completed) } catch { throw Error("invalid assembled relay frame") }
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)
           || (typeof (parsed as Record<string,unknown>).kind === "string" && String((parsed as Record<string,unknown>).kind).startsWith("transport_"))) throw Error("invalid assembled relay frame")
-      this.active.delete(id); this.reserved -= total
     }
     receipt(JSON.stringify({ kind: "transport_ack", transfer_id: id, offset: active.bytes }))
     return completed
