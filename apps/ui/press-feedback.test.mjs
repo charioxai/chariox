@@ -3,7 +3,9 @@
 // Whatever a press starts, the pressed control itself looks pressed within 100 ms, in both themes, with no answer from anywhere.
 import assert from "node:assert/strict"
 import { existsSync } from "node:fs"
+import { join } from "node:path"
 import test from "node:test"
+import { build } from "esbuild"
 import { chromium } from "playwright-core"
 import { terminalOsStyles } from "@chariox/ui-shell/terminal-os/styles"
 
@@ -52,4 +54,41 @@ for (const theme of ["light", "dark"]) test(`every kind of control looks pressed
   }
   assert.deepEqual(failed, [])
   assert.equal((await press("<button disabled>Open</button>", "button")).answered, false, "a control that is off shows no press")
+})
+
+test("a finger's press shows within 100 ms, a quick tap too, and a finger that scrolls shows none", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) { t.skip("No local browser installed"); return }
+  assert.ok(executablePath)
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  const page = await (await browser.newContext({ viewport: { width: 390, height: 300 }, isMobile: true, hasTouch: true })).newPage()
+  await page.setContent(`<!doctype html><meta name="viewport" content="width=device-width"><style>${terminalOsStyles}</style><div class="terminal-os"><button style="position:fixed;left:40px;top:40px;width:200px;height:60px">Open</button></div>`)
+  const bundle = await build({ entryPoints: [join(import.meta.dirname, "../../packages/ui-shell/src/terminal-os/press-feedback.ts")], bundle: true, write: false, format: "iife", globalName: "presses" })
+  await page.addScriptTag({ content: bundle.outputFiles[0].text })
+  // Every change of the button's picture, in ms after the finger landed.
+  await page.evaluate(() => {
+    globalThis.presses.bindPressFeedback(document)
+    const button = document.querySelector("button")
+    let landed = 0, last = getComputedStyle(button).backgroundImage
+    globalThis.seen = []
+    addEventListener("pointerdown", event => { landed = event.timeStamp; globalThis.seen = [] }, true)
+    const look = () => { const now = getComputedStyle(button).backgroundImage; if (now !== last) globalThis.seen.push({ shaded: now !== "none", ms: performance.now() - landed }); last = now; requestAnimationFrame(look) }
+    look()
+  })
+  const input = await page.context().newCDPSession(page)
+  const touch = (type, ...touchPoints) => input.send("Input.dispatchTouchEvent", { type, touchPoints })
+  const seen = async () => { await page.waitForTimeout(400); return page.evaluate(() => globalThis.seen) }
+  for (const held of [10, 60, 300]) {
+    await touch("touchStart", { x: 100, y: 70 })
+    await page.waitForTimeout(held)
+    await touch("touchEnd")
+    const changes = await seen()
+    assert.ok(changes[0]?.shaded && changes[0].ms < 100, `held for ${held} ms: ${JSON.stringify(changes)}`)
+    assert.equal(changes.at(-1).shaded, false, "the shade goes with the finger")
+  }
+  await touch("touchStart", { x: 100, y: 70 })
+  await touch("touchMove", { x: 100, y: 100 })
+  await page.waitForTimeout(60)
+  assert.deepEqual(await page.evaluate(() => document.querySelectorAll("[data-pressed]").length), 0)
+  await touch("touchEnd")
 })

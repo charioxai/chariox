@@ -8,6 +8,7 @@ import type { MachinesFocus } from "./machines/machines-window.js"
 import { OpenAccountsContext, OpenAppContext, OpenAssistantContext, OpenContactsContext, OpenMachinesRowContext, OpenMessagesContext, OpenPhoneContext } from "./pane-turn-info.js"
 import { PlaceholderView } from "./programs/program-window.js"
 import { MachineContributionsContext, type MachineContributions } from "./machine-contributions.js"
+import { bindPressFeedback } from "./press-feedback.js"
 import { useWindowPopouts, windowPopoutTarget } from "./use-window-popouts.js"
 import { roomContextLabel } from "./window-title.js"
 import { lookKit, filesLocationOf, filesSplitOf, setFilesLocation, setFilesSplit, swapWindows, toggleWindowMaximized } from "@chariox/terminal-os-model"
@@ -226,12 +227,14 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
   // Owned here, not by a render: the first render opens the remembered Rooms, and React may start that render over, which must reuse them.
   const roomViews = new RoomViewRegistry()
   const shell = <RoomViewRegistryContext.Provider value={roomViews}><PaneClipboardContext.Provider value={options.clipboard ?? null}><TerminalOs href={document.URL} {...options} host={root} roomViews={roomViews} onPrepared={reveal} /></PaneClipboardContext.Provider></RoomViewRegistryContext.Provider>
+  const stopPresses = bindPressFeedback(document)
   // The prepared desktop reveals the shell from its layout effect. Until React commits it,
   // the startup surface can stay visible without forcing the first render into this task.
   reactRoot.render(<DataProvider store={options.data}>{shell}</DataProvider>)
   return () => {
     disposed = true
     stopLandscape()
+    stopPresses()
     stopLook()
     reactRoot.unmount(); roomViews.closeAll(); root.remove(); unmountSheets()
     if (storedTheme === undefined) delete document.documentElement.dataset.theme
