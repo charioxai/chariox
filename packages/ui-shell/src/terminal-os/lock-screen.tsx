@@ -58,9 +58,12 @@ const EMERGENCY_KEYS: readonly { readonly key: string; readonly letters: string 
   { key: "#", letters: "" },
 ]
 
+let lockTimeFormat: Intl.DateTimeFormat | null = null
+let lockDateFormat: Intl.DateTimeFormat | null = null
+
 function formatClock(now: Date): { readonly time: string; readonly date: string } {
-  const time = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hour12: false }).format(now)
-  const date = new Intl.DateTimeFormat(undefined, { weekday: "long", month: "long", day: "numeric" }).format(now)
+  const time = (lockTimeFormat ??= new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hour12: false })).format(now)
+  const date = (lockDateFormat ??= new Intl.DateTimeFormat(undefined, { weekday: "long", month: "long", day: "numeric" })).format(now)
   return { time, date }
 }
 

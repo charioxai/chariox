@@ -51,13 +51,15 @@ export interface MessagesWindowProps {
 
 type ViewMode = "threads" | "compose" | "rules"
 
+let messageTimeFormat: Intl.DateTimeFormat | null = null
+let messageDateFormat: Intl.DateTimeFormat | null = null
+
 function formatShortTime(timestampMs: number, nowMs: number): string {
-  const date = new Date(timestampMs)
   const diffDays = Math.floor((nowMs - timestampMs) / 86_400_000)
   if (diffDays <= 0) {
-    return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    return (messageTimeFormat ??= new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" })).format(timestampMs)
   }
-  return date.toLocaleDateString([], { month: "short", day: "numeric" })
+  return (messageDateFormat ??= new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" })).format(timestampMs)
 }
 
 function startsCluster(previous: number | undefined, current: number): boolean {

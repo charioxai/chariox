@@ -9,7 +9,8 @@ import { Overlay } from "../overlay.js"
 import { Icon } from "../icon.js"
 import { VaultUseEdit } from "./vault-use-edit.js"
 
-const instant = (value: number) => new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(value)
+let vaultInstantFormat: Intl.DateTimeFormat | null = null
+const instant = (value: number) => (vaultInstantFormat ??= new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" })).format(value)
 const activityColumns: readonly DataTableColumn<VaultActivity>[] = [
   { key: "at", label: "Time", width: "38%", numeric: true, sort: { value: event => event.at, defaultDirection: "descending" } },
   { key: "event", label: "Event", width: "62%", sort: { value: event => event.event } },

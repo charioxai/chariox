@@ -6,6 +6,7 @@ import { ChunkLoadFailed } from "../chunk-load-failed.js"
 import { deferredChunk, useDeferredChunk } from "../deferred-chunk.js"
 import { Overlay } from "../overlay.js"
 import { ServiceInspector, ServicePage } from "../service-inspector.js"
+import { formatLocaleTime } from "../locale-format.js"
 import { useCompact } from "../use-compact.js"
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from "react"
 import type { KernelId, Navigator, RoomSession, WorkflowPromptNode } from "@chariox/terminal-domain"
@@ -187,6 +188,6 @@ export default function WorkflowWorkbench({ controller, navigator, kernelId, roo
       </ServiceInspector> : null}</div> : null}
       {surface !== "canvas" ? <WorkflowSurface markedRun={typeof tab.workflowRunId === "string" ? tab.workflowRunId : null} surface={surface} session={session} workflow={workflow} controller={controller} roomId={roomId} run={run} /> : null}
     </div>
-    <footer className={`workflow-console${logs ? " open" : ""}`}><button type="button" className="workflow-console-toggle" data-phone-section="workflow-logs" aria-label="Machine logs" aria-expanded={logs} onClick={() => setLogs(value => !value)}><Icon name="code" /><span>Logs</span><small>{outputLogs.length}</small><span className="workflow-console-chevron">{logs ? "⌄" : "⌃"}</span></button>{logs ? <ServicePage label="Machine logs" back={() => setLogs(false)}><div className="workflow-console-body"><header><span>Machine logs</span><small>inputs / outputs / events</small></header>{outputLogs.map(entry => <div key={entry.id} className="workflow-console-row"><span>{new Date(entry.atMs).toLocaleTimeString()}</span><span>{entry.event}</span><span>{entry.label}</span><span>{entry.detail}</span></div>)}</div></ServicePage> : null}</footer>
+    <footer className={`workflow-console${logs ? " open" : ""}`}><button type="button" className="workflow-console-toggle" data-phone-section="workflow-logs" aria-label="Machine logs" aria-expanded={logs} onClick={() => setLogs(value => !value)}><Icon name="code" /><span>Logs</span><small>{outputLogs.length}</small><span className="workflow-console-chevron">{logs ? "⌄" : "⌃"}</span></button>{logs ? <ServicePage label="Machine logs" back={() => setLogs(false)}><div className="workflow-console-body"><header><span>Machine logs</span><small>inputs / outputs / events</small></header>{outputLogs.map(entry => <div key={entry.id} className="workflow-console-row"><span>{formatLocaleTime(entry.atMs)}</span><span>{entry.event}</span><span>{entry.label}</span><span>{entry.detail}</span></div>)}</div></ServicePage> : null}</footer>
   </div></>
 }

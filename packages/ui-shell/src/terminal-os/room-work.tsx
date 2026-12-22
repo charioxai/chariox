@@ -22,6 +22,7 @@ import { Overlay } from "./overlay.js"
 import { CancelAllConfirmation, SubAgentsStripe } from "./sub-agents-stripe.js"
 import type { AgentTree } from "./sub-agent-tree.js"
 import { useWorkRowMotion } from "./use-work-row-motion.js"
+import { formatLocaleTime } from "./locale-format.js"
 import { useFilteredStore } from "./use-store.js"
 import { OpenMachinesRowContext } from "./pane-turn-info.js"
 import { usePaneNow } from "./pane-tick.js"
@@ -91,7 +92,7 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
           {banner.notificationOffline ? <span className="work-countdown">offline</span> : null}
           {banner.outcome ? <span className="work-countdown">{banner.outcome}</span> : null}
           {banner.untilMs !== undefined ? <span className="work-countdown">until {formatSentAt(banner.untilMs, now)}</span> : null}
-          {deadline !== undefined ? <span className="work-countdown" title={`${banner.expiresAtMs !== undefined ? "Grant ends" : "Next run"} at ${new Date(deadline).toLocaleTimeString()}`}>{Math.floor(Math.max(0, deadline - now) / 60000)}:{String(Math.floor(Math.max(0, deadline - now) / 1000) % 60).padStart(2, "0")}</span> : null}
+          {deadline !== undefined ? <span className="work-countdown" title={`${banner.expiresAtMs !== undefined ? "Grant ends" : "Next run"} at ${formatLocaleTime(deadline)}`}>{Math.floor(Math.max(0, deadline - now) / 60000)}:{String(Math.floor(Math.max(0, deadline - now) / 1000) % 60).padStart(2, "0")}</span> : null}
           {!readOnly && queued && banner.canSteer ? <button type="button" className="button-ghost button-compact" data-action="send-queued-prompt" aria-label={`Steer ${banner.label}`} onClick={() => { void run(() => navigator.prompts.sendQueued(agent, queued)) }}>Steer</button> : null}
           {!readOnly && queued && banner.canCancel !== false ? <button type="button" className="work-icon-action work-delete" data-action="cancel-queued-prompt" aria-label={`Remove ${banner.label} from the queue`} data-tooltip="Remove from queue" onClick={() => { void run(() => navigator.prompts.cancelQueued(agent, queued)) }}><Icon name="close" /></button> : null}
           {banner.counts ? <span className="work-countdown">{banner.counts}</span> : null}

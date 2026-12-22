@@ -13656,3 +13656,43 @@ test("1394 Wave 145: VaultSecretTable RowActions fast-taps on compact phone, Ser
     window.cancelAnimationFrame = prevCAF
   }
 })
+
+test("1394 Wave 146: LockScreen, VaultEntryDetail, MessagesWindow, WorkflowSurface, WorkflowWorkbench, RoomWork, and InteractionCards reuse cached Intl formatters", async () => {
+  const { readFileSync } = await import("node:fs")
+  const { formatLocaleDateTime, formatLocaleTime } = await import("./locale-format.js")
+  const sampleMs = Date.UTC(2028, 1, 29, 13, 45, 12)
+  const prevDTF = Intl.DateTimeFormat
+  let constructed = 0
+  const CountingDTF = function (this: unknown, ...args: ConstructorParameters<typeof Intl.DateTimeFormat>) {
+    constructed += 1
+    return new prevDTF(...args)
+  } as unknown as typeof Intl.DateTimeFormat
+  Intl.DateTimeFormat = CountingDTF
+  try {
+    // Warm once, then repeated calls must construct zero additional Intl.DateTimeFormat instances.
+    const firstDt = formatLocaleDateTime(sampleMs)
+    const firstT = formatLocaleTime(sampleMs)
+    const afterWarm = constructed
+    assert.ok(firstDt.length > 0 && firstT.length > 0)
+    for (let i = 0; i < 20; i += 1) {
+      assert.equal(formatLocaleDateTime(sampleMs + i * 1000).length > 0, true)
+      assert.equal(formatLocaleTime(sampleMs + i * 1000).length > 0, true)
+    }
+    assert.equal(constructed, afterWarm, "cached locale formatters must construct zero additional Intl.DateTimeFormat instances across repeated calls")
+  } finally {
+    Intl.DateTimeFormat = prevDTF
+  }
+
+  for (const rel of [
+    "lock-screen.tsx",
+    "programs/messages/messages-window.tsx",
+    "programs/vault-entry-detail.tsx",
+    "workflows/workflow-surfaces.tsx",
+    "workflows/workflow-workbench.tsx",
+    "room-work.tsx",
+    "interaction-cards.tsx",
+  ]) {
+    const src = readFileSync(new URL(`../../src/terminal-os/${rel}`, import.meta.url), "utf8")
+    assert.doesNotMatch(src, /\.toLocale(?:Date|Time)?String\(/, `${rel} must use cached Intl.DateTimeFormat helpers instead of per-render toLocale*String()`)
+  }
+})

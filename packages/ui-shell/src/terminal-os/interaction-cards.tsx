@@ -10,6 +10,7 @@ import { reportUiError } from "./ui-error.js"
 import { copyWording, customReplyProblem, isBlockedWorkDecision, isStoppedWork, sudoCardContent, vaultUnlockDurationKey, type RoomInteraction, type RoomInteractionChoice, type VaultUnlockDuration, type VaultUnlockOptions } from "@chariox/terminal-domain"
 import { resolveAccessCardCopy, splitAccessRequester } from "./access-card-copy.js"
 import { formatRecentTimestamp } from "./recent-timestamp.js"
+import { formatLocaleDateTime } from "./locale-format.js"
 import { useMinuteNow } from "./minute-tick.js"
 import type { InteractionActions } from "./interaction-stripes.js"
 import { cancelPhoneField } from "./phone-sheet.js"
@@ -228,7 +229,7 @@ export function InteractionCards({ roomId, interactions: allInteractions, action
             </button>
             {inlineConfirm ? <AppConfirmationPreviewRows preview={confirming!.preview!} /> : null}
             <span className="work-actions">
-              {time ? <time className="work-countdown" title={`Asked ${new Date(interaction.requestedAtMs).toLocaleString()}`}>{time}</time> : null}
+              {time ? <time className="work-countdown" title={`Asked ${formatLocaleDateTime(interaction.requestedAtMs)}`}>{time}</time> : null}
               {interaction.kind === "choice" && !unlock && tabId && actions.showPage ? <button type="button" className="work-icon-action work-choice" data-action="show-page" disabled={!!interaction.browserRoom && (actions.browser?.room?.roomId!==interaction.browserRoom.session_id || !actions.browser?.host.openRoom)} onClick={() => actions.showPage!(tabId, interaction.browserRegion?.tab_id === tabId ? { interactionId: interaction.id, generation: interaction.browserRegion.generation } : undefined)}>Show page</button> : null}
               {interaction.filePick && actions.grantFiles ? <ChooseFilesButton disabled={pending === interaction.id} onChosen={files => { void chooseFiles(interaction, files) }} /> : null}
               {confirming && !inlineConfirm ? <button type="button" className="work-icon-action work-choice" data-action="review-interaction" onClick={() => read(interaction)}>Review</button> : null}
