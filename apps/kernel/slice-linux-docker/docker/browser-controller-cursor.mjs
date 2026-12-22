@@ -8,7 +8,7 @@ export const POINTER_CURSORS = new Set(['default', 'none', 'context-menu', 'help
 // Runs in a document's renderer: the hit element through open shadow roots and same-origin frames, and Chrome's `auto`
 // (an I-beam over selectable text and editable fields, else the arrow). A cross-origin frame's content is another
 // document: the answer is then `{ element, x, y }`, the frame element and the point in its own coordinates.
-function cursorAt(x, y) {
+export function cursorAt(x, y) {
   let doc = document, element = doc.elementFromPoint(x, y);
   for (let depth = 0; element && depth < 32; depth++) {
     const inner = element.shadowRoot?.elementFromPoint(x, y);
@@ -20,6 +20,7 @@ function cursorAt(x, y) {
     // The frame's content box maps to its document at the frame's CSS scale (a scaled frame shows its document scaled).
     const box = element.getBoundingClientRect(), style = (element.ownerDocument.defaultView ?? window).getComputedStyle(element);
     const sx = element.offsetWidth > 0 ? box.width / element.offsetWidth : 1, sy = element.offsetHeight > 0 ? box.height / element.offsetHeight : 1;
+    if (!(sx > 0) || !(sy > 0)) return 'default';
     x = (x - box.left - (element.clientLeft + (parseFloat(style.paddingLeft) || 0)) * sx) / sx; y = (y - box.top - (element.clientTop + (parseFloat(style.paddingTop) || 0)) * sy) / sy;
     if (!nested) return { element, x, y };
     doc = nested; element = doc.elementFromPoint(x, y);
