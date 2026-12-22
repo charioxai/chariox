@@ -3,17 +3,15 @@
 // Unified same-machine local UI client (Mode A over `ws://127.0.0.1:<port>/v1/browser`).
 // Loaded dynamically ONLY when the page is served from the kernel's loopback UI origin
 // (`http://127.0.0.1:<port>` with `local_ui=1` or `#local_ui_ticket=` / `?local_ui_ticket=`).
-// Requires zero Cloud HTTP requests, zero relay connection, and zero 30 s Cloud leases.
+// This device needs no Cloud HTTP request, relay connection or Cloud lease; the machines of an account it is linked to open through the relay.
 import type {
   Identity,
-  KernelDirectory,
   KernelId,
   RelayAccess,
   RelayGrant,
 } from "@chariox/terminal-domain"
 import { cloudRelayStatusRequest } from "@chariox/kernel-client/ipc-relay-control-requests"
 import type { CloudRelayProfile } from "@chariox/kernel-client/kernel-types"
-import { BrowserRoomDisplayClient } from "@chariox/kernel-transport/browser-room-display-client"
 import { BrowserKernelClient } from "@chariox/kernel-transport/browser-kernel-client"
 import {
   attachConnectedBrowserKernelWebSocket,
@@ -28,7 +26,9 @@ import {
 } from "@chariox/kernel-transport/relay-crypto"
 import { browserClientStorage } from "./browser-client-storage.js"
 import { openBrowserKernelLink } from "./browser-kernel-link.js"
-import type { LinkCarriers } from "./link-carriers.js"
+import { browserKernelLinks } from "./browser-kernel-links.js"
+import type { LinkCarrier, LinkCarriers } from "./link-carriers.js"
+import { localUiMachines } from "./local-ui-machines.js"
 import { localUiPerson } from "./local-ui-person.js"
 
 const LOCAL_UI_SESSION_PATH = "/v1/local-ui/session"
@@ -317,12 +317,14 @@ export function createLocalUiSocketOpener(deps: {
   }
 }
 
-/** Open the local machine without a hosted account, lease or relay connection. */
+/** Open the local machine without a hosted account, lease or relay connection. When it is linked to an account, the account's other machines open through it. */
 export async function connectLocalUi(document: Document, openLink: typeof openBrowserKernelLink = openBrowserKernelLink) {
   const win = document.defaultView ?? window
   const session = await bootstrapLocalUiSession(win.location, win.history)
-  // The direct socket and Room display must prove the same page identity.
-  const display = new BrowserRoomDisplayClient()
+  const machines = localUiMachines(session.kernelId, session.cloudOrigin !== null)
+  // One page key for this device's direct socket, the Room display and the links to the account's other machines.
+  const links = browserKernelLinks(machines.relayAccess, null)
+  const display = links.display
   const getKeypair = () => display.runtimeRelayKeypair(session.kernelId)
   const publicKeyThumbprint = async () => (await display.binding(session.kernelId)).publicKeyThumbprint
 
@@ -335,40 +337,18 @@ export async function connectLocalUi(document: Document, openLink: typeof openBr
   const farFutureIso = new Date(Date.now() + 365 * 86_400_000).toISOString()
   const relayAccess: RelayAccess<RelayGrant> = {
     issuer: "kernel",
-    grant: async ({ targetDaemonId }) => {
-      const daemonId = targetDaemonId ?? session.kernelId
-      return {
-        relayUrl: session.wsUrl,
-        relayToken: "local-ui",
-        relayTokenExpiresAt: farFutureIso,
-        target: {
-          kernelRef: daemonId,
-          daemonId,
-          status: "online",
-        },
-      }
-    },
+    grant: async () => ({
+      relayUrl: session.wsUrl,
+      relayToken: "local-ui",
+      relayTokenExpiresAt: farFutureIso,
+      target: { kernelRef: session.kernelId, daemonId: session.kernelId, status: "online" },
+    }),
     localLease: async () => ({ relayToken: "local-ui" }),
-  }
-
-  let displayName = "This device"
-  const listeners = new Set<() => void>()
-  const directory: KernelDirectory = {
-    list: async () => [{
-      kernelId: session.kernelId,
-      displayName,
-      issuer: "kernel",
-      presence: "online",
-    }],
-    onChanged: listener => {
-      listeners.add(listener)
-      return () => { listeners.delete(listener) }
-    },
   }
 
   /** The account this device is signed in to, asked over a connection of its own: the page opens its others for a person. */
   const signedInAccount = async () => {
-    const link = openKernelLink(session.kernelId)
+    const link = openOwnLink()
     try {
       const answer = await link.send<{ readonly CloudRelayStatus?: { readonly profile?: CloudRelayProfile | null } }>(cloudRelayStatusRequest())
       return answer.CloudRelayStatus?.profile?.user_id ?? null
@@ -386,18 +366,21 @@ export async function connectLocalUi(document: Document, openLink: typeof openBr
     userId: () => null,
   }
 
+  const ownCarrier: LinkCarrier = { kernelId: session.kernelId, carrier: "direct", mode: "direct", detail: null }
+  let carriers: readonly LinkCarrier[] = [ownCarrier]
+  let otherCarriers = links.linkCarriers.snapshot()
   const linkCarriers: LinkCarriers = {
-    snapshot: () => [{
-      kernelId: session.kernelId,
-      carrier: "direct",
-      mode: "direct",
-      detail: null,
-    }],
-    subscribe: () => () => {},
-    setMode: async () => {},
+    // The same value until something changed, as `browserKernelLinks` answers.
+    snapshot: () => {
+      const others = links.linkCarriers.snapshot()
+      if (others !== otherCarriers) { otherCarriers = others; carriers = [ownCarrier, ...others] }
+      return carriers
+    },
+    subscribe: listener => links.linkCarriers.subscribe(listener),
+    setMode: async (kernelId, mode) => { if (kernelId !== session.kernelId) await links.linkCarriers.setMode(kernelId, mode) },
   }
 
-  const openKernelLink = (kernelId: KernelId) => openLink(kernelId, {
+  const openOwnLink = () => openLink(session.kernelId, {
     relayAccess,
     publicKeyThumbprint,
     // Loopback 127.0.0.1 stays reachable even when Wi-Fi/cellular is off (navigator.onLine === false).
@@ -405,13 +388,11 @@ export async function connectLocalUi(document: Document, openLink: typeof openBr
     createClient: (bootstrap) => new BrowserKernelClient(bootstrap, {
       relayKeypair: getKeypair,
       openSocket: openLocalSocket,
-      onMachineName: name => {
-        if (displayName === name) return
-        displayName = name
-        for (const listener of listeners) listener()
-      },
+      onMachineName: machines.ownMachineName,
     }),
   })
 
-  return { identity, directory, openKernelLink, display, linkCarriers, accountOrigin: session.cloudOrigin, localKernelId: session.kernelId }
+  const openKernelLink = (kernelId: KernelId) => kernelId === session.kernelId ? machines.useOwnLink(openOwnLink()) : links.open(kernelId)
+
+  return { identity, directory: machines.directory, openKernelLink, display, linkCarriers, accountOrigin: session.cloudOrigin, localKernelId: session.kernelId }
 }

@@ -103,3 +103,38 @@ test("a stored value nobody can read counts as nobody signed in yet", async () =
     assert.equal(await localUiPerson({ kernelId: "phone", storage: browser(people).storage, account: async () => null, reload: () => {} }), "local-ui:phone")
   }
 })
+
+test("asking who is signed in leaves the account's other machines to the page's own connection", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    kernel_id: "phone", daemon_public_key: "key", endpoint_epoch: "first", ws_url: "ws://127.0.0.1:44123/v1/browser", cloud_origin: "https://cloud.example.test",
+  }))
+  const machines = { machines: [{ machine_id: "studio", display_name: "Studio", presence: "online", kernels: [{ kernel_id: "studio-kernel" }] }], offline_machines: [] }
+  for (const askedFirst of [true, false]) {
+    const links: { asked: string[]; closed: boolean }[] = []
+    const openLink = (() => {
+      const link = { asked: [] as string[], closed: false }
+      links.push(link)
+      return {
+        send: async (request: object) => {
+          const name = Object.keys(request)[0]!
+          link.asked.push(name)
+          return name === "CloudRelayStatus" ? { CloudRelayStatus: { profile: { user_id: "user-a" } } } : { RemoteMachinesListed: machines }
+        },
+        status: () => ({ state: "ready" }),
+        onStatus: () => () => {},
+        onEvent: () => () => {},
+        close: async () => { link.closed = true },
+      }
+    }) as unknown as typeof openBrowserKernelLink
+    const location = new URL("http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1")
+    const { identity, directory, openKernelLink, localKernelId } = await connectLocalUi({ defaultView: { location } } as unknown as Document, openLink)
+    if (askedFirst) await identity.principal()
+    openKernelLink(localKernelId)
+    if (!askedFirst) await identity.principal()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const question = links[askedFirst ? 0 : 1]!, own = links[askedFirst ? 1 : 0]!
+    assert.deepEqual(question, { asked: ["CloudRelayStatus"], closed: true })
+    assert.deepEqual(own, { asked: ["ListRemoteMachines"], closed: false })
+    assert.deepEqual((await directory.list()).map(entry => entry.kernelId), ["phone", "studio-kernel"])
+  }
+})

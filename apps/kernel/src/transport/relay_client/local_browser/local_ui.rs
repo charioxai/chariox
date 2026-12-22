@@ -294,7 +294,9 @@ pub(super) async fn handle_http(
         (&Method::POST, LOCAL_UI_SESSION_PATH) => handle_redeem_session(direct, state, req).await,
         (&Method::GET, LOCAL_UI_SESSION_PATH) => handle_get_session(direct, state, peer, &req),
         (&Method::POST, LOCAL_UI_WS_NONCE_PATH) => handle_mint_ws_nonce(direct, state, &req),
-        (&Method::GET, _) | (&Method::HEAD, _) => handle_static_asset(state, &req),
+        (&Method::GET, _) | (&Method::HEAD, _) => {
+            handle_static_asset(state, &req, account_relay_origin(direct).as_deref())
+        }
         _ => plain_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed"),
     }
 }
@@ -716,7 +718,31 @@ fn mint_ws_nonce(state: &LocalUiState, session_cookie: &str, now_ms: u64) -> Str
     nonce
 }
 
-fn handle_static_asset(state: &LocalUiState, req: &Request<Incoming>) -> Response<Full<Bytes>> {
+/// The relay the page may open for the account's other machines: the linked account's own, and
+/// none while no account is linked or a private relay is in use.
+fn account_relay_origin(direct: &LocalBrowserDirect) -> Option<String> {
+    let config = direct.router.relay_config_snapshot();
+    let profile = crate::runtime::cloud_relay_control::active_cloud_profile(&config)?;
+    if profile.kernel_unlinked || profile.kernel_removal_pending {
+        return None;
+    }
+    let url = url::Url::parse(&profile.relay_url).ok()?;
+    let loopback = matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback());
+    if url.scheme() != "wss" && !(url.scheme() == "ws" && loopback) {
+        return None;
+    }
+    let port = url
+        .port()
+        .map(|port| format!(":{port}"))
+        .unwrap_or_default();
+    Some(format!("{}://{}{port}", url.scheme(), url.host()?))
+}
+
+fn handle_static_asset(
+    state: &LocalUiState,
+    req: &Request<Incoming>,
+    account_relay: Option<&str>,
+) -> Response<Full<Bytes>> {
     let raw_path = req.uri().path();
     let decoded = match percent_decode_path(raw_path) {
         Some(path) => path,
@@ -794,8 +820,9 @@ fn handle_static_asset(state: &LocalUiState, req: &Request<Incoming>) -> Respons
         builder = builder.header("content-security-policy", "frame-ancestors 'self'");
     } else if content_type.starts_with("text/html") {
         let csp = format!(
-            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:{}; img-src 'self' data: blob:; media-src 'self' blob: data:; font-src 'self' data: blob:; frame-src 'self' blob:; worker-src 'self' blob:; frame-ancestors 'none'",
-            state.port
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:{}{}; img-src 'self' data: blob:; media-src 'self' blob: data:; font-src 'self' data: blob:; frame-src 'self' blob:; worker-src 'self' blob:; frame-ancestors 'none'",
+            state.port,
+            account_relay.map(|origin| format!(" {origin}")).unwrap_or_default(),
         );
         builder = builder.header("content-security-policy", csp);
     }

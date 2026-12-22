@@ -920,6 +920,60 @@ fn launch_claim_expires_and_ignores_sockets_of_other_users() {
     assert!(state.launch.lock().unwrap().is_none());
 }
 
+/// The page opens the account's other machines over the account's relay, and only that relay,
+/// while an account is linked: not before, not after sign-out, not beside a private relay.
+#[test]
+fn local_ui_page_may_open_the_account_relay_only_while_linked() {
+    large_stack(async {
+        let kernel = Kernel::new();
+        let ui_dir = make_ui_dir();
+        let endpoint_dir = tempfile::tempdir().expect("endpoint tempdir");
+        let handle = kernel
+            .direct
+            .enable_local_ui(
+                ui_dir.path().to_path_buf(),
+                endpoint_dir.path().join("local-ui.json"),
+            )
+            .await
+            .expect("enable local ui");
+        let port = handle.port();
+        let connect_sources = || async {
+            let resp = raw_http(
+                port,
+                &format!(
+                    "GET /terminal HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            let csp = parse_header_value(&resp, "content-security-policy").expect("page CSP");
+            csp.split(';')
+                .find_map(|part| part.trim().strip_prefix("connect-src ").map(str::to_owned))
+                .expect("connect-src")
+        };
+        let own = format!("'self' ws://127.0.0.1:{port}");
+        kernel.link_account_relay("wss://relay.example.test:8443/socket?x=1", false);
+        assert_eq!(
+            connect_sources().await,
+            format!("{own} wss://relay.example.test:8443")
+        );
+        for refused in [
+            "http://relay.example.test",
+            "ws://relay.example.test",
+            "wss:",
+        ] {
+            kernel.link_account_relay(refused, false);
+            assert_eq!(connect_sources().await, own, "{refused}");
+        }
+        kernel.link_account_relay("wss://relay.example.test/", true);
+        assert_eq!(connect_sources().await, own, "removed from the account");
+        kernel.link_account_relay("wss://relay.example.test/", false);
+        kernel.clear_cloud_pairing();
+        assert_eq!(connect_sources().await, own, "signed out");
+        kernel.configure_self_hosted_relay();
+        assert_eq!(connect_sources().await, own, "private relay");
+    });
+}
+
 #[test]
 fn peer_uid_is_read_from_the_peer_socket_row_only() {
     // 127.0.0.1:50000 -> 127.0.0.1:8080 owned by uid 1000; the kernel's own accepted socket
@@ -946,6 +1000,8 @@ fn peer_uid_is_read_from_the_peer_socket_row_only() {
 fn local_ui_html_csp_allows_blob_fonts_and_pdf_frames_without_remote_sources() {
     large_stack(async {
         let kernel = Kernel::new();
+        // Without an account; the linked account's relay has its own test.
+        kernel.clear_cloud_pairing();
         let ui_dir = make_ui_dir();
         let endpoint_dir = tempfile::tempdir().expect("endpoint tempdir");
         let handle = kernel

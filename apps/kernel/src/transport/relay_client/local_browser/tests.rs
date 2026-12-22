@@ -107,6 +107,20 @@ impl Kernel {
         self.direct.refresh_authority();
     }
 
+    /// Links an account whose relay is `relay_url`; `removed`: the account removed this kernel.
+    pub(super) fn link_account_relay(&self, relay_url: &str, removed: bool) {
+        let mut config = self.projection.snapshot();
+        config.relay_url = None;
+        config.cloud_relay = Some(PersistedCloudRelayProfile {
+            relay_url: relay_url.into(),
+            user_id: "owner".into(),
+            realm_id: "realm".into(),
+            kernel_removal_pending: removed,
+            ..Default::default()
+        });
+        self.projection.update(config);
+    }
+
     /// `paired_at_start: false` pairs only after the carrier exists, as when a
     /// running kernel completes `/cloud link`.
     fn with_pairing(paired_at_start: bool) -> Self {
