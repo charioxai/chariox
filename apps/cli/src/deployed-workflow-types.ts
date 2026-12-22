@@ -605,6 +605,11 @@ export interface DeploymentAudienceWebhookKeySummary {
   readonly updatedAt: string
 }
 
+export interface DeploymentAudienceWarning {
+  readonly code: "owner_claude_account_shared"
+  readonly message: string
+}
+
 export interface DeploymentAudiencePolicySummary {
   readonly id: string
   readonly accountId: string
@@ -617,6 +622,7 @@ export interface DeploymentAudiencePolicySummary {
   readonly apiKeys: readonly DeploymentAudienceApiKeySummary[]
   readonly jwtIssuers: readonly DeploymentAudienceJwtIssuerSummary[]
   readonly webhookKeys: readonly DeploymentAudienceWebhookKeySummary[]
+  readonly warnings?: readonly DeploymentAudienceWarning[]
   readonly createdAt: string
   readonly updatedAt: string
 }

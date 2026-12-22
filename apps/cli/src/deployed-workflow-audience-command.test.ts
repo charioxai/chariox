@@ -323,3 +323,17 @@ function jsonResponse(body: unknown, status = 200): Response {
     headers: { "content-type": "application/json" },
   })
 }
+
+test("formatDeploymentAudience prints owner Claude account warnings without blocking access changes", () => {
+  const warningMessage =
+    "This deployed workflow uses your Claude account. People and callers with access to this deployment will run it on your Claude account."
+  const withWarning = formatDeploymentAudience({
+    ...audience,
+    warnings: [{ code: "owner_claude_account_shared", message: warningMessage }],
+  })
+  assert.match(
+    withWarning,
+    new RegExp(`warning owner_claude_account_shared: ${warningMessage.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`),
+  )
+  assert.doesNotMatch(formatDeploymentAudience(audience), /^warning /m)
+})

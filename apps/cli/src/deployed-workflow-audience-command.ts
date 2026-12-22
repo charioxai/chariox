@@ -100,6 +100,7 @@ export function formatDeploymentAudience(audience: DeploymentAudiencePolicySumma
     `audience project=${audience.projectId} environment=${audience.environmentId}`,
     `mode ${audience.mode}`,
     `default_roles ${audience.defaultRoles.join(",") || "none"}`,
+    ...(audience.warnings ?? []).map((warning) => `warning ${warning.code}: ${warning.message}`),
     ...audience.routes.map((route) => [
       `route ${route.id} ${route.transport ?? "http"}`,
       `  path ${route.path ?? "none"}`,
