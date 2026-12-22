@@ -30,21 +30,21 @@ export const dockMenuId = (menu: DockMenu): string =>
   menu.kind === "installed" ? installedAppDockId(menu.app.kernelId, menu.app.installationId) : menu.app.id
 
 /** The app's artwork: the Desktop's own tile bubble with the app's icon. */
-export function AppTile({ app }: { readonly app: DockApp }) {
+export const AppTile = memo(function AppTile({ app }: { readonly app: DockApp }) {
   return <span className="desktop-icon-bubble desktop-app-icon" data-tile={app.id}><Icon name={app.icon} /></span>
-}
+})
 
 /** An installed Chariox App's tile artwork: its signed PNG/SVG icon, or the Chariox App fallback icon (never a letter monogram). */
-export function InstalledAppIcon({ icon, compact = false }: { readonly icon: string | null; readonly compact?: boolean }) {
+export const InstalledAppIcon = memo(function InstalledAppIcon({ icon, compact = false }: { readonly icon: string | null; readonly compact?: boolean }) {
   return <span className={`desktop-icon-bubble desktop-app-icon${compact ? " settings-app-icon" : ""}`} data-fallback-icon={icon ? undefined : "true"}>{icon ? <img src={icon} alt="" draggable={false} /> : <Icon name="chariox-app" />}</span>
-}
+})
 
 /** The count on an app's tile, Settings row, or machine picker row: a circle that grows into a pill; nothing at zero. */
-export function TileBadge({ count, inline = false }: { readonly count: number; readonly inline?: boolean }) {
+export const TileBadge = memo(function TileBadge({ count, inline = false }: { readonly count: number; readonly inline?: boolean }) {
   if (count <= 0) return null
   const shown = count > 99 ? "99+" : String(count)
   return <span className={`app-tile-badge${shown.length > 1 ? " pill" : ""}${inline ? " inline" : ""}`} data-tile-badge={count} aria-hidden="true">{shown}</span>
-}
+})
 
 /** The label of a tile with a count, so the count is read with the app's name. */
 export const tileLabel = (app: DockApp, count: number, playingAudio = false, shown = app.label) => {

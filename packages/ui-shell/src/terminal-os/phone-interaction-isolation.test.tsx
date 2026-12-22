@@ -14763,3 +14763,30 @@ test("1394 Wave 162: Clock/AssistantsWindow/SettingsKernelInventory share hidden
   const inventorySrc = readFileSync(new URL("../../src/terminal-os/settings-kernel-inventory.tsx", import.meta.url), "utf8")
   assert.match(inventorySrc, /useMinuteNow/, "SettingsKernelInventory must use shared minute tick for SettingsKernelLastSeen")
 })
+
+test("1394 Wave 163: Dock tiles/badges, AgentDot, PaneTurnInfo/TurnClock, PaneActivity rows, and PaneFooter controls memoize", async () => {
+  const { AppTile, InstalledAppIcon, TileBadge } = await import("./dock.js")
+  const { AgentDot } = await import("./agent-dot.js")
+  const { TurnMeta, PaneTurnInfo, TurnClock } = await import("./pane-turn-info.js")
+  const { ActivityRow, WaitReasonLine, WaitLine, CallRow, CallRun } = await import("./pane-activity.js")
+  const { PaneMinimap, PaneModeButtons } = await import("./pane-footer.js")
+
+  for (const [name, comp] of [
+    ["AppTile", AppTile],
+    ["InstalledAppIcon", InstalledAppIcon],
+    ["TileBadge", TileBadge],
+    ["AgentDot", AgentDot],
+    ["TurnMeta", TurnMeta],
+    ["PaneTurnInfo", PaneTurnInfo],
+    ["TurnClock", TurnClock],
+    ["ActivityRow", ActivityRow],
+    ["WaitReasonLine", WaitReasonLine],
+    ["WaitLine", WaitLine],
+    ["CallRow", CallRow],
+    ["CallRun", CallRun],
+    ["PaneMinimap", PaneMinimap],
+    ["PaneModeButtons", PaneModeButtons],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+})

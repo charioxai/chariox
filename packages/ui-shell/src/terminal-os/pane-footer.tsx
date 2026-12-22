@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Room footer's pane controls: arrows and a minimap to move the view, the keys that do it, and the buttons for the
 // Overview and for full screen.
-import { useRef, type KeyboardEvent, type PointerEvent } from "react"
+import { memo, useRef, type KeyboardEvent, type PointerEvent } from "react"
 
 import { edgeDragSteps, edgeLimit, formatShortcut, minimapCellWidth, minimapColumnAt, minimapGap, planStrip, shortcutTable, type KeyPlatform } from "@chariox/terminal-os-model"
 import { Icon } from "./icon.js"
@@ -19,7 +19,7 @@ function hint(platform: KeyPlatform): string {
   return platform === "mac" ? `swipe · ⇧ scroll · ${modifiers} ← →` : `swipe · Shift+wheel · ${modifiers}+← →`
 }
 
-export function PaneMinimap({ strip, platform }: { readonly strip: RoomStrip; readonly platform: KeyPlatform }) {
+export const PaneMinimap = memo(function PaneMinimap({ strip, platform }: { readonly strip: RoomStrip; readonly platform: KeyPlatform }) {
   const { layout, size, overview, selected } = strip
   const drag = useRef<{ readonly x: number; moved: boolean; readonly target: string | null } | null>(null)
   const edgeDrag = useRef<EdgeDrag | null>(null)
@@ -91,13 +91,13 @@ export function PaneMinimap({ strip, platform }: { readonly strip: RoomStrip; re
     </div>
     <button type="button" className="pane-action room-footer-step" data-action="room-panes-next" data-tooltip={layout.fullScreen ? "Next pane" : "Move one column right"} aria-label={layout.fullScreen ? "Next pane" : "Move one column right"} onClick={() => strip.scroll(1)}><Icon name="chevron" /></button>
   </>
-}
+})
 
 
-export function PaneModeButtons({ strip, onFullScreen }: { readonly strip: RoomStrip; readonly onFullScreen: () => void }) {
+export const PaneModeButtons = memo(function PaneModeButtons({ strip, onFullScreen }: { readonly strip: RoomStrip; readonly onFullScreen: () => void }) {
   const { layout, overview } = strip
   return <>
     <button type="button" className={`pane-action room-footer-overview${overview ? " active" : ""}`} data-action="room-panes-overview" data-tooltip-shortcut="toggleRoomOverview" data-tooltip={overview ? "Return to the panes" : "Overview"} aria-label={overview ? "Return to the panes" : "Overview"} aria-pressed={overview} onClick={strip.toggleOverview}><Icon name="overview" /></button>
     <button type="button" className={`pane-action room-footer-fullscreen${layout.fullScreen ? " active" : ""}`} data-action="room-panes-fullscreen" data-tooltip-shortcut="toggleRoomPanesFullscreen" data-tooltip={layout.fullScreen ? "Exit full screen" : "Full screen"} aria-label={layout.fullScreen ? "Exit full screen" : "Full screen"} aria-pressed={layout.fullScreen} onClick={onFullScreen}><Icon name={layout.fullScreen ? "fullscreen-exit" : "maximize"} /></button>
   </>
-}
+})
