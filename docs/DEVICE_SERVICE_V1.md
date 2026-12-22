@@ -224,6 +224,10 @@ Linux-phone code. Its interfaces with the kernel and the web app are part of thi
   `{"screen_blanked": bool, "pid": u32, "in_use": bool, "uses": u64}`, written by the kiosk's screen controller
   (`kiosk_screen.py`). It counts only while process `pid` lives. `screen_blanked` is the generic `lock` service; a pack
   that serves `lock` replaces it.
+- **Ring program socket**: `$XDG_RUNTIME_DIR/chariox-ring.sock`, a datagram socket of the pack's ring program, which asks
+  the modem itself and plays the ring tone. When the page has drawn the ringing screen of a call, the kernel sends the
+  ModemManager call id (`3`), once for each call and without waiting, so that sound and screen come together. The ring
+  program sets its own limit for the wait and rings without the message; without the socket nothing changes.
 - **Auto-lock**: `in_use` is true while someone touches the screen or types (the compositor's `ext_idle_notifier_v1`, so
   also in web pages and Apps) and while a video plays (Chromium's `org.freedesktop.ScreenSaver` hold); `uses` counts the
   starts. The file holds no time, no key and no content. The kernel locks after the set time without use, never while a

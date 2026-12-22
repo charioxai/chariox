@@ -185,15 +185,15 @@ impl CallService {
             .map(|tracked| tracked.snapshot.clone())
     }
 
-    /// Takes the first report that the ringing screen of this call is drawn. None once it was told, and for a call
-    /// that does not ring here.
-    pub(crate) fn take_screen_drawn(&self, call_id: &str) -> Option<CallSnapshot> {
+    /// Takes the first report that the ringing screen of this call is drawn: the call and its modem call id. None once
+    /// it was told, and for a call that does not ring here.
+    pub(crate) fn take_screen_drawn(&self, call_id: &str) -> Option<(CallSnapshot, String)> {
         let mut state = self.lock();
         let tracked = state.calls.get_mut(call_id).filter(|tracked| {
             tracked.snapshot.state == CallState::RingingIn && !tracked.screen_drawn
         })?;
         tracked.screen_drawn = true;
-        Some(tracked.snapshot.clone())
+        Some((tracked.snapshot.clone(), tracked.modem_call_id.clone()))
     }
 
     /// The person's "Agent answers" could not be done: the call keeps ringing and shows why.

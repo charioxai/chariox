@@ -1545,17 +1545,18 @@ impl KernelRuntimeState {
         );
     }
 
-    /// The phone's own page has drawn the ringing screen with its buttons, `ago_ms` before now: one log line for each
-    /// call that still rings, to compare with the start of the ring sound. The page says when it drew, not that the
+    /// The phone's own page has drawn the ringing screen with its buttons, `ago_ms` before now: the ring sound may
+    /// start, and one log line for each call that still rings, to compare with that start. The page says when it drew, not that the
     /// display was lit.
     pub(crate) fn call_screen_drawn(&self, card: &str, ago_ms: u64) {
         let drawn_at_ms = crate::session::unix_epoch_ms().saturating_sub(ago_ms);
-        let Some(call) = card
+        let Some((call, modem_call_id)) = card
             .strip_prefix(RINGING_CARD_PREFIX)
             .and_then(|call_id| self.owned.calls.take_screen_drawn(call_id))
         else {
             return;
         };
+        crate::calls::ring_program::tell_screen_drawn(&modem_call_id);
         crate::logging::info_with_fields(
             "calls.card",
             "incoming_call drawn",
