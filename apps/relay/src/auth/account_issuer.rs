@@ -171,6 +171,59 @@ mod tests {
         );
     }
 
+    /// Before signed grants, the account service and the relay shared an HMAC secret. The relay now holds
+    /// only public values, so a token keyed with one of them must not pass either.
+    #[test]
+    fn shared_secret_tokens_from_before_signed_grants_are_refused() {
+        use hmac::{Hmac, Mac};
+
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let public_key = encode_kernel_issuer_public_key(&key.verifying_key());
+        let trust = AccountIssuer::parse(ISSUER, &public_key, URL, "realm-1").unwrap();
+        let signed = sign(&key, Some(URL), "realm-1");
+        let claims = trust.verify(&signed).unwrap();
+        let relay = RelayAuthVerifier::account(trust, Some(1_000_000_100_000));
+        let verify = |token: &str| {
+            relay.verify(RelayAuthRequest {
+                token,
+                action: RelayAction::ClientConnect,
+                target: Some("daemon-1"),
+            })
+        };
+        verify(&signed).unwrap();
+
+        let hmac = |secret: &[u8], input: &str| {
+            let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret).unwrap();
+            mac.update(input.as_bytes());
+            URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+        };
+        let scoped_claims = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
+        let jwt_claims = signed.split('.').nth(1).unwrap();
+        let kid = kernel_issuer_key_id(&key.verifying_key());
+        for secret in [
+            b"the shared secret of the old relay".as_slice(),
+            public_key.as_bytes(),
+            key.verifying_key().as_bytes(),
+        ] {
+            let scoped = format!(
+                "chariox-scoped-v1.{scoped_claims}.{}",
+                hmac(secret, &scoped_claims)
+            );
+            assert_eq!(verify(&scoped), Err(RelayAuthError::InvalidToken));
+            for header in [
+                json!({"alg": "HS256", "typ": "JWT"}),
+                json!({"alg": "HS256", "typ": "JWT", "kid": kid}),
+            ] {
+                let input = format!(
+                    "{}.{jwt_claims}",
+                    URL_SAFE_NO_PAD.encode(header.to_string())
+                );
+                let jwt = format!("{input}.{}", hmac(secret, &input));
+                assert_eq!(verify(&jwt), Err(RelayAuthError::InvalidToken));
+            }
+        }
+    }
+
     #[test]
     fn only_the_configured_issuer_audience_realm_and_keys_are_accepted() {
         let keys = [
