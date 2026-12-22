@@ -40,6 +40,7 @@ export function createKernelEventSubscriptionController(
   let scope: KernelEventSubscriptionScope = null
   let sessionId: string | null = null
   let attachmentId: string | null = null
+  let generation = 0
 
   const state = (): KernelEventSubscriptionState => ({
     scope,
@@ -86,17 +87,29 @@ export function createKernelEventSubscriptionController(
       attached: Boolean(attachment),
     })
 
+    const epoch = generation
     if (!attachment || !nextSessionId) {
       if (scope === "waiting-room") {
         return
       }
       try {
         await options.subscribeToRoomList()
+        if (epoch !== generation || !options.kernelConnected() || !options.supportsKernelEventStream()) {
+          return
+        }
+        const currentAttachment = options.getAttachment()
+        if (currentAttachment && options.getSessionId()) {
+          rerun = true
+          return
+        }
         scope = "waiting-room"
         attachmentId = null
         sessionId = null
         options.onWaitingRoomSubscribed()
       } catch (error) {
+        if (epoch !== generation) {
+          return
+        }
         options.onWaitingRoomSubscriptionFailed(error)
       }
       return
@@ -108,11 +121,21 @@ export function createKernelEventSubscriptionController(
 
     try {
       await options.subscribeToKernelEvents(nextSessionId, attachment.id)
+      if (epoch !== generation || !options.kernelConnected() || !options.supportsKernelEventStream()) {
+        return
+      }
+      if (options.getAttachment()?.id !== attachment.id || options.getSessionId() !== nextSessionId) {
+        rerun = true
+        return
+      }
       scope = "session"
       attachmentId = attachment.id
       sessionId = nextSessionId
       options.onSessionSubscribed(nextSessionId, attachment.id)
     } catch (error) {
+      if (epoch !== generation) {
+        return
+      }
       options.onSessionSubscriptionFailed(nextSessionId, attachment.id, error)
     }
   }
@@ -120,6 +143,7 @@ export function createKernelEventSubscriptionController(
   return {
     sync,
     reset() {
+      generation += 1
       scope = null
       attachmentId = null
       sessionId = null

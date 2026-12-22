@@ -93,3 +93,16 @@ test("invalidate prevents an in-flight hydration from applying", async () => {
 
   assert.equal(applied, false)
 })
+
+test("loadAndApply handles malformed history pages with missing entries safely", async () => {
+  let applied: { entries: string[]; latestSequence: number } | null = null
+  const controller = createPromptHistoryHydrationController({
+    loadHistory: async () => ({ entries: null } as unknown as PromptInputHistoryPage),
+    isCurrentSession: () => true,
+    applyHistory: (_sessionId, entries, latestSequence) => {
+      applied = { entries, latestSequence }
+    },
+  })
+  await controller.hydrate("session-1")
+  assert.deepEqual(applied, { entries: [], latestSequence: 0 })
+})

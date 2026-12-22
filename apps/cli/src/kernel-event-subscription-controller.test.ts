@@ -220,6 +220,14 @@ test("MP-08 a sync requested as the single-flight loop exits still re-evaluates"
   assert.equal(evaluations, 2)
 })
 
+const noopCallbacks = {
+  onEvaluate: () => {},
+  onWaitingRoomSubscribed: () => {},
+  onSessionSubscribed: () => {},
+  onWaitingRoomSubscriptionFailed: () => {},
+  onSessionSubscriptionFailed: () => {},
+}
+
 test("MP-08 / MP-10 detached Cloud discovery never opens a kernel subscription before selection", async () => {
   let connected = false
   const calls: string[] = []
@@ -230,8 +238,7 @@ test("MP-08 / MP-10 detached Cloud discovery never opens a kernel subscription b
     getSessionId: () => "unused",
     subscribeToRoomList: async () => { calls.push("inventory") },
     subscribeToKernelEvents: async () => { calls.push("session") },
-    onEvaluate: () => {}, onWaitingRoomSubscribed: () => {}, onSessionSubscribed: () => {},
-    onWaitingRoomSubscriptionFailed: () => {}, onSessionSubscriptionFailed: () => {},
+    ...noopCallbacks,
   })
   await controller.sync()
   assert.deepEqual(calls, [], "disconnected discovery must not touch localhost")
@@ -239,4 +246,53 @@ test("MP-08 / MP-10 detached Cloud discovery never opens a kernel subscription b
   await controller.sync()
   await controller.sync()
   assert.deepEqual(calls, ["inventory"], "selected kernel receives the ordinary inventory subscription")
+})
+
+test("reset or Room switch during an in-flight subscription drops stale state and re-evaluates", async () => {
+  let releaseFirst!: () => void
+  const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve })
+  let sessionId = "session-1"
+  const subscribed: string[] = []
+  let subCalls = 0
+  const controller = createKernelEventSubscriptionController({
+    kernelConnected: () => true,
+    supportsKernelEventStream: () => true,
+    getAttachment: () => ({ id: "att-1" }),
+    getSessionId: () => sessionId,
+    subscribeToRoomList: async () => {},
+    subscribeToKernelEvents: async (sid) => {
+      subCalls += 1
+      if (subCalls === 1) await firstGate
+      subscribed.push(`call:${sid}`)
+    },
+    ...noopCallbacks,
+    onSessionSubscribed: (sid) => { subscribed.push(`ok:${sid}`) },
+  })
+
+  const pending = controller.sync()
+  sessionId = "session-2"
+  releaseFirst()
+  await pending
+  assert.deepEqual(subscribed, ["call:session-1", "call:session-2", "ok:session-2"])
+  assert.equal(controller.state().sessionId, "session-2")
+
+  let releaseReset!: () => void
+  const resetGate = new Promise<void>((resolve) => { releaseReset = resolve })
+  let resetNotified = 0
+  const resetController = createKernelEventSubscriptionController({
+    kernelConnected: () => true,
+    supportsKernelEventStream: () => true,
+    getAttachment: () => ({ id: "att-2" }),
+    getSessionId: () => "session-3",
+    subscribeToRoomList: async () => {},
+    subscribeToKernelEvents: async () => { await resetGate },
+    ...noopCallbacks,
+    onSessionSubscribed: () => { resetNotified += 1 },
+  })
+  const resetPending = resetController.sync()
+  resetController.reset()
+  releaseReset()
+  await resetPending
+  assert.equal(resetNotified, 0)
+  assert.equal(resetController.state().scope, null)
 })

@@ -39,10 +39,11 @@ export function createPromptHistoryHydrationController(
       if (generation !== currentGeneration || !options.isCurrentSession(sessionId)) {
         return
       }
+      const rawEntries = Array.isArray(history?.entries) ? history.entries : []
       await options.applyHistory(
         sessionId,
-        extractPromptInputHistoryEntries(history.entries),
-        maxPromptInputHistorySequence(history.entries),
+        extractPromptInputHistoryEntries(rawEntries),
+        maxPromptInputHistorySequence(rawEntries),
       )
     },
   }

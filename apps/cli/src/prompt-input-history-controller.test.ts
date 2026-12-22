@@ -218,3 +218,31 @@ test("App install paths remain in terminal history without a shared kernel histo
   assert.deepEqual(entries, [path])
   assert.deepEqual(local, [{ promptHistory: [path], promptDraft: "" }])
 })
+
+test("prompt input history rejects NaN and negative sequences without poisoning latestSequence", async () => {
+  let entries: readonly string[] = []
+  const controller = createPromptInputHistoryController({
+    getCurrentSessionId: () => "session-1",
+    getAttachmentId: () => null,
+    getEntries: () => entries,
+    setEntries: (next) => { entries = next },
+    resetNavigation: () => {},
+    clearDraftPersistQueue: () => {},
+    persistPromptState: async () => {},
+    recordPromptInputHistory: async () => ({ sequence: 1, text: "" }),
+    onSharedHistoryPersistFailed: () => {},
+    onPromptEchoPersistFailed: () => {},
+    onPromptStatePersistFailed: () => {},
+    onRecordSharedHistoryFailed: () => {},
+  })
+  controller.setLatestSequence(5)
+  controller.setLatestSequence(Number.NaN)
+  controller.setLatestSequence(-3)
+  assert.equal(controller.latestSequence(), 5)
+  assert.equal(controller.appendShared("session-1", [
+    { sequence: Number.NaN, text: "bad-seq" },
+    { sequence: 7, text: "good-seq" },
+  ]), true)
+  assert.equal(controller.latestSequence(), 7)
+  assert.deepEqual(entries, ["good-seq", "bad-seq"])
+})
