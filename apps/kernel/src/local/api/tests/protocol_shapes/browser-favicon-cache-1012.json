@@ -1,6 +1,6 @@
 {
-  "local_protocol": 1042,
-  "peer_protocol": 464,
+  "local_protocol": 1051,
+  "peer_protocol": 469,
   "request": {
     "KernelBrowser": {
       "command": {
