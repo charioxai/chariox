@@ -3,18 +3,22 @@
 import { randomUUID } from 'node:crypto';
 import { worldContext } from './browser-focus-world.mjs';
 
+const MAX_CLOSED_HOST_BATCHES = 64;
+
 export async function discoverClosedHosts(mirror, world, source) {
   if (!await mirror.evaluate(world, `${world.ref}.customHosts()`)) return 0;
   const fresh = new Set([...(source?.nodes ?? []), ...(source?.ops ?? []).flatMap(op => op.op === 'children' ? op.nodes : [])].map(r => r.id));
   const replacements = new Map(), removed = new Set(); let published = 0;
-  for (;;) {
+  for (let batch = 0; ; batch++) {
+    if (batch >= MAX_CLOSED_HOST_BATCHES) throw new Error('MP-11: closed-root candidate bounds');
     const objectGroup = `chariox-mirror2-closed:${randomUUID()}`;
-    const array = await world.connection.send('Runtime.evaluate', { expression: `${world.ref}.customCandidates()`, ...worldContext(world), objectGroup, returnByValue: false }, world.sessionId);
-    const objectId = array.result?.objectId;
-    if (!objectId || array.exceptionDetails) throw new Error('MP-11: closed-root candidates unavailable');
     let more = false;
     try {
+      const array = await world.connection.send('Runtime.evaluate', { expression: `${world.ref}.customCandidates()`, ...worldContext(world), objectGroup, returnByValue: false }, world.sessionId);
+      const objectId = array.result?.objectId;
+      if (!objectId || array.exceptionDetails) throw new Error('MP-11: closed-root candidates unavailable');
       const { result } = await world.connection.send('Runtime.getProperties', { objectId, ownProperties: true }, world.sessionId);
+      if (!Array.isArray(result)) throw new Error('MP-11: closed-root candidates unavailable');
       const hosts = result.filter(p => /^(0|[1-9][0-9]*)$/.test(p.name) && p.value?.objectId);
       if (hosts.length > 256) throw new Error('MP-11: closed-root candidate bounds');
       if (!hosts.length) break;
