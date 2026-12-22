@@ -115,10 +115,12 @@ export const screenshotStyles = `
 .kernel-browser-mirror { position: absolute; }
 /* The page's overlay scroll thumbs (no scrollbar takes room in the page): one per axis, over the page area, fading after a scroll. */
 .kernel-browser-scroll-thumbs { position: absolute; z-index: calc(var(--z-raised) + 1); overflow: hidden; pointer-events: none; }
-.kernel-browser-scroll-thumb { position: absolute; box-sizing: border-box; border: var(--px) solid color-mix(in srgb, white 26%, transparent); border-radius: calc(var(--px) * 999); background: color-mix(in srgb, black 44%, transparent); opacity: 0; transition: opacity calc(var(--ms) * 200) ease-out, width calc(var(--ms) * 120) ease-out, height calc(var(--ms) * 120) ease-out; pointer-events: none; }
-.kernel-browser-scroll-thumb[data-axis="y"] { right: var(--density-pad-block); width: calc(var(--px) * 6); }
-.kernel-browser-scroll-thumb[data-axis="x"] { bottom: var(--density-pad-block); height: calc(var(--px) * 6); }
-.kernel-browser-scroll-thumb[data-shown] { opacity: 1; transition: opacity calc(var(--ms) * 60) ease-in, width calc(var(--ms) * 120) ease-out, height calc(var(--ms) * 120) ease-out; pointer-events: auto; }
+.kernel-browser-scroll-thumb { position: absolute; box-sizing: border-box; border: var(--px) solid color-mix(in srgb, white 26%, transparent); border-radius: calc(var(--px) * 999); background: color-mix(in srgb, black 44%, transparent); opacity: 0; pointer-events: none; will-change: transform, opacity; }
+.kernel-browser-scroll-thumb[data-axis="y"] { top: 0; right: var(--density-pad-block); width: calc(var(--px) * 6); transition: opacity calc(var(--ms) * 200) ease-out, width calc(var(--ms) * 120) ease-out; }
+.kernel-browser-scroll-thumb[data-axis="x"] { left: 0; bottom: var(--density-pad-block); height: calc(var(--px) * 6); transition: opacity calc(var(--ms) * 200) ease-out, height calc(var(--ms) * 120) ease-out; }
+.kernel-browser-scroll-thumb[data-shown] { opacity: 1; pointer-events: auto; }
+.kernel-browser-scroll-thumb[data-shown][data-axis="y"] { transition: opacity calc(var(--ms) * 60) ease-in, width calc(var(--ms) * 120) ease-out; }
+.kernel-browser-scroll-thumb[data-shown][data-axis="x"] { transition: opacity calc(var(--ms) * 60) ease-in, height calc(var(--ms) * 120) ease-out; }
 .kernel-browser-scroll-thumb[data-shown][data-axis="y"]:hover { width: calc(var(--px) * 8); }
 .kernel-browser-scroll-thumb[data-shown][data-axis="x"]:hover { height: calc(var(--px) * 8); }
 .kernel-browser-scroll-thumb[hidden] { display: none; }
