@@ -313,7 +313,7 @@ const AccountRow = memo(function AccountRow({ account, summary, freshness, now, 
   )
 })
 
-function AddDialog({ model, kernel, provider: initial, onClose, onStarted }: { readonly model: ProviderAccountsModel; readonly kernel: OutlineKernel; readonly provider: string; readonly onClose: () => void; readonly onStarted: (account: ProviderAccountIdentity, login: ProviderLoginStart, method: string) => void }) {
+const AddDialog = memo(function AddDialog({ model, kernel, provider: initial, onClose, onStarted }: { readonly model: ProviderAccountsModel; readonly kernel: OutlineKernel; readonly provider: string; readonly onClose: () => void; readonly onStarted: (account: ProviderAccountIdentity, login: ProviderLoginStart, method: string) => void }) {
   const connected = kernel.connectivity.state === "connected"
   const supportedProviders = providersFor(kernel)
   const [provider, setProvider] = useState(initial)
@@ -354,9 +354,9 @@ function AddDialog({ model, kernel, provider: initial, onClose, onStarted }: { r
       </form>
     </Overlay>
   )
-}
+})
 
-function RemoveDialog({ model, account, onClose, notify }: { readonly model: ProviderAccountsModel; readonly account: ProviderAccountIdentity; readonly onClose: () => void; readonly notify: (message: string) => void }) {
+const RemoveDialog = memo(function RemoveDialog({ model, account, onClose, notify }: { readonly model: ProviderAccountsModel; readonly account: ProviderAccountIdentity; readonly onClose: () => void; readonly notify: (message: string) => void }) {
   const [busy, setBusy] = useState(false)
   const remove = () => {
     setBusy(true)
@@ -374,9 +374,9 @@ function RemoveDialog({ model, account, onClose, notify }: { readonly model: Pro
       </div>
     </Overlay>
   )
-}
+})
 
-function LoginDialog({ model, account, method: initial, askMethod, initialLogin, vaultEntries, begin, onClose, notify }: { readonly model: ProviderAccountsModel; readonly account: ProviderAccountIdentity; readonly method: string | null; readonly askMethod: boolean; readonly initialLogin?: ProviderLoginStart | undefined; readonly vaultEntries: readonly VaultEntry[]; readonly begin: (method: string | null) => Promise<ProviderLoginStart>; readonly onClose: () => void; readonly notify: (message: string) => void }) {
+const LoginDialog = memo(function LoginDialog({ model, account, method: initial, askMethod, initialLogin, vaultEntries, begin, onClose, notify }: { readonly model: ProviderAccountsModel; readonly account: ProviderAccountIdentity; readonly method: string | null; readonly askMethod: boolean; readonly initialLogin?: ProviderLoginStart | undefined; readonly vaultEntries: readonly VaultEntry[]; readonly begin: (method: string | null) => Promise<ProviderLoginStart>; readonly onClose: () => void; readonly notify: (message: string) => void }) {
   const methods = providerLoginMethodOptions(account.provider)
   const [method, setMethod] = useState(initial ?? methods[0]!.value)
   const [started, setStarted] = useState(!askMethod)
@@ -431,9 +431,9 @@ function LoginDialog({ model, account, method: initial, askMethod, initialLogin,
       </div>
     </Overlay>
   )
-}
+})
 
-function SessionActions({ session, provider, onClose, onRetry }: { readonly session: ProviderLoginSession; readonly provider: string; readonly onClose: () => void; readonly onRetry: () => void }) {
+const SessionActions = memo(function SessionActions({ session, provider, onClose, onRetry }: { readonly session: ProviderLoginSession; readonly provider: string; readonly onClose: () => void; readonly onRetry: () => void }) {
   const state = useStore(session.state)
   const failed = state.phase === "failed"
   const retryLabel = isDuplicateAccountFailure(state)
@@ -443,9 +443,9 @@ function SessionActions({ session, provider, onClose, onRetry }: { readonly sess
     <button type="button" className="button-secondary" data-autofocus={!failed || undefined} onClick={onClose}>{state.phase === "running" ? "Cancel" : "Close"}</button>
     {failed ? <button type="button" className="button-inverted" data-autofocus data-action="retry-provider-sign-in" onClick={onRetry}>{retryLabel}</button> : null}
   </>
-}
+})
 
-function LoginWaiting({ text, hint }: { readonly text: string; readonly hint?: string }) {
+const LoginWaiting = memo(function LoginWaiting({ text, hint }: { readonly text: string; readonly hint?: string }) {
   return (
     <div className="settings-account-waiting" role="status" data-login-waiting>
       <span className="agent-dot working" aria-hidden="true" />
@@ -455,9 +455,9 @@ function LoginWaiting({ text, hint }: { readonly text: string; readonly hint?: s
       </div>
     </div>
   )
-}
+})
 
-function LoginBody({ session, entries, onSignedIn }: { readonly session: ProviderLoginSession; readonly entries: readonly VaultEntry[]; readonly onSignedIn: () => void }) {
+const LoginBody = memo(function LoginBody({ session, entries, onSignedIn }: { readonly session: ProviderLoginSession; readonly entries: readonly VaultEntry[]; readonly onSignedIn: () => void }) {
   const state = useStore(session.state)
   const [sending, setSending] = useState(false)
   const [input, setInput] = useState("")
@@ -507,4 +507,4 @@ function LoginBody({ session, entries, onSignedIn }: { readonly session: Provide
           : !state.error && (state.message || !feedback) ? <p role="status">{state.message ?? "Waiting for sign-in."}</p> : null}
     </>
   )
-}
+})

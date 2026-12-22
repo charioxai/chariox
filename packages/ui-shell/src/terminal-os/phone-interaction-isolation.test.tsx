@@ -15828,3 +15828,28 @@ test("1394 Wave 206: Room slots, SoundPanel sliders/groups, DeviceSettings fallb
     assert.match(src, pattern, `${rel} Wave 206 memoization must be present`)
   }
 })
+
+test("1394 Wave 207: Settings pages, Accounts dialogs, and PasskeyPopup internal subtrees memoize", async () => {
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
+  const checks: readonly [string, RegExp][] = [
+    ["settings-pages.tsx", /const DictationSection = memo\(function DictationSection/],
+    ["settings-pages.tsx", /const Machines = memo\(function Machines/],
+    ["settings-pages.tsx", /const SetupRows = memo\(function SetupRows/],
+    ["settings-pages.tsx", /const AddKernel = memo\(function AddKernel/],
+    ["settings-accounts.tsx", /const AddDialog = memo\(function AddDialog/],
+    ["settings-accounts.tsx", /const RemoveDialog = memo\(function RemoveDialog/],
+    ["settings-accounts.tsx", /const LoginDialog = memo\(function LoginDialog/],
+    ["settings-accounts.tsx", /const SessionActions = memo\(function SessionActions/],
+    ["settings-accounts.tsx", /const LoginWaiting = memo\(function LoginWaiting/],
+    ["settings-accounts.tsx", /const LoginBody = memo\(function LoginBody/],
+    ["passkey-popup-chunk.tsx", /const LoadedPasskeyPopup = memo\(function LoadedPasskeyPopup/],
+    ["passkey-popup.tsx", /const PasskeyPopupActive = memo\(function PasskeyPopupActive/],
+    ["passkey-popup.tsx", /const PasskeyForm = memo\(function PasskeyForm/],
+  ]
+  for (const [rel, pattern] of checks) {
+    const src = fs.readFileSync(path.join(root, rel), "utf8")
+    assert.match(src, pattern, `${rel} Wave 207 memoization must be present`)
+  }
+})

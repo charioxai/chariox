@@ -51,7 +51,7 @@ export function useLiveSettingsOutline(navigator: Navigator | undefined, fallbac
   }, [hasStores, kernels, rooms, agents, fallback])
 }
 
-function DictationSection({ services, programs, kernels, shown, dictationRequest, voice, voiceKernel }: {
+const DictationSection = memo(function DictationSection({ services, programs, kernels, shown, dictationRequest, voice, voiceKernel }: {
   readonly services: SettingsServices
   readonly programs: SettingsPrograms
   readonly kernels: readonly OutlineKernel[]
@@ -90,7 +90,7 @@ function DictationSection({ services, programs, kernels, shown, dictationRequest
     <DictationSettings key={dictationRequest?.sequence ?? "dictation"} dictation={services.dictation} voice={voice} voiceNavigator={services.voiceNavigator} storage={services.storage} principal={services.principal} vaults={services.accounts.registry} kernels={services.kernels} focus={dictationRequest !== null} />
     {services.callNavigator ? <Suspense fallback={null}><LazyCallAgentSettings navigator={services.callNavigator} kernelId={callKernelId} machineName={callKernel?.name ?? null} openVault={callKernel ? () => services.accounts.openVault(callKernel) : undefined} agents={callAgents} /></Suspense> : null}
   </>
-}
+})
 
 const SettingsSectionPage = memo(function SettingsSectionPage({
   section,
@@ -141,7 +141,7 @@ export default SettingsSectionPage
 
 const unpaired = (setup: SetupKernel | undefined) => setup !== undefined && setup.status.state !== "paired"
 
-function Machines({ services, navigator, phone, updateKernelId }: { readonly services: SettingsServices; readonly navigator: Navigator; readonly phone: boolean; readonly updateKernelId: KernelId | null }) {
+const Machines = memo(function Machines({ services, navigator, phone, updateKernelId }: { readonly services: SettingsServices; readonly navigator: Navigator; readonly phone: boolean; readonly updateKernelId: KernelId | null }) {
   const selected = useSelectedMachine().kernel
   const { machineEnrollment } = services
   const kernels = useLiveSettingsOutline(navigator, services.kernels)
@@ -195,9 +195,9 @@ function Machines({ services, navigator, phone, updateKernelId }: { readonly ser
       {afterList.map(item => <Fragment key={item.id}>{item.render(slotContext)}</Fragment>)}
     </div>
   )
-}
+})
 
-function SetupRows({ kernels, all, setup, restart }: { readonly kernels: readonly OutlineKernel[]; readonly all: readonly OutlineKernel[]; readonly setup: KernelSetup; readonly restart?: ((id: KernelId) => Promise<void>) | undefined }) {
+const SetupRows = memo(function SetupRows({ kernels, all, setup, restart }: { readonly kernels: readonly OutlineKernel[]; readonly all: readonly OutlineKernel[]; readonly setup: KernelSetup; readonly restart?: ((id: KernelId) => Promise<void>) | undefined }) {
   const added = useStore(setup.kernels)
   useEffect(() => { for (const entry of added) if (entry.status.state === "waiting" || entry.status.state === "refused") reportUiError("kernel-setup.pairing", entry.status.reason) }, [added])
   const remove = (kernelId: string) => { const result = setup.remove(kernelId); if (!result.saved) reportUiError("kernel-setup.remove", result.reason) }
@@ -218,7 +218,7 @@ function SetupRows({ kernels, all, setup, restart }: { readonly kernels: readonl
       })}
     </>
   )
-}
+})
 
 function pairingLabel(entry: SetupKernel): string {
   switch (entry.status.state) {
@@ -229,7 +229,7 @@ function pairingLabel(entry: SetupKernel): string {
   }
 }
 
-function AddKernel({ setup, onAdded, onCancel }: { readonly setup: KernelSetup; readonly onAdded: () => void; readonly onCancel: () => void }) {
+const AddKernel = memo(function AddKernel({ setup, onAdded, onCancel }: { readonly setup: KernelSetup; readonly onAdded: () => void; readonly onCancel: () => void }) {
   const [link, setLink] = useState("")
   const [clientToken, setClientToken] = useState("")
   const parsed = parseTerminalPairingLink(link)
@@ -261,4 +261,4 @@ function AddKernel({ setup, onAdded, onCancel }: { readonly setup: KernelSetup; 
       </footer>
     </form>
   )
-}
+})

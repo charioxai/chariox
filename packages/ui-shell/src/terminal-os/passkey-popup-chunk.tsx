@@ -63,7 +63,7 @@ export const ChunkedPasskeyPopup = memo(function ChunkedPasskeyPopup({ state, ma
  * `asking`: what the popup asks now. A popup whose code failed to load says so with a reload, since a run waits on its answer and the
  * kernel keeps the question; closing that hides it until something new is asked or Review asks again, which asks for the code again.
  */
-function LoadedPasskeyPopup({ state, asking, install, machineName }: { readonly state: PasskeyPopupState; readonly asking: string; readonly install: boolean; readonly machineName?: (kernelId: string) => string | undefined }) {
+const LoadedPasskeyPopup = memo(function LoadedPasskeyPopup({ state, asking, install, machineName }: { readonly state: PasskeyPopupState; readonly asking: string; readonly install: boolean; readonly machineName?: (kernelId: string) => string | undefined }) {
   const chunk = useDeferredChunk(popup)
   const [dismissed, setDismissed] = useState<string | null>(null)
   useEffect(() => { if (popup.state() === "failed") void popup.load().catch(() => {}) }, [asking])
@@ -72,4 +72,4 @@ function LoadedPasskeyPopup({ state, asking, install, machineName }: { readonly 
     <ChunkLoadFailed message="This approval did not load." autoFocus />
   </Overlay>
   return <chunk.PasskeyPopup state={state} machineName={machineName} />
-}
+})

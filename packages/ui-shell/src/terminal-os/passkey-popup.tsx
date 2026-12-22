@@ -110,7 +110,7 @@ export const PasskeyPopup = memo(function PasskeyPopup({ state, machineName }: {
   )
 })
 
-function PasskeyPopupActive({
+const PasskeyPopupActive = memo(function PasskeyPopupActive({
   entry,
   open,
   hub,
@@ -335,9 +335,9 @@ function PasskeyPopupActive({
       </div>
     </Overlay>
   )
-}
+})
 
-function PasskeyForm({ id, entry, pending, onOverLimit, onMissing, onAnswer }: { readonly id: string; readonly entry: PasskeyPopupEntry; readonly pending: boolean; readonly onOverLimit: (over: boolean) => void; readonly onMissing: () => void; readonly onAnswer: (choiceId: string, proof?: InteractionPasskeyProof | InteractionSecretAnswer) => void }) {
+const PasskeyForm = memo(function PasskeyForm({ id, entry, pending, onOverLimit, onMissing, onAnswer }: { readonly id: string; readonly entry: PasskeyPopupEntry; readonly pending: boolean; readonly onOverLimit: (over: boolean) => void; readonly onMissing: () => void; readonly onAnswer: (choiceId: string, proof?: InteractionPasskeyProof | InteractionSecretAnswer) => void }) {
   const [remember, setRemember] = useState(0)
   const prompt = entry.prompt
   const access = prompt.kind === "access_grant" || prompt.kind === "access_extension"
@@ -386,4 +386,4 @@ function PasskeyForm({ id, entry, pending, onOverLimit, onMissing, onAnswer }: {
           : !window ? <p className="passkey-popup-meta">Authority ends when this turn yields or is revoked.</p> : null}
     </form>
   )
-}
+})
