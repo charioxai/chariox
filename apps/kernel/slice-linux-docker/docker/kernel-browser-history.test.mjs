@@ -642,3 +642,106 @@ test("BrowserHeaderState ignores late Page.getNavigationHistory replies from ret
     forward: [],
   });
 });
+
+test("Row 1449: slow favicon download never blocks BrowserHeaderState history refresh after invalidate()", async () => {
+  let headerChanged = 0;
+  const header = new BrowserHeaderState(() => { headerChanged++; });
+  let historyCalls = 0;
+  let faviconCalls = 0;
+  const faviconGate = Promise.withResolvers();
+  const browser = {
+    historyRevisionByTarget: new Map([["t1", 1]]),
+    resolvePageTarget: async () => ({
+      sessionId: "s1",
+      connection: {
+        send: async method => {
+          if (method !== "Page.getNavigationHistory") return {};
+          historyCalls++;
+          if (historyCalls === 1) {
+            return { currentIndex: 0, entries: [{ id: 1, url: "https://example.com/a" }] };
+          }
+          return {
+            currentIndex: 1,
+            entries: [
+              { id: 1, url: "https://example.com/a" },
+              { id: 2, url: "https://example.com/a#step2" },
+            ],
+          };
+        },
+      },
+    }),
+  };
+  const groups = {
+    favicon: async () => {
+      faviconCalls++;
+      return faviconGate.promise;
+    },
+  };
+  const tab = { tab_id: "tab-1", target_id: "t1", document_id: "doc-1", url: "https://example.com/a" };
+
+  // First update starts both history (fast) and favicon (hung).
+  header.update([tab], "tab-1", browser, groups);
+  await header.history("tab-1");
+  assert.equal(historyCalls, 1);
+  assert.equal(faviconCalls, 1);
+  assert.equal(header.read(tab).can_go_back, false);
+
+  // History changes on the same document (pushState / invalidate) while favicon is STILL pending!
+  header.invalidate("tab-1");
+  header.update([tab], "tab-1", browser, groups);
+  await header.history("tab-1");
+  assert.equal(historyCalls, 2, "history refresh must not be blocked by slow favicon");
+  assert.equal(faviconCalls, 1, "in-flight favicon must not be duplicated by history refresh");
+  assert.equal(header.read(tab).can_go_back, true, "updated back availability committed while favicon still pending");
+
+  // Favicon finally resolves and commits without losing updated history state.
+  faviconGate.resolve("iVBORw0KGgo=");
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(header.read(tab).favicon_png_base64, "iVBORw0KGgo=");
+  assert.equal(header.read(tab).can_go_back, true);
+  assert.ok(headerChanged >= 2);
+});
+
+test("Row 1449: transient history error after revision bump does not wipe committed hints", async () => {
+  const header = new BrowserHeaderState(() => {});
+  const rev = new Map([["t1", 1]]);
+  const staleErr = Promise.withResolvers();
+  let calls = 0;
+  const browser = {
+    historyRevisionByTarget: rev,
+    resolvePageTarget: async () => ({
+      sessionId: "s1",
+      connection: {
+        send: async method => {
+          if (method !== "Page.getNavigationHistory") return {};
+          calls++;
+          if (calls === 1) {
+            return {
+              currentIndex: 1,
+              entries: [
+                { id: 1, url: "https://example.com/a" },
+                { id: 2, url: "https://example.com/b" },
+              ],
+            };
+          }
+          return staleErr.promise;
+        },
+      },
+    }),
+  };
+  const tab = { tab_id: "tab-1", target_id: "t1", document_id: "doc-1", url: "https://example.com/b" };
+  header.update([tab], "tab-1", browser);
+  await header.history("tab-1");
+  assert.equal(header.read(tab).can_go_back, true);
+
+  // Trigger a second read that fails AFTER historyRevisionByTarget bumped.
+  header.invalidate("tab-1");
+  header.update([tab], "tab-1", browser);
+  const failing = header.history("tab-1");
+  rev.set("t1", 2);
+  staleErr.reject(new Error("transient mid-navigation error"));
+  await failing;
+  assert.equal(calls, 2, "second history check ran immediately after invalidate");
+  assert.equal(header.read(tab).can_go_back, true, "stale revision rejection must not wipe committed can_go_back");
+});
