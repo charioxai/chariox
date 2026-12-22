@@ -21,42 +21,75 @@ export function BrowserSessionTools({ controller, capture, onClose, onVaultFille
   const [open, setOpen] = useState(false), root = useRef<HTMLDivElement>(null), menuRef = useRef<HTMLDivElement>(null)
   const [logins, setLogins] = useState<readonly {id:string;label:string}[] | null>(null)
   const [pending, setPending] = useState(false), [failure, setFailure] = useState<string | null>(null)
+  const requestIdRef = useRef(0)
+  useEffect(() => () => { requestIdRef.current += 1 }, [])
+  const closeMenu = () => {
+    requestIdRef.current += 1
+    setOpen(false)
+    setPending(false)
+  }
   const chooseVault = async () => {
+    const req = ++requestIdRef.current
     setPending(true); setFailure(null)
-    try { setLogins(await controller.vaultLogins()) }
-    catch (error) { reportUiError("room-browser.vault", error); setFailure(plainFailureText(error, "The Vault could not be opened.")) }
-    finally { setPending(false) }
+    try {
+      const next = await controller.vaultLogins()
+      if (requestIdRef.current === req) setLogins(next)
+    } catch (error) {
+      if (requestIdRef.current === req) {
+        reportUiError("room-browser.vault", error)
+        setFailure(plainFailureText(error, "The Vault could not be opened."))
+      }
+    } finally {
+      if (requestIdRef.current === req) setPending(false)
+    }
   }
   const fill = async (id: string) => {
+    const req = ++requestIdRef.current
     setPending(true); setFailure(null)
-    try { await controller.pasteVaultLogin(id); setOpen(false); setLogins(null); onVaultFilled?.() }
-    catch { setFailure("The field could not be filled. Focus an editable field on this login's site and try again.") }
-    finally { setPending(false) }
+    try {
+      await controller.pasteVaultLogin(id)
+      if (requestIdRef.current !== req) return
+      setOpen(false); setLogins(null); onVaultFilled?.()
+    } catch {
+      if (requestIdRef.current === req) {
+        setFailure("The field could not be filled. Focus an editable field on this login's site and try again.")
+      }
+    } finally {
+      if (requestIdRef.current === req) setPending(false)
+    }
   }
   useEffect(() => {
     if (!open || phone) return
-    const dismiss = () => setOpen(false)
-    const outside = (event: Event) => { if (!root.current?.contains(event.target as Node)) setOpen(false) }
+    const dismiss = () => closeMenu()
+    const outside = (event: Event) => { if (!root.current?.contains(event.target as Node)) closeMenu() }
     const escape = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return
       event.preventDefault()
       event.stopPropagation()
-      setOpen(false)
+      closeMenu()
       root.current?.querySelector<HTMLButtonElement>("button")?.focus()
     }
     document.addEventListener("pointerdown", outside, true)
     document.addEventListener("keydown", escape, true)
     window.addEventListener("blur", dismiss)
     const extraDocs = new Set<Document>()
-    const collect = (scope: ParentNode | null | undefined) => {
-      if (!scope) return
-      for (const iframe of Array.from(scope.querySelectorAll("iframe"))) {
-        try {
-          const doc = iframe.contentDocument
-          if (!doc || doc === document || extraDocs.has(doc)) continue
-          extraDocs.add(doc)
-          collect(doc)
-        } catch { /* cross-origin iframe */ }
+    const seenShadows = new Set<ShadowRoot>()
+    const collect = (scope: ParentNode | null | undefined, depth = 0) => {
+      if (!scope || depth > 64) return
+      for (const el of Array.from(scope.querySelectorAll("*"))) {
+        const shadow = el.shadowRoot
+        if (shadow && !seenShadows.has(shadow)) {
+          seenShadows.add(shadow)
+          collect(shadow, depth + 1)
+        }
+        if (el.localName === "iframe") {
+          try {
+            const doc = (el as HTMLIFrameElement).contentDocument
+            if (!doc || doc === document || extraDocs.has(doc)) continue
+            extraDocs.add(doc)
+            collect(doc, depth + 1)
+          } catch { /* cross-origin iframe */ }
+        }
       }
     }
     collect(root.current?.closest(".kernel-browser-window, [data-room-browser]") ?? document)
@@ -93,7 +126,7 @@ export function BrowserSessionTools({ controller, capture, onClose, onVaultFille
     if (focusMenuEdge(event.key === "ArrowUp")) event.preventDefault()
   }
   const handleMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (event.key === "Tab") { setOpen(false); return }
+    if (event.key === "Tab") { closeMenu(); return }
     const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"))
     if (!items.length) return
     const idx = items.indexOf(document.activeElement as HTMLButtonElement)
@@ -110,13 +143,13 @@ export function BrowserSessionTools({ controller, capture, onClose, onVaultFille
   if (vaultOnly) return <div className="kernel-browser-session" ref={root}>
     <button type="button" className="button-secondary" aria-haspopup="menu" aria-expanded={open} disabled={pending || !current}
       onKeyDown={handleTriggerKeyDown}
-      onClick={() => { if (open) { setOpen(false); return } setOpen(true); setLogins(null); void chooseVault() }}>Fill from Vault</button>
-    {open && (logins || failure) ? phone ? <Overlay label="Fill from Vault" className="phone-browser-logins" onClose={() => setOpen(false)}><div className="phone-browser-logins-list" role="menu">{choices}</div></Overlay> : <div ref={menuRef} className="kernel-browser-menu" role="menu" onKeyDown={handleMenuKeyDown}>{choices}</div> : null}
+      onClick={() => { if (open) { closeMenu(); return } setOpen(true); setLogins(null); void chooseVault() }}>Fill from Vault</button>
+    {open && (logins || failure) ? phone ? <Overlay label="Fill from Vault" className="phone-browser-logins" onClose={closeMenu}><div className="phone-browser-logins-list" role="menu">{choices}</div></Overlay> : <div ref={menuRef} className="kernel-browser-menu" role="menu" onKeyDown={handleMenuKeyDown}>{choices}</div> : null}
   </div>
   return <div className="kernel-browser-session" ref={root}>
     <button type="button" className="kernel-browser-tool" aria-label="Browser menu" title={controller.lockdownUnavailable ? "Browser menu · Browser policies off" : "Browser menu"} aria-expanded={open}
       onKeyDown={handleTriggerKeyDown}
-      onClick={() => { setOpen(!open); setLogins(null); setFailure(null) }}><IconDotsVertical size={18} aria-hidden="true" /></button>
+      onClick={() => { if (open) { closeMenu(); setLogins(null); setFailure(null); return } setOpen(true); setLogins(null); setFailure(null) }}><IconDotsVertical size={18} aria-hidden="true" /></button>
     {open ? <div ref={menuRef} className="kernel-browser-menu" aria-label="Browser options" onKeyDown={handleMenuKeyDown}>
       {failure ? <p role="status">{failure}</p> : null}
       {logins ? <>{logins.length ? logins.map(login => <button type="button" key={login.id} disabled={pending} onClick={() => { void fill(login.id) }}>{login.label}</button>) : <p role="status">No browser logins in the Vault.</p>}</> : <>
