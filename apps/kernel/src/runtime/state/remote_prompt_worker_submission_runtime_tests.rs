@@ -1501,12 +1501,25 @@ async fn leased_response_before_delivery_acknowledgement_still_settles() {
         "reply again",
         PromptStatus::Running,
     );
-    app.prompt_owner_submit_prepared_prompt(&leased.backing_session_id, next, false)
+    let outcome = app
+        .prompt_owner_submit_prepared_prompt(&leased.backing_session_id, next, false)
         .expect("second worker prompt");
+    assert!(matches!(
+        outcome,
+        crate::session::PromptSubmissionOutcome::Started { .. }
+    ));
+    drop(app);
     runtime.owned.note_prompt_started(&run);
     assert!(
         !runtime.owned.prompt_has_response_content(&run),
         "a new prompt on the same run must wait for its own response"
+    );
+    runtime.owned.note_prompt_response_content(&run);
+    assert!(
+        runtime
+            .owned
+            .prompt_output_quiet_after_response(&run, std::time::Duration::ZERO),
+        "a response after acknowledgement must also reach settlement"
     );
 }
 
