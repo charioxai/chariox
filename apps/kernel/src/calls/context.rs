@@ -1,12 +1,13 @@
 //! Row 1371: who the phone belongs to, their own numbers, who is on the other side of a call,
 //! and a bounded contacts summary for the supervising call agent.
 //!
-//! Sources are strictly local: the phone's Contacts address book (My Card `is_me` and saved
+//! Sources are strictly local: this machine's copy of the person's contacts (My Card `is_me` and saved
 //! contacts) and the modem's own SIM numbers. Raw phone numbers stay in the kernel and the
 //! supervising call agent's prompt; they are never included in the live-voice brief sent to a
 //! third-party voice service.
 
-use crate::local::{CallDirection, ContactPhoneLabel, ContactSummary};
+use crate::local::{CallDirection, ContactPhone, ContactPhoneLabel};
+use crate::person_contacts::{Item, Person, ShownContacts};
 
 use super::agent_call::{DISCLOSURE_INCOMING, DISCLOSURE_OUTGOING};
 
@@ -168,38 +169,54 @@ fn push_unique_number(numbers: &mut Vec<String>, candidate: &str) {
     }
 }
 
+fn phones(person: &Person) -> impl Iterator<Item = &ContactPhone> {
+    person.details.items.iter().filter_map(|item| match item {
+        Item::Phone(phone) => Some(phone),
+        _ => None,
+    })
+}
+
+fn organization(person: &Person) -> Option<String> {
+    person
+        .details
+        .organization
+        .as_deref()
+        .and_then(trimmed_non_empty)
+        .map(str::to_owned)
+}
+
 impl CallContext {
     /// Resolves owner identity, own numbers, matched peer, and bounded contacts summary from
-    /// the phone's Contacts list and modem SIM numbers.
-    pub fn from_contacts(
-        contacts: &[ContactSummary],
+    /// the person's contacts and modem SIM numbers.
+    pub(crate) fn from_contacts(
+        contacts: &ShownContacts,
         modem_own_numbers: &[String],
         peer_number: Option<&str>,
     ) -> Self {
-        let owner_contact = contacts.iter().find(|contact| contact.is_me).or_else(|| {
-            contacts.iter().find(|contact| {
-                contact.phones.iter().any(|phone| {
-                    modem_own_numbers
-                        .iter()
-                        .any(|own| crate::device::same_phone_number(own, &phone.number))
-                })
-            })
-        });
+        let owner_contact = contacts
+            .people()
+            .iter()
+            .find(|person| person.details.is_me)
+            .or_else(|| {
+                modem_own_numbers
+                    .iter()
+                    .find_map(|own| contacts.with_number(own).into_iter().next())
+            });
 
         let owner_name =
-            owner_contact.and_then(|contact| sanitize_owner_display_name(&contact.name));
+            owner_contact.and_then(|contact| sanitize_owner_display_name(&contact.details.name));
 
         let mut owner_numbers = Vec::new();
         for own in modem_own_numbers {
             push_unique_number(&mut owner_numbers, own);
         }
         if let Some(owner) = owner_contact {
-            for phone in &owner.phones {
+            for phone in phones(owner) {
                 push_unique_number(&mut owner_numbers, &phone.number);
             }
         }
 
-        let owner_contact_id = owner_contact.map(|contact| contact.id.as_str());
+        let is_owner = |person: &Person| owner_contact.is_some_and(|owner| owner.ids == person.ids);
         let peer = peer_number.and_then(trimmed_non_empty);
         let party = match peer {
             Some(peer)
@@ -209,54 +226,53 @@ impl CallContext {
             {
                 CallParty::Owner
             }
-            Some(peer) => contacts
-                .iter()
-                .filter(|contact| Some(contact.id.as_str()) != owner_contact_id)
-                .find_map(|contact| {
-                    let matched = contact
-                        .phones
-                        .iter()
-                        .find(|phone| crate::device::same_phone_number(&phone.number, peer))?;
-                    let name = trimmed_non_empty(&contact.name)?.to_owned();
-                    let organization = contact
-                        .organization
-                        .as_deref()
-                        .and_then(trimmed_non_empty)
-                        .map(str::to_owned);
-                    Some(CallParty::Contact {
-                        name,
-                        organization,
-                        phone_label: matched
-                            .label
+            Some(peer) => {
+                let known: Vec<&Person> = contacts
+                    .with_number(peer)
+                    .into_iter()
+                    .filter(|person| !is_owner(person))
+                    .filter(|person| trimmed_non_empty(&person.details.name).is_some())
+                    .collect();
+                match known.as_slice() {
+                    [] => CallParty::Unknown,
+                    [person] => CallParty::Contact {
+                        name: person.details.name.trim().to_owned(),
+                        organization: organization(person),
+                        phone_label: phones(person)
+                            .find(|phone| crate::device::same_phone_number(&phone.number, peer))
+                            .and_then(|phone| phone.label)
                             .map(|label| phone_label_name(label).to_owned()),
-                    })
-                })
-                .unwrap_or(CallParty::Unknown),
+                    },
+                    // People who share the number: every name, so none is taken for another.
+                    several => CallParty::Contact {
+                        name: several
+                            .iter()
+                            .map(|person| person.details.name.trim())
+                            .collect::<Vec<_>>()
+                            .join(" / "),
+                        organization: None,
+                        phone_label: None,
+                    },
+                }
+            }
             None => CallParty::Unknown,
         };
 
         let mut eligible: Vec<CallContactSummary> = contacts
+            .people()
             .iter()
-            .filter(|contact| Some(contact.id.as_str()) != owner_contact_id)
-            .filter_map(|contact| {
-                let name = trimmed_non_empty(&contact.name)?.to_owned();
+            .filter(|person| !is_owner(person))
+            .filter_map(|person| {
+                let name = trimmed_non_empty(&person.details.name)?.to_owned();
                 let mut numbers = Vec::new();
-                for phone in &contact.phones {
+                for phone in phones(person) {
                     push_unique_number(&mut numbers, &phone.number);
                 }
-                if numbers.is_empty() {
-                    return None;
-                }
-                let organization = contact
-                    .organization
-                    .as_deref()
-                    .and_then(trimmed_non_empty)
-                    .map(str::to_owned);
-                Some(CallContactSummary {
+                (!numbers.is_empty()).then(|| CallContactSummary {
                     name,
-                    organization,
+                    organization: organization(person),
                     numbers,
-                    favorite: contact.favorite,
+                    favorite: person.details.favorite,
                 })
             })
             .collect();
@@ -466,18 +482,17 @@ impl CallContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::local::ContactPhone;
+    use crate::local::ContactDetails;
 
-    fn contact(
-        id: &str,
+    fn contact<'a>(
+        id: &'a str,
         name: &str,
         phones: &[(&str, ContactPhoneLabel)],
         organization: Option<&str>,
         favorite: bool,
         is_me: bool,
-    ) -> ContactSummary {
-        ContactSummary {
-            id: id.into(),
+    ) -> (&'a str, ContactDetails) {
+        let details = ContactDetails {
             name: name.into(),
             phones: phones
                 .iter()
@@ -486,12 +501,12 @@ mod tests {
                     label: Some(*label),
                 })
                 .collect(),
-            emails: Vec::new(),
             organization: organization.map(str::to_owned),
             favorite,
             is_me,
-            photo_data_url: None,
-        }
+            ..ContactDetails::default()
+        };
+        (id, details)
     }
 
     #[test]
@@ -517,7 +532,11 @@ mod tests {
                 false,
             ),
         ];
-        let ctx = CallContext::from_contacts(&contacts, &[], Some("+358401112222"));
+        let ctx = CallContext::from_contacts(
+            &ShownContacts::of_test_contacts(contacts.clone()),
+            &[],
+            Some("+358401112222"),
+        );
         assert_eq!(ctx.owner_name.as_deref(), Some("Miguel"));
         assert_eq!(ctx.party, CallParty::Owner);
         assert_eq!(ctx.peer_display_name(), Some("Miguel"));
@@ -557,8 +576,11 @@ mod tests {
             false,
             false,
         )];
-        let ctx =
-            CallContext::from_contacts(&contacts, &["+358401000001".into()], Some("040 200 0002"));
+        let ctx = CallContext::from_contacts(
+            &ShownContacts::of_test_contacts(contacts.clone()),
+            &["+358401000001".into()],
+            Some("040 200 0002"),
+        );
         assert_eq!(ctx.owner_name.as_deref(), Some("Miguel"));
         assert_eq!(ctx.party, CallParty::Owner);
         assert_eq!(ctx.owner_numbers.len(), 2);
@@ -585,7 +607,11 @@ mod tests {
             ),
         ];
 
-        let known = CallContext::from_contacts(&contacts, &[], Some("+358403334444"));
+        let known = CallContext::from_contacts(
+            &ShownContacts::of_test_contacts(contacts.clone()),
+            &[],
+            Some("+358403334444"),
+        );
         assert_eq!(
             known.party,
             CallParty::Contact {
@@ -604,7 +630,11 @@ mod tests {
             .contains("Ana Silva (Design Co)"));
         assert!(!known.live_voice_party_note().contains("333"));
 
-        let unknown = CallContext::from_contacts(&contacts, &[], Some("+491709999999"));
+        let unknown = CallContext::from_contacts(
+            &ShownContacts::of_test_contacts(contacts.clone()),
+            &[],
+            Some("+491709999999"),
+        );
         assert_eq!(unknown.party, CallParty::Unknown);
         assert_eq!(unknown.peer_display_name(), None);
         assert!(unknown.live_voice_party_note().contains("unknown caller"));
@@ -623,7 +653,11 @@ mod tests {
                 false,
             ));
         }
-        let ctx = CallContext::from_contacts(&contacts, &[], None);
+        let ctx = CallContext::from_contacts(
+            &ShownContacts::of_test_contacts(contacts.clone()),
+            &[],
+            None,
+        );
         assert_eq!(ctx.total_contacts, MAX_BRIEF_CONTACTS + 10);
         assert_eq!(ctx.contacts.len(), MAX_BRIEF_CONTACTS);
         assert!(ctx.contacts[0].favorite, "favorite contact must sort first");
@@ -640,7 +674,11 @@ mod tests {
 
     #[test]
     fn row_1371_unnamed_owner_self_call_avoids_stranger_disclosure_and_garbled_instructions() {
-        let ctx = CallContext::from_contacts(&[], &["+358401000001".into()], Some("+358401000001"));
+        let ctx = CallContext::from_contacts(
+            &ShownContacts::default(),
+            &["+358401000001".into()],
+            Some("+358401000001"),
+        );
         assert_eq!(ctx.owner_name, None);
         assert_eq!(ctx.party, CallParty::Owner);
         assert_eq!(
@@ -722,7 +760,7 @@ mod tests {
 
     #[test]
     fn owner_profile_fallback_populates_behalf_of_disclosure_when_my_card_unset() {
-        let ctx = CallContext::from_contacts(&[], &[], Some("+15550199"))
+        let ctx = CallContext::from_contacts(&ShownContacts::default(), &[], Some("+15550199"))
             .with_owner_name_fallback(Some("miguel"));
         assert_eq!(ctx.owner_name.as_deref(), Some("Miguel"));
         assert_eq!(
@@ -730,12 +768,24 @@ mod tests {
             "Hello, this is an automated assistant calling on behalf of Miguel."
         );
 
-        let fallback_blank = CallContext::from_contacts(&[], &[], Some("+15550199"))
-            .with_owner_name_fallback(Some("   "));
+        let fallback_blank =
+            CallContext::from_contacts(&ShownContacts::default(), &[], Some("+15550199"))
+                .with_owner_name_fallback(Some("   "));
         assert_eq!(fallback_blank.owner_name, None);
         assert_eq!(
             fallback_blank.disclosure(CallDirection::Outgoing),
             DISCLOSURE_OUTGOING
         );
+    }
+
+    #[test]
+    fn people_who_share_the_callers_number_are_all_named() {
+        let home = [("+99 100 20001", ContactPhoneLabel::Home)];
+        let contacts = ShownContacts::of_test_contacts(vec![
+            contact("b", "Person B", &home, Some("Example Works"), false, false),
+            contact("a", "Person A", &home, None, false, false),
+        ]);
+        let context = CallContext::from_contacts(&contacts, &[], Some("0100 20001"));
+        assert_eq!(context.peer_display_name(), Some("Person A / Person B"));
     }
 }

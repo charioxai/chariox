@@ -6,6 +6,7 @@ use super::record::ContactRecord;
 use crate::device::same_phone_number;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Default)]
 pub(crate) struct ShownContacts {
     /// By name; those without a name come last.
     people: Vec<Person>,
@@ -78,8 +79,22 @@ impl ShownContacts {
         self.by_id.get(id).map(|index| &self.people[*index])
     }
 
+    /// The name for a number: of several people who share it every name, so none is taken for another.
+    pub(crate) fn name_of_number(&self, number: &str) -> Option<String> {
+        let names: Vec<&str> = self
+            .with_number(number)
+            .into_iter()
+            .map(|person| person.details.name.trim())
+            .filter(|name| !name.is_empty())
+            .collect();
+        (!names.is_empty()).then(|| names.join(" / "))
+    }
+
     /// Everyone who has this number, by name. More than one when people share it.
     pub(crate) fn with_number(&self, number: &str) -> Vec<&Person> {
+        if digits(number).is_empty() {
+            return Vec::new();
+        }
         let has_number = |person: &&Person| {
             person.details.items.iter().any(
                 |item| matches!(item, Item::Phone(phone) if same_phone_number(&phone.number, number)),
@@ -101,6 +116,22 @@ impl ShownContacts {
             // A short number, such as a service's.
             None => self.people.iter().filter(has_number).collect(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of_test_contacts(contacts: Vec<(&str, crate::local::ContactDetails)>) -> Self {
+        let records: Vec<ContactRecord> = contacts
+            .into_iter()
+            .map(|(id, details)| {
+                let stamp = crate::person_doc::Stamp {
+                    ms: 1,
+                    n: 0,
+                    r: "0".repeat(16),
+                };
+                ContactRecord::new(id.to_owned(), &details.into(), &stamp)
+            })
+            .collect();
+        Self::new(&records, 1)
     }
 
     /// The people a search finds, by name; everyone for an empty one.

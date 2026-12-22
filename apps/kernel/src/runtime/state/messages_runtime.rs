@@ -2,14 +2,10 @@
 //! name enrichment via `Device.Contacts` (o#2105), `PersonInbox` notification sync, and the
 //! `sms_reply_approval` send-preview card every agent text waits on (row 1336).
 use super::*;
-use crate::local::{
-    ContactsCommand, DeviceCommand, DeviceResult, MessagesCommand, MessagesResult, SmsSenderKind,
-    SmsThreadSummary, CONTACTS_LIST_LIMIT_MAX,
-};
+use crate::local::{MessagesCommand, MessagesResult, SmsSenderKind, SmsThreadSummary};
 #[cfg(test)]
 use crate::messages::sms_backend::SmsBackend;
 use crate::messages::{IncomingSmsEvent, MessagesService};
-use std::collections::BTreeMap;
 
 pub(super) const SMS_ASK_PROMPT_PREFIX: &str = "sms-ask-";
 pub(crate) const SMS_APPROVAL_CARD_TYPE: &str = "sms_reply_approval";
@@ -520,7 +516,7 @@ impl KernelRuntimeState {
         let copy = |key: &str, values: &[(&str, &str)]| {
             super::calls_runtime::card_copy(SMS_APPROVAL_CARD_TYPE, key, values)
         };
-        let recipient = match self.contact_names().await.remove(&target.peer) {
+        let recipient = match self.contact_name(&target.peer).await {
             Some(name) => format!("{name} ({})", target.peer),
             None => target.peer.clone(),
         };
@@ -707,41 +703,20 @@ impl KernelRuntimeState {
         }
     }
 
-    /// Contact names by E.164 number, held in memory only.
-    async fn contact_names(&self) -> BTreeMap<String, String> {
-        let mut by_number = BTreeMap::<String, String>::new();
-        let Ok(DeviceResult::Contacts {
-            contacts: crate::local::ContactsResult::List { contacts, .. },
-        }) = self
-            .device_request(DeviceCommand::Contacts(ContactsCommand::List {
-                query: None,
-                limit: Some(CONTACTS_LIST_LIMIT_MAX),
-                offset: None,
-            }))
-            .await
-        else {
-            return by_number;
-        };
-        for contact in contacts {
-            for phone in contact.phones {
-                if let Ok(norm) = crate::messages::normalize::normalize_e164(&phone.number) {
-                    by_number
-                        .entry(norm)
-                        .or_insert_with(|| contact.name.clone());
-                }
-            }
-        }
-        by_number
+    async fn contact_name(&self, number: &str) -> Option<String> {
+        self.contacts_for_names().await?.name_of_number(number)
     }
 
     async fn enrich_threads_with_contacts(&self, threads: &mut [SmsThreadSummary]) {
         if threads.is_empty() {
             return;
         }
-        let by_number = self.contact_names().await;
+        let Some(contacts) = self.contacts_for_names().await else {
+            return;
+        };
         for thread in threads {
-            if let Some(name) = by_number.get(&thread.peer) {
-                thread.contact_name = Some(name.clone());
+            if let Some(name) = contacts.name_of_number(&thread.peer) {
+                thread.contact_name = Some(name);
             }
         }
     }

@@ -59,7 +59,7 @@ const CALL_AGENT_NAME: &str = "Call agent";
 const MAX_INSTRUCTION_CHARS: usize = 500;
 /// The ringing card's answers in the audit row.
 const RINGING_CARD_CLIENT: &str = "ringing card";
-/// Bounded wait for EDS Contacts lookup so a cold or stalled bus never delays pickup by the agent.
+/// Bounded wait for the contacts' first read, so a slow disk never delays pickup by the agent.
 const CONTACTS_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(750);
 
 /// Human-readable peer label for notifications: `"Name (number)"`, `"Name"`, `"number"`, or `"an unknown caller"`.
@@ -937,32 +937,7 @@ impl KernelRuntimeState {
         }
     }
 
-    async fn fetch_call_contacts(&self) -> Vec<crate::local::ContactSummary> {
-        tokio::time::timeout(CONTACTS_LOOKUP_TIMEOUT, self.read_call_contacts())
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default()
-    }
-
-    /// The person's contacts, or `None` when the address book did not answer.
-    async fn read_call_contacts(&self) -> Option<Vec<crate::local::ContactSummary>> {
-        let request = self.device_request(crate::local::DeviceCommand::Contacts(
-            crate::local::ContactsCommand::List {
-                query: None,
-                limit: Some(crate::local::CONTACTS_LIST_LIMIT_MAX),
-                offset: None,
-            },
-        ));
-        match request.await {
-            Ok(crate::local::DeviceResult::Contacts {
-                contacts: crate::local::ContactsResult::List { contacts, .. },
-            }) => Some(contacts),
-            _ => None,
-        }
-    }
-
-    /// Looks up the caller's name beside the call, so a cold address book never holds back the ringing card. The
+    /// Looks up the caller's name beside the call, so the contacts never hold back the ringing card. The
     /// name is then on the open call, and on its card while that still waits for the person.
     fn look_up_caller(&self, call_id: &str) {
         if !self.owned.calls.begin_contact_lookup(call_id) {
@@ -972,7 +947,7 @@ impl KernelRuntimeState {
         let call_id = call_id.to_owned();
         tokio::spawn(async move {
             let calls = &state.owned.calls;
-            let Some(contacts) = state.read_call_contacts().await else {
+            let Some(contacts) = state.contacts_for_names().await else {
                 return calls.retry_contact_lookup(&call_id);
             };
             let Some(call) = calls.open_call(&call_id) else {
@@ -1015,12 +990,16 @@ impl KernelRuntimeState {
     }
 
     /// Resolves owner name, own numbers, matched peer, and bounded contacts summary for a call.
-    /// Bounded in time so a cold or stalled Contacts bus never delays ringing or answering.
+    /// Bounded in time so the contacts' first read never delays ringing or answering.
     pub(super) async fn resolve_call_context(
         &self,
         peer_number: Option<&str>,
     ) -> crate::calls::CallContext {
-        let contacts = self.fetch_call_contacts().await;
+        let contacts = tokio::time::timeout(CONTACTS_LOOKUP_TIMEOUT, self.contacts_for_names())
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         let own_numbers = self.modem_own_numbers();
         let profile_owner_name = self.owner_profile_display_name();
         crate::calls::CallContext::from_contacts(&contacts, &own_numbers, peer_number)

@@ -3332,35 +3332,37 @@ fn a_locked_voice_account_requests_unlock_instead_of_warming_forever() {
     );
 }
 
-fn row_1371_sample_contacts() -> Vec<crate::local::ContactSummary> {
-    vec![
-        crate::local::ContactSummary {
-            id: "me".into(),
-            name: "Miguel".into(),
-            phones: vec![crate::local::ContactPhone {
-                number: "+358 40 111 2222".into(),
-                label: Some(crate::local::ContactPhoneLabel::Mobile),
-            }],
-            emails: Vec::new(),
-            organization: None,
-            favorite: false,
-            is_me: true,
-            photo_data_url: None,
-        },
-        crate::local::ContactSummary {
-            id: "doc".into(),
-            name: "Dr. Weber".into(),
-            phones: vec![crate::local::ContactPhone {
-                number: "+49 30 5550199".into(),
-                label: Some(crate::local::ContactPhoneLabel::Work),
-            }],
-            emails: Vec::new(),
-            organization: Some("Dental Clinic".into()),
-            favorite: true,
-            is_me: false,
-            photo_data_url: None,
-        },
-    ]
+fn row_1371_sample_contacts() -> crate::person_contacts::ShownContacts {
+    crate::person_contacts::ShownContacts::of_test_contacts(vec![
+        (
+            "me",
+            crate::local::ContactDetails {
+                name: "Miguel".into(),
+                phones: vec![crate::local::ContactPhone {
+                    number: "+358 40 111 2222".into(),
+                    label: Some(crate::local::ContactPhoneLabel::Mobile),
+                }],
+                organization: None,
+                favorite: false,
+                is_me: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "doc",
+            crate::local::ContactDetails {
+                name: "Dr. Weber".into(),
+                phones: vec![crate::local::ContactPhone {
+                    number: "+49 30 5550199".into(),
+                    label: Some(crate::local::ContactPhoneLabel::Work),
+                }],
+                organization: Some("Dental Clinic".into()),
+                favorite: true,
+                is_me: false,
+                ..Default::default()
+            },
+        ),
+    ])
 }
 
 #[test]
@@ -3369,7 +3371,6 @@ fn row_1371_owner_self_outgoing_call_greets_owner_by_name_and_injects_context() 
     let rig = Rig::new("row-1371-owner-self");
     rig.harness
         .runtime_state()
-        .device_services()
         .set_test_contacts(row_1371_sample_contacts());
 
     let CallResult::Call { call, .. } = rig.call(CallCommand::Place {
@@ -3443,7 +3444,6 @@ fn row_1371_known_contact_appointment_request_delivers_named_notice_and_keeps_gu
     let rig = Rig::new("row-1371-known-contact");
     rig.harness
         .runtime_state()
-        .device_services()
         .set_test_contacts(row_1371_sample_contacts());
 
     let ringing = rig.ring("+49305550199");

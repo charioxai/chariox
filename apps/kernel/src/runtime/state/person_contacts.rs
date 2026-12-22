@@ -1,6 +1,6 @@
 //! This machine's contacts while it runs: read from memory, written through the store.
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::durable_state::person_contacts::ContactChange;
 use crate::error::DaemonError;
@@ -12,9 +12,16 @@ use super::{KernelRuntimeState, RuntimeChangeSignal};
 pub(crate) struct PersonContactsLive {
     /// `None` until something first asks. Held while a change is stored, so memory follows the store's order.
     held: Mutex<Option<Held>>,
+    /// What the last stored change left, for readers: they never wait while another is stored.
+    shown: RwLock<Option<Arc<ShownContacts>>>,
     /// Moves with every stored change: the `person_contacts` resource watches wake on it.
     changes: RuntimeChangeSignal,
+    #[cfg(test)]
+    test_contacts: Mutex<Option<TestContacts>>,
 }
+
+#[cfg(test)]
+type TestContacts = tokio::sync::watch::Receiver<Option<Arc<ShownContacts>>>;
 
 struct Held {
     records: BTreeMap<String, ContactRecord>,
@@ -31,7 +38,56 @@ impl Held {
 impl KernelRuntimeState {
     /// The contacts as they are now. Reads the store the first time only.
     pub(crate) fn person_contacts(&self) -> Result<Arc<ShownContacts>, DaemonError> {
-        self.with_person_contacts(|held| Ok(Arc::clone(&held.shown)))
+        let shown = self
+            .owned
+            .person_contacts
+            .shown
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        match shown {
+            Some(shown) => Ok(shown),
+            None => self.with_person_contacts(|held| Ok(Arc::clone(&held.shown))),
+        }
+    }
+
+    /// The contacts for a caller's or a sender's name; `None` when they cannot be read.
+    pub(super) async fn contacts_for_names(&self) -> Option<Arc<ShownContacts>> {
+        #[cfg(test)]
+        {
+            let held = self
+                .owned
+                .person_contacts
+                .test_contacts
+                .lock()
+                .unwrap()
+                .clone();
+            if let Some(mut held) = held {
+                return held.wait_for(Option::is_some).await.ok()?.clone();
+            }
+        }
+        // Only the first read of all goes to the disk.
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || state.person_contacts().ok())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_contacts(&self, contacts: ShownContacts) {
+        self.hold_test_contacts()
+            .send_replace(Some(Arc::new(contacts)));
+    }
+
+    /// The contacts answer once the returned sender gives them.
+    #[cfg(test)]
+    pub(crate) fn hold_test_contacts(
+        &self,
+    ) -> tokio::sync::watch::Sender<Option<Arc<ShownContacts>>> {
+        let (sender, contacts) = tokio::sync::watch::channel(None);
+        *self.owned.person_contacts.test_contacts.lock().unwrap() = Some(contacts);
+        sender
     }
 
     /// Stores the changes `make` finds in the contacts as they are now; nothing else is stored in between.
@@ -105,7 +161,15 @@ impl KernelRuntimeState {
                 .collect();
             *held = Some(Held::new(records, stored.sequence));
         }
-        run(held.as_mut().expect("filled above"))
+        let held = held.as_mut().expect("filled above");
+        let result = run(held);
+        *self
+            .owned
+            .person_contacts
+            .shown
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&held.shown));
+        result
     }
 
     pub(crate) fn person_contacts_change_sequence(&self) -> u64 {

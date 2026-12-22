@@ -1,5 +1,6 @@
 //! Row 1029 cells 1, 16 and 18 through the kernel's entry points: the watcher's reconcile after a ModemManager
 //! signal, the ringing card on the Inbox every client of the owner reads, `Call` requests and the call history.
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::calls::watcher::ModemSignal;
@@ -150,20 +151,18 @@ fn ringing_card_prefers_the_contacts_name_and_handles_withheld_numbers() {
 
 const ANNA: &str = "+491705550101";
 
-fn anna() -> Vec<crate::local::ContactSummary> {
-    vec![crate::local::ContactSummary {
-        id: "anna".into(),
-        name: "Anna".into(),
-        phones: vec![crate::local::ContactPhone {
-            number: ANNA.into(),
-            label: None,
-        }],
-        emails: Vec::new(),
-        organization: None,
-        favorite: false,
-        is_me: false,
-        photo_data_url: None,
-    }]
+fn anna() -> crate::person_contacts::ShownContacts {
+    crate::person_contacts::ShownContacts::of_test_contacts(vec![(
+        "anna",
+        crate::local::ContactDetails {
+            name: "Anna".into(),
+            phones: vec![crate::local::ContactPhone {
+                number: ANNA.into(),
+                label: None,
+            }],
+            ..Default::default()
+        },
+    )])
 }
 
 /// A call rings: its modem id and its card.
@@ -202,10 +201,7 @@ fn settle(harness: &LocalRouterTestHarness) {
 fn row_1546_the_card_rings_before_the_address_book_answers_and_then_only_gets_the_name() {
     let harness = LocalRouterTestHarness::new();
     signal(&harness, ModemSignal::Modems);
-    let book = harness
-        .runtime_state()
-        .device_services()
-        .hold_test_contacts();
+    let book = harness.runtime_state().hold_test_contacts();
     let from = Instant::now();
     let (modem_call, _, card) = ring(&harness, ANNA);
     assert!(
@@ -217,7 +213,7 @@ fn row_1546_the_card_rings_before_the_address_book_answers_and_then_only_gets_th
 
     // Longer than the bound of a lookup that holds something back: the late name still counts.
     harness.block_on_test_task(async { tokio::time::sleep(Duration::from_millis(900)).await });
-    book.send_replace(Some(anna()));
+    book.send_replace(Some(Arc::new(anna())));
     wait_until(&harness, "the name on the card", || {
         ringing_cards(&harness, "phone")[0].1.title() == Some("Anna")
     });
@@ -260,9 +256,9 @@ fn row_1546_a_card_answered_or_declined_before_with_or_after_the_name_stays_clos
     signal(&harness, ModemSignal::Modems);
     for round in 0..24 {
         let (choice, order) = (["answer", "decline"][round % 2], round / 2 % 3);
-        let book = state.device_services().hold_test_contacts();
+        let book = state.hold_test_contacts();
         let (modem_call, scope, card) = ring(&harness, ANNA);
-        let named = || book.send_replace(Some(anna()));
+        let named = || book.send_replace(Some(Arc::new(anna())));
         match order {
             0 => {
                 tap(&harness, &scope, &card, choice);
@@ -308,15 +304,12 @@ fn row_1546_a_card_answered_or_declined_before_with_or_after_the_name_stays_clos
 fn row_1546_a_call_that_ended_before_the_name_stays_ended_and_its_card_closed() {
     let harness = LocalRouterTestHarness::new();
     signal(&harness, ModemSignal::Modems);
-    let book = harness
-        .runtime_state()
-        .device_services()
-        .hold_test_contacts();
+    let book = harness.runtime_state().hold_test_contacts();
     let (modem_call, ..) = ring(&harness, ANNA);
     let (modem, _) = harness.runtime_state().calls().test_parts();
     modem.remote_hangup("0", &modem_call).unwrap();
     signal(&harness, ModemSignal::Calls);
-    book.send_replace(Some(anna()));
+    book.send_replace(Some(Arc::new(anna())));
     settle(&harness);
     assert!(ringing_cards(&harness, "phone").is_empty());
     assert!(open_calls(&harness).is_empty());
@@ -327,11 +320,11 @@ fn row_1546_an_address_book_that_failed_is_asked_again_and_an_unknown_caller_onl
     let harness = LocalRouterTestHarness::new();
     let state = harness.runtime_state();
     signal(&harness, ModemSignal::Modems);
-    drop(state.device_services().hold_test_contacts());
+    drop(state.hold_test_contacts());
     let (_, scope, card) = ring(&harness, ANNA);
     settle(&harness);
     assert_eq!(ringing_cards(&harness, "phone")[0].1.title(), Some(ANNA));
-    state.device_services().set_test_contacts(anna());
+    state.set_test_contacts(anna());
     tap(&harness, &scope, &card, "answer");
     wait_until(&harness, "the name on the answered call", || {
         open_calls(&harness)[0].contact_name.as_deref() == Some("Anna")
@@ -364,11 +357,11 @@ fn row_1546_a_blocked_number_never_rings_while_the_address_book_is_silent() {
     let mut policy = state.calls().policy();
     policy.blocked_numbers = vec![ANNA.into()];
     state.calls().update_policy(policy).unwrap();
-    let book = state.device_services().hold_test_contacts();
+    let book = state.hold_test_contacts();
     let (modem, _) = state.calls().test_parts();
     let blocked = modem.simulate_incoming_call("0", ANNA).unwrap();
     signal(&harness, ModemSignal::Calls);
-    book.send_replace(Some(anna()));
+    book.send_replace(Some(Arc::new(anna())));
     settle(&harness);
     assert!(ringing_cards(&harness, "phone").is_empty());
     assert!(open_calls(&harness).is_empty());
