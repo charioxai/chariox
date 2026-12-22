@@ -105,11 +105,24 @@ export class MirrorFrames {
   // Stylesheets the child's CSSOM cannot read: CDP reads them in the child's own
   // session; the CSS op is rebased into the frame slot like its records.
   async sheetOps(child, slot, sheets = []) {
-    const ops = [];
-    for (const { id, url } of sheets) {
-      // An incomplete copy is never published: the verdict reaches the caller, which shows the frame as video.
-      const text = await this.mirror.crossOriginSheet(child, url).catch(error => { if (error?.mirrorReason === 'css_incomplete') throw error; this.failed('sheet', error); return null; });
-      if (text !== null) ops.push(rebaseOp({ op: 'css', id, css: text }, slot));
+    const ops = [], reads = new Map();
+    const read = url => {
+      if (!reads.has(url)) {
+        reads.set(url, this.mirror.crossOriginSheet(child, url).catch(error => {
+          if (error?.mirrorReason === 'css_incomplete') throw error;
+          this.failed('sheet', error);
+          return null;
+        }));
+      }
+      return reads.get(url);
+    };
+    for (let at = 0; at < sheets.length; at += 4) {
+      const batch = await Promise.all(sheets.slice(at, at + 4).map(async ({ id, url }) => {
+        // An incomplete copy is never published: the verdict reaches the caller, which shows the frame as video.
+        const text = await read(url);
+        return text !== null ? [rebaseOp({ op: 'css', id, css: text }, slot)] : [];
+      }));
+      ops.push(...batch.flat());
     }
     return ops;
   }
@@ -310,7 +323,7 @@ export class MirrorFrames {
         const origin = await this.origin(stream, entry, parent);
         const boxes = await this.mirror.evaluate(entry.child, `${entry.child.ref}.opaqueBoxes()`);
         const place = box => [origin[0] + (origin[2] ?? 1) * box[0], origin[1] + (origin[3] ?? 1) * box[1], (origin[2] ?? 1) * box[2], (origin[3] ?? 1) * box[3]];
-        for (const { id, box, ink, distorted, tag, foreign } of boxes) if (!foreign || !stream.frames.has(rebaseId(id, entry.slot))) out.push({ id: rebaseId(id, entry.slot), box: place(box), ...(ink ? { ink: place(ink) } : {}), ...(distorted ? { distorted, tag } : {}) });
+        for (const { id, box, ink, distorted, tag, foreign, posterOnly } of boxes) if (!foreign || !stream.frames.has(rebaseId(id, entry.slot))) out.push({ id: rebaseId(id, entry.slot), box: place(box), ...(ink ? { ink: place(ink) } : {}), ...(foreign ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(distorted ? { distorted, tag } : {}) });
       } catch {}
     }
     return out;

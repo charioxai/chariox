@@ -5075,3 +5075,42 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     clearInterval(service.expiry);
   }
 });
+
+test('MirrorFrames.opaqueBoxes preserves foreign and posterOnly flags and sheetOps deduplicates duplicate child sheet URLs', async () => {
+  const { MirrorFrames } = await import('./kernel-browser-mirror2-frames.mjs');
+  let crossOriginReads = 0;
+  const mirror = {
+    async evaluate(_world, expr) {
+      if (expr.includes('.frameOrigin(')) return [10, 20, 1, 1];
+      if (expr.includes('.opaqueBoxes()')) {
+        return [
+          { id: 'n5', box: [0, 0, 200, 100], foreign: true },
+          { id: 'n6', box: [0, 120, 320, 180], posterOnly: true },
+        ];
+      }
+      return null;
+    },
+    async crossOriginSheet(_child, url) {
+      crossOriginReads += 1;
+      return `/* ${url} */ body{color:red}`;
+    },
+    parentWorld: () => ({ ref: 'obs' }),
+  };
+  const frames = new MirrorFrames(mirror);
+  const childWorld = { ref: 'obs' };
+  const entry = { slot: 1, owner: 'n2', child: childWorld, hostSlot: 0 };
+  const stream = { frames: new Map([['n2', entry]]), frameSlots: new Map([[1, entry]]) };
+
+  const boxes = await frames.opaqueBoxes(stream, { ref: 'obs' });
+  assert.equal(boxes.length, 2);
+  assert.equal(boxes[0].foreign, true, 'unattached nested foreign frame must preserve foreign: true');
+  assert.equal(boxes[1].posterOnly, true, 'unloaded child-frame <video poster> must preserve posterOnly: true');
+
+  const ops = await frames.sheetOps(childWorld, 1, [
+    { id: 'n10', url: 'https://cdn.example.test/shared.css' },
+    { id: 'n11', url: 'https://cdn.example.test/shared.css' },
+    { id: 'n12', url: 'https://cdn.example.test/other.css' },
+  ]);
+  assert.equal(ops.length, 3);
+  assert.equal(crossOriginReads, 2, 'duplicate child-frame stylesheet URLs must share one crossOriginSheet read');
+});
