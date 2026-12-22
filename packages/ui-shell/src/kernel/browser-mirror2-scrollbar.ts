@@ -75,10 +75,13 @@ export const ownsSheet = (element: Element): boolean => element.localName === 's
 /** Nodes whose arrival, removal or move changes the gutter rules or what they apply to. */
 export const recordFeedsGutter = (record: Mirror2Record): boolean => record.kind === 'frame' || record.tag === 'style' || record.tag === 'link' || record.tag === 'iframe' || record.tag === 'body'
 export const nodeFeedsGutter = (node: Node): boolean => node.nodeType === 1 && (ownsSheet(node as Element) || (node as Element).localName === 'body' || (node as Element).querySelector('style, link, iframe, body') !== null)
+/** What must hold for a rule to apply: its sheets are enabled, every media query and @supports condition around it matches, and none of a kind the viewer cannot answer (@container). */
+type Conditions = { sheets: readonly CSSStyleSheet[]; media: readonly string[]; supports: readonly string[]; unknown: boolean }
 type SheetScan = {
   hasStableRule: boolean
   hasHideRule: boolean
   hasSkinRule: boolean
+  skinRules: Array<{ subjects: string[]; when: Conditions }>
   selectors: string[]
   gutterSelectors: string[]
   gutterVarSelectors: string[]
@@ -113,25 +116,16 @@ function scanGutterSheets(doc: Document, ownSheet: CSSStyleSheet): SheetScan {
   const bgVarSelectors: string[] = []
   const varSelectors: string[] = []
   const mediaQueries = new Set<string>()
-  const state: CollectState = { hasStableRule: false, hasHideRule: false, hasSkinRule: false, hasUnparseable: false, gutterSelectors, gutterVarSelectors, displaySelectors, displayVarSelectors, bgSelectors, bgVarSelectors, varSelectors, mediaQueries }
-  const styleSheets = doc.styleSheets
-  for (let i = 0; i < styleSheets.length; i += 1) {
-    const sheet = styleSheets[i]!
-    if (sheet === ownSheet) continue
-    const media = sheet.media?.mediaText?.trim() ?? ''
-    collect(sheet, selectors, null, state, media && media.toLowerCase() !== 'all' ? [media] : [])
-  }
-  const adopted = doc.adoptedStyleSheets
-  for (let i = 0; i < adopted.length; i += 1) {
-    const sheet = adopted[i]!
-    if (sheet === ownSheet) continue
-    const media = sheet.media?.mediaText?.trim() ?? ''
-    collect(sheet, selectors, null, state, media && media.toLowerCase() !== 'all' ? [media] : [])
+  const skinRules: SheetScan['skinRules'] = []
+  const state: CollectState = { view: doc.defaultView, hasStableRule: false, hasHideRule: false, hasSkinRule: false, hasUnparseable: false, skinRules, gutterSelectors, gutterVarSelectors, displaySelectors, displayVarSelectors, bgSelectors, bgVarSelectors, varSelectors, mediaQueries }
+  for (const sheet of [...doc.styleSheets, ...doc.adoptedStyleSheets]) {
+    if (sheet !== ownSheet) collect(sheet, selectors, null, state, { sheets: [sheet], media: limitingMedia(sheet.media), supports: [], unknown: false })
   }
   const result: SheetScan = {
     hasStableRule: state.hasStableRule,
     hasHideRule: state.hasHideRule,
     hasSkinRule: state.hasSkinRule,
+    skinRules,
     selectors,
     gutterSelectors,
     gutterVarSelectors,
@@ -199,53 +193,34 @@ function inlineGutterKey(doc: Document, includeDisplay: boolean, includeVars: bo
   }
   return { key, hasVar }
 }
-function mediaActive(media: MediaList | undefined, view: Window): boolean {
+const limitingMedia = (media: MediaList | undefined): string[] => {
   const text = media?.mediaText?.trim()
-  if (!text || typeof view.matchMedia !== 'function') return true
-  try { return view.matchMedia(text).matches } catch { return false }
+  return text && text.toLowerCase() !== 'all' ? [text] : []
 }
-function hasActiveScrollbarPseudo(container: CSSStyleSheet | CSSRule, el: Element, view: Window, parent: string | null = null): boolean {
-  if ('disabled' in container && (container as CSSStyleSheet).disabled) return false
-  if ('media' in container && !mediaActive((container as CSSMediaRule | CSSStyleSheet | CSSImportRule).media, view)) return false
-  if ('conditionText' in container && !('media' in container)) {
-    const cond = (container as CSSConditionRule).conditionText
-    const ViewSupportsRule = (view as Window & { CSSSupportsRule?: typeof CSSSupportsRule }).CSSSupportsRule
-    const isSupports = (typeof ViewSupportsRule === 'function' && container instanceof ViewSupportsRule)
-      || (container as { type?: number }).type === 12
-      || container.constructor?.name === 'CSSSupportsRule'
-    if (!isSupports) return false
-    const cssApi = (view as Window & { CSS?: { supports?: (cond: string) => boolean } }).CSS
-    if (cond && typeof cssApi?.supports === 'function') {
-      try { if (!cssApi.supports(cond)) return false } catch { return false }
-    }
-  }
-  let rules: CSSRuleList | undefined
-  try { rules = 'cssRules' in container ? (container as CSSStyleSheet | CSSGroupingRule).cssRules : undefined } catch { return false }
-  for (const rule of rules ?? []) {
-    const own = 'selectorText' in rule ? (rule as CSSStyleRule).selectorText : null
-    const selector = own === null ? parent : parent === null ? own : nested(own, parent)
-    if ('style' in rule && selector && selector.includes('-webkit-scrollbar')) {
-      for (const item of splitList(selector)) {
-        if (/::-webkit-scrollbar(?![\w-])/.test(item)) {
-          try { if (el.matches(subject(item))) return true } catch { /* vendor/unsupported selector */ }
-        }
-      }
-    }
-    const imported = 'styleSheet' in rule ? (rule as CSSImportRule).styleSheet : null
-    if (imported) {
-      if (mediaActive((rule as CSSImportRule).media, view) && hasActiveScrollbarPseudo(imported, el, view, null)) return true
-    } else if ('cssRules' in rule && hasActiveScrollbarPseudo(rule, el, view, selector)) {
-      return true
-    }
-  }
-  return false
+function isSupportsRule(rule: CSSRule, view: Window | null): boolean {
+  const ViewSupportsRule = (view as Window & { CSSSupportsRule?: typeof CSSSupportsRule } | null)?.CSSSupportsRule
+  return (typeof ViewSupportsRule === 'function' && rule instanceof ViewSupportsRule) || rule.type === 12 || rule.constructor?.name === 'CSSSupportsRule'
 }
-function hasActiveBodySkinRule(doc: Document, body: Element, view: Window, ownSheet: CSSStyleSheet): boolean {
-  for (const sheet of [...doc.styleSheets, ...doc.adoptedStyleSheets]) {
-    if (sheet === ownSheet) continue
-    if (hasActiveScrollbarPseudo(sheet, body, view)) return true
+/** The conditions of the rules inside `rule`, itself under `when`. */
+function within(when: Conditions, rule: CSSRule, view: Window | null): Conditions {
+  if ('media' in rule) {
+    const media = limitingMedia((rule as CSSMediaRule | CSSImportRule).media)
+    return media.length ? { ...when, media: [...when.media, ...media] } : when
   }
-  return false
+  if (!('conditionText' in rule)) return when
+  return isSupportsRule(rule, view) ? { ...when, supports: [...when.supports, (rule as CSSConditionRule).conditionText] } : { ...when, unknown: true }
+}
+function conditionsHold(when: Conditions, view: Window): boolean {
+  const css = (view as Window & { CSS?: { supports?: (condition: string) => boolean } }).CSS
+  try {
+    return !when.unknown && !when.sheets.some(sheet => sheet.disabled)
+      && (typeof view.matchMedia !== 'function' || when.media.every(query => view.matchMedia(query).matches))
+      && (typeof css?.supports !== 'function' || when.supports.every(condition => css.supports!(condition)))
+  } catch { return false }
+}
+function hasActiveBodySkinRule(cached: SheetScan, body: Element, view: Window): boolean {
+  const applies = (selector: string): boolean => { try { return body.matches(selector) } catch { return false /* vendor/unsupported selector */ } }
+  return cached.skinRules.some(rule => rule.subjects.some(applies) && conditionsHold(rule.when, view))
 }
 function anyMatches(doc: Document, selectors: string[]): boolean {
   const root = doc.documentElement, body = doc.body
@@ -371,7 +346,7 @@ export function syncNativeScrollbarGutter(doc: Document, sheetsChanged = true, f
         if (bodyOwn.display !== 'contents' && bodyOwn.display !== 'none' && bodyOwn.scrollbarWidth === 'auto' && bodyOwn.scrollbarColor === 'auto') {
           const bodySkin = view.getComputedStyle(doc.body, '::-webkit-scrollbar')
           const bodyHasSkin = bodySkin.display === 'none' || bodySkin.width !== 'auto' || bodySkin.height !== 'auto'
-            || (cached.hasUnparseable ? bodySkin.display !== 'inline' : hasActiveBodySkinRule(doc, doc.body, view, style.sheet))
+            || (cached.hasUnparseable ? bodySkin.display !== 'inline' : hasActiveBodySkinRule(cached, doc.body, view))
           if (bodyHasSkin) effectiveSkin = bodySkin
         }
       }
@@ -430,8 +405,9 @@ function matches(doc: Document, selectors: string[], failOnSyntax = true): strin
   }
   return out
 }
-type CollectState = { hasStableRule: boolean; hasHideRule: boolean; hasSkinRule: boolean; hasUnparseable: boolean; gutterSelectors: string[]; gutterVarSelectors: string[]; displaySelectors: string[]; displayVarSelectors: string[]; bgSelectors: string[]; bgVarSelectors: string[]; varSelectors: string[]; mediaQueries: Set<string> }
-function collect(sheet: CSSStyleSheet | CSSRule, into: string[], parent: string | null = null, state?: CollectState, activeMedia: readonly string[] = []): void {
+const ALWAYS: Conditions = { sheets: [], media: [], supports: [], unknown: false }
+type CollectState = { view: Window | null; hasStableRule: boolean; hasHideRule: boolean; hasSkinRule: boolean; hasUnparseable: boolean; skinRules: SheetScan['skinRules']; gutterSelectors: string[]; gutterVarSelectors: string[]; displaySelectors: string[]; displayVarSelectors: string[]; bgSelectors: string[]; bgVarSelectors: string[]; varSelectors: string[]; mediaQueries: Set<string> }
+function collect(sheet: CSSStyleSheet | CSSRule, into: string[], parent: string | null = null, state?: CollectState, when: Conditions = ALWAYS): void {
   let rules: CSSRuleList | undefined
   try { rules = 'cssRules' in sheet ? sheet.cssRules : undefined } catch { if (state) { state.hasStableRule = true; state.hasHideRule = true; state.hasSkinRule = true; state.hasUnparseable = true } return }
   if (!rules) return
@@ -445,7 +421,11 @@ function collect(sheet: CSSStyleSheet | CSSRule, into: string[], parent: string 
       const sg = style.getPropertyValue('scrollbar-gutter'), sw = style.getPropertyValue('scrollbar-width'), all = style.getPropertyValue('all')
       if (sg || all) state.hasStableRule = true
       const skin = Boolean(selector && selector.includes('-webkit-scrollbar'))
-      if (skin) state.hasSkinRule = true
+      if (skin) {
+        state.hasSkinRule = true
+        const subjects = splitList(selector!).filter(item => /::-webkit-scrollbar(?![\w-])/.test(item)).map(subject)
+        if (subjects.length) state.skinRules.push({ subjects, when })
+      }
       // Only `scrollbar-width: none` (or a value a custom property decides) hides the bar; thin and auto keep it.
       if (skin || sw.trim() === 'none' || sw.includes('var(') || all) state.hasHideRule = true
       let directGutter = skin || Boolean(sg || all)
@@ -491,16 +471,13 @@ function collect(sheet: CSSStyleSheet | CSSRule, into: string[], parent: string 
         if (bgUsesVar) state.bgVarSelectors.push(sub)
       }
       if (setsVar && selector) state.varSelectors.push(subject(selector))
-      if (activeMedia.length && (directGutter || setsDisplay || setsBg || setsVar)) {
-        for (let m = 0; m < activeMedia.length; m += 1) state.mediaQueries.add(activeMedia[m]!)
-      }
+      if (directGutter || setsDisplay || setsBg || setsVar) for (const query of when.media) state.mediaQueries.add(query)
     }
     // Rules that depend on state no element op carries: a descendant (:has()) or focus (:focus, :focus-within, :focus-visible).
     if ('style' in rule && rule.style && typeof (rule as CSSStyleRule).style.getPropertyValue === 'function' && selector && (selector.includes(':has(') || /:focus(?:-within|-visible)?(?![\w-])/.test(selector)) && gutterRule(selector, (rule as CSSStyleRule).style)) into.push(subject(selector))
-    const ruleMedia = 'media' in rule ? ((rule as CSSMediaRule | CSSImportRule).media?.mediaText?.trim() ?? '') : ''
-    const nextMedia = ruleMedia && ruleMedia.toLowerCase() !== 'all' ? [...activeMedia, ruleMedia] : activeMedia
+    const inside = within(when, rule, state?.view ?? null)
     const imported = 'styleSheet' in rule ? (rule as CSSImportRule).styleSheet : null
-    if (imported) collect(imported, into, null, state, nextMedia); else collect(rule, into, selector, state, nextMedia)
+    if (imported) collect(imported, into, null, state, { ...inside, sheets: [...inside.sheets, imported] }); else collect(rule, into, selector, state, inside)
   }
 }
 // Chrome writes a nested selector with its `&` (`.x` inside `html` reads `& .x`); one without it is a descendant of its parent.
