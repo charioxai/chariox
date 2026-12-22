@@ -21,6 +21,7 @@ The feed column names the subscription that supplies new data. A dash means the 
 | `agents.room_agent_tool_loading` | kernel | persist | kernel-poll | — | settings |
 | `agents.search` | kernel | memory | kernel-request | — | agents-panel |
 | `agents.usage_limit_resume` | kernel | persist | kernel-poll | — | settings |
+| `app.agent_permissions` | kernel | memory | kernel-request | — | settings |
 | `app.dev_mode` | room | persist | kernel-request | — | app-view |
 | `app.folder_grants` | kernel | persist | kernel-request | — | app-view |
 | `component_updates` | kernel | persist | kernel-request | — | sidebar, settings |

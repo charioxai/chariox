@@ -3,9 +3,11 @@
 // Settings > Apps: installed Chariox Apps (including background/headless Apps with their state and Uninstall)
 // and the selected machine's browser restart & signed-in sites controls in one uniform row layout.
 import { useEffect, useRef, useState } from "react"
+import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
 import { appDisplayName, isSystemAppId, kernelSupportsBrowserRestart, kernelSupportsBrowserSignedInSites, type AppInstallationRecord, type KernelId, type Navigator, type OutlineKernel, type RoomApp } from "@chariox/terminal-domain"
 import { appInstallationsResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
+import { useAppAgentPermissions } from "./data/use-app-agent-permissions.js"
 import { useResource } from "./data/use-resource.js"
 import { DictationMenu } from "./dictation-menu.js"
 import { InstalledAppIcon } from "./dock.js"
@@ -32,9 +34,39 @@ function browserStateLabel(state: "restarting" | "restarted" | undefined): strin
   return "Running"
 }
 
-function InstalledAppRow({ kernel, app, openApp, onUninstallApp }: {
+/** Row 1473: the agents this App may (Always) or may not (Deny) message without asking again; empty or an older kernel shows nothing. */
+function AppAgentPermissions({ navigator, kernel, installationId, name }: {
+  readonly navigator: Navigator | undefined
+  readonly kernel: OutlineKernel
+  readonly installationId: string
+  readonly name: string
+}) {
+  const copy = runtimeCardCopy.app_agent_prompt
+  const { permissions, revoke } = useAppAgentPermissions(navigator, kernel.id, installationId)
+  if (permissions.length === 0) return null
+  return (
+    <div className="settings-kernels" data-app-agent-permissions={installationId} aria-label={`${name}: ${copy.settings_heading}`}>
+      <h4 className="settings-window-section">{copy.settings_heading}</h4>
+      {permissions.map(permission => {
+        const agent = permission.agentName || "Removed agent"
+        return (
+          <div key={permission.agentId} className="status-row settings-kernel settings-kernel-management-row settings-app-row" data-app-agent-permission={permission.agentId} data-decision={permission.decision}>
+            <span className="settings-app-identity">
+              <span className="settings-kernel-name">{agent}</span>
+            </span>
+            <small className="nav-row-count">{permission.decision === "always" ? copy.settings_always : copy.settings_deny}</small>
+            <button type="button" className="button-secondary settings-app-action" data-action="revoke-app-agent-permission" aria-label={`${copy.settings_revoke} ${name} for ${agent}`} onClick={() => { void revoke(permission.agentId) }}>{copy.settings_revoke}</button>
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+function InstalledAppRow({ kernel, app, navigator, openApp, onUninstallApp }: {
   readonly kernel: OutlineKernel
   readonly app: AppInstallationRecord
+  readonly navigator?: Navigator
   readonly openApp?: (kernelId: KernelId, app: RoomApp) => void
   readonly onUninstallApp?: (app: UninstallAppRequest) => void
 }) {
@@ -58,7 +90,7 @@ function InstalledAppRow({ kernel, app, openApp, onUninstallApp }: {
       ...(app.generation ? { generation: app.generation } : {}),
     })
   }
-  return (
+  return (<>
     <div className="status-row settings-kernel settings-kernel-management-row settings-app-row" data-settings-installed-app={app.installationId} data-settings-app-id={app.appId} data-settings-kernel={kernel.id} data-has-view={String(app.hasView !== false)} data-app-state={state}>
       <InstalledAppIcon icon={app.icon ?? null} compact />
       <span className="settings-app-identity">
@@ -82,7 +114,8 @@ function InstalledAppRow({ kernel, app, openApp, onUninstallApp }: {
         <button type="button" className="button-danger settings-app-action" data-action="uninstall-app" data-installation-id={app.installationId} aria-label={`Uninstall ${name} from ${kernel.name}`} onClick={triggerUninstall}>Uninstall</button>
       ) : null}
     </div>
-  )
+    {app.hasActiveRelease ? <AppAgentPermissions navigator={navigator} kernel={kernel} installationId={app.installationId} name={name} /> : null}
+  </>)
 }
 
 function KernelInstalledApps({ kernel, navigator, openApp, onUninstallApp }: {
@@ -104,7 +137,7 @@ function KernelInstalledApps({ kernel, navigator, openApp, onUninstallApp }: {
   return (
     <>
       {visible.map(app => (
-        <InstalledAppRow key={`${kernel.id}:${app.installationId}`} kernel={kernel} app={app} openApp={openApp} onUninstallApp={onUninstallApp} />
+        <InstalledAppRow key={`${kernel.id}:${app.installationId}`} kernel={kernel} app={app} navigator={navigator} openApp={openApp} onUninstallApp={onUninstallApp} />
       ))}
     </>
   )
