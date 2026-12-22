@@ -5,7 +5,14 @@
 export class WindowForeground {
   constructor() { this.tab = null; this.epoch = 0; }
   // Call before Page.bringToFront. Returns the claim bound into the source.
-  claim(tabId) { this.epoch++; this.tab = tabId; return this.epoch; }
-  holds(tabId, claim) { return this.tab === tabId && this.epoch === claim; }
+  claim(tabId) {
+    if (typeof tabId !== 'string' || tabId.length === 0) throw new TypeError('WindowForeground claim requires a non-empty tabId');
+    this.epoch++;
+    this.tab = tabId;
+    return this.epoch;
+  }
+  holds(tabId, claim) {
+    return typeof tabId === 'string' && tabId.length > 0 && Number.isSafeInteger(claim) && claim > 0 && this.tab === tabId && this.epoch === claim;
+  }
   reset() { this.epoch++; this.tab = null; }
 }

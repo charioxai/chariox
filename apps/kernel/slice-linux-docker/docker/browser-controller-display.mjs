@@ -19,12 +19,19 @@ export function managedCanonicalDisplay(environment = process.env) {
 }
 
 export async function applyCanonicalDisplay(viewport, environment = process.env) {
+  if (
+    !viewport || typeof viewport !== "object"
+    || !Number.isSafeInteger(viewport.desktop_pixel_width) || viewport.desktop_pixel_width <= 0
+    || !Number.isSafeInteger(viewport.desktop_pixel_height) || viewport.desktop_pixel_height <= 0
+  ) {
+    throw new BrowserControllerError("viewport_apply_failed", "canonical physical display apply failed");
+  }
   try {
     const { stdout } = await execute(environment.CHARIOX_SLICE_VIEWER_BACKEND === "novnc" ? "/usr/bin/python3" : "/opt/chariox-selkies/bin/python", [helper,
       String(viewport.desktop_pixel_width), String(viewport.desktop_pixel_height)],
     { timeout: 35_000, maxBuffer: 1024, env: environment });
     const actual = JSON.parse(stdout);
-    if (actual.width !== viewport.desktop_pixel_width || actual.height !== viewport.desktop_pixel_height) {
+    if (!actual || typeof actual !== "object" || Array.isArray(actual) || actual.width !== viewport.desktop_pixel_width || actual.height !== viewport.desktop_pixel_height) {
       throw new Error("display mismatch");
     }
   } catch {

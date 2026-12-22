@@ -95,7 +95,7 @@ export const identityHeaders = ['user-agent', 'accept-language', 'sec-ch-ua', 's
 export function identityServerHandler(seen) {
   return (request, response) => {
     const headers = {};
-    for (const name of identityHeaders) if (request.headers[name] !== undefined) headers[name] = request.headers[name];
+    for (const name of identityHeaders) if (Object.hasOwn(request.headers, name) && request.headers[name] !== undefined) headers[name] = request.headers[name];
     seen.push({url: request.url, headers});
     if (request.url.startsWith('/sw.js')) { response.setHeader('content-type', 'text/javascript'); response.end("self.onmessage = e => e.source.postMessage({ua: navigator.userAgent, platform: navigator.platform, hc: navigator.hardwareConcurrency, languages: navigator.languages.join(','), webdriver: navigator.webdriver}); self.oninstall = () => self.skipWaiting(); self.onactivate = e => e.waitUntil(self.clients.claim());"); return; }
     if (request.url.startsWith('/echo')) { response.setHeader('content-type', 'application/json'); response.end('{}'); return; }
@@ -127,13 +127,15 @@ export const knownDifferences = {
 const withoutWorkerGl = value => { try { const worker = JSON.parse(value); delete worker.gl; return JSON.stringify(worker); } catch { return value; } };
 
 // Keys whose value differs from the stock browser and are not in the known list, with both values.
-export function unexpectedDifferences(stock, kernel, { gpuless = stock.webgl === 'none' } = {}) {
+export function unexpectedDifferences(stock, kernel, { gpuless = (Object.hasOwn(stock, 'webgl') ? stock.webgl : undefined) === 'none' } = {}) {
   const out = [];
   const comparable = (key, value) => key === 'worker' && gpuless ? withoutWorkerGl(value) : value;
   for (const key of new Set([...Object.keys(stock), ...Object.keys(kernel)])) {
-    if (comparable(key, stock[key]) === comparable(key, kernel[key])) continue;
-    if (key in knownDifferences && (!/^webgl/.test(key) || gpuless)) continue;
-    out.push({ key, stock: stock[key], kernel: kernel[key] });
+    const stockVal = Object.hasOwn(stock, key) ? stock[key] : undefined;
+    const kernelVal = Object.hasOwn(kernel, key) ? kernel[key] : undefined;
+    if (comparable(key, stockVal) === comparable(key, kernelVal)) continue;
+    if (Object.hasOwn(knownDifferences, key) && (!/^webgl/.test(key) || gpuless)) continue;
+    out.push({ key, stock: stockVal, kernel: kernelVal });
   }
   return out;
 }
@@ -142,6 +144,11 @@ export function unexpectedDifferences(stock, kernel, { gpuless = stock.webgl ===
 export function unexpectedHeaderDifferences(stockSeen, kernelSeen, ignore = []) {
   const last = seen => seen.at(-1)?.headers ?? {};
   const a = last(stockSeen), b = last(kernelSeen), out = [];
-  for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) if (a[key] !== b[key] && !ignore.includes(key)) out.push({ key, stock: a[key], kernel: b[key] });
+  const ignoreSet = new Set(ignore);
+  for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    const aVal = Object.hasOwn(a, key) ? a[key] : undefined;
+    const bVal = Object.hasOwn(b, key) ? b[key] : undefined;
+    if (aVal !== bVal && !ignoreSet.has(key)) out.push({ key, stock: aVal, kernel: bVal });
+  }
   return out;
 }
