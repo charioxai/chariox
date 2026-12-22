@@ -24,7 +24,11 @@ export function nativeAbsentFonts(root, installed) {
   // Elements that draw no text of their own: their style read is the scan's cost.
   const skip = new Set(['head', 'meta', 'link', 'style', 'script', 'noscript', 'template', 'title', 'base', 'param', 'source', 'track', 'br', 'hr', 'wbr', 'path', 'circle', 'ellipse', 'rect', 'line', 'polyline', 'polygon', 'defs', 'clippath', 'lineargradient', 'radialgradient', 'stop', 'use', 'g', 'mask', 'symbol', 'marker', 'pattern', 'filter']);
   const faces = new Set();
-  for (const font of root.fonts) faces.add(font.family.replace(/^(['"])(.*)\1$/, '$2').trim().toLowerCase());
+  // A face that failed to load draws nothing: its family counts only if the machine has it.
+  for (const font of root.fonts) {
+    if (font.status === 'error') continue;
+    faces.add(font.family.replace(/^(['"])(.*)\1$/, '$2').trim().toLowerCase());
+  }
   const stacks = new Set(), deadline = performance.now() + 30, roots = [root];
   let read = 0, scanned = 0;
   scan: for (let r = 0; r < roots.length; r++) {
@@ -55,8 +59,8 @@ export function nativeAbsentFonts(root, installed) {
   };
   const absent = new Set();
   for (const stack of stacks) {
-    for (const [, quoted, bare] of stack.matchAll(/"((?:[^"\\]|\\.)*)"|([^,\s][^,]*)/g)) {
-      const name = (quoted ?? bare).trim().toLowerCase();
+    for (const [, dbl, sgl, bare] of stack.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^,\s][^,]*)/g)) {
+      const name = (dbl ?? sgl ?? bare).trim().toLowerCase();
       if (!/^[^\x00-\x1f"'\\{}<>;`]{1,128}$/.test(name) || generic.has(name) || faces.has(name) || absent.has(name)) continue;
       if (!present(name)) absent.add(name);
       if (absent.size >= 64) return [...absent].sort();

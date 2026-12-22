@@ -170,3 +170,48 @@ test('nativeAbsentFonts scans open shadow roots, skips non-text tags, and caches
  // 2 baseline measurements (monospace + serif) + 2 probes per missing family = 6 (instead of 8 without caching).
  assert.equal(measureCalls,6);
 });
+
+
+test('nativeAbsentFonts scans nested open Shadow DOM, ignores errored @font-face entries, and parses single-quoted stacks',()=>{
+ const nestedShadowEl={id:'nested'};
+ const nestedHost={id:'nested-host',shadowRoot:{querySelectorAll:()=>[nestedShadowEl]}};
+ const outerShadowEl={id:'outer'};
+ const lightHost={id:'light-host',shadowRoot:{querySelectorAll:()=>[outerShadowEl,nestedHost]}};
+ const lightEl={id:'light'};
+ const stacks=new Map([
+  [lightEl,"'Segoe UI', \"LoadedFace\", \"BrokenFace\", sans-serif"],
+  [lightHost,'sans-serif'],
+  [outerShadowEl,'"SF Pro Display", Menlo, monospace'],
+  [nestedHost,'sans-serif'],
+  [nestedShadowEl,"'Helvetica Neue', Consolas, sans-serif"],
+ ]);
+ const installedFamilies=new Set(['dejavu sans']);
+ const root={
+  fonts:new Set([
+   {family:'"LoadedFace"',status:'loaded'},
+   {family:'"BrokenFace"',status:'error'},
+  ]),
+  defaultView:{getComputedStyle:el=>({fontFamily:stacks.get(el)??'sans-serif'})},
+  getElementsByTagName:()=>[lightEl,lightHost],
+  createElement:()=>({
+   getContext:()=>({
+    font:'',
+    measureText(){
+     const m=/^64px "([^"]+)", (monospace|serif)$/.exec(this.font);
+     if(m&&installedFamilies.has(m[1])) return {width:123};
+     return {width:this.font.endsWith('monospace')?100:200};
+    },
+   }),
+  }),
+ };
+ const installed=new Map();
+ assert.deepEqual(nativeAbsentFonts(root,installed),[
+  'brokenface',
+  'consolas',
+  'helvetica neue',
+  'menlo',
+  'segoe ui',
+  'sf pro display',
+ ]);
+ assert.equal(installed.has('loadedface'),false,'loaded @font-face family must not be probed or shadowed');
+});
