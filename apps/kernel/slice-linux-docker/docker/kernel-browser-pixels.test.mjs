@@ -118,3 +118,39 @@ test('MP-08/MP-11: a resized page raster above the canonical size decodes at DPR
   for(const [scale,width,height] of [[1,3842,1080],[1,1080,3842],[1,3840,2402],[2,7682,2160]])
     assert.throws(()=>decodePng(encodePng(width,height,Buffer.alloc(width*height*4,255)),scale),/frame format/,`DPR${scale} ${width}x${height} beyond the resize limit`);
 });
+
+test('MP-08/MP-11: cropProtectedPng uses actual PNG dimensions on resized viewports and validates PNG headers', () => {
+  const width = 1440, height = 900;
+  const pixels = Buffer.alloc(width * height * 4, 255);
+  // Paint a distinct marker pixel at (120, 70) so we can verify exact crop origin (100, 50).
+  const marker = (70 * width + 120) * 4;
+  pixels[marker] = 17; pixels[marker + 1] = 29; pixels[marker + 2] = 43; pixels[marker + 3] = 255;
+  const resized = encodePng(width, height, pixels);
+
+  // 1280x800 sub-region of a 1440x900 resized tab must crop from (100, 50), never return the uncropped 1440x900 PNG.
+  const sub = cropProtectedPng(resized, { x: 100, y: 50, width: 1280, height: 800, scale: 1 }, 1);
+  assert.deepEqual([sub.width, sub.height], [1280, 800]);
+  const decodedSub = decodePng(sub.data_base64, 1);
+  assert.deepEqual([decodedSub.width, decodedSub.height], [1280, 800]);
+  assert.deepEqual([...decodedSub.pixels.subarray((20 * 1280 + 20) * 4, (20 * 1280 + 20) * 4 + 4)], [17, 29, 43, 255]);
+
+  // Scaled 1280x800 sub-region of a 1440x900 resized tab must also preserve (100, 50) origin instead of clamping to (0, 0).
+  const scaledSub = cropProtectedPng(resized, { x: 100, y: 50, width: 1280, height: 800, scale: 0.5 }, 1);
+  assert.deepEqual([scaledSub.width, scaledSub.height], [640, 400]);
+  const decodedScaled = decodePng(scaledSub.data_base64, 1);
+  assert.deepEqual([...decodedScaled.pixels.subarray((10 * 640 + 10) * 4, (10 * 640 + 10) * 4 + 4)], [17, 29, 43, 255]);
+
+  // Full-viewport scrolled thumbnail of a 1440x900 resized tab must treat the resized dimensions as full-frame.
+  const thumb = cropProtectedPng(resized, { x: 400, y: 800, width: 1440, height: 900, scale: 1 / 8 }, 1);
+  assert.deepEqual([thumb.width, thumb.height], [180, 113]);
+
+  // Full-frame unscaled clip of a 1440x900 resized tab keeps the decode-free fast path.
+  const full = cropProtectedPng(resized, { x: 0, y: 0, width: 1440, height: 900, scale: 1 }, 1);
+  assert.equal(full.data_base64, resized);
+  assert.deepEqual([full.width, full.height], [1440, 900]);
+
+  // Truncated or non-PNG inputs on the fast path must fail explicitly rather than reading arbitrary bytes.
+  assert.throws(() => cropProtectedPng(Buffer.from('not-a-png-at-all-0123456789').toString('base64'), null, 1), /unsupported frame/);
+  assert.throws(() => cropProtectedPng('AAAA', null, 1), /unsupported frame/);
+  assert.throws(() => cropProtectedPng(resized, null, 0), /bounds/);
+});

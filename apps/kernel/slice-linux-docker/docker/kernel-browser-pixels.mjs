@@ -195,18 +195,30 @@ export function maskNativeRaster(raw, regions, previousRegions, previous) {
   delete result.shared;delete result.readRegion;delete result.copyPixels;
   return result;
 }
+// MP-08/MP-11: read IHDR dimensions without inflating IDAT on full-frame handoff.
+export function pngDimensions(data) {
+  if (typeof data !== 'string') throw Error('MD-5: unsupported frame');
+  const png = Buffer.from(data, 'base64');
+  if (png.length < 24 || !png.subarray(0, 8).equals(signature) || png.readUInt32BE(8) !== 13 || png.toString('ascii', 12, 16) !== 'IHDR') {
+    throw Error('MD-5: unsupported frame');
+  }
+  const width = png.readUInt32BE(16), height = png.readUInt32BE(20);
+  if (!width || !height) throw Error('MD-5: unsupported frame format');
+  return { width, height };
+}
 // MP-08/MP-11: crop/thumbnail only an already-protected viewport. The display
 // thumbnail is a damage hint; exact crops preserve every admitted native pixel.
 export function cropProtectedPng(data,clip,scale=1){
   // MP-08/MP-10/MP-11: a full capture is the raster CDP actually returned,
-  // including a narrow layout or the native content area below the chrome.
+  // including a narrow layout, resized Tab, or native content area below the chrome.
   // Reading its header retains the full-frame path's decode-free handoff.
-  if(!clip||clip.width===geometry.width&&clip.height===geometry.height&&(clip.scale??1)===1){
-    const png=Buffer.from(data,'base64');
-    return {data_base64:data,width:png.readUInt32BE(16),height:png.readUInt32BE(20)};
+  if(!Number.isFinite(scale)||scale<=0)throw Error('MP-11: protected crop bounds');
+  const header=pngDimensions(data);
+  const full=!clip||(Math.abs(clip.width*scale-header.width)<1e-6&&Math.abs(clip.height*scale-header.height)<1e-6);
+  if(!clip||(full&&(clip.scale??1)===1)){
+    return {data_base64:data,width:header.width,height:header.height};
   }
   const frame=decodePng(data,scale),factor=clip.scale??1;
-  const full=clip.width===geometry.width&&clip.height===geometry.height;
   const left=full?0:Math.round(clip.x*scale),top=full?0:Math.round(clip.y*scale);
   const width=Math.round(clip.width*scale*factor),height=Math.round(clip.height*scale*factor);
   if(!Number.isFinite(factor)||factor<=0||factor>1||![left,top,width,height].every(Number.isSafeInteger)||left<0||top<0||width<1||height<1||left+clip.width*scale>frame.width||top+clip.height*scale>frame.height)throw Error('MP-11: protected crop bounds');
