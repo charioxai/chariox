@@ -88,6 +88,9 @@ jobs:
       - name: Test
         run: pnpm test
 
+      - name: Test the boot release packager and installer as root
+        # The installer accepts only root-owned files, so these tests are skipped for another user.
+        run: sudo "$(command -v node)" --test deploy/runtime-release/*.test.mjs packages/app-wasm-worker/tests/boot/install.test.mjs
 
   python:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
