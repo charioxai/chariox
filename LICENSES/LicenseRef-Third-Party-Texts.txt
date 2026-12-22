@@ -1,0 +1,3 @@
+These files reproduce the licence and notice texts of third-party packages.
+Each text belongs to its author and applies to the package it names. The texts
+are included because those licences require them to accompany the software.

@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # Stop this installation's kernel and remove only unchanged release files.
 set -euo pipefail
 umask 022
@@ -126,7 +128,7 @@ if [ -e "$ADMISSION_DAEMON" ]; then
   fi
   act "remove $ADMISSION_DAEMON" rm -f -- "$ADMISSION_DAEMON"
 fi
-for file in "$PACKAGE/provision-docker-admission-locks.py" "$INSTALLER" "$PACKAGE/start-kernel.sh" "$MANIFEST" "$CONTEXT_MANIFEST" "$PACKAGE/uninstall.sh"; do
+for file in "$PACKAGE/provision-docker-admission-locks.py" "$PACKAGE/start-kernel.sh" "$PACKAGE/LICENSE" "$PACKAGE/THIRD_PARTY_LICENSES.md" "$MANIFEST" "$CONTEXT_MANIFEST" "$PACKAGE/uninstall.sh"; do
   [ ! -e "$file" ] || act "remove $file" rm -f -- "$file"
 done
 [ ! -d "$PACKAGE/staging" ] || act "remove $PACKAGE/staging" rm -rf -- "$PACKAGE/staging"

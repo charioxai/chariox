@@ -23,6 +23,7 @@ jobs:
       # Include optional binaries for every platform without executing package scripts.
       - run: pnpm install --frozen-lockfile --force --ignore-scripts
       - run: pnpm -r list --depth Infinity --json | node scripts/licensing/npm.mjs
+      - run: node scripts/licensing/third-party.mjs --check
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny@0.22.3

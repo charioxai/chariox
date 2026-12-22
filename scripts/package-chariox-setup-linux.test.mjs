@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-07 / MP-08 / MP-11: packaging cannot perform enrollment or install a service.
 import assert from "node:assert/strict"
 import test from "node:test"
@@ -13,6 +15,8 @@ test("MP-07/MP-11 unsigned Linux package contains only generic executable and pu
   await packageSetupLinux(binary, output, "0.3.0")
   assert.equal(spawnSync("dpkg-deb", ["--extract", output, join(dir, "extracted")]).status, 0)
   assert.deepEqual(await readFile(join(dir, "extracted/usr/bin/chariox-setup")), await readFile(binary))
+  for (const [name, source] of [["copyright", "LICENSE"], ["THIRD_PARTY_LICENSES.md", "THIRD_PARTY_LICENSES.md"]])
+    assert.deepEqual(await readFile(join(dir, "extracted/usr/share/doc/chariox-setup", name)), await readFile(new URL(`../${source}`, import.meta.url)))
   const control = spawnSync("dpkg-deb", ["--ctrl-tarfile", output])
   const names = spawnSync("tar", ["-tf", "-"], { input: control.stdout, encoding: "utf8" }).stdout.trim().split("\n")
   assert.deepEqual(names.sort(), ["./", "./control"])

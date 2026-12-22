@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -58,6 +60,7 @@ async function bundle(t) {
     await chmod(join(dir, CONTEXT, path), path === PROVISIONER ? 0o775 : 0o664);
   }
   await writeFile(join(dir, 'SHA256SUMS'), 'not packaged\n');
+  for (const name of ['LICENSE', 'THIRD_PARTY_LICENSES.md']) await writeFile(join(dir, name), 'licence text\n');
   return { root, dir, output: join(root, 'Chariox-1.2.3.pkg') };
 }
 
@@ -92,10 +95,12 @@ test('the release bundle\'s darwin layout is accepted, and chariox-cli is packag
   const fixture = await bundle(t);
   await writeFile(join(fixture.dir, 'bin/chariox-relay'), Buffer.concat([ARM64, Buffer.from('relay')]), { mode: 0o755 });
   await rm(join(fixture.dir, 'SHA256SUMS'));
-  for (const name of ['LICENSE', 'manifest.json', 'manifest.sig']) await writeFile(join(fixture.dir, name), 'not packaged\n');
+  for (const name of ['manifest.json', 'manifest.sig']) await writeFile(join(fixture.dir, name), 'not packaged\n');
   const plan = await packagePlan(parseArguments(args(fixture, ['--unsigned']), {}));
   assert.deepEqual(plan.release.binaries.map(binary => binary.name), ['chariox', 'chariox-app-node-worker', 'chariox-app-package', 'chariox-app-wasm-worker', 'chariox-kernel', 'chariox-relay']);
-  assert.deepEqual(plan.release.ignored, ['LICENSE', 'manifest.json', 'manifest.sig']);
+  assert.deepEqual(plan.release.ignored, ['manifest.json', 'manifest.sig']);
+  for (const name of ['LICENSE', 'THIRD_PARTY_LICENSES.md'])
+    assert.ok(plan.payload.some(entry => entry.path === `${PACKAGE_DIR}/${name}` && entry.mode === 0o444));
   assert.equal(plan.payload.find(entry => entry.path === `${PACKAGE_DIR}/bin.sha256`).content.split('\n').filter(Boolean)
     .map(line => line.split('  ')[1]).join(), '/usr/local/bin/chariox,/usr/local/bin/chariox-app-node-worker,/usr/local/bin/chariox-app-package,/usr/local/bin/chariox-app-wasm-worker,/usr/local/bin/chariox-kernel,/usr/local/bin/chariox-relay');
   // An older bundle's chariox-cli still installs beside it.

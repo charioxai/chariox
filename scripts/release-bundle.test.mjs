@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, createPrivateKey, generateKeyPairSync, sign } from 'node:crypto';
@@ -36,6 +38,7 @@ async function bundleInputs(root, target) {
   await mkdir(join(source, 'deploy/release-bundle'), { recursive: true });
   await copyFile(join(repository, 'deploy/release-bundle/install.sh'), join(source, 'deploy/release-bundle/install.sh'));
   await put(join(source, 'LICENSE'), 'license');
+  await put(join(source, 'THIRD_PARTY_LICENSES.md'), 'third-party licences');
   await put(join(source, 'apps/kernel/src/local/api/types.rs'), 'pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1013;\n');
   const sliceBuildContext = join(root, 'slice-build-context');
   await put(join(sliceBuildContext, 'apps/kernel/slice-linux-docker/runtime-source-roots.txt'), 'apps/kernel\n');
@@ -96,9 +99,9 @@ test('a Linux bundle is assembled, signed and verified, and any change is refuse
   assert.equal(mode('lib/chariox/display-codecs/COPYING.VAAPI-MIT'), '0644');
   assert.equal(mode('lib/chariox/display-codecs/FFMPEG-NOTICE.txt'), '0644');
   assert.equal(mode('bin/chariox-app-node-worker'), '0555');
-  assert.deepEqual(['bin/chariox', 'install.sh', 'LICENSE',
+  assert.deepEqual(['bin/chariox', 'install.sh', 'LICENSE', 'THIRD_PARTY_LICENSES.md',
     'share/chariox/slice-build-context/apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh'].map(mode),
-    ['0755', '0755', '0644', '0755']);
+    ['0755', '0755', '0644', '0644', '0755']);
   assert.equal(assembled.files, manifest.files.length);
 
   await assert.rejects(verifyBundle(options.output, releasePublic), /manifest\.sig/);
