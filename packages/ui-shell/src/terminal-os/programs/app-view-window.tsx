@@ -56,7 +56,7 @@ import { formatRecoveryExport, type AppViewHandoffPhase, type AppViewRecoverySta
 import { startAppViewSession, type AppViewFailure, type AppViewSession } from "./app-view-session.js"
 import { ActionControl } from "../action-control.js"
 import { InstalledAppIcon } from "../dock.js"
-import { useScreenLocked } from "../screen-lock-context.js"
+import { useScreenBlanked, useScreenLocked } from "../screen-lock-context.js"
 import { useCompact } from "../use-compact.js"
 import { useDictation } from "../use-dictation.js"
 import { reportUiError } from "../ui-error.js"
@@ -165,8 +165,9 @@ export function AppViewWindow({
   const phoneRef = useRef(phone)
   phoneRef.current = phone
   const screenLocked = useScreenLocked()
+  const screenBlanked = useScreenBlanked()
   const foreground = useRef(false)
-  const viewVisible = !screenLocked && deskActive && !tab?.minimized && (!phone || focused)
+  const viewVisible = !screenLocked && !screenBlanked && deskActive && !tab?.minimized && (!phone || focused)
   const viewVisibleRef = useRef(viewVisible)
   viewVisibleRef.current = viewVisible
   const slot0Ref = useRef<HTMLDivElement>(null)
