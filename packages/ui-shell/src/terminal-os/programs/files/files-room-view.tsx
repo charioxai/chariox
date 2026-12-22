@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Files view of a Room: that Room's machine only, the whole machine, starting in the Room's workspace when it has one.
-import type { Dispatch } from "react"
+import { memo, useCallback, type Dispatch } from "react"
 import type { FilesRegistryApi, KernelId, Store } from "@chariox/terminal-domain"
 
 import type { FilesBrowserProps } from "./files-browser.js"
@@ -25,6 +25,7 @@ export type FilesRoomViewProps = {
   readonly split?: FilesBrowserProps["split"]
 }
 
-export function FilesRoomView({ files, kernel, state, dispatch, device, start, request, detect, split }: FilesRoomViewProps) {
-  return <FilesBrowserView registry={files} kernel={kernel} picker={null} names={() => kernel.name} state={state} dispatch={dispatch} device={device} start={start} request={request} split={split} {...(detect ? { detect } : {})} />
-}
+export const FilesRoomView = memo(function FilesRoomView({ files, kernel, state, dispatch, device, start, request, detect, split }: FilesRoomViewProps) {
+  const names = useCallback(() => kernel.name, [kernel.name])
+  return <FilesBrowserView registry={files} kernel={kernel} picker={null} names={names} state={state} dispatch={dispatch} device={device} start={start} request={request} split={split} {...(detect ? { detect } : {})} />
+})

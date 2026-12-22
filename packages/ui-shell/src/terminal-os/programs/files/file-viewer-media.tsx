@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // One mounted browser element per media revision. Its blob lives until the viewer discards the element.
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { filePathRefusal, type FileInfo, type KernelFiles } from "@chariox/terminal-domain/files"
 
 import { DelayedLoadingMark } from "./delayed-loading-mark.js"
@@ -21,7 +21,7 @@ type Props = {
   readonly undrawable: ReactNode
 }
 
-export function MediaView({ files, path, info, format, refreshing, ready, failed, undrawable }: Props) {
+export const MediaView = memo(function MediaView({ files, path, info, format, refreshing, ready, failed, undrawable }: Props) {
   const [url, setUrl] = useState<string | null>(null)
   const [drawn, setDrawn] = useState<"waiting" | "drawn" | "fallback">("waiting")
   const ownedUrl = useRef<string | null>(null)
@@ -78,4 +78,4 @@ export function MediaView({ files, path, info, format, refreshing, ready, failed
       : <iframe className="files-viewer-pdf" src={url} title={name} onLoad={loaded} onErrorCapture={fallback} />}
     {drawn === "waiting" ? <div className="files-viewer-loading"><DelayedLoadingMark /></div> : null}
   </>
-}
+})

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { DragEvent, MouseEvent } from "react"
+import { memo, type DragEvent, type MouseEvent } from "react"
 import type { FileEntry } from "@chariox/terminal-domain"
 
 import { Icon } from "../../icon.js"
@@ -41,6 +41,6 @@ export function entryProps(entry: FileEntry, context: EntryContext, order: reado
 const extensionOf = (name: string) => name.includes(".") && !name.startsWith(".") || name.lastIndexOf(".") > 0 ? name.slice(name.lastIndexOf(".") + 1, name.lastIndexOf(".") + 5).toUpperCase() : ""
 
 /** The folder icon, or a file's extension in the same small tile. */
-export function EntryGlyph({ entry }: { readonly entry: FileEntry }) {
+export const EntryGlyph = memo(function EntryGlyph({ entry }: { readonly entry: FileEntry }) {
   return entry.kind === "directory" ? <Icon name="folder" className="files-glyph" /> : <span className="files-glyph files-glyph-file" aria-hidden="true">{extensionOf(entry.name)}</span>
-}
+})

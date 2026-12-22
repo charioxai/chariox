@@ -15128,3 +15128,26 @@ test("1394 Wave 175: AgentTotalsMarks, Markup, ScrollableMessage, SourcesPane, K
   const scrollSrc = readFileSync(new URL("../../src/terminal-os/notification-center/scrollable-message.tsx", import.meta.url), "utf8")
   assert.match(scrollSrc, /if \(view\.document\.hidden\) return/, "ScrollableMessage shared ResizeObserver must skip hidden documents")
 })
+
+test("1394 Wave 176: FilesTree, FilesList, FilesIcons, EntryGlyph, FilesTransferList, FilesRoomView, MarkdownView, and MediaView memoize", async () => {
+  const { FilesTree } = await import("./programs/files/files-tree.js")
+  const { FilesList, FilesIcons } = await import("./programs/files/files-list.js")
+  const { EntryGlyph } = await import("./programs/files/files-entry.js")
+  const { FilesTransferList } = await import("./programs/files/files-transfers.js")
+  const { FilesRoomView } = await import("./programs/files/files-room-view.js")
+  const { MarkdownView } = await import("./programs/files/file-viewer-markdown.js")
+  const { MediaView } = await import("./programs/files/file-viewer-media.js")
+
+  for (const [name, comp] of [
+    ["FilesTree", FilesTree],
+    ["FilesList", FilesList],
+    ["FilesIcons", FilesIcons],
+    ["EntryGlyph", EntryGlyph],
+    ["FilesTransferList", FilesTransferList],
+    ["FilesRoomView", FilesRoomView],
+    ["MarkdownView", MarkdownView],
+    ["MediaView", MediaView],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+})

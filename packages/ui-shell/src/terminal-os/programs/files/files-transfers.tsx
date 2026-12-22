@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { memo } from "react"
 import type { KernelId } from "@chariox/terminal-domain"
 import { finishedTransferStates, type FileTransfer, type FileTransferState } from "@chariox/terminal-domain/files"
 
@@ -50,7 +51,7 @@ export function runningProgress(rows: readonly TransferRow[]): { readonly percen
 
 const percentOf = (row: TransferRow) => row.total > 0 ? `${Math.min(100, Math.floor(row.done * 100 / row.total))}%` : null
 
-export function FilesTransferList({ rows, cancel }: { readonly rows: readonly TransferRow[]; readonly cancel: (row: TransferRow) => void }) {
+export const FilesTransferList = memo(function FilesTransferList({ rows, cancel }: { readonly rows: readonly TransferRow[]; readonly cancel: (row: TransferRow) => void }) {
   return <div className="files-transfers" data-files-transfers>
     {rows.map(row => {
       const finished = finishedStates.has(row.state)
@@ -62,4 +63,4 @@ export function FilesTransferList({ rows, cancel }: { readonly rows: readonly Tr
       </div>
     })}
   </div>
-}
+})
