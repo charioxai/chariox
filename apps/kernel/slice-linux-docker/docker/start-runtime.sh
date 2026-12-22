@@ -114,6 +114,11 @@ screen -L -Logfile "$PROVIDER_BRIDGE_LOG" -dmS chariox-slice-provider-bridge env
   CHARIOX_SLICE_PROVIDER_BRIDGE_PORT_RANGES="$CODEX_PORT_RANGE,$OPENCODE_PORT_RANGE" \
   CHARIOX_SLICE_PROVIDER_BRIDGE_READY_FILE="$PROVIDER_BRIDGE_READY_FILE" \
   python3 "$ROOT/runtime-process-owner.py" run --record "$PRIVATE_RUNTIME_ROOT/bridge-owner.json" -- node "$ROOT/provider-port-bridge.mjs"
+# screen -dmS returns before its session is listed, so an unlisted session is not yet an exited bridge.
+if ! wait_for_screen_session chariox-slice-provider-bridge "provider bridge"; then
+  cat "$PROVIDER_BRIDGE_LOG" >&2 || true
+  exit 1
+fi
 for attempt in $(seq 1 40); do
   if [[ -s "$PROVIDER_BRIDGE_READY_FILE" ]]; then
     break
