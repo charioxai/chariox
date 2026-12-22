@@ -55,7 +55,7 @@ export const MachineTree = memo(function MachineTree({onAction, ...props}: Machi
 })
 
 /** One table and phone drill-down for machine rows from either host. */
-export function MachineTable<Row extends TableRow, Offline extends OfflineRow & { readonly kind?: string }>({
+function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { readonly kind?: string }>({
   focus = null, onFocusApplied, rows, offline, machines, kernels, navigator, busy: machineBusy,
   onRemove, onRemoveKernel, notify, detail, state, menu, updateAdvice, jobTargets = machines,
 }: MachineTreeProps<Row, Offline> & {
@@ -265,3 +265,5 @@ export function MachineTable<Row extends TableRow, Offline extends OfflineRow & 
     {killAll && <Overlay label="Confirm action" className="app-popup" layer="app-popup-layer" deferFocus={phone ? "after-transition" : false} onClose={() => setKillAll(null)}><div className="app-popup-body"><p>Kill all processes of {killAll.label}?</p><div className="dialog-actions"><button type="button" className="button-secondary" data-autofocus onClick={() => setKillAll(null)}>Cancel</button><button type="button" className="button-danger" data-solid="true" data-action="confirm-action" onClick={() => void stop(killAll)}>Kill all</button></div></div></Overlay>}
   </>
 }
+
+export const MachineTable = memo(MachineTableImpl) as typeof MachineTableImpl

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { type CSSProperties, type ReactElement, useLayoutEffect, useRef } from "react"
+import { memo, type CSSProperties, type ReactElement, useLayoutEffect, useRef } from "react"
 import {
   IconChevronDown,
   IconGitCompare,
@@ -147,7 +147,7 @@ export type WorkspaceSidebarPanelView = {
   readonly actionDialog: WorkspaceActionDialogView | null
 }
 
-export function WorkspaceSidebarPanel({ state }: { readonly state: WorkspaceSidebarPanelView }): ReactElement {
+export const WorkspaceSidebarPanel = memo(function WorkspaceSidebarPanel({ state }: { readonly state: WorkspaceSidebarPanelView }): ReactElement {
   return (
     <PanelShell
       title="Workspace"
@@ -227,7 +227,7 @@ export function WorkspaceSidebarPanel({ state }: { readonly state: WorkspaceSide
       {state.actionDialog ? <WorkspaceActionDialog dialog={state.actionDialog} /> : null}
     </PanelShell>
   )
-}
+})
 
 function WorkspaceDirectoryEditor({ editor }: { readonly editor: WorkspaceDirectoryEditorView }): ReactElement {
   return (

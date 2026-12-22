@@ -15549,3 +15549,23 @@ test("1394 Wave 193: PanelShell, ToastRegion, Modal, Screenshot editor component
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
 })
+
+test("1394 Wave 194: DataTable, MachineTable, WorkspaceSidebarPanel, ExtensionsSidebarPanel, WorkspaceFileViewer, and RoomBoundBrowserPage memoize", async () => {
+  const { DataTable } = await import("./data-table.js")
+  const { MachineTable } = await import("./machines/machine-tree.js")
+  const { WorkspaceSidebarPanel } = await import("../react/terminal/WorkspaceSidebarPanelMount.js")
+  const { ExtensionsSidebarPanel } = await import("../react/terminal/ExtensionsSidebarPanelMount.js")
+  const { WorkspaceFileViewer } = await import("../react/terminal/WorkspaceFileViewerMount.js")
+  const { RoomBoundBrowserPage } = await import("../kernel-browser/RoomBoundBrowserPage.js")
+
+  for (const [name, comp] of [
+    ["DataTable", DataTable],
+    ["MachineTable", MachineTable],
+    ["WorkspaceSidebarPanel", WorkspaceSidebarPanel],
+    ["ExtensionsSidebarPanel", ExtensionsSidebarPanel],
+    ["WorkspaceFileViewer", WorkspaceFileViewer],
+    ["RoomBoundBrowserPage", RoomBoundBrowserPage],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+})

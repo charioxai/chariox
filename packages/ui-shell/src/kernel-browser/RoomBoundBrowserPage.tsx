@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {runtimeCardCopy} from "@chariox/kernel-client/runtime-card-types"
-import {useEffect,useRef,useState} from "react"
+import {memo,useEffect,useRef,useState} from "react"
 import {retryDelayAfter} from "@chariox/terminal-domain"
 import type {KernelId,RoomBrowserBinding,RoomBrowserRegion,RoomEnvironmentSnapshot} from "@chariox/terminal-domain"
 import type {RoomBrowserHost} from "@chariox/ui-web-platform/room-browser-host"
@@ -10,7 +10,7 @@ import type {RoomBrowserPage} from "@chariox/kernel-transport/room-browser-page"
 import {RoomBrowserPresentationChanged} from "@chariox/kernel-transport/room-browser-presentation"
 export type RoomBrowserPageProps={readonly host:RoomBrowserHost;readonly kernelId:KernelId;readonly binding:RoomBrowserBinding;readonly region:RoomBrowserRegion;readonly context:BoundRoomBrowserContext;readonly onPaint?:()=>void;readonly onError?:(message:string)=>void;readonly focused?:boolean}
 /** The measured native content rectangle is the only document-to-desktop conversion. */
-export function RoomBoundBrowserPage({host,kernelId,binding,region,context,onPaint,onError}:RoomBrowserPageProps) {
+export const RoomBoundBrowserPage = memo(function RoomBoundBrowserPage({host,kernelId,binding,region,context,onPaint,onError}:RoomBrowserPageProps) {
   const tabId=region.tab_id
   const paintedCallback=useRef(onPaint);paintedCallback.current=onPaint
   const errorCallback=useRef(onError);errorCallback.current=onError
@@ -147,4 +147,4 @@ export function RoomBoundBrowserPage({host,kernelId,binding,region,context,onPai
     }
   },[host,kernelId,binding.session_id,binding.environment_id,tabId,region.generation,region.document_id,region.viewport_width,region.viewport_height,context])
   return <section data-room-bound-page data-room-session={binding.session_id} data-room-environment={binding.environment_id} style={{position:"relative",width:region.viewport_width,height:region.viewport_height,overflow:"hidden"}}><canvas ref={canvas} tabIndex={0} aria-label="Room browser page" style={{position:"absolute",display:"block",objectFit:"fill",visibility:"hidden"}} /><button ref={showPage} type="button" data-room-show-page hidden={!needsActivation} style={{position:"absolute",left:region.rect.x,top:region.rect.y}}>{runtimeCardCopy.popup_browser_region.show_page}</button></section>
-}
+})

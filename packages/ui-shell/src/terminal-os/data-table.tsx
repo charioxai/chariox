@@ -2,7 +2,7 @@
 // Shared desktop data table primitive: fixed <colgroup> column widths, clickable sortable headers
 // with SVG indicators (zero textContent, zero horizontal shift), right-aligned tabular numbers,
 // and consistent loading/empty states.
-import { useMemo, useState, type ReactNode, type RefObject } from "react"
+import { memo, useMemo, useState, type ReactNode, type RefObject } from "react"
 import { Icon } from "./icon.js"
 import { LoadingMark } from "./loading-mark.js"
 
@@ -121,7 +121,7 @@ export interface DataTableProps<Row> {
   readonly scroll?: DataTableScrollOptions
 }
 
-export function DataTable<Row>({
+function DataTableImpl<Row>({
   columns,
   rows,
   renderRow,
@@ -221,3 +221,5 @@ export function DataTable<Row>({
     {content}
   </div>
 }
+
+export const DataTable = memo(DataTableImpl) as typeof DataTableImpl
