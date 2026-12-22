@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::DaemonError;
-use crate::local::ComponentId;
+use crate::local::{ComponentId, InstallMethod};
 
 pub(super) const RECORDS_DIR: &str = ".config/chariox";
 pub(super) const RECORDS_FILE_NAME: &str = "provider-updates.json";
@@ -19,6 +19,8 @@ const LOCK_FILE: &str = ".config/chariox/provider-updates.lock";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct InstallRecord {
     pub(super) component_id: ComponentId,
+    #[serde(default)]
+    pub(super) install_method: Option<InstallMethod>,
     pub(super) installed_version: Option<String>,
     /// The newest release of the install's channel at the last successful check.
     pub(super) latest_version: Option<String>,
@@ -37,6 +39,7 @@ impl InstallRecord {
     pub(super) fn new(component_id: ComponentId) -> Self {
         Self {
             component_id,
+            install_method: None,
             installed_version: None,
             latest_version: None,
             skipped_version: None,
