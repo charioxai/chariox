@@ -646,6 +646,60 @@ fn row_1546_the_first_drawn_ringing_screen_of_each_call_is_logged_once_with_its_
     assert_eq!(drawn().len(), 1, "a call that ended first is not logged");
 }
 
+#[cfg(unix)]
+#[test]
+fn row_1546_the_ring_program_is_told_once_which_call_has_its_screen_drawn() {
+    crate::test_support::isolated_env_test!();
+    let session = tempfile::tempdir().unwrap();
+    std::env::set_var("XDG_RUNTIME_DIR", session.path());
+    let harness = LocalRouterTestHarness::new();
+    let state = harness.runtime_state();
+    signal(&harness, ModemSignal::Modems);
+    let end = |scope: &str, card: &RuntimeInteraction| {
+        tap(&harness, scope, card, "decline");
+        wait_until(&harness, "the call to end", || {
+            ringing_cards(&harness, "phone").is_empty()
+        });
+    };
+
+    // No ring program: nothing listens, and the call goes on.
+    let (_, scope, card) = ring(&harness, "+491705550101");
+    state.call_screen_drawn(card.id(), 0);
+    end(&scope, &card);
+
+    let path = session
+        .path()
+        .join(crate::calls::ring_program::RING_PROGRAM_SOCKET);
+    let ring_program = std::os::unix::net::UnixDatagram::bind(path).unwrap();
+    ring_program.set_nonblocking(true).unwrap();
+    let told = || {
+        let mut message = [0; 64];
+        let length = ring_program.recv(&mut message).ok()?;
+        Some(String::from_utf8(message[..length].to_vec()).unwrap())
+    };
+    let (modem_call_id, scope, card) = ring(&harness, "+491705550102");
+    assert_eq!(told(), None, "a card is no drawn screen");
+    state.call_screen_drawn("call-ring-another", 0);
+    assert_eq!(told(), None);
+    state.call_screen_drawn(card.id(), 0);
+    state.call_screen_drawn(card.id(), 0);
+    assert_eq!(told(), Some(modem_call_id));
+    assert_eq!(told(), None, "once for each call");
+    end(&scope, &card);
+
+    // Nobody reads any more: the kernel does not wait.
+    let filler = std::os::unix::net::UnixDatagram::unbound().unwrap();
+    filler.set_nonblocking(true).unwrap();
+    let path = session
+        .path()
+        .join(crate::calls::ring_program::RING_PROGRAM_SOCKET);
+    while filler.send_to(b"0", &path).is_ok() {}
+    let (_, _, card) = ring(&harness, "+491705550103");
+    let started = Instant::now();
+    state.call_screen_drawn(card.id(), 0);
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
 #[test]
 fn cell_1_a_ringing_call_reaches_every_client_and_is_answered_or_declined_from_any_with_the_history_right(
 ) {

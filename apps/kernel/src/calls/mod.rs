@@ -22,6 +22,7 @@ pub mod policy;
 pub mod qmi_voice;
 pub mod remote_audio;
 pub mod resampler;
+pub(crate) mod ring_program;
 pub mod speaker_profile;
 pub mod system_prompt;
 pub mod turn_timing;
