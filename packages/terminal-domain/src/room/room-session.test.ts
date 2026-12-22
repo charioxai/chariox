@@ -278,6 +278,26 @@ test("Room activity reads the kernel's status enum, including an error without a
   await h.room.close()
 })
 
+test("a fresh answer that says the same leaves the Room's agents and lists the same objects, so nothing shown from them is drawn again", async () => {
+  const h = harness(); await settle()
+  const before = h.room.state.get()
+  let working = false
+  h.link.answer = request => {
+    if (!("GetSessionState" in request)) return outline()
+    const snapshot = state()
+    if (working) Object.assign(snapshot.SessionState.agent_activity.a1, { working: true })
+    return snapshot
+  }
+  await h.room.refresh()
+  const same = h.room.state.get()
+  for (const part of ["agents", "interactions", "decisions", "sudoWindows", "setup"] as const) assert.equal(same[part], before[part], part)
+  working = true
+  await h.room.refresh()
+  assert.notEqual(h.room.state.get().agents[0], before.agents[0], "an agent that changed is a new one")
+  assert.equal(h.room.state.get().decisions, before.decisions)
+  await h.room.close()
+})
+
 test("a Room opened while its kernel is offline retries the link and loads when it returns", async () => {
   const offline = new FakeLink(kernelId("k1")), online = new FakeLink(kernelId("k1"))
   offline.statusValue = { state: "unreachable", reason: "kernel offline" }

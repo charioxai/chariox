@@ -160,7 +160,7 @@ const ConnectedAssistantThread = memo(function ConnectedAssistantThread({
       data-assistant-machine={assistant.kernel_id}
     >
       <AgentPane
-        tab={tab}
+        windowTab={() => tab}
         navigator={navigator}
         kernelId={assistant.kernel_id}
         roomId={session.roomId}
@@ -175,7 +175,6 @@ const ConnectedAssistantThread = memo(function ConnectedAssistantThread({
         focused={focused}
         deskActive={deskActive}
         initialTranscriptParts={compact ? 4 : undefined}
-        refreshing={state.refreshing}
         ready={state.phase === "ready"}
         onFocus={onFocus}
       />

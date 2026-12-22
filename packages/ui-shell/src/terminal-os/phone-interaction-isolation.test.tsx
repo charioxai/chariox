@@ -8373,7 +8373,7 @@ test("1394 Wave 84: PhonePromptSettings skips kernel heartbeats, AgentPane narro
   let primaryPaneCommits = 0
   let secondaryPaneCommits = 0
   const targetAgent = { kernelId: "k1" as never, sessionId: "r1", agentId: "a1" }
-  const roomTab = { id: "t-r1", kind: "room", title: "Room 1", kernel: "k1", roomId: "r1" } as unknown as Parameters<typeof agentPaneMod.AgentPane>[0]["tab"]
+  const windowTab = (() => ({ id: "t-r1", kind: "room", title: "Room 1", kernel: "k1", roomId: "r1" })) as unknown as Parameters<typeof agentPaneMod.AgentPane>[0]["windowTab"]
   const emptyAudit: Parameters<typeof agentPaneMod.AgentPane>[0]["audit"] = []
 
   await act(async () => root.render(
@@ -8400,9 +8400,8 @@ test("1394 Wave 84: PhonePromptSettings skips kernel heartbeats, AgentPane narro
             active={false}
             ready={true}
             deskActive={true}
-            tab={roomTab}
+            windowTab={windowTab}
             audit={emptyAudit}
-            refreshing={false}
           />
         </Profiler>
         <Profiler id="secondary-pane" onRender={() => { secondaryPaneCommits += 1 }}>
@@ -8417,9 +8416,8 @@ test("1394 Wave 84: PhonePromptSettings skips kernel heartbeats, AgentPane narro
             active={false}
             ready={true}
             deskActive={true}
-            tab={roomTab}
+            windowTab={windowTab}
             audit={emptyAudit}
-            refreshing={false}
           />
         </Profiler>
       </passkeyCtxMod.PasskeyContext.Provider>
@@ -9610,7 +9608,7 @@ test("1394 Wave 92: prototypeStyles replaces model-chooser-list, pane-status, an
   const target = { kernelId: "k1", sessionId: "r1", agentId: "a1" } as never
   await act(async () => root.render(
     <>
-      <AgentConfig navigator={fakeNav} target={target} agent={{ id: "a1", name: "Primary", provider: "codex" } as never} idle={true} status={<AgentDot status="idle" />} />
+      <AgentConfig session={fakeNav} navigator={fakeNav} target={target} agent={{ id: "a1", name: "Primary", provider: "codex" } as never} idle={true} status={<AgentDot status="idle" />} />
       <SubAgentConfig name="Helper" settings={{ provider: "codex" } as never} idle={false} status={<AgentDot status="working" />} />
     </>,
   ))

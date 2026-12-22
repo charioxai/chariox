@@ -28,10 +28,13 @@ export interface PaneAppLinkRenderer {
 /** Lazy rich deep-link renderer for Agent Pane transcripts. */
 export const PaneAppLinkContext = createContext<PaneAppLinkRenderer | undefined>(undefined)
 
+/** An agent a message can name with @. */
+export type Mentioned = Pick<RoomAgent, "id" | "name">
+
 export const PaneMentionContext = createContext<{
   readonly kernelId?: string
   readonly roomId?: string
-  readonly agents: readonly Pick<RoomAgent, "id" | "name">[]
+  readonly agents: readonly Mentioned[]
   readonly go: (id: string) => void
   readonly openFile?: (path: string) => void
   readonly locateFile?: (path: string) => PaneFileLocation | null
@@ -60,7 +63,7 @@ export const FileReference = memo(function FileReference({ path, children }: { r
 
 const FILE_REF_PATTERN = /(?<![\w:/])((?:\/|\.{1,2}\/)?(?:[\w@.-]+\/)+[\w@.-]+(?::[1-9]\d*(?::[1-9]\d*)?)?|[\w@.-]+\.[a-z0-9]+:[1-9]\d*(?::[1-9]\d*)?)/gi
 
-type MentionAgents = readonly Pick<RoomAgent, "id" | "name">[]
+type MentionAgents = readonly Mentioned[]
 type MentionMatcher = { readonly pattern: RegExp; readonly byName: ReadonlyMap<string, string> } | null
 const mentionMatchers = new WeakMap<MentionAgents, MentionMatcher>()
 

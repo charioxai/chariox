@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { keepIdentity } from "../data/merge.js"
 import { nextRoomStateReadOrder } from "./room-state-read-order.js"
 import { roomSudoBanners } from "./room-sudo.js"
 import type { SkillCatalogEvent } from "../requests/skills-v2-requests.js"
@@ -235,7 +236,8 @@ export function startRoomSession(deps: {
   const changeSetup = async (shown: RoomState["setup"], send: () => Promise<unknown>) => {
     const before = state.get().setup
     set({ setup: shown })
-    try { await send() } catch (error) { if (state.get().setup === shown) set({ setup: before }); throw error }
+    const asked = state.get().setup
+    try { await send() } catch (error) { if (state.get().setup === asked) set({ setup: before }); throw error }
     await refresh()
   }
   const stops = createStore<{ readonly waits: readonly string[]; readonly wakes: readonly string[] }>({ waits: [], wakes: [] })
@@ -314,9 +316,10 @@ export function startRoomSession(deps: {
   const announced = new Map<string, Record<string, unknown>>()
   const acknowledged = new Set<string>()
   const acknowledging = new Map<string, Promise<AcknowledgeResult>>()
+  // Every answer of the kernel is read anew; what it leaves as it was stays the same object, so only what changed is drawn again.
   const set = (update: Partial<RoomState>) => {
     if (closed || state.get().phase === "archived") return
-    state.update(previous => ({ ...previous, ...update }))
+    state.update(previous => keepIdentity(previous, { ...previous, ...update }))
   }
   // A read the kernel failed (a state too large for the relay, a refusal) is not asked again by every event of a busy Room:
   // the next read waits a growing pause, and one timer reads again when it ends, so the Room recovers without events too.
@@ -672,7 +675,7 @@ export function startRoomSession(deps: {
       // another detach is redundant and can stall streaming until it times out.
       retiredAttachments.clear()
       // What reads `attachment()` (the navigator's held Room) reads it again now that the view watches it.
-      set({})
+      if (!closed) state.update(previous => ({ ...previous }))
     }, error => readFailed(error, epoch, everything)).finally(() => { if (subscribing === following) subscribing = null })
     subscribing = following
   }

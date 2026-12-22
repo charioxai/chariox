@@ -26,7 +26,6 @@ type CarriedRoomSlice = {
   readonly listed: RoomAgent | undefined
   readonly transcript: RoomTranscript | undefined
   readonly phase: string
-  readonly refreshing: boolean
 }
 
 export type Controls = NonNullable<ReturnType<typeof useCarryAgent>>
@@ -40,12 +39,12 @@ export const CarriedPane = memo(function CarriedPane({ carry, carried, shortcut 
     const listed = state.agents.find(candidate => candidate.id === carried.target.agentId)
     const transcript = state.transcripts[carried.target.agentId]
     const prev = roomCache.current
-    if (prev && prev.listed === listed && prev.transcript === transcript && prev.phase === state.phase && prev.refreshing === state.refreshing) return prev
-    const next: CarriedRoomSlice = { listed, transcript, phase: state.phase, refreshing: state.refreshing }
+    if (prev && prev.listed === listed && prev.transcript === transcript && prev.phase === state.phase) return prev
+    const next: CarriedRoomSlice = { listed, transcript, phase: state.phase }
     roomCache.current = next
     return next
   }, [carried.session, carried.target.agentId])
-  const { listed, transcript, phase, refreshing } = useSyncExternalStore(carried.session.state.subscribe, getCarriedSlice)
+  const { listed, transcript, phase } = useSyncExternalStore(carried.session.state.subscribe, getCarriedSlice)
   const unreachable = useKernelUnreachable(carry.navigator, carried.target.kernelId)
   const agent = listed && shownOnKernel(listed, unreachable)
   const token = useRef<HTMLDivElement>(null)
@@ -93,7 +92,7 @@ export const CarriedPane = memo(function CarriedPane({ carry, carried, shortcut 
     {carried.mode === "token" ? <div ref={token} className={`carry-token${agent.status === "working" ? " working" : ""}`} style={followerPlace(carry.pointer.current.x, carry.pointer.current.y)} role="button" tabIndex={0} aria-label={`${agent.name} is travelling with you. Click or press ${label} to open.`} onClick={carry.toggle} onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); carry.toggle() } }}>
       <ProviderIcon provider={agent.provider} /><span className="carry-token-tail">{label}</span>
       <ActionControl action="agent.carry"><button type="button" className="carry-token-close" data-carry-action="close-token" aria-label="Stop carrying the agent" onClick={event => { event.stopPropagation(); carry.forget() }} onKeyDown={event => event.stopPropagation()}><Icon name="close" /></button></ActionControl>
-    </div> : <AgentPane interactionBrowser={carried.interactionBrowser} navigator={carry.navigator} kernelId={carried.target.kernelId} roomId={carried.target.sessionId} agent={agent} tab={carried.tab} session={carried.session} transcript={transcript} audit={EMPTY_AUDIT} active={carried.focused} focused={carried.focused} refreshing={refreshing} ready={phase === "ready"} onFocus={carry.focus} canControlGoal={carried.canControlGoal === true}
+    </div> : <AgentPane interactionBrowser={carried.interactionBrowser} navigator={carry.navigator} kernelId={carried.target.kernelId} roomId={carried.target.sessionId} agent={agent} windowTab={() => carried.tab} session={carried.session} transcript={transcript} audit={EMPTY_AUDIT} active={carried.focused} focused={carried.focused} ready={phase === "ready"} onFocus={carry.focus} canControlGoal={carried.canControlGoal === true}
       floating={{ style: { left: carried.rect.x, top: carried.rect.y, width: carried.rect.width, height: carried.rect.height }, className: `carry-panel${entering ? " entering" : ""}${carried.restoreRect ? " maximized" : ""}${gesture ? ` ${gesture}` : ""}`, drag: event => begin(event, null),
         actions: <>
           <ActionControl action="agent.carry"><button type="button" className="pane-action" data-carry-action="collapse" data-tooltip-shortcut="carryAgent" data-tooltip="Collapse to cursor" data-tooltip-placement="bottom" aria-label="Collapse to cursor" onClick={carry.collapse}><Icon name="minus" /></button></ActionControl>
