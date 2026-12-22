@@ -1957,7 +1957,7 @@ export class BrowserKernelClient {
       sessionId: subscription.sessionId,
       attachmentId: subscription.attachmentId,
       scope: subscription.scope,
-    })
+    }, true)
   }
 
   private recoverEventLane(
@@ -1965,6 +1965,7 @@ export class BrowserKernelClient {
     message: string,
     logEvent: string,
     fields: Record<string, unknown>,
+    subscriptionEnded = false,
   ): void {
     this.heartbeatWatchdog.stopLane(lane)
     // A normal socket close may race a watchdog callback. The close handler
@@ -1987,7 +1988,7 @@ export class BrowserKernelClient {
       recoverable: true,
       pendingRequestCount: this.pendingCount(lane),
       diagnostic: { code: 4000, reason: message, wasClean: false },
-    })
+    }, { subscriptionEnded })
   }
 
   private requireRelayTarget(): RelayTarget {

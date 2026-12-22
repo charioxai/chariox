@@ -911,19 +911,19 @@ test("browser kernel heartbeat timeout does not re-close an already closed event
 test("browser kernel resumes its lane when the kernel ends one subscription of it", () => {
   const client = new BrowserKernelClient(bootstrap())
   const closedLanes: string[] = []
-  const reconnectClosures: Array<{ lane: string; message: string; recoverable: boolean }> = []
+  const reconnectClosures: Array<{ lane: string; message: string; recoverable: boolean; subscriptionEnded?: boolean }> = []
   const internals = client as unknown as {
     heartbeatWatchdog: { stopLane(lane: "event" | "inventory_event"): void }
     reconnectController: {
       canRecoverLane(lane: "event" | "inventory_event"): boolean
-      handleEventSocketClosed(input: { lane: string; message: string; recoverable: boolean }): void
+      handleEventSocketClosed(input: { lane: string; message: string; recoverable: boolean }, options?: { subscriptionEnded?: boolean }): void
     }
     socketLifecycle: { isOpen(lane: "event" | "inventory_event"): boolean; close(lane: "event" | "inventory_event"): Promise<void> }
   }
   internals.heartbeatWatchdog = { stopLane: () => undefined }
   internals.reconnectController = {
     canRecoverLane: () => true,
-    handleEventSocketClosed: (input) => reconnectClosures.push(input),
+    handleEventSocketClosed: (input, options) => reconnectClosures.push({ ...input, ...options }),
   }
   internals.socketLifecycle = { isOpen: () => true, close: async (lane) => { closedLanes.push(lane) } }
 
@@ -932,8 +932,8 @@ test("browser kernel resumes its lane when the kernel ends one subscription of i
   }).handleSubscriptionEnded("event", { sessionId: "session-1", attachmentId: "attachment-1", scope: "session" })
 
   assert.deepEqual(closedLanes, ["event"])
-  assert.deepEqual(reconnectClosures.map(({ lane, message, recoverable }) => ({ lane, message, recoverable })), [
-    { lane: "event", message: "kernel subscription ended", recoverable: true },
+  assert.deepEqual(reconnectClosures.map(({ lane, message, recoverable, subscriptionEnded }) => ({ lane, message, recoverable, subscriptionEnded })), [
+    { lane: "event", message: "kernel subscription ended", recoverable: true, subscriptionEnded: true },
   ])
 })
 

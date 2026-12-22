@@ -61,6 +61,8 @@ export class BrowserKernelReconnectController {
   private carrierSwitchGeneration: number | null = null
   private resumedAtMs: number | null = null
   private quickDrops = 0
+  // Row 1617: the kernel ended a subscription and that counted as a quick drop; a resume refused by the device lock takes it back.
+  private quickDropMayBeLock = false
   private refusals = 0
   private retryNotBeforeMs = 0
   private kernelReloadUntilMs: number | null = null
@@ -98,7 +100,7 @@ export class BrowserKernelReconnectController {
     readonly recoverable: boolean
     readonly pendingRequestCount: number
     readonly diagnostic: SocketCloseDiagnostic
-  }, options: { readonly schedule?: boolean; readonly carrierSwitch?: boolean } = {}): void {
+  }, options: { readonly schedule?: boolean; readonly carrierSwitch?: boolean; readonly subscriptionEnded?: boolean } = {}): void {
     const all = this.dependencies.subscriptionDirectory.values()
     const subscriptions: KernelSubscriptionState[] = []
     for (let i = 0; i < all.length; i++) {
@@ -108,7 +110,7 @@ export class BrowserKernelReconnectController {
     if (subscriptions.length === 0) {
       return
     }
-    this.noteLinkEnded()
+    this.noteLinkEnded(options.subscriptionEnded === true)
     this.resumeGeneration += 1
     this.recoveryGeneration = this.resumeGeneration
     this.carrierSwitchGeneration = options.carrierSwitch === true ? this.resumeGeneration : null
@@ -401,7 +403,8 @@ export class BrowserKernelReconnectController {
         subscriptionCount: subscriptions.length,
         message,
       })
-      if (!deviceLocked) this.noteRefusal(message)
+      if (deviceLocked) this.forgiveLockedDrop()
+      else this.noteRefusal(message)
       this.schedule(undefined, deviceLocked ? deviceLockedReconnectMaxDelayMs : this.awayReconnectMaxDelayMs(message))
     }
   }
@@ -474,12 +477,25 @@ export class BrowserKernelReconnectController {
     this.refusals = 0
     this.retryNotBeforeMs = 0
     this.resumedAtMs = this.nowMs()
+    this.quickDropMayBeLock = false
   }
 
-  private noteLinkEnded(): void {
+  private noteLinkEnded(subscriptionEnded: boolean): void {
     if (this.resumedAtMs === null) return
-    this.quickDrops = this.nowMs() - this.resumedAtMs >= stableLinkMs ? 0 : this.quickDrops + 1
+    const quick = this.nowMs() - this.resumedAtMs < stableLinkMs
+    this.quickDrops = quick ? this.quickDrops + 1 : 0
+    this.quickDropMayBeLock = quick && subscriptionEnded
     this.resumedAtMs = null
+  }
+
+  /**
+   * Locking a device ends its Room subscriptions, and this page then closes the link itself: no sign of a bad relay.
+   * Counted, a phone locked a few times within a minute got its lock screen and an incoming call many seconds late.
+   */
+  private forgiveLockedDrop(): void {
+    if (!this.quickDropMayBeLock) return
+    this.quickDropMayBeLock = false
+    this.quickDrops -= 1
   }
 
   /** The relay refused the token ("relay token is expired"); remember the issuer's "retry in N seconds" too. */
