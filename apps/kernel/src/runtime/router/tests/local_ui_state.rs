@@ -403,6 +403,7 @@ async fn owner_scope_isolates_state_across_restart_and_owner_change() {
         cloud_session_token: None,
         cloud_session_expires_at_ms: None,
         token_expires_at_ms: None,
+        direct_lease_public_key: None,
     });
     let new_owner_router = router(config);
     let snap = read_as(

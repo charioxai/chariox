@@ -1885,6 +1885,7 @@ async fn row_1141_undo_forget_restores_machine_forgotten_on_another_kernel_and_r
         kernel_unlinked: false,
         kernel_removal_pending: false,
         token_expires_at_ms: None,
+        direct_lease_public_key: None,
     });
     f.router.config_projection.update(cfg);
     f.router.remote_relay_inventory_projection.update(
