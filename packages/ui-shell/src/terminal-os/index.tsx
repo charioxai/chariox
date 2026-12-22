@@ -108,6 +108,7 @@ import type { PanelShows } from "./ui-actions/shell-ui-state.js"
 import { UiSurface } from "./data/ui-surface-chunk.js"
 import { Tooltip } from "./tooltip.js"
 import { ShellToasts } from "./shell-toasts.js"
+import { reportGlassIn } from "./glass-mark.js"
 import { keepLinksInKiosk, useKioskPhone, kioskWindow, openKioskLink } from "./kiosk-links.js"
 import type { ShellNotice, ShellNoticeSource } from "./shell-notice.js"
 import { reportUiError } from "./ui-error.js"
@@ -329,6 +330,7 @@ function TerminalOs({ data, look, localKernelId: local, assistants: providedAssi
   const openKioskWebLink = useCallback((url: URL) => openKioskWebLinkRef.current(url), [])
   const kioskLink = useMemo(() => kiosk ? (href: string) => openKioskLink(kiosk, href, announce, openKioskWebLink) : null, [kiosk, announce, openKioskWebLink])
   useLayoutEffect(() => kiosk ? keepLinksInKiosk(kiosk, announce, openKioskWebLink) : undefined, [kiosk, announce, openKioskWebLink])
+  useLayoutEffect(() => kiosk ? reportGlassIn(kiosk.document) : undefined, [kiosk])
   const [shellNoticeQueue, setShellNoticeQueue] = useState<readonly ShellNotice[]>([])
   const shellNotice = shellNoticeQueue[0]
   useEffect(() => {

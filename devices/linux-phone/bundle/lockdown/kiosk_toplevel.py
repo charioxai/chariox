@@ -15,6 +15,12 @@ WLR_FOREIGN_TOPLEVEL_MANAGER = "zwlr_foreign_toplevel_manager_v1"
 # instead of an in-flight slow navigation or OAuth redirect.
 BARE_URL_ERROR_GRACE_SECS = 5.0
 
+# Row 1617: invisible marks in the Chariox page's title (packages/ui-shell glass-mark.ts). The first says that the page
+# reports what it has drawn; the others say that the lock screen or the call screen is drawn.
+GLASS_REPORT_MARK = "\u2061"
+GLASS_LOCK_MARK = "\u2062"
+GLASS_CALL_MARK = "\u2063"
+
 _ERROR_SUBSTRINGS = (
     "chrome-error:",
     "this site can't be reached",
@@ -310,6 +316,19 @@ class ToplevelWatcher:
                 return False
             self._handle_event(obj_id, opcode, payload)
         return True
+
+    def fileno(self):
+        """The compositor socket to wait on, or None while the compositor cannot be reached."""
+        return self._sock.fileno() if self._ensure_connected() else None
+
+    def glass_report(self):
+        """What the Chariox page says it has drawn, as (lock screen, call screen), or None while no page reports."""
+        if not self._drain():
+            return None
+        titles = [h["title"] for h in self._handles.values() if h["done"] and GLASS_REPORT_MARK in h["title"]]
+        if not titles:
+            return None
+        return any(GLASS_LOCK_MARK in t for t in titles), any(GLASS_CALL_MARK in t for t in titles)
 
     def browser_status(self):
         """Return True when Chromium maps a valid page, False on error/stuck page, None while loading."""
