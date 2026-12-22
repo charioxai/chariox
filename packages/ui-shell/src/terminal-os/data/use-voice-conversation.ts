@@ -98,6 +98,9 @@ export function useVoiceConversation(
   const [ended, setEnded] = useState<string | null>(null)
   const sessionRef = useRef<Session | null>(null)
   const driverRef = useRef(driver)
+  driverRef.current = driver
+  const mountedRef = useRef(true)
+  const openGenerationRef = useRef(0)
   const contextLocked = useScreenLocked()
   const screenLocked = screenLockedProp || contextLocked
   const screenLockedRef = useRef(screenLocked)
@@ -118,6 +121,7 @@ export function useVoiceConversation(
 
   useEffect(() => {
     if (!screenLocked) return
+    openGenerationRef.current += 1
     setEnded(null)
     const session = sessionRef.current
     if (!session) return
@@ -125,11 +129,16 @@ export function useVoiceConversation(
     void navigator.requestKernel(session.kernelId, voiceConversationEndRequest(session.conversationId)).catch(() => {})
   }, [screenLocked, navigator, teardown])
 
-  useEffect(() => () => {
-    const session = sessionRef.current
-    if (!session) return
-    void navigator.requestKernel(session.kernelId, voiceConversationEndRequest(session.conversationId)).catch(() => {})
-    teardown(session, null)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      openGenerationRef.current += 1
+      const session = sessionRef.current
+      if (!session) return
+      void navigator.requestKernel(session.kernelId, voiceConversationEndRequest(session.conversationId)).catch(() => {})
+      teardown(session, null)
+    }
   }, [navigator, teardown])
 
   const open = useCallback(async (kernelId: KernelId, agent: AgentRef, listens: boolean) => {
@@ -138,21 +147,23 @@ export function useVoiceConversation(
     if (earlier && listens) return
     // A read-aloud follows the focus: the kernel replaces the earlier one, this device drops its feed.
     if (earlier) teardown(earlier, null)
+    const generation = ++openGenerationRef.current
     setEnded(null)
     let view: VoiceConversationView | undefined
     try {
       view = readVoiceConversationResponse(await navigator.requestKernel(kernelId, listens ? voiceConversationStartRequest(agent) : voiceReadAloudRequest(agent)))
     } catch (error) {
+      if (!mountedRef.current || openGenerationRef.current !== generation) return
       if (screenLockedRef.current || deviceLockRefusal(error).code === "device_locked") return
       setEnded(error instanceof Error ? error.message : "The conversation could not start.")
       return
     }
-    if (!view) {
-      setEnded("The machine did not start the conversation.")
+    if (!mountedRef.current || openGenerationRef.current !== generation || screenLockedRef.current) {
+      if (view) void navigator.requestKernel(kernelId, voiceConversationEndRequest(view.conversation_id)).catch(() => {})
       return
     }
-    if (screenLockedRef.current) {
-      void navigator.requestKernel(kernelId, voiceConversationEndRequest(view.conversation_id)).catch(() => {})
+    if (!view) {
+      setEnded("The machine did not start the conversation.")
       return
     }
     const session: Session = {
@@ -250,6 +261,7 @@ export function useVoiceConversation(
   const readAloud = useCallback((kernelId: KernelId, agent: AgentRef) => open(kernelId, agent, false), [open])
 
   const end = useCallback(async () => {
+    openGenerationRef.current += 1
     const session = sessionRef.current
     if (!session) return
     teardown(session, null)

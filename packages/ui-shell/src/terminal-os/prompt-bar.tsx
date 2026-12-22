@@ -9,6 +9,7 @@ import { notifyPromptDraftChanged, subscribeHydratedPromptDrafts } from "./data/
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject } from "react"
 import type { VoicePlayer } from "@chariox/ui-web-platform/browser-voice-player"
+import type { LiveAudioDriver } from "./data/browser-live-audio.js"
 import { keyboardWasLast, watchInputModality } from "../kernel-browser/input-modality.js"
 import { cachedViewMarks } from "../platform/os-view-cache-window.js"
 
@@ -84,6 +85,7 @@ import { canStartFooterNewRoom, isFooterNewRoomWarming, listedRoomSelection, res
 
 const noteRetryFirstMs = 3_000, noteRetryMaxMs = 30_000
 const PromptSound = lazy(() => import("./prompt-sound.js"))
+const PromptVoiceConversation = lazy(() => import("./prompt-voice-conversation.js"))
 
 const workflowSendFailureNotice = async (kernelName: string, cause: PromptFailureCause): Promise<string> => {
   const { promptFailureText } = await import("@chariox/terminal-domain/dist/prompt/prompt-failure-text.js")
@@ -150,7 +152,7 @@ export interface EnsureDefaultAssistantInput {
   readonly effort?: string | null
 }
 
-export function PromptBar({ machineContributions, assistants = [], assistantFocus, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, dictationRecorder, voicePlayer, openDictationSettings, openAccounts }: { readonly machineContributions?: MachineContributions | undefined; readonly assistants?: readonly PersonAssistantRow[] | undefined; readonly assistantFocus?: { readonly key: string; readonly row: PersonAssistantRow | null } | null | undefined; readonly shellPerson: { readonly current: { readonly acting: boolean; readonly picks: number } }; readonly canEnsureDefaultAssistant?: boolean | undefined; readonly onEnsureDefaultAssistant?: ((draft: EnsureDefaultAssistantInput) => Promise<PersonAssistantRow | null>) | undefined; readonly onAssistantPromptSubmitted?: ((assistant: PersonAssistantRow) => void) | undefined; readonly selectedMachine?: KernelId | null | undefined; readonly onSelectMachine?: ((kernel: KernelId) => void) | undefined; readonly registerCancelMachine?: (cancel: ((creatingId: string) => Promise<boolean>) | null) => void; readonly openAccounts: (kernelId: KernelId) => void; readonly openDictationSettings: (kernelId: KernelId | null) => void; readonly creation: CreatingRooms; readonly dictationRecorder: DictationRecorder | undefined; readonly voicePlayer?: VoicePlayer | undefined; readonly capture: PromptCaptureHost | undefined; readonly notes: PromptNotesHost | undefined; readonly request: { readonly kind: "newRoom"; readonly sequence: number } | null; readonly navigator: Navigator; readonly state: ShellState; readonly storage: ClientStorage; readonly principal: string; readonly openRoom: (agent: AgentRef & { readonly title: string }) => Promise<void>; readonly notify: (message: string) => void }) {
+export function PromptBar({ machineContributions, assistants = [], assistantFocus, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, dictationRecorder, voicePlayer, voiceAudioDriver, openDictationSettings, openAccounts }: { readonly machineContributions?: MachineContributions | undefined; readonly assistants?: readonly PersonAssistantRow[] | undefined; readonly assistantFocus?: { readonly key: string; readonly row: PersonAssistantRow | null } | null | undefined; readonly shellPerson: { readonly current: { readonly acting: boolean; readonly picks: number } }; readonly canEnsureDefaultAssistant?: boolean | undefined; readonly onEnsureDefaultAssistant?: ((draft: EnsureDefaultAssistantInput) => Promise<PersonAssistantRow | null>) | undefined; readonly onAssistantPromptSubmitted?: ((assistant: PersonAssistantRow) => void) | undefined; readonly selectedMachine?: KernelId | null | undefined; readonly onSelectMachine?: ((kernel: KernelId) => void) | undefined; readonly registerCancelMachine?: (cancel: ((creatingId: string) => Promise<boolean>) | null) => void; readonly openAccounts: (kernelId: KernelId) => void; readonly openDictationSettings: (kernelId: KernelId | null) => void; readonly creation: CreatingRooms; readonly dictationRecorder: DictationRecorder | undefined; readonly voicePlayer?: VoicePlayer | undefined; readonly voiceAudioDriver?: LiveAudioDriver | undefined; readonly capture: PromptCaptureHost | undefined; readonly notes: PromptNotesHost | undefined; readonly request: { readonly kind: "newRoom"; readonly sequence: number } | null; readonly navigator: Navigator; readonly state: ShellState; readonly storage: ClientStorage; readonly principal: string; readonly openRoom: (agent: AgentRef & { readonly title: string }) => Promise<void>; readonly notify: (message: string) => void }) {
   const configurationChange = useStore(navigator.prompts.configurationChanges)
   const agents = useStore(navigator.agents), rooms = useStore(navigator.rooms), kernels = useStore(navigator.kernels), launches = useStore(navigator.launch), directory = useStore(navigator.directoryPhase)
   const [panel, setPanel] = useState<"newRoom" | "plus" | "dictation" | "usage" | null>(null)
@@ -686,6 +688,8 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
   latest.current = { id, current, target, panel, pending: creating, activeAssistant }
   const dictationKernel = target.kind === "newRoom" ? newRoomSelection.kernel ?? promptTargetKernel(target) : promptTargetKernel(target)
   const voiceSpeaker = useRef<VoicePlaybackBridge | null>(null)
+  const voiceConversationEndRef = useRef<(() => void) | null>(null)
+  const [voiceConversationActive, setVoiceConversationActive] = useState(false)
   const [dictationProblem, setDictationProblem] = useState<string | null>(null)
   const selectedSetup = useRef(new Set<KernelId>())
   const dictationNotice = (message: string | null) => {
@@ -1330,6 +1334,7 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
     })
   }
   const beginDictation = () => {
+    voiceConversationEndRef.current?.()
     if (dictation.phase === "idle") {
       dictationBaseDraft.current = { id, text: current.text }
       const range = { id, ...selectionRange(id, current.text.length) }
@@ -1532,7 +1537,8 @@ export function PromptBar({ machineContributions, assistants = [], assistantFocu
         {dictation.phase !== "idle" ? <DictationWaveform phase={dictation.phase} levels={dictation.levels} /> : null}
         <span className="prompt-toolbar">
           <PromptFileInput inputRef={fileInput} onFiles={onFileInput} />
-          <Suspense fallback={null}><PromptSound navigator={navigator} storage={storage} principal={principal} focusedAgent={agent} kernelId={dictationKernel} openVoiceSettings={openDictationSettings} notify={notify} player={voicePlayer} dictationRecorder={dictationRecorder} speakerBridgeRef={voiceSpeaker} isDictating={dictation.phase !== "idle"} onBargeIn={handoff => { if (phone.active) input.current?.blur(); else input.current?.focus(); dictation.startFromBargeIn(handoff) }} /></Suspense>
+          <Suspense fallback={null}><PromptSound navigator={navigator} storage={storage} principal={principal} focusedAgent={agent} kernelId={dictationKernel} openVoiceSettings={openDictationSettings} notify={notify} player={voicePlayer} dictationRecorder={dictationRecorder} speakerBridgeRef={voiceSpeaker} isDictating={dictation.phase !== "idle"} suspended={voiceConversationActive} onBargeIn={handoff => { if (phone.active) input.current?.blur(); else input.current?.focus(); dictation.startFromBargeIn(handoff) }} /></Suspense>
+          <Suspense fallback={null}><PromptVoiceConversation navigator={navigator} target={agent ?? (() => { const fallback = recipientLive.defaultOn(deskMachine); return fallback?.session_id && fallback.agent_id ? { kernelId: fallback.kernel_id, sessionId: fallback.session_id, agentId: fallback.agent_id } : null })()} phone={phone.active} onBeforeStart={() => { setVoiceConversationActive(true); voiceSpeaker.current?.stopNow(); if (dictation.phase !== "idle") cancelDictationSession() }} onActiveChange={setVoiceConversationActive} endRef={voiceConversationEndRef} notify={notify} host={phone.bar.current?.closest<HTMLElement>(".shell") ?? null} audioDriver={voiceAudioDriver} /></Suspense>
           {phone.active ? <PhonePromptLayoutSlot navigator={navigator} kernelId={dictationKernel} dictationRecorder={dictationRecorder} openDictationSettings={openDictationSettings} /> : null}
           <button ref={microphone} type="button" className={`prompt-icon-button${dictation.phase === "idle" ? "" : " active"}`} data-action="toggle-microphone" data-dictation-phase={dictation.phase} data-tooltip={microphoneLabel} aria-label={microphoneLabel} aria-pressed={dictation.phase === "listening"} aria-busy={dictation.phase === "transcribing" || undefined} onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={beginDictation}><Icon name={dictation.phase === "listening" ? "stop" : "mic"} /></button>
           {/* The prototype's ring shows whenever context or consumption is known; clicking opens the agent's usage breakdown (row 534). */}

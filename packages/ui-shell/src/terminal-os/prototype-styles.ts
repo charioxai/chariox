@@ -540,7 +540,11 @@ export const prototypeStyles = `
   .files-sync-peer,
   .files-sync-note,
   .files-sync-field,
-  .slices-sub
+  .slices-sub,
+  .voice-pill-state,
+  .voice-pill-mode,
+  .voice-pill-captions,
+  .voice-pill-error
 ) {
   font-size: var(--ui-text-small) !important;
   line-height: 1.33;
