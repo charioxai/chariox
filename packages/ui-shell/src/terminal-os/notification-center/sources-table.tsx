@@ -3,11 +3,12 @@ import { DataTable, type DataTableColumn } from "../data-table.js"
 import { ServiceSection } from "../service-section.js"
 import { useCompact } from "../use-compact.js"
 // NC-13 / NC-18: the Sources tab: every watcher of the person's machines, with its row menu.
-import { useState } from "react"
+import { memo, useMemo, useState } from "react"
 import type { KernelId, KernelWatcherSources, OutlineKernel } from "@chariox/terminal-domain"
 import type { SourcesInventory } from "../data/use-notification-sources.js"
 import { KernelStatusLine } from "../kernel-status.js"
 import { RowMenu } from "../machines/machine-list.js"
+import { useMinuteNow } from "../minute-tick.js"
 import { sourceActionLabels, sourceRows, type SourceAction, type SourceRow } from "./sources-model.js"
 
 export type SourcesChange = (work: (sources: KernelWatcherSources) => Promise<void>) => Promise<boolean>
@@ -24,7 +25,7 @@ const sourceColumns: readonly DataTableColumn<SourceRow>[] = [
   { key: "actions", label: "", ariaLabel: "Row menu", width: "calc(var(--px) * 34)" },
 ]
 
-export function SourcesTable({ outline, inventory, change, pause, remove, open, notify }: {
+export const SourcesTable = memo(function SourcesTable({ outline, inventory, change, pause, remove, open, notify }: {
   readonly outline: readonly OutlineKernel[]
   readonly inventory: SourcesInventory | null
   readonly change: SourcesChange
@@ -35,7 +36,11 @@ export function SourcesTable({ outline, inventory, change, pause, remove, open, 
 }) {
   const phone = useCompact()
   const [busy, setBusy] = useState<string | null>(null)
-  const rows = inventory ? sourceRows(outline, inventory.watchers, inventory.subscriptions, Date.now()) : []
+  const now = useMinuteNow(Boolean(inventory && inventory.watchers.length > 0))
+  const rows = useMemo(
+    () => (inventory ? sourceRows(outline, inventory.watchers, inventory.subscriptions, now) : []),
+    [outline, inventory, now],
+  )
   const perform = async (row: SourceRow, action: SourceAction) => {
     if (action === "change" || action === "fix") { open(row, action === "fix"); return }
     const id = row.watcher.watcher_id
@@ -69,4 +74,4 @@ export function SourcesTable({ outline, inventory, change, pause, remove, open, 
       <td><RowMenu label={row.name} actions={row.actions} busy={busy === row.id} labels={sourceActionLabels} onPick={action => void perform(row, action as SourceAction)}/></td>
     </tr>}
   />
-}
+})

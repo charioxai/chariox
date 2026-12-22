@@ -116,7 +116,11 @@ function TerminalTabs({ offlineLine, visible, list, clientRef, roomId, agents, s
   const confirmation = useRef<HTMLDivElement>(null)
   const tabStrip = useRef<HTMLDivElement>(null)
   // Many tabs scroll in the strip, as the Browser's do; the shown one is kept in view.
-  useEffect(() => { tabStrip.current?.querySelector(".window-tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" }) }, [active?.terminal_id, terminals.length])
+  useEffect(() => {
+    const strip = tabStrip.current
+    if (!strip || strip.ownerDocument.hidden || strip.closest("[hidden]")) return
+    strip.querySelector(".window-tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" })
+  }, [active?.terminal_id, terminals.length])
   const dismiss = useCallback(() => setAsking(null), [])
   useMenuKeys(!phone && asking ? tabStrip.current?.querySelector<HTMLElement>(`[data-terminal-close="${asking}"]`) ?? null : null, confirmation, dismiss, false)
   const closeTerminal = async (id: string) => {
@@ -426,7 +430,11 @@ export const MachineTerminal = memo(function MachineTerminal({ navigator, host, 
   const active = entries.find(entry => entry.key === chosen) ?? firstShown
   const { back, forward } = useServiceHistory(active?.key ?? null, (a, b) => a === b, setChosen, key => entries.some(entry => entry.key === key))
   useEffect(() => { if (chosen === null && firstShown) setChosen(firstShown.key) }, [chosen, firstShown?.key])
-  useEffect(() => { tabStrip.current?.querySelector(".window-tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" }) }, [active?.key, entries.length])
+  useEffect(() => {
+    const strip = tabStrip.current
+    if (!strip || strip.ownerDocument.hidden || strip.closest("[hidden]")) return
+    strip.querySelector(".window-tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" })
+  }, [active?.key, entries.length])
 
   const footerLink = useSyncExternalStore(
     navigator.kernels.subscribe,

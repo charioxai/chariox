@@ -14640,3 +14640,26 @@ test("1394 Wave 157: useComposerSize rAF-coalesces and skips hidden resizes, use
     window.cancelAnimationFrame = prevCAF
   }
 })
+
+test("1394 Wave 158: ContactAvatar, SubscriptionsView, SourcesTable, CenterCallBanner, and FilesToolbar/FilesLayouts memoize, SourcesTable memoizes rows on minute tick, and RoomTerminal skips hidden scrollIntoView", async () => {
+  const { readFileSync } = await import("node:fs")
+  const { ContactAvatar } = await import("./programs/contacts/contact-avatar.js")
+  const { SubscriptionsView } = await import("./notification-center/subscriptions-view.js")
+  const { SourcesTable } = await import("./notification-center/sources-table.js")
+  const { CenterCallBanner } = await import("./notification-center/center-interaction-card.js")
+  const { FilesToolbar, FilesLayouts } = await import("./programs/files/files-toolbar.js")
+
+  assert.equal((ContactAvatar as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "ContactAvatar must be memoized")
+  assert.equal((SubscriptionsView as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "SubscriptionsView must be memoized")
+  assert.equal((SourcesTable as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "SourcesTable must be memoized")
+  assert.equal((CenterCallBanner as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "CenterCallBanner must be memoized")
+  assert.equal((FilesToolbar as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "FilesToolbar must be memoized")
+  assert.equal((FilesLayouts as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "FilesLayouts must be memoized")
+
+  const sourcesSrc = readFileSync(new URL("../../src/terminal-os/notification-center/sources-table.tsx", import.meta.url), "utf8")
+  assert.match(sourcesSrc, /useMinuteNow/, "SourcesTable must derive relative timestamps via useMinuteNow instead of Date.now() per render")
+  assert.doesNotMatch(sourcesSrc, /Date\.now\(\)/, "SourcesTable must not call Date.now() on every render")
+
+  const terminalSrc = readFileSync(new URL("../../src/terminal-os/room-terminal.tsx", import.meta.url), "utf8")
+  assert.match(terminalSrc, /strip\.ownerDocument\.hidden \|\| strip\.closest\("\[hidden\]"\)/, "RoomTerminal active tab scrollIntoView must skip hidden strips")
+})

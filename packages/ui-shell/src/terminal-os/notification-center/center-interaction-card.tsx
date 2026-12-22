@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { ReactNode } from "react"
+import { memo, type ReactNode } from "react"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-types"
 import { isStoppedWork, sudoCardContent, type RoomInteraction } from "@chariox/terminal-domain"
 import type { InteractionActions } from "../interaction-stripes.js"
@@ -220,7 +220,7 @@ export interface CenterCallBannerProps {
 }
 
 /** Shared Notification Centre banner presentation for live non-interaction call status (e.g. Agent call / On call). */
-export function CenterCallBanner({
+export const CenterCallBanner = memo(function CenterCallBanner({
   kind,
   origin,
   requestedAtMs,
@@ -271,4 +271,4 @@ export function CenterCallBanner({
       </div> : null}
     </article>
   )
-}
+})

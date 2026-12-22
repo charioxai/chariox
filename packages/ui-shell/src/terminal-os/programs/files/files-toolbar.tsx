@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { ReactNode } from "react"
+import { memo, type ReactNode } from "react"
 import type { FolderSync } from "@chariox/terminal-domain"
 
 import { Icon } from "../../icon.js"
@@ -40,7 +40,7 @@ export interface ToolbarProps {
   readonly pasteRef: (button: HTMLButtonElement | null) => void
 }
 
-export function FilesToolbar(props: ToolbarProps) {
+export const FilesToolbar = memo(function FilesToolbar(props: ToolbarProps) {
   return <div className="files-toolbar workflow-settings" role="toolbar" aria-label="Files">
     {props.phoneMenu ?? props.picker}
     {!props.phoneMenu && <FilesLayouts {...props} />}
@@ -60,11 +60,11 @@ export function FilesToolbar(props: ToolbarProps) {
       {props.progress ? <><span className="files-transfer-spinner" aria-hidden="true" />{props.progress.percent !== null ? <span className="files-transfers-percent" data-files-transfers-percent>{props.progress.percent}%</span> : null}</> : <Icon name="transfers" />}
     </button> : null}
   </div>
-}
+})
 
-export function FilesLayouts(props: Pick<ToolbarProps, "view" | "mode" | "setView" | "setMode">) {
+export const FilesLayouts = memo(function FilesLayouts(props: Pick<ToolbarProps, "view" | "mode" | "setView" | "setMode">) {
   return <>
     <Switch label="View" value={props.view} attribute="data-files-view-toggle" choose={props.setView} options={[{ id: "finder", label: "Finder" }, { id: "editor", label: "Editor" }]} />
     {props.view === "finder" ? <Switch label="Layout" value={props.mode} attribute="data-files-mode" choose={props.setMode} options={[{ id: "columns", label: "Columns" }, { id: "list", label: "List" }, { id: "icons", label: "Icons" }]} /> : null}
   </>
-}
+})
