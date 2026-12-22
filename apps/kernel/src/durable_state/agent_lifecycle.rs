@@ -3265,12 +3265,17 @@ static AGENT_TASK_WORK_VM_STEPS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(test)]
+static AGENT_TASK_WORK_LARGEST_QUERY: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
 static AGENT_TASK_WORK_DECODED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(test)]
 fn record_agent_task_vm_steps(steps: i32) {
     if steps > 0 {
         AGENT_TASK_WORK_VM_STEPS.fetch_add(steps as u64, std::sync::atomic::Ordering::Relaxed);
+        AGENT_TASK_WORK_LARGEST_QUERY.fetch_max(steps as u64, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -3280,9 +3285,12 @@ impl DurableKernelStateStore {
         TASK_QUERY_STEPS.with(std::cell::Cell::get)
     }
 
-    pub(crate) fn take_agent_task_work_for_test() -> (u64, u64) {
+    /// SQLite VM steps of all task queries since the last call, those of the largest single
+    /// query, and the tasks decoded.
+    pub(crate) fn take_agent_task_work_for_test() -> (u64, u64, u64) {
         (
             AGENT_TASK_WORK_VM_STEPS.swap(0, std::sync::atomic::Ordering::SeqCst),
+            AGENT_TASK_WORK_LARGEST_QUERY.swap(0, std::sync::atomic::Ordering::SeqCst),
             AGENT_TASK_WORK_DECODED.swap(0, std::sync::atomic::Ordering::SeqCst),
         )
     }
