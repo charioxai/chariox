@@ -44,7 +44,7 @@ test('MP-08 root owns policy mounts and drops uid before sandboxed Chrome inheri
  assert(!launch.args.some(arg=>/--no-sandbox|--disable-setuid-sandbox/.test(arg)));
  assert(launch.args.includes('--remote-debugging-pipe'));
  assert.doesNotThrow(()=>launchEnvironment({},0));
- assert.throws(()=>rootPolicyLaunch('/a','/b','/c',[],{uid:0,gid:0},undefined,undefined,'/fixture/app-wasm-state-test'),/invalid browser user/);
+ assert.throws(()=>rootPolicyLaunch('/a','/b','/c',[],{uid:0,gid:0},'/kernel/private-namespace',undefined,'/fixture/app-wasm-state-test'),/invalid browser user/);
 });
 
 test('MP-11 a host must support private mounts and actually use the dedicated uid',()=>{
