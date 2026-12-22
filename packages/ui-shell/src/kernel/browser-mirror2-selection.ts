@@ -48,62 +48,66 @@ type ComposedSelection = Selection & {
   getComposedRanges?: (options?: { shadowRoots?: ShadowRoot[] }) => StaticRange[]
 }
 
-function composedParent(node: Node): Element | null {
-  if (node.nodeType === 1) {
-    const el = node as Element
-    if (el.assignedSlot) return el.assignedSlot
-    if (el.parentElement) return el.parentElement
-    const root = el.getRootNode()
-    return root && root.nodeType === 11 ? (root as ShadowRoot).host ?? null : null
-  }
-  const slot = (node as Text).assignedSlot
-  if (slot) return slot
-  if (node.parentElement) return node.parentElement
-  const parent = node.parentNode
-  return parent && parent.nodeType === 11 ? (parent as ShadowRoot).host ?? null : null
+// One step up the flat tree. A shadow root is a step of its own, before its host.
+function composedParent(node: Node): Node | null {
+  return (node as Element).assignedSlot ?? node.parentNode ?? (node.nodeType === 11 ? (node as ShadowRoot).host : null)
 }
 
-function inComposedSubtree(ancestor: Element, descendant: Node): boolean {
-  for (let at: Node | null = descendant, depth = 0; at && depth < 512; depth++) {
-    if (at === ancestor) return true
-    at = composedParent(at)
-  }
+function composedContains(ancestor: Node, target: Node): boolean {
+  for (let at: Node | null = target, depth = 0; at && depth < 512; at = composedParent(at), depth++) if (at === ancestor) return true
   return false
 }
 
-function shadowRootsOf(el: Element): ShadowRoot[] {
-  const roots: ShadowRoot[] = []
-  if (el.shadowRoot) roots.push(el.shadowRoot)
-  for (let at: Element | null = el, depth = 0; at && depth < 512; at = composedParent(at), depth++) {
-    const root = at.getRootNode()
-    if (root && root.nodeType === 11) {
-      const sr = root as ShadowRoot
-      if (!roots.includes(sr)) roots.push(sr)
-    }
+// Child indexes from the top of the flat tree down to a node: comparing two gives their order across shadow roots and slots.
+function composedPath(node: Node): number[] {
+  const path: number[] = []
+  let at = node
+  for (let depth = 0; depth < 512; depth++) {
+    const parent = composedParent(at)
+    if (!parent) break
+    if (at.nodeType === 11) path.push(-1) // a host's shadow content comes before its unslotted children
+    else path.push(Array.prototype.indexOf.call((at as Element).assignedSlot?.assignedNodes() ?? parent.childNodes, at))
+    at = parent
   }
-  return roots
+  return path.reverse()
+}
+
+function boundaryPath(container: Node, offset: number): number[] {
+  if (container.nodeType === 3) return composedPath(container)
+  const child = container.childNodes[offset]
+  return child ? composedPath(child) : [...composedPath(container), Number.POSITIVE_INFINITY]
+}
+
+function comparePaths(a: number[], b: number[]): number {
+  for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) return a[i]! - b[i]!
+  return a.length - b.length
+}
+
+// The open shadow roots a selection near `el` can sit in: those around `el` and around the selection's ends, and those
+// inside `el` (bounded). getComposedRanges() answers only within the roots it is given.
+function shadowRootsNear(el: Element, selection: Selection): ShadowRoot[] {
+  const roots = new Set<ShadowRoot>()
+  for (const start of [el, selection.anchorNode, selection.focusNode]) {
+    for (let at: Node | null = start, depth = 0; at && depth < 512; at = composedParent(at), depth++) if (at.nodeType === 11) roots.add(at as ShadowRoot)
+  }
+  const inside: Element[] = [el]
+  for (let i = 0; i < inside.length && roots.size < 64; i++) {
+    const { shadowRoot, children } = inside[i]!
+    if (shadowRoot) roots.add(shadowRoot)
+    for (const list of [shadowRoot?.children ?? [], children]) for (const child of list) if (inside.length < 256) inside.push(child)
+  }
+  return [...roots]
 }
 
 /** A click on `el` ends a select gesture when the range overlaps it; a triple click selects past its target (a link or <b> holds neither end). */
 export function selectionOverlaps(selection: Selection | null, el: Element): boolean {
   if (!selection) return false
   if (!selection.isCollapsed && selection.rangeCount && selection.getRangeAt(0).intersectsNode(el)) return true
-  const roots = shadowRootsOf(el)
+  const roots = shadowRootsNear(el, selection)
   if (!roots.length) return false
-  const ranges = (selection as ComposedSelection).getComposedRanges?.({ shadowRoots: roots })
-  const r = ranges?.[0]
-  if (!r || r.collapsed) return false
-  const rangeRoot = r.startContainer.getRootNode()
-  if (rangeRoot === r.endContainer.getRootNode()) {
-    const live = el.ownerDocument.createRange()
-    live.setStart(r.startContainer, r.startOffset)
-    live.setEnd(r.endContainer, r.endOffset)
-    let target: Element | null = el
-    for (let depth = 0; target && target.getRootNode() !== rangeRoot && depth < 512; depth++) {
-      target = composedParent(target)
-    }
-    if (target && target.getRootNode() === rangeRoot) return live.intersectsNode(target)
-    return inComposedSubtree(el, r.startContainer) || inComposedSubtree(el, r.endContainer)
-  }
-  return inComposedSubtree(el, r.startContainer) || inComposedSubtree(el, r.endContainer)
+  const range = (selection as ComposedSelection).getComposedRanges?.({ shadowRoots: roots })[0]
+  if (!range || range.collapsed) return false
+  if (composedContains(el, range.startContainer) || composedContains(el, range.endContainer)) return true
+  const target = composedPath(el)
+  return comparePaths(boundaryPath(range.startContainer, range.startOffset), target) <= 0 && comparePaths(target, boundaryPath(range.endContainer, range.endOffset)) < 0
 }
