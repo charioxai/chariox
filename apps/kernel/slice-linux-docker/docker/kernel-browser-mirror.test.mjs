@@ -514,3 +514,58 @@ test('Row 1066: inline_initial_packet default wait captures a 320ms cold v2 snap
   service.clear();
  }
 });
+
+test('Row 1449: materializeMirrorResources parses JPEGs with 0xFF fill bytes/standalone markers and caches duplicate-content URLs', async () => {
+  // Minimal valid JPEG: SOI (FF D8), fill bytes + APP0 (FF FF E0 00 04 00 00), standalone TEM (FF 01),
+  // fill bytes + SOF0 (FF FF C0 00 0B 08 00 0C 00 10 01 01 11 00), EOI (FF D9) -> 16x12.
+  const validJpeg = Buffer.from([
+    0xff, 0xd8,
+    0xff, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00,
+    0xff, 0x01,
+    0xff, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x0c, 0x00, 0x10, 0x01, 0x01, 0x11, 0x00,
+    0xff, 0xd9,
+  ]);
+  // Oversized JPEG (width 9000 > 8192) with fill bytes must still be rejected.
+  const hugeJpeg = Buffer.from([
+    0xff, 0xd8,
+    0xff, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x10, 0x23, 0x28, 0x01, 0x01, 0x11, 0x00,
+    0xff, 0xd9,
+  ]);
+  const bodies = new Map([
+    ['https://cdn.test/a.jpg', validJpeg.toString('base64')],
+    ['https://cdn.test/b.jpg', validJpeg.toString('base64')],
+    ['https://cdn.test/huge.jpg', hugeJpeg.toString('base64')],
+  ]);
+  let contentReads = 0;
+  const connection = {
+    async send(method, params) {
+      if (method === 'Page.getResourceTree') {
+        return {
+          frameTree: {
+            frame: { id: 'f1' },
+            resources: [...bodies.keys()].map(url => ({ url })),
+            childFrames: [],
+          },
+        };
+      }
+      if (method === 'Page.getResourceContent') {
+        contentReads++;
+        return { base64Encoded: true, content: bodies.get(params.url) };
+      }
+      throw new Error(`unexpected ${method}`);
+    },
+  };
+  const result = await materializeMirrorResources(connection, 's1', [
+    { key: 'k1', url: 'https://cdn.test/a.jpg', kind: 'image' },
+    { key: 'k2', url: 'https://cdn.test/b.jpg', kind: 'image' },
+    { key: 'k3', url: 'https://cdn.test/b.jpg', kind: 'image' },
+    { key: 'k4', url: 'https://cdn.test/huge.jpg', kind: 'image' },
+  ], []);
+  assert.ok(result.mapped.get('k1'), 'JPEG with 0xFF fill bytes and standalone marker must materialize');
+  assert.equal(result.mapped.get('k2'), result.mapped.get('k1'));
+  assert.equal(result.mapped.get('k3'), result.mapped.get('k1'));
+  assert.equal(result.mapped.get('k4'), null, 'oversized JPEG must still be rejected');
+  assert.equal(result.resources.size, 1);
+  assert.equal([...result.resources.values()][0].mime_type, 'image/jpeg');
+  assert.equal(contentReads, 3, 'duplicate-content URL b.jpg must be cached after its first read (a, b, huge = 3 reads)');
+});
