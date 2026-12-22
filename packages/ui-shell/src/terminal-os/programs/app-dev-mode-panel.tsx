@@ -2,7 +2,7 @@
 // Chariox Desktop App Developer Mode panel (Stage 1 Plan Section 4.4):
 // headerless popup/panel (Esc or outside click closes), two font sizes only (--ui-text & <small>),
 // reading kernel state strictly through `useAppDevMode` & `useOptionalResource(roomListResource)` (`useResource` / `useAction`).
-import { useEffect, useRef, useState, type FormEvent } from "react"
+import { memo, useEffect, useRef, useState, type FormEvent } from "react"
 import { roomListResource, type KernelId, type Navigator } from "@chariox/terminal-domain"
 
 import { useAppDevMode, type RemoteDevPackPayload } from "../data/use-app-dev-mode.js"
@@ -19,7 +19,7 @@ export interface RemoteDevFolderWatchHandle {
   close(): void
 }
 
-export function AppDevModePanel({
+export const AppDevModePanel = memo(function AppDevModePanel({
   navigator,
   kernelId,
   roomId,
@@ -183,7 +183,7 @@ export function AppDevModePanel({
       onClose()
     }
     doc.addEventListener("keydown", onKeyDown)
-    doc.addEventListener("pointerdown", onPointerDown)
+    doc.addEventListener("pointerdown", onPointerDown, { passive: true })
     return () => {
       doc.removeEventListener("keydown", onKeyDown)
       doc.removeEventListener("pointerdown", onPointerDown)
@@ -447,4 +447,4 @@ export function AppDevModePanel({
       </div>
     </aside>
   )
-}
+})

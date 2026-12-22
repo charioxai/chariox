@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The last row of the machine menu: "Edit name of <machine>". Chosen, the row becomes the Room menu's name field in place (the menu keeps its size):
 // Enter saves, Esc cancels only the field, and a refused name leaves the field open so the person can fix it.
-import { useEffect, useRef, useState } from "react"
+import { memo, useEffect, useRef, useState } from "react"
 import { Icon } from "./icon.js"
 
-export function MachineRenameRow({ name, save, label = `Edit name of ${name}`, rowClass = "nav-row nav-row-primary" }: { readonly name: string; /** The row's words and its button style, for a menu that names the machine already. */ readonly label?: string; readonly rowClass?: string; /** Resolves false when the kernel did not take the name. */ readonly save: (name: string) => Promise<boolean> }) {
+export const MachineRenameRow = memo(function MachineRenameRow({ name, save, label = `Edit name of ${name}`, rowClass = "nav-row nav-row-primary" }: { readonly name: string; /** The row's words and its button style, for a menu that names the machine already. */ readonly label?: string; readonly rowClass?: string; /** Resolves false when the kernel did not take the name. */ readonly save: (name: string) => Promise<boolean> }) {
   const [editing, setEditing] = useState(false)
   const [busy, setBusy] = useState(false)
   const row = useRef<HTMLDivElement>(null)
@@ -35,4 +35,4 @@ export function MachineRenameRow({ name, save, label = `Edit name of ${name}`, r
       void save(next).then(saved => { setBusy(false); if (saved) setEditing(false) })
     }}><input className="ui-input ui-input-compact" name="name" defaultValue={name} aria-label="Machine name" maxLength={80} autoFocus disabled={busy} /></form> : null}
   </div>
-}
+})

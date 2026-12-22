@@ -15075,3 +15075,28 @@ test("1394 Wave 173: AgentsPanel, AppViewFooter, AppViewAgentPane, PhoneRecents,
     assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
   }
 })
+
+test("1394 Wave 174: TabArrangementPopover, VoiceModelMenu, MachineRenameRow, machines menus/dialogs, and App panels memoize", async () => {
+  const { TabArrangementPopover } = await import("./tab-arrangement-popover.js")
+  const { VoiceModelMenu } = await import("./voice-model-menu.js")
+  const { MachineRenameRow } = await import("./machine-rename-row.js")
+  const { KeepMachineQuestion } = await import("./machines/keep-machine-question.js")
+  const { RemovedKernels } = await import("./machines/removed-kernels.js")
+  const { RunOnMenu, RunOnJobMenu } = await import("./machines/run-on-menu.js")
+  const { AppFolderGrantsPanel } = await import("./programs/app-folder-grants-panel.js")
+  const { AppDevModePanel } = await import("./programs/app-dev-mode-panel.js")
+
+  for (const [name, comp] of [
+    ["TabArrangementPopover", TabArrangementPopover],
+    ["VoiceModelMenu", VoiceModelMenu],
+    ["MachineRenameRow", MachineRenameRow],
+    ["KeepMachineQuestion", KeepMachineQuestion],
+    ["RemovedKernels", RemovedKernels],
+    ["RunOnMenu", RunOnMenu],
+    ["RunOnJobMenu", RunOnJobMenu],
+    ["AppFolderGrantsPanel", AppFolderGrantsPanel],
+    ["AppDevModePanel", AppDevModePanel],
+  ] as const) {
+    assert.equal((comp as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), `${name} must be memoized`)
+  }
+})
