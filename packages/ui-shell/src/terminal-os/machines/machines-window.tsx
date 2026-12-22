@@ -14,6 +14,7 @@ import { useCompact } from "../use-compact.js"
 import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { machineRows, RowOrder, type MachineRow, type RowAction } from "./machine-rows.js"
 import { MachineTree } from "./machine-tree.js"
+import { runMachinesTabCommand, useMachineCommands, type MachinesTabs } from "./machine-commands.js"
 import { useHeadStyle, warmHeadStyle } from "../head-style.js"
 import { machinesStyles } from "./machines-styles.js"
 
@@ -33,6 +34,8 @@ const noopSubscribe = () => () => {}
 /** A waiting command the person asked to see: each request has its own sequence so asking again re-opens the row. */
 export interface MachinesFocus { readonly processId: string; readonly sequence: number }
 
+const onlyMachinesTab: MachinesTabs = { tabs: ["machines"], shown: () => "machines", select: () => {} }
+
 export const MachinesWindow = memo(function MachinesWindow({ navigator, outline, notify, focus = null, active = true }: {
   readonly focus?: MachinesFocus | null
   readonly active?: boolean
@@ -43,6 +46,7 @@ export const MachinesWindow = memo(function MachinesWindow({ navigator, outline,
   useHeadStyle("machines-window", machinesStyles)
   const compact = useCompact()
   const viewRef = useRef<HTMLDivElement>(null)
+  useMachineCommands(viewRef, envelope => runMachinesTabCommand(envelope, viewRef.current!.ownerDocument, onlyMachinesTab))
   useFastTouchTap(viewRef, Boolean(compact && active), ".view-tab, [data-phone-machine-open], .machines-disclosure", ".inventory-table-scroll")
   const feed = useProcessSamples(navigator, outline, active)
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set())
