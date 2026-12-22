@@ -159,3 +159,29 @@ test('a save whose document changes during the fetch writes nothing', () => fixt
   assert.equal(await readFile(path.join(f.workspace, 'logo.png'), 'utf8'), 'kept');
   assert.deepEqual(await readdir(f.workspace), ['logo.png']);
 }, { gate: (() => { let frames = 0; return async method => { if (method === 'Page.getFrameTree' && ++frames > 2) throw Object.assign(new Error('moved'), { code: 'stale_document_reference' }); }; })() }));
+
+test('Row 1449: canvas save refuses when host protection state is unknown', () => fixture(async f => {
+  f.host.protection.unknown = true;
+  await assert.rejects(f.save({ url: undefined, node_ref: 'backend:9', path: 'canvas.png' }), { reason: 'save_canvas_unavailable' });
+  assert.deepEqual(await readdir(f.workspace), []);
+}, { node: { canvas: true, url: 'data:image/png;base64,AAEC' } }));
+
+test('Row 1449: data URL with literal percent signs and UTF-8 percent escapes decodes without URIError', () => fixture(async f => {
+  const svg = '<svg width="100%" height="50%">caf%C3%A9 100%25</svg>';
+  const saved = await f.save({ url: `data:image/svg+xml,${svg}`, path: 'icon.svg' });
+  assert.equal(saved.mime_type, 'image/svg+xml');
+  assert.equal(await readFile(path.join(f.workspace, 'icon.svg'), 'utf8'), '<svg width="100%" height="50%">café 100%</svg>');
+}));
+
+test('Row 1449: describeResource resolves SVGAnimatedString href against baseURI', () => fixture(async f => {
+  await f.save({ url: undefined, node_ref: 'backend:7', path: 'svg-img.png' });
+  const call = f.calls.find(entry => entry.method === 'Runtime.callFunctionOn');
+  const describe = new Function(`return (${call.params.functionDeclaration});`)();
+  const svgImage = { nodeType: 1, localName: 'image', baseURI: 'https://img.example/docs/page.html', href: { baseVal: '../logo.png', animVal: '../logo.png' } };
+  assert.deepEqual(describe.call(svgImage), { url: 'https://img.example/logo.png' });
+}));
+
+test('Row 1449: failed fetch that still returns a stream handle closes IO stream before refusing', () => fixture(async f => {
+  await assert.rejects(f.save(), { reason: 'save_fetch_failed' });
+  assert.equal(f.calls.filter(call => call.method === 'IO.close').length, 1, 'failed fetch must release returned stream handle');
+}, { resource: { success: false, stream: 'stream-failed' } }));
