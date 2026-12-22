@@ -87,9 +87,9 @@ export function MachinesWindow({ navigator, outline, notify, focus = null }: {
         <div className="machines-tablist" role="tablist" aria-label="Machines">
           <button type="button" className="view-tab" role="tab" data-machines-tab="machines" aria-selected="true">Machines</button>
         </div>
+        {machines.phase === "known" && machines.renewing && <p className="machines-status machines-renewing" role="status" data-machines-renewing>Updating the machine list…</p>}
       </div>
       <div className="inventory-table-scroll" role="tabpanel">
-        {machines.phase === "known" && machines.renewing && <p className="machines-status" role="status" data-machines-renewing>Updating the machine list…</p>}
         <MachineTree
           focus={focus?.sequence === appliedFocus ? null : focus}
           onFocusApplied={setAppliedFocus}

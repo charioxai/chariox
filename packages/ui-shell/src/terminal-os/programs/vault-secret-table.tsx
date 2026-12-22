@@ -89,7 +89,7 @@ export function VaultSecretTable({ entries, kernel, expanded, choose, newRow, de
     { key: "use", label: "Use", width: "18%", sort: { value: entry => entry.usage ?? (entry.hosts.join(", ") || null) } },
     { key: "creator", label: "Created by", width: "14%", sort: { value: creatorOf } },
     { key: "created", label: "Created", width: "19%", numeric: true, sort: { value: entry => entry.createdAt, defaultDirection: "descending" } },
-    { key: "lastUsed", label: "Last used", width: "11%", numeric: true, sort: { value: () => null, defaultDirection: "descending" } },
+    { key: "lastUsed", label: "Last used", width: "11%", numeric: true },
     { key: "actions", label: "Actions", srOnly: true, width: "calc(var(--density-row) + var(--density-pad-block))" },
   ], [kernel])
   return <DataTable
