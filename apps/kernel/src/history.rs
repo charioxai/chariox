@@ -754,12 +754,30 @@ pub struct OperationalHistoryStore {
     appended_bytes_since_size_check: Arc<AtomicU64>,
     read_delay_ms: u64,
     #[cfg(test)]
+    read_gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    #[cfg(test)]
     delayed_reads: Arc<AtomicU64>,
     #[cfg(test)]
     agent_history_loads: Arc<AtomicU64>,
     max_size_bytes: u64,
     capture_enabled: Arc<AtomicBool>,
     writer: Arc<OperationalHistoryWriter>,
+}
+
+#[cfg(test)]
+pub(crate) struct OperationalHistoryReadGate {
+    gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+#[cfg(test)]
+impl Drop for OperationalHistoryReadGate {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.gate;
+        *lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        cvar.notify_all();
+    }
 }
 
 impl OperationalHistoryStore {
@@ -892,6 +910,8 @@ impl OperationalHistoryStore {
             appended_bytes_since_size_check: Arc::new(AtomicU64::new(0)),
             read_delay_ms,
             #[cfg(test)]
+            read_gate: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+            #[cfg(test)]
             delayed_reads: Arc::default(),
             #[cfg(test)]
             agent_history_loads: Arc::default(),
@@ -909,9 +929,33 @@ impl OperationalHistoryStore {
 
     pub(crate) fn delay_read_if_configured(&self) {
         #[cfg(test)]
-        self.delayed_reads.fetch_add(1, Ordering::SeqCst);
+        {
+            self.delayed_reads.fetch_add(1, Ordering::SeqCst);
+            let (lock, cvar) = &*self.read_gate;
+            let mut paused = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while *paused {
+                paused = cvar
+                    .wait(paused)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
         if self.read_delay_ms > 0 {
             thread::sleep(Duration::from_millis(self.read_delay_ms));
+        }
+    }
+
+    /// Holds blocking history reads until the returned guard is dropped so tests can
+    /// observe concurrent callers genuinely in flight without relying on sleep timing.
+    #[cfg(test)]
+    pub(crate) fn pause_reads_for_test(&self) -> OperationalHistoryReadGate {
+        let (lock, _) = &*self.read_gate;
+        *lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        OperationalHistoryReadGate {
+            gate: Arc::clone(&self.read_gate),
         }
     }
 
