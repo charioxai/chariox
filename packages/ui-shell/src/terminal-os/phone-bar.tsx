@@ -231,7 +231,7 @@ export const PhoneSwitcherWithRooms = memo(function PhoneSwitcherWithRooms({ roo
 
 export default PhoneBar
 
-function WindowPageHistory({ button }: { button: HTMLButtonElement }) {
+const WindowPageHistory = memo(function WindowPageHistory({ button }: { button: HTMLButtonElement }) {
   usePhoneScreenBack(() => button.click())
   useHeadStyle("phone-shell", phoneShellStyles)
   useEffect(() => {
@@ -247,4 +247,4 @@ function WindowPageHistory({ button }: { button: HTMLButtonElement }) {
     return () => doc.removeEventListener("keydown", escape)
   }, [button])
   return null
-}
+})

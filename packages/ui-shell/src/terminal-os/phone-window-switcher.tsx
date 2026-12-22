@@ -13,7 +13,7 @@ import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useWindowPreviews } from "./use-window-previews.js"
 import { isDeliberateSwipeUp, isUpwardSwipeLock, SWIPE_CANCEL_X_PX, useOverviewSwipeClose } from "./use-overview-swipe-close.js"
 
-function PhoneWindowSwitcherActiveEffects({ surface, track, desk, hasOpenPhoneWindow, dismiss, closeWindow, onDeskRef, swallowed }: {
+const PhoneWindowSwitcherActiveEffects = memo(function PhoneWindowSwitcherActiveEffects({ surface, track, desk, hasOpenPhoneWindow, dismiss, closeWindow, onDeskRef, swallowed }: {
   readonly surface: RefObject<HTMLDivElement | null>
   readonly track: RefObject<HTMLDivElement | null>
   readonly desk: Desk
@@ -54,7 +54,7 @@ function PhoneWindowSwitcherActiveEffects({ surface, track, desk, hasOpenPhoneWi
   useOverviewSwipeClose(surface, track, closeWindow, () => onDeskRef.current(), swallowed)
   useFastTouchTap(surface, true, ".phone-switch-desk, .phone-switcher-start")
   return null
-}
+})
 
 export type PhoneWindowSwitcherProps = {
   desk: Desk; name: string; onDesk: () => void; onChoose: (id: string, tab: string) => void; closeWindow: (id: string) => void

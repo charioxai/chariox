@@ -35,7 +35,7 @@ export const PromptSettings = memo(function PromptSettings(props: PromptSettings
   return <DesktopPromptSettings {...props} />
 })
 
-function PhonePromptSettings({ navigator, agent, kernelName, route, workspaceLocation, working, assistantMode = false, onPhoneSheetChange }: PromptSettingsProps) {
+const PhonePromptSettings = memo(function PhonePromptSettings({ navigator, agent, kernelName, route, workspaceLocation, working, assistantMode = false, onPhoneSheetChange }: PromptSettingsProps) {
   const settings = useAgentSettings(navigator, agent, true, undefined)
   const [phoneSheetOpen, setPhoneSheetOpen] = useState(false)
   const phoneTrigger = useRef<HTMLButtonElement>(null)
@@ -90,9 +90,9 @@ function PhonePromptSettings({ navigator, agent, kernelName, route, workspaceLoc
       />
     ) : null}
   </span>
-}
+})
 
-function DesktopPromptSettings({ navigator, agent, kernelName, route, workspaceLocation, working, reported, machineNote, assistantMode = false }: PromptSettingsProps) {
+const DesktopPromptSettings = memo(function DesktopPromptSettings({ navigator, agent, kernelName, route, workspaceLocation, working, reported, machineNote, assistantMode = false }: PromptSettingsProps) {
   useProviderRegistry()
   const kernels = useKernelRoster(navigator.kernels)
   const readOnly = reported !== undefined
@@ -242,4 +242,4 @@ function DesktopPromptSettings({ navigator, agent, kernelName, route, workspaceL
     {substitutesOpen && canConfigureSubstitutes && settings.config ? <SubstitutesDialog navigator={navigator} agent={agent} config={settings.config} onClose={() => setSubstitutesOpen(false)} /> : null}
     <AgentChoices settings={settings} />
   </span>
-}
+})

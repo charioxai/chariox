@@ -15961,3 +15961,29 @@ test("1394 Wave 208: ConnectedRoom, ConnectedAssistantThread, Environment, Machi
     assert.match(src, pattern, `${rel} Wave 208 memoization must be present`)
   }
 })
+
+test("1394 Wave 209: PhoneStatusBar icons, QuickSettings Tile/Level, WindowPageHistory, Back traps, SwitcherActiveEffects, ModelSheet, and PromptSettings memoize", async () => {
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
+  const checks: readonly [string, RegExp][] = [
+    ["phone-status-bar.tsx", /const Signal = memo\(function Signal/],
+    ["phone-status-bar.tsx", /const SimMissingIcon = memo\(function SimMissingIcon/],
+    ["phone-status-bar.tsx", /const SimLockedIcon = memo\(function SimLockedIcon/],
+    ["phone-status-bar.tsx", /const Wifi = memo\(function Wifi/],
+    ["phone-quick-settings.tsx", /const Tile = memo\(function Tile/],
+    ["phone-quick-settings.tsx", /const Level = memo\(function Level/],
+    ["phone-bar.tsx", /const WindowPageHistory = memo\(function WindowPageHistory/],
+    ["phone-floating-window.tsx", /const Back = memo\(function Back/],
+    ["settings-window.tsx", /const PhoneBackTrap = memo\(function PhoneBackTrap/],
+    ["phone-window-switcher.tsx", /const PhoneWindowSwitcherActiveEffects = memo\(function PhoneWindowSwitcherActiveEffects/],
+    ["phone-model-sheet.tsx", /const RoomSheet = memo\(function RoomSheet/],
+    ["phone-model-sheet.tsx", /const NewRoomSheet = memo\(function NewRoomSheet/],
+    ["prompt-settings.tsx", /const PhonePromptSettings = memo\(function PhonePromptSettings/],
+    ["prompt-settings.tsx", /const DesktopPromptSettings = memo\(function DesktopPromptSettings/],
+  ]
+  for (const [rel, pattern] of checks) {
+    const src = fs.readFileSync(path.join(root, rel), "utf8")
+    assert.match(src, pattern, `${rel} Wave 209 memoization must be present`)
+  }
+})

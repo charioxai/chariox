@@ -13,7 +13,7 @@ import { KioskWifiContext } from "./shell-link.js"
 import { LocalWifiButton } from "./local-wifi.js"
 import { useEdgeSwipe } from "./use-edge-swipe.js"
 
-function Tile({ name, subtitle, icon, enabled, change, open, failureMessage }: {
+const Tile = memo(function Tile({ name, subtitle, icon, enabled, change, open, failureMessage }: {
   name: string; subtitle?: string; icon: ReactNode; enabled: boolean; change: (on: boolean) => Promise<void>; open: () => void
   failureMessage?: string | ((on: boolean) => string)
 }) {
@@ -47,7 +47,7 @@ function Tile({ name, subtitle, icon, enabled, change, open, failureMessage }: {
     onClick={event => { if (event.detail === 0) void action.run(!enabled) }}>
     {icon}<span>{name}<small>{subtitle ?? (enabled ? "On" : "Off")}</small></span>
   </Button>
-}
+})
 
 const SLIDER_LOCK_PX = 10
 // Native range controls center the thumb between half-thumb insets (16px default thumb, bounded by input height).
@@ -76,7 +76,7 @@ function percentFromClientX(input: HTMLInputElement, clientX: number, min: numbe
 
 // Keep the thumb under the finger and require horizontal intent on touch so a
 // vertical swipe-up to close Quick Settings never jumps brightness or volume.
-function Level({ name, icon, value, min, change }: {
+const Level = memo(function Level({ name, icon, value, min, change }: {
   name: string; icon: ReactNode; value: number; min: number; change: (percent: number) => Promise<void>
 }) {
   const [draft, setDraft] = useState<number | null>(null)
@@ -206,7 +206,7 @@ function Level({ name, icon, value, min, change }: {
         void commit(percent)
       }} />
   </label>
-}
+})
 
 const QUICK_SLOTS = ["network", "bluetooth", "modem", "airplane", "notifications"] as const
 type QuickSlot = (typeof QUICK_SLOTS)[number]
