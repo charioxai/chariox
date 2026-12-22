@@ -48,8 +48,8 @@ export const COMMANDS: readonly CommandSpec[] = [
     summary: "urgently steer each running turn (or start one if idle) for a single AGENT, a --to list, all --descendants of an agent, or --all-room agents in --session ROOM; returns one JSON report with each recipient's delivery state",
   },
   { name: "agent wait list", brief: "List active waits of an agent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT"], summary: "list the active wait events of AGENT, including each independent wake id that can be stopped alone" },
-  { name: "agent wait cancel", brief: "Stop one independent wait of an agent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT", "WAKE_ID"], summary: "stop one independent wait (timer, watched process, peer follow) by its cancel_wake_id without cancelling other waits" },
   { name: "agent wait cancel-all", brief: "Stop all active waits of an agent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT"], summary: "stop every active wait of AGENT without waking it" },
+  { name: "agent wait cancel", brief: "Stop one independent wait of an agent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT", "WAKE_ID"], summary: "stop one independent wait (timer, watched process, peer follow) by its cancel_wake_id without cancelling other waits" },
   { name: "agent sub-agents hide", brief: "Hide all sub-agents of an agent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT"], summary: "hide every sub-agent below AGENT in kernel state without stopping or deleting them; they stay openable from the side panel" },
   { name: "agent sub-agents show", brief: "Show hidden sub-agents of an agent", flags: [KERNEL, SESSION, SOCKET], args: ["AGENT"], summary: "bring back hidden sub-agents below AGENT in the parent pane's sub-agents stripe" },
   { name: "exec", brief: "Run a command on this kernel, another kernel, or in a Room", flags: [KERNEL, SESSION, { name: "--workspace", value: "PATH" }, DIRECTORY, HOST_AGENT, TIMEOUT, { name: "--stdin-file", value: "KERNEL_PATH" }, { name: "--stdin" }, { name: "--detach" }, SOCKET],
@@ -394,11 +394,23 @@ export function parseArguments(command: string, argv: readonly string[]): { flag
 }
 
 export function guideText(): string {
-  const commands = COMMANDS.map(spec => {
+  const commands: string[] = []
+  // Brief neighbours of one family that take the same flags and arguments share a line, so the flags are not repeated.
+  let shared: { names: string; tail: string; briefs: string } | null = null
+  for (const spec of COMMANDS) {
     const syntax = usage(spec).replace("Usage: ", "")
-    if (hasBriefGuideEntry(spec) && spec.brief) return `  ${syntax}  | ${spec.brief}`
-    return `  ${syntax}\n      ${spec.summary}${spec.note ? ` ${spec.note}` : ""}`
-  })
+    if (!hasBriefGuideEntry(spec) || !spec.brief) {
+      shared = null
+      commands.push(`  ${syntax}\n      ${spec.summary}${spec.note ? ` ${spec.note}` : ""}`)
+      continue
+    }
+    const name = `chariox ${spec.name}`, family = name.slice(0, name.lastIndexOf(" ") + 1), tail = syntax.slice(name.length)
+    if (shared && shared.tail === tail && shared.names.startsWith(family)) {
+      shared = { names: `${shared.names}, ${name}`, tail, briefs: `${shared.briefs}; ${spec.brief}` }
+      commands.pop()
+    } else shared = { names: name, tail, briefs: spec.brief }
+    commands.push(`  ${shared.names}${tail}  | ${shared.briefs}`)
+  }
   const exits = EXIT_CODES.map(entry => `  ${entry.exit} ${entry.meaning}`)
   return [
     "Chariox guide for agents. You talk only to your local kernel; nothing is installed in your harness.",
