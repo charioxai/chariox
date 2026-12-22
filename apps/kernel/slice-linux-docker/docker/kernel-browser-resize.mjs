@@ -151,8 +151,14 @@ export async function resizeBrowserPage(host,tab,command,signal){
    await connection.send('Page.captureScreenshot',{format:'jpeg',quality:1,optimizeForSpeed:true,captureBeyondViewport:false},sessionId,{timeoutMs:RESIZE_FRAME_TIMEOUT_MS,presentationUnchanged:true});
    return null;
   })().catch(error=>error);
-  let timer;
-  const outcome=await Promise.race([frame,new Promise(resolve=>{timer=setTimeout(resolve,RESIZE_FRAME_TIMEOUT_MS,'timeout');})]).finally(()=>{clearTimeout(timer);answered=true;});
+  let timer,onAbort;
+  const outcome=await Promise.race([frame,new Promise(resolve=>{
+   onAbort=()=>{clearTimeout(timer);resolve('aborted');};
+   if(signal?.aborted){resolve('aborted');return;}
+   timer=setTimeout(()=>{signal?.removeEventListener?.('abort',onAbort);resolve('timeout');},RESIZE_FRAME_TIMEOUT_MS);
+   signal?.addEventListener?.('abort',onAbort,{once:true});
+  })]).finally(()=>{clearTimeout(timer);if(onAbort)signal?.removeEventListener?.('abort',onAbort);answered=true;});
+  if(outcome==='aborted')current();
   if(outcome)host.timing?.(outcome==='timeout'||outcome.code==='browser_cdp_timeout'?'resize_frame_timeout':'resize_frame_failed',performance.timeOrigin+performance.now());
   current();
  }
@@ -161,12 +167,19 @@ export async function resizeBrowserPage(host,tab,command,signal){
  return {width,height};
  });
 }
+const claimedRebinds=new WeakSet();
 // Row 487: each stream the resize's window retire left waiting is re-admitted on the current window (rebindSource), or
 // removed as before when that admission refuses. Its credits wait on stream.rebinding and see the outcome.
 export async function rebindResizedDisplays(host){
  for(const stream of [...host.displays.values()]){
-  const hold=stream.rebinding;if(!hold)continue;
-  try{await stream.rebindSource();hold.settle(true);}
+  const hold=stream.rebinding;if(!hold||claimedRebinds.has(hold))continue;
+  claimedRebinds.add(hold);
+  if(host.displays.get(stream.subscription_id)!==stream){hold.settle(false);continue;}
+  try{
+   await stream.rebindSource();
+   if(host.displays.get(stream.subscription_id)!==stream){hold.settle(false);continue;}
+   hold.settle(true);
+  }
   catch(error){
    host.timing?.(`region_rebind_refused ${error?.reason??error?.code??'error'}`,performance.timeOrigin+performance.now());
    hold.settle(false);await host.removeDisplay(stream.subscription_id).catch(()=>{});
