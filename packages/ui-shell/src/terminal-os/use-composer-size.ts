@@ -132,7 +132,9 @@ export function useComposerSize(
           // Avoid reading visualViewport.height (forced style/layout flush) for an empty prompt bar.
           height = minHeight
         } else {
-          const viewportHeight = view.visualViewport?.height ?? view.innerHeight
+          const viewportHeight = cache.phoneViewportHeight > 0 && !forceMeasure
+            ? cache.phoneViewportHeight
+            : (view.visualViewport?.height ?? view.innerHeight)
           const chrome = fallbackBoxChrome(box, attachments)
           const dragMaximum = Math.max(minHeight, Math.min(viewportHeight * 0.65, viewportHeight - chrome - 64))
           maxDragRows = Math.max(1, Math.floor(dragMaximum / lineHeight))
@@ -165,7 +167,8 @@ export function useComposerSize(
       } else {
         const collapsedHeight = `${height}px`
         if (element.style.height !== collapsedHeight) element.style.height = collapsedHeight
-        if (hasValue) {
+        // Collapsed phone prompt is single-line nowrap; skip forced scrollHeight layout unless multi-line text is present.
+        if (hasValue && element.value.includes("\n")) {
           measuredScrollHeight = element.scrollHeight
           scrollable = measuredScrollHeight > height
         }

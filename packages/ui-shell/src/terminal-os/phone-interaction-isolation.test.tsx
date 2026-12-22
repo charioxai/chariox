@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import "./test-dom.js"
+import assert from "node:assert/strict"
+import test from "node:test"
+import { act, useRef } from "react"
+import { createRoot } from "react-dom/client"
+import type { ClientStorage } from "@chariox/terminal-domain"
+import { phoneKeyboardStyles } from "./phone-keyboard/keyboard-styles.js"
+import PhoneKeyboardHost from "./phone-keyboard/keyboard-view.js"
+import { codexConfigured, id, mount } from "./shell-test-support.js"
+import { useComposerSize } from "./use-composer-size.js"
+import { usePhonePrompt } from "./use-phone-prompt.js"
+import { windowPreview } from "./window-preview.js"
+
+Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+
+function setCompactViewport(compact: boolean) {
+  window.matchMedia = ((query: string) => ({
+    matches: compact && query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent() { return false },
+  })) as typeof window.matchMedia
+}
+
+test("phone prompt typing and keyboard open scope attributes to direct elements instead of .shell", async t => {
+  const previousMatchMedia = window.matchMedia
+  setCompactViewport(true)
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    window.matchMedia = previousMatchMedia
+  })
+
+  const store = new Map<string, string>()
+  const storage: ClientStorage = {
+    read(key) {
+      const raw = store.get(key.name)
+      return raw === undefined ? undefined : key.parse(raw)
+    },
+    write(key, value) {
+      store.set(key.name, key.serialize(value))
+      return { saved: true }
+    },
+  }
+  let setPromptFocused: ((value: boolean) => void) | null = null
+  function Harness() {
+    const phone = usePhonePrompt(storage, "test-principal")
+    setPromptFocused = phone.setFocused
+    return (
+      <div className="terminal-os">
+        <div className="phone-home-edge" />
+        <div className="shell variant-a">
+          <main className="desktop" />
+          <aside className="dock" />
+          <div ref={phone.bar} className="prompt-bar" data-phone-typing={phone.focused ? "true" : undefined}>
+            <textarea data-prompt-input />
+          </div>
+          <PhoneKeyboardHost enabled initialLang="en" />
+        </div>
+      </div>
+    )
+  }
+
+  await act(async () => root.render(<Harness />))
+  const os = host.querySelector<HTMLElement>(".terminal-os")!
+  const shell = host.querySelector<HTMLElement>(".shell")!
+  const desktop = host.querySelector<HTMLElement>(".desktop")!
+  const dock = host.querySelector<HTMLElement>(".dock")!
+  const bar = host.querySelector<HTMLElement>(".prompt-bar")!
+  const homeEdge = host.querySelector<HTMLElement>(".phone-home-edge")!
+  const input = host.querySelector<HTMLTextAreaElement>("textarea")!
+
+  assert.equal(shell.style.getPropertyValue("--phone-prompt-height"), "")
+  assert.notEqual(desktop.style.getPropertyValue("--phone-prompt-height"), "")
+
+  await act(async () => {
+    setPromptFocused?.(true)
+    input.focus()
+  })
+
+  assert.equal(os.dataset.phoneTyping, undefined)
+  assert.equal(shell.dataset.phoneTyping, undefined)
+  assert.equal(shell.dataset.inappKeyboard, undefined)
+  assert.equal(dock.dataset.phoneTyping, "true")
+  assert.equal(homeEdge.dataset.phoneTyping, "true")
+  assert.equal(bar.dataset.inappKeyboard, "true")
+
+  await act(async () => {
+    setPromptFocused?.(false)
+    input.blur()
+  })
+  assert.equal(dock.dataset.phoneTyping, undefined)
+  assert.equal(homeEdge.dataset.phoneTyping, undefined)
+})
+
+test("collapsed single-line phone prompt skips synchronous scrollHeight layout reads", async t => {
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+
+  let scrollHeightReads = 0
+  function Harness({ text, expanded }: { text: string; expanded: boolean }) {
+    const ref = useRef<HTMLTextAreaElement | null>(null)
+    useComposerSize(ref, text, false, true, expanded)
+    return (
+      <div className="prompt-bar" data-phone-expanded={String(expanded)}>
+        <div className="prompt-box">
+          <textarea
+            ref={el => {
+              ref.current = el
+              if (el && !(el as HTMLTextAreaElement & { __spy?: boolean }).__spy) {
+                Object.defineProperty(el, "__spy", { value: true })
+                Object.defineProperty(el, "scrollHeight", {
+                  configurable: true,
+                  get() { scrollHeightReads++; return 44 },
+                })
+              }
+            }}
+            defaultValue={text}
+          />
+        </div>
+      </div>
+    )
+  }
+
+  await act(async () => root.render(<Harness text="hello world" expanded={false} />))
+  assert.equal(scrollHeightReads, 0)
+
+  const area = host.querySelector<HTMLTextAreaElement>("textarea")!
+  area.value = "line 1\nline 2"
+  await act(async () => root.render(<Harness text={"line 1\nline 2"} expanded={false} />))
+  assert.ok(scrollHeightReads >= 1)
+})
+
+test("windowPreview.close skips live replaceChildren once surface is already detached", () => {
+  const source = document.createElement("div")
+  source.innerHTML = "<p>preview content</p>"
+  const surface = document.createElement("div")
+  document.body.append(source, surface)
+
+  const preview = windowPreview(source, surface)
+  assert.ok(surface.childNodes.length > 0)
+
+  let replaceCalls = 0
+  const origReplace = surface.replaceChildren.bind(surface)
+  surface.replaceChildren = (...nodes: (string | Node)[]) => {
+    replaceCalls++
+    origReplace(...nodes)
+  }
+
+  surface.remove()
+  preview.close()
+  assert.equal(replaceCalls, 0)
+
+  source.remove()
+})
+
+test("in-app keyboard stylesheet never combines height: auto with contain: strict", () => {
+  const kbdRule = phoneKeyboardStyles.match(/\.phone-inapp-kbd,\s*\.phone-inapp-kbd:popover-open\s*\{[^}]*\}/)
+  assert.ok(kbdRule, "expected .phone-inapp-kbd rule")
+  assert.match(kbdRule[0], /contain:\s*layout paint style;/)
+  assert.doesNotMatch(kbdRule[0], /contain:\s*strict;/)
+})
+
+test("sending via Enter within the phone draft debounce cancels the pending save", async t => {
+  const shell = await mount(t, {
+    compact: true,
+    url: "https://app.test/terminal?kiosk=1&top_inset=32&machine=k1",
+    entries: [{ kernelId: id("k1"), machineId: "machine-1", displayName: "Phone", issuer: "cloud", presence: "online" } as const],
+    beforeStart: codexConfigured,
+  })
+  const { doc, kernel } = shell
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await shell.openRoom()
+  kernel.startedPromptId = "debounce-cancel-turn"
+
+  const field = doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  await act(async () => { field.focus() })
+  const type = (value: string) => act(async () => {
+    field.value = value
+    field.setSelectionRange(value.length, value.length)
+    field.dispatchEvent(new doc.defaultView!.Event("input", { bubbles: true }))
+  })
+  // First edit transitions empty -> non-empty; second edit is mid-word and schedules the 180 ms debounced phone draft save.
+  await type("h")
+  await type("hello sent immediately")
+
+  // Send via Ctrl+Enter inside a phone Room without blurring while the 180 ms debounced save timer is still pending.
+  await act(async () => {
+    field.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true }))
+  })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  assert.equal(field.value, "")
+
+  // Wait past the 180 ms debounce window and verify the sent text was never written back as a draft.
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 260)) })
+  const storage = doc.defaultView!.localStorage
+  const storedDraftValues: string[] = []
+  for (let i = 0; i < storage.length; i++) {
+    const key = storage.key(i)
+    if (!key) continue
+    const val = storage.getItem(key) ?? ""
+    if (key.includes("draft") && val.includes("hello sent immediately")) storedDraftValues.push(`${key}=${val}`)
+  }
+  assert.deepEqual(storedDraftValues, [])
+})

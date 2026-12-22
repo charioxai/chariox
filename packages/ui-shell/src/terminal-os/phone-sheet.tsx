@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { KeyboardEvent } from "react"
+import { useLayoutEffect, useRef, type KeyboardEvent } from "react"
 import { ActionControl } from "./action-control.js"
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
@@ -18,8 +18,17 @@ export function PhoneSheet(props: SheetProps) {
 
 function SheetControls(props: SheetProps) {
   usePhoneScreenBack(props.back)
+  const placeholder = useRef<HTMLSpanElement>(null)
   const chunk = useDeferredChunk(controls)
-  if (chunk === "loading") return null
+  // Mark parent as data-phone-sheet immediately even while the controls chunk is still loading so
+  // useChoiceMenu never falls back to synchronous desktop anchor layout on first open.
+  useLayoutEffect(() => {
+    if (chunk !== "loading") return
+    const sheet = placeholder.current?.parentElement
+    if (!sheet) return
+    sheet.dataset.phoneSheet = ""
+  }, [chunk])
+  if (chunk === "loading") return <span ref={placeholder} hidden />
   if (chunk === "failed") return props.back ? <ActionControl action="window.focus_previous"><button type="button" className="nav-row" data-sheet-back onClick={props.back}>Back</button></ActionControl> : null
   return <chunk.default {...props} />
 }
