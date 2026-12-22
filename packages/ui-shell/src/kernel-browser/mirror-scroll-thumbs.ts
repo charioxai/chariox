@@ -115,7 +115,7 @@ export function createMirrorScrollThumbs(parent: HTMLElement): MirrorScrollThumb
   const doc = parent.ownerDocument
   const layer = doc.createElement("div")
   layer.className = "kernel-browser-scroll-thumbs"
-  const thumbs = (["x", "y"] as const).map(axis => { const thumb = doc.createElement("div"); thumb.className = "kernel-browser-scroll-thumb"; thumb.dataset.axis = axis; thumb.hidden = true; return thumb })
+  const thumbs = (["x", "y"] as const).map(axis => { const thumb = doc.createElement("div"); thumb.className = "kernel-browser-scroll-thumb"; thumb.dataset.axis = axis; if (axis === "y") thumb.style.top = "0px"; else thumb.style.left = "0px"; thumb.hidden = true; return thumb })
   const thumbOf = (axis: "x" | "y") => thumbs[axis === "x" ? 0 : 1]!
   layer.append(...thumbs)
   parent.append(layer)
@@ -156,14 +156,14 @@ export function createMirrorScrollThumbs(parent: HTMLElement): MirrorScrollThumb
     }
     if (thumbX.hidden !== !xGeometry) thumbX.hidden = !xGeometry
     if (xGeometry) {
-      const left = `${xGeometry.offset}px`, width = `${xGeometry.length}px`
-      if (thumbX.style.left !== left) thumbX.style.left = left
+      const transform = `translate3d(${xGeometry.offset}px, 0, 0)`, width = `${xGeometry.length}px`
+      if (thumbX.style.transform !== transform) thumbX.style.transform = transform
       if (thumbX.style.width !== width) thumbX.style.width = width
     }
     if (thumbY.hidden !== !yGeometry) thumbY.hidden = !yGeometry
     if (yGeometry) {
-      const top = `${yGeometry.offset}px`, height = `${yGeometry.length}px`
-      if (thumbY.style.top !== top) thumbY.style.top = top
+      const transform = `translate3d(0, ${yGeometry.offset}px, 0)`, height = `${yGeometry.length}px`
+      if (thumbY.style.transform !== transform) thumbY.style.transform = transform
       if (thumbY.style.height !== height) thumbY.style.height = height
     }
     return { movedX, movedY }
