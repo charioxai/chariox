@@ -29,6 +29,9 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 
+#[path = "phone_timing.rs"]
+mod phone_timing;
+
 pub(crate) const LOCAL_UI_DIR_ENV: &str = "CHARIOX_KERNEL_UI_DIR";
 pub(crate) const LOCAL_UI_ENDPOINT_FILE_ENV: &str = "CHARIOX_KERNEL_UI_ENDPOINT_FILE";
 
@@ -65,6 +68,7 @@ struct RedeemTicketRequest {
 }
 
 pub(super) struct LocalUiState {
+    phone_timing: bool,
     ui_root: PathBuf,
     port: u16,
     endpoint_epoch: String,
@@ -110,6 +114,7 @@ impl Drop for LocalUiHandle {
 impl LocalUiState {
     pub(super) fn new(ui_root: PathBuf, port: u16, endpoint_epoch: String) -> Self {
         Self {
+            phone_timing: std::env::var("CHARIOX_DEV_PHONE_TIMING").as_deref() == Ok("1"),
             ui_root,
             port,
             endpoint_epoch,
@@ -281,6 +286,9 @@ pub(super) async fn handle_http(
 ) -> Response<Full<Bytes>> {
     let path = req.uri().path();
     match (req.method(), path) {
+        (&Method::POST, phone_timing::PATH) if state.phone_timing => {
+            phone_timing::report(state, req).await
+        }
         (&Method::POST, LOCAL_UI_TICKET_PATH) => handle_mint_ticket(direct, state, &req),
         (&Method::POST, LOCAL_UI_LAUNCH_PATH) => handle_arm_launch(direct, state, &req),
         (&Method::POST, LOCAL_UI_SESSION_PATH) => handle_redeem_session(direct, state, req).await,
@@ -747,7 +755,12 @@ fn handle_static_asset(state: &LocalUiState, req: &Request<Incoming>) -> Respons
             })
             .unwrap_or(false);
     let bytes = if is_spa_index {
-        stamp_local_ui_html_marker(raw_bytes)
+        let html = stamp_local_ui_html_marker(raw_bytes);
+        if state.phone_timing {
+            phone_timing::instrument(html)
+        } else {
+            html
+        }
     } else {
         raw_bytes
     };
