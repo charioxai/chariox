@@ -159,3 +159,49 @@ test('a save whose document changes during the fetch writes nothing', () => fixt
   assert.equal(await readFile(path.join(f.workspace, 'logo.png'), 'utf8'), 'kept');
   assert.deepEqual(await readdir(f.workspace), ['logo.png']);
 }, { gate: (() => { let frames = 0; return async method => { if (method === 'Page.getFrameTree' && ++frames > 2) throw Object.assign(new Error('moved'), { code: 'stale_document_reference' }); }; })() }));
+
+
+test('inline SVG data URLs with literal % decode cleanly and malformed UTF-8 percent escapes refuse with save_url_unsupported', () => fixture(async f => {
+  const svgUrl = 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="50%25"></svg>';
+  const saved = await f.save({ url: svgUrl, path: 'icons/banner.svg' });
+  assert.equal(saved.mime_type, 'image/svg+xml');
+  assert.equal(await readFile(path.join(f.workspace, 'icons/banner.svg'), 'utf8'), '<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="50%"></svg>');
+
+  await assert.rejects(
+    f.save({ url: 'data:text/plain,%FF', path: 'icons/bad.txt' }),
+    error => error?.code === 'browser_action_refused' && /save_url_unsupported/.test(error.message) || error?.reason === 'save_url_unsupported',
+  );
+}));
+
+test('node_ref save resolves SVGAnimatedString href.baseVal and blocks canvas save when protection is unknown', () => fixture(async f => {
+  let capturedFn = '';
+  const origResolve = f.host.browser.resolvePageTarget;
+  f.host.browser.resolvePageTarget = async () => {
+    const resolved = await origResolve();
+    return {
+      ...resolved,
+      connection: {
+        async send(method, params, sessionId) {
+          if (method === 'Runtime.callFunctionOn') {
+            capturedFn = params.functionDeclaration;
+            const svgImage = { nodeType: 1, localName: 'image', baseURI: 'https://img.example/docs/page.html', href: { baseVal: '../pic.png' } };
+            const value = new Function(`return (${capturedFn}).call(this)`).call(svgImage);
+            return { result: { value } };
+          }
+          return resolved.connection.send(method, params, sessionId);
+        },
+      },
+    };
+  };
+  const saved = await f.save({ url: undefined, node_ref: 'backend:42', path: 'images/svg-pic.png' });
+  assert.equal(saved.bytes, PNG.length);
+  assert.equal(f.network()[0].params.url, 'https://img.example/pic.png');
+}));
+
+test('canvas save refuses when host protection state is unknown', () => fixture(async f => {
+  f.host.protection.unknown = true;
+  await assert.rejects(
+    f.save({ url: undefined, node_ref: 'backend:7', path: 'images/canvas.png' }),
+    error => error?.reason === 'save_canvas_unavailable' || /save_canvas_unavailable/.test(String(error?.message ?? '')),
+  );
+}, { node: { canvas: true, url: `data:image/png;base64,${PNG.toString('base64')}` } }));

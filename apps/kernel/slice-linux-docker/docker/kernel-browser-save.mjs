@@ -12,12 +12,17 @@ const READ_CHUNK = 1024 * 1024;
 
 // The URL a snapshot node shows: an image, media or link target, or a canvas rendered to PNG.
 function describeResource() {
-  const element = this.nodeType === 1 ? this : this.parentElement;
+  const element = this.nodeType === 1 ? this : (this.parentElement ?? this.parentNode?.host ?? null);
   if (!element) return null;
   if (element.localName === 'canvas') {
     try { return { canvas: true, url: element.toDataURL('image/png') }; } catch { return { canvas: true, url: null }; }
   }
-  for (const value of [element.currentSrc, element.src, element.href]) if (typeof value === 'string' && value) return { url: value };
+  for (const value of [element.currentSrc, element.src, element.href]) {
+    if (typeof value === 'string' && value) return { url: value };
+    if (value && typeof value === 'object' && typeof value.baseVal === 'string' && value.baseVal) {
+      try { return { url: new URL(value.baseVal, element.baseURI).href }; } catch { return { url: value.baseVal }; }
+    }
+  }
   return null;
 }
 
@@ -30,7 +35,7 @@ async function nodeUrl(host, connection, sessionId, nodeRef) {
     } finally { await connection.send('Runtime.releaseObject', { objectId }, sessionId).catch(() => {}); }
   });
   // A canvas shows page pixels, which cannot be masked: a tainted one, or any while a protected field is on the page, stays unread.
-  if (answer?.canvas && (typeof answer.url !== 'string' || host.protection.targets.length || host.browser.fillTargets?.size)) throw new AgentToolRefusal('save_canvas_unavailable');
+  if (answer?.canvas && (typeof answer.url !== 'string' || host.protection.unknown || host.protection.targets.length || host.browser.fillTargets?.size)) throw new AgentToolRefusal('save_canvas_unavailable');
   if (typeof answer?.url !== 'string') throw new AgentToolRefusal('save_url_unsupported');
   return answer.url;
 }
@@ -44,7 +49,19 @@ function decodeDataUrl(url) {
   const match = /^data:([^,]*),([\s\S]*)$/.exec(url);
   if (!match) throw new AgentToolRefusal('save_url_unsupported');
   const base64 = /;base64$/i.test(match[1]);
-  const bytes = base64 ? Buffer.from(match[2], 'base64') : Buffer.from(decodeURIComponent(match[2]), 'utf8');
+  let bytes;
+  if (base64) {
+    bytes = Buffer.from(match[2], 'base64');
+  } else {
+    try {
+      bytes = Buffer.from(decodeURIComponent(match[2]), 'utf8');
+    } catch {
+      // Percent-decode valid %XX runs while keeping literal '%' (e.g. width="100%" in inline SVG data URLs).
+      const safe = match[2].replace(/%(?![0-9a-fA-F]{2})/g, '%25');
+      try { bytes = Buffer.from(decodeURIComponent(safe), 'utf8'); }
+      catch { throw new AgentToolRefusal('save_url_unsupported'); }
+    }
+  }
   if (bytes.length > SAVE_LIMIT) throw new AgentToolRefusal('save_too_large');
   return { bytes, mime: cleanMime(match[1].replace(/;base64$/i, '')) };
 }
