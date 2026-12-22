@@ -56,6 +56,8 @@ pub struct MessagesService {
     store: Arc<DurableKernelStateStore>,
     notice_lock: Mutex<()>,
     approved_sends: Mutex<VecDeque<(String, Arc<ApprovedSend>)>>,
+    /// The /sudo window each text sent through another kernel left under, by its command.
+    forwarded_windows: Mutex<VecDeque<(String, String)>>,
     sms_capable: AtomicBool,
     revision_tx: watch::Sender<u64>,
     incoming_tx: broadcast::Sender<IncomingSmsEvent>,
@@ -71,6 +73,7 @@ impl MessagesService {
             store,
             notice_lock: Mutex::new(()),
             approved_sends: Mutex::new(VecDeque::new()),
+            forwarded_windows: Mutex::new(VecDeque::new()),
             sms_capable: AtomicBool::new(initial_capable),
             revision_tx,
             incoming_tx,
@@ -110,6 +113,28 @@ impl MessagesService {
         });
         sends.push_back((key, Arc::clone(&send)));
         Ok(send)
+    }
+
+    /// Keeps the window a text left this kernel under: its receipt there is read under that window.
+    pub(crate) fn note_forwarded_window(&self, command: String, window: String) {
+        let mut windows = self
+            .forwarded_windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        windows.retain(|(kept, _)| *kept != command);
+        if windows.len() == APPROVED_SENDS_KEPT {
+            windows.pop_front();
+        }
+        windows.push_back((command, window));
+    }
+
+    pub(crate) fn forwarded_window(&self, command: &str) -> Option<String> {
+        self.forwarded_windows
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|(kept, _)| kept == command)
+            .map(|(_, window)| window.clone())
     }
 
     /// Serialize the unread check and the inbox write, never modem or contact I/O.

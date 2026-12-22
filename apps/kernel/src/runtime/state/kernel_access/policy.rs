@@ -220,6 +220,30 @@ impl KernelRuntimeState {
             .map_or_else(|| id.to_owned(), |window| window.entry_id)
     }
 
+    /// `forwarding_grant_id` of a command about to leave for `kernel`. The receipt of a text is kept
+    /// there under the window it was sent under, so a status read of that command, by the same
+    /// caller, asks under that window too, also after the window ended. Reading sends nothing.
+    pub(crate) fn forwarding_identity(
+        &self,
+        id: &str,
+        kernel: &str,
+        command_id: &str,
+        request: &LocalDaemonRequest,
+    ) -> String {
+        let messages = self.messages_service();
+        if let LocalDaemonRequest::GetGatewayCommandStatus(status) = request {
+            return messages
+                .forwarded_window(&format!("{id}\n{kernel}\n{}", status.command_id))
+                .unwrap_or_else(|| id.to_owned());
+        }
+        let identity = self.forwarding_grant_id(id, request);
+        if identity != id {
+            messages
+                .note_forwarded_window(format!("{id}\n{kernel}\n{command_id}"), identity.clone());
+        }
+        identity
+    }
+
     /// Both owner-authorized entry points keep their existing lifetime. A Room
     /// bearer alone has neither, and revocation ends access on the next use.
     pub(crate) fn gateway_origin(
