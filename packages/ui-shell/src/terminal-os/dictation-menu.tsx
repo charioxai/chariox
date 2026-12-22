@@ -19,7 +19,7 @@ export const DictationMenu = memo(function DictationMenu({ trigger, label, close
     const scrollOptions = { capture: true, passive: true } as const
     const position = () => {
       const current = menu.current
-      if (!current || isPhoneSheetMenu(current, view)) return
+      if (!current || isPhoneSheetMenu(current)) return
       const rect = (row ? trigger.querySelector<HTMLElement>("[data-menu-anchor]") ?? trigger : trigger).getBoundingClientRect()
       const pw = current.offsetWidth, ph = current.offsetHeight, vw = view.innerWidth, vh = view.innerHeight
       const left = below && align === "left"
@@ -58,11 +58,11 @@ export const DictationMenu = memo(function DictationMenu({ trigger, label, close
     }
     const onResize = () => {
       const current = menu.current
-      if (!current || isPhoneSheetMenu(current, view)) { detachDesktop(); return }
+      if (!current || isPhoneSheetMenu(current)) { detachDesktop(); return }
       attachDesktop()
       position()
     }
-    if (!isPhoneSheetMenu(panel, view)) {
+    if (!isPhoneSheetMenu(panel)) {
       position()
       attachDesktop()
     }
@@ -70,8 +70,8 @@ export const DictationMenu = memo(function DictationMenu({ trigger, label, close
     return () => { detachDesktop(); view.removeEventListener("resize", onResize) }
   }, [trigger, row, below, align, children])
   useLayoutEffect(() => {
-    const panel = menu.current, view = trigger.ownerDocument.defaultView
-    if (!panel || (view && isPhoneSheetMenu(panel, view))) return
+    const panel = menu.current
+    if (!panel || isPhoneSheetMenu(panel)) return
     const selected = panel.querySelector<HTMLButtonElement>("[aria-checked=true]")
     ;(selected ?? panel.querySelector<HTMLButtonElement>("button:not(:disabled)"))?.focus()
   }, [trigger])
