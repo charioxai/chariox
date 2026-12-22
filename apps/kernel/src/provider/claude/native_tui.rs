@@ -851,14 +851,11 @@ mod tests {
                 child.try_wait().expect("hook state").is_none(),
                 "{mode}: the hook must wait for the person's answer"
             );
-            fs::write(
-                native
-                    .permission_response_dir
-                    .join(format!("{request_id}.json")),
-                serde_json::json!({ "behavior": "allow", "updatedInput": updated_input })
-                    .to_string(),
-            )
-            .expect("answer should write");
+            crate::app::write_claude_permission_payload(
+                native.context_file.to_str().unwrap(),
+                &request_id,
+                serde_json::json!({ "behavior": "allow", "updatedInput": updated_input }),
+            );
             let output = child
                 .wait_with_output()
                 .expect("hook handler should finish");
@@ -1041,18 +1038,15 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
-        fs::write(
-            native
-                .permission_response_dir
-                .join(format!("{request_id}.json")),
+        crate::app::write_claude_permission_payload(
+            native.context_file.to_str().unwrap(),
+            &request_id,
             serde_json::json!({
                 "behavior": "deny",
                 "message": "Stopped.",
                 "interrupt": true
-            })
-            .to_string(),
-        )
-        .expect("decision should write");
+            }),
+        );
         let output = child
             .wait_with_output()
             .expect("hook handler should finish");
@@ -1154,13 +1148,11 @@ mod tests {
                 );
                 std::thread::sleep(std::time::Duration::from_millis(10));
             };
-            fs::write(
-                native
-                    .permission_response_dir
-                    .join(format!("{request_id}.json")),
-                decision.to_string(),
-            )
-            .expect("decision should write");
+            crate::app::write_claude_permission_payload(
+                native.context_file.to_str().unwrap(),
+                &request_id,
+                decision.clone(),
+            );
             let output = child
                 .wait_with_output()
                 .expect("hook handler should finish");
@@ -1336,8 +1328,13 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
-        fs::write(native.context_response_dir.join(format!("{request_id}.error")),
-            r#"{"message":"Skills were not delivered: review package is missing; refresh Skills and retry.","retry_native":false}"#).unwrap();
+        crate::app::write_claude_hook_context_rejection(
+            native.context_file.to_str().unwrap(),
+            &request_id,
+            "Skills were not delivered: review package is missing; refresh Skills and retry.",
+            false,
+        )
+        .unwrap();
         let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.code(), Some(2));
         assert!(
@@ -1418,8 +1415,9 @@ mod tests {
             };
             if let Some(context) = wanted {
                 let id = event["hook_context_request_id"].as_str().unwrap();
-                fs::write(
-                    native.context_response_dir.join(format!("{id}.txt")),
+                crate::app::write_claude_hook_context_response(
+                    native.context_file.to_str().unwrap(),
+                    id,
                     context,
                 )
                 .unwrap();
@@ -1819,11 +1817,10 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
-        fs::write(
-            native
-                .context_response_dir
-                .join(format!("{request_id}.txt")),
-            format!("RUN BASE\n\n{}", ids("B")),
+        crate::app::write_claude_hook_context_response(
+            native.context_file.to_str().unwrap(),
+            &request_id,
+            &format!("RUN BASE\n\n{}", ids("B")),
         )
         .unwrap();
         let output = notification.wait_with_output().unwrap();

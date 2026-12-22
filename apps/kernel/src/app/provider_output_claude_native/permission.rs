@@ -393,7 +393,7 @@ pub(crate) fn write_claude_hook_context_response(
     write_claude_hook_response(context_file, request_id, "txt", context)
 }
 
-pub(super) fn write_claude_hook_context_rejection(
+pub(crate) fn write_claude_hook_context_rejection(
     context_file: &str,
     request_id: &str,
     message: &str,
@@ -489,7 +489,11 @@ pub(super) fn write_claude_permission_passthrough(context_file: &str, request_id
     write_claude_permission_payload(context_file, request_id, serde_json::json!({}));
 }
 
-fn write_claude_permission_payload(context_file: &str, request_id: &str, payload: Value) {
+pub(crate) fn write_claude_permission_payload(
+    context_file: &str,
+    request_id: &str,
+    payload: Value,
+) {
     if request_id.trim().is_empty() {
         return;
     }
@@ -498,7 +502,12 @@ fn write_claude_permission_payload(context_file: &str, request_id: &str, payload
     };
     let dir = root.join("permission-responses");
     let _ = fs::create_dir_all(&dir);
-    let _ = fs::write(dir.join(format!("{request_id}.json")), payload.to_string());
+    // The waiting hook polls for this file and takes what it finds as the answer: written in
+    // place, half an answer would be read as none and Claude would ask in its own dialog.
+    let _ = publish_permission_file(
+        &dir.join(format!("{request_id}.json")),
+        payload.to_string().as_bytes(),
+    );
 }
 
 // These files are inter-thread mailboxes, not durable state. Rename publishes
@@ -974,6 +983,23 @@ mod approval_lifetime_tests {
         write_claude_permission_input(&context_file, "approval-A", &[0x03]);
         write_claude_native_marker(&context_file, "injected:prompt-B");
         assert!(take_claude_permission_inputs(&context_file).is_empty());
+    }
+    #[test]
+    fn a_permission_answer_replaces_its_file_in_one_step() {
+        let worktree = crate::test_support::TestWorktree::new("permission-answer");
+        let context_file = worktree.path().join("context.txt");
+        let context_file = context_file.to_str().unwrap();
+        write_claude_permission_response(context_file, "request", false, "first answer");
+        // A hook that opened the first answer reads all of it, whenever the next one is written.
+        let mut opened =
+            fs::File::open(worktree.path().join("permission-responses/request.json")).unwrap();
+        write_claude_permission_response(context_file, "request", true, "a longer second answer");
+        let mut read = String::new();
+        std::io::Read::read_to_string(&mut opened, &mut read).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&read).unwrap(),
+            serde_json::json!({"behavior": "deny", "message": "first answer"})
+        );
     }
     #[test]
     fn approval_mailbox_publishes_only_complete_replies() {
