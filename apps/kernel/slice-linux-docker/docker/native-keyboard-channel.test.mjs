@@ -85,3 +85,24 @@ test('Row 1449: NativeKeyboardChannel rejects pre-aborted send without starting,
   // Clean up fake child cleanly.
   channel.child.emit('close', 0);
 });
+
+test('MP-08/MP-11 keyboard channel preserves wire sequence id and guards malformed requests/writes',async()=>{
+ const channel=new NativeKeyboardChannel({});
+ channel.start=async()=>{};
+ let sentId=null;
+ channel.child={stdin:{write(line){
+  const parsed=JSON.parse(line);
+  sentId=parsed.id;
+  queueMicrotask(()=>{const call=channel.pending.get(parsed.id);channel.pending.delete(parsed.id);call.resolve({applied:true});});
+ }}};
+ // A caller-provided id field must not overwrite the channel sequence id.
+ assert.deepEqual(await channel.send({id:9999,op:'input',input:{kind:'text',text:123}}),{applied:true});
+ assert.equal(sentId,1);
+ await assert.rejects(channel.send(null),/refused input/);
+ await assert.rejects(channel.send([]),/refused input/);
+ // Synchronous stdin.write failure must not leak an entry in this.pending.
+ channel.child={stdin:{write(){throw new Error('broken pipe');}}};
+ await assert.rejects(channel.send({op:'input'}),/broken pipe/);
+ assert.equal(channel.pending.size,0);
+ assert.equal(nativeKeyboardStartupFailure(null).message,'MP-08: physical key channel unavailable');
+});
