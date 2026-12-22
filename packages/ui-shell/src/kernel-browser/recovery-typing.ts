@@ -25,11 +25,73 @@ export function holdRecoveryClick(root: HTMLElement, event: MouseEvent): boolean
   return false
 }
 
+const INTERACTIVE_SELECTOR = 'a,button,input,textarea,select,[role=button],[role=link],[tabindex]'
+const MAX_DOM_DEPTH = 64
+
+function deepActiveElement(doc: Document | null | undefined): HTMLElement | null {
+  let active = doc?.activeElement as Element | null | undefined
+  for (let depth = 0; active && depth < MAX_DOM_DEPTH; depth++) {
+    const innerShadow = active.shadowRoot?.activeElement
+    if (innerShadow && innerShadow !== active) { active = innerShadow; continue }
+    if (active.localName === 'iframe') {
+      let innerDoc: Document | null = null
+      try { innerDoc = (active as HTMLIFrameElement).contentDocument } catch { innerDoc = null }
+      const inner = innerDoc?.activeElement
+      if (inner && inner !== active) { active = inner; continue }
+    }
+    break
+  }
+  return (active as HTMLElement | null) ?? null
+}
+
+function deepElementFromPoint(doc: Document, pointX: number, pointY: number): { element: Element; x: number; y: number } | null {
+  let curDoc: Document = doc, x = pointX, y = pointY
+  let hit = curDoc.elementFromPoint(x, y)
+  if (!hit) return null
+  for (let depth = 0; hit && depth < MAX_DOM_DEPTH; depth++) {
+    const shadow = hit.shadowRoot as (ShadowRoot & { elementFromPoint?: (x: number, y: number) => Element | null }) | null | undefined
+    if (shadow && typeof shadow.elementFromPoint === 'function') {
+      const inner = shadow.elementFromPoint(x, y)
+      if (inner && inner !== hit) { hit = inner; continue }
+    }
+    if (hit.localName === 'iframe') {
+      let nested: Document | null = null
+      try { nested = (hit as HTMLIFrameElement).contentDocument } catch { nested = null }
+      if (nested && typeof nested.elementFromPoint === 'function') {
+        const iframe = hit as HTMLIFrameElement
+        const box = iframe.getBoundingClientRect()
+        const scaleX = iframe.offsetWidth && box.width ? box.width / iframe.offsetWidth : 1
+        const scaleY = iframe.offsetHeight && box.height ? box.height / iframe.offsetHeight : 1
+        const style = iframe.ownerDocument?.defaultView?.getComputedStyle?.(iframe)
+        const insetX = (iframe.clientLeft || 0) + (parseFloat(style?.paddingLeft ?? '') || 0)
+        const insetY = (iframe.clientTop || 0) + (parseFloat(style?.paddingTop ?? '') || 0)
+        const nx = (x - box.left) / scaleX - insetX
+        const ny = (y - box.top) / scaleY - insetY
+        const inner = nested.elementFromPoint(nx, ny)
+        if (!inner) break
+        curDoc = nested; x = nx; y = ny; hit = inner
+        continue
+      }
+    }
+    break
+  }
+  return hit ? { element: hit, x, y } : null
+}
+
+function closestComposedInteractive(element: Element): Element | null {
+  if (typeof element.matches !== 'function') return element.closest?.(INTERACTIVE_SELECTOR) ?? null
+  for (let cur: Element | null = element, depth = 0; cur && depth < 512; depth++) {
+    if (cur.matches(INTERACTIVE_SELECTOR)) return cur
+    cur = cur.assignedSlot ?? cur.parentElement ?? (typeof cur.getRootNode === 'function' ? ((cur.getRootNode() as ShadowRoot | null)?.host ?? null) : null)
+  }
+  return null
+}
+
 export type RecoveryCapture = ((replacement?: HTMLIFrameElement) => boolean) & { refocus(): void; focus(): void }
 export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLElement, hold: (action: TypingAction | FocusAction, pin?: Pin) => void): RecoveryCapture {
   const doc = container.ownerDocument
   let ownsFocus = doc.activeElement === frame
-  const previous = frame.contentDocument?.activeElement as HTMLElement | null
+  const previous = deepActiveElement(frame.contentDocument)
   const sink = doc.createElement("textarea")
   sink.setAttribute("aria-label", "Browser recovery typing")
   sink.dataset.browserRecoveryTyping = ""
@@ -89,24 +151,25 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
         const page = replacement.contentDocument, rect = replacement.getBoundingClientRect()
         if (!page || !rect.width || !rect.height) return undefined
         const x = (point.x - rect.left) * replacement.offsetWidth / rect.width, y = (point.y - rect.top) * replacement.offsetHeight / rect.height
-        const hit = page.elementFromPoint(x, y)
+        const hit = deepElementFromPoint(page, x, y)
         // An inert or not-yet-laid-out replacement has no hit test. A native point names no old node that could be gone.
         if (!hit) return undefined
-        const element = hit.closest('a,button,input,textarea,select,[role=button],[role=link],[tabindex]') ?? hit
+        const element = closestComposedInteractive(hit.element) ?? hit.element
         const locator = locateElement(page, element), id = locator ? resolve(locator) : null
         const box = element.getBoundingClientRect()
-        return id ? { kind: "click", node_id: id, x: x - box.left, y: y - box.top } : undefined
+        return id ? { kind: "click", node_id: id, x: hit.x - box.left, y: hit.y - box.top } : undefined
       })
       return true
     }
     const rect = inFrame(event), page = frame.contentDocument
     if (!rect || !page) return false
     const x = (event.clientX - rect.left) * frame.offsetWidth / rect.width, y = (event.clientY - rect.top) * frame.offsetHeight / rect.height
-    const element = page.elementFromPoint(x, y)
-    if (!element) return false
+    const hit = deepElementFromPoint(page, x, y)
+    if (!hit) return false
+    const element = hit.element
     clicks.add(event)
     event.preventDefault(); ownsFocus = true; sink.focus({ preventScroll: true })
-    const box = element.getBoundingClientRect(), locator = locateElement(page, element), offset = { x: x - box.left, y: y - box.top }
+    const box = element.getBoundingClientRect(), locator = locateElement(page, element), offset = { x: hit.x - box.left, y: hit.y - box.top }
     hold({ kind: "click", node_id: "", ...offset }, resolve => { const id = locator ? resolve(locator) : null; return id ? { kind: "click", node_id: id, ...offset } : null })
     return true
   }
