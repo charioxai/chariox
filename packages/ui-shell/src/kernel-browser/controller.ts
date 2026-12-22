@@ -68,6 +68,8 @@ const readFailuresBeforeFailed = 3
 const stoppedPollMs = 3000
 /** A shown Browser holds one parked state read this long: an idle view asks the kernel once per wait, not every two seconds. */
 const idleStateWaitMs = 10_000
+/** Row 1449: pause proactive background tab prewarming until foreground pointer/key/wheel input has been quiet this long. */
+const backgroundPrewarmQuietMs = 1_500
 
 /** Temporary presentation of the shared sessionless kernel browser contract. */
 export class KernelBrowserController {
@@ -127,6 +129,15 @@ export class KernelBrowserController {
     const retained = this.retained.find(view => view.tab.tab_id === tabId)
     return retained?.attachmentRevision !== undefined && this.paintedRevisions.has(retained.attachmentRevision)
   }
+  private foregroundQuietUntil = 0
+  private warmRetryTimer: ReturnType<typeof setTimeout> | undefined
+  private clearWarmRetryTimer(): void {
+    if (this.warmRetryTimer !== undefined) { clearTimeout(this.warmRetryTimer); this.warmRetryTimer = undefined }
+  }
+  /** Row 1449: note foreground pointer/key/wheel input so automatic background prewarming waits until input settles. */
+  noteForegroundInput(): void {
+    this.foregroundQuietUntil = (this.deps.now?.() ?? Date.now()) + backgroundPrewarmQuietMs
+  }
   /** Row 486 / 1066: prewarm a background tab while hidden so switching to it paints at once. */
   prewarm(tabId: string): void {
     this.sync()
@@ -134,6 +145,7 @@ export class KernelBrowserController {
     if (!tab || !client || this.busy || !this.current || this.current.tab.tab_id === tabId || !supportsBrowserMirror2(client.localDaemonProtocolVersion)) return
     const retained = this.retained
     if (retained.some(view => view.tab.tab_id === tabId && view.generation === this.generation)) return
+    this.clearWarmRetryTimer()
     const view: BrowserView = { tab, generation: this.generation, client: this.guarded(client, this.binding), warming: true,
       deviceScaleFactor: supportsBrowserMirror(client.localDaemonProtocolVersion) ? browserDeviceScaleFactor() : 1, attachmentRevision: ++this.revision }
     this.recent = this.warm([view, ...retained.filter(other => other.tab.tab_id !== tabId)], this.current.deviceScaleFactor)
@@ -142,12 +154,12 @@ export class KernelBrowserController {
   /** Row 1066: proactively prewarm unvisited background tabs one at a time after the active tab paints. */
   private warmUnvisitedBackgroundTabs(): void {
     const shown = this.current, client = this.deps.client()
-    if (!shown || !client || this.busy || this.restarting || this.reconnectView || !supportsBrowserMirror2(client.localDaemonProtocolVersion)) return
-    if (shown.attachmentRevision === undefined || !this.paintedRevisions.has(shown.attachmentRevision)) return
+    if (!shown || !client || this.busy || this.restarting || this.reconnectView || !supportsBrowserMirror2(client.localDaemonProtocolVersion)) { this.clearWarmRetryTimer(); return }
+    if (shown.attachmentRevision === undefined || !this.paintedRevisions.has(shown.attachmentRevision)) { this.clearWarmRetryTimer(); return }
     const retained = this.retained
     // Only prewarm one background tab at a time so background snapshots never contend with each other or user input.
-    if (retained.some(view => view.warming && (view.attachmentRevision === undefined || !this.paintedRevisions.has(view.attachmentRevision)))) return
-    if (retained.length >= warmBudget(shown.deviceScaleFactor)) return
+    if (retained.some(view => view.warming && (view.attachmentRevision === undefined || !this.paintedRevisions.has(view.attachmentRevision)))) { this.clearWarmRetryTimer(); return }
+    if (retained.length >= warmBudget(shown.deviceScaleFactor)) { this.clearWarmRetryTimer(); return }
     const visible = this.tabs.filter(tab => !this.closing.has(tab.tab_id))
     const currentIndex = visible.findIndex(tab => tab.tab_id === shown.tab.tab_id)
     const ordered: Tab[] = []
@@ -161,7 +173,14 @@ export class KernelBrowserController {
     }
     const warmIds = new Set([shown.tab.tab_id, ...retained.map(view => view.tab.tab_id)])
     const candidate = ordered.find(tab => !warmIds.has(tab.tab_id))
-    if (candidate) this.prewarm(candidate.tab_id)
+    if (!candidate) { this.clearWarmRetryTimer(); return }
+    const remaining = this.foregroundQuietUntil - (this.deps.now?.() ?? Date.now())
+    if (remaining > 0) {
+      this.clearWarmRetryTimer()
+      this.warmRetryTimer = setTimeout(() => { this.warmRetryTimer = undefined; this.warmUnvisitedBackgroundTabs() }, remaining)
+      return
+    }
+    this.prewarm(candidate.tab_id)
   }
   get retained(): BrowserView[] {
     const generation = this.current?.generation
@@ -260,14 +279,14 @@ export class KernelBrowserController {
     }
     globalThis.document?.addEventListener?.("visibilitychange", onVisible)
     void read()
-    return () => { stopped = true; clearTimeout(timer); this.accessWait?.abort(); this.detachTransport(); globalThis.document?.removeEventListener?.("visibilitychange", onVisible) }
+    return () => { stopped = true; clearTimeout(timer); this.clearWarmRetryTimer(); this.accessWait?.abort(); this.detachTransport(); globalThis.document?.removeEventListener?.("visibilitychange", onVisible) }
   }
   /** Shared stylesheet/font cache across tabs and parked remounts for the active kernel binding. */
   readonly retention = new Mirror2Retention()
   /** Shared window resize acknowledgement for the active browser generation (avoids redundant resize RPCs on tab switches). */
   readonly resizeCache: BrowserResizeCache = { generation: 0 }
   private clearResizeCache(): void { this.resizeCache.generation = 0; this.resizeCache.last = undefined; this.resizeCache.done = undefined }
-  private clearPageCaches(): void { this.retention.clear(); this.clearResizeCache() }
+  private clearPageCaches(): void { this.clearWarmRetryTimer(); this.foregroundQuietUntil = 0; this.retention.clear(); this.clearResizeCache() }
   /** The number of the last state read whose Tabs this view applied. */
   private stateApplied = 0
   private windowFollowed = 0
@@ -597,6 +616,7 @@ export class KernelBrowserController {
     // Passive mirror/pointer activity from an outgoing or retained surface must not reclaim foreground during open/close or for a non-current tab.
     if (!deliberate && (this.busy || this.current?.tab.tab_id !== tabId)) return
     if (!this.tabs.some(tab => tab.tab_id === tabId)) return
+    if (!deliberate) this.noteForegroundInput()
     void claimForeground(this.bandClient(), tabId, this.generation, deliberate)
   }
   /** The Tab this Browser shows now, as claimTab. Ignored while an open/close is in flight so the outgoing tab cannot reclaim foreground. */
