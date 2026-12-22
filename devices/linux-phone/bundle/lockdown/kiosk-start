@@ -164,20 +164,28 @@ def _retry_delay_secs(failures):
     return _RETRY_BACKOFF_SECS[idx]
 
 
+def _serves_own_page(home=None):
+    """This phone has its own page and a kernel to serve it, so the kiosk never needs the Cloud address."""
+    ui_dir = os.environ.get("CHARIOX_KERNEL_UI_DIR") or "/usr/local/share/chariox/web-ui"
+    return os.path.isfile(os.path.join(ui_dir, "index.html")) and _local_ui_ticket_bin(home) is not None
+
+
+def _local_ui_ticket_bin(home=None):
+    base_home = home if home is not None else os.environ.get("HOME", "")
+    for name in ("chariox-kernel", "chariox-cli"):
+        cand = os.path.join(base_home, ".local", "bin", name)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
 def _refresh_local_ui_url(current_url, *, home=None, runner=subprocess.run):
     """Arm a fresh single-use local-UI launch on the phone's kernel on retry, and learn its current port.
     Also leaves the Cloud address kiosk-session fell back to while the kernel was still starting (row 1532).
     The URL carries no secret: every process can read the browser's command line."""
-    ui_dir = os.environ.get("CHARIOX_KERNEL_UI_DIR") or "/usr/local/share/chariox/web-ui"
-    if not _is_loopback_http_url(current_url) and not os.path.isfile(os.path.join(ui_dir, "index.html")):
+    if not _is_loopback_http_url(current_url) and not _serves_own_page(home):
         return current_url
-    base_home = home if home is not None else os.environ.get("HOME", "")
-    ticket_bin = None
-    for name in ("chariox-kernel", "chariox-cli"):
-        cand = os.path.join(base_home, ".local", "bin", name)
-        if os.path.isfile(cand) and os.access(cand, os.X_OK):
-            ticket_bin = cand
-            break
+    ticket_bin = _local_ui_ticket_bin(home)
     if not ticket_bin:
         return current_url
     parsed = urlsplit(current_url)
@@ -416,7 +424,9 @@ def start(command):
         watcher = ToplevelWatcher(url)
     next_try = ready_since = deadline = 0
     retry_failures = 0
-    needs_ticket_refresh = False
+    # The kernel was not up in time for kiosk-session: wait for it here, also when Cloud would answer.
+    serves_own_page = _serves_own_page()
+    needs_ticket_refresh = serves_own_page and not _is_loopback_http_url(url)
     recovery = Gtk.Button(label="Return to Chariox", halign=Gtk.Align.CENTER)
 
     def refresh_url_if_needed():
@@ -553,8 +563,12 @@ def start(command):
             # Prefer a ready on-device loopback kernel so cold boot does not stall
             # on degraded Cloud/relay discovery; fall back to bounded probe.
             refresh_url_if_needed()
-            loopback_state = loopback.poll_ready(now)
-            if loopback_state is True:
+            waits_for_kernel = serves_own_page and not _is_loopback_http_url(url)
+            loopback_state = None if waits_for_kernel else loopback.poll_ready(now)
+            if waits_for_kernel:
+                needs_ticket_refresh = True
+                next_try = now + _RETRY_BACKOFF_SECS[0]
+            elif loopback_state is True:
                 browser = launch_browser()
                 browser_via_loopback = True
                 deadline = now + 30
