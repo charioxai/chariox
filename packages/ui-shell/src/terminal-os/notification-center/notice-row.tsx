@@ -9,6 +9,7 @@ import { formatLocaleDateTime } from "../locale-format.js"
 import { useMinuteNow } from "../minute-tick.js"
 import { Overlay } from "../overlay.js"
 import { formatRecentTimestamp } from "../recent-timestamp.js"
+import { useCompact } from "../use-compact.js"
 import { ScrollableMessage } from "./scrollable-message.js"
 
 const webLink = (link: string | null): string | null => link && /^https?:\/\//i.test(link) ? link : null
@@ -47,6 +48,7 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
   readonly onOpenTarget?: () => void
   readonly onOpenLink: () => void
 }) {
+  const compact = useCompact()
   // An age reads in minutes at the finest, so a shared minute clock keeps every notice row true.
   const cardType = notice.cardType ?? ""
   const registered = runtimeCardClass(cardType) !== undefined
@@ -70,7 +72,7 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
   const actionLabel = notice.action?.kind === "open_phone"
     ? runtimeCardCopy.missed_call_notice_origin_app.call_back_label
     : notice.action?.label
-  const detail = reading && notice.body ? <Overlay label={notice.title} className="app-popup work-editor-popup" layer="app-popup-layer" onClose={() => setReading(false)}>
+  const detail = reading && notice.body ? <Overlay label={notice.title} className="app-popup work-editor-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => setReading(false)}>
     <div data-notice-detail={cardId}><div className="app-popup-body"><p className="interaction-message">{notice.body}</p></div></div>
   </Overlay> : null
 

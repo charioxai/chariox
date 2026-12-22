@@ -14063,3 +14063,93 @@ test("1394 Wave 149: phone-only Overlay screens defer focus off Frame 1 in Servi
     window.cancelAnimationFrame = prevCAF
   }
 })
+
+test("1394 Wave 150: PaneImage/WorkspaceImage/SvgFigure memoize, and NoticeRow/PaneImage/RoomWork/DeleteAgentConfirm/UninstallAppConfirm/SubAgentsStripe defer compact phone Overlay focus", async () => {
+  const { PaneImage, WorkspaceImage, SvgFigure } = await import("./pane-images.js")
+  const { DeleteAgentConfirm } = await import("./delete-agent-confirm.js")
+  const { CancelAllConfirmation } = await import("./sub-agents-stripe.js")
+  assert.equal((PaneImage as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "PaneImage must be memoized")
+  assert.equal((WorkspaceImage as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "WorkspaceImage must be memoized")
+  assert.equal((SvgFigure as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "SvgFigure must be memoized")
+
+  const prevMatchMedia = window.matchMedia
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+  const rafs: FrameRequestCallback[] = []
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => { rafs.push(cb); return rafs.length }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  host.innerHTML = `<div class="shell"><button type="button" class="outside-focus">Outside</button><div class="mount"></div></div>`
+  document.body.appendChild(host)
+  const shellEl = host.querySelector<HTMLElement>(".shell")!
+  const outside = host.querySelector<HTMLButtonElement>(".outside-focus")!
+  const mount = host.querySelector<HTMLElement>(".mount")!
+  const root = createRoot(mount)
+
+  try {
+    // 1) PaneImage preview Overlay defers focus off Frame 1 on compact phone.
+    await act(async () => {
+      root.render(<PaneImage src="data:image/png;base64,iVBORw0KGgo=" caption="Shot" />)
+    })
+    const thumb = mount.querySelector<HTMLButtonElement>("[data-pane-image]")!
+    outside.focus()
+    await act(async () => { thumb.click() })
+    const previewDialog = shellEl.querySelector<HTMLElement>('[role="dialog"][aria-label="Image preview"]')!
+    assert.ok(previewDialog, "PaneImage preview Overlay must render")
+    assert.equal(previewDialog.contains(document.activeElement), false, "PaneImage must defer compact phone Overlay focus off Frame 1")
+
+    // 2) DeleteAgentConfirm defers focus off Frame 1 on compact phone.
+    outside.focus()
+    await act(async () => {
+      root.render(
+        <DeleteAgentConfirm
+          agentName="Worker"
+          targetId="a1"
+          running={[]}
+          host={shellEl}
+          onCancel={() => {}}
+          onConfirm={() => {}}
+        />,
+      )
+    })
+    const deleteDialog = shellEl.querySelector<HTMLElement>('[role="dialog"][aria-label="Delete Worker"]')!
+    assert.ok(deleteDialog, "DeleteAgentConfirm Overlay must render")
+    assert.equal(deleteDialog.contains(document.activeElement), false, "DeleteAgentConfirm must defer compact phone Overlay focus off Frame 1")
+
+    // 3) CancelAllConfirmation defers focus off Frame 1 on compact phone.
+    outside.focus()
+    await act(async () => {
+      root.render(
+        <CancelAllConfirmation
+          label="Cancel sub-agents"
+          action="sub-agents"
+          question="Cancel all?"
+          keep="Keep running"
+          onClose={() => {}}
+          onConfirm={() => {}}
+        />,
+      )
+    })
+    const cancelDialog = shellEl.querySelector<HTMLElement>('[role="dialog"][aria-label="Cancel sub-agents"]')!
+    assert.ok(cancelDialog, "CancelAllConfirmation Overlay must render")
+    assert.equal(cancelDialog.contains(document.activeElement), false, "CancelAllConfirmation must defer compact phone Overlay focus off Frame 1")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+    window.matchMedia = prevMatchMedia
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+  }
+})

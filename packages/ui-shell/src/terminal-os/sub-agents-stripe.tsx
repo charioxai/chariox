@@ -13,6 +13,7 @@ import { usePaneNow } from "./pane-tick.js"
 import { useKernelUnreachable } from "./kernel-unreachable.js"
 import { reportUiError } from "./ui-error.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
+import { useCompact } from "./use-compact.js"
 import { useAction } from "./data/use-action.js"
 import { subAgentRows, subAgentStripe, type SubAgentRow, type SubAgentStripe } from "./sub-agent-list.js"
 import { loadSubAgentUi, subAgentUiChunk } from "./sub-agent-ui-chunk.js"
@@ -52,8 +53,9 @@ export const SubAgentsStripe = memo(function SubAgentsStripe({ navigator, room, 
 /** A row's × asks first, in the shell's headerless popup (the one a window close with several tabs asks in): nothing is
  * cancelled until the person confirms; Esc, a click outside or the first button leaves everything running. */
 export function CancelAllConfirmation({ label, action, question, keep, onClose, onConfirm }: { readonly label: string; readonly action: string; readonly question: ReactNode; readonly keep: string; readonly onClose: () => void; readonly onConfirm: () => void }) {
+  const compact = useCompact()
   return (
-    <Overlay label={label} className="app-popup" layer="app-popup-layer" onClose={onClose}>
+    <Overlay label={label} className="app-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={onClose}>
       <div className="app-popup-body">
         <p>{question}</p>
         <div className="dialog-actions">
@@ -76,6 +78,7 @@ async function stopAll(navigator: Navigator, room: AgentRef, running: SubAgentSt
 const turnAlreadyEnded = (error: unknown) => /no_active_prompt|no active prompt/i.test(`${(error as { code?: unknown })?.code ?? ""} ${(error as { message?: unknown })?.message ?? error}`)
 
 function SubAgentsCardHost({ navigator, room, tree, unreachable, onOpenSubAgent, onClose }: { readonly navigator: Navigator; readonly room: AgentRef; readonly tree: AgentTree; readonly unreachable: boolean; readonly onOpenSubAgent: (agentId: string) => void; readonly onClose: () => void }) {
+  const compact = useCompact()
   const chunk = useDeferredChunk(subAgentUiChunk)
   const ticking = tree.nodes.some(node => node.state !== "idle" && node.state !== "ended" && node.state !== "error" && node.state !== "time_limit_ended" && livenessNeedsClock(node.liveness))
   const now = usePaneNow(ticking)
@@ -97,12 +100,12 @@ function SubAgentsCardHost({ navigator, room, tree, unreachable, onOpenSubAgent,
   }), [navigator, room, kernelName])
   if (chunk === "loading") return null
   if (chunk === "failed") return (
-    <Overlay label="Sub-agents" className="app-popup work-editor-popup" layer="app-popup-layer" onClose={onClose}>
+    <Overlay label="Sub-agents" className="app-popup work-editor-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={onClose}>
       <div className="app-popup-body"><p role="alert" data-chunk-load-failed>Sub-agents list did not load.</p></div>
     </Overlay>
   )
   return (
-    <Overlay label="Sub-agents" className="app-popup work-editor-popup sub-agents-popup" layer="app-popup-layer" onClose={onClose}>
+    <Overlay label="Sub-agents" className="app-popup work-editor-popup sub-agents-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={onClose}>
       <chunk.SubAgentsCardBody navigator={navigator} room={room} rows={subAgentRows(tree, now)} unreachable={unreachable} open={id => { onOpenSubAgent(id); onClose() }} deps={deps} />
     </Overlay>
   )

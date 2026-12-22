@@ -143,7 +143,7 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
         {!hasDecisionCard ? notices.entries.map(entry => entry.card.kind === "notice" ? <NoticeRow key={entry.key} cardId={entry.card.cardId} notice={entry.card.notice} origin={null} held={!entry.answerable} onOpenLink={() => notices.dismiss(entry)} onDismiss={() => notices.dismiss(entry)} /> : null) : null}
         {rows.filter(row => !row.banner.processId).map(renderRow)}
       </section>
-      {selected && <Overlay label={selected.label} className="app-popup work-editor-popup" layer="app-popup-layer" onClose={() => inspect(null)}>
+      {selected && <Overlay label={selected.label} className="app-popup work-editor-popup" layer="app-popup-layer" deferFocus={phone ? "after-transition" : false} onClose={() => inspect(null)}>
         <div className="app-popup-body" data-work-detail={selected.id}>
           <div className="work-kind">{selected.label}</div>
           <p>{selected.text}</p>

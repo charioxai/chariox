@@ -23,6 +23,7 @@ import { ensureDeleteAgentConfirmStyles } from "./delete-agent-confirm-styles.js
 ensureDeleteAgentConfirmStyles(typeof document !== "undefined" ? document : null)
 import { useKernelUnreachable } from "./kernel-unreachable.js"
 import { Overlay } from "./overlay.js"
+import { useCompact } from "./use-compact.js"
 import { subAgentRows, type SubAgentRow } from "./sub-agent-list.js"
 import type { AgentTree } from "./sub-agent-tree.js"
 import { useOpenRoomSnapshot } from "./open-room-snapshot.js"
@@ -213,6 +214,7 @@ export const DeleteAgentConfirm = memo(function DeleteAgentConfirm({ agentName, 
   readonly onCancel: () => void
   readonly onConfirm: () => void
 }) {
+  const compact = useCompact()
   const bodyRef = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
     ensureDeleteAgentConfirmStyles(bodyRef.current?.ownerDocument ?? host?.ownerDocument ?? (typeof document !== "undefined" ? document : null))
@@ -223,7 +225,7 @@ export const DeleteAgentConfirm = memo(function DeleteAgentConfirm({ agentName, 
       ? `Deleting ${agentName} will stop its running work.`
       : `Deleting ${agentName} will stop ${running.length} running ${running.length === 1 ? "agent" : "agents"}.`
   return (
-    <Overlay label={`Delete ${agentName}`} className="app-popup delete-agent-popup" layer="app-popup-layer delete-agent-popup-layer" host={host} onClose={onCancel}>
+    <Overlay label={`Delete ${agentName}`} className="app-popup delete-agent-popup" layer="app-popup-layer delete-agent-popup-layer" host={host} deferFocus={compact ? "after-transition" : false} onClose={onCancel}>
       <div ref={bodyRef} className="app-popup-body" data-delete-agent-confirm={targetId}>
         <p>{summary}</p>
         {running.length > 0 ? (
