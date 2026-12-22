@@ -15,6 +15,7 @@ import { useMinuteNow } from "./minute-tick.js"
 import type { InteractionActions } from "./interaction-stripes.js"
 import { cancelPhoneField } from "./phone-sheet.js"
 import { Overlay } from "./overlay.js"
+import { useCompact } from "./use-compact.js"
 import type { InteractionBrowser } from "./interaction-browser-region.js"
 import { VaultUnlockForm } from "./vault-unlock-form.js"
 import { PaymentDetail } from "./payment-approval-card.js"
@@ -250,6 +251,7 @@ export function InteractionCards({ roomId, interactions: allInteractions, action
 }
 
 function InteractionDetail({ browser, interaction, asker, askedByName = null, room, machine, pending, problem, noDanger = false, onChoose, onFiles, onInspectFullInput, onClose }: { readonly browser?: InteractionBrowser; readonly interaction: RoomInteraction; readonly asker: string; readonly askedByName?: string | null; readonly room: string | null; readonly machine: string | null; readonly pending: boolean; readonly problem: string | null; readonly noDanger?: boolean; readonly onChoose: (choice: RoomInteractionChoice | { readonly id: string; readonly requiresPasskey?: false }, reply?: string) => void; readonly onFiles?: (files: readonly File[]) => void; readonly onInspectFullInput?: () => Promise<string>; readonly onClose: () => void }) {
+  const compact = useCompact()
   const [reply, setReply] = useState("")
   const unlock = vaultUnlockOptions(interaction)
   const custom = unlock ? null : interaction.customChoice
@@ -267,7 +269,7 @@ function InteractionDetail({ browser, interaction, asker, askedByName = null, ro
     : null
   const sudoLabels = sudo ? [room ?? sudo.room, machine].filter((value): value is string => Boolean(value)) : []
   return (
-    <Overlay label={sudo ? sudo.title : (resolved.title || kindLabel(interaction))} className={hasBrowserRegion ? "app-popup work-editor-popup browser-region-popup" : "app-popup work-editor-popup"} layer={hasBrowserRegion ? "app-popup-layer browser-region-popup-layer" : "app-popup-layer"} onClose={onClose}>
+    <Overlay label={sudo ? sudo.title : (resolved.title || kindLabel(interaction))} className={hasBrowserRegion ? "app-popup work-editor-popup browser-region-popup" : "app-popup work-editor-popup"} layer={hasBrowserRegion ? "app-popup-layer browser-region-popup-layer" : "app-popup-layer"} deferFocus={compact ? "after-transition" : false} onClose={onClose}>
       <div data-interaction-detail={interaction.id}>
         <div className="app-popup-body">
           {showAccessOrigin && machine ? <p className="passkey-popup-meta" data-interaction-target-machine><strong>{runtimeCardCopy.kernel_access_grant.target_machine_label}:</strong> {machine}</p> : null}

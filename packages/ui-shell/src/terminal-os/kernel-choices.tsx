@@ -19,6 +19,7 @@ import { useFastTouchTap } from "./use-fast-touch-tap.js"
 type ListedKernel = KernelChoice
 
 export function KernelRows({ kernels, selected, choose, forget, note, restart, badge, rename }: { readonly kernels: readonly ListedKernel[]; readonly selected?: string; readonly choose?: (id: string) => void; readonly forget?: (id: KernelId) => Promise<void>; readonly note?: (id: KernelId) => string | null; /** Row 551: restart a kernel (a hot reload of it), where the page can reach kernels. */ readonly restart?: (id: KernelId) => Promise<void>; /** Row 989: waiting Software Update count shown as the shared blue TileBadge on each machine row. */ readonly badge?: (id: KernelId) => number; /** Row 1032: per-row trailing edit pencil to rename any listed machine in place. */ readonly rename?: (id: KernelId, name: string) => Promise<boolean> }) {
+  const compact = useCompact()
   const confirmationHost = useRef<HTMLDivElement>(null)
   const [unlinking, setUnlinking] = useState<ListedKernel | null>(null)
   const [removing, setRemoving] = useState<readonly string[]>([])
@@ -85,7 +86,7 @@ export function KernelRows({ kernels, selected, choose, forget, note, restart, b
   return <>
     {kernels.length ? <>{!choose ? <div className="settings-window-section">Connected / Reconnecting</div> : null}{rows(kernels)}</> : null}
     <div ref={confirmationHost} />
-    {unlinking ? <Overlay label="Confirm unlink" className="app-popup" layer="app-popup-layer" host={confirmationHost.current ?? undefined} onClose={() => setUnlinking(null)}>
+    {unlinking ? <Overlay label="Confirm unlink" className="app-popup" layer="app-popup-layer" host={confirmationHost.current ?? undefined} deferFocus={compact ? "after-transition" : false} onClose={() => setUnlinking(null)}>
       <div className="app-popup-body">
         <p>Unlink {unlinking.name}? Access from this account will end. You will need to link it again to reconnect.</p>
         <div className="dialog-actions"><button type="button" className="button-secondary" data-action="cancel-unlink-kernel" onClick={() => setUnlinking(null)}>Cancel</button><button type="button" className="button-danger" data-solid="true" data-action="confirm-unlink-kernel" onClick={() => { const kernel = unlinking; setUnlinking(null); void remove(kernel) }}>Unlink</button></div>

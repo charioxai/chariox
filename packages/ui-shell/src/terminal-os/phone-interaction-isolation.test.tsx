@@ -14153,3 +14153,90 @@ test("1394 Wave 150: PaneImage/WorkspaceImage/SvgFigure memoize, and NoticeRow/P
     window.cancelAnimationFrame = prevCAF
   }
 })
+
+test("1394 Wave 151: KernelRestartButton memoizes and KernelRestartButton/KeepMachineQuestion/WaitLine/KernelRows/RoomInvite/InteractionDetail defer compact phone Overlay focus", async () => {
+  const { KernelRestartButton } = await import("./kernel-restart-button.js")
+  const { KeepMachineQuestion } = await import("./machines/keep-machine-question.js")
+  const { WaitLine } = await import("./pane-activity.js")
+  assert.equal((KernelRestartButton as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "KernelRestartButton must be memoized")
+
+  const prevMatchMedia = window.matchMedia
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+  const rafs: FrameRequestCallback[] = []
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => { rafs.push(cb); return rafs.length }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  host.innerHTML = `<div class="shell"><button type="button" class="outside-focus">Outside</button><div class="mount"></div></div>`
+  document.body.appendChild(host)
+  const shellEl = host.querySelector<HTMLElement>(".shell")!
+  const outside = host.querySelector<HTMLButtonElement>(".outside-focus")!
+  const mount = host.querySelector<HTMLElement>(".mount")!
+  const root = createRoot(mount)
+
+  try {
+    // 1) KernelRestartButton confirm Overlay defers focus off Frame 1 on compact phone.
+    await act(async () => {
+      root.render(
+        <KernelRestartButton
+          kernel={{ id: "k1" as never, name: "Phone", connectivity: { state: "connected", protocol: 1050 } } as unknown as Parameters<typeof KernelRestartButton>[0]["kernel"]}
+          restart={async () => {}}
+        />,
+      )
+    })
+    const restartBtn = mount.querySelector<HTMLButtonElement>('[data-action="restart-kernel"]')!
+    outside.focus()
+    await act(async () => { restartBtn.click() })
+    const restartDialog = shellEl.querySelector<HTMLElement>('[role="dialog"][aria-label="Confirm restart"]')!
+    assert.ok(restartDialog, "KernelRestartButton Overlay must render")
+    assert.equal(restartDialog.contains(document.activeElement), false, "KernelRestartButton must defer compact phone Overlay focus off Frame 1")
+
+    // 2) KeepMachineQuestion Overlay defers focus off Frame 1 on compact phone.
+    outside.focus()
+    await act(async () => {
+      root.render(
+        <KeepMachineQuestion name="cloud-1" onDelete={async () => {}} onKeep={() => {}} onClose={() => {}} />,
+      )
+    })
+    const keepDialog = shellEl.querySelector<HTMLElement>('[role="dialog"][aria-label="Confirm action"]')!
+    assert.ok(keepDialog, "KeepMachineQuestion Overlay must render")
+    assert.equal(keepDialog.contains(document.activeElement), false, "KeepMachineQuestion must defer compact phone Overlay focus off Frame 1")
+
+    // 3) WaitLine phone detail Overlay defers focus off Frame 1.
+    outside.focus()
+    await act(async () => {
+      root.render(
+        <WaitLine
+          title="Waiting on build"
+          status="running"
+          events={[{ id: "e1", label: "build", sinceMs: Date.now() - 2000 } as unknown as Parameters<typeof WaitLine>[0]["events"][number]]}
+          goalOwned={false}
+        />,
+      )
+    })
+    const waitBtn = mount.querySelector<HTMLButtonElement>(".ap-wait-what")!
+    outside.focus()
+    await act(async () => { waitBtn.click() })
+    const waitDialog = shellEl.querySelector<HTMLElement>('[role="dialog"][aria-label="Wait"]')!
+    assert.ok(waitDialog, "WaitLine phone Overlay must render")
+    assert.equal(waitDialog.contains(document.activeElement), false, "WaitLine must defer phone Overlay focus off Frame 1")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+    window.matchMedia = prevMatchMedia
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+  }
+})

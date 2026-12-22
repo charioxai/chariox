@@ -122,10 +122,11 @@ export function WaitReasonLine({ liveness }: { readonly liveness: RoomLiveness |
 
 /** An x that asks first: removing a wait, or one event of it, ends it in the kernel. */
 function RemoveX({ question, reason, action, onConfirm }: { readonly question: string; readonly reason: string; readonly action: string; readonly onConfirm: () => void }) {
+  const compact = useCompact()
   const [confirming, setConfirming] = useState(false)
   return <>
     <button type="button" className="work-icon-action ap-wait-stop" data-action={action} aria-label={`Remove: ${reason}`} data-tooltip="Remove" onClick={event => { event.stopPropagation(); setConfirming(true) }}><Icon name="close" /></button>
-    {confirming ? <Overlay label="Remove wait" className="app-popup window-close-popup" layer="app-popup-layer" onClose={() => setConfirming(false)}>
+    {confirming ? <Overlay label="Remove wait" className="app-popup window-close-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => setConfirming(false)}>
       <div className="app-popup-body" data-wait-removal>
         <p>{question} {reason}</p>
         <div className="dialog-actions">
@@ -165,7 +166,7 @@ export function WaitLine({ title, hint, status: reported, events, goalOwned, onR
       {!phone && stop}
     </div>
     {listed && open && (phone
-      ? <Overlay label="Wait" className="app-popup work-editor-popup" layer="app-popup-layer" onClose={() => setOpen(false)}>
+      ? <Overlay label="Wait" className="app-popup work-editor-popup" layer="app-popup-layer" deferFocus="after-transition" onClose={() => setOpen(false)}>
           <div className="app-popup-body" data-wait-detail><p>{words}</p>{detail}{stop}</div>
         </Overlay>
       : detail)}

@@ -7,6 +7,7 @@ import { KernelStatus } from "./kernel-status.js"
 import { Overlay } from "./overlay.js"
 import { PaneClipboardContext } from "./pane-clipboard.js"
 import { reportUiError } from "./ui-error.js"
+import { useCompact } from "./use-compact.js"
 
 const hour = 3_600_000
 const levels: readonly { readonly level: CollaborationLevel; readonly name: string; readonly line: string }[] = [
@@ -17,6 +18,7 @@ const levels: readonly { readonly level: CollaborationLevel; readonly name: stri
 const expiries = [{ ms: hour, label: "1 hour" }, { ms: 24 * hour, label: "1 day" }, { ms: 7 * 24 * hour, label: "7 days" }] as const
 
 export function RoomInvite({ navigator, kernelId, roomId, title, close }: { readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly title: string; readonly close: () => void }) {
+  const compact = useCompact()
   const clipboard = useContext(PaneClipboardContext)
   const [level, setLevel] = useState<CollaborationLevel>("private"), [expiresInMs, setExpiresInMs] = useState<number>(24 * hour)
   const [link, setLink] = useState<string | null>(null), [busy, setBusy] = useState(false), [copied, setCopied] = useState(false)
@@ -28,7 +30,7 @@ export function RoomInvite({ navigator, kernelId, roomId, title, close }: { read
     catch (error) { reportUiError("room-invite.create", error) }
     finally { setBusy(false) }
   }
-  return <Overlay label="Invite to this Room" className="app-popup work-editor-popup" layer="app-popup-layer" onClose={() => { if (!busy) close() }}>
+  return <Overlay label="Invite to this Room" className="app-popup work-editor-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => { if (!busy) close() }}>
     <div className="app-popup-body">
       <form data-room-invite onSubmit={event => { event.preventDefault(); if (busy) return; if (link) close(); else void create() }}>
         <fieldset disabled={busy} style={{ margin: 0, padding: 0, border: 0, minWidth: 0 }}>
