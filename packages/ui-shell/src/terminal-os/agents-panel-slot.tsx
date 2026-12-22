@@ -89,7 +89,7 @@ export const AgentsPanelSlot = memo(function AgentsPanelSlot({ panel, start, com
       controls.close()
     }
     const escape = (event: KeyboardEvent) => { if (event.key === "Escape" && !event.defaultPrevented) { event.preventDefault(); controls.close() } }
-    doc.addEventListener("pointerdown", outside, true); doc.addEventListener("keydown", escape)
+    doc.addEventListener("pointerdown", outside, { capture: true, passive: true }); doc.addEventListener("keydown", escape)
     return () => { doc.removeEventListener("pointerdown", outside, true); doc.removeEventListener("keydown", escape) }
   }, [open, controls, start])
   return (

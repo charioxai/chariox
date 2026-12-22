@@ -698,9 +698,9 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       clearPointerRelease()
       pointerReleaseTimer.current = setTimeout(releasePromptPointer, 0)
     }
-    doc.addEventListener("pointerup", onPointerEnd, true)
-    doc.addEventListener("mouseup", onPointerEnd, true)
-    doc.addEventListener("pointercancel", onPointerEnd, true)
+    doc.addEventListener("pointerup", onPointerEnd, { capture: true, passive: true })
+    doc.addEventListener("mouseup", onPointerEnd, { capture: true, passive: true })
+    doc.addEventListener("pointercancel", onPointerEnd, { capture: true, passive: true })
     return () => {
       clearPointerRelease()
       doc.removeEventListener("pointerup", onPointerEnd, true)

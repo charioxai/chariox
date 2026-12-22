@@ -28,8 +28,8 @@ export function useNewRoomWarmth(navigator: Navigator, host: HTMLElement) {
       if (event.type === "pointerover" && (event as PointerEvent).pointerType === "touch") return
       if ((event.target as Element | null)?.closest?.(newRoomControls)) warm()
     }
-    host.addEventListener("pointerover", near)
-    host.addEventListener("pointerdown", near)
+    host.addEventListener("pointerover", near, { passive: true })
+    host.addEventListener("pointerdown", near, { passive: true })
     host.addEventListener("focusin", near)
     return () => {
       if (idle !== undefined) { if (view?.requestIdleCallback) view.cancelIdleCallback(idle); else view?.clearTimeout(idle) }

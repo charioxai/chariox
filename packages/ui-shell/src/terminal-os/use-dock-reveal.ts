@@ -32,7 +32,7 @@ export function useDockReveal(hidden: boolean, held: boolean, dock: () => HTMLEl
     }
     const away = (event: PointerEvent) => { if (event.clientX <= rightEdge) return; view.removeEventListener("pointermove", away); leave() }
     element.addEventListener("transitionend", refresh)
-    view.addEventListener("pointermove", away)
+    view.addEventListener("pointermove", away, { passive: true })
     return () => {
       element.removeEventListener("transitionend", refresh)
       view.removeEventListener("pointermove", away)

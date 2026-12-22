@@ -106,7 +106,7 @@ export const RoomAgentMenu = memo(function RoomAgentMenu({ navigator, target, ag
       event.preventDefault()
       if (openedRef.current) { setOpened(false); configuration.current?.focus() } else { onClose(); anchor.focus() }
     }
-    doc.addEventListener("pointerdown", outside); doc.addEventListener("keydown", escape)
+    doc.addEventListener("pointerdown", outside, { passive: true }); doc.addEventListener("keydown", escape)
     return () => { doc.removeEventListener("pointerdown", outside); doc.removeEventListener("keydown", escape) }
   }, [anchor, onClose, confirmingDelete])
   // A delete leaves at once and offers Undo (UI-OPTIMISTIC-01) when idle; running work asks first and names what will stop.

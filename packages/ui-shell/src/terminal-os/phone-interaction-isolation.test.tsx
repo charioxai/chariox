@@ -15391,3 +15391,23 @@ test("1394 Wave 186: ServiceSection, NewRoom, NewWorkflowCanvas, PublicationCard
   const lazySrc = fs.readFileSync(path.join(process.cwd(), "packages/ui-shell/src/terminal-os/lazy-surfaces.tsx"), "utf8")
   assert.match(lazySrc, /addEventListener\("pointerdown", down, \{ capture: true, passive: true \}\)/, "DismissWhileLoading pointerdown listener must be passive")
 })
+
+test("1394 Wave 187: document and window pointer listeners in dock reveal, submenu aim, output presentation, new room warmth, agents panel, room agent menu, and prompt bar are passive", async () => {
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+  const root = path.join(process.cwd(), "packages/ui-shell/src/terminal-os")
+  const checks: readonly [string, RegExp][] = [
+    ["use-dock-reveal.ts", /view\.addEventListener\("pointermove", away, \{ passive: true \}\)/],
+    ["submenu-aim.ts", /doc\.addEventListener\("pointermove", move, \{ capture: true, passive: true \}\)/],
+    ["use-output-presentation.ts", /doc\.addEventListener\("pointerup", schedule, \{ passive: true \}\)/],
+    ["use-new-room-warmth.ts", /host\.addEventListener\("pointerover", near, \{ passive: true \}\)[\s\S]*host\.addEventListener\("pointerdown", near, \{ passive: true \}\)/],
+    ["agents-panel/agents-panel.tsx", /doc\.addEventListener\("pointerdown", outside, \{ passive: true \}\)[\s\S]*doc\.addEventListener\("pointerdown", down, \{ capture: true, passive: true \}\)/],
+    ["agents-panel-slot.tsx", /doc\.addEventListener\("pointerdown", outside, \{ capture: true, passive: true \}\)/],
+    ["room-agent-menu.tsx", /doc\.addEventListener\("pointerdown", outside, \{ passive: true \}\)/],
+    ["prompt-bar.tsx", /doc\.addEventListener\("pointerup", onPointerEnd, \{ capture: true, passive: true \}\)[\s\S]*doc\.addEventListener\("mouseup", onPointerEnd, \{ capture: true, passive: true \}\)[\s\S]*doc\.addEventListener\("pointercancel", onPointerEnd, \{ capture: true, passive: true \}\)/],
+  ]
+  for (const [rel, pattern] of checks) {
+    const src = fs.readFileSync(path.join(root, rel), "utf8")
+    assert.match(src, pattern, `${rel} pointer listener must be passive`)
+  }
+})

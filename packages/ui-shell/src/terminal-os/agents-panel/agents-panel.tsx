@@ -164,7 +164,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
       if (panel.current?.contains(target) || startButton()?.contains(target) || target.closest?.(".provider-menu, .app-popup-layer, .session-flyout-panel, [data-dock], .toast, .undo-toast")) return
       away()
     }
-    doc.addEventListener("keydown", key); doc.addEventListener("pointerdown", outside)
+    doc.addEventListener("keydown", key); doc.addEventListener("pointerdown", outside, { passive: true })
     return () => { doc.removeEventListener("keydown", key); doc.removeEventListener("pointerdown", outside) }
   }, [menu, rowMenu, roomMenu, place, startButton, width, pinned])
   useEffect(() => {
@@ -460,7 +460,7 @@ function FilterPopover({ anchor, values, group, open, onRow, close }: {
     const doc = anchor.ownerDocument
     const down = (event: PointerEvent) => { lastDown.current = event.target as Element }
     const key = () => { lastDown.current = null }
-    doc.addEventListener("pointerdown", down, true); doc.addEventListener("keydown", key, true)
+    doc.addEventListener("pointerdown", down, { capture: true, passive: true }); doc.addEventListener("keydown", key, true)
     return () => { doc.removeEventListener("pointerdown", down, true); doc.removeEventListener("keydown", key, true) }
   }, [anchor])
   useChoiceMenu(anchor, panel, () => { if (!lastDown.current?.closest?.(".agents-filter-menu")) close() }, values)
