@@ -57,7 +57,7 @@ export async function attachSessionView(client: LocalIpcClient, sessionId: strin
   return {
     attachment: view.attachment,
     session: normalizeRoomState({ ...state, session: { ...state.session, processes: state.processes, jobs: state.jobs ?? [], room_workflows: state.room_workflows, room_workflows_fresh: true } }),
-    history: { ...history, agents: historyAgents.map(agent => ({ ...agent, loadedBlobs: agent.prefetched_blobs ?? [] })) },
+    history: { ...history, agents: historyAgents.map(agent => ({ ...agent, loadedBlobs: Array.isArray(agent.prefetched_blobs) ? agent.prefetched_blobs : [] })) },
   }
 }
 

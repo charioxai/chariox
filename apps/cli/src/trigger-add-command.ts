@@ -80,8 +80,7 @@ function httpSource(options: Map<string, string>): AddTriggerAction["source"] {
   for (const [flag, field] of [["--sync-timeout-ms", "sync_timeout_ms"], ["--poll-ms", "poll_ms"]] as const) {
     const value = options.get(flag)
     if (!value) continue
-    if (!/^\d+$/.test(value)) throw new Error(`${flag} must be a positive integer`)
-    const number = Number(value)
+    const number = /^\d+$/.test(value) ? Number(value) : Number.NaN
     if (!Number.isSafeInteger(number) || number <= 0) throw new Error(`${flag} must be a positive integer`)
     source[field] = number
   }
