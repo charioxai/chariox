@@ -311,4 +311,57 @@ impl KernelRuntimeState {
         }
         Ok(())
     }
+
+    /// Row 1601: continues once after a mid-turn provider process crash (`ProviderCrashed`).
+    /// When the provider preserves a resumable conversation session, send a continuation
+    /// instruction instead of re-sending the original prompt verbatim so already-executed
+    /// steps are not triggered a second time.
+    pub(in crate::runtime::state) async fn continue_crashed_prompt(
+        &self,
+        agent: &AgentInstance,
+        original: &PromptQueueItem,
+    ) -> Result<(), DaemonError> {
+        let room = agent.session_id();
+        let attachment = self.ensure_agent_message_attachment(room, agent)?;
+        let has_resume_session = !agent.provider_resume_state().is_empty();
+        let prompt = if has_resume_session {
+            PromptQueueItem::new(
+                self.owned.session_store.reserve_prompt_id(),
+                attachment,
+                agent.id(),
+                "Continue from where the previous turn was interrupted. Do not repeat any steps, commands, or actions you already completed.",
+                PromptStatus::Queued,
+            )
+            .with_hidden_system_context(
+                "The previous provider process stopped unexpectedly before finishing the reply. Your resumed conversation already contains the original request and any steps executed before the crash; check the current state and finish only the remaining work without repeating already executed steps.",
+            )
+        } else {
+            PromptQueueItem::new(
+                self.owned.session_store.reserve_prompt_id(),
+                attachment,
+                agent.id(),
+                original.prompt(),
+                PromptStatus::Queued,
+            )
+            .with_attachments(original.attachments().to_vec())
+            .with_hidden_system_context(
+                "Continue the interrupted request. The previous provider process stopped unexpectedly mid-turn; check the current state first and do not repeat any steps, commands, or actions already completed.",
+            )
+        };
+        let mut prepared = crate::app::KernelPreparedPromptSubmission {
+            session_id: room.into(),
+            prompt,
+            force_queue: false,
+            refresh_projection: true,
+        };
+        prepared.prepare_task_prompt_identity(|| self.owned.session_store.reserve_prompt_id())?;
+        let submission = self.submit_prepared_prompt(prepared).await?;
+        if let Some(dispatch) = submission.dispatch {
+            self.spawn_prompt_dispatch(dispatch, self.provider_runtime_lanes.clone());
+        }
+        if let Some(dispatch) = submission.remote_dispatch {
+            self.spawn_remote_prompt_dispatch(dispatch);
+        }
+        Ok(())
+    }
 }

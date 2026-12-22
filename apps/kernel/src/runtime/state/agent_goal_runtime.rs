@@ -12,6 +12,18 @@ pub(super) const GOAL_CONTINUATION_MAX_RETRIES: u32 = 3;
 /// Row 1477: maximum automatic retries when a provider stops responding (`StreamEnded`) on an
 /// ordinary non-goal turn before emitting a `"stopped, send again"` failure notice.
 pub(super) const UNRESPONSIVE_TURN_MAX_RETRIES: u32 = 2;
+/// Row 1601: maximum automatic continuations when a provider process dies mid-turn
+/// (`ProviderCrashed`) on an ordinary non-goal turn before surfacing the failure notice.
+pub(super) const PROVIDER_CRASHED_TURN_MAX_RETRIES: u32 = 1;
+
+/// How an automatic recovery turn should be phrased for the restarted provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UnresponsiveRetryMode {
+    /// Re-submit the original request text (e.g. silent `StreamEnded` retry).
+    ResendRequest,
+    /// Continue after a mid-turn provider crash without re-sending already executed steps.
+    ContinueCrashedTurn,
+}
 
 /// Whether `prompt_id` belongs to an active, unpaused `/goal` work turn (initial or continuation,
 /// excluding completion checks) that should retry with backoff on retryable provider errors.
@@ -344,7 +356,11 @@ impl KernelRuntimeOwnedState {
             .remove(agent_id);
     }
 
-    pub(super) fn next_unresponsive_turn_retry(&self, agent_id: &str) -> Option<(u32, u64)> {
+    pub(super) fn next_unresponsive_turn_retry(
+        &self,
+        agent_id: &str,
+        max_retries: u32,
+    ) -> Option<(u32, u64)> {
         let mut retries = self
             .unresponsive_turn_retries
             .lock()
@@ -354,7 +370,7 @@ impl KernelRuntimeOwnedState {
             .copied()
             .unwrap_or(0)
             .saturating_add(1);
-        if next > UNRESPONSIVE_TURN_MAX_RETRIES {
+        if next > max_retries {
             retries.remove(agent_id);
             return None;
         }
@@ -483,6 +499,7 @@ impl KernelRuntimeState {
         agent_id: String,
         original_prompt: crate::session::PromptQueueItem,
         delay_ms: u64,
+        mode: UnresponsiveRetryMode,
     ) {
         let state = self.clone();
         tokio::spawn(async move {
@@ -510,10 +527,19 @@ impl KernelRuntimeState {
             {
                 return;
             }
-            if let Err(error) = state
-                .retry_stalled_prompt(&agent, &original_prompt, None)
-                .await
-            {
+            let retry_result = match mode {
+                UnresponsiveRetryMode::ResendRequest => {
+                    state
+                        .retry_stalled_prompt(&agent, &original_prompt, None)
+                        .await
+                }
+                UnresponsiveRetryMode::ContinueCrashedTurn => {
+                    state
+                        .continue_crashed_prompt(&agent, &original_prompt)
+                        .await
+                }
+            };
+            if let Err(error) = retry_result {
                 state.owned.clear_unresponsive_turn_retries(&agent_id);
                 crate::logging::warn_with_fields(
                     "daemon.provider",

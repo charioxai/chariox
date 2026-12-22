@@ -4541,4 +4541,204 @@ for line in sys.stdin:
             outcome2.reason
         );
     }
+
+    /// Row 1601: on `8a29629bcc5` (after W34 10-o2562 removed the 120 s silence watchdog),
+    /// an Antigravity turn waiting on a background command past 120 s of silence (tested with
+    /// a backdated clock and zero real waiting) is not cut and completes normally.
+    #[test]
+    fn row1601_antigravity_turn_with_background_command_and_silence_over_120s_completes_normally() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        use std::time::SystemTime;
+
+        let dir = crate::test_temp_dir::TestTempDir::new("agy-r1601-bg-over-120s");
+        let script = dir.path().join("mock-acp-r1601-bg.py");
+        let gate_file = dir.path().join("bg-complete.gate");
+        let body = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+session_id = "ag-r1601-bg-sess-1"
+gate_path = {gate_path:?}
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": 1, "agentCapabilities": {{"loadSession": True}}}}}})
+    elif method in ("session/new", "session/resume"):
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"sessionId": session_id, "configOptions": [{{"id": "mode", "currentValue": "default"}}]}}}})
+    elif method == "session/set_config_option":
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"configOptions": [{{"id": params.get("configId"), "currentValue": params.get("value")}}]}}}})
+    elif method == "session/prompt":
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "tool_call", "toolCallId": "call_bg_1601", "name": "run_command", "status": "in_progress", "args": {{"CommandLine": "cargo test --lib", "WaitMsBeforeAsync": 5000}}}}}}}})
+        time.sleep(0.03)
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "WAITING_ON_BACKGROUND_CMD"}}}}}}}})
+        deadline = time.time() + 10.0
+        while not os.path.exists(gate_path) and time.time() < deadline:
+            time.sleep(0.02)
+        send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": session_id, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": " BACKGROUND_CMD_FINISHED_OK"}}}}}}}})
+        send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+"#,
+            gate_path = gate_file.display().to_string()
+        );
+        fs::write(&script, body).expect("write mock script");
+        #[cfg(unix)]
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let request = LaunchProviderRequest::new(
+            "session-r1601-bg",
+            "antigravity",
+            "antigravity",
+            "default",
+            "",
+        )
+        .with_working_directory(dir.path().to_path_buf())
+        .with_execution_mode(AgentExecutionMode::Build)
+        .with_permission_level(AgentPermissionLevel::Yolo);
+        let mut launch = ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "antigravity:acp".to_string(),
+            pty_target: None,
+            pty_program: Some(script.display().to_string()),
+            pty_args: Vec::new(),
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(dir.path().to_path_buf()),
+            structured_endpoint: Some("stdio://antigravity".to_string()),
+        };
+        let mut hook_guard = super::attach_antigravity_steer_hooks(&mut launch)
+            .expect("attach steer hooks")
+            .expect("hook root");
+        let hook_root = hook_guard.path().to_path_buf();
+        hook_guard.persist_for_launch();
+
+        let run = RuntimeProviderRun::new("run-r1601-bg", &request, launch);
+        let mut binding = initialize_antigravity_runtime(&run).expect("init");
+        let initial_pid = binding.state.child_pid();
+        let turn1 = PromptEnvelope::new("RUN_BG_BUILD", "", Vec::new(), Default::default());
+        submit_antigravity_prompt(&run, &mut binding.state, &turn1).expect("submit turn 1");
+
+        // Wait for the backgrounded tool_call + status text before silence begins.
+        let mut saw_status = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !saw_status {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            for chunk in &batch.chunks {
+                if chunk.kind == TerminalOutputKind::ProviderOutput
+                    && String::from_utf8_lossy(&chunk.bytes).contains("WAITING_ON_BACKGROUND_CMD")
+                {
+                    saw_status = true;
+                }
+            }
+            assert!(!batch.prompt_completed);
+            assert!(batch.terminal_failure.is_none());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_status, "must observe status text before pausing");
+        assert!(binding.state.active_tool_ids.is_empty());
+
+        // Fire the real non-final Stop hook (`fullyIdle: false, continuationActive: true`)
+        // exactly as Antigravity does while waiting on a background command, then backdate
+        // its marker by 180 s (> 120 s) so no real wall-clock wait is needed.
+        let mut hook_child = Command::new("node")
+            .arg("./chariox-steer-hook.mjs")
+            .current_dir(hook_root.join(".agents"))
+            .env(super::ANTIGRAVITY_STEER_HOOK_DIR_ENV, &hook_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn steer hook");
+        hook_child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                br#"{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":false,"continuationActive":true}"#,
+            )
+            .expect("write hook stdin");
+        let hook_out = hook_child.wait_with_output().expect("wait hook");
+        assert!(
+            hook_out.status.success(),
+            "non-final Stop hook must succeed: {}",
+            String::from_utf8_lossy(&hook_out.stderr)
+        );
+
+        let paused_path = hook_root.join("continuation-paused");
+        assert!(
+            paused_path.exists(),
+            "continuation-paused marker must exist"
+        );
+        let backdated = SystemTime::now()
+            .checked_sub(Duration::from_secs(180))
+            .expect("backdate 180s");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&paused_path)
+            .expect("open continuation-paused")
+            .set_modified(backdated)
+            .expect("backdate continuation-paused mtime");
+
+        let paused_age = binding
+            .state
+            .steer_channel
+            .as_ref()
+            .and_then(|channel| channel.continuation_paused_age())
+            .expect("continuation_paused_age must be present");
+        assert!(
+            paused_age >= Duration::from_secs(120),
+            "test clock must exceed the old 120 s silence limit: {paused_age:?}"
+        );
+
+        // Drain repeatedly past the 120 s silence point: the live connected turn must stay alive.
+        for _ in 0..5 {
+            let quiet = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            assert!(
+                !quiet.prompt_completed,
+                "live Antigravity turn waiting on a background command past 120 s must not be cut"
+            );
+            assert!(quiet.terminal_failure.is_none());
+            assert!(quiet.turn_outcome.is_none());
+            assert_eq!(binding.state.child_pid(), initial_pid);
+        }
+
+        // Release the background command and confirm the same turn completes normally.
+        fs::write(&gate_file, "done").expect("write gate");
+        let mut final_output = String::new();
+        let mut completed = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !completed {
+            let batch = drain_antigravity_events(&run, &mut binding.state, None).expect("drain");
+            for chunk in &batch.chunks {
+                if chunk.kind == TerminalOutputKind::ProviderOutput {
+                    final_output.push_str(&String::from_utf8_lossy(&chunk.bytes));
+                }
+            }
+            assert!(
+                batch.terminal_failure.is_none(),
+                "unexpected failure when finishing after long silence: {:?}",
+                batch.terminal_failure
+            );
+            completed = batch.prompt_completed;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            completed,
+            "turn must complete normally after background command ends"
+        );
+        assert!(
+            final_output.contains("BACKGROUND_CMD_FINISHED_OK"),
+            "expected final completion output, got: {final_output:?}"
+        );
+    }
 }

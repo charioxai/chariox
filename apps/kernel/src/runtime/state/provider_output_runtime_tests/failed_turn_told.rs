@@ -353,6 +353,120 @@ async fn row1477_unresponsive_provider_retries_same_request_with_backoff_before_
     );
 }
 
+/// Row 1601: when the Antigravity process crashes mid-turn (`TurnOutcomeKind::ProviderCrashed`),
+/// the agent must continue by itself ONCE without re-sending the already-executed original step
+/// verbatim into the resumed session; if the continuation also crashes, it must stop retrying
+/// and surface a clear failure message.
+#[tokio::test]
+async fn row1601_dead_antigravity_provider_crash_continues_once_without_resending_executed_step_and_reports_if_second_fails(
+) {
+    let team = family("row1601-crash-continue-once", 0, None, true).await;
+    let (runtime, room, lead) = (&team.runtime, team.room.as_str(), team.parent.as_str());
+    runtime
+        .owned
+        .goal_continuation_retry_base_ms
+        .store(40, std::sync::atomic::Ordering::Relaxed);
+    // Preserve the Antigravity session id just as `preserve_antigravity_resume_state` does
+    // before settling a mid-turn process exit: the resumed conversation already holds the
+    // original prompt and any step executed before the crash.
+    runtime
+        .owned
+        .agent_store
+        .set_agent_provider_resume_state(
+            lead,
+            crate::provider::ProviderResumeState::from_antigravity_session_id(
+                "ag-r1601-resumed-session",
+            ),
+        )
+        .unwrap();
+
+    let session = runtime.owned.session_store.get_session(room).unwrap();
+    let initial = runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&session, lead)
+        .expect("the lead's turn runs");
+    let original_id = initial.id().to_owned();
+    let original_text = initial.prompt().to_owned();
+
+    let crash_reason = "Antigravity stopped unexpectedly before finishing the reply.";
+    let crash = crate::provider::TurnOutcome::new(
+        crate::provider::TurnOutcomeKind::ProviderCrashed,
+        true,
+        crash_reason,
+    );
+    fail_turn(runtime, room, lead, &original_id, crash.clone()).await;
+
+    assert!(
+        owner_notices(runtime, room).is_empty(),
+        "first mid-turn provider crash must retry automatically instead of surfacing a stopped notice"
+    );
+
+    // Wait for the single automatic continuation prompt to start.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut continued: Option<(String, String)> = None;
+    while std::time::Instant::now() < deadline {
+        let current_session = runtime.owned.session_store.get_session(room).unwrap();
+        if let Some(active) = runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&current_session, lead)
+        {
+            if active.id() != original_id {
+                continued = Some((active.id().to_owned(), active.prompt().to_owned()));
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let (retry_id, retry_text) = continued
+        .expect("agent must continue by itself once after a mid-turn provider process crash");
+    assert_ne!(
+        retry_text, original_text,
+        "resumed crash continuation must not re-send the original already-executed request verbatim"
+    );
+    assert!(
+        retry_text.to_ascii_lowercase().contains("do not repeat"),
+        "resumed crash continuation must explicitly instruct not to repeat executed steps: {retry_text:?}"
+    );
+
+    // If the continuation also crashes, it must NOT retry a second time and must surface a clear message.
+    fail_turn(runtime, room, lead, &retry_id, crash).await;
+
+    let notices = owner_notices(runtime, room);
+    assert_eq!(
+        notices.len(),
+        1,
+        "second crash must surface a clear failure notice: {notices:?}"
+    );
+    assert!(
+        notices[0]
+            .body
+            .as_deref()
+            .is_some_and(|body| body.contains(crash_reason)),
+        "failure notice must carry the clear crash reason: {notices:?}"
+    );
+    assert!(
+        runtime
+            .session_notices_for_test(room)
+            .iter()
+            .any(|notice| notice.contains(crash_reason)),
+        "room notice must carry the clear crash reason"
+    );
+
+    // Confirm no second retry is started after the backoff window.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let final_session = runtime.owned.session_store.get_session(room).unwrap();
+    assert!(
+        runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&final_session, lead)
+            .is_none(),
+        "provider crash must only auto-continue once, not loop on repeated crashes"
+    );
+}
+
 /// Row 1477 (Miguel 19:02Z): failure/stopped notices go to the agent's parent/coordinator FIRST,
 /// and escalate to the person's Inbox ONLY if nobody acts within the grace window.
 #[tokio::test]

@@ -326,6 +326,7 @@ impl KernelRuntimeState {
             String,
             crate::session::PromptQueueItem,
             u64,
+            super::agent_goal_runtime::UnresponsiveRetryMode,
         )> = None;
         let mut settlement_guard = None;
         let task_settlement = if !failure.is_error() {
@@ -398,15 +399,31 @@ impl KernelRuntimeState {
                         return Ok(Some((retrying, false)));
                     }
                 }
-                // Row 1477: when a provider stops responding (`StreamEnded`) on a non-goal turn,
-                // retry the same request with backoff before recording a `"stopped, send again"`
-                // failure notice.
+                // Row 1477 / Row 1601: when a provider stops responding (`StreamEnded`) or
+                // crashes mid-turn (`ProviderCrashed`) on a non-goal turn, retry with backoff
+                // before surfacing a failure notice. A dead provider process continues once
+                // without re-sending already executed steps into a resumed conversation.
                 if active_prompt.workflow_run_id().is_none()
                     && task.goal.is_none()
                     && failure.retryable
-                    && failure.kind == crate::provider::TurnOutcomeKind::StreamEnded
+                    && matches!(
+                        failure.kind,
+                        crate::provider::TurnOutcomeKind::StreamEnded
+                            | crate::provider::TurnOutcomeKind::ProviderCrashed
+                    )
                 {
-                    if let Some((attempt, delay_ms)) = owned.next_unresponsive_turn_retry(&agent_id)
+                    let (max_retries, retry_mode) = match failure.kind {
+                        crate::provider::TurnOutcomeKind::ProviderCrashed => (
+                            super::agent_goal_runtime::PROVIDER_CRASHED_TURN_MAX_RETRIES,
+                            super::agent_goal_runtime::UnresponsiveRetryMode::ContinueCrashedTurn,
+                        ),
+                        _ => (
+                            super::agent_goal_runtime::UNRESPONSIVE_TURN_MAX_RETRIES,
+                            super::agent_goal_runtime::UnresponsiveRetryMode::ResendRequest,
+                        ),
+                    };
+                    if let Some((attempt, delay_ms)) =
+                        owned.next_unresponsive_turn_retry(&agent_id, max_retries)
                     {
                         crate::logging::info_with_fields(
                             "daemon.provider",
@@ -417,6 +434,7 @@ impl KernelRuntimeState {
                                 "prompt_id": active_prompt.id(),
                                 "attempt": attempt,
                                 "delay_ms": delay_ms,
+                                "failure_kind": format!("{:?}", failure.kind),
                             }),
                         );
                         crate::durable_state::agent_lifecycle::end_failed_turn(
@@ -429,6 +447,7 @@ impl KernelRuntimeState {
                             agent_id.clone(),
                             active_prompt.clone(),
                             delay_ms,
+                            retry_mode,
                         ));
                         return Ok(None);
                     }
@@ -502,10 +521,17 @@ impl KernelRuntimeState {
             self.publish_task_change(session_id);
             self.spawn_goal_continuation_retry(retrying, source_attachment_id, delay_ms);
         }
-        if let Some((retry_room, retry_agent, retry_prompt, delay_ms)) = unresponsive_retry_to_spawn
+        if let Some((retry_room, retry_agent, retry_prompt, delay_ms, retry_mode)) =
+            unresponsive_retry_to_spawn
         {
             self.publish_task_change(session_id);
-            self.spawn_unresponsive_turn_retry(retry_room, retry_agent, retry_prompt, delay_ms);
+            self.spawn_unresponsive_turn_retry(
+                retry_room,
+                retry_agent,
+                retry_prompt,
+                delay_ms,
+                retry_mode,
+            );
         }
         // Recorded before any queued prompt or substitute is started, so the
         // agent's next turn carries the note (skip when an accepted yield settled cleanly or a retry is armed).
