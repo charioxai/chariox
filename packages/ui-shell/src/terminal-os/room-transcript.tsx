@@ -284,13 +284,13 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
 }, roomTurnPropsEqual)
 
 /** A failed turn ends with why, in plain words; the pane never leaves only "failed after 2s". */
-function TurnFailure({ outcome, kernelId }: { readonly outcome: TurnOutcome; readonly kernelId: KernelId }) {
+const TurnFailure = memo(function TurnFailure({ outcome, kernelId }: { readonly outcome: TurnOutcome; readonly kernelId: KernelId }) {
   const { headline, reason } = turnOutcomeExplanation(outcome)
   const openAccounts = useContext(OpenAccountsContext)
   return <div className="ap-error-final" role="alert"><p>{headline}</p>{reason ? <p className="ap-why">{reason}</p> : null}
     {outcome.kind === "sign_in_required" && openAccounts ? <div className="ap-actions"><button type="button" className="ap-btn primary" onClick={() => openAccounts(kernelId)}>Sign in</button></div> : null}
   </div>
-}
+})
 
 /** `folds`: a tool call whose result can wait behind its title (not a plan, not a picture). */
 /** `words`: the step in the agent's own words (a call's description, a thought's heading), which its group's line is made of. */
@@ -359,7 +359,7 @@ function thoughtSource(text: string): ActivitySource {
 type Call = { readonly item: FlowItem; readonly at: number; readonly source: ActivitySource }
 
 /** Consecutive tool calls: one call is its own title row; several are one row that says what they did and opens to their titles. */
-function ToolRun({ id, calls, working, agentId, session, transcript }: { readonly id: string; readonly calls: readonly Call[]; readonly working: boolean; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript }) {
+const ToolRun = memo(function ToolRun({ id, calls, working, agentId, session, transcript }: { readonly id: string; readonly calls: readonly Call[]; readonly working: boolean; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript }) {
   const members = calls.map(({ source }) => source.member)
   const running = [...calls].reverse().find(({ source }) => source.member.status === "running")
   const status = running || working ? "running" : members.some(member => member.status === "failed") ? "failed" : "done"
@@ -372,7 +372,7 @@ function ToolRun({ id, calls, working, agentId, session, transcript }: { readonl
   return <CallRun id={`${id}:run`} label={grouped ? runLine(calls, now) : null} status={status} since={since} calls={calls.map(({ at }) => `${id}:${at}`)}>
     {calls.map(({ item, at, source }, index) => <ToolCall key={at} id={`${id}:${at}`} item={item} source={source} time={times[index]!} working={working && index === calls.length - 1} agentId={agentId} session={session} transcript={transcript} />)}
   </CallRun>
-}
+})
 
 // A group's line in its steps' own words: the running step's, present tense ("Checking the waiters"); once all are done the first
 // step's, past tense ("Checked the waiters and 3 more"). Steps with no words of their own are counted ("Ran 3 commands").
@@ -386,7 +386,7 @@ function runLine(calls: readonly Call[], now: Call | undefined): string {
 const callStatus = (source: ActivitySource, working: boolean) => working && source.member.status === "done" ? "running" : source.member.status
 
 /** A wait in the transcript. One the person stopped (or a timer of it) ends at once (UI-OPTIMISTIC-01); the session brings it back on a refusal. */
-function StoppableWait({ title, hint, status, background, session }: { readonly title: string; readonly hint: ActivitySource["hint"]; readonly status: ReturnType<typeof callStatus>; readonly background: NonNullable<ActivitySource["background"]>; readonly session: RoomSession }) {
+const StoppableWait = memo(function StoppableWait({ title, hint, status, background, session }: { readonly title: string; readonly hint: ActivitySource["hint"]; readonly status: ReturnType<typeof callStatus>; readonly background: NonNullable<ActivitySource["background"]>; readonly session: RoomSession }) {
   const { waitEvents = [], goalTaskIds } = useContext(PaneWaitContext)
   const wait = background.wait
   const waitKey = background.taskId !== undefined && background.startedAt !== undefined ? `${background.taskId}@${background.startedAt}` : null
@@ -408,9 +408,9 @@ function StoppableWait({ title, hint, status, background, session }: { readonly 
   const stop = background.taskId !== undefined && background.startedAt !== undefined ? () => { void session.cancelWait(background.taskId!, background.startedAt!).then(result => { if (!result.done) reportUiError("wait-row", new Error(result.reason)) }) } : undefined
   const stoppedWakes = stopsSig.startsWith("K:") ? new Set(stopsSig.slice(2).split("\0")) : null
   return <WaitLine title={title} hint={hint} status={status} goalOwned={goalOwned} events={stoppedWakes ? taskEvents.filter(event => !(event.cancelWakeId !== undefined && stoppedWakes.has(event.cancelWakeId))) : taskEvents} {...stop ? { onRemoveAll: stop } : {}} onRemoveEvent={event => { void session.cancelWake(event.cancelWakeId!).then(result => { if (!result.done) reportUiError("wait-row", new Error(result.reason)) }) }} />
-}
+})
 
-function ToolCall({ id, item, source, time, working, agentId, session, transcript }: { readonly id: string; readonly item: FlowItem; readonly source: ActivitySource; readonly time: RunTime; readonly working: boolean; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript }) {
+const ToolCall = memo(function ToolCall({ id, item, source, time, working, agentId, session, transcript }: { readonly id: string; readonly item: FlowItem; readonly source: ActivitySource; readonly time: RunTime; readonly working: boolean; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript }) {
   const blob = item.kind === "blob" ? item.blob : undefined
   const loaded = blob ? transcript.blobs[blob.blob_id] : undefined
   const load = blob && !loaded ? () => { void session.loadBlob(agentId, blob.blob_id) } : undefined
@@ -426,9 +426,9 @@ function ToolCall({ id, item, source, time, working, agentId, session, transcrip
   return <CallRow id={id} title={title} note={source.background && !finished ? "View live output" : undefined} hint={source.hint} status={status} time={time} onOpen={load}>
     {blob && !loaded ? <BlobPending blob={blob} transcript={transcript} agentId={agentId} session={session} /> : source.thought !== undefined ? <PaneMarkdown text={source.thoughtBody ?? source.thought} /> : <ToolBody text={source.toolText ?? ""} />}
   </CallRow>
-}
+})
 
-function ActivityItem({ id, item, source, working, agentId, session, transcript }: { readonly id: string; readonly item: FlowItem; readonly source: ActivitySource; readonly working: boolean; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript }) {
+const ActivityItem = memo(function ActivityItem({ id, item, source, working, agentId, session, transcript }: { readonly id: string; readonly item: FlowItem; readonly source: ActivitySource; readonly working: boolean; readonly agentId: string; readonly session: RoomSession; readonly transcript: Transcript }) {
   const blob = item.kind === "blob" ? item.blob : undefined
   const loaded = blob ? transcript.blobs[blob.blob_id] : undefined
   const load = blob && !loaded ? () => { void session.loadBlob(agentId, blob.blob_id) } : undefined
@@ -466,9 +466,9 @@ function ActivityItem({ id, item, source, working, agentId, session, transcript 
   return <ActivityRow title={source.title} hint={source.hint} status={status} onShow={load}>
     {blob && !loaded ? <BlobPending blob={blob} transcript={transcript} agentId={agentId} session={session} /> : source.toolText !== undefined ? <ToolBody text={source.toolText} /> : <PaneMarkdown text={source.thought ?? ""} />}
   </ActivityRow>
-}
+})
 
-function BlobPending({ blob, transcript, agentId, session }: { readonly blob: Blob; readonly transcript: Transcript; readonly agentId: string; readonly session: RoomSession }) {
+const BlobPending = memo(function BlobPending({ blob, transcript, agentId, session }: { readonly blob: Blob; readonly transcript: Transcript; readonly agentId: string; readonly session: RoomSession }) {
   // The row is open while this is drawn. A failed read is asked again quietly, a little later each time; the attempt count re-arms the timer when the same blob fails again.
   const failed = transcript.blobErrors[blob.blob_id] !== undefined
   const [attempt, setAttempt] = useState(0)
@@ -478,7 +478,7 @@ function BlobPending({ blob, transcript, agentId, session }: { readonly blob: Bl
     return () => clearTimeout(timer)
   }, [session, agentId, blob.blob_id, failed, attempt])
   return <p role="status">Loading output…</p>
-}
+})
 
 /** Read-only stripes fetch the contents of stored rows as they approach the person’s viewport. */
 function useVisibleOutput(readOnly: boolean) {
@@ -498,7 +498,7 @@ function useVisibleOutput(readOnly: boolean) {
   return { row, visible: !readOnly || visible }
 }
 
-function RestOfMessage({ message, agentId, transcript, session, readOnly }: { readonly message: LongMessage; readonly agentId: string; readonly transcript: Transcript; readonly session: RoomSession; readonly readOnly: boolean }) {
+const RestOfMessage = memo(function RestOfMessage({ message, agentId, transcript, session, readOnly }: { readonly message: LongMessage; readonly agentId: string; readonly transcript: Transcript; readonly session: RoomSession; readonly readOnly: boolean }) {
   const { row, visible } = useVisibleOutput(readOnly)
   const missing = message.blobs.filter(blob => !transcript.blobs[blob.blob_id])
   const key = missing.map(blob => blob.blob_id).join()
@@ -512,16 +512,16 @@ function RestOfMessage({ message, agentId, transcript, session, readOnly }: { re
     return () => clearTimeout(timer)
   }, [session, agentId, failed.map(blob => blob.blob_id).join(), attempt, visible])
   return readOnly ? <span ref={row} aria-hidden="true" /> : null
-}
+})
 
-function HistoryBlob({ blob, turnId, agentId, transcript, session, readOnly }: { readonly blob: NonNullable<SessionHistoryOutlineTurn["blobs"]>[number]; readonly turnId: string; readonly agentId: string; readonly transcript: Transcript; readonly session: RoomSession; readonly readOnly: boolean }) {
+const HistoryBlob = memo(function HistoryBlob({ blob, turnId, agentId, transcript, session, readOnly }: { readonly blob: NonNullable<SessionHistoryOutlineTurn["blobs"]>[number]; readonly turnId: string; readonly agentId: string; readonly transcript: Transcript; readonly session: RoomSession; readonly readOnly: boolean }) {
   const { row, visible } = useVisibleOutput(readOnly)
   const loaded = transcript.blobs[blob.blob_id]
   useEffect(() => { if (!loaded && visible) void session.loadBlob(agentId, blob.blob_id) }, [session, agentId, blob.blob_id, Boolean(loaded), visible])
   return <section ref={row} className="terminal-os-history-blob" data-blob-id={blob.blob_id}>
     {loaded ? historyEntries(loaded.entries ?? [], agentId, turnId).map(entry => <TranscriptEntry key={entry.key} entry={entry} />) : <div className="ap-skeleton" role="status" aria-label="Loading output"><b /><b /></div>}
   </section>
-}
+})
 
 const INLINE_KERNEL_WAKE = /^Inbox:\s+\d+\s+new\s+events?;\s+lines starting with > are quoted from (?:it|them)\./
 const KERNEL_POINTER_WAKE = /^Inbox:\s+at least \d+\s+new\s+events?\s*\(([^)]+)\)\.\s*Read\s+(?:it|them)\s+with\s+chariox\.events\.inbox\b/
@@ -547,7 +547,7 @@ function isHiddenKernelWakePrompt(turn: SessionHistoryOutlineTurn, rawText: stri
 }
 
 /** A person's prompt, the same bubble wherever it sits: a turn's first prompt, or one sent into the running turn, which only adds the "Steered" tag. */
-function UserPrompt({ entry, system = false, turnStart = false }: { readonly entry: TerminalOutputEntry; readonly system?: boolean; readonly turnStart?: boolean }) {
+const UserPrompt = memo(function UserPrompt({ entry, system = false, turnStart = false }: { readonly entry: TerminalOutputEntry; readonly system?: boolean; readonly turnStart?: boolean }) {
   const [expanded, setExpanded] = useState(false)
   const library = useMarkdownLibrary()
   const steered = !turnStart && entry.promptRole === "steering"
@@ -560,7 +560,7 @@ function UserPrompt({ entry, system = false, turnStart = false }: { readonly ent
       ? <div data-entry-key={entry.key}><section className="freeform-message freeform-user-prompt">{entry.promptAuthor ? <header className="freeform-agent-message-header">Prompt from <strong>{entry.promptAuthor}</strong></header> : steered ? <header className="freeform-agent-message-header">{steeredTag}</header> : null}<PromptWithCode text={entry.text.trim()} /></section></div>
       : <Markup html={html} data-entry-key={entry.key} onClick={event => { if ((event.target as Element).closest("[data-freeform-blob-toggle]")) setExpanded(value => !value) }} />}
   </div>
-}
+})
 
 
 const TranscriptEntry = memo(function TranscriptEntry({ entry, system = false }: { readonly entry: TerminalOutputEntry; readonly system?: boolean }) {
@@ -594,7 +594,7 @@ let clock: Intl.DateTimeFormat | undefined
  * Claude summarising the conversation to free context. Running it is a live call row, so the agent never looks stuck;
  * done it is one collapsed row, never a person's message, and opening it reads the summary; failed it says why.
  */
-function CompactionRow({ entry }: { readonly entry: TerminalOutputEntry }) {
+const CompactionRow = memo(function CompactionRow({ entry }: { readonly entry: TerminalOutputEntry }) {
   const compaction = parseContextCompaction(entry.sourceText ?? entry.text)
   if (compaction.state === "running") return <div data-entry-key={entry.key}><ActivityRow title="Context compaction stopped" status="stopped" /></div>
   if (compaction.state === "failed") {
@@ -605,7 +605,7 @@ function CompactionRow({ entry }: { readonly entry: TerminalOutputEntry }) {
     <summary>Context compacted{entry.createdAtMs ? <time dateTime={new Date(entry.createdAtMs).toISOString()}> · {clockFormat().format(entry.createdAtMs)}</time> : null}</summary>
     {summary ? <pre className="ap-compaction-summary">{summary}</pre> : <p className="ap-compaction-summary missing">Summary unavailable</p>}
   </details>
-}
+})
 
 const PROMPT_CODE = /```|`[^`\n]+`/
 /** Whether a person's prompt is drawn with its code as code; the pending prompt asks the same, so the hand-off changes nothing. */
