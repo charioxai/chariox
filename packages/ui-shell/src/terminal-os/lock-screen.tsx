@@ -179,6 +179,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   onOpenCamera,
   onUnlocked,
   onEmergencyCallChange,
+  callActive = false,
   idleBlankMs,
 }: {
   readonly navigator: Navigator
@@ -190,6 +191,8 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   readonly onOpenCamera?: (() => void) | undefined
   readonly onUnlocked?: (options: { readonly startTalk: boolean; readonly target?: LockScreenNotificationTarget }) => void
   readonly onEmergencyCallChange?: ((state: { readonly callId: string | null; readonly placing: boolean }) => void) | undefined
+  /** True while an incoming or active call renders over the lock screen, keeping the status bar unblanked (Row 1554). */
+  readonly callActive?: boolean | undefined
   /** Optional override for the locked-screen idle-to-black delay (ms); defaults to 6000 ms. */
   readonly idleBlankMs?: number | undefined
 }) {
@@ -235,7 +238,15 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   }, [onEmergencyCallChange])
 
   const emergencyActive = Boolean(emergency.activeCall)
-  const blanked = !emergencyActive && (idleBlanked || (state.screen_blanked && !localWokeKernelBlank))
+  const holdingScreen = emergencyActive || callActive
+  const blanked = !holdingScreen && (idleBlanked || (state.screen_blanked && !localWokeKernelBlank))
+
+  // Wake and keep the lock screen's idle timer clear while a call renders over the lock screen (Row 1554).
+  useEffect(() => {
+    if (!holdingScreen) return
+    setIdleBlanked(false)
+    setActivityTick(tick => tick + 1)
+  }, [holdingScreen])
 
   // Follow kernel display power state: screen_blanked=true blanks immediately and clears partial PIN;
   // screen_blanked=false wakes straight to Cover Sheet and re-arms the idle-to-black timer.
@@ -278,7 +289,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   // Auto-blank the visible lock screen to pure black after idle delay without action (Row 1387).
   const effectiveIdleBlankMs = idleBlankMs ?? (stage === "pin" ? LOCK_PIN_IDLE_BLANK_MS : LOCK_IDLE_BLANK_MS)
   useEffect(() => {
-    if (blanked || emergencyActive || lock.busy || effectiveIdleBlankMs <= 0) return
+    if (blanked || holdingScreen || lock.busy || effectiveIdleBlankMs <= 0) return
     const timer = window.setTimeout(() => {
       setPin("")
       setError(null)
@@ -287,7 +298,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
       setIdleBlanked(true)
     }, effectiveIdleBlankMs)
     return () => window.clearTimeout(timer)
-  }, [blanked, emergencyActive, lock.busy, effectiveIdleBlankMs, activityTick])
+  }, [blanked, holdingScreen, lock.busy, effectiveIdleBlankMs, activityTick])
 
   // Keep clock fresh on the minute boundary only while awake; zero timer wakeups while blanked.
   useEffect(() => {

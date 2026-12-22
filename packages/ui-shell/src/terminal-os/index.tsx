@@ -1070,8 +1070,12 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
     }
   }, [pendingLockCard, screenLocked, inbox, inboxLoadedKernels])
 
+  const callOverLock = Boolean(enforcedLock && (
+    incomingCalls.some(entry => entry.kernel.id === enforcedLock.kernel.id)
+    || activeAgentCalls.answered.some(entry => entry.kernel.id === enforcedLock.kernel.id)
+  ))
   const incomingCallSurface = (enforcedLock
-        ? (incomingCalls.some(entry => entry.kernel.id === enforcedLock.kernel.id) || activeAgentCalls.answered.some(entry => entry.kernel.id === enforcedLock.kernel.id))
+        ? callOverLock
         : (incomingCalls.length > 0 || activeAgentCalls.entries.length > 0 || activeAgentCalls.answered.length > 0 || claimedRemoteCall !== null)
       ) ? (
         <IncomingCallSurface
@@ -1424,6 +1428,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
           }}
           onOpenCamera={cameraBuiltIn ? () => actions.openApp(cameraBuiltIn.id) : undefined}
           onEmergencyCallChange={handleLockEmergencyCallChange}
+          callActive={callOverLock}
           onUnlocked={({ startTalk: wantsTalk }) => {
             previousLockedKernelRef.current = null
             passkeys.wake(enforcedLock.kernel.id)
