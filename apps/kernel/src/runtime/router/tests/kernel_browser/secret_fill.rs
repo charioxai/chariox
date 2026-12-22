@@ -156,6 +156,7 @@ fn a_vault_fill_does_not_wait_for_the_window_that_shows_the_page() {
             let window = window_waits(&router, &root).await;
             tokio::time::sleep(std::time::Duration::from_millis(400)).await;
             assert!(!window.is_finished(), "a wait after the fill is not ended");
+            window.abort();
             router.runtime_state().shutdown_cleanup().await.unwrap();
         })
     });
