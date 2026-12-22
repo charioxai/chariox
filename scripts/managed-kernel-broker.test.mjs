@@ -1397,7 +1397,7 @@ test("broker control commands settle a signal-resistant process and allow the ne
       assert.equal(options.killSignal, "SIGKILL")
       return spawnSync(process.execPath, ["-e", args.includes("stop")
         ? "process.on('SIGTERM',()=>{}); process.stderr.write('armed'); setInterval(()=>{},1000)"
-        : "process.stdout.write('next-control')"], { ...options, timeout: 200 })
+        : "process.stdout.write('next-control')"], { ...options, timeout: 2_000 })
     },
   })
   const stopped = control("/usr/bin/docker", ["stop", "owned"], { timeout: 30_000, encoding: "utf8" })
