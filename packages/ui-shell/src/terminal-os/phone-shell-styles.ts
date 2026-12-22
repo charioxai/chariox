@@ -51,6 +51,8 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   /* When a notice appears, keep the floating controls with the window below it. */
   .terminal-os .shell[data-phone-window="true"][data-has-toast="true"] .phone-controls { grid-area: desktop; }
   .terminal-os .shell[data-phone-window="true"] > .toast { margin-top: env(safe-area-inset-top); }
+  .terminal-os .shell > .toast { align-items: center; padding-block: var(--density-pad-block); }
+  .terminal-os .shell > .toast .window-tab-action { min-width: var(--touch-target); height: var(--touch-target); }
   .terminal-os .phone-controls { position: absolute; z-index: calc(var(--z-toast) + var(--z-modal) - 1); inset: max(calc(8 * var(--px)), env(safe-area-inset-top)) max(calc(8 * var(--px)), env(safe-area-inset-right)) auto max(calc(8 * var(--px)), env(safe-area-inset-left)); display: flex; align-items: center; gap: var(--density-pad-block); pointer-events: none; }
   .terminal-os .phone-controls > :not(.phone-switch-edge) { pointer-events: auto; height: var(--touch-target); border: var(--rule); border-radius: calc(22 * var(--px)); background: color-mix(in srgb, var(--panel) 96%, transparent); backdrop-filter: none; box-shadow: var(--window-shadow) !important; }
   .terminal-os .phone-menu-trigger { flex: 0 0 var(--touch-target); }

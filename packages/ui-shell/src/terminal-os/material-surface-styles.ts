@@ -69,7 +69,7 @@ ${shell} ${controls} {
   border-radius: var(--button-curve);
   corner-shape: var(--cut, round);
 }
-${shell} :is(.files-switch,.workspace-related-header,.phone-sheet-controls,.view-tabs,.kernel-browser-tabstrip,.kernel-browser-toolbar,.kernel-browser-sessionbar,.inner-panel-head,.phone-model-sheet-header,.app-kernel-footer,.app-view-footer,.app-view-agent-controls,.app-view-agent-inline-prompt,.app-view-agent-prompt-form,.dialog-actions,
+${shell} :is(.files-switch,.workspace-related-header,.phone-sheet-controls,.view-tabs,.kernel-browser-tabstrip,.kernel-browser-toolbar,.kernel-browser-sessionbar,.inner-panel-head,.phone-model-sheet-header,.app-kernel-footer,.app-view-footer,.app-view-agent-controls,.app-view-agent-inline-prompt,.app-view-agent-prompt-form,.dialog-actions:not(:where(.settings-shell,.phone-service-section) *),
     .store-header,.messages-header,.messages-thread-header,.messages-composer,.messages-readonly-bar) {
   background: var(--mist);
   border-color: var(--edge);
