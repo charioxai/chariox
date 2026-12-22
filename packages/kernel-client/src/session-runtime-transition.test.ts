@@ -682,3 +682,46 @@ test("sessionPromptWorkSummary ignores prompt states for agents outside the sess
     busyAgents: 1,
   })
 })
+
+test("session runtime transition guards own-property maps and finite turn completion delays", () => {
+  const idleSession = makeSession({
+    agents: [makeAgent({ id: "toString", state: "Idle", is_processing: false })],
+    agent_activity: {
+      ["toString"]: {
+        status: "idle" as const,
+        prompt_status: "none" as const,
+        busy: false,
+        unread_idle_output: false,
+      },
+    },
+  })
+  assert.equal(readAgentBusyLatch({}, "toString"), false)
+  const emptyLatches = {}
+  assert.equal(nextAgentBusyLatches(emptyLatches, "toString", false), emptyLatches)
+  assert.deepEqual(nextAgentActivityLabels({}, "toString", null, true), { toString: null })
+  assert.deepEqual(deriveAllAgentsBusyState({
+    submitting: false,
+    submittingAgentId: null,
+    session: idleSession,
+    streamingAgentId: null,
+    agentActivityLabels: {},
+    agentBusyLatches: {},
+  }), [{ id: "toString", busy: false }])
+
+  assert.equal(turnCompletionDelayMs({
+    session: idleSession,
+    pendingTerminalRecordCount: 0,
+    pendingTerminalRecordFlush: false,
+    lastTurnActivityAt: Number.NaN,
+    now: 1_000,
+    quietWindowMs: 1_500,
+  }), 1_500)
+  assert.equal(turnCompletionDelayMs({
+    session: idleSession,
+    pendingTerminalRecordCount: 0,
+    pendingTerminalRecordFlush: false,
+    lastTurnActivityAt: 900,
+    now: 1_000,
+    quietWindowMs: Number.NaN,
+  }), 0)
+})
