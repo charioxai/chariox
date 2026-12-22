@@ -5075,3 +5075,134 @@ test('MP-08/MP-11 mirror resolveInput maps detached stale_node to trusted stale_
     clearInterval(service.expiry);
   }
 });
+
+test('observer resolves literal CSS sizes units without matchMedia bisection, skips non-matching media lengths, and evaluates imageChoice once per img', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  let moCallback = null;
+  class FakeMutationObserver {
+    constructor(cb) { moCallback = cb; }
+    observe() {}
+    disconnect() {}
+    takeRecords() { return []; }
+  }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  class FakeCSSUnitValue {
+    constructor(value, unit) { this.value = value; this.unit = unit; }
+    type() { return this.unit === 'number' ? {} : { length: 1 }; }
+  }
+  class FakeCSSMathSum {
+    type() { return { length: 1 }; }
+  }
+  const FakeCSSNumericValue = {
+    parse(text) {
+      const m = /^(-?\d*\.?\d+)(px|vw|vh|vmin|vmax|in|cm|mm|q|pt|pc|rem|em)?$/i.exec(text.trim());
+      if (m) return new FakeCSSUnitValue(Number(m[1]), (m[2] || 'number').toLowerCase());
+      if (/^calc\(/i.test(text.trim())) return new FakeCSSMathSum();
+      throw new SyntaxError('invalid length');
+    },
+  };
+  const mkEl = (tag, attrs = {}) => {
+    const map = new Map(Object.entries(attrs));
+    let rectCalls = 0;
+    const el = {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, parentElement: null, childNodes: [], isConnected: true,
+      baseURI: 'https://example.test/',
+      get attributes() { return [...map.entries()].map(([name, value]) => ({ name, value })); },
+      getAttribute: name => (map.has(name) ? map.get(name) : null),
+      setAttribute: (name, value) => { map.set(name, String(value)); },
+      hasAttribute: name => map.has(name),
+      matches: () => false,
+      addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => { rectCalls++; return { x: 0, y: 0, width: 320, height: 180, top: 0, left: 0, right: 320, bottom: 180 }; },
+      get rectCalls() { return rectCalls; },
+      complete: true, naturalWidth: 800, naturalHeight: 400,
+      get src() { return map.get('src') ?? ''; },
+      get currentSrc() { return map.get('src') ?? ''; },
+      referrerPolicy: '', crossOrigin: null,
+    };
+    return el;
+  };
+  const html = mkEl('html'), head = mkEl('head'), body = mkEl('body');
+  html.childNodes.push(head, body); head.parentNode = head.parentElement = html; body.parentNode = body.parentElement = html;
+  const imgA = mkEl('img', {
+    id: 'a',
+    src: 'https://example.test/a1.png',
+    srcset: 'https://example.test/a1.png 400w, https://example.test/a2.png 800w',
+    sizes: '(min-width: 1600px) 567px, (min-width: 1200px) 35vw, (min-width: 640px) 400px, 256px',
+  });
+  const imgB = mkEl('img', {
+    id: 'b',
+    src: 'https://example.test/b1.png',
+    srcset: 'https://example.test/b1.png 400w, https://example.test/b2.png 800w',
+    sizes: '(min-width: 1200px) auto, (min-width: 1200px) calc(100vw - 2rem), 50vw',
+  });
+  const imgC = mkEl('img', {
+    id: 'c',
+    src: 'https://example.test/c1.png',
+    srcset: 'https://example.test/c1.png 400w, https://example.test/c2.png 800w',
+    sizes: '2in',
+  });
+  for (const img of [imgA, imgB, imgC]) { body.childNodes.push(img); img.parentNode = img.parentElement = body; }
+  const all = [html, head, body, imgA, imgB, imgC];
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    createElement: tag => Object.assign(mkEl(tag), { complete: false, naturalWidth: 0, naturalHeight: 0 }),
+    getSelection: () => null, getElementsByTagName: () => all,
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc;
+  for (const n of all) n.ownerDocument = doc;
+  let mmCalls = 0, bisectCalls = 0;
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    CSSStyleSheet: class { constructor() { this.cssRules = []; } replaceSync(t) { this.cssRules = [{ cssText: t }]; } },
+    CSSLayerStatementRule: class {},
+    CSSUnitValue: FakeCSSUnitValue,
+    CSSNumericValue: FakeCSSNumericValue,
+    devicePixelRatio: 1, innerWidth: 768, innerHeight: 842, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+    matchMedia: q => {
+      mmCalls++;
+      if (q.includes('calc(') && q.includes('100vw')) bisectCalls++;
+      if (q === '(min-width: 640px)') return { matches: true };
+      return { matches: false };
+    },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+    addEventListener() {}, removeEventListener() {}, URL,
+    setTimeout: () => 1, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression('s1'), win);
+  const obs = win.__charioxMirror2.get('s1');
+  try {
+    const snap = obs.snapshot([], { density: 2 });
+    assert.equal(bisectCalls, 0, 'literal px/vw/in sizes and non-matching calc() must never trigger matchMedia bisection');
+    assert.equal(imgB.rectCalls, 0, 'non-matching (min-width: 1200px) auto entry must not force getBoundingClientRect()');
+    assert.equal(mmCalls, 5, 'visit() must evaluate imageChoice once per <img> rather than 3x');
+    const byId = Object.fromEntries(snap.nodes.filter(n => n.tag === 'img').map(n => [n.attrs?.id, n]));
+    assert.equal(byId.a.attrs['chariox-density'], undefined);
+    assert.equal(byId.b.attrs['chariox-density'], String(400 / Math.fround(50 * 768 / 100)));
+    assert.equal(byId.c.attrs['chariox-density'], String(400 / Math.fround(2 * 96)));
+
+    mmCalls = 0; bisectCalls = 0;
+    imgA.setAttribute('class', 'active');
+    moCallback([{ type: 'attributes', target: imgA, attributeName: 'class' }]);
+    obs.drain();
+    assert.equal(mmCalls, 0, 'non-image attribute mutation on <img> must skip imageChoice()');
+
+    mmCalls = 0; bisectCalls = 0;
+    imgA.setAttribute('srcset', 'https://example.test/a1.png 400w, https://example.test/a3.png 820w');
+    moCallback([{ type: 'attributes', target: imgA, attributeName: 'srcset' }]);
+    obs.drain();
+    assert.equal(bisectCalls, 0);
+    assert.equal(mmCalls, 3, 'srcset mutation in drain() must evaluate imageChoice once rather than 3x');
+  } finally {
+    obs.dispose();
+  }
+});
