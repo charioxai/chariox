@@ -255,7 +255,10 @@ fn stall_notice(
     if room.is_hidden()
         || room.status() == crate::session::SessionStatus::Ended
         || wait.kind != AgentWaitKind::Provider
-        || turn.status != AgentPromptRuntimeStatus::Running
+        || !matches!(
+            turn.status,
+            AgentPromptRuntimeStatus::Running | AgentPromptRuntimeStatus::Settling
+        )
         || (turn.prompt_id != prompt.id()
             && prompt.pending_prompt_id() != Some(turn.prompt_id.as_str()))
         || room.active_interaction_for_agent(agent).is_some()

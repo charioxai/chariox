@@ -274,6 +274,43 @@ async fn audio_route_changes_only_on_the_persons_active_call() {
 }
 
 #[tokio::test]
+async fn audio_route_changes_during_outgoing_dialing_and_ringing_out() {
+    let phone = Phone::new("calls-book-route-dialing").await;
+    let placed = phone
+        .service
+        .place("+491701234567", person("phone"))
+        .await
+        .expect("place outgoing person call");
+    assert_eq!(placed.state, CallState::Dialing);
+
+    let on_speaker = phone
+        .service
+        .set_audio_route(&placed.call_id, false, true)
+        .await
+        .expect("speaker toggle must work while dialing");
+    assert!(on_speaker.audio.speaker && !on_speaker.audio.muted);
+
+    let (modem_id, modem_call_id) = phone
+        .service
+        .modem_identity(&placed.call_id)
+        .expect("modem identity");
+    phone
+        .modem
+        .set_call_state(&modem_id, &modem_call_id, ModemCallState::RingingOut)
+        .expect("set call state to ringing out");
+    let changes = phone.service.reconcile(0).await.expect("reconcile");
+    assert!(changes.iter().any(|c| c.state == CallState::RingingOut));
+
+    let muted_on_speaker = phone
+        .service
+        .set_audio_route(&placed.call_id, true, true)
+        .await
+        .expect("mute/speaker toggle must work while ringing out");
+    assert!(muted_on_speaker.audio.muted && muted_on_speaker.audio.speaker);
+    assert_eq!(phone.bridge.audio_route(&modem_call_id), Some((true, true)));
+}
+
+#[tokio::test]
 async fn a_refused_audio_route_leaves_the_route_as_it_was() {
     struct NoRoutes(LoopbackCallBridge);
     impl CallAudioBridge for NoRoutes {
@@ -974,4 +1011,97 @@ async fn row_1370_adopted_call_on_bridge_failure_stays_reserved_through_hangup_a
         }
     );
     assert!(history[0].ended_at_ms.is_some());
+}
+
+#[tokio::test]
+async fn hangup_is_idempotent_when_modem_rejects_already_terminated_call_and_propagates_live_error()
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct GenericHangupFailModem {
+        inner: Arc<MockModemBackend>,
+        fail_hangup_generic: AtomicBool,
+    }
+
+    impl ModemBackend for GenericHangupFailModem {
+        fn list_modems(&self) -> ModemFuture<'_, Vec<ModemInfo>> {
+            self.inner.list_modems()
+        }
+        fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>> {
+            self.inner.list_calls(modem_id)
+        }
+        fn create_and_start_call(
+            &self,
+            modem_id: &str,
+            number: &str,
+        ) -> ModemFuture<'_, ModemCall> {
+            self.inner.create_and_start_call(modem_id, number)
+        }
+        fn accept_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall> {
+            self.inner.accept_call(modem_id, call_id)
+        }
+        fn hangup_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ()> {
+            if self.fail_hangup_generic.load(Ordering::SeqCst) {
+                return Box::pin(async {
+                    Err(super::refuse(
+                        "calls_modem_command_failed",
+                        "The phone couldn’t do that. Check your SIM and mobile service, then try again.",
+                        true,
+                    ))
+                });
+            }
+            self.inner.hangup_call(modem_id, call_id)
+        }
+        fn send_dtmf(&self, modem_id: &str, call_id: &str, tones: &str) -> ModemFuture<'_, ()> {
+            self.inner.send_dtmf(modem_id, call_id, tones)
+        }
+    }
+
+    let dir = TestTempDir::new("calls-book-idempotent-hangup");
+    let inner = Arc::new(MockModemBackend::new());
+    let modem = Arc::new(GenericHangupFailModem {
+        inner: Arc::clone(&inner),
+        fail_hangup_generic: AtomicBool::new(true),
+    });
+    let bridge = Arc::new(LoopbackCallBridge::new());
+    let service = CallService::with_parts(
+        dir.path().to_path_buf(),
+        Arc::clone(&modem) as Arc<dyn ModemBackend>,
+        Arc::clone(&bridge) as Arc<dyn CallAudioBridge>,
+    );
+    service.watch_modem().await;
+
+    let incoming = inner.simulate_incoming_call("0", "+491701234567").unwrap();
+    let ringing = service.reconcile(12 * 60).await.unwrap().remove(0);
+    service
+        .answer(&ringing.call_id, person("phone"))
+        .await
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !bridge.is_bridged(&incoming.id) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        bridge.is_bridged(&incoming.id),
+        "audio bridge should attach after answer"
+    );
+
+    // 1. While the modem call is still Active, a generic modem failure must still propagate.
+    let err = service
+        .hangup(&ringing.call_id, person("phone"))
+        .await
+        .expect_err("hangup failure on a still-active call must not be swallowed");
+    assert_eq!(code(&err), "calls_modem_command_failed");
+    assert!(bridge.is_bridged(&incoming.id));
+
+    // 2. Once the remote caller ends the call (modem state = Terminated), a generic
+    //    `calls_modem_command_failed` from `mmcli --hangup` must succeed idempotently.
+    inner.remote_hangup("0", &incoming.id).unwrap();
+    let ended = service
+        .hangup(&ringing.call_id, person("phone"))
+        .await
+        .expect("hangup of an already-terminated call must be idempotent");
+    assert!(matches!(ended.state, CallState::Ended { .. }));
+    assert!(!bridge.is_bridged(&incoming.id));
+    assert!(service.open_calls().is_empty());
 }

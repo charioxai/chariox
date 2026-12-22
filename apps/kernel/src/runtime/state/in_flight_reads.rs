@@ -19,6 +19,10 @@ type Outcome = Option<Option<LocalDaemonResponse>>;
 #[derive(Default)]
 pub(crate) struct InFlightReads {
     reads: Mutex<HashMap<String, watch::Receiver<Outcome>>>,
+    #[cfg(test)]
+    joined_followers: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    follower_joined: tokio::sync::Notify,
 }
 
 /// Removes the leader's entry however the leader ends, cancelled included.
@@ -55,7 +59,15 @@ impl InFlightReads {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match reads.get(&key) {
-                Some(leader) => Err(leader.clone()),
+                Some(leader) => {
+                    #[cfg(test)]
+                    {
+                        self.joined_followers
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        self.follower_joined.notify_waiters();
+                    }
+                    Err(leader.clone())
+                }
                 None => {
                     let (finished, outcome) = watch::channel(None);
                     reads.insert(key.clone(), outcome);
@@ -85,6 +97,21 @@ impl InFlightReads {
                     None => read().await,
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_followers(&self, expected: usize) {
+        loop {
+            let notified = self.follower_joined.notified();
+            if self
+                .joined_followers
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= expected
+            {
+                return;
+            }
+            notified.await;
         }
     }
 }

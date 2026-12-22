@@ -2,6 +2,9 @@ use super::*;
 
 const STRUCTURED_PROMPT_SETTLE_QUIET_FOR: std::time::Duration =
     std::time::Duration::from_millis(50);
+/// Row 1477: maximum time a turn may remain in `ActiveTurnPhase::Settling` with zero in-flight
+/// runtime tool calls before the kernel resolves it (completes with recorded output or fails).
+pub(super) const DEFAULT_SETTLING_DEADLINE_MS: u64 = 8_000;
 const WORKFLOW_MISSING_OUTPUT_SETTLE_QUIET_FOR: std::time::Duration =
     std::time::Duration::from_millis(
         crate::app::provider_output::STRUCTURED_OUTPUT_EMPTY_POLL_BACKOFF_MS + 50,
@@ -217,11 +220,17 @@ impl KernelRuntimeState {
         let settlement_pending = owned.prompt_completion_settlement_pending(provider_run_id);
         let requires_authoritative_turn_completion =
             crate::provider::provider_run_requires_authoritative_turn_completion(&provider_run);
-        let completion_retry_observed_at_ms = owned
+        let active_turn_state = owned
             .active_turns
             .get(provider_run_id)
-            .filter(|turn| turn.prompt_id == active_prompt.id())
+            .filter(|turn| turn.prompt_id == active_prompt.id());
+        let completion_retry_observed_at_ms = active_turn_state
+            .as_ref()
             .and_then(|turn| turn.completion_retry_observed_at_ms);
+        let settling_since_ms = active_turn_state
+            .as_ref()
+            .filter(|turn| turn.phase == crate::app::ActiveTurnPhase::Settling)
+            .and_then(|turn| turn.settling_since_ms);
         // An adapter that requires authoritative turn completion does not
         // record assistant-message completions in `completion_recorded`. This
         // flag retains the authoritative turn signal from `prompt_completed`; the
@@ -233,6 +242,8 @@ impl KernelRuntimeState {
         // A provider can report turn completion while an MCP HTTP request from
         // that turn is still executing. Keep the prompt (and its origin) live
         // until the handler returns; its guard schedules the next output check.
+        // Only enter `Settling` when a completion/settlement signal actually arrived;
+        // mid-turn output batches during an MCP tool call must keep phase Running.
         if !force
             && active_prompt.status() != crate::session::PromptStatus::Cancelling
             && owned
@@ -240,7 +251,13 @@ impl KernelRuntimeState {
                 .active_count(provider_run_id)
                 > 0
         {
-            owned.note_prompt_settlement_requested(provider_run_id);
+            if prompt_completed
+                || authoritative_completion_observed
+                || settlement_pending
+                || completion_recorded
+            {
+                owned.note_prompt_settlement_requested(provider_run_id);
+            }
             crate::logging::debug_with_fields(
                 "daemon.provider",
                 "provider completion awaits in-flight runtime tools",
@@ -258,15 +275,73 @@ impl KernelRuntimeState {
                 started_next_prompt: false,
             });
         }
-        if !force
+        // Row 1477: bound how long a turn may sit in `Settling` with zero in-flight runtime tools.
+        // Once the deadline expires, complete if completion or response output arrived, else fail
+        // cleanly so a turn can never remain stuck in `phase=settling` for hours.
+        let settling_deadline_ms = owned
+            .settling_deadline_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let settling_elapsed_ms =
+            settling_since_ms.map(|since| crate::session::unix_epoch_ms().saturating_sub(since));
+        let settling_deadline_reached =
+            !force && settling_elapsed_ms.is_some_and(|elapsed| elapsed >= settling_deadline_ms);
+        if settling_deadline_reached {
+            let has_completion_or_output = prompt_completed
+                || completion_recorded
+                || authoritative_completion_observed
+                || owned.prompt_has_response_content(provider_run_id);
+            crate::logging::warn_with_fields(
+                "daemon.provider",
+                "provider settling deadline reached; forcing turn resolution",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "provider_run_id": provider_run_id,
+                    "agent_id": agent_id,
+                    "prompt_id": active_prompt.id(),
+                    "settling_elapsed_ms": settling_elapsed_ms,
+                    "settling_deadline_ms": settling_deadline_ms,
+                    "has_completion_or_output": has_completion_or_output,
+                }),
+            );
+            if !has_completion_or_output {
+                let _ = self
+                    .fail_owned_provider_prompt_with_termination_if_matches(
+                        session_id,
+                        provider_run_id,
+                        "Provider turn stalled while settling",
+                        false,
+                        Some(active_prompt.id()),
+                        None,
+                        Some(crate::provider::TurnOutcome::new(
+                            crate::provider::TurnOutcomeKind::StreamEnded,
+                            true,
+                            "Provider turn stalled while settling",
+                        )),
+                    )
+                    .await?;
+                return Ok(crate::app::ProviderRunExitSessionSummary {
+                    had_active_prompt: true,
+                    cancelled_prompt: true,
+                    started_next_prompt: false,
+                });
+            }
+        }
+        let effective_force = force || settling_deadline_reached;
+        if !effective_force
             && requires_authoritative_turn_completion
             && !prompt_completed
             && !authoritative_completion_observed
         {
-            owned.schedule_provider_output_check_after(
-                provider_run_id,
-                STRUCTURED_PROMPT_SETTLE_QUIET_FOR,
-            );
+            let recheck = settling_elapsed_ms
+                .map(|elapsed| {
+                    std::time::Duration::from_millis(
+                        settling_deadline_ms
+                            .saturating_sub(elapsed)
+                            .clamp(50, 1_000),
+                    )
+                })
+                .unwrap_or(STRUCTURED_PROMPT_SETTLE_QUIET_FOR);
+            owned.schedule_provider_output_check_after(provider_run_id, recheck);
             crate::logging::debug_with_fields(
                 "daemon.provider",
                 "provider prompt settlement waits for authoritative turn completion",
@@ -285,7 +360,7 @@ impl KernelRuntimeState {
                 started_next_prompt: false,
             });
         }
-        if !force
+        if !effective_force
             && !requires_authoritative_turn_completion
             && (prompt_completed || settlement_pending)
         {
@@ -317,7 +392,7 @@ impl KernelRuntimeState {
             }
         }
         let is_workflow_prompt = active_prompt.workflow_run_id().is_some();
-        if is_workflow_prompt && !force && !prompt_completed && !settlement_pending {
+        if is_workflow_prompt && !effective_force && !prompt_completed && !settlement_pending {
             if completion_recorded {
                 owned.note_prompt_settlement_requested(provider_run_id);
                 let _ = owned.session_snapshot(session_id);
@@ -341,7 +416,7 @@ impl KernelRuntimeState {
                 started_next_prompt: false,
             });
         }
-        if !force && !prompt_completed && !settlement_pending && completion_recorded {
+        if !effective_force && !prompt_completed && !settlement_pending && completion_recorded {
             owned.note_prompt_settlement_requested(provider_run_id);
             let _ = owned.session_snapshot(session_id);
             if saw_settlement_blocking_activity {
@@ -362,7 +437,7 @@ impl KernelRuntimeState {
                 });
             }
         }
-        if !force && !prompt_completed && !settlement_pending && !completion_recorded {
+        if !effective_force && !prompt_completed && !settlement_pending && !completion_recorded {
             crate::logging::debug_with_fields(
                 "daemon.provider",
                 "settle provider prompt skipped until provider completion",
@@ -380,7 +455,11 @@ impl KernelRuntimeState {
             });
         }
 
-        if !force && !prompt_completed && completion_recorded && saw_settlement_blocking_activity {
+        if !effective_force
+            && !prompt_completed
+            && completion_recorded
+            && saw_settlement_blocking_activity
+        {
             owned.note_prompt_settlement_requested(provider_run_id);
             let _ = owned.session_snapshot(session_id);
             crate::logging::debug_with_fields(
@@ -628,13 +707,18 @@ impl KernelRuntimeState {
                 crate::app::workflow_output_follow_up::EXHAUSTED_REASON,
             )?
         } else {
-            owned.settle_agent_task(
+            owned.clear_unresponsive_turn_retries(&agent_id);
+            let settled = owned.settle_agent_task(
                 session_id,
                 &agent_id,
                 &active_prompt,
                 provider_run_id,
                 false,
-            )?
+            )?;
+            if let Some((task, _)) = settled.as_ref() {
+                owned.clear_goal_continuation_retries(&task.task_id);
+            }
+            settled
         };
         let workflow_task_pending = !output_follow_up_exhausted
             && task_settlement.as_ref().is_some_and(|(task, _)| {

@@ -1723,14 +1723,41 @@ impl KernelRuntimeState {
             .await
             {
                 // Admission may already have advanced the durable turn to the continuation.
-                let prompt = self
+                let latest = self
                     .owned
                     .durable_state_store
                     .agent_task(&task.task_id)?
-                    .map_or_else(|| task.prompt_id.clone(), |t| t.prompt_id);
-                self.owned.durable_state_store.agent_lifecycle(Operation::Block{task:task.task_id.clone(),prompt,reason:format!("Correction delivery failed or uncertain: {e}; reconcile before owner resume")})?;
-                // No continuation follows: the agent's turn ended here.
-                turn_ended = true;
+                    .unwrap_or_else(|| task.clone());
+                let prompt = latest.prompt_id.clone();
+                let safe_error =
+                    crate::secret_redaction::redact_secrets(&e.to_string()).into_owned();
+                let retry_prompt = task.pending_prompt_id.as_deref().filter(|pending| {
+                    !ledger::goals::is_check(&latest, pending)
+                        && !ledger::goals::is_completion_check_prompt_id(pending)
+                });
+                let retry = match retry_prompt {
+                    Some(retry_prompt) => self
+                        .owned
+                        .try_schedule_goal_continuation_retry(&latest, retry_prompt, &safe_error)
+                        .ok()
+                        .flatten(),
+                    None => None,
+                };
+                if let Some((retrying, delay_ms)) = retry {
+                    self.publish_task_change(&latest.room_id);
+                    self.spawn_goal_continuation_retry(
+                        retrying,
+                        source.source_attachment_id().to_string(),
+                        delay_ms,
+                    );
+                } else {
+                    self.owned.clear_goal_continuation_retries(&task.task_id);
+                    self.owned.durable_state_store.agent_lifecycle(Operation::Block{task:task.task_id.clone(),prompt,reason:format!("Correction delivery failed or uncertain: {safe_error}; reconcile before owner resume")})?;
+                    // No continuation follows: the agent's turn ended here.
+                    turn_ended = true;
+                }
+            } else {
+                self.owned.clear_goal_continuation_retries(&task.task_id);
             }
         }
         if turn_ended {
@@ -2795,7 +2822,21 @@ impl KernelRuntimeState {
 #[cfg(test)]
 impl KernelRuntimeState {
     pub(crate) async fn sweep_agent_lifecycle_for_test(&self) -> Result<(), DaemonError> {
-        self.sweep_agent_lifecycle().await
+        // Hold the same single-flight gate as scheduled sweeps so a background
+        // schedule_agent_lifecycle_sweep() never overlaps this pass or clobbers sweep_step.
+        let mut run = self.lifecycle_sweeps.acquire_for_test().await;
+        let result = self.sweep_agent_lifecycle().await;
+        let asked_again = run.asked_again();
+        if asked_again {
+            // Release back to Idle before scheduling the coalesced follow-up sweep.
+            drop(run);
+            self.schedule_agent_lifecycle_sweep();
+        }
+        result
+    }
+
+    pub(crate) async fn wait_for_lifecycle_sweeps_idle(&self) {
+        self.lifecycle_sweeps.wait_idle().await;
     }
 
     pub(crate) async fn sweep_agent_lifecycle_at_for_test(

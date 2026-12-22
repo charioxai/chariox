@@ -62,6 +62,7 @@ use context_handoff::PendingAgentContextHandoff;
 pub(crate) use context_handoff::PendingAgentContextHandoffStore;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 mod app_account_runtime;
+pub(crate) mod app_agent_prompt_card;
 mod app_automation_owned_state;
 mod app_connection_runtime;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -301,6 +302,8 @@ pub(crate) struct KernelRuntimeState {
     kernel_resource_changes: crate::transport::kernel_resource_feed::KernelResourceChanges,
     /// Protocol 1025: the person's open UI surfaces and the agent calls on them.
     ui_surfaces: crate::runtime::ui_surface::UiSurfaces,
+    /// Row 1473: App prompts to an agent waiting on the person's first-use card.
+    app_agent_prompts: app_agent_prompt_card::HeldAppPrompts,
     peer_file_watches: Arc<file_watch_runtime::PeerFileWatches>,
     /// One pass at a time deletes the peers whose creator ended.
     created_peer_release: Arc<tokio::sync::Mutex<()>>,
@@ -468,6 +471,16 @@ struct KernelRuntimeOwnedState {
     environment_execution_gates: environment_execution_gate::EnvironmentExecutionGates,
     computer_input_executions:
         crate::runtime::computer_input_execution::ComputerInputExecutionStore,
+    /// Row 1477: transient per-task retry counter for retryable provider errors on `/goal` continuation turns.
+    goal_continuation_retries: Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>,
+    /// Row 1477: base backoff in milliseconds for `/goal` continuation retries (2s -> 4s -> 8s; overridable in tests).
+    goal_continuation_retry_base_ms: Arc<AtomicU64>,
+    /// Row 1477: upper bound in milliseconds a turn may remain in `Settling` with no in-flight runtime tools before forced settlement.
+    settling_deadline_ms: Arc<AtomicU64>,
+    /// Row 1477: transient per-agent retry counter when a provider stops responding (`StreamEnded`) on a non-goal turn.
+    unresponsive_turn_retries: Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>,
+    /// Row 1477: grace period before escalating a parent/coordinator-notified turn failure to the person's Inbox if nobody acts.
+    parent_failure_escalation_grace_ms: Arc<AtomicU64>,
     room_browser_health_inflight: Arc<std::sync::Mutex<BTreeSet<String>>>,
     next_room_browser_health_at_ms: Arc<AtomicU64>,
     room_environment_health_probes: Arc<room_environment_health::RoomEnvironmentHealthProbes>,
@@ -1401,6 +1414,7 @@ impl KernelRuntimeState {
             account_copy_waits: Default::default(),
             kernel_resource_changes,
             ui_surfaces,
+            app_agent_prompts: Default::default(),
             peer_file_watches: Default::default(),
             created_peer_release: Default::default(),
             unlinked_kernels: Default::default(),
@@ -1552,6 +1566,21 @@ impl KernelRuntimeState {
                 managed_context_transfers,
                 computer_input_executions:
                     crate::runtime::computer_input_execution::ComputerInputExecutionStore::default(),
+                goal_continuation_retries: Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::new(),
+                )),
+                goal_continuation_retry_base_ms: Arc::new(AtomicU64::new(
+                    agent_goal_runtime::DEFAULT_GOAL_CONTINUATION_RETRY_BASE_MS,
+                )),
+                settling_deadline_ms: Arc::new(AtomicU64::new(
+                    provider_prompt_settlement_runtime::DEFAULT_SETTLING_DEADLINE_MS,
+                )),
+                unresponsive_turn_retries: Arc::new(std::sync::Mutex::new(
+                    std::collections::HashMap::new(),
+                )),
+                parent_failure_escalation_grace_ms: Arc::new(AtomicU64::new(
+                    failed_turn_told::DEFAULT_PARENT_FAILURE_ESCALATION_GRACE_MS,
+                )),
                 room_browser_health_inflight: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
                 next_room_browser_health_at_ms: Arc::new(AtomicU64::new(0)),
                 room_environment_health_probes: Arc::new(room_environment_health::RoomEnvironmentHealthProbes::default()),
@@ -2084,6 +2113,7 @@ mod agent_goal_context;
 mod agent_goal_migration;
 mod agent_goal_native_approval;
 mod agent_goal_runtime;
+pub(crate) use agent_goal_runtime::GoalControlInput;
 mod agent_inbox_delivery;
 mod agent_inbox_inline;
 mod agent_inbox_leased_steer;

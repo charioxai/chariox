@@ -619,3 +619,79 @@ test('changes backs off idle view_changes polling while visible instead of hamme
   assert.equal(early.seen.length, 3, `early 1ms timer wake must stay at 3 polls, got ${early.seen.length}`);
   early.close();
 });
+
+test('row 1433: host visibility messages mirror onto document.hidden, document.visibilityState, and visibilitychange', async () => {
+  const listeners = [];
+  const docListeners = new Map();
+  let nativeHidden = false;
+  class FakeDocument {
+    get hidden() { return nativeHidden; }
+    get visibilityState() { return nativeHidden ? 'hidden' : 'visible'; }
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    }
+    dispatchEvent(event) {
+      for (const fn of docListeners.get(event.type) ?? []) fn(event);
+      return true;
+    }
+  }
+  const fakeDoc = new FakeDocument();
+  const parent = {};
+  const sandbox = {
+    parent,
+    MessageChannel,
+    setTimeout,
+    clearTimeout,
+    Event,
+    Document: FakeDocument,
+    document: fakeDoc,
+    addEventListener: (type, listener) => listeners.push([type, listener]),
+  };
+  vm.createContext(sandbox);
+  vm.runInContext('(' + bootstrap.toString() + ')();', sandbox);
+  const deliver = (source, data, ports) => { for (const [, listener] of listeners) listener({ source, data, ports }); };
+
+  const transitions = [];
+  fakeDoc.addEventListener('visibilitychange', () => {
+    transitions.push({ hidden: fakeDoc.hidden, state: fakeDoc.visibilityState });
+  });
+
+  const channel = new MessageChannel();
+  try {
+    deliver(parent, portMessage, [channel.port2]);
+    assert.equal(fakeDoc.hidden, false);
+    assert.equal(fakeDoc.visibilityState, 'visible');
+
+    // Switching Desk / hiding AppView must immediately mark document.hidden = true and fire visibilitychange.
+    channel.port1.postMessage({ type: 'chariox.app-view.visibility', visible: false });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(fakeDoc.hidden, true);
+    assert.equal(fakeDoc.visibilityState, 'hidden');
+    assert.deepEqual(transitions, [{ hidden: true, state: 'hidden' }]);
+
+    // Duplicate hidden push does not spam redundant events.
+    channel.port1.postMessage({ type: 'chariox.app-view.visibility', visible: false });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(transitions.length, 1);
+
+    // If top-level tab is natively hidden, hostVisible=true must NOT report visible.
+    nativeHidden = true;
+    channel.port1.postMessage({ type: 'chariox.app-view.visibility', visible: true });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(fakeDoc.hidden, true);
+    assert.equal(transitions.length, 1);
+
+    // Returning to visible when top-level tab is visible restores document.hidden = false and fires visibilitychange.
+    nativeHidden = false;
+    channel.port1.postMessage({ type: 'chariox.app-view.visibility', visible: false });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    channel.port1.postMessage({ type: 'chariox.app-view.visibility', visible: true });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(fakeDoc.hidden, false);
+    assert.equal(fakeDoc.visibilityState, 'visible');
+    assert.deepEqual(transitions.at(-1), { hidden: false, state: 'visible' });
+  } finally {
+    channel.port1.close(); channel.port2.close();
+  }
+});

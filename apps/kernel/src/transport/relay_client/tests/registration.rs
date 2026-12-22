@@ -1,6 +1,31 @@
 #![allow(unused_imports)]
 use super::support::*;
 
+async fn wait_for_client_connected(state: &Arc<RwLock<RelayClientState>>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline {
+        if state.read().await.connected {
+            return;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    panic!("relay client state did not become connected");
+}
+
+async fn wait_for_daemon_unregistration(
+    registry: &Arc<RwLock<chariox_relay::server::RelayRegistry>>,
+    daemon_id: &str,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline {
+        if registry.read().await.daemon(daemon_id).is_none() {
+            return;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    panic!("daemon `{daemon_id}` did not unregister from relay");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn daemon_connector_registers_with_relay() {
     let _relay_test_guard = relay_client_test_guard().await;
@@ -50,6 +75,7 @@ async fn daemon_connector_registers_with_relay() {
     ));
 
     wait_for_daemon_registration(registry.clone(), &config.daemon_id).await;
+    wait_for_client_connected(&state).await;
 
     {
         let guard = registry.read().await;
@@ -59,7 +85,7 @@ async fn daemon_connector_registers_with_relay() {
 
     let _ = shutdown_tx.send(true);
     connector_task.await.expect("connector task should join");
-    sleep(Duration::from_millis(50)).await;
+    wait_for_daemon_unregistration(&registry, &config.daemon_id).await;
     {
         let guard = registry.read().await;
         assert!(guard.daemon(&config.daemon_id).is_none());
@@ -118,6 +144,7 @@ async fn impersonator_with_the_relay_token_but_not_the_identity_key_cannot_displ
     kernel.relay_heartbeat_ms = 50;
     let (kernel_state, kernel_shutdown, kernel_task) = start_connector(kernel.clone());
     wait_for_daemon_registration(registry.clone(), &kernel.daemon_id).await;
+    wait_for_client_connected(&kernel_state).await;
 
     let mut impersonator = DaemonConfig::for_tests();
     impersonator.daemon_id = kernel.daemon_id.clone();
@@ -154,7 +181,7 @@ async fn impersonator_with_the_relay_token_but_not_the_identity_key_cannot_displ
 
     let _ = kernel_shutdown.send(true);
     kernel_task.await.expect("kernel connector should join");
-    sleep(Duration::from_millis(50)).await;
+    wait_for_daemon_unregistration(&registry, &kernel.daemon_id).await;
     assert!(registry.read().await.daemon(&kernel.daemon_id).is_none());
     let (_, kernel_shutdown, kernel_task) = start_connector(kernel.clone());
     wait_for_daemon_registration(registry.clone(), &kernel.daemon_id).await;

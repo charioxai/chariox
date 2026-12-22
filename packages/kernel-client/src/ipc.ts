@@ -951,7 +951,14 @@ export class LocalIpcClient {
       this.noteLinkResumed()
       this.markKernelEventReceived()
     } catch (error) {
-      this.scheduleReconnect()
+      if (kernelRejectedSubscriptionPair(error)) {
+        if (this.activeKernelSubscription === start.subscription) {
+          this.activeKernelSubscription = null
+        }
+        this.clearReconnectState()
+      } else {
+        this.scheduleReconnect()
+      }
       throw error
     }
   }
@@ -993,7 +1000,14 @@ export class LocalIpcClient {
       this.noteLinkResumed()
       this.markKernelEventReceived()
     } catch (error) {
-      this.scheduleReconnect()
+      if (kernelRejectedSubscriptionPair(error)) {
+        if (this.activeKernelSubscription === start.subscription) {
+          this.activeKernelSubscription = null
+        }
+        this.clearReconnectState()
+      } else {
+        this.scheduleReconnect()
+      }
       throw error
     }
   }
@@ -2246,7 +2260,7 @@ export class LocalIpcClient {
       // The kernel rejected this session/attachment pair: retrying it can
       // never succeed. Hand it to session-unavailable recovery (re-attach).
       const message = error instanceof Error ? error.message : String(error)
-      if (subscription.sessionId && kernelRejectedSubscriptionPair(message)) {
+      if (subscription.sessionId && kernelRejectedSubscriptionPair(error)) {
         this.activeKernelSubscription = null
         this.clearReconnectState()
         this.emitSyntheticEvent({ event: "session_unavailable", session_id: subscription.sessionId, message })
@@ -2478,6 +2492,19 @@ function clampRandom(value: number): number {
   return Math.min(Math.max(value, 0), 0.999999)
 }
 
-function kernelRejectedSubscriptionPair(message: string): boolean {
-  return /does not belong to session|attachment `[^`]+` was not found|session `[^`]+` was not found/i.test(message)
+const rejectedSubscriptionPairCodes = new Set([
+  "attachment_not_found",
+  "attachment_not_in_session",
+  "session_not_found",
+])
+
+function kernelRejectedSubscriptionPair(error: unknown): boolean {
+  if (error && typeof error === "object" && "code" in error) {
+    const code = (error as { readonly code?: unknown }).code
+    if (typeof code === "string" && rejectedSubscriptionPairCodes.has(code)) {
+      return true
+    }
+  }
+  const message = error instanceof Error ? error.message : String(error)
+  return /does not belong to session|attachment `[^`]+` was not found|session `[^`]+` was not found|\bcode=(?:attachment_not_found|attachment_not_in_session|session_not_found)\b/i.test(message)
 }

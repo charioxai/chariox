@@ -13,6 +13,10 @@ const PREWARM_COOLDOWN: Duration = Duration::from_secs(45);
 const PREWARM_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_POOL_TTL: Duration = Duration::from_secs(45);
 const REMOTE_PARTIAL_TIMEOUT: Duration = Duration::from_secs(12);
+/// Per-chunk remote transcription ceiling (`split_remote_pcm_chunks` caps each chunk at <= 20 s)
+/// so a blackholed cellular connection falls back to on-device speech recognition promptly instead
+/// of hanging for 100 s.
+const REMOTE_FINAL_TIMEOUT: Duration = Duration::from_secs(25);
 const TRIM_FRAME_BYTES: usize = (DICTATION_SAMPLE_RATE_HZ as usize / 50) * 2; // 20 ms = 640 B
 const TRIM_PAD_FRAMES: usize = 13; // 260 ms lead/trail safety padding around active speech
 const REMOTE_CHUNK_MAX_FRAMES: usize = 20 * 50; // 20 s max per remote final-pass chunk (< 30 s model window)
@@ -24,9 +28,10 @@ const REMOTE_SPEECH_MIN_ACTIVE_FRAMES: usize = 3; // >= 60 ms sustained active s
 const ACTIVE_RMS_THRESHOLD: f64 = 0.0075; // -42.5 dBFS
 const ACTIVE_PEAK_THRESHOLD: u16 = 512; // -36.1 dBFS
 const REMOTE_AGC_MIN_RMS: f64 = 0.0075; // -42.5 dBFS AC RMS floor for AGC
-const REMOTE_AGC_TARGET_RMS: f64 = 0.125_893; // -18.0 dBFS target speech RMS
-const REMOTE_AGC_MAX_GAIN: f64 = 7.943_282; // +18.0 dB gain cap
-const REMOTE_AGC_PEAK_CEILING: f64 = 0.891_251; // -1.0 dBFS peak ceiling
+const REMOTE_AGC_TARGET_RMS: f64 = 0.133_352; // -17.5 dBFS target active-speech RMS
+const REMOTE_AGC_MAX_GAIN: f64 = 15.848_932; // +24.0 dB gain cap for quiet speech
+const REMOTE_AGC_SOFT_KNEE: f64 = 0.707_946; // -3.0 dBFS linear passband knee
+const REMOTE_AGC_CEILING: f64 = 0.944_061; // -0.5 dBFS soft-limiter ceiling
 
 struct PoolState {
     agent: ureq::Agent,
@@ -55,19 +60,39 @@ pub(super) struct SpeechServices {
     elevenlabs: String,
     pool: Mutex<PoolState>,
     idle_pool_ttl: Duration,
+    final_timeout: Duration,
     #[cfg(test)]
     allow_insecure_prewarm: bool,
 }
 
 fn build_agent() -> ureq::Agent {
     crate::outbound_dial::agent_builder()
-        .timeout(Duration::from_secs(100))
+        .timeout(REMOTE_FINAL_TIMEOUT)
         .max_idle_connections(2)
         // DictationService serializes transcriptions with a 1-permit semaphore.
         .max_idle_connections_per_host(1)
         // Never forward an API key to a redirect destination.
         .redirects(0)
         .build()
+}
+
+fn is_transport_timeout(error: &ureq::Error) -> bool {
+    let ureq::Error::Transport(transport) = error else {
+        return false;
+    };
+    let mut source = std::error::Error::source(transport);
+    while let Some(err) = source {
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) {
+                return true;
+            }
+        }
+        source = err.source();
+    }
+    false
 }
 
 // The ignored live drill runs the real daemon against a loopback speech server.
@@ -86,6 +111,7 @@ impl Default for SpeechServices {
             elevenlabs: "https://api.elevenlabs.io/v1/speech-to-text".into(),
             pool: Mutex::new(PoolState::new()),
             idle_pool_ttl: IDLE_POOL_TTL,
+            final_timeout: REMOTE_FINAL_TIMEOUT,
             #[cfg(test)]
             allow_insecure_prewarm: false,
         }
@@ -234,8 +260,13 @@ impl SpeechServices {
         };
         let chunks = split_remote_pcm_chunks(trimmed);
         if chunks.len() == 1 {
-            let text =
-                self.transcribe_trimmed_with_timeout(provider, key, trimmed, languages, None)?;
+            let text = self.transcribe_trimmed_with_timeout(
+                provider,
+                key,
+                trimmed,
+                languages,
+                Some(self.final_timeout),
+            )?;
             return Ok(filter_unexpected_script(&text, languages));
         }
         let mut parts = Vec::with_capacity(chunks.len());
@@ -248,7 +279,7 @@ impl SpeechServices {
                 key,
                 trimmed_chunk,
                 languages,
-                None,
+                Some(self.final_timeout),
             )?;
             let filtered = filter_unexpected_script(&part, languages);
             if !filtered.is_empty() {
@@ -332,6 +363,12 @@ impl SpeechServices {
         let attempt =
             Self::send_transcription_post(&agent, provider, url, &boundary, key, &body, timeout);
         let attempt = match attempt {
+            // A blackholed socket that already hit our read timeout must be discarded without
+            // waiting through a second full timeout; fall straight through to offline fallback.
+            Err(err) if is_transport_timeout(&err) => {
+                let _ = self.reset_agent();
+                Err(err)
+            }
             // ureq 2.x never auto-retries non-empty POSTs on reset/stale pooled sockets.
             // Retry this stateless transcription once on a fresh TCP/TLS connection.
             Err(err) if reused && matches!(*err, ureq::Error::Transport(_)) => {
@@ -393,6 +430,7 @@ impl SpeechServices {
             elevenlabs: url,
             pool: Mutex::new(PoolState::new()),
             idle_pool_ttl: IDLE_POOL_TTL,
+            final_timeout: REMOTE_FINAL_TIMEOUT,
             allow_insecure_prewarm: false,
         }
     }
@@ -404,6 +442,7 @@ impl SpeechServices {
             elevenlabs: url,
             pool: Mutex::new(PoolState::new()),
             idle_pool_ttl: IDLE_POOL_TTL,
+            final_timeout: REMOTE_FINAL_TIMEOUT,
             allow_insecure_prewarm: true,
         }
     }
@@ -415,6 +454,19 @@ impl SpeechServices {
             elevenlabs: url,
             pool: Mutex::new(PoolState::new()),
             idle_pool_ttl,
+            final_timeout: REMOTE_FINAL_TIMEOUT,
+            allow_insecure_prewarm: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test_with_final_timeout(url: String, final_timeout: Duration) -> Self {
+        Self {
+            openai: url.clone(),
+            elevenlabs: url,
+            pool: Mutex::new(PoolState::new()),
+            idle_pool_ttl: IDLE_POOL_TTL,
+            final_timeout,
             allow_insecure_prewarm: false,
         }
     }
@@ -628,9 +680,20 @@ pub(super) fn filter_unexpected_script(text: &str, languages: &RecognitionLangua
     }
 }
 
-/// Applies peak-safe utterance-level AGC toward `-18 dBFS` (capped at `+18 dB` / `-1 dBFS` peak)
-/// on real AC speech so quiet microphone captures (e.g. `-28.7 dBFS`) reach remote models clearly
-/// without distorting constant-DC test fixtures or clipping loud speech.
+fn soft_limit(sample: f64) -> f64 {
+    let mag = sample.abs();
+    if mag <= REMOTE_AGC_SOFT_KNEE {
+        return sample;
+    }
+    let headroom = REMOTE_AGC_CEILING - REMOTE_AGC_SOFT_KNEE;
+    let excess = (mag - REMOTE_AGC_SOFT_KNEE) / headroom;
+    sample.signum() * (REMOTE_AGC_SOFT_KNEE + headroom * excess.tanh())
+}
+
+/// Applies DC-removed, soft-limited active-speech AGC toward `-17.5 dBFS` (capped at `+24 dB`,
+/// linear below `-3 dBFS`, smooth `tanh` soft limiter up to `-0.5 dBFS`) so quiet phone captures
+/// (e.g. `-32.1 dBFS` with a loud screen-tap click or DC offset) reach remote models clearly
+/// without distorting constant-DC test fixtures or clipping transients.
 pub(super) fn normalize_remote_pcm(pcm: &[u8]) -> Cow<'_, [u8]> {
     let samples = pcm.as_chunks::<2>().0;
     if samples.is_empty() {
@@ -638,14 +701,8 @@ pub(super) fn normalize_remote_pcm(pcm: &[u8]) -> Cow<'_, [u8]> {
     }
     let count = samples.len() as f64;
     let mut sum = 0.0_f64;
-    let mut peak = 0_u16;
     for pair in samples {
-        let s = i16::from_le_bytes(*pair);
-        let abs = s.unsigned_abs();
-        if abs > peak {
-            peak = abs;
-        }
-        sum += f64::from(s);
+        sum += f64::from(i16::from_le_bytes(*pair));
     }
     let mean = sum / count;
     let mut ac_sum_sq = 0.0_f64;
@@ -654,19 +711,51 @@ pub(super) fn normalize_remote_pcm(pcm: &[u8]) -> Cow<'_, [u8]> {
         ac_sum_sq += diff * diff;
     }
     let ac_rms = (ac_sum_sq / count).sqrt() / 32768.0;
-    let peak_norm = f64::from(peak) / 32768.0;
-    if ac_rms < REMOTE_AGC_MIN_RMS || ac_rms >= REMOTE_AGC_TARGET_RMS || peak_norm <= 0.0 {
+    if ac_rms < REMOTE_AGC_MIN_RMS {
         return Cow::Borrowed(pcm);
     }
-    let desired = (REMOTE_AGC_TARGET_RMS / ac_rms).min(REMOTE_AGC_MAX_GAIN);
-    let safe_peak_gain = REMOTE_AGC_PEAK_CEILING / peak_norm;
-    let gain = desired.min(safe_peak_gain).max(1.0);
+    // Estimate active-speech AC RMS per 20 ms frame and drop top transient outlier frames
+    // (e.g. a screen-tap click at Start/Stop) so they neither inflate speech RMS nor collapse gain.
+    let frame_samples = TRIM_FRAME_BYTES / 2;
+    let mut active_frame_rms: Vec<f64> = Vec::new();
+    for frame in samples.chunks(frame_samples) {
+        if frame.is_empty() {
+            continue;
+        }
+        let mut frame_sq = 0.0_f64;
+        for pair in frame {
+            let diff = f64::from(i16::from_le_bytes(*pair)) - mean;
+            frame_sq += diff * diff;
+        }
+        let rms = (frame_sq / frame.len() as f64).sqrt() / 32768.0;
+        if rms >= REMOTE_AGC_MIN_RMS {
+            active_frame_rms.push(rms);
+        }
+    }
+    let speech_rms = if !active_frame_rms.is_empty() {
+        active_frame_rms.sort_by(f64::total_cmp);
+        let trim_top = if active_frame_rms.len() >= 5 {
+            (active_frame_rms.len() / 10).clamp(1, active_frame_rms.len() / 5)
+        } else {
+            0
+        };
+        let kept = &active_frame_rms[..active_frame_rms.len() - trim_top];
+        (kept.iter().map(|r| r * r).sum::<f64>() / kept.len() as f64).sqrt()
+    } else {
+        ac_rms
+    };
+    if speech_rms < REMOTE_AGC_MIN_RMS || speech_rms >= REMOTE_AGC_TARGET_RMS {
+        return Cow::Borrowed(pcm);
+    }
+    let gain = (REMOTE_AGC_TARGET_RMS / speech_rms).clamp(1.0, REMOTE_AGC_MAX_GAIN);
     if gain <= 1.01 {
         return Cow::Borrowed(pcm);
     }
     let mut out = Vec::with_capacity(pcm.len());
     for pair in samples {
-        let scaled = (f64::from(i16::from_le_bytes(*pair)) * gain)
+        let centered = (f64::from(i16::from_le_bytes(*pair)) - mean) / 32768.0;
+        let limited = soft_limit(centered * gain);
+        let scaled = (limited * 32768.0)
             .round()
             .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
         out.extend_from_slice(&scaled.to_le_bytes());

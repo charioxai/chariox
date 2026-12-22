@@ -122,9 +122,11 @@ impl KernelRuntimeOwnedState {
     }
 
     pub(super) fn mark_prompt_completion_recorded(&self, provider_run_id: &str) {
-        if let Some(state) = self.prompt_activity.write().get_mut(provider_run_id) {
-            state.completion_recorded = true;
-        }
+        self.prompt_activity
+            .write()
+            .entry(provider_run_id.to_string())
+            .or_default()
+            .completion_recorded = true;
     }
 
     /// Applies finished structured prompt jobs. Returns queue recovery and abort

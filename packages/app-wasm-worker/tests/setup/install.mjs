@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assemble, PLATFORMS, SLICE_PROVISIONER } from '../../../../scripts/release-bundle.mjs';
+import { createMinimalLinuxElfFixture } from '../../../../scripts/lib/linux-elf-fixture.mjs';
 import { SLICE_DOCKERFILE } from '../../../../scripts/slice-build-context.mjs';
 import { installLocal } from '../../../../apps/setup/installer.mjs';
 
@@ -16,18 +17,77 @@ async function put(path, bytes, mode = 0o644) {
   await writeFile(path, bytes);
   await chmod(path, mode);
 }
+function createRunnableLinuxElfStub(platform, output = '967\n') {
+  const payload = Buffer.from(output, 'utf8');
+  const isArm64 = platform === 'linux-arm64';
+  const machine = isArm64 ? 183 : 62;
+  const code = isArm64
+    ? Buffer.from(new Uint32Array([
+        0xd2800020,
+        0x10000101,
+        0xd2800002 | ((payload.length & 0xffff) << 5),
+        0xd2800808,
+        0xd4000001,
+        0xd2800000,
+        0xd2800bc8,
+        0xd4000001,
+        0xd503201f,
+      ]).buffer)
+    : Buffer.from([
+        0xb8, 0x01, 0x00, 0x00, 0x00,
+        0xbf, 0x01, 0x00, 0x00, 0x00,
+        0x48, 0x8d, 0x35, 0x10, 0x00, 0x00, 0x00,
+        0xba, payload.length, 0x00, 0x00, 0x00,
+        0x0f, 0x05,
+        0xb8, 0xe7, 0x00, 0x00, 0x00,
+        0x31, 0xff,
+        0x0f, 0x05,
+      ]);
+  const ehdrSize = 64, phdrSize = 56, entryOff = ehdrSize + phdrSize;
+  const vaddr = 0x400000n;
+  const total = entryOff + code.length + payload.length;
+  const buf = Buffer.alloc(total);
+  buf.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0], 0);
+  buf.writeUInt16LE(2, 16);
+  buf.writeUInt16LE(machine, 18);
+  buf.writeUInt32LE(1, 20);
+  buf.writeBigUInt64LE(vaddr + BigInt(entryOff), 24);
+  buf.writeBigUInt64LE(BigInt(ehdrSize), 32);
+  buf.writeUInt16LE(ehdrSize, 52);
+  buf.writeUInt16LE(phdrSize, 54);
+  buf.writeUInt16LE(1, 56);
+  buf.writeUInt32LE(1, ehdrSize);
+  buf.writeUInt32LE(5, ehdrSize + 4);
+  buf.writeBigUInt64LE(0n, ehdrSize + 8);
+  buf.writeBigUInt64LE(vaddr, ehdrSize + 16);
+  buf.writeBigUInt64LE(vaddr, ehdrSize + 24);
+  buf.writeBigUInt64LE(BigInt(total), ehdrSize + 32);
+  buf.writeBigUInt64LE(BigInt(total), ehdrSize + 40);
+  buf.writeBigUInt64LE(0x1000n, ehdrSize + 48);
+  code.copy(buf, entryOff);
+  payload.copy(buf, entryOff + code.length);
+  return buf;
+}
+
+const version = '0.3.0', platform = `${process.platform}-${process.arch}`;
+const isLinux = platform.startsWith('linux-');
 const executables = join(root, 'executables');
 for (const name of ['chariox', 'chariox-kernel', 'chariox-relay', 'chariox-app-package', 'chariox-setup', 'chariox-app-node-worker'])
-  await put(join(executables, 'bin', name), '#!/bin/sh\necho 967\n', 0o755);
+  await put(
+    join(executables, 'bin', name),
+    isLinux
+      ? (name === 'chariox-kernel' ? createRunnableLinuxElfStub(platform, '967\n') : createMinimalLinuxElfFixture(platform, 'executable', name))
+      : '#!/bin/sh\necho 967\n',
+    0o755,
+  );
 await copyFile(worker, join(executables, 'bin/chariox-app-wasm-worker'));
 await chmod(join(executables, 'bin/chariox-app-wasm-worker'), 0o755);
 const sliceBuildContext = join(root, 'slice-context');
 await put(join(sliceBuildContext, 'apps/kernel/slice-linux-docker/runtime-source-roots.txt'), 'apps/kernel\n');
 await put(join(sliceBuildContext, SLICE_PROVISIONER), '#!/bin/sh\n', 0o755);
 await put(join(sliceBuildContext, SLICE_DOCKERFILE), 'FROM scratch\nCOPY apps/kernel /kernel\n');
-const version = '0.3.0', platform = `${process.platform}-${process.arch}`;
 for (const rel of PLATFORMS[platform]?.lib ?? []) {
-  await put(join(executables, 'lib', rel), 'stub\n');
+  await put(join(executables, 'lib', rel), isLinux && /\.so(?:\.\d+)*$/.test(rel) ? createMinimalLinuxElfFixture(platform, 'codec', rel) : 'stub\n');
 }
 const name = `chariox-${version}-${platform}`, bundle = join(root, name);
 const keys = generateKeyPairSync('ed25519');

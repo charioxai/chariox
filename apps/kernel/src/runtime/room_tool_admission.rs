@@ -165,6 +165,14 @@ pub(crate) fn command(tokens: &[String]) -> Result<(), DaemonError> {
         Some("workflow" | "workflows") if tokens.get(1).map(String::as_str) != Some("pane") => {
             Ok(())
         }
+        Some("goal")
+            if matches!(
+                tokens.get(1).map(String::as_str),
+                Some("status" | "resume" | "edit" | "cancel" | "pause" | "interval")
+            ) =>
+        {
+            Ok(())
+        }
         Some("prompt") => Ok(()),
         // The person's own buttons, as service commands.
         Some(first)
@@ -287,6 +295,8 @@ pub(crate) fn command_doc(mut value: serde_json::Value) -> serde_json::Value {
                 "the owner's machines, governed by Settings > Camera agent access rules"
             } else if tokens.first().is_some_and(|first| first.eq_ignore_ascii_case("vault")) {
                 "the owner's Vault, for ordinary secrets"
+            } else if tokens.first().map(String::as_str) == Some("goal") {
+                "owner agents in this room (non-owner agents cannot control goals)"
             } else if tokens.first().map(String::as_str) == Some("extension") {
                 "self on the user's request in this turn, or a direct child for an App you hold"
             } else {

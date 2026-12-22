@@ -154,3 +154,169 @@ test("Row 1347: real Chrome streams live Opus frames from an audible tab, gates 
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+test("Row 1347: offscreen encoder adapts to 44100 Hz and mono captured AudioData instead of failing with encoder_error", { timeout: 30_000 }, async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "chariox-browser-audio-44k-"));
+  const profile = path.join(root, "profile");
+  const args = launchArguments(profile, true)
+    .filter(arg => arg !== "--remote-debugging-pipe")
+    .concat(["--remote-debugging-port=0", "--no-sandbox", "--disable-gpu"]);
+  const proc = spawn(CHROME, args, { stdio: ["ignore", "pipe", "pipe"] });
+  let stderr = "";
+  let cdp = null;
+  let tabGroups = null;
+  try {
+    const wsUrl = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Chrome startup timeout: ${stderr}`)), 15_000);
+      proc.stderr.on("data", chunk => {
+        stderr += chunk.toString();
+        const match = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (match) { clearTimeout(timer); resolve(match[1]); }
+      });
+      proc.once("exit", code => { clearTimeout(timer); reject(new Error(`Chrome exited (${code}): ${stderr}`)); });
+    });
+
+    cdp = createWsCdp(wsUrl);
+    await cdp.ready;
+
+    const endedEvents = [];
+    const hub = new BrowserAudioHub({
+      startCapture: target => tabGroups.startAudioCapture(target),
+      stopCapture: target => tabGroups.stopAudioCapture(target),
+    });
+    tabGroups = new ChromeTabGroups(cdp, () => {}, event => {
+      if (event?.op === "ended") endedEvents.push(event);
+      hub.onCaptureEvent(event);
+    });
+    await tabGroups.load(await writeTabGroupsExtension(root));
+
+    const { targetInfos } = await cdp.send("Target.getTargets");
+    const page = targetInfos.find(t => t.type === "page");
+    assert.ok(page, "initial page target must exist");
+
+    // Create the real offscreen document by starting and stopping an initial capture, then feed
+    // real 44100 Hz stereo (matching confined Linux / 44.1 kHz macOS hosts) and 44100 Hz mono
+    // MediaStreams from WebAudio into the real offscreen.js AudioEncoder pipeline.
+    const warmup = await hub.subscribe({ tab_id: "host-tab-warmup", target_id: page.targetId, generation: 1 });
+    const offTargets = (await cdp.send("Target.getTargets")).targetInfos;
+    const offscreen = offTargets.find(t => t.url === `chrome-extension://${TAB_GROUPS_EXTENSION_ID}${TAB_AUDIO_OFFSCREEN_PATH}`);
+    assert.ok(offscreen, "offscreen audio capture document must exist");
+    const { sessionId: offSession } = await cdp.send("Target.attachToTarget", { targetId: offscreen.targetId, flatten: true });
+    await cdp.send("Runtime.evaluate", {
+      expression: `(() => {
+        const sources = [];
+        window.__testAudioSources = sources;
+        window.__testStreamMode = { sampleRate: 44100, channels: 2 };
+        navigator.mediaDevices.getUserMedia = async () => {
+          const { sampleRate, channels } = window.__testStreamMode;
+          const ctx = new AudioContext({ sampleRate });
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          gain.gain.value = 0.35;
+          osc.frequency.value = 440;
+          const dest = ctx.createMediaStreamDestination();
+          dest.channelCount = channels;
+          dest.channelCountMode = "explicit";
+          osc.connect(gain).connect(dest);
+          osc.start();
+          await ctx.resume();
+          sources.push({ ctx, osc });
+          return dest.stream;
+        };
+      })()`,
+      awaitPromise: true,
+    }, offSession);
+
+    // Restart capture against the 44100 Hz stereo stream (keep offscreen open by swapping via a second tab target).
+    const { targetId: tab2 } = await cdp.send("Target.createTarget", { url: "about:blank" });
+    const sub44Stereo = await hub.subscribe({ tab_id: "host-tab-44s", target_id: tab2, generation: 1 });
+    await hub.unsubscribe(warmup.subscription_id);
+
+    const frames44Stereo = [];
+    const deadline1 = Date.now() + 5_000;
+    while (frames44Stereo.length < 5 && Date.now() < deadline1) {
+      const batch = await hub.next({ subscription_id: sub44Stereo.subscription_id, wait_ms: 1_000 });
+      frames44Stereo.push(...batch.frames);
+      if (batch.ended) break;
+    }
+    assert.equal(
+      endedEvents.filter(e => e.target === tab2).length,
+      0,
+      `44100 Hz stereo capture must not fail with encoder_error, got ${JSON.stringify(endedEvents)}`,
+    );
+    assert.ok(frames44Stereo.length >= 5, `expected >= 5 Opus frames from 44100 Hz stereo stream, got ${frames44Stereo.length}`);
+    assert.equal(frames44Stereo[0].sample_rate_hz, 48_000);
+    assert.equal(frames44Stereo[0].channels, 2);
+
+    // Verify captured Opus chunks decode cleanly with non-zero RMS in real WebCodecs AudioDecoder.
+    const decodeCheck = await cdp.send("Runtime.evaluate", {
+      expression: `(async () => {
+        const frames = ${JSON.stringify(frames44Stereo.slice(0, 6).map(f => ({ ts: f.timestamp_us, dur: f.duration_us, sr: f.sample_rate_hz, ch: f.channels, b64: f.data_base64 })))};
+        let decoded = 0, maxRms = 0, errs = [];
+        const dec = new AudioDecoder({
+          output: ad => {
+            decoded++;
+            const buf = new Float32Array(ad.numberOfFrames);
+            ad.copyTo(buf, { planeIndex: 0, format: "f32-planar" });
+            let sum = 0;
+            for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+            maxRms = Math.max(maxRms, Math.sqrt(sum / buf.length));
+            ad.close();
+          },
+          error: e => errs.push(String(e)),
+        });
+        dec.configure({ codec: "opus", sampleRate: frames[0].sr, numberOfChannels: frames[0].ch });
+        for (const f of frames) {
+          const bin = atob(f.b64);
+          const u = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+          dec.decode(new EncodedAudioChunk({ type: "key", timestamp: f.ts, duration: f.dur, data: u }));
+        }
+        await dec.flush();
+        dec.close();
+        return { decoded, maxRms, errs };
+      })()`,
+      awaitPromise: true,
+      returnByValue: true,
+    }, offSession);
+    assert.deepEqual(decodeCheck.result.value.errs, []);
+    assert.ok(decodeCheck.result.value.decoded >= 4, `expected >= 4 decoded frames, got ${decodeCheck.result.value.decoded}`);
+    assert.ok(decodeCheck.result.value.maxRms > 0.05, `expected audible decoded RMS > 0.05, got ${decodeCheck.result.value.maxRms}`);
+
+    // Now test 44100 Hz mono (1ch) capture as well.
+    await cdp.send("Runtime.evaluate", { expression: `window.__testStreamMode = { sampleRate: 44100, channels: 1 };` }, offSession);
+    const { targetId: tab3 } = await cdp.send("Target.createTarget", { url: "about:blank" });
+    const sub44Mono = await hub.subscribe({ tab_id: "host-tab-44m", target_id: tab3, generation: 1 });
+    await hub.unsubscribe(sub44Stereo.subscription_id);
+
+    const frames44Mono = [];
+    const deadline2 = Date.now() + 5_000;
+    while (frames44Mono.length < 5 && Date.now() < deadline2) {
+      const batch = await hub.next({ subscription_id: sub44Mono.subscription_id, wait_ms: 1_000 });
+      frames44Mono.push(...batch.frames);
+      if (batch.ended) break;
+    }
+    assert.equal(
+      endedEvents.filter(e => e.target === tab3).length,
+      0,
+      `44100 Hz mono capture must not fail with encoder_error, got ${JSON.stringify(endedEvents)}`,
+    );
+    assert.ok(frames44Mono.length >= 5, `expected >= 5 Opus frames from 44100 Hz mono stream, got ${frames44Mono.length}`);
+    assert.equal(frames44Mono[0].channels, 1);
+
+    await cdp.send("Runtime.evaluate", {
+      expression: `Promise.all((window.__testAudioSources || []).map(s => { try { s.osc.stop(); } catch {} return s.ctx.close().catch(() => {}); }))`,
+      awaitPromise: true,
+    }, offSession).catch(() => {});
+    await hub.unsubscribe(sub44Mono.subscription_id);
+  } finally {
+    tabGroups?.close();
+    cdp?.close();
+    if (proc.exitCode === null && proc.signalCode === null) {
+      const exited = new Promise(resolve => proc.once("exit", resolve));
+      proc.kill("SIGKILL");
+      await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 2000))]);
+    }
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
+});

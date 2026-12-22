@@ -12,6 +12,8 @@ struct KernelCloudState {
     former_cloud_kernel_id: Option<String>,
     relay_url: Option<String>,
     relay_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cloud_store_url: Option<String>,
 }
 impl DaemonConfig {
     fn kernel_cloud_state_path(&self) -> std::path::PathBuf {
@@ -63,6 +65,10 @@ impl DaemonConfig {
             self.cloud_relay = state.profile;
             self.relay_url = state.relay_url;
             self.relay_token = state.relay_token;
+            self.cloud_store_url = state
+                .cloud_store_url
+                .as_deref()
+                .and_then(|raw| crate::config::store::parse_cloud_store_url(raw).ok());
         }
         Ok(())
     }
@@ -101,6 +107,7 @@ impl DaemonConfig {
             former_cloud_kernel_id: self.former_cloud_kernel_id.clone(),
             relay_url: self.relay_url.clone(),
             relay_token: self.relay_token.clone(),
+            cloud_store_url: self.cloud_store_url.clone(),
         })
         .map_err(|e| DaemonError::LocalTransport {
             operation,
@@ -321,6 +328,67 @@ mod tests {
         assert_eq!(restarted.former_cloud_kernel_id.as_deref(), Some("a"));
         b.try_load_kernel_cloud_state(false).unwrap();
         assert_eq!(b.cloud_relay.unwrap().kernel_id.as_deref(), Some("b"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cloud_store_url_persists_reloads_and_clears_on_unlink() {
+        crate::test_support::isolated_env_test!();
+        let _env = crate::env_lock::lock();
+        let root =
+            std::env::temp_dir().join(format!("chariox-cloud-store-url-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::env::set_var("CHARIOX_HOME", &root);
+        let make = || {
+            let mut config = DaemonConfig::new("kernel-store-1", "machine-fixture", "fixture");
+            config.user_config.state.path = Some(
+                root.join("kernel-store-1")
+                    .join("state.db")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            config
+        };
+        let profile = PersistedCloudRelayProfile {
+            api_url: "https://cloud.example.test".into(),
+            relay_url: "wss://relay.example.test".into(),
+            account_id: "acct-1".into(),
+            realm_id: "realm-1".into(),
+            kernel_id: Some("kernel-store-1".into()),
+            kernel_credential: Some("synthetic-grant".into()),
+            ..Default::default()
+        };
+        let mut config = make();
+        config.relay_url = Some("wss://relay.example.test".into());
+        config.relay_token = Some("synthetic-token".into());
+        config.cloud_relay = Some(profile.clone());
+        assert!(config
+            .persist_cloud_store_url(&profile, Some("https://store.example.test/".into()))
+            .unwrap());
+        assert_eq!(
+            config.cloud_store_url.as_deref(),
+            Some("https://store.example.test")
+        );
+
+        let mut reloaded = make();
+        reloaded.try_load_kernel_cloud_state(false).unwrap();
+        assert_eq!(
+            reloaded.cloud_store_url.as_deref(),
+            Some("https://store.example.test")
+        );
+
+        // Private relay override must not load Cloud's Store URL.
+        let mut overridden = make();
+        overridden.try_load_kernel_cloud_state(true).unwrap();
+        assert_eq!(overridden.cloud_store_url, None);
+
+        // Unlinking clears cloud_store_url.
+        reloaded.persist_cloud_relay_profile(None).unwrap();
+        assert_eq!(reloaded.cloud_store_url, None);
+        let mut after_unlink = make();
+        after_unlink.try_load_kernel_cloud_state(false).unwrap();
+        assert_eq!(after_unlink.cloud_store_url, None);
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }

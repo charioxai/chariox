@@ -274,5 +274,16 @@
         "class": "asked-for notification"
       }
     ]
+  },
+  {
+    "id": "miguel-20261220-row1473-app-agent-prompt",
+    "approved_by": "Miguel",
+    "source": "Miguel 2026-12-18 wanted shape, decided for L21.1 by the Mac coordinator 2026-12-20 17:47Z (row 1473): the first time an App asks to prompt one of the person's agents or assistants, one card names the App, the agent and what it will send, with Allow once / Always / Deny, kept per App and agent and revocable in Settings > Apps",
+    "types": [
+      {
+        "type": "app_agent_prompt",
+        "class": "person action or answer"
+      }
+    ]
   }
 ]

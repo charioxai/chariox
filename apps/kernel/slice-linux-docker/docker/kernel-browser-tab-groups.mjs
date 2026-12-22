@@ -436,9 +436,19 @@ port.onMessage.addListener(async msg => {
     }
     track.addEventListener("ended", () => finish("track_ended"), { once: true });
     let seq = 0;
+    let configuredSampleRate = 0;
+    let configuredChannels = 0;
+    let outputSampleRate = sampleRate;
+    let outputChannels = channels;
     encoder = new AudioEncoder({
-      output: chunk => {
+      output: (chunk, metadata) => {
         if (stopped || !chunk.byteLength) return;
+        const decodedRate = metadata?.decoderConfig?.sampleRate;
+        const decodedChannels = metadata?.decoderConfig?.numberOfChannels;
+        if (Number.isInteger(decodedRate) && decodedRate > 0) outputSampleRate = decodedRate;
+        if (Number.isInteger(decodedChannels) && decodedChannels >= 1 && decodedChannels <= 2) {
+          outputChannels = decodedChannels;
+        }
         const bytes = new Uint8Array(chunk.byteLength);
         chunk.copyTo(bytes);
         try {
@@ -449,8 +459,8 @@ port.onMessage.addListener(async msg => {
             timestamp_us: Math.max(0, Math.round(chunk.timestamp || 0)),
             duration_us: Math.max(1, Math.round(chunk.duration || 20000)),
             codec: "opus",
-            sample_rate_hz: sampleRate,
-            channels,
+            sample_rate_hz: outputSampleRate,
+            channels: outputChannels,
             data_base64: bytesToBase64(bytes),
           });
         } catch {
@@ -459,13 +469,38 @@ port.onMessage.addListener(async msg => {
       },
       error: () => finish("encoder_error"),
     });
-    const config = { codec: "opus", sampleRate, numberOfChannels: channels, bitrate };
-    const support = await AudioEncoder.isConfigSupported(config).catch(() => null);
-    if (stopped) return;
-    if (!support?.supported) {
-      finish("opus_unsupported");
-      return;
-    }
+    // Configure lazily from the captured AudioData's actual sample rate and channel count so
+    // confined Linux (44100 Hz) and non-48 kHz/mono host mixers do not trigger EncodingError.
+    const ensureConfigured = async (inputRate, inputChannels) => {
+      const nextRate = Number.isInteger(inputRate) && inputRate > 0 ? inputRate : sampleRate;
+      const nextChannels = Number.isInteger(inputChannels) && inputChannels >= 1 && inputChannels <= 2
+        ? inputChannels
+        : null;
+      if (!nextChannels) {
+        finish("opus_unsupported");
+        return false;
+      }
+      if (configuredSampleRate === nextRate && configuredChannels === nextChannels && encoder.state === "configured") {
+        return true;
+      }
+      if (configuredSampleRate > 0 && encoder.state === "configured") {
+        await encoder.flush().catch(() => {});
+        if (stopped || encoder.state === "closed") return false;
+      }
+      const config = { codec: "opus", sampleRate: nextRate, numberOfChannels: nextChannels, bitrate };
+      const support = await AudioEncoder.isConfigSupported(config).catch(() => null);
+      if (stopped || encoder.state === "closed") return false;
+      if (!support?.supported) {
+        finish("opus_unsupported");
+        return false;
+      }
+      configuredSampleRate = nextRate;
+      configuredChannels = nextChannels;
+      outputSampleRate = sampleRate;
+      outputChannels = nextChannels;
+      encoder.configure(config);
+      return true;
+    };
     // tabCapture mutes the tab's default host output; route it back to AudioContext.destination
     // so same-computer viewers keep hearing local_audio during simultaneous remote capture.
     if (typeof AudioContext !== "undefined") {
@@ -481,7 +516,6 @@ port.onMessage.addListener(async msg => {
         localPlaybackCtx = null;
       }
     }
-    encoder.configure(config);
     reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
     let silentCount = TRAILING_SILENT_FRAMES;
     while (!stopped) {
@@ -490,15 +524,19 @@ port.onMessage.addListener(async msg => {
         value?.close?.();
         break;
       }
-      const audible = frameHasSignal(value);
-      if (audible) {
-        silentCount = 0;
-        if (encoder.state === "configured") encoder.encode(value);
-      } else if (silentCount < TRAILING_SILENT_FRAMES) {
-        silentCount += 1;
-        if (encoder.state === "configured") encoder.encode(value);
+      try {
+        if (!(await ensureConfigured(value.sampleRate, value.numberOfChannels))) break;
+        const audible = frameHasSignal(value);
+        if (audible) {
+          silentCount = 0;
+          if (encoder.state === "configured") encoder.encode(value);
+        } else if (silentCount < TRAILING_SILENT_FRAMES) {
+          silentCount += 1;
+          if (encoder.state === "configured") encoder.encode(value);
+        }
+      } finally {
+        value.close();
       }
-      value.close();
     }
     finish("stream_closed");
   } catch (error) {

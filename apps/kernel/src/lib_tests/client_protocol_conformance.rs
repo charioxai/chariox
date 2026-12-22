@@ -727,7 +727,11 @@ fn validate_ci_rust_test_coverage(ci_yaml: &str, runner_py: &str, failures: &mut
         }
     };
 
-    let Some(rust_job) = workflow.get("jobs").and_then(|jobs| jobs.get("rust")) else {
+    let Some(jobs) = workflow.get("jobs") else {
+        failures.push(".github/workflows/ci.yml is missing jobs".to_string());
+        return;
+    };
+    let Some(rust_job) = jobs.get("rust") else {
         failures.push(".github/workflows/ci.yml is missing jobs.rust".to_string());
         return;
     };
@@ -745,24 +749,13 @@ fn validate_ci_rust_test_coverage(ci_yaml: &str, runner_py: &str, failures: &mut
         return;
     };
 
-    let mut kernel_shards = Vec::new();
     let mut has_workspace_tests_leg = false;
     for entry in include {
         let suite = entry.get("suite").and_then(serde_yaml::Value::as_str);
-        match suite {
-            Some("kernel") => match entry.get("shard").and_then(serde_yaml::Value::as_i64) {
-                Some(shard) => kernel_shards.push(shard),
-                None => failures.push(
-                    ".github/workflows/ci.yml has a kernel matrix entry without an integer `shard`"
-                        .to_string(),
-                ),
-            },
-            Some("workspace")
-                if entry.get("part").and_then(serde_yaml::Value::as_str) == Some("tests") =>
-            {
-                has_workspace_tests_leg = true;
-            }
-            _ => {}
+        if suite == Some("workspace")
+            && entry.get("part").and_then(serde_yaml::Value::as_str) == Some("tests")
+        {
+            has_workspace_tests_leg = true;
         }
     }
 
@@ -781,9 +774,7 @@ fn validate_ci_rust_test_coverage(ci_yaml: &str, runner_py: &str, failures: &mut
         return;
     };
 
-    let mut found_kernel_step = false;
     let mut found_workspace_step = false;
-
     for step in steps {
         let Some(run) = step.get("run").and_then(serde_yaml::Value::as_str) else {
             continue;
@@ -792,17 +783,114 @@ fn validate_ci_rust_test_coverage(ci_yaml: &str, runner_py: &str, failures: &mut
             .get("if")
             .and_then(serde_yaml::Value::as_str)
             .unwrap_or("");
-
-        if run.contains("scripts/ci/run-rust-tests.py") && run.contains(" kernel ") {
-            found_kernel_step = true;
-            if !step_if.contains("matrix.suite == 'kernel'")
-                && !step_if.contains("matrix.suite == \"kernel\"")
+        if run.contains("scripts/ci/run-rust-tests.py") && run.contains(" workspace") {
+            found_workspace_step = true;
+            if !step_if.contains("matrix.suite == 'workspace'")
+                || !step_if.contains("matrix.part == 'tests'")
             {
                 failures.push(format!(
-                    ".github/workflows/ci.yml kernel shard step has unexpected `if` condition: `{step_if}`"
+                    ".github/workflows/ci.yml workspace test step has unexpected `if` condition: `{step_if}`"
                 ));
             }
+            if !run.contains("--workspace-command cargo test --workspace --exclude chariox-kernel")
+            {
+                failures.push(
+                    ".github/workflows/ci.yml workspace test step must run `--workspace-command cargo test --workspace --exclude chariox-kernel`"
+                        .to_string(),
+                );
+            }
+        }
+    }
 
+    if !found_workspace_step {
+        failures.push(
+            ".github/workflows/ci.yml jobs.rust is missing the `scripts/ci/run-rust-tests.py workspace` step"
+                .to_string(),
+        );
+    }
+
+    let Some(kernel_build_job) = jobs.get("rust-kernel-build") else {
+        failures.push(".github/workflows/ci.yml is missing jobs.rust-kernel-build".to_string());
+        return;
+    };
+    let has_kernel_build_step = kernel_build_job
+        .get("steps")
+        .and_then(serde_yaml::Value::as_sequence)
+        .is_some_and(|build_steps| {
+            build_steps.iter().any(|step| {
+                step.get("run")
+                    .and_then(serde_yaml::Value::as_str)
+                    .is_some_and(|run| {
+                        run.contains("scripts/ci/run-rust-tests.py")
+                            && run.contains(" kernel-build")
+                    })
+            })
+        });
+    if !has_kernel_build_step {
+        failures.push(
+            ".github/workflows/ci.yml jobs.rust-kernel-build is missing the `scripts/ci/run-rust-tests.py kernel-build` step"
+                .to_string(),
+        );
+    }
+
+    let Some(kernel_job) = jobs.get("rust-kernel") else {
+        failures.push(".github/workflows/ci.yml is missing jobs.rust-kernel".to_string());
+        return;
+    };
+    let depends_on_build = match kernel_job.get("needs") {
+        Some(serde_yaml::Value::String(name)) => name == "rust-kernel-build",
+        Some(serde_yaml::Value::Sequence(items)) => items
+            .iter()
+            .any(|item| item.as_str() == Some("rust-kernel-build")),
+        _ => false,
+    };
+    if !depends_on_build {
+        failures.push(
+            ".github/workflows/ci.yml jobs.rust-kernel must depend on `rust-kernel-build`"
+                .to_string(),
+        );
+    }
+
+    let Some(kernel_include) = kernel_job
+        .get("strategy")
+        .and_then(|strategy| strategy.get("matrix"))
+        .and_then(|matrix| matrix.get("include"))
+        .and_then(serde_yaml::Value::as_sequence)
+    else {
+        failures.push(
+            ".github/workflows/ci.yml jobs.rust-kernel.strategy.matrix.include must be a sequence"
+                .to_string(),
+        );
+        return;
+    };
+
+    let mut kernel_shards = Vec::new();
+    for entry in kernel_include {
+        match entry.get("shard").and_then(serde_yaml::Value::as_i64) {
+            Some(shard) => kernel_shards.push(shard),
+            None => failures.push(
+                ".github/workflows/ci.yml has a kernel matrix entry without an integer `shard`"
+                    .to_string(),
+            ),
+        }
+    }
+
+    let Some(kernel_steps) = kernel_job
+        .get("steps")
+        .and_then(serde_yaml::Value::as_sequence)
+    else {
+        failures
+            .push(".github/workflows/ci.yml jobs.rust-kernel.steps must be a sequence".to_string());
+        return;
+    };
+
+    let mut found_kernel_step = false;
+    for step in kernel_steps {
+        let Some(run) = step.get("run").and_then(serde_yaml::Value::as_str) else {
+            continue;
+        };
+        if run.contains("scripts/ci/run-rust-tests.py") && run.contains(" kernel") {
+            found_kernel_step = true;
             let shard_arg = parse_flag_value(run, "--shard");
             let env_test_shard = step
                 .get("env")
@@ -834,35 +922,11 @@ fn validate_ci_rust_test_coverage(ci_yaml: &str, runner_py: &str, failures: &mut
                 }
             }
         }
-
-        if run.contains("scripts/ci/run-rust-tests.py") && run.contains(" workspace") {
-            found_workspace_step = true;
-            if !step_if.contains("matrix.suite == 'workspace'")
-                || !step_if.contains("matrix.part == 'tests'")
-            {
-                failures.push(format!(
-                    ".github/workflows/ci.yml workspace test step has unexpected `if` condition: `{step_if}`"
-                ));
-            }
-            if !run.contains("--workspace-command cargo test --workspace --exclude chariox-kernel")
-            {
-                failures.push(
-                    ".github/workflows/ci.yml workspace test step must run `--workspace-command cargo test --workspace --exclude chariox-kernel`"
-                        .to_string(),
-                );
-            }
-        }
     }
 
     if !found_kernel_step {
         failures.push(
-            ".github/workflows/ci.yml jobs.rust is missing the `scripts/ci/run-rust-tests.py kernel` step"
-                .to_string(),
-        );
-    }
-    if !found_workspace_step {
-        failures.push(
-            ".github/workflows/ci.yml jobs.rust is missing the `scripts/ci/run-rust-tests.py workspace` step"
+            ".github/workflows/ci.yml jobs.rust-kernel is missing the `scripts/ci/run-rust-tests.py kernel` step"
                 .to_string(),
         );
     }
@@ -939,7 +1003,7 @@ fn ci_conformance_gate_fails_naming_a_dropped_kernel_lib_shard() {
     );
 
     let dropped_shard_1 = ci_yaml.replace(
-        "          - label: kernel library 2 of 3\n            suite: kernel\n            shard: 1\n",
+        "          - label: kernel library 2 of 3\n            shard: 1\n",
         "",
     );
     assert_ne!(

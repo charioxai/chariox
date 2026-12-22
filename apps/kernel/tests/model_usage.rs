@@ -21,7 +21,18 @@ impl Drop for Scratch {
 
 #[test]
 fn codex_turn_model_usage_survives_kernel_restart() {
-    let scratch = Scratch(std::env::temp_dir().join(format!("model-usage-{}", std::process::id())));
+    assert_codex_usage_survives_restart("model-usage", false);
+}
+
+/// Codex streams the whole turn while the kernel reads the turn's stored record, so the record
+/// ends the turn before the kernel has read its usage reports.
+#[test]
+fn codex_usage_streamed_during_the_turn_record_read_is_counted() {
+    assert_codex_usage_survives_restart("model-usage-record", true);
+}
+
+fn assert_codex_usage_survives_restart(name: &str, during_record_read: bool) {
+    let scratch = Scratch(std::env::temp_dir().join(format!("{name}-{}", std::process::id())));
     std::fs::create_dir(&scratch.0).unwrap();
     std::fs::create_dir(scratch.0.join("project")).unwrap();
     let record = scratch.0.join("record");
@@ -64,6 +75,7 @@ fn codex_turn_model_usage_survives_kernel_restart() {
         record.join("usage.json"),
         json!({
             "model": "gpt-6.2-sol",
+            "during_record_read": during_record_read,
             "updates": [
                 frame("thread-1", "old-turn", [32400, 800, 10000], [1000, 200, 700]),
                 first,

@@ -1,0 +1,218 @@
+//! Row 1473: what the person decided, once, about an App prompting one of their agents. "Always"
+//! lets the App's prompts to that agent through without asking; "Deny" refuses them. "Allow once"
+//! keeps nothing. The person makes and ends these; never an App or an agent. They end with the
+//! installation's active release.
+use super::{DurableKernelStateStore, DurableWriterRequest};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::sync::mpsc;
+
+/// Kept answers per installation.
+const MAX_KEPT: i64 = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgentPromptDecision {
+    Always,
+    Deny,
+}
+
+impl AgentPromptDecision {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Deny => "deny",
+        }
+    }
+
+    fn from_word(word: &str) -> Option<Self> {
+        match word {
+            "always" => Some(Self::Always),
+            "deny" => Some(Self::Deny),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentPromptPermission {
+    pub(crate) agent_id: String,
+    pub(crate) decision: AgentPromptDecision,
+    pub(crate) decided_at_ms: u64,
+}
+
+pub(crate) enum AgentPermissionCommand {
+    Keep {
+        owner: String,
+        installation: String,
+        permission: AgentPromptPermission,
+    },
+    Revoke {
+        owner: String,
+        installation: String,
+        agent_id: String,
+    },
+}
+
+pub(super) struct AgentPermissionRequest {
+    command: AgentPermissionCommand,
+    response: mpsc::Sender<Result<(), &'static str>>,
+}
+impl std::fmt::Debug for AgentPermissionRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AgentPermissionRequest(..)")
+    }
+}
+
+pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS app_agent_permissions (
+            owner_id TEXT NOT NULL, installation_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+            decision TEXT NOT NULL, decided_at_ms INTEGER NOT NULL,
+            PRIMARY KEY(owner_id, installation_id, agent_id));",
+    )
+}
+
+impl DurableKernelStateStore {
+    pub(crate) fn app_agent_permission_command(
+        &self,
+        command: AgentPermissionCommand,
+    ) -> Result<(), &'static str> {
+        let (response, receiver) = mpsc::channel();
+        self.writer
+            .enqueue(DurableWriterRequest::AppAgentPermission(Box::new(
+                AgentPermissionRequest { command, response },
+            )))
+            .map_err(|_| "STORAGE_UNAVAILABLE")?;
+        crate::durable_state::await_writer_response(receiver).map_err(|_| "STORAGE_UNAVAILABLE")?
+    }
+
+    pub(crate) fn app_agent_permission(
+        &self,
+        owner: &str,
+        installation: &str,
+        agent_id: &str,
+    ) -> Result<Option<AgentPromptDecision>, &'static str> {
+        let connection = self
+            .lock_connection("durable_state.app_agent_permissions")
+            .map_err(|_| "STORAGE_UNAVAILABLE")?;
+        let word: Option<String> = connection
+            .query_row(
+                "SELECT decision FROM app_agent_permissions
+                 WHERE owner_id=?1 AND installation_id=?2 AND agent_id=?3",
+                params![owner, installation, agent_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| "STORAGE_UNAVAILABLE")?;
+        word.map(|word| AgentPromptDecision::from_word(&word).ok_or("STORAGE_UNAVAILABLE"))
+            .transpose()
+    }
+
+    pub(crate) fn app_agent_permissions(
+        &self,
+        owner: &str,
+        installation: &str,
+    ) -> Result<Vec<AgentPromptPermission>, &'static str> {
+        let connection = self
+            .lock_connection("durable_state.app_agent_permissions")
+            .map_err(|_| "STORAGE_UNAVAILABLE")?;
+        let mut statement = connection
+            .prepare(
+                "SELECT agent_id, decision, decided_at_ms FROM app_agent_permissions
+                 WHERE owner_id=?1 AND installation_id=?2 ORDER BY decided_at_ms, agent_id",
+            )
+            .map_err(|_| "STORAGE_UNAVAILABLE")?;
+        let rows = statement
+            .query_map(params![owner, installation], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|_| "STORAGE_UNAVAILABLE")?;
+        rows.map(|row| {
+            let (agent_id, decision, decided_at_ms) = row.map_err(|_| "STORAGE_UNAVAILABLE")?;
+            Ok(AgentPromptPermission {
+                agent_id,
+                decision: AgentPromptDecision::from_word(&decision).ok_or("STORAGE_UNAVAILABLE")?,
+                decided_at_ms: decided_at_ms as u64,
+            })
+        })
+        .collect()
+    }
+}
+
+/// Kept answers end with the installation's active release.
+pub(crate) fn forget_inactive(
+    connection: &Connection,
+    owner: &str,
+    installation: &str,
+) -> rusqlite::Result<()> {
+    connection.execute(
+        "DELETE FROM app_agent_permissions WHERE owner_id=?1 AND installation_id=?2
+           AND NOT EXISTS (SELECT 1 FROM app_installations
+                           WHERE installation_id=?2 AND active_json IS NOT NULL)",
+        params![owner, installation],
+    )?;
+    Ok(())
+}
+
+pub(super) fn execute(connection: &mut Connection, request: AgentPermissionRequest) {
+    let result = apply(connection, request.command);
+    let _ = request.response.send(result);
+}
+
+fn apply(connection: &mut Connection, command: AgentPermissionCommand) -> Result<(), &'static str> {
+    let storage = |_| "STORAGE_UNAVAILABLE";
+    let transaction = connection.transaction().map_err(storage)?;
+    match command {
+        AgentPermissionCommand::Keep {
+            owner,
+            installation,
+            permission,
+        } => {
+            let others: i64 = transaction
+                .query_row(
+                    "SELECT count(*) FROM app_agent_permissions
+                     WHERE owner_id=?1 AND installation_id=?2 AND agent_id<>?3",
+                    params![owner, installation, permission.agent_id],
+                    |row| row.get(0),
+                )
+                .map_err(storage)?;
+            if others >= MAX_KEPT {
+                return Err("LIMIT_EXCEEDED");
+            }
+            transaction
+                .execute(
+                    "INSERT OR REPLACE INTO app_agent_permissions
+                       (owner_id, installation_id, agent_id, decision, decided_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        owner,
+                        installation,
+                        permission.agent_id,
+                        permission.decision.word(),
+                        permission.decided_at_ms as i64,
+                    ],
+                )
+                .map_err(storage)?;
+        }
+        AgentPermissionCommand::Revoke {
+            owner,
+            installation,
+            agent_id,
+        } => {
+            let removed = transaction
+                .execute(
+                    "DELETE FROM app_agent_permissions
+                     WHERE owner_id=?1 AND installation_id=?2 AND agent_id=?3",
+                    params![owner, installation, agent_id],
+                )
+                .map_err(storage)?;
+            if removed == 0 {
+                return Err("NOT_FOUND");
+            }
+        }
+    }
+    transaction.commit().map_err(storage)
+}

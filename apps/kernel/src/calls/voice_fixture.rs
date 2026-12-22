@@ -171,6 +171,17 @@ pub struct RecordingTts {
     pub calls: Mutex<Vec<String>>,
     /// Synthesis fails from now on (a broken voice).
     pub broken: std::sync::atomic::AtomicBool,
+    held: Mutex<Option<(String, Receiver<()>)>>,
+}
+
+impl RecordingTts {
+    /// Synthesis of `text` does not finish until the returned sender drops, so the agent is still
+    /// speaking (the gap between two sentences) for as long as the test needs.
+    pub fn hold(&self, text: &str) -> Sender<()> {
+        let (release, held) = std::sync::mpsc::channel();
+        *self.held.lock().unwrap() = Some((text.to_string(), held));
+        release
+    }
 }
 
 impl TtsEngine for RecordingTts {
@@ -188,6 +199,10 @@ impl TtsEngine for RecordingTts {
             ));
         }
         self.calls.lock().unwrap().push(text.to_string());
+        let held = self.held.lock().unwrap().take_if(|(held, _)| held == text);
+        if let Some((_, release)) = held {
+            let _ = release.recv();
+        }
         let mut pcm = Vec::with_capacity(TTS_SAMPLES * 2);
         for i in 0..TTS_SAMPLES {
             let sample = ((i as i32 * 131) % 8000 - 4000) as i16;

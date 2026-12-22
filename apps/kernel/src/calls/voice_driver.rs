@@ -78,6 +78,7 @@ pub(super) async fn run_call_voice_duplex_owned(
     let run_result: Result<(), DaemonError> = async {
         if let Some(greeting) = initial_greeting.as_deref() {
             if let Some(first_sentence) = session.prepare_greeting_sentences(greeting) {
+                session.mark_opening_greeting_pending();
                 in_flight_tts = Some(session.spawn_synthesize_sentence(first_sentence));
             }
         }
@@ -163,6 +164,7 @@ pub(super) async fn run_call_voice_duplex_owned(
                     if !has_outbound {
                         session.update_speaking(has_tts);
                         if !session.is_agent_speaking() {
+                            session.finish_outbound_playback()?;
                             pacer.reset_burst();
                         }
                         continue;
@@ -173,7 +175,7 @@ pub(super) async fn run_call_voice_duplex_owned(
                             break;
                         }
                         if let OutboundFrameResult::FrameWritten { bytes_written, .. } =
-                            session.step_outbound_frame()?
+                            session.step_outbound_frame_with_in_flight(has_tts)?
                         {
                             summary.outbound_bytes_written += bytes_written;
                             pacer.record_frame_written();

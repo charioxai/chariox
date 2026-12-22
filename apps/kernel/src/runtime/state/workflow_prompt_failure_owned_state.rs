@@ -4339,6 +4339,11 @@ mod tests {
     // queue moves on once and nothing runs again.
     #[tokio::test]
     async fn every_turn_ending_path_stopped_after_each_write_finishes_once_after_a_restart() {
+        // The queue may start the next turn after a restart: never with this machine's own tools,
+        // which take as long as they take.
+        crate::test_support::isolated_env_test!(std::time::Duration::from_secs(600));
+        std::env::set_var("CHARIOX_OPENCODE_BIN", "/nonexistent/no-opencode");
+        std::env::set_var("CHARIOX_CODEX_BIN", "/nonexistent/no-codex");
         use CrashBefore::*;
         use EndingPath::*;
         const STEP_FAILED: &str = "workflow_provider_prompt_failed";
@@ -4586,6 +4591,133 @@ mod tests {
             1,
             "{case}: the queue moves on once: {ids:?}"
         );
+    }
+
+    // L21.1 r9: after a restart the queue started the next turn's provider at once, while the turn
+    // before it was still waiting for its settlement.
+    #[tokio::test]
+    async fn after_a_restart_the_next_turn_starts_once_and_only_after_the_ended_one_is_settled() {
+        // Never this machine's own tools: the next turn runs on the stand-in set below.
+        crate::test_support::isolated_env_test!();
+        std::env::set_var("CHARIOX_OPENCODE_BIN", "/nonexistent/no-opencode");
+        std::env::set_var("CHARIOX_CODEX_BIN", "/nonexistent/no-codex");
+        let fixture = running_workflow_fixture("restart-queue-order").await;
+        let session_id = fixture.session_id.clone();
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let (prompt_id, next_id, _) = step_dispatched_onto_gone_codex_thread(&fixture, true).await;
+        let next_id = next_id.expect("a prompt waits behind the step");
+        store_running_workflow(&fixture);
+        let fault = install_settlement_history_failure(&fixture, &prompt_id);
+        let _ = fixture
+            .runtime
+            .app
+            .lock()
+            .await
+            .prompt_owner_cancel_active_prompt_only(&session_id, &agent_id);
+        fault
+            .execute_batch("DROP TRIGGER IF EXISTS fail_settlement_history;")
+            .expect("the failure trigger clears");
+
+        let fixture = restarted(fixture).await;
+        // The restart reads the stored agent, so the stand-in is set on the restarted kernel.
+        fixture
+            .runtime
+            .app
+            .lock()
+            .await
+            .agents
+            .set_agent_runtime_profile(
+                &agent_id,
+                "dev-stub",
+                Some("dev-stub".to_string()),
+                Some("default".to_string()),
+                crate::provider::ProviderResumeState::default(),
+            )
+            .expect("the agent runs on the stand-in provider");
+        let owned = &fixture.runtime.owned;
+        let agent_runs = || {
+            owned
+                .provider_store
+                .list_runs()
+                .into_iter()
+                .filter(|run| run.agent_instance_id() == Some(agent_id.as_str()))
+                .map(|run| run.id().to_string())
+                .collect::<Vec<_>>()
+        };
+        let settled = || {
+            owned
+                .operational_history_store
+                .load_prompt_settlement_event(&session_id, &agent_id, &prompt_id)
+                .unwrap()
+                .is_some()
+        };
+        let active = || {
+            let session = owned.session_store.get_session(&session_id).unwrap();
+            owned
+                .prompt_state_owner
+                .active_prompt_for_agent(&session, &agent_id)
+        };
+        // Nothing runs the settlement's retry yet, so the turn stays held for the whole recovery.
+        let mut recovery = fixture.runtime.spawn_durable_restart_recovery();
+        recovery.wait().await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!settled(), "the ended turn is not settled yet");
+        assert_eq!(
+            agent_runs(),
+            Vec::<String>::new(),
+            "no provider starts for the next turn before the ended one is settled"
+        );
+        assert!(
+            agent_prompt_ids(&fixture, &agent_id).contains(&next_id),
+            "the next prompt still waits"
+        );
+
+        let start = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while active().is_none() {
+                fixture.runtime.reap_structured_prompt_jobs_and_dispatch();
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            start.is_ok(),
+            "the settlement starts the queue: settled {}, runs {:?}, prompts {:?}",
+            settled(),
+            agent_runs(),
+            agent_prompt_ids(&fixture, &agent_id)
+        );
+        assert!(settled(), "the ended turn was settled first");
+        let started = active().expect("the next turn runs");
+        assert_eq!(started.prompt(), "the next accepted prompt");
+        let runs = agent_runs();
+        assert_eq!(runs.len(), 1, "one provider run serves the next turn");
+        assert_eq!(
+            owned.provider_store.get_run(&runs[0]).unwrap().provider(),
+            "dev-stub",
+            "the next turn runs on the stand-in"
+        );
+
+        let passes = tokio::time::Instant::now() + std::time::Duration::from_millis(300);
+        while tokio::time::Instant::now() < passes {
+            fixture.runtime.reap_structured_prompt_jobs_and_dispatch();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(agent_runs(), runs, "it starts once");
+        let session = owned.session_store.get_session(&session_id).unwrap();
+        assert!(
+            owned
+                .prompt_state_owner
+                .peek_next_queued_prompt(&session, &agent_id)
+                .is_none(),
+            "nothing is left in the queue"
+        );
+        assert_eq!(settlement_event_count(&fixture, &agent_id, &prompt_id), 1);
+        let _ = fixture
+            .runtime
+            .app
+            .lock()
+            .await
+            .end_agent_provider_run(&session_id, &agent_id);
     }
 
     /// Gives the admitted step `prompt_id` a working task, in a Room whose agents keep tasks, so

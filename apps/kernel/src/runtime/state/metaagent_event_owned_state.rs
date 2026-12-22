@@ -1009,18 +1009,16 @@ impl KernelRuntimeOwnedState {
         if provider_run.state() != crate::provider::ProviderRunState::Running {
             return Ok(None);
         }
-        self.append_user_prompt_history(
+        self.append_steering_prompt_history(
             session_id,
+            provider_run.id(),
+            active_prompt.id(),
             prompt.source_attachment_id(),
             &target_agent_id,
+            prompt.id(),
             prompt.prompt(),
             prompt.attachments(),
             prompt.prompt_origin(),
-            Some(prompt.id()),
-            prompt.workflow_run_id(),
-            prompt.workflow_node_run_id(),
-            Some(prompt.created_at_ms()),
-            None,
         )?;
         let mut dispatches = WorkflowPromptDispatches::default();
         dispatches.local.push(crate::app::KernelPromptDispatch {

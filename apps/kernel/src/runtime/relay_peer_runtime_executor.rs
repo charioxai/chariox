@@ -17,17 +17,12 @@ use crate::transport::relay_peer::{
 
 pub(crate) async fn ensure_relay_subscription_attachment(
     runtime_state: &KernelRuntimeState,
-    session_projection: &SessionStateProjectionStore,
+    _session_projection: &SessionStateProjectionStore,
     session_id: &str,
     attachment_id: &str,
 ) -> Result<(), DaemonError> {
-    // The projection trails the kernel by an event or two; a miss there is not a refusal.
-    if session_projection
-        .get(session_id)
-        .is_some_and(|session| session.has_attachment(attachment_id))
-    {
-        return Ok(());
-    }
+    // Always validate against the authoritative attachment store so a recently
+    // detached or stale-reaped attachment cannot be admitted by a trailing projection.
     runtime_state
         .ensure_attachment_in_session(session_id, attachment_id)
         .await

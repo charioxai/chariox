@@ -83,27 +83,41 @@ pub(super) fn call_peer_label(call: &CallSnapshot) -> String {
 /// The agent's hand-over card of a call: `call-hand-over-<call id>`.
 pub(crate) const HAND_OVER_CARD_PREFIX: &str = "call-hand-over-";
 
-/// A request from the phone's own client: its local socket, or a connection from the same machine.
-pub(crate) fn from_the_phone(command: &crate::runtime::command::KernelCommand) -> bool {
+/// A request from the phone's own client: its local socket, a connection from the same machine,
+/// or a terminal client whose public-key thumbprint was previously verified as this device's own
+/// screen (for example when the phone kiosk falls back over the Cloud relay).
+pub(crate) fn from_the_phone(
+    device: &crate::device::DeviceServices,
+    command: &crate::runtime::command::KernelCommand,
+) -> bool {
     command.same_computer
         || command.source == crate::runtime::command::KernelCommandSource::LocalCli
+        || (matches!(
+            command.caller.connection_class,
+            None | Some(crate::local::KernelConnectionClass::Terminal)
+        ) && command
+            .caller
+            .public_key_thumbprint
+            .as_deref()
+            .is_some_and(|thumbprint| device.is_device_screen_thumbprint(thumbprint)))
 }
 
 /// Records whether a ringing or hand-over card answer came from a remote client (`!from_the_phone`)
 /// so the call service routes audio over the relay instead of the phone handset (row 1052).
 pub(crate) fn note_call_card_answer_origin(
     calls: &crate::calls::CallService,
+    device: &crate::device::DeviceServices,
     command: &crate::runtime::command::KernelCommand,
     interaction_id: &str,
     choice_id: &str,
 ) {
     if let Some(call_id) = interaction_id.strip_prefix("call-ring-") {
         if choice_id == "answer" {
-            calls.mark_pending_remote_card(call_id, !from_the_phone(command));
+            calls.mark_pending_remote_card(call_id, !from_the_phone(device, command));
         }
     } else if let Some(call_id) = interaction_id.strip_prefix(HAND_OVER_CARD_PREFIX) {
         if choice_id == "take_over" {
-            calls.mark_pending_remote_card(call_id, !from_the_phone(command));
+            calls.mark_pending_remote_card(call_id, !from_the_phone(device, command));
         }
     }
 }
@@ -342,6 +356,53 @@ fn call_prompt(call: &CallSnapshot, binding: &AgentBinding, live: bool) -> Strin
     )
 }
 
+/// Continuation prompt when a call agent's turn stalled transiently (slow network / stream ended
+/// early) while the call is still active, preserving the original instructions and transcript.
+pub(super) fn call_recovery_prompt(
+    call: &CallSnapshot,
+    binding: &AgentBinding,
+    live: bool,
+    lines: &[CallTranscriptLine],
+    attempt: u8,
+) -> String {
+    let base = call_prompt(call, binding, live);
+    let max_retries = crate::calls::agent_call::MAX_CALL_AGENT_TURN_RETRIES;
+    let recent_start = lines.len().saturating_sub(24);
+    let transcript = lines[recent_start..]
+        .iter()
+        .filter_map(|line| {
+            let text = line.text.trim();
+            if text.is_empty() {
+                return None;
+            }
+            let speaker = match line.speaker {
+                crate::local::CallTranscriptSpeaker::Caller => "Caller",
+                crate::local::CallTranscriptSpeaker::Agent => "Assistant",
+                crate::local::CallTranscriptSpeaker::PersonInstruction => "Person guidance",
+                crate::local::CallTranscriptSpeaker::Note => "Note",
+            };
+            Some(format!("- {speaker}: {text}"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if transcript.is_empty() {
+        format!(
+            "{base}\n\nRecovery note (automatic retry {attempt}/{max_retries}): Your previous turn \
+             stopped responding on a slow network, so the kernel restarted your turn automatically. \
+             The call is STILL ACTIVE — do NOT repeat the opening disclosure or re-introduce \
+             yourself. Continue right where the call left off with chariox.call.speak."
+        )
+    } else {
+        format!(
+            "{base}\n\nRecovery note (automatic retry {attempt}/{max_retries}): Your previous turn \
+             stopped responding on a slow network, so the kernel restarted your turn automatically. \
+             The call is STILL ACTIVE — do NOT repeat the opening disclosure or re-introduce \
+             yourself. Continue right where the call left off with chariox.call.speak.\n\n\
+             Transcript so far:\n{transcript}"
+        )
+    }
+}
+
 impl KernelRuntimeState {
     pub(crate) fn calls(&self) -> &Arc<crate::calls::CallService> {
         &self.owned.calls
@@ -447,7 +508,7 @@ impl KernelRuntimeState {
                 call_id,
                 handler: CallHandlerChoice::Person,
             } => {
-                if from_the_phone(command_context) {
+                if from_the_phone(self.device_services(), command_context) {
                     calls.answer(&call_id, actor).await?
                 } else {
                     calls.answer_for_remote(&call_id, actor).await?
@@ -476,7 +537,7 @@ impl KernelRuntimeState {
                 call
             }
             CallCommand::TakeOver { call_id } => {
-                if from_the_phone(command_context) {
+                if from_the_phone(self.device_services(), command_context) {
                     calls.take_over(&call_id, actor).await?
                 } else {
                     calls.take_over_for_remote(&call_id, actor).await?
@@ -1136,9 +1197,6 @@ impl KernelRuntimeState {
         binding: &AgentBinding,
         call: &CallSnapshot,
     ) -> Result<(), DaemonError> {
-        let attachment = self
-            .owned
-            .ensure_agent_trigger_attachment(&binding.session_id)?;
         let conversation = self.owned.calls.conversation(&call.call_id);
         if let Some(failure) = conversation
             .as_ref()
@@ -1146,15 +1204,28 @@ impl KernelRuntimeState {
         {
             self.live_voice_failure_notice(binding, call, failure);
         }
+        let prompt_text = call_prompt(
+            call,
+            binding,
+            conversation.is_some_and(|conversation| conversation.is_live()),
+        );
+        self.submit_call_prompt_text(binding, prompt_text).await
+    }
+
+    /// Submits a call-agent turn prompt (initial or automatic recovery retry).
+    pub(super) async fn submit_call_prompt_text(
+        &self,
+        binding: &AgentBinding,
+        prompt_text: String,
+    ) -> Result<(), DaemonError> {
+        let attachment = self
+            .owned
+            .ensure_agent_trigger_attachment(&binding.session_id)?;
         let prompt = crate::session::PromptQueueItem::new(
             self.owned.session_store.reserve_prompt_id(),
             &attachment,
             &binding.agent_id,
-            call_prompt(
-                call,
-                binding,
-                conversation.is_some_and(|conversation| conversation.is_live()),
-            ),
+            prompt_text,
             crate::session::PromptStatus::Queued,
         );
         let mut submission = self
@@ -1861,5 +1932,89 @@ mod card_copy_tests {
             "+4930"
         );
         assert_eq!(card_copy(CALL_CARD_TYPE, "message", &[]), "Incoming call");
+    }
+
+    #[test]
+    fn from_the_phone_recognizes_persisted_device_screen_thumbprint_over_relay() {
+        let dir = crate::test_support::TestTempDir::new("calls-from-the-phone-thumbprint");
+        let device = crate::device::DeviceServices::new(
+            crate::device::DeviceEnvironment::without_buses(dir.path()),
+        );
+        let calls = crate::calls::CallService::with_test_modem(dir.path().to_path_buf());
+        let phone_thumbprint = "phone-kiosk-thumbprint-01";
+        device.record_device_screen_thumbprint(phone_thumbprint);
+
+        let relay_cmd = |thumbprint: &str, class: Option<crate::local::KernelConnectionClass>| {
+            let mut caller = crate::runtime::command::KernelCaller::for_source(
+                &crate::runtime::command::KernelCommandSource::RelayClient,
+            );
+            caller.connection_class = class;
+            caller.public_key_thumbprint = Some(thumbprint.to_string());
+            let mut cmd = crate::runtime::command::KernelCommand::from_local_request_with_caller(
+                "calls-takeover-origin",
+                crate::runtime::command::KernelCommandSource::RelayClient,
+                caller,
+                None,
+                None,
+                &crate::local::LocalDaemonRequest::Call(crate::local::CallRequest {
+                    command: crate::local::CallCommand::TakeOver {
+                        call_id: "call-1".into(),
+                    },
+                }),
+            );
+            cmd.same_computer = false;
+            cmd
+        };
+
+        let phone_via_relay = relay_cmd(
+            phone_thumbprint,
+            Some(crate::local::KernelConnectionClass::Terminal),
+        );
+        assert!(
+            from_the_phone(&device, &phone_via_relay),
+            "phone screen over relay fallback must still route to the phone handset"
+        );
+
+        let laptop_via_relay = relay_cmd(
+            "laptop-thumbprint-02",
+            Some(crate::local::KernelConnectionClass::Terminal),
+        );
+        assert!(
+            !from_the_phone(&device, &laptop_via_relay),
+            "remote laptop over relay must keep remote audio ownership"
+        );
+
+        let external_with_thumbprint = relay_cmd(
+            phone_thumbprint,
+            Some(crate::local::KernelConnectionClass::ExternalAgent),
+        );
+        assert!(
+            !from_the_phone(&device, &external_with_thumbprint),
+            "non-terminal callers must not inherit phone handset ownership"
+        );
+
+        note_call_card_answer_origin(
+            &calls,
+            &device,
+            &phone_via_relay,
+            "call-hand-over-call-1",
+            "take_over",
+        );
+        assert!(
+            !calls.take_pending_remote_card("call-1"),
+            "hand-over card answered from phone screen over relay must use handset mic"
+        );
+
+        note_call_card_answer_origin(
+            &calls,
+            &device,
+            &laptop_via_relay,
+            "call-hand-over-call-2",
+            "take_over",
+        );
+        assert!(
+            calls.take_pending_remote_card("call-2"),
+            "hand-over card answered from laptop over relay must stay remote"
+        );
     }
 }

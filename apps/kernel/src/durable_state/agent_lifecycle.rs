@@ -127,12 +127,10 @@ pub(crate) const INBOX_RENAME_MIGRATION_KEY: &str = "row816_inbox_rename_migrati
 const INBOX_INDEX_BACKFILL_KEY: &str = "row780_inbox_index_backfill";
 /// Exact predicate of `agent_inbox_unsettled`: matches every non-terminal row (plus corrupt JSON
 /// rows so quarantine queries still surface them) while skipping handled/expired/failed history.
-const UNSETTLED_INBOX_PREDICATE: &str =
-    "(NOT json_valid(payload) OR json_extract(payload,'$.state') NOT IN ('handled','expired','failed'))";
+const UNSETTLED_INBOX_PREDICATE: &str = "(NOT json_valid(payload) OR json_extract(payload,'$.state') NOT IN ('handled','expired','failed'))";
 /// Exact predicate of `agent_inbox_open`: excludes ordinary `acknowledged` history too so inbox
 /// reads, delivery sweeps, and range ACKs skip settled non-timer acknowledged rows (row 780).
-const OPEN_INBOX_PREDICATE: &str =
-    "(NOT json_valid(payload) OR json_extract(payload,'$.state') NOT IN ('acknowledged','handled','expired','failed'))";
+const OPEN_INBOX_PREDICATE: &str = "(NOT json_valid(payload) OR json_extract(payload,'$.state') NOT IN ('acknowledged','handled','expired','failed'))";
 
 fn sql_integer(value: u64) -> Result<i64, DaemonError> {
     i64::try_from(value).map_err(|_| error("integer exceeds durable storage bound"))
@@ -970,7 +968,11 @@ impl DurableKernelStateStore {
             .query_row(params![room, agent, task], |r| r.get(0))
             .map_err(sql)?;
         #[cfg(test)]
-        UNFINISHED_TASK_STEPS.with(|n| n.set(q.get_status(rusqlite::StatementStatus::VmStep)));
+        {
+            let steps = q.get_status(rusqlite::StatementStatus::VmStep);
+            UNFINISHED_TASK_STEPS.with(|n| n.set(steps));
+            record_agent_task_vm_steps(steps);
+        }
         Ok(exists)
     }
     fn read_tasks(
@@ -1006,7 +1008,11 @@ impl DurableKernelStateStore {
             })
             .collect();
         #[cfg(test)]
-        TASK_QUERY_STEPS.with(|n| n.set(q.get_status(rusqlite::StatementStatus::VmStep)));
+        {
+            let steps = q.get_status(rusqlite::StatementStatus::VmStep);
+            TASK_QUERY_STEPS.with(|n| n.set(steps));
+            record_agent_task_vm_steps(steps);
+        }
         tasks
     }
     /// The room's unfinished tasks and its `finished` most recent finished ones, in ledger
@@ -1044,7 +1050,11 @@ impl DurableKernelStateStore {
             .collect::<Result<Vec<_>, _>>()
             .map_err(sql)?;
         #[cfg(test)]
-        VISIBLE_TASK_STEPS.with(|n| n.set(q.get_status(rusqlite::StatementStatus::VmStep)));
+        {
+            let steps = q.get_status(rusqlite::StatementStatus::VmStep);
+            VISIBLE_TASK_STEPS.with(|n| n.set(steps));
+            record_agent_task_vm_steps(steps);
+        }
         rows.into_iter()
             .map(|(id, room, agent, prompt, payload)| {
                 Ok(decode_task(&id, &room, &agent, &prompt, &payload)
@@ -1738,6 +1748,36 @@ impl DurableKernelStateStore {
         .collect()
     }
 
+    /// Most recent inbox rows for an agent, newest first (bounded by `limit`).
+    pub(crate) fn agent_inbox_recent(
+        &self,
+        room: &str,
+        agent: &str,
+        limit: usize,
+    ) -> Result<Vec<InboxEvent>, DaemonError> {
+        let db = self.lock_connection("agent.lifecycle.inbox_recent")?;
+        let mut q = db
+            .prepare_cached("SELECT sequence,source_id,occurrence_id,payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 ORDER BY sequence DESC LIMIT ?3")
+            .map_err(sql)?;
+        let rows = q
+            .query_map(params![room, agent, sql_integer(limit as u64)?], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(sql)?;
+        rows.map(|r| {
+            let (seq, source, id, payload) = r.map_err(sql)?;
+            #[cfg(test)]
+            INBOX_ROWS_READ.with(|n| n.set(n.get() + 1));
+            decode_inbox(seq, room, agent, &source, &id, &payload)
+        })
+        .collect()
+    }
+
     /// Truly open inbox events in `(after, upto]`, read through `agent_inbox_open` so neither
     /// ordinary `acknowledged` history nor terminal history is scanned (row 780).
     pub(crate) fn agent_work_inbox_open(
@@ -2030,11 +2070,15 @@ pub(super) fn execute(
         let applied = std::time::Instant::now();
         if faults.writer_fails() {
             drop(tx);
-            return Err(error("agent lifecycle write failed (CHARIOX_AGENT_FAULT_DIR/writer-fail); nothing was committed"));
+            return Err(error(
+                "agent lifecycle write failed (CHARIOX_AGENT_FAULT_DIR/writer-fail); nothing was committed",
+            ));
         }
         if receipt_fails {
             drop(tx);
-            return Err(error("worker receipt write failed (CHARIOX_AGENT_FAULT_DIR/worker-receipt-fail); nothing was committed"));
+            return Err(error(
+                "worker receipt write failed (CHARIOX_AGENT_FAULT_DIR/worker-receipt-fail); nothing was committed",
+            ));
         }
         let committed = tx.commit();
         if let Some((key, action)) = trace {
@@ -2062,7 +2106,9 @@ pub(super) fn execute(
         }
         if let Some(kind) = dropped_ack {
             faults.ack_dropped(kind);
-            return Err(error("agent lifecycle acknowledgement dropped (CHARIOX_AGENT_FAULT_DIR/drop-ack); the write committed"));
+            return Err(error(
+                "agent lifecycle acknowledgement dropped (CHARIOX_AGENT_FAULT_DIR/drop-ack); the write committed",
+            ));
         }
         Ok(value)
     })();
@@ -2087,14 +2133,19 @@ fn redeliver(db: &mut Connection, faults: &faults::AgentFaults, kind: &str, oper
     faults.record_duplicate(kind, outcome.as_ref().err());
 }
 fn load(tx: &Transaction<'_>, id: &str) -> Result<AgentTaskExecution, DaemonError> {
-    let row: Option<(String, String, String, String)> = tx
-        .query_row(
+    let mut q = tx
+        .prepare_cached(
             "SELECT room_id,agent_id,prompt_id,payload FROM agent_tasks WHERE task_id=?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
+        .map_err(sql)?;
+    #[cfg(test)]
+    q.reset_status(rusqlite::StatementStatus::VmStep);
+    let row: Option<(String, String, String, String)> = q
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .optional()
         .map_err(sql)?;
+    #[cfg(test)]
+    record_agent_task_vm_steps(q.get_status(rusqlite::StatementStatus::VmStep));
     let (room, agent, prompt, payload) = row.ok_or_else(|| error("task unavailable"))?;
     decode_task(id, &room, &agent, &prompt, &payload)
 }
@@ -2104,7 +2155,19 @@ fn for_turn(
     agent: &str,
     prompt: &str,
 ) -> Result<Option<AgentTaskExecution>, DaemonError> {
-    let row: Option<(String,String)> = tx.query_row("SELECT task_id,payload FROM agent_tasks WHERE room_id=?1 AND agent_id=?2 AND prompt_id=?3",params![room,agent,prompt],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(sql)?;
+    let mut q = tx
+        .prepare_cached(
+            "SELECT task_id,payload FROM agent_tasks WHERE room_id=?1 AND agent_id=?2 AND prompt_id=?3",
+        )
+        .map_err(sql)?;
+    #[cfg(test)]
+    q.reset_status(rusqlite::StatementStatus::VmStep);
+    let row: Option<(String, String)> = q
+        .query_row(params![room, agent, prompt], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .map_err(sql)?;
+    #[cfg(test)]
+    record_agent_task_vm_steps(q.get_status(rusqlite::StatementStatus::VmStep));
     row.map(|(id, payload)| decode_task(&id, room, agent, prompt, &payload))
         .transpose()
 }
@@ -2129,7 +2192,10 @@ fn decode_task(
     payload: &str,
 ) -> Result<AgentTaskExecution, DaemonError> {
     #[cfg(test)]
-    DECODED_TASKS.with(|n| n.set(n.get() + 1));
+    {
+        DECODED_TASKS.with(|n| n.set(n.get() + 1));
+        AGENT_TASK_WORK_DECODED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let t: AgentTaskExecution = decode(payload)?;
     if t.task_id != id || t.room_id != room || t.agent_id != agent || t.prompt_id != prompt {
         return Err(error("task identity corrupt; quarantine required"));
@@ -2524,7 +2590,9 @@ fn current_prompt(task: &AgentTaskExecution, prompt: &str) -> Result<(), DaemonE
         return Err(error("completion_check cannot mutate work or authority"));
     }
     if task.prompt_id != prompt {
-        return Err(error("origin_prompt_id is not this running turn's. Retry with the work_id and origin_prompt_id from this turn's <chariox-work-context>; never reuse ids from an earlier turn"));
+        return Err(error(
+            "origin_prompt_id is not this running turn's. Retry with the work_id and origin_prompt_id from this turn's <chariox-work-context>; never reuse ids from an earlier turn",
+        ));
     }
     Ok(())
 }
@@ -2534,10 +2602,14 @@ fn current(task: &AgentTaskExecution, prompt: &str) -> Result<(), DaemonError> {
         && task.owner_action == Some(TaskOwnerAction::Question)
         && task.pending_prompt_id.is_none()
     {
-        return Err(error("this task is blocked on its question to the owner, so this turn cannot wait on or change other work. End the turn: the owner's answer continues the task"));
+        return Err(error(
+            "this task is blocked on its question to the owner, so this turn cannot wait on or change other work. End the turn: the owner's answer continues the task",
+        ));
     }
     if task.state != ExecutionState::Working || task.pending_prompt_id.is_some() {
-        return Err(error("this turn can no longer change its work: it is waiting, finished or already ending. End the turn without more tools"));
+        return Err(error(
+            "this turn can no longer change its work: it is waiting, finished or already ending. End the turn without more tools",
+        ));
     }
     Ok(())
 }
@@ -3189,8 +3261,37 @@ thread_local! { static UNFINISHED_TASK_STEPS: std::cell::Cell<i32> = const { std
 thread_local! { static TASK_QUERY_STEPS: std::cell::Cell<i32> = const { std::cell::Cell::new(0) }; }
 
 #[cfg(test)]
+static AGENT_TASK_WORK_VM_STEPS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+static AGENT_TASK_WORK_LARGEST_QUERY: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+static AGENT_TASK_WORK_DECODED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+fn record_agent_task_vm_steps(steps: i32) {
+    if steps > 0 {
+        AGENT_TASK_WORK_VM_STEPS.fetch_add(steps as u64, std::sync::atomic::Ordering::Relaxed);
+        AGENT_TASK_WORK_LARGEST_QUERY.fetch_max(steps as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
 impl DurableKernelStateStore {
     pub(crate) fn last_task_query_steps_for_test() -> i32 {
         TASK_QUERY_STEPS.with(std::cell::Cell::get)
+    }
+
+    /// SQLite VM steps of all task queries since the last call, those of the largest single
+    /// query, and the tasks decoded.
+    pub(crate) fn take_agent_task_work_for_test() -> (u64, u64, u64) {
+        (
+            AGENT_TASK_WORK_VM_STEPS.swap(0, std::sync::atomic::Ordering::SeqCst),
+            AGENT_TASK_WORK_LARGEST_QUERY.swap(0, std::sync::atomic::Ordering::SeqCst),
+            AGENT_TASK_WORK_DECODED.swap(0, std::sync::atomic::Ordering::SeqCst),
+        )
     }
 }

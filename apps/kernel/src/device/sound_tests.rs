@@ -58,6 +58,11 @@ case "$1" in
 esac
 case "$1" in
   get-volume)
+    if [ -e "$state/transient-fail-once" ]; then
+      rm -f "$state/transient-fail-once"
+      echo "Object '$2' not found" >&2
+      exit 3
+    fi
     volume=$(cat "$state/volume-$2") || exit 3
     if [ "$(cat "$state/muted-$2")" = 1 ]; then
       echo "Volume: $volume [MUTED]"
@@ -846,4 +851,14 @@ async fn default_input_muted_tracks_pipewire_source_mute_and_unmute() {
         ..Setup::default()
     });
     assert_eq!(without_pipewire.services.default_input_muted().await, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_retries_transient_wpctl_node_teardown_during_profile_switch() {
+    let device = phone(Setup::default());
+    device.now("transient-fail-once");
+    let state = device.sound(SoundCommand::Status).await.expect(
+        "transient wpctl node teardown during HiFi <-> Voice Call switch must recover on retry",
+    );
+    assert_eq!(state.outputs.len(), 2);
 }

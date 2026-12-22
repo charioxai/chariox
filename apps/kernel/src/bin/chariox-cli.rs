@@ -40,6 +40,10 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &[String]) -> Result<ExitCode, String> {
+    if args.first().map(String::as_str) == Some("--local-ui-ticket") {
+        chariox_kernel::run_local_ui_ticket_cli(&args[1..])?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if let Some(result) =
         app_developer::dispatch(args, chariox_kernel::local::LOCAL_DAEMON_PROTOCOL_VERSION)
     {

@@ -263,8 +263,6 @@ async fn earlier_turn_live_timer_handed_over_pid_and_delegate_suppress_backstop(
 
 #[tokio::test]
 async fn earlier_turn_non_waking_sources_still_arm_stated_wait_backstop() {
-    let now = crate::session::unix_epoch_ms();
-
     // Case A: earlier turn's superseded kernel backstop will be retired on fire, so Turn 2
     // MUST still arm its own backstop timer instead of being left stranded.
     {
@@ -299,15 +297,16 @@ async fn earlier_turn_non_waking_sources_still_arm_stated_wait_backstop() {
     // Case B: earlier turn's wake already fired/ended -> Turn 2 still gets a backstop.
     {
         let f = fixture("row1035-ended-wake", false).await;
+        let now = crate::session::unix_epoch_ms();
         let turn_1 = f.begin("turn-1");
         let mut timer = f.wake(&turn_1, "old-timer");
         timer.kind = "timer".into();
         timer.state = "scheduled".into();
-        timer.next_due_ms = Some(now + 1_000);
+        timer.next_due_ms = Some(now + 60_000);
         f.runtime.arm_wake_source(&turn_1, &timer).unwrap();
         settle(&f, &turn_1.prompt_id);
         f.store()
-            .agent_lifecycle(Operation::FireWakes { now: now + 2_000 })
+            .agent_lifecycle(Operation::FireWakes { now: now + 120_000 })
             .unwrap();
 
         let turn_2 = f.begin("turn-2");
@@ -330,6 +329,7 @@ async fn earlier_turn_non_waking_sources_still_arm_stated_wait_backstop() {
     // still gets a backstop.
     {
         let f = fixture("row1035-blocked-earlier", false).await;
+        let now = crate::session::unix_epoch_ms();
         let turn_1 = f.begin("turn-1");
         let mut timer = f.wake(&turn_1, "blocked-timer");
         timer.kind = "timer".into();
@@ -363,6 +363,7 @@ async fn earlier_turn_non_waking_sources_still_arm_stated_wait_backstop() {
     // Case D: earlier turn's declared wait (`declared: true`) does not survive across turns.
     {
         let f = fixture("row1035-earlier-declared", false).await;
+        let now = crate::session::unix_epoch_ms();
         let turn_1 = f.begin("turn-1");
         let mut declared = f.wake(&turn_1, "declared-wait");
         declared.kind = "timer".into();
@@ -392,6 +393,7 @@ async fn earlier_turn_non_waking_sources_still_arm_stated_wait_backstop() {
     // exit (e.g. a dev server) and must not suppress a stated-wait backstop.
     {
         let f = fixture("row1035-earlier-auto-adopted", false).await;
+        let now = crate::session::unix_epoch_ms();
         let turn_1 = f.begin("turn-1");
         let mut leftover = f.wake(&turn_1, "leftover-server");
         leftover.kind = adopted::KIND.into();
@@ -440,6 +442,7 @@ async fn earlier_turn_non_waking_sources_still_arm_stated_wait_backstop() {
     // Case F: earlier turn's wake is already cancelling -> Turn 2 still gets a backstop.
     {
         let f = fixture("row1035-cancelling-wake", false).await;
+        let now = crate::session::unix_epoch_ms();
         let turn_1 = f.begin("turn-1");
         let mut proc_wake = f.wake(&turn_1, "cancelling-proc");
         proc_wake.kind = "process".into();

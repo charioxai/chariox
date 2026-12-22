@@ -366,6 +366,25 @@ if (( DRY )); then bash "$here/power/install-touch-boost.sh" --dry-run; else bas
 
 # --- 4. Provider CLIs (official arm64 packages, pinned) -----------------------------------------
 envfile="$HOME_/.config/chariox/kernel.env"; envlines=(); env_changed=0
+# Install the locally served static web UI bundle when packaged in this phone image.
+if [[ -f $here/web-ui/index.html ]]; then
+  web_ui_dst=/usr/local/share/chariox/web-ui
+  envlines+=("CHARIOX_KERNEL_UI_DIR=$web_ui_dst")
+  if (( DRY )); then
+    say "would: install local web UI into $web_ui_dst"
+  else
+    install -d -m 0755 /usr/local/share/chariox
+    tmp_ui=$(mktemp -d /usr/local/share/chariox/.web-ui.XXXXXX)
+    TMP_ROOT+=("$tmp_ui")
+    tar -C "$here/web-ui" -cf - . | tar -xf - -C "$tmp_ui"
+    chmod -R a+rX "$tmp_ui"
+    rm -rf -- "${web_ui_dst:?}.old"
+    if [[ -d $web_ui_dst ]]; then mv -- "$web_ui_dst" "${web_ui_dst}.old"; fi
+    mv -- "$tmp_ui" "$web_ui_dst"
+    rm -rf -- "${web_ui_dst:?}.old"
+    ok "local web UI installed in $web_ui_dst"
+  fi
+fi
 for spec in "${PROVIDERS[@]}"; do
   IFS='|' read -r name version url integrity binary <<<"$spec"
   dest="$HOME_/.local/share/chariox/providers/$name/$version"

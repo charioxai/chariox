@@ -152,10 +152,12 @@ def read_active_call_route():
 
 
 def restore_hifi_hardware_volume():
-    """Restore stock HiFi speaker amplifier gain when exiting Voice Call mode."""
+    """Restore stock HiFi speaker amplifier and bottom-mic hardware gain when exiting Voice Call mode."""
     ok_amp = set_amixer_control("Speaker Volume", 5)
     ok_dig = set_amixer_control("Digital Volume", 56)
-    return ok_amp and ok_dig
+    ok_adc = set_amixer_control("ADC4 Volume", 20)
+    ok_dec = set_amixer_control("DEC7 Volume", 84)
+    return ok_amp and ok_dig and ok_adc and ok_dec
 
 
 def parse_wpctl_volume(output):

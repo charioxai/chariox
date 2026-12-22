@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import test from "node:test"
+import { createMinimalLinuxElfFixture } from "./lib/linux-elf-fixture.mjs"
 import { PLATFORMS, verifyBundle } from "./release-bundle.mjs"
 
 const root = fileURLToPath(new URL("../", import.meta.url))
@@ -29,12 +30,12 @@ test("Linux Setup is prepared, signed using only documents, then assembled and v
   const executables = join(scratch, "executables"), output = join(scratch, "output")
   await mkdir(join(executables, "bin"), { recursive: true })
   for (const name of PLATFORMS["linux-x64"].bin) {
-    await writeFile(join(executables, "bin", name), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+    await writeFile(join(executables, "bin", name), createMinimalLinuxElfFixture("linux-x64", "executable", name), { mode: 0o755 })
   }
   for (const rel of PLATFORMS["linux-x64"].lib) {
     const dest = join(executables, "lib", rel)
     await mkdir(join(dest, ".."), { recursive: true })
-    await writeFile(dest, "stub-codec\n", { mode: 0o644 })
+    await writeFile(dest, /\.so(?:\.\d+)*$/.test(rel) ? createMinimalLinuxElfFixture("linux-x64", "codec", rel) : "stub-codec\n", { mode: 0o644 })
   }
   const builtinApps = await mailFixture(scratch)
   const version = "0.1.0-staging.1"
@@ -83,12 +84,12 @@ test("Linux arm64 Setup is prepared, signed using only documents, then assembled
   const executables = join(scratch, "executables"), output = join(scratch, "output")
   await mkdir(join(executables, "bin"), { recursive: true })
   for (const name of PLATFORMS["linux-arm64"].bin) {
-    await writeFile(join(executables, "bin", name), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+    await writeFile(join(executables, "bin", name), createMinimalLinuxElfFixture("linux-arm64", "executable", name), { mode: 0o755 })
   }
   // Row 1348: the arm64 bundle ships the display codec libraries beside the kernel, like linux-x64.
   for (const path of PLATFORMS["linux-arm64"].lib) {
     await mkdir(join(executables, "lib", dirname(path)), { recursive: true })
-    await writeFile(join(executables, "lib", path), `CODEC-${path}\n`, { mode: 0o644 })
+    await writeFile(join(executables, "lib", path), /\.so(?:\.\d+)*$/.test(path) ? createMinimalLinuxElfFixture("linux-arm64", "codec", path) : `CODEC-${path}\n`, { mode: 0o644 })
   }
   const builtinApps = await mailFixture(scratch)
   const version = "0.1.0-arm64.1"
@@ -125,10 +126,10 @@ test("a release's installer routes only the Linux platforms it provides, and fin
   const stage = async (platform, platforms) => {
     const executables = join(scratch, `executables-${platform}`), output = join(scratch, `output-${platform}-${platforms}`)
     await mkdir(join(executables, "bin"), { recursive: true })
-    for (const name of PLATFORMS[platform].bin) await writeFile(join(executables, "bin", name), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+    for (const name of PLATFORMS[platform].bin) await writeFile(join(executables, "bin", name), createMinimalLinuxElfFixture(platform, "executable", name), { mode: 0o755 })
     for (const rel of PLATFORMS[platform].lib) {
       await mkdir(join(executables, "lib", rel, ".."), { recursive: true })
-      await writeFile(join(executables, "lib", rel), "stub-codec\n", { mode: 0o644 })
+      await writeFile(join(executables, "lib", rel), /\.so(?:\.\d+)*$/.test(rel) ? createMinimalLinuxElfFixture(platform, "codec", rel) : "stub-codec\n", { mode: 0o644 })
     }
     const common = ["--platform", platform, "--version", version, "--public-key", pin, "--output", output]
     run("scripts/prepare-linux-setup.mjs", "prepare", ...common, "--platforms", platforms, "--executables", executables,
@@ -160,4 +161,92 @@ test("a release's installer routes only the Linux platforms it provides, and fin
   }
   // An installer that is not the release's own is refused when it is assembled in.
   await assert.rejects(async () => run("scripts/prepare-linux-setup.mjs", "assemble", ...x64Only.common, "--signed", x64Only.signed, "--assets", assets), /install\.sh differs/)
+})
+
+test("Row 1476: multi-platform Setup release includes signed darwin-arm64, enforces macOS signing receipt, and finishes SHA256SUMS", async t => {
+  const scratch = await mkdtemp(join(tmpdir(), "prepare-macos-setup-"))
+  t.after(() => rm(scratch, { recursive: true, force: true }))
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519")
+  const pin = publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex")
+  const pem = join(scratch, "test-signing.pem")
+  await writeFile(pem, privateKey.export({ format: "pem", type: "pkcs8" }), { mode: 0o600 })
+  const builtinApps = await mailFixture(scratch)
+  const version = "0.1.0-staging.100", assets = join(scratch, "release")
+  const run = (...args) => execFileSync(process.execPath, args, { cwd: root, timeout: 120_000, stdio: "pipe" })
+
+  // Stage linux-x64 and darwin-arm64 for a shared multi-platform release.
+  const platforms = "linux-x64,darwin-arm64"
+  const x64Exec = join(scratch, "exec-x64"), x64Out = join(scratch, "out-x64")
+  await mkdir(join(x64Exec, "bin"), { recursive: true })
+  for (const name of PLATFORMS["linux-x64"].bin) await writeFile(join(x64Exec, "bin", name), createMinimalLinuxElfFixture("linux-x64", "executable", name), { mode: 0o755 })
+  for (const rel of PLATFORMS["linux-x64"].lib) {
+    await mkdir(join(x64Exec, "lib", dirname(rel)), { recursive: true })
+    await writeFile(join(x64Exec, "lib", rel), /\.so(?:\.\d+)*$/.test(rel) ? createMinimalLinuxElfFixture("linux-x64", "codec", rel) : "stub-codec\n", { mode: 0o644 })
+  }
+  run("scripts/prepare-linux-setup.mjs", "prepare", "--platform", "linux-x64", "--platforms", platforms,
+    "--version", version, "--public-key", pin, "--executables", x64Exec,
+    "--release-base", "https://setup-assets.example.test/download", "--control-plane-url", "https://setup-validation.example.test",
+    "--builtin-apps-dir", builtinApps, "--output", x64Out)
+  const x64Signed = join(scratch, "signed-x64")
+  run("scripts/sign-linux-setup-documents.mjs", join(x64Out, "signing"), sha256(await readFile(join(x64Out, "signing/request.json"))), pem, x64Signed)
+  run("scripts/prepare-linux-setup.mjs", "assemble", "--platform", "linux-x64", "--version", version, "--public-key", pin, "--output", x64Out, "--signed", x64Signed, "--assets", assets)
+
+  // Prepare codesigned macOS executables (including already codesigned bin/chariox-setup + receipt).
+  const macExec = join(scratch, "exec-mac"), macOut = join(scratch, "out-mac")
+  await mkdir(join(macExec, "bin"), { recursive: true })
+  const receiptFiles = []
+  for (const name of [...PLATFORMS["darwin-arm64"].bin, "chariox-setup"]) {
+    const content = name === "chariox-setup"
+      ? Buffer.from("#!/bin/sh\n# codesigned-macos-setup-marker\nexit 0\n")
+      : Buffer.from(`#!/bin/sh\n# codesigned-${name}\nexit 0\n`)
+    await writeFile(join(macExec, "bin", name), content, { mode: 0o755 })
+    receiptFiles.push({
+      path: `bin/${name}`,
+      role: name === "chariox-setup" || name === "chariox-app-wasm-worker" ? "jit-executable" : name === "chariox" ? "cli-executable" : "executable",
+      sha256: sha256(content),
+      size: content.length,
+      entitlements: name === "chariox" ? ["com.apple.security.cs.allow-jit", "com.apple.security.cs.disable-library-validation"] : name === "chariox-setup" || name === "chariox-app-wasm-worker" ? ["com.apple.security.cs.allow-jit"] : [],
+      verified: true,
+    })
+  }
+  const macReceipt = join(scratch, "macos-signing-receipt.json")
+  await writeFile(macReceipt, JSON.stringify({
+    schema: "chariox.macos-release-signing.v1",
+    identity: "Developer ID Application: Chariox Test (ABCDE12345)",
+    teamId: "ABCDE12345",
+    notarization: { status: "Accepted", submissionId: "sub-test-1476", staple: "not-applicable" },
+    gatekeeper: { assessed: true },
+    files: receiptFiles,
+  }, null, 2))
+
+  // darwin-arm64 without --macos-signing-receipt must be refused.
+  assert.throws(() => run("scripts/prepare-linux-setup.mjs", "prepare", "--platform", "darwin-arm64", "--platforms", platforms,
+    "--version", version, "--public-key", pin, "--executables", macExec,
+    "--release-base", "https://setup-assets.example.test/download", "--control-plane-url", "https://setup-validation.example.test",
+    "--builtin-apps-dir", builtinApps, "--output", join(scratch, "out-mac-bad")), /macos-signing-receipt/i)
+
+  run("scripts/prepare-linux-setup.mjs", "prepare", "--platform", "darwin-arm64", "--platforms", platforms,
+    "--version", version, "--public-key", pin, "--executables", macExec,
+    "--macos-signing-receipt", macReceipt,
+    "--release-base", "https://setup-assets.example.test/download", "--control-plane-url", "https://setup-validation.example.test",
+    "--builtin-apps-dir", builtinApps, "--output", macOut)
+
+  const macSigned = join(scratch, "signed-mac")
+  run("scripts/sign-linux-setup-documents.mjs", join(macOut, "signing"), sha256(await readFile(join(macOut, "signing/request.json"))), pem, macSigned)
+
+  // finish must refuse until darwin-arm64 is assembled into assets.
+  const finish = () => run("scripts/prepare-linux-setup.mjs", "finish", "--version", version, "--public-key", pin, "--assets", assets)
+  assert.throws(finish, /sends darwin-arm64 machines to a Setup this release does not have/)
+
+  run("scripts/prepare-linux-setup.mjs", "assemble", "--platform", "darwin-arm64", "--version", version, "--public-key", pin, "--output", macOut, "--signed", macSigned, "--assets", assets)
+  finish()
+
+  const bootstrap = await readFile(join(assets, "install.sh"), "utf8")
+  assert.match(bootstrap, /Darwin:arm64\) platform=darwin-arm64 ;;/)
+  const macSetupBytes = await readFile(join(assets, `chariox-setup-${version}-darwin-arm64`))
+  assert.ok(macSetupBytes.includes(Buffer.from("codesigned-macos-setup-marker")), "codesigned macOS chariox-setup bytes must be preserved untouched")
+  const macSetupSig = (await readFile(join(assets, `chariox-setup-${version}-darwin-arm64.sig`), "utf8")).trim()
+  assert.ok(verify(null, Buffer.from("chariox-setup-sha256:" + sha256(macSetupBytes)), publicKey, Buffer.from(macSetupSig, "hex")))
+  const sums = await readFile(join(assets, "SHA256SUMS"), "utf8")
+  assert.match(sums, new RegExp(`^[0-9a-f]{64}  chariox-setup-${version.replaceAll(".", "\\.")}-darwin-arm64$`, "m"))
 })

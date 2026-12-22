@@ -40,6 +40,50 @@ function withViewRequest(result) {
 
 const camera = async (payload) => withViewRequest(await deviceCamera.call(payload));
 
+// Row 1433: guarantee sensor release even if a crashed/background client stops pulling frames.
+export const VIEWFINDER_IDLE_TIMEOUT_MS = 60_000;
+
+export function createViewfinderIdleWatchdog(
+  onIdle,
+  { timeoutMs = VIEWFINDER_IDLE_TIMEOUT_MS, setTimer = setTimeout, clearTimer = clearTimeout } = {},
+) {
+  let timer = null;
+  let active = false;
+  const arm = () => {
+    if (timer != null) clearTimer(timer);
+    timer = setTimer(() => {
+      timer = null;
+      if (!active) return;
+      active = false;
+      Promise.resolve(onIdle()).catch(() => {});
+    }, timeoutMs);
+    timer?.unref?.();
+  };
+  return {
+    start() {
+      active = true;
+      arm();
+    },
+    touch() {
+      if (active) arm();
+    },
+    cancel() {
+      active = false;
+      if (timer != null) {
+        clearTimer(timer);
+        timer = null;
+      }
+    },
+    isActive() {
+      return active;
+    },
+  };
+}
+
+const viewfinderWatchdog = createViewfinderIdleWatchdog(() =>
+  deviceCamera.call({ action: 'stop_viewfinder' }),
+);
+
 function cleanObject(obj) {
   if (!obj || typeof obj !== 'object') return {};
   const out = {};
@@ -74,19 +118,31 @@ export default {
     camera_list: async () => deviceCamera.call({ action: 'list' }),
     camera_set_settings: async (input) =>
       camera({ action: 'set_settings', ...cleanObject(input) }),
-    camera_viewfinder_start: async (input) =>
-      camera({ action: 'start_viewfinder', ...cleanObject(input) }),
-    camera_viewfinder_stop: async () => deviceCamera.call({ action: 'stop_viewfinder' }),
-    camera_preview_frame: async () =>
-      withViewRequest(
+    camera_viewfinder_start: async (input) => {
+      const res = await camera({ action: 'start_viewfinder', ...cleanObject(input) });
+      viewfinderWatchdog.start();
+      return res;
+    },
+    camera_viewfinder_stop: async () => {
+      viewfinderWatchdog.cancel();
+      return deviceCamera.call({ action: 'stop_viewfinder' });
+    },
+    camera_preview_frame: async () => {
+      viewfinderWatchdog.touch();
+      return withViewRequest(
         typeof deviceCamera.previewFrame === 'function'
           ? await deviceCamera.previewFrame()
           : await deviceCamera.call({ action: 'preview_frame' }),
-      ),
-    camera_capture_photo: async (input) =>
-      camera({ action: 'capture_photo', ...cleanObject(input) }),
-    camera_capture_video: async (input) =>
-      camera({ action: 'capture_video', ...cleanObject(input) }),
+      );
+    },
+    camera_capture_photo: async (input) => {
+      viewfinderWatchdog.touch();
+      return camera({ action: 'capture_photo', ...cleanObject(input) });
+    },
+    camera_capture_video: async (input) => {
+      viewfinderWatchdog.touch();
+      return camera({ action: 'capture_video', ...cleanObject(input) });
+    },
     camera_gallery: async (input) =>
       camera({ action: 'gallery', ...cleanObject(input) }),
     camera_read_media: async (input) => {
@@ -126,6 +182,7 @@ export default {
       return { status: 'ok' };
     },
     async shutdown() {
+      viewfinderWatchdog.cancel();
       try {
         await deviceCamera.call({ action: 'stop_viewfinder' });
       } catch {

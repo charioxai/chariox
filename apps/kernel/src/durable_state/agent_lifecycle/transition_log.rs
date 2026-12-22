@@ -9,6 +9,7 @@ pub(super) fn followed_step(operation: &Operation) -> Option<&'static str> {
     Some(match operation {
         Operation::Settle { .. } => "settle",
         Operation::EndFailedTurn { .. } => "end failed turn",
+        Operation::RetryGoalContinuation { .. } => "retry goal continuation",
         Operation::Block { .. } => "block",
         Operation::BlockForQuestion { .. } => "block for question",
         Operation::AskOwner { .. } => "ask owner",

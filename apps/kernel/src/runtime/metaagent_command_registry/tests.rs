@@ -651,3 +651,38 @@ fn row262_agent_status_is_routed_admitted_and_documented() {
         Some(false)
     );
 }
+
+#[test]
+fn row1477_goal_commands_are_routed_admitted_and_documented() {
+    for (line, doc_name, mutates) in [
+        ("goal status worker-1", "goal status", false),
+        ("goal resume worker-1", "goal resume", true),
+        ("goal edit worker-1 Finish verification", "goal edit", true),
+        ("goal cancel worker-1", "goal cancel", true),
+        ("goal pause worker-1", "goal pause", true),
+        ("goal interval worker-1 15", "goal interval", true),
+    ] {
+        let tokens = tokenize_command(line).unwrap();
+        assert_eq!(
+            execution_policy(&tokens),
+            MetaCommandExecutionPolicy::Routed,
+            "`{line}` should be routed"
+        );
+        assert!(
+            crate::runtime::room_tool_admission::command(&tokens).is_ok(),
+            "`{line}` should be admitted for room agents"
+        );
+        let docs = command_docs(MetaCommandDocsArgs {
+            command: doc_name.to_string(),
+        })
+        .unwrap_or_else(|| panic!("missing docs for `{doc_name}`"));
+        assert_eq!(
+            docs.get("routed").and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            docs.get("mutates").and_then(serde_json::Value::as_bool),
+            Some(mutates)
+        );
+    }
+}

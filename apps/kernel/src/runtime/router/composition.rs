@@ -421,5 +421,6 @@ pub(super) fn compose_command_router(
         request_metrics: Default::default(),
         daemon_health_cache: Default::default(),
         provider_updates: Arc::new(crate::provider_updates::ProviderUpdates::new()),
+        local_ui_terminals: Default::default(),
     }
 }
