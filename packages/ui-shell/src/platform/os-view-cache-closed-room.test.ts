@@ -13,7 +13,7 @@ const roomTab = (id: string, phase: string | null, tab = `tab-${id}`, shown = tr
 const frame = (id: string, ...tabs: string[]) => `<section data-window-id="win-${id}"><header class="window-header">Window ${id}</header>${tabs.join("")}</section>`
 const shell = (...frames: string[]) => `<div data-terminal-os><main class="desktop">${frames.join("")}</main></div>`
 
-type Page = { readonly document: Document; readonly stored: () => string | null; readonly settle: () => Promise<void>; readonly leave: () => Promise<string | null>; readonly pictures: () => string[] }
+type Page = { readonly document: Document; readonly stored: () => string | null; readonly settle: () => Promise<void>; readonly leave: () => Promise<string | null>; readonly pictures: () => string[]; readonly place: (window: string, x: number, width: number) => void; readonly leftOf: (picture: string) => string | undefined }
 
 /** One document of the tab: what it draws, and the view the document before it left. */
 async function withPage(body: string, stored: string | null, run: (page: Page) => Promise<void>): Promise<void> {
@@ -27,7 +27,11 @@ async function withPage(body: string, stored: string | null, run: (page: Page) =
     ResizeObserver: undefined,
     CSS: { escape: (value: string) => value },
   })
-  page.Element.prototype.getBoundingClientRect = () => ({ x: 0, y: 0, left: 0, top: 0, right: 400, bottom: 300, width: 400, height: 300, toJSON: () => ({}) })
+  const places = new Map<string, { x: number; width: number }>()
+  page.Element.prototype.getBoundingClientRect = function (this: Element) {
+    const { x, width } = places.get(this.closest("[data-window-id]")?.getAttribute("data-window-id") ?? "") ?? { x: 0, width: 400 }
+    return { x, y: 0, left: x, top: 0, right: x + width, bottom: 300, width, height: 300, toJSON: () => ({}) }
+  }
   page.localStorage.setItem("chariox.browser-cache-principal-v1", "principal")
   if (stored !== null) page.sessionStorage.setItem(storageKey, stored)
   const { startOsViewFirstPaint, startOsViewCache } = await import("./os-view-cache-page.js")
@@ -44,6 +48,9 @@ async function withPage(body: string, stored: string | null, run: (page: Page) =
       settle,
       leave: async () => { page.dispatchEvent(new page.Event("pagehide")); await settle(); return page.sessionStorage.getItem(storageKey) },
       pictures: () => [...page.document.querySelectorAll("[data-os-cached-view]")].map(picture => picture.textContent!.trim()),
+      // The shell writes a window's place into its style.
+      place: (window, x, width) => { places.set(window, { x, width }); page.document.querySelector(`[data-window-id="${window}"]`)?.setAttribute("style", `left:${x}px;width:${width}px`) },
+      leftOf: picture => [...page.document.querySelectorAll<HTMLElement>("[data-os-cached-view]")].find(view => view.textContent!.trim() === picture)?.style.left,
     })
   } finally {
     const { terminalViewCacheInvalidatedEvent } = await import("../terminal/terminal-view-cache-store.js")
@@ -97,5 +104,34 @@ test("tracker 394: a Room put behind another tab before it is drawn does not cov
     page.document.getElementById("app")!.innerHTML = shell(frame("a", roomTab("a", "loading", "tab-a", false), roomTab("b", "loading")))
     await page.settle()
     assert.deepEqual(page.pictures(), [])
+  })
+})
+
+test("row 1506: a picture moves with its window, and goes when the window changes size", async () => {
+  const stored = await leftBy(shell(frame("a", roomTab("a", "ready")), frame("b", roomTab("b", "ready"))))
+  await withPage("", stored, async page => {
+    page.document.getElementById("app")!.innerHTML = shell(frame("a", roomTab("a", "loading")), frame("b", roomTab("b", "loading")))
+    await page.settle()
+    page.place("win-a", 120, 400)
+    await page.settle()
+    assert.equal(page.leftOf("Reply of a"), "120px", "the picture stands where its window stands")
+    assert.equal(page.leftOf("Reply of b"), "0px", "the other Room's picture stays where it was")
+    page.place("win-b", 0, 800)
+    await page.settle()
+    assert.deepEqual(page.pictures().filter(text => /\bb\b/.test(text)), [], "a picture of the old size does not cover the wider window")
+    assert.ok(page.pictures().includes("Reply of a"), "the other Room keeps its picture")
+  })
+})
+
+test("row 1506: a picture stays while the reloaded shell is still placing its window", async () => {
+  const stored = await leftBy(shell(frame("a", roomTab("a", "ready"))))
+  await withPage("", stored, async page => {
+    page.place("win-a", 40, 300)
+    page.document.getElementById("app")!.innerHTML = shell(frame("a", roomTab("a", "loading")))
+    await page.settle()
+    assert.equal(page.leftOf("Reply of a"), "0px")
+    page.place("win-a", 0, 400)
+    await page.settle()
+    assert.equal(page.leftOf("Reply of a"), "0px", "the picture is still up once its window is in place")
   })
 })
