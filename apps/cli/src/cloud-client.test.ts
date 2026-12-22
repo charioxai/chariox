@@ -5,8 +5,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
 import WebSocket, { WebSocketServer } from "ws"
-import { createECDH, createHash } from "node:crypto"
-import { RelayClientIdentity } from "./ipc.js"
+import { createHash } from "node:crypto"
+import { createTestRelayIdentity } from "./relay-identity.test-support.js"
 import { createCliRelayIdentityStore } from "./cli-relay-identity-store.js"
 import { CloudClient, cloudDirectoryProjection, issueCloudPairingBootstrapToken } from "./cloud-client.js"
 import { CloudClientCredentialStore } from "./cloud-client-credential-store.js"
@@ -18,8 +18,7 @@ const GRANT_LIFETIME_MS = 2_000
 async function fixture(options: { accessLifetimeMs?: number; grantLifetimeMs?: number } = {}) {
   const accessLifetimeMs = options.accessLifetimeMs ?? ACCESS_LIFETIME_MS
   const grantLifetimeMs = options.grantLifetimeMs ?? GRANT_LIFETIME_MS
-  const key = createECDH("prime256v1"); key.generateKeys()
-  const daemon = new RelayClientIdentity(key.getPrivateKey())
+  const daemon = createTestRelayIdentity()
   const relay = new WebSocketServer({ host: "127.0.0.1", port: 0 })
   await new Promise<void>(resolve => relay.once("listening", resolve))
   const address = relay.address()

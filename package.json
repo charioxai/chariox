@@ -8,6 +8,7 @@
     "build": "pnpm -r --workspace-concurrency=1 run build",
     "start:kernel": "node scripts/start-kernel.mjs",
     "build:kernel-client": "node scripts/generate-protocol-versions.mjs --check && pnpm --filter @chariox/tool-display run build && pnpm --filter @chariox/kernel-client run build",
+    "build:shared": "pnpm build:kernel-client && pnpm --filter \"@chariox/ui^...\" run build",
     "build:cli": "pnpm --filter @chariox/cli run build",
     "lint": "node scripts/oss-boundary-guard.mjs && node scripts/lint-kernel-blocking.mjs && pnpm lint:rules && pnpm -r --workspace-concurrency=1 run lint",
     "start:cli": "node scripts/start-cli.mjs",

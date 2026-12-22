@@ -24,6 +24,12 @@ const hasDisplayClientDist = [
 
 const importProductTransport = () => import(moduleUrl.href);
 
+// OpenSSL drops a key's leading zero bytes; relay crypto takes all 32.
+function privateKeyOf(ecdh) {
+  const scalar = ecdh.getPrivateKey();
+  return Buffer.concat([Buffer.alloc(32 - scalar.length), scalar]);
+}
+
 function cleanupTelemetryResponse() {
   return { KernelResourceTelemetry: { snapshot: {
     telemetry: { scope: "managed-target", authoritative: true, targetId: "machine-1", source: "kernel-test" },
@@ -436,7 +442,7 @@ test("real LocalIpcClient authorizes a Selkies endpoint, then fails closed witho
         }
         if (frame.kind !== "client_request") return;
         assert.ok(socket.daemon);
-        const envelope = JSON.parse(decryptRelayPayload(socket.daemon.getPrivateKey(), frame.encrypted_request));
+        const envelope = JSON.parse(decryptRelayPayload(privateKeyOf(socket.daemon), frame.encrypted_request));
         receivedRequests.push(envelope);
         assert.deepEqual(envelope.request, getSliceDisplayEndpointRequest("slice-1", {
           sessionId: "room-1",
@@ -456,7 +462,7 @@ test("real LocalIpcClient authorizes a Selkies endpoint, then fails closed witho
             },
           },
         };
-        const encryptedResponse = new RelayClientIdentity(socket.daemon.getPrivateKey()).encrypt(
+        const encryptedResponse = new RelayClientIdentity(privateKeyOf(socket.daemon)).encrypt(
           frame.encrypted_request.sender_public_key,
           Buffer.from(JSON.stringify(response), "utf8"),
         );
@@ -624,7 +630,7 @@ test("real LocalIpcClient authorizes and connects the encrypted Selkies display 
           return;
         }
         if (frame.kind !== "client_request") return;
-        const envelope = JSON.parse(decryptRelayPayload(worker.getPrivateKey(), frame.encrypted_request));
+        const envelope = JSON.parse(decryptRelayPayload(privateKeyOf(worker), frame.encrypted_request));
         receivedRequests.push(envelope);
         let response;
         if (Object.hasOwn(envelope.request, "RelayStatus")) {
@@ -676,7 +682,7 @@ test("real LocalIpcClient authorizes and connects the encrypted Selkies display 
             },
           };
         }
-        const encryptedResponse = new RelayClientIdentity(socket.daemon.getPrivateKey()).encrypt(
+        const encryptedResponse = new RelayClientIdentity(privateKeyOf(socket.daemon)).encrypt(
           frame.encrypted_request.sender_public_key,
           Buffer.from(JSON.stringify(response), "utf8"),
         );
@@ -697,7 +703,7 @@ test("real LocalIpcClient authorizes and connects the encrypted Selkies display 
   const client = new LocalIpcClient(relayEndpoint, {
     relayAuthToken: "operator-test-token",
     targetDaemonId: "daemon-1",
-    relayIdentity: new RelayClientIdentity(viewer.getPrivateKey()),
+    relayIdentity: new RelayClientIdentity(privateKeyOf(viewer)),
   });
   const imported = await importProductTransport();
   const transport = imported.createManagedBrowserComputerParityTransportFromPublicClient({
@@ -826,7 +832,7 @@ test("real public create binds and starts the home-owned slice before attach use
           return;
         }
         if (frame.kind !== "client_request") return;
-        const envelope = JSON.parse(decryptRelayPayload(worker.getPrivateKey(), frame.encrypted_request));
+        const envelope = JSON.parse(decryptRelayPayload(privateKeyOf(worker), frame.encrypted_request));
         receivedRequests.push(envelope.request);
         let response;
         if (Object.hasOwn(envelope.request, "CreateSlice")) {
@@ -1112,7 +1118,7 @@ test("real public create binds and starts the home-owned slice before attach use
             response = cleanupTelemetryResponse();
           } else throw new Error(`unexpected managed create request ${JSON.stringify(envelope.request)}`);
         }
-        const encryptedResponse = new RelayClientIdentity(socket.daemon.getPrivateKey()).encrypt(
+        const encryptedResponse = new RelayClientIdentity(privateKeyOf(socket.daemon)).encrypt(
           frame.encrypted_request.sender_public_key,
           Buffer.from(JSON.stringify(response), "utf8"),
         );
@@ -1462,7 +1468,7 @@ test("real LocalIpcClient cleanup deletes a slice after post-create validation f
           return;
         }
         if (frame.kind !== "client_request") return;
-        const envelope = JSON.parse(decryptRelayPayload(worker.getPrivateKey(), frame.encrypted_request));
+        const envelope = JSON.parse(decryptRelayPayload(privateKeyOf(worker), frame.encrypted_request));
         receivedRequests.push(envelope.request);
         let response;
         if (Object.hasOwn(envelope.request, "CreateSlice")) {
@@ -1549,7 +1555,7 @@ test("real LocalIpcClient cleanup deletes a slice after post-create validation f
             response = cleanupTelemetryResponse();
           } else throw new Error(`unexpected partial cleanup request ${JSON.stringify(envelope.request)}`);
         }
-        const encryptedResponse = new RelayClientIdentity(socket.daemon.getPrivateKey()).encrypt(
+        const encryptedResponse = new RelayClientIdentity(privateKeyOf(socket.daemon)).encrypt(
           frame.encrypted_request.sender_public_key,
           Buffer.from(JSON.stringify(response), "utf8"),
         );
