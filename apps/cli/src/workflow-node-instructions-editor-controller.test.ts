@@ -60,6 +60,37 @@ test("workflow node instructions editor clear drops editor state without UI side
   assert.deepEqual(harness.calls(), ["editor:null"])
 })
 
+test("workflow node instructions editor ignores stale open focus timers after close and reopen", () => {
+  const callbacks: Array<() => void> = []
+  let editor: WorkflowNodeInstructionsEditor | null = null
+  const focused: string[] = []
+  const controller = createWorkflowNodeInstructionsEditorController<string>({
+    getEditor: () => editor,
+    setEditor: (next) => { editor = next },
+    workflowScreenShowing: () => true,
+    setWorkspaceScreenMode: () => {},
+    rebuildTranscript: () => {},
+    scheduleTimer: (cb) => {
+      callbacks.push(cb)
+      return `t-${callbacks.length}`
+    },
+    focusPromptInput: () => {},
+  })
+
+  controller.open("wf-1", "n-1", "draft-1")
+  controller.close()
+  controller.setInputRef({ focus: () => { focused.push("after-close") } })
+  callbacks[0]?.()
+  assert.equal(focused.length, 0)
+
+  controller.open("wf-1", "n-2", "draft-2")
+  controller.setInputRef({ focus: () => { focused.push("reopened") } })
+  callbacks[0]?.()
+  assert.equal(focused.length, 0)
+  callbacks[1]?.()
+  assert.deepEqual(focused, ["reopened"])
+})
+
 function createHarness(options: {
   editor?: WorkflowNodeInstructionsEditor | null
   workflowScreenShowing?: boolean
