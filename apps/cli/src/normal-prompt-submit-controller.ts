@@ -80,7 +80,10 @@ export function createNormalPromptSubmitController(
 
   const continuing = new Set<string>()
   const retryableTurnId = (agentId: string | null) => {
-    const activity = agentId ? deps.getSession().agent_activity?.[agentId] : null
+    const activityMap = deps.getSession().agent_activity
+    const activity = agentId && activityMap && Object.prototype.hasOwnProperty.call(activityMap, agentId)
+      ? activityMap[agentId]
+      : null
     const turn = activity?.last_completed_turn
     const outcome = turn?.outcome
     return outcome?.retryable && outcome.kind !== "completed" && outcome.kind !== "cancelled"
@@ -106,8 +109,11 @@ export function createNormalPromptSubmitController(
       const rawAttachments = promptSubmissionAttachmentsToParts(deps.getPendingAttachments())
       let rejectedTarget: {sessionId: string; agentId: string} | undefined
       let submissionUi: SubmittedPromptUiSnapshot | null = null
+      const initialSessionId = deps.getSessionId()
+      const initialAttachment = deps.getAttachment()
+      const isSameSession = () => deps.getSessionId() === initialSessionId
       try {
-        if (!deps.getAttachment()) {
+        if (!initialAttachment) {
           deps.flashFooter("No session attached.", "error")
           deps.clearPromptText()
           return
@@ -115,6 +121,9 @@ export function createNormalPromptSubmitController(
         // Consume this Enter before focus or attachment preparation can yield.
         submissionUi = deps.beginSubmittedPromptUi(expectedTurnId ? "/continue" : rawPrompt)
         await deps.waitForPendingAgentFocusTransition()
+        if (!isSameSession()) {
+          return
+        }
         const requestedTargetAgentId = targetAgentIdOverride ?? deps.getFocusedAgentId()
         const targetAgentId = resolvePromptSubmissionTargetAgentId({
           requestedTargetAgentId,
@@ -143,7 +152,7 @@ export function createNormalPromptSubmitController(
         const addressedAgent = aliasRoute
           ? deps.getSession().agents.find(agent => agent.alias?.toLowerCase() === aliasRoute.alias.toLowerCase())
           : deps.getSession().agents.find(agent => agent.id === targetAgentId)
-        if (addressedAgent) rejectedTarget = {sessionId: deps.getSessionId(), agentId: addressedAgent.id}
+        if (addressedAgent) rejectedTarget = {sessionId: initialSessionId, agentId: addressedAgent.id}
         const accountBlock = deps.promptBlockReason?.(targetAgentId, aliasRoute?.alias ?? null)
         if (accountBlock) {
           deps.flashFooter(accountBlock, "error")
@@ -153,12 +162,18 @@ export function createNormalPromptSubmitController(
         const attachments = await deps.preparePromptAttachmentsForSubmit(rawAttachments, {
           inlineLocalFiles: deps.shouldInlineLocalFiles(),
         })
+        if (!isSameSession()) {
+          return
+        }
         if (expectedTurnId && retryableTurnId(targetAgentId) !== expectedTurnId) {
           deps.restoreFailedPromptUi(submissionUi)
           refuseContinue()
           return
         }
         const submission = await deps.submitPrompt(attachment.id, targetAgentId, prompt, attachments)
+        if (!isSameSession()) {
+          return
+        }
         const payload = submission.payload
         const submittedTargetAgentId = submission.targetAgentId ?? targetAgentId
         deps.applySessionState(payload.session)
@@ -185,13 +200,16 @@ export function createNormalPromptSubmitController(
         })
         deps.setStatusLine(transition.statusLine)
         deps.updateSessionChrome()
-        deps.recordPromptAreaHistoryEntry(deps.getSessionId(), rawPrompt)
+        deps.recordPromptAreaHistoryEntry(initialSessionId, rawPrompt)
       } catch (error) {
         const rawError = error instanceof Error ? error.message : String(error)
         const message = formatError(error)
         deps.logError?.("prompt submission failed", {
           error: rawError,
         })
+        if (!isSameSession()) {
+          return
+        }
         deps.restoreFailedPromptUi(submissionUi)
         const transition = promptSubmissionFailureTransition({
           session: deps.getSession(),
