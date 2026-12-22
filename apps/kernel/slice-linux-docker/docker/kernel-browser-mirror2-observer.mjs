@@ -3536,7 +3536,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (depth > DEPTH || budget <= 0) return;
         if (node.nodeType === 3) { take(node.data); return; }
         if (node.nodeType === 1) {
-          if (['script', 'style', 'noscript', 'template'].includes(node.localName) || secretElement(node)) return;
+          if (['script', 'style', 'noscript', 'template'].includes(node.localName)) return;
+          // A vault-filled field shows its placeholder again once it is emptied; its value is never read.
+          if (secretElement(node)) { take(node.placeholder); return; }
           if (elements.length < 6000) elements.push(node);
           if (node.localName === 'input' || node.localName === 'textarea') {
             if (!(node.localName === 'input' && node.type === 'password')) take(node.value);

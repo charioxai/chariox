@@ -19,7 +19,7 @@ export function nativeFontRequirements(document, descriptor, hash) {
 // `installed` memoizes the per-machine answer. Self-contained: it is injected into the isolated world as source.
 export function nativeAbsentFonts(root, installed) {
   const view = root.defaultView;
-  if (!view || root.fonts.size > 4096) return [];
+  if (!view || typeof view.getComputedStyle !== 'function' || root.fonts.size > 4096) return [];
   const generic = new Set(['serif', 'sans-serif', 'monospace', 'cursive', 'fantasy', 'system-ui', 'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded', 'math', 'emoji', 'fangsong', '-webkit-body', 'inherit', 'initial', 'unset']);
   const faces = new Set();
   for (const font of root.fonts) faces.add(font.family.replace(/^(['"])(.*)\1$/, '$2').trim().toLowerCase());
