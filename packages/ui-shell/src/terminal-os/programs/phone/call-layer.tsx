@@ -89,13 +89,19 @@ function useTopLayerPopover(
         if (isModal) dialogs.add(record.target)
         if (had !== isModal || isModal) changed = true
       }
+      if (dialogs.size === 0 && !changed) {
+        if (host.parentElement !== desktop) position()
+        return
+      }
+      let nextParent: Element = desktop
       for (const dialog of dialogs) {
         if (!dialog.isConnected) {
           dialogs.delete(dialog)
           changed = true
+        } else {
+          nextParent = dialog
         }
       }
-      const nextParent = [...dialogs].at(-1) ?? desktop
       if (changed || host.parentElement !== nextParent) position()
     })
     observer.observe(doc.body, { subtree: true, childList: true, attributeFilter: ["open"] })

@@ -11,7 +11,7 @@ export function usePanelResize() {
     const doc = event.currentTarget.ownerDocument
     const end = () => { doc.removeEventListener("pointermove", move); doc.removeEventListener("pointerup", end); doc.removeEventListener("pointercancel", end); stop.current = null }
     stop.current = end
-    doc.addEventListener("pointermove", move); doc.addEventListener("pointerup", end); doc.addEventListener("pointercancel", end)
+    doc.addEventListener("pointermove", move, { passive: true }); doc.addEventListener("pointerup", end, { passive: true }); doc.addEventListener("pointercancel", end, { passive: true })
   }
 }
 

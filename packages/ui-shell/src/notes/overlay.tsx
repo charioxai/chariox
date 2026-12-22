@@ -201,7 +201,7 @@ export function mountNotesOverlay(deps: {
       if (active && performance.now() < until) frame = requestAnimationFrame(watch)
     }
   }
-  const scheduleFrame = () => { if (active && !frame) frame = requestAnimationFrame(watch) }
+  const scheduleFrame = () => { if (active && !frame && !document.hidden) frame = requestAnimationFrame(watch) }
   // Only run per-frame tracking when a note surface, selection, or composer is actually active;
   // ordinary phone taps, typing, scrolling, and animations draw zero Notes rAF frames.
   const wake = () => {
@@ -266,7 +266,7 @@ export function mountNotesOverlay(deps: {
   window.addEventListener("keydown", selectionKeyDown, { capture: true, passive: true })
   window.addEventListener("keyup", settled, { capture: true, passive: true })
   place()
-  document.addEventListener("load", wakeOnStructure, true)
+  document.addEventListener("load", wakeOnStructure, { capture: true, passive: true })
   const observer = new MutationObserver(wakeOnStructure); observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["open"] })
   const disposeSelection = selectionLayer.mount(() => controller.composing)
   let polling = false
