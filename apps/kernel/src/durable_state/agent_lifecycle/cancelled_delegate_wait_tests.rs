@@ -28,11 +28,18 @@ fn add(
     task.task_id = id.into();
     task.prompt_id = id.into();
     task.room_id = room.into();
-    task.state = if id.starts_with("waiting") {
-        ExecutionState::Waiting
-    } else {
-        ExecutionState::Done
-    };
+    task.state = ExecutionState::Done;
+    if id.starts_with("waiting") {
+        task.state = ExecutionState::Waiting;
+        // A waiting task without a wait is refused as corrupt.
+        task.wait = Some(AgentWait {
+            registration_ids: vec!["registration".into()],
+            deadline_ms: Some(2),
+            started_at_ms: 1,
+            inbox_cursor: 0,
+            last_checked_at_ms: 1,
+        });
+    }
     (task.reason, task.obligations) = (change.0.into(), change.1);
     insert(f, &task, &serde_json::to_string(&task).unwrap());
 }
