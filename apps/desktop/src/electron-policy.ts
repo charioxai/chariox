@@ -10,6 +10,7 @@ export const DEFAULT_CLOUD_CONTROL_PLANE_URL = DEFAULT_CONTROL_PLANE_URL
 export const MAX_AUTH_ORIGIN_HOPS = 6
 export const ELECTRON_ERR_ABORTED = -3
 export const ELECTRON_ERR_CONNECTION_REFUSED = -102
+export const LOAD_ERROR_RETRY_PREFIX = "https://retry.chariox.invalid/"
 
 export type ElectronLaunchMode = "auto" | "local" | "cloud"
 
@@ -117,6 +118,8 @@ export type ElectronNavigationDecision = "allow" | "open-external" | "deny"
 export type ElectronWindowOpenDecision = "allow-app-window" | "open-external" | "deny"
 
 export interface ElectronWebContentsGuard {
+  onDidStartNavigation(url: string): void
+  onDidFailLoad(): void
   onWillRedirect(currentUrl: string, nextUrl: string): "allow" | "deny"
   onWillNavigate(currentUrl: string, nextUrl: string): ElectronNavigationDecision
   onDidNavigate(url: string): void
@@ -311,6 +314,144 @@ export function resolveActivateMode(
   return lastSurfaceMode === "cloud" ? "cloud" : "auto"
 }
 
+export function createLoadErrorRetryHref(nonce: string): string {
+  return `${LOAD_ERROR_RETRY_PREFIX}${encodeURIComponent(nonce)}`
+}
+
+export function sanitizeDisplayUrl(rawUrl: string): string {
+  const parsed = URL.parse(rawUrl)
+  if (!parsed || parsed.origin === "null") return rawUrl.slice(0, 200)
+  return `${parsed.origin}${parsed.pathname}`.slice(0, 200)
+}
+
+export function formatLoadErrorMessage(
+  error: unknown,
+  mode: "local" | "cloud",
+): { readonly title: string; readonly message: string; readonly detail: string | null } {
+  const title = mode === "local" ? "Cannot open local machine" : "Cannot open Chariox Cloud"
+  const message = mode === "local"
+    ? "Start Chariox on this machine with the local interface enabled, then try again."
+    : "Check your network connection and Chariox Cloud address, then try again."
+  let detail: string | null = null
+  if (error && typeof error === "object") {
+    const record = error as { readonly code?: unknown; readonly message?: unknown }
+    if (typeof record.code === "string" && record.code.trim()) {
+      detail = record.code.trim()
+    } else if (typeof record.message === "string" && record.message.trim()) {
+      detail = record.message.trim().slice(0, 200)
+    }
+  } else if (typeof error === "string" && error.trim()) {
+    detail = error.trim().slice(0, 200)
+  }
+  return { title, message, detail }
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll("\"", "&quot;")
+    .replaceAll("'", "&#39;")
+}
+
+export function buildLoadErrorPageHtml(params: {
+  readonly title: string
+  readonly message: string
+  readonly detail?: string | null
+  readonly targetUrl?: string | null
+  readonly retryHref: string
+}): string {
+  const safeTitle = escapeHtml(params.title)
+  const safeMessage = escapeHtml(params.message)
+  const safeTarget = params.targetUrl ? escapeHtml(sanitizeDisplayUrl(params.targetUrl)) : ""
+  const safeDetail = params.detail ? escapeHtml(params.detail.slice(0, 240)) : ""
+  const safeRetryHref = escapeHtml(params.retryHref)
+  const metaLines = [
+    safeTarget ? `<div class="meta-row" data-error-target>${safeTarget}</div>` : "",
+    safeDetail ? `<div class="meta-row" data-error-detail>${safeDetail}</div>` : "",
+  ].filter(Boolean).join("")
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${safeTitle}</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: Canvas;
+    color: CanvasText;
+  }
+  main {
+    width: 100%;
+    max-width: 440px;
+    padding: 28px;
+    border-radius: 14px;
+    border: 1px solid color-mix(in srgb, CanvasText 16%, transparent);
+    background: color-mix(in srgb, Canvas 94%, CanvasText 6%);
+  }
+  h1 { margin: 0 0 10px; font-size: 20px; line-height: 1.3; font-weight: 600; }
+  p { margin: 0 0 16px; font-size: 14px; line-height: 1.5; opacity: 0.85; }
+  .meta {
+    margin: 0 0 20px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: color-mix(in srgb, CanvasText 7%, transparent);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    line-height: 1.45;
+    word-break: break-word;
+  }
+  .meta-row + .meta-row { margin-top: 4px; opacity: 0.8; }
+  .actions { display: flex; gap: 10px; align-items: center; }
+  .retry {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 36px;
+    padding: 0 16px;
+    border-radius: 8px;
+    background: AccentColor;
+    color: AccentColorText;
+    font-size: 14px;
+    font-weight: 600;
+    text-decoration: none;
+  }
+  .retry:focus-visible { outline: 2px solid AccentColor; outline-offset: 2px; }
+</style>
+</head>
+<body>
+  <main data-chariox-load-error="true">
+    <h1>${safeTitle}</h1>
+    <p>${safeMessage}</p>
+    ${metaLines ? `<div class="meta">${metaLines}</div>` : ""}
+    <div class="actions">
+      <a class="retry" role="button" data-action="retry" href="${safeRetryHref}">Retry</a>
+    </div>
+  </main>
+</body>
+</html>`
+}
+
+export function buildLoadErrorDataUrl(params: {
+  readonly title: string
+  readonly message: string
+  readonly detail?: string | null
+  readonly targetUrl?: string | null
+  readonly retryHref: string
+}): string {
+  return `data:text/html;charset=utf-8,${encodeURIComponent(buildLoadErrorPageHtml(params))}`
+}
+
 function originOf(rawUrl: string | null | undefined): string | null {
   if (!rawUrl) return null
   const parsed = URL.parse(rawUrl)
@@ -322,6 +463,28 @@ function isControlPlaneAuthStart(rawUrl: string, controlPlaneOrigin: string): bo
   const parsed = URL.parse(rawUrl)
   if (!parsed || parsed.origin !== controlPlaneOrigin) return false
   return parsed.pathname === "/auth" || parsed.pathname.startsWith("/auth/") || parsed.pathname === "/login"
+}
+
+const HOSTED_ACCESS_GATE_HOST_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.cloudflareaccess\.com$/
+const HOSTED_ACCESS_GATE_AUXILIARY_ORIGINS = new Set<string>([
+  "https://dash.cloudflare.com",
+  "https://oauth-callbacks.cloudflareaccess.com",
+])
+
+function isHostedAccessGateLoginUrl(rawUrl: string, controlPlaneOrigin: string): boolean {
+  const parsed = URL.parse(rawUrl)
+  const controlPlane = URL.parse(controlPlaneOrigin)
+  if (!parsed || !controlPlane) return false
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password) return false
+  const gateHost = parsed.hostname.toLowerCase()
+  if (!HOSTED_ACCESS_GATE_HOST_RE.test(gateHost)) return false
+  const targetHost = controlPlane.hostname.toLowerCase()
+  const prefix = `/cdn-cgi/access/login/${targetHost}`
+  return parsed.pathname === prefix || parsed.pathname.startsWith(`${prefix}/`)
+}
+
+function isHostedAccessGateOriginAllowed(nextOrigin: string, gateOrigin: string): boolean {
+  return nextOrigin === gateOrigin || HOSTED_ACCESS_GATE_AUXILIARY_ORIGINS.has(nextOrigin)
 }
 
 export function createElectronSecurityPolicy(initial: {
@@ -353,11 +516,14 @@ export function createElectronSecurityPolicy(initial: {
     },
     createWebContentsGuard() {
       let authOrigin: string | null = null
+      let hostedAccessGateOrigin: string | null = null
       let pendingAuthRedirect = false
+      let pendingNavigationOrigin: string | null = null
       let authOriginHops = 0
 
       const resetAuth = (url: string): void => {
         authOrigin = null
+        hostedAccessGateOrigin = null
         authOriginHops = 0
         pendingAuthRedirect = isControlPlaneAuthStart(url, controlPlaneOrigin)
       }
@@ -374,40 +540,107 @@ export function createElectronSecurityPolicy(initial: {
         get activeAuthOrigin() {
           return authOrigin
         },
+        onDidStartNavigation(url) {
+          const nextOrigin = originOf(url)
+          pendingNavigationOrigin = nextOrigin
+          if (isTrustedAppOrigin(url)) {
+            resetAuth(url)
+          }
+        },
+        onDidFailLoad() {
+          pendingNavigationOrigin = null
+        },
         onWillRedirect(currentUrl, nextUrl) {
+          const sourceOrigin = pendingNavigationOrigin ?? originOf(currentUrl)
+          const parsedNext = URL.parse(nextUrl)
+          const nextOrigin = parsedNext && parsedNext.origin !== "null" ? parsedNext.origin : null
+
+          if (hostedAccessGateOrigin !== null) {
+            if (nextOrigin === controlPlaneOrigin) {
+              resetAuth(nextUrl)
+              pendingNavigationOrigin = nextOrigin
+              return "allow"
+            }
+            if (parsedNext?.protocol === "https:" && nextOrigin !== null
+              && isHostedAccessGateOriginAllowed(nextOrigin, hostedAccessGateOrigin)
+              && stepAuthOrigin(nextOrigin)) {
+              pendingNavigationOrigin = nextOrigin
+              return "allow"
+            }
+            return "deny"
+          }
+
           if (isTrustedAppOrigin(nextUrl)) {
             resetAuth(nextUrl)
+            pendingNavigationOrigin = nextOrigin
             return "allow"
           }
-          const parsedNext = URL.parse(nextUrl)
-          if (parsedNext?.protocol === "https:" && parsedNext.origin !== "null"
+
+          if (sourceOrigin === controlPlaneOrigin
+            && isHostedAccessGateLoginUrl(nextUrl, controlPlaneOrigin)
+            && nextOrigin !== null) {
+            pendingAuthRedirect = false
+            hostedAccessGateOrigin = nextOrigin
+            authOrigin = nextOrigin
+            authOriginHops = 1
+            pendingNavigationOrigin = nextOrigin
+            return "allow"
+          }
+
+          if (parsedNext?.protocol === "https:" && nextOrigin !== null
             && (pendingAuthRedirect || isControlPlaneAuthStart(currentUrl, controlPlaneOrigin) || authOrigin !== null)) {
             pendingAuthRedirect = false
-            return stepAuthOrigin(parsedNext.origin) ? "allow" : "deny"
+            if (stepAuthOrigin(nextOrigin)) {
+              pendingNavigationOrigin = nextOrigin
+              return "allow"
+            }
+            return "deny"
           }
           return "deny"
         },
         onWillNavigate(currentUrl, nextUrl) {
+          if (nextUrl.startsWith(LOAD_ERROR_RETRY_PREFIX)) {
+            return "deny"
+          }
+          const parsedNext = URL.parse(nextUrl)
+          const nextOrigin = parsedNext && parsedNext.origin !== "null" ? parsedNext.origin : null
+
+          if (hostedAccessGateOrigin !== null) {
+            if (nextOrigin === controlPlaneOrigin) {
+              resetAuth(nextUrl)
+              return "allow"
+            }
+            if (parsedNext?.protocol === "https:" && nextOrigin !== null
+              && isHostedAccessGateOriginAllowed(nextOrigin, hostedAccessGateOrigin)
+              && stepAuthOrigin(nextOrigin)) {
+              return "allow"
+            }
+            return parsedNext?.protocol === "https:" ? "open-external" : "deny"
+          }
+
           if (isTrustedAppOrigin(nextUrl)) {
             resetAuth(nextUrl)
             return "allow"
           }
-          const parsedNext = URL.parse(nextUrl)
-          if (parsedNext?.protocol === "https:" && parsedNext.origin !== "null") {
+          if (parsedNext?.protocol === "https:" && nextOrigin !== null) {
             if (pendingAuthRedirect || isControlPlaneAuthStart(currentUrl, controlPlaneOrigin) || authOrigin !== null) {
               pendingAuthRedirect = false
-              return stepAuthOrigin(parsedNext.origin) ? "allow" : "open-external"
+              return stepAuthOrigin(nextOrigin) ? "allow" : "open-external"
             }
             return "open-external"
           }
           return "deny"
         },
         onDidNavigate(url) {
+          pendingNavigationOrigin = null
           if (isTrustedAppOrigin(url)) {
             resetAuth(url)
           }
         },
         onWindowOpen(nextUrl) {
+          if (nextUrl.startsWith(LOAD_ERROR_RETRY_PREFIX)) {
+            return "deny"
+          }
           if (isTrustedAppOrigin(nextUrl)) {
             return "allow-app-window"
           }

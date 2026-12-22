@@ -1,19 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import test from "node:test"
 import {
   buildContextMenuSpec,
   buildElectronMenuSpec,
+  buildLoadErrorDataUrl,
+  buildLoadErrorPageHtml,
   controlPlaneLaunchUrl,
   createElectronSecurityPolicy,
+  createLoadErrorRetryHref,
   DEFAULT_CLOUD_CONTROL_PLANE_URL,
   ELECTRON_ERR_ABORTED,
   ELECTRON_ERR_CONNECTION_REFUSED,
+  formatLoadErrorMessage,
   isBenignLoadAbort,
   MAX_AUTH_ORIGIN_HOPS,
   parseElectronLaunchOptions,
   resolveActivateMode,
   resolveElectronLaunchTarget,
+  sanitizeDisplayUrl,
   shouldRecoverLocalReload,
 } from "./electron-policy.js"
 
@@ -244,4 +250,132 @@ test("local reload recovery, benign abort detection, and Dock activate mode pres
   assert.equal(resolveActivateMode("local", "auto"), "auto")
   assert.equal(resolveActivateMode("cloud", "local"), "local")
   assert.equal(resolveActivateMode("local", "cloud"), "cloud")
+})
+
+test("tracker#390 (a): load failures render an in-window error page with Retry and electron.ts never calls dialog.showErrorBox", () => {
+  const electronSource = readFileSync(new URL("../src/electron.ts", import.meta.url), "utf8")
+  assert.equal(
+    electronSource.includes("showErrorBox"),
+    false,
+    "electron.ts must render load failures inside the window instead of blocking with dialog.showErrorBox",
+  )
+
+  const retryHref = createLoadErrorRetryHref("abc123")
+  assert.equal(retryHref, "https://retry.chariox.invalid/abc123")
+  const retryGuard = createElectronSecurityPolicy({
+    localOrigin: null,
+    controlPlaneOrigin: "https://staging.chariox.com",
+  }).createWebContentsGuard()
+  assert.equal(retryGuard.onWillNavigate("https://staging.chariox.com/terminal", retryHref), "deny")
+  assert.equal(retryGuard.onWindowOpen(retryHref), "deny")
+  assert.equal(
+    sanitizeDisplayUrl("http://127.0.0.1:41234/terminal?local_ui=1#local_ui_ticket=secret-token"),
+    "http://127.0.0.1:41234/terminal",
+    "query and hash secrets must never be rendered in error pages",
+  )
+
+  const formatted = formatLoadErrorMessage(
+    Object.assign(new Error("ERR_CERT_AUTHORITY_INVALID (-202) loading 'https://chariox.com/terminal'"), {
+      code: "ERR_CERT_AUTHORITY_INVALID",
+    }),
+    "cloud",
+  )
+  assert.equal(formatted.title, "Cannot open Chariox Cloud")
+  assert.match(formatted.detail ?? "", /ERR_CERT_AUTHORITY_INVALID/)
+
+  const html = buildLoadErrorPageHtml({
+    title: formatted.title,
+    message: formatted.message,
+    detail: "<script>alert(1)</script> ERR_CERT_AUTHORITY_INVALID",
+    targetUrl: "https://chariox.com/terminal?secret=1#frag",
+    retryHref,
+  })
+  assert.match(html, /Cannot open Chariox Cloud/)
+  assert.match(html, /data-action="retry"/)
+  assert.match(html, new RegExp(`href="${retryHref}"`))
+  assert.match(html, />Retry</)
+  assert.equal(html.includes("<script>"), false, "error detail must be HTML-escaped")
+  assert.equal(html.includes("secret=1"), false, "query params must be stripped from displayed target URL")
+  assert.equal(html.includes("#frag"), false, "hash fragments must be stripped from displayed target URL")
+
+  const dataUrl = buildLoadErrorDataUrl({
+    title: formatted.title,
+    message: formatted.message,
+    detail: formatted.detail,
+    targetUrl: "https://chariox.com/terminal",
+    retryHref,
+  })
+  assert.ok(dataUrl.startsWith("data:text/html;charset=utf-8,"))
+})
+
+test("tracker#390 (b): hosted Cloudflare Access sign-in gate is allowed only as a bounded redirect from Cloud and only back to Cloud", () => {
+  const policy = createElectronSecurityPolicy({
+    localOrigin: "http://127.0.0.1:41234",
+    controlPlaneOrigin: "https://staging.chariox.com",
+  })
+  const gateOrigin = "https://crimson-night-6bcd.cloudflareaccess.com"
+  const gateLoginUrl = `${gateOrigin}/cdn-cgi/access/login/staging.chariox.com?kid=abc&redirect_url=%2Fterminal`
+  const gateVerifyUrl = `${gateOrigin}/cdn-cgi/access/verify-code/staging.chariox.com?kid=abc&redirect_url=%2Fterminal`
+  const cfIdpUrl = "https://dash.cloudflare.com/oauth2/auth?client_id=123&redirect_uri=https%3A%2F%2Foauth-callbacks.cloudflareaccess.com%2Fcdn-cgi%2Faccess%2Foutbound-oauth-callback"
+  const cfCallbackUrl = "https://oauth-callbacks.cloudflareaccess.com/cdn-cgi/access/outbound-oauth-callback?code=ok"
+  const gateCallbackUrl = `${gateOrigin}/cdn-cgi/access/callback?code=ok`
+  const returnAuthorizedUrl = "https://staging.chariox.com/cdn-cgi/access/authorized?nonce=xyz"
+
+  // Open navigation or popup to the sign-in gate is NOT allowed without a Cloud redirect.
+  const openNavGuard = policy.createWebContentsGuard()
+  assert.equal(openNavGuard.onWillNavigate("https://staging.chariox.com/terminal", gateLoginUrl), "open-external")
+  assert.equal(openNavGuard.onWindowOpen(gateLoginUrl), "open-external")
+  // Redirect from local kernel or untrusted origin to Cloudflare Access is DENIED.
+  assert.equal(openNavGuard.onWillRedirect("http://127.0.0.1:41234/terminal", gateLoginUrl), "deny")
+  assert.equal(openNavGuard.onWillRedirect("https://evil.example/", gateLoginUrl), "deny")
+  // Redirect from Cloud to a Cloudflare Access gate for a DIFFERENT hostname is DENIED.
+  openNavGuard.onDidStartNavigation("https://staging.chariox.com/terminal")
+  assert.equal(
+    openNavGuard.onWillRedirect("", `${gateOrigin}/cdn-cgi/access/login/other.example.com?redirect_url=%2F`),
+    "deny",
+  )
+  // Redirect from Cloud to an unrelated host is still DENIED.
+  openNavGuard.onDidStartNavigation("https://staging.chariox.com/terminal")
+  assert.equal(openNavGuard.onWillRedirect("", "https://evil.example/phish"), "deny")
+
+  // Initial Cloud load (contents.getURL() === "") redirected by staging.chariox.com to Cloudflare Access:
+  const guard = policy.createWebContentsGuard()
+  guard.onDidStartNavigation("https://staging.chariox.com/terminal")
+  assert.equal(guard.onWillRedirect("", gateLoginUrl), "allow")
+  assert.equal(guard.activeAuthOrigin, gateOrigin)
+  // Permissions remain fenced on the sign-in gate origin.
+  assert.equal(policy.evaluatePermission("media", gateLoginUrl, gateLoginUrl), false)
+  // Same-origin PIN submission on the gate is allowed.
+  guard.onDidNavigate(gateLoginUrl)
+  assert.equal(guard.onWillNavigate(gateLoginUrl, gateVerifyUrl), "allow")
+  // While on the gate, arbitrary external origins and local kernel are NOT allowed.
+  assert.equal(guard.onWillRedirect(gateLoginUrl, "https://evil.example/phish"), "deny")
+  assert.equal(guard.onWillNavigate(gateLoginUrl, "https://evil.example/phish"), "open-external")
+  assert.equal(guard.onWillRedirect(gateLoginUrl, "http://127.0.0.1:41234/terminal"), "deny")
+  assert.equal(guard.onWillNavigate(gateLoginUrl, "http://127.0.0.1:41234/terminal"), "deny")
+  // Returning back to our Cloud address is allowed and immediately ends the gate hop.
+  assert.equal(guard.onWillRedirect(gateVerifyUrl, returnAuthorizedUrl), "allow")
+  assert.equal(guard.activeAuthOrigin, null)
+  guard.onDidNavigate("https://staging.chariox.com/terminal")
+  assert.equal(guard.onWillNavigate("https://staging.chariox.com/terminal", gateLoginUrl), "open-external")
+
+  // Switching from local window -> Cloud load (contents.getURL() still localOrigin during 302):
+  const switchGuard = policy.createWebContentsGuard()
+  switchGuard.onDidStartNavigation("https://staging.chariox.com/terminal")
+  assert.equal(switchGuard.onWillRedirect("http://127.0.0.1:41234/terminal", gateLoginUrl), "allow")
+  // Cloudflare IdP OAuth hop from the active Cloudflare Access gate -> callback -> back to staging:
+  switchGuard.onDidNavigate(gateLoginUrl)
+  assert.equal(switchGuard.onWillNavigate(gateLoginUrl, cfIdpUrl), "allow")
+  assert.equal(switchGuard.onWillRedirect(cfIdpUrl, cfCallbackUrl), "allow")
+  assert.equal(switchGuard.onWillRedirect(cfCallbackUrl, gateCallbackUrl), "allow")
+  assert.equal(switchGuard.onWillRedirect(gateCallbackUrl, returnAuthorizedUrl), "allow")
+  assert.equal(switchGuard.activeAuthOrigin, null)
+  switchGuard.onDidNavigate("https://staging.chariox.com/terminal")
+  assert.equal(switchGuard.onWillNavigate("https://staging.chariox.com/terminal", cfIdpUrl), "open-external")
+})
+
+test("tracker#390 (c): default Cloud address without configuration points to the live Cloud origin", () => {
+  assert.equal(DEFAULT_CLOUD_CONTROL_PLANE_URL, "https://staging.chariox.com")
+  const opts = parseElectronLaunchOptions([], {})
+  assert.equal(opts.controlPlaneUrl.href, "https://staging.chariox.com/terminal")
 })
