@@ -4,7 +4,7 @@ import { createContext, useContext, useLayoutEffect, useMemo, useReducer, useRef
 import type { ClientStorage } from "@chariox/terminal-domain"
 import { placeOfReader, readPanePlace, savePanePlace, scrollTopOfPlace, type PaneAddress, type PanePlace, type TurnBox } from "@chariox/terminal-os-model"
 import { reportUiError } from "./ui-error.js"
-import { END_GAP, hasLayout } from "./use-pane-scroll.js"
+import { END_GAP, hasBox } from "./use-pane-scroll.js"
 
 /** Where panes keep the place their reader left them: the signed-in person's client storage. Absent until the person is known. */
 export const PanePlaceContext = createContext<{ readonly storage: ClientStorage; readonly principal: string } | null>(null)
@@ -115,10 +115,11 @@ export function usePanePlace(area: RefObject<HTMLElement | null>, place: (where:
     let timer: ReturnType<typeof setTimeout> | undefined
     let scrollFrame = 0
     let dirty = false
-    const capturePlace = (allowHiddenDocument = false) => {
+    const capturePlace = () => {
       dirty = false
-      // A pane that is not laid out (hidden, or not drawn yet) reports no position worth keeping.
-      if (!visit.current.settled || visit.current.keeping || (!allowHiddenDocument && pane.ownerDocument.hidden) || pane.closest("[hidden]") || !hasLayout(pane)) return
+      // A pane that is not laid out (hidden, or not drawn yet) reports no position worth keeping. One in a page that just went to
+      // the background still stands where its reader left it.
+      if (!visit.current.settled || visit.current.keeping || pane.closest("[hidden]") || !hasBox(pane)) return
       const distanceFromEnd = pane.scrollHeight - pane.scrollTop - pane.clientHeight
       if (distanceFromEnd <= END_GAP) {
         latest = "end"
@@ -138,7 +139,7 @@ export function usePanePlace(area: RefObject<HTMLElement | null>, place: (where:
       if (scrollFrame) {
         if (typeof view.cancelAnimationFrame === "function") view.cancelAnimationFrame(scrollFrame)
         scrollFrame = 0
-        if (dirty) capturePlace(true)
+        if (dirty) capturePlace()
       }
       if (latest === null) return
       const saved = savePanePlace(memory.storage, memory.principal, address, latest)

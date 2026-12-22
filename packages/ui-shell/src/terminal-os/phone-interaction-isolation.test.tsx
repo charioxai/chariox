@@ -14649,6 +14649,7 @@ test("1394 Wave 157 follow-up: usePanePlace preserves pending scroll capture acr
   const prevRAF = window.requestAnimationFrame
   const prevCAF = window.cancelAnimationFrame
   const prevHiddenDesc = Object.getOwnPropertyDescriptor(document, "hidden")
+  const prevVisibilityDesc = Object.getOwnPropertyDescriptor(document, "visibilityState")
   const rafQueue: FrameRequestCallback[] = []
   window.requestAnimationFrame = ((cb: FrameRequestCallback) => { rafQueue.push(cb); return rafQueue.length }) as typeof window.requestAnimationFrame
   window.cancelAnimationFrame = () => {}
@@ -14666,11 +14667,12 @@ test("1394 Wave 157 follow-up: usePanePlace preserves pending scroll capture acr
   }
   const address = { kernelId: "k1" as import("@chariox/terminal-domain").KernelId, roomId: "r1", agentId: "a1" }
 
-  const runScenario = async (mode: "unmount" | "pagehide" | "hidden-pane") => {
+  const runScenario = async (mode: "unmount" | "pagehide" | "visibilitychange" | "hidden-pane") => {
     store.clear()
     rafQueue.length = 0
     let docHidden = false
     Object.defineProperty(document, "hidden", { configurable: true, get: () => docHidden })
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => (docHidden ? "hidden" : "visible") })
 
     const host = document.createElement("div")
     document.body.appendChild(host)
@@ -14735,9 +14737,10 @@ test("1394 Wave 157 follow-up: usePanePlace preserves pending scroll capture acr
         await act(async () => { root.unmount() })
         assert.deepEqual(readPanePlace(storage, "p1", address), { turnId: "t2", offset: 60 })
       } else {
-        // pagehide while document.hidden is already true before queued rAF runs must still capture and persist t2.
+        // The page goes to the background before the queued rAF runs: both visibility properties change, and t2 is still persisted.
         docHidden = true
-        window.dispatchEvent(new window.Event("pagehide"))
+        if (mode === "pagehide") window.dispatchEvent(new window.Event("pagehide"))
+        else document.dispatchEvent(new window.Event("visibilitychange"))
         assert.deepEqual(readPanePlace(storage, "p1", address), { turnId: "t2", offset: 60 })
         await act(async () => { root.unmount() })
       }
@@ -14745,12 +14748,15 @@ test("1394 Wave 157 follow-up: usePanePlace preserves pending scroll capture acr
       host.remove()
       if (prevHiddenDesc) Object.defineProperty(document, "hidden", prevHiddenDesc)
       else delete (document as unknown as Record<string, unknown>).hidden
+      if (prevVisibilityDesc) Object.defineProperty(document, "visibilityState", prevVisibilityDesc)
+      else delete (document as unknown as Record<string, unknown>).visibilityState
     }
   }
 
   try {
     await runScenario("unmount")
     await runScenario("pagehide")
+    await runScenario("visibilitychange")
     await runScenario("hidden-pane")
   } finally {
     window.requestAnimationFrame = prevRAF
