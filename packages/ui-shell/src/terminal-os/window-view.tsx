@@ -217,7 +217,9 @@ export const WindowView = memo(function WindowView({ phone, hidden, putAway = fa
     : tabs
   // Working in a sub-window makes its tab the window's selected one: the Prompt bar and the shortcuts follow the selected tab.
   const selectSubwindow = (tab: WindowTab) => { if (tab.id !== active.id) actions.selectTab(frame.id, tab.id) }
+  // A split shows every tab it holds, so an App in it counts even while another tab is selected and the App never was.
   const preserveAppLayout = mountedTabs.some(tab => tab.kind === "app-view")
+    || (split !== null && allTabs.some(tab => tab.kind === "app-view" && split.slots.includes(tab.id)))
   const activeFeature = active.kind === "feature" && typeof active.feature === "object" && active.feature !== null && typeof (active.feature as { id?: unknown }).id === "string"
     ? (active.feature as { id: string }).id
     : undefined
