@@ -62,9 +62,14 @@ export function createPromptSubmissionUiController(
       if (!snapshot || options.getPromptText() || options.getPendingAttachments().length > 0) {
         return false
       }
+      const currentSessionId = options.getSessionId()
+      if (currentSessionId !== null && snapshot.sessionId !== null && currentSessionId !== snapshot.sessionId) {
+        return false
+      }
 
       options.resetPromptHistoryNavigation()
-      options.setPendingAttachments(snapshot.attachments.map((file) => ({ ...file })))
+      const snapshotAttachments = Array.isArray(snapshot.attachments) ? snapshot.attachments : []
+      options.setPendingAttachments(snapshotAttachments.map((file) => ({ ...file })))
       options.setPromptText(snapshot.rawPrompt)
       options.syncPromptTextSnapshot()
       options.refreshAttachmentHighlights()

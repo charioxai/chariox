@@ -208,3 +208,29 @@ for (const next of ["text", "attachment"] as const) {
     assert.deepEqual(files, next === "attachment" ? [attachment("next")] : [])
   })
 }
+
+test("restore rejects cross-Room snapshots when attached to a different session", () => {
+  let text = ""
+  let files: PendingPromptAttachment[] = []
+  const controller = createPromptSubmissionUiController({
+    getPromptText: () => text,
+    getSessionId: () => "session-2",
+    getPendingAttachments: () => files,
+    resetPromptHistoryNavigation: () => {},
+    clearDraftPersistQueue: () => {},
+    clearPromptText: () => { text = "" },
+    setPromptText: (value) => { text = value },
+    syncPromptTextSnapshot: () => {},
+    clearPendingAttachments: () => { files = [] },
+    setPendingAttachments: (value) => { files = value },
+    refreshAttachmentHighlights: () => {},
+    syncCommandCenter: () => {},
+    retainPromptFocus: () => {},
+    clearCommandCenter: () => {},
+    schedulePromptDraftPersist: () => {},
+    updateSessionChrome: () => {},
+  })
+  assert.equal(controller.restore({ rawPrompt: "from room 1", attachments: [attachment("one")], sessionId: "session-1" }), false)
+  assert.equal(text, "")
+  assert.deepEqual(files, [])
+})
