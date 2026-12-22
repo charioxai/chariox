@@ -201,6 +201,7 @@ function installDirectVideoController(world, args) {
       try { emit(`ERR|${generation}|${reason}`); } catch {}
     };
     const stopLoops = () => {
+      clearWatchdog();
       if (sampleTimer !== null) { clearTimeout(sampleTimer); sampleTimer = null; }
       if (rvfcHandle !== null && typeof el.cancelVideoFrameCallback === 'function') {
         try { el.cancelVideoFrameCallback(rvfcHandle); } catch {}
@@ -224,12 +225,12 @@ function installDirectVideoController(world, args) {
       gotChunkForCurrentEncoder = false;
       const cfg = makeConfig(curBitrate, useSoftware);
       try {
-        encoder = new VideoEncoder({
+        const enc = new VideoEncoder({
           output(chunk) {
-            if (closed) return;
+            if (closed || encoder !== enc) return;
             gotChunkForCurrentEncoder = true;
             clearWatchdog();
-            if (chunk.byteLength > 3 * 1024 * 1024) return;
+            if (chunk.byteLength > 3 * 1024 * 1024) { forceKey = true; return; }
             const buf = new Uint8Array(chunk.byteLength);
             chunk.copyTo(buf);
             const acc = useSoftware ? (hardwareFallback ? 'swfb' : 'sw') : 'hw';
@@ -237,12 +238,13 @@ function installDirectVideoController(world, args) {
             try { emit(`${generation}|${kind}|${acc}|${Date.now()}|${base64(buf)}`); } catch {}
           },
           error() {
-            if (closed) return;
+            if (closed || encoder !== enc) return;
             if (!useSoftware) switchToSoftware();
             else fail('encode_error');
           },
         });
-        encoder.configure(cfg);
+        encoder = enc;
+        enc.configure(cfg);
         return true;
       } catch {
         closeEncoder();
@@ -273,7 +275,7 @@ function installDirectVideoController(world, args) {
           // A cold VideoToolbox session takes about five seconds. Encoder errors still fail immediately.
           hwWatchdog = setTimeout(() => {
             hwWatchdog = null;
-            if (!closed && !gotChunkForCurrentEncoder && !useSoftware) switchToSoftware();
+            if (!closed && !paused && !gotChunkForCurrentEncoder && !useSoftware) switchToSoftware();
           }, args.mac ? 8000 : 4000);
         }
       } catch {
