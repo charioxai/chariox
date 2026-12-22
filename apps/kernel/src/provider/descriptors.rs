@@ -29,6 +29,18 @@ pub(crate) struct ProviderCapabilities {
     /// The provider's server runs in a kernel PTY that a hot reload hands over to the next
     /// program, so its running turn continues.
     pub(crate) hands_over_pty_on_hot_reload: bool,
+    /// A waiting blocking tool call's MCP TCP socket can be handed over across hot reload.
+    pub(crate) hands_over_waiting_tool_call_on_hot_reload: bool,
+    /// Native skill inventory is scanned directly from the filesystem without a provider RPC.
+    pub(crate) reads_skill_inventory_from_filesystem: bool,
+    /// Disconnecting a shared login removes only the local credential file without revoking other holders.
+    pub(crate) discards_shared_login_locally: bool,
+    /// Label for the terminal sign-in response prompt.
+    pub(crate) login_response_label: &'static str,
+    /// Placeholder text for the terminal sign-in response prompt.
+    pub(crate) login_response_placeholder: &'static str,
+    /// Preference rank when importing duplicate MCP/skill capabilities across providers (lower wins).
+    pub(crate) capability_import_rank: u8,
     /// How the kernel reads the usage of this provider's accounts.
     pub(crate) account_usage_read: AccountUsageRead,
     /// A fresh account copy is verified by observing the provider's auth status, which also
@@ -92,7 +104,40 @@ pub(crate) struct ProviderDescriptor {
     pub(crate) hosts_third_party_models: bool,
     /// Non-retrying lookup of this provider's installed CLI binary on disk.
     pub(crate) peek_executable: fn() -> Option<std::path::PathBuf>,
+    /// Environment variable keys that select this provider's account root directories.
+    pub(crate) account_root_env_keys: &'static [&'static str],
+    /// Invalidates cached per-account endpoints/catalogs for `(owner_user_id, account_profile)`.
+    pub(crate) invalidate_account_cache: fn(&str, &str),
+    /// Reports whether a parsed auth JSON file contains a renewable OAuth login for this provider.
+    pub(crate) is_renewable_login: fn(&serde_json::Value) -> bool,
     pub(crate) capabilities: ProviderCapabilities,
+}
+
+fn nonempty_json_str(value: Option<&serde_json::Value>) -> bool {
+    value
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn claude_renewable_login(value: &serde_json::Value) -> bool {
+    nonempty_json_str(value.pointer("/claudeAiOauth/refreshToken"))
+}
+
+fn codex_renewable_login(value: &serde_json::Value) -> bool {
+    value.get("auth_mode").and_then(serde_json::Value::as_str) != Some("apikey")
+        && !nonempty_json_str(value.get("OPENAI_API_KEY"))
+        && nonempty_json_str(value.pointer("/tokens/refresh_token"))
+}
+
+fn opencode_renewable_login(value: &serde_json::Value) -> bool {
+    value.get("openai").is_some_and(|auth| {
+        auth.get("type").and_then(serde_json::Value::as_str) == Some("oauth")
+            && nonempty_json_str(auth.get("refresh"))
+    })
+}
+
+fn antigravity_renewable_login(value: &serde_json::Value) -> bool {
+    nonempty_json_str(value.get("refresh_token")) || nonempty_json_str(value.get("refreshToken"))
 }
 
 /// In the order a new agent prefers an account when the owner chose none.
@@ -112,6 +157,9 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
         ],
         hosts_third_party_models: false,
         peek_executable: super::claude::peek_claude_executable,
+        account_root_env_keys: &["CLAUDE_CONFIG_DIR"],
+        invalidate_account_cache: super::invalidate_claude_account_catalog,
+        is_renewable_login: claude_renewable_login,
         capabilities: ProviderCapabilities {
             native_login_command: true,
             waits_for_workflow_publication_completion: true,
@@ -124,6 +172,12 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
             reuses_run_for_mcp_continuation_reload: false,
             blocking_handoff_brief_utility: false,
             hands_over_pty_on_hot_reload: false,
+            hands_over_waiting_tool_call_on_hot_reload: true,
+            reads_skill_inventory_from_filesystem: true,
+            discards_shared_login_locally: true,
+            login_response_label: "Sign-in code",
+            login_response_placeholder: "Paste the whole code",
+            capability_import_rank: 2,
             account_usage_read: AccountUsageRead::CostsATurn,
             verifies_account_copy_by_auth_status: false,
             lease_account_handoff: LeaseAccountHandoff::TrackedCopy,
@@ -138,6 +192,9 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
         }],
         hosts_third_party_models: false,
         peek_executable: super::codex::peek_codex_executable,
+        account_root_env_keys: &["CODEX_HOME"],
+        invalidate_account_cache: super::invalidate_codex_account_endpoint,
+        is_renewable_login: codex_renewable_login,
         capabilities: ProviderCapabilities {
             native_login_command: false,
             waits_for_workflow_publication_completion: true,
@@ -150,6 +207,12 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
             reuses_run_for_mcp_continuation_reload: false,
             blocking_handoff_brief_utility: true,
             hands_over_pty_on_hot_reload: true,
+            hands_over_waiting_tool_call_on_hot_reload: true,
+            reads_skill_inventory_from_filesystem: false,
+            discards_shared_login_locally: true,
+            login_response_label: "Send response",
+            login_response_placeholder: "Enter your response",
+            capability_import_rank: 0,
             account_usage_read: AccountUsageRead::Free,
             verifies_account_copy_by_auth_status: false,
             lease_account_handoff: LeaseAccountHandoff::TrackedCopyOutsideManagedSlices,
@@ -164,6 +227,15 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
         }],
         hosts_third_party_models: true,
         peek_executable: super::opencode::peek_opencode_executable,
+        account_root_env_keys: &[
+            "OPENCODE_CONFIG_DIR",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+        ],
+        invalidate_account_cache: super::invalidate_opencode_account_endpoint,
+        is_renewable_login: opencode_renewable_login,
         capabilities: ProviderCapabilities {
             native_login_command: true,
             waits_for_workflow_publication_completion: false,
@@ -176,6 +248,12 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
             reuses_run_for_mcp_continuation_reload: true,
             blocking_handoff_brief_utility: false,
             hands_over_pty_on_hot_reload: true,
+            hands_over_waiting_tool_call_on_hot_reload: false,
+            reads_skill_inventory_from_filesystem: false,
+            discards_shared_login_locally: false,
+            login_response_label: "Send response",
+            login_response_placeholder: "Enter your response",
+            capability_import_rank: 1,
             account_usage_read: AccountUsageRead::Free,
             verifies_account_copy_by_auth_status: true,
             lease_account_handoff: LeaseAccountHandoff::Materialized,
@@ -190,6 +268,9 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
         }],
         hosts_third_party_models: false,
         peek_executable: super::antigravity::peek_antigravity_executable,
+        account_root_env_keys: &[super::ANTIGRAVITY_GEMINI_DIR_ENV, "GEMINI_HOME"],
+        invalidate_account_cache: super::invalidate_antigravity_account_catalog,
+        is_renewable_login: antigravity_renewable_login,
         capabilities: ProviderCapabilities {
             native_login_command: true,
             waits_for_workflow_publication_completion: true,
@@ -202,6 +283,12 @@ pub(crate) const PROVIDERS: [ProviderDescriptor; 4] = [
             reuses_run_for_mcp_continuation_reload: false,
             blocking_handoff_brief_utility: false,
             hands_over_pty_on_hot_reload: false,
+            hands_over_waiting_tool_call_on_hot_reload: false,
+            reads_skill_inventory_from_filesystem: true,
+            discards_shared_login_locally: false,
+            login_response_label: "Sign-in code",
+            login_response_placeholder: "Paste the code or callback URL",
+            capability_import_rank: 3,
             account_usage_read: AccountUsageRead::Free,
             verifies_account_copy_by_auth_status: true,
             lease_account_handoff: LeaseAccountHandoff::Materialized,
@@ -412,6 +499,9 @@ mod tests {
             ],
             hosts_third_party_models: false,
             peek_executable: || None,
+            account_root_env_keys: &[],
+            invalidate_account_cache: |_, _| {},
+            is_renewable_login: |_| false,
             capabilities: ProviderCapabilities {
                 native_login_command: true,
                 waits_for_workflow_publication_completion: true,
@@ -424,6 +514,12 @@ mod tests {
                 reuses_run_for_mcp_continuation_reload: false,
                 blocking_handoff_brief_utility: false,
                 hands_over_pty_on_hot_reload: false,
+                hands_over_waiting_tool_call_on_hot_reload: false,
+                reads_skill_inventory_from_filesystem: false,
+                discards_shared_login_locally: false,
+                login_response_label: "Send response",
+                login_response_placeholder: "Enter your response",
+                capability_import_rank: 4,
                 account_usage_read: AccountUsageRead::Unavailable,
                 verifies_account_copy_by_auth_status: false,
                 lease_account_handoff: LeaseAccountHandoff::Materialized,
