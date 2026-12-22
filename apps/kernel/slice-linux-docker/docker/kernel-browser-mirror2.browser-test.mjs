@@ -5268,3 +5268,53 @@ test('Row 1449: a later 503 response for an image URL never overwrites the valid
     };
   })(),
 ));
+
+test('Row 1449: regionShape clips position:fixed tiles inside fixed-containing-block overflow ancestors', () => mirrored(
+  `<style>*{margin:0;box-sizing:border-box}
+    .card{position:absolute;width:120px;height:60px;overflow:hidden}
+    #wc{left:20px;top:20px;will-change:transform}
+    #tr{left:20px;top:120px;translate:0px 0px}
+    #plain{left:20px;top:220px;position:relative}
+    #popWrap{left:20px;top:380px;width:60px;height:40px;transform:translate(0)}
+    #pop{inset:auto;left:20px;top:380px;width:140px;height:80px;padding:0;border:0;overflow:hidden}
+    canvas{position:fixed;width:240px;height:140px}
+    #cWc{left:0;top:0}
+    #cTr{left:0;top:0}
+    #cPlain{left:20px;top:220px}
+    #cPopFix{left:300px;top:380px;width:200px;height:90px}
+    #cPopIn{position:static;display:block;width:200px;height:120px}
+  </style>
+  <div id="wc" class="card"><canvas id="cWc" width="240" height="140"></canvas></div>
+  <div id="tr" class="card"><canvas id="cTr" width="240" height="140"></canvas></div>
+  <div id="plain" class="card"><canvas id="cPlain" width="240" height="140"></canvas></div>
+  <div id="popWrap" class="card">
+    <div id="pop" popover="manual">
+      <canvas id="cPopFix" width="200" height="90"></canvas>
+      <canvas id="cPopIn" width="200" height="120"></canvas>
+    </div>
+  </div>
+  <script>
+    document.getElementById('pop').showPopover();
+    for (const c of document.querySelectorAll('canvas')) { const x = c.getContext('2d'); x.fillStyle = '#336699'; x.fillRect(0, 0, c.width, c.height); }
+  </script>`,
+  async ({ next, host, subscription_id }) => {
+    await next();
+    const stream = host.mirror.streams.get(subscription_id);
+    const shapes = await host.mirror.v2.evaluate(stream.world, `(() => {
+      const obs = ${stream.world.ref};
+      return {
+        wc: [...obs.regionShape(obs.idOfNode.call(document.getElementById('cWc'))).clip],
+        tr: [...obs.regionShape(obs.idOfNode.call(document.getElementById('cTr'))).clip],
+        plain: [...obs.regionShape(obs.idOfNode.call(document.getElementById('cPlain'))).clip],
+        popFix: [...obs.regionShape(obs.idOfNode.call(document.getElementById('cPopFix'))).clip],
+        popIn: [...obs.regionShape(obs.idOfNode.call(document.getElementById('cPopIn'))).clip],
+      };
+    })()`);
+    assert.deepEqual(shapes.wc, [20, 20, 120, 60], 'will-change:transform overflow:hidden must clip position:fixed canvas');
+    assert.deepEqual(shapes.tr, [20, 120, 120, 60], 'translate overflow:hidden must clip position:fixed canvas');
+    assert.deepEqual(shapes.plain, [20, 220, 240, 140], 'plain position:relative overflow:hidden must NOT clip position:fixed canvas');
+    assert.deepEqual(shapes.popFix, [300, 380, 200, 90], 'position:fixed canvas inside open popover must escape outer transformed overflow:hidden wrapper');
+    assert.deepEqual(shapes.popIn, [20, 380, 140, 80], 'in-flow canvas inside open popover must clip to popover box, not smaller outer wrapper');
+  },
+  {},
+));
