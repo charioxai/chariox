@@ -8,6 +8,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
 @media (max-width: 700px) {
   html, body, .terminal-os, .terminal-os .shell { touch-action: pan-x pan-y; overscroll-behavior: none; }
   .terminal-os :where(button, a, input, textarea, select, [role="button"], [role="tab"], [role="menuitem"]) { touch-action: pan-x pan-y; }
+  .terminal-os .screenshot-kernel-browser-surface { touch-action: none; }
   /* Suppress Chromium's grey tap-highlight overlay so GestureShowPress does not force a full paint/layerize before click. */
   .terminal-os { -webkit-tap-highlight-color: transparent; }
   /* The kiosk supplies the cutout height in CSS pixels. Keep the two groups clear of the center and rounded corners. */
