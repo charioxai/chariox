@@ -6,6 +6,8 @@ import { createPortal } from "react-dom"
 import { agentsOfRoom, type AgentRef, type AgentSummary, type Navigator } from "@chariox/terminal-domain"
 import { Icon } from "./icon.js"
 import { PhoneSheet } from "./phone-sheet.js"
+import { useCompact } from "./use-compact.js"
+import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import type { SubAgentIconState, SubAgentRow } from "./sub-agent-list.js"
 import { installSubAgentStyles } from "./sub-agent-styles.js"
 
@@ -211,11 +213,13 @@ function SubAgentMoveChoices({
   readonly done: () => void
   readonly deps: SubAgentsCardHostDeps
 }) {
+  const compact = useCompact()
   const agents = deps.useAgents()
   const panel = useRef<HTMLDivElement | null>(null)
   const [busy, setBusy] = useState(false)
   const [refused, setRefused] = useState(false)
   deps.useChoiceMenu(anchor, panel, done, refused)
+  useFastTouchTap(panel, compact, 'button[role="menuitem"]:not(:disabled)', ".agent-option-submenu, .agent-option-choices")
   const choices = useMemo<readonly { readonly id: string | null; readonly name: string }[]>(() => {
     const below = new Set<string>()
     collectSubtreeIds(row, below)
@@ -238,7 +242,7 @@ function SubAgentMoveChoices({
   const host = anchor.closest<HTMLElement>(".shell-overlay") ?? anchor.closest<HTMLElement>(".shell") ?? anchor.ownerDocument.body
   return createPortal(
     <div ref={panel} className="provider-menu agent-option-submenu" role="menu" aria-label={`Move ${row.name} under`} tabIndex={-1} data-sub-agent-move={row.id}>
-      <PhoneSheet back={done} opener={anchor} />
+      <PhoneSheet back={done} opener={anchor} deferFocus={compact} />
       <div className="agent-option-choices">
         {choices.map(choice => <button key={choice.id ?? "room-agent"} type="button" role="menuitem" className="agent-option-choice" data-action="move-sub-agent-to" data-move-to={choice.id ?? "none"} disabled={busy} onClick={() => { void move(choice.id) }}><span>{choice.name}</span></button>)}
       </div>

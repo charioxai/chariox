@@ -13853,3 +13853,130 @@ test("1394 Wave 147: remaining locale formatters reuse cached Intl instances, an
     window.cancelAnimationFrame = prevCAF
   }
 })
+
+test("1394 Wave 148: every PhoneSheet in terminal-os defers focus on phone, and MachineRowMenu/WorkflowResponsiblePicker memoize with deferred focus and fast touch tap", async () => {
+  const { readdirSync, readFileSync } = await import("node:fs")
+  const { fileURLToPath } = await import("node:url")
+  const { join } = await import("node:path")
+  const { MachineRowMenu } = await import("./machines/row-menu.js")
+  const { WorkflowResponsiblePicker } = await import("./workflows/workflow-responsible-picker.js")
+
+  assert.equal((MachineRowMenu as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "MachineRowMenu must be memoized")
+  assert.equal((WorkflowResponsiblePicker as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for("react.memo"), "WorkflowResponsiblePicker must be memoized")
+
+  // Every <PhoneSheet ...> render site across src/terminal-os/ must pass deferFocus so no phone bottom sheet steals focus on Frame 1.
+  const rootDir = fileURLToPath(new URL("../../src/terminal-os", import.meta.url))
+  const missingDeferFocus: string[] = []
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) { walk(full); continue }
+      if (!entry.name.endsWith(".tsx") || entry.name.endsWith(".test.tsx")) continue
+      const text = readFileSync(full, "utf8")
+      for (const match of text.matchAll(/<PhoneSheet\b[\s\S]*?\/>/g)) {
+        if (!match[0].includes("deferFocus")) missingDeferFocus.push(`${full}: ${match[0]}`)
+      }
+    }
+  }
+  walk(rootDir)
+  assert.deepEqual(missingDeferFocus, [], "every PhoneSheet render site in terminal-os must wire deferFocus")
+
+  const prevMatchMedia = window.matchMedia
+  const prevRAF = window.requestAnimationFrame
+  const prevCAF = window.cancelAnimationFrame
+  window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width: 700px"),
+    media: query,
+    onchange: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    addListener: () => {},
+    removeListener: () => {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia
+  const rafs: FrameRequestCallback[] = []
+  window.requestAnimationFrame = ((cb: FrameRequestCallback) => { rafs.push(cb); return rafs.length }) as typeof window.requestAnimationFrame
+  window.cancelAnimationFrame = () => {}
+
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  host.innerHTML = `<div class="shell"><button type="button" class="outside-focus">Outside</button><button type="button" class="anchor-btn">Anchor</button><div class="mount"></div></div>`
+  document.body.appendChild(host)
+  const shellEl = host.querySelector<HTMLElement>(".shell")!
+  const outside = host.querySelector<HTMLButtonElement>(".outside-focus")!
+  const anchor = host.querySelector<HTMLButtonElement>(".anchor-btn")!
+  const mount = host.querySelector<HTMLElement>(".mount")!
+  const root = createRoot(mount)
+
+  const fireTouch = (target: EventTarget, type: string, x: number, y: number, id = 1) => {
+    const touch = { identifier: id, clientX: x, clientY: y, target }
+    const ev = new window.Event(type, { bubbles: true, cancelable: true })
+    Object.defineProperty(ev, "touches", { value: type === "touchend" ? [] : [touch] })
+    Object.defineProperty(ev, "changedTouches", { value: [touch] })
+    return !target.dispatchEvent(ev)
+  }
+
+  try {
+    // 1) MachineRowMenu defers PhoneSheet focus on compact phone and fast-taps menu items cleanly.
+    let pickedAction = 0
+    await act(async () => {
+      root.render(
+        <MachineRowMenu label="Machine actions">
+          {close => <button type="button" role="menuitem" className="agent-option-choice" data-test-machine-action onClick={() => { pickedAction += 1; close() }}>Restart</button>}
+        </MachineRowMenu>,
+      )
+    })
+    const menuBtn = mount.querySelector<HTMLButtonElement>("[data-row-actions]")!
+    outside.focus()
+    await act(async () => { menuBtn.click() })
+    const menuPanel = shellEl.querySelector<HTMLElement>("[data-machine-actions]")!
+    assert.ok(menuPanel, "MachineRowMenu PhoneSheet must render")
+    assert.equal(menuPanel.contains(document.activeElement), false, "MachineRowMenu must defer PhoneSheet focus off Frame 1 on compact phone")
+    const actionBtn = menuPanel.querySelector<HTMLButtonElement>("[data-test-machine-action]")!
+    let prevented = false
+    await act(async () => {
+      fireTouch(actionBtn, "touchstart", 120, 420, 801)
+      prevented = fireTouch(actionBtn, "touchend", 120, 420, 801)
+    })
+    assert.equal(prevented, true, "MachineRowMenu choice must fast-tap on clean touchend")
+    assert.equal(pickedAction, 1)
+
+    // 2) WorkflowResponsiblePicker skips autoFocus + defers PhoneSheet focus on compact phone and fast-taps You.
+    const pickedResponsible: string[] = []
+    const kernelsSnap = { order: [], byId: {} }
+    const roomsSnap = {}
+    const fakeNav = {
+      kernels: { get: () => kernelsSnap, subscribe: () => () => {} },
+      rooms: { get: () => roomsSnap, subscribe: () => () => {} },
+    } as unknown as Parameters<typeof WorkflowResponsiblePicker>[0]["navigator"]
+    outside.focus()
+    await act(async () => {
+      root.render(
+        <WorkflowResponsiblePicker
+          anchor={anchor}
+          navigator={fakeNav}
+          home={"k1" as never}
+          current={{ kind: "agent", kernel_id: "k1" as never, room_id: "r1", agent_id: "a1" }}
+          pick={choice => pickedResponsible.push(choice.name)}
+          close={() => {}}
+        />,
+      )
+    })
+    const pickerMenu = shellEl.querySelector<HTMLElement>(".workflow-responsible-menu")!
+    assert.ok(pickerMenu, "WorkflowResponsiblePicker must render")
+    assert.equal(pickerMenu.contains(document.activeElement), false, "WorkflowResponsiblePicker must not synchronously focus search input or sheet on compact phone")
+    const youBtn = pickerMenu.querySelector<HTMLButtonElement>("[data-responsible-person]")!
+    await act(async () => {
+      fireTouch(youBtn, "touchstart", 120, 420, 802)
+      prevented = fireTouch(youBtn, "touchend", 120, 420, 802)
+    })
+    assert.equal(prevented, true, "WorkflowResponsiblePicker option must fast-tap on clean touchend")
+    assert.deepEqual(pickedResponsible, ["You"])
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+    window.matchMedia = prevMatchMedia
+    window.requestAnimationFrame = prevRAF
+    window.cancelAnimationFrame = prevCAF
+  }
+})

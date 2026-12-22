@@ -169,7 +169,7 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
     </div>
     {roomMenu && frame && <PhoneRoomMenu closeTab={id => onCloseTab(frame.id, id)} visit={visit} choices={navigation.choices} close={() => setMenu(null)} />}
     {menu && !roomMenu && <div ref={panel} className="provider-menu phone-bar-menu" role="menu" aria-label={menu === "tabs" ? "Window menu" : "More"}>
-      {menu === "tabs" && <PhoneSheet back={() => setMenu(null)} opener={trigger.current} />}
+      {menu === "tabs" && <PhoneSheet back={() => setMenu(null)} opener={trigger.current} deferFocus />}
       {menu === "tabs" && frame ? navigation.choices.map(choice => <Fragment key={choice.id}>
         <button className="nav-row" role="menuitem" aria-current={choice.selected || undefined} onClick={() => choose(choice.open)}>{choice.label}</button>
         {choice.tabId && <button className="nav-row" role="menuitem" onClick={() => choose(() => onCloseTab(frame.id, choice.tabId!))}>Close {choice.label} tab</button>}
