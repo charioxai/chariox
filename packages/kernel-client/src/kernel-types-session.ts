@@ -33,6 +33,8 @@ export type SessionViewAttachedResponse = {
     attachment: RuntimeAttachment
     state: { SessionState: {
       session: RuntimeSession
+      /** Whether the caller owns the Room: only then does the kernel serve it the Browser, Terminal, Files and Extensions. */
+      viewer_owns_room: boolean
       agent_activity: Record<string, AgentRuntimeActivity>
       agent_activity_revision: number
       room_workflows: RoomWorkflowInventory

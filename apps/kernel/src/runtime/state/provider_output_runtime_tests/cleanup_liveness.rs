@@ -1947,6 +1947,7 @@ fn mixed_authoritative_state(
             session,
             agent_activity,
             agent_activity_revision,
+            viewer_owns_room: _,
             processes: _,
             jobs: _,
         } => MixedAuthoritativeState {

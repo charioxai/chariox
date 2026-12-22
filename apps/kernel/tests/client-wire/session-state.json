@@ -96,6 +96,7 @@
         }
       ],
       "worktree_id": "<project-dir>"
-    }
+    },
+    "viewer_owns_room": true
   }
 }

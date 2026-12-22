@@ -21,7 +21,7 @@ function harness(cards: readonly Record<string, unknown>[]) {
   const response = () => ({ SessionState: { session: { id: "room-1", agents: [{ id: "agent-1" }], active_interactions: open }, agent_activity: {} } })
   const roomState = () => {
     const snapshot = readRoomSnapshot(response(), "room-1")
-    return { refreshing: false, phase: reachable ? "ready" : "failed", title: "Room", setup: [], ownerUserId: null, collaborators: null, agents: snapshot.agents, interactions: snapshot.interactions, decisions: snapshot.decisions, sudoWindows: [], transcripts: {}, error: null } as RoomState
+    return { refreshing: false, phase: reachable ? "ready" : "failed", title: "Room", setup: [], viewerOwnsRoom: false, collaborators: null, agents: snapshot.agents, interactions: snapshot.interactions, decisions: snapshot.decisions, sudoWindows: [], transcripts: {}, error: null } as RoomState
   }
   const sessionState = createStore<RoomState>(roomState())
   const rooms = createStore<RoomsState>({ [kernel]: { phase: { state: "ready" }, projects: [], rooms: [{ kernelId: kernel, id: "room-1", title: "Room", projectId: null, status: "needs-input", agentCount: 1, agents: [], unreadAgentCount: 0, lastActiveMs: 1, workflows: [] }] } } as unknown as RoomsState)

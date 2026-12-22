@@ -9,7 +9,7 @@ import type { RoomSession, RoomState } from "./room-session.js"
 
 export function pendingRoom(title: string, agent: Pick<RoomAgent, "provider" | "model" | "effort" | "mode" | "permission">, kernelId: KernelId, roomId: string): RoomSession {
   const state = createStore<RoomState>({
-    refreshing: false, phase: "loading" as const, title, setup: [], ownerUserId: null, collaborators: null, error: null, transcripts: {}, interactions: [], decisions: [], sudoWindows: [],
+    refreshing: false, phase: "loading" as const, title, setup: [], viewerOwnsRoom: false, collaborators: null, error: null, transcripts: {}, interactions: [], decisions: [], sudoWindows: [],
     agents: [{ id: "", name: "", provider: agent.provider, model: agent.model, effort: agent.effort, mode: agent.mode, permission: agent.permission, status: "idle" as const, unread: false, hidden: false, banners: [] }],
   })
   const nothing = async () => {}
