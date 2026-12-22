@@ -30,8 +30,8 @@ export const phonePromptStyles = `
   .terminal-os .shell > .prompt-bar[data-phone-typing="true"][data-inapp-keyboard="true"] {
     transform: translate3d(0, calc(-1 * (var(--px) * 284 + env(safe-area-inset-bottom) + var(--density-radius))), 0);
   }
-  /* Row 1070: typing above the keyboard, hide the model's access and effort summary visually while reserving its flex space so toggling typing causes zero layout shift. */
-  .terminal-os .shell .prompt-bar[data-phone-typing="true"] .phone-model-summary { visibility: hidden; pointer-events: none; }
+  /* Row 1070: typing above the keyboard, the access and effort summary is hidden and gives its width to the model name; it keeps its height, so the chip does not move. */
+  .terminal-os .shell .prompt-bar[data-phone-typing="true"] .phone-model-summary { visibility: hidden; pointer-events: none; flex: none; width: 0; }
   .terminal-os .shell .prompt-bar[data-phone-folded="true"] { left: auto; }
   .terminal-os .shell .prompt-bar[data-phone-folded="true"] > :not(.phone-show-prompt, style) { display: none; }
   .terminal-os .phone-show-prompt { min-height: var(--touch-target); padding-inline: 0.875rem; border: var(--rule); border-radius: 1rem; background: var(--panel); color: var(--ink); box-shadow: var(--window-shadow); }
