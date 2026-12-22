@@ -525,7 +525,7 @@ async fn a_caller_keeps_the_name_before_after_and_without_the_take_over() {
     assert!(state.person_contacts().unwrap().people().is_empty());
     assert_eq!(name().await.as_deref(), Some("Person A"));
 
-    // At the start of the machine it happens by itself.
+    // The machine starts and leaves the address book alone until the person says otherwise.
     std::fs::remove_file(&copies).unwrap();
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let exchange = tokio::spawn(state.clone().run_address_book_exchange(stopped));
@@ -541,6 +541,13 @@ async fn a_caller_keeps_the_name_before_after_and_without_the_take_over() {
             .expect("the address book's state")
         }
     };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(state.person_contacts().unwrap().people().is_empty());
+    assert!(
+        !copies.exists(),
+        "nothing is copied before the person's word"
+    );
+    state.take_address_book_over().await.unwrap();
     until(|book| matches!(book, ContactBookState::TakenOver { .. })).await;
     assert_eq!(name().await.as_deref(), Some("Person A"));
     assert_eq!(state.person_contacts().unwrap().people().len(), 2);
@@ -568,11 +575,19 @@ async fn a_caller_keeps_the_name_before_after_and_without_the_take_over() {
 async fn a_machine_without_an_address_book_says_so_and_names_from_its_contacts() {
     let (router, _, _served) = running_on(machine_with(Eds::Missing, |_| {}).await);
     let state = router.runtime_state();
+    // It says so by itself, so no window offers what is not there.
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let exchange = tokio::spawn(state.clone().run_address_book_exchange(stopped));
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while state.address_book_state().unwrap() != crate::local::ContactBookState::NoAddressBook {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the missing address book is told");
+    stop.send_replace(true);
+    exchange.await.unwrap();
     state.take_address_book_over().await.unwrap_err();
-    assert_eq!(
-        state.address_book_state().unwrap(),
-        crate::local::ContactBookState::NoAddressBook
-    );
     let contacts = state.contacts_for_names().await.expect("contacts");
     assert_eq!(contacts.name_of_number("+99 100 20001"), None);
 }

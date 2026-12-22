@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// What the Contacts list says about the phone's own address book: while its contacts are added, when that failed, and when many of
+// What the Contacts list says about the phone's own address book: that its contacts can be added, while they are, when that failed, and when many of
 // them are gone from it at once. Nothing is said while both are the same.
 import { memo } from "react"
 import type { ContactBookState } from "@chariox/terminal-domain/contacts"
@@ -32,7 +32,17 @@ export const ContactBookNotice = memo(function ContactBookNotice({ book, busy, o
   readonly onTakeOver: () => void
   readonly onAnswerGone: (deleted: boolean) => void
 }) {
-  if (book?.state === "not_taken_over" || book?.state === "taking_over") {
+  if (book?.state === "not_taken_over") {
+    return (
+      <div className="contacts-notice" role="status" data-contacts-book={book.state}>
+        <span>This phone's address book has contacts of its own. Add them here, and both stay the same from then on. You can put the address book back as it was at any time.</span>
+        <div className="contacts-notice-actions">
+          <Answer action="contacts-book-add" label="Add them" primary busy={busy} onPress={onTakeOver} />
+        </div>
+      </div>
+    )
+  }
+  if (book?.state === "taking_over") {
     return (
       <div className="contacts-notice" role="status" data-contacts-book={book.state}>
         <span>Adding the contacts of this phone's address book…</span>
@@ -42,9 +52,9 @@ export const ContactBookNotice = memo(function ContactBookNotice({ book, busy, o
   if (book?.state === "take_over_failed") {
     return (
       <div className="contacts-notice" data-tone="danger" role="status" data-contacts-book={book.state}>
-        <span>The contacts of this phone's address book could not be added yet. They are all still in it, and Chariox keeps trying.</span>
+        <span>The contacts of this phone's address book could not be added. They are all still in it.</span>
         <div className="contacts-notice-actions">
-          <Answer action="contacts-book-retry" label="Try now" busy={busy} onPress={onTakeOver} />
+          <Answer action="contacts-book-retry" label="Try again" busy={busy} onPress={onTakeOver} />
         </div>
       </div>
     )

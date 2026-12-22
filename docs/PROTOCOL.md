@@ -7491,12 +7491,12 @@ contact does not have is left out.
   would do, `import_vcard` does it, and `undo_import { batch_id }` takes one of the latest eight imports back until the
   kernel stops. `kept` counts contacts that were changed since and stay. `export_vcard { ids?, offset? }` answers vCard
   text in parts; the parts in their order, each asked for with the `next_offset` before it, are the file.
-- On a machine with a phone's address book (evolution-data-server), the kernel takes every contact of it over at its first
-  start, after it wrote a private copy and read it back, and keeps both the same from then on. `book_status` answers how it
-  stands: `no_address_book`, `not_taken_over`, `taking_over`, `take_over_failed` (nothing was changed, and it is tried
-  again), `taken_over { since_ms }`, `many_gone { since_ms, known, gone }` or `put_back`. Until the contacts are taken
-  over, names of callers still come from the phone's address book. `take_book_over` tries again at once or starts again
-  after `put_book_back`, which makes the address book as the copy has it and ends the exchange; the contacts here stay.
+- On a machine with a phone's address book (evolution-data-server), `take_book_over` takes every contact of it over, after
+  the kernel wrote a private copy and read it back, and keeps both the same from then on. `book_status` answers how it
+  stands: `no_address_book`, `not_taken_over`, `taking_over`, `take_over_failed` (nothing was changed),
+  `taken_over { since_ms }`, `many_gone { since_ms, known, gone }` or `put_back`. Until the contacts are taken over, names
+  of callers still come from the phone's address book. `put_book_back` makes the address book as the copy has it and ends
+  the exchange, until `take_book_over` starts it again; the contacts here stay.
   When many contacts were gone from the address book at once, nothing goes on until `answer_book_gone { deleted }`.
 
 The kernel resource `person_contacts` (no parameters) is `{ sequence, book }` and holds no contact: `sequence` moves with

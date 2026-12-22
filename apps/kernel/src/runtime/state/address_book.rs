@@ -1,6 +1,6 @@
-//! The exchange between this machine's contacts and the phone's own address book. The address book is taken over by
-//! itself when the machine first starts with this; from then on each side gets the other's changes, one exchange at a
-//! time. The person can put the address book back, and it then stays by itself.
+//! The exchange between this machine's contacts and the phone's own address book. The address book is taken over when
+//! the person says so; from then on each side gets the other's changes, one exchange at a time. The person can put the
+//! address book back, and it then stays by itself.
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -38,7 +38,7 @@ enum Now {
     #[default]
     Idle,
     TakingOver,
-    /// The last take-over changed nothing; it is tried again.
+    /// The last take-over changed nothing.
     TakeOverFailed,
     NoAddressBook,
     /// Nothing goes on until the person says what it means.
@@ -101,18 +101,18 @@ impl KernelRuntimeState {
 
     /// The person's wish to take the address book over, also after it was put back.
     pub(crate) async fn take_address_book_over(&self) -> Result<(), DaemonError> {
-        self.take_over(true).await?;
+        self.take_over().await?;
         self.owned.address_book.began.notify_one();
         Ok(())
     }
 
     /// A private copy of the whole address book, then every card as a contact, all stored together or nothing.
     /// Nothing is written into the address book.
-    async fn take_over(&self, after_put_back: bool) -> Result<(), DaemonError> {
+    async fn take_over(&self) -> Result<(), DaemonError> {
         let _running = self.owned.address_book.running.lock().await;
-        match self.durable_state_store().person_contacts_exchange()? {
-            Some(exchange) if !exchange.ended || !after_put_back => return Ok(()),
-            _ => {}
+        let exchange = self.durable_state_store().person_contacts_exchange()?;
+        if exchange.is_some_and(|exchange| !exchange.ended) {
+            return Ok(());
         }
         self.set_address_book_now(Now::TakingOver);
         let taken = self.copy_and_take_in().await;
@@ -201,15 +201,7 @@ impl KernelRuntimeState {
                 }
                 // The person put it back.
                 Ok(Some(_)) => None,
-                Ok(None) => match self.take_over(false).await {
-                    Ok(()) => continue,
-                    Err(error) if address_book_is_absent(&error) => Some(LOOK_AGAIN),
-                    Err(error) if no_session_yet(&error) => Some(RETRY),
-                    Err(error) => {
-                        warn("the take-over of the phone's address book failed", &error);
-                        Some(RETRY)
-                    }
-                },
+                Ok(None) => self.look_for_address_book().await,
                 Err(error) => {
                     warn("the contact store cannot be read", &error);
                     Some(RETRY)
@@ -221,6 +213,20 @@ impl KernelRuntimeState {
                 () = after(again) => {}
             }
         }
+    }
+
+    /// Says whether there is an address book to take over. Answers when to look again.
+    async fn look_for_address_book(&self) -> Option<Duration> {
+        let _running = self.owned.address_book.running.lock().await;
+        let failed = self.address_book_now() == Now::TakeOverFailed;
+        let (now, again) = match self.owned.device.address_book_cards().await {
+            Err(error) if address_book_is_absent(&error) => (Now::NoAddressBook, Some(LOOK_AGAIN)),
+            Err(error) if no_session_yet(&error) => (Now::NoAddressBook, Some(RETRY)),
+            _ if failed => (Now::TakeOverFailed, None),
+            _ => (Now::Idle, None),
+        };
+        self.set_address_book_now(now);
+        again
     }
 
     /// Exchanges whenever either side changed. Answers whether the machine shuts down; otherwise the person put the

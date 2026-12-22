@@ -199,11 +199,10 @@ contact does not have is left out.
 - `export_vcard`, for all or with `ids`: the contacts as vCard text. Read on with `offset` while the answer has a
   `next_offset`.
 
-- `book_status`: on a phone, how it stands with the phone's own address book. Its contacts are added by themselves
-  after an update, a private copy of it is made first, and from then on both are the same. `take_book_over` tries that
-  again at once; `put_book_back` makes the phone's address book as it was before and ends the exchange, and
-  `answer_book_gone` with `deleted` answers `many_gone`: many contacts were gone from it at once. Send these three only
-  when the person asks for it.
+- `book_status`: on a phone, how it stands with the phone's own address book. `take_book_over`
+  makes a private copy of it and adds its contacts here, and from then on both are the same. `put_book_back` makes the
+  phone's address book as it was before and ends the exchange, and `answer_book_gone` with `deleted` answers
+  `many_gone`: many contacts were gone from it at once. Send these three only when the person asks for it.
 
 Contacts are the person's own data. Read and change them for what the person asked, and do not
 copy them anywhere else. Write a number the way the person gave it, with its country

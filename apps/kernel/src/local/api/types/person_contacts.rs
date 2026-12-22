@@ -322,7 +322,7 @@ pub enum ContactBookState {
     /// Not taken over yet. Names of callers still come from it.
     NotTakenOver,
     TakingOver,
-    /// Nothing was changed, and it is tried again. Names of callers still come from it.
+    /// Nothing was changed. Names of callers still come from it.
     TakeOverFailed,
     /// The person put it back; it stands by itself.
     PutBack,
