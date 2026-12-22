@@ -374,16 +374,14 @@ async fn cell_7_the_caller_talks_over_the_agent_and_its_voice_stops_within_200_m
         .await;
     phone.caller_starts(&conversation).await;
     let pre_reply_bytes = phone.voice.sink.total_bytes_written();
+    // Long enough that a stalled test still interrupts it: 0.4 s a sentence.
+    let reply = format!(
+        "First sentence. {}Last sentence.",
+        "Another sentence. ".repeat(40)
+    );
     let waiting = {
         let conversation = conversation.clone();
-        tokio::spawn(async move {
-            conversation
-                .speak(
-                    "First sentence. Second sentence. Third sentence. Fourth sentence.",
-                    true,
-                )
-                .await
-        })
+        tokio::spawn(async move { conversation.speak(&reply, true).await })
     };
     phone.until_spoken("First sentence.").await;
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -421,7 +419,7 @@ async fn cell_7_the_caller_talks_over_the_agent_and_its_voice_stops_within_200_m
             .voice
             .spoken()
             .iter()
-            .any(|said| said.contains("Fourth")),
+            .any(|said| said.contains("Last")),
         "the rest was not said"
     );
 }
