@@ -309,7 +309,7 @@ export const CancelAllConfirmation = memo(function CancelAllConfirmation({ label
 })
 
 /** An x that asks first: removing a wait, or one event of it, ends it in the kernel. */
-function RemoveX({ question, reason, action, onConfirm }: { readonly question: string; readonly reason: string; readonly action: string; readonly onConfirm: () => void }) {
+const RemoveX = memo(function RemoveX({ question, reason, action, onConfirm }: { readonly question: string; readonly reason: string; readonly action: string; readonly onConfirm: () => void }) {
   const compact = useCompact()
   const [confirming, setConfirming] = useState(false)
   return <>
@@ -324,7 +324,7 @@ function RemoveX({ question, reason, action, onConfirm }: { readonly question: s
       </div>
     </Overlay> : null}
   </>
-}
+})
 
 /**
  * The kernel's row for an agent's wait: one plain line saying what would wake the agent, and an x where a call has its

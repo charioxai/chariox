@@ -189,7 +189,7 @@ function useRoomKernels(navigator: Navigator, kernelId: KernelId, remoteKernelId
   return useSyncExternalStore(navigator.kernels.subscribe, getSnapshot)
 }
 
-function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernelId, roomId, live, tab, deskActive, focused, onTarget, onClose, onRenamed, roomBrowser, files, views, storage, principal, rememberedPrincipal, viewerUserId }: { /** A page another window asked this Room to show: the Room opens its Browser on it and reports the request taken. */ readonly favorite?: RoomFavorite; readonly files?: FilesRegistryApi; readonly viewerUserId: string | null; readonly storage: ClientStorage | null; readonly principal: string | null; readonly rememberedPrincipal: string | null; readonly onClose: () => void; readonly onRenamed: (title: string) => void; readonly navigator: Navigator; readonly preparedWorkflows?: WorkflowSession; readonly session: RoomSession; readonly kernelId: KernelId; readonly roomId: string; readonly live: boolean; readonly tab: WindowTab; readonly deskActive: boolean; readonly focused: boolean; readonly onTarget: (agentId: string | null) => void; readonly roomBrowser: RoomBrowserHost | undefined; readonly views: RoomViewActions}) {
+const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernelId, roomId, live, tab, deskActive, focused, onTarget, onClose, onRenamed, roomBrowser, files, views, storage, principal, rememberedPrincipal, viewerUserId }: { /** A page another window asked this Room to show: the Room opens its Browser on it and reports the request taken. */ readonly favorite?: RoomFavorite; readonly files?: FilesRegistryApi; readonly viewerUserId: string | null; readonly storage: ClientStorage | null; readonly principal: string | null; readonly rememberedPrincipal: string | null; readonly onClose: () => void; readonly onRenamed: (title: string) => void; readonly navigator: Navigator; readonly preparedWorkflows?: WorkflowSession; readonly session: RoomSession; readonly kernelId: KernelId; readonly roomId: string; readonly live: boolean; readonly tab: WindowTab; readonly deskActive: boolean; readonly focused: boolean; readonly onTarget: (agentId: string | null) => void; readonly roomBrowser: RoomBrowserHost | undefined; readonly views: RoomViewActions}) {
   const viewports = useMemo(() => workflowViewports(storage, principal), [storage, principal])
   const state = useStore(session.state)
   // The kernel refuses a Room's terminals to everyone but its owner, so they are not offered to anyone else. The kernel stays the authority, but the owner's views are offered only once both ids are known and match, so a collaborator whose identity or Room state is still loading is never shown them. A Room made before enrollment (owned by the OS-local user) is opened by the kernel to the person it is enrolled for.
@@ -922,14 +922,14 @@ function ConnectedRoom({ favorite, preparedWorkflows, navigator, session, kernel
       {linkTool && linkCarriers ? <LinkDeveloperTool carriers={linkCarriers} kernelName={id => navigator.kernels.get().byId[id as KernelId]?.name ?? id} onClose={() => setLinkTool(false)} /> : null}
     </section>
   )
-}
+})
 
 
-function RoomSubAgentTreeHost(props: { readonly roots: readonly SubAgentTreeRootView[]; readonly fallbackRows: readonly SubAgentFallbackItem[]; readonly selectedSubAgentId: string | null; readonly unreachable: boolean; readonly collapsed: boolean; readonly onFocusRoomAgent: (agentId: string) => void; readonly onSelectSubAgent: (agentId: string) => void }) {
+const RoomSubAgentTreeHost = memo(function RoomSubAgentTreeHost(props: { readonly roots: readonly SubAgentTreeRootView[]; readonly fallbackRows: readonly SubAgentFallbackItem[]; readonly selectedSubAgentId: string | null; readonly unreachable: boolean; readonly collapsed: boolean; readonly onFocusRoomAgent: (agentId: string) => void; readonly onSelectSubAgent: (agentId: string) => void }) {
   const state = useDeferredChunk(subAgentUiChunk)
   if (state === "loading") return <LoadingMark />
   if (state === "failed") return <div className="inner-panel-content room-section-items"><ChunkLoadFailed message="Sub-agents tree did not load." /></div>
   return <state.RoomSubAgentTree {...props} />
-}
+})
 
 export type { RoomBanner }

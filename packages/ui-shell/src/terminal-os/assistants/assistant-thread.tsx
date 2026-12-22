@@ -98,7 +98,7 @@ export const AssistantThread = memo(function AssistantThread({
   )
 })
 
-function ConnectedAssistantThread({
+const ConnectedAssistantThread = memo(function ConnectedAssistantThread({
   assistant, navigator, tab, session, focused, deskActive, compact, roomBrowser, onOpenBrowserTab, onFocus, onStatus,
 }: {
   readonly assistant: PersonAssistantRow
@@ -181,7 +181,7 @@ function ConnectedAssistantThread({
       />
     </div>
   )
-}
+})
 
 function roomAgentForAssistant(assistant: PersonAssistantRow): RoomAgent {
   return {

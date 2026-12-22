@@ -82,7 +82,7 @@ export const EnvironmentWindow = memo(function EnvironmentWindow({ navigator, mo
   </div>
 })
 
-function EnvironmentPage({ hostRef, navigator, typed, setTyped, machine, machines, model, vaults, peers, preferred, projectId, projectName }: {
+const EnvironmentPage = memo(function EnvironmentPage({ hostRef, navigator, typed, setTyped, machine, machines, model, vaults, peers, preferred, projectId, projectName }: {
   readonly hostRef: RefObject<HTMLDivElement | null>
   readonly navigator: Navigator
   /** Typed text not yet in the record, by machine and field. */
@@ -320,11 +320,11 @@ function EnvironmentPage({ hostRef, navigator, typed, setTyped, machine, machine
     </section>}
     {vaultPopup}
   </>
-}
+})
 
 const projectChoices = (["off", "when_busy", "always_heavy"] as const).map(value => ({ value, label: offloadPolicyLabel(value) }))
 
-function ProjectRemoteJobPolicy({ navigator, kernelId, roomId, supportsSettingsDefault }: { readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly supportsSettingsDefault: boolean }) {
+const ProjectRemoteJobPolicy = memo(function ProjectRemoteJobPolicy({ navigator, kernelId, roomId, supportsSettingsDefault }: { readonly navigator: Navigator; readonly kernelId: KernelId; readonly roomId: string; readonly supportsSettingsDefault: boolean }) {
   const setting = useRemoteJobPolicy(navigator, kernelId, { sessionId: roomId, project: true })
   if (!setting.available || !setting.value) return null
   const withInherit = supportsSettingsDefault || setting.value.source === "settings"
@@ -333,9 +333,9 @@ function ProjectRemoteJobPolicy({ navigator, kernelId, roomId, supportsSettingsD
     : projectChoices
   const selected = withInherit ? (setting.value.policy ?? "inherit") : setting.value.effective_policy
   return <EnvironmentSection label="Remote jobs"><ChoiceRow label="For every Room in this project" value={selected} options={options} disabled={false} change={next => { void setting.run(next === "inherit" ? null : next as OffloadPolicy) }} /></EnvironmentSection>
-}
+})
 
-function MachineToolbar({ connected, stateText, running, updating, stoppable, updatable, update, runnable, run, stop }: {
+const MachineToolbar = memo(function MachineToolbar({ connected, stateText, running, updating, stoppable, updatable, update, runnable, run, stop }: {
   readonly connected: boolean
   readonly stateText: string
   readonly running: boolean
@@ -358,4 +358,4 @@ function MachineToolbar({ connected, stateText, running, updating, stoppable, up
       {running ? null : <ActionControl action="environment.operation"><button type="button" className="button-inverted" disabled={!runnable} onClick={run}>Run setup</button></ActionControl>}
     </div>
   </div>
-}
+})

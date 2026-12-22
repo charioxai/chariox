@@ -136,8 +136,8 @@ export const MachinesWindow = memo(function MachinesWindow({ navigator, outline,
   )
 })
 
-function KernelsQuestion({ confirm }: { readonly confirm: { readonly label: string; readonly kernels: readonly OutlineKernel[] } }) {
+const KernelsQuestion = memo(function KernelsQuestion({ confirm }: { readonly confirm: { readonly label: string; readonly kernels: readonly OutlineKernel[] } }) {
   const now = Date.now(), [only] = confirm.kernels
   if (confirm.kernels.length !== 1 || !only) return <p>{`Remove ${confirm.label}? Its ${confirm.kernels.length} instances are removed from this machine list.`}</p>
   return <><p>{kernelRemovalWarning(only.name, kernelRemovalActivity(only, now), only.roomList.state === "ready") ?? `Remove ${only.name}?`}</p><p>{kernelRemovalIdentityText(only.id, false, only.heartbeatAt ?? null, now)}</p></>
-}
+})
