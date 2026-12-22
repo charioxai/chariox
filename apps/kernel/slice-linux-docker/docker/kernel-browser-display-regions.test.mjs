@@ -1179,7 +1179,7 @@ test('row 1218 fix 6: DirectVideoCapture moveRegionCrop preserves negotiated exa
   assert.equal(exact.width,818*sub.device_scale_factor,'exact still width must match negotiated css_width * device_scale_factor');
   assert.equal(exact.height,460*sub.device_scale_factor,'exact still height must match negotiated css_height * device_scale_factor');
   // Deliver a live motion keyframe, then the settled exact still after fractional move, and verify DisplayPresenter.validate() accepts both.
-  const presenter={binding:{...sub,tab_id:'t'},validate:BrowserDisplayPresenter.prototype.validate};
+  const presenter=Object.assign(Object.create(BrowserDisplayPresenter.prototype),{binding:{...sub,tab_id:'t'}});
   const motionFrame=await stream.frame({data_base64:'AAAA',width:818,height:460,motion:true,document_id:'doc',generation:2,crop:{preencoded:true,key:true,acceleration:'prefer-hardware'}},'doc',0,async()=>true);
   assert.ok(motionFrame,'DisplayStream.frame must emit live motion frame');
   assert.equal(presenter.validate(motionFrame,0),true,'DisplayPresenter.validate must accept live motion frame');
