@@ -15,6 +15,7 @@ export async function findWorkflowRunByInvocationRequestId(
   requestId: string,
   caller: VerifiedPublicationCallerClaims | null = null,
 ): Promise<WorkflowRun | null> {
+  if (!requestId.trim()) return null
   const response = await client.send(
     listWorkflowRunsRequest(publication.session_id, publication.workflow_ref, { limit: 200 }),
   )
@@ -24,14 +25,27 @@ export async function findWorkflowRunByInvocationRequestId(
     && workflowRunMatchesInvocationRequestId(workflowRun, requestId)) ?? null
 }
 
+function normalizePollMs(value: number | null | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 1
+    ? Math.min(value, 60_000)
+    : 500
+}
+
+function normalizeTimeoutMs(value: number | undefined, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : fallback
+}
+
 export async function waitForWorkflowRunByInvocationRequestId(
   client: KernelLookupClient,
   publication: WorkflowPublicationConfig,
   requestId: string,
   options: { timeoutMs?: number; pollMs?: number; shouldContinue?: () => boolean; caller?: VerifiedPublicationCallerClaims | null } = {},
 ): Promise<WorkflowRun | null> {
-  const timeoutMs = options.timeoutMs ?? publicationWaitTimeoutMs(publication)
-  const pollMs = options.pollMs ?? publication.poll_ms ?? 500
+  if (!requestId.trim()) return null
+  const timeoutMs = normalizeTimeoutMs(options.timeoutMs, publicationWaitTimeoutMs(publication))
+  const pollMs = normalizePollMs(options.pollMs ?? publication.poll_ms)
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline && (options.shouldContinue?.() ?? true)) {
     const workflowRun = await findWorkflowRunByInvocationRequestId(client, publication, requestId, options.caller ?? null)
