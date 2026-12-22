@@ -322,3 +322,30 @@ test("MP-08/MP-10 Row 1449: the block of a lost click ends after each way to los
   now += 1000
   assert.equal(outbox.pending, false)
 })
+
+// Row 1549 (#434): under heavy load, a second display loss can reach outbox.away() more than QUIET_MS after the last key.
+test("MP-08/MP-10 Row 1549 (#434): a delayed away() after a second display loss keeps the fence so resumed typing never leaks", () => {
+  let now = 0
+  const outbox = new BandKeyOutbox({ now: () => now, maxAgeMs: 15_000, max: 256, pointerMaxAgeMs: 2000 })
+  outbox.push({ kind: "click", x: 420, y: 63 }, "1280x87")
+  now = 2128
+  assert.deepEqual(outbox.drain("1280x87"), [], "first reconnect drops expired click")
+  for (now = 2300; now <= 4605; now += 170) outbox.push({ kind: "text", text: "q" })
+  // Second loss occurs at 4605; person pauses 1.5 s; away() arrives late (>1 s after 4605).
+  now = 5700
+  outbox.away()
+  now = 6106
+  for (let i = 0; i < 4; i += 1, now += 170) outbox.push({ kind: "text", text: "q" })
+  now = 7021
+  assert.deepEqual(outbox.drain("1280x87"), [], "keys typed during the second outage must not drain into the earlier field")
+  now = 8021
+  assert.equal(outbox.pending, false, "a pause after the second reconnect still lifts the fence")
+})
+
+test("MP-08/MP-10 Row 1549 (#434): ChromeBand calls outbox.away() immediately on transport loss and serializes drained clicks ahead of keys", async () => {
+  const { readFile } = await import("node:fs/promises")
+  const source = await readFile(new URL("../../src/kernel-browser/ChromeBand.tsx", import.meta.url), "utf8")
+  assert.match(source, /event\.event === "display_transport_lost" \|\| event\.event === "transport_closed"/, "ChromeBand must mark outbox away immediately on transport loss")
+  assert.match(source, /displayReady\?\.subscribe\(/, "ChromeBand must mark outbox away immediately when displayReady flips false")
+  assert.match(source, /deliverBatch\(outbox\.drain\(/, "ChromeBand must serialize drained click batches so a refused click cannot re-queue behind its keys")
+})

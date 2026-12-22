@@ -31,10 +31,17 @@ export class BandKeyOutbox {
 
   clear(): void { this.held = []; this.lost = undefined }
 
-  /** The band's display is gone: a pause from here on says nothing until the next drain. */
+  /** The band's display is gone: a pause from here on says nothing until the next drain.
+   * A late away() (e.g. under load after a second display loss) must not let quietSince
+   * drop the fence before clearing it; only the overall maxAgeMs bound applies here. */
   away(): void {
-    this.prune()
-    if (this.lost) this.lost = { at: this.lost.at }
+    if (this.held.length === 0 && !this.lost) return
+    const now = this.options.now(), oldest = now - this.options.maxAgeMs
+    if (this.lost) this.lost = this.lost.at < oldest ? undefined : { at: this.lost.at }
+    if (this.held.length > 0) {
+      const keep = this.held.findIndex(entry => entry.at >= oldest)
+      this.evict(keep < 0 ? this.held.length : keep)
+    }
   }
 
   private evict(count: number): void {
