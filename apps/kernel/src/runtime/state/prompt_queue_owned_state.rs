@@ -982,7 +982,7 @@ impl KernelRuntimeOwnedState {
                         return Ok(false);
                     }
                     acquired_workflow_claim =
-                        self.ensure_workflow_prompt_workspace_claim(session_id, prompt)?;
+                        self.ensure_workflow_prompt_workspace_claim(&session, prompt)?;
                     Ok(true)
                 },
             );

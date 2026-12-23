@@ -496,8 +496,6 @@ impl KernelRuntimeState {
                     &dispatch.prompt_id,
                 )?;
                 let ended_id = ended.id().to_string();
-                self.owned
-                    .clear_active_provider_run_session_pointer(&dispatch.session_id, &ended_id)?;
                 self.owned.provider_run_projection.update(ended);
                 Ok(Some(ended_id))
             },
@@ -505,6 +503,8 @@ impl KernelRuntimeState {
         else {
             return Ok(None);
         };
+        self.owned
+            .clear_active_provider_run_session_pointer(&dispatch.session_id, &ended_run_id)?;
         if let Err(error) = self.retire_provider_run_process(&ended_run_id).await {
             crate::logging::warn_with_fields(
                 "daemon.provider",
