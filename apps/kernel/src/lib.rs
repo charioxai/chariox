@@ -110,6 +110,7 @@ pub(crate) mod workflow_publication_requirements;
 pub(crate) mod workspace_live_sync_ignore;
 pub(crate) mod workspace_live_sync_journal;
 
+pub use account_profile::run_copied_claude_logins_cli;
 pub use app::DaemonApp;
 pub use config::DaemonConfig;
 pub use error::DaemonError;

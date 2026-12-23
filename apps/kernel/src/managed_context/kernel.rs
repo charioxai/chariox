@@ -27,6 +27,10 @@ pub struct KernelContextExportRequest {
     pub target_kernel_id: String,
     pub target_key_thumbprint: String,
     pub vault: Option<crate::secret::TransferredVaultSnapshot>,
+    /// When `Some`, only Claude provider-account credentials whose ID or Vault key is in this set
+    /// are exported in the kernel context credential registry; all other Claude account tokens are
+    /// omitted so leaving Claude out of a rental keeps them out of a whole-Vault copy too.
+    pub allowed_claude_provider_credential_ids: Option<std::collections::BTreeSet<String>>,
 }
 
 #[derive(Clone, PartialEq)]

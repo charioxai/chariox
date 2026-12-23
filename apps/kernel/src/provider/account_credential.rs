@@ -6,6 +6,25 @@ use crate::error::DaemonError;
 use super::ProviderCredentialEnvironment;
 
 pub(crate) const CLAUDE_OAUTH_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+/// Anthropic issues Claude setup tokens for one year (365 days).
+pub(crate) const CLAUDE_SETUP_TOKEN_LIFETIME_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
+/// Warn the owner 30 days before a one-year Claude setup token reaches its end date.
+pub(crate) const CLAUDE_SETUP_TOKEN_EXPIRY_WARNING_WINDOW_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
+const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaudeSetupTokenExpiryStatus {
+    Valid {
+        expires_at_ms: u64,
+    },
+    ExpiringSoon {
+        expires_at_ms: u64,
+        days_remaining: u64,
+    },
+    Expired {
+        expires_at_ms: u64,
+    },
+}
 
 #[derive(Debug)]
 pub(crate) struct StoredProviderAccountCredential {
@@ -170,6 +189,52 @@ pub(crate) fn provider_account_credential_uses_vault(
         }))
 }
 
+pub(crate) fn provider_account_credential_issued_at_ms(
+    owner_user_id: &str,
+    provider: &str,
+    profile_id: &str,
+) -> Result<Option<u64>, DaemonError> {
+    let credential_id = provider_account_credential_id(owner_user_id, provider, profile_id);
+    Ok(crate::credential::load_user_credentials()?
+        .iter()
+        .find(|credential| {
+            credential.id == credential_id
+                && matches!(
+                    credential.source,
+                    crate::config::UserCredentialSourceConfig::Vault { .. }
+                )
+        })
+        .and_then(|credential| credential.metadata.as_ref())
+        .and_then(|metadata| metadata.updated_at_ms.or(metadata.created_at_ms)))
+}
+
+pub(crate) fn claude_setup_token_expiry_status(
+    owner_user_id: &str,
+    profile_id: &str,
+    now_ms: u64,
+) -> Result<Option<ClaudeSetupTokenExpiryStatus>, DaemonError> {
+    let Some(issued_at_ms) =
+        provider_account_credential_issued_at_ms(owner_user_id, "claude", profile_id)?
+    else {
+        return Ok(None);
+    };
+    let expires_at_ms = issued_at_ms.saturating_add(CLAUDE_SETUP_TOKEN_LIFETIME_MS);
+    if now_ms >= expires_at_ms {
+        return Ok(Some(ClaudeSetupTokenExpiryStatus::Expired {
+            expires_at_ms,
+        }));
+    }
+    let remaining_ms = expires_at_ms - now_ms;
+    if remaining_ms <= CLAUDE_SETUP_TOKEN_EXPIRY_WARNING_WINDOW_MS {
+        let days_remaining = remaining_ms.div_ceil(DAY_MS).max(1);
+        return Ok(Some(ClaudeSetupTokenExpiryStatus::ExpiringSoon {
+            expires_at_ms,
+            days_remaining,
+        }));
+    }
+    Ok(Some(ClaudeSetupTokenExpiryStatus::Valid { expires_at_ms }))
+}
+
 pub(crate) fn store_provider_account_credential(
     config: &DaemonConfig,
     owner_user_id: &str,
@@ -177,6 +242,26 @@ pub(crate) fn store_provider_account_credential(
     profile_id: &str,
     secret: &str,
     overwrite: bool,
+) -> Result<StoredProviderAccountCredential, DaemonError> {
+    store_provider_account_credential_with_issued_at(
+        config,
+        owner_user_id,
+        provider,
+        profile_id,
+        secret,
+        overwrite,
+        None,
+    )
+}
+
+pub(crate) fn store_provider_account_credential_with_issued_at(
+    config: &DaemonConfig,
+    owner_user_id: &str,
+    provider: &str,
+    profile_id: &str,
+    secret: &str,
+    overwrite: bool,
+    issued_at_ms: Option<u64>,
 ) -> Result<StoredProviderAccountCredential, DaemonError> {
     let provider = validate_provider_account_credential_input(provider, secret)?;
     store_account_secret(
@@ -186,6 +271,7 @@ pub(crate) fn store_provider_account_credential(
         profile_id,
         secret.trim(),
         overwrite,
+        issued_at_ms,
     )
 }
 
@@ -196,17 +282,19 @@ fn store_account_secret(
     profile_id: &str,
     secret: &str,
     overwrite: bool,
+    issued_at_ms: Option<u64>,
 ) -> Result<StoredProviderAccountCredential, DaemonError> {
     let credential_id = provider_account_credential_id(owner_user_id, provider, profile_id);
     let registry = crate::credential::CharioxCredentialRegistry::user()?;
     let existing = registry.get(&credential_id)?;
     let replaced = existing.is_some();
     let now_ms = crate::session::unix_epoch_ms();
+    let effective_issued_ms = issued_at_ms.unwrap_or(now_ms);
     let created_at_ms = existing
         .as_ref()
         .and_then(|credential| credential.metadata.as_ref())
         .and_then(|metadata| metadata.created_at_ms)
-        .unwrap_or(now_ms);
+        .unwrap_or(effective_issued_ms);
     let credential = crate::config::UserCredentialConfig {
         id: credential_id.clone(),
         description: Some(format!("{provider} account profile {profile_id}")),
@@ -226,7 +314,7 @@ fn store_account_secret(
             provider_run_id: None,
             vault_key: Some(credential_id.clone()),
             created_at_ms: Some(created_at_ms),
-            updated_at_ms: Some(now_ms),
+            updated_at_ms: Some(effective_issued_ms),
             copied_from: None,
         }),
     };
@@ -631,6 +719,83 @@ mod tests {
             resolved.iter().collect::<Vec<_>>(),
             vec![(CLAUDE_OAUTH_TOKEN_ENV, "replacement-token")]
         );
+
+        std::env::remove_var("CHARIOX_HOME");
+        std::env::remove_var("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn claude_setup_token_expiry_status_warns_within_30_days_and_resets_on_renewal() {
+        crate::test_support::isolated_env_test!();
+        let _guard = crate::env_lock::lock();
+        let root = std::env::temp_dir().join(format!(
+            "chariox-claude-token-expiry-{}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::env::set_var("CHARIOX_HOME", &root);
+        std::env::set_var("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT", "1");
+
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.credential_vault.backend =
+            crate::config::CredentialVaultBackend::ProcessMemory;
+
+        let issued_at = 1_700_000_000_000u64;
+        store_provider_account_credential_with_issued_at(
+            &config,
+            "local",
+            "claude",
+            "work",
+            "sk-ant-oat01-TESTONLY-expiry-a",
+            true,
+            Some(issued_at),
+        )
+        .unwrap();
+        assert_eq!(
+            provider_account_credential_issued_at_ms("local", "claude", "work").unwrap(),
+            Some(issued_at)
+        );
+        let expected_expiry = issued_at + CLAUDE_SETUP_TOKEN_LIFETIME_MS;
+        assert_eq!(
+            claude_setup_token_expiry_status("local", "work", issued_at + 100 * DAY_MS).unwrap(),
+            Some(ClaudeSetupTokenExpiryStatus::Valid {
+                expires_at_ms: expected_expiry,
+            })
+        );
+        assert_eq!(
+            claude_setup_token_expiry_status("local", "work", expected_expiry - 10 * DAY_MS,)
+                .unwrap(),
+            Some(ClaudeSetupTokenExpiryStatus::ExpiringSoon {
+                expires_at_ms: expected_expiry,
+                days_remaining: 10,
+            })
+        );
+        assert_eq!(
+            claude_setup_token_expiry_status("local", "work", expected_expiry).unwrap(),
+            Some(ClaudeSetupTokenExpiryStatus::Expired {
+                expires_at_ms: expected_expiry,
+            })
+        );
+
+        // Renewing without an explicit timestamp resets issuance to current time.
+        store_provider_account_credential(
+            &config,
+            "local",
+            "claude",
+            "work",
+            "sk-ant-oat01-TESTONLY-expiry-b",
+            true,
+        )
+        .unwrap();
+        let renewed_at = provider_account_credential_issued_at_ms("local", "claude", "work")
+            .unwrap()
+            .unwrap();
+        assert!(renewed_at > issued_at);
+        assert!(matches!(
+            claude_setup_token_expiry_status("local", "work", renewed_at + DAY_MS).unwrap(),
+            Some(ClaudeSetupTokenExpiryStatus::Valid { .. })
+        ));
 
         std::env::remove_var("CHARIOX_HOME");
         std::env::remove_var("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT");

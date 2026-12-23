@@ -191,6 +191,7 @@ async fn projected_room_list_full_snapshot(
         .list(&account_owner_user_id, None)?;
     crate::runtime::provider_account_portability::mark_context_transfer(
         &account_owner_user_id,
+        runtime_state.provider_account_profile_registry(),
         &config_projection.snapshot().user_config.credential_vault,
         &mut accounts,
     )?;

@@ -20,8 +20,12 @@ export function providerLoginMethodOptions(provider: string): readonly ProviderL
     case "codex":
       return [{ value: "device_code", label: "ChatGPT subscription" }]
     case "claude":
-      // One sign-in: the account's own Claude login runs all of its agents.
-      return [{ value: "terminal", label: "Claude subscription" }]
+      // Default to the 1-year setup token so sign-in and "Sign in again" lead to a portable login;
+      // the local-only subscription login remains available without being locked out.
+      return [
+        { value: "setup_token", label: "Claude setup token (1 year)" },
+        { value: "terminal", label: "Claude subscription (this machine only)" },
+      ]
     case "antigravity":
       return [{ value: "terminal", label: "Google Antigravity sign-in" }]
     case "opencode":

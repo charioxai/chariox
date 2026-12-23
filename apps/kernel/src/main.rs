@@ -22,6 +22,22 @@ fn main() -> Result<(), chariox_kernel::DaemonError> {
     allocator::configure();
     if std::env::args_os()
         .nth(1)
+        .is_some_and(|arg| arg == "--copied-claude-logins")
+    {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        match chariox_kernel::run_copied_claude_logins_cli(&args) {
+            Ok(output) => {
+                println!("{output}");
+                return Ok(());
+            }
+            Err(error) => {
+                eprintln!("copied-claude-logins error: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if std::env::args_os()
+        .nth(1)
         .is_some_and(|arg| arg == "--local-ui-ticket")
     {
         let args: Vec<String> = std::env::args().skip(2).collect();

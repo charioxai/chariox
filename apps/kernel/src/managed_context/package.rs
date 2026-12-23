@@ -1271,6 +1271,19 @@ fn import_provider_accounts(
             }
             let mut accounts = Vec::with_capacity(materializations.len() + vault_logins.len());
             for materialization in materializations {
+                if crate::provider::canonical_provider_family(&materialization.profile.provider)
+                    == Some("claude")
+                {
+                    let imported = ManagedContextImportedProviderAccounts::Selected { accounts };
+                    let _ = rollback_imported_provider_accounts(
+                        Some(target),
+                        &imported,
+                        Some(&request.expected_binding.plan.context_id),
+                    );
+                    return Err(package_error(
+                        "Claude accounts transfer to rented machines only via a Vault setup token",
+                    ));
+                }
                 match target
                     .registry
                     .materialize_managed_context_replica(
