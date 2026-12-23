@@ -283,7 +283,7 @@ fn a_workflow_turn_that_starts_and_a_skill_delivery_do_not_wait_for_each_other()
         let agent = running_agent();
         let (session_id, agent_id) = (agent.session.id(), agent.agent_id.as_str());
         let mut app = tokio.block_on(agent.app.lock());
-        let sessions = app.sessions_mut();
+        let mut sessions = app.sessions_mut();
         let workflow = sessions
             .create_workflow(session_id, Some("lock-order".to_string()))
             .unwrap();
@@ -318,6 +318,7 @@ fn a_workflow_turn_that_starts_and_a_skill_delivery_do_not_wait_for_each_other()
                 None,
             )
             .unwrap();
+        drop(sessions);
         app.prompt_owner_submit_prepared_prompt(
             session_id,
             crate::session::PromptQueueItem::new(
