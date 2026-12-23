@@ -124,7 +124,7 @@ pub struct ActiveCall {
     pub bridge: Option<BridgeHandle>,
     pub started_at_ms: u64,
     /// The modem never confirmed that it accepted this call for the kernel's voice, nor that it is over (row 1904):
-    /// the phone's microphone stays off, and the call is hung up as soon as the modem answers again.
+    /// the phone's microphone stays off, and the kernel tries to end the call until the modem says that it is over.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unaccepted: bool,
 }
@@ -238,6 +238,9 @@ pub struct CallService {
     decline_retry_delays: &'static [std::time::Duration],
     /// Overall wall-clock budget for a Decline operation (including all modem subprocess/QMI awaits).
     decline_timeout: std::time::Duration,
+    /// The waits between the attempts to end a call that was perhaps accepted, and one attempt at a time.
+    unaccepted_retry_delays: &'static [std::time::Duration],
+    ending_unaccepted: tokio::sync::Mutex<()>,
     /// One reconcile at a time: two could both take the same new call for theirs.
     reconciling: tokio::sync::Mutex<()>,
     /// One call audio start or stop at a time: a stop that comes while a start runs waits for it, so a call that
@@ -353,12 +356,13 @@ impl MachineCallParts {
 pub(crate) const MICROPHONE_STAYED_ON: &str = "calls_microphone_stayed_on";
 /// The modem may have accepted the call although "accept" came back with an error.
 const ACCEPT_NOT_CONFIRMED: &str = "calls_accept_not_confirmed";
-/// When a call that was perhaps accepted is hung up, and hung up again, and how long all of that may take.
-const UNACCEPTED_END_DELAYS: &[std::time::Duration] = &[
-    std::time::Duration::ZERO,
-    std::time::Duration::from_millis(200),
-    std::time::Duration::from_millis(600),
-    std::time::Duration::from_millis(1200),
+/// The waits between the attempts to end a call that was perhaps accepted (the last one repeats), and how long one
+/// attempt may take.
+const UNACCEPTED_RETRY_DELAYS: &[std::time::Duration] = &[
+    std::time::Duration::from_millis(300),
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(5),
 ];
 const UNACCEPTED_END_LIMIT: std::time::Duration = std::time::Duration::from_secs(6);
 const DEFAULT_DECLINE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1800);
@@ -511,6 +515,14 @@ impl CallService {
         )
     }
 
+    pub(crate) fn has_unpublished(&self) -> bool {
+        !self
+            .unpublished
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty()
+    }
+
     fn build(
         dir: PathBuf,
         backend: Arc<dyn ModemBackend>,
@@ -571,6 +583,8 @@ impl CallService {
             telephony: CallTelephony::None,
             decline_retry_delays: TEST_DECLINE_RETRY_DELAYS,
             decline_timeout: DEFAULT_DECLINE_TIMEOUT,
+            unaccepted_retry_delays: UNACCEPTED_RETRY_DELAYS,
+            ending_unaccepted: tokio::sync::Mutex::new(()),
             reconciling: tokio::sync::Mutex::new(()),
             audio_ops: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
@@ -884,17 +898,8 @@ impl CallService {
     ) -> Result<(ModemCall, Option<BridgeHandle>), DaemonError> {
         validate_modem_id(modem_id)?;
         validate_call_id(call_id)?;
-        let ending = self
-            .lock()
-            .active_calls
-            .get(&(modem_id.to_string(), call_id.to_string()))
-            .is_some_and(|active| active.unaccepted);
-        if ending {
-            return Err(refuse(
-                "call_ending",
-                "The phone is still ending this call.",
-                true,
-            ));
+        if self.is_unaccepted(modem_id, call_id) {
+            return Err(still_ending());
         }
 
         let bridge = match audio_use {
@@ -948,10 +953,10 @@ impl CallService {
             error,
             DaemonError::RelayTransport { code, .. } if code == "calls_modem_command_failed"
         );
-        let given_back = is_call_already_gone_error(error)
-            || (refused && self.still_rings(modem_id, call_id).await)
-            || self.end_unaccepted(modem_id, call_id).await;
-        if !given_back {
+        let rings_on_or_gone = is_call_already_gone_error(error)
+            || (refused && self.still_rings(modem_id, call_id).await);
+        let ended = !rings_on_or_gone && self.end_unaccepted(modem_id, call_id).await;
+        if !rings_on_or_gone && !ended {
             crate::logging::warn_with_fields(
                 "calls.modem",
                 "the end of a call that was not accepted is not known; the phone's microphone stays off until it is",
@@ -978,6 +983,7 @@ impl CallService {
                     unaccepted: true,
                 },
             );
+            self.settle_unaccepted(modem_id, call_id, false);
             return;
         }
         if let Err(error) = self.stop_bridge_blocking(call_id).await {
@@ -986,6 +992,9 @@ impl CallService {
                 "the call audio of a call that was not accepted did not stop cleanly",
                 serde_json::json!({ "modem_call_id": call_id, "error": error.to_string() }),
             );
+        }
+        if ended {
+            self.settle_unaccepted(modem_id, call_id, true);
         }
     }
 
@@ -996,27 +1005,75 @@ impl CallService {
         )
     }
 
-    /// Hangs up a call the modem may have connected; true once the modem says that it is over.
+    fn is_unaccepted(&self, modem_id: &str, call_id: &str) -> bool {
+        self.lock()
+            .active_calls
+            .get(&(modem_id.to_string(), call_id.to_string()))
+            .is_some_and(|active| active.unaccepted)
+    }
+
+    /// One attempt to end a call the modem may have connected; true once it is known to be over. A call that still
+    /// rings is rejected on the network like a declined one: on a Qualcomm phone ModemManager calls a ringing call
+    /// "terminated" after its own hang-up although the caller hears it ring on. Only a connected call is hung up.
     async fn end_unaccepted(&self, modem_id: &str, call_id: &str) -> bool {
-        let ended = async {
-            for delay in UNACCEPTED_END_DELAYS {
-                tokio::time::sleep(*delay).await;
-                if let Err(error) = self.backend.hangup_call(modem_id, call_id).await {
-                    if is_call_already_gone_error(&error) {
-                        return true;
+        let _one_at_a_time = self.ending_unaccepted.lock().await;
+        let (log_id, number) = self
+            .lock()
+            .calls
+            .iter()
+            .find(|(_, tracked)| tracked.modem_id == modem_id && tracked.modem_call_id == call_id)
+            .map_or_else(
+                || ("unaccepted".to_string(), None),
+                |(id, tracked)| (id.clone(), tracked.snapshot.number.clone()),
+            );
+        let attempt = async {
+            match self
+                .decline_on_modem(modem_id, call_id, &log_id, number.as_deref())
+                .await
+            {
+                Ok(()) => return true,
+                Err(DaemonError::RelayTransport { code, .. }) if code == "call_not_ringing" => {
+                    if let Err(error) = self.backend.hangup_call(modem_id, call_id).await {
+                        if is_call_already_gone_error(&error) {
+                            return true;
+                        }
                     }
                 }
-                match self.backend.read_call(modem_id, call_id).await {
-                    Ok(call) if call.state == ModemCallState::Terminated => return true,
-                    Err(error) if is_call_already_gone_error(&error) => return true,
-                    _ => {}
-                }
+                // "Not found" says only that nothing rings, which is also so once the call is connected.
+                Err(_) => {}
             }
-            false
+            match self.backend.read_call(modem_id, call_id).await {
+                Ok(call) => call.state == ModemCallState::Terminated,
+                Err(error) => is_call_already_gone_error(&error),
+            }
         };
-        tokio::time::timeout(UNACCEPTED_END_LIMIT, ended)
+        tokio::time::timeout(UNACCEPTED_END_LIMIT, attempt)
             .await
             .unwrap_or(false)
+    }
+
+    /// Keeps trying in the background until a call that was not accepted is over (`ended`: it is), then closes it here
+    /// and gives the microphone back. No signal of the modem is needed, and the person can end it meanwhile.
+    fn settle_unaccepted(&self, modem_id: &str, call_id: &str, mut ended: bool) {
+        let Some(me) = self.me.upgrade() else {
+            return;
+        };
+        let (modem_id, call_id) = (modem_id.to_string(), call_id.to_string());
+        tokio::spawn(async move {
+            let delays = me.unaccepted_retry_delays;
+            for attempt in 0.. {
+                tokio::time::sleep(delays[attempt.min(delays.len() - 1)]).await;
+                if !ended {
+                    if !me.is_unaccepted(&modem_id, &call_id) {
+                        return;
+                    }
+                    ended = me.end_unaccepted(&modem_id, &call_id).await;
+                }
+                if ended && me.close_ended(&modem_id, &call_id).await {
+                    return;
+                }
+            }
+        });
     }
 
     /// Starts the audio of the person's call (an entry in `active_calls` without its bridge yet) in the background.
@@ -1254,6 +1311,8 @@ impl CallService {
             state
                 .active_calls
                 .values()
+                // A call that was not accepted has its own way to its end.
+                .filter(|active| !active.unaccepted)
                 .filter(|active| now_ms.saturating_sub(active.started_at_ms) >= max_duration_ms)
                 .map(|active| (active.modem_id.clone(), active.call.id.clone()))
                 .collect()
@@ -1276,6 +1335,10 @@ impl CallService {
         }
         Ok(terminated)
     }
+}
+
+fn still_ending() -> DaemonError {
+    refuse("call_ending", "The phone is still ending this call.", true)
 }
 
 fn is_call_already_gone_message(message: &str) -> bool {

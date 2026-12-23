@@ -2044,6 +2044,7 @@ impl KernelRuntimeState {
                 tokio::select! {
                     () = follow_modem_manager("gdbus", |signal| self.reconcile_calls(signal)) => {},
                     () = self.keep_call_agent_ready() => {},
+                    () = self.publish_kernel_ended_calls() => {},
                 }
             }
             #[cfg(unix)]
@@ -2054,7 +2055,21 @@ impl KernelRuntimeState {
                         |signal| self.reconcile_calls(signal),
                     ) => {},
                     () = self.keep_call_agent_ready() => {},
+                    () = self.publish_kernel_ended_calls() => {},
                 }
+            }
+        }
+    }
+
+    /// Stores a call the kernel ended by itself and closes its card at once, without waiting for a signal of the modem.
+    pub(crate) async fn publish_kernel_ended_calls(&self) {
+        let calls = &self.owned.calls;
+        loop {
+            let seen = calls.changes().sequence();
+            if calls.has_unpublished() {
+                self.publish_calls(Vec::new()).await;
+            } else {
+                calls.changes().wait_for_change_after(seen).await;
             }
         }
     }

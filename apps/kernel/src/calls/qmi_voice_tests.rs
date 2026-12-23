@@ -13,7 +13,7 @@ use super::qmi_voice::{
     QmiCancelToken, QmiTransportError, QmiVoiceEndpoint, QmiVoiceTransport, QMI_VOICE_MSG_END_CALL,
     QMI_VOICE_MSG_GET_ALL_CALL_INFO, QMI_VOICE_MSG_MANAGE_CALLS,
 };
-use super::CallService;
+use super::{CallAudioUse, CallService};
 use crate::local::{CallActor, CallEndReason, CallState};
 use crate::test_support::TestTempDir;
 
@@ -1632,4 +1632,90 @@ esac
             "mode={mode}: baseband call must be END (0x09)"
         );
     }
+}
+
+/// The agent takes a call and the modem never says whether it accepted it. It still rings: only the network's own
+/// reject ends it. ModemManager's hang-up would call it "terminated" while the caller hears it ring on.
+#[tokio::test]
+async fn row_1904_a_call_that_still_rings_is_rejected_on_the_network_before_the_audio_comes_back() {
+    let dir = TestTempDir::new("calls-qmi-1904-unaccepted");
+    let hung_up = dir.path().join("mm-terminated");
+    let script = write_fake_mmcli(dir.path(), Some(r#"["qrtr0 (qmi)"]"#), Some(&hung_up));
+    // "accept" gets no answer in time.
+    let program = std::fs::read_to_string(&script).unwrap();
+    std::fs::write(
+        &script,
+        program.replacen(
+            "  \"-m 0 -o 7 --hangup\")",
+            "  \"-m 0 -o 7 --accept\") exec sleep 30 ;;\n  \"-m 0 -o 7 --hangup\")",
+            1,
+        ),
+    )
+    .unwrap();
+    let qmi = FakeQmiVoice::single(vec![SimCall::cs_incoming(3, "+14155550199")]);
+    let service = CallService::with_parts(
+        dir.path().to_path_buf(),
+        Arc::new(MmcliModemBackend::with_binary_and_qmi_voice(
+            script,
+            Duration::from_secs(2),
+            qmi.clone(),
+        )),
+        Arc::new(LoopbackCallBridge::new()),
+    );
+    service.watch_modem().await;
+    service.reconcile(12 * 60).await.unwrap();
+
+    let error = service
+        .answer_call("0", "7", CallAudioUse::KernelVoice)
+        .await
+        .expect_err("no answer to accept");
+    assert!(
+        matches!(&error, crate::error::DaemonError::RelayTransport { code, .. } if code == super::ACCEPT_NOT_CONFIRMED),
+        "got {error:?}"
+    );
+    assert_eq!(
+        qmi.sent_packets(EP_MODEM0, QMI_VOICE_MSG_MANAGE_CALLS)
+            .len(),
+        1,
+        "rejected on the network"
+    );
+    assert!(
+        qmi.with_server_mut(EP_MODEM0, |server| server
+            .calls
+            .iter()
+            .all(|call| call.state != 0x02)),
+        "the caller no longer hears it ring"
+    );
+    assert!(service.active_calls().is_empty(), "the audio is given back");
+}
+
+/// ModemManager is silent and the call is connected: the modem has nothing that rings, which does not mean that the
+/// call is over. The audio, and with it the cut microphone, stays.
+#[tokio::test]
+async fn row_1904_nothing_that_rings_is_no_proof_that_the_call_is_over() {
+    let dir = TestTempDir::new("calls-qmi-1904-connected");
+    let script = write_fake_mmcli(dir.path(), Some(r#"["qrtr0 (qmi)"]"#), None);
+    let qmi = FakeQmiVoice::single(vec![SimCall::cs_incoming(3, "+14155550199")]);
+    let service = CallService::with_parts(
+        dir.path().to_path_buf(),
+        Arc::new(MmcliModemBackend::with_binary_and_qmi_voice(
+            script.clone(),
+            Duration::from_secs(2),
+            qmi.clone(),
+        )),
+        Arc::new(LoopbackCallBridge::new()),
+    );
+    service.watch_modem().await;
+    service.reconcile(12 * 60).await.unwrap();
+    qmi.with_server_mut(EP_MODEM0, |server| server.calls[0].state = 0x03);
+    std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+
+    service
+        .answer_call("0", "7", CallAudioUse::KernelVoice)
+        .await
+        .expect_err("ModemManager is silent");
+
+    let held = service.active_calls();
+    assert_eq!(held.len(), 1);
+    assert!(held[0].unaccepted && held[0].bridge.is_some());
 }

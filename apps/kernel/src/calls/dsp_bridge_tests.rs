@@ -1555,6 +1555,8 @@ struct ModemOnTheCardsLog {
     accept: Accept,
     /// The phone service answers nothing, whatever it is asked.
     silent: std::sync::atomic::AtomicBool,
+    /// The modem itself can be told to reject a call, past the phone service (a Qualcomm phone).
+    direct_reject: std::sync::atomic::AtomicBool,
 }
 
 /// What becomes of "accept".
@@ -1605,10 +1607,39 @@ impl ModemBackend for ModemOnTheCardsLog {
         self.inner.list_modems()
     }
     fn list_calls(&self, modem_id: &str) -> ModemFuture<'_, Vec<ModemCall>> {
-        self.inner.list_calls(modem_id)
+        let modem_id = modem_id.to_string();
+        Box::pin(async move {
+            let mut seen = Vec::new();
+            for call_id in self.list_call_ids(&modem_id).await? {
+                seen.push(self.read_call(&modem_id, &call_id).await?);
+            }
+            Ok(seen)
+        })
     }
     fn list_call_ids(&self, modem_id: &str) -> ModemFuture<'_, Vec<String>> {
-        self.inner.list_call_ids(modem_id)
+        let modem_id = modem_id.to_string();
+        Box::pin(async move {
+            self.reachable()?;
+            self.inner.list_call_ids(&modem_id).await
+        })
+    }
+    fn try_network_reject_incoming(
+        &self,
+        modem_id: &str,
+        call_id: &str,
+        _number: Option<&str>,
+        _deadline: std::time::Instant,
+        _retry_delays: &'static [std::time::Duration],
+    ) -> ModemFuture<'_, Option<Result<(), DaemonError>>> {
+        let (modem_id, call_id) = (modem_id.to_string(), call_id.to_string());
+        Box::pin(async move {
+            if !self.direct_reject.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            self.inner.hangup_call(&modem_id, &call_id).await?;
+            Self::write(&self.log, ENDED);
+            Ok(Some(Ok(())))
+        })
     }
     fn read_call(&self, modem_id: &str, call_id: &str) -> ModemFuture<'_, ModemCall> {
         let (modem_id, call_id) = (modem_id.to_string(), call_id.to_string());
@@ -1678,27 +1709,38 @@ impl Phone {
         Arc<MockModemBackend>,
         Arc<ModemOnTheCardsLog>,
     ) {
+        self.service_trying_again(accept, UNACCEPTED_RETRY_DELAYS)
+    }
+
+    fn service_trying_again(
+        &self,
+        accept: Accept,
+        retry_delays: &'static [std::time::Duration],
+    ) -> (
+        Arc<CallService>,
+        Arc<MockModemBackend>,
+        Arc<ModemOnTheCardsLog>,
+    ) {
         let inner = Arc::new(MockModemBackend::new());
         let backend = Arc::new(ModemOnTheCardsLog {
             inner: Arc::clone(&inner),
             log: self.dir.path().join("cset.log"),
             accept,
             silent: Default::default(),
+            direct_reject: Default::default(),
         });
         let mut bridge =
             DspCallBridge::with_binaries(self.bin("amixer"), self.bin("busctl"), self.bin("pactl"));
         bridge.voice_socket = None;
         let state = self.dir.path().join("state");
         std::fs::create_dir_all(&state).unwrap();
-        (
-            CallService::with_parts(
-                state,
-                Arc::clone(&backend) as Arc<dyn ModemBackend>,
-                Arc::new(bridge),
-            ),
-            inner,
-            backend,
-        )
+        let mut service = CallService::build(
+            state,
+            Arc::clone(&backend) as Arc<dyn ModemBackend>,
+            Arc::new(bridge),
+        );
+        service.unaccepted_retry_delays = retry_delays;
+        (service.into_arc(), inner, backend)
     }
 
     /// The moments from accepting to the end at which the microphone was on the line, each with what put it there.
@@ -1850,22 +1892,14 @@ async fn row_1904_a_call_that_may_still_be_accepted_is_ended_first() {
     assert!(service.active_calls().is_empty());
 }
 
-/// The phone service falls silent with the call connected: nothing says that it ended, so the microphone stays off
-/// until the service is back and the call is hung up.
+/// The phone service falls silent with the call connected: nothing says that it ended, so the microphone stays off.
+/// The phone tries again by itself, without a signal of the modem, and gives the microphone back after the end.
 #[tokio::test]
 async fn row_1904_the_microphone_stays_off_while_the_end_of_the_call_is_not_known() {
     let phone = Phone::with_live_profile("calls-1904-silent-service");
     let (service, modem, backend) = phone.service_on_one_log(Accept::ThenSilent);
     let before = phone.mixer();
-    service.watch_modem().await;
-    let call = modem.simulate_incoming_call("0", "+14155550101").unwrap();
-    service.reconcile(0).await.expect("the call rings");
-
-    service
-        .answer_call("0", &call.id, CallAudioUse::KernelVoice)
-        .await
-        .expect_err("the phone service is silent");
-    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+    let call = answered_into_silence(&phone, &service, &modem).await;
     assert!(service.active_calls()[0].unaccepted);
     let error = service
         .answer_call("0", &call.id, CallAudioUse::Person)
@@ -1874,18 +1908,117 @@ async fn row_1904_the_microphone_stays_off_while_the_end_of_the_call_is_not_know
     assert_eq!(error_code(&error), "call_ending");
 
     backend.silent.store(false, Ordering::SeqCst);
-    service.reconcile(0).await.expect("the service is back");
+    for _ in 0..300 {
+        if service.open_calls().is_empty() && service.active_calls().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(service.open_calls().is_empty(), "ended by the phone itself");
+    assert!(service.active_calls().is_empty());
+    service.audio_settled().await;
+
     assert_eq!(
         modem.get_call("0", &call.id).unwrap().state,
         ModemCallState::Terminated
     );
-    service.reconcile(0).await.expect("the modem says it ended");
-    service.audio_settled().await;
-
     assert_eq!(phone.microphone_on_the_line(), Vec::<String>::new());
     assert_eq!(phone.mixer(), before, "given back after the end");
+    assert_eq!(service.take_unpublished().len(), 1, "stored and shown");
+}
+
+/// Far longer than a test: here only the person ends the call.
+const NOT_BY_ITSELF: &[std::time::Duration] = &[std::time::Duration::from_secs(600)];
+
+/// A ringing call the agent took while the phone service fell silent.
+async fn answered_into_silence(
+    phone: &Phone,
+    service: &Arc<CallService>,
+    modem: &MockModemBackend,
+) -> ModemCall {
+    service.watch_modem().await;
+    let call = modem.simulate_incoming_call("0", "+14155550101").unwrap();
+    service.reconcile(0).await.expect("the call rings");
+    service
+        .answer_call("0", &call.id, CallAudioUse::KernelVoice)
+        .await
+        .expect_err("the phone service is silent");
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+    call
+}
+
+/// Decline goes past the silent phone service to the modem: the call is over, so its audio is too.
+#[tokio::test]
+async fn row_1904_declining_a_call_that_is_being_ended_gives_the_microphone_back() {
+    let phone = Phone::with_live_profile("calls-1904-decline");
+    let (service, modem, backend) = phone.service_trying_again(Accept::ThenSilent, NOT_BY_ITSELF);
+    let before = phone.mixer();
+    answered_into_silence(&phone, &service, &modem).await;
+    let open = service.open_calls().remove(0);
+
+    backend.direct_reject.store(true, Ordering::SeqCst);
+    let declined = service
+        .decline(&open.call_id, person())
+        .await
+        .expect("the modem rejects the call itself");
+    assert_eq!(
+        declined.state,
+        crate::local::CallState::Ended {
+            reason: crate::local::CallEndReason::Declined
+        }
+    );
+    service.audio_settled().await;
     assert!(service.active_calls().is_empty());
+    assert_eq!(phone.microphone_on_the_line(), Vec::<String>::new());
+    assert_eq!(phone.mixer(), before);
+
+    // The next call gets its audio.
+    let next = modem.simulate_incoming_call("0", "+14155550102").unwrap();
+    // The stand-in loses this answer too: the audio was set up before it, and is given back after the end.
+    let error = service
+        .answer_call("0", &next.id, CallAudioUse::KernelVoice)
+        .await
+        .expect_err("the answer is lost");
+    assert_eq!(error_code(&error), "calls_modem_unavailable");
+    assert_eq!(
+        phone.log("busctl.log"),
+        vec![
+            select_mode(1),
+            select_mode(0),
+            select_mode(1),
+            select_mode(0)
+        ]
+    );
+    assert_eq!(phone.mixer(), before);
+}
+
+/// The person can hang up a call that is being ended, although it still counts as ringing; while the phone service is
+/// silent they are told that it is not over.
+#[tokio::test]
+async fn row_1904_the_person_can_hang_up_a_call_that_is_being_ended() {
+    let phone = Phone::with_live_profile("calls-1904-hang-up");
+    let (service, modem, backend) = phone.service_trying_again(Accept::ThenSilent, NOT_BY_ITSELF);
+    let before = phone.mixer();
+    answered_into_silence(&phone, &service, &modem).await;
+    let open = service.open_calls().remove(0);
+
+    let error = service
+        .hangup(&open.call_id, person())
+        .await
+        .expect_err("nobody knows whether the call is over");
+    assert_eq!(error_code(&error), "call_ending");
+    assert_eq!(phone.mixer()[MIC_MUX], "ZERO");
+
+    backend.silent.store(false, Ordering::SeqCst);
+    service
+        .hangup(&open.call_id, person())
+        .await
+        .expect("the call ends");
+    service.audio_settled().await;
     assert!(service.open_calls().is_empty());
+    assert!(service.active_calls().is_empty());
+    assert_eq!(phone.microphone_on_the_line(), Vec::<String>::new());
+    assert_eq!(phone.mixer(), before);
 }
 
 /// The hand-over in the middle of a call: the microphone goes off once and stays off to the end; when it does not go

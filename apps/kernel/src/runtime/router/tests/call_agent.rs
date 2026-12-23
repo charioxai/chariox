@@ -646,6 +646,37 @@ fn row_1904_the_card_says_why_the_agent_did_not_answer_when_the_microphone_stays
     });
 }
 
+/// The modem says nothing when the kernel ends a call by itself: its card closes and the call is stored all the same.
+#[test]
+fn row_1904_the_card_of_a_call_the_kernel_ended_closes_without_a_signal() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-1904-ended");
+    let state = rig.harness.runtime_state();
+    let publishing = rig
+        .harness
+        .spawn_test_task(async move { state.publish_kernel_ended_calls().await });
+    rig.ring("+12025550147");
+    let (modem, _) = rig.harness.runtime_state().calls().test_parts();
+    let modem_call_id = rig
+        .harness
+        .block_on_test_task(async move {
+            crate::calls::ModemBackend::list_call_ids(modem.as_ref(), "0").await
+        })
+        .unwrap()
+        .pop()
+        .unwrap();
+    rig.until("the ringing card", || rig.card("incoming_call").is_some());
+
+    let calls = rig.harness.runtime_state().calls().clone();
+    assert!(rig
+        .harness
+        .block_on_test_task(async move { calls.close_ended("0", &modem_call_id).await }));
+
+    rig.until("the card is closed", || rig.card("incoming_call").is_none());
+    assert!(rig.open_calls().is_empty());
+    publishing.abort();
+}
+
 const CANNOT_ANSWER: &str =
     "Your agent can’t answer: this call cuts the phone’s internet. On Wi-Fi it can.";
 const CANNOT_TAKE_OVER: &str =
