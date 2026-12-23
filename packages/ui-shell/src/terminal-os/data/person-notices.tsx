@@ -22,17 +22,20 @@ export const PersonNoticesContext = createContext<PersonNotices | null>(null)
 export const agentNoticeScopeKey = (kernelId: string, roomId: string, agentId: string): string =>
   `${kernelId}\u0000${roomId}\u0000${agentId}`
 
-/** Picks at most the single newest unread notice for an agent pane, suppressing any notice at or before `dismissedUpToMs`. */
+/** Picks at most the single newest unread notice for an agent pane, suppressing any notice at or before `dismissedUpToMs` and the
+ * one that says the turn `limitedPrompt` failed: the usage limit's line already says it. */
 export function selectAgentPaneNotices(
   unread: readonly InboxEntry[],
   kernelId: string,
   roomId: string,
   agentId: string,
   dismissedUpToMs?: number,
+  limitedPrompt?: string,
 ): readonly InboxEntry[] {
   let latest: InboxEntry | null = null
   for (const entry of unread) {
     if (entry.kernel.id !== kernelId || entry.card.roomId !== roomId || entry.card.kind !== "notice" || entry.card.notice.agentId !== agentId) continue
+    if (limitedPrompt && entry.card.cardId === `turn_failed_${limitedPrompt}`) continue
     if (!latest) {
       latest = entry
       continue
@@ -66,10 +69,10 @@ export function usePersonNotices(inbox: readonly InboxEntry[], markRead: (entry:
   return useMemo(() => ({ unread, dismissedUpToMs, dismiss }), [unread, dismissedUpToMs, dismiss])
 }
 
-/** At most the single current unread notice an agent sent. */
-export function useAgentNotices(kernelId: string, roomId: string, agentId: string): { readonly entries: readonly InboxEntry[]; readonly dismiss: (entry: InboxEntry) => void } {
+/** At most the single current unread notice an agent sent; `limitedPrompt` is the turn a usage limit stopped while its line stands. */
+export function useAgentNotices(kernelId: string, roomId: string, agentId: string, limitedPrompt?: string): { readonly entries: readonly InboxEntry[]; readonly dismiss: (entry: InboxEntry) => void } {
   const notices = useContext(PersonNoticesContext)
   const key = agentNoticeScopeKey(kernelId, roomId, agentId)
-  const entries = selectAgentPaneNotices(notices?.unread ?? [], kernelId, roomId, agentId, notices?.dismissedUpToMs?.[key])
+  const entries = selectAgentPaneNotices(notices?.unread ?? [], kernelId, roomId, agentId, notices?.dismissedUpToMs?.[key], limitedPrompt)
   return { entries, dismiss: notices?.dismiss ?? (() => {}) }
 }

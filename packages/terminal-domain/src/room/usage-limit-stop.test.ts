@@ -11,7 +11,7 @@ const snapshot = (usage_limit_stop?: unknown) => ({ SessionState: { session: { i
 
 test("an agent the kernel stopped on a usage limit carries what the stripe shows", () => {
   const asking = readRoomSnapshot(snapshot(stop({ state: "asking" })), "r").agents[0]!.usageLimit
-  assert.deepEqual(asking, { provider: "codex", accountProfile: "work", accountLabel: "Work", resumesAtMs: Date.UTC(2026, 10, 15, 14, 5), decision: { state: "asking" } })
+  assert.deepEqual(asking, { promptId: "p1", provider: "codex", accountProfile: "work", accountLabel: "Work", resumesAtMs: Date.UTC(2026, 10, 15, 14, 5), decision: { state: "asking" } })
   const armed = readRoomSnapshot(snapshot(stop({ state: "armed", at_ms: Date.UTC(2026, 10, 15, 14, 6) })), "r").agents[0]!.usageLimit
   assert.deepEqual(armed?.decision, { state: "armed", atMs: Date.UTC(2026, 10, 15, 14, 6) })
 })
@@ -23,7 +23,7 @@ test("a stop the person left paused still says paused; a resuming one, a missing
   assert.equal(readUsageLimit(stop({ state: "asking" }, { resumes_at_ms: null }))?.resumesAtMs, null)
 })
 
-const limit = (decision: RoomUsageLimit["decision"], resumesAtMs: number | null = Date.UTC(2026, 10, 15, 14, 5)): RoomUsageLimit => ({ provider: "codex", accountProfile: "work", accountLabel: "Work", resumesAtMs, decision })
+const limit = (decision: RoomUsageLimit["decision"], resumesAtMs: number | null = Date.UTC(2026, 10, 15, 14, 5)): RoomUsageLimit => ({ promptId: "p1", provider: "codex", accountProfile: "work", accountLabel: "Work", resumesAtMs, decision })
 
 test("the row says paused and when usage resets, in the time form the client gives it", () => {
   const time = (atMs: number) => `<${atMs}>`

@@ -27,6 +27,8 @@ export interface RoomGoalControl {
   readonly reason?: string
 }
 export interface RoomBanner {
+  /** The stopped turn a receipt speaks of. */
+  readonly stoppedPromptId?: string
   readonly id: string
   readonly label: string
   readonly text: string
@@ -479,7 +481,7 @@ function agentBanners(session: Record<string, unknown>, agent: Record<string, un
   // beside the card, or left for a moment after the card is answered, is the same fact twice; a wait is a row of the transcript.
   for (const task of tasks) {
     if (task === latest && task.state === "cancelled" && !/^delivery-\d+$/.test(text(task.work_id))) {
-      banners.push({ id: `task:${task.work_id}`, label: record(task.goal) ? "/goal · CANCELLED" : "Agent", text: text(task.reason), outcome: "Stopped" })
+      banners.push({ id: `task:${task.work_id}`, ...(record(task.goal) ? { label: "/goal · CANCELLED" } : { label: "Agent", stoppedPromptId: text(task.prompt_id) }), text: text(task.reason), outcome: "Stopped" })
       continue
     }
     const goal = record(task.goal)

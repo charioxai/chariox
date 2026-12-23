@@ -13,6 +13,8 @@ export const isStripeUsageLimitCard = (id: string): boolean => id.startsWith(usa
 
 /** What the row says of a stop and what the person can still decide. A stop the kernel is already resuming shows nothing; one the person left paused still says paused. */
 export interface RoomUsageLimit {
+  /** The turn the limit stopped. */
+  readonly promptId: string
   readonly provider: string
   readonly accountProfile: string
   readonly accountLabel: string
@@ -29,7 +31,7 @@ export function readUsageLimit(value: unknown): RoomUsageLimit | undefined {
   if (!stop) return undefined
   const decision = state?.state === "asking" ? { state: "asking" } as const : state?.state === "declined" ? { state: "declined" } as const : state?.state === "armed" && typeof state.at_ms === "number" ? { state: "armed", atMs: state.at_ms } as const : undefined
   if (!decision) return undefined
-  return { provider: text(stop.provider), accountProfile: text(stop.account_profile), accountLabel: text(stop.account_label), resumesAtMs: typeof stop.resumes_at_ms === "number" ? stop.resumes_at_ms : null, decision }
+  return { promptId: text(stop.prompt_id), provider: text(stop.provider), accountProfile: text(stop.account_profile), accountLabel: text(stop.account_label), resumesAtMs: typeof stop.resumes_at_ms === "number" ? stop.resumes_at_ms : null, decision }
 }
 
 /** What the stripe says. `time` writes a moment the way the client shows times: the person's own time zone and form. */
