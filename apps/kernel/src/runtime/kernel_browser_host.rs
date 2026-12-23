@@ -613,7 +613,10 @@ impl KernelBrowserHost {
         let agent_tab = (input && admission.is_some_and(|a| a.agent.is_some()))
             .then(|| params["tab_id"].as_str().map(str::to_owned))
             .flatten();
-        let _person_input = if input && admission.is_none_or(|a| a.agent.is_none()) {
+        let _person_input = if input
+            && !person_input::hovers(&params["input"])
+            && admission.is_none_or(|a| a.agent.is_none())
+        {
             params["tab_id"]
                 .as_str()
                 .map(|tab| self.person_inputs.begin(user, tab))

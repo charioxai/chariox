@@ -1869,6 +1869,82 @@ done
     );
 }
 
+// Row 1898: a pointer that only moves over the page presses nothing, so an agent does not wait for it.
+#[test]
+fn an_agent_waits_for_a_person_who_clicks_but_not_for_one_who_only_moves_the_pointer() {
+    let root = std::env::temp_dir().join(format!(
+        "chariox-person-hover-{:032x}",
+        rand::random::<u128>()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let script = root.join("controller.sh");
+    std::fs::write(&script, r#"set -eu
+while IFS= read -r request; do
+ id=${request#*:}; id=${id%%,*}
+ case "$request" in
+ *'"method":"health"'*) printf '{"id":%s,"ok":true,"result":{"state":"ready","process_id":%s,"diagnostic_code":null}}\n' "$id" "$$" ;;
+ *'"method":"host.browser"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":[{"tab_id":"host-tab-a","document_id":"d"}]}}\n' "$id" ;;
+ *'"method":"shutdown"'*) printf '{"id":%s,"ok":true,"result":{"state":"stopped","process_id":null,"diagnostic_code":null}}\n' "$id"; exit 0 ;;
+ *) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+ esac
+done
+"#).unwrap();
+    let host = KernelBrowserHost::new(root.clone());
+    host.install_fixture_backend("alice", &script, &root);
+    host.load_for(
+        "alice",
+        "agent",
+        crate::runtime::kernel_browser_host::KernelBrowserCapability::Browser,
+    );
+    host.backend("alice")
+        .unwrap()
+        .lock()
+        .unwrap()
+        .start()
+        .unwrap();
+    let policy = json!({"values":[],"targets":[],"unknown":false});
+    let request = |agent: Option<&str>, params: Value| {
+        host.protected_request("alice", agent, "host.browser", params, policy.clone())
+            .unwrap()
+    };
+    let person = |action: Value| {
+        request(
+            None,
+            json!({"op":"input","tab_id":"host-tab-a","generation":1,"document_id":"d",
+                "input":{"kind":"mirror","subscription_id":"viewer","sequence":1,"action":action}}),
+        )
+    };
+    let agent_types = || {
+        let started = Instant::now();
+        request(
+            Some("agent"),
+            json!({"op":"input","tab_id":"host-tab-a","generation":1,"document_id":"d",
+                "input":{"kind":"text","text":"agent"}}),
+        );
+        started.elapsed()
+    };
+    request(None, json!({"op":"state"}));
+
+    for x in 0..5 {
+        person(json!({"kind":"move","node_id":"n","x":x,"y":1}));
+    }
+    person(json!({"kind":"leave"}));
+    let after_hover = agent_types();
+    person(json!({"kind":"click","node_id":"n","x":1,"y":1}));
+    let after_click = agent_types();
+
+    host.shutdown().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(
+        after_hover < Duration::from_secs(1),
+        "the agent waited {after_hover:?} for a pointer that only moved"
+    );
+    assert!(
+        after_click > Duration::from_millis(1500),
+        "the agent typed {after_click:?} after a person's click"
+    );
+}
+
 // Review r1 P2: a save waits on the page session's fetch. Input and a state read finish while it is held.
 #[test]
 fn browsertools_held_save_does_not_hold_the_shared_controller() {
