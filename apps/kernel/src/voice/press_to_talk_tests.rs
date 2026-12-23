@@ -186,6 +186,33 @@ async fn the_voice_check_runs_while_the_phone_still_waits_for_the_end() {
     assert!(sizes[1] >= sizes[0] + 2 * SECOND_OF_SOUND, "{sizes:?}");
 }
 
+/// Fails once, as soon as it has heard this much.
+struct FailsOnce(usize, AtomicBool);
+
+impl CallTranscriber for FailsOnce {
+    fn early_decode(&self) -> bool {
+        true
+    }
+
+    fn transcribe_16khz_pcm<'a>(&'a self, sound: &'a [u8]) -> CallFuture<'a, String> {
+        if sound.len() > self.0 && !self.1.swap(true, Ordering::SeqCst) {
+            return Broken.transcribe_16khz_pcm(sound);
+        }
+        Words.transcribe_16khz_pcm(sound)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn words_that_fail_in_the_last_pause_are_worked_out_again() {
+    let (last, _, _) = hear(
+        &[(ROOM, 500), (VOICE, 2500), (ROOM, 5000)],
+        Arc::new(FailsOnce(5 * SECOND_OF_SOUND / 2, AtomicBool::new(false))),
+    )
+    .await;
+    assert_eq!(last.state, LockTalkState::Heard);
+    assert!(last.words.split(' ').count() >= 5, "{}", last.words);
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_log_has_the_times_and_never_the_words() {
     let log = crate::logging::capture::start();

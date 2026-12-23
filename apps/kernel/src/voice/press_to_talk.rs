@@ -213,6 +213,8 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
     let mut heard: Vec<u8> = Vec::new();
     let mut chunk = [0u8; VAD_FRAME_BYTES];
     let (mut voiced_until, mut decoded, mut microphone_works) = (0, 0, false);
+    // How much of the sound the words stand for; a failed try leaves the earlier words.
+    let mut understood = 0;
     let mut words = String::new();
     let mut decode: Option<Early<String>> = None;
     // Started with each pause, like the words, so that the answer does not wait for it.
@@ -237,6 +239,7 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
             result = async { decode.as_mut().expect("checked below").result().await }, if decode.is_some() => {
                 decode = None;
                 if let Ok(so_far) = result {
+                    understood = decoded;
                     if so_far != words {
                         words = so_far;
                         listening(&words, &levels);
@@ -270,7 +273,7 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
         if !detector.is_speaking() {
             if recorder.is_some() && heard.len() > PRE_ROLL {
                 heard.drain(..heard.len() - PRE_ROLL);
-                (voiced_until, decoded, compared) = (0, 0, 0);
+                (voiced_until, decoded, compared, understood) = (0, 0, 0, 0);
                 (decode, recognise) = (None, None);
                 if !words.is_empty() {
                     words.clear();
@@ -325,7 +328,7 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
         );
     }
     show(talk(Understanding, &words));
-    if decoded < voiced_until || (decode.is_none() && words.is_empty()) {
+    if decoded < voiced_until || (decode.is_none() && understood < voiced_until) {
         decode = Some(decode_words(&transcriber, &heard));
     }
     let understand = async {
