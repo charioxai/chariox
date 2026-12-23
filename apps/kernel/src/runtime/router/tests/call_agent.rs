@@ -463,6 +463,43 @@ impl Rig {
         prompt.id().to_string()
     }
 
+    /// A turn of the phone's agent that did not begin with a message from the prompt bar.
+    fn begin_turn(
+        &self,
+        id: String,
+        began: impl FnOnce(crate::session::PromptQueueItem) -> crate::session::PromptQueueItem,
+    ) {
+        let LocalDaemonResponse::SessionAttached { attachment } = self
+            .harness
+            .dispatch(LocalDaemonRequest::AttachToSession(
+                crate::local::AttachToSessionRequest {
+                    session_id: self.session_id.clone(),
+                    client_id: format!("turn-{}", rand::random::<u32>()),
+                    capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
+                },
+            ))
+            .unwrap()
+        else {
+            panic!("attached");
+        };
+        let prompt = began(crate::session::PromptQueueItem::new(
+            id,
+            attachment.id(),
+            &self.agent_id,
+            "Answer the call and take a message.",
+            crate::session::PromptStatus::Queued,
+        ));
+        self.harness.with_app_mut(|app| {
+            let outcome = app
+                .prompt_owner_submit_prepared_prompt(&self.session_id, prompt, false)
+                .expect("the turn begins");
+            assert!(matches!(
+                outcome,
+                crate::session::PromptSubmissionOutcome::Started { .. }
+            ));
+        });
+    }
+
     fn end_turn(&self, agent_id: &str) {
         self.harness.with_app_mut(|app| {
             app.prompt_owner_complete_active_prompt_only(&self.session_id, agent_id)
@@ -2699,6 +2736,87 @@ fn row_1802_the_call_status_keeps_the_instruction_from_other_agents() {
         .tool_as(&helper, "chariox.call.read", serde_json::json!({}))
         .unwrap_err();
     assert!(refused.contains("the person's own question"), "{refused}");
+}
+
+/// Row 1961: a turn that something else began while the call rang is not the person asking, whatever it says. The
+/// person's own message into that turn is.
+#[test]
+fn row_1961_only_the_persons_own_message_lets_the_agent_answer_whatever_began_its_turn() {
+    use crate::session::{PromptOrigin, PromptQueueItem, KERNEL_PROMPT_CLIENT_PREFIX};
+    crate::test_support::isolated_env_test!();
+    type Began = fn(PromptQueueItem) -> PromptQueueItem;
+    let rig = Rig::new("row-1961");
+    let kinds: [(&str, &str, Began); 6] = [
+        (
+            "another agent's message or an outside event",
+            "agent-event-agent-1-",
+            |prompt| prompt,
+        ),
+        (
+            "an agent's own request",
+            "prompt-by-agent-",
+            |mut prompt| {
+                prompt.mark_sent_by_an_agent();
+                prompt
+            },
+        ),
+        ("a schedule", "prompt-schedule-", |prompt| {
+            prompt.with_prompt_origin(PromptOrigin::Schedule)
+        }),
+        ("an App", "prompt-app-", |prompt| {
+            prompt.with_prompt_origin(PromptOrigin::Notification)
+        }),
+        (
+            "a turn made for a schedule, a call or an App",
+            "prompt-made-",
+            |prompt| {
+                prompt
+                    .with_source_attribution(format!("{KERNEL_PROMPT_CLIENT_PREFIX}room"), "person")
+            },
+        ),
+        ("an incoming text", "sms-in-", |prompt| {
+            prompt.with_prompt_author("Messages")
+        }),
+    ];
+    let mut answered = 0;
+    for (index, (began_by, id, began)) in kinds.into_iter().enumerate() {
+        let call = rig.ring(&format!("+49170123456{index}"));
+        let answer = || {
+            rig.finish(rig.tool(
+                "chariox.call.answer",
+                serde_json::json!({"call_id": call.call_id, "instruction": "Take a message."}),
+            ))
+        };
+        rig.begin_turn(format!("{id}{index}"), began);
+        let refused = answer().expect_err(began_by);
+        assert!(
+            refused.contains("asked you to while it rang"),
+            "{began_by}: {refused}"
+        );
+        assert_eq!(
+            rig.open_calls()[0].state,
+            CallState::RingingIn,
+            "{began_by}"
+        );
+
+        let joined = rig.harness.runtime_state().note_the_person_joins(
+            &rig.session_id,
+            &rig.agent_id,
+            Ok(None),
+        );
+        assert!(
+            joined.is_some(),
+            "{began_by}: the person writes into the turn"
+        );
+        assert_eq!(answer().expect(began_by)["event"], "answered", "{began_by}");
+        answered += 1;
+        rig.call(CallCommand::Hangup {
+            call_id: call.call_id.clone(),
+        });
+        rig.until("the end of the call", || rig.open_calls().is_empty());
+        rig.end_turn(&rig.agent_id);
+    }
+    assert_eq!(answered, 6);
 }
 
 #[test]
