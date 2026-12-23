@@ -22,7 +22,8 @@ export const promptBarStyles = `
 .terminal-os .prompt-bar .prompt-controls { display: flex; align-items: center; gap: 4px; min-width: 0; }
 .terminal-os .prompt-bar .prompt-controls > .prompt-plus { grid-column: auto; grid-row: auto; flex: 0 0 auto; margin-left: -3px; }
 .terminal-os .prompt-bar .prompt-controls-settings { display: flex; flex: 1 1 auto; min-width: 0; align-items: center; container-type: inline-size; }
-.terminal-os .prompt-bar[data-dictating="true"] .prompt-controls-settings, .terminal-os .prompt-bar[data-dictating="true"] [data-action="toggle-mute"], .terminal-os .prompt-bar[data-dictating="true"] [data-action="toggle-voice-conversation"], .terminal-os .prompt-bar[data-dictating="true"] .prompt-context-ring { display: none; }
+.terminal-os .prompt-bar[data-dictating="true"] .prompt-controls-settings, .terminal-os .prompt-bar[data-dictating="true"] [data-action="toggle-mute"], .terminal-os .prompt-bar[data-dictating="true"] [data-action="toggle-voice-conversation"] { display: none; }
+.terminal-os .prompt-plus-menu .prompt-context-ring { margin: 0; flex: 0 0 auto; }
 .terminal-os .prompt-bar .prompt-controls > .prompt-toolbar { grid-column: auto; grid-row: auto; flex: 0 0 auto; gap: 2px; }
 .terminal-os .prompt-bar .prompt-setting > :is(.icon, .provider-icon, .kernel-status-dot) { flex: 0 0 auto; }
 .terminal-os .prompt-bar .prompt-setting > .provider-icon:empty { display: none; }
@@ -84,7 +85,6 @@ export const promptBarStyles = `
 .terminal-os .voice-pill-icon { width: var(--touch-target); height: var(--touch-target); }
 .terminal-os .voice-pill-end { height: var(--touch-target); padding: 0 var(--glass-pane-curve); }
 .terminal-os .prompt-bar { padding: 4px 8px max(8px, env(safe-area-inset-bottom)); }
-.terminal-os .prompt-bar .prompt-context-ring { display: none; }
 .terminal-os .prompt-bar :is(.prompt-icon-button, .send-button) .icon { width: 20px; height: 20px; }
 .terminal-os .prompt-bar .prompt-icon-button, .terminal-os .prompt-bar .send-button { width: var(--touch-target); height: var(--touch-target); border-radius: calc(999 * var(--px)); flex: 0 0 auto; }
 .terminal-os .prompt-bar[data-phone-expanded="false"] .prompt-box { display: flex; flex-flow: row nowrap; align-items: center; gap: calc(2 * var(--px)); padding: calc(3 * var(--px)) calc(4 * var(--px)); border-radius: calc(26 * var(--px)); }
