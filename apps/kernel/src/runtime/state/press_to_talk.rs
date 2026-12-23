@@ -207,7 +207,9 @@ impl KernelRuntimeState {
         } else {
             None
         };
-        self.start_ahead(&agent);
+        // An Assistant's program starts while the person still talks, so that the first question does not wait for it. An
+        // ordinary agent's starts with the question.
+        self.spawn_assistant_provider_prewarm(&agent.session_id, &agent.agent_id);
         let mut unlocked = std::pin::pin!(unlocked);
         let heard = tokio::select! {
             () = &mut unlocked => return,
@@ -249,30 +251,6 @@ impl KernelRuntimeState {
                 name: assistant.name,
             })
         })
-    }
-
-    /// Starts the agent's program while the person still talks, so that the first question does not wait for it. A
-    /// failure shows when the words are given to the agent.
-    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    fn start_ahead(&self, agent: &TalkAgent) {
-        let (session_id, agent_id) = (agent.session_id.clone(), agent.agent_id.clone());
-        let assistant = self
-            .owned
-            .session_store
-            .get_session(&session_id)
-            .is_ok_and(|session| session.assistant().is_some());
-        if assistant {
-            return self.spawn_assistant_provider_prewarm(&session_id, &agent_id);
-        }
-        let state = self.clone();
-        tokio::spawn(async move {
-            if let Err(error) = state
-                .agent_utility_provider_run(&session_id, &agent_id, "start before the question")
-                .await
-            {
-                tracing::debug!(%error, "the agent was not started ahead");
-            }
-        });
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]

@@ -2,6 +2,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use zeroize::Zeroizing;
 
@@ -376,9 +377,17 @@ async fn row_1409_a_press_that_nobody_follows_with_words_keeps_no_model_in_memor
     let (voice, model) = service(temp.path());
     voice.record("owner", &speech(21, true)).unwrap();
     let released = model.released.load(Ordering::SeqCst);
+    let pressed = tokio::time::Instant::now();
     drop(voice.check_for_microphone("owner").unwrap());
-    for _ in 0..40 {
-        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+    // The model works on threads of its own, which the test's clock does not wait for.
+    while model.released.load(Ordering::SeqCst) == released {
+        assert!(
+            pressed.elapsed() < Duration::from_secs(5000),
+            "the model stays"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        std::thread::sleep(Duration::from_millis(1));
     }
+    assert!(pressed.elapsed() >= Duration::from_secs(300));
     assert_eq!(model.released.load(Ordering::SeqCst), released + 1);
 }
