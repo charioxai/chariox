@@ -76,7 +76,7 @@ export const AgentsPanelFirstPaint = memo(function AgentsPanelFirstPaint({ agent
             let rowBudget = place.phone ? 8 : Infinity
             const now = Date.now()
             return view.sections.map(section => {
-              const isStatus = choices.group === "status" && !section.hidden
+              const isStatus = choices.group === "status" && !section.hidden && section.key !== "unreachable"
               const collapsed = Boolean(section.hidden) || (isStatus && collapsedStatuses.includes(section.key as PersonAgentStatus))
               if (!collapsed && rowBudget <= 0) return null
               const visibleRows = collapsed || rowBudget === Infinity ? section.rows : section.rows.slice(0, rowBudget)

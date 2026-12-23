@@ -5,6 +5,12 @@ import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
 import { act } from "react"
 import { arrangement, id, mount } from "./shell-test-support.js"
+import { phoneShellStyles } from "./phone-shell-styles.js"
+import { prototypeStyles } from "./prototype-styles.js"
+import { terminalOsStyles } from "./styles.js"
+import { RoomWork } from "./room-work.js"
+import { createRoot } from "react-dom/client"
+import { createStore, type KernelId, type Navigator, type RoomBanner } from "@chariox/terminal-domain"
 
 const kioskUrl = "https://app.test/terminal?kiosk=1&top_inset=32&machine=k1"
 const phoneEntries = [{ kernelId: id("k1"), machineId: "machine-1", displayName: "mobian", issuer: "cloud", presence: "online" }] as const
@@ -195,4 +201,148 @@ test("row 1309: non-kiosk phone browser keeps Offline · Check connection pill v
   })
   assert.equal(shell.doc.querySelector("[data-machine-chip]")?.textContent, "mobian")
   assert.ok(!shell.doc.querySelector("[data-phone-connectivity]"))
+})
+
+test("row 1782: restarted local Chariox ends Reconnecting…, places notice in its own non-overlapping row, and disables Send/Steer/Remove/Edit while keeping draft intact", async t => {
+  const localEntries = [{ kernelId: id("k1"), machineId: "machine-1", displayName: "studio", issuer: "local", presence: "online" }] as const
+  for (const compact of [false, true]) {
+    const shell = await mount(t, { compact, entries: [...localEntries], localKernelId: id("k1"), ...(compact ? { shell: arrangement([1]) } : {}) })
+    await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
+    if (compact) {
+      const counterBefore = shell.doc.querySelector<HTMLElement>(".phone-working-count")
+      assert.ok(counterBefore, "compact: working counter present in open window")
+      assert.equal(counterBefore.getAttribute("data-unreachable"), null, "compact: working counter is active while ready")
+    }
+    const textarea = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")
+    if (textarea) {
+      await act(async () => {
+        textarea.value = "Draft kept across restart"
+        textarea.dispatchEvent(new shell.doc.defaultView!.Event("input", { bubbles: true }))
+      })
+    }
+    await act(async () => { shell.kernel.setStatus({ state: "access-expired", issuer: "local" }) })
+
+    const shellEl = shell.doc.querySelector<HTMLElement>(".shell")
+    assert.equal(shellEl?.getAttribute("data-local-restarted"), "true", `compact=${compact}: shell enables dedicated notice row`)
+    const notice = shell.doc.querySelector<HTMLElement>("[data-local-session-restarted='true']")
+    assert.ok(notice, `compact=${compact}: shows restarted notice`)
+    assert.match(notice.textContent ?? "", /Chariox was restarted\./)
+    assert.match(notice.textContent ?? "", /Open Chariox again from its icon to go on\./)
+    assert.equal(notice.querySelectorAll("button, a").length, 0, `compact=${compact}: no dead action button`)
+    assert.ok(!shell.doc.querySelector("[data-phone-connectivity]"), `compact=${compact}: no duplicate Reconnecting… pill`)
+    assert.doesNotMatch(shell.doc.body.textContent ?? "", /Reconnecting…/, `compact=${compact}: Reconnecting… is gone`)
+    if (compact) {
+      const counter = shell.doc.querySelector<HTMLElement>(".phone-working-count")
+      assert.equal(counter?.getAttribute("data-unreachable"), "true", "compact: working counter ring turns neutral when restarted")
+    }
+
+    const sendBtn = shell.doc.querySelector<HTMLButtonElement>(".send-button")
+    assert.ok(sendBtn, `compact=${compact}: send button present`)
+    assert.equal(sendBtn.disabled, true, `compact=${compact}: send button is disabled after restart`)
+    if (textarea) {
+      await act(async () => {
+        sendBtn.click()
+        textarea.dispatchEvent(new shell.doc.defaultView!.KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
+      })
+      assert.equal(textarea.value, "Draft kept across restart", `compact=${compact}: draft stays intact after pressing Send/Enter`)
+    }
+    await shell.dispose()
+  }
+
+  // RoomWork queued actions (Edit, Steer, Remove) are visibly disabled and invoke nothing when disabled=true (restarted).
+  let steered = 0
+  let cancelled = 0
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  const stubNav = {
+    kernels: createStore({ order: [], byId: {} }),
+    prompts: {
+      queueChanges: createStore([]),
+      sendQueued: async () => { steered += 1 },
+      cancelQueued: async () => { cancelled += 1 },
+      updateQueued: async () => {},
+    },
+    remoteJobs: { processes: createStore({}) },
+    requestKernel: async () => ({}),
+  } as unknown as Navigator
+  const queuedBanner: RoomBanner = {
+    id: "queue:q1",
+    label: "Queued",
+    text: "Waiting prompt",
+    queuedPromptId: "q1",
+    canSteer: true,
+    canCancel: true,
+  }
+  try {
+    await act(async () => {
+      root.render(<RoomWork navigator={stubNav} agent={{ kernelId: "k1" as KernelId, sessionId: "r1", agentId: "a1" }} name="Writer" banners={[queuedBanner]} disabled />)
+    })
+    const editBtn = host.querySelector<HTMLButtonElement>('button[data-action="edit-queued-prompt"]')!
+    const steerBtn = host.querySelector<HTMLButtonElement>('button[data-action="send-queued-prompt"]')!
+    const removeBtn = host.querySelector<HTMLButtonElement>('button[data-action="cancel-queued-prompt"]')!
+    assert.equal(editBtn.disabled, true, "Edit is disabled when restarted")
+    assert.equal(steerBtn.disabled, true, "Steer is disabled when restarted")
+    assert.equal(removeBtn.disabled, true, "Remove is disabled when restarted")
+    await act(async () => { editBtn.click(); steerBtn.click(); removeBtn.click() })
+    assert.equal(steered, 0, "clicking disabled Steer sends nothing")
+    assert.equal(cancelled, 0, "clicking disabled Remove cancels nothing")
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
+
+  // Non-overlapping in-flow grid layout rules (never position: fixed on top of window chrome).
+  assert.match(terminalOsStyles, /\.local-restarted-notice\s*\{\s*grid-area:\s*notice;/)
+  assert.doesNotMatch(terminalOsStyles, /\.local-restarted-notice\s*\{[^}]*position:\s*fixed/)
+  assert.match(prototypeStyles, /\.variant-a:is\(\[data-has-toast="true"\],\s*\[data-local-restarted="true"\]\)/)
+  assert.match(phoneShellStyles, /\[data-phone-window="true"\]\[data-local-restarted="true"\]\s*>\s*\.local-restarted-notice/)
+  assert.match(phoneShellStyles, /\[data-phone-window="true"\]\[data-local-restarted="true"\]\s+\.window-body\s*\{\s*padding-top:\s*var\(--density-gap\);/)
+  assert.match(phoneShellStyles, /\.phone-working-count\[data-unreachable="true"\]\s*\{\s*border-color:\s*var\(--muted\);\s*color:\s*var\(--muted\);/)
+  assert.match(prototypeStyles, /\.work-icon-action\.work-delete:hover:not\(:disabled\)/)
+  assert.match(terminalOsStyles, /\.work-icon-action\.work-choice\.work-delete:hover:not\(:disabled\)/)
+})
+
+test("row 1782: restarted local Chariox disables Escape-to-Stop in composer and renders Offline agents section without a dead fold button", async t => {
+  const localEntries = [{ kernelId: id("k1"), machineId: "machine-1", displayName: "studio", issuer: "local", presence: "online" }] as const
+  const shell = await mount(t, {
+    compact: false,
+    entries: [...localEntries],
+    localKernelId: id("k1"),
+    beforeStart: ({ kernel }) => { kernel.working = true },
+  })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
+  await shell.openRoom()
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+
+  // Before restart, the composer targets the working agent and shows Stop turn.
+  const sendBtnBefore = shell.doc.querySelector<HTMLButtonElement>(".send-button")
+  assert.equal(sendBtnBefore?.getAttribute("data-action"), "stop-turn", "working agent offers stop-turn while ready")
+
+  // Restart local Chariox: composer must no longer be stoppable, and Escape must not invoke Stop or open confirmation.
+  await act(async () => { shell.kernel.setStatus({ state: "access-expired", issuer: "local" }) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+
+  const sendBtnAfter = shell.doc.querySelector<HTMLButtonElement>(".send-button")
+  assert.equal(sendBtnAfter?.getAttribute("data-action"), "send-prompt", "restarted composer switches out of stop-turn")
+  assert.equal(sendBtnAfter?.disabled, true, "restarted send button stays disabled")
+
+  const sentBeforeEscape = shell.kernel.requests.length
+  const textarea = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  await act(async () => {
+    textarea.dispatchEvent(new shell.doc.defaultView!.KeyboardEvent("keydown", { key: "Escape", bubbles: true }))
+    await new Promise(resolve => setTimeout(resolve, 10))
+  })
+  assert.equal(shell.kernel.requests.length, sentBeforeEscape, "Escape while restarted sends no Stop request")
+  assert.equal(shell.doc.querySelector("[role='alertdialog'], dialog[open]"), null, "Escape while restarted opens no Stop confirmation dialog")
+
+  // Open Agents panel via Start: the Offline (unreachable) status group must not render a non-working collapse toggle button.
+  await shell.click("[data-dock-start]")
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  const offlineSection = shell.doc.querySelector<HTMLElement>("[data-section='unreachable']")
+  assert.ok(offlineSection, "Offline (unreachable) section is rendered in Agents panel")
+  assert.equal(offlineSection.querySelector(".agents-section-header button[aria-expanded]"), null, "Offline section must not render a dead collapse toggle button")
+  assert.equal(offlineSection.querySelector(".agents-section-toggle"), null, "Offline section must not render an agents-section-toggle")
+
+  await shell.dispose()
 })

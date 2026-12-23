@@ -270,9 +270,10 @@ export const prototypeStyles = `
 /* The buttons are gone while a queued prompt is sent; the row keeps their height. A narrow row never has them and gets no mark. */
 .terminal-os .pane-work-status[data-sending="true"] .work-actions { min-height: calc(var(--density-row-compact) - var(--density-pad-block) / 2); }
 .terminal-os .work-icon-action { display: grid; width: calc(var(--density-row-compact) - var(--density-pad-block)); height: calc(var(--density-row-compact) - var(--density-pad-block)); padding: 0; place-items: center; border: 0; border-radius: calc(var(--density-radius) - var(--density-pad-block) / 2); background: transparent; color: color-mix(in srgb, var(--ink) 74%, var(--muted)); cursor: pointer; }
-.terminal-os .work-icon-action:hover, .terminal-os .work-icon-action:focus-visible { background: var(--surface-hover); color: var(--ink); }
+.terminal-os .work-icon-action:hover:not(:disabled), .terminal-os .work-icon-action:focus-visible:not(:disabled) { background: var(--surface-hover); color: var(--ink); }
+.terminal-os .work-icon-action:disabled { opacity: .45; cursor: var(--cursor-default); }
 .terminal-os .work-icon-action .icon { width: calc(var(--nav-compact-icon-size) - var(--density-pad-block) / 2); height: calc(var(--nav-compact-icon-size) - var(--density-pad-block) / 2); }
-.terminal-os .work-icon-action.work-delete:hover { color: var(--danger); }
+.terminal-os .work-icon-action.work-delete:hover:not(:disabled) { color: var(--danger); }
 .terminal-os .work-editor-popup { width: min(560px, calc(100vw - 28px)); }
 .terminal-os .work-editor-field { display: grid; gap: var(--density-pad-block); margin-bottom: calc(var(--density-gap) + var(--density-pad-block)); color: var(--muted); }
 .terminal-os .work-editor-field input, .terminal-os .work-editor-field textarea { width: 100%; border: var(--rule); border-color: color-mix(in srgb, var(--line) 86%, var(--ink)); border-radius: var(--density-radius); padding: var(--density-gap) var(--density-pad-inline); outline: 0; background: var(--panel); color: var(--ink); font: inherit; resize: none; }
@@ -316,7 +317,7 @@ export const prototypeStyles = `
 .terminal-os .prompt-option-submenu { min-width: 190px; }
 .terminal-os .send-button .icon { width: 16px; }
 .terminal-os .toast { grid-area: notice; position: relative; padding: 9px 12px; border-bottom: var(--rule); background: var(--ink); color: var(--paper); }
-.terminal-os .variant-a[data-has-toast="true"] { grid-template: "system system" var(--system-row-h) "dock notice" auto "dock desktop" minmax(0, 1fr) "dock prompt" calc(var(--prompt-h) + var(--prompt-overlay-extra)) / var(--dock-column) minmax(0, 1fr); }
+.terminal-os .variant-a:is([data-has-toast="true"], [data-local-restarted="true"]) { grid-template: "system system" var(--system-row-h) "dock notice" auto "dock desktop" minmax(0, 1fr) "dock prompt" calc(var(--prompt-h) + var(--prompt-overlay-extra)) / var(--dock-column) minmax(0, 1fr); }
 @media (max-width: 920px){ .variant-a { --prompt-h: 76px; grid-template: "system system" var(--top-h) "dock desktop" minmax(0, 1fr) "dock prompt" calc(var(--prompt-h) + var(--prompt-overlay-extra)) / var(--dock-column) minmax(0, 1fr); } }
 @media (max-width: 920px){ .terminal-os .desktop-home { padding: 22px; } }
 .terminal-os .room-shell { position: relative; display: grid; width: 100%; height: 100%; min-width: 0; min-height: 0; }

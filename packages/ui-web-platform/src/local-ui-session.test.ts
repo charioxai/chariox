@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import test from "node:test"
 import assert from "node:assert/strict"
+import { RelayAccessEndedError } from "@chariox/terminal-domain"
 import {
   bootstrapLocalUiSession,
   connectLocalUi,
   createLocalUiSocketOpener,
   extractAndStripLocalUiTicket,
+  mintLocalUiWsNonce,
   reportCallScreenDrawn,
   type LocalUiHistoryLike,
 } from "./local-ui-session.js"
@@ -344,7 +346,7 @@ test("the local connection supplies one direct machine and no hosted identity", 
   assert.equal(await connection.identity.principal(), "local-ui:local-machine")
   assert.equal(connection.localKernelId, "local-machine")
   assert.deepEqual(await connection.directory.list(), [
-    { kernelId: "local-machine", displayName: "This device", issuer: "kernel", presence: "online" },
+    { kernelId: "local-machine", displayName: "This device", issuer: "local", presence: "online" },
   ])
   assert.equal(connection.linkCarriers.snapshot()[0]?.carrier, "direct")
   assert.deepEqual(requests, [location.origin + "/v1/local-ui/session"])
@@ -388,4 +390,24 @@ test("row 1374: the local page's Browser connects straight to this device's kern
   } finally {
     globalThis.WebSocket = before
   }
+})
+
+test("row 1782: mintLocalUiWsNonce throws RelayAccessEndedError when restarted Chariox rejects stale cookie with 403", async () => {
+  const staleFetch: typeof fetch = async () => new Response("missing or invalid local ui session", { status: 403 })
+  await assert.rejects(
+    () => mintLocalUiWsNonce("http://127.0.0.1:44123", staleFetch),
+    error => error instanceof RelayAccessEndedError && /Chariox was restarted/.test(error.message),
+  )
+
+  const originFetch: typeof fetch = async () => new Response("origin is not the local ui origin", { status: 403 })
+  await assert.rejects(
+    () => mintLocalUiWsNonce("http://127.0.0.1:44123", originFetch),
+    error => error instanceof Error && !(error instanceof RelayAccessEndedError),
+  )
+
+  const unavailableFetch: typeof fetch = async () => new Response("unavailable", { status: 503 })
+  await assert.rejects(
+    () => mintLocalUiWsNonce("http://127.0.0.1:44123", unavailableFetch),
+    error => error instanceof Error && !(error instanceof RelayAccessEndedError),
+  )
 })

@@ -384,7 +384,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
         ) : (() => {
           let rowBudget = place.phone && !phoneFullRows && !query ? PHONE_INITIAL_ROWS : Infinity
           return view.sections.map(section => {
-            const isStatus = group === "status" && !section.hidden
+            const isStatus = group === "status" && !section.hidden && section.key !== "unreachable"
             const collapsed = !query && (section.hidden ? !hiddenOpen : isStatus && collapsedStatuses.includes(section.key as PersonAgentStatus))
             if (!collapsed && rowBudget <= 0) return null
             const visibleRows = collapsed || rowBudget === Infinity ? section.rows : section.rows.slice(0, rowBudget)
@@ -531,7 +531,7 @@ function ExpandedAgentsTable({
 }) {
   const items: ExpandedTableItem[] = []
   for (const section of sections) {
-    const isStatus = group === "status" && !section.hidden
+    const isStatus = group === "status" && !section.hidden && section.key !== "unreachable"
     const collapsed = !query && (section.hidden ? !hiddenOpen : isStatus && collapsedStatuses.includes(section.key as PersonAgentStatus))
     items.push({ kind: "section", section, collapsed })
     if (!collapsed) for (const entry of section.rows) items.push({ kind: "agent", row: entry.row, hit: entry.hit })
@@ -551,7 +551,7 @@ function ExpandedAgentsTable({
       renderRow={item => {
         if (item.kind === "section") {
           const { section, collapsed } = item
-          const isStatus = group === "status" && !section.hidden
+          const isStatus = group === "status" && !section.hidden && section.key !== "unreachable"
           const toggleSection = section.hidden ? onToggleHidden : isStatus ? () => onToggleStatus?.(section.key as PersonAgentStatus) : undefined
           return (
             <tr key={`section:${section.key}`} className="agents-table-section-row" data-section={section.key}>

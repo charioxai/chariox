@@ -84,7 +84,11 @@ export function kernelPresenceValue(kernel: DerivableKernel & Pick<KernelItem, "
     case "reconnecting": return { kernelId: kernel.id, state: "degraded", since: since(connectivity.since ?? null, kernel.failedSince, kernel.droppedAt) }
     case "unknown": case "connecting": return { kernelId: kernel.id, state: "checking", since: null }
     // The kernel answered, or the person must act on it (sign in, update): none of these is a machine that is down.
-    case "connected": case "access-expired": case "needs-update": return { kernelId: kernel.id, state: "online", since: kernel.lastSeenAt }
+    // A local-UI session whose Chariox restarted can no longer observe live agents, so it reports offline to clear stale Working state.
+    case "access-expired": return connectivity.issuer === "local"
+      ? { kernelId: kernel.id, state: "offline", since: since(kernel.failedSince, kernel.droppedAt, kernel.lastSeenAt) }
+      : { kernelId: kernel.id, state: "online", since: kernel.lastSeenAt }
+    case "connected": case "needs-update": return { kernelId: kernel.id, state: "online", since: kernel.lastSeenAt }
   }
 }
 
@@ -199,6 +203,11 @@ export const lostRecently = (item: Pick<KernelItem, "droppedAt">, now: number) =
 /** The person's Cloud sign-in has ended: the kernels it reached say so, and none of them is disconnected. */
 export function cloudSignedOut(kernels: readonly { readonly connectivity: KernelConnectivity }[]): boolean {
   return kernels.some(kernel => kernel.connectivity.state === "access-expired" && kernel.connectivity.issuer === "cloud")
+}
+
+/** This device's own local Chariox session ended because Chariox was restarted. */
+export function localSessionRestarted(kernels: readonly { readonly connectivity: KernelConnectivity }[]): boolean {
+  return kernels.some(kernel => kernel.connectivity.state === "access-expired" && kernel.connectivity.issuer === "local")
 }
 
 /** Called on the central clock, including while the network is completely silent. */
@@ -406,6 +415,7 @@ export function connectivityLabel(connectivity: KernelConnectivity): string {
 const accessExpiredAdvice: Readonly<Record<RelayTokenIssuer, string>> = {
   cloud: "Signed out",
   kernel: "Access ended. Pair with the machine again.",
+  local: "Chariox was restarted. Open it again to go on.",
   pasted: "Connection token expired. Paste a new one.",
 }
 

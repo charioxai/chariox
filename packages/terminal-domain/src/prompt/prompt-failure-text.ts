@@ -35,6 +35,7 @@ export function unauthenticatedProviderRefusal(reason: string): { readonly provi
 const signedOut: Readonly<Record<RelayTokenIssuer, (kernel: string) => string>> = {
   cloud: () => "Your sign-in has ended. Reload the page to sign in again.",
   kernel: kernel => `Access to ${kernel} has ended. Pair with the machine again.`,
+  local: () => "Chariox was restarted. Open it again to go on.",
   pasted: () => "The connection token has expired. Paste a new one.",
 }
 

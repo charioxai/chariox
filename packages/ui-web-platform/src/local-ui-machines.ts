@@ -61,7 +61,7 @@ export function localUiMachines(ownKernelId: KernelId, cloud: boolean, wait: (ms
   }
 
   const directory: KernelDirectory = {
-    list: async () => [{ kernelId: ownKernelId, displayName: ownName, issuer: "kernel", presence: "online" }, ...others],
+    list: async () => [{ kernelId: ownKernelId, displayName: ownName, issuer: "local", presence: "online" }, ...others],
     onChanged(listener) { listeners.add(listener); return () => { listeners.delete(listener) } },
   }
 

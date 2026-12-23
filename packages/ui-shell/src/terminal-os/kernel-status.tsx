@@ -5,15 +5,18 @@ import { connectivityLabel, defaultKernel, kernelConnectivity, kernelEntrySuppor
 import { useContext } from "react"
 import { LocalDeviceKernelContext } from "./use-dictation.js"
 
-/** Plain-words phone connectivity status for transient reconnect and persistent offline states. */
+/** Plain-words phone connectivity status for transient reconnect, persistent offline, and restarted local session states. */
 export interface PhoneConnectivityDisplay {
-  readonly kind: "reconnecting" | "offline"
+  readonly kind: "reconnecting" | "offline" | "restarted"
   readonly label: string
   readonly hint: string
 }
 
 export function phoneConnectivityState(connectivity: KernelConnectivity | null | undefined, thisPhone = false, networkOffline = !deviceOnline()): PhoneConnectivityDisplay | null {
   if (!connectivity) return null
+  if (connectivity.state === "access-expired" && connectivity.issuer === "local") {
+    return { kind: "restarted", label: "Restarted", hint: "Chariox was restarted. Open it again to go on." }
+  }
   // Row 1478: losing this phone's own kernel (it restarted, or its page holds a stale local link) is not a network
   // problem; only a device that reports no network is told to check its connection.
   const ownKernel = thisPhone && !networkOffline
@@ -92,6 +95,9 @@ export const PhoneConnectivityPill = memo(function PhoneConnectivityPill({ selec
   const thisPhone = useContext(LocalDeviceKernelContext)
   const lost = (kernel: OutlineKernel) => kernel.connectivity.state === "offline" || kernel.connectivity.state === "unreachable"
   const status = phoneConnectivityState(selected?.connectivity, !!selected && selected.id === thisPhone)
+  if (status?.kind === "restarted" || outline?.some(kernel => kernel.connectivity.state === "access-expired" && kernel.connectivity.issuer === "local")) {
+    return null
+  }
   const pill = status?.kind === "offline"
     ? { kind: "offline" as const, text: "Offline · Check connection" }
     : status?.kind === "reconnecting" && (!chipVisible || (selected !== null && lost(selected)))

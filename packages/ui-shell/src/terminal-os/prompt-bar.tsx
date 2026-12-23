@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { PhoneSheet } from "./phone-sheet.js"
 import { AgentTriggerMenu, DictationBanner, DictationModelMenu, DictationWaveform, NewRoomPromptSettings, PromptNotificationSourceMenu } from "./lazy-surfaces.js"
-import { createWorktreeValue, defaultKernel, kernelEntrySupportsServiceTier, kernelEntrySupportsUsageAlert, launchOf, notificationInventory, createNotificationAgentTrigger, kernelIsListed, listedKernelIds, shownKernelIds, promptFailureCause, readNewRoomPicks, rememberCreatedRoom, rememberPromptPicks, resolveNewRoom, type LaunchState, type NewRoomPicks, type PromptFailureCause } from "@chariox/terminal-domain"
+import { useKernelRestarted } from "./kernel-unreachable.js"
+import { createWorktreeValue, defaultKernel, kernelEntrySupportsServiceTier, kernelEntrySupportsUsageAlert, launchOf, localSessionRestarted, notificationInventory, createNotificationAgentTrigger, kernelIsListed, listedKernelIds, shownKernelIds, promptFailureCause, readNewRoomPicks, rememberCreatedRoom, rememberPromptPicks, resolveNewRoom, type LaunchState, type NewRoomPicks, type PromptFailureCause } from "@chariox/terminal-domain"
 import { createPortal, flushSync } from "react-dom"
 import { reportUiError } from "./ui-error.js"
 import { notifyPromptDraftChanged, subscribeHydratedPromptDrafts } from "./data/prompt-draft-events.js"
@@ -596,6 +597,9 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   if (initialAssistantAlias.current && id !== INITIAL_ASSISTANT_DRAFT_ID && id !== initialAssistantAlias.current) initialAssistantAlias.current = null
   const dictationTarget = initialAssistantAlias.current && id === initialAssistantAlias.current ? INITIAL_ASSISTANT_DRAFT_ID : id
   const agent = target.kind === "agent" || target.kind === "roomDefault" ? target.agent : null
+  const targetKernelForRestart = agent?.kernelId ?? (target.kind === "workflowNode" ? target.node.kernelId : target.kind === "newRoom" ? target.kernelId ?? selectedMachine : selectedMachine)
+  const targetKernelRestarted = useKernelRestarted(navigator, targetKernelForRestart)
+  const targetRestarted = targetKernelForRestart ? targetKernelRestarted : localSessionRestarted(Object.values(kernels.byId))
   const { snapshot: usage, refresh: refreshUsage } = useAgentUsage(navigator, agent)
   const context = agentContextView(usage?.context)
   const hasUsage = Boolean(context || usage?.consumption || usage?.alert)
@@ -1304,7 +1308,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   }, [recipientKey])
   const sendText = dictation.partialText ? displayedText : current.text
   const send = async () => {
-    if (loading.current.has(id) || creating || flushingDictation.current) return
+    if (targetRestarted || loading.current.has(id) || creating || flushingDictation.current) return
     touchRecipient()
     // After the send, its assistant opens only while it is still the composer's recipient.
     const shouldFocusAssistant = (assistant: PersonAssistantRow) => {
@@ -1554,13 +1558,13 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     })
   }
   // A working agent, or one the kernel says a Stop ends waits of: the Stop button and Escape both offer it.
-  const stoppable = working || stopTurn.ends.length > 0
+  const stoppable = !targetRestarted && (working || stopTurn.ends.length > 0)
   // Nothing to queue: the button is Stop. A draft or active dictation keeps it Send, which queues the draft behind the turn.
   const stopNow = stoppable && !stopTurn.accepted && (stopTurn.stopping || (!sendText.trim() && !current.attachments.length && dictation.phase === "idle"))
   // Once shown, Stop stays a moment: a turn that ends by itself within it does not flash the button between Stop and Send.
   // A Stop the person pressed hands back to Send as soon as the kernel takes it.
   if (stopNow && stopSince.current === null) stopSince.current = Date.now()
-  const stopHeld = !stopNow && !stopTurn.accepted && !stopTurn.stopping && stopSince.current !== null && Date.now() - stopSince.current < stopHoldMs && !sendText.trim() && !current.attachments.length && dictation.phase === "idle"
+  const stopHeld = !targetRestarted && !stopNow && !stopTurn.accepted && !stopTurn.stopping && stopSince.current !== null && Date.now() - stopSince.current < stopHoldMs && !sendText.trim() && !current.attachments.length && dictation.phase === "idle"
   if (!stopNow && !stopHeld) stopSince.current = null
   const stopMode = stopNow || stopHeld
   useEffect(() => {
@@ -1842,7 +1846,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
             setPendingNewRoomSend(null)
             // An open panel closes first; with none open, Escape is the Stop button's own path.
             if (panel) setPanel(null)
-            else if (stoppable && !stopTurn.accepted && !stopTurn.stopping && !event.nativeEvent.isComposing) stopAsked.press()
+            else if (!targetRestarted && stoppable && !stopTurn.accepted && !stopTurn.stopping && !event.nativeEvent.isComposing) stopAsked.press()
             return
           }
           if (event.key === "Enter" && (!phone.active || activeAssistant !== null || firstDefaultAssistantMode || deskAssistantFallback || event.ctrlKey || event.metaKey) && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); void send() }
@@ -1871,7 +1875,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
           <button ref={microphone} type="button" className={`prompt-icon-button${dictation.phase === "idle" ? "" : " active"}`} data-action="toggle-microphone" data-dictation-phase={dictation.phase} data-tooltip={microphoneLabel} aria-label={microphoneLabel} aria-pressed={dictation.phase === "listening"} aria-busy={dictation.phase === "transcribing" || undefined} onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={beginDictation}><Icon name={dictation.phase === "listening" ? "stop" : "mic"} /></button>
           {/* The prototype's ring shows whenever context or consumption is known; clicking opens the agent's usage breakdown (row 534). */}
           {hasUsage ? <button ref={usageButton} type="button" className="prompt-context-ring" aria-label={context?.label ?? "Agent usage"} data-tooltip={panel === "usage" ? undefined : context?.title ?? "Agent usage"} aria-haspopup="menu" aria-expanded={panel === "usage"} style={{ "--context-used": context?.percent ?? "0%" } as CSSProperties} onClick={() => { const next = panel === "usage" ? null : "usage"; setPanel(next); if (next === "usage") refreshUsage() }} /> : null}
-          <button type="button" className="send-button" data-action={stopMode ? "stop-turn" : "send-prompt"} data-tooltip={stopMode ? sendLabel : sendTooltip} aria-label={sendLabel} aria-busy={(stopMode ? stopTurn.stopping : flushingSend) || undefined} disabled={stopMode ? false : loading.current.has(id) || flushingSend || target.kind === "none" || (!sendText.trim() && !current.attachments.length && dictation.phase === "idle")} onClick={() => { if (stopMode) stopAsked.press(); else void send() }}><Icon name={stopMode ? "stop" : "send"} /></button>
+          <button type="button" className="send-button" data-action={stopMode ? "stop-turn" : "send-prompt"} data-tooltip={stopMode ? sendLabel : sendTooltip} aria-label={sendLabel} aria-busy={(stopMode ? stopTurn.stopping : flushingSend) || undefined} disabled={targetRestarted || (stopMode ? false : loading.current.has(id) || flushingSend || target.kind === "none" || (!sendText.trim() && !current.attachments.length && dictation.phase === "idle"))} onClick={() => { if (targetRestarted) return; if (stopMode) stopAsked.press(); else void send() }}><Icon name={stopMode ? "stop" : "send"} /></button>
         </span>
       </div>
     </div>

@@ -262,7 +262,7 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
       const first = partIndex(part)
       const final = part.kind === "single" && part.item.item.kind === "entry" && part.item.item.entry.key === finalKey
       // The open turn's latest work is still going between its calls: its mark stays the spinner until something follows it.
-      const working = turn.lifecycle === "open" && !compacting && part === parts.at(-1)
+      const working = !hideClock && turn.lifecycle === "open" && !compacting && part === parts.at(-1)
       let body: ReactNode
       if (part.kind === "single") {
         const { item } = part.item

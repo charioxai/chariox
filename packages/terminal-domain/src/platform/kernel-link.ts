@@ -11,11 +11,12 @@ export type KernelId = string & { readonly __brand: "KernelId" }
 /**
  * Who issued the relay token this client holds for one kernel. Chariox Cloud
  * issues it after hosted sign-in; a kernel issues it to a client it paired
- * with; or the person pasted the token of a self-hosted relay. All give the
+ * with; `"local"` is this device's own local Chariox session (ends when Chariox
+ * restarts); or the person pasted the token of a self-hosted relay. All give the
  * same relay access, so nothing above the transport depends on the issuer
  * except the advice shown when access expires.
  */
-export type RelayTokenIssuer = "cloud" | "kernel" | "pasted"
+export type RelayTokenIssuer = "cloud" | "kernel" | "local" | "pasted"
 
 export type KernelLinkStatus =
   | { readonly state: "connecting" }

@@ -75,6 +75,7 @@ export function openBrowserKernelLink<TClient extends KernelLinkClient>(kernelId
   readonly publicKeyThumbprint: () => Promise<string>
   readonly createClient: (bootstrap: BrowserKernelBootstrap, refreshBootstrap: () => Promise<BrowserKernelBootstrap>) => TClient
   readonly reconnectDelayMs?: number
+  readonly reconnectCeilingMs?: number
   /** Spreads the pauses so links that lost the relay together do not come back together; a fraction in [0, 1). */
   readonly random?: () => number
   /**
@@ -171,7 +172,7 @@ export function openBrowserKernelLink<TClient extends KernelLinkClient>(kernelId
         if (error instanceof KernelNeedsUpdate || error instanceof RelayAccessEndedError) { setStatus(lost(error)); return }
         setStatus({ state: "reconnecting", reason: errorReason(error), attemptFailed: true, ...offline() })
         if (closed || attempting || reconnectTimer !== null) return
-        const pause = Math.min((deps.reconnectDelayMs ?? controlReconnectDelayMs) * 2 ** Math.min(failedReconnects++, 10), controlReconnectCeilingMs)
+        const pause = Math.min((deps.reconnectDelayMs ?? controlReconnectDelayMs) * 2 ** Math.min(failedReconnects++, 10), deps.reconnectCeilingMs ?? controlReconnectCeilingMs)
         reconnectTimer = setTimeout(() => reconnect(transport), withRetryJitter(pause, deps.random))
       },
     )

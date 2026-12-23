@@ -52,7 +52,7 @@ export type RememberedKernelEntry = Omit<KernelEntry, "presence" | "lastSeenAt">
   readonly lastProtocol?: number
 }
 
-const issuers: readonly string[] = ["cloud", "kernel", "pasted"]
+const issuers: readonly string[] = ["cloud", "kernel", "local", "pasted"]
 
 export const kernelsResource = defineResource<readonly RememberedKernelEntry[], undefined>({
   name: "kernels", scope: "cloud", params: noParams, cache: "persist", maxBytes: 64 * 1024, schema: 1, revision: "cloud-directory", feed: null,

@@ -17,7 +17,7 @@ import { PhoneKeyboardHost } from "./lazy-surfaces.js"
 import { windowTitle } from "./window-title.js"
 import { Icon } from "./icon.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
-import { PhoneConnectivityPill } from "./kernel-status.js"
+import { PhoneConnectivityPill, phoneConnectivityState } from "./kernel-status.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import type { OutlineKernel, PersonAgentTotals, RoomsState, Store } from "@chariox/terminal-domain"
 import { phoneShellStyles } from "./phone-shell-styles.js"
@@ -38,6 +38,7 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
   topBarSlotContext?: TopBarSlotContext
 }) {
   const { kernel: selectedMachine } = useSelectedMachine()
+  const allUnreachable = Boolean(outline && outline.length > 0 && outline.every(kernel => phoneConnectivityState(kernel.connectivity) !== null))
   const [menu, setMenu] = useState<"tabs" | "more" | "window" | null>(null)
   const [switcherPhase, setSwitcherPhase] = useState<"closed" | "prewarm" | "open">("closed")
   const switcher = switcherPhase === "open"
@@ -154,7 +155,7 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
         {cameraIndicator}
         {audioIndicator}
         {machine}
-        <ActionControl action="panel.open"><button type="button" className="bar-button" data-window-start aria-label={`${totals.working} working agents, open Start`} onClick={onStart}><span className="phone-working-count">{totals.working}</span></button></ActionControl>
+        <ActionControl action="panel.open"><button type="button" className="bar-button" data-window-start aria-label={`${totals.working} working agents, open Start`} onClick={onStart}><span className="phone-working-count" data-unreachable={allUnreachable ? "true" : undefined}>{totals.working}</span></button></ActionControl>
         {more("more-vertical")}
       </div>}
       <span className="phone-switch-edge" aria-hidden="true"
@@ -195,7 +196,7 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
           {cameraIndicator}
           {audioIndicator}
           {machine}
-          <button className="nav-row" role="menuitem" data-window-start aria-label={`${totals.working} working agents, open Start`} onClick={() => choose(onStart)}><span>Start</span><span className="phone-working-count">{totals.working}</span></button>
+          <button className="nav-row" role="menuitem" data-window-start aria-label={`${totals.working} working agents, open Start`} onClick={() => choose(onStart)}><span>Start</span><span className="phone-working-count" data-unreachable={allUnreachable ? "true" : undefined}>{totals.working}</span></button>
         </>}
         <PhoneLocalButton data-phone-local="window-back" className="nav-row" role="menuitem" data-action="phone-back" disabled={!back} onClick={() => back && choose(back)}>Back</PhoneLocalButton>
         <PhoneLocalButton data-phone-local="window-forward" className="nav-row" role="menuitem" disabled={!navigation.forward} onClick={() => navigation.forward && choose(navigation.forward)}>Forward</PhoneLocalButton>

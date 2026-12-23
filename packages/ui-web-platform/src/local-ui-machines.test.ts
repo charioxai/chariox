@@ -41,7 +41,7 @@ test("the account's machines join this device once its own kernel lists them", a
   await page.ready()
   assert.deepEqual(page.sent, [{ ListRemoteMachines: null }])
   assert.deepEqual(await machines.directory.list(), [
-    { kernelId: own, displayName: "This device", issuer: "kernel", presence: "online" },
+    { kernelId: own, displayName: "This device", issuer: "local", presence: "online" },
     { kernelId: "kernel-studio", displayName: "Studio", machineId: "machine-studio", machineName: "Studio", issuer: "cloud", presence: "online" },
   ])
   assert.equal(changes, 1)

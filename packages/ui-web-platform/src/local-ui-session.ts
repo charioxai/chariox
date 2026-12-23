@@ -4,11 +4,12 @@
 // Loaded dynamically ONLY when the page is served from the kernel's loopback UI origin
 // (`http://127.0.0.1:<port>` with `local_ui=1` or `#local_ui_ticket=` / `?local_ui_ticket=`).
 // This device needs no Cloud HTTP request, relay connection or Cloud lease; the machines of an account it is linked to open through the relay.
-import type {
-  Identity,
-  KernelId,
-  RelayAccess,
-  RelayGrant,
+import {
+  RelayAccessEndedError,
+  type Identity,
+  type KernelId,
+  type RelayAccess,
+  type RelayGrant,
 } from "@chariox/terminal-domain"
 import { cloudRelayStatusRequest } from "@chariox/kernel-client/ipc-relay-control-requests"
 import type { CloudRelayProfile } from "@chariox/kernel-client/kernel-types"
@@ -157,6 +158,12 @@ export async function mintLocalUiWsNonce(
     credentials: "same-origin",
   })
   if (!response.ok) {
+    if (response.status === 401 || response.status === 403) {
+      const detail = await response.text().catch(() => "")
+      if (!detail.includes("origin is not the local ui origin")) {
+        throw new RelayAccessEndedError("Chariox was restarted. Open it again to go on.")
+      }
+    }
     throw new Error(`local UI websocket nonce request failed (${response.status})`)
   }
   const parsed = parseLocalUiBootstrap(await response.json())
@@ -325,7 +332,7 @@ export async function connectLocalUi(document: Document, openLink: typeof openBr
 
   const farFutureIso = new Date(Date.now() + 365 * 86_400_000).toISOString()
   const relayAccess: RelayAccess<RelayGrant> = {
-    issuer: "kernel",
+    issuer: "local",
     grant: async () => ({
       relayUrl: session.wsUrl,
       relayToken: "local-ui",
@@ -374,6 +381,9 @@ export async function connectLocalUi(document: Document, openLink: typeof openBr
     publicKeyThumbprint,
     // Loopback 127.0.0.1 stays reachable even when Wi-Fi/cellular is off (navigator.onLine === false).
     network: { online: () => true, onChange: () => () => {} },
+    // Loopback check is local; cap retry pause at 2s so a restarted Chariox is detected promptly.
+    reconnectDelayMs: 1_000,
+    reconnectCeilingMs: 2_000,
     createClient: (bootstrap) => new BrowserKernelClient(bootstrap, {
       relayKeypair: getKeypair,
       openSocket: openLocalSocket,

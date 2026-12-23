@@ -714,9 +714,10 @@ export function startRoomSession(deps: {
       invalidate()
       failedReads++; lastFailure = reason(error)
       failing = failing ? merged(failing, everything) : everything
-      const status = link?.status().state
+      const linkStatus = link?.status()
+      const status = linkStatus?.state
       set({ phase: "offline", error: reason(error) })
-      if (status === "unreachable" || status === "access-expired") retryLink()
+      if (status === "unreachable" || (status === "access-expired" && linkStatus?.issuer !== "local")) retryLink()
       else if (status === "ready") {
         if (staleReattachAttempts === 0) {
           staleReattachAttempts += 1
@@ -734,10 +735,11 @@ export function startRoomSession(deps: {
     } else {
       failedReads++; lastFailure = reason(error)
       failing = failing ? merged(failing, what) : what
-      const status = link?.status().state
+      const linkStatus = link?.status()
+      const status = linkStatus?.state
       const away = isKernelAwayMessage(reason(error))
       set({ phase: status === "ready" && !away ? "failed" : "offline", error: reason(error) })
-      if (away || status === "unreachable" || status === "access-expired") retryLink()
+      if (away || status === "unreachable" || (status === "access-expired" && linkStatus?.issuer !== "local")) retryLink()
       else if (status === "ready") {
         readAllowedAt = now() + readPausesMs[Math.min(readPauses++, readPausesMs.length - 1)]!
         cancelPausedRead ??= schedule(retryPaused, readAllowedAt - now())
@@ -1054,12 +1056,19 @@ export function startRoomSession(deps: {
         else if (status.state !== "reconnecting" || !status.transportReady) interruptReads()
         const connectionLost = connectedBefore && !(status.state === "reconnecting" && status.transportReady)
         const manualRetry = connectionLost && status.state === "unreachable" && deps.retry?.delay() === null
-        set({ phase: "offline", connectionLost, manualRetry, error: status.state === "access-expired" ? "Machine access expired. Reconnect from the Navigator." : "reason" in status ? status.reason : "Connecting to the machine…" })
+        set({
+          phase: "offline",
+          connectionLost,
+          manualRetry,
+          error: status.state === "access-expired"
+            ? (status.issuer === "local" ? "Chariox was restarted. Open it again to go on." : "Machine access expired. Reconnect from the Navigator.")
+            : "reason" in status ? status.reason : "Connecting to the machine…",
+        })
         // An old lease may report its retirement after the central connection recovered.
         if (status.state === "unreachable" && wasReady && deps.retry?.connected()) {
           wasReady = false
           void replaceLink()
-        } else if (status.state === "unreachable" || status.state === "access-expired") retryLink()
+        } else if (status.state === "unreachable" || (status.state === "access-expired" && status.issuer !== "local")) retryLink()
       }
     })
     stopLink = () => { stopEvent(); stopStatus() }
