@@ -740,13 +740,16 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       for (const [node, name] of valueStale) if (mirrored(node)) { if (!dirty.attrs.has(node)) dirty.attrs.set(node, new Set()); dirty.attrs.get(node).add(name); }
       valueStale = [];
     };
-    const sheetText = (sheet, base, depth = 0, clean = null, keep = null, rejectLossy = false) => {
+    // A sheet of another site that was read with CORS still loads its imports without: their rules cannot be read here.
+    const unreadableImport = rule => { try { void rule.styleSheet.cssRules; return false; } catch { return true; } };
+    const sheetText = (sheet, base, depth = 0, clean = null, keep = null, { rejectLossy = false, rejectUnread = false } = {}) => {
       let out = '', chunk = '';
       const flush = () => { out += clean && chunk ? clean(chunk, base) : chunk; chunk = ''; };
       for (const rule of sheet.cssRules) {
         if (rule.type === 3) { // @import: inline the imported sheet when readable, under its layer and conditions.
           if (depth < 8 && rule.styleSheet) {
-            let inner = ''; try { inner = sheetText(rule.styleSheet, rule.styleSheet.href ?? base, depth + 1, clean, keep); } catch { inner = ''; }
+            const unread = unreadableImport(rule); if (unread && rejectUnread) throw new Error('unreadable import');
+            let inner = unread ? '' : sheetText(rule.styleSheet, rule.styleSheet.href ?? base, depth + 1, clean, keep, { rejectUnread });
             const media = rule.media?.mediaText, layer = rule.layerName, supports = rule.supportsText;
             if (media) inner = `@media ${media}{${inner}}`;
             if (supports) inner = `@supports (${supports}){${inner}}`;
@@ -930,12 +933,20 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const sheetScope = sheet => { while (sheet.parentStyleSheet) sheet = sheet.parentStyleSheet; return sheet.ownerNode?.getRootNode?.() ?? sheet.ownerNode?.ownerDocument ?? document; };
     const css = (sheet, base) => {
       const scope = sheetScope(sheet), doc = scope.nodeType === 9 ? scope : scope.ownerDocument ?? document;
-      const text = sheetText(sheet, base, 0, (chunk, at) => sheetCss(chunk, at, doc, scope), null, Boolean(sheet.href));
+      const text = sheetText(sheet, base, 0, (chunk, at) => sheetCss(chunk, at, doc, scope), null, { rejectLossy: Boolean(sheet.href), rejectUnread: true });
       if (!LOSSY.test(text) && (viewerRetains(text) || wholeCopy(sheet, text))) return text;
       if (sheet.href) throw new Error('incomplete CSSOM serialization');
       // An inline <style>: its own source text is not lossy.
       const source = sheet.ownerNode?.localName === 'style' && !sheet.ownerNode.sheet?.media?.length ? sheet.ownerNode.textContent : null;
       return source ? sheetCss(source, base, doc, scope) : text;
+    };
+    // What the kernel reads for a sheet `css` refuses: a linked one by its address, an inline one (it imports a sheet whose
+    // rules cannot be read here) from its own text. Null for an inline sheet that is refused for another reason.
+    const readByKernel = (sheet, base) => {
+      if (sheet.href) return { url: sheet.href };
+      if (![...sheet.cssRules].some(rule => rule.type === 3)) return null;
+      const own = [...sheet.cssRules].map(rule => rule.cssText).join('\n');
+      return { url: base, text: LOSSY.test(own) && sheet.ownerNode?.textContent || own };
     };
     const inlineStyle = (element, base) => { const live = element.style.cssText; return loadViewerOptions(sanitizeMirrorCss(LOSSY.test(live) ? element.getAttribute('style') ?? live : live, base, cssResource), element.ownerDocument); };
     const box = node => { const r = node.getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; };
@@ -1699,13 +1710,13 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       record.tag = 'style'; record.attrs = {};
       const sheet = node.sheet, media = sheet ? sheet.media.mediaText : node.getAttribute('media'); record.css = '';
       if (media && media.length <= 4096) record.attrs.media = media;
-      let externalHref = null;
+      let external = null;
       if (sheet) {
         if (sheet.disabled) record.attrs.media = 'not all';
-        try { record.css = css(sheet, sheet.href ?? node.baseURI); } catch { if (sheet.href) { pendingSheets.push({ id: record.id, url: sheet.href, top: topRoot(node) }); externalHref = sheet.href; } }
+        try { record.css = css(sheet, sheet.href ?? node.baseURI); } catch { const from = readByKernel(sheet, node.baseURI); if (from) { pendingSheets.push({ id: record.id, ...from, top: topRoot(node) }); external = from.text ?? from.url; } }
       }
       if (record.css.length > CSS_BUDGET) throw new Error('mirror2:byte_budget');
-      styleNodes.set(record.id, { node, signature: sheet ? sheetSignature(sheet) : '', text: record.css, media: record.attrs.media ?? null, imports: imports(sheet), externalHref });
+      styleNodes.set(record.id, { node, signature: sheet ? sheetSignature(sheet) : '', text: record.css, media: record.attrs.media ?? null, imports: imports(sheet), external });
       if (sheet && record.css) { const used = firstPaintCss(node, sheet, sheet.href ?? node.baseURI, record.css); if (used !== record.css) { fullSheets.set(record.id, record.css); record.css = used; } }
     };
     // One node of a walk: its record (null when it is not mirrored) and, in `walk.then`, what follows it (its children).
@@ -2458,13 +2469,14 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           // An unreadable sheet is re-read through CDP when it (re)loaded or its URL changed, not when CDP first reports it
           // or only its disabled state changed. One that is disabled is read when it is turned on.
           if (sheet) {
-            try { text = css(sheet, sheet.href ?? entry.node.baseURI); entry.externalHref = null; } catch {
-              if (dirty.sheets.has(entry.node)) entry.externalHref = null;
-              if (sheet.href && !sheet.disabled && entry.externalHref !== sheet.href) { pendingSheets.push({ id, url: sheet.href, top: topRoot(entry.node) }); entry.externalHref = sheet.href; }
+            try { text = css(sheet, sheet.href ?? entry.node.baseURI); entry.external = null; } catch {
+              if (dirty.sheets.has(entry.node)) entry.external = null;
+              const from = sheet.disabled ? null : readByKernel(sheet, entry.node.baseURI);
+              if (from && entry.external !== (from.text ?? from.url)) { pendingSheets.push({ id, ...from, top: topRoot(entry.node) }); entry.external = from.text ?? from.url; }
               text = entry.text;
             }
             if (sheet.disabled) media = 'not all';
-          } else entry.externalHref = null;
+          } else entry.external = null;
           entry.signature = signature; entry.imports = imports(sheet);
           if (text !== entry.text) { if (text.length > CSS_BUDGET) throw new Error('mirror2:byte_budget'); entry.text = text; ops.push({ op: 'css', id, css: text }); }
           // Effective media: the CSSOM media list and `sheet.disabled` change it without any mutation or event.

@@ -1928,8 +1928,8 @@ export class Mirror2 {
     // A page may link one sheet several times (github.com: a 330 KB sheet six times). A first paint prunes it against its
     // root, so only links of the top document share a read; a later change carries the full text, the same for every root.
     const read = sheet => {
-      const key = firstPaint && !sheet.top ? sheet.id : sheet.url;
-      if (!reads.has(key)) reads.set(key, this.crossOriginSheet(world, sheet.url, firstPaint ? sheet.id : null, reuseSource));
+      const key = firstPaint && !sheet.top ? sheet.id : sheet.text ?? sheet.url;
+      if (!reads.has(key)) reads.set(key, this.crossOriginSheet(world, sheet.url, firstPaint ? sheet.id : null, reuseSource, sheet.text));
       return reads.get(key);
     };
     for (let at = 0; at < sheets.length; at += 4) {
@@ -1949,7 +1949,8 @@ export class Mirror2 {
   // A constructed sheet drops @import: imports the page already loaded are read
   // the same way (depth-first, bounded), each under its conditions and sanitized
   // against its own URL, after the importing sheet's leading layer statements.
-  async crossOriginSheet(world, url, usedBy = null, reuseSource = usedBy !== null) {
+  // `inline`: an inline sheet's own text, whose imports are read here; `url` is then what its addresses are relative to.
+  async crossOriginSheet(world, url, usedBy = null, reuseSource = usedBy !== null, inline = null) {
     let frameOf;
     const frames = async () => {
       if (!frameOf) {
@@ -1981,8 +1982,12 @@ export class Mirror2 {
         const reply = await world.connection.send('Page.getResourceContent', { frameId, url: requested }, world.sessionId);
         text = reply.base64Encoded ? Buffer.from(reply.content, 'base64').toString('utf8') : reply.content;
       }
-      if (typeof text !== 'string' || (bytes += text.length) > 16 * 1024 * 1024) return false;
+      if (typeof text !== 'string') return false;
       if (reads.has(requested) || reads.size < 64) reads.set(requested, text);
+      return expand(text, href, open, close, depth);
+    };
+    const expand = async (text, href, open, close, depth) => {
+      if ((bytes += text.length) > 16 * 1024 * 1024) return false;
       const { layers, imports } = cssImports(text);
       // In source order: the sheet's leading layer statements, its imports, then its own rules.
       if (layers) sheets.push({ text: layers, url: href, open, close });
@@ -1993,7 +1998,7 @@ export class Mirror2 {
       sheets.push({ text, url: href, open, close });
       return true;
     };
-    if (!await read(url, '', '', 0)) return null;
+    if (!await (inline === null ? read(url, '', '', 0) : expand(inline, url, '', '', 0))) return null;
     // A same-site navigation reads the same sheets again. Their normalized text (a lossy sheet's chunk-by-chunk
     // re-parse is most of a large sheet's cost) comes from the last document that parsed the same source under the
     // same wrapper, origin and compatibility mode; only a part not seen before parses in the page.

@@ -128,21 +128,22 @@ export class MirrorFrames {
   // session; the CSS op is rebased into the frame slot like its records.
   async sheetOps(child, slot, sheets = []) {
     const ops = [], reads = new Map();
-    const read = url => {
-      if (!reads.has(url)) {
-        reads.set(url, this.mirror.crossOriginSheet(child, url).catch(error => {
+    const read = sheet => {
+      const key = sheet.text ?? sheet.url;
+      if (!reads.has(key)) {
+        reads.set(key, this.mirror.crossOriginSheet(child, sheet.url, null, false, sheet.text).catch(error => {
           if (error?.mirrorReason === 'css_incomplete') throw error;
           this.failed('sheet', error);
           return null;
         }));
       }
-      return reads.get(url);
+      return reads.get(key);
     };
     for (let at = 0; at < sheets.length; at += 4) {
-      const batch = await Promise.all(sheets.slice(at, at + 4).map(async ({ id, url }) => {
+      const batch = await Promise.all(sheets.slice(at, at + 4).map(async sheet => {
         // An incomplete copy is never published: the verdict reaches the caller, which shows the frame as video.
-        const text = await read(url);
-        return text !== null ? [rebaseOp({ op: 'css', id, css: text }, slot)] : [];
+        const text = await read(sheet);
+        return text !== null ? [rebaseOp({ op: 'css', id: sheet.id, css: text }, slot)] : [];
       }));
       ops.push(...batch.flat());
     }
