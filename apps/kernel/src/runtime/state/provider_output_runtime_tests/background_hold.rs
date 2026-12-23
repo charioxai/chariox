@@ -3,7 +3,7 @@
 //! ends, and its parent hears of one `child_finished` that carries that turn's text.
 use super::background_tool_settlement::{lifecycle, tool_chunk};
 use super::child_finished::{child_finished, team_with, Team};
-use crate::durable_state::agent_lifecycle::{ExecutionState, Operation};
+use crate::durable_state::agent_lifecycle::{ExecutionState, Operation, Registration};
 use crate::provider::{
     ProviderAssistantCompletion, ProviderOwnTurnSignal, ProviderPromptChunk,
     ProviderPromptSignalBatch,
@@ -49,8 +49,13 @@ fn ended_at(ended_at_ms: u64) -> ProviderPromptChunk {
 /// A child that answered and ended its turn while its background command still runs.
 async fn child_with_a_call_running(label: &str) -> Team {
     let team = team_with(label, None, false).await;
+    end_turn_with_a_call_running(&team).await;
+    team
+}
+
+async fn end_turn_with_a_call_running(team: &Team) {
     apply(
-        &team,
+        team,
         vec![
             tool_chunk(&lifecycle("claude_background_launched")),
             text_chunk("started the server"),
@@ -76,7 +81,6 @@ async fn child_with_a_call_running(label: &str) -> Team {
         settlement.is_none(),
         "the turn ended with a call running: {settlement:?}"
     );
-    team
 }
 
 fn working(team: &Team) -> bool {
@@ -106,6 +110,115 @@ async fn a_turn_that_ends_with_a_background_call_running_leaves_the_child_workin
     sweep(&team).await;
     assert!(working(&team));
     assert!(child_finished(&team).is_empty());
+}
+
+/// Row 1854: the turn that ends with a call running handled the result an older task of the child
+/// waited for. That task is over with the turn, and the parent hears it then, not with the call.
+#[tokio::test]
+async fn row1854_a_turn_held_for_a_call_ends_the_older_wait_it_handled() {
+    let team = team_with("row1854-held-turn", None, false).await;
+    let store = &team.runtime.owned.durable_state_store;
+    let apply_op = |op| store.agent_lifecycle(op).unwrap();
+    let now = crate::session::unix_epoch_ms();
+    let older = "older-turn";
+    apply_op(Operation::Begin {
+        owner: "local".into(),
+        room: team.room.clone(),
+        agent: team.child.clone(),
+        prompt: older.into(),
+        run: Some(team.child_run.clone()),
+        now,
+    });
+    apply_op(Operation::RegisterObligation {
+        owner: "local".into(),
+        room: team.room.clone(),
+        agent: team.child.clone(),
+        prompt: older.into(),
+        run: Some(team.child_run.clone()),
+        id: "older-build".into(),
+        kind: "delegate".into(),
+        resource: Some("build".into()),
+        now,
+    });
+    apply_op(Operation::Subscribe {
+        task: older.into(),
+        prompt: older.into(),
+        registration: Registration {
+            id: "older-reg".into(),
+            task_id: older.into(),
+            source_id: "build".into(),
+            obligation_id: Some("older-build".into()),
+            source_cursor: 0,
+            live: true,
+            peer: false,
+        },
+    });
+    apply_op(Operation::Yield {
+        task: older.into(),
+        prompt: older.into(),
+        registrations: vec!["older-reg".into()],
+        cursor: 0,
+        deadline: Some(now + 6 * 60 * 60_000),
+        reason: "the build".into(),
+        now,
+    });
+    apply_op(Operation::Settle {
+        room: team.room.clone(),
+        agent: team.child.clone(),
+        prompt: older.into(),
+        run: team.child_run.clone(),
+        has_answer: true,
+        cancelled: false,
+        now,
+    });
+    apply_op(Operation::SourceOutcome {
+        room: team.room.clone(),
+        source: "build".into(),
+        occurrence: "build-result".into(),
+        success: true,
+        public_answer: None,
+        now,
+    });
+    let result = store.agent_inbox(&team.room, &team.child, 0).unwrap()[0].sequence;
+    // The running turn was handed the result.
+    rusqlite::Connection::open(store.path())
+        .unwrap()
+        .execute(
+            "UPDATE agent_inbox SET payload=json_set(payload,'$.state','accepted','$.prompt_id',?2) \
+             WHERE sequence=?1",
+            rusqlite::params![result as i64, team.child_prompt.id()],
+        )
+        .unwrap();
+    apply_op(Operation::Ack {
+        room: team.room.clone(),
+        agent: team.child.clone(),
+        sequence: result,
+        handled: true,
+        now,
+        reader: None,
+    });
+    let state = |task: &str| store.agent_task(task).unwrap().unwrap().state;
+    assert_eq!(state(older), ExecutionState::Waiting);
+
+    let publisher = {
+        let runtime = team.runtime.clone();
+        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+    };
+    end_turn_with_a_call_running(&team).await;
+    let heard = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while child_finished(&team).is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    publisher.abort();
+    assert_eq!(state(older), ExecutionState::Done);
+    assert!(working(&team), "the call still runs");
+    heard.expect("the parent hears the older task's end while the call runs");
+    let told = child_finished(&team);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].payload["child_task_id"], older);
+    assert_eq!(told[0].payload["other_tasks_unfinished"], true);
 }
 
 #[tokio::test]

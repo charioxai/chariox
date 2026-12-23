@@ -195,10 +195,11 @@ impl Fixture {
 }
 
 /// The incident of 2026-11-14: the child's second task waited on a wake whose end the agent read
-/// and handled while its first task waited on a live wake. The second task's wait is settled,
-/// but the child still holds a live wake: its parent hears both ends once the child holds none.
+/// and handled while its first task waited on a live wake, and its parent took the child for
+/// finished. Row 1854: the second task ends with its own wait, and its parent hears at once that
+/// this task ended and that the child still has another one open.
 #[tokio::test]
-async fn a_task_whose_wait_the_agent_settled_is_not_finished_while_it_holds_another_live_wake() {
+async fn row1854_a_settled_task_ends_and_its_parent_hears_that_another_one_is_open() {
     let f = child_fixture("watch-open-sibling").await;
     let first = f.begin(&f.prompt_id);
     let first_wake = f.arm(&first, "wake-first").unwrap();
@@ -244,11 +245,21 @@ async fn a_task_whose_wait_the_agent_settled_is_not_finished_while_it_holds_anot
         })
         .unwrap();
     f.runtime.sweep_agent_lifecycle().await.unwrap();
-    assert_eq!(f.task(&second.task_id).state, ExecutionState::Waiting);
-    assert!(
-        f.child_finished().is_empty(),
-        "the child still waits on wake-first: {:?}",
-        f.child_finished()
+    assert_eq!(f.task(&second.task_id).state, ExecutionState::Done);
+    assert_eq!(f.task(&first.task_id).state, ExecutionState::Waiting);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while f.child_finished().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the parent hears the second task's end");
+    let told = f.child_finished();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].payload["child_task_id"], second.task_id.as_str());
+    assert_eq!(
+        told[0].payload["other_tasks_unfinished"], true,
+        "the child still waits on wake-first"
     );
 
     let next = f.wake_ends(&first_wake.id, &first).await;
@@ -263,7 +274,13 @@ async fn a_task_whose_wait_the_agent_settled_is_not_finished_while_it_holds_anot
     ended.sort();
     let mut expected = vec![first.task_id.clone(), second.task_id.clone()];
     expected.sort();
-    assert_eq!(ended, expected, "one end for each task, none earlier");
+    assert_eq!(ended, expected, "one end for each task");
+    let last = f
+        .child_finished()
+        .into_iter()
+        .find(|event| event.payload["child_task_id"] == first.task_id.as_str())
+        .unwrap();
+    assert_eq!(last.payload["other_tasks_unfinished"], false);
 }
 
 /// The child's tasks a supervision pass would visit.

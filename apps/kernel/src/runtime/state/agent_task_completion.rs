@@ -142,6 +142,26 @@ impl KernelRuntimeState {
         self.task_work.is_held(&format!("{SETTLING_TASK}{task_id}"))
     }
 
+    /// Publishes the finished tasks of `task`'s agent other than `task` that are ready now.
+    pub(super) async fn publish_other_finished_tasks(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<(), DaemonError> {
+        let Ok(session) = self.owned.session_store.get_session(&task.room_id) else {
+            return Ok(());
+        };
+        for retained in self
+            .owned
+            .durable_state_store
+            .agent_unpublished_done_tasks(&task.room_id, &task.agent_id)?
+        {
+            if retained.task_id != task.task_id {
+                self.publish_finished_task(&retained, &session).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Publishes a finished task that has not published yet, with the answer from its own
     /// history, once it is ready. False while it is not (the end of the agent's turn or of the
     /// task's last wait publishes it), or when another path published it first.

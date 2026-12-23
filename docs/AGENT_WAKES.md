@@ -114,7 +114,10 @@ must still work (MP-08/MP-10/MP-11).
 ## Task states
 
 `working` → `waiting` (a yield with live registrations and a deadline) →
-`working` (woken) → `done`. `blocked` means the owner must act and always has
+`working` (woken) → `done`. A waiting task is done once everything it waited for
+ended and was handled, at the end of the turn that handled the last outcome, also when that turn's
+own task goes on (a goal, a background command); other tasks of the
+same agent do not hold it, while something else the task itself waits for does. `blocked` means the owner must act and always has
 one owner interaction; `cancelled` is a stop. An agent may always end its turn.
 A turn that ends with a watched process, a job, a terminal watch or a delegate
 still open is `done` and is never corrected: the open work stays supervised, its

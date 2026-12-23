@@ -727,6 +727,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 ));
             }
             let already_handled = e.state == "handled";
+            let handling_turn = super::settled_waits::handling_turn(tx, &e, reader.as_ref())?;
             if !handled && e.kind == "child_time_limit_ended" && !already_handled {
                 return Err(error(
                     "handle the child's ended time limit first, then acknowledge with handled: true",
@@ -767,7 +768,7 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 save_event(tx, &e)?;
                 super::wakes::record_delivery(tx, &e)?;
                 if handled && e.is_source_outcome() {
-                    record_outcome_turn(tx, &e)?;
+                    record_outcome_turn(tx, &e, handling_turn.as_deref())?;
                 }
             }
             // A loss handled while Blocked keeps its failed obligation until
@@ -777,18 +778,12 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 // Only a turn still at work closes a wait by handling its outcome. A repeated ACK
                 // after the receipt turn ended names a finished turn: the wait answers for itself.
                 let tasks = live_tasks(tx, &room, &agent)?;
-                let closing_turn = e
-                    .target_prompt_id
-                    .as_deref()
-                    .or(e.prompt_id.as_deref())
-                    .filter(|turn| {
-                        tasks.iter().any(|t| {
-                            t.state == ExecutionState::Working
-                                && (t.prompt_id == *turn
-                                    || t.pending_prompt_id.as_deref() == Some(turn))
-                        })
+                let closing_turn = handling_turn.filter(|turn| {
+                    tasks.iter().any(|t| {
+                        t.state == ExecutionState::Working
+                            && (t.prompt_id == *turn || t.pending_prompt_id.as_ref() == Some(turn))
                     })
-                    .map(str::to_owned);
+                });
                 for mut t in tasks {
                     if t.room_id != room
                         || t.agent_id != agent
@@ -891,8 +886,13 @@ fn apply_row(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
 /// Records, on every unfinished task of the agent that waits on the source `e` reports, the turn
 /// that handled `e`: the newest one is the turn whose end closes the wait, and the answer of that
 /// turn is what the wait publishes, whether the publisher or that turn's end records it first.
-/// A receipt read outside a delivered turn names no turn, and the task then answers for itself.
-fn record_outcome_turn(tx: &Transaction<'_>, e: &InboxEvent) -> Result<(), DaemonError> {
+/// A receipt read outside a delivered turn, or handled after that turn ended, names no turn, and the
+/// task then answers for itself.
+fn record_outcome_turn(
+    tx: &Transaction<'_>,
+    e: &InboxEvent,
+    turn: Option<&str>,
+) -> Result<(), DaemonError> {
     let child = (e.kind == "child_finished")
         .then(|| e.payload["child_task_id"].as_str())
         .flatten();
@@ -900,13 +900,7 @@ fn record_outcome_turn(tx: &Transaction<'_>, e: &InboxEvent) -> Result<(), Daemo
         "UPDATE agent_tasks SET outcome_turn_prompt_id=?3 WHERE room_id=?1 AND agent_id=?2 \
          AND (state IS NULL OR state NOT IN ('done','cancelled')) \
          AND task_id IN (SELECT task_id FROM agent_registrations WHERE source_id IN (?4,?5))",
-        params![
-            e.room_id,
-            e.agent_id,
-            e.target_prompt_id.as_ref().or(e.prompt_id.as_ref()),
-            e.source_id,
-            child
-        ],
+        params![e.room_id, e.agent_id, turn, e.source_id, child],
     )
     .map_err(sql)?;
     Ok(())
