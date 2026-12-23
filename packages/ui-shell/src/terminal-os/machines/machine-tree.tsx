@@ -180,6 +180,8 @@ function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { r
     finally { setBusy(before => { const next = new Set(before); next.delete(id); return next }) }
   }
   const processes = useProcessActions(navigator, notify)
+  /** The row as the list shows it now: a question may have stood open while commands came and went. */
+  const asShown = (node: MachineNode) => rows.flatMap(row => pathsTo(row.node, other => other.id === node.id))[0]?.at(-1) ?? node
   const moveJob = useMoveSessionJob(navigator)
   const rename = useAction("machine.rename", async (id: KernelId, name: string) => renameMachineThrough(navigator)(id, name))
   const renameMachine = { run: async (id: KernelId, name: string) => { const saved = await rename.run(id, name); if (!saved) notify("Could not rename this machine. Try again."); return saved } }
@@ -317,7 +319,7 @@ function MachineTableImpl<Row extends TableRow, Offline extends OfflineRow & { r
       afterRows={<>{offlineGroup}{afterRows}</>}
     />
     {phoneDetails}
-    {killAll && <Overlay label="Confirm action" className="app-popup" layer="app-popup-layer" deferFocus={phone ? "after-transition" : false} onClose={() => setKillAll(null)}><div className="app-popup-body"><p>Kill all processes of {killAll.label}?</p><div className="dialog-actions"><ActionControl action="machine.process"><button type="button" className="button-secondary" data-autofocus onClick={() => setKillAll(null)}>Cancel</button></ActionControl><ActionControl action="machine.process"><button type="button" className="button-danger" data-solid="true" data-action="confirm-action" onClick={() => { setKillAll(null); void processes.stop(killAll) }}>Kill all</button></ActionControl></div></div></Overlay>}
+    {killAll && <Overlay label="Confirm action" className="app-popup" layer="app-popup-layer" deferFocus={phone ? "after-transition" : false} onClose={() => setKillAll(null)}><div className="app-popup-body"><p>Kill all processes of {killAll.label}?</p><div className="dialog-actions"><ActionControl action="machine.process"><button type="button" className="button-secondary" data-autofocus onClick={() => setKillAll(null)}>Cancel</button></ActionControl><ActionControl action="machine.process"><button type="button" className="button-danger" data-solid="true" data-action="confirm-action" onClick={() => { setKillAll(null); void processes.stop(asShown(killAll)) }}>Kill all</button></ActionControl></div></div></Overlay>}
   </>
 }
 

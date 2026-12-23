@@ -38,7 +38,8 @@ export function useProcessSamples(navigator: Navigator, outline: readonly Outlin
   const feeds = useRef(new Map<string, () => void>())
   const connected = outline.filter(kernel => kernel.connectivity.state === "connected")
   const supported = connected.filter(kernel => supportsHealthProcesses(kernels.byId[kernel.id]?.link))
-  const clocks = useRef(seen.clocks)
+  // A kept clock stands still while the device sleeps: it is set anew once at every opening, and shows its old time until then.
+  const clocks = useRef(seen.clocks), setAnew = useRef(new Set<string>())
   const roomIds = supported.flatMap(kernel => kernel.projects.flatMap(project => project.rooms.map(entry => [kernel.id, entry.room.id] as const)))
   const commandRooms = roomIds.filter(([id]) => {
     const link = kernels.byId[id]?.link
@@ -49,14 +50,14 @@ export function useProcessSamples(navigator: Navigator, outline: readonly Outlin
   useEffect(() => {
     if (!live) {
       for (const close of feeds.current.values()) close()
-      feeds.current.clear()
+      feeds.current.clear(); setAnew.current.clear()
       return
     }
     const kernelIds = new Set<string>(supported.map(kernel => kernel.id))
-    for (const [id, clock] of clocks.current) if (!kernelIds.has(id)) { clock.invalidate(); clocks.current.delete(id) }
-    for (const kernel of supported) if (!clocks.current.has(kernel.id)) {
-      const clock = createKernelClock(async () => kernelTimeFromHealth(await navigator.requestKernel(kernel.id, {GetDaemonHealth: null})))
-      clocks.current.set(kernel.id, clock)
+    for (const [id, clock] of clocks.current) if (!kernelIds.has(id)) { clock.invalidate(); clocks.current.delete(id); setAnew.current.delete(id) }
+    for (const kernel of supported) if (!setAnew.current.has(kernel.id)) {
+      const clock = clocks.current.get(kernel.id) ?? createKernelClock(async () => kernelTimeFromHealth(await navigator.requestKernel(kernel.id, {GetDaemonHealth: null})))
+      clocks.current.set(kernel.id, clock); setAnew.current.add(kernel.id)
       void clock.synchronize().then(() => tick(before => before + 1)).catch(error => console.warn("Health clock synchronization failed", error instanceof Error ? error.name : "Error"))
     }
     const wanted = new Set(roomIds.map(([kernel, room]) => roomKey(kernel, room)))

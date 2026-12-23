@@ -68,3 +68,17 @@ test("a command the machine still lists ten seconds after its yes is shown again
   t.mock.timers.tick(1)
   assert.deepEqual(at.shown(), ["p-1 running", "p-2 held", "p-3 running"])
 })
+
+test("Kill all pressed again before the first answer: each press takes back and ends its own change", async t => {
+  const at = await actions(t), rows = samples[room]!, later = { ...samples, [room]: [...rows, row("p-4", "a-1")] }
+  const left = () => samplesAfter(later, processChanges(at.navigator).get())[room]!.map(process => process.process_id)
+  const owner = { ...node(null), children: [node(rows[0]!), node(rows[1]!)] }
+  const first = at.current().stop(owner), second = at.current().stop({ ...owner, children: [node(row("p-4", "a-1"))] })
+  assert.deepEqual(left(), ["p-3"])
+  at.answers[1]!({ SessionProcessesStopped: {} }); await second
+  at.refusals[0]!(new Error("not connected")); assert.equal(await first, false)
+  assert.deepEqual(left(), ["p-1", "p-2", "p-3"], "the refused press gives its commands back")
+  t.mock.timers.tick(10_000)
+  assert.deepEqual(left(), ["p-1", "p-2", "p-3", "p-4"], "the confirmed one is believed for ten seconds")
+  assert.equal(at.said.length, 1); assert.doesNotMatch(at.said[0]!, /Try again\.:/)
+})
