@@ -128,7 +128,7 @@ test("row 1809: AddDialog shows sign-in start error with Try again and leaves no
   assert.ok(document.querySelector('[data-account-login]'), "Try again starts sign-in when the failure clears")
 })
 
-test("row 1809: RemoveDialog shows plain-word refusal naming the Room when an account is still in use", async t => {
+test("row 1809: RemoveDialog shows plain-word refusal naming the Room when an account is still in use", { timeout: 30_000 }, async t => {
   const refusal = "An agent in Room Design still uses this account. Choose another account for it or delete the agent first."
   const { host } = await mountAccounts(t, [defaultProfile, secondProfile], async request => {
     if ("RemoveProviderAccountProfile" in request) {

@@ -72,14 +72,23 @@ test("terminal login output is shown without control sequences and exposes its a
 })
 
 test("MP-08 / MP-11 enrollment refuses a stale machine before creating an account", async () => {
-  const sent: string[] = []
+  let sends = 0
   await assert.rejects(enrollProviderAccount({ kernelRef: "a", currentKernelRef: () => "b", protocolVersion: 567, send: async () => { sends++; return { ProviderAccountProfile: { profile: { provider: "codex", profile_id: "new" } } } } }, { provider: "codex", label: "New", method: "device_code" }), /machine changed/)
   assert.equal(sends, 0)
 })
 
 test("MP-08 / MP-11 enrollment rejects a login returned for a different profile", async () => {
-  const sent: string[] = []
-  await assert.rejects(enrollProviderAccount({ kernelRef: "a", currentKernelRef: () => "a", protocolVersion: 567, send: async () => ++sends === 1 ? { ProviderAccountProfile: { profile: { provider: "codex", profile_id: "new" } } } : { ProviderLoginStarted: { login: { provider: "codex", account_profile: "other", login_kind: "chatgptDeviceCode" } } } }, { provider: "codex", label: "New", method: "device_code" }), /provider login response/)
+  await assert.rejects(enrollProviderAccount({
+    kernelRef: "a",
+    currentKernelRef: () => "a",
+    protocolVersion: 567,
+    send: async request => {
+      if ("ListProviderAccountProfiles" in (request as object)) return { ProviderAccountProfilesListed: { profiles: [] } }
+      if ("CreateProviderAccountProfile" in (request as object)) return { ProviderAccountProfile: { profile: { provider: "codex", profile_id: "new" } } }
+      if ("StartProviderLogin" in (request as object)) return { ProviderLoginStarted: { login: { provider: "codex", account_profile: "other", login_kind: "chatgptDeviceCode" } } }
+      return { ProviderAccountProfileDataDeleted: { profile: { provider: "codex", profile_id: "new" } } }
+    },
+  }, { provider: "codex", label: "New", method: "device_code" }), /provider login response/)
 })
 
 test("only the OpenCode API-key sign-ins take a Vault entry, bound to opencode.ai", () => {

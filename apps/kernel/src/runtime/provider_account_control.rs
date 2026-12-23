@@ -563,8 +563,7 @@ pub(crate) fn ensure_profile_idle(
         .has_running_for_profile(owner_user_id, &profile.provider, &profile.profile_id)
     {
         return Err(DaemonError::ProviderAccountInUse {
-            message: "A sign-in is still running for this account. Cancel it, then remove."
-                .to_string(),
+            message: "A sign-in is still running for this account. Cancel it first.".to_string(),
         });
     }
     Ok(())
