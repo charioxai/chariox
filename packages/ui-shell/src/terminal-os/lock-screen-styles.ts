@@ -26,6 +26,10 @@ export const lockScreenStyles = `
   user-select: none;
   touch-action: pan-y;
 }
+/* It takes the focus as a whole and fills the display: a ring around it says nothing and would draw a line under the status bar. */
+.terminal-os .device-lock-screen:focus-visible {
+  outline: 0;
+}
 /* The cover needs pointerup for swipe-to-unlock. Only the list should pan vertically; never pinch-zoom the lock screen. */
 .terminal-os .device-lock-screen[data-lock-stage="cover"] {
   touch-action: pan-x;
@@ -39,10 +43,11 @@ export const lockScreenStyles = `
 .terminal-os .device-lock-screen[data-screen-blanked="true"]::before {
   display: none;
 }
+/* The veil is for the wallpaper. It starts below the phone's status bar, whose clock and battery it would cover. */
 .terminal-os .device-lock-screen::before {
   content: "";
   position: fixed;
-  inset: 0;
+  inset: var(--phone-status-height, 0px) 0 0;
   pointer-events: none;
   background: linear-gradient(var(--body-glass), transparent 38%, var(--body-glass));
 }

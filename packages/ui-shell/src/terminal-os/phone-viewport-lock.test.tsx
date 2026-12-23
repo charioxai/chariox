@@ -54,6 +54,13 @@ test("Row 1432: phone shell disables pinch-zoom touch-action, and hides desktop 
   )
 })
 
+test("Row 1879: the lock screen's veil leaves the phone's status bar uncovered", () => {
+  const veils = [...lockScreenStyles.matchAll(/([^{}]*\.device-lock-screen[^{}]*::before[^{}]*)\{([^{}]*)\}/g)]
+  const places = veils.flatMap(([, , rules]) => rules!.match(/(?:inset|top|margin|height|transform)[a-z-]*:[^;]*;/g) ?? [])
+  assert.deepEqual(places, ["inset: var(--phone-status-height, 0px) 0 0;"])
+  assert.match(lockScreenStyles, /\.device-lock-screen:focus-visible \{\s*outline: 0;/, "no focus ring of the whole lock screen along the status bar")
+})
+
 test("Row 1432: floating windows mount zero resize handles on phone", async t => {
   const floated = floatWindow(arrangement([1]), "window-1")
   const phoneShell = await mount(t, { compact: true, shell: floated })
