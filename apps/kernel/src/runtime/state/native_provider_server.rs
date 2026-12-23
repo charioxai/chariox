@@ -67,7 +67,10 @@ impl KernelRuntimeState {
         let answer = self
             .send_leased_worker_operation(binding, request, wait_ms)
             .await;
-        if matches!(&answer, Err(DaemonError::RelayTransport { code, .. }) if code == NOT_RUNNING) {
+        // A worker that came back without its leases has no run either; a start renews the lease.
+        if matches!(&answer, Err(DaemonError::RelayTransport { code, .. })
+            if code == NOT_RUNNING || code == "leased_agent_not_found")
+        {
             return Err(not_running());
         }
         match answer? {

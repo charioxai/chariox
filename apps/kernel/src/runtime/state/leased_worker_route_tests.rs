@@ -242,3 +242,42 @@ async fn a_request_of_opencodes_window_goes_to_the_worker_that_runs_the_agent() 
         }
     );
 }
+
+// MP-08 / MP-11: whether the worker still knows the agent without a run, or came back without its
+// leases, the window reads the one code on which it has the run started again.
+#[tokio::test]
+async fn a_worker_without_the_run_or_the_lease_lets_the_window_start_it_again() {
+    use crate::local::{NativeProviderServerRequest, NativeServerOperation};
+
+    let mut home = leased_home("leased-route-window-restart").await;
+    let owner = home
+        .state
+        .owned
+        .agent_store
+        .get_agent(&home.agent_id)
+        .unwrap()
+        .owner_user_id()
+        .to_string();
+    for refusal in [
+        DaemonError::MachineRequest {
+            code: "native_provider_not_running".into(),
+            message: "no run".into(),
+        },
+        DaemonError::LeasedAgentNotFound {
+            leased_agent_id: LEASED_AGENT.into(),
+        },
+    ] {
+        let ask = NativeProviderServerRequest {
+            session_id: home.session_id.clone(),
+            agent_id: home.agent_id.clone(),
+            operation: NativeServerOperation::OpenEvents,
+        };
+        let call = home.state.native_provider_server_for_client(&owner, ask);
+        let reply = home.rig.serve(|_| async { Err(refusal) });
+        let (result, ()) = tokio::join!(call, reply);
+        assert!(
+            matches!(&result, Err(DaemonError::MachineRequest { code, .. }) if code == "native_provider_not_running"),
+            "{result:?}"
+        );
+    }
+}

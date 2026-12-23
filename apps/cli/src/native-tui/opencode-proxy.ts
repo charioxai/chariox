@@ -15,12 +15,12 @@ import {
   type NativeServerOperation,
   type NativeServerResult,
   submitPromptRequest,
-  updateAgentProfileRequest,
 } from "../ipc-requests.js"
 import {
   preparePromptAttachmentsForSubmit,
 } from "../prompt-attachment-transfer.js"
 import { redactHiddenInstructions } from "./hidden-instructions.js"
+import { WindowAgent } from "./opencode-agent.js"
 import {
   openCodeNativePermissionChoice,
   resolveActiveOpenCodePermissionInteraction,
@@ -29,10 +29,8 @@ import {
   extractOpenCodeSelection,
   extractPromptAttachments,
   extractPromptText,
-  type NativeProviderSelection,
   type OpenCodeModelBody,
   type OpenCodePromptBody,
-  sameSelection,
 } from "./opencode-prompt.js"
 import { TypedMessages } from "./opencode-typed-messages.js"
 import { requestNativeProviderRunLaunch } from "./provider-run-control.js"
@@ -41,14 +39,9 @@ type OpenCodeProxyDebug = (label: string, payload: unknown) => void
 
 type OpenCodeProxyState = {
   providerSessionId: string | null
-  /** The model the person chose in the client; the next prompt takes it. */
-  chosenSelection: NativeProviderSelection | null
-  /** The model the agent has, as far as the client knows. */
-  agentSelection: NativeProviderSelection
-  accountProfile: string
+  agent: WindowAgent
   /** When the kernel first said that the agent has no run; later, when the last start was asked for. */
   noRunSince: number | null
-  initialModel: { providerID: string; id: string; variant?: string } | null
   typedMessages: TypedMessages
 }
 
@@ -72,11 +65,8 @@ export type OpenCodeNativeProxy = {
 export async function startOpenCodeProxy(options: OpenCodeProxyOptions): Promise<OpenCodeNativeProxy> {
   const state: OpenCodeProxyState = {
     providerSessionId: null,
-    chosenSelection: null,
-    agentSelection: {},
-    accountProfile: "default",
+    agent: new WindowAgent(options.client, options.sessionId, options.agentId),
     noRunSince: null,
-    initialModel: null,
     typedMessages: new TypedMessages(),
   }
   const authorization = Buffer.from(`Basic ${Buffer.from(`opencode:${options.password}`).toString("base64")}`)
@@ -108,10 +98,8 @@ export async function startOpenCodeProxy(options: OpenCodeProxyOptions): Promise
   return {
     server,
     bindProviderRun(run) {
-      state.accountProfile = run.account_profile
-      state.initialModel = openCodeModel(run)
       state.providerSessionId = run.provider_session_id ?? null
-      state.agentSelection = { model: run.model, ...(run.variant ? { variant: run.variant } : {}) }
+      state.agent.bind(run)
     },
   }
 }
@@ -159,7 +147,7 @@ async function handleProxyRequest(
   }
   if (route === "POST /model") {
     const selection = extractOpenCodeSelection(await readRequestJson<OpenCodeModelBody>(request))
-    if (selection) state.chosenSelection = selection
+    if (selection) state.agent.posted(selection)
     options.debug("selection_observed", selection)
     sendEmpty(response)
     return
@@ -199,7 +187,8 @@ async function handleProxyRequest(
     await streamOpenCodeEvents(response, options, state)
     return
   }
-  await proxyToOpenCode(request, response, `${target.pathname}${target.search}`, options, state, session && !session[2] && method === "GET" ? state.initialModel : null)
+  const ownConversation = method === "GET" && session?.[1] === state.providerSessionId && !session?.[2]
+  await proxyToOpenCode(request, response, `${target.pathname}${target.search}`, options, ownConversation ? state.agent : null)
 }
 
 async function submitNativePrompt(
@@ -218,19 +207,15 @@ async function submitNativePrompt(
     inlineLocalFiles: options.inlineLocalAttachments,
   })
   options.debug("prompt", { characters: text.length, attachments: attachments.length })
-  const selection = state.chosenSelection
-  if (selection && !sameSelection(selection, state.agentSelection)) {
-    // The agent keeps it, on another machine and after a restart as well.
-    await options.client.send<Record<string, unknown>>(updateAgentProfileRequest({
-      sessionId: options.sessionId,
-      agentId: options.agentId,
-      model: selection.model ?? null,
-      effort: selection.variant ?? null,
-      clearEffort: !selection.variant,
-    }))
-    options.debug("selection_applied", selection)
-    state.agentSelection = selection
+  await state.agent.read()
+  if (state.agent.moved) {
+    const message = "This agent now has another provider or account; go on with it in Chariox."
+    response.writeHead(409, message, { "content-type": "application/json" })
+    response.end(JSON.stringify({ message }))
+    return
   }
+  const applied = await state.agent.applyChoice()
+  if (applied) options.debug("selection_applied", applied)
   // Before the kernel answers: its message can arrive earlier than the answer.
   if (typeof body.id === "string") state.typedMessages.add(body.id, text)
   try {
@@ -272,8 +257,7 @@ async function proxyToOpenCode(
   response: ServerResponse,
   path: string,
   options: OpenCodeProxyOptions,
-  state: OpenCodeProxyState,
-  sessionModel: OpenCodeProxyState["initialModel"],
+  agentOfConversation: WindowAgent | null,
 ): Promise<void> {
   const sent = await readRequestBuffer(request)
   const answer = await askServer(options, {
@@ -283,11 +267,13 @@ async function proxyToOpenCode(
     ...(sent.length > 0 ? { body: JSON.parse(sent.toString("utf8")) as unknown } : {}),
   }, "response")
   let body = answer.body
-  // MP-08 / MP-10 / MP-11: a new conversation has no model yet. Name the one the
-  // agent was started with, so the client does not show and send OpenCode's default.
-  if (sessionModel && answer.status === 200) {
+  // MP-08 / MP-10 / MP-11: a new conversation has no model yet, and an older one still has the
+  // model of its last message. The client shows and sends the one the agent has now.
+  if (agentOfConversation && answer.status === 200) {
+    await agentOfConversation.read()
     const shown = JSON.parse(body) as { data?: Record<string, unknown> }
-    if (shown.data && !shown.data.model) shown.data.model = sessionModel
+    const model = agentOfConversation.modelForView()
+    if (shown.data && model) shown.data.model = model
     body = JSON.stringify(shown)
   }
   response.writeHead(answer.status, { "content-type": "application/json" })
@@ -301,25 +287,32 @@ const EVENT_WAIT_MS = 4_000
 const RUN_START_DELAY_MS = 5_000
 const RUN_START_REPEAT_MS = 30_000
 
-/** A restart ends the run of an idle agent. The window, which asks each second, has it started again as it was at first. */
+/** A restart ends the run of an idle agent. The window, which asks each second, has it started again as the agent is now. */
 function startRunAgain(options: OpenCodeProxyOptions, state: OpenCodeProxyState, error: unknown): void {
   if (!(error instanceof LocalIpcError) || error.code !== "native_provider_not_running") return
   const now = Date.now()
   state.noRunSince ??= now
   if (now - state.noRunSince < RUN_START_DELAY_MS) return
   state.noRunSince = now + RUN_START_REPEAT_MS - RUN_START_DELAY_MS
-  requestNativeProviderRunLaunch(options.client, {
-    sessionId: options.sessionId,
-    agentId: options.agentId,
-    provider: "opencode",
-    accountProfile: state.accountProfile,
-    model: state.agentSelection.model ?? "default",
-    effort: state.agentSelection.variant ?? "",
-    native: { providerSessionId: state.providerSessionId },
-  }).then(
-    (run) => options.debug("run_started_again", { run: run.id }),
+  launchRun(options, state).then(
+    (run) => options.debug(run ? "run_started_again" : "agent_moved", { run: run?.id }),
     (failure: unknown) => options.debug("run_start_failed", { error: formatError(failure) }),
   )
+}
+
+async function launchRun({ client, sessionId, agentId }: OpenCodeProxyOptions, { agent, providerSessionId }: OpenCodeProxyState) {
+  await agent.read()
+  // A start writes its provider and account into the agent, so it would undo the change.
+  if (agent.moved) return null
+  return requestNativeProviderRunLaunch(client, {
+    sessionId,
+    agentId,
+    provider: "opencode",
+    accountProfile: agent.accountProfile,
+    model: agent.model.model ?? "default",
+    effort: agent.model.variant ?? "",
+    native: { providerSessionId },
+  })
 }
 
 async function streamOpenCodeEvents(response: ServerResponse, options: OpenCodeProxyOptions, state: OpenCodeProxyState): Promise<void> {
@@ -344,11 +337,15 @@ async function streamOpenCodeEvents(response: ServerResponse, options: OpenCodeP
       if (closed) return
       after = read.next
       for (const event of read.events) {
+        if (state.agent.alreadyTold(event, state.providerSessionId)) continue
         const inserted = state.typedMessages.cancelCopyBefore(event, state.providerSessionId)
         if (inserted) response.write(`${inserted}\n\n`)
         response.write(`${redactHiddenInstructions(event)}\n\n`)
       }
       if (read.ended) return
+      const model = await state.agent.follow(state.providerSessionId)
+      if (closed) return
+      if (model) response.write(`${model}\n\n`)
       if (response.writableNeedDrain) {
         const waiting = new AbortController()
         const { signal } = waiting
@@ -360,17 +357,6 @@ async function streamOpenCodeEvents(response: ServerResponse, options: OpenCodeP
     options.debug("events_failed", { error: formatError(error) })
   } finally {
     response.end()
-  }
-}
-
-function openCodeModel(run: RuntimeProviderRun): OpenCodeProxyState["initialModel"] {
-  const model = run.model?.trim() ?? ""
-  const slash = model.indexOf("/")
-  if (slash < 1 || slash === model.length - 1) return null
-  return {
-    providerID: model.slice(0, slash),
-    id: model.slice(slash + 1),
-    ...(run.variant?.trim() ? { variant: run.variant.trim() } : {}),
   }
 }
 

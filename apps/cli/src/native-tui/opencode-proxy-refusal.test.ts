@@ -10,6 +10,7 @@ test("a refused OpenCode prompt names the reason in the status line", async (t) 
   const reason = "OpenCode model `x` needs an OpenCode account that is not connected. Add the model's provider in Provider Accounts."
   const client = {
     send: async (request: Record<string, unknown>) => {
+      if ("ListAgents" in request) return { AgentsListed: { agents: [{ id: "agent-1", provider: "opencode", account_profile: "test", model: "opencode/x" }] } }
       if ("GetProviderRun" in request) return { ProviderRun: { provider_run: { id: "run-1", model: "opencode/x", variant: null } } }
       if ("SubmitPrompt" in request) throw new Error(reason)
       throw new Error(`unexpected request ${Object.keys(request)}`)
@@ -42,6 +43,7 @@ test("a LocalIpcError unauthenticated provider refusal strips transport wrappers
   const logged: Array<{ label: string; payload: unknown }> = []
   const client = {
     send: async (request: Record<string, unknown>) => {
+      if ("ListAgents" in request) return { AgentsListed: { agents: [{ id: "agent-1", provider: "opencode", account_profile: "test", model: "opencode/x" }] } }
       if ("GetProviderRun" in request) return { ProviderRun: { provider_run: { id: "run-1", model: "opencode/x", variant: null } } }
       if ("SubmitPrompt" in request) {
         throw new LocalIpcError(

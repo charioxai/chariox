@@ -168,7 +168,9 @@ test("a restart ends the run of an idle agent, and the window goes on with the n
   assert.deepEqual(h.requests.flatMap((request) => Object.keys(request)), ["UpdateAgentProfile", "SubmitPrompt"])
   assert.equal(h.run(), "run-2")
   h.events.push({ type: "after the restart" })
-  assert.equal(await (await h.call("GET", "/api/event")).text(), 'data: {"type":"after the restart"}\n\n')
+  const events = await (await h.call("GET", "/api/event")).text()
+  assert(events.startsWith('data: {"type":"after the restart"}\n\n'))
+  assert.match(events, /session\.model\.selected.*another-model/, "the window hears that its choice counts")
   assert.equal((await h.call("GET", own)).status, 200)
 })
 
@@ -218,6 +220,94 @@ test("a window whose agent has no run after a restart has it started again, in t
   assert.equal(await reconnect(1_000), 200)
 })
 
+test("the window shows a model chosen in Chariox, and the first model chosen again in the window counts", async (t) => {
+  const h = await harness(t)
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 })
+  const shown = async () => (await (await h.call("GET", own)).json()).data.model
+  const send = async (id: string) => {
+    await h.call("POST", `${own}/model`, { model: { providerID: "openai", id } })
+    assert.equal((await h.call("POST", `${own}/prompt`, { id: `msg_${id}`, text: "hello" })).status, 200)
+  }
+  const told = async () => {
+    t.mock.timers.tick(2_000)
+    const frames = (await (await h.call("GET", "/api/event")).text()).split("\n\n").filter(Boolean)
+    return frames.map((frame) => JSON.parse(frame.slice(6))).filter(({ type }) => type === "session.model.selected")
+      .map(({ data }) => [data.sessionID, `${data.model.providerID}/${data.model.id}`])
+  }
+  assert.deepEqual(await shown(), { providerID: "openai", id: "gpt-6.1-sol" })
+  assert.deepEqual(await told(), [])
+  // Not told yet: the window sends the model it still shows, which nobody chose there.
+  h.agent.model = "openai/chosen-in-chariox"
+  await send("gpt-6.1-sol")
+  assert.equal(h.agent.model, "openai/chosen-in-chariox")
+  assert.deepEqual(await told(), [["ses_1", "openai/chosen-in-chariox"]])
+  assert.deepEqual(await told(), [])
+  // The server names it with the message as well; the window hears it once.
+  h.events.splice(0, h.events.length, { type: "session.model.selected", data: { sessionID: "ses_1", model: { providerID: "openai", id: "chosen-in-chariox" } } })
+  assert.deepEqual(await told(), [])
+  h.events.splice(0, 1)
+  assert.deepEqual(await shown(), { providerID: "openai", id: "chosen-in-chariox" })
+  await send("gpt-6.1-sol")
+  assert.equal(h.agent.model, "openai/gpt-6.1-sol", "now it is a choice")
+  assert.deepEqual(await told(), [["ses_1", "openai/gpt-6.1-sol"]])
+})
+
+test("a view of the conversation and an event that cross never make an older model a choice", async (t) => {
+  const h = await harness(t)
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 })
+  const read = async (path: string) => {
+    t.mock.timers.tick(2_000)
+    return (await h.call("GET", path)).text()
+  }
+  h.agent.model = "openai/first-change"
+  assert.match(await read(own), /first-change/)
+  h.agent.model = "openai/second-change"
+  // The window shows one of the two older ones, whichever arrived last.
+  for (const id of ["first-change", "gpt-6.1-sol"]) {
+    await h.call("POST", `${own}/model`, { model: { providerID: "openai", id } })
+    assert.equal((await h.call("POST", `${own}/prompt`, { id: `msg_${id}`, text: "hello" })).status, 200)
+    assert.equal(h.agent.model, "openai/second-change")
+  }
+  // The view said it already, but an older event may have come after it: the stream has the last word.
+  assert.match(await read(own), /second-change/)
+  assert.match(await read("/api/event"), /session\.model\.selected.*second-change/)
+})
+
+test("the start after a restart keeps a model chosen in Chariox meanwhile", async (t) => {
+  const h = await harness(t)
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 })
+  await h.call("GET", own)
+  h.restart()
+  Object.assign(h.agent, { model: "openai/chosen-in-chariox", effort: "high" })
+  assert.equal((await h.call("GET", "/api/event")).status, 502)
+  t.mock.timers.tick(5_000)
+  assert.equal((await h.call("GET", "/api/event")).status, 502)
+  while (!h.run()) await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual([h.agent.model, h.agent.effort, h.agent.account_profile], ["openai/chosen-in-chariox", "high", "own-account"])
+  assert.deepEqual((await (await h.call("GET", own)).json()).data.model, { providerID: "openai", id: "chosen-in-chariox", variant: "high" })
+})
+
+for (const [what, change] of [["provider", { provider: "claude", model: "opus" }], ["account", { account_profile: "other-account" }]] as const) {
+  test(`an agent that got another ${what} in Chariox keeps it, and the window says so`, async (t) => {
+    const h = await harness(t)
+    t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 })
+    await h.call("GET", own)
+    h.restart()
+    Object.assign(h.agent, change)
+    const changed = { ...h.agent }
+    for (const after of [0, 5_000, 30_000]) {
+      t.mock.timers.tick(after)
+      assert.equal((await h.call("GET", "/api/event")).status, 502)
+    }
+    await h.call("POST", `${own}/model`, { model: { providerID: "openai", id: "another-model" } })
+    const refused = await h.call("POST", `${own}/prompt`, { id: "msg_1", text: "hello" })
+    assert.equal(refused.status, 409)
+    assert.match(refused.statusText, /another provider or account; go on with it in Chariox/)
+    assert.deepEqual(h.requests, [], "nothing is started, changed or sent")
+    assert.deepEqual(h.agent, changed)
+  })
+}
+
 async function harness(t: TestContext) {
   const events: unknown[] = []
   let refused = false
@@ -229,6 +319,8 @@ async function harness(t: TestContext) {
     id: "run-1", session_id: "session", agent_instance_id: "agent", provider: "opencode",
     account_profile: "own-account", state: "Running", model: "openai/gpt-6.1-sol", provider_session_id: "ses_1",
   } as RuntimeProviderRun
+  /** What Chariox and the window both change; a start writes its own values back, as in the kernel. */
+  const agent: Record<string, unknown> = { id: "agent", provider: "opencode", account_profile: "own-account", model: run.model, effort: null }
   const requests: any[] = []
   let silent = false
   let launchFails = false
@@ -273,11 +365,18 @@ async function harness(t: TestContext) {
         if (refused) throw new Error("the machine that runs this agent could not be reached")
         return { NativeProviderServer: { result: await server(request.NativeProviderServer) } }
       }
+      if (request.ListAgents) return { AgentsListed: { agents: [{ id: "somebody-else", provider: "claude" }, { ...agent }] } }
       requests.push(request)
-      if (request.UpdateAgentProfile) return { AgentProfileUpdated: {} }
+      if (request.UpdateAgentProfile) {
+        const { model, effort } = request.UpdateAgentProfile
+        Object.assign(agent, { model, effort })
+        return { AgentProfileUpdated: {} }
+      }
       if (request.LaunchProviderRun) {
         if (launchFails) throw new Error("no OpenCode here")
         kernelRun = "run-2"
+        const { provider, account_profile, model, variant } = request.LaunchProviderRun
+        Object.assign(agent, { provider, account_profile, model, effort: variant || null })
         return { ProviderRunLaunchAccepted: { provider_run: { ...run, id: kernelRun } } }
       }
       if (refused) throw new Error("refused")
@@ -289,7 +388,7 @@ async function harness(t: TestContext) {
   t.after(() => new Promise<void>((resolve) => { proxy.server.close(() => resolve()); proxy.server.closeAllConnections() }))
   const url = (path: string) => `http://127.0.0.1:${port(proxy.server)}${path}`
   return {
-    requests, upstream, url, events,
+    requests, upstream, url, events, agent,
     refuse: (value: boolean) => { refused = value },
     silence: (value = true) => { silent = value },
     restart: () => { restarted = true; kernelRun = null; wake?.() },
