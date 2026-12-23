@@ -10,7 +10,8 @@ const PAGES = 256
 const sites = pageRuntimeState('browser-page-sites', () => new Map<string, string | null>())
 const shown = new WeakMap<HTMLIFrameElement, string>()
 
-function siteOf(url: string | undefined): string | null {
+/** The site of an address; null: it has none of its own, such as a blank page. */
+export function siteOf(url: string | undefined): string | null {
   try { const { origin } = new URL(url!); return origin === 'null' ? null : origin } catch { return null }
 }
 
@@ -24,6 +25,9 @@ export const pageOfFrame = (frame: HTMLIFrameElement | undefined): string | unde
 
 /** A page that is known to have no address of its own, such as the blank one a new tab starts with. */
 export const isBlankPage = (document_id: string): boolean => sites.get(document_id) === null
+
+/** Whether a document belongs to the site of this address. */
+export const isPageOfSite = (document_id: string, url: string | undefined): boolean => { const site = siteOf(url); return !!site && site === sites.get(document_id) }
 
 /** True when input made for document `from` may go to document `to`: the same document, or another page of the same known site. */
 export function staysOnSite(from: string | undefined, to: string | undefined): boolean {

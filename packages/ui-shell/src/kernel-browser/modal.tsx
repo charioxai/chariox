@@ -388,7 +388,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
       const tab = controller.current?.tab
       // A download, a refused address or another tab: this address opened no page here.
       if (!tab || before && (tab.tab_id !== before.tab_id || tab.document_id === before.document_id && tab.url === before.url)) return undefined
-      return { tab_id: tab.tab_id, ...(before || tab.url !== "about:blank" ? { document_id: tab.document_id } : {}) }
+      return { tab_id: tab.tab_id, ...(before || tab.url !== "about:blank" ? { document_id: tab.document_id, url: tab.url } : {}) }
     })
     field.blur()
     addressTyping.current?.()
