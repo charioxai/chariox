@@ -393,8 +393,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const agents = useMemo(() => { void agentsSig; return navigator.agents.get() }, [navigator, agentsSig])
   const resolvedTarget = resolvePromptTarget({ ...shellContext, carried: carriedTarget }, roomAgentsOf)
   function roomAgentsOf(room: { readonly kernelId: KernelId; readonly sessionId: string }) {
-    const listed = agents[room.kernelId]?.[room.sessionId]?.filter(agent => !agent.hidden).map(agent => agent.id)
-    if (listed) return listed
+    const all = agents[room.kernelId]?.[room.sessionId], listed = all?.filter(agent => !agent.hidden).map(agent => agent.id)
+    if (listed) return !all?.length || listed.length ? listed : all.length === 1 ? "one hidden" : "hidden"
     const kernel = kernels.byId[room.kernelId]
     const reachable = kernel ? kernelIsListed(kernel) : false
     if (opening && opening.kernelId === room.kernelId && opening.sessionId === room.sessionId) return reachable ? [opening.agentId] : undefined

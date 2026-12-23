@@ -18,3 +18,12 @@ test("WT-07 the Prompt bar has a field with plus, mute, microphone and Send icon
   assert.ok(shell.doc.querySelector(".prompt-toolbar [data-action='attach-files']") === null, "files are added through plus")
   assert.ok(shell.doc.querySelector("[data-prompt-target], [data-action='capture-prompt'], [data-action='prompt-queue'], [data-action='prompt-commands'], [data-action='new-room']") === null)
 })
+
+test("the prompt of a Room whose agents are all hidden says so, not that it has none", async t => {
+  const shell = await mount(t)
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1041 }))
+  await shell.openRoom()
+  assert.doesNotMatch(input(shell).placeholder, /hidden/)
+  await act(async () => { await shell.navigator.prompts.hideAgent({ kernelId: shell.kernel.kernelId, sessionId: "room-1", agentId: "agent-1" }, true) })
+  assert.equal(input(shell).placeholder, "Agent hidden. Unhide it to write to it.")
+})
