@@ -88,24 +88,26 @@ export const OwnerVoiceSettings = memo(function OwnerVoiceSettings({ voice, micr
   useEffect(() => { if (seconds >= LIMIT_SECONDS) save() }, [seconds])
 
   const left = ENOUGH_SECONDS - seconds
-  return <div data-owner-voice>
+  const said = failure
+    ?? (phase === "starting" ? "Turning on the microphone…"
+      : phase === "recording" ? left > 0 ? `Read something aloud or just talk. ${left} seconds to go.` : "That is enough. Save it now."
+        : phase === "saving" ? "Saving…"
+          : !microphone ? "This device has no microphone Chariox can use."
+            : recordedAtMs === null ? "Off" : `On since ${new Date(recordedAtMs).toLocaleDateString()}`)
+  // Every state speaks in the same place and has the same rows, so nothing on the page moves.
+  return <div data-owner-voice style={{ display: "grid", gap: "var(--density-gap)" }}>
     <hr className="settings-window-rule" />
-    <h4 className="settings-kernel-name">Recognize my voice on calls</h4>
+    <h3 className="settings-window-section">Recognize my voice on calls</h3>
     <p className="settings-accounts-note">Anyone can fake a phone number. If a call comes from your number but the voice is not yours, your assistant treats the caller as a stranger. Your voice never unlocks anything. It stays on this machine, and the recording is not kept.</p>
-    {phase === "recording" ? <>
-      <div className="status-row" role="status"><Icon name="mic" /><span>{left > 0 ? `Read something aloud or just talk. ${left} seconds to go.` : "That is enough. Save it now."}</span></div>
-      <div className="dialog-actions">
-        <button type="button" data-action="cancel-owner-voice" onClick={cancel}>Cancel</button>
+    <div className="status-row" role="status"><Icon name="mic" /><span>{said}</span></div>
+    <div className="dialog-actions">
+      {phase === "recording" ? <>
+        <button type="button" className="button-secondary" data-action="cancel-owner-voice" onClick={cancel}>Cancel</button>
         <button type="button" className="button-inverted" data-action="save-owner-voice" disabled={left > 0} onClick={save}>Save</button>
-      </div>
-    </> : <>
-      <div className="status-row" role="status">{phase === "saving" ? "Saving…" : recordedAtMs === null ? "Off" : `On since ${new Date(recordedAtMs).toLocaleDateString()}`}</div>
-      <div className="dialog-actions">
-        {recordedAtMs === null ? null : <button type="button" data-action="delete-owner-voice" disabled={phase !== "idle"} onClick={() => { setFailure(null); void change(() => voice.deleteOwnerVoice(kernel.id)) }}>Delete my voice</button>}
+      </> : <>
+        {recordedAtMs === null ? null : <button type="button" className="button-danger" data-action="delete-owner-voice" disabled={phase !== "idle"} onClick={() => { setFailure(null); void change(() => voice.deleteOwnerVoice(kernel.id)) }}>Delete my voice</button>}
         <button type="button" className="button-inverted" data-action="record-owner-voice" disabled={phase !== "idle" || !microphone} onClick={() => { void start() }}>{recordedAtMs === null ? "Record my voice" : "Record again"}</button>
-      </div>
-      {microphone ? null : <p className="settings-accounts-note">This device has no microphone Chariox can use.</p>}
-    </>}
-    {failure ? <p className="settings-accounts-note" role="alert">{failure}</p> : null}
+      </>}
+    </div>
   </div>
 })
