@@ -163,6 +163,7 @@ impl Step {
             prompt: prompt.id().to_owned(),
             run: None,
             quiet_since_ms: 1,
+            still: None,
         }
     }
 }
@@ -308,4 +309,114 @@ async fn row818_resume_does_not_cancel_turn_with_active_tool_or_runtime_tool_cal
         Some(original.id().to_owned()),
         "Resume must not cancel a turn during an in-flight runtime MCP tool call"
     );
+}
+
+/// A real process under the agent's run, whose only command waits for an input nobody gives it.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn row1964_a_command_that_stands_still_is_told_and_only_it_is_ended() {
+    use std::process::Stdio;
+    let step = running_step("row1964-still-command").await;
+    let owned = &step.runtime.owned;
+    let run = owned
+        .provider_store
+        .get_run_for_agent(&step.room, &step.agent)
+        .expect("agent has a provider run")
+        .id()
+        .to_owned();
+    let folder = tempfile::tempdir().unwrap();
+    let went_on = folder.path().join("went-on");
+    let mut provider = crate::process_spawn::command("sh")
+        .args([
+            "-c",
+            "sh -c 'cat; true'; echo yes > \"$0\"; exec tail -f /dev/null",
+            went_on.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let domain = crate::runtime::process_resources::PreparedDomain::for_tests()
+        .start(provider.id())
+        .unwrap();
+    domain.bind_key(&run);
+    owned.note_prompt_started(&run);
+    owned.note_prompt_tool_output(
+        &run,
+        Some("toolu-search"),
+        br#"{"id":"toolu-search","tool":"Bash","status":"running","input":{"command":"cat"}}"#,
+    );
+    let later = crate::session::unix_epoch_ms() + STALLED_AFTER_MS + 60_000;
+    let cards = || {
+        owned
+            .session_store
+            .get_session(&step.room)
+            .unwrap()
+            .active_interactions()
+            .iter()
+            .filter(|card| is_provider_stall_decision(card))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    // Within its first minutes a waiting command is nobody's business.
+    step.runtime
+        .reconcile_provider_stalls(crate::session::unix_epoch_ms() + 60_000)
+        .await
+        .unwrap();
+    assert!(cards().is_empty());
+    for _ in 0..100 {
+        step.runtime.reconcile_provider_stalls(later).await.unwrap();
+        if !cards().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let raised = cards();
+    assert_eq!(raised.len(), 1, "one decision: {raised:?}");
+    assert_eq!(raised[0].title(), Some("Command stands still"));
+    assert!(raised[0].message().contains(": cat."), "{raised:?}");
+    let answers = raised[0]
+        .choices()
+        .iter()
+        .map(|choice| choice.id().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(answers, ["end_command", "keep_waiting"]);
+
+    // Answered with Keep waiting it stays answered while the same command waits on.
+    owned
+        .timeout_runtime_interaction(&step.room, raised[0].id())
+        .unwrap();
+    step.runtime.reconcile_provider_stalls(later).await.unwrap();
+    assert!(cards().is_empty(), "asked twice about one wait");
+    let notice = owned.provider_stalls.lock().unwrap()[&step.agent]
+        .notice
+        .clone();
+    step.runtime
+        .apply_stall_action_at(&notice, RecoveryAction::KeepWaiting, later)
+        .await
+        .unwrap();
+    assert!(!went_on.exists());
+
+    step.runtime
+        .apply_stall_action_at(&notice, RecoveryAction::EndCommand, later)
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        if went_on.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(went_on.exists(), "the program that waited for it goes on");
+    assert!(provider.try_wait().unwrap().is_none());
+    assert_eq!(
+        step.prompts().len(),
+        1,
+        "the turn is neither stopped nor repeated"
+    );
+    domain.unbind_key(&run);
+    drop(domain);
+    let _ = provider.kill();
+    let _ = provider.wait();
 }

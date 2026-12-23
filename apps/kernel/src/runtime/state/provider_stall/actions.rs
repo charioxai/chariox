@@ -8,9 +8,15 @@ pub(super) enum RecoveryAction {
     Resume,
     Cancel,
     StartFresh,
+    EndCommand,
+    KeepWaiting,
 }
 
 impl RecoveryAction {
+    const COMMAND_CHOICES: [(Self, &'static str, &'static str); 2] = [
+        (Self::EndCommand, "end_command", "End command"),
+        (Self::KeepWaiting, "keep_waiting", "Keep waiting"),
+    ];
     const CHOICES: [(Self, &'static str, &'static str); 3] = [
         (Self::Resume, "resume", "Resume"),
         (Self::Cancel, "cancel", "Cancel"),
@@ -27,9 +33,18 @@ impl RecoveryAction {
             .collect()
     }
 
+    /// For a command that stands still: only the command ends, never the turn.
+    pub(super) fn command_choices() -> Vec<RuntimeInteractionChoice> {
+        Self::COMMAND_CHOICES
+            .into_iter()
+            .map(|(_, key, label)| RuntimeInteractionChoice::new(key, label, key, None))
+            .collect()
+    }
+
     pub(super) fn from_choice(choice: &str) -> Option<Self> {
         Self::CHOICES
             .into_iter()
+            .chain(Self::COMMAND_CHOICES)
             .find_map(|(action, key, _)| (key == choice).then_some(action))
     }
 }
@@ -40,11 +55,21 @@ impl KernelRuntimeState {
         notice: &StallNotice,
         action: RecoveryAction,
     ) -> Result<(), DaemonError> {
+        self.apply_stall_action_at(notice, action, crate::session::unix_epoch_ms())
+            .await
+    }
+
+    pub(super) async fn apply_stall_action_at(
+        &self,
+        notice: &StallNotice,
+        action: RecoveryAction,
+        now: u64,
+    ) -> Result<(), DaemonError> {
         let room = self.stall_room(&notice.room)?;
-        let activity = self.agent_activity_for_session(&room);
+        let activity = self.agent_activity_for_session_at(&room, None, now);
         if activity
             .get(&notice.agent)
-            .and_then(|activity| stall_notice(&room, &notice.agent, activity))
+            .and_then(|activity| stall_notice(&room, &notice.agent, activity, now))
             .as_ref()
             != Some(notice)
         {
@@ -54,6 +79,22 @@ impl KernelRuntimeState {
         let agent = self.owned.agent_store.get_agent(&notice.agent)?;
         if agent.archived() {
             return Ok(());
+        }
+        if let Some(still) = &notice.still {
+            if action != RecoveryAction::EndCommand {
+                return Ok(());
+            }
+            // The tool call returns with the command's end and the turn goes on.
+            return self
+                .stop_session_processes(
+                    &notice.room,
+                    agent.owner_user_id(),
+                    crate::local::ProcessControlTarget::Process {
+                        process_id: still.process_id.clone(),
+                    },
+                )
+                .await
+                .map(|_| ());
         }
         let prompt = room
             .active_prompt_for_agent(agent.id())

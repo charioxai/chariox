@@ -103,6 +103,8 @@ pub(super) fn check_kernel_protection() {
 mod projection;
 mod sampling;
 mod session_sweep;
+mod still;
+pub(crate) use still::{still_command_for_key, StillCommand};
 mod submissions;
 mod terminal_groups;
 mod waits;
@@ -982,6 +984,8 @@ impl PreparedDomain {
             std::collections::BTreeMap::<u32, std::collections::VecDeque<(u64, u64)>>::new();
         // Per command: its growth over the last minute while it ran.
         let mut windows = std::collections::BTreeMap::<u32, growth_window::Window>::new();
+        // Per command: when one of its processes last ran.
+        let mut still = still::Watch::default();
         // Consecutive steady ticks without growth, pressure, holds, or control activity.
         let mut quiet_ticks = 0u8;
         let worker = std::thread::Builder::new()
@@ -1049,8 +1053,15 @@ impl PreparedDomain {
                     .filter(|(_, entry)| entry.wait.is_some())
                     .map(|(pid, _)| *pid)
                     .collect::<std::collections::BTreeSet<_>>();
-                let commands = tree
-                    .commands(&samples)
+                let grouped = tree.commands(&samples);
+                let stands_still = still.due(sampled_at).then(|| {
+                    let commands = grouped
+                        .iter()
+                        .map(|(pid, (_, pids))| (*pid, pids.clone()))
+                        .collect::<Vec<_>>();
+                    still.look(&commands, &samples, sampled_at, still::ran)
+                });
+                let commands = grouped
                     .into_iter()
                     .map(|(pid, (resident, pids))| {
                         let writes = pids.iter().filter_map(|pid| written.get(pid)).sum();
@@ -1185,6 +1196,9 @@ impl PreparedDomain {
                         .retain(|pid| samples.iter().any(|sample| sample.pid == *pid));
                     observation.samples = samples;
                     observation.commands = commands;
+                    if let Some(stands_still) = stands_still {
+                        observation.still = stands_still;
+                    }
                     observation.disk_writes = disk_writes;
                     observation.owned = Some(tree.owned());
                 }
@@ -1834,6 +1848,8 @@ struct Observation {
     outside_ended: bool,
     samples: Vec<ProcessSample>,
     commands: Vec<pool::CommandUse>,
+    /// Per command: since when none of its processes ran.
+    still: std::collections::BTreeMap<u32, u64>,
     disk_writes: std::collections::BTreeMap<u32, Vec<disk_use::VolumeWrites>>,
     /// Admission per command, by the command's top process.
     admission: std::collections::BTreeMap<u32, admission::Entry>,

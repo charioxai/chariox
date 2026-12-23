@@ -4682,7 +4682,10 @@ Workflow trigger and deployment direction:
   (both take `--kernel NAME`).
   A stalled turn's decision (**Agent stalled**: Resume, Cancel, Start fresh; id
   `provider-stall-…`) shows in its agent's pane instead of as a card and is marked critical for
-  its severity only. It is listed and answered like a card: it is in `OwnerInteractionsListed`
+  its severity only. A command that stands still raises the same kind of decision (**Command
+  stands still**: End command, Keep waiting) once none of its processes has run for ten minutes
+  while a tool call waits for it; End command ends that command alone and the turn goes on.
+  Either one is listed and answered like a card: it is in `OwnerInteractionsListed`
   with no `person_only`, and outside events carry it as a question, so an agent acting for the
   owner recovers a stalled turn with `chariox interaction answer` (row 931).
 

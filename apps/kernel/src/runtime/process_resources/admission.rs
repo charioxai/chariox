@@ -2176,6 +2176,11 @@ pub(super) fn display(argv: &[String]) -> String {
     }
 }
 
+/// The words `pid` was started with.
+pub(super) fn arguments_of(pid: u32) -> Option<Vec<String>> {
+    arguments(pid).map(|(argv, _)| argv)
+}
+
 #[cfg(target_os = "linux")]
 fn arguments(pid: u32) -> Option<(Vec<String>, Option<PathBuf>)> {
     let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
