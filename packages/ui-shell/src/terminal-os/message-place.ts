@@ -25,27 +25,34 @@ export function freePlace(area: Box, width: number, height: number, taken: reado
   return best
 }
 
-/** Keeps a message in a free place. It moves again only when something that can be pressed has come to lie under it. */
+/** Keeps a message in a free place. It moves again only when something that can be pressed has come to lie under it, or when it would leave the screen. */
 export function useMessagePlace(ref: RefObject<HTMLElement | null>, visible: boolean): void {
   useLayoutEffect(() => {
     const el = ref.current, shell = el?.parentElement, view = el?.ownerDocument.defaultView
     if (!visible || !el || !shell?.classList.contains("shell") || !view) return
+    const desktop = shell.querySelector<HTMLElement>(":scope > .desktop")
     const boxes = (selector: string) => [...shell.querySelectorAll<HTMLElement>(selector)]
       .filter(node => !el.contains(node) && node.checkVisibility?.({ visibilityProperty: true }) !== false)
       .map(node => node.getBoundingClientRect()).filter(box => box.width > 0 && box.height > 0)
     const place = () => {
       const own = el.getBoundingClientRect(), pressable = boxes(PRESSABLE)
-      if (el.style.top && !pressable.some(box => meets(own, box))) return
-      const area = (shell.querySelector(":scope > .desktop") ?? shell).getBoundingClientRect(), origin = (el.offsetParent ?? shell).getBoundingClientRect()
+      const area = (desktop ?? shell).getBoundingClientRect()
+      const inside = own.left >= area.left && own.right <= area.right && own.top >= area.top && own.bottom <= area.bottom
+      if (el.style.top && inside && !pressable.some(box => meets(own, box))) return
+      const origin = (el.offsetParent ?? shell).getBoundingClientRect()
       const all = [...pressable, ...boxes(UNKNOWN)]
       let at = freePlace(area, own.width, own.height, all)
       if (all.some(box => meets({ ...at, right: at.left + own.width, bottom: at.top + own.height }, box))) at = freePlace(area, own.width, own.height, pressable)
       el.style.left = `${at.left - origin.left}px`; el.style.top = `${at.top - origin.top}px`
     }
     place()
+    // The page may still be taking its shape under the message (a start, a window that opens), so what comes later is looked at too.
     let timer: number | undefined
-    const later = () => { view.clearTimeout(timer); timer = view.setTimeout(place, 300) }
+    const later = () => { timer ??= view.setTimeout(() => { timer = undefined; place() }, 300) }
+    const arrived = new view.MutationObserver(later), resized = typeof view.ResizeObserver === "function" ? new view.ResizeObserver(later) : null
+    arrived.observe(shell, { childList: true, subtree: true })
+    for (const node of [desktop ?? shell, el]) resized?.observe(node, { box: "border-box" })
     shell.addEventListener("click", later); shell.addEventListener("keyup", later); view.addEventListener("resize", later)
-    return () => { view.clearTimeout(timer); shell.removeEventListener("click", later); shell.removeEventListener("keyup", later); view.removeEventListener("resize", later) }
+    return () => { view.clearTimeout(timer); arrived.disconnect(); resized?.disconnect(); shell.removeEventListener("click", later); shell.removeEventListener("keyup", later); view.removeEventListener("resize", later) }
   }, [ref, visible])
 }
