@@ -38,7 +38,7 @@ export function readUsageLimit(value: unknown): RoomUsageLimit | undefined {
 export function usageLimitWording(limit: RoomUsageLimit, time: (atMs: number) => string, nowMs = Date.now()): string {
   if (limit.decision.state === "armed" && limit.decision.atMs <= nowMs) return "Usage back: goes on soon"
   if (limit.decision.state === "armed") return `Resets ${time(limit.decision.atMs)}`
-  if (limit.decision.state === "declined") return "Paused, left paused: resume with `agent resume`"
+  if (limit.decision.state === "declined") return `Paused, left paused${limit.resumesAtMs === null || limit.resumesAtMs <= nowMs ? "" : `, resets ${time(limit.resumesAtMs)}`}: resume with \`agent resume\``
   return `Paused, ${limit.accountLabel} hit its usage limit${limit.resumesAtMs === null ? "" : `, resets ${time(limit.resumesAtMs)}`}`
 }
 

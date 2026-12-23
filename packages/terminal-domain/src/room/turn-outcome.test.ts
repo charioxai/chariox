@@ -39,3 +39,12 @@ test("UIHC-FAILED-TURN a failed turn is explained in plain words, with the kerne
   assert.deepEqual(turnOutcomeExplanation({ kind: "other", retryable: true, reason: "  " }), { headline: "This turn could not finish.", reason: "" })
   assert.deepEqual(turnOutcomeExplanation({ kind: "network", retryable: true, reason: "The connection to the provider failed." }), { headline: "The connection to the provider failed.", reason: "" }, "a reason that only repeats the headline is not said twice")
 })
+
+test("a turn a usage limit stopped leaves the reset time to the agent's stop, which writes it in the reader's own zone", () => {
+  const reason = (text: string) => turnOutcomeExplanation({ kind: "usage_limit", retryable: true, reason: text }).reason
+  assert.equal(reason("You've hit your weekly limit · resets Dec 27, 4pm (UTC)"), "You've hit your weekly limit")
+  assert.equal(reason("You've hit your session limit · resets 3:50am (Europe/Madrid)"), "You've hit your session limit")
+  assert.equal(reason("The provider's usage limit was reached. Resets in 4h28m12s."), "", "only the time was more than the headline")
+  assert.equal(reason("You've hit your limit · resets next week"), "You've hit your limit · resets next week", "a time nothing else shows stays")
+  assert.equal(turnOutcomeExplanation({ kind: "other", retryable: true, reason: "Stopped, resets 4pm (UTC)" }).reason, "Stopped, resets 4pm (UTC)")
+})

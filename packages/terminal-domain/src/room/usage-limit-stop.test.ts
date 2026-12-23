@@ -32,7 +32,8 @@ test("the row says paused and when usage resets, in the time form the client giv
   const at = Date.UTC(2026, 10, 16, 0, 7)
   assert.equal(usageLimitWording(limit({ state: "armed", atMs: at }), time, at - 1), `Resets <${at}>`)
   assert.equal(usageLimitWording(limit({ state: "armed", atMs: at }), time, at), "Usage back: goes on soon", "an account renewed early shows no old date")
-  assert.equal(usageLimitWording(limit({ state: "declined" }), time), "Paused, left paused: resume with `agent resume`")
+  assert.equal(usageLimitWording(limit({ state: "declined" }), time, at), "Paused, left paused: resume with `agent resume`")
+  assert.equal(usageLimitWording(limit({ state: "declined" }, at), time, at - 1), `Paused, left paused, resets <${at}>: resume with \`agent resume\``, "the turn itself no longer says when")
 })
 
 const profile = (profile_id: string, label: string, extra: Partial<ProviderAccountProfile> = {}): ProviderAccountProfile => ({ owner_user_id: "u", provider: "codex", profile_id, label, origin: "linked", is_default: false, auth_state: "authenticated", ...extra })
