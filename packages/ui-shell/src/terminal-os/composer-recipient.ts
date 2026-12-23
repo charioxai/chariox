@@ -106,7 +106,9 @@ export function recipientView(
     const pin = recipient.pin
     if (!pin) return { kind: "shell", target: shellTarget, pin: null, gone: false }
     const gone = roomGone(pin)
-    return { kind: "shell", target: gone ? { kind: "none", reason: REMOVED_ROOM_LINE } : pin, pin, gone }
+    // Nowhere to send is one place whatever its reason (its draft is one too), so moving from one such Room to another pins nothing new: the reason is always the live one.
+    const nowhere = pin.kind === "none" && shellTarget.kind === "none" ? shellTarget : pin
+    return { kind: "shell", target: gone ? { kind: "none", reason: REMOVED_ROOM_LINE } : nowhere, pin, gone }
   }
   if (recipient.kind !== "assistant") return recipient
   const row = rows.find(candidate => assistantKey(candidate) === recipient.key)
