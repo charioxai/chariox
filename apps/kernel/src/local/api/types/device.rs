@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Phone and machine device services: the Linux services a phone's system controls run on.
 use super::*;
 use std::fmt;
@@ -566,6 +568,10 @@ pub enum LockCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         seconds: Option<u64>,
     },
+    /// Pauses what `LockState.sound` shows. From this device's own screen only, also while locked.
+    PauseSound,
+    /// Goes on with it, on this device's own speaker.
+    ResumeSound,
 }
 
 /// A device screen-lock PIN the person typed. Redacted in `Debug`, request logs and replays;
@@ -1180,6 +1186,19 @@ pub struct LockScreenCard {
     pub created_at_ms: u64,
 }
 
+/// What an App plays on this device's own speaker, as the App names it for the person. Unlike a card
+/// it is shown with its words: the person started it, and it is heard in the room anyway.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockScreenSound {
+    pub title: String,
+    /// The artist, the album or the station's own words.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub line: String,
+    /// False while it is paused.
+    pub playing: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockState {
@@ -1220,6 +1239,9 @@ pub struct LockState {
     /// owner terminals while `locked && !do_not_disturb`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cards: Vec<LockScreenCard>,
+    /// What plays here. Only for this device's own screen, and only while `locked`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<LockScreenSound>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

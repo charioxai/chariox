@@ -6135,6 +6135,13 @@ the device's own screen — matched both by local transport (`same_computer`) an
 phone UI cannot bypass the lock — returning `device_locked`, while leaving remote owner clients
 unaffected. `device-lock-1040.json` pins the shape (Rust hash test `device_1040_lock_snapshot`).
 
+Allocated 1073 (row 1764, relay peer unchanged) adds what an App plays on this device's own speaker: optional
+`LockState.sound { title, line?, playing }`, sent only to the device's own screen and only while `locked`,
+and the `lock` actions `pause_sound` and `resume_sound`, which that screen may send while locked. From any
+other caller they are refused with `device_screen_only`; an agent uses the App that plays. A paused sound is
+shown for ten minutes, and nothing is shown during a call. The `device_area` snapshot of `lock` follows each
+change. `device-lock-1073.json` pins the shape (Rust hash test `device_1073_lock_screen_sound_snapshot`).
+
 The same row has the kernel show its owner's Inbox on the machine's own shell, with no protocol
 shape: where the session bus has a notification service (`org.freedesktop.Notifications`, on the
 phone the shell's), every unsnoozed needs-you card and every unread notice is a notification

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The lock screen's cover-sheet cards (protocol 1041 `LockState.cards`), checked where the lock screen draws them rather than in the
 // eager lock-state parser, so a cold load does not carry this check (kernel-lock.ts keeps `cards` as the kernel sent it).
-import type { LockScreenCard, LockScreenCardKind } from "@chariox/kernel-client/lock"
+import type { LockScreenCard, LockScreenCardKind, LockScreenSound } from "@chariox/kernel-client/lock"
 import { isRecord } from "../data/sanitize.js"
 
 const lockScreenCardKinds: ReadonlySet<string> = new Set<LockScreenCardKind>([
@@ -36,4 +36,10 @@ export function parseLockScreenCards(value: unknown): readonly LockScreenCard[] 
     })
   }
   return out
+}
+
+/** `LockState.sound` (protocol 1073), or null when it is not one. */
+export function parseLockScreenSound(value: unknown): LockScreenSound | null {
+  if (!isRecord(value) || typeof value.title !== "string" || !value.title.trim() || typeof value.playing !== "boolean") return null
+  return { title: value.title, playing: value.playing, ...(typeof value.line === "string" && value.line.trim() ? { line: value.line } : {}) }
 }

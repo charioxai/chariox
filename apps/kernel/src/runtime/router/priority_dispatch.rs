@@ -129,6 +129,20 @@ impl CommandRouter {
             LocalDaemonRequest::Device(request) => boxed_handler(|| async move {
                 let from_device_screen =
                     self.is_device_screen_caller(&command.caller, command.same_computer);
+                let sound_press = match &request.command {
+                    crate::local::DeviceCommand::Lock(crate::local::LockCommand::PauseSound) => {
+                        Some(false)
+                    }
+                    crate::local::DeviceCommand::Lock(crate::local::LockCommand::ResumeSound) => {
+                        Some(true)
+                    }
+                    _ => None,
+                };
+                if let Some(plays) = sound_press {
+                    self.runtime_state
+                        .press_sound_on_lock_screen(&command.caller, from_device_screen, plays)
+                        .await?;
+                }
                 let mut result = self
                     .runtime_state
                     .device_request_for_caller_arc(
@@ -164,6 +178,9 @@ impl CommandRouter {
                     self.runtime_state
                         .populate_lock_screen_cards(lock, is_owner_terminal)
                         .await;
+                    if lock.locked && from_device_screen {
+                        lock.sound = self.runtime_state.lock_screen_sound(&command.caller);
+                    }
                 }
                 Ok(LocalDaemonResponse::Device { result })
             }),

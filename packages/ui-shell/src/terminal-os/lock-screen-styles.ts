@@ -268,6 +268,15 @@ export const lockScreenStyles = `
   justify-items: center;
   flex-shrink: 0;
 }
+.terminal-os .device-lock-sound,
+.terminal-os .device-lock-sound:active {
+  box-sizing: border-box;
+  cursor: default;
+  transform: none;
+}
+.terminal-os .device-lock-sound-button {
+  flex: none;
+}
 .terminal-os .device-lock-shortcuts {
   width: 100%;
   display: grid;

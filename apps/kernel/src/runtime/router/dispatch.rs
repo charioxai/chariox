@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::error::DaemonError;
 use crate::local::{LocalDaemonRequest, LocalDaemonResponse};
 use crate::runtime::command::KernelCommand;
@@ -189,7 +191,9 @@ impl CommandRouter {
                     | crate::local::DeviceCommand::Lock(
                         crate::local::LockCommand::Status
                         | crate::local::LockCommand::Lock
-                        | crate::local::LockCommand::Unlock { .. },
+                        | crate::local::LockCommand::Unlock { .. }
+                        | crate::local::LockCommand::PauseSound
+                        | crate::local::LockCommand::ResumeSound,
                     )
                     | crate::local::DeviceCommand::Power(crate::local::PowerCommand::Status)
                     | crate::local::DeviceCommand::Mobile(crate::local::MobileCommand::Status)

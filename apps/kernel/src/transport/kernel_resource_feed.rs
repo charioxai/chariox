@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The kernel resource feed (docs/PROTOCOL.md §4.1.1): a client names the
 //! resources it shows and the revision it holds; the kernel answers each with
 //! `unchanged` or a `snapshot`, then sends a snapshot for every later change,
@@ -1101,6 +1103,7 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
     let mut person_doc_seen = sessions.person_doc_change_sequence();
     let call_runtime = sessions.runtime_state();
     let mut calls_seen = call_runtime.calls().changes().sequence();
+    let mut sound_seen = call_runtime.sound_revision();
     let provider_accounts = call_runtime.provider_account_profile_registry().clone();
     let mut provider_accounts_seen = provider_accounts.auth_revision();
     let mut feed = Feed {
@@ -1340,6 +1343,10 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                     to_refresh.push(FeedResource::DeviceArea { area: DeviceArea::Lock });
                 }
                 feed.refresh_resources(to_refresh).await
+            }
+            () = call_runtime.lock_screen_sound_changes(sound_seen), if feed.is_locked_screen() && feed.is_watching_lock() => {
+                sound_seen = call_runtime.sound_revision();
+                feed.refresh_resources(vec![FeedResource::DeviceArea { area: DeviceArea::Lock }]).await
             }
             () = owner_view.wait_for_change_after(owner_view_seen), if feed.watched.contains_key(&FeedResource::OwnerView) => {
                 owner_view_seen = owner_view.sequence();

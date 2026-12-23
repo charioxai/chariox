@@ -7,6 +7,9 @@ export type DeviceLockCommand =
   | { readonly action: "set_pin"; readonly current_pin?: string; readonly new_pin: string }
   | { readonly action: "clear_pin"; readonly current_pin: string }
   | { readonly action: "set_auto_lock"; readonly seconds?: number }
+  /** Protocol 1073: what `DeviceLockState.sound` shows, from the device's own screen only, also while locked. */
+  | { readonly action: "pause_sound" }
+  | { readonly action: "resume_sound" }
 
 export interface DeviceLockRequest {
   readonly Device: {
@@ -35,6 +38,13 @@ export interface LockScreenCard {
   readonly created_at_ms: number
 }
 
+/** What an App plays on this device's own speaker. */
+export interface LockScreenSound {
+  readonly title: string
+  readonly line?: string
+  readonly playing: boolean
+}
+
 export interface DeviceLockState {
   readonly pin_configured: boolean
   readonly pin_length?: number
@@ -49,6 +59,7 @@ export interface DeviceLockState {
   readonly do_not_disturb?: boolean
   readonly notifications?: readonly LockNotificationSummary[]
   readonly cards?: readonly LockScreenCard[]
+  readonly sound?: LockScreenSound
 }
 
 export interface DeviceLockResponse {

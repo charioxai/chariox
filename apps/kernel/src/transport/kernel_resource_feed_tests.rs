@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -3343,8 +3345,8 @@ while IFS= read -r request; do
 done
 "##;
 
-#[tokio::test]
-async fn row_1764_what_an_app_plays_is_heard_on_the_screen_the_person_used_and_on_no_other() {
+/// A machine whose browser host plays `one.wav`, with the folder it is in and what the App asks for.
+fn kernel_with_a_song() -> (Kernel, crate::test_support::TestTempDir, Value) {
     let kernel = Kernel::new();
     let runtime = kernel.router.runtime_state();
     let me = crate::session::DEFAULT_LOCAL_USER_ID;
@@ -3369,6 +3371,17 @@ async fn row_1764_what_an_app_plays_is_heard_on_the_screen_the_person_used_and_o
         )
         .unwrap()
         .grant_id;
+    let play = json!({ "action": "play", "list": { "items": [
+        { "id": "one", "title": "One", "line": "The Tones", "source": { "kind": "song", "grantId": grant, "path": "one.wav" } }
+    ] } });
+    (kernel, files, play)
+}
+
+#[tokio::test]
+async fn row_1764_what_an_app_plays_is_heard_on_the_screen_the_person_used_and_on_no_other() {
+    let (kernel, files, play) = kernel_with_a_song();
+    let runtime = kernel.router.runtime_state();
+    let me = crate::session::DEFAULT_LOCAL_USER_ID;
 
     let (stranger, _events) = kernel.feed();
     let refused = submit_watch_set(&stranger, vec![watch("app_sound", None)], collaborator())
@@ -3412,10 +3425,7 @@ async fn row_1764_what_an_app_plays_is_heard_on_the_screen_the_person_used_and_o
             &request,
         ));
     }
-    let play = serde_json::from_value(json!({ "action": "play", "list": { "items": [
-        { "id": "one", "title": "one", "source": { "kind": "song", "grantId": grant, "path": "one.wav" } }
-    ] } }))
-    .unwrap();
+    let play = serde_json::from_value(play).unwrap();
     let status = runtime.app_sound(me, "music", play).await.unwrap();
     assert_eq!(status["state"], "playing", "{status}");
     let requests = || std::fs::read_to_string(files.path().join("requests.log")).unwrap();
@@ -3439,4 +3449,95 @@ async fn row_1764_what_an_app_plays_is_heard_on_the_screen_the_person_used_and_o
             );
         }
     }
+}
+
+/// Row 1764: the locked screen of this device names what plays here and pauses it without a PIN. No other screen
+/// and no agent is told or can press there.
+#[tokio::test]
+async fn row_1764_the_locked_screen_of_this_device_shows_and_pauses_what_plays_here() {
+    use crate::local::{DeviceCommand, DevicePin, DeviceRequest, LockCommand};
+    let (kernel, files, play) = kernel_with_a_song();
+    let runtime = kernel.router.runtime_state();
+    let me = crate::session::DEFAULT_LOCAL_USER_ID;
+    runtime
+        .device_services()
+        .record_device_screen_thumbprint("phone-screen-sound-test");
+    let mut phone = owner();
+    phone.client_id = Some("client-phone".into());
+    phone.public_key_thumbprint = Some("phone-screen-sound-test".into());
+    let desk = kernel
+        .router
+        .local_terminal_caller(KernelCommandSource::LocalCli, "desk")
+        .await;
+    let asked = std::cell::Cell::new(0);
+    let ask = |command: LockCommand, caller: KernelCaller| {
+        asked.set(asked.get() + 1);
+        let id = format!("lock-request-{}", asked.get());
+        let source = if caller.caller_id.starts_with("local-terminal:") {
+            KernelCommandSource::LocalCli
+        } else {
+            KernelCommandSource::RelayClient
+        };
+        let router = Arc::clone(&kernel.router);
+        async move {
+            let request = LocalDaemonRequest::Device(DeviceRequest {
+                command: DeviceCommand::Lock(command),
+            });
+            let command = KernelCommand::from_local_request_with_caller(
+                id, source, caller, None, None, &request,
+            );
+            router.dispatch(command, request).await.map(|reply| {
+                serde_json::to_value(reply).unwrap()["Device"]["result"]["lock"].clone()
+            })
+        }
+    };
+    let pin = || DevicePin::new("2580");
+    let set = LockCommand::SetPin {
+        current_pin: None,
+        new_pin: pin(),
+    };
+    ask(set, desk.clone()).await.unwrap();
+
+    let play = serde_json::from_value(play).unwrap();
+    let status = runtime.app_sound(me, "music", play).await.unwrap();
+    assert_eq!(status["state"], "playing", "{status}");
+    let open = ask(LockCommand::Status, phone.clone()).await.unwrap();
+    assert!(open.get("sound").is_none(), "not locked: {open}");
+    ask(LockCommand::Lock, desk.clone()).await.unwrap();
+
+    let (screen, mut events) = kernel.feed();
+    let lock_area = KernelResourceWatch {
+        params: json!({ "area": "lock" }),
+        ..watch("device_area", None)
+    };
+    submit_watch_set(&screen, vec![lock_area], phone.clone())
+        .await
+        .unwrap();
+    let sound = |body: Value| body["snapshot"]["data"]["result"]["lock"]["sound"].clone();
+    let shown = |playing: bool| json!({ "title": "One", "line": "The Tones", "playing": playing });
+    assert_eq!(sound(next_change(&mut events).await.1), shown(true));
+
+    ask(LockCommand::PauseSound, phone.clone()).await.unwrap();
+    assert_eq!(sound(next_change(&mut events).await.1), shown(false));
+    let requests = std::fs::read_to_string(files.path().join("requests.log")).unwrap();
+    assert!(requests.contains("\"action\":\"pause\""), "{requests}");
+    ask(LockCommand::ResumeSound, phone.clone()).await.unwrap();
+    assert_eq!(sound(next_change(&mut events).await.1), shown(true));
+
+    // The owner's laptop: not told by the lock state, and its press is refused.
+    let elsewhere = ask(LockCommand::Status, owner()).await.unwrap();
+    assert_eq!(elsewhere["locked"], true);
+    assert!(elsewhere.get("sound").is_none(), "{elsewhere}");
+    let refused = ask(LockCommand::PauseSound, owner()).await.unwrap_err();
+    assert!(
+        refused.to_string().contains("own screen"),
+        "in plain words: {refused}"
+    );
+    let still = ask(LockCommand::Status, phone.clone()).await.unwrap();
+    assert_eq!(still["sound"], shown(true));
+
+    ask(LockCommand::Unlock { pin: pin() }, desk).await.unwrap();
+    let unlocked = ask(LockCommand::Status, phone).await.unwrap();
+    assert_eq!(unlocked["locked"], false);
+    assert!(unlocked.get("sound").is_none(), "{unlocked}");
 }

@@ -29,6 +29,8 @@ const RETRIES: [Duration; 3] = [
 const STEADY: Duration = Duration::from_secs(30);
 /// Why a sound is paused when the screen it is meant for has no Chariox open.
 const NO_SCREEN: &str = "no_screen";
+/// A locked screen offers to go on with a paused sound for this long.
+const PAUSED_ON_LOCK_SCREEN: Duration = Duration::from_secs(10 * 60);
 /// The page moves the position with the clock itself; only a larger difference is a change.
 const DRIFT_MS: u64 = 1_500;
 
@@ -212,6 +214,15 @@ pub(crate) struct Begin {
     pub(crate) listener: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OnLockScreen {
+    pub(crate) user: String,
+    pub(crate) installation: String,
+    pub(crate) title: String,
+    pub(crate) line: String,
+    pub(crate) playing: bool,
+}
+
 #[derive(Debug)]
 struct Session {
     installation: String,
@@ -254,6 +265,14 @@ impl Session {
         self.at = Instant::now();
         self.state = state;
         self.reason = reason;
+    }
+
+    /// How much longer a locked screen offers to go on with it.
+    fn offered_for(&self, now: Instant) -> Option<Duration> {
+        (self.state == SoundState::Paused)
+            .then(|| PAUSED_ON_LOCK_SCREEN.checked_sub(now.saturating_duration_since(self.at)))
+            .flatten()
+            .filter(|left| !left.is_zero())
     }
 
     fn at_item(&mut self, index: usize) {
@@ -431,6 +450,41 @@ impl AppSounds {
                 && matches!(session.state, SoundState::Playing | SoundState::Waiting)
         })?;
         (newest.id == id).then(|| plays.0.clone())
+    }
+
+    /// What this place shows on its locked screen, with whose App it is. A call's own screen comes first: nothing
+    /// is shown during one.
+    pub(crate) fn on_lock_screen(&self, place: &Place, now: Instant) -> Option<OnLockScreen> {
+        let inner = self.lock();
+        if inner.in_call {
+            return None;
+        }
+        let (user, session) = inner
+            .sessions
+            .iter()
+            .find(|(_, session)| session.place == *place)?;
+        let playing = session.state.runs();
+        if !playing && session.offered_for(now).is_none() {
+            return None;
+        }
+        let item = &session.items[session.index];
+        Some(OnLockScreen {
+            user: user.clone(),
+            installation: session.installation.clone(),
+            title: item.title.clone(),
+            line: item.line.clone(),
+            playing,
+        })
+    }
+
+    /// How long until a paused sound leaves the locked screens; `None` when none is shown there.
+    pub(crate) fn lock_screen_changes_in(&self, now: Instant) -> Option<Duration> {
+        let inner = self.lock();
+        inner
+            .sessions
+            .values()
+            .filter_map(|session| session.offered_for(now))
+            .min()
     }
 
     /// This listener did not come back. Pauses what runs for a screen that is not open any more: the runs to tell

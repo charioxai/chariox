@@ -12,8 +12,11 @@ import {
   IconLock,
   IconMessage,
   IconMicrophone,
+  IconMusic,
   IconPhone,
   IconPhoneOff,
+  IconPlayerPauseFilled,
+  IconPlayerPlayFilled,
   IconUrgent,
   IconVolume,
 } from "@tabler/icons-react"
@@ -27,7 +30,9 @@ import type {
   Navigator,
 } from "@chariox/terminal-domain"
 // Its own entry, not the package index: the index is in the first load, and only the lock screen checks these cards.
-import { parseLockScreenCards } from "@chariox/terminal-domain/device-lock-cards"
+import { parseLockScreenCards, parseLockScreenSound } from "@chariox/terminal-domain/device-lock-cards"
+import { deviceLockRequest } from "@chariox/terminal-domain"
+import { useAction } from "./data/use-action.js"
 import { useDeviceLock, useLockEmergencyCall } from "./data/use-device-lock.js"
 import { PinKeypad, pinPadStyles } from "./pin-keypad.js"
 import { lockScreenStyles } from "./lock-screen-styles.js"
@@ -169,6 +174,39 @@ function openLockNotificationTarget(
   }
   handlers.openNotifications()
 }
+
+/** Row 1764: what plays on this device, with the one button that needs no PIN. The lock state's feed says when it changed. */
+const LockSound = memo(function LockSound({ navigator, kernelId, value }: {
+  readonly navigator: Navigator
+  readonly kernelId: KernelId
+  readonly value: unknown
+}) {
+  const [failed, setFailed] = useState(false)
+  const press = useAction("device.lock.sound", async (action: "pause_sound" | "resume_sound") => {
+    await navigator.requestKernel(kernelId, deviceLockRequest({ action }) as unknown as Record<string, unknown>)
+  })
+  const sound = parseLockScreenSound(value)
+  if (!sound) return null
+  const line = failed ? "That did not work. Try again." : sound.line
+  return (
+    <section className="device-lock-notif-card device-lock-sound" aria-label="Now playing" data-lock-sound={sound.playing ? "playing" : "paused"}>
+      <span className="device-lock-notif-icon" aria-hidden="true"><IconMusic size={20} stroke={1.8} /></span>
+      <span className="device-lock-notif-body">
+        <span className="device-lock-notif-title"><span className="device-lock-notif-origin-name">{sound.title}</span></span>
+        {line ? <small className="device-lock-notif-sub" role={failed ? "alert" : undefined}>{line}</small> : null}
+      </span>
+      <button
+        type="button"
+        className="device-lock-shortcut device-lock-sound-button"
+        data-action="lock-sound"
+        aria-label={sound.playing ? "Pause" : "Play"}
+        onClick={() => { void press.run(sound.playing ? "pause_sound" : "resume_sound").then(done => { setFailed(!done) }) }}
+      >
+        {sound.playing ? <IconPlayerPauseFilled size={20} aria-hidden="true" /> : <IconPlayerPlayFilled size={20} aria-hidden="true" />}
+      </button>
+    </section>
+  )
+})
 
 export const DeviceLockScreen = memo(function DeviceLockScreen({
   navigator,
@@ -856,6 +894,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
           )}
 
           <footer className="device-lock-cover-bottom">
+            {!shellOnlyLock ? <LockSound navigator={navigator} kernelId={kernelId} value={state.sound} /> : null}
             <div className="device-lock-shortcuts">
               <button
                 type="button"

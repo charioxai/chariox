@@ -64,10 +64,10 @@ function parseLockNotifications(value: unknown): readonly LockNotificationSummar
 }
 
 /**
- * The lock state as the shell holds it. Its cover-sheet cards stay as the kernel sent them: only the lock screen draws them, so it checks
- * them where it draws (`parseLockScreenCards`, in its own chunk) and a cold load does not carry that check.
+ * The lock state as the shell holds it. Its cover-sheet cards and what plays stay as the kernel sent them: only the lock screen draws
+ * them, so it checks them where it draws (`lock-screen-cards.ts`, in its own chunk) and a cold load does not carry that check.
  */
-export type DeviceLockState = Omit<DeviceLockWireState, "cards"> & { readonly cards?: unknown }
+export type DeviceLockState = Omit<DeviceLockWireState, "cards" | "sound"> & { readonly cards?: unknown; readonly sound?: unknown }
 
 export function parseDeviceLockState(value: unknown): DeviceLockState | null {
   if (!isRecord(value)) return null
@@ -117,6 +117,7 @@ export function parseDeviceLockState(value: unknown): DeviceLockState | null {
     ...(doNotDisturb !== undefined ? { do_not_disturb: doNotDisturb } : {}),
     ...(notifications !== undefined ? { notifications } : {}),
     ...(value.cards !== undefined && value.cards !== null ? { cards: value.cards } : {}),
+    ...(value.sound ? { sound: value.sound } : {}),
   }
 }
 

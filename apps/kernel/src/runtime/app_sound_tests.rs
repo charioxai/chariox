@@ -490,3 +490,35 @@ fn a_client_that_cannot_play_does_not_take_the_sound() {
     sounds.used(on("laptop"));
     assert_eq!(sounds.place(ME), on("laptop"), "it only loads again");
 }
+
+#[test]
+fn a_locked_screen_shows_what_plays_there_and_a_pause_for_a_while() {
+    let sounds = AppSounds::default();
+    let later = |wait: Duration| {
+        let there = sounds.on_lock_screen(&here(), Instant::now() + wait);
+        there.map(|shown| shown.playing)
+    };
+    let shown = || later(Duration::ZERO);
+    assert_eq!(shown(), None);
+    let run = sounds.play(ME, APP, here(), list(vec![song("a")])).unwrap();
+    playing(&sounds, run);
+    assert_eq!(shown(), Some(true));
+    assert_eq!(sounds.on_lock_screen(&on("laptop"), Instant::now()), None);
+    assert_eq!(later(PAUSED_ON_LOCK_SCREEN), Some(true));
+    let changes_in = |wait: Duration| sounds.lock_screen_changes_in(Instant::now() + wait);
+    assert_eq!(changes_in(Duration::ZERO), None, "nothing runs out");
+
+    sounds.call(true);
+    assert_eq!(shown(), None, "the call has the screen");
+    sounds.call(false);
+    assert_eq!(shown(), Some(true));
+
+    sounds.pause(ME, APP);
+    assert_eq!(shown(), Some(false));
+    assert!(changes_in(Duration::ZERO).unwrap() <= PAUSED_ON_LOCK_SCREEN);
+    assert_eq!(later(PAUSED_ON_LOCK_SCREEN), None, "not for ever");
+    assert_eq!(changes_in(PAUSED_ON_LOCK_SCREEN), None);
+
+    sounds.resume(ME, APP, on("laptop"));
+    assert_eq!(shown(), None, "it is heard elsewhere now");
+}

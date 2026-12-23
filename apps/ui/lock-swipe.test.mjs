@@ -18,15 +18,18 @@ import { DataProvider } from "@chariox/ui-shell/terminal-os/data/data-context"
 import DeviceLockScreen from "@chariox/ui-shell/terminal-os/lock-screen"
 const none = { state: "missing" }, holders = []
 const store = { view: () => none, holders: () => holders, subscribe: () => () => {} }
-const navigator = { watchKernelResource: () => () => {} }
-export function show(cardCount) {
+export const sent = []
+let refuses = false
+export const refuse = () => { refuses = true }
+const navigator = { watchKernelResource: () => () => {}, requestKernel: async (kernel, request) => { sent.push([kernel, request]); if (refuses) throw new Error("away") } }
+export function show(cardCount, sound) {
   const cards = Array.from({ length: cardCount }, (_, index) => ({ card_id: "card-" + index, kind: "message", title: "Messages", created_at_ms: 1_700_000_000_000 }))
-  const initialState = { pin_configured: true, locked: true, chariox_locked: true, shell_locked: false, screen_blanked: false, failed_attempts: 0, enforced_for_client: true, cards }
+  const initialState = { pin_configured: true, locked: true, chariox_locked: true, shell_locked: false, screen_blanked: false, failed_attempts: 0, enforced_for_client: true, cards, ...(sound ? { sound } : {}) }
   createRoot(document.querySelector(".shell")).render(createElement(DataProvider, { store }, createElement(DeviceLockScreen, { navigator, kernelId: "phone", machineName: "Phone", initialState, idleBlankMs: 600_000 })))
 }
 `
 
-async function openLockScreen(t, cardCount) {
+async function openLockScreen(t, cardCount, sound) {
   if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) { t.skip("No local browser installed"); return null }
   assert.ok(executablePath)
   const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
@@ -36,7 +39,7 @@ async function openLockScreen(t, cardCount) {
   await page.goto(origin)
   const bundle = await build({ stdin: { contents: lockScreen, resolveDir: join(import.meta.dirname, "../../packages/ui-shell") }, bundle: true, write: false, format: "iife", globalName: "lock", platform: "browser", target: "es2022", define: { "import.meta.url": JSON.stringify(origin + "/client.js"), "process.env.NODE_ENV": '"production"' } })
   await page.addScriptTag({ content: bundle.outputFiles[0].text })
-  await page.evaluate(count => globalThis.lock.show(count), cardCount)
+  await page.evaluate(([count, sound]) => globalThis.lock.show(count, sound), [cardCount, sound])
   await page.locator("[data-lock-cover]").waitFor()
   const input = await page.context().newCDPSession(page)
   const touch = (type, x, y) => input.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] })
@@ -94,4 +97,34 @@ test("a tap on a card opens that card, and a sideways or short swipe does nothin
   await card.tap()
   assert.equal(await lock.stage(), "pin")
   assert.equal(await lock.page.getByText("Enter your PIN to open").count(), 1)
+})
+
+test("row 1764: what plays is named and paused without a PIN, above the ways to unlock", async t => {
+  const silent = await openLockScreen(t, 1)
+  if (!silent) return
+  assert.equal(await silent.page.locator("[data-lock-sound]").count(), 0)
+  const title = "A title that is far too long for the narrow screen of any phone there is"
+  const lock = await openLockScreen(t, 3, { title, line: "The Tones", playing: true })
+  const { page } = lock, bar = page.locator("[data-lock-sound]"), press = bar.getByRole("button", { name: "Pause", exact: true })
+  assert.match(await bar.innerText(), /The Tones/)
+  const box = await bar.boundingBox(), button = await press.boundingBox()
+  assert.ok(box.x >= 0 && box.x + box.width <= 412 && button.x + button.width <= box.x + box.width, JSON.stringify({ box, button }))
+  assert.ok(button.width >= 44 && button.height >= 44, JSON.stringify(button))
+  const [cards, talk] = [await page.locator("[data-lock-notifications]").boundingBox(), await page.locator('[data-action="lock-screen-talk"]').boundingBox()]
+  assert.ok(cards.y + cards.height <= box.y && box.y + box.height <= talk.y, "between the cards and Talk")
+  await press.tap()
+  assert.deepEqual(await page.evaluate(() => globalThis.lock.sent), [["phone", { Device: { command: { op: "lock", action: "pause_sound" } } }]])
+  assert.equal(await lock.stage(), "cover", "no PIN asked")
+  await page.evaluate(() => globalThis.lock.refuse())
+  await press.tap()
+  await bar.getByText("That did not work. Try again.").waitFor()
+  await lock.swipe(bar, 0, -200)
+  assert.equal(await lock.stage(), "pin", "a swipe that starts on it unlocks")
+})
+
+test("row 1764: a paused sound goes on with Play", async t => {
+  const lock = await openLockScreen(t, 0, { title: "One", playing: false })
+  if (!lock) return
+  await lock.page.getByRole("button", { name: "Play", exact: true }).tap()
+  assert.deepEqual(await lock.page.evaluate(() => globalThis.lock.sent), [["phone", { Device: { command: { op: "lock", action: "resume_sound" } } }]])
 })

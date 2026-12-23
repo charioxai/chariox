@@ -13,7 +13,7 @@ use crate::runtime::{
 };
 use chariox_app_runtime::wire::RemoteError;
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long Play waits for real sound: starting the browser, then the station's own ten seconds.
 const START_WAIT: Duration = Duration::from_secs(20);
@@ -23,6 +23,14 @@ const HOST_WAIT_MS: u64 = 10_000;
 const SCREEN_GRACE: Duration = Duration::from_secs(10);
 /// How long one read for a screen elsewhere waits for sound; also how long a pause goes unnoticed by its reader.
 const FRAMES_WAIT_MS: u64 = 2_000;
+
+/// An App's or a station's words on one line.
+fn plain_line(text: &str) -> String {
+    text.split(|c: char| c.is_control() || c.is_whitespace())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 impl KernelRuntimeState {
     pub(in crate::runtime) fn app_sounds(&self) -> &AppSounds {
@@ -114,6 +122,68 @@ impl KernelRuntimeState {
         self.has_sound()?;
         self.app_sounds().wait_change(since, wait).await;
         Ok(self.app_sounds().status(owner, installation))
+    }
+
+    /// What this device's own screen shows of it while it is locked.
+    pub(crate) fn lock_screen_sound(
+        &self,
+        caller: &KernelCaller,
+    ) -> Option<crate::local::LockScreenSound> {
+        let shown = self
+            .app_sounds()
+            .on_lock_screen(&self.sound_place(caller, true)?, Instant::now())?;
+        Some(crate::local::LockScreenSound {
+            title: plain_line(&shown.title),
+            line: plain_line(&shown.line),
+            playing: shown.playing,
+        })
+    }
+
+    /// Pause or Play there. Answers at once: the lock screen follows its feed, and nobody waits for the sound to start.
+    pub(crate) async fn press_sound_on_lock_screen(
+        &self,
+        caller: &KernelCaller,
+        from_device_screen: bool,
+        plays: bool,
+    ) -> Result<(), DaemonError> {
+        let place = self
+            .sound_place(caller, true)
+            .filter(|_| from_device_screen)
+            .ok_or_else(|| DaemonError::MachineRequest {
+                code: "device_screen_only".into(),
+                message: "Only this device's own screen can do this. Use the App that plays."
+                    .into(),
+            })?;
+        let sounds = self.app_sounds();
+        // It may have ended while the finger was on its way.
+        let Some(shown) = sounds.on_lock_screen(&place, Instant::now()) else {
+            return Ok(());
+        };
+        let (owner, app) = (shown.user, shown.installation);
+        if plays {
+            sounds.used(place.clone());
+            if let Some(run) = sounds.resume(&owner, &app, place).flatten() {
+                self.follow_app_sound(owner, run);
+            }
+        } else if let Some(run) = sounds.pause(&owner, &app).flatten() {
+            self.tell_sound_host(&owner, run, json!({ "action": "pause" }))
+                .await;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sound_revision(&self) -> u64 {
+        self.app_sounds().revision()
+    }
+
+    /// Returns once a locked screen may have something else to show about what plays.
+    pub(crate) async fn lock_screen_sound_changes(&self, since: u64) {
+        const LONG: Duration = Duration::from_secs(24 * 3600);
+        let sounds = self.app_sounds();
+        let wait = sounds
+            .lock_screen_changes_in(Instant::now())
+            .unwrap_or(LONG);
+        sounds.wait_change(since, wait).await;
     }
 
     fn has_sound(&self) -> Result<(), RemoteError> {

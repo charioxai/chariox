@@ -310,7 +310,10 @@ impl LockController {
             self.set_shell_observation(Some(shell_locked), Some(screen_blanked));
         }
         match command {
-            LockCommand::Status => Ok(self.snapshot()),
+            // The router moves the sound; the lock itself stays as it is.
+            LockCommand::Status | LockCommand::PauseSound | LockCommand::ResumeSound => {
+                Ok(self.snapshot())
+            }
             LockCommand::Lock => {
                 let to_save = {
                     let mut guard = self.lock_runtime();
@@ -541,6 +544,7 @@ fn snapshot_from(guard: &LockRuntime, now_ms: u64) -> LockState {
         notifications: Vec::new(),
         do_not_disturb: false,
         cards: Vec::new(),
+        sound: None,
     }
 }
 

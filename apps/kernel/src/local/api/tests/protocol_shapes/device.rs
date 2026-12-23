@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Protocol 1040: device services, a phone's Wi-Fi, Bluetooth, mobile, sound, brightness and
 //! battery controls and its address book, the `device` notification source of the machine's
 //! own events, and the kernel resources `device_areas` and `device_area` a settings panel watches.
@@ -212,6 +214,30 @@ fn device_1042_lock_screen_cards_origin_label_snapshot() {
         serde_json::to_value(response).unwrap(),
         snapshot["lock_state_locked_with_origin_labels"]
     );
+}
+
+#[test]
+fn device_1073_lock_screen_sound_snapshot() {
+    const {
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1073);
+    };
+    let bytes = include_bytes!("device-lock-1073.json");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(bytes)),
+        "d38aa35248c7d9c1f86aafd1dd450eed8575eee96649abd319fa127e088d2752"
+    );
+    let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    let response: LocalDaemonResponse =
+        serde_json::from_value(snapshot["lock_state_locked_with_sound"].clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(response).unwrap(),
+        snapshot["lock_state_locked_with_sound"]
+    );
+    for name in ["pause_request", "resume_request"] {
+        let request: crate::local::LocalDaemonRequest =
+            serde_json::from_value(snapshot[name].clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), snapshot[name]);
+    }
 }
 
 #[test]
