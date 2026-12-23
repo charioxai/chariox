@@ -1,4 +1,5 @@
 // MP-08/MP-10/MP-11: supplementary packet-order regressions, not live acceptance.
+import { NO_FRAMES } from './kernel-browser-mirror2-no-frames.test-support.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -15,7 +16,7 @@ function page(fontRequirements) {
  const state={ops:[],changed:[],resources:[],sheets:[],scroll:[0,0],focused:null,selection:null,fragment:null,opaque:false,pressed:0,snapshot_complete:true,loaded:1};
  const nodes=[{id:'n1',parent:null,kind:'document'},{id:'n2',parent:'n1',kind:'element',tag:'html'},{id:'n3',parent:'n2',kind:'element',tag:'body'},{id:'n4',parent:'n3',kind:'text',text:'New Tab'}];
  mirror.evaluate=async(_world,expression)=>expression.endsWith('customHosts()')?false:expression.endsWith('snapshot()')?{...state,nodes,root:'n1',resources:[{key:'r1',url:'https://public.example/font.woff2',kind:'font'}],ops:[{op:'fonts',id:'n1',required:['a'.repeat(64)]}]}:state;
- mirror.frames={attach:async()=>({records:[],ops:[],opaque:[]}),drain:async()=>({ops:[],resources:[],changed:[]}),project:(_stream,source)=>source};
+ mirror.frames=NO_FRAMES;
  mirror.sheetOps=async()=>[];mirror.tiles=async()=>[];mirror.encode=async(_stream,packet)=>packet;
  return {mirror,stream,host,state,command:{subscription_id:'s',generation:1,after_sequence:0}};
 }

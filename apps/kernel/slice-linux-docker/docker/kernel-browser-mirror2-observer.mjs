@@ -3543,6 +3543,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     // Trusted-side (DOM.resolveNode): the mirror id of a frame owner element.
     const idOfNode = function () { return this && mirrored(this) || null; };
+    // A cross-origin frame's copy can take a while: whether its element is still here, and to send that element once more.
+    const frameNode = id => { const node = nodes.get(id); return node?.isConnected && foreign.has(id) && mirrored(node) === id ? node : null; };
+    const hasFrame = id => frameNode(id) !== null;
+    const resendFrame = id => { const node = frameNode(id); if (node) { dirty.frames.add(node); wake(); } };
     // Content-box origin of a cross-origin frame element in this viewport.
     // With the point the viewer clicked in that frame's own viewport, a frame clipped away at it is reported offscreen
     // (a wheel step moves to the nearest visible point instead); the point in this viewport follows the origin and scale.
@@ -3878,6 +3882,6 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return null;
     };
-    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customHosts, customCandidates, closedChecked, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, preview, transcode, imagePixels, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
+    return Object.freeze({ hasFrame, resendFrame, sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customHosts, customCandidates, closedChecked, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, preview, transcode, imagePixels, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
   }
 }

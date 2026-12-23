@@ -1,4 +1,5 @@
 // MP-08/MP-10/MP-11: DOM mirror v2 sanitizer and resource typing (unit level).
+import { NO_FRAMES } from './kernel-browser-mirror2-no-frames.test-support.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { MirrorService } from './kernel-browser-mirror.mjs';
@@ -444,7 +445,7 @@ test('MP-11: every field of a child-frame delta is rebased into the frame slot; 
 test('MP-08: a page without opaque regions (and no attached frame) places no tiles without evaluating in the page', async () => {
   const mirror = new Mirror2({ host: { pageSize, scales: new Map() } }), calls = [];
   mirror.evaluate = async (world, expression) => { calls.push(expression); return []; };
-  mirror.frames = { opaqueBoxes: async () => [] };
+  mirror.frames = NO_FRAMES;
   const stream = { frames: new Map(), tileKeys: 'n9', tilesAt: 0 }, world = { ref: 'm' };
   assert.deepEqual(await mirror.tiles(world, { tab_id: 't' }, stream, false, false, true), []);
   assert.deepEqual([calls, stream.tileKeys], [[], ''], 'MP-08: a DOM echo does not wait for an evaluation in the page');
@@ -463,7 +464,7 @@ test('MP-08/MP-11: a DOM echo is fenced by the page session\'s navigation events
     const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
     mirror.world = async () => ({ connection, sessionId: 'S', ref: 'm' });
     mirror.evaluate = async () => ({ ops: [{ op: 'text', id: 'n5', text: 'menu' }], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0 });
-    mirror.frames = { drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source };
+    mirror.frames = NO_FRAMES;
     return { frameTrees, packet: await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: 1 }, 'scope').catch(error => error) };
   };
   const fresh = await run('D1');
@@ -543,7 +544,7 @@ test('MP-08/MP-10/MP-11: a packet on an unchanged document reuses its world; a n
     const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
     mirror.world = async () => { calls.push('world'); return world; };
     mirror.evaluate = async (_world, expression) => { calls.push(expression); return { ops: [{ op: 'text', id: 'n5', text: 'menu' }], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0 }; };
-    mirror.frames = { drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source };
+    mirror.frames = NO_FRAMES;
     await mirror.packet(stream, { subscription_id: 's', generation, after_sequence: 1 }, 'scope').catch(() => {});
     const drain = calls.indexOf('m.drain()'); return drain < 0 ? calls : calls.slice(0, drain);
   };
@@ -558,7 +559,7 @@ test('row 448: a headed page whose opaque regions are over the budget is not due
   for (const display of [':1', undefined]) {
     const mirror = new Mirror2({ host: { pageSize, scales: new Map(), chromium: { display } } }), calls = [];
     mirror.evaluate = async (_world, expression) => { calls.push(expression); return [{ id: 'n4', box: [0, 0, 1280, 800] }]; };
-    mirror.frames = { opaqueBoxes: async () => [] };
+    mirror.frames = NO_FRAMES;
     const stream = { frames: new Map(), tileKeys: '', tilesAt: 0, inputAt: 0 }, world = { ref: 'm' };
     if (display) assert.deepEqual(await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false), [], 'its leases carry the pixels');
     else await mirror.tiles(world, { tab_id: 't' }, stream, false, true, false).catch(() => {});
@@ -572,7 +573,7 @@ test('row 448: a headed page whose opaque regions are over the budget is not due
 test('MP-08/MP-10: opaque regions are measured by the next quiet packet, not by an echo after input', async () => {
   const mirror = new Mirror2({ host: { pageSize, scales: new Map() } }), calls = [];
   mirror.evaluate = async (_world, expression) => { calls.push(expression); return []; };
-  mirror.frames = { opaqueBoxes: async () => [] };
+  mirror.frames = NO_FRAMES;
   const stream = { frames: new Map(), tileKeys: '', tilesAt: 0, inputAt: Date.now() }, world = { ref: 'm' };
   assert.deepEqual(await mirror.tiles(world, { tab_id: 't' }, stream, false, false, false), []);
   assert.deepEqual(calls, [], 'MP-08: the echo leaves without an evaluation in the page');
@@ -598,7 +599,7 @@ test('row 1100: an unbacked opaque canvas refreshes promptly after viewer input 
     if (expression.includes('elementPixels')) return { x: 0, y: 0, width: 640, height: 360, data_base64: png1, opaque: true };
     return {};
   };
-  mirror.frames = { opaqueBoxes: async () => [] };
+  mirror.frames = NO_FRAMES;
   const now = Date.now();
   const header = { snapshot_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' };
   const emptySource = { ops: [], sheets: [], snapshot_complete: true, font_failures: [], scroll: [0, 0], focused: null, focus_visible: false, selection: null, fragment: null };
@@ -664,7 +665,7 @@ test('row 1100: navigation clears pending canvas tilesDirtyAt and wake timer so 
   });
   mirror.sheetOps = async () => [];
   mirror.markClosedHosts = async () => false;
-  mirror.frames = { attach: async () => ({ records: [], ops: [], sheetOps: [], resources: [], opaque: [] }), project: (_, s) => s, opaqueBoxes: async () => [] };
+  mirror.frames = NO_FRAMES;
   mirror.opaqueBoxes = async () => [{ id: 'n9', box: [0, 0, 640, 360] }];
   mirror.evaluate = async (_w, expr) => expr.includes('elementPixels') ? { x: 0, y: 0, width: 640, height: 360, data_base64: 'AAAA', opaque: true } : {};
   await mirror.packet(stream, { subscription_id: 's-nav', generation: 1, after_sequence: 5, wait_ms: 0 }, 'scope', undefined, Date.now() + 1000);
@@ -688,7 +689,7 @@ test('MP-08/MP-10: an empty drain re-arms the long poll without a separate loade
   const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
   const delta = ops => ({ ops, changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, loaded: 4 });
   mirror.evaluate = async (_world, expression) => { calls.push(expression.replace(/\(.*$/, '')); return expression.includes('loadedCount') ? 4 : delta(expression.includes('waitDrain') ? [{ op: 'text', id: 'n5', text: 'menu' }] : []); };
-  mirror.frames = { drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source };
+  mirror.frames = NO_FRAMES;
   const packet = await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 1000 }, 'scope', undefined, Date.now() + 1000);
   assert.deepEqual(packet.ops, [{ op: 'text', id: 'n5', text: 'menu' }]);
   assert.deepEqual(calls, ['m.drain', 'm.waitDrain'], 'MP-08: no loadedCount() between the drain and the long poll');
@@ -707,7 +708,7 @@ test('Row 486: a page that starts or stops playing media sends media_playing at 
       browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]) } };
     const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
     mirror.evaluate = async (_world, expression) => { calls.push(expression.replace(/\(.*$/, '')); return { ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, loaded: 4, media_playing: playing }; };
-    mirror.frames = { drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source };
+    mirror.frames = NO_FRAMES;
     const packet = await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'scope', undefined, Date.now() + 50);
     return { packet, calls };
   };
@@ -733,7 +734,7 @@ test('MP-08/MP-10: a new document is held until its first contentful paint befor
     const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
     mirror.world = async () => world;
     mirror.evaluate = async (_world, expression) => { calls.push(expression); if (expression.endsWith('customHosts()')) return false; return { ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, nodes: [], root: 'n1' }; };
-    mirror.frames = { attach: async () => ({ records: [], ops: [], opaque: [] }), drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source };
+    mirror.frames = NO_FRAMES;
     await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: after }, 'scope').catch(() => {});
     return calls;
   };
@@ -767,7 +768,7 @@ test('MP-08/MP-10: a navigation ends a waiting long poll before its deadline', a
     if (expression.includes('waitDrain')) { waits++; await new Promise(resolve => setTimeout(resolve, 20)); if (waits === 2) documents.set('T', 'D2'); }
     return { ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0 };
   };
-  mirror.frames = { drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source };
+  mirror.frames = NO_FRAMES;
   mirror.materialize = async () => [];
   const started = Date.now();
   await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: 1 }, 'scope', undefined, Date.now() + 2000).catch(() => {}); // the moved document then refuses this credit (existing fence); the next one resets
@@ -1248,7 +1249,7 @@ for(const reply of ['evicted','delta','rejected'])test('MP-08/MP-10/MP-11 naviga
  const mirror=new Mirror2({host,require:()=>stream,streams:new Map([['s',stream]])});
  const delta={ops:[],changed:[],resources:[],sheets:[],scroll:[0,0],focused:null,selection:null,fragment:null,opaque:false,pressed:0,nodes:[],root:'n1'};
  mirror.evaluate=async(_,expression)=>{calls.push(expression);if(expression==='m.drain()'){documents.set('T','D2');if(reply==='rejected')throw Error('context destroyed');return reply==='evicted'?{resync:'evicted'}:delta;}return delta;};
- mirror.frames={attach:async()=>({records:[],ops:[],opaque:[]}),drain:async()=>({ops:[],resources:[],changed:[]}),project:(_,source)=>source};mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.tiles=async()=>[];
+ mirror.frames=NO_FRAMES;mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.tiles=async()=>[];
  let refused;try{await mirror.packet(stream,{subscription_id:'s',generation:1,after_sequence:1},'scope');}catch(error){refused=error;}
  assert(!calls.includes('m.snapshot()'),'a reused execution-context id must not resnapshot the new page under the old credit');
  assert(!calls.includes('Page.getFrameTree'),'the ordered navigation event already proves retirement; no renderer query');
@@ -1264,7 +1265,7 @@ test('MP-11 #1016 review 2: a completed early packet is retired when protection 
  const service={streams:new Map([['s',stream]]),require:()=>stream};
  const mirror=new Mirror2({host,...service});let field='old secret',snapshots=0;
  mirror.evaluate=async(_,expression)=>{if(expression==='m.snapshot()'){snapshots++;return{root:'n1',nodes:[{id:'n1',parent:null,kind:'element',tag:'input',attrs:{value:field}}],sheets:[],resources:[],scroll:[0,0],focused:null,selection:null,fragment:null,snapshot_complete:true};}return {ops:[],changed:[],resources:[],sheets:[],scroll:[0,0]};};
- mirror.frames={attach:async()=>({records:[],ops:[],opaque:[]}),drain:async()=>({ops:[],resources:[],changed:[]}),project:(_,source)=>source,opaqueBoxes:async()=>[]};mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.tiles=async()=>[];mirror.markClosedHosts=async()=>{};
+ mirror.frames=NO_FRAMES;mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.tiles=async()=>[];mirror.markClosedHosts=async()=>{};
  mirror.begin(stream,'scope',1);
  await stream.early;assert.equal(snapshots,1,'the early packet was really built');
  host.protection={targets:[],values:['old secret']};stream.policy=null;stream.resources.clear();field='[protected]';
@@ -1281,7 +1282,7 @@ test('MP-11 #1016 @95ed0bdc8 review 1: a protection change retires cached credit
  const host={protection:policy,generation:1,pageSize,scales:new Map(),tabs:new Map([['t',tab]]),displayTarget:async()=>tab,mirrorTarget:async()=>tab,browser:{connection,documentIdsByTarget:new Map([['T','D1']]),sessionsByTarget:new Map([['T','S']])}};
  const mirror=new Mirror2({host,streams:new Map([['s',stream]]),require:()=>stream});let field='old secret',snapshots=0;
  mirror.evaluate=async(_,expression)=>{if(expression==='m.snapshot()'){snapshots++;return{root:'n1',nodes:[{id:'n1',parent:null,kind:'element',tag:'input',attrs:{value:field}}],sheets:[],resources:[],scroll:[0,0],focused:null,selection:null,fragment:null,snapshot_complete:true};}return {ops:[],changed:[],resources:[],sheets:[],scroll:[0,0]};};
- mirror.frames={attach:async()=>({records:[],ops:[],opaque:[]}),drain:async()=>({ops:[],resources:[],changed:[]}),project:(_,source)=>source,opaqueBoxes:async()=>[]};mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.tiles=async()=>[];mirror.markClosedHosts=async()=>{};
+ mirror.frames=NO_FRAMES;mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.tiles=async()=>[];mirror.markClosedHosts=async()=>{};
  const credit=(command_id,after,extra={})=>mirror.next(stream,{subscription_id:'s',generation:1,command_id,after_sequence:after,wait_ms:0,...extra},'scope');
  const first=await credit('c1',0);assert(JSON.stringify(first).includes('old secret'),'the field is plain under the first policy');
  const second=await credit('c2',first.sequence);
@@ -1306,7 +1307,7 @@ test('MIRROR-P3-FOLLOWUP the full text of every sheet a delta reports travels in
  const sheet=id=>({op:'css',id,css:'x'.repeat(100_000)});
  mirror.evaluate=async(_,expression)=>{if(expression.startsWith('m.snapshot'))return{root:'n1',nodes:[{id:'n1',parent:null,kind:'element',tag:'div',attrs:{}}],sheets:[],resources:[],scroll:[0,0],focused:null,selection:null,fragment:null,snapshot_complete:true};
   const sheets=reported||expression!=='m.drain()'?[]:['a','b','c','d'].map(id=>({id,url:id+'.css'}));reported||=expression==='m.drain()';return {ops:[],changed:[],resources:[],sheets,scroll:[0,0],focused:null,selection:null,fragment:null};};
- mirror.frames={attach:async()=>({records:[],ops:[],opaque:[]}),drain:async()=>({ops:[],resources:[],changed:[]}),project:(_,source)=>source,opaqueBoxes:async()=>[]};mirror.materialize=async()=>[];mirror.tiles=async()=>[];mirror.markClosedHosts=async()=>{};
+ mirror.frames=NO_FRAMES;mirror.materialize=async()=>[];mirror.tiles=async()=>[];mirror.markClosedHosts=async()=>{};
  mirror.sheetOps=async(_world,reports=[])=>reports.map(report=>sheet(report.id));mirror.encode=async(_,packet)=>packet;
  const credit=(after,wait_ms=0)=>mirror.next(stream,{subscription_id:'s',generation:1,after_sequence:after,wait_ms},'scope');
  const css=packet=>(packet.ops??[]).filter(op=>op.op==='css').map(op=>op.id);
@@ -1329,7 +1330,7 @@ test('MIRROR-P2-SHEETS-COLD a first paint reads its sheets while the closed root
  mirror.evaluate=async(_,expression)=>expression.startsWith('m.snapshot')?{root:'n1',nodes:[{id:'n1',parent:null,kind:'element',tag:'div',attrs:{}}],sheets:[{id:'s1',url:'a.css'}],resources:[],scroll:[0,0],focused:null,selection:null,fragment:null,snapshot_complete:true}:{ops:[],changed:[],resources:[],sheets:[],scroll:[0,0],focused:null,selection:null,fragment:null};
  const events=[];let releaseClosed;const closed=new Promise(resolve=>{releaseClosed=resolve});
  mirror.markClosedHosts=async()=>{events.push('closed start');await closed;events.push('closed end')};
- mirror.frames={attach:async()=>{events.push('frames');return{records:[],ops:[],opaque:[]}},drain:async()=>({ops:[],resources:[],changed:[]}),project:(_,source)=>source,opaqueBoxes:async()=>[]};mirror.materialize=async()=>[];mirror.tiles=async()=>[];
+ mirror.frames={ ...NO_FRAMES, first: async (...call) => { events.push('frames'); return NO_FRAMES.first(...call); } };mirror.materialize=async()=>[];mirror.tiles=async()=>[];
  mirror.sheetOps=async()=>{events.push('sheets start');await new Promise(resolve=>setTimeout(resolve,20));events.push('sheets end');return[]};mirror.encode=async(_,packet)=>packet;
  const packet=mirror.next(stream,{subscription_id:'s',generation:1,after_sequence:0,wait_ms:0},'scope');
  for(let waited=0;waited<500&&!events.includes('sheets end');waited+=10)await new Promise(resolve=>setTimeout(resolve,10));
@@ -1347,7 +1348,7 @@ test('F-5 a page resize during an observation re-snapshots the stream without re
  const host={protection:policy,generation:1,pageSize,layoutRevision:()=>revision,scales:new Map(),tabs:new Map([['t',tab]]),displayTarget:async()=>tab,mirrorTarget:async()=>tab,browser:{connection,documentIdsByTarget:new Map([['T','D1']]),sessionsByTarget:new Map([['T','S']])}};
  const mirror=new Mirror2({host,streams:new Map([['s',stream]]),require:()=>stream});
  mirror.evaluate=async(_,expression)=>expression==='m.snapshot()'?{root:'n1',nodes:[{id:'n1',parent:null,kind:'element',tag:'input',attrs:{}}],sheets:[],resources:[],scroll:[0,0],focused:null,selection:null,fragment:null,snapshot_complete:true}:{ops:[],changed:[],resources:[],sheets:[],scroll:[0,0],focused:null,selection:null};
- mirror.frames={attach:async()=>({records:[],ops:[],opaque:[]}),drain:async()=>({ops:[],resources:[],changed:[]}),project:(_,source)=>source,opaqueBoxes:async()=>[]};mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.tiles=async()=>[];mirror.markClosedHosts=async()=>{};
+ mirror.frames=NO_FRAMES;mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.tiles=async()=>[];mirror.markClosedHosts=async()=>{};
  const credit=(command_id,after)=>mirror.next(stream,{subscription_id:'s',generation:1,command_id,after_sequence:after,wait_ms:0},'scope');
  const first=await credit('c1',0);
  // The viewer's first resize of a cold kernel lands while a packet is being observed.
@@ -1377,7 +1378,7 @@ test('Row 487 protocol 1015: a layout_delta stream follows a page resize by a de
    if(/waitDrain/.test(expression)){await new Promise(resolve=>setTimeout(resolve,20));if(mutate){const ops=mutate;mutate=null;return {...empty,ops};}return empty;}
    return empty;
   };
-  mirror.frames={attach:async()=>({records:[],ops:[],opaque:[]}),drain:async()=>({ops:[],resources:[],changed:[]}),project:(_,source)=>source,opaqueBoxes:async()=>[]};mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.markClosedHosts=async()=>{};
+  mirror.frames=NO_FRAMES;mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.markClosedHosts=async()=>{};
   mirror.tiles=async(_w,_t,_s,refresh)=>{if(refresh)stills++;return [];};
   const credit=(command_id,after,wait_ms=0)=>mirror.next(stream,{subscription_id:'s',generation:1,command_id,after_sequence:after,wait_ms},'scope');
   const first=await credit('c1',0);stills=0;
@@ -1423,7 +1424,7 @@ test('Row 487 #1718 review P2: a resize during the region still capture stays du
  const mirror=new Mirror2({host,streams:new Map([['s',stream]]),require:()=>stream});
  const empty={ops:[],changed:[],resources:[],sheets:[],scroll:[0,0],focused:null,selection:null,snapshot_complete:true};
  mirror.evaluate=async(_,expression)=>expression==='m.snapshot()'?{root:'n1',nodes:[{id:'n1',parent:null,kind:'element',tag:'div',attrs:{}}],sheets:[],resources:[],scroll:[0,0],focused:null,selection:null,fragment:null,snapshot_complete:true}:empty;
- mirror.frames={attach:async()=>({records:[],ops:[],opaque:[]}),drain:async()=>({ops:[],resources:[],changed:[]}),project:(_,source)=>source,opaqueBoxes:async()=>[]};mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.markClosedHosts=async()=>{};
+ mirror.frames=NO_FRAMES;mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.markClosedHosts=async()=>{};
  // The stills are taken at the size the page had when the capture started; a second resize lands while they are taken.
  mirror.tiles=async(_w,_t,_s,refresh)=>{if(refresh)captured.push(size.width);if(during){const next=during;during=null;size=next;revision++;}return [];};
  const credit=(command_id,after)=>mirror.next(stream,{subscription_id:'s',generation:1,command_id,after_sequence:after,wait_ms:0},'scope');
@@ -1444,7 +1445,7 @@ test('MP-11 #1016 @3a955d73c review 1: a packet still encoding when protection c
  const host={protection:policy,generation:1,pageSize,scales:new Map(),tabs:new Map([['t',tab]]),displayTarget:async()=>tab,mirrorTarget:async()=>tab,browser:{connection,documentIdsByTarget:new Map([['T','D1']]),sessionsByTarget:new Map([['T','S']])}};
  const mirror=new Mirror2({host,streams:new Map([['s',stream]]),require:()=>stream});let field='old secret',snapshots=0;
  mirror.evaluate=async(_,expression)=>{if(expression==='m.snapshot()'){snapshots++;return{root:'n1',nodes:[{id:'n1',parent:null,kind:'element',tag:'input',attrs:{value:field}}],sheets:[],resources:[],scroll:[0,0],focused:null,selection:null,fragment:null,snapshot_complete:true};}return {ops:[],changed:[],resources:[],sheets:[],scroll:[0,0]};};
- mirror.frames={attach:async()=>({records:[],ops:[],opaque:[]}),drain:async()=>({ops:[],resources:[],changed:[]}),project:(_,source)=>source,opaqueBoxes:async()=>[]};mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.tiles=async()=>[];mirror.markClosedHosts=async()=>{};
+ mirror.frames=NO_FRAMES;mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.tiles=async()=>[];mirror.markClosedHosts=async()=>{};
  const credit=(command_id,after,extra={})=>mirror.next(stream,{subscription_id:'s',generation:1,command_id,after_sequence:after,wait_ms:0,...extra},'scope');
  const encode=mirror.encode.bind(mirror);let resume,paused;const encoding=new Promise(r=>paused=r);
  mirror.encode=async(...args)=>{paused();await new Promise(r=>resume=r);return encode(...args)};
@@ -1465,7 +1466,7 @@ test('MP-08/MP-10 r47 GitHub storm: credits based before a reset still in flight
  const host={protection:policy,generation:1,pageSize,scales:new Map(),tabs:new Map([['t',tab]]),displayTarget:async()=>tab,mirrorTarget:async()=>tab,browser:{connection,documentIdsByTarget:new Map([['T','D1']]),sessionsByTarget:new Map([['T','S']])}};
  const mirror=new Mirror2({host,streams:new Map([['s',stream]]),require:()=>stream});let snapshots=0;
  mirror.evaluate=async(_,expression)=>{if(expression==='m.snapshot()'){snapshots++;return{root:'n1',nodes:[{id:'n1',parent:null,kind:'element',tag:'main'}],sheets:[],resources:[],scroll:[0,0],focused:null,selection:null,fragment:null,snapshot_complete:true};}return {ops:[],changed:[],resources:[],sheets:[],scroll:[0,0]};};
- mirror.frames={attach:async()=>({records:[],ops:[],opaque:[]}),drain:async()=>({ops:[],resources:[],changed:[]}),project:(_,source)=>source,opaqueBoxes:async()=>[]};mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.tiles=async()=>[];mirror.markClosedHosts=async()=>{};
+ mirror.frames=NO_FRAMES;mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.tiles=async()=>[];mirror.markClosedHosts=async()=>{};
  const credit=after=>mirror.next(stream,{subscription_id:'s',generation:1,after_sequence:after,wait_ms:0},'scope');
  const first=await credit(0);await credit(first.sequence);
  stream.resetAt=stream.issued+1;const reset=await credit(2);assert.equal(reset.reset,true);
@@ -1483,7 +1484,7 @@ test('Row 527: a credit that arrives after newer ones (its older base) does not 
  const host={protection:policy,generation:1,pageSize,scales:new Map(),tabs:new Map([['t',tab]]),displayTarget:async()=>tab,mirrorTarget:async()=>tab,browser:{connection,documentIdsByTarget:new Map([['T','D1']]),sessionsByTarget:new Map([['T','S']])}};
  const mirror=new Mirror2({host,streams:new Map([['s',stream]]),require:()=>stream});let snapshots=0;
  mirror.evaluate=async(_,expression)=>{if(expression==='m.snapshot()'){snapshots++;return{root:'n1',nodes:[{id:'n1',parent:null,kind:'element',tag:'main'}],sheets:[],resources:[],scroll:[0,0],focused:null,selection:null,fragment:null,snapshot_complete:true};}return {ops:[],changed:[],resources:[],sheets:[],scroll:[0,0]};};
- mirror.frames={attach:async()=>({records:[],ops:[],opaque:[]}),drain:async()=>({ops:[],resources:[],changed:[]}),project:(_,source)=>source,opaqueBoxes:async()=>[]};mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.tiles=async()=>[];mirror.markClosedHosts=async()=>{};
+ mirror.frames=NO_FRAMES;mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.tiles=async()=>[];mirror.markClosedHosts=async()=>{};
  const credit=after=>mirror.next(stream,{subscription_id:'s',generation:1,after_sequence:after,wait_ms:0},'scope');
  let last=(await credit(0)).sequence;assert.equal(snapshots,1);
  // A pipelined viewer keeps up: each credit names a base a few packets back (the NYT trace: a3374/i3380).
@@ -1514,7 +1515,7 @@ test('MP-08/MP-10 mirrorregion: full-viewport media stays a DOM copy without los
   if(expression.startsWith('m.elementPixels('))return{x:0,y:0,width:1280,height:800,data_base64:'AAAA'};
   return {...page,ops:[],changed:[],resources:[],sheets:[]};
  };
- mirror.frames={attach:async()=>({records:[],ops:[],opaque:[]}),drain:async()=>({ops:[],resources:[],changed:[]}),project:(_,source)=>source,opaqueBoxes:async()=>[]};mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.markClosedHosts=async()=>{};
+ mirror.frames=NO_FRAMES;mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.markClosedHosts=async()=>{};
  const credit=after=>mirror.next(stream,{subscription_id:'s',generation:1,after_sequence:after,wait_ms:0},'scope');
  const first=await credit(0);assert.equal(first.fallback,undefined,'an article without media mirrors');
  // A click on the theater button: the player grows to the whole view in the same DOM change.
@@ -1564,7 +1565,7 @@ function busyFixture(extra = {}) {
  const stream = { id: 's', wire: 2, chain: Promise.resolve(), tab_id: 't', world, issued: 0, document_id: null, policy: null, fallback: null, header: {}, resources: new Map(), attrSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0, tileKeys: '', ...extra };
  const host = { protection: policy, generation: 1, pageSize, scales: new Map(), tabs: new Map([['t', tab]]), displayTarget: async () => tab, mirrorTarget: async () => tab, browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]) } };
  const mirror = new Mirror2({ host, require: () => stream, streams: new Map([['s', stream]]) });
- mirror.frames = { attach: async () => ({ records: [], ops: [], opaque: [] }), drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source, opaqueBoxes: async () => [] };
+ mirror.frames = NO_FRAMES;
  mirror.materialize = async () => []; mirror.sheetOps = async () => []; mirror.tiles = async () => []; mirror.markClosedHosts = async () => {};
  return { mirror, stream, world };
 }
@@ -1915,10 +1916,10 @@ test('MP-10: a child frame whose delta keeps failing is re-mounted once per cred
   let mounts = 0;
   frames.loaderId = async () => 'L';
   frames.owners = async () => new Map([['n5', { id: 'f' }]]);
-  frames.mount = async (_host, hostSlot, s, owner) => {
+  frames.mount = async () => {
     if (++mounts > 5) throw new Error('re-mounted in a loop');
-    const next = { ...entry, slot: 1 + mounts }; s.frames.set(owner, next); s.frameSlots.set(next.slot, next);
-    return { records: [{ id: `n${next.slot}-1` }], ops: [], resources: [] };
+    const next = { ...entry, slot: 1 + mounts };
+    return { entry: next, records: [{ id: `n${next.slot}-1` }], ops: [], sheetOps: [], resources: [] };
   };
   const out = await frames.drain(stream, null, null);
   assert.equal(mounts, 1);
@@ -2177,7 +2178,7 @@ test('Row 426: a region operation during a waiting credit runs at once and does 
     }
     return quiet;
   };
-  mirror.frames = { drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source };
+  mirror.frames = NO_FRAMES;
   mirror.materialize = async () => [];
   mirror.encode = async (_stream, packet) => packet;
   const credit = mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 2000 }, 'scope');
@@ -2214,7 +2215,7 @@ test('Row 426: credits queued behind a waiting one neither delay a region operat
     }
     return quiet;
   };
-  mirror.frames = { drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source };
+  mirror.frames = NO_FRAMES;
   mirror.materialize = async () => [];
   mirror.encode = async (_stream, packet) => packet;
   const answered = [];
@@ -2245,7 +2246,7 @@ test('Row 426: packets issued while a credit queued do not make it a `behind` re
   mirror.world = async () => world;
   const quiet = { ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0 };
   mirror.evaluate = async (_world, expression) => expression.includes('waitDrain') ? { ...quiet, ops: [{ op: 'text', id: 'n2', value: 'clicks 2' }] } : quiet;
-  mirror.frames = { drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source };
+  mirror.frames = NO_FRAMES;
   mirror.materialize = async () => [];
   mirror.encode = async (_stream, packet) => packet;
   const resets = []; host.timing = name => { if (String(name).startsWith('mirror2_reset')) resets.push(name); };
@@ -2281,7 +2282,7 @@ test('Row 497 on Row 426: repeated region lease checks during one long poll run 
     if (expression.includes('waitDrain')) { const ms = Number(/waitDrain\((\d+)/.exec(expression)?.[1] ?? 500); await new Promise(resolve => { woken = resolve; setTimeout(resolve, ms); }); woken = null; }
     return quiet;
   };
-  mirror.frames = { drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source };
+  mirror.frames = NO_FRAMES;
   mirror.materialize = async () => [];
   mirror.encode = async (_stream, packet) => packet;
   const started = Date.now(); let answered = null;
@@ -2319,7 +2320,7 @@ test('ending the viewer waits answers every waiting credit and no later one', as
     if (expression.includes('waitDrain')) { const ms = Number(/waitDrain\((\d+)/.exec(expression)?.[1] ?? 500); await new Promise(resolve => { woken = resolve; setTimeout(resolve, ms); }); woken = null; }
     return quiet;
   };
-  mirror.frames = { drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source };
+  mirror.frames = NO_FRAMES;
   mirror.materialize = async () => [];
   mirror.encode = async (_stream, packet) => packet;
   const credit = after => mirror.next(stream, { subscription_id: 's', generation: 1, after_sequence: after, wait_ms: 3000 }, 'scope');
@@ -2650,7 +2651,7 @@ test('large background resource batches are paced to one unacked batch in flight
   browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]) } };
  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
  mirror.world = async () => world;
- mirror.frames = { drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source };
+ mirror.frames = NO_FRAMES;
  mirror.encode = async (_s, packet) => packet;
  const quiet = { snapshot_complete: true, ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0 };
  let woken = null;
@@ -2700,7 +2701,7 @@ test('deferred sheets ship ahead of continuation and large packets pace next bul
   browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]) } };
  const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
  mirror.world = async () => world;
- mirror.frames = { drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source };
+ mirror.frames = NO_FRAMES;
  mirror.encode = async (_s, packet) => packet;
  const baseDelta = { snapshot_complete: false, ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0 };
  const calls = [];
@@ -2812,8 +2813,8 @@ test('holdBulk bounds child frame drain and pending fonts while still delivering
  const childHoldArgs = [];
  let fontMaterialized = 0;
  mirror.frames = {
-  drain: async (_s, _p, _t, holdBulk) => { childHoldArgs.push(holdBulk); return { ops: [], resources: [], changed: [] }; },
-  project: (_s, src) => src,
+  ...NO_FRAMES,
+  drain: async (_s, _p, _t, holdBulk) => { childHoldArgs.push(holdBulk); return NO_FRAMES.drain(); },
  };
  mirror.materialize = async (_w, _s, kind) => { fontMaterialized++; return [{ key: 'r1', kind: kind ?? 'font', mime_type: 'font/woff2', data_base64: 'AAAA' }]; };
  mirror.syncScriptFonts = async () => {};
@@ -2990,7 +2991,7 @@ test('child mount with holdBulk=true defers child stylesheets into entry.pending
  assert.equal(sheetReads, 0, 'holdBulk=true defers child mount stylesheet reads');
  assert.equal(mounted.ops.some(op => op.op === 'css'), false);
  assert.equal(mounted.sheetOps.length, 0);
- assert.equal(stream.frames.get('n5').pendingSheets.length, 1);
+ assert.equal(mounted.entry.pendingSheets.length, 1);
 });
 
 test('observer bounds tile deferral per tile so an active sibling tile cannot starve another tile geometry update', async () => {
@@ -3464,7 +3465,7 @@ test('Row 924: deferred stylesheets ship immediately during scroll-induced DOM m
   stream.layoutKey = mirror.layoutKey('tab-1');
   mirror.syncScriptFonts = async () => {};
   mirror.regions = { record() {}, endDirectLeases() {} };
-  mirror.frames = { drain: async () => ({ ops: [], sheetOps: [], resources: [], changed: [] }), project: (_s, d) => d, hasPendingSheets: () => false };
+  mirror.frames = NO_FRAMES;
   mirror.tiles = async () => [];
   mirror.viewerOps = (_s, ops) => ops;
   mirror.evaluate = async (_w, expr) => {
@@ -3926,7 +3927,7 @@ test('hover/cosmetic attribute churn does not refuse click or scroll while seman
   mirror.refreshFonts = async () => {};
   mirror.askWheelBackground = () => {};
   mirror.tiles = async () => [];
-  mirror.frames = { attach: async () => ({ records: [], ops: [], opaque: [] }), drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_s, src) => src };
+  mirror.frames = NO_FRAMES;
   mirror.evaluate = async (_w, expr) => {
     evals.push(expr);
     if (expr.includes('.point(')) return { x: 10, y: 20, visible: true };
@@ -5133,7 +5134,7 @@ test('scroll_to arms scroll-settled opaque tile capture for below-the-fold canva
     if (expr.includes('.elementPixels(')) return { x: 0, y: 0, width: 289, height: 221, data_base64: 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR4nGP8z8DwnwEIGBgAAA/AAwH/a3cBAAAAAElFTkSuQmCC', opaque: true };
     return [];
   };
-  mirror.frames = { opaqueBoxes: async () => [] };
+  mirror.frames = NO_FRAMES;
 
   // 1. Viewer scrolls down to bring a below-the-fold <canvas> into view while tileKeys === '' and tilesAt is fresh.
   const resolved = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 1, action: { kind: 'scroll_to', node_id: null, x: 0, y: 1200 } }, 'scope');
@@ -5200,7 +5201,7 @@ test('Row 1449: scroll_to and non-tile scroll do not trigger 24 ms inputTilesDue
     if (expr.includes('.wake()')) return true;
     return null;
   };
-  mirror.frames = { opaqueBoxes: async () => [] };
+  mirror.frames = NO_FRAMES;
 
   // 1. Continuous scroll_to on a page with an unbacked <video>/<canvas> tile must NOT stamp tilesDirtyAt
   // or wake 24 ms inputTilesDue, and must defer periodic 1 Hz stills while scroll is actively moving (< SETTLE_MS).
@@ -5661,7 +5662,7 @@ test('Row 1319: Mirror2 holds focus-only click deltas on both initial drain and 
   mirror.askWheel = async () => false;
   mirror.askWheelBackground = () => {};
   mirror.tiles = async () => [];
-  mirror.frames = { attach: async () => ({ records: [], ops: [], opaque: [] }), drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_s, src) => src };
+  mirror.frames = NO_FRAMES;
 
   const base = { ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, loaded: 1 };
   const queue = [];
@@ -6039,7 +6040,7 @@ test('Row 1449: active region video displays and 0x0 closed_shadow overlays do n
   const mirror = new Mirror2({ host });
   const active = new Set(['n227']);
   mirror.regions = { hasActiveDisplay: (_stream, id) => active.has(id) };
-  mirror.frames = { opaqueBoxes: async () => [] };
+  mirror.frames = NO_FRAMES;
   mirror.evaluate = async () => null;
   const world = { ref: 'world', connection: { send: async () => ({}) }, sessionId: 's' };
   const tab = { tab_id: 'tab' };
@@ -6229,12 +6230,7 @@ test('MP-08/MP-10 Row 1449: navigation during Mirror2.world() setup maps to stal
     service.v2.sheetOps = async () => [];
     service.v2.askWheel = async () => false;
     service.v2.tiles = async () => [];
-    service.v2.frames = {
-      attach: async () => ({ records: [], ops: [], opaque: [], sheetOps: [], resources: [] }),
-      drain: async () => ({ ops: [], sheetOps: [], resources: [], changed: [] }),
-      project: (_s, src) => src,
-      hasPendingSheets: () => false,
-    };
+    service.v2.frames = NO_FRAMES;
     service.v2.snapshotOnce = async (world) => ({
       root: 'n1', title: 'Dest', snapshot_complete: true, scroll: [0, 0],
       focused: null, focus_visible: false, selection: null, fragment: null,
@@ -6516,13 +6512,7 @@ test('Row 1449: delta-loaded large external stylesheets are pruned to fit one pa
   mirror.protectTargets = async () => {};
   mirror.syncScriptFonts = async () => {};
   mirror.askWheelBackground = () => {};
-  mirror.frames = {
-    attach: async () => ({ records: [], ops: [], sheetOps: [], resources: [], opaque: [] }),
-    drain: async () => ({ ops: [], sheetOps: [], resources: [], changed: [] }),
-    project: (_, s) => s,
-    opaqueBoxes: async () => [],
-    hasPendingSheets: () => false,
-  };
+  mirror.frames = NO_FRAMES;
   let drainCount = 0;
   mirror.evaluate = async (_w, expr) => {
     if (expr.includes('obs.drain')) {
@@ -7657,7 +7647,7 @@ test('Row 1449: pruned first-paint full-sheet backfills yield to ready fonts and
     };
     const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
     mirror.world = async () => world;
-    mirror.frames = { drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source, hasPendingSheets: () => false };
+    mirror.frames = NO_FRAMES;
     mirror.encode = async (_s, packet) => packet;
     mirror.askWheelBackground = () => {};
     mirror.syncScriptFonts = async () => {};
