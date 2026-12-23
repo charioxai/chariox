@@ -20,7 +20,7 @@ import type { KernelBrowserInput } from "../kernel/kernel-types-kernel-browser.j
 import { BrowserKernelRequestError, isRetiredBrowserLifecycleFailure, isRetiredDisplayReference } from "@chariox/kernel-transport/browser-kernel-errors"
 import { MirrorTypingHold, isHeldAction, isTypingLinkFailure, type TypingAction } from "../kernel/mirror-typing-hold.js"
 import { captureRecoveryTyping, type RecoveryCapture } from "./recovery-typing.js"
-import { staysOnSite, type ShownPage } from "../kernel/mirror-input-page.js"
+import { staysOnSite, type AddressedTyping, type ShownPage } from "../kernel/mirror-input-page.js"
 import { LinkProbe } from "@chariox/kernel-transport/link-probe"
 import { Mirror2RegionConsumer, pageRegionMinimumProtocolVersion, type Mirror2RegionBinding } from '../kernel/browser-mirror2-regions.js'
 import { BrowserMirrorFlow, MirrorAttachmentChanged, MirrorFlowClosed } from "./mirror-transport.js"
@@ -75,7 +75,7 @@ type Display = {readonly documentId?:string;readonly region?: Mirror2RegionBindi
 const CANONICAL_PAGE_WIDTH=1280
 const LAYOUT_SETTLE_MS=400
 // Typing waiting for the video's first document: how many keys, and how long, before it is dropped with a notice.
-const HELD_TYPING_LIMIT=256,HELD_TYPING_MS=15_000,RESEND_MS=100
+const HELD_TYPING_LIMIT=256,HELD_TYPING_MS=15_000,RESEND_MS=100,PREVIEW_TYPING_MS=2_500
 // A Notes selection barrier waits this long for retained input to reach the live mirror.
 const SELECTION_DRAIN_MS=8000
 function displayLayout(container:HTMLElement):{layout_width?:number;layout_height?:number} {
@@ -263,10 +263,18 @@ export function startBrowserPage(options: {
   const dropHeldTyping=()=>{heldTyping.length=0;clearTimeout(heldTimer);heldTimer=undefined;clearTimeout(resendTimer);resendTimer=undefined}
   const boundHeldTyping=()=>{heldTimer??=setTimeout(()=>{dropHeldTyping();if(active)options.onError("The video did not reconnect, so your typing was dropped. Type it again.")},HELD_TYPING_MS)}
   // What was typed after an address goes to the page it opened, on the copy or on the video that shows it.
+  let previewed:{addressed:AddressedTyping;since:number}|undefined,previewTimer:ReturnType<typeof setTimeout>|undefined
   const nowShown=(document:string|undefined)=>{
     shownPage.document_id=document
     const addressed=shownPage.addressed,reach=document&&addressed?.reach(document)
     if(!document||!addressed||!reach||reach==="waits")return
+    // A preview is only the picture of a page on its way: its copy, or its video when it gets no copy, takes the keys as the page
+    // does (a page without a field of its own hears them too). One that stays longer takes them itself.
+    if(reach==="arrived"&&transition?.showing){
+      if(previewed?.addressed!==addressed)previewed={addressed,since:performance.now()}
+      const left=previewed.since+PREVIEW_TYPING_MS-performance.now()
+      if(left>0){clearTimeout(previewTimer);previewTimer=setTimeout(()=>shownPage.showing?.(),left);return}
+    }
     addressed.end()
     if(reach==="other_page"){if(addressed.typed.length)options.onError(OTHER_PAGE)}
     else if(options.canvas.hidden===false){for(const value of addressed.typed)heldTyping.push({value,page:document,serial:++typedSerial});boundHeldTyping();flushHeldTyping()}
@@ -965,6 +973,6 @@ export function startBrowserPage(options: {
       if(!display&&!transition?.showing){if(active)options.onError("Your input was not delivered because the video is reconnecting. Try again.");return}
       sendDisplayInput(value)
     },
-    async close() {active=false;browserWindow?.removeEventListener(addressTypingEnded,addressEnded);closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();flow?.close();cadence.close();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},
+    async close() {active=false;clearTimeout(previewTimer);browserWindow?.removeEventListener(addressTypingEnded,addressEnded);closePendingSubscription();if(ownsRetention)retention.clear();clearTimeout(hideTimer);dropHeldTyping();clearTimeout(layoutTimer);resizeObserver?.disconnect();clearInterruptionNotice();heldClicks?.close();typing.close();probe.stop();options.canvas.ownerDocument?.defaultView?.removeEventListener("online",online);retryAbort.abort();unwatchDisplayReady?.();unwatch();ownWatch?.close();await transition?.close();releaseHeld();stopBgProbe();stopMirror2();flow?.close();cadence.close();await mirror?.close().catch(()=>{});await mirror2?.close().catch(()=>{});await display?.close().catch(()=>{});await done;if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.width=1;options.canvas.height=1},
   }
 }
