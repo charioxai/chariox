@@ -88,6 +88,18 @@ test("the standalone directory contains the hosts, styles, fonts and lazy render
   assert.ok(!bundle.includes("url(/assets/"))
 })
 
+// Asked for one after the other, the phone's parts came after the first picture, which then changed its shape.
+test("the page names its first files, the phone's own only for a phone", async () => {
+  const { readFile } = await import("node:fs/promises")
+  const dist = join(import.meta.dirname, "dist"), page = await readFile(join(dist, "index.html"), "utf8")
+  const named = [...page.matchAll(/<link rel="modulepreload" href="\.\/([^"]+)"(?: media="([^"]+)")?>/g)].map(([, file, media]) => ({ file, media }))
+  for (const { file } of named) assert.ok(existsSync(join(dist, file)), file)
+  const holding = async text => { for (const { file, media } of named) if ((await readFile(join(dist, file), "utf8")).includes(text)) return media ?? "every page" }
+  assert.equal(await holding("phone-shell"), "(max-width: 700px)")
+  assert.ok(named.some(({ media }) => media === undefined))
+  assert.ok(named.length < 40, `${named.length} files`)
+})
+
 // The list a menu row opens stands beside the menu, where it was placed on the screen, whole and on top.
 test("a menu's second list is placed on the screen, not inside the menu", { timeout: 60_000 }, async t => {
   if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")

@@ -203,6 +203,10 @@ export type TerminalOsOptions = {
 
 const phoneLookWaitMs = 1000
 
+/** Loads what gives the page a phone's shape, when it will have one. A page that starts calls it first: the load then runs beside its other steps. */
+export const prepareTerminalOs = (document: Document): Promise<unknown> | null =>
+  document.defaultView?.matchMedia?.(compactScreen).matches && !windowPopoutTarget(document.URL) ? loadPhoneLook() : null
+
 export function startTerminalOs(document: Document, options: TerminalOsOptions): () => void {
   const app = document.getElementById("app")
   if (!app) throw new Error("The Chariox document has no #app element to mount the Web terminal in")
@@ -222,9 +226,8 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
   root.style.visibility = "hidden"
   app.append(root)
   // The phone's own rules come with its bar and its prompt. Without them the page shows once in the desktop's shape and then moves, so its first picture waits for them, but not for long.
-  const phoneLook = document.defaultView?.matchMedia?.(compactScreen).matches && !windowPopoutTarget(document.URL)
-    ? Promise.race([loadPhoneLook(), new Promise<void>(late => { setTimeout(late, phoneLookWaitMs) })])
-    : null
+  const look = prepareTerminalOs(document)
+  const phoneLook = look && Promise.race([look, new Promise<void>(late => { setTimeout(late, phoneLookWaitMs) })])
   let revealed = false
   const reveal = () => { if (disposed || revealed) return; revealed = true; app.replaceChildren(root); root.style.removeProperty("visibility"); app.inert = false; app.removeAttribute("aria-hidden"); document.documentElement.dataset.terminalBoot = "ready"; document.querySelector("[data-terminal-boot-placeholder]")?.remove(); document.querySelector("[data-terminal-loading-delay]")?.remove() }
   const reactRoot = createRoot(root)
