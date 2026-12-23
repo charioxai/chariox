@@ -59,8 +59,15 @@ impl OpenCodeClient {
             .set_write_timeout(Some(Duration::from_secs(2)))
             .map_err(|error| self.protocol_error("event_subscribe", error.to_string()))?;
 
+        let path = if self.is_version_2() {
+            "/api/event"
+        } else {
+            "/event"
+        };
+        let authorization =
+            crate::provider::opencode::server_access::authorization_header(&self.base_url);
         let request = format!(
-            "GET /event HTTP/1.1\r\nHost: {address}\r\nAccept: text/event-stream\r\nX-Chariox-Provider-Client: kernel\r\nConnection: close\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: {address}\r\nAccept: text/event-stream\r\nX-Chariox-Provider-Client: kernel\r\n{authorization}Connection: close\r\n\r\n"
         );
         stream
             .write_all(request.as_bytes())

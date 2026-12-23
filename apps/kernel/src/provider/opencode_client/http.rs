@@ -173,7 +173,8 @@ impl OpenCodeClient {
             .map_err(|error| OpenCodeHttpFailure::protocol(error.to_string()))?
             .unwrap_or_default();
         let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nX-Chariox-Provider-Client: kernel\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nX-Chariox-Provider-Client: kernel\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            crate::provider::opencode::server_access::authorization_header(&self.base_url),
             body_bytes.len()
         );
         stream
@@ -319,7 +320,21 @@ fn retry_attempts_for_request(method: &'static str, path: &str) -> usize {
 }
 
 fn is_instance_bootstrap_request(method: &str, path: &str) -> bool {
-    method == "GET" && matches!(path, "/config" | "/agent" | "/provider")
+    method == "GET"
+        && (matches!(path, "/config" | "/agent" | "/provider") || is_v2_bootstrap_path(path))
+}
+
+/// Version 2: the first of these loads the settings, tools and models of a folder.
+fn is_v2_bootstrap_path(path: &str) -> bool {
+    matches!(
+        path.split('?').next().unwrap_or(path),
+        "/api/config"
+            | "/api/agent"
+            | "/api/skill"
+            | "/api/provider"
+            | "/api/model"
+            | "/api/model/default"
+    )
 }
 
 fn read_timeout_for_request(method: &'static str, path: &str) -> Duration {
@@ -347,7 +362,15 @@ fn read_timeout_for_request(method: &'static str, path: &str) -> Duration {
 
 fn method_to_operation(method: &str, path: &str) -> &'static str {
     match (method, path) {
-        ("GET", "/global/health") => "health",
+        ("GET", "/global/health" | "/api/info") => "health",
+        ("GET", "/api/model" | "/api/model/default" | "/api/provider") => "provider_catalog",
+        ("GET", "/api/config") => "configuration_read",
+        ("GET", "/api/mcp") => "mcp_status",
+        ("GET", "/api/event") => "event_subscribe",
+        ("POST", "/api/session") => "session_create",
+        ("GET", "/api/session/active") => "session_status",
+        ("GET", _) if path.starts_with("/api/agent") => "agent_catalog",
+        ("GET", _) if path.starts_with("/api/skill") => "skill_catalog",
         ("GET", "/provider") => "provider_catalog",
         ("GET", "/config") => "configuration_read",
         ("GET", "/agent") => "agent_catalog",
@@ -370,12 +393,13 @@ fn method_to_operation(method: &str, path: &str) -> &'static str {
 }
 
 fn is_mcp_connect_path(path: &str) -> bool {
-    path.starts_with("/mcp/") && path.ends_with("/connect")
+    (path.starts_with("/mcp/") || path.starts_with("/api/experimental/mcp/"))
+        && path.ends_with("/connect")
 }
 
 /// The message OpenCode itself wrote in an error response body
 /// (`{"name": ..., "data": {"message": ...}}`).
-fn provider_error_message(body: &[u8]) -> Option<String> {
+pub(super) fn provider_error_message(body: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let message = value
         .pointer("/data/message")

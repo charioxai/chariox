@@ -107,17 +107,12 @@ impl OpenCodeCatalogStartup {
                     Duration::from_secs(2),
                 )
                 .map_err(|error| format!("{error:?}"))?;
-                let version = std::str::from_utf8(&output.stdout)
-                    .map_err(|_| "invalid utf8".to_string())?
-                    .trim();
-                (output.status.success()
-                    && version.len() <= 32
-                    && version.split('.').count() == 3
-                    && version.split('.').all(|part| {
-                        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
-                    }))
-                .then(|| version.to_string())
-                .ok_or_else(|| "invalid opencode version".to_string())
+                std::str::from_utf8(&output.stdout)
+                    .ok()
+                    .filter(|_| output.status.success())
+                    .and_then(super::opencode_version_number)
+                    .map(str::to_string)
+                    .ok_or_else(|| "invalid opencode version".to_string())
             },
             std::convert::identity,
         )
@@ -168,6 +163,10 @@ pub(crate) fn ensure_opencode_account_endpoint(
                 .with_provider_account_env(environment);
                 let launch = super::plan_opencode_catalog_launch(&request)?;
                 let explicit_endpoint = launch.structured_endpoint.clone();
+                let password = launch
+                    .pty_env
+                    .get(super::server_access::PASSWORD_ENV)
+                    .cloned();
                 let startup = OpenCodeCatalogStartup {
                     executable: launch
                         .pty_program
@@ -211,8 +210,10 @@ pub(crate) fn ensure_opencode_account_endpoint(
                     },
                 )?;
                 if endpoint.endpoint.is_empty() {
-                    endpoint.announced_endpoint =
-                        Some(capture_announced_opencode_endpoint(&mut endpoint.child));
+                    endpoint.announced_endpoint = Some(capture_announced_opencode_endpoint(
+                        &mut endpoint.child,
+                        password,
+                    ));
                 }
                 endpoint.opencode_startup = Some(startup);
                 Ok(endpoint)
@@ -332,7 +333,9 @@ const MAX_ANNOUNCEMENT_LINE_BYTES: usize = 512;
 
 fn parse_announced_opencode_endpoint(line: &str) -> Option<String> {
     let line = line.trim();
-    let rest = line.strip_prefix("opencode server listening on ")?;
+    let rest = line
+        .strip_prefix("server listening on ")
+        .or_else(|| line.strip_prefix("opencode server listening on "))?;
     let rest = rest.strip_prefix("http://")?;
     let (host, port_str) = rest.rsplit_once(':')?;
     let port_str = port_str.trim_end_matches('/');
@@ -348,7 +351,10 @@ fn parse_announced_opencode_endpoint(line: &str) -> Option<String> {
 /// Reads `opencode serve`'s stdout until it announces its OS-assigned loopback
 /// listening URL, then continues draining stdout until EOF so the pipe buffer
 /// can never fill and stall the child. Never retains arbitrary provider output.
-fn capture_announced_opencode_endpoint(child: &mut Child) -> Arc<Mutex<Option<String>>> {
+fn capture_announced_opencode_endpoint(
+    child: &mut Child,
+    password: Option<String>,
+) -> Arc<Mutex<Option<String>>> {
     let announced = Arc::new(Mutex::new(None));
     let Some(mut stdout) = child.stdout.take() else {
         return announced;
@@ -357,6 +363,15 @@ fn capture_announced_opencode_endpoint(child: &mut Child) -> Arc<Mutex<Option<St
     let _ = std::thread::Builder::new()
         .name("opencode-catalog-stdout".to_string())
         .spawn(move || {
+            // The password is known before anybody can learn the address.
+            let announce = |url: String| {
+                if let Some(password) = password.as_deref() {
+                    super::server_access::remember_password(&url, password);
+                }
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(url);
+                }
+            };
             let mut chunk = [0_u8; 4096];
             let mut line = Vec::<u8>::new();
             let mut line_overflowed = false;
@@ -373,9 +388,7 @@ fn capture_announced_opencode_endpoint(child: &mut Child) -> Arc<Mutex<Option<St
                         if !line_overflowed {
                             let text = String::from_utf8_lossy(&line);
                             if let Some(url) = parse_announced_opencode_endpoint(&text) {
-                                if let Ok(mut guard) = slot.lock() {
-                                    *guard = Some(url);
-                                }
+                                announce(url);
                                 found = true;
                                 line.clear();
                                 break;
@@ -395,9 +408,7 @@ fn capture_announced_opencode_endpoint(child: &mut Child) -> Arc<Mutex<Option<St
             if !found && !line_overflowed && !line.is_empty() {
                 let text = String::from_utf8_lossy(&line);
                 if let Some(url) = parse_announced_opencode_endpoint(&text) {
-                    if let Ok(mut guard) = slot.lock() {
-                        *guard = Some(url);
-                    }
+                    announce(url);
                 }
             }
         });
@@ -844,7 +855,7 @@ mod tests {
                         }
                     })?;
                     ep.announced_endpoint =
-                        Some(capture_announced_opencode_endpoint(&mut ep.child));
+                        Some(capture_announced_opencode_endpoint(&mut ep.child, None));
                     Ok(ep)
                 },
             )

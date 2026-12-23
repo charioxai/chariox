@@ -14,6 +14,7 @@ mod model_selection;
 mod prompt_request;
 mod session;
 mod skills;
+mod v2;
 
 pub use catalog::{
     OpenCodeProviderCatalog, OpenCodeProviderInfo, OpenCodeProviderModel,

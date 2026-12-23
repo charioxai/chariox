@@ -49,6 +49,10 @@ pub(super) struct OpenCodeAgentInfo {
 
 impl OpenCodeClient {
     pub fn configured_defaults(&self) -> Result<OpenCodeConfiguredDefaults, DaemonError> {
+        if self.is_version_2() {
+            let (config, agents) = self.v2_defaults_sources()?;
+            return Ok(resolve_configured_defaults(&config, &agents));
+        }
         let config: OpenCodeConfig = match self.send_json_request("GET", "/config", None) {
             Ok(config) => config,
             Err(DaemonError::ProviderProtocol {

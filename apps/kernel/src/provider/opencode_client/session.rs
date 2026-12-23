@@ -88,6 +88,9 @@ fn deserialize_status_message<'de, D: serde::Deserializer<'de>>(
 
 impl OpenCodeClient {
     pub fn create_session(&self, permission: Option<Value>) -> Result<String, DaemonError> {
+        if self.is_version_2() {
+            return self.v2_create_session(permission.as_ref());
+        }
         let mut body = json!({});
         if let Some(permission) = permission {
             body["permission"] = permission;

@@ -15,6 +15,10 @@ impl OpenCodeClient {
         cwd: &std::path::Path,
         agent: &str,
     ) -> Result<Option<Vec<NativeSkillCandidate>>, DaemonError> {
+        if self.is_version_2() {
+            let (skills, agents) = self.v2_skill_listing(cwd)?;
+            return opencode_skill_candidates(&skills, &agents, agent).map(Some);
+        }
         let schema: Value = self.send_json_request("GET", "/doc", None)?;
         if !schema_advertises(&schema, "/skill", "app.skills")
             || !schema_advertises(&schema, "/agent", "app.agents")
@@ -42,6 +46,9 @@ impl OpenCodeClient {
     ) -> Result<bool, DaemonError> {
         if !opencode_listing_is_stale(listed, on_disk) {
             return Ok(false);
+        }
+        if self.is_version_2() {
+            return self.v2_reload_skills(cwd);
         }
         let schema: Value = self.send_json_request("GET", "/doc", None)?;
         if !schema_advertises_method(&schema, "/instance/dispose", "post", "instance.dispose")

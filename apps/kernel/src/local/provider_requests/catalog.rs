@@ -1021,9 +1021,14 @@ fn run_opencode_auth_list(
     // settles, which can strand its native lock ahead of explicit provisioning.
     let mut auth_environment = environment.clone();
     auth_environment.insert("OPENCODE_DISABLE_MODELS_FETCH".into(), "1".into());
+    let mut arguments = vec!["auth".to_string(), "list".to_string()];
+    // Version 2 otherwise asks a background service of its own, which it first starts and waits for.
+    if opencode_installed_version(&executable).is_some_and(|version| !version.starts_with("1.")) {
+        arguments.push("--standalone".to_string());
+    }
     let mut command = crate::provider::managed_isolated_utility_command(
         executable.display().to_string(),
-        vec!["auth".to_string(), "list".to_string()],
+        arguments,
         auth_environment,
         None,
         "opencode:auth-status",
@@ -1208,7 +1213,7 @@ fn opencode_auth_status(
                 "Use Provider Accounts to run `opencode auth login` for this account.".to_string()
             },
         ),
-        detected_version: command_version(&executable).ok(),
+        detected_version: opencode_installed_version(&executable),
     })
 }
 
@@ -1765,6 +1770,11 @@ fn remove_account_auth_environment(command: &mut Command, provider: &str) {
     for name in crate::account_profile::provider_auth_env_vars(provider) {
         command.env_remove(name);
     }
+}
+
+fn opencode_installed_version(executable: &std::path::Path) -> Option<String> {
+    let printed = command_version(executable).ok()?;
+    crate::provider::opencode_version_number(&printed).map(str::to_string)
 }
 
 fn command_version(executable: &std::path::Path) -> Result<String, DaemonError> {
@@ -3642,6 +3652,22 @@ exit 2
         assert_eq!(check_copied_opencode_login(&environment), Ok(()));
 
         std::env::set_var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS", "200");
+        assert_eq!(check_copied_opencode_login(&environment), Ok(()));
+
+        // Version 2 lists its sign-ins itself instead of asking a background service.
+        let version_2 = root.path().join("opencode-2");
+        fs::write(
+            &version_2,
+            "#!/bin/sh\n[ \"$1\" = --version ] && { echo 'opencode v2.6.7'; exit 0; }\n[ \"$1 $2 $3\" = 'auth list --standalone' ]\n",
+        )
+        .expect("fixture CLI should write");
+        fs::set_permissions(&version_2, fs::Permissions::from_mode(0o700))
+            .expect("fixture CLI should be executable");
+        std::env::set_var("CHARIOX_OPENCODE_BIN", &version_2);
+        assert_eq!(
+            opencode_installed_version(&version_2).as_deref(),
+            Some("2.6.7")
+        );
         assert_eq!(check_copied_opencode_login(&environment), Ok(()));
 
         // Official CLI failures still fail closed even when usage would succeed.

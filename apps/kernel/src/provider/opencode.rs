@@ -14,6 +14,7 @@ mod catalog_endpoint;
 mod discovery;
 mod mcp_config;
 mod ports;
+pub(crate) mod server_access;
 
 pub(crate) use catalog_cache::{
     get_cached_opencode_skills, load_or_fetch_opencode_catalog, opencode_cache_profile_generation,
@@ -40,6 +41,17 @@ pub fn resolve_opencode_executable() -> Result<PathBuf, DaemonError> {
     #[cfg(test)]
     let _guard = crate::env_lock::lock();
     resolve_opencode_executable_unlocked()
+}
+
+/// The number in what `opencode --version` prints: `1.19.0`, or `opencode v2.6.7` from version 2.
+pub(crate) fn opencode_version_number(printed: &str) -> Option<&str> {
+    let number = printed.split_whitespace().last()?.trim_start_matches('v');
+    (number.len() <= 32
+        && number.split('.').count() == 3
+        && number
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())))
+    .then_some(number)
 }
 
 pub(super) fn peek_opencode_executable() -> Option<PathBuf> {
@@ -239,6 +251,11 @@ fn managed_launch(
         OPENCODE_DISABLE_AUTOUPDATE.0.into(),
         OPENCODE_DISABLE_AUTOUPDATE.1.into(),
     );
+    let password = server_access::new_password();
+    if let Some(base_url) = base_url.as_deref() {
+        server_access::remember_password(base_url, &password);
+    }
+    pty_env.insert(server_access::PASSWORD_ENV.into(), password);
     ProviderLaunchResult {
         endpoint_mode: AgentEndpointMode::Managed,
         process_label: "opencode:serve".to_string(),
@@ -300,6 +317,20 @@ mod tests {
             .local_addr()
             .expect("listener should expose a local address")
             .port()
+    }
+
+    #[test]
+    fn the_version_number_is_read_from_both_forms() {
+        for (printed, number) in [
+            ("1.19.0\n", Some("1.19.0")),
+            ("opencode v2.6.7\n", Some("2.6.7")),
+            ("v2.6.7", Some("2.6.7")),
+            ("opencode 2.6", None),
+            ("2.6.7-beta", None),
+            ("", None),
+        ] {
+            assert_eq!(super::opencode_version_number(printed), number, "{printed}");
+        }
     }
 
     #[test]

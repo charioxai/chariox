@@ -40,6 +40,14 @@ pub(crate) struct OpenCodeRuntimeBinding {
 pub(crate) fn initialize_opencode_runtime(
     run: &RuntimeProviderRun,
 ) -> Result<OpenCodeRuntimeBinding, DaemonError> {
+    // A restarted kernel finds the server's password in the run it took over.
+    if let (Some(base_url), Some(password)) = (
+        run.structured_endpoint(),
+        run.pty_env()
+            .get(super::opencode::server_access::PASSWORD_ENV),
+    ) {
+        super::opencode::server_access::remember_password(base_url, password);
+    }
     #[cfg(unix)]
     if let Some(handover) = crate::hot_reload::take_opencode(run.id()) {
         let base_url = handover.base_url().to_string();
