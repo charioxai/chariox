@@ -181,3 +181,15 @@ test('row 1363 a page that wants its pictures back while the film still opens ke
   assert.equal(r.stream.film,null);
  }finally{await r.close();}
 });
+test('row 1363 a film that ends while its last check still runs is never opened in the worker',async()=>{
+ const r=rig();
+ try{
+  let checked;r.source.occluded=()=>new Promise(resolve=>{checked=resolve;});
+  const asked=r.ask({spot,screen});
+  for(let i=0;i<50&&!checked;i++)await delay(2);
+  r.stream.film.end('locked');checked(false);
+  assert.deepEqual(await asked,{film:false,refused:'locked'});await delay(20);
+  assert.equal(r.log.some(entry=>entry.film?.screen),false,'no surface without an owner');
+  assert.equal(r.stream.film,null);
+ }finally{await r.close();}
+});

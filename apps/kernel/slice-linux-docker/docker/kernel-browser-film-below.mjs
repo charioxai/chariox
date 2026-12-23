@@ -33,7 +33,8 @@ export class FilmBelow {
  async start(screen,spot){
   this.stream.film=this;
   try{
-   if(!this.current()||!await this.verified())return this.end('not_now');
+   // Asked again after the wait: a film that ended meanwhile must not be opened in the worker, nobody would close it.
+   if(!this.current()||!await this.verified()||!this.current())return this.end('not_now');
    const opened=await this.worker.request('film',{screen,spot});
    if(opened?.film!==true)return this.end(opened?.refused??'refused');
    if(this.leaving||!this.current())return this.end(this.leaving?'left':'not_now');
