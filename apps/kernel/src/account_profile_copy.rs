@@ -140,6 +140,20 @@ pub(super) struct AccountCopyRecord {
     phase: AccountCopyPhase,
 }
 
+impl AccountCopyRecord {
+    pub(super) fn is_installed_for(&self, provider: &str, profile_id: &str) -> bool {
+        self.phase == AccountCopyPhase::Installed && self.matches_profile(provider, profile_id)
+    }
+
+    pub(super) fn matches_profile(&self, provider: &str, profile_id: &str) -> bool {
+        self.binding.provider == provider && self.binding.target_profile_id() == profile_id
+    }
+
+    pub(super) fn source_kernel_id(&self) -> &str {
+        &self.binding.source_kernel_id
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum AccountCopyPhase {

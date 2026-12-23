@@ -70,6 +70,14 @@ pub(crate) fn native_login_relative_paths(provider: &str) -> Option<&'static [&'
 #[cfg(test)]
 #[path = "account_profile_authority_tests.rs"]
 mod authority_tests;
+#[path = "account_profile_copied_claude_cleanup.rs"]
+mod copied_claude_cleanup;
+pub use copied_claude_cleanup::{
+    list_copied_claude_logins, remove_copied_claude_logins, run_copied_claude_logins_cli,
+    CopiedClaudeLoginCandidate, CopiedClaudeLoginCandidateState, CopiedClaudeLoginListReport,
+    CopiedClaudeLoginProvenance, CopiedClaudeLoginRemovalReport, CopiedClaudeLoginRemoved,
+    CopiedClaudeLoginSkipReason, CopiedClaudeLoginSkipped, CopiedClaudeLoginTarget,
+};
 #[cfg(unix)]
 #[path = "account_profile_managed_fs.rs"]
 mod managed_fs;

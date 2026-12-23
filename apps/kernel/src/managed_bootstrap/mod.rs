@@ -41,6 +41,34 @@ pub(crate) const MANAGED_REPOSITORY_ROOT_ENV: &str = "CHARIOX_MANAGED_REPOSITORY
 pub(crate) const MANAGED_PROVIDER_TOPOLOGY_ENV: &str = "CHARIOX_MANAGED_PROVIDER_TOPOLOGY";
 pub(crate) const MANAGED_KERNEL_PURPOSE_ENV: &str = "CHARIOX_MANAGED_KERNEL_PURPOSE";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConfirmedManagedMachineIdentity {
+    pub(crate) environment_id: String,
+    pub(crate) machine_id: String,
+    pub(crate) kernel_id: String,
+}
+
+/// Reads a confirmed managed-bootstrap receipt without modifying anything on disk.
+/// Returns `Ok(None)` when the receipt is missing or not yet confirmed (e.g. a personal machine).
+pub(crate) fn read_confirmed_managed_machine_identity(
+    receipt_path: Option<&std::path::Path>,
+) -> Result<Option<ConfirmedManagedMachineIdentity>, DaemonError> {
+    let path = receipt_path
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(default_managed_bootstrap_receipt_path);
+    let Some(receipt) = BootstrapReceipt::read(&path)? else {
+        return Ok(None);
+    };
+    if receipt.status != BootstrapReceiptStatus::Confirmed {
+        return Ok(None);
+    }
+    Ok(Some(ConfirmedManagedMachineIdentity {
+        environment_id: receipt.environment_id,
+        machine_id: receipt.machine_id,
+        kernel_id: receipt.kernel_id,
+    }))
+}
+
 /// Row 804-v: offload worker machines (`purpose = offload_job`) carry no owner logins and start
 /// with an empty, unlocked process-memory Vault by default. Grounded in BOTH the supervisor's
 /// purpose marker AND the exact confirmed managed startup receipt check shared with
