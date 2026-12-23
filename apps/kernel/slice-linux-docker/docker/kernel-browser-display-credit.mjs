@@ -23,8 +23,10 @@ const SETTLING_MS=1000;
 // Row 1448: right after the kernel's own switch to video every picture goes as video. The viewer's worker shows those by itself; a
 // small patch waits for the page's main thread, which is taking the page copy down at that moment.
 const REVEAL_VIDEO_MS=250;
+// Row 1448: the upkeep of a parked display is video only: a patch would not reach the viewer's decoder, and a picture left out for
+// it would be missing at the switch.
 export function nativePatchable(stream,sample,producer=stream.producer,now=performance.now()){
- return now-(stream.revealedAt??-Infinity)>=REVEAL_VIDEO_MS&&!(producer?.holdsVideo&&now-(stream.keyAt??-Infinity)<SETTLING_MS)&&stream.canPatchNative(sample);
+ return !stream.standbyOpen&&now-(stream.revealedAt??-Infinity)>=REVEAL_VIDEO_MS&&!(producer?.holdsVideo&&now-(stream.keyAt??-Infinity)<SETTLING_MS)&&stream.canPatchNative(sample);
 }
 // Row 341 (A): the exact still at the viewer's density, once per page picture (the native raster's signature), document,
 // input epoch and protection. Chrome repaints while it re-rasterizes for the capture; when the same pixels come back the
@@ -182,6 +184,8 @@ async function displayCreditOnce(host, stream, command, signal) {
       stream.compositorSerial=sample.serial;
       return {generation:host.generation,frame_sent:false,display_frame:null};
     }
+    // A click or the end of the upkeep may have come while this credit was waiting.
+    if(command.push&&stream.standbyHeld)return {generation:host.generation,frame_sent:false,display_frame:null};
     const patchable=nativePatchable(stream,sample);
     const shift=patchable?null:stream.shiftKind(sample);
     const encoded=patchable||shift ? null : stream.producer.take();
@@ -335,6 +339,7 @@ export async function displayPushCredit(host, stream, command, signal, { budgetM
     if (stream.parked) return { generation: host.generation, frame_sent: false, display_frame: null };
   }
   for (;;) {
+    if (stream.standbyHeld) return { generation: host.generation, frame_sent: false, display_frame: null };
     const reply = await displayCredit(host, stream, command, signal);
     if (reply.frame_sent) {
       stream.pushedAt = now();

@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {DisplayStream} from './kernel-browser-display.mjs';
 import {MotionEncoder} from './kernel-browser-motion.mjs';
-import {displayPushCredit} from './kernel-browser-display-credit.mjs';
+import {displayPushCredit,nativePatchable} from './kernel-browser-display-credit.mjs';
 import {packetChangesPage} from './kernel-browser-mirror2.mjs';
 
 // A stream with a real picture producer; `clock` is moved by hand and `sizes` are the encoded sizes in order.
@@ -109,4 +109,40 @@ test('row 1448 a click that needs no video costs a few late pictures and no key'
 test('row 1448 parking stops the worker from encoding ahead, before any picture is left out', () => {
   const r = rig(), retired = []; Object.assign(r.stream.encoder, { nativeSession: 'n', nativeRetireState: encoder => retired.push(encoder) });
   r.stream.park(true); assert.deepEqual(retired, ['n']); r.stream.park(false); assert.deepEqual(retired, ['n']); assert.deepEqual(r.invalidated, []);
+});
+
+// Holds every encode until `release`.
+function slow(r) { let open; const gate = new Promise(resolve => { open = resolve; }), encode = r.stream.encoder.encode; r.stream.encoder.encode = async (...args) => { const done = await encode(...args); await gate; return done; }; return open; }
+const turn = () => new Promise(resolve => setImmediate(resolve));
+
+test('row 1448 the end of the upkeep drops the pictures in hand and the one being encoded', async () => {
+  for (const flight of [false, true]) {
+    const r = rig(), dropped = []; r.stream.encoder.discard = encoded => dropped.push(encoded); const release = flight ? slow(r) : () => {};
+    r.stream.park(true); r.after(150); assert.equal(r.stream.standbyDue({ push: {} }), true); r.stream.openStandby(); await turn();
+    assert.equal(r.stream.producer.holdsVideo, true); r.stream.park(true, true); // nobody watches any more
+    release(); await turn(); await turn();
+    assert.equal(r.stream.producer.holdsVideo, false, flight ? 'in flight' : 'ready'); assert.equal(r.stream.producer.take(), null);
+    assert.equal(dropped.length, 1); assert.equal(r.stream.producer.key, true, 'the chain is broken: the next picture is a key'); assert.equal(r.stream.keyReason, 'standby');
+  }
+});
+
+test('row 1448 a waiting push credit sends nothing once the upkeep has ended or a click has come', async () => {
+  for (const [name, change, kept] of [['nobody watches', r => r.stream.park(true, true), 0], ['a click', r => r.stream.armForInput(), 1]]) {
+    const r = rig(), release = slow(r); r.stream.park(true); r.after(150);
+    Object.assign(r.stream, { regionLease: { isAlive: () => true }, regionWindow: { isCurrent: () => true }, acceptsCredit: () => true,
+      document_id: 'd', creditEpoch: 0, compositorSerial: 0, canPatchNative: () => false, shiftCandidate: () => false, refiner: { invalidate() {}, active: null, quietNativeMs: 10_000 } });
+    // An admitted source whose picture is still being encoded: the credit waits.
+    const sample = r.source.sample; Object.assign(r.source, { attested: true, allowed: () => true, changedAt: performance.now(), sample: () => { const now = sample(); return now && { ...now, tab_id: 't' }; } });
+    let asked = 0; const host = { generation: 1, timing() {}, tabs: new Map(), compositors: new Map(), inputChangedAt: new Map(), inputEpochs: new Map(), displayTarget() { asked++; throw Error('asked for a picture'); }, get compositorFor() { asked++; throw Error('asked for a picture'); } };
+    const reply = displayPushCredit(host, r.stream, { generation: 1, after_sequence: 1, push: {} }, undefined, { budgetMs: 200 });
+    await turn(); assert.equal(r.stream.producer.holdsVideo, true, name); change(r); release();
+    assert.deepEqual(await reply, { generation: 1, frame_sent: false, display_frame: null }, name);
+    assert.equal(asked, 0, name); assert.equal(r.stream.producer.frames.length, kept, name);
+  }
+});
+
+test('row 1448 the upkeep and the time after a click never take a patch', () => {
+  const r = rig(); r.stream.canPatchNative = () => true; assert.equal(nativePatchable(r.stream, {}), true);
+  r.stream.park(true); r.stream.armForInput(); assert.equal(nativePatchable(r.stream, {}, { holdsVideo: false }), false);
+  r.stream.park(false); assert.equal(nativePatchable(r.stream, {}, { holdsVideo: false }), true, 'the switch itself allows patches again');
 });

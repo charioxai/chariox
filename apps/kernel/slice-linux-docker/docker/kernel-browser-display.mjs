@@ -629,6 +629,8 @@ export class DisplayStream {
     this.standbyLeft = STANDBY_CHANGED;
   }
   standbyArmed() { return this.standbyOpen === true && this.now() < this.standbyArmedUntil; }
+  // Parked, and no upkeep may send now: nothing leaves, not even for a credit that was already waiting.
+  get standbyHeld() { return this.parked && (!this.standbyOpen || this.standbyArmed()); }
   standbyDue(command) {
     if (this.keepsChain && this.standbyArmed()) return false;
     if (!this.standbyOpen && (this.standbyDueAt === undefined || this.now() < this.standbyDueAt)) return false;
@@ -655,7 +657,9 @@ export class DisplayStream {
     this.standbyDueAt = undefined;
     if (!this.standbyOpen) return;
     this.standbyOpen = false; this.standbyEndedAt = this.now();
-    if (this.producer?.holdsVideo) this.invalidate(false, 'standby'); else this.producer?.dropPending();
+    // Nobody gets a picture that is still in hand: it goes, with whatever is being encoded, and the next one is a key.
+    if (this.producer?.holdsVideo) { this.invalidate(false, 'standby'); this.producer.invalidate(false, 'standby'); this.keyReason = 'standby'; }
+    else this.producer?.dropPending();
     this.refiner?.invalidate();
     if (this.parked) this.regionSource?.park?.(true);
   }
