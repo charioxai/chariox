@@ -623,6 +623,7 @@ Failed requests (protocol 393):
 
 - A turn that fails before completing (provider error, rate or usage limit, crash, or a dispatch the provider did not accept) is not retried: its request is dropped. A user cancel keeps its own semantics and adds nothing.
 - The failed turn gets a provider-error transcript entry, `Request not carried out: <reason>. It was dropped; send it again to retry.`, on every surface; provider rate, usage and billing limits read `usage limit reached`.
+- Exception: a turn on another machine whose provider stopped answering (`stream_ended`, retryable, outside a workflow) gets no such entry. Its worker reports the failure alone; the home sends the request again, at most twice, or says that the turn stopped, through the turn's outcome and its own notice.
 - The request stays on the agent as `AgentInstance.failed_requests` (`{prompt_id, excerpt, reason}`, omitted when empty, durable across kernel restarts). The next turn delivered to the agent's provider, which may resume a session still holding the request (Claude `--resume`, a Codex thread, an OpenCode session), carries a one-time `hidden_system_context` note: `Your previous request ("<excerpt>") failed (<reason>) and was not carried out. Do not act on it unless the user asks again; answer only the current request.` The field clears once the provider accepted that turn.
 
 Prompt template storage:
@@ -7032,7 +7033,8 @@ dispatch failed: <message>` entry and, for a process exit, the bare exit text; t
 entry text carries no new serialized field. A Claude account whose plan limit is
 reached still passes the credential check, because the limit answer proves the token
 authenticated. Claude's `You've hit your <session|weekly|usage|...> limit` dialogs are
-all usage limits.
+all usage limits. A turn on another machine whose provider stopped answering gets no
+such entry (see Failed requests).
 
 Every source kernel filters its own durable part. The gateway commits imported
 records and each source cursor together before acknowledging that source. Target
