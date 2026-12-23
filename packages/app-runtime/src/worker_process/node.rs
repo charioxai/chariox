@@ -199,9 +199,6 @@ fn verify_trusted_directory_chain(
     true
 }
 
-/// Verifies that `path` is an absolute path to a trusted executable regular file
-/// whose symlink parent and canonical ancestor chain are not writable by untrusted users,
-/// before any process is ever spawned for identity probing.
 /// Why this machine runs no Node App, told apart by what repairs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeUnavailable {
@@ -228,6 +225,9 @@ fn open_worker(program: &Path) -> Result<File, AotError> {
     Ok(installed)
 }
 
+/// Verifies that `path` is an absolute path to a trusted executable regular file
+/// whose symlink parent and canonical ancestor chain are not writable by untrusted users,
+/// before any process is ever spawned for identity probing.
 fn verify_trusted_node_binary(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
