@@ -282,7 +282,7 @@ export function startBrowserPage(options: {
       for(const until=performance.now()+OPEN_TYPING_MS;typing.open&&performance.now()<until;)await new Promise(resolve=>setTimeout(resolve,20))
       if(!active||!videoPainted)return
     }
-    const waiting=typing.toVideo(),move=mine()&&options.inputAllowed?.()!==false
+    const waiting=typing.toVideo(videoReportsDocuments()?videoDocument():null),move=mine()&&options.inputAllowed?.()!==false
     captureOff?.();captureOff=undefined
     if(move)options.canvas.focus({preventScroll:true})
     for(const action of waiting)sendDisplayInput(action)
@@ -876,7 +876,7 @@ export function startBrowserPage(options: {
       const {value,page}=heldTyping.shift()!
       if(!page||!videoReportsDocuments()||staysOnSite(page,videoDocument()))sendDisplayInput(value);else lost=true
     }
-    if(lost)options.onError("Another page opened, so what you typed was dropped. Type it again.")
+    if(lost)typingLost("Another page opened, so what you typed was dropped. Type it again.")
     shownPage.document_id=videoDocument()??shownPage.document_id
     if(!heldTyping.length){clearTimeout(heldTimer);heldTimer=undefined}
   }

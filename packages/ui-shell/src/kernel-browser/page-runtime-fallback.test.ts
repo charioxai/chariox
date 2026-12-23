@@ -440,7 +440,7 @@ for (const [name, keyboard, pinned] of [["goes to the video, behind the letters 
   await new Promise(resolve => setTimeout(resolve, 260))
   ;(doc as { activeElement: unknown }).activeElement = keyboard === "page" ? frame : { dataset: {} }
   handlers.packet({ wire: 2, sequence: 2, fallback: "byte_budget" })
-  if (keyboard === "page") for (const text of ["a", "b"]) handlers.heldTyping({ kind: "text", text }, pinned ? () => null : undefined)
+  if (keyboard === "page") for (const text of ["a", "b"]) handlers.heldTyping({ kind: "text", text }, "d1", pinned ? () => null : undefined)
   await tick()
   assert.deepEqual(order, [], "no video on the screen yet")
   shown(true); await tick(); await tick()
@@ -480,11 +480,11 @@ for (const answered of [true, false]) test(`Row 1666: a letter whose answer is s
   handlers.packet({ wire: 2, sequence: 1, document_id: "d1", reset: true, snapshot_complete: true, css_width: 910, css_height: 460, scroll: [0, 0] })
   await new Promise(resolve => setTimeout(resolve, 260))
   ;(doc as { activeElement: unknown }).activeElement = frame
-  const sent = transport.request({ KernelBrowser: { command: { op: "mirror_input", action: { kind: "text", text: "a" } } } })
+  const sent = transport.request({ KernelBrowser: { command: { op: "mirror_input", document_id: "d1", action: { kind: "text", text: "a" } } } })
   await tick()
   assert.ok(answer, "the letter went out through the copy")
   handlers.packet({ wire: 2, sequence: 2, fallback: "byte_budget" })
-  handlers.heldTyping({ kind: "text", text: "b" })
+  handlers.heldTyping({ kind: "text", text: "b" }, "d1")
   await tick()
   shown(true); await tick(); await tick()
   assert.deepEqual(order, [], "b waits for the answer to a")

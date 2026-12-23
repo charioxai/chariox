@@ -173,13 +173,13 @@ export class MirrorTypingHold {
 
   /** The page itself is on the screen as video and takes keys in its own focused field. Hands over what waits, in order, up to the
    * first entry that names a place in the copy, may already have been applied, or follows something still open. The rest is lost
-   * and reported: kept, it would appear by itself when the copy returns, by then perhaps in another field. Until `keep` nothing
+   * and reported, as is typing made for another site than the video's document `page` (null: a display that names none): kept, it would appear by itself when the copy returns, by then perhaps in another field. Until `keep` nothing
    * waits any more; what the link gives back late is reported too. */
-  toVideo(): Extract<TypingAction, { kind: "text" | "key" }>[] {
+  toVideo(page: string | undefined | null): Extract<TypingAction, { kind: "text" | "key" }>[] {
     if (this.closed) return []
     const plain: Extract<TypingAction, { kind: "text" | "key" }>[] = []
-    if (!this.open) for (const { action, retry, pin } of this.held) {
-      if (retry || pin || action.kind !== 'text' && (action.kind !== 'key' || action.key.includes('+'))) break
+    if (!this.open) for (const { action, retry, pin, page: made } of this.held) {
+      if (retry || pin || page !== null && !staysOnSite(made, page) || action.kind !== 'text' && (action.kind !== 'key' || action.key.includes('+'))) break
       plain.push(action)
     }
     const lost = this.held.slice(plain.length)
@@ -316,7 +316,7 @@ export class MirrorTypingHold {
         if (!this.options.ready()) { this.options.trace?.('no_mirror', this.held.length); return }
         // A request already prepared names its own document, and the kernel refuses it on any other.
         const page = this.options.page()
-        if (!next.retry && !staysOnSite(next.page, page)) { this.held.shift(); this.options.trace?.('other_site', next.ticket); this.report(); continue }
+        if (!next.retry && !staysOnSite(next.page, page)) { this.held.shift(); this.options.trace?.('other_site', next.ticket); this.report(); this.lose([next]); continue }
         if (!next.retry && next.pin) {
           const bound = next.pin(locator => this.options.resolve?.(locator) ?? null, this.options.frame?.())
           if (bound === undefined) return // layout has not painted yet; no missing-node timeout
