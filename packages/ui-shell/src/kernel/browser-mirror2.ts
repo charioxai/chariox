@@ -168,6 +168,11 @@ const isEditableElement = (el: Element | null): boolean => {
   const host = el.closest('[contenteditable]')
   return !!host && host.getAttribute('contenteditable') !== 'false'
 }
+const NON_TEXT_INPUT = new Set(['button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit'])
+const isTextEditableTarget = (el: Element): boolean =>
+  el.localName === 'textarea'
+  || (el.localName === 'input' && !NON_TEXT_INPUT.has(((el as HTMLInputElement).type || 'text').toLowerCase()))
+  || isEditableElement(el)
 // A plain physical key as the kernel's native key; shift keeps its meaning where it has one: a line break where Enter sends, back-tab, extending a range.
 type FocusBoundary = { refusedThrough: number; error?: unknown }
 const unaddressed = (action: Mirror2Input): boolean => action.kind === 'key' || action.kind === 'text' && !action.node_id
@@ -1382,21 +1387,37 @@ export class BrowserMirror2Renderer {
       if (!(error instanceof Mirror2InputStale) || this.disposed) throw error
       const again = this.retrying.then(async () => {
         if (!['click', 'focus', 'blur', 'set', 'text', 'key'].includes(next.action.kind)) throw error
-        await new Promise<void>(resolve => { const done = () => { clearTimeout(timer); this.appliedWaiters.delete(done); resolve() }, timer = setTimeout(done, this.staleWaitMs); this.appliedWaiters.add(done); if (this.sequence > next.epoch.sequence) done() })
-        if (this.disposed) throw error
-        // Nothing newer was applied (the kernel's copy is not on its way): a repeat would be refused the same way.
-        if (this.sequence <= next.epoch.sequence) { this.onInputDropped?.('no_newer_copy'); throw error }
-        const epoch = { sequence: this.sequence, document_id: this.documentId }
-        let action = next.action
-        if (!staysOnSite(next.epoch.document_id, epoch.document_id)) { this.onInputDropped?.('other_site'); throw error }
-        // A click is aimed at what the person saw: nothing proves a look-alike in another document is that link.
-        if (next.aim && next.action.kind === 'click' && epoch.document_id !== next.epoch.document_id) { this.onInputDropped?.('document'); throw error }
-        if (next.aim) {
-          const target = this.doc ? reaim(this.doc, next.aim, action.kind === 'click') : 'gone', id = typeof target === 'string' ? undefined : this.ids.get(target.element)
-          if (typeof target === 'string' || !id) { this.onInputDropped?.(`${typeof target === 'string' ? target : 'unmapped'}_${next.aim.tag.replace(/[^a-z]/g, '')}${next.aim.anchor ? '_in_' + next.aim.anchor.tag.replace(/[^a-z]/g, '') : ''}`); throw error } // the target is gone or ambiguous: the input ends here, unreported
-          action = { ...action, node_id: id, ...(target.x === undefined ? {} : { x: target.x, y: target.y }) } as Mirror2Input
-        } // a key or text without a target goes to the focus of the document the kernel has now, as typing ahead of a reload does natively
-        return await this.send(action, epoch, undefined, true)
+        let seenSeq = next.epoch.sequence
+        let lastError: unknown = error
+        const maxRetries = 4
+        for (let attempt = 1; attempt <= maxRetries; attempt++) {
+          await new Promise<void>(resolve => { const done = () => { clearTimeout(timer); this.appliedWaiters.delete(done); resolve() }, timer = setTimeout(done, this.staleWaitMs); this.appliedWaiters.add(done); if (this.sequence > seenSeq) done() })
+          if (this.disposed) throw lastError
+          // Nothing newer was applied (the kernel's copy is not on its way): a repeat would be refused the same way.
+          if (this.sequence <= seenSeq) { this.onInputDropped?.('no_newer_copy'); throw lastError }
+          const epoch = { sequence: this.sequence, document_id: this.documentId }
+          seenSeq = epoch.sequence
+          let action = next.action
+          if (!staysOnSite(next.epoch.document_id, epoch.document_id)) { this.onInputDropped?.('other_site'); throw lastError }
+          // A click is aimed at what the person saw: nothing proves a look-alike in another document is that link.
+          // When a click on a text field waited across a same-site page change, focus that field without pressing it so typing behind it still lands there.
+          const crossDocumentClick = Boolean(next.aim && next.action.kind === 'click' && epoch.document_id !== next.epoch.document_id)
+          if (next.aim) {
+            const target = this.doc ? reaim(this.doc, next.aim, action.kind === 'click') : 'gone', id = typeof target === 'string' ? undefined : this.ids.get(target.element)
+            if (crossDocumentClick) {
+              if (typeof target === 'string' || !id || !isTextEditableTarget(target.element)) { this.onInputDropped?.('document'); throw lastError }
+              action = { kind: 'focus', node_id: id }
+            } else {
+              if (typeof target === 'string' || !id) { this.onInputDropped?.(`${typeof target === 'string' ? target : 'unmapped'}_${next.aim.tag.replace(/[^a-z]/g, '')}${next.aim.anchor ? '_in_' + next.aim.anchor.tag.replace(/[^a-z]/g, '') : ''}`); throw lastError } // the target is gone or ambiguous: the input ends here, unreported
+              action = { ...action, node_id: id, ...(target.x === undefined ? {} : { x: target.x, y: target.y }) } as Mirror2Input
+            }
+          } // a key or text without a target goes to the focus of the document the kernel has now, as typing ahead of a reload does natively
+          try { return await this.send(action, epoch, undefined, attempt === maxRetries) } catch (retryError) {
+            if (!(retryError instanceof Mirror2InputStale) || this.disposed) throw retryError
+            lastError = retryError
+          }
+        }
+        throw lastError
       })
       this.retrying = again.catch(() => {})
       return again
