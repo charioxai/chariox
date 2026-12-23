@@ -840,6 +840,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
             initial={answeredHere.kernel.id}
             kernels={[answeredHere.kernel]}
             liveCallId={answeredHere.callId}
+            locked={locked}
             onOpenVoiceSettings={onOpenDictationSettings ? kernelId => {
               setMinimizedPersonCallId(answeredHere.callId)
               onOpenDictationSettings(kernelId)

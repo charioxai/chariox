@@ -2255,6 +2255,24 @@ test("locked phone keeps ordinary outbound call controls while letting DeviceLoc
   await act(async () => publishCalls(kernel, openCalls))
   await settle()
   assert.ok(doc.querySelector("dialog.call-layer[aria-label='Phone call']"), "answered inbound call still renders over lock screen")
+  assert.equal(doc.querySelector("dialog.call-layer[aria-label='Phone call'] [data-action='phone-keypad']"), null, "row 1811: keypad button is hidden while phone is locked")
+  assert.equal(doc.querySelector("dialog.call-layer[aria-label='Phone call'] [data-incall-keypad]"), null, "row 1811: DTMF keypad is not rendered while phone is locked")
+  assert.ok(doc.querySelector("dialog.call-layer[aria-label='Phone call'] [data-action='phone-mute']"), "Mute stays available while phone is locked")
+  assert.ok(doc.querySelector("dialog.call-layer[aria-label='Phone call'] [data-action='phone-speaker']"), "Speaker stays available while phone is locked")
+
+  // 4. Unlocking restores the in-call Keypad control cleanly.
+  const unlockedState = { ...lockState, locked: false, chariox_locked: false }
+  await act(async () => {
+    kernel.emit({
+      event: "kernel_resource_changed",
+      resource: "device_area",
+      params: { area: "lock" },
+      revision: JSON.stringify(unlockedState),
+      body: { snapshot: { data: { result: { op: "lock", lock: unlockedState } } } },
+    } as never)
+  })
+  await settle()
+  assert.ok(doc.querySelector("dialog.call-layer[aria-label='Phone call'] [data-action='phone-keypad']"), "row 1811: keypad button returns once unlocked")
 })
 
 test("agent call Take over and Hang up surface inline errors and rollback notices when offline or refused on phone and desktop", async t => {
