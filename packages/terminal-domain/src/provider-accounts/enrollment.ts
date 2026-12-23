@@ -14,15 +14,16 @@ export type ProviderLoginMethodOption = {
   readonly label: string
 }
 
-/** Sign-in methods offered per provider; the first option is the default. `preferred` is the method the machine asks to be offered first. */
+/** Sign-in methods offered per provider; the first option is the default. `preferred` is the method the machine names to be offered first. */
 export function providerLoginMethodOptions(provider: string, preferred: string | null = null): readonly ProviderLoginMethodOption[] {
   switch (provider) {
     case "codex":
       return [{ value: "device_code", label: "ChatGPT subscription" }]
     case "claude": {
-      // One sign-in on the person's own computer: the account's own Claude login runs all of its agents.
+      // Without a word from the machine there is one sign-in: the account's own Claude login runs all of its agents.
       const subscription = { value: "terminal", label: "Claude subscription" }
-      return preferred === "setup_token" ? [{ value: "setup_token", label: "Claude setup token (1 year)" }, subscription] : [subscription]
+      const token = { value: "setup_token", label: "Claude setup token (1 year)" }
+      return preferred === "setup_token" ? [token, subscription] : preferred === "terminal" ? [subscription, token] : [subscription]
     }
     case "antigravity":
       return [{ value: "terminal", label: "Google Antigravity sign-in" }]

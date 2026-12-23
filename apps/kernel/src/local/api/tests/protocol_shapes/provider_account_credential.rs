@@ -108,6 +108,23 @@ fn account_copy_encrypted_peer_request_is_admitted() {
 }
 
 #[test]
+fn account_copy_peer_request_names_the_token_date_beside_the_credential() {
+    let mut peer = serde_json::json!({"kind":"install_provider_account_copy", "binding": {
+        "operation_id":"op-1", "provider":"claude", "source_profile_id":"work",
+        "source_kernel_id":"source", "source_key_thumbprint":"b".repeat(64),
+        "target_kernel_id":"target", "target_key_thumbprint":"a".repeat(64), "replace":false
+    }, "credential":"synthetic-copy-canary"});
+    for date in [None, Some(1_700_000_000_000u64)] {
+        if let Some(date) = date {
+            peer["token_issued_at_ms"] = date.into();
+        }
+        let request: crate::transport::relay_peer::RelayPeerRequest =
+            serde_json::from_value(peer.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), peer);
+    }
+}
+
+#[test]
 fn account_copy_protocol_609_peer_215_snapshot_and_hash() {
     assert_eq!(
         LOCAL_DAEMON_PROTOCOL_VERSION,

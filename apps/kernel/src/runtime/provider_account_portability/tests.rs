@@ -463,6 +463,9 @@ fn preflight_of_all_names_the_login_that_cannot_travel_and_the_one_step() {
 #[test]
 fn claude_sign_in_leads_to_the_setup_token_only_on_a_rented_machine() {
     crate::test_support::isolated_env_test!();
+    let home = crate::test_support::TestWorktree::new("claude-sign-in-order");
+    std::env::set_var("CHARIOX_HOME", home.path());
+    std::env::set_var("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT", "1");
     let app = std::sync::Arc::new(tokio::sync::Mutex::new(
         crate::app::DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap(),
     ));
@@ -470,11 +473,30 @@ fn claude_sign_in_leads_to_the_setup_token_only_on_a_rented_machine() {
         crate::runtime::router::CommandRouter::with_interactive_capacity(app, 1).runtime_state();
     let owner = crate::session::DEFAULT_LOCAL_USER_ID;
     let registry = runtime.provider_account_profile_registry().clone();
-    registry.create_managed(owner, "claude", "Work").unwrap();
+    let claude = registry.create_managed(owner, "claude", "Work").unwrap();
     registry.create_managed(owner, "codex", "Work").unwrap();
+    let observe = |state| {
+        registry
+            .update_observation(
+                owner,
+                "claude",
+                &claude.profile_id,
+                state,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+    };
     let preferred = |runtime: &crate::runtime::state::KernelRuntimeState| {
         let mut profiles = registry.list(owner, None).unwrap();
-        mark_preferred_login_method(runtime.runs_on_rented_machine(), &mut profiles);
+        mark_preferred_login_method(
+            owner,
+            &registry,
+            runtime.runs_on_rented_machine(),
+            &mut profiles,
+        );
         let of = |provider: &str| {
             profiles
                 .iter()
@@ -485,7 +507,35 @@ fn claude_sign_in_leads_to_the_setup_token_only_on_a_rented_machine() {
         };
         (of("claude"), of("codex"))
     };
-    assert_eq!(preferred(&runtime), (None, None), "the own computer");
+    assert_eq!(
+        preferred(&runtime),
+        (None, None),
+        "the own computer, not signed in: straight to the subscription"
+    );
+    observe(ProviderAccountAuthState::Authenticated);
+    assert_eq!(
+        preferred(&runtime),
+        (Some("terminal".into()), None),
+        "the own computer, signed in: subscription first, the token can be made"
+    );
+    let mut config = DaemonConfig::for_tests();
+    config.user_config.credential_vault.backend =
+        crate::config::CredentialVaultBackend::ProcessMemory;
+    crate::provider::store_provider_account_credential(
+        &config,
+        owner,
+        "claude",
+        &claude.profile_id,
+        "sk-ant-oat01-TESTONLY-sign-in-order",
+        true,
+    )
+    .unwrap();
+    observe(ProviderAccountAuthState::Expired);
+    assert_eq!(
+        preferred(&runtime),
+        (Some("terminal".into()), None),
+        "the own computer with a refused token: the token can be renewed"
+    );
     runtime.set_rented_machine_for_test();
     assert_eq!(
         preferred(&runtime),

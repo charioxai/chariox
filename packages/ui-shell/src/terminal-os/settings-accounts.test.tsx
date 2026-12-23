@@ -12,9 +12,9 @@ import { Accounts } from "./settings-accounts.js"
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
 const kernel = { id: "k1", name: "Machine", connectivity: { state: "connected", protocol: 1080 } } as unknown as OutlineKernel
 
-async function show(t: { after: (fn: () => Promise<void>) => void }, preferred: string | undefined) {
+async function show(t: { after: (fn: () => Promise<void>) => void }, preferred: string | undefined, authState = "not_configured") {
   setProviderRegistry([{ id: "claude", display_name: "Claude", backends: [], hosts_third_party_models: false }])
-  const profile = { owner_user_id: "owner", provider: "claude", profile_id: "default", label: "Studio login", origin: "default", is_default: true, auth_state: "not_configured", ...(preferred ? { preferred_login_method: preferred } : {}) }
+  const profile = { owner_user_id: "owner", provider: "claude", profile_id: "default", label: "Studio login", origin: "default", is_default: true, auth_state: authState, ...(preferred ? { preferred_login_method: preferred } : {}) }
   const sent: Record<string, unknown>[] = []
   const registry = new ProviderAccountsRegistry({
     kernels: createStore({ byId: { k1: { link: { state: "ready", protocol: 1080 } } } }) as never,
@@ -69,4 +69,21 @@ test("row 1596: on the person's own computer a new Claude account keeps the subs
   assert.equal(form.querySelector('select[aria-label="Sign in with"]'), null)
   assert.match(form.textContent!, /Claude subscription/)
   assert.doesNotMatch(form.textContent!, /setup token/)
+})
+
+test("row 1596: on the person's own computer a signed-in Claude account offers the subscription first and can renew its setup token", async t => {
+  const { host, sent } = await show(t, "terminal", "authenticated")
+  await act(async () => { host.querySelector<HTMLElement>('[data-action="account-options"]')!.click() })
+  await settle()
+  await act(async () => { document.querySelector<HTMLElement>('[data-account-action="sign-in"]')!.click() })
+  await settle()
+  const dialog = document.querySelector<HTMLElement>("[data-account-login]")!
+  const choice = dialog.querySelector<HTMLSelectElement>('select[aria-label="Sign in with"]')!
+  assert.deepEqual([...choice.options].map(option => option.value), ["terminal", "setup_token"])
+  assert.equal(choice.value, "terminal")
+  await act(async () => { choice.value = "setup_token"; choice.dispatchEvent(new window.Event("change", { bubbles: true })) })
+  await act(async () => { [...dialog.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent === "Sign in")!.click() })
+  await settle()
+  const start = sent.find(request => "StartProviderLogin" in request) as { readonly StartProviderLogin: { readonly method?: string } } | undefined
+  assert.equal(start?.StartProviderLogin.method, "setup_token")
 })

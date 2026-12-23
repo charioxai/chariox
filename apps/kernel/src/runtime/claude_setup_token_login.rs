@@ -17,6 +17,8 @@ use crate::runtime::state::{
 };
 
 pub(crate) const CLAUDE_SETUP_TOKEN_METHOD: &str = "setup_token";
+/// Claude's own sign-in with the subscription, run in its terminal.
+pub(crate) const CLAUDE_SUBSCRIPTION_METHOD: &str = "terminal";
 
 /// MP-08/MP-11: credential creation is an adapter for StartProviderLogin,
 /// never a second PTY capture or Vault authority path.

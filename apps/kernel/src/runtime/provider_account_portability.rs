@@ -12,7 +12,9 @@ use crate::local::{
     ProviderAccountTransferProfile, ProviderAccountTransferSelection,
 };
 use crate::managed_context::package::ManagedContextKernelSelection;
-use crate::runtime::claude_setup_token_login::CLAUDE_SETUP_TOKEN_METHOD;
+use crate::runtime::claude_setup_token_login::{
+    CLAUDE_SETUP_TOKEN_METHOD, CLAUDE_SUBSCRIPTION_METHOD,
+};
 use crate::runtime::command::KernelCommand;
 
 pub(crate) async fn execute_preflight(
@@ -223,18 +225,30 @@ fn vault_can_be_sealed(vault: &crate::config::UserCredentialVaultConfig) -> bool
     vault.backend == crate::config::CredentialVaultBackend::CharioxEncrypted
 }
 
-/// On a rented machine a Claude sign-in leads to the setup token; on the owner's own computer the
-/// client's usual order holds.
+/// On a rented machine a Claude sign-in leads to the setup token. On the owner's own computer the
+/// Claude subscription stays first; an account that is signed in or holds a token names it, so the
+/// client also offers the token there: to renew it, or to make the one a rented machine needs.
 pub(crate) fn mark_preferred_login_method(
+    owner: &str,
+    registry: &ProviderAccountProfileRegistry,
     on_rented_machine: bool,
     profiles: &mut [ProviderAccountProfile],
 ) {
     for profile in profiles {
-        if on_rented_machine
-            && crate::provider::canonical_provider_family(&profile.provider) == Some("claude")
-        {
-            profile.preferred_login_method = Some(CLAUDE_SETUP_TOKEN_METHOD.into());
+        if crate::provider::canonical_provider_family(&profile.provider) != Some("claude") {
+            continue;
         }
+        profile.preferred_login_method = if on_rented_machine {
+            Some(CLAUDE_SETUP_TOKEN_METHOD.into())
+        } else if profile.auth_state == ProviderAccountAuthState::Authenticated
+            || registry
+                .login_is_vault_credential(owner, &profile.provider, &profile.profile_id)
+                .unwrap_or(false)
+        {
+            Some(CLAUDE_SUBSCRIPTION_METHOD.into())
+        } else {
+            None
+        };
     }
 }
 

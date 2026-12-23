@@ -999,6 +999,13 @@ fn person_inbox_warns_before_claude_setup_token_year_ends_and_clears_on_renewal(
         )
         .unwrap();
 
+        let end_date = chrono::DateTime::from_timestamp_millis(
+            i64::try_from(issued_at + 365 * 24 * 60 * 60 * 1_000).unwrap(),
+        )
+        .unwrap()
+        .format("%-d %B %Y")
+        .to_string();
+
         let cards = inbox(&router).await;
         assert_eq!(
             cards.len(),
@@ -1017,7 +1024,7 @@ fn person_inbox_warns_before_claude_setup_token_year_ends_and_clears_on_renewal(
             notice
                 .body
                 .as_deref()
-                .is_some_and(|text| text.contains("expires in")),
+                .is_some_and(|text| text.contains(&format!("expires on {end_date}."))),
             "body={:?}",
             notice.body
         );
@@ -1026,6 +1033,42 @@ fn person_inbox_warns_before_claude_setup_token_year_ends_and_clears_on_renewal(
             Some(crate::local::PersonInboxNoticeAction::ProviderSignIn { provider, account_profile, .. })
             if provider == "claude" && account_profile == &profile.profile_id
         ));
+
+        // A dismissed reminder stays closed on the following days; the end of the year is news.
+        let dismiss = LocalDaemonRequest::SetInboxCardState(SetInboxCardStateRequest {
+            card_ids: vec![cards[0].card_id.clone()],
+            change: InboxCardChange::Dismiss {},
+        });
+        let cmd = KernelCommand::from_local_request("dismiss-token-reminder", None, None, &dismiss);
+        router.dispatch(cmd, dismiss).await.unwrap();
+        for day in 1..=3 {
+            crate::runtime::person_inbox::reconcile_claude_setup_token_expiry_notices(
+                &router.runtime_state,
+                &config,
+                DEFAULT_LOCAL_USER_ID,
+                now_ms + day * 24 * 60 * 60 * 1_000,
+            );
+            assert!(
+                inbox(&router).await.is_empty(),
+                "a dismissed reminder must stay closed on day {day}"
+            );
+        }
+        crate::provider::store_provider_account_credential_with_issued_at(
+            &config,
+            DEFAULT_LOCAL_USER_ID,
+            "claude",
+            &profile.profile_id,
+            "sk-ant-oat01-TESTONLY-inbox-expiry",
+            true,
+            Some(now_ms - 366 * 24 * 60 * 60 * 1_000),
+        )
+        .unwrap();
+        let cards = inbox(&router).await;
+        assert_eq!(cards.len(), 1, "the token's end raises its own card");
+        let crate::local::PersonInboxCardBody::Notice(notice) = &cards[0].body else {
+            panic!("expected Notice card");
+        };
+        assert!(notice.title.contains("Claude setup token expired"));
 
         // Renewing the setup token resets the clock and clears the warning.
         crate::provider::store_provider_account_credential(

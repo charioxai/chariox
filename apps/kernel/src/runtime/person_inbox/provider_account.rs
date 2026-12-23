@@ -102,7 +102,7 @@ pub(super) fn notice_still_applies(
 
 /// Ensures every authenticated Claude setup token nearing or past its one-year end date has an
 /// up-to-date renewal notice in the owner's Inbox.
-pub(super) fn reconcile_claude_setup_token_expiry_notices(
+pub(crate) fn reconcile_claude_setup_token_expiry_notices(
     runtime_state: &KernelRuntimeState,
     config: &crate::config::DaemonConfig,
     owner_user_id: &str,
@@ -214,9 +214,14 @@ fn upsert_claude_expiry_notice(
         .machine_name()
         .unwrap_or_else(|| config.host_machine_id.clone());
     let (title, body, priority) = match status {
-        crate::provider::ClaudeSetupTokenExpiryStatus::ExpiringSoon { days_remaining, .. } => {
-            let day_word = if days_remaining == 1 { "day" } else { "days" };
-            let days_str = days_remaining.to_string();
+        crate::provider::ClaudeSetupTokenExpiryStatus::ExpiringSoon { expires_at_ms } => {
+            // The text names the end date, not the days left: it stays the same from day to day,
+            // so a reminder the owner dismissed stays dismissed.
+            let end_date = i64::try_from(expires_at_ms)
+                .ok()
+                .and_then(chrono::DateTime::from_timestamp_millis)
+                .map(|end| end.format("%-d %B %Y").to_string())
+                .unwrap_or_default();
             (
                 provider_sign_in_notice_copy(
                     "claude_setup_token_expiring_title",
@@ -227,8 +232,7 @@ fn upsert_claude_expiry_notice(
                     &[
                         ("account", &profile.label),
                         ("machine", &machine),
-                        ("days_remaining", &days_str),
-                        ("day_word", day_word),
+                        ("end_date", &end_date),
                     ],
                 ),
                 PersonInboxPriority::High,
@@ -326,15 +330,10 @@ impl KernelRuntimeState {
             .machine_name()
             .unwrap_or_else(|| config.host_machine_id.clone());
         let title = format!("Sign in again on {machine}");
-        let default_body = if profile.provider == "claude" {
-            format!(
-                "Sign in again to {} on {machine} with a Claude setup token",
-                profile.label
-            )
-        } else {
-            format!("Sign in again to {} on {machine}", profile.label)
-        };
-        let body = profile.auth_error.clone().unwrap_or(default_body);
+        let body = profile
+            .auth_error
+            .clone()
+            .unwrap_or_else(|| format!("Sign in again to {} on {machine}", profile.label));
         upsert_provider_sign_in_notice(
             self,
             &config,

@@ -283,7 +283,7 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// one owner (`JoinFolderSyncPeer`, `GetFolderSyncManifest`, `FolderSyncNotify`).
 /// Peer 464 (local 1041, row 507): `VaultUseTarget::MachineLogin { kernel_id }` carried in home Vault workspace-secret requests.
 /// Peer 469 (L22 union, o#2918 MH-4): binds sealed direct WebRTC offers (466) and ICE gathering phase (468) to the peer version.
-/// Peer 481 (row 1596): a transferred Vault login carries when its token was issued (`token_issued_at_ms`).
+/// Peer 481 (row 1596): a transferred Vault login and an account copy (`InstallProviderAccountCopy`) carry when the token was issued (`token_issued_at_ms`).
 pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 481;
 /// Protocol 1041 / Peer 464: one file or tombstone entry exchanged in a generic folder-sync
 /// manifest between paired kernels of the same owner.
@@ -1664,6 +1664,9 @@ pub enum RelayPeerRequest {
     InstallProviderAccountCopy {
         binding: crate::provider_account_copy::ProviderAccountCopyBinding,
         credential: crate::provider_account_copy::ProviderAccountCopyCredential,
+        /// When a copied setup token was issued, so its one-year end stays right on the copy.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_issued_at_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         resume_after_unlock: bool,
     },

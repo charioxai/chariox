@@ -129,6 +129,8 @@ pub(crate) async fn execute_provider_account_request(
                 &mut profiles,
             )?;
             crate::runtime::provider_account_portability::mark_preferred_login_method(
+                &owner_user_id,
+                &registry,
                 runtime_for_checks.runs_on_rented_machine(),
                 &mut profiles,
             );

@@ -14,16 +14,9 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClaudeSetupTokenExpiryStatus {
-    Valid {
-        expires_at_ms: u64,
-    },
-    ExpiringSoon {
-        expires_at_ms: u64,
-        days_remaining: u64,
-    },
-    Expired {
-        expires_at_ms: u64,
-    },
+    Valid { expires_at_ms: u64 },
+    ExpiringSoon { expires_at_ms: u64 },
+    Expired { expires_at_ms: u64 },
 }
 
 #[derive(Debug)]
@@ -226,10 +219,8 @@ pub(crate) fn claude_setup_token_expiry_status(
     }
     let remaining_ms = expires_at_ms - now_ms;
     if remaining_ms <= CLAUDE_SETUP_TOKEN_EXPIRY_WARNING_WINDOW_MS {
-        let days_remaining = remaining_ms.div_ceil(DAY_MS).max(1);
         return Ok(Some(ClaudeSetupTokenExpiryStatus::ExpiringSoon {
             expires_at_ms,
-            days_remaining,
         }));
     }
     Ok(Some(ClaudeSetupTokenExpiryStatus::Valid { expires_at_ms }))
@@ -289,7 +280,8 @@ fn store_account_secret(
     let existing = registry.get(&credential_id)?;
     let replaced = existing.is_some();
     let now_ms = crate::session::unix_epoch_ms();
-    let effective_issued_ms = issued_at_ms.unwrap_or(now_ms);
+    // Another machine's clock may run ahead; a token is never issued later than now.
+    let effective_issued_ms = issued_at_ms.map_or(now_ms, |issued| issued.min(now_ms));
     let created_at_ms = existing
         .as_ref()
         .and_then(|credential| credential.metadata.as_ref())
@@ -768,7 +760,6 @@ mod tests {
                 .unwrap(),
             Some(ClaudeSetupTokenExpiryStatus::ExpiringSoon {
                 expires_at_ms: expected_expiry,
-                days_remaining: 10,
             })
         );
         assert_eq!(
@@ -776,6 +767,23 @@ mod tests {
             Some(ClaudeSetupTokenExpiryStatus::Expired {
                 expires_at_ms: expected_expiry,
             })
+        );
+
+        // A date from a machine whose clock runs ahead counts as now, never as later.
+        store_provider_account_credential_with_issued_at(
+            &config,
+            "local",
+            "claude",
+            "ahead",
+            "sk-ant-oat01-TESTONLY-expiry-ahead",
+            true,
+            Some(u64::MAX),
+        )
+        .unwrap();
+        assert!(
+            provider_account_credential_issued_at_ms("local", "claude", "ahead")
+                .unwrap()
+                .is_some_and(|issued| issued <= crate::session::unix_epoch_ms())
         );
 
         // Renewing without an explicit timestamp resets issuance to current time.

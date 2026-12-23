@@ -410,6 +410,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
     if let RelayPeerRequest::InstallProviderAccountCopy {
         binding,
         credential,
+        token_issued_at_ms,
         resume_after_unlock,
     } = request
     {
@@ -446,7 +447,7 @@ pub(super) async fn handle_daemon_peer_request_inner(
                             &requester_public_key,
                             identity,
                             binding,
-                            credential,
+                            credential.issued_at(token_issued_at_ms),
                             resume_after_unlock,
                         )
                         .await;

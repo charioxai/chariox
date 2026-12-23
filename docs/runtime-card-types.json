@@ -406,7 +406,7 @@
     "class": "person action or answer",
     "copy": {
       "claude_setup_token_expiring_title": "Renew Claude setup token on {machine}",
-      "claude_setup_token_expiring_body": "Your one-year Claude setup token for {account} on {machine} expires in {days_remaining} {day_word}. Create a new setup token so Claude keeps working on this machine.",
+      "claude_setup_token_expiring_body": "Your one-year Claude setup token for {account} on {machine} expires on {end_date}. Create a new setup token so Claude keeps working on this machine.",
       "claude_setup_token_expired_title": "Claude setup token expired on {machine}",
       "claude_setup_token_expired_body": "Your one-year Claude setup token for {account} on {machine} has reached its end date. Create a new setup token to keep Claude working on this machine.",
       "claude_setup_token_renew_action": "Create new setup token on {machine}"

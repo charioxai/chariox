@@ -196,6 +196,8 @@ async fn projected_room_list_full_snapshot(
         &mut accounts,
     )?;
     crate::runtime::provider_account_portability::mark_preferred_login_method(
+        &account_owner_user_id,
+        runtime_state.provider_account_profile_registry(),
         runtime_state.runs_on_rented_machine(),
         &mut accounts,
     );

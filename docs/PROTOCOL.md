@@ -8540,7 +8540,9 @@ deterministic handle, then registers the profile authenticated; a profile of tha
 the accounts installed before it roll back. `ProviderAccountProfile.context_transfer` is `available` (omitted) or
 `unavailable`, which marks a login whose Vault is not a Chariox Vault and a Claude account without a setup token.
 `ProviderAccountProfile.preferred_login_method` (optional, local 1080) names the sign-in method a client offers first;
-a rented machine sets `setup_token` on Claude accounts.
+a rented machine sets `setup_token` on Claude accounts, the owner's own computer `terminal` on those that are signed in
+or hold a setup token. The other Claude method follows it; absent, a client offers the subscription only. An account copy
+(`InstallProviderAccountCopy`, peer 481) carries the optional `token_issued_at_ms` beside the credential.
 `PreflightProviderAccountPortability` accepts a Vault login and, with a Vault login selected, finds the Vault unlocked:
 the existing unlock card appears in the launching session, an agent's included, and a caller without a session gets the
 typed `vault_locked` refusal. That unlock is held, once and for a bounded time, for the export of the same launch.

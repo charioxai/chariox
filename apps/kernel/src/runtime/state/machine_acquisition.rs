@@ -117,6 +117,18 @@ pub(crate) enum Approval {
     Replay { capability_revision: String },
 }
 
+/// Names the accounts that stayed behind: another Claude account may have come along.
+fn omitted_claude_note(labels: &[String]) -> String {
+    let names = labels
+        .iter()
+        .map(|label| format!("\"{label}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Not brought to this machine: {names}. A Claude account comes along only with a setup token, not with a normal sign-in. Create a one-year Claude setup token in Provider Accounts on your computer, or start a Claude agent on this machine to raise the setup-token card."
+    )
+}
+
 impl KernelRuntimeState {
     /// With no account limits to bound the owner's own (the tests that predate them).
     #[cfg(test)]
@@ -1035,9 +1047,7 @@ impl KernelRuntimeState {
                         })
                         .collect();
                     payload["omitted_claude_accounts"] = serde_json::json!(labels);
-                    payload["claude_login_note"] = serde_json::json!(
-                        "Claude was not brought to this machine because it has only a local login and no setup token. Create a one-year Claude setup token in Provider Accounts on your computer, or start a Claude agent on this machine to raise the setup-token card."
-                    );
+                    payload["claude_login_note"] = serde_json::json!(omitted_claude_note(&labels));
                 }
             }
         }

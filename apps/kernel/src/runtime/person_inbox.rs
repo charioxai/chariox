@@ -28,6 +28,8 @@ pub(crate) mod kernel_presence;
 pub(crate) mod listing;
 pub(crate) mod phone;
 mod provider_account;
+#[cfg(test)]
+pub(crate) use provider_account::reconcile_claude_setup_token_expiry_notices;
 mod sms;
 
 /// What an agent sends with `chariox.notify_person`.
