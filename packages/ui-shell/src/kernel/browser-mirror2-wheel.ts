@@ -135,6 +135,7 @@ const hiddenOverflow = (overflow: string): boolean => overflow === 'hidden' || o
 export class Mirror2Wheel {
   private glides = new Map<Element, Glide>()
   private steps = new WeakMap<Element, number>() // the previous step's time per scroller
+  private moved = new Set<Element>() // scrollers moved here since the last settle: the last one's scroll event may still be on its way
   private frame = 0
   private readonly onTick: FrameRequestCallback = () => this.tick()
   constructor(private request: (fn: FrameRequestCallback) => number, private cancelFrame: (handle: number) => void) {}
@@ -176,6 +177,7 @@ export class Mirror2Wheel {
       if (ix || iy) {
         const options = { left: glide.x, top: glide.y, behavior: 'instant' as ScrollBehavior }
         if (root(el)) view(el).scrollTo(options); else el.scrollTo(options)
+        this.moved.add(el)
       }
       const [x, y] = position(el); glide.x = x; glide.y = y
       glide.rx = Math.min(mx, Math.max(0, x + rx)) - x; glide.ry = Math.min(my, Math.max(0, y + ry)) - y
@@ -212,24 +214,25 @@ export class Mirror2Wheel {
     }
     return false
   }
-  // Ends every glide at its target and names the scrollers it moved: a wheel step the kernel's page takes must find them where
-  // the steps before it would have left them.
+  // Ends every glide at its target and names the scrollers moved since the last settle, also those whose glide already ended:
+  // a wheel step the kernel's page takes must find them where the steps before it would have left them.
   settle(): Element[] {
-    const moved: Element[] = []
     for (const glide of this.glides.values()) {
       const { el } = glide
       if (!el.isConnected) continue
       const [x, y] = position(el)
-      if (Math.abs(x - glide.x) >= 1 || Math.abs(y - glide.y) >= 1) continue // moved by something else: not ours to finish
+      if (Math.abs(x - glide.x) >= 1 || Math.abs(y - glide.y) >= 1) { this.moved.delete(el); continue } // moved by something else: not ours to finish
       const options = { left: glide.x + glide.rx, top: glide.y + glide.ry, behavior: 'instant' as ScrollBehavior }
       if (root(el)) view(el).scrollTo(options); else el.scrollTo(options)
-      moved.push(el)
+      this.moved.add(el)
     }
     this.glides.clear()
+    const moved = [...this.moved].filter(el => el.isConnected)
+    this.moved.clear()
     return moved
   }
   // A position the kernel set (or a reset) ends that scroller's glide.
-  cancel(el?: Element): void { if (el) this.glides.delete(el); else this.glides.clear() }
+  cancel(el?: Element): void { if (el) { this.glides.delete(el); this.moved.delete(el) } else { this.glides.clear(); this.moved.clear() } }
   // Shift active root glides along with a scroll-anchor adjustment without cancelling or altering remaining travel.
   shift(doc: Document, dx: number, dy: number): void {
     if (!dx && !dy) return
@@ -243,8 +246,8 @@ export class Mirror2Wheel {
     }
   }
   // Stops active glides in place without jumping to their unelapsed target; returns the stopped scrollers.
-  stop(): Element[] { const els = [...this.glides.keys()]; this.glides.clear(); if (this.frame) { this.cancelFrame(this.frame); this.frame = 0 } return els }
-  close(): void { this.glides.clear(); if (this.frame) this.cancelFrame(this.frame); this.frame = 0 }
+  stop(): Element[] { const els = [...this.glides.keys()]; this.glides.clear(); this.moved.clear(); if (this.frame) { this.cancelFrame(this.frame); this.frame = 0 } return els }
+  close(): void { this.glides.clear(); this.moved.clear(); if (this.frame) this.cancelFrame(this.frame); this.frame = 0 }
   private tick(now = performance.now()): void {
     this.frame = 0
     for (const glide of this.glides.values()) this.step(glide, now)
@@ -275,6 +278,7 @@ export class Mirror2Wheel {
     glide.x += mx; glide.y += my; glide.rx -= mx; glide.ry -= my
     const options = { left: glide.x, top: glide.y, behavior: 'instant' as ScrollBehavior }
     if (root(el)) view(el).scrollTo(options); else el.scrollTo(options)
+    this.moved.add(el)
     // Something else moved it (a boundary, layout, the page): continue from where it is.
     const [x, y] = position(el)
     if (Math.abs(x - glide.x) >= 1) { glide.x = x; glide.rx = 0 }
