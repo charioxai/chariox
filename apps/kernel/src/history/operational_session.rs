@@ -558,30 +558,32 @@ impl OperationalHistoryStore {
             operation: "load follow-up settlement history event",
             message: error.to_string(),
         };
-        // A follow-up's id is one of the prefixes and a number, so a task whose own id starts with
-        // this one's is not taken for it.
+        // A follow-up's id is the correction's, or one of the prefixes and a number, so a task whose
+        // own id starts with this one's is not taken for it.
         let mut statement = connection
             .prepare(
                 "SELECT event_json FROM history_events
                  WHERE session_id = ?1 AND agent_id = ?2 AND sequence > ?3
                    AND kind = 'provider_status'
-                   AND EXISTS(SELECT 1 FROM json_each(?4) AS prefix
-                              WHERE substr(prompt_id, 1, length(prefix.value)) = prefix.value
-                                AND substr(prompt_id, length(prefix.value) + 1) GLOB '[0-9]*'
-                                AND substr(prompt_id, length(prefix.value) + 1) NOT GLOB '*[^0-9]*')
+                   AND (prompt_id = ?6
+                        OR EXISTS(SELECT 1 FROM json_each(?4) AS prefix
+                                  WHERE substr(prompt_id, 1, length(prefix.value)) = prefix.value
+                                    AND substr(prompt_id, length(prefix.value) + 1) GLOB '[0-9]*'
+                                    AND substr(prompt_id, length(prefix.value) + 1) NOT GLOB '*[^0-9]*'))
                    AND json_extract(event_json, ?5) IS NOT NULL
                  ORDER BY sequence DESC LIMIT 1",
             )
             .map_err(read_error)?;
-        let prefixes =
-            crate::durable_state::agent_lifecycle::goals::follow_up_prompt_prefixes(prompt_id);
+        let (numbered, correction) =
+            crate::durable_state::agent_lifecycle::goals::follow_up_prompt_ids(prompt_id);
         let mut rows = statement
             .query(params![
                 session_id,
                 agent_id,
                 i64::try_from(after_sequence).unwrap_or(i64::MAX),
-                serde_json::json!(prefixes).to_string(),
+                serde_json::json!(numbered).to_string(),
                 format!("$.metadata.{}", super::PROMPT_SETTLED_AT_MS_METADATA_KEY),
+                correction,
             ])
             .map_err(read_error)?;
         Ok(read_history_events_from_rows(session_id, &mut rows)?

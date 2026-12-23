@@ -167,6 +167,25 @@ fn a_paused_turn_that_was_resumed_ends_as_its_follow_up_did() {
             "completed",
             9_000,
         ),
+        // The correction the kernel sends once has no number.
+        (
+            vec![
+                ("task-resume-prompt-1-7", "completed", 6_000),
+                ("task-correction-prompt-1", "cancelled", 9_000),
+            ],
+            "cancelled",
+            9_000,
+        ),
+        (
+            vec![("task-correction-prompt-1", "completed", 9_000)],
+            "completed",
+            9_000,
+        ),
+        (
+            vec![("task-correction-prompt-1-1", "completed", 9_000)],
+            "cancelled",
+            2_000,
+        ),
         (
             vec![("goal-continue-prompt-1-1-3", "completed", 9_000)],
             "cancelled",
