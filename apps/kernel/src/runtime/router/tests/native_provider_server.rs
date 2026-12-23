@@ -66,7 +66,7 @@ async fn opencodes_window_reaches_the_server_of_the_owners_own_agent_only() {
             provider_run_id: run_id.to_string(),
             operation: NativeServerOperation::Request {
                 method: "GET".into(),
-                path: "/api/experimental/anything".into(),
+                path: "/api/reference".into(),
                 body: None,
             },
         });
@@ -97,8 +97,5 @@ async fn opencodes_window_reaches_the_server_of_the_owners_own_agent_only() {
         ),
         "{answered:?}"
     );
-    assert_eq!(
-        server.requests(),
-        ["GET /api/experimental/anything HTTP/1.1"]
-    );
+    assert_eq!(server.requests(), ["GET /api/reference HTTP/1.1"]);
 }

@@ -36,13 +36,18 @@ impl WindowServer {
                         }
                         continue;
                     }
+                    let large = "x".repeat(MAX_BODY_BYTES + 1);
                     let (status, body) = match route.split(' ').nth(1).unwrap_or_default() {
                         "/api/session/ses_1" => (200, r#"{"data":{"id":"ses_1"}}"#),
                         "/api/session/ses_1/view" => (204, ""),
+                        "/api/session/ses_1/message" => (200, large.as_str()),
                         _ => (404, r#"{"message":"unknown"}"#),
                     };
                     let length = body.len();
-                    write!(stream, "HTTP/1.1 {status} Reply\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}").unwrap();
+                    let head = format!("HTTP/1.1 {status} Reply\r\nContent-Length: {length}\r\n");
+                    stream
+                        .write_all(format!("{head}\r\n{body}").as_bytes())
+                        .unwrap();
                 }
             }
         });
@@ -108,6 +113,7 @@ fn run_at(
             structured_endpoint: Some(address.into()),
         },
     );
+    run.set_provider_session_id(Some("ses_1".into()));
     run.mark_running();
     run
 }
@@ -168,7 +174,7 @@ async fn the_kernel_adds_the_password_and_no_answer_carries_it() {
         ),
         // The server's own refusal is an answer, not a failure.
         (
-            request("GET", "/api/nothing?location%5Bdirectory%5D=%2Fwork", None),
+            request("GET", "/api/vcs?location%5Bdirectory%5D=%2Fwork", None),
             404,
             r#"{"message":"unknown"}"#,
         ),
@@ -197,21 +203,29 @@ async fn the_kernel_adds_the_password_and_no_answer_carries_it() {
 }
 
 #[test]
-fn what_belongs_to_the_kernel_is_not_passed_on() {
+fn only_what_the_window_needs_is_passed_on() {
     for (method, path) in [
         ("GET", "/api/session/ses_1/message?limit=10&cursor=a%2Fb"),
+        ("GET", "/api/session?parentID=ses_1"),
         ("GET", "/api/session/active"),
+        ("GET", "/api/session/ses_child/message/msg_1"),
         ("GET", "/api/agent?location%5Bdirectory%5D=%2Fwork"),
         ("GET", "/api/session/ses_1/permission"),
+        ("GET", "/api/experimental/session/ses_1/terminal"),
         ("POST", "/api/session/ses_1/view"),
+        ("POST", "/api/session/ses_1/command"),
+        ("POST", "/api/session/ses_1/form/frm_1/reply"),
         ("POST", "/api/rpc/opencode.goal/get"),
-        ("DELETE", "/api/session/ses_1/inbox/msg_1"),
     ] {
-        assert_eq!(passed_on(method, path).unwrap(), method, "{path}");
+        assert_eq!(
+            passed_on(method, path, Some("ses_1")).unwrap(),
+            method,
+            "{path}"
+        );
     }
     for (method, path) in [
+        // The kernel's own.
         ("POST", "/api/session/ses_1/prompt"),
-        ("POST", "/api/session/ses_2/prompt?a=1"),
         ("POST", "/api/session/ses_1/PROMPT"),
         ("POST", "/api/session/ses_1/prompt/"),
         ("POST", "/api/session/ses_1/promp%74"),
@@ -222,17 +236,40 @@ fn what_belongs_to_the_kernel_is_not_passed_on() {
         ("POST", "/api/session/ses_1/interrupt"),
         ("POST", "/api/session/ses_1/permission/per_1/reply"),
         ("GET", "/api/event"),
-        ("POST", "/api/pty"),
+        // Another conversation.
+        ("POST", "/api/session/ses_2/command"),
+        // Sign-ins, shells, files and everything else the server can do.
+        ("POST", "/api/integration/openai/connect/key"),
+        ("POST", "/api/permission/saved"),
+        ("POST", "/api/session"),
+        ("POST", "/api/session/ses_1/shell"),
+        ("DELETE", "/api/session/ses_1"),
+        ("POST", "/api/shell"),
         ("GET", "/api/pty/pty_1"),
+        ("GET", "/api/fs/read/etc/passwd"),
         ("GET", "/"),
         ("GET", "http://127.0.0.1:1/api/info"),
         ("GET", "/api/info HTTP/1.1\r\nX: y"),
+        ("GET", "/api/info?a=1 HTTP/1.1\r\nX: y"),
         ("GET", "/api/info#x"),
-        ("CONNECT", "/api/info"),
         ("get", "/api/info"),
     ] {
-        passed_on(method, path).expect_err(path);
+        passed_on(method, path, Some("ses_1")).expect_err(path);
     }
+    // Before the conversation is known, nothing of it is changed.
+    passed_on("POST", "/api/session/ses_1/view", None).unwrap_err();
+}
+
+#[tokio::test]
+async fn an_answer_that_is_too_large_is_refused_with_the_reason() {
+    let server = WindowServer::start();
+    let run = run_at("run-large", "room", "agent", "opencode", &server.address);
+    let large = request("GET", "/api/session/ses_1/message", None);
+    let refused = ask_opencode_server(&run, large)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("larger than 8 MB"), "{refused}");
 }
 
 #[tokio::test]
@@ -324,8 +361,8 @@ async fn a_quiet_read_waits_and_a_new_event_ends_the_wait() {
     assert_eq!(answer, (vec!["data: now".to_string()], 1, false));
 }
 
-/// A stream from before a restart, a closed one and one of another run read as ended, which makes
-/// the window open a new one.
+/// A restarted kernel knows no stream from before. That one, a closed one and one of another run
+/// read as ended, which makes the window open a new one.
 #[tokio::test]
 async fn a_stream_that_is_not_there_reads_as_ended() {
     let server = WindowServer::start();

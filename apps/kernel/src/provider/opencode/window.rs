@@ -20,7 +20,7 @@ use crate::provider::{AgentEndpointMode, RuntimeProviderRun};
 
 /// The server starts slow work and answers at once, so a silent request is a broken one.
 pub(crate) const REQUEST_LIMIT: Duration = Duration::from_secs(30);
-/// The largest answer that is passed on in one piece.
+/// The largest answer that is passed on. The refusal names it.
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// The longest one read of the events waits.
 const MAX_READ_WAIT: Duration = Duration::from_secs(20);
@@ -41,7 +41,7 @@ pub(crate) async fn ask_opencode_server(
     let run_id = run.id().to_string();
     match operation {
         NativeServerOperation::Request { method, path, body } => {
-            let method = passed_on(&method, &path)?;
+            let method = passed_on(&method, &path, run.provider_session_id())?;
             let client = client_of(run)?;
             let (status, answer) = blocking(move || {
                 client.window_request(method, &path, body.as_ref(), REQUEST_LIMIT)
@@ -49,7 +49,8 @@ pub(crate) async fn ask_opencode_server(
             .await?;
             if answer.len() > MAX_BODY_BYTES {
                 return Err(refused(
-                    "OpenCode's answer is too large to show in its window".into(),
+                    "OpenCode's answer is larger than 8 MB; open this conversation in Chariox instead"
+.into(),
                 ));
             }
             let body = String::from_utf8(answer)
@@ -96,42 +97,96 @@ fn client_of(run: &RuntimeProviderRun) -> Result<OpenCodeClient, DaemonError> {
     OpenCodeClient::new(run.id(), address)
 }
 
-/// The method, if the window may send this request itself. Prompts, stops, the model, the agent
-/// and the answers to permission questions go through the kernel's own requests, and events
-/// through a stream.
-fn passed_on(method: &str, path: &str) -> Result<&'static str, DaemonError> {
-    let method = ["GET", "POST", "PUT", "PATCH", "DELETE"]
-        .into_iter()
-        .find(|known| *known == method)
-        .ok_or_else(|| refused("OpenCode's window sent an unknown kind of request".into()))?;
+/// What OpenCode's window reads below `/api/` to show the conversation, its folder and its menus.
+/// `*` stands for one step.
+const READS: &[&str] = &[
+    "agent",
+    "command",
+    "config",
+    "experimental/flag",
+    "experimental/job",
+    "experimental/migration/v1",
+    "experimental/session/*/terminal",
+    "experimental/usage/limits",
+    "form",
+    "fs/find",
+    "fs/list",
+    "info",
+    "integration",
+    "location",
+    "mcp",
+    "mcp/resource",
+    "model",
+    "plugin",
+    "project",
+    "provider",
+    "reference",
+    "session",
+    "session/*",
+    "session/*/context",
+    "session/*/diff",
+    "session/*/form",
+    "session/*/inbox",
+    "session/*/message",
+    "session/*/message/*",
+    "session/*/permission",
+    "shell",
+    "skill",
+    "vcs",
+    "vcs/diff",
+    "vcs/status",
+];
+/// What the window may do in the agent's own conversation: mark it as seen, run a command of the
+/// project, shorten the conversation, answer a question of the model.
+const OWN_WRITES: &[&str] = &["command", "compact", "form/*/reply", "view"];
+/// A question asked with POST that changes nothing.
+const GOAL_READ: &str = "rpc/opencode.goal/get";
+
+/// The method, if this is one of the requests OpenCode's window needs. Prompts, stops, the model,
+/// the agent and the answers to permission questions are the kernel's own requests, events come
+/// as a stream, and sign-ins belong to Chariox's accounts.
+fn passed_on(
+    method: &str,
+    path: &str,
+    conversation: Option<&str>,
+) -> Result<&'static str, DaemonError> {
     let route = path.split('?').next().unwrap_or_default();
-    let steps: Vec<&str> = route.split('/').skip(1).collect();
-    // One spelling for one address, so that nothing below is reached under another.
-    let plain = path.starts_with("/api/")
-        && path
-            .bytes()
-            .all(|byte| byte.is_ascii_graphic() && byte != b'#')
+    // One spelling for one address, and nothing that ends the request line.
+    let plain = path
+        .bytes()
+        .all(|byte| byte.is_ascii_graphic() && byte != b'#')
         && !route.contains(['%', '\\'])
-        && steps.iter().all(|step| !matches!(*step, "" | "." | ".."));
-    if !plain {
-        return Err(refused(
-            "OpenCode's window asked for an address outside its server".into(),
-        ));
-    }
-    let steps: Vec<String> = steps.iter().map(|step| step.to_ascii_lowercase()).collect();
-    let steps: Vec<&str> = steps.iter().map(String::as_str).collect();
-    let kernels_own = match steps.as_slice() {
-        ["api", "event" | "pty", ..] => true,
-        ["api", "session", _, "prompt" | "model" | "agent" | "interrupt", ..]
-        | ["api", "session", _, "permission", _, "reply", ..] => method != "GET",
-        _ => false,
-    };
-    if kernels_own {
-        return Err(refused(
-            "this request of OpenCode's window belongs to Chariox and is not passed on".into(),
-        ));
-    }
-    Ok(method)
+        && !route
+            .split('/')
+            .skip(1)
+            .any(|step| matches!(step, "" | "." | ".."));
+    let known = route
+        .strip_prefix("/api/")
+        .filter(|_| plain)
+        .and_then(|route| match method {
+            "GET" => matches_one(READS, route).then_some("GET"),
+            "POST" => {
+                let own = conversation
+                    .and_then(|id| route.strip_prefix("session/")?.strip_prefix(id))
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .is_some_and(|rest| matches_one(OWN_WRITES, rest));
+                (own || route == GOAL_READ).then_some("POST")
+            }
+            _ => None,
+        });
+    known.ok_or_else(|| {
+        refused("this is not available in OpenCode's own window; use Chariox for it".into())
+    })
+}
+
+fn matches_one(patterns: &[&str], route: &str) -> bool {
+    patterns.iter().any(|pattern| {
+        pattern.split('/').count() == route.split('/').count()
+            && pattern
+                .split('/')
+                .zip(route.split('/'))
+                .all(|(expected, step)| expected == "*" || expected == step)
+    })
 }
 
 async fn blocking<T: Send + 'static>(

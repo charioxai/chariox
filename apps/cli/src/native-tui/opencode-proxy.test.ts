@@ -149,6 +149,18 @@ test("events that cannot be read end the client's stream, so that it connects ag
   assert.equal(await response.text(), 'data: {"type":"one"}\n\ndata: {"type":"two"}\n\n')
 })
 
+test("a kernel that restarts while the window reads ends the stream, and the window's next one works", async (t) => {
+  const h = await harness(t)
+  h.silence()
+  const reading = await h.call("GET", "/api/event")
+  while (!h.reading()) await new Promise((resolve) => setTimeout(resolve, 5))
+  h.restart()
+  assert.equal(await reading.text(), "")
+  h.silence(false)
+  h.events.push({ type: "after the restart" })
+  assert.equal(await (await h.call("GET", "/api/event")).text(), 'data: {"type":"after the restart"}\n\n')
+})
+
 async function harness(t: TestContext) {
   const events: unknown[] = []
   let refused = false
@@ -160,7 +172,8 @@ async function harness(t: TestContext) {
   } as RuntimeProviderRun
   const requests: any[] = []
   let silent = false
-  let wake = () => {}
+  let restarted = false
+  let wake: (() => void) | null = null
   /** The kernel with OpenCode's server behind it. */
   const server = async (request: any) => {
     const { operation, ...of } = request
@@ -175,12 +188,13 @@ async function harness(t: TestContext) {
     assert.equal(operation.stream_id, "stream")
     if (operation.operation === "close_events") {
       upstream.push("events closed")
-      wake()
+      wake?.()
       return { result: "events_closed" }
     }
     assert(operation.wait_ms < 5_000, "the kernel client repeats a request it waits 5 s for")
     if (silent) {
       await new Promise<void>((resolve) => { wake = resolve })
+      if (restarted) throw new Error("the kernel restarted")
       return { result: "events", events: [], next: operation.after, ended: true }
     }
     // One event with each read, as the kernel hands them out while they arrive.
@@ -212,7 +226,9 @@ async function harness(t: TestContext) {
   return {
     requests, upstream, url, events,
     refuse: (value: boolean) => { refused = value },
-    silence: () => { silent = true },
+    silence: (value = true) => { silent = value },
+    restart: () => { restarted = true; wake?.() },
+    reading: () => wake !== null,
     call: (method: string, path: string, body?: unknown, signal?: AbortSignal) => fetch(url(path), {
       method,
       headers: { authorization: `Basic ${btoa("opencode:made-up")}`, "content-type": "application/json" },

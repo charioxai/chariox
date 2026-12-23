@@ -213,4 +213,35 @@ async fn a_request_of_opencodes_window_goes_to_the_worker_that_runs_the_agent() 
             "operation": serde_json::to_value(&operation).unwrap(),
         })
     );
+
+    // Neither kernel needs to remember the window. A home kernel that restarted passes on a
+    // stream it has never seen, and a worker that restarted says that the stream has ended.
+    let read = NativeProviderServerRequest {
+        session_id: home.session_id.clone(),
+        agent_id: home.agent_id.clone(),
+        provider_run_id: format!("leased:{LEASED_AGENT}:{WORKER_RUN}"),
+        operation: NativeServerOperation::ReadEvents {
+            stream_id: "from-before".into(),
+            after: 7,
+            wait_ms: 4_000,
+        },
+    };
+    let ended = NativeServerResult::Events {
+        events: Vec::new(),
+        next: 7,
+        ended: true,
+    };
+    let call = home.state.native_provider_server_for_client(&owner, read);
+    let reply = home
+        .rig
+        .answer(|_| RelayPeerResponse::LeasedNativeProviderServer {
+            result: ended.clone(),
+        });
+    let (result, _) = tokio::join!(call, reply);
+    assert_eq!(
+        result.unwrap(),
+        LocalDaemonResponse::NativeProviderServer {
+            result: ended.clone()
+        }
+    );
 }
