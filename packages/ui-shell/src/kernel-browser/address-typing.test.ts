@@ -197,6 +197,7 @@ for (const [what, holder] of [["the Browser window", "section"], ["the video", "
 
 test("row 1698: a letter that waited reaches the copy as a key press, so a page without a field of its own hears it", () => {
   const copy = { typeAhead: [] as { action: object; page: string }[], flushTypeAhead() {} }
-  for (const action of [{ kind: "text", text: "c" }, { kind: "key", key: "Enter" }, { kind: "key", key: "Enter", modifiers: 8 }, { kind: "key", key: "ArrowLeft", modifiers: 8 }, { kind: "text", text: "pasted words" }] as const) BrowserMirror2Renderer.prototype.typeFor.call(copy as never, "new", action)
-  assert.deepEqual(copy.typeAhead.map(({ action, page }) => ({ action, page })), [{ kind: "key", key: "c" }, { kind: "key", key: "Enter" }, { kind: "key", key: "Shift+Enter" }, { kind: "key", key: "Shift+ArrowLeft" }, { kind: "text", text: "pasted words" }].map(action => ({ action, page: "new" })))
+  for (const action of [{ kind: "text", text: "c" }, { kind: "key", key: "Enter" }, { kind: "key", key: "Enter", modifiers: 8 }, { kind: "key", key: "ArrowLeft", modifiers: 8 }, { kind: "key", key: "PageUp", modifiers: 8 }, { kind: "key", key: "PageDown", modifiers: 8 }, { kind: "key", key: "Space", modifiers: 8 }, { kind: "key", key: "Backspace", modifiers: 8 }, { kind: "text", text: "pasted words" }] as const) BrowserMirror2Renderer.prototype.typeFor.call(copy as never, "new", action)
+  // Named keys only: a key that still carried its modifiers here would be sent as one of the undo and redo chords.
+  assert.deepEqual(copy.typeAhead.map(({ action, page }) => ({ action, page })), [{ kind: "key", key: "c" }, { kind: "key", key: "Enter" }, { kind: "key", key: "Shift+Enter" }, { kind: "key", key: "Shift+ArrowLeft" }, { kind: "key", key: "Shift+PageUp" }, { kind: "key", key: "Shift+PageDown" }, { kind: "key", key: "Shift+Space" }, { kind: "key", key: "Backspace" }, { kind: "text", text: "pasted words" }].map(action => ({ action, page: "new" })))
 })
