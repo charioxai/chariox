@@ -341,6 +341,20 @@ fn nothing_but_its_own_ending_replaces_the_lease_of_a_lost_turn() {
             ))
             .await;
         let after_settings = fixture.leased_agent_id().await;
+        let steered = fixture
+            .request(LocalDaemonRequest::SteerActivePrompt(
+                crate::local::SteerActivePromptRequest {
+                    session_id: fixture.session_id.clone(),
+                    attachment_id: fixture.attachment_id.clone(),
+                    target_agent_id: fixture.agent_id.clone(),
+                    expected_active_prompt_id: "lost-turn".into(),
+                    require_exact_turn: true,
+                    prompt: "one more thing".into(),
+                    attachments: Vec::new(),
+                },
+            ))
+            .await;
+        let after_steer = fixture.leased_agent_id().await;
         let stale = fixture.stale_leased_agent_id.clone();
         fixture.finish().await;
         assert!(
@@ -351,6 +365,11 @@ fn nothing_but_its_own_ending_replaces_the_lease_of_a_lost_turn() {
         assert!(
             matches!(settings, Err(DaemonError::LostTurnEnding)),
             "settings must wait for the lost turn's ending: {settings:?}"
+        );
+        assert!(steered.is_err(), "no run is there to take it: {steered:?}");
+        assert_eq!(
+            after_steer, stale,
+            "steering replaced the lost turn's lease"
         );
         assert_eq!(
             after_settings, stale,

@@ -35,17 +35,7 @@ impl KernelRuntimeState {
         let _renewal = self.remote_binding_renewals.lock(agent_id).await;
         let agent = self.owned.agent_store.get_agent(agent_id)?;
         let binding = self.remote_binding_of(agent_id)?;
-        if binding.active_worker_provider_run_id.is_some() {
-            let session = self.owned.session_store.get_session(agent.session_id())?;
-            if self
-                .owned
-                .prompt_state_owner
-                .active_prompt_for_agent(&session, agent_id)
-                .is_some()
-            {
-                return Err(DaemonError::LostTurnEnding);
-            }
-        }
+        self.keep_the_lease_of_a_lost_turn(&agent, &binding)?;
         let authorizer = self.clone();
         self.renew_remote_binding(
             agent_id,
@@ -56,7 +46,29 @@ impl KernelRuntimeState {
         .await
     }
 
-    /// Renews only the lease the caller found; an agent that has another by now is refused.
+    /// Refuses to renew `binding` while a turn is still bound to its run on that lease.
+    fn keep_the_lease_of_a_lost_turn(
+        &self,
+        agent: &AgentInstance,
+        binding: &RemoteAgentBinding,
+    ) -> Result<(), DaemonError> {
+        if binding.active_worker_provider_run_id.is_none() {
+            return Ok(());
+        }
+        let session = self.owned.session_store.get_session(agent.session_id())?;
+        if self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent.id())
+            .is_some()
+        {
+            return Err(DaemonError::LostTurnEnding);
+        }
+        Ok(())
+    }
+
+    /// Renews only the lease the caller found; an agent that has another by now is refused. A
+    /// message for a turn the worker lost has nothing to reach on a new lease.
     pub(super) async fn refresh_remote_agent_binding_for_steer(
         &self,
         agent_id: &str,
@@ -64,6 +76,8 @@ impl KernelRuntimeState {
     ) -> Result<AgentInstance, DaemonError> {
         self.authorize_current_external_command()?;
         let _renewal = self.remote_binding_renewals.lock(agent_id).await;
+        let agent = self.owned.agent_store.get_agent(agent_id)?;
+        self.keep_the_lease_of_a_lost_turn(&agent, &self.remote_binding_of(agent_id)?)?;
         let authorizer = self.clone();
         self.renew_remote_binding(
             agent_id,
