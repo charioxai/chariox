@@ -89,7 +89,7 @@ impl KernelRuntimeState {
                 .stop_session_processes(
                     &notice.room,
                     agent.owner_user_id(),
-                    crate::local::ProcessControlTarget::Process {
+                    crate::runtime::process_resources::ProcessControlTarget::Process {
                         process_id: still.process_id.clone(),
                     },
                 )
