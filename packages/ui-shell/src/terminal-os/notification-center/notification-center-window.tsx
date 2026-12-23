@@ -475,8 +475,11 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
     if (!root) return
     const target = [...root.querySelectorAll<HTMLElement>("[data-card-id]")].find(el => el.getAttribute("data-card-id") === focusedCardId)
     if (!target) {
+      const settled = tab === "inbox" && machineFilter === "all" && originFilter === "all" && !Number.isFinite(effectiveRenderLimit)
       // A phone draws the first cards only until it is scrolled: the one asked for may be further down.
-      setPhoneRenderLimit(Number.POSITIVE_INFINITY)
+      if (!settled) setPhoneRenderLimit(Number.POSITIVE_INFINITY)
+      // Hidden by the person's own choice or in a folded group: the Inbox is open, and the other tabs stay free.
+      else onFocusedCardHandled?.()
       return
     }
     target.setAttribute("data-focused-card", "true")

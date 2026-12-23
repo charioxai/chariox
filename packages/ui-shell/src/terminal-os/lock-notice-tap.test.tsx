@@ -7,6 +7,8 @@ import { createHash } from "node:crypto"
 import test from "node:test"
 import { act } from "react"
 
+import { loadNotificationPreferences, saveNotificationPreferences } from "@chariox/terminal-os-model"
+
 import { id, mount, type FakeKernel } from "./shell-test-support.js"
 
 const lockCardId = (cardId: string) => createHash("sha256").update(`lock-card:${cardId}`).digest("hex").slice(0, 32)
@@ -119,4 +121,18 @@ test("a notice that is gone after the unlock opens the Inbox as soon as the unlo
   await fullInbox(phone.kernel, [missedCall])
   await until(() => inboxOpen(phone.doc), "the Inbox")
   assert.ok(Date.now() - started < 2_000, "without waiting for the time limit")
+})
+
+test("a notice of a kind this browser hides opens the Inbox and leaves its other tabs usable", async t => {
+  const hidden = notice("hidden-9", "", { kind: "chariox", label: "Chariox" }, { card_type: "provider_sign_in_notice_origin_kernel", agent_id: "provider-account:copy-1", title: "Hidden" })
+  const phone = await lockedPhone(t, hidden, "notice")
+  const { storage } = phone, prefs = loadNotificationPreferences(storage, "person-1")
+  saveNotificationPreferences(storage, "person-1", { ...prefs, kinds: { ...prefs.kinds, chariox: { ...prefs.kinds.chariox, enabled: false } } })
+  await phone.tap()
+  await fullInbox(phone.kernel, [hidden, plain])
+  await until(() => phone.doc.querySelector("article[data-card-id='plain-5']") !== null, "the Inbox")
+  assert.ok(phone.doc.querySelector("article[data-card-id='hidden-9']") === null, "the hidden kind is not shown")
+  await phone.click("[data-center-tab='subscriptions']")
+  await settle(100)
+  assert.equal(phone.doc.querySelector("[data-center-tab='subscriptions']")?.getAttribute("aria-selected"), "true")
 })
