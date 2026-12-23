@@ -93,7 +93,7 @@ test("useBandNavigation re-tracks non-mirror paintMode after re-beginning in vid
   assert.equal(harness.nav.navigating, false)
 })
 
-test("a navigation the kernel reports as still loading keeps its loading sign past the fallback", async (t) => {
+test("a navigation known to be loading keeps its sign past the fallback and past its own early address", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] })
   const page = { paintMode: "mirror" as const, documentId: "doc-1", modeReports: 1, url: "https://example.test/" }
   const harness = mountBandNavigation(t, page)
@@ -101,6 +101,7 @@ test("a navigation the kernel reports as still loading keeps its loading sign pa
   let first = 0, second = 0
   await act(async () => { first = harness.nav.begin() })
   await act(async () => { harness.nav.keepWaiting(first) })
+  await harness.render({ ...page, url: "https://slow.test/" })
   await act(async () => { t.mock.timers.tick(BAND_NAVIGATION_FALLBACK_MS + 1000) })
   assert.equal(harness.nav.navigating, true, "the page still loads")
   await harness.render({ ...page, documentId: "doc-2", url: "https://slow.test/" })
@@ -111,6 +112,11 @@ test("a navigation the kernel reports as still loading keeps its loading sign pa
   await act(async () => { second = harness.nav.begin(); harness.nav.keepWaiting(first) })
   await act(async () => { t.mock.timers.tick(BAND_NAVIGATION_FALLBACK_MS) })
   assert.equal(harness.nav.navigating, false)
+  await act(async () => { second = harness.nav.begin(); harness.nav.keepWaiting(second) })
+  await harness.render({ ...page, documentId: "doc-2", url: "https://slow.test/#part", modeReports: 2 })
+  await act(async () => { harness.nav.stopWaiting(second) })
+  await act(async () => { t.mock.timers.tick(BAND_SAME_DOCUMENT_MS) })
+  assert.equal(harness.nav.navigating, false, "once answered, a jump inside the page has landed")
   await act(async () => { second = harness.nav.begin() })
   await act(async () => { harness.nav.keepWaiting(second) })
   await act(async () => { t.mock.timers.tick(SLOW_NAVIGATION_MS) })

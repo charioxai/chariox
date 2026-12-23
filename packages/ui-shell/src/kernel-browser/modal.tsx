@@ -231,9 +231,9 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   const [modeReports,setModeReports]=useState(0)
   const bandNavigation = useBandNavigation(paintMode, current?.tab.document_id, modeReports, current?.tab.url)
   const linkNavigation = useLinkNavigation(paintMode, current?.tab.document_id, modeReports, current?.tab.url)
-  // The phone header's own navigations (address, Back, Forward, Reload) show its loading sign until the page paints.
+  // The header's own navigations (address, Back, Forward, Reload) show a loading sign until the page paints. Chrome's band draws its own.
   const headerNavigation = useBandNavigation(paintMode, current?.tab.document_id, modeReports, current?.tab.url)
-  const cancelHeaderNavigation = headerNavigation.cancel, keepHeaderNavigation = headerNavigation.keepWaiting
+  const cancelHeaderNavigation = headerNavigation.cancel, keepHeaderNavigation = headerNavigation.keepWaiting, answeredHeaderNavigation = headerNavigation.stopWaiting
   useEffect(() => { if (controller.error) cancelHeaderNavigation() }, [controller.error, cancelHeaderNavigation])
   const navigationStarts=bandNavigation.started+linkNavigation.started+headerNavigation.started,bandStarts=bandNavigation.starts,linkStarts=linkNavigation.starts,headerStarts=headerNavigation.starts
   const previewing=previewShowing(preview,current?viewKey(current):null,navigationStarts)
@@ -380,10 +380,11 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   }
   const startHeaderNavigation = (action: () => Promise<void>) => {
     const token = headerNavigation.begin()
+    keepHeaderNavigation(token)
     void action().then(
       () => {
         if (controller.error || controller.busy) cancelHeaderNavigation(token)
-        else if (controller.stillLoading) keepHeaderNavigation(token)
+        else if (!controller.stillLoading) answeredHeaderNavigation(token)
       },
       () => { cancelHeaderNavigation(token) },
     )
@@ -512,15 +513,15 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
       </div>
       <button type="button" className="kernel-browser-new-tab" aria-label="New tab" title="New tab" disabled={controller.busy} onClick={openNewTab}>+</button>
     </div>
-    <form className="kernel-browser-toolbar" onSubmit={event => { event.preventDefault(); submitAddress(url) }}>
-      {headerAvailable ? <><button type="button" className="kernel-browser-tool" aria-label="Back" title="Back" disabled={!historyAvailable || current?.tab.can_go_back !== true} onClick={() => { void controller.history("back") }}><IconArrowLeft size={18} aria-hidden="true" /></button>
-      <button type="button" className="kernel-browser-tool" aria-label="Forward" title="Forward" disabled={!historyAvailable || current?.tab.can_go_forward !== true} onClick={() => { void controller.history("forward") }}><IconArrowRight size={18} aria-hidden="true" /></button></> : null}
-      <button type="button" className="kernel-browser-tool" aria-label="Reload" title="Reload" disabled={!current} onClick={() => { void controller.reload() }}><IconReload size={18} aria-hidden="true" /></button>
+    <form className="kernel-browser-toolbar" onSubmit={event => { event.preventDefault(); startHeaderNavigation(() => submitAddress(url)) }}>
+      {headerAvailable ? <><button type="button" className="kernel-browser-tool" aria-label="Back" title="Back" disabled={!historyAvailable || current?.tab.can_go_back !== true} onClick={() => { startHeaderNavigation(() => controller.history("back")) }}><IconArrowLeft size={18} aria-hidden="true" /></button>
+      <button type="button" className="kernel-browser-tool" aria-label="Forward" title="Forward" disabled={!historyAvailable || current?.tab.can_go_forward !== true} onClick={() => { startHeaderNavigation(() => controller.history("forward")) }}><IconArrowRight size={18} aria-hidden="true" /></button></> : null}
+      <button type="button" className="kernel-browser-tool" aria-label="Reload" title="Reload" disabled={!current} onClick={() => { startHeaderNavigation(() => controller.reload()) }}><IconReload size={18} aria-hidden="true" /></button>
       <input ref={address} className="kernel-browser-omnibox" aria-label="Browser address" placeholder="Search Google or type a URL" spellCheck={false} autoComplete="off"
         // Like Chrome's omnibox, Enter hands focus back to the page: a focused field would keep its selected address (a
         // Notes selection) and hold focus away from the page's own focused element. W0-T2: the Browser window takes it, as a
         // window whose focus is on its own chrome: the navigation's new page receives it (page-navigation.ts), not the body.
-        onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); const field = event.currentTarget; submitAddress(field.value); field.blur(); field.closest<HTMLElement>("[data-room-browser]")?.focus() } }}
+        onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); const field = event.currentTarget, value = field.value; startHeaderNavigation(() => submitAddress(value)); field.blur(); field.closest<HTMLElement>("[data-room-browser]")?.focus() } }}
         value={url}
         onMouseDown={event => { keepFocusSelection.current = event.currentTarget !== document.activeElement }}
         onMouseUp={event => { if (!keepFocusSelection.current) return; keepFocusSelection.current = false; const field = event.currentTarget; if (field.value && field.selectionStart === 0 && field.selectionEnd === field.value.length) event.preventDefault() }}
@@ -547,7 +548,8 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
           {nativeBand && windowLayer ? <WindowLayer client={controller.bandClient() ?? current.client} tabId={bandTab.current!.tabId} generation={current.generation} deviceScaleFactor={current.deviceScaleFactor}
             windowGeneration={chromeWindow.window_generation} unscaled={liveResize} wanted={windowDemand.wanted} immediate={windowDemand.immediate} displayReady={controller.displayReadinessFor(current.generation, undefined, { windowGeneration: chromeWindow.window_generation, tabId: bandTab.current!.tabId })} onPainted={setWindowPainted} /> : null}
           {pages}
-          {leaving ? <div className="kernel-browser-tab-loading" role="progressbar" aria-label={`Loading ${tabLabel(incoming!.tab)}`} aria-busy="true"><span className="kernel-browser-tab-loading-bar" /><span className="kernel-browser-tab-loading-spinner" /></div> : null}
+          {leaving ? <div className="kernel-browser-tab-loading" role="progressbar" aria-label={`Loading ${tabLabel(incoming!.tab)}`} aria-busy="true"><span className="kernel-browser-tab-loading-bar" /><span className="kernel-browser-tab-loading-spinner" /></div>
+            : !phone && !nativeBand && headerNavigation.navigating && current ? <div className="kernel-browser-tab-loading" data-same-tab role="progressbar" aria-label={`Loading ${tabLabel(current.tab)}`} aria-busy="true"><span className="kernel-browser-tab-loading-bar" /></div> : null}
         </div>
         {nativeBand && native.box && popups?.length && supportsBrowserChromePopups(current.client.localDaemonProtocolVersion) ?
           <ChromePopups client={controller.bandClient() ?? current.client} tabId={bandTab.current!.tabId} generation={current.generation} deviceScaleFactor={current.deviceScaleFactor}

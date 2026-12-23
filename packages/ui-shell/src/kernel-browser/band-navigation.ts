@@ -7,7 +7,7 @@ import type { BrowserPaintMode } from "./page-runtime.js"
  * pixels show from the keypress until the Tab's new document paints: its surface reported a mode (mirror or video) after
  * the Tab's document id changed, or its mode left and re-entered mirror. The fallback bounds a keypress that navigated nothing. */
 export const BAND_NAVIGATION_FALLBACK_MS = 8000
-/** The same bound for a navigation the kernel reports as still loading: its server has not answered yet. */
+/** The same bound while the kernel has not answered a navigation, or answered that its server has not. */
 export const SLOW_NAVIGATION_MS = 60_000
 /** A new URL on the same document (a fragment jump) is its own destination: Chrome's pixels are already the page. The wait
  * lets a cross-document navigation's document id arrive after its URL. */
@@ -25,7 +25,7 @@ export function useBandNavigation(paintMode: BrowserPaintMode | null, documentId
   // Counts the navigations started here, so a preview can tell its own navigation from a later one. The ref is read by
   // callbacks that may run before the next render.
   const [started, setStarted] = useState(0), starts = useRef(0)
-  const [slow, setSlow] = useState(0)
+  const [waiting, setWaiting] = useState(0)
   const latest = useRef({ documentId, url }), submitted = useRef<{ documentId?: string; url?: string; changedAt: number | null }>({ changedAt: null })
   latest.current = { documentId, url }
   const land = useCallback(() => setNavigating(false), [])
@@ -37,17 +37,19 @@ export function useBandNavigation(paintMode: BrowserPaintMode | null, documentId
     left.current = false; submitted.current = { documentId: documentId ?? latest.current.documentId, url: latest.current.url, changedAt: null }; setNavigating(true)
     const next = ++starts.current; setStarted(next); return next
   }, [])
-  /** Navigation `at` is still loading: its sign stays until the page paints. */
-  const keepWaiting = useCallback((at: number) => { if (starts.current === at) setSlow(at) }, [])
+  /** Navigation `at` is known to be loading until `stopWaiting`: Chrome names its address before it leaves the old document, so
+   * a new URL there is no landing. */
+  const keepWaiting = useCallback((at: number) => { if (starts.current === at) setWaiting(at) }, [])
+  const stopWaiting = useCallback((at: number) => setWaiting(latest => latest === at ? 0 : latest), [])
   const onInput = useCallback((input: { kind: string; key?: string; modifiers?: number }) => {
     if (input.kind === "key" && input.key === "Enter") begin()
     else if (isBandNavigationCancelKey(input)) land()
   }, [begin, land])
   useEffect(() => {
     if (!navigating) return
-    const timer = setTimeout(() => setNavigating(false), slow === started ? SLOW_NAVIGATION_MS : BAND_NAVIGATION_FALLBACK_MS)
+    const timer = setTimeout(() => setNavigating(false), waiting === started ? SLOW_NAVIGATION_MS : BAND_NAVIGATION_FALLBACK_MS)
     return () => clearTimeout(timer)
-  }, [navigating, started, slow])
+  }, [navigating, started, waiting])
   useEffect(() => {
     if (!navigating) return
     if (paintMode !== "mirror") left.current = true
@@ -58,11 +60,11 @@ export function useBandNavigation(paintMode: BrowserPaintMode | null, documentId
     if (sent.changedAt !== null && modeReports > sent.changedAt && (paintMode === "mirror" || paintMode === "video")) land()
   }, [navigating, started, paintMode, documentId, modeReports, land])
   useEffect(() => {
-    if (!navigating || url === undefined || url === submitted.current.url || documentId !== submitted.current.documentId) return
+    if (!navigating || waiting === started || url === undefined || url === submitted.current.url || documentId !== submitted.current.documentId) return
     const timer = setTimeout(() => setNavigating(false), BAND_SAME_DOCUMENT_MS)
     return () => clearTimeout(timer)
-  }, [navigating, started, url, documentId])
-  return { navigating, started, starts, onInput, begin, cancel, keepWaiting }
+  }, [navigating, started, waiting, url, documentId])
+  return { navigating, started, starts, onInput, begin, cancel, keepWaiting, stopWaiting }
 }
 
 /** a link pressed in the mirror is a navigation the viewer cannot see yet, like an Enter in the band. A press

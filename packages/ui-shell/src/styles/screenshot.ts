@@ -82,6 +82,9 @@ export const screenshotStyles = `
 .kernel-browser-tab-loading { position: absolute; inset: 0; z-index: calc(var(--z-raised) + 2); pointer-events: none; }
 .kernel-browser-tab-loading-bar { position: absolute; left: 0; top: 0; height: var(--density-pad-block); width: 40%; background: var(--accent); animation: kernel-browser-tab-loading-bar calc(var(--ms) * 1100) ease-in-out infinite; }
 .kernel-browser-tab-loading-spinner { position: absolute; left: 50%; top: 40%; width: calc(var(--ui-text-small) * 2); height: calc(var(--ui-text-small) * 2); margin: calc(var(--ui-text-small) * -1) 0 0 calc(var(--ui-text-small) * -1); border-radius: 50%; border: calc(var(--px) * 2) solid color-mix(in srgb, var(--text) 12%, transparent); border-top-color: var(--accent); animation: kernel-browser-tab-loading-spin calc(var(--ms) * 800) linear infinite; }
+/* The page it leaves stays usable, and a page that answers at once shows no sign. */
+.kernel-browser-tab-loading[data-same-tab] { animation: kernel-browser-tab-loading-late calc(var(--ms) * 1) calc(var(--ms) * 400) both; }
+@keyframes kernel-browser-tab-loading-late { from { visibility: hidden; } to { visibility: visible; } }
 @keyframes kernel-browser-tab-loading-bar { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
 @keyframes kernel-browser-tab-loading-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .kernel-browser-tab-loading-bar, .kernel-browser-tab-loading-spinner { animation-duration: var(--ap-shimmer-duration); } }
