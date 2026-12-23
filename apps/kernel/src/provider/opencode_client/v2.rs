@@ -19,6 +19,9 @@ use super::{
 /// A fresh server answers with an empty model list until its catalog is loaded.
 const MODEL_LIST_WAIT: Duration = Duration::from_secs(15);
 const MODEL_LIST_POLL: Duration = Duration::from_millis(250);
+/// How long a list without the kernel's end mark must stay the same: OpenCode adds the
+/// models of a key, its own and those of its settings one after the other.
+const MODEL_LIST_SETTLED: Duration = Duration::from_secs(3);
 
 #[derive(Deserialize)]
 struct Answer<T> {
@@ -108,19 +111,24 @@ impl OpenCodeClient {
     }
 
     pub(super) fn v2_provider_catalog(&self) -> Result<OpenCodeProviderCatalog, DaemonError> {
-        let deadline = Instant::now() + MODEL_LIST_WAIT;
-        let mut previous = 0;
-        let models = loop {
+        let started = Instant::now();
+        let mut seen = (started, 0);
+        let (providers, models) = loop {
+            // The providers first: with the end mark there, the models read after it are all.
+            let providers: Vec<Named> = self.v2_data("/api/provider")?;
             let models: Vec<Model> = self.v2_data("/api/model")?;
-            // The list is whole once a second look finds no more of it.
-            if !models.is_empty() && models.len() == previous {
-                break models;
+            if models.len() != seen.1 {
+                seen = (Instant::now(), models.len());
             }
-            previous = models.len();
-            if Instant::now() >= deadline {
-                if previous > 0 {
-                    break models;
-                }
+            let whole = providers
+                .iter()
+                .any(|provider| provider.id == crate::provider::opencode::MODEL_LIST_END)
+                || seen.0.elapsed() >= MODEL_LIST_SETTLED;
+            let late = started.elapsed() >= MODEL_LIST_WAIT;
+            if !models.is_empty() && (whole || late) {
+                break (providers, models);
+            }
+            if late {
                 return Err(self.protocol_error(
                     "provider_catalog",
                     "OpenCode has not loaded its model list yet; retry".to_string(),
@@ -128,7 +136,6 @@ impl OpenCodeClient {
             }
             std::thread::sleep(MODEL_LIST_POLL);
         };
-        let providers: Vec<Named> = self.v2_data("/api/provider")?;
         let default: Option<ModelRef> = self.v2_data("/api/model/default")?;
         Ok(catalog(models, &providers, default))
     }

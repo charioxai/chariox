@@ -57,7 +57,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/model/default":
             self._send(200, json.dumps({"data": {"id": "test-model", "providerID": "opencode"}}))
         elif path == "/api/provider":
-            self._send(200, json.dumps({"data": [{"id": "opencode", "name": "OpenCode"}]}))
+            self._send(200, json.dumps({"data": [{"id": "opencode", "name": "OpenCode"}, {"id": "chariox-model-list-end"}]}))
         elif path == "/api/session/active":
             self._send(200, json.dumps({"data": {}}))
         elif path == "/api/agent" or path.endswith("/message"):

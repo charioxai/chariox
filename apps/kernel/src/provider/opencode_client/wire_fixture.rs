@@ -48,6 +48,7 @@ pub(crate) fn models(request_line: &str, providers: &[(&str, &[&str])]) -> Optio
         "/api/provider" => providers
             .iter()
             .map(|(provider, _)| json!({"id": provider, "name": provider}))
+            .chain([json!({"id": crate::provider::opencode::MODEL_LIST_END, "name": "Chariox"})])
             .collect(),
         _ => return None,
     };

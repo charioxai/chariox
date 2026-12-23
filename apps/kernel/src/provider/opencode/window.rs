@@ -209,6 +209,9 @@ fn without_keys(path: &str, answer: Vec<u8>) -> Result<Vec<u8>, DaemonError> {
         answer = models.into();
     } else {
         empty_settings(&mut answer);
+        if let Some(listed) = answer["data"].as_array_mut() {
+            listed.retain(|entry| entry["id"] != super::MODEL_LIST_END);
+        }
     }
     serde_json::to_vec(&answer).map_err(unreadable)
 }
