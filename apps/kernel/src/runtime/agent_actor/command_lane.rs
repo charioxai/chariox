@@ -67,6 +67,7 @@ pub(super) struct AgentCommandEnvelope {
     pub(super) external_grant_id: Option<String>,
     /// MP-08/MP-11: keep the submitting turn, including a missing binding.
     pub(super) sudo_binding: Option<(String, String)>,
+    pub(super) agent_user: Option<String>,
     pub(super) command: AgentCommand,
     /// A revocable transport's mark that this command has not begun: a cancelled one is skipped.
     pub(super) start_gate: Option<crate::runtime::start_gate::StartGate>,
@@ -127,6 +128,7 @@ impl AgentRuntime {
             telemetry: telemetry.clone(),
             external_grant_id,
             sudo_binding,
+            agent_user: kernel_command.agent_user(),
             command,
             start_gate,
             result_tx,
@@ -302,7 +304,10 @@ async fn run_agent_command(
                         ),
                         None => executor.clone(),
                     };
-                    executor.execute(envelope.command).await
+                    executor
+                        .with_agent_user(envelope.agent_user)
+                        .execute(envelope.command)
+                        .await
                 }
             }
         })

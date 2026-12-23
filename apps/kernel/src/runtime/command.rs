@@ -60,6 +60,18 @@ impl KernelCommand {
         .then(|| self.caller.caller_id.clone())
     }
 
+    /// The user an agent acts for, when an agent sent this command; `None` for everyone else.
+    pub(crate) fn agent_user(&self) -> Option<String> {
+        matches!(
+            self.caller.connection_class,
+            Some(
+                crate::local::KernelConnectionClass::ExternalAgent
+                    | crate::local::KernelConnectionClass::KernelAgent
+            )
+        )
+        .then(|| command_caller_user_id(self))
+    }
+
     /// A command a kernel owner's Room agent sent through its reach tools.
     pub(crate) fn reach_caller_id(&self) -> Option<String> {
         (self.caller.connection_class == Some(crate::local::KernelConnectionClass::KernelAgent)

@@ -2497,6 +2497,7 @@ impl KernelRuntimeOwnedState {
         attachment_id: &str,
         prompt_id: &str,
         prompt_text: &str,
+        agent_user: Option<&str>,
     ) -> Result<crate::app::KernelQueuedPromptUpdate, DaemonError> {
         let attachment = self.ensure_attachment_in_session(session_id, attachment_id)?;
         let target_agent = self.agent_store.get_agent(agent_id)?;
@@ -2530,7 +2531,13 @@ impl KernelRuntimeOwnedState {
             None => {
                 let goal = super::agent_goal_runtime::parse_goal_prompt(prompt_text)?;
                 if goal.is_some() {
-                    self.validate_goal_request(session_id, agent_id, attachment_id, prompt_id)?;
+                    self.validate_goal_request(
+                        session_id,
+                        agent_id,
+                        attachment_id,
+                        prompt_id,
+                        agent_user,
+                    )?;
                 }
                 let text = goal
                     .as_ref()

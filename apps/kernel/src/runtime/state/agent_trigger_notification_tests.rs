@@ -565,6 +565,7 @@ async fn edited_queued_notification(rig: &Rig) {
             &rig.attachment_id,
             queued.id(),
             EDITED_NOTIFICATION,
+            None,
         )
         .unwrap();
 }

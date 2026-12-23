@@ -640,7 +640,9 @@ impl KernelRuntimeState {
         if durable_work {
             self.owned.admit_agent_task(&prepared)?;
             // A sudo entry never waits in the queue (it retries instead), so its goal starts now.
-            self.owned.admit_goal_prompt(&mut prepared, false)?;
+            // The person approved this request with a passkey, whoever typed it.
+            self.owned
+                .admit_goal_prompt(&mut prepared, false, Some(session.owner_user_id()))?;
         }
         // Provider launch and concurrent ordinary submissions can leave the
         // target busy. Retry without ever admitting a durable queued prompt.

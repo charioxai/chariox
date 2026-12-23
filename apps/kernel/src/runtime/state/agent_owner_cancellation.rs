@@ -33,7 +33,7 @@ impl KernelRuntimeState {
                 self.authorize_current_external_command()?;
                 return Ok(owner);
             }
-            if command.caller.metaagent_id.is_some() {
+            if command.caller.metaagent_id.is_some() || command.agent_user().is_some() {
                 return Ok(owner);
             }
             return Err(crate::durable_state::agent_lifecycle::error(
@@ -41,13 +41,10 @@ impl KernelRuntimeState {
             ));
         }
         let attachment = self.owned.ensure_attachment_in_session(room, attachment)?;
-        if !command.is_terminal_caller()
-            || attachment.owner_user_id() != owner
-            || !matches!(
-                attachment.capability_level(),
-                crate::attachment::ClientCapabilityLevel::FullTerminal
-                    | crate::attachment::ClientCapabilityLevel::InteractiveStructured
-            )
+        // Work with a goal is cancelled here too, so an agent may bring its own attachment, as for
+        // `/goal`.
+        if !(command.is_terminal_caller() || command.agent_user().is_some())
+            || !super::agent_goal_runtime::may_control_goals(&attachment, &owner)
         {
             return Err(crate::durable_state::agent_lifecycle::error(
                 "only the room owner terminal can cancel an agent's wait or timer",

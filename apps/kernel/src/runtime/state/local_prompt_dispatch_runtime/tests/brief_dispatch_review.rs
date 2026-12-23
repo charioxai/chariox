@@ -950,7 +950,7 @@ async fn goal_objective_survives_registered_room_values() {
     runtime.owned.admit_agent_task(&prepared).unwrap();
     runtime
         .owned
-        .admit_goal_prompt(&mut prepared, false)
+        .admit_goal_prompt(&mut prepared, false, None)
         .unwrap();
     let goals: Vec<_> = runtime
         .owned
@@ -1215,6 +1215,7 @@ async fn an_edited_queued_goal_starts_with_the_edited_objective() {
             &fixture.attachment_id,
             fixture.queued.id(),
             text,
+            None,
         )
     };
     let edited = edit("/goal --interval 5 ship C").await.unwrap().prompt;

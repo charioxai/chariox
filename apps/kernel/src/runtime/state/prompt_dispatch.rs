@@ -661,8 +661,9 @@ impl KernelRuntimeState {
         &self,
         prepared: crate::app::KernelPreparedPromptSubmission,
         authority: Option<(&str, &crate::local::LocalDaemonRequest)>,
+        agent_user: Option<&str>,
     ) -> Result<crate::app::KernelPromptSubmission, DaemonError> {
-        self.submit_prepared_prompt_authorized(prepared, true, authority, None)
+        self.submit_prepared_prompt_authorized(prepared, true, authority, None, agent_user)
             .await
     }
 
@@ -671,7 +672,7 @@ impl KernelRuntimeState {
         prepared: crate::app::KernelPreparedPromptSubmission,
         allow_queue: bool,
     ) -> Result<crate::app::KernelPromptSubmission, DaemonError> {
-        self.submit_prepared_prompt_authorized(prepared, allow_queue, None, None)
+        self.submit_prepared_prompt_authorized(prepared, allow_queue, None, None, None)
             .await
     }
 
@@ -680,7 +681,7 @@ impl KernelRuntimeState {
         prepared: crate::app::KernelPreparedPromptSubmission,
         claim: Option<&crate::session::AgentTriggerDispatch>,
     ) -> Result<crate::app::KernelPromptSubmission, DaemonError> {
-        self.submit_prepared_prompt_authorized(prepared, true, None, claim)
+        self.submit_prepared_prompt_authorized(prepared, true, None, claim, None)
             .await
     }
 
@@ -774,6 +775,7 @@ impl KernelRuntimeState {
         allow_queue: bool,
         authority: Option<(&str, &crate::local::LocalDaemonRequest)>,
         trigger_claim: Option<&crate::session::AgentTriggerDispatch>,
+        agent_user: Option<&str>,
     ) -> Result<crate::app::KernelPromptSubmission, DaemonError> {
         // MP-08 / MP-11: delegated prompts also retain the room caller's epoch
         // and typed authority, including after waiting to launch a cold peer.
@@ -821,7 +823,7 @@ impl KernelRuntimeState {
                 &prepared.session_id,
                 prepared.prompt.target_agent_id(),
             )?;
-            owned.validate_goal_prompt(&prepared)?;
+            owned.validate_goal_prompt(&prepared, agent_user)?;
             self.refresh_unknown_prompt_account(
                 &prepared.session_id,
                 prepared.prompt.target_agent_id(),
@@ -898,7 +900,8 @@ impl KernelRuntimeState {
                 &prepared,
                 awaiting_vault || prepared.prompt.launch_wait().is_some(),
             )?;
-            self.owned.admit_goal_prompt(&mut prepared, goal_waits)?;
+            self.owned
+                .admit_goal_prompt(&mut prepared, goal_waits, agent_user)?;
             let delegated_parent = self.delegated_prompt_parent()?;
             // Boxed: keeps the outer submission future small on deep call stacks.
             let submission = Box::pin(async {
@@ -1841,6 +1844,7 @@ impl KernelRuntimeState {
         attachment_id: &str,
         prompt_id: &str,
         prompt: &str,
+        agent_user: Option<&str>,
     ) -> Result<crate::app::KernelQueuedPromptUpdate, DaemonError> {
         {
             self.owned.update_queued_prompt(
@@ -1849,6 +1853,7 @@ impl KernelRuntimeState {
                 attachment_id,
                 prompt_id,
                 prompt,
+                agent_user,
             )
         }
     }

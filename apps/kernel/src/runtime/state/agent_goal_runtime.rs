@@ -29,6 +29,29 @@ pub(super) fn is_goal_continuation_turn(task: &AgentTaskExecution, prompt_id: &s
     task.goal.as_ref().is_some_and(|goal| !goal.paused)
 }
 
+fn is_terminal_attachment(attachment: &crate::attachment::RuntimeAttachment) -> bool {
+    matches!(
+        attachment.capability_level(),
+        crate::attachment::ClientCapabilityLevel::FullTerminal
+            | crate::attachment::ClientCapabilityLevel::InteractiveStructured
+    )
+}
+
+/// `attach_for_caller` gives every caller that is no terminal this level.
+fn is_agent_attachment(attachment: &crate::attachment::RuntimeAttachment) -> bool {
+    attachment.capability_level() == crate::attachment::ClientCapabilityLevel::AutomationOnly
+}
+
+/// A control arrives only as the request of the owner's terminal or of an agent that acts for the
+/// owner; the router checks that before it gets here.
+pub(super) fn may_control_goals(
+    attachment: &crate::attachment::RuntimeAttachment,
+    owner: &str,
+) -> bool {
+    attachment.owner_user_id() == owner
+        && (is_terminal_attachment(attachment) || is_agent_attachment(attachment))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct GoalPrompt {
     pub objective: String,
@@ -144,12 +167,16 @@ impl KernelRuntimeOwnedState {
         Ok(())
     }
 
+    /// `agent_user`: whom the agent acts for that sent this request itself. An agent's attachment
+    /// is always an automated one, and so are those that deliver schedules, App prompts and
+    /// messages; their words may come from outside, so without a sending agent they start no goal.
     pub(super) fn validate_goal_request(
         &self,
         session_id: &str,
         agent_id: &str,
         attachment_id: &str,
         prompt_id: &str,
+        agent_user: Option<&str>,
     ) -> Result<(), DaemonError> {
         if !self.config_projection.snapshot().room_agent_tools {
             return Err(ledger::error(
@@ -159,12 +186,12 @@ impl KernelRuntimeOwnedState {
         let attachment = self.ensure_attachment_in_session(session_id, attachment_id)?;
         let session = self.session_store.get_session(session_id)?;
         let agent = self.agent_store.get_agent(agent_id)?;
+        let agent_of_owner = agent_user.is_some_and(|user| {
+            self.room_member_user_id_in(session.owner_user_id(), user) == session.owner_user_id()
+        });
         if attachment.owner_user_id() != session.owner_user_id()
-            || !matches!(
-                attachment.capability_level(),
-                crate::attachment::ClientCapabilityLevel::FullTerminal
-                    | crate::attachment::ClientCapabilityLevel::InteractiveStructured
-            )
+            || !(is_terminal_attachment(&attachment)
+                || (agent_of_owner && is_agent_attachment(&attachment)))
             || agent.session_id() != session.id()
             || agent.is_metaagent()
         {
@@ -199,6 +226,7 @@ impl KernelRuntimeOwnedState {
     pub(super) fn validate_goal_prompt(
         &self,
         prepared: &crate::app::KernelPreparedPromptSubmission,
+        agent_user: Option<&str>,
     ) -> Result<(), DaemonError> {
         if parse_goal_prompt(prepared.prompt.prompt())?.is_none() {
             return Ok(());
@@ -208,6 +236,7 @@ impl KernelRuntimeOwnedState {
             prepared.prompt.target_agent_id(),
             prepared.prompt.source_attachment_id(),
             prepared.prompt.id(),
+            agent_user,
         )
     }
 
@@ -218,11 +247,12 @@ impl KernelRuntimeOwnedState {
         &self,
         prepared: &mut crate::app::KernelPreparedPromptSubmission,
         waits_in_queue: bool,
+        agent_user: Option<&str>,
     ) -> Result<(), DaemonError> {
         let Some(goal) = parse_goal_prompt(prepared.prompt.prompt())? else {
             return Ok(());
         };
-        self.validate_goal_prompt(prepared)?;
+        self.validate_goal_prompt(prepared, agent_user)?;
         if waits_in_queue {
             prepared.prompt = prepared
                 .prompt
@@ -1045,14 +1075,7 @@ impl KernelRuntimeState {
         let attachment = self
             .owned
             .ensure_attachment_in_session(session.id(), &request.attachment_id)?;
-        if session.owner_user_id() != owner
-            || attachment.owner_user_id() != owner
-            || !matches!(
-                attachment.capability_level(),
-                crate::attachment::ClientCapabilityLevel::FullTerminal
-                    | crate::attachment::ClientCapabilityLevel::InteractiveStructured
-            )
-        {
+        if session.owner_user_id() != owner || !may_control_goals(&attachment, owner) {
             return Err(ledger::error("only the room owner controls a goal"));
         }
         let rest = rest.strip_prefix(action).unwrap_or_default().trim();
@@ -1181,14 +1204,7 @@ impl KernelRuntimeState {
         let attachment = self
             .owned
             .ensure_attachment_in_session(session.id(), &request.attachment_id)?;
-        if session.owner_user_id() != owner
-            || attachment.owner_user_id() != owner
-            || !matches!(
-                attachment.capability_level(),
-                crate::attachment::ClientCapabilityLevel::FullTerminal
-                    | crate::attachment::ClientCapabilityLevel::InteractiveStructured
-            )
-        {
+        if session.owner_user_id() != owner || !may_control_goals(&attachment, owner) {
             return Err(ledger::error("only the room owner controls a goal"));
         }
         let task = self

@@ -36,6 +36,11 @@ impl AgentRuntimeCommandExecutor {
         }
     }
 
+    pub(super) fn with_agent_user(mut self, agent_user: Option<String>) -> Self {
+        self.prompt_commands = self.prompt_commands.with_agent_user(agent_user);
+        self
+    }
+
     pub(super) fn with_external_authority(
         &self,
         grant_id: String,

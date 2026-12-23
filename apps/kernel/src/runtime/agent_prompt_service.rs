@@ -12,6 +12,8 @@ use crate::session::{PromptCompletion, PromptQueueItem};
 pub(crate) struct AgentPromptCommandService {
     state: KernelRuntimeState,
     external_authority: Option<(String, crate::local::LocalDaemonRequest)>,
+    /// Whom the agent acts for that sent this command; `None` for a terminal and for the kernel.
+    agent_user: Option<String>,
     provider_runtime_lanes: ProviderRunOperationLanes,
 }
 
@@ -57,6 +59,7 @@ impl AgentPromptCommandService {
         Self {
             state,
             external_authority: None,
+            agent_user: None,
             provider_runtime_lanes,
         }
     }
@@ -74,6 +77,11 @@ impl AgentPromptCommandService {
             .with_sudo_binding(sudo_binding);
         service.external_authority = Some((grant_id, request));
         service
+    }
+
+    pub(crate) fn with_agent_user(mut self, agent_user: Option<String>) -> Self {
+        self.agent_user = agent_user;
+        self
     }
 
     pub(crate) fn authorize_command(&self) -> Result<(), DaemonError> {
@@ -95,7 +103,11 @@ impl AgentPromptCommandService {
         let prompt_id = prepared.prompt.id().to_string();
         match self
             .state
-            .submit_prepared_prompt_with_external_authority(prepared, self.request_authority())
+            .submit_prepared_prompt_with_external_authority(
+                prepared,
+                self.request_authority(),
+                self.agent_user.as_deref(),
+            )
             .await
         {
             Ok(submission) => Ok(submission),
@@ -225,6 +237,7 @@ impl AgentPromptCommandService {
                 attachment_id,
                 prompt_id,
                 prompt,
+                self.agent_user.as_deref(),
             )
             .await
     }

@@ -1503,8 +1503,10 @@ paths fail visibly instead of fabricating acceptance.
 
 ## 3.3.6 Hybrid Goals (MP-08 / MP-09 / MP-10 / MP-11, A12)
 
-With room agent tools enabled, owner terminal prompts `/goal [--interval N]
-<objective>` enter ordinary prompt admission on the focused ordinary agent.
+With room agent tools enabled, `/goal [--interval N] <objective>` prompts of the owner's
+terminal, or of an agent that acts for the owner, enter ordinary prompt admission on the
+focused ordinary agent. The same two may pause, resume, edit and cancel a goal. A schedule, an
+App or a message never starts one: only a prompt that its sender submitted itself does.
 The interval defaults to 10 minutes and accepts 1–60. `/sudo /goal` uses the
 existing fresh elevation interaction; goal and elevation duration remain
 independent. Delegates inherit neither goal mode nor elevation.
