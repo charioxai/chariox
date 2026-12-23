@@ -85,7 +85,9 @@ export const screenshotStyles = `
 @keyframes kernel-browser-tab-loading-bar { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
 @keyframes kernel-browser-tab-loading-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .kernel-browser-tab-loading-bar, .kernel-browser-tab-loading-spinner { animation-duration: var(--ap-shimmer-duration); } }
-.kernel-browser-notice { position: absolute; left: var(--ap-gap); bottom: var(--ap-gap); z-index: calc(var(--z-raised) + 2); max-width: min(40rem, calc(100% - var(--ap-gap) * 2)); margin: 0; padding: var(--density-gap) var(--ap-gap); border-radius: var(--agent-pane-radius); background: var(--surface-selected); color: var(--text); }
+/* The page below a notice stays clickable; only its button takes the pointer. */
+.kernel-browser-notice { pointer-events: none; position: absolute; left: var(--ap-gap); bottom: var(--ap-gap); z-index: calc(var(--z-raised) + 2); max-width: min(40rem, calc(100% - var(--ap-gap) * 2)); margin: 0; padding: var(--density-gap) var(--ap-gap); border-radius: var(--agent-pane-radius); background: var(--surface-selected); color: var(--text); }
+.kernel-browser-notice-action { pointer-events: auto; }
 /* Stands above the "Video fallback" notice, which has the same corner. */
 .kernel-browser-typing-lost { bottom: calc(var(--ap-gap) * 2 + 2.5rem); }
 .screenshot-kernel-browser-surface { background: var(--paper); display: block; width: 100%; height: 100%; object-fit: contain; touch-action: none; touch-action: pinch-zoom; }
