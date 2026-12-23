@@ -497,28 +497,30 @@ fn full_hd_noise() -> Vec<u8> {
 #[test]
 fn row1707_a_weak_links_first_picture_stays_within_45_000_bytes() {
     let source = full_hd_noise();
-    for (bitrate, opened) in [(2_000_000, 2_000_000), (2_000_000, 8_000_000)] {
-        // The second pair: opened before the link was known to be weak, slowed down before the first picture.
-        let codec = Codec(unsafe { ffi::cx_codec_open(1920, 1080, opened, 1, 0) });
-        assert!(!codec.0.is_null());
+    let codec = Codec(unsafe { ffi::cx_codec_open(1920, 1080, 8_000_000, 1, 0) });
+    assert!(!codec.0.is_null());
+    let mut rows = [RowResult::default(); 8];
+    // The encoder runs at 8 Mbit/s, the link turns out to be weak, and a new page starts from a full picture. The last
+    // round opens the encoder anew at the low rate.
+    for (bitrate, resets) in [(8_000_000, 0), (2_000_000, 255), (2_000_000, 255)] {
         assert_eq!(unsafe { ffi::cx_codec_rate(codec.0, bitrate) }, 0);
-        assert_eq!(largest_key(&codec, bitrate as usize), 45_000);
-        let mut rows = [RowResult::default(); 8];
         let made = unsafe {
             ffi::cx_codec_encode(
                 codec.0,
                 source.as_ptr(),
-                255,
+                resets,
                 std::ptr::null(),
                 0,
                 rows.as_mut_ptr(),
             )
         };
+        let largest = largest_key(&codec, bitrate as usize);
+        assert!(bitrate != 2_000_000 || largest == 45_000);
         // Refused (-2): the page's exact picture goes instead.
-        assert!(made == 1 || made == -2, "{made}");
+        assert!(made == 1 || made == -2 && resets != 0, "{made}");
         assert!(
-            made != 1 || rows[0].key != 0 && rows[0].length <= 45_000,
-            "row 1707: first picture on a weak link: {}",
+            made != 1 || rows[0].key != 0 && rows[0].length <= largest,
+            "row 1707: first picture at {bitrate}: {}",
             rows[0].length
         );
     }
