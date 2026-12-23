@@ -5,6 +5,7 @@ import { existsSync } from "node:fs"
 import { join } from "node:path"
 import test from "node:test"
 import { chromium } from "playwright-core"
+import { phoneShellStyles } from "@chariox/ui-shell/terminal-os/phone-shell-styles"
 import { terminalOsStyles } from "@chariox/ui-shell/terminal-os/styles"
 
 const executablePath = [process.env.CHROME_PATH, "/usr/bin/google-chrome", "/usr/bin/chromium", chromium.executablePath()].find(path => path && existsSync(path))
@@ -106,6 +107,25 @@ test("a menu's second list is placed on the screen, not inside the menu", { time
         blurred: [getComputedStyle(parent), getComputedStyle(parent, "::before")].filter(style => style.backdropFilter.includes("blur")).length }
     })
     assert.deepEqual(seen, { left: 990, top: 117, onTop: true, blurred: 1 }, menu)
+  }
+})
+
+// A Room's second view (its Workflows) has no header of its own on the phone: it must not keep an empty row for it.
+test("a Room's Workflows take the whole height on the phone", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  for (const [width, header] of [[390, 0], [1440, 1]]) {
+    const page = await browser.newPage({ viewport: { width, height: 700 } })
+    await page.setContent(`<!doctype html><html data-theme="light"><style>${terminalOsStyles}${phoneShellStyles}</style><body style="margin:0"><div class="terminal-os"><div class="shell variant-a"><div class="room-views-layout has-secondary" data-phone-service-layout="workbench" style="height: 600px; width: ${width}px">
+      <div class="room-secondary-views"><div class="room-secondary-tiles"><div class="room-secondary-column"><section class="workspace-surface room-view-surface secondary-view view-focused">
+        <header class="workspace-related-header room-view-header">Workflows</header><section id="workflows" class="workspace-surface workspace-workflow"><p>Create Workflow</p></section>
+      </section></div></div></div></div></div></div></body></html>`)
+    const seen = await page.evaluate(() => ({ height: Math.round(document.getElementById("workflows").getBoundingClientRect().height), header: Math.round(document.querySelector(".room-view-header").getBoundingClientRect().height) }))
+    assert.equal(seen.header > 0, header > 0, `${width}: the header of the view`)
+    assert.ok(Math.abs(seen.height + seen.header - 600) <= 2, `${width}: ${seen.height} of 600 px`)
+    await page.close()
   }
 })
 

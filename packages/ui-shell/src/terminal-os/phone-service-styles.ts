@@ -27,6 +27,8 @@ export const phoneServiceStyles = `
   .terminal-os .shell .room-views-layout[data-phone-service-layout] :is(.room-secondary-views,.room-secondary-tiles,.room-secondary-column) { display: contents; }
   .terminal-os .shell .room-views-layout[data-phone-service-layout] :is(.room-view-separator,.room-view-header,.room-view-surface:not(.view-focused),.room-view-surface[hidden]) { display: none; }
   .terminal-os .shell .room-views-layout .room-view-surface.view-focused[data-phone-service-menu-surface="true"] { grid-template-rows: minmax(0,1fr); grid-area: 1 / 1; }
+  /* The header of a second view is not shown here, so its row goes too: the Workflows of a Room get the whole height. */
+  .terminal-os .shell .room-views-layout[data-phone-service-layout] .room-view-surface.view-focused.secondary-view { grid-template-rows: minmax(0,1fr); }
   .terminal-os .shell .settings-shell { grid-template: minmax(0,1fr) / minmax(0,1fr); }
   .terminal-os .shell .settings-shell > [hidden] { display: none; }
   .terminal-os .shell .settings-shell > :is(.inner-panel,.room-workspace):not([hidden]) {
