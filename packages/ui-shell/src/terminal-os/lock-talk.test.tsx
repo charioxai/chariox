@@ -23,12 +23,15 @@ async function lockedPhone(t: TestContext) {
   const shell = await mount(t, { compact: true })
   const asked: unknown[] = []
   let shown: Record<string, unknown> | undefined
+  let late: Promise<void> | undefined
   const send = shell.kernel.send.bind(shell.kernel)
   shell.kernel.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
     const command = (request as { Device?: { command?: { op?: string; action?: string } } }).Device?.command
     if (command?.op !== "lock" || command.action !== "talk") return send<T>(request)
     asked.push(command)
-    return { Device: { result: { op: "lock", lock: { ...locked, talk: shown } } } } as T
+    const answer = { Device: { result: { op: "lock", lock: { ...locked, talk: shown } } } } as T
+    await late
+    return answer
   }
   const says = async (lock: Record<string, unknown>) => {
     await act(async () => {
@@ -50,7 +53,13 @@ async function lockedPhone(t: TestContext) {
   assert.ok(shell.doc.querySelector("[data-lock-cover]"))
   const text = (selector: string) => shell.doc.querySelector(selector)?.textContent ?? null
   const hears = (state: string, words = "", levels?: readonly number[], answer?: string) => says({ ...locked, talk: shown = { state, words, agent: "Sol", ...(levels ? { levels } : {}), ...(answer ? { answer } : {}) } })
-  return { ...shell, says, hears, text, asked }
+  /** Holds the answers to a tap back until the returned function is called. */
+  const holdAnswers = () => {
+    let release = () => {}
+    late = new Promise<void>(resolve => { release = resolve })
+    return () => act(async () => { late = undefined; release(); await new Promise(resolve => setTimeout(resolve, 60)) })
+  }
+  return { ...shell, says, hears, text, asked, holdAnswers }
 }
 
 test("the locked phone says that it listens, shows the words, and nothing else of the phone", async t => {
@@ -125,6 +134,16 @@ test("a tap on the microphone stops, and Talk again starts, with an answer at on
     assert.equal(phone.text(".device-lock-talk-status"), "Listening")
     assert.equal(phone.doc.querySelector("[data-action='lock-talk-again']"), null)
   }
+})
+
+test("the late answer to a tap never hides that the phone listens", async t => {
+  const phone = await lockedPhone(t)
+  await phone.hears("heard", "What is the weather today?")
+  const answers = phone.holdAnswers()
+  await phone.click("[data-action='lock-talk-again']")
+  await phone.hears("listening")
+  await answers()
+  assert.equal(phone.text(".device-lock-talk-status"), "Listening")
 })
 
 test("the PIN pad opened meanwhile still says that the phone listens, and a new double press closes it", async t => {
