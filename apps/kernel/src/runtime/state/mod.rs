@@ -314,6 +314,9 @@ pub(crate) struct KernelRuntimeState {
     peer_file_watches: Arc<file_watch_runtime::PeerFileWatches>,
     /// One pass at a time deletes the peers whose creator ended.
     created_peer_release: Arc<tokio::sync::Mutex<()>>,
+    /// The mark of the phone sign-in notices this machine read last.
+    pub(in crate::runtime) phone_sign_in_notices_read:
+        crate::runtime::person_inbox::phone_sign_in::NoticesRead,
     /// When Cloud's kernel directory was last read, and the kernels it listed as unlinked.
     unlinked_kernels: Arc<std::sync::Mutex<Option<UnlinkedKernels>>>,
     lifecycle_sweeps: lifecycle_sweep_flight::SweepFlight,
@@ -1437,6 +1440,7 @@ impl KernelRuntimeState {
             app_agent_prompts: Default::default(),
             peer_file_watches: Default::default(),
             created_peer_release: Default::default(),
+            phone_sign_in_notices_read: Default::default(),
             unlinked_kernels: Default::default(),
             lifecycle_sweeps: Default::default(),
             slice_auth_inspections: Default::default(),

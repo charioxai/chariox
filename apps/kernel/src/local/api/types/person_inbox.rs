@@ -218,6 +218,8 @@ pub enum PersonInboxNoticeAction {
         item_data: Option<serde_json::Value>,
         label: String,
     },
+    /// Signs out the device this card tells of: `InboxCardChange::SignOut` on the card.
+    SignOutDevice { label: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -261,6 +263,9 @@ pub enum InboxCardChange {
     /// Closes the notice for every client (individual dismiss or group Clear); needs-you cards
     /// leave when answered or dismissed.
     Dismiss {},
+    /// Signs out the device that the person signed in with their phone and that this card tells of,
+    /// then closes the card. Any other card refuses.
+    SignOut {},
 }
 
 /// A muted origin's notices arrive read. Needs-you cards cannot be muted: an agent waits on them.

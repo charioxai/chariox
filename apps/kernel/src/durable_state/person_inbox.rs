@@ -27,6 +27,8 @@ pub(crate) const DEVICE_NOTICE_PREFIX: &str = "device:";
 const DEVICE_NOTICE_PATTERN: &str = "device:*";
 /// Origin prefix of the notices the kernel raises from what its presence source tells (row 682).
 pub(crate) const KERNEL_PRESENCE_NOTICE_PREFIX: &str = "kernel-presence:";
+/// Origin prefix of the notices about devices the person signed in with their phone (row 1926).
+pub(crate) const PHONE_SIGN_IN_NOTICE_PREFIX: &str = "phone-sign-in:";
 /// Origin prefix of FYI notices posted by installed Chariox Apps (`host.notify_person`, Row 1403).
 pub(crate) const APP_NOTIFY_NOTICE_PREFIX: &str = "app-notify:";
 const WORKFLOW_START_NOTICE_PATTERN: &str = "workflow-start:*";
@@ -101,14 +103,21 @@ impl StoredNotice {
         self.session_id.is_empty() && self.agent_id.starts_with(DEVICE_NOTICE_PREFIX)
     }
 
+    pub(crate) fn is_phone_sign_in(&self) -> bool {
+        self.session_id.is_empty() && self.agent_id.starts_with(PHONE_SIGN_IN_NOTICE_PREFIX)
+    }
+
     pub(crate) fn is_app_notice(&self) -> bool {
         self.session_id.is_empty() && self.agent_id.starts_with(APP_NOTIFY_NOTICE_PREFIX)
     }
 
-    /// A notice the kernel raised about a machine, the connected service's or its own, in the
-    /// registered words of the Inbox notice card.
+    /// A notice the kernel raised about a machine or a signed-in device, the connected service's
+    /// or its own, in the registered words of the Inbox notice card.
     pub(crate) fn is_machine_notice(&self) -> bool {
-        self.is_cloud_machine() || self.is_device() || self.is_kernel_presence()
+        self.is_cloud_machine()
+            || self.is_device()
+            || self.is_kernel_presence()
+            || self.is_phone_sign_in()
     }
 
     pub(crate) fn is_workflow_relink(&self) -> bool {
@@ -369,7 +378,7 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
                         "DELETE FROM person_inbox_snoozes WHERE owner_user_id = ?1 AND card_id = ?2",
                         params![state.owner_user_id, card_id],
                     )?,
-                    InboxCardChange::Dismiss {} => {
+                    InboxCardChange::Dismiss {} | InboxCardChange::SignOut {} => {
                         tx.execute(
                             "UPDATE person_inbox_notices SET dismissed = 1, read = 1
                             WHERE owner_user_id = ?1 AND card_id = ?2",

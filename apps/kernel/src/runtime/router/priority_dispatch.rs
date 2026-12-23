@@ -672,11 +672,12 @@ impl CommandRouter {
                 boxed_handler(|| async move { self.write_person_asset(&command, request).await })
             }
             LocalDaemonRequest::SetInboxCardState(request) => boxed_handler(|| async move {
-                crate::runtime::person_inbox::execute_set_inbox_card_state(
+                crate::runtime::person_inbox::phone_sign_in::set_inbox_card_state(
                     &self.runtime_state,
                     request,
                     &command.caller,
                 )
+                .await
             }),
             LocalDaemonRequest::SetInboxMute(request) => boxed_handler(|| async move {
                 crate::runtime::person_inbox::execute_set_inbox_mute(

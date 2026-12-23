@@ -8,6 +8,7 @@ mod native_skills_foundation;
 mod output_seen;
 mod pane_feed;
 mod person_inbox;
+mod phone_sign_ins;
 mod prompt_lifecycle;
 mod prompt_routing;
 mod runtime_interactions;

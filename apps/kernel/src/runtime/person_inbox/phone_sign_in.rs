@@ -1,0 +1,277 @@
+//! A device the person signed in with their phone, and a phone that may now do so, are told once in
+//! the Inbox of every machine of the person. The connected service keeps what was not yet dismissed;
+//! its check-in answer carries a mark that changes with it, so a machine reads the notices only when
+//! the mark differs from the last one it read.
+use super::*;
+use crate::config::PersistedCloudRelayProfile;
+use crate::durable_state::{PHONE_SIGN_IN_NOTICE_PREFIX, RETENTION_MS};
+use crate::runtime::cloud_api_client::{
+    clear_phone_sign_in_notice, end_phone_sign_in, read_phone_sign_in_notices, PhoneSignInNotice,
+};
+
+const SIGNED_IN: &str = "signed_in";
+const PHONE_ALLOWED: &str = "phone_allowed";
+
+/// The mark of the notices this machine read last; `None` until its first check-in.
+pub(crate) type NoticesRead = Arc<tokio::sync::Mutex<Option<Option<String>>>>;
+
+/// What one read of the open notices changes in the Inbox.
+#[derive(Debug, PartialEq)]
+struct Plan {
+    raise: Vec<StoredNotice>,
+    clear: Vec<String>,
+}
+
+/// The same card on every machine, so a client shows it once. A phone that is allowed again is a
+/// new card.
+fn card_id(kind: &str, id: &str, at_ms: u64) -> String {
+    format!("{PHONE_SIGN_IN_NOTICE_PREFIX}{kind}:{at_ms}:{id}")
+}
+
+/// Kind and id of the notice a card tells, as the connected service names it.
+fn told_by(card_id: &str) -> Option<(&'static str, &str)> {
+    let mut parts = card_id
+        .strip_prefix(PHONE_SIGN_IN_NOTICE_PREFIX)?
+        .splitn(3, ':');
+    let kind = [SIGNED_IN, PHONE_ALLOWED]
+        .into_iter()
+        .find(|kind| parts.clone().next() == Some(*kind))?;
+    Some((kind, parts.nth(2)?))
+}
+
+fn worded(key: &str) -> Option<&'static str> {
+    let copy = crate::session::runtime_card_copy(cloud_machine::CARD_TYPE, key);
+    if copy.is_none() {
+        tracing::error!(
+            card_type = cloud_machine::CARD_TYPE,
+            key,
+            "card refused: unregistered wording"
+        );
+    }
+    copy
+}
+
+/// "Sign out" on the card of a device that was signed in.
+pub(super) fn action(notice: &StoredNotice) -> Option<PersonInboxNoticeAction> {
+    if !notice.is_phone_sign_in() || told_by(&notice.card_id)?.0 != SIGNED_IN {
+        return None;
+    }
+    Some(PersonInboxNoticeAction::SignOutDevice {
+        label: worded("phone_sign_out_label")?.to_owned(),
+    })
+}
+
+fn at_ms(at: &str) -> Option<u64> {
+    let at = chrono::DateTime::parse_from_rfc3339(at).ok()?;
+    u64::try_from(at.timestamp_millis()).ok()
+}
+
+/// The card of one notice: its id, when it happened, title and body.
+fn card(notice: &PhoneSignInNotice) -> Option<(String, u64, String, String)> {
+    let line = cloud_machine::one_line;
+    Some(match notice {
+        PhoneSignInNotice::SignedIn {
+            id,
+            device,
+            place,
+            phone_name,
+            signed_in_at,
+        } => {
+            let at = at_ms(signed_in_at)?;
+            let place = match place {
+                Some(place) => line(place),
+                None => worded("phone_sign_in_place_unknown")?.to_owned(),
+            };
+            (
+                card_id(SIGNED_IN, id, at),
+                at,
+                worded("phone_signed_in_title")?
+                    .replace("{phone}", &line(phone_name))
+                    .replace("{device}", &line(device)),
+                worded("phone_signed_in_body")?.replace("{place}", &place),
+            )
+        }
+        PhoneSignInNotice::PhoneAllowed {
+            id,
+            phone_name,
+            allowed_at,
+        } => {
+            let at = at_ms(allowed_at)?;
+            (
+                card_id(PHONE_ALLOWED, id, at),
+                at,
+                worded("phone_may_sign_in_title")?.replace("{phone}", &line(phone_name)),
+                worded("phone_may_sign_in_body")?.to_owned(),
+            )
+        }
+    })
+}
+
+/// What to raise and clear for the open `notices`, given the cards already in the Inbox. A card
+/// the person read or dismissed here is not raised again.
+fn plan(
+    owner_user_id: &str,
+    notices: &[PhoneSignInNotice],
+    existing_card_ids: &BTreeSet<String>,
+    now_ms: u64,
+) -> Plan {
+    let mut wanted = BTreeSet::new();
+    let mut raise = Vec::new();
+    for (id, at, title, body) in notices.iter().filter_map(card) {
+        if now_ms.saturating_sub(at) > RETENTION_MS {
+            continue;
+        }
+        wanted.insert(id.clone());
+        if existing_card_ids.contains(&id) {
+            continue;
+        }
+        raise.push(StoredNotice {
+            agent_id: id.clone(),
+            card_id: id,
+            owner_user_id: owner_user_id.to_owned(),
+            session_id: String::new(),
+            title,
+            body: Some(body),
+            link: None,
+            priority: PersonInboxPriority::High,
+            created_at_ms: at,
+            read: false,
+            seen_at_ms: None,
+            folded: 0,
+        });
+    }
+    let clear = existing_card_ids.difference(&wanted).cloned().collect();
+    Plan { raise, clear }
+}
+
+/// Reads, snoozes, dismisses or signs out what the cards tell. Signing out waits until the
+/// connected service confirms it; a card that has no device to sign out refuses.
+pub(crate) async fn set_inbox_card_state(
+    runtime_state: &KernelRuntimeState,
+    request: SetInboxCardStateRequest,
+    caller: &KernelCaller,
+) -> Result<LocalDaemonResponse, DaemonError> {
+    let sign_out = request.change == InboxCardChange::SignOut {};
+    let told = if sign_out || request.change == (InboxCardChange::Dismiss {}) {
+        OwnedInbox::read(runtime_state, caller, unix_epoch_ms())?.phone_sign_ins(&request.card_ids)
+    } else {
+        Vec::new()
+    };
+    if sign_out {
+        if told.len() != request.card_ids.len() || told.iter().any(|(kind, _)| *kind != SIGNED_IN) {
+            return Err(refused(
+                "Only a card about a device you signed in with your phone can sign it out.",
+            ));
+        }
+        let profile = runtime_state.linked_profile().await?;
+        for (_, id) in &told {
+            end_phone_sign_in(profile.clone(), id.clone()).await?;
+        }
+        return execute_set_inbox_card_state(runtime_state, request, caller);
+    }
+    let answer = execute_set_inbox_card_state(runtime_state, request, caller)?;
+    if !told.is_empty() {
+        let runtime_state = runtime_state.clone();
+        tokio::spawn(async move {
+            if let Err(error) = runtime_state.clear_told_phone_sign_ins(told).await {
+                crate::logging::warn_with_fields(
+                    "cloud.phone_sign_in_notices",
+                    "the notice was dismissed here and stays on the person's other machines",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+            }
+        });
+    }
+    Ok(answer)
+}
+
+impl OwnedInbox {
+    /// What those of these cards that are the caller's own and tell of a phone sign-in tell.
+    fn phone_sign_ins(&self, card_ids: &[String]) -> Vec<(&'static str, String)> {
+        card_ids
+            .iter()
+            .filter(|card_id| self.card_owner(card_id).is_some())
+            .filter_map(|card_id| told_by(card_id))
+            .map(|(kind, id)| (kind, id.to_owned()))
+            .collect()
+    }
+}
+
+impl KernelRuntimeState {
+    async fn linked_profile(&self) -> Result<PersistedCloudRelayProfile, DaemonError> {
+        let config = self.config_snapshot().await;
+        crate::runtime::cloud_relay_control::active_cloud_profile(&config)
+            .cloned()
+            .ok_or_else(|| refused("This machine is not linked to your account any more. Sign the device out in Settings, Machines."))
+    }
+
+    async fn clear_told_phone_sign_ins(
+        &self,
+        told: Vec<(&'static str, String)>,
+    ) -> Result<(), DaemonError> {
+        let profile = self.linked_profile().await?;
+        for (kind, id) in told {
+            clear_phone_sign_in_notice(profile.clone(), kind, id).await?;
+        }
+        Ok(())
+    }
+
+    /// This machine checked in and was told `mark`; none means nothing is open. The same mark as
+    /// last time asks the connected service nothing. A read that fails is tried at the next check-in.
+    pub(crate) fn phone_sign_in_notices_marked(
+        &self,
+        profile: &PersistedCloudRelayProfile,
+        mark: Option<String>,
+    ) {
+        // Held by a read that is still running: the next check-in compares again.
+        let Ok(mut last) = self.phone_sign_in_notices_read.clone().try_lock_owned() else {
+            return;
+        };
+        if last.as_ref() == Some(&mark) {
+            return;
+        }
+        let (runtime_state, profile) = (self.clone(), profile.clone());
+        tokio::spawn(async move {
+            let read = match &mark {
+                Some(_) => read_phone_sign_in_notices(profile).await,
+                None => Ok(Vec::new()),
+            };
+            match read.and_then(|notices| runtime_state.reconcile_phone_sign_ins(&notices)) {
+                Ok(()) => *last = Some(mark),
+                Err(error) => crate::logging::warn_with_fields(
+                    "cloud.phone_sign_in_notices",
+                    "could not read which devices were signed in with a phone; trying again at the next check-in",
+                    serde_json::json!({ "error": error.to_string() }),
+                ),
+            }
+        });
+    }
+
+    fn reconcile_phone_sign_ins(&self, notices: &[PhoneSignInNotice]) -> Result<(), DaemonError> {
+        let owner = self.provider_account_authority_owner_user_id(&self.kernel_owner_user_id());
+        let now = unix_epoch_ms();
+        let store = self.durable_state_store();
+        let existing = store
+            .person_inbox_all_notices(&owner, now)?
+            .into_iter()
+            .filter(StoredNotice::is_phone_sign_in)
+            .map(|notice| notice.card_id)
+            .collect::<BTreeSet<_>>();
+        let plan = plan(&owner, notices, &existing, now);
+        if plan.raise.is_empty() && plan.clear.is_empty() {
+            return Ok(());
+        }
+        for card_id in &plan.clear {
+            store.remove_person_notice(&owner, card_id)?;
+        }
+        for notice in plan.raise {
+            store.replace_person_notice(notice)?;
+        }
+        self.record_person_inbox_change();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "phone_sign_in_tests.rs"]
+mod tests;

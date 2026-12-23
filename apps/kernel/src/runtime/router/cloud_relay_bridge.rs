@@ -86,7 +86,14 @@ impl CommandRouter {
         )
         .await;
         match result {
-            Ok(_) => Ok(()),
+            Ok(answer) => {
+                if online && profile.kernel_credential.is_some() {
+                    let mark = answer["phoneSignInNotices"].as_str().map(str::to_owned);
+                    self.runtime_state
+                        .phone_sign_in_notices_marked(profile, mark);
+                }
+                Ok(())
+            }
             Err(error) => {
                 if let Some(removal) =
                     record_cloud_kernel_removal(&self.runtime_state, profile, &error).await?

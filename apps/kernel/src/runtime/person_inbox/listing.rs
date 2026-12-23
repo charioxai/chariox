@@ -209,8 +209,14 @@ fn actions(card: &PersonInboxCard, person_only: &PersonOnly<'_>) -> Vec<InboxCar
                 })
                 .collect()
         }
-        PersonInboxCardBody::Notice(notice) => vec![
-            if notice.read {
+        PersonInboxCardBody::Notice(notice) => {
+            let sign_out = match &notice.action {
+                Some(PersonInboxNoticeAction::SignOutDevice { label }) => {
+                    Some(change("sign_out", label, InboxCardChange::SignOut {}))
+                }
+                _ => None,
+            };
+            let read = if notice.read {
                 change(
                     "unread",
                     "Mark unread",
@@ -218,9 +224,10 @@ fn actions(card: &PersonInboxCard, person_only: &PersonOnly<'_>) -> Vec<InboxCar
                 )
             } else {
                 change("read", "Mark read", InboxCardChange::Read { read: true })
-            },
-            change("dismiss", "Dismiss", InboxCardChange::Dismiss {}),
-        ],
+            };
+            let dismiss = change("dismiss", "Dismiss", InboxCardChange::Dismiss {});
+            sign_out.into_iter().chain([read, dismiss]).collect()
+        }
     }
 }
 

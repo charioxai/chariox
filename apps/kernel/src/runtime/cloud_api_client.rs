@@ -30,7 +30,11 @@ pub(crate) use http::{
     CLOUD_PRESENCE_REQUEST_TIMEOUT, CLOUD_RELAY_TOKEN_REQUEST_TIMEOUT,
 };
 mod pairing;
+mod phone_sign_ins;
 pub(crate) use pairing::request_account_pairing_token;
+pub(crate) use phone_sign_ins::{
+    clear_phone_sign_in_notice, end_phone_sign_in, read_phone_sign_in_notices, PhoneSignInNotice,
+};
 mod gateway_client;
 mod terminal_client;
 pub(crate) use gateway_client::register_cloud_gateway_client;

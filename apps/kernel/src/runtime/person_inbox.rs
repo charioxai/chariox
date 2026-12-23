@@ -19,6 +19,7 @@ use crate::runtime::state::calls_runtime::CALL_CARD_TYPE;
 use crate::runtime::state::KernelRuntimeState;
 use crate::session::{unix_epoch_ms, RuntimeInteraction, RuntimeSession, DEFAULT_LOCAL_USER_ID};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 pub(crate) mod app;
 pub(crate) mod cloud_machine;
@@ -27,6 +28,7 @@ mod device;
 pub(crate) mod kernel_presence;
 pub(crate) mod listing;
 pub(crate) mod phone;
+pub(crate) mod phone_sign_in;
 mod provider_account;
 mod sms;
 
@@ -278,7 +280,10 @@ pub(crate) fn execute_set_inbox_card_state(
                 dismiss_interactions.push((session_id, card_id));
                 continue;
             }
-            (Some((_, CardKind::NeedsYou { .. })), InboxCardChange::Dismiss {}) => {
+            (
+                Some((_, CardKind::NeedsYou { .. })),
+                InboxCardChange::Dismiss {} | InboxCardChange::SignOut {},
+            ) => {
                 return Err(refused(
                     "A needs-you card leaves when it is answered or dismissed in its decision.",
                 ))
@@ -1242,7 +1247,8 @@ impl OwnedInbox {
             let action = provider_account::action(notice)
                 .or_else(|| sms::action(notice))
                 .or_else(|| phone::action(notice))
-                .or_else(|| app::action(notice));
+                .or_else(|| app::action(notice))
+                .or_else(|| phone_sign_in::action(notice));
             let room = self
                 .sessions
                 .iter()
