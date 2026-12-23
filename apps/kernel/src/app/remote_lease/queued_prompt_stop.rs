@@ -1,0 +1,79 @@
+//! A leased message can wait in the backing agent's queue with no turn running: the worker's
+//! program was replaced while its provider started. It starts with the next message, so a stop
+//! has to take it out of the queue.
+use crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase;
+use crate::error::DaemonError;
+use crate::execution_lease::LeasedAgent;
+use crate::session::{PromptCancellation, PromptStatus};
+use crate::transport::relay_peer::LeasedPromptRejection;
+
+use super::RemoteLeaseRuntime;
+
+impl RemoteLeaseRuntime<'_> {
+    /// Ends the exact home prompt while it waits in the queue; `None` when it does not wait there.
+    /// Its provider never got it, so no completion follows: its receipt says that it is over.
+    pub(super) fn stop_queued_leased_prompt(
+        &mut self,
+        leased_agent: &LeasedAgent,
+        home_prompt_id: &str,
+    ) -> Result<Option<PromptCancellation>, DaemonError> {
+        let session_id = &leased_agent.backing_session_id;
+        let agent_id = &leased_agent.backing_agent_id;
+        let Some(mut record) = self
+            .app
+            .worker_prompt_receipts
+            .get(&leased_agent.id, home_prompt_id)
+            .filter(|record| {
+                record.receipt.execution_lease_id == leased_agent.lease_id
+                    && record.receipt.phase == WorkerPromptReceiptPhase::Accepted
+            })
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let Some(backing_prompt_id) = record.backing_prompt_id.clone() else {
+            return Ok(None);
+        };
+        let session = self.app.sessions.get_session(session_id)?;
+        let (_, queued) = self.app.prompt_state_owner.state_parts(&session, agent_id);
+        let Some(position) = queued
+            .iter()
+            .position(|prompt| prompt.id() == backing_prompt_id)
+        else {
+            return Ok(None);
+        };
+        // Taken out first: from here on nothing starts it.
+        let Some(mut prompt) = self.app.prompt_state_owner.remove_queued_prompt(
+            &session,
+            agent_id,
+            &backing_prompt_id,
+        ) else {
+            return Ok(None);
+        };
+        record.receipt.phase =
+            WorkerPromptReceiptPhase::Rejected(LeasedPromptRejection::NotReceived);
+        if let Err(error) = self.app.worker_prompt_receipts.persist(record) {
+            self.app
+                .prompt_state_owner
+                .restore_queued_prompt(&session, agent_id, position, prompt);
+            return Err(error);
+        }
+        self.app
+            .mirror_prompt_owner_agent_state(session_id, agent_id)?;
+        self.app.leased_workflow_turns.remove(&backing_prompt_id);
+        if let Some(agent) = self
+            .app
+            .leased_agents
+            .get_mut(&leased_agent.id)
+            .filter(|agent| agent.active_home_prompt_id.as_deref() == Some(home_prompt_id))
+        {
+            agent.active_home_prompt_id = None;
+            agent.active_home_prompt_started_at_ms = None;
+        }
+        prompt.set_status(PromptStatus::Cancelled);
+        Ok(Some(PromptCancellation {
+            prompt,
+            started_next: None,
+        }))
+    }
+}
