@@ -1,5 +1,5 @@
 {
-  "local": 1064,
+  "local": 1086,
   "requests": [{ "GetAgentReleaseNotes": {} }],
   "responses": [{ "AgentReleaseNotes": { "landing": 13, "text": "# What's new for agents\n" } }]
 }

@@ -492,7 +492,9 @@ async fn install_one_builtin_app(
     .await
     .map_err(|_| "builtin start task panicked".to_owned())
     .and_then(|started| started)
-    .map_err(|error| not_added(error.into()))
+    .map_err(|error| not_added(error.into()))?;
+
+    Ok(())
 }
 
 /// Uploads, verifies, and stages one built-in App archive, then immediately

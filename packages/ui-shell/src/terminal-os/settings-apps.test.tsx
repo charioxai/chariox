@@ -153,7 +153,7 @@ test("row 1769: the Browser row says Stopped, with the line to start it, only wh
 
 test("row 1867: the Apps page says which built-in Apps the machine could not add, why, and what to do", async t => {
   const kernelId = "k-1867" as KernelId
-  const kernel = { id: kernelId, name: "studio", shared: false, connectivity: { state: "connected", protocol: 1064 }, availability: { listed: true, machineUp: true }, roomList: { state: "ready" }, projects: [] } as unknown as OutlineKernel
+  const kernel = { id: kernelId, name: "studio", shared: false, connectivity: { state: "connected", protocol: 1086 }, availability: { listed: true, machineUp: true }, roomList: { state: "ready" }, projects: [] } as unknown as OutlineKernel
   const store = createDataStore({ principal: "user-1", persistence: null })
   const notice = "Calendar and Mail could not be added: this machine has no Node.js that Chariox can use. Install Node.js 22 or newer with this machine's package manager, then restart Chariox."
   // Both views read the one answer the machine gives.

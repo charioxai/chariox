@@ -929,4 +929,7 @@ pub use workspace::*;
 /// sets Allow, Ask or Off per group: `ListAppAgentRules` and `SetAppAgentRule` -> `AppAgentRules`,
 /// `AppInstallationSummary.agent_groups`, `AppConfirmationFrame.group_name` and `.labels`. They replace the
 /// standing permissions (`GrantAppStanding`, `RevokeAppStanding`, `ListAppStanding`).
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1064;
+///
+/// Local 1086 (row 1867): optional `AppInstallationsListed.builtin_apps_missing`, one sentence about built-in Apps this
+/// start could not add.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1086;
