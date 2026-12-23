@@ -172,8 +172,9 @@ packages or C++ compile dependencies added to `chariox-kernel`:
   `gpt-4o-mini-tts`, `response_format: "pcm"`, 24 kHz) and ElevenLabs
   (`POST https://api.elevenlabs.io/v1/text-to-speech/<voice_id>?output_format=pcm_24000`,
   `eleven_flash_v2_5`, 24 kHz). On the locked phone nobody can repair a cloud voice that fails, so the phone's own voice
-  says the rest of the answer when the Vault is locked, the service refuses, or no sound comes within 2 s. The agent's
-  Room says why, once for each reason until the chosen voice speaks again (`answer_voice.rs`).
+  says the rest of the answer when the Vault is locked, the service refuses, or its first sound does not come within 2 s.
+  A voice that has begun is heard to the end of its sentence, and without a voice of its own the phone waits for the
+  chosen one. The agent's Room says why, once for each reason until the chosen voice speaks again (`answer_voice.rs`).
 
 ### Spoken version of an agent's answer
 

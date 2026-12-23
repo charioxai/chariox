@@ -394,7 +394,7 @@ impl KernelRuntimeState {
             return;
         };
         let notice = crate::runtime::person_inbox::PersonNotice {
-            title: title.to_owned(),
+            title,
             body: Some(body),
             link: None,
             priority: Default::default(),

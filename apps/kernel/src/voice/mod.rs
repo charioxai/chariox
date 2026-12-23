@@ -308,6 +308,15 @@ pub struct VoiceService {
     replies: replies::ReplyListeners,
 }
 
+/// Which voice says a text.
+enum Speaks {
+    /// The active service. It tells when its first sound is there.
+    Chosen(Option<tokio::sync::oneshot::Sender<()>>),
+    /// Another one in its place.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    InPlaceOfChosen,
+}
+
 pub(crate) fn refuse(code: &str, message: &str, retryable: bool) -> DaemonError {
     DaemonError::RelayTransport {
         operation: "voice",
@@ -738,11 +747,10 @@ impl VoiceService {
         vault: Option<UserCredentialVaultConfig>,
         provider: VoiceProvider,
     ) -> Result<UtteranceReady, DaemonError> {
-        self.synthesize(owner, text, raw, vault, provider, false)
+        self.synthesize(owner, text, raw, vault, provider, Speaks::Chosen(None))
             .await
     }
 
-    /// `instead`: `provider` speaks in place of the active service.
     async fn synthesize(
         self: &Arc<Self>,
         owner: &str,
@@ -750,8 +758,13 @@ impl VoiceService {
         raw: bool,
         vault: Option<UserCredentialVaultConfig>,
         provider: VoiceProvider,
-        instead: bool,
+        speaks: Speaks,
     ) -> Result<UtteranceReady, DaemonError> {
+        let (instead, first_sound) = match speaks {
+            Speaks::Chosen(first_sound) => (false, first_sound),
+            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+            Speaks::InPlaceOfChosen => (true, None),
+        };
         {
             let inner = self.lock();
             if inner.settings.configured == Some(false) {
@@ -866,6 +879,12 @@ impl VoiceService {
                 &key,
                 &spoken_for_engine,
                 voice_override.as_deref(),
+                || {
+                    if let Some(first_sound) = first_sound {
+                        // Nobody waits for it any more.
+                        let _ = first_sound.send(());
+                    }
+                },
             )
         })
         .await;
