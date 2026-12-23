@@ -87,12 +87,21 @@ export function holdRoomBrowserLink(host: RoomBrowserHost, kernelId: KernelId, o
   }
 }
 
-/** The view leaves the kernel: its shown pages release their streams first, then the link goes (a closed link cannot carry their last request). */
-export const leaveRoomBrowser = (controller: { closePages(): Promise<void> }, held: { close(): void }): Promise<void> =>
-  controller.closePages().finally(() => held.close())
+/** The view leaves the kernel: its shown pages release their streams first, any already-sent initial home-tab open finishes cleanly, then the link goes. */
+export const leaveRoomBrowser = (
+  controller: { closePages(): Promise<void>; dispose?: () => void; awaitInFlightHomeOpen?: () => Promise<void> },
+  held: { close(): void },
+): Promise<void> => {
+  controller.dispose?.()
+  return controller.closePages()
+    .then(() => controller.awaitInFlightHomeOpen?.())
+    .finally(() => held.close())
+}
 
 export type ParkedController = {
   closePages(): Promise<void>
+  dispose?: () => void
+  awaitInFlightHomeOpen?: () => Promise<void>
   readonly audibleTabs?: readonly unknown[]
   subscribe?: (listener: () => void) => () => void
   refreshWindowAccess?: (soon?: boolean, waitMs?: number) => Promise<void>
@@ -116,10 +125,39 @@ export const PARKED_ROOM_BROWSER_IDLE_MS = 120_000
 
 const parkedByHost = new WeakMap<RoomBrowserHost, Map<string, StoredParked>>()
 const closingByHost = new WeakMap<RoomBrowserHost, Set<string>>()
+const homeOpensByHost = new WeakMap<RoomBrowserHost, Map<string, Promise<void>>>()
 const activeHosts = new Set<RoomBrowserHost>()
 let pageHideAttached = false
 
 const parkKey = (kernelId: string, roomId: string) => `${kernelId}\0${roomId}`
+
+/** Serializes cold initial home-tab opens for the same `(host, kernelId, roomId)` so closing and reopening Browser within a second waits on the in-flight open instead of opening a second home tab. Returns `true` when it waited on an earlier open. */
+export async function coordinateRoomBrowserHomeOpen(
+  host: RoomBrowserHost,
+  kernelId: string,
+  roomId: string,
+  run: () => Promise<void>,
+): Promise<boolean> {
+  const key = parkKey(kernelId, roomId)
+  let map = homeOpensByHost.get(host)
+  const existing = map?.get(key)
+  if (existing) {
+    await existing.catch(() => {})
+    return true
+  }
+  if (!map) {
+    map = new Map()
+    homeOpensByHost.set(host, map)
+  }
+  const active = map
+  const pending = Promise.resolve().then(run).finally(() => {
+    if (active.get(key) === pending) active.delete(key)
+    if (active.size === 0 && homeOpensByHost.get(host) === active) homeOpensByHost.delete(host)
+  })
+  active.set(key, pending)
+  await pending
+  return false
+}
 
 function onPageHide() {
   for (const host of [...activeHosts]) evictAllRoomBrowsers(host)

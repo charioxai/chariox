@@ -12,7 +12,7 @@ import { roomAgentLine } from "./room-agent-line.js"
 import type { RoomBrowserClient, RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { showListedTab } from "./room-browser-show.js"
 import type { ShowRequest } from "./programs/open-program.js"
-import { evictAllRoomBrowsers, evictRoomBrowser, holdRoomBrowserLink, parkRoomBrowser, peekParkedRoomBrowser, roomBrowserGiveUpAfter, syncParkedRoomBrowsers, takeParkedRoomBrowser } from "./room-browser-link.js"
+import { coordinateRoomBrowserHomeOpen, evictAllRoomBrowsers, evictRoomBrowser, holdRoomBrowserLink, parkRoomBrowser, peekParkedRoomBrowser, roomBrowserGiveUpAfter, syncParkedRoomBrowsers, takeParkedRoomBrowser } from "./room-browser-link.js"
 export { evictAllRoomBrowsers, evictRoomBrowser, syncParkedRoomBrowsers }
 import type { RoomBrowserPage } from "@chariox/terminal-os-model"
 import { RoomBoundBrowser } from "./room-bound-browser.js"
@@ -362,13 +362,14 @@ const KernelRoomBrowser = memo(function KernelRoomBrowser({ chooseRoom, selected
           ...(roomId ? { roomId } : {}),
           ...(ownerScope ? { ownerScope } : {}),
           focused,
+          coordinateHomeOpen: run => coordinateRoomBrowserHomeOpen(host, kernelId, parkKey, run),
         })
         setBrowser({ controller })
       })
     }
     // A reload or closed tab ends the pages' streams in the kernel too, best effort: the kernel's idle wait is the safety net.
     // A BFCache pagehide (persisted=true) keeps parking enabled on return.
-    const release = (event: PageTransitionEvent) => { if (!event.persisted) evictRoomBrowser(host, kernelId, parkKey); void controller?.closePages() }
+    const release = (event: PageTransitionEvent) => { if (!event.persisted) { controller?.dispose(); evictRoomBrowser(host, kernelId, parkKey) } void controller?.closePages() }
     window.addEventListener("pagehide", release)
     return () => {
       window.removeEventListener("pagehide", release)

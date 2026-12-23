@@ -238,6 +238,8 @@ export class KernelBrowserController {
   stateLoaded = false
   /** The fresh-browser home Tab is opened at most once per kernel binding (no retry loop). */
   homeOpened = false // the initial open settled: opened, or skipped for a viewer that had Tabs
+  /** True while this controller is waiting on or running the initial home-tab open. */
+  homeOpening = false
   private homeRetry = false // the initial open found nothing out about the browser's Tabs: the next read that does decides it
   /** This viewer listed Tabs before: an empty list on a new connection is a restarting kernel restoring them, not a fresh browser. */
   private tabsSeen = false
@@ -255,7 +257,9 @@ export class KernelBrowserController {
   private busyToken = 0
   private idle: Promise<void> = Promise.resolve()
   private accessPoll = false
+  private accessPollPromise: Promise<void> | null = null
   private accessAgain = false
+  private disposeWaiters = new Set<() => void>()
   private stateRevision = ""
   /** The state the last read applied; an unchanged wait answers with this content. */
   private lastState: Result | null = null
@@ -499,7 +503,9 @@ export class KernelBrowserController {
   /** `withoutBand`: the host draws its own tab row, so Chrome's native window (its strip and omnibox) is never offered or followed. */
   private viewFocused: boolean
   private activeDisplays = new Map<string, number>()
-  constructor(private readonly deps: { client(): UserAppKernelClient | null; bindingKey(): string; now?(): number; withoutBand?: true; roomId?: string; ownerScope?: "person"; focused?: boolean }) {
+  private disposed = false
+  private pendingHomeOpen: Promise<void> | null = null
+  constructor(private readonly deps: { client(): UserAppKernelClient | null; bindingKey(): string; now?(): number; withoutBand?: true; roomId?: string; ownerScope?: "person"; focused?: boolean; coordinateHomeOpen?: (run: () => Promise<void>) => Promise<boolean> }) {
     this.viewFocused = deps.focused ?? true
   }
   get withoutBand(): boolean { return this.deps.withoutBand === true }
@@ -567,13 +573,34 @@ export class KernelBrowserController {
     this.pages.add(close)
     return close
   }
+  /** Marks the controller permanently disposed when its Browser view leaves the kernel; keeps BFCache stream teardown separate. */
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    this.accessWait?.abort()
+    for (const wake of this.disposeWaiters) wake()
+    this.disposeWaiters.clear()
+  }
   /** Releases the kernel streams of every shown page, so the view's link can go: the kernel stops them at once instead of after its idle wait. */
   async closePages(): Promise<void> {
+    this.accessWait?.abort()
+    ++this.revision
     this.detachTransport()
     this.clearPageCaches()
     let timer: ReturnType<typeof setTimeout> | undefined
     const bound = new Promise<void>(resolve => { timer = setTimeout(resolve, pageCloseWaitMs) })
     try { await Promise.race([Promise.all([...this.pages].map(close => close())), bound]) } finally { clearTimeout(timer); this.activeDisplays.clear() }
+  }
+  /** Waits for an already-sent initial home-tab open RPC to settle before tearing down the transport, so a fast reopen sees the created tab instead of opening a second one. */
+  async awaitInFlightHomeOpen(maxWaitMs = 10_000): Promise<void> {
+    const pending = this.pendingHomeOpen
+    if (!pending) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const bound = new Promise<void>(resolve => {
+      timer = setTimeout(resolve, maxWaitMs)
+      ;(timer as { unref?: () => void }).unref?.()
+    })
+    try { await Promise.race([pending.catch(() => {}), bound]) } finally { clearTimeout(timer) }
   }
   /** A tab list that was showing tabs goes empty: say why in the console (the view itself stays quiet), so an empty strip is explainable afterwards. */
   private tabsCleared(reason: string): void {
@@ -591,7 +618,7 @@ export class KernelBrowserController {
       this.actingAgents.clear(); this.tabOrder = []; this.activeTabId = null; this.nativeSelection = null; this.restoreFence = null; this.openFocusFence = null
       this.releaseUnusedSubscription(this.current)
       this.clearPageCaches()
-      ++this.revision; this.current = null; this.chromeWindow = null; this.tabs = []; this.dialogs = []; this.generation = 0; this.busy = false; this.error = null; this.actionError = null; this.restarting = false; this.restartReason = null; this.stoppedNotice = false; this.targetDisconnected = false; this.forgetKernelProcess(); this.binding = ""; this.stateLoaded = false; this.homeOpened = false; this.homeRetry = false; this.readFailures = 0; this.nextReadAt = 0; this.closing.clear(); this.publish()
+      ++this.revision; this.current = null; this.chromeWindow = null; this.tabs = []; this.dialogs = []; this.generation = 0; this.busy = false; this.error = null; this.actionError = null; this.restarting = false; this.restartReason = null; this.stoppedNotice = false; this.targetDisconnected = false; this.forgetKernelProcess(); this.binding = ""; this.stateLoaded = false; this.homeOpened = false; this.homeOpening = false; this.homeRetry = false; this.readFailures = 0; this.nextReadAt = 0; this.closing.clear(); this.publish()
     }
     this.startRecovery()
   }
@@ -802,6 +829,9 @@ export class KernelBrowserController {
     this.binding = binding; this.client = client
     const revision = this.revision, mutations = this.mutations, nativeSelection = this.nativeSelection
     this.accessPoll = true
+    let finishPoll!: () => void
+    const pollDone = new Promise<void>(resolve => { finishPoll = resolve })
+    this.accessPollPromise = pollDone
     const issued = ++this.accessIssued
     // Every read parks when it can: only a state wait leaves out the icons this view holds.
     const parked = (client.localDaemonProtocolVersion ?? 0) >= browserStateWaitMinimumProtocol
@@ -976,7 +1006,13 @@ export class KernelBrowserController {
         this.tabsCleared("state refused: browser stopped or unavailable");++this.revision;this.current=null;this.chromeWindow=null;this.tabs=[];this.tabOrder=[];this.stateLoaded=true;this.browserStopped=true;this.publish();this.settleHomeRetry()
       }
     }
-    finally { this.accessWait = null; this.accessPoll = false; if (this.accessAgain) { this.accessAgain = false; void this.refreshWindowAccess() } }
+    finally {
+      this.accessWait = null
+      this.accessPoll = false
+      if (this.accessPollPromise === pollDone) this.accessPollPromise = null
+      finishPoll()
+      if (this.accessAgain) { this.accessAgain = false; void this.refreshWindowAccess() }
+    }
   }
   /** Remembers the kernel process a state read was answered from (once per connection; a kernel that names none is not asked again). */
   private async rememberKernelProcess(client: UserAppKernelClient, binding: string): Promise<void> {
@@ -1051,19 +1087,62 @@ export class KernelBrowserController {
     await this.refreshWindowAccess()
     await this.openHome()
   }
-  async openHome(): Promise<void> {
-    if (this.recovering || this.reconnectView || this.homeOpened || !this.stateLoaded || this.current || this.tabs.length || this.busy) return
-    this.homeOpened = true // the initial open is settled, also when a viewer that had Tabs leaves the restoring kernel to open its own
-    if (this.tabsSeen) { this.publish(); return }
-    // A stopped browser reads as empty, but starting it restores the Tabs it had: the home page opens only once the
-    // started browser is confirmed empty. When that could not be read, the next trigger tries again.
-    if (this.browserStopped) {
-      const restored = await this.startRestoring()
-      if (restored === "empty") { await this.open(); return }
-      if (restored === "unsettled" && this.binding === this.deps.bindingKey()) { this.homeOpened = false; this.homeRetry = true }
-      this.publish(); return
+  /** Waits out any parked or in-flight state read, then ensures a fresh non-parked read completes after this call began. */
+  private async readFreshStateAfterWait(): Promise<void> {
+    const before = this.accessIssued
+    for (let attempt = 0; attempt < 3 && !this.disposed; attempt++) {
+      if (this.accessPoll) {
+        this.accessAgain = false
+        this.accessWait?.abort()
+        await this.accessPollPromise
+        continue
+      }
+      if (this.accessIssued > before && this.stateApplied >= this.accessIssued) return
+      await this.refreshWindowAccess(true)
+      if (this.accessIssued > before) return
     }
-    await this.open()
+  }
+  async openHome(): Promise<void> {
+    if (this.disposed || this.recovering || this.reconnectView || this.homeOpened || this.homeOpening || !this.stateLoaded || this.current || this.tabs.length || this.busy) return
+    if (this.tabsSeen) { this.homeOpened = true; this.publish(); return }
+    this.homeOpening = true
+    let settle = true
+    this.publish()
+    try {
+      const openHomeTab = async () => {
+        if (this.disposed) return
+        const pending = this.open()
+        this.pendingHomeOpen = pending
+        try { await pending } finally { if (this.pendingHomeOpen === pending) this.pendingHomeOpen = null }
+      }
+      const runHome = async () => {
+        if (this.disposed) return
+        // A stopped browser reads as empty, but starting it restores the Tabs it had: the home page opens only once the
+        // started browser is confirmed empty. When that could not be read, the next trigger tries again.
+        if (this.browserStopped) {
+          const restored = await this.startRestoring()
+          if (this.disposed) return
+          if (restored === "empty") { await openHomeTab(); return }
+          if (restored === "unsettled" && this.binding === this.deps.bindingKey()) { settle = false; this.homeRetry = true }
+          return
+        }
+        await openHomeTab()
+      }
+      if (this.deps.coordinateHomeOpen) {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const waited = await this.deps.coordinateHomeOpen(runHome)
+          if (!waited || this.disposed) return
+          await this.readFreshStateAfterWait()
+          if (this.disposed || this.tabs.length || this.current || this.tabsSeen) return
+        }
+        return
+      }
+      await runHome()
+    } finally {
+      this.homeOpening = false
+      if (settle) this.homeOpened = true
+      this.publish()
+    }
   }
   /** A read after an unsettled initial open: Tabs mean the browser restored its own; none opens the home page now. */
   private settleHomeRetry(): void {
@@ -1076,14 +1155,21 @@ export class KernelBrowserController {
    * moved to another kernel meanwhile; nothing is known about this browser's Tabs. */
   private async startRestoring(): Promise<"restored" | "empty" | "unsettled"> {
     const client = this.deps.client(), binding = this.deps.bindingKey()
-    const current = () => binding === this.deps.bindingKey() && client === this.deps.client()
-    if (!client) return "unsettled"
+    const current = () => !this.disposed && binding === this.deps.bindingKey() && client === this.deps.client()
+    if (!client || this.disposed) return "unsettled"
     try { await this.guarded(client, binding).send({ KernelBrowser: { command: { op: "start" } } }) } catch { return "unsettled" }
     const startedAfter = this.accessIssued
     for (let wait = 0; wait < 20 && this.stateApplied <= startedAfter; wait++) {
       if (!current()) return "unsettled"
       await this.refreshWindowAccess()
-      if (this.stateApplied <= startedAfter) await new Promise(resolve => setTimeout(resolve, 250))
+      if (this.stateApplied <= startedAfter) {
+        if (!current()) return "unsettled"
+        await new Promise<void>(resolve => {
+          const done = () => { clearTimeout(timer); this.disposeWaiters.delete(done); resolve() }
+          const timer = setTimeout(done, 250)
+          this.disposeWaiters.add(done)
+        })
+      }
     }
     if (!current() || this.stateApplied <= startedAfter) return "unsettled"
     return this.tabs.length > 0 ? "restored" : "empty"
@@ -1286,13 +1372,23 @@ export class KernelBrowserController {
       }
       const result = response.KernelBrowser?.result
       const inlineSubscription = op === "open" && result?.mirror_subscription && typeof result.mirror_subscription === "object" ? result.mirror_subscription : undefined
-      const closeInlineSubscription = () => {
+      const closeInlineSubscription = async () => {
         const subId = inlineSubscription?.subscription_id
         if (typeof subId === "string" && subId.length > 0 && Number.isSafeInteger(result?.generation) && result!.generation > 0) {
-          void guarded.send({ KernelBrowser: { command: { op: "mirror_close", subscription_id: subId, generation: result!.generation } } }, { timeoutMs: 8000, retryOnTimeout: false }).catch(() => {})
+          let timer: ReturnType<typeof setTimeout> | undefined
+          const bound = new Promise<void>(resolve => {
+            timer = setTimeout(resolve, pageCloseWaitMs)
+            ;(timer as { unref?: () => void }).unref?.()
+          })
+          try {
+            await Promise.race([
+              guarded.send({ KernelBrowser: { command: { op: "mirror_close", subscription_id: subId, generation: result!.generation } } }, { timeoutMs: 8000, retryOnTimeout: false }).catch(() => {}),
+              bound,
+            ])
+          } finally { clearTimeout(timer) }
         }
       }
-      if (!current()) { closeInlineSubscription(); return }
+      if (!current()) { await closeInlineSubscription(); return }
       const scopedTabs = this.filterScopedTabs(result?.tabs ?? [], client.localDaemonProtocolVersion)
       this.icons = tabIcons(scopedTabs, this.icons); this.tabs = this.orderedTabs(headerTabs(scopedTabs, client.localDaemonProtocolVersion, this.icons)); this.generation = result?.generation ?? 0; this.stateLoaded = true; if (this.tabs.length) this.tabsSeen = true
       if (op === "close") {
@@ -1305,7 +1401,7 @@ export class KernelBrowserController {
         const priorActive = this.activeTabId
         if (op === "open") { this.stateRevision = ""; this.lastState = null }
         const tab = op === "open" ? this.tabs.find(tab => tab.tab_id === result?.tab_id) : this.tabs.find(tab => tab.tab_id === old!.tab.tab_id)
-        if (!tab || !Number.isSafeInteger(result?.generation) || result!.generation <= 0) { closeInlineSubscription(); throw new Error("Browser tab unavailable.") }
+        if (!tab || !Number.isSafeInteger(result?.generation) || result!.generation <= 0) { await closeInlineSubscription(); throw new Error("Browser tab unavailable.") }
         if (op === "navigate" && v2 && this.current === old && old) { old.tab = tab }
         else {
           // Opening a Tab must retain the page it leaves, just like selecting another Tab.

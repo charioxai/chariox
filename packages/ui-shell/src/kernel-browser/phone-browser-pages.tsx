@@ -607,7 +607,7 @@ export function PhoneBrowserPages({
         <button type="button" className="button-secondary" aria-label="Reload" disabled={!current} onClick={() => { setOpen(false); onReload() }}>
           <IconReload size={18} aria-hidden="true" />
         </button>
-        <button type="button" className="button-inverted phone-browser-new-tab" disabled={controller.busy} onClick={() => { setOpen(false); onNewTab() }}>
+        <button type="button" className="button-inverted phone-browser-new-tab" disabled={controller.busy || controller.homeOpening} onClick={() => { setOpen(false); onNewTab() }}>
           <IconPlus size={18} aria-hidden="true" /><span>New tab</span>
         </button>
       </div>

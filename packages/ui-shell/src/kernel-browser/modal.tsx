@@ -341,7 +341,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   const layers = suspendSurfaces ? [] : [...front, ...background].sort((a, b) => (a.attachmentRevision ?? 0) - (b.attachmentRevision ?? 0))
   // A fresh browser's first open (cold Chrome on a new machine takes seconds) shows the home
   // Tab opening, never an empty strip over a blank page (BROWSER-UX-01).
-  const waiting = !current && !controller.error && (controller.busy || !controller.stateLoaded || !controller.homeOpened)
+  const waiting = !current && !controller.error && (controller.busy || controller.homeOpening || !controller.stateLoaded || !controller.homeOpened)
   // A browser that cannot start would otherwise keep the pane "opening" for ever: the wait is bounded, then Try again.
   // The bound counts the time the pane is open; mounted closed, it neither runs nor keeps an expired state.
   const [gaveUp, setGaveUp] = useState(false), [attempt, setAttempt] = useState(0)
@@ -507,7 +507,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
           </div>
         })}
       </div>
-      <button type="button" className="kernel-browser-new-tab" aria-label="New tab" title="New tab" disabled={controller.busy} onClick={openNewTab}>+</button>
+      <button type="button" className="kernel-browser-new-tab" aria-label="New tab" title="New tab" disabled={controller.busy || controller.homeOpening} onClick={openNewTab}>+</button>
     </div>
     <form className="kernel-browser-toolbar" onSubmit={event => { event.preventDefault(); submitAddress(url) }}>
       {headerAvailable ? <><button type="button" className="kernel-browser-tool" aria-label="Back" title="Back" disabled={!historyAvailable || current?.tab.can_go_back !== true} onClick={() => { void controller.history("back") }}><IconArrowLeft size={18} aria-hidden="true" /></button>
@@ -554,7 +554,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
       {!current && !opening && !layers.length ? <BrowserPagePlaceholder className="kernel-browser-empty">
         {controller.failed || gaveUp || !!controller.error
           ? <button type="button" className="kernel-browser-new-tab" aria-label="Try again" title="Try again" onClick={() => { setGaveUp(false); setAttempt(count => count + 1); void controller.retry() }}>↻</button>
-          : <button type="button" className="kernel-browser-new-tab" aria-label="Open a new tab" title="New tab" disabled={controller.busy} onClick={() => { void controller.open() }}>+</button>}
+          : <button type="button" className="kernel-browser-new-tab" aria-label="Open a new tab" title="New tab" disabled={controller.busy || controller.homeOpening} onClick={() => { void controller.open() }}>+</button>}
       </BrowserPagePlaceholder> : null}
       {pageStopped ? <p className="kernel-browser-notice" role="status">The page view stopped. <button type="button" className="kernel-browser-notice-action" onClick={() => { void controller.retry() }}>Try again</button></p> : null}
       {notice ? <p className="kernel-browser-notice" role={!embedded && !pageStopped && !restarting && failure ? "alert" : "status"}>{notice}</p> : null}
