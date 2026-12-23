@@ -2511,7 +2511,7 @@ export class BrowserMirror2Renderer {
             const od = ownerEl.ownerDocument, ownerDoc = ownerEl === od.scrollingElement || ownerEl === od.documentElement || ownerEl === od.body ? od : null
             const owner: Node = ownerDoc ?? ownerEl
             this.localScrollByTarget.set(owner, this.localScrollAt)
-            this.applied.delete(owner)
+            this.applied.delete(owner); this.sentPosition.delete(owner)
             if (ownerDoc === this.doc) {
               this.localRootScrollAt = this.localScrollAt
               this.deferredRoot = null
@@ -2726,7 +2726,7 @@ export class BrowserMirror2Renderer {
   }
   // Viewer scrolls (documents and shadow roots: element scroll events do not cross a shadow boundary).
   private scrollTargets = new Set<Node>()
-  private sentPosition = new WeakMap<Node, [number, number]>() // where the viewer's last sent scroll put each scroller
+  private sentPosition = new WeakMap<Node, [number, number]>() // where the viewer's last sent scroll put each scroller, until the next wheel step
   private scrollFrame = 0
   private scrollFlushQueued = false
   private flushScrollTargets(): void {
@@ -2787,15 +2787,17 @@ export class BrowserMirror2Renderer {
     try {
       for (const el of this.wheel.settle()) {
         const doc = el.ownerDocument, target: Node = el === doc.scrollingElement || el === doc.documentElement || el === doc.body ? doc : el
-        // A glide that just ended may have sent its last position already, or the kernel moved the scroller since.
-        const at = this.scrollPosition(target), known = [this.sentPosition.get(target), this.applied.get(target)]
-        if (!known.some(position => position && Math.abs(position[0] - at[0]) < 1 && Math.abs(position[1] - at[1]) < 1)) targets.add(target)
+        // A glide that just ended may have sent its last position already, or the kernel moved the scroller since. Only the very
+        // same position counts: on a dense display the last frame may move less than one pixel.
+        const at = this.scrollPosition(target), known = this.applied.get(target) ?? this.sentPosition.get(target)
+        if (known?.[0] === at[0] && known[1] === at[1]) this.applied.set(target, at) // its scroll event may still be on its way
+        else targets.add(target)
       }
     } finally { this.applying = prev }
     if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
     this.scrollTargets = new Set()
     for (const target of targets) {
-      this.applied.set(target, this.scrollPosition(target)) // its scroll event may still be on its way: it must not go out behind the step
+      this.applied.set(target, this.scrollPosition(target)) // nor may its late scroll event go out behind the step
       this.sendScrollPosition(target)
     }
     this.clearScrollOwnership()

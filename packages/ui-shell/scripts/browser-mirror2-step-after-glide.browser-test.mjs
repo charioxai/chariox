@@ -16,10 +16,10 @@ const bundle = await build({
   bundle: true, format: 'iife', globalName: 'Mirror', write: false,
 })
 
-async function viewer(t) {
-  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE, headless: true, args: ['--disable-dev-shm-usage'] })
+async function viewer(t, scale = 1) {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE, headless: true, args: ['--disable-dev-shm-usage', '--window-size=900,900', `--force-device-scale-factor=${scale}`] })
   t.after(() => browser.close())
-  const page = await browser.newPage({ viewport: { width: 800, height: 800 } })
+  const page = await browser.newPage({ viewport: null }) // the browser's own scale: an emulated one keeps scroll positions whole
   await page.route('**/*', route => route.request().url() === 'https://viewer.invalid/'
     ? route.fulfill({ contentType: 'text/html', body: '<!doctype html><style>*{margin:0}#pane{--mirror-frame-width:800px;--mirror-frame-height:800px;width:800px;height:800px}</style><div id="pane"></div>' })
     : route.abort())
@@ -35,7 +35,7 @@ async function viewer(t) {
       if (kernel.waiting[0]) kernel.waiting[0].until = performance.now() + kernel.waiting[0].wait
       const sequence = ++kernel.sequence, common = { wire: 2, subscription_id: 's', tab_id: 't', generation: 1, document_id: 'd', sequence, css_width: 800, css_height: 800, device_scale_factor: 1, focused: null, selection: null, resources: [], tiles: [], snapshot_complete: true, scroll: [0, kernel.y] }
       const packet = sequence === 1 ? { ...common, reset: true, base_sequence: null, root: 'n1', nodes: [ // compact rows: id step, parent back, kind or tag, attributes
-        [1, 0, 1], [1, 1, 'html'], [1, 1, 'body'], [1, 1, 'div', { style: 'height:500px', 'chariox-wheel': '1' }], [1, 2, 'div', { style: 'height:4500px' }]] }
+        [1, 0, 1], [1, 1, 'html'], [1, 1, 'body'], [1, 1, 'div', { style: 'height:500px', 'chariox-wheel': '1' }], [1, 2, 'div', { style: 'height:4500px' }], [1, 3, 'div', { style: 'height:300px;overflow:auto' }], [1, 1, 'div', { style: 'height:2000px' }]] }
         : { ...common, reset: false, base_sequence: sequence - 1, ops: [] }
       setTimeout(() => credit.resolve(packet), kernel.packetDelay); queueMicrotask(step)
     }
@@ -68,8 +68,8 @@ async function viewer(t) {
       session.renderer.setInteractive?.(true)
       const view = session.renderer.frame.contentWindow
       kernel.view = view; kernel.at = () => Math.round(view.scrollY); kernel.scroll = y => view.scrollTo(0, y)
-      const [taker, plain] = view.document.querySelectorAll('div')
-      kernel.wheel = (over, deltaY = 120) => (over === 'taker' ? taker : plain).dispatchEvent(new view.WheelEvent('wheel', { bubbles: true, cancelable: true, composed: true, deltaY, clientX: 100, clientY: 100 }))
+      const [taker, plain, list] = view.document.querySelectorAll('div')
+      kernel.wheel = (over, deltaY = 120) => ({ taker, plain, list })[over].dispatchEvent(new view.WheelEvent('wheel', { bubbles: true, cancelable: true, composed: true, deltaY, clientX: 100, clientY: 100 }))
       await wait(100)
     }
   })
@@ -101,4 +101,58 @@ test('a position already sent is not sent again before the step', async t => {
     return { view: kernel.at(), kernel: Math.round(kernel.y), again: kernel.sent.length - before }
   })
   assert.deepEqual(out, { view: 240, kernel: 240, again: 0 })
+})
+
+test('a last frame of less than one pixel on a dense display does not take the step back', async t => {
+  const page = await viewer(t, 2)
+  const out = await page.evaluate(async () => {
+    const { kernel } = window
+    await kernel.start(); kernel.inputDelay = 40
+    const now = performance.now.bind(performance)
+    let clock = now(), held = 0
+    performance.now = () => clock
+    const frame = () => { // slow at the end, and less than one pixel before it until that position has gone out
+      const y = kernel.view.scrollY
+      if (y > 119 && held < 6) held++
+      else clock += y < 110 ? 8 : 0.5
+      if (y < 120) requestAnimationFrame(frame)
+    }
+    requestAnimationFrame(frame)
+    kernel.wheel('plain')
+    while (kernel.view.scrollY < 120) await kernel.wait(0)
+    performance.now = now
+    kernel.wheel('taker')
+    await kernel.wait(1200)
+    return { held, view: kernel.at(), kernel: Math.round(kernel.y), steps: kernel.steps, failure: kernel.failure }
+  })
+  assert.deepEqual(out, { held: 6, view: 240, kernel: 240, steps: 1, failure: undefined })
+})
+
+test('a last position sent before its scroll event does not go out again behind the step', async t => {
+  const page = await viewer(t)
+  const out = await page.evaluate(async () => {
+    const { kernel } = window
+    await kernel.start(); kernel.inputDelay = 40
+    kernel.wheel('list'); kernel.wheel('plain') // two scrollers: the second one's position waits for the end of the frame
+    while (kernel.view.scrollY < 120) await kernel.wait(0)
+    kernel.wheel('taker')
+    await kernel.wait(1200)
+    return { view: kernel.at(), kernel: Math.round(kernel.y), steps: kernel.steps, failure: kernel.failure }
+  })
+  assert.deepEqual(out, { view: 240, kernel: 240, steps: 1, failure: undefined })
+})
+
+test('a step back to a position sent before the kernel moved the page goes out again', async t => {
+  const page = await viewer(t)
+  const out = await page.evaluate(async () => {
+    const { kernel } = window
+    await kernel.start()
+    kernel.wheel('plain'); await kernel.wait(500)
+    kernel.move(240); await kernel.wait(1200)
+    const moved = kernel.at()
+    kernel.wheel('plain', -120); kernel.wheel('taker')
+    await kernel.wait(1200)
+    return { moved, view: kernel.at(), kernel: Math.round(kernel.y), positions: kernel.sent.slice(-1), failure: kernel.failure }
+  })
+  assert.deepEqual(out, { moved: 240, view: 240, kernel: 240, positions: [120], failure: undefined })
 })
