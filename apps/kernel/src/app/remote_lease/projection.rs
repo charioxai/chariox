@@ -4275,6 +4275,23 @@ mod explicit_completion_tests {
         ));
     }
 
+    /// A program that thinks in silence is not finished: only its own report ends the turn.
+    #[test]
+    fn antigravity_leased_runs_require_explicit_completion() {
+        let run = provider_run(
+            "provider-run-antigravity",
+            "session-1",
+            "agent-1",
+            "antigravity",
+            "antigravity",
+            ProviderClientInterface::Chariox,
+        );
+        assert!(leased_provider_requires_explicit_completion(
+            "antigravity",
+            Some(&run),
+        ));
+    }
+
     #[test]
     fn claude_native_composer_output_does_not_complete_a_leased_prompt() {
         let mut config = DaemonConfig::for_tests();
