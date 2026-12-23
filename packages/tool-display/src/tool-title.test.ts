@@ -220,3 +220,11 @@ test("chariox.events.* housekeeping tool calls render plain-English titles acros
     "unrelated MCP servers keep their server.tool fallback",
   )
 })
+
+test("row 1802: the row of a read call says when the call was, with the day when it was not today", () => {
+  const title = (at: Date) => toolDisplayTitle({ id: "c", tool: "chariox.call.text", status: "completed", input: { with: "Mia Berg", call_started_at_ms: at.getTime() } })
+  const today = new Date()
+  today.setHours(14, 3, 0, 0)
+  assert.match(title(today), /^Read the call with Mia Berg, (?:2:03\sPM|14:03)$/)
+  assert.match(title(new Date(2025, 2, 9, 14, 3)), /^Read the call with Mia Berg, .*9.*, (?:2:03\sPM|14:03)$/)
+})

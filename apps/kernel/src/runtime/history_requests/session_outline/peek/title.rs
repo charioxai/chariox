@@ -432,6 +432,22 @@ mod tests {
     }
 
     #[test]
+    fn row_1802_a_read_call_names_the_other_person() {
+        let row = |input| serde_json::json!({"tool":"chariox.call.text","status":"completed","input":input});
+        assert_eq!(
+            tool(
+                row(serde_json::json!({"with":"Mia Berg","call_started_at_ms":5})),
+                false
+            ),
+            "Read the call with Mia Berg"
+        );
+        assert_eq!(
+            tool(row(serde_json::json!({})), false),
+            "Read the call with a person"
+        );
+    }
+
+    #[test]
     fn thoughts_are_titled_by_their_heading() {
         assert_eq!(
             thought_title("**Checking the docs**\nThe docs say", false),

@@ -2662,6 +2662,37 @@ fn cell_11_the_agent_answers_only_when_the_person_asked_while_the_call_rang() {
     assert!(refused.contains("asked you to while it rang"), "{refused}");
 }
 
+/// Row 1802: another agent sees that a call is on, not what the call agent was asked to say; the call agent sees its own.
+#[test]
+fn row_1802_the_call_status_keeps_the_instruction_from_other_agents() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-status-words");
+    assert!(rig
+        .tool_names()
+        .iter()
+        .any(|name| name == "chariox.call.read"));
+    let (_, helper) = rig.second_agent("helper");
+    let ringing = rig.ring("+491701234567");
+    rig.person_prompt("Answer the call and say the KEYWORD.");
+    let asked = rig.tool(
+        "chariox.call.answer",
+        serde_json::json!({"call_id": ringing.call_id, "instruction": "Say the KEYWORD."}),
+    );
+    assert_eq!(rig.finish(asked).unwrap()["event"], "answered");
+    for (token, knows) in [(&rig.token, true), (&helper, false)] {
+        let status = rig
+            .tool_as(token, "chariox.call.status", serde_json::json!({}))
+            .unwrap();
+        let open = status["open_calls"].to_string();
+        assert!(open.contains("+491701234567"), "{open}");
+        assert_eq!(open.contains("KEYWORD"), knows, "{open}");
+    }
+    let refused = rig
+        .tool_as(&helper, "chariox.call.read", serde_json::json!({}))
+        .unwrap_err();
+    assert!(refused.contains("the person's own question"), "{refused}");
+}
+
 #[test]
 fn a_restarted_call_agent_must_discover_the_phone_again() {
     crate::test_support::isolated_env_test!();
