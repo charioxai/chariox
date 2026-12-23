@@ -278,7 +278,7 @@ export function startBrowserPage(options: {
     const frame=heldMirror?.renderer.frame
     const mine=()=>{const at=options.canvas.ownerDocument?.activeElement as HTMLElement|null|undefined;return Boolean(frame&&at&&(at===frame||at.dataset?.browserRecoveryTyping!==undefined))}
     if(typing.open){
-      if(frame&&mine())captureKeys(frame)
+      if(heldMirror&&frame&&mine())captureKeys(heldMirror.renderer)
       for(const until=performance.now()+OPEN_TYPING_MS;typing.open&&performance.now()<until;)await new Promise(resolve=>setTimeout(resolve,20))
       if(!active||!videoPainted)return
     }
@@ -476,8 +476,7 @@ export function startBrowserPage(options: {
       typing.keep()
       // What waited for the video goes out through the copy instead, by the same rule: only to the site it was typed for.
       const waited=heldTyping.splice(0)
-      for(const {value,page} of waited)if(page!==undefined)typing.hold(value as TypingAction,page)
-      if(waited.some(({page})=>page===undefined))typingLost(TYPING_LOST)
+      for(const {value,page} of waited)typing.hold(value as TypingAction,page??packet.document_id)
       dropHeldTyping()
       options.onMode("mirror")
       const position = JSON.stringify([packet.scroll, packet.focused, packet.selection, packet.fragment])

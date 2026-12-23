@@ -173,13 +173,13 @@ export class MirrorTypingHold {
 
   /** The page itself is on the screen as video and takes keys in its own focused field. Hands over what waits, in order, up to the
    * first entry that names a place in the copy, may already have been applied, or follows something still open. The rest is lost
-   * and reported, as is typing made for another site than the video's document `page` (null: a display that names none): kept, it would appear by itself when the copy returns, by then perhaps in another field. Until `keep` nothing
+   * and reported, as is typing made for another site than the video's document `page` (null: a display that names none; typing from before the tab's first page goes to that page): kept, it would appear by itself when the copy returns, by then perhaps in another field. Until `keep` nothing
    * waits any more; what the link gives back late is reported too. */
   toVideo(page: string | undefined | null): Extract<TypingAction, { kind: "text" | "key" }>[] {
     if (this.closed) return []
     const plain: Extract<TypingAction, { kind: "text" | "key" }>[] = []
     if (!this.open) for (const { action, retry, pin, page: made } of this.held) {
-      if (retry || pin || page !== null && !staysOnSite(made, page) || action.kind !== 'text' && (action.kind !== 'key' || action.key.includes('+'))) break
+      if (retry || pin || page !== null && (made ? !staysOnSite(made, page) : !page) || action.kind !== 'text' && (action.kind !== 'key' || action.key.includes('+'))) break
       plain.push(action)
     }
     const lost = this.held.slice(plain.length)
