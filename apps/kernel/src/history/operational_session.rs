@@ -534,7 +534,8 @@ impl OperationalHistoryStore {
     }
 
     /// One prompt's own turns: its boundaries, what was steered into them and what the agent
-    /// answered, up to the next prompt. Rows of any other prompt are left out.
+    /// answered, up to the next prompt. Rows of any other prompt are left out. A recovery command
+    /// the provider's transcript echoes continues the turn, as it does for the agent's task.
     pub(crate) fn prompt_turn_events(
         &self,
         session_id: &str,
@@ -548,39 +549,115 @@ impl OperationalHistoryStore {
             operation: "load prompt turn",
             message: error.to_string(),
         };
-        let mut statement = connection
+        let boundaries = connection
             .prepare_cached(
-                "WITH boundary AS (
-                    SELECT sequence AS first, COALESCE((
-                        SELECT MIN(next.sequence) FROM history_events AS next
-                        WHERE next.session_id = ?1 AND next.agent_id = ?2
-                          AND next.sequence > history_events.sequence
-                          AND next.kind = 'user_prompt'
-                          AND (next.merge_key IS NULL OR next.merge_key NOT LIKE ?6)
-                    ), 9223372036854775807) AS past
-                    FROM history_events
-                    WHERE session_id = ?1 AND agent_id = ?2 AND merge_key IN (?4, ?5)
-                      AND kind = 'user_prompt'
-                 )
-                 SELECT row.event_json FROM boundary
-                 JOIN history_events AS row
-                   ON row.sequence >= boundary.first AND row.sequence < boundary.past
-                 WHERE row.session_id = ?1 AND row.agent_id = ?2 AND row.prompt_id = ?3
-                   AND row.kind IN ('user_prompt', 'provider_output')
-                 ORDER BY row.sequence",
+                "SELECT sequence FROM history_events
+                 WHERE session_id = ?1 AND agent_id = ?2 AND merge_key IN (?3, ?4)
+                   AND kind = 'user_prompt'
+                 ORDER BY sequence",
+            )
+            .map_err(read_error)?
+            .query_map(
+                params![
+                    session_id,
+                    agent_id,
+                    format!("prompt:{prompt_id}"),
+                    super::resumed_prompt_merge_key(prompt_id),
+                ],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(read_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(read_error)?;
+        let mut next_prompt = connection
+            .prepare_cached(
+                "SELECT event_json, sequence FROM history_events
+                 WHERE session_id = ?1 AND agent_id = ?2 AND sequence > ?3
+                   AND kind = 'user_prompt'
+                   AND (merge_key IS NULL OR merge_key NOT LIKE ?4)
+                 ORDER BY sequence LIMIT 1",
             )
             .map_err(read_error)?;
-        let mut rows = statement
-            .query(params![
-                session_id,
-                agent_id,
-                prompt_id,
-                format!("prompt:{prompt_id}"),
-                super::resumed_prompt_merge_key(prompt_id),
-                format!("{STEERING_PROMPT_MERGE_KEY_PREFIX}%"),
-            ])
+        let mut turn = connection
+            .prepare_cached(
+                "SELECT event_json FROM history_events
+                 WHERE session_id = ?1 AND agent_id = ?2 AND prompt_id = ?3
+                   AND sequence >= ?4 AND sequence < ?5
+                   AND kind IN ('user_prompt', 'provider_output')
+                 ORDER BY sequence",
+            )
             .map_err(read_error)?;
-        read_history_events_from_rows(session_id, &mut rows)
+        let steering = format!("{STEERING_PROMPT_MERGE_KEY_PREFIX}%");
+        let mut events = Vec::new();
+        for first in boundaries {
+            let mut past = first;
+            loop {
+                let next = next_prompt
+                    .query_row(params![session_id, agent_id, past, steering], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                    })
+                    .optional()
+                    .map_err(read_error)?;
+                let Some((event, sequence)) = next else {
+                    past = i64::MAX;
+                    break;
+                };
+                past = sequence;
+                let event = serde_json::from_str::<HistoryEvent>(&event).map_err(|error| {
+                    DaemonError::SessionHistoryFailed {
+                        session_id: Some(session_id.to_string()),
+                        operation: "decode the next prompt of a turn",
+                        message: error.to_string(),
+                    }
+                })?;
+                if !event
+                    .to_session_history_entry()
+                    .is_some_and(|entry| entry.is_external_recovery_envelope())
+                {
+                    break;
+                }
+            }
+            let mut rows = turn
+                .query(params![session_id, agent_id, prompt_id, first, past])
+                .map_err(read_error)?;
+            events.extend(read_history_events_from_rows(session_id, &mut rows)?);
+        }
+        Ok(events)
+    }
+
+    /// Which of these provider items the kernel received from the agent itself, in whichever turn:
+    /// an import of one of them is a copy.
+    pub(crate) fn streamed_output_keys(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        items: &[String],
+    ) -> Result<std::collections::HashSet<String>, DaemonError> {
+        if items.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let connection = self.lock_read_connection(Some(session_id))?;
+        let read_error = |error: rusqlite::Error| DaemonError::SessionHistoryFailed {
+            session_id: Some(session_id.to_string()),
+            operation: "find streamed output",
+            message: error.to_string(),
+        };
+        let mut statement = connection
+            .prepare_cached(
+                "SELECT DISTINCT merge_key FROM history_events
+                 WHERE session_id = ?1 AND agent_id = ?2 AND kind = 'provider_output'
+                   AND merge_key IN (SELECT value FROM json_each(?3))",
+            )
+            .map_err(read_error)?;
+        let found = statement
+            .query_map(
+                params![session_id, agent_id, serde_json::json!(items).to_string()],
+                |row| row.get(0),
+            )
+            .map_err(read_error)?
+            .collect::<Result<_, _>>()
+            .map_err(read_error);
+        found
     }
 
     pub(crate) fn load_prompt_settlement_event(
