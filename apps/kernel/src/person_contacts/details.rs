@@ -62,7 +62,7 @@ impl From<&Details> for ContactDetails {
                 Item::Email(email) => contact.emails.push(email.clone()),
                 Item::Alias(alias) => contact.aliases.push(alias.clone()),
                 Item::Handle(handle) => contact.handles.push(handle.clone()),
-                Item::CardLine(_) | Item::NotSameAs(_) => {}
+                Item::CardLine(_) | Item::NotSameAs(_) | Item::JoinedId(_) => {}
             }
         }
         contact
@@ -81,6 +81,8 @@ pub(crate) enum Item {
     CardLine(String),
     /// The person said that the contact with this id is somebody else.
     NotSameAs(String),
+    /// The contact with this id became part of this one: its id still finds the person.
+    JoinedId(String),
 }
 
 impl Item {
@@ -93,6 +95,7 @@ impl Item {
             Self::Handle(handle) => format!("handle:{}:{}", handle.namespace, handle.value),
             Self::CardLine(line) => format!("line:{line}"),
             Self::NotSameAs(id) => format!("not:{id}"),
+            Self::JoinedId(id) => format!("joined:{id}"),
         }
     }
 

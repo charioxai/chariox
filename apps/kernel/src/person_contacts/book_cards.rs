@@ -65,7 +65,7 @@ impl Cards for BookCards<'_> {
                 Item::Alias(alias) => aliases.push(alias.clone()),
                 Item::CardLine(line) => lines.push(line.clone()),
                 // The phone's apps have no place for these.
-                Item::Handle(_) | Item::NotSameAs(_) => {}
+                Item::Handle(_) | Item::NotSameAs(_) | Item::JoinedId(_) => {}
             }
         }
         let mut written = match card {
