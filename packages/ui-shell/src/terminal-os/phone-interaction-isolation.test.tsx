@@ -8699,6 +8699,7 @@ test("1394 Wave 85: NotificationCenter, SystemBar, and WorkflowWorkbench replace
     <SubscriptionsView
       navigator={fakeNav}
       entries={[subEntry]}
+      known
       kernels={[]}
       actions={fakeSubActions}
       selected="s1"
