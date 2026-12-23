@@ -155,6 +155,67 @@ test("row 1783: an unconfirmed steered message omits the Steered heading and sty
   assert.equal((mixedHtml.match(/>Steered</g) ?? []).length, 1, "only the confirmed steered message shows the Steered heading")
   assert.ok(mixedHtml.indexOf(">Steered<") < mixedHtml.indexOf("Confirmed steer"), "Steered belongs to the confirmed steer")
 
+  // Blobbed unconfirmed steered prompt followed by a notice in the next flow item must also omit "Steered".
+  const blobbedTurn = {
+    turn_id: "t-blob",
+    prompt_id: "p-blob",
+    lifecycle: "completed",
+    started_at_ms: 1000,
+    completed_at_ms: 5000,
+    user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Initial task" } },
+    blobs: [{ blob_id: "b-steer", kind: "user_prompt", sequence_start: 2, sequence_end: 2, entry_count: 1 }],
+    entries: [
+      { entry_index: 3, entry: { kind: "notice", text: "Chariox stopped while this message was being sent. It may not have reached the agent. Send it again if the agent does not answer it." } },
+    ],
+  } as unknown as SessionHistoryOutlineTurn
+  const blobbedHtml = renderToStaticMarkup(
+    <RoomTranscript
+      agentId="a1"
+      transcript={{
+        turns: [blobbedTurn],
+        blobs: {
+          "b-steer": {
+            blob_id: "b-steer",
+            entries: [{ entry_index: 2, entry: { kind: "user_prompt", text: "Blobbed unconfirmed steer", merge_key: "steering-prompt:blob-lost" } }],
+          } as never,
+        },
+        revision: "",
+        paging: false,
+        cursor: null,
+        loadingBlobs: [],
+        blobErrors: {},
+        error: null,
+      }}
+      session={{ kernelId: "k1" as never, roomId: "r1" } as never}
+    />,
+  )
+  assert.doesNotMatch(blobbedHtml, />Steered</, "blobbed unconfirmed steered prompt must not show Steered")
+  assert.match(blobbedHtml, /Blobbed unconfirmed steer/)
+
+  // Unconfirmed turn-root steered prompt (recovered with no active turn) shows only "sent at", neither "delivered into turn" nor "worked for 0s".
+  const rootUnconfirmedTurn = {
+    turn_id: "t-root-unconfirmed",
+    prompt_id: "p-root-unconfirmed",
+    lifecycle: "completed",
+    started_at_ms: 1000,
+    completed_at_ms: 1000,
+    user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Recovered unconfirmed steer", merge_key: "steering-prompt:root-lost" } },
+    entries: [
+      { entry_index: 2, entry: { kind: "notice", text: "Chariox stopped while this message was being sent. It may not have reached the agent. Send it again if the agent does not answer it." } },
+    ],
+  } as unknown as SessionHistoryOutlineTurn
+  const rootUnconfirmedHtml = renderToStaticMarkup(
+    <RoomTranscript
+      agentId="a1"
+      transcript={{ turns: [rootUnconfirmedTurn], blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null }}
+      session={{ kernelId: "k1" as never, roomId: "r1" } as never}
+    />,
+  )
+  assert.doesNotMatch(rootUnconfirmedHtml, />Steered</, "unconfirmed turn-root steer omits Steered")
+  assert.doesNotMatch(rootUnconfirmedHtml, /delivered into turn/, "unconfirmed turn-root steer omits delivered into turn")
+  assert.doesNotMatch(rootUnconfirmedHtml, /worked for/, "unconfirmed turn-root steer never regresses to worked for 0s")
+  assert.match(rootUnconfirmedHtml, /sent at /)
+
   // Deferred queue notice in SettingRefusalNotice gets the exact same warning-icon + ap-queue-notice metadata look.
   const noopNav = { launch: { subscribe: () => () => {}, get: () => ({}) }, kernels: { subscribe: () => () => {}, get: () => ({ byId: {} }) }, prompts: { configurationSnapshot: () => null } } as never
   const host = document.createElement("div")

@@ -258,7 +258,7 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
     {head && prompt && !hideSystemPrompt ? <UserPrompt turnStart system={turn.system_prompt === true} unconfirmed={promptUnconfirmed} entry={{ ...prompt, attachments: prompt.attachments?.filter(attachment => attachment.kind !== "image") }} /> : null}
     {/* The person's pictures sit under their own prompt, each in its final box from the first frame: loading, then the picture. */}
     {head && !hideSystemPrompt && prompt?.attachments?.some(attachment => attachment.kind === "image") ? <div className="ap-prompt-images">{prompt.attachments.filter(attachment => attachment.kind === "image").map(attachment => <PaneImage key={attachment.id} src={attachment.previewUrl ?? undefined} caption={attachment.filename} showCaption={false} />)}</div> : null}
-    {head && !hideSystemPrompt ? <PaneTurnInfo turn={turn} steered={prompt?.promptRole === "steering" && !promptUnconfirmed} onEdit={prompt && turn.system_prompt !== true && turn.lifecycle !== "open" ? () => recallPrompt({ kernelId: session.kernelId, sessionId: session.roomId, agentId }, prompt.text, prompt.attachments?.filter(attachment => attachment.kind === "image") ?? []) : undefined} /> : null}
+    {head && !hideSystemPrompt ? <PaneTurnInfo turn={turn} steered={prompt?.promptRole === "steering" && !promptUnconfirmed} unconfirmedSteer={promptUnconfirmed} onEdit={prompt && turn.system_prompt !== true && turn.lifecycle !== "open" ? () => recallPrompt({ kernelId: session.kernelId, sessionId: session.roomId, agentId }, prompt.text, prompt.attachments?.filter(attachment => attachment.kind === "image") ?? []) : undefined} /> : null}
     <PaneStreamingContext.Provider value={turn.lifecycle === "open"}>{drawnParts.map(part => {
       const first = partIndex(part)
       const final = part.kind === "single" && part.item.item.kind === "entry" && part.item.item.entry.key === finalKey
@@ -268,7 +268,8 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
       if (part.kind === "single") {
         const { item } = part.item
         const unconfirmed = item.kind === "entry" && item.entry.role === "user" && item.entry.promptRole === "steering" && followedByUnconfirmedSteer(flow, part.item.index, transcript, agentId, turn.turn_id)
-        body = final && proposing && item.kind === "entry" && item.entry.role === "assistant" && !proposedPlan(item.entry.sourceText ?? item.entry.text) ? <div data-entry-key={item.entry.key} className="pane-transcript-reply"><PlanCard plan={(item.entry.sourceText ?? item.entry.text).trim()} /></div> : item.kind === "entry" ? <TranscriptEntry entry={item.entry} unconfirmed={unconfirmed} /> : item.kind === "rest" ? <RestOfMessage message={item.message} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly} /> : <HistoryBlob blob={item.blob} turnId={turn.turn_id} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly} />
+        const nextUnconfirmed = item.kind === "blob" && followedByUnconfirmedSteer(flow, part.item.index, transcript, agentId, turn.turn_id)
+        body = final && proposing && item.kind === "entry" && item.entry.role === "assistant" && !proposedPlan(item.entry.sourceText ?? item.entry.text) ? <div data-entry-key={item.entry.key} className="pane-transcript-reply"><PlanCard plan={(item.entry.sourceText ?? item.entry.text).trim()} /></div> : item.kind === "entry" ? <TranscriptEntry entry={item.entry} unconfirmed={unconfirmed} /> : item.kind === "rest" ? <RestOfMessage message={item.message} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly} /> : <HistoryBlob blob={item.blob} turnId={turn.turn_id} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly} nextUnconfirmed={nextUnconfirmed} />
       } else {
         // The open turn's last call keeps its spinner between calls. Consecutive calls and thoughts fold under one line that says what
         // they did; a plan or a picture is never folded and splits them.
@@ -524,13 +525,13 @@ const RestOfMessage = memo(function RestOfMessage({ message, agentId, transcript
   return readOnly ? <span ref={row} aria-hidden="true" /> : null
 })
 
-const HistoryBlob = memo(function HistoryBlob({ blob, turnId, agentId, transcript, session, readOnly }: { readonly blob: NonNullable<SessionHistoryOutlineTurn["blobs"]>[number]; readonly turnId: string; readonly agentId: string; readonly transcript: Transcript; readonly session: RoomSession; readonly readOnly: boolean }) {
+const HistoryBlob = memo(function HistoryBlob({ blob, turnId, agentId, transcript, session, readOnly, nextUnconfirmed = false }: { readonly blob: NonNullable<SessionHistoryOutlineTurn["blobs"]>[number]; readonly turnId: string; readonly agentId: string; readonly transcript: Transcript; readonly session: RoomSession; readonly readOnly: boolean; readonly nextUnconfirmed?: boolean }) {
   const { row, visible } = useVisibleOutput(readOnly)
   const loaded = transcript.blobs[blob.blob_id]
   useEffect(() => { if (!loaded && visible) void session.loadBlob(agentId, blob.blob_id) }, [session, agentId, blob.blob_id, Boolean(loaded), visible])
   const entries = loaded ? historyEntries(loaded.entries ?? [], agentId, turnId) : null
   return <section ref={row} className="terminal-os-history-blob" data-blob-id={blob.blob_id}>
-    {entries ? entries.map((entry, index) => <TranscriptEntry key={entry.key} entry={entry} unconfirmed={entry.role === "user" && entry.promptRole === "steering" && entries[index + 1]?.noticeReason === "steer_unconfirmed"} />) : <div className="ap-skeleton" role="status" aria-label="Loading output"><b /><b /></div>}
+    {entries ? entries.map((entry, index) => <TranscriptEntry key={entry.key} entry={entry} unconfirmed={entry.role === "user" && entry.promptRole === "steering" && (entries[index + 1]?.noticeReason === "steer_unconfirmed" || (index === entries.length - 1 && nextUnconfirmed))} />) : <div className="ap-skeleton" role="status" aria-label="Loading output"><b /><b /></div>}
   </section>
 })
 
