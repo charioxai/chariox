@@ -461,11 +461,11 @@ impl KernelRuntimeState {
             let _claim = claim?;
             let config = self.owned.config_projection.snapshot();
             let (target_kernel_id, target_public_key) = if let Some(reference) = &target_ref {
-                let (target, _) = self
+                let route = self
                     .with_app_side_effect(|app| app.remote_worker_route())
-                    .await
-                    .resolve_agent_move_destination(&agent, reference)
-                    .await?;
+                    .await;
+                let (target, _) =
+                    Box::pin(route.resolve_agent_move_destination(&agent, reference)).await?;
                 (target.kernel_id, target.public_key)
             } else {
                 (config.daemon_id.clone(), config.relay_public_key.clone())
@@ -477,11 +477,12 @@ impl KernelRuntimeState {
             }
             let source_remote = agent.remote_execution().cloned();
             let (source_kernel_id, source_key) = if let Some(remote) = &source_remote {
-                let (source, _) = self
+                let route = self
                     .with_app_side_effect(|app| app.remote_worker_route())
-                    .await
-                    .resolve_agent_move_kernel(&agent, &remote.worker_kernel_id)
-                    .await?;
+                    .await;
+                let (source, _) =
+                    Box::pin(route.resolve_agent_move_kernel(&agent, &remote.worker_kernel_id))
+                        .await?;
                 let key = source.public_key;
                 (remote.worker_kernel_id.clone(), key)
             } else {

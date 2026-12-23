@@ -86,7 +86,7 @@ impl KernelRuntimeState {
                 let Some(context) = leased_workflow_context else {
                     return Err(local_error);
                 };
-                let response =
+                let response = Box::pin(
                     crate::transport::relay_client::send_peer_request_via_temporary_connection(
                         &self.owned.config_projection.snapshot(),
                         ClientTarget {
@@ -98,8 +98,9 @@ impl KernelRuntimeState {
                             tool_name: canonical_tool_name.to_string(),
                             arguments: arguments.clone(),
                         },
-                    )
-                    .await?;
+                    ),
+                )
+                .await?;
                 match response {
                     RelayPeerResponse::WorkflowRuntimeToolHandled { result } => {
                         if leased_workflow_tool_result_should_complete_turn(

@@ -107,7 +107,12 @@ impl KernelRuntimeState {
             })
             .await?;
         plan.authorizer = Arc::clone(&authorizer);
-        let refresh = crate::app::DaemonApp::execute_remote_agent_binding_refresh(plan).await?;
+        // Boxed, as every wait for a worker here: the callers are deep in the request dispatch,
+        // and the exchange must not become a part of each of their futures on the stack.
+        let refresh = Box::pin(crate::app::DaemonApp::execute_remote_agent_binding_refresh(
+            plan,
+        ))
+        .await?;
         let (result, committed) = self
             .with_app_side_effect(|app| match authorizer() {
                 Ok(()) => app.commit_remote_agent_binding_refresh(&refresh),
@@ -115,7 +120,10 @@ impl KernelRuntimeState {
             })
             .await;
         if !committed {
-            crate::app::DaemonApp::cleanup_remote_agent_binding_refresh(&refresh).await;
+            Box::pin(crate::app::DaemonApp::cleanup_remote_agent_binding_refresh(
+                &refresh,
+            ))
+            .await;
         }
         result
     }

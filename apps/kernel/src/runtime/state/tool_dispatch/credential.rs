@@ -213,7 +213,7 @@ impl KernelRuntimeState {
                     None
                 };
                 let resolution = if let Some((target_daemon_id, context)) = remote_target {
-                    let response =
+                    let response = Box::pin(
                         crate::transport::relay_client::send_peer_request_via_temporary_connection(
                             &self.owned.config_projection.snapshot(),
                             ClientTarget {
@@ -224,8 +224,9 @@ impl KernelRuntimeState {
                                 context: context.clone(),
                                 interaction: interaction.clone(),
                             },
-                        )
-                        .await?;
+                        ),
+                    )
+                    .await?;
                     match response {
                         RelayPeerResponse::NativeInteractionResolved { resolution } => resolution,
                         other => {

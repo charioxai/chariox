@@ -188,12 +188,12 @@ impl KernelRuntimeState {
             .await?;
         let authorizer = self.clone();
         plan.authorizer = Arc::new(move || authorizer.authorize_current_external_command());
-        let placed = plan.execute().await?;
+        let placed = Box::pin(plan.execute()).await?;
         let moved = self
             .with_authorized_app_side_effect(|app| app.commit_agent_move_binding(&placed))
             .await;
         if moved.is_err() {
-            placed.release().await;
+            Box::pin(placed.release()).await;
         }
         moved
     }

@@ -636,12 +636,14 @@ impl KernelRuntimeState {
         }
         // A caller that goes away must not leave an agent on the worker that no Room has.
         let state = self.clone();
-        tokio::spawn(async move { state.place_agent_on_worker(request, &worker_ref).await })
-            .await
-            .map_err(|error| DaemonError::LocalTransport {
-                operation: "agent.spawn",
-                message: format!("placing the agent on its worker failed: {error}"),
-            })?
+        tokio::spawn(Box::pin(async move {
+            state.place_agent_on_worker(request, &worker_ref).await
+        }))
+        .await
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "agent.spawn",
+            message: format!("placing the agent on its worker failed: {error}"),
+        })?
     }
 
     /// The worker may be waiting for this kernel at the same moment, so the app lock is free
@@ -658,7 +660,7 @@ impl KernelRuntimeState {
             .await?;
         let authorizer = self.clone();
         plan.authorizer = Arc::new(move || authorizer.authorize_current_external_command());
-        let placed = plan.execute().await;
+        let placed = Box::pin(plan.execute()).await;
         let (result, unused) = self
             .with_app_side_effect(|app| {
                 let (agent, unused) = match placed {
@@ -684,7 +686,7 @@ impl KernelRuntimeState {
             })
             .await;
         if let Some(unused) = unused {
-            unused.release().await;
+            Box::pin(unused.release()).await;
         }
         result
     }
@@ -1069,7 +1071,7 @@ impl KernelRuntimeState {
         let plan = self
             .with_app_side_effect(|app| app.prepare_remote_execution_cleanup(binding))
             .await;
-        let result = plan.execute(authorize).await;
+        let result = Box::pin(plan.execute(authorize)).await;
         self.with_app_side_effect(|app| app.commit_remote_execution_cleanup(result))
             .await
     }
