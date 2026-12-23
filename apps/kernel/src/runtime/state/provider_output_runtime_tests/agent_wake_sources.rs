@@ -2416,15 +2416,13 @@ async fn ev13_lost_source_raises_a_visible_alert_and_one_event() {
     f.runtime
         .spawn_wake_deadman_check(crate::session::unix_epoch_ms());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while f.wake_state("wake-a") != "lost" && std::time::Instant::now() < deadline {
+    // The room is told right after the wake has ended, so wait for that.
+    let told = || f.notices().contains("was lost (test source vanished)");
+    while !told() && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    assert!(told(), "the loss is shown to the room: {}", f.notices());
     assert_eq!(f.wake_state("wake-a"), "lost");
-    assert!(
-        f.notices().contains("was lost (test source vanished)"),
-        "the loss is shown to the room: {}",
-        f.notices()
-    );
     assert_eq!(
         f.store().agent_inbox(&f.room, &f.agent, 0).unwrap().len(),
         1,
@@ -3850,15 +3848,17 @@ async fn a_degraded_wake_deadman_check_never_holds_the_pass_and_still_works() {
     release_tx.send(()).unwrap();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(20), stalled).await;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while f.wake_state("wake-a") != "lost" && std::time::Instant::now() < deadline {
+    // The room is told right after the wake has ended, so wait for that.
+    let told = || f.notices().contains("was lost (test source vanished)");
+    while !told() && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert_eq!(f.wake_state("wake-a"), "lost");
     assert!(
-        f.notices().contains("was lost (test source vanished)"),
+        told(),
         "the loss is still shown to the room: {}",
         f.notices()
     );
+    assert_eq!(f.wake_state("wake-a"), "lost");
     // The released probe cleared the outstanding mark: a later pass runs a fresh check
     // that ends on its own, and the recovery is reported once.
     f.runtime.sweep_agent_lifecycle().await.unwrap();
