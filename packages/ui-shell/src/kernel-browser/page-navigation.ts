@@ -26,7 +26,7 @@ export function mirrorViewportSettled(packet:Mirror2Packet|undefined,renderer:Pi
   ?!!renderer?.viewportFilled?.():packet.snapshot_viewport_complete&&(progressive||!!renderer?.viewportPlaced?.())))
 }
 type NavigationMirror = {
- renderer: {documentId?: string; frame?: HTMLIFrameElement; readyForHandover?(hurry?:boolean,progressive?:boolean):Promise<boolean>; viewportFilled?():boolean; viewportPlaced?():boolean; handover?(focus?:boolean):void; releaseTypeAhead?():void; showHistoryPreview?(url:string,width:number,height:number):boolean; cancelHistoryPreview?():boolean}
+ renderer: {documentId?: string; frame?: HTMLIFrameElement; readyForHandover?(progressive?:boolean):Promise<boolean>; viewportFilled?():boolean; viewportPlaced?():boolean; handover?(focus?:boolean):void; releaseTypeAhead?():void; showHistoryPreview?(url:string,width:number,height:number):boolean; cancelHistoryPreview?():boolean}
  synchronize(): Promise<Mirror2Packet>
 }
 const BLANK_HOLD_MS = 10_000
@@ -400,7 +400,7 @@ export class BrowserNavigationTransition {
    // Taken before any wait: an input that starts during a probe or the receipts invalidates this drain.
    const revision=this.revision
    if(await this.parkedBarrier())return this.block('parked_input')
-   const mirror=this.options.mirror();if(!mirror||!await mirror.renderer.readyForHandover?.(!this.showing,this.progressive)){
+   const mirror=this.options.mirror();if(!mirror||!await mirror.renderer.readyForHandover?.(this.progressive)){
     // Only a preview that received user input needs a kernel synchronize() drain; untouched navigations hand over directly from `latest`.
     if(this.touched&&mirror&&mirror.renderer.documentId===doc&&!this.inputs.size&&!this.parked&&this.revision===revision&&(this.early?.serial!==serial||this.early.revision!==revision)){
      const packet=mirror.synchronize();packet.catch(()=>{});this.early={serial,revision,packet}
@@ -421,7 +421,7 @@ export class BrowserNavigationTransition {
    // An old document may still be held on the canvas while the next native producer starts.
    // Only a native paint of THIS document constrains its DOM presentation geometry.
    if(this.showing&&this.presented?.documentId===doc&&!this.mirrorViewport(fresh)&&(this.presented.viewport.width!==fresh.css_width||this.presented.viewport.height!==fresh.css_height))return this.block('geometry')
-   if(!await mirror.renderer.readyForHandover?.(!this.showing,this.progressive))return this.block('renderer_second')
+   if(!await mirror.renderer.readyForHandover?.(this.progressive))return this.block('renderer_second')
    if(this.closed||this.serial!==serial||this.revision!==revision||this.inputs.size||this.parked||this.pointerDown)return this.block('input_during_proof')
    const focus=browserCanvasInputState(this.options.canvas)
    if(focus.composing)return this.block('typing')
