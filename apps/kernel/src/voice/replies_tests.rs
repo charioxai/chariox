@@ -92,3 +92,23 @@ async fn only_listened_agents_receive_their_reply_text() {
         "the last listener leaving clears the entry"
     );
 }
+
+#[test]
+fn an_early_start_stays_inside_the_first_sentence_and_waits_for_the_first_words() {
+    let first = "The three letters that came in this morning are all from the same bank.";
+    let mut splitter = SentenceSplitter::starting_early();
+    assert_eq!(
+        splitter.push(&added(
+            "a",
+            &format!("{first} You can read them later today, if you like. ")
+        )),
+        [first, "You can read them later today, if you like."]
+    );
+
+    let mut splitter = SentenceSplitter::starting_early();
+    assert!(splitter.push(&added("a", "\n\n")).is_empty());
+    assert_eq!(
+        splitter.push(&added("a", "Well, you have 1,500 unread letters, and the")),
+        ["Well, you have 1,500 unread letters,"]
+    );
+}

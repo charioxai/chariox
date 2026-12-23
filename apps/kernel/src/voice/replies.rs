@@ -122,14 +122,14 @@ impl SentenceSplitter {
             let rest = &text[*handed..];
             let sentence = sentence_end(rest);
             let part = (self.starts_early && sentence.is_none_or(|end| end > SHORT_SENTENCE))
-                .then(|| first_part_end(rest))
+                .then(|| first_part_end(&rest[..sentence.unwrap_or(rest.len())]))
                 .flatten();
             let Some(end) = part.or(sentence) else {
                 break;
             };
-            self.starts_early = false;
             let sentence = text[*handed..*handed + end].trim();
             if !sentence.is_empty() {
+                self.starts_early = false;
                 sentences.push(sentence.to_owned());
             }
             *handed += end;
