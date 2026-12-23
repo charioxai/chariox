@@ -202,3 +202,23 @@ fn rules_end_with_the_active_release() {
         AgentRules::default()
     );
 }
+
+#[test]
+fn exceptions_are_the_owners_alone_and_the_oldest_makes_room() {
+    let (store, _root) = store();
+    let groups = [group("send", &["send"], &["spends"])];
+    store.app_agent_rules(OWNER, APP, &groups).unwrap();
+    for index in 0..=MAX_EXCEPTIONS {
+        except(&store, &format!("e{index:03}"), "send", "work");
+    }
+    let rules = store.app_agent_rules(OWNER, APP, &groups).unwrap();
+    assert_eq!(rules.exceptions.len() as i64, MAX_EXCEPTIONS);
+    assert!(!ids(&rules).contains(&"e000"));
+    let end = AgentRuleCommand::EndException { id: "e001".into() };
+    assert_eq!(
+        store.app_agent_rule_command("bob", APP, end),
+        Err("NOT_FOUND")
+    );
+    let others = store.app_agent_rules("bob", APP, &groups).unwrap();
+    assert!(others.exceptions.is_empty());
+}

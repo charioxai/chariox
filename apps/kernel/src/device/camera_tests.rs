@@ -3492,3 +3492,36 @@ async fn thermal_guard_downshifts_live_viewfinder_to_640x360_10fps_and_stops_wit
         .await
         .unwrap();
 }
+
+/// The Camera App waits for the next state instead of asking again and again.
+#[tokio::test]
+async fn a_changed_setting_wakes_who_waits_for_the_camera() {
+    let temp = TestTempDir::new("camera-wait");
+    let (services, _save_dir) = test_services(&temp);
+    let before = match services
+        .handle_camera_for_actor(CameraCommand::Status {}, "ui")
+        .await
+        .unwrap()
+    {
+        CameraResult::State { state } => state.revision,
+        _ => panic!("expected State"),
+    };
+    let settings = CameraCommand::SetSettings {
+        camera_id: None,
+        lens: None,
+        resolution: None,
+        flash: None,
+        timer_seconds: Some(3),
+        zoom_tenths: None,
+        mode: None,
+    };
+    let (woken, changed) = tokio::join!(
+        services.wait_camera_change(before, Duration::from_secs(2)),
+        async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            services.handle_camera_for_actor(settings, "ui").await
+        }
+    );
+    changed.unwrap();
+    assert!(woken.0 && woken.1 > before, "{woken:?}");
+}
