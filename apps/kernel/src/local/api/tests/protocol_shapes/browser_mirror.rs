@@ -614,6 +614,33 @@ fn browser_mirror2_media_playing_1015_shape_is_pinned() {
 }
 
 #[test]
+fn browser_mirror2_scrollbar_room_1083_shape_is_pinned() {
+    // Local 1083: a mirror v2 document says how much room its own scrollbar takes, so its copy wraps where the page does.
+    let bytes = include_bytes!("browser-mirror2-scrollbar-room-1083.json");
+    assert_eq!(
+        format!("{:x}", sha2::Sha256::digest(bytes)),
+        "992b06d4d5f42ae8046d90f8d37ffe454c04407203c3700fede0e09ca1f71913"
+    );
+    let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);
+    assert_eq!(
+        fixture["peer_protocol"],
+        crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION
+    );
+    let subscribe: LocalDaemonRequest =
+        serde_json::from_value(fixture["subscribe"].clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(subscribe).unwrap(),
+        fixture["subscribe"]
+    );
+    for name in ["scrollbar_takes_room", "page_hides_its_scrollbar"] {
+        let wire = serde_json::json!({"KernelBrowser": {"result": fixture[name]}});
+        let typed: LocalDaemonResponse = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(typed).unwrap(), wire);
+    }
+}
+
+#[test]
 fn browser_mirror2_continued_build_1051_shape_is_pinned() {
     // Local 1051 (relay peer 469): a mirror v2 `children` op says whether it continues the first build, whose records
     // list every animation their elements still have, or shows something the page added since.
