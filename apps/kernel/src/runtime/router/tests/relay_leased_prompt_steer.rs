@@ -374,6 +374,11 @@ async fn a_queued_leased_workflow_turn_stays_on_the_run_its_home_follows() {
         .leased_workflow_turn_context_for_provider_run(&followed_run)
         .expect("the followed run should carry the second step");
     assert_eq!(context.workflow_node_run_id, "node-second");
+
+    // The step waited in the queue before it began; the home can still stop it.
+    crate::app::RemoteLeaseRuntime::new(&mut app)
+        .cancel_leased_prompt(&leased.id, "home-prompt-second", &followed_run)
+        .expect("the home should be able to stop the second step");
 }
 
 #[tokio::test]

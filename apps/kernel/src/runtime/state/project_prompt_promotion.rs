@@ -241,8 +241,11 @@ impl KernelRuntimeState {
                     // Worker workflow context is indexed by the original queued id,
                     // before activation assigned the prompt its fresh mirror id.
                     self.with_app_side_effect(|app| {
-                        crate::app::RemoteLeaseRuntime::new(app)
-                            .activate_leased_workflow_prompt(queued.id(), &provider_run_id);
+                        crate::app::RemoteLeaseRuntime::new(app).activate_leased_workflow_prompt(
+                            queued.id(),
+                            queued.created_at_ms(),
+                            &provider_run_id,
+                        );
                     })
                     .await;
                     let started = self.owned.prompt_state_owner.active_prompt_for_agent(

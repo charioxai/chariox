@@ -194,7 +194,11 @@ impl<'a> KernelAgentService<'a> {
                     // `next` has a fresh mirror id after queue activation;
                     // leased context is indexed by the original worker queue
                     // id, which is still held by `peeked`.
-                    .activate_leased_workflow_prompt(peeked.id(), &provider_run_id);
+                    .activate_leased_workflow_prompt(
+                        peeked.id(),
+                        next.created_at_ms(),
+                        &provider_run_id,
+                    );
             }
             let source_attachment_id = self
                 .app
