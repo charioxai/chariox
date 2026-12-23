@@ -715,10 +715,11 @@ fn a_turn_its_worker_restores_after_the_stop_is_stopped_as_well() {
             worker.restoring = None;
         }
         world.waiting_message_runs(&waiting).await;
-        let worker = world.worker.lock().unwrap();
-        assert!(worker.cancelled.contains(&(first.clone(), run_of(&first))));
-        assert!(!worker.overlapped);
-        drop(worker);
+        {
+            let worker = world.worker.lock().unwrap();
+            assert!(worker.cancelled.contains(&(first.clone(), run_of(&first))));
+            assert!(!worker.overlapped);
+        }
         world.end().await;
     });
 }
