@@ -155,7 +155,14 @@ ${host} .person-call-banner-actions > .person-call-control[aria-pressed="true"] 
   background: color-mix(in srgb, var(--accent) 18%, var(--mist));
   border-color: color-mix(in srgb, var(--accent) 45%, var(--edge));
 }
-${shell} .prompt-bar .prompt-icon-button[data-dictation-phase="listening"] {
+${shell} .prompt-bar[data-dictating="true"] .prompt-box,
+${shell} .prompt-bar[data-dictating="true"] .prompt-box:focus-within {
+  border-color: var(--edge);
+  box-shadow: var(--glass-shine-top), var(--window-shadow) !important;
+}
+${shell} .prompt-bar .prompt-icon-button[data-dictation-phase="listening"],
+${shell} .prompt-bar[data-dictating="true"] [data-action="cancel-dictation"],
+${shell} .dictation-inline {
   border-color: var(--edge);
   box-shadow: var(--glass-shine-top);
 }
