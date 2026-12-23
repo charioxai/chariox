@@ -91,11 +91,22 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
   const actionLabel = notice.action?.kind === "open_phone"
     ? runtimeCardCopy.missed_call_notice_origin_app.call_back_label
     : notice.action?.label
+  // The page behind is dimmed and on the phone covered, so the opened notice says itself who sent it and when.
+  const inCenter = origin !== null || Boolean(originBadge)
+  const source = originBadge ?? (origin || (fromKernel ? null : notice.agentName))
   const detail = reading && notice.body ? <Overlay label={cleanTitle} className="app-popup work-editor-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => setReading(false)}>
-    <div data-notice-detail={cardId}><div className="app-popup-body"><p className="interaction-message">{notice.body}</p></div></div>
+    <div data-notice-detail={cardId}><div className="app-popup-body">
+      <div className="notice-detail-head">
+        {source ? <span className="notice-detail-source">{source}</span> : null}
+        {time ? <time className="work-countdown notice-detail-time" title={sentTitle}>{time}</time> : null}
+      </div>
+      <h2 className="notice-detail-title">{inCenter ? centerWords : cleanTitle}</h2>
+      <p className="interaction-message">{notice.body}</p>
+      {compact ? null : <div className="dialog-actions"><button type="button" className="button-secondary" data-action="close-notice" onClick={() => setReading(false)}>Close</button></div>}
+    </div></div>
   </Overlay> : null
 
-  if (origin === null && !originBadge) {
+  if (!inCenter) {
     return <article ref={root} className={`agent-work-item${notice.read ? "" : " unread"}`} data-notice-card={noisy ? "noisy" : ""} data-notice-card-id={cardId} aria-label={paneWords}>
       <span className="work-kind">{paneKind}</span>
       {notice.body ? <ActionControl action="notifications.card"><button type="button" className="work-copy" data-action="read-notice" data-tooltip={paneWords} data-tooltip-overflow="span" aria-label={`${paneWords}. Read it`} onClick={() => setReading(true)}><span>{paneWords}</span></button></ActionControl>
