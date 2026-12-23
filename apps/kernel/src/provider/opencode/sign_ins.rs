@@ -247,6 +247,8 @@ pub(crate) fn hand_over_opencode_sign_ins(
         account.refresh()
     });
     match done {
+        // Nothing to set up; the start that follows says that OpenCode is missing.
+        Err(DaemonError::ProviderExecutableNotFound { .. }) => Ok(()),
         // No sign-in is lost: the start that follows says itself what is wrong with OpenCode.
         Err(error) if !waiting => {
             crate::logging::warn_with_fields(

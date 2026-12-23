@@ -37,7 +37,7 @@ if [ "$1" = "--version" ]; then printf '%s\n' 'opencode v2.6.7'; exit 0; fi
 if [ "$1" = "models" ] && [ "${{2-}}" = "--refresh" ]; then
   touch '{}'
   while [ ! -f '{}' ]; do sleep 0.02; done
-  printf '%s\n' 'opencode-go/claude-haiku-5-5'
+  printf '%s\n' 'opencode-go/claude-haiku-5-5' 'opencode/claude-haiku-5-5'
   exit 0
 fi
 exit 2

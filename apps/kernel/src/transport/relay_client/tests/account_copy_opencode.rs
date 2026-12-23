@@ -140,7 +140,7 @@ pub(super) async fn check_opencode_copy(
 
     // A4: a login over the copy limit is refused at the source, before it is sent.
     let big = format!(
-        r#"[{{"id":"cred_openai","integrationID":"openai","value":{{"type":"key","key":"{}"}}}}]"#,
+        r#"[{{"active":true,"id":"cred_openai","integrationID":"openai","value":{{"type":"key","key":"{}"}}}}]"#,
         "k".repeat(crate::provider_account_copy::MAX_COPY_CREDENTIAL_BYTES)
     );
     let (too_large, _) = source_login(source_profiles, "Too large", big.as_bytes());
@@ -159,7 +159,7 @@ pub(super) async fn check_opencode_copy(
         ("malformed", "not json".to_string()),
         (
             "empty-key",
-            r#"[{"id":"cred_openai","integrationID":"openai","value":{"type":"key","key":""}}]"#
+            r#"[{"active":true,"id":"cred_openai","integrationID":"openai","value":{"type":"key","key":""}}]"#
                 .to_string(),
         ),
     ] {
@@ -173,7 +173,7 @@ pub(super) async fn check_opencode_copy(
 
     // A6: an explicit OpenCode Go rejection refuses the copy; an inconclusive usage check
     // does not block a login the official CLI accepted.
-    let go = r#"[{"id":"cred_opencode-go","integrationID":"opencode-go","value":{"type":"key","key":"synthetic-go-login"}}]"#;
+    let go = r#"[{"active":true,"id":"cred_opencode-go","integrationID":"opencode-go","value":{"type":"key","key":"synthetic-go-login"}}]"#;
     let (go_source, _) = source_login(source_profiles, "Go", go.as_bytes());
     std::env::set_var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS", "401");
     assert_code(
@@ -206,7 +206,7 @@ pub(super) async fn check_opencode_copy(
     .unwrap();
     assert!(!verified.to_string().contains("synthetic-go-login"));
     assert_eq!(target_logins(target_profiles), baseline + 2);
-    let go_inconclusive = r#"[{"id":"cred_opencode-go","integrationID":"opencode-go","value":{"type":"key","key":"synthetic-go-inconclusive"}}]"#;
+    let go_inconclusive = r#"[{"active":true,"id":"cred_opencode-go","integrationID":"opencode-go","value":{"type":"key","key":"synthetic-go-inconclusive"}}]"#;
     let (go_inconclusive_source, _) = source_login(
         source_profiles,
         "Go inconclusive",

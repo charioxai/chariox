@@ -121,22 +121,27 @@ pub(crate) fn load_provider_catalog_for(
             &opencode_profile.profile_id,
         )?;
         let cache_root = config.private_runtime_state_root();
-        let result = crate::provider::load_or_fetch_opencode_catalog(
-            &cache_root,
-            &opencode_profile.owner_user_id,
-            &opencode_profile.profile_id,
-            &opencode_environment,
-            || {
-                crate::provider::ensure_opencode_account_endpoint(
+        // Before the cache looks at the sign-in file: a new account's first start writes it, and the
+        // list just read would count as outdated.
+        let result =
+            crate::provider::hand_over_opencode_sign_ins(&opencode_environment).and_then(|()| {
+                crate::provider::load_or_fetch_opencode_catalog(
+                    &cache_root,
                     &opencode_profile.owner_user_id,
                     &opencode_profile.profile_id,
-                    opencode_environment.clone(),
+                    &opencode_environment,
+                    || {
+                        crate::provider::ensure_opencode_account_endpoint(
+                            &opencode_profile.owner_user_id,
+                            &opencode_profile.profile_id,
+                            opencode_environment.clone(),
+                        )
+                        .and_then(|endpoint| OpenCodeClient::new("catalog", endpoint.as_str()))
+                        .and_then(|client| client.provider_catalog())
+                        .map(opencode_backend_catalog)
+                    },
                 )
-                .and_then(|endpoint| OpenCodeClient::new("catalog", endpoint.as_str()))
-                .and_then(|client| client.provider_catalog())
-                .map(opencode_backend_catalog)
-            },
-        );
+            });
         check_catalog_load_cancelled()?;
         append_catalog_source(
             "opencode",
