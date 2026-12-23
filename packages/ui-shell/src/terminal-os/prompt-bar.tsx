@@ -775,7 +775,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   useEffect(() => {
     const bar = phone.bar.current
     if (!bar) return
-    const unfold = () => { focusWhenShown.current = true; phone.fold(false) }
+    const unfold = () => { flushSync(() => phone.fold(false)); input.current?.focus() }
     const startTalk = () => {
       if (phone.folded) {
         if (!phone.active) focusWhenShown.current = true
@@ -1855,7 +1855,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       const targetEl = event.target as Element
       if (phone.active && phone.focused && targetEl.closest(".prompt-box button, .prompt-settings button") && !targetEl.closest("[data-action='toggle-microphone'], [data-action='cancel-dictation']")) event.preventDefault()
     }}>
-    {phone.active && phone.folded ? <button type="button" className="phone-show-prompt" data-action="show-prompt" onClick={() => { phone.fold(false); plus.current?.ownerDocument.defaultView?.requestAnimationFrame(() => plus.current?.focus()) }}>Show prompt</button> : null}
+    {phone.active && phone.folded ? <button type="button" className="phone-show-prompt" data-action="show-prompt" onClick={() => { flushSync(() => phone.fold(false)); input.current?.focus() }}>Show prompt</button> : null}
     <SkillPickerMenu key={`skills:${id}`} phone={phone.active} picker={skills} />
     {dictationProblem ? <DictationBanner problem={dictationProblem} actionLabel={dictation.canUnmuteMic ? "Unmute" : undefined} actionBusy={dictation.unmuting} onAction={dictation.canUnmuteMic ? () => { void dictation.unmuteAndRetry() } : undefined} onDismiss={() => setDictationProblem(null)} /> : null}
     <div

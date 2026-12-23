@@ -100,3 +100,22 @@ test("row 1808: folded compact prompt unfolds synchronously before focusing or s
   assert.equal(area.selectionStart, 0)
   assert.equal(area.selectionEnd, 1)
 })
+
+test("row 1808: clicking Show prompt unfolds synchronously and focuses the prompt without rAF stealing focus to +", async t => {
+  const shell = await mount(t, { compact: true })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  const bar = shell.doc.querySelector<HTMLElement>("[data-prompt-bar]")!
+  const area = input(shell)
+
+  await act(async () => { shell.doc.querySelector<HTMLButtonElement>("[data-action='prompt-plus']")!.click() })
+  await act(async () => { shell.doc.querySelector<HTMLButtonElement>("[data-action='hide-prompt']")!.click() })
+  assert.equal(bar.getAttribute("data-phone-folded"), "true")
+
+  const showBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='show-prompt']")!
+  await act(async () => { showBtn.click() })
+  assert.equal(bar.getAttribute("data-phone-folded"), "false", "Show prompt unfolds synchronously")
+  assert.equal(shell.doc.activeElement, area, "Show prompt focuses the prompt textarea immediately")
+  // Wait past rAF to confirm focus is never stolen back to the + button while typing
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  assert.equal(shell.doc.activeElement, area, "focus stays in the prompt textarea after rAF")
+})
