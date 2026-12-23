@@ -1088,17 +1088,22 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     return () => document.removeEventListener("keydown", route)
   }, [])
   const draftKeyNow = (key: string) => { let at = key; while (moved.current.has(at)) at = moved.current.get(at)!; return at }
-  const addFiles = async (files: readonly File[], key = id, onCommitted?: () => void): Promise<boolean> => {
+  const addFiles = async (
+    files: readonly File[],
+    key = id,
+    options?: { readonly shouldCommit?: () => boolean; readonly onCommitted?: () => void },
+  ): Promise<boolean> => {
     if (!files.length) return true
     if (key === id) touchRecipient()
     if (loading.current.has(key)) return false
     loading.current.add(key); redraw(value => value + 1)
     try {
       const attachments = await readPromptFiles(files)
+      if (options?.shouldCommit && !options.shouldCommit()) return false
       const destination = draftKeyNow(key)
       const draft = drafts.current.get(destination) ?? readPromptDraft(storage, principal, destination)
       put(destination, { ...draft, attachments: [...draft.attachments, ...attachments] })
-      onCommitted?.()
+      options?.onCommitted?.()
       return true
     } catch (error) { reportUiError("prompt-bar.attachments", error); return false }
     finally {
@@ -1444,15 +1449,25 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     begin: (region, abort) => {
       const captureKey = `capture-${++pendingCaptureSeq.current}`
       const targetDraftKey = captureTarget.current.id
+      let cancelled = false
       const removePending = () => setPendingCaptures(prev => prev.some(item => item.id === captureKey) ? prev.filter(item => item.id !== captureKey) : prev)
+      const cancelPending = () => { cancelled = true; removePending() }
+      const abortCapture = () => { cancelPending(); abort() }
       flushSync(() => {
-        setPendingCaptures(prev => [...prev, { id: captureKey, draftKey: targetDraftKey, width: region.width, height: region.height, abort }])
+        setPendingCaptures(prev => [...prev, { id: captureKey, draftKey: targetDraftKey, width: region.width, height: region.height, abort: abortCapture }])
       })
       return {
         finish: async (file, _sourceUrl, check) => {
           try {
+            if (cancelled) return false
             check()
-            const attached = await captureTarget.current.addFiles([file], targetDraftKey, removePending)
+            const attached = await captureTarget.current.addFiles([file], targetDraftKey, {
+              shouldCommit: () => {
+                if (cancelled) return false
+                try { check(); return true } catch { return false }
+              },
+              onCommitted: removePending,
+            })
             if (!attached) removePending()
             return attached
           } catch (error) {
@@ -1460,7 +1475,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
             throw error
           }
         },
-        cancel: removePending,
+        cancel: cancelPending,
       }
     },
     attach: async (file, _sourceUrl, check) => { check(); return captureTarget.current.addFiles([file], captureTarget.current.id) },

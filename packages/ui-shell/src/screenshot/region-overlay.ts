@@ -107,6 +107,7 @@ export function regionOverlay(deps: CaptureDeps, notice: CaptureNotice) {
         let attached: boolean | void
         if(pending){pendingSettled=true;attached=await pending.finish(capture.file,capture.sourceUrl,checkCapture)}
         else attached=await deps.attach(capture.file,capture.sourceUrl,checkCapture)
+        if(version!==cancelled)return
         if(attached===false)deps.report("Screenshot could not be attached")
         else if(capture.omissions.length)notice.show(document.body,{origin:"user-action",message:"Some parts of the window could not be captured. Try again."},'warning')
       }).catch(error=>{
