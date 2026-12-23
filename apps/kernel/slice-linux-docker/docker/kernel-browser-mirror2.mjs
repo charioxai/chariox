@@ -1928,7 +1928,7 @@ export class Mirror2 {
     // A page may link one sheet several times (github.com: a 330 KB sheet six times). A first paint prunes it against its
     // root, so only links of the top document share a read; a later change carries the full text, the same for every root.
     const read = sheet => {
-      const key = firstPaint && !sheet.top ? sheet.id : sheet.text ?? sheet.url;
+      const key = firstPaint && !sheet.top ? sheet.id : `${sheet.url}\0${sheet.text ?? ''}`;
       if (!reads.has(key)) reads.set(key, this.crossOriginSheet(world, sheet.url, firstPaint ? sheet.id : null, reuseSource, sheet.text));
       return reads.get(key);
     };

@@ -129,7 +129,7 @@ export class MirrorFrames {
   async sheetOps(child, slot, sheets = []) {
     const ops = [], reads = new Map();
     const read = sheet => {
-      const key = sheet.text ?? sheet.url;
+      const key = `${sheet.url}\0${sheet.text ?? ''}`; // an inline sheet's address is its document's: its imports start there
       if (!reads.has(key)) {
         reads.set(key, this.mirror.crossOriginSheet(child, sheet.url, null, false, sheet.text).catch(error => {
           if (error?.mirrorReason === 'css_incomplete') throw error;

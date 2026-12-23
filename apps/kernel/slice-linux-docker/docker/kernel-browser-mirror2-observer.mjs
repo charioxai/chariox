@@ -2465,6 +2465,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       for (const [id, entry] of styleNodes) {
         const sheet = entry.node.sheet, signature = sheet ? sheetSignature(sheet) : '';
         if (dirty.sheets.has(entry.node) || dirty.cssom.has(entry.node) || signature !== entry.signature) {
+          const readElsewhere = entry.external !== null; // the viewer holds the text the kernel read, not `entry.text`
           let text = '', media = sheet ? sheet.media.mediaText : entry.node.getAttribute('media'); if (media && media.length > 4096) media = null;
           // An unreadable sheet is re-read through CDP when it (re)loaded or its URL changed, not when CDP first reports it
           // or only its disabled state changed. One that is disabled is read when it is turned on.
@@ -2478,7 +2479,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
             if (sheet.disabled) media = 'not all';
           } else entry.external = null;
           entry.signature = signature; entry.imports = imports(sheet);
-          if (text !== entry.text) { if (text.length > CSS_BUDGET) throw new Error('mirror2:byte_budget'); entry.text = text; ops.push({ op: 'css', id, css: text }); }
+          if (text !== entry.text || readElsewhere && entry.external === null) { if (text.length > CSS_BUDGET) throw new Error('mirror2:byte_budget'); entry.text = text; ops.push({ op: 'css', id, css: text }); }
           // Effective media: the CSSOM media list and `sheet.disabled` change it without any mutation or event.
           if ((media || null) !== entry.media) { entry.media = media || null; ops.push({ op: 'attr', id, name: 'media', value: entry.media }); }
         }
