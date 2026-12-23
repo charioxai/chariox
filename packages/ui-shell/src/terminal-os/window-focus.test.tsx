@@ -49,7 +49,7 @@ test("a button that is off while it works has the keyboard again afterwards, and
   await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 572 }) })
   await shell.click("[data-dock-item='files']")
   const save = shell.doc.createElement("button")
-  save.addEventListener("click", () => { save.disabled = true; save.blur(); setTimeout(() => { save.disabled = false }, 20) })
+  save.addEventListener("click", () => { save.blur(); save.disabled = true; setTimeout(() => { save.disabled = false }, 20) })
   shell.doc.querySelector("[data-window-feature='files'] .window-body")!.append(save)
   save.focus()
   await act(async () => { save.click(); await new Promise(done => setTimeout(done, 200)) })
@@ -112,18 +112,22 @@ test("a field that puts the keyboard down by itself does not get it back, with a
   assert.ok(shell.doc.activeElement !== field, "a swipe put the keyboard down")
 })
 
-test("a press that switches its own control off does not bring a window behind forward again", async t => {
+for (const [name, work] of [
+  ["is switched off while it works", (opener: HTMLButtonElement) => { opener.blur(); opener.disabled = true; setTimeout(() => { opener.disabled = false }, 20) }],
+  ["goes away", (opener: HTMLButtonElement) => { opener.remove() }],
+] as const) test(`a control that ${name} and opens another window does not bring its own window forward again`, async t => {
   const shell = await mount(t)
   await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 572 }) })
-  await shell.click("[data-dock-item='files']")
-  await shell.click("[data-dock-item='settings']")
-  await shell.click("[data-dock-item='files']")
-  const opener = shell.doc.createElement("button")
-  opener.addEventListener("click", () => { opener.disabled = true; opener.blur(); shell.doc.querySelector<HTMLElement>("[data-dock-item='settings']")!.click() })
-  shell.doc.querySelector("[data-window-feature='files'] .window-body")!.append(opener)
+  for (const feature of ["files", "settings", "files"]) await shell.click(`[data-dock-item='${feature}']`)
+  // A place inside the window behind that can take the keyboard, as a list or a transcript can. The other window comes forward without a press of its own.
+  const list = shell.doc.createElement("div"), opener = shell.doc.createElement("button")
+  list.tabIndex = -1; list.append(opener)
+  opener.addEventListener("click", () => { work(opener); shell.doc.querySelector("[data-window-feature='settings']")!.dispatchEvent(new shell.doc.defaultView!.MouseEvent("pointerdown", { bubbles: true })) })
+  shell.doc.querySelector("[data-window-feature='files'] .window-body")!.append(list)
   opener.focus()
   await act(async () => { opener.click(); await new Promise(done => setTimeout(done, 450)) })
   assert.equal(shell.doc.querySelector("[data-window-id][data-focused='true']")?.getAttribute("data-window-feature"), "settings")
+  assert.equal(shell.doc.activeElement?.closest("[data-window-id]")?.getAttribute("data-window-feature"), "settings")
 })
 
 test("on a phone a window that comes back has the keyboard in the field the person was in", async t => {
@@ -142,4 +146,10 @@ test("on a phone a window that comes back has the keyboard in the field the pers
   assert.ok(shell.doc.activeElement !== field)
   await tap("[data-dock-item='files']")
   assert.ok(shell.doc.activeElement === field, `the keyboard is on ${shell.doc.activeElement?.className}`)
+  // A tap beside every control leaves the field, so it does not come back with the window.
+  const body = shell.doc.querySelector<HTMLElement>("[data-window-feature='files']")!
+  await act(async () => { body.dispatchEvent(new shell.doc.defaultView!.MouseEvent("mousedown", { bubbles: true })); body.focus() })
+  await tap("[data-dock-item='settings']")
+  await tap("[data-dock-item='files']")
+  assert.ok(shell.doc.activeElement !== field, "the field was left before")
 })

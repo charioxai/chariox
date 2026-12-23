@@ -31,14 +31,15 @@ export function useWindowFocus(area: RefObject<HTMLElement | null>, desk: Desk, 
     if (at && at !== doc.body && !at.closest("[inert], [hidden]")) return
     // The dock of a phone goes away by its style alone.
     const usable = (node: HTMLElement) => node.isConnected && !node.closest("[inert], [hidden]") && node.checkVisibility?.({ visibilityProperty: true }) !== false
-    // The frame of a window behind would bring that window forward again.
-    const inFront = (node: HTMLElement) => node.dataset.windowId === undefined || node.dataset.windowId === front.current
+    // Whatever takes the keyboard in a window behind brings that window forward again.
+    const inFront = (node: HTMLElement) => { const frame = node.closest<HTMLElement>("[data-window-id]"); return !frame || frame.dataset.windowId === front.current }
     const [control] = around.current
     if (control && control !== desktop && usable(control) && !control.matches(":disabled")) {
       // Switched off while it did its work, it lost the keyboard and has it again. Otherwise it put the keyboard down on purpose (a swipe, Escape), or a press elsewhere did.
-      if (control.dataset.windowId === undefined && pressed && control.contains(pressed)) { if (switchedOff.current === control) control.focus({ preventScroll: true }) }
-      else if (own && inFront(own) && usable(own)) own.focus({ preventScroll: true })
-      return
+      const itself = control.dataset.windowId === undefined && !!pressed && control.contains(pressed)
+      if (!itself) { if (own && inFront(own) && usable(own)) own.focus({ preventScroll: true }); return }
+      if (switchedOff.current !== control) return
+      if (inFront(control)) { control.focus({ preventScroll: true }); return }
     }
     const near = around.current.find(node => node !== control && node !== desktop && node.hasAttribute("tabindex") && inFront(node) && usable(node))
     const windows = [...desktop.querySelectorAll<HTMLElement>("[data-window-id]")]
