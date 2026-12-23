@@ -76,7 +76,7 @@ fn model_fields(info: &mut Value, model: &Value) {
     }
 }
 
-fn tool_state(name: &str, state: &Value, time: Value) -> Value {
+fn tool_state(name: &str, state: &Value, started: &Value, ended: &Value) -> Value {
     let status = match state["status"].as_str().unwrap_or_default() {
         "streaming" => "pending",
         other => other,
@@ -98,7 +98,7 @@ fn tool_state(name: &str, state: &Value, time: Value) -> Value {
         "output": output,
         "metadata": state["metadata"],
         "error": error,
-        "time": time,
+        "time": {"start": whole(started), "end": whole(ended)},
         "attachments": content.iter().filter(|item| item["type"] == "file").map(|item| json!({
             "type": "file", "mime": item["mime"], "url": item["uri"],
         })).collect::<Vec<_>>(),
@@ -130,14 +130,14 @@ fn assistant_parts(session: &str, message: &Value) -> Vec<OpenCodePart> {
             let kind = content["type"].as_str()?;
             if kind == "tool" {
                 let name = tool_name(content["name"].as_str()?);
-                let time =
-                    json!({"start": content["time"]["ran"], "end": content["time"]["completed"]});
+                let time = &content["time"];
+                let state = tool_state(name, &content["state"], &time["ran"], &time["completed"]);
                 return part(
                     session,
                     id,
                     kind,
                     content["id"].as_str()?,
-                    json!({"tool": name, "state": tool_state(name, &content["state"], time)}),
+                    json!({"tool": name, "state": state}),
                 );
             }
             let ordinal = counts.entry(kind).or_default();
@@ -167,7 +167,7 @@ fn messages(session: &str, listed: &[Value]) -> Vec<OpenCodeMessage> {
                             info[name] = message[name].clone();
                         }
                     }
-                    info["time"] = json!({"completed": message["time"]["completed"]});
+                    info["time"] = json!({"completed": whole(&message["time"]["completed"])});
                     let parts = assistant_parts(session, message);
                     if message["error"].is_object() {
                         // OpenCode stops a turn whose tool call was refused, and calls that an error too.
@@ -183,10 +183,9 @@ fn messages(session: &str, listed: &[Value]) -> Vec<OpenCodeMessage> {
                             info["error"] = error_value(&message["error"]);
                         }
                         if info["time"]["completed"].is_null() {
-                            info["time"]["completed"] = message["time"]["created"].clone();
+                            info["time"]["completed"] = json!(whole(&message["time"]["created"]));
                         }
                     }
-                    whole_time(&mut info);
                     return Some(OpenCodeMessage {
                         info: serde_json::from_value(info).ok()?,
                         parts,
@@ -202,11 +201,9 @@ fn messages(session: &str, listed: &[Value]) -> Vec<OpenCodeMessage> {
         .collect()
 }
 
-/// Times are numbers that may carry fractions; the kernel keeps milliseconds.
-fn whole_time(info: &mut Value) {
-    if let Some(time) = info["time"]["completed"].as_f64() {
-        info["time"]["completed"] = json!(time as u64);
-    }
+/// OpenCode's times may carry fractions; the kernel keeps whole milliseconds.
+fn whole(time: &Value) -> Option<u64> {
+    time.as_f64().map(|time| time as u64)
 }
 
 #[derive(Default)]
@@ -265,7 +262,7 @@ impl EventTranslation {
                         session,
                         &reply,
                         "assistant",
-                        json!({"error": error, "time": {"completed": event.created}}),
+                        json!({"error": error, "time": {"completed": whole(&event.created)}}),
                     ),
                     None => vec![OpenCodeEvent::SessionError {
                         session_id: session.to_string(),
@@ -284,7 +281,7 @@ impl EventTranslation {
             "session.retry.scheduled" => {
                 let error = &data["error"];
                 let mut retry = json!({"type": "retry", "attempt": data["attempt"],
-                    "message": error["message"], "next": data["at"]});
+                    "message": error["message"], "next": whole(&data["at"])});
                 if error.to_string().contains("FreeUsageLimitError") {
                     retry["action"] = json!({"reason": "free_tier_limit"});
                 }
@@ -302,7 +299,7 @@ impl EventTranslation {
                 reply,
                 "assistant",
                 json!({"finish": data["finish"], "tokens": data["tokens"],
-                    "time": {"completed": event.created}}),
+                    "time": {"completed": whole(&event.created)}}),
             ),
             // What it used still counts; the end of the turn says why it stopped.
             "session.step.failed" => self.message(
@@ -369,7 +366,6 @@ impl EventTranslation {
                 info[name.as_str()] = value.clone();
             }
         }
-        whole_time(&mut info);
         serde_json::from_value::<OpenCodeMessageInfo>(info)
             .map(|info| vec![OpenCodeEvent::MessageUpdated { info }])
             .unwrap_or_default()
@@ -422,13 +418,13 @@ impl EventTranslation {
         };
         let mut state = state;
         state["input"] = tool.input.clone();
-        let time = json!({"start": tool.started, "end": if ended { created.clone() } else { Value::Null }});
+        let end = if ended { created } else { &Value::Null };
         let event = updated(part(
             session,
             reply,
             "tool",
             &id,
-            json!({"tool": tool.name, "state": tool_state(&tool.name, &state, time)}),
+            json!({"tool": tool.name, "state": tool_state(&tool.name, &state, &tool.started, end)}),
         ));
         if ended {
             self.tools.remove(&id);
@@ -522,11 +518,8 @@ impl OpenCodeClient {
         else {
             return Ok("busy".into());
         };
-        let mut event = json!({"sessionID": session_id, "attempt": retry["attempt"],
+        let event = json!({"sessionID": session_id, "attempt": retry["attempt"],
             "at": retry["at"], "error": retry["error"]});
-        if let Some(at) = retry["at"].as_f64() {
-            event["at"] = json!(at as u64);
-        }
         let payload = json!({"type": "session.retry.scheduled", "data": event}).to_string();
         Ok(
             match EventTranslation::default().translate(&payload).pop() {

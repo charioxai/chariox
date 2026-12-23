@@ -193,13 +193,13 @@ fn a_failed_turn_names_its_cause_and_a_retry_its_reason() {
     let events = follow(
         &mut translation,
         r#"
-{"type":"session.retry.scheduled","created":9,"data":{"sessionID":"s","assistantMessageID":"a1","attempt":1,"at":99,"error":{"type":"api_error","status":429,"message":"Wait","response":{"body":"FreeUsageLimitError"}}}}
+{"type":"session.retry.scheduled","created":9,"data":{"sessionID":"s","assistantMessageID":"a1","attempt":1,"at":99.5,"error":{"type":"api_error","status":429,"message":"Wait","response":{"body":"FreeUsageLimitError"}}}}
 {"type":"session.execution.failed","created":10,"data":{"sessionID":"s","error":{"type":"api_error","status":401,"message":"No access"}}}"#,
     );
     let OpenCodeEvent::SessionStatus { status, .. } = &events[0] else {
         panic!("a retry is a status");
     };
-    assert_eq!(status.kind, "retry");
+    assert_eq!((status.kind.as_str(), status.next), ("retry", Some(99)));
     assert!(format!("{status:?}").contains("free_tier_limit"));
     let error = infos(&events)[0].terminal_error_message().unwrap();
     assert!(
@@ -207,6 +207,34 @@ fn a_failed_turn_names_its_cause_and_a_retry_its_reason() {
         "{error}"
     );
     assert_eq!(statuses(&events), ["retry", "idle"]);
+}
+
+#[test]
+fn a_command_keeps_its_output_when_its_times_carry_fractions() {
+    let mut translation = EventTranslation::default();
+    follow(
+        &mut translation,
+        &ASKED.replace("\"created\":7,", "\"created\":7.5,"),
+    );
+    let events = follow(
+        &mut translation,
+        r#"{"type":"session.tool.success","created":9.25,"data":{"sessionID":"s","assistantMessageID":"a1","id":"t1","content":[{"type":"text","text":"green"}]}}"#,
+    );
+    let listed = messages(
+        "s",
+        &[
+            json!({"id":"a1","type":"assistant","time":{"created":3.5,"completed":9.5},
+            "content":[{"type":"tool","id":"t1","name":"shell","time":{"ran":7.5,"completed":9.25},
+                "state":{"status":"completed","input":{"command":"cat note.txt"},
+                    "content":[{"type":"text","text":"green"}]}}]}),
+        ],
+    );
+    for part in [tools(&events)[0], &listed[0].parts[0]] {
+        let state = part.state.as_ref().unwrap();
+        assert_eq!(state.output, "green");
+        let time = state.time.as_ref().unwrap();
+        assert_eq!((time.start, time.end), (Some(7), Some(9)));
+    }
 }
 
 #[test]

@@ -410,3 +410,42 @@ fn idle_permission_rejection_settles_only_the_current_turn() {
         );
     }
 }
+
+#[test]
+fn a_command_refused_in_version_2_ends_the_turn_as_cancelled() {
+    let messages = serde_json::json!({"data": [
+        {"id": "assistant-1", "type": "assistant", "time": {"created": 3},
+            "error": {"type": "aborted", "message": "Step interrupted"},
+            "content": [{"type": "tool", "id": "tool-1", "name": "shell",
+                "time": {"ran": 7.5, "completed": 9.5},
+                "state": {"status": "error", "input": {"command": "cat note.txt"}, "content": [],
+                    "error": {"type": "aborted", "message": "The user declined this tool call"}}}]},
+        {"id": "user-1", "type": "user", "text": "Read it"},
+    ]});
+    let (endpoint, server) = serve(vec![
+        (
+            "/api/session/active",
+            "application/json",
+            r#"{"data":{}}"#.into(),
+        ),
+        (
+            "/api/session/session-1/message?limit=100&order=desc",
+            "application/json",
+            messages.to_string(),
+        ),
+    ]);
+    crate::provider::opencode::server_access::note_version_2(&endpoint, true);
+    let (_sender, receiver) = mpsc::channel();
+    let mut state = OpenCodeRuntimeState::new(
+        endpoint,
+        "session-1".into(),
+        OpenCodeEventSubscription::for_tests(receiver),
+    );
+    state.note_prompt_submitted("user-1".into());
+    let result = drain_opencode_events(&test_run(), &mut state, None).unwrap();
+    server.join().unwrap();
+    assert!(result.prompt_completed);
+    let reason = result.terminal_failure.expect("the turn has ended");
+    let outcome = crate::provider::TurnOutcome::classify("opencode", &reason);
+    assert_eq!(outcome, crate::provider::TurnOutcome::cancelled());
+}
