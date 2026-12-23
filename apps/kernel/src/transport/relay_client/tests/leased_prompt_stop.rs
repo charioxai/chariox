@@ -51,6 +51,10 @@ struct Worker {
     rest: bool,
     /// A healthy worker: the stop ends the run at once.
     ends_at_stop: bool,
+    /// The answer with the first turn's completion is on its way and does not arrive yet.
+    holds_completion: bool,
+    /// Its receipt of the first prompt never says that the turn is over.
+    receipt_stays_active: bool,
     /// The home's Room and agent.
     home: (String, String),
     /// A later prompt arrived while the first one's run still worked or its rest was still there.
@@ -168,7 +172,11 @@ impl Worker {
                     receipt: Some(LeasedPromptReceipt {
                         worker_provider_run_id: run_of(&home_prompt_id),
                         home_prompt_id,
-                        phase: if first && self.first_run_over && !self.rest {
+                        phase: if first
+                            && self.first_run_over
+                            && !self.rest
+                            && !self.receipt_stays_active
+                        {
                             LeasedPromptReceiptPhase::Completed
                         } else {
                             LeasedPromptReceiptPhase::Active
@@ -350,6 +358,8 @@ impl StopWorld {
             cancelled: Vec::new(),
             rest: false,
             ends_at_stop: false,
+            holds_completion: false,
+            receipt_stays_active: false,
             home: Default::default(),
             overlapped: false,
         }));
@@ -386,6 +396,21 @@ impl StopWorld {
                     let Some(answer) = worker.lock().unwrap().answer(request) else {
                         continue;
                     };
+                    if matches!(
+                        &answer,
+                        Ok(RelayPeerResponse::LeasedRuntimeProjectionDrained {
+                            event: Some(
+                                crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
+                                    completions, ..
+                                },
+                            ),
+                            ..
+                        }) if !completions.is_empty()
+                    ) {
+                        while worker.lock().unwrap().holds_completion {
+                            sleep(Duration::from_millis(5)).await;
+                        }
+                    }
                     let (encrypted_response, error) = match answer {
                         Ok(response) => (
                             Some(
@@ -633,6 +658,67 @@ fn an_ordinary_stop_ends_with_the_workers_own_ending() {
         world.stop_turn(&first).await;
         assert_eq!(world.owed_stops(), 0, "the worker ended the turn itself");
         world.waiting_message_runs(&waiting).await;
+        world.end().await;
+    });
+}
+
+/// The worker's ending is on its way while the home ends the turn: it arrives once, and it is what
+/// lets the waiting message go.
+#[test]
+fn an_ending_on_its_way_while_the_home_ends_the_turn_still_counts() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stop-crossing", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        let first = world.message(STOPPED).await;
+        wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+            .await;
+        let waiting = world.message(WAITING).await;
+        {
+            let mut worker = world.worker.lock().unwrap();
+            worker.ends_at_stop = true;
+            worker.holds_completion = true;
+            worker.receipt_stays_active = true;
+        }
+
+        world.stop_turn(&first).await;
+        world.worker.lock().unwrap().holds_completion = false;
+        world.waiting_message_runs(&waiting).await;
+        assert!(!world.worker.lock().unwrap().overlapped);
+        assert_eq!(world.owed_stops(), 0);
+        world.end().await;
+    });
+}
+
+/// The worker's program was replaced and has not restored the turn when the person presses Stop:
+/// "no active prompt" does not end it, or it would run after the Stop.
+#[test]
+fn a_turn_its_worker_restores_after_the_stop_is_stopped_as_well() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stop-restored-later", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        let first = world.message(STOPPED).await;
+        wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+            .await;
+        let waiting = world.message(WAITING).await;
+        world.worker.lock().unwrap().restoring = Some("no_active_prompt");
+
+        world.stop_turn(&first).await;
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(world.worker.lock().unwrap().submitted, [first.clone()]);
+        {
+            let mut worker = world.worker.lock().unwrap();
+            worker.ends_at_stop = true;
+            worker.restoring = None;
+        }
+        world.waiting_message_runs(&waiting).await;
+        let worker = world.worker.lock().unwrap();
+        assert!(worker.cancelled.contains(&(first.clone(), run_of(&first))));
+        assert!(!worker.overlapped);
+        drop(worker);
         world.end().await;
     });
 }

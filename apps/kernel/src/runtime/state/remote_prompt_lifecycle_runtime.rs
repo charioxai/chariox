@@ -487,6 +487,11 @@ impl KernelRuntimeState {
                 operation: "cancel remote prompt",
                 message: format!("unexpected remote prompt cancellation response: {other:?}"),
             }),
+            // Over there, or not restored yet after its program was replaced: the turn ends here,
+            // and the worker is asked until one of the two is certain.
+            Err(error) if error.is_no_active_prompt() => Ok(self
+                .end_stopped_remote_prompt(session_id, target_agent_id, &prompt_id)?
+                .or(Some(cancellation_intent))),
             Err(error) if remote_prompt_cancellation_should_treat_as_settled(&error) => {
                 crate::logging::warn_with_fields(
                     "daemon.remote_prompt_dispatch",

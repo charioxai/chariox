@@ -928,6 +928,7 @@ async fn direct_settled_cancel_dispatches_queued_successor_once() {
     let successor_prompt_id = active_successor.id().to_string();
 
     let mut submit_count = 0;
+    let mut stopped_turn_confirmed = false;
     loop {
         let (request_id, target_id, request) = next_successor_peer_request(
             &mut peer_requests,
@@ -951,6 +952,67 @@ async fn direct_settled_cancel_dispatches_queued_successor_once() {
                     &home_public_key,
                     RelayPeerResponse::LeasedAgentRemoteExtensionManifestUpdated {
                         leased_agent_id: LEASED_AGENT_ID.to_string(),
+                    },
+                )
+                .await;
+            }
+            // "No active prompt" may also come from a worker that has not restored the turn yet,
+            // so the home asks once more what became of it before it hands over the successor.
+            RelayPeerRequest::CancelLeasedPrompt {
+                home_prompt_id: request_prompt_id,
+                ..
+            } => {
+                assert_eq!(request_prompt_id, home_prompt_id);
+                assert_eq!(submit_count, 0);
+                crate::transport::relay_client::resolve_pending_peer_error_for_test(
+                    &relay_state,
+                    request_id,
+                    WORKER_ID.to_string(),
+                    chariox_relay::protocol::RelayError {
+                        code: "relay_request_failed".to_string(),
+                        message: "session `worker-session` has no active prompt".to_string(),
+                        retryable: false,
+                    },
+                )
+                .await;
+            }
+            RelayPeerRequest::ReconcileLeasedPromptReceipt {
+                home_prompt_id: request_prompt_id,
+                ..
+            } => {
+                assert_eq!(request_prompt_id, home_prompt_id);
+                assert_eq!(submit_count, 0);
+                stopped_turn_confirmed = true;
+                acknowledge_peer_request(
+                    &relay_state,
+                    request_id,
+                    &worker_private_key,
+                    &home_public_key,
+                    RelayPeerResponse::LeasedPromptReceiptQueried {
+                        receipt: Some(crate::transport::relay_peer::LeasedPromptReceipt {
+                            home_prompt_id: home_prompt_id.clone(),
+                            worker_provider_run_id: WORKER_RUN_ID.to_string(),
+                            phase:
+                                crate::transport::relay_peer::LeasedPromptReceiptPhase::Completed,
+                            target_home_prompt_id: None,
+                            execution_lease_id: None,
+                        }),
+                    },
+                )
+                .await;
+            }
+            RelayPeerRequest::DrainLeasedRuntimeProjection {
+                provider_run_id, ..
+            } if provider_run_id == WORKER_RUN_ID => {
+                assert_eq!(submit_count, 0);
+                acknowledge_peer_request(
+                    &relay_state,
+                    request_id,
+                    &worker_private_key,
+                    &home_public_key,
+                    RelayPeerResponse::LeasedRuntimeProjectionDrained {
+                        event: None,
+                        projection_sequence: None,
                     },
                 )
                 .await;
@@ -986,6 +1048,10 @@ async fn direct_settled_cancel_dispatches_queued_successor_once() {
                     git_context.source_attachment_id.as_deref(),
                     Some(attachment_id.as_str()),
                     "the request context should retain the originating home attachment"
+                );
+                assert!(
+                    stopped_turn_confirmed,
+                    "the successor waits until the worker says that the stopped turn is over"
                 );
                 submit_count += 1;
                 assert_eq!(submit_count, 1, "successor dispatch must be claimed once");

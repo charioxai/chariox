@@ -256,7 +256,7 @@ impl KernelRuntimeState {
     }
 }
 
-fn same_stop(left: &UnstoppedWorkerRun, right: &UnstoppedWorkerRun) -> bool {
+pub(super) fn same_stop(left: &UnstoppedWorkerRun, right: &UnstoppedWorkerRun) -> bool {
     left.binding.execution_lease_id == right.binding.execution_lease_id
         && left.home_prompt_id == right.home_prompt_id
         && left.worker_provider_run_id == right.worker_provider_run_id

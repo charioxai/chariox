@@ -861,12 +861,19 @@ impl KernelRuntimeState {
                             RemotePromptRunBindingRecovery::Rejected => return Ok(false),
                         }
                     }
+                    let RelayPeerEvent::LeasedRuntimeProjection { completions, .. } = &event;
+                    let completed: Vec<_> = completions
+                        .iter()
+                        .filter_map(|completion| completion.home_prompt_id.clone())
+                        .collect();
                     if !self
                         .project_drained_remote_runtime_projection(authority, event)
                         .await?
                     {
                         return Ok(false);
                     }
+                    // Stop ended this turn at home while the answer was on its way.
+                    self.note_completions_of_stopped_runs(session_id, agent_id, &completed)?;
                     if let Some(sequence) = projection_sequence {
                         self.acknowledge_remote_projection(&remote_execution, sequence)?;
                     }

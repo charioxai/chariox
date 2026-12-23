@@ -6,7 +6,7 @@
 //! output. After that the home ends it and stores that it still owes the worker a stop for that
 //! run (`leased_worker_stop_obligation`). The turn is over then: a late answer, receipt or output
 //! of the run finds no turn of that name and opens none.
-use super::leased_worker_stop_obligation::worker_did_not_settle;
+use super::leased_worker_stop_obligation::{same_stop, worker_did_not_settle};
 use super::remote_prompt_projection_drain_runtime::COMPLETED_RECEIPT_PROJECTION_DRAIN_LIMIT;
 use super::*;
 use crate::durable_state::agent_lifecycle::UnstoppedWorkerRun;
@@ -272,7 +272,18 @@ impl KernelRuntimeState {
             let mut unfinished = Vec::new();
             let mut silent = false;
             for (run, mut took_the_stop) in open {
-                let asked = self.ask_worker_to_stop(&run).await;
+                let known_over = self
+                    .stops_not_over_where(|other| same_stop(other, &run))?
+                    .is_empty();
+                let asked = if known_over {
+                    AskedWorker {
+                        answer: WorkerStopAnswer::Stopped,
+                        worker_provider_run_id: Some(run.worker_provider_run_id.clone())
+                            .filter(|run| !run.is_empty()),
+                    }
+                } else {
+                    self.ask_worker_to_stop(&run).await
+                };
                 took_the_stop |= asked.answer == WorkerStopAnswer::Stopping;
                 let answer = self
                     .take_rest_of_stopped_run(&run, asked, next_prompt_id)
@@ -299,6 +310,27 @@ impl KernelRuntimeState {
             }
             tokio::time::sleep(EARLIER_RUN_STOP_POLL).await;
         }
+    }
+
+    /// The worker sends a turn's completion once: whichever request fetched it, it proves that a
+    /// stopped turn is over.
+    pub(super) fn note_completions_of_stopped_runs(
+        &self,
+        room_id: &str,
+        agent_id: &str,
+        home_prompt_ids: &[String],
+    ) -> Result<(), DaemonError> {
+        if home_prompt_ids.is_empty() {
+            return Ok(());
+        }
+        for (run, _) in self.stops_not_over_where(|run| {
+            run.room_id == room_id
+                && run.agent_id == agent_id
+                && home_prompt_ids.contains(&run.home_prompt_id)
+        })? {
+            self.discharge_worker_stop(run)?;
+        }
+        Ok(())
     }
 
     /// Takes and drops what the worker still holds of a stopped turn that no longer runs there:
@@ -367,6 +399,8 @@ impl KernelRuntimeState {
                     if completions.iter().any(|completion| {
                         completion.home_prompt_id.as_deref() == Some(&run.home_prompt_id)
                     }) {
+                        // Kept before it is acknowledged, for the case that the next answer is lost.
+                        self.discharge_worker_stop(run.clone())?;
                         answer = WorkerStopAnswer::Stopped;
                     }
                     if let Some(sequence) = projection_sequence {
