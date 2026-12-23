@@ -808,6 +808,9 @@ impl KernelRuntimeOwnedState {
         ) else {
             return Ok(None);
         };
+        self.store_begun_cancellation(session_id, target_agent_id, &active_prompt)?;
+        // Only a stop that counts names who asked for it: after one that was taken back, the next
+        // one is the first again.
         if record_initiator {
             self.note_turn_cancel(
                 session_id,
@@ -817,7 +820,6 @@ impl KernelRuntimeOwnedState {
                 true,
             );
         }
-        self.store_begun_cancellation(session_id, target_agent_id, &active_prompt)?;
         let worker_kernel_id = target_agent
             .remote_execution()
             .map(|remote| remote.worker_kernel_id.clone())

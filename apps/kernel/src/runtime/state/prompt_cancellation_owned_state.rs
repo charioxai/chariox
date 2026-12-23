@@ -1106,6 +1106,9 @@ impl KernelRuntimeOwnedState {
             .ok_or_else(|| DaemonError::NoActivePrompt {
                 session_id: session_id.to_string(),
             })?;
+        self.store_begun_cancellation(session_id, target_agent_id, &active_prompt)?;
+        // Only a stop that counts names who asked for it: after one that was taken back, the next
+        // one is the first again.
         self.note_turn_cancel_with_initiator(
             session_id,
             target_agent_id,
@@ -1113,7 +1116,6 @@ impl KernelRuntimeOwnedState {
             initiator,
             true,
         );
-        self.store_begun_cancellation(session_id, target_agent_id, &active_prompt)?;
         self.note_prompt_settlement_requested(provider_run.id());
         let recipients = self.other_attachment_ids(session_id, attachment_id);
         self.record_notice(

@@ -1,7 +1,9 @@
 //! Row 1915: pausing a goal and ending a meta agent's task stop the turns of agents on another
 //! machine although the window that sent those turns is gone. No worker answers here.
 use super::*;
-use crate::durable_state::agent_lifecycle::{completion, ExecutionState, Operation};
+use crate::durable_state::agent_lifecycle::{
+    completion, CancelInitiator, ExecutionState, Operation,
+};
 use crate::session::{PromptQueueItem, PromptStatus};
 
 const TURN_ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
@@ -31,9 +33,11 @@ impl Room {
 
     async fn with_led_agents_on(
         count: usize,
-        config: crate::config::DaemonConfig,
+        mut config: crate::config::DaemonConfig,
         worker_id: &str,
     ) -> Self {
+        // As in the program: a turn keeps the id of its message.
+        config.room_agent_tools = true;
         let mut app = crate::app::DaemonApp::bootstrap(config).expect("daemon should boot");
         let (session, lead) = crate::app::KernelSessionService::new(&mut app)
             .create_session(crate::session::CreateSessionRequest::new(
@@ -87,11 +91,18 @@ impl Room {
                         agent.id(),
                         "work on the other machine",
                         PromptStatus::Queued,
-                    ),
+                    )
+                    // A waiting message keeps its id only as a request that can be told again.
+                    .with_durable_operation(format!("send-{prompt_id}"), "made-up message"),
                     false,
                 )
                 .expect("the message should be taken");
             }
+            let taken = app
+                .prompt_owner_active_prompt_for_agent_snapshot(session.id(), agent.id())
+                .unwrap()
+                .expect("the first message should run");
+            assert_eq!(taken.id(), turn_of(agent.id()));
             app.mark_active_prompt_delivery(
                 session.id(),
                 agent.id(),
@@ -330,6 +341,7 @@ fn check_waits_behind_another_message(room: &Room, now: u64) -> (String, String)
                 "Check completion",
                 PromptStatus::Queued,
             )
+            .with_durable_operation(&check, format!("task:{}:1", turn_of(agent)))
             .with_prompt_origin(crate::session::PromptOrigin::CompletionCheck),
             true,
             true,
@@ -473,6 +485,78 @@ async fn a_led_agent_whose_stop_fails_keeps_its_messages_and_the_others_are_stop
         .await
         .expect("the second try should be taken");
     room.nothing_is_left(&failing).await;
+}
+
+/// An agent's stop could not be stored, so the turn goes on. The person's stop after it is the
+/// person's, not the agent's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_persons_stop_after_an_agents_stop_that_was_not_stored_is_the_persons() {
+    let room = Room::with_led_agents(1).await;
+    let agent = room.led[0].clone();
+    let owned = &room.runtime.owned;
+    room.start_goal(&agent, crate::session::unix_epoch_ms());
+    let lead = owned.agent_store.get_agent(&room.lead).unwrap();
+    let lead_seat = room
+        .runtime
+        .ensure_agent_message_attachment(&room.session_id, &lead)
+        .expect("the lead should get its seat");
+    let stop_from = |seat: &str| {
+        owned.begin_remote_prompt_cancellation_if_matches(
+            &room.session_id,
+            &agent,
+            seat,
+            Some(&turn_of(&agent)),
+        )
+    };
+    let database = rusqlite::Connection::open(owned.durable_state_store.path())
+        .expect("durable store should open");
+    database
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_the_stop BEFORE INSERT ON durable_state_events
+             WHEN NEW.kind = '{kind}'
+             BEGIN SELECT RAISE(FAIL, 'injected stop failure'); END;",
+            kind = crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND,
+        ))
+        .expect("fault trigger should install");
+    stop_from(&lead_seat).expect_err("the agent hears that its stop was not stored");
+    database
+        .execute_batch("DROP TRIGGER fail_the_stop;")
+        .expect("fault trigger should go");
+    let turn = room.prompts(&agent).0.expect("the turn goes on");
+    assert_ne!(turn.status(), PromptStatus::Cancelling);
+
+    stop_from(turn.source_attachment_id())
+        .expect("the person's stop should be taken")
+        .expect("the turn should be stopped");
+
+    assert!(
+        room.goal_task().recorded_cancel_initiator() == CancelInitiator::Owner,
+        "the turn counts as stopped by the agent"
+    );
+
+    // An agent's stop that was stored is still the agent's.
+    let room = Room::with_led_agents(1).await;
+    let agent = room.led[0].clone();
+    let owned = &room.runtime.owned;
+    room.start_goal(&agent, crate::session::unix_epoch_ms());
+    let lead = owned.agent_store.get_agent(&room.lead).unwrap();
+    let lead_seat = room
+        .runtime
+        .ensure_agent_message_attachment(&room.session_id, &lead)
+        .expect("the lead should get its seat");
+    owned
+        .begin_remote_prompt_cancellation_if_matches(
+            &room.session_id,
+            &agent,
+            &lead_seat,
+            Some(&turn_of(&agent)),
+        )
+        .expect("the agent's stop should be taken")
+        .expect("the turn should be stopped");
+    assert!(
+        room.goal_task().recorded_cancel_initiator() == CancelInitiator::Agent,
+        "the turn does not count as stopped by the agent"
+    );
 }
 
 /// The lead's stop still waits for the worker of its first agent. Meanwhile the last agent's turn
