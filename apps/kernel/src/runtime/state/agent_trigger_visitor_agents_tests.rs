@@ -288,3 +288,125 @@ async fn a_visitors_agent_has_no_tool_of_this_computer() {
         .authorize_room_agent_request(&id, &request)
         .is_err());
 }
+
+/// Every way that would take a visitor's request or conversation out of its place.
+#[tokio::test]
+async fn a_visitors_agent_is_not_copied_or_moved() {
+    use crate::durable_state::agent_lifecycle::Operation;
+    let desk = Desk::open(AgentTriggerBusyPolicy::Queue).await;
+    let ada = desk.visitor(None);
+    let (request, ..) = desk.send(Some(&ada), "ada-one").await;
+    desk.begin(&request);
+    let own = agent(&desk, &desk.agent_of(&request));
+    let owned = &desk.runtime.owned;
+    let agents = || owned.agent_store.get_session_agents(&desk.session).len();
+    let before = agents();
+
+    // The account it was switched to has no room for its conversation.
+    owned
+        .durable_state_store
+        .agent_lifecycle(Operation::Block {
+            task: request.clone(),
+            prompt: request.clone(),
+            reason: crate::provider::switch_turn::too_large("the conversation").to_string(),
+        })
+        .unwrap();
+    let task = owned
+        .durable_state_store
+        .agent_task(&request)
+        .unwrap()
+        .unwrap();
+    assert!(crate::provider::switch_turn::needs_fresh_agent(
+        &task.reason
+    ));
+    let steps = owned.task_unblock(&own, &task).steps;
+    assert!(steps.starts_with("Cancel its work"), "{steps}");
+    let switched = desk
+        .runtime
+        .resolve_blocked_task_command(
+            &own,
+            None,
+            crate::local::UsageLimitStopAction::ResumeWhenBack,
+        )
+        .await
+        .unwrap_err();
+
+    let forked = desk
+        .runtime
+        .fork_agent(
+            crate::local::ForkAgentRequest {
+                session_id: desk.session.clone(),
+                source_agent_ref: Some(own.agent_ref().to_string()),
+                alias: None,
+            },
+            own.owner_user_id().to_string(),
+        )
+        .await
+        .err()
+        .expect("a fork is refused");
+    let moved = desk
+        .runtime
+        .move_agent_transaction(&desk.session, own.clone(), Some("elsewhere".into()))
+        .await
+        .err()
+        .expect("a move is refused");
+    for refused in [switched, forked, moved] {
+        assert!(
+            refused.to_string().contains("answers a visitor"),
+            "{refused}"
+        );
+    }
+    assert_eq!(agents(), before);
+}
+
+#[tokio::test]
+async fn the_visitors_agents_and_their_folders_go_with_the_address() {
+    let desk = Desk::open(AgentTriggerBusyPolicy::Queue).await;
+    let owned = &desk.runtime.owned;
+    let (ada, ben, eve) = (desk.visitor(None), desk.visitor(None), desk.visitor(None));
+    let idle = own_agent(&desk, &ada).await;
+    let (request, ..) = desk.send(Some(&ben), "ben-one").await;
+    let working = desk.agent_of(&request);
+    // Eve's agent made room for another visitor earlier; what it answered was still readable.
+    let earlier = own_agent(&desk, &eve).await;
+    owned.retire_visitor_agent(&agent(&desk, &earlier)).unwrap();
+    let place = |id: &str| VisitorPlace::of(&desk.session, id);
+    for id in [&idle, &working, &earlier] {
+        std::fs::create_dir_all(place(id).files()).unwrap();
+    }
+    let sweep = || desk.runtime.sweep_agent_lifecycle_for_test();
+    sweep().await.unwrap();
+    assert!([&idle, &working, &earlier]
+        .iter()
+        .all(|id| place(id).exists()));
+
+    desk.runtime
+        .delete_agent_trigger(
+            crate::local::DeleteAgentTriggerRequest {
+                session_id: desk.session.clone(),
+                trigger_id: desk.trigger.clone(),
+            },
+            "local",
+        )
+        .await
+        .unwrap();
+    sweep().await.unwrap();
+    assert!(agent(&desk, &idle).hidden() && !place(&idle).exists());
+    assert!(!place(&earlier).exists());
+    assert!(!agent(&desk, &working).hidden(), "it finishes its answer");
+    assert!(place(&working).exists());
+
+    let session = owned.session_snapshot(&desk.session).unwrap();
+    owned
+        .prompt_state_owner
+        .complete_active_prompt_only(&session, &working)
+        .expect("ben's turn ran");
+    sweep().await.unwrap();
+    assert!(agent(&desk, &working).hidden() && !place(&working).exists());
+    let store = &owned.durable_state_store;
+    assert!(store
+        .visitor_agents(&desk.session, &desk.trigger)
+        .unwrap()
+        .is_empty());
+    crate::provider::visitor_place::remove_room(&desk.session);
+}

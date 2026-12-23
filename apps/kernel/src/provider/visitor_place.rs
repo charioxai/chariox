@@ -24,8 +24,9 @@ pub(crate) const VISITOR_OVERRIDE: &str = "chariox.visitor";
 /// The folder of the kernel home that holds every place. It is one of the kernel's secret folders,
 /// so no other agent reads a visitor's files.
 pub(crate) const PLACES: &str = "visitors";
-/// A sign-in that ends sooner than this is renewed before a visitor's turn starts with it.
-const SIGN_IN_MARGIN_MS: u64 = 30 * 60 * 1000;
+/// How long before its end Claude renews a sign-in; asked earlier it keeps the old one. A turn that
+/// starts before that and runs past the end fails, and the visitor's next request works again.
+const SIGN_IN_MARGIN_MS: u64 = 5 * 60 * 1000;
 /// When the sign-in the agent's process was started with ends.
 const SIGN_IN_ENDS: &str = "sign-in-ends";
 const FILE_TOOLS: &str = "Read,Glob,Grep,Edit,Write";
@@ -79,12 +80,19 @@ impl VisitorPlace {
         remove(&self.root);
     }
 
-    /// Whether the process was started with a sign-in that ends too soon for another turn.
-    pub(crate) fn sign_in_ends_soon(&self, now_ms: u64) -> bool {
+    /// Whether the process was started with a sign-in that ends too soon for another turn, and
+    /// started again would get the one that ends at `account_ends_at_ms`, which lasts longer.
+    pub(crate) fn sign_in_is_outlived(&self, account_ends_at_ms: Option<u64>, now_ms: u64) -> bool {
         std::fs::read_to_string(self.root.join(SIGN_IN_ENDS))
             .ok()
             .and_then(|ends| ends.trim().parse::<u64>().ok())
-            .is_some_and(|ends| ends < now_ms.saturating_add(SIGN_IN_MARGIN_MS))
+            .is_some_and(|ends| {
+                ends_soon(ends, now_ms) && account_ends_at_ms.is_some_and(|account| account > ends)
+            })
+    }
+
+    pub(crate) fn exists(&self) -> bool {
+        self.root.exists()
     }
 
     fn note_sign_in_end(&self, ends_at_ms: Option<u64>) -> Result<(), DaemonError> {
@@ -232,16 +240,9 @@ pub(crate) fn sign_in(
     Ok(credentials)
 }
 
-/// Whether the account's sign-in must be renewed before a visitor's turn starts with it.
-pub(crate) fn sign_in_needs_renewal(
-    profiles: &ProviderAccountProfileRegistry,
-    owner_user_id: &str,
-    profile_id: &str,
-    now_ms: u64,
-) -> Result<bool, DaemonError> {
-    Ok(profiles
-        .claude_access(owner_user_id, profile_id)?
-        .is_some_and(|access| access.ends_at_ms < now_ms.saturating_add(SIGN_IN_MARGIN_MS)))
+/// Whether a sign-in must be renewed before a visitor's turn starts with it.
+pub(crate) fn ends_soon(ends_at_ms: u64, now_ms: u64) -> bool {
+    ends_at_ms < now_ms.saturating_add(SIGN_IN_MARGIN_MS)
 }
 
 /// Claude's own walls. Everything not named here is refused without asking anybody, so a visitor

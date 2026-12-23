@@ -1536,7 +1536,10 @@ fn slice_worker_ready(slice: &crate::slice::SliceRecord, provider: Option<&str>)
 }
 
 /// A deleted agent's jobs end, including those of a provider process removed later.
-async fn end_agent_processes(session_id: &str, agent_id: &str) -> Result<(), DaemonError> {
+pub(super) async fn end_agent_processes(
+    session_id: &str,
+    agent_id: &str,
+) -> Result<(), DaemonError> {
     let (session_id, owner) = (
         session_id.to_string(),
         crate::runtime::process_resources::SessionProcessOwner::Agent(agent_id.to_string()),

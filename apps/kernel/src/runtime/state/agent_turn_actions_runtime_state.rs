@@ -96,6 +96,7 @@ impl KernelRuntimeState {
             "agent fork",
         )?;
         self.ensure_action_agent_owner(&source_agent, &caller_user_id, "agent fork")?;
+        source_agent.refuse_copy_of_visitors_agent("agent fork")?;
         if source_agent.is_metaagent() {
             return Err(DaemonError::LocalTransport {
                 operation: "agent fork",

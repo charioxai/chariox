@@ -504,6 +504,21 @@ impl AgentInstance {
         self.answers_visitor
     }
 
+    /// What a stranger asked this agent stays in this agent: another one that got its request or
+    /// its conversation would not be kept to a visitor's place.
+    pub(crate) fn refuse_copy_of_visitors_agent(
+        &self,
+        operation: &'static str,
+    ) -> Result<(), crate::error::DaemonError> {
+        if !self.answers_visitor {
+            return Ok(());
+        }
+        Err(crate::error::DaemonError::LocalTransport {
+            operation,
+            message: "This agent answers a visitor of a page, so its work cannot go on in another agent or on another computer. Resume or cancel it; when it is deleted, the visitor's next request starts a new one.".into(),
+        })
+    }
+
     pub(crate) fn set_answers_visitor(&mut self, answers_visitor: bool) {
         self.answers_visitor = answers_visitor;
     }

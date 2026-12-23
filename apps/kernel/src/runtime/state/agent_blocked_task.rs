@@ -29,7 +29,11 @@ impl KernelRuntimeOwnedState {
         task: &AgentTaskExecution,
     ) -> TaskUnblock {
         let reference = agent.alias().unwrap_or(agent.agent_ref());
-        let steps = if crate::provider::switch_turn::needs_fresh_agent(&task.reason) {
+        let fresh = crate::provider::switch_turn::needs_fresh_agent(&task.reason);
+        let steps = if fresh && agent.answers_visitor() {
+            "Cancel its work and delete it: the visitor's next request starts a new agent."
+                .to_owned()
+        } else if fresh {
             "Start a fresh agent to continue with the brief.".to_owned()
         } else {
             match self.task_settle_steps(task) {

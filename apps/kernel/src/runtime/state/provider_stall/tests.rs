@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 #[test]
-fn a_workflow_step_is_not_offered_a_fresh_agent() {
+fn where_the_agent_must_stay_no_fresh_one_is_offered() {
     let ordinary = RecoveryAction::choices(false)
         .iter()
         .map(|choice| choice.id().to_owned())
@@ -307,5 +307,66 @@ async fn row818_resume_does_not_cancel_turn_with_active_tool_or_runtime_tool_cal
         step.prompts().first().map(|p| p.id().to_owned()),
         Some(original.id().to_owned()),
         "Resume must not cancel a turn during an in-flight runtime MCP tool call"
+    );
+}
+
+#[tokio::test]
+async fn a_visitors_stalled_agent_is_not_replaced_by_one_without_its_walls() {
+    use crate::runtime::state::agent_trigger_visitors::tests::Desk;
+    let desk = Desk::open(crate::session::AgentTriggerBusyPolicy::Queue).await;
+    let ada = desk.visitor(None);
+    let (request, ..) = desk.send(Some(&ada), "ada-one").await;
+    let owned = &desk.runtime.owned;
+    let agent = owned
+        .agent_store
+        .get_agent(&desk.agent_of(&request))
+        .unwrap();
+    let running = || {
+        let session = owned.session_store.get_session(&desk.session).unwrap();
+        owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent.id())
+            .map(|prompt| prompt.id().to_owned())
+    };
+    assert_eq!(running(), Some(request.clone()));
+    let agents = owned.agent_store.get_session_agents(&desk.session).len();
+    let notice = StallNotice {
+        room: desk.session.clone(),
+        agent: agent.id().to_owned(),
+        prompt: request.clone(),
+        run: None,
+        quiet_since_ms: 1,
+    };
+    desk.runtime
+        .raise_provider_stall(&notice, 600_001)
+        .await
+        .unwrap();
+    let room = owned.session_store.get_session(&desk.session).unwrap();
+    let card = room
+        .active_interactions()
+        .iter()
+        .find(|card| card.id() == notice.id())
+        .expect("the owner is told");
+    assert!(card.choice("resume").is_some() && card.choice("cancel").is_some());
+    assert!(card.choice("start_fresh").is_none());
+
+    let session = owned.session_store.get_session(&desk.session).unwrap();
+    let prompt = owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&session, agent.id())
+        .unwrap();
+    let refused = desk
+        .runtime
+        .recover_stalled_turn(&notice, &agent, &prompt, RecoveryAction::StartFresh)
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("answers a visitor"),
+        "{refused}"
+    );
+    assert_eq!(running(), Some(request), "its turn was not stopped");
+    assert_eq!(
+        owned.agent_store.get_session_agents(&desk.session).len(),
+        agents
     );
 }

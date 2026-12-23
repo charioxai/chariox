@@ -61,6 +61,8 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
         );
         CREATE UNIQUE INDEX IF NOT EXISTS durable_visitor_agents_current
             ON durable_visitor_agents (session_id, trigger_id, visitor) WHERE retired = 0;
+        CREATE INDEX IF NOT EXISTS durable_visitor_agents_trigger
+            ON durable_visitor_agents (session_id, trigger_id);
         CREATE TRIGGER IF NOT EXISTS durable_visitor_agents_session_deleted
         AFTER INSERT ON durable_state_events WHEN NEW.kind = 'session.deleted'
         BEGIN
@@ -451,25 +453,59 @@ impl DurableKernelStateStore {
         session_id: &str,
         trigger_id: &str,
     ) -> Result<Vec<VisitorAgent>, DaemonError> {
-        let connection = self.lock_connection("durable_state.trigger_visitors")?;
-        let mut statement = connection
-            .prepare_cached(
-                "SELECT agent_id, last_used_at_ms FROM durable_visitor_agents
-                 WHERE session_id = ?1 AND trigger_id = ?2 AND retired = 0
-                 ORDER BY last_used_at_ms, rowid",
-            )
-            .map_err(failed)?;
-        let agents = statement
-            .query_map(params![session_id, trigger_id], |row| {
+        self.visitor_agent_rows(
+            "SELECT agent_id, last_used_at_ms FROM durable_visitor_agents
+             WHERE session_id = ?1 AND trigger_id = ?2 AND retired = 0
+             ORDER BY last_used_at_ms, rowid",
+            params![session_id, trigger_id],
+            |row| {
                 Ok(VisitorAgent {
                     agent_id: row.get(0)?,
                     last_used_at_ms: row.get::<_, i64>(1)? as u64,
                 })
-            })
+            },
+        )
+    }
+
+    /// Every trigger whose visitors have had agents of their own, with its Room.
+    pub(crate) fn triggers_with_visitor_agents(
+        &self,
+    ) -> Result<Vec<(String, String)>, DaemonError> {
+        self.visitor_agent_rows(
+            "SELECT DISTINCT session_id, trigger_id FROM durable_visitor_agents",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    }
+
+    /// Every agent this trigger's visitors have had, and whether it still answers one.
+    pub(crate) fn every_visitor_agent(
+        &self,
+        session_id: &str,
+        trigger_id: &str,
+    ) -> Result<Vec<(String, bool)>, DaemonError> {
+        self.visitor_agent_rows(
+            "SELECT agent_id, retired = 0 FROM durable_visitor_agents
+             WHERE session_id = ?1 AND trigger_id = ?2",
+            params![session_id, trigger_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    }
+
+    fn visitor_agent_rows<T>(
+        &self,
+        query: &str,
+        values: impl rusqlite::Params,
+        read: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>, DaemonError> {
+        let connection = self.lock_connection("durable_state.trigger_visitors")?;
+        let mut statement = connection.prepare_cached(query).map_err(failed)?;
+        let rows = statement
+            .query_map(values, read)
             .map_err(failed)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(failed);
-        agents
+        rows
     }
 
     /// How many agents this trigger's visitors have had, for the next one's name.

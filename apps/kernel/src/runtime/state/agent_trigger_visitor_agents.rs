@@ -127,7 +127,7 @@ impl KernelRuntimeState {
         if let Some(why) = self.owned.visitors_refused(&source)? {
             return Ok(VisitorAnswerer::Refused(why));
         }
-        self.renew_sign_in_for_visitors(&source).await;
+        let sign_in_ends = self.renew_sign_in_for_visitors(&source).await;
         // Two requests of one visitor at once must not start two agents.
         let _one_at_a_time = self.trigger_firings.visitor_agents.lock().await;
         let store = &self.owned.durable_state_store;
@@ -137,7 +137,8 @@ impl KernelRuntimeState {
                 Ok(agent) if !agent.archived() => {
                     store.visitor_agent_used(&agent_id, now)?;
                     // Its next turn starts the program again, with a sign-in that lasts.
-                    if VisitorPlace::of(session_id, &agent_id).sign_in_ends_soon(now)
+                    if VisitorPlace::of(session_id, &agent_id)
+                        .sign_in_is_outlived(sign_in_ends, now)
                         && self.owned.visitor_agent_is_idle(&agent)?
                     {
                         self.owned.stop_idle_visitor_agent(&agent)?;
@@ -221,9 +222,10 @@ impl KernelRuntimeState {
         self.spawn_agent(request).await
     }
 
-    /// Claude renews its own sign-in when it runs for the owner; a visitor's process cannot. A
-    /// renewal that fails is reported by the launch that finds no sign-in.
-    async fn renew_sign_in_for_visitors(&self, agent: &AgentInstance) {
+    /// Claude renews its own sign-in when it runs for the owner; a visitor's process cannot. Answers
+    /// when the account's sign-in ends now. A renewal that fails is reported by the launch that finds
+    /// no sign-in.
+    async fn renew_sign_in_for_visitors(&self, agent: &AgentInstance) -> Option<u64> {
         let config = self.owned.config_projection.snapshot();
         let profiles = self.owned.provider_account_profiles.clone();
         let (caller, account) = (
@@ -235,14 +237,14 @@ impl KernelRuntimeState {
                 &config, &profiles, &caller, "claude", &account,
             )?;
             let Some(profile) = profiles.find(&owner, "claude", &account)? else {
-                return Ok(());
+                return Ok(None);
             };
-            if crate::provider::visitor_place::sign_in_needs_renewal(
-                &profiles,
-                &owner,
-                &profile.profile_id,
-                crate::session::unix_epoch_ms(),
-            )? {
+            let ends = || {
+                let access = profiles.claude_access(&owner, &profile.profile_id)?;
+                Ok::<_, DaemonError>(access.map(|access| access.ends_at_ms))
+            };
+            let now = crate::session::unix_epoch_ms();
+            if ends()?.is_some_and(|ends| crate::provider::visitor_place::ends_soon(ends, now)) {
                 crate::local::provider_requests::refresh_provider_account_profile_with_config(
                     &profiles,
                     &owner,
@@ -251,39 +253,63 @@ impl KernelRuntimeState {
                     &config,
                 )?;
             }
-            Ok::<_, DaemonError>(())
+            ends()
         })
         .await;
-        if let Ok(Err(error)) = renewal {
-            tracing::warn!(%error, "the sign-in of a visitor's agent could not be renewed");
+        match renewal {
+            Ok(Ok(ends)) => ends,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "the sign-in of a visitor's agent could not be renewed");
+                None
+            }
+            Err(_) => None,
         }
     }
 
-    /// The trigger is gone: nobody writes to its visitors' agents any more.
-    pub(super) fn end_visitor_agents(&self, session_id: &str, trigger_id: &str) {
-        let end = || -> Result<(), DaemonError> {
-            for current in self
-                .owned
-                .durable_state_store
-                .visitor_agents(session_id, trigger_id)?
-            {
-                match self.owned.agent_store.get_agent(&current.agent_id) {
-                    // One at work finishes its answer first; it gets nothing new.
-                    Ok(agent) if self.owned.visitor_agent_is_idle(&agent)? => {
-                        self.owned.retire_visitor_agent(&agent)?;
-                    }
-                    _ => self
-                        .owned
-                        .durable_state_store
-                        .retire_visitor_agent(&current.agent_id)?,
+    /// Puts away the agents of every trigger that is gone, with their folders: nobody can write to
+    /// them or read their answers any more. One at work finishes first; a later pass takes it.
+    pub(super) async fn end_agents_of_gone_triggers(&self) -> Result<(), DaemonError> {
+        let store = &self.owned.durable_state_store;
+        for (session_id, trigger_id) in store.triggers_with_visitor_agents()? {
+            let Ok(session) = self.owned.session_store.get_session(&session_id) else {
+                continue;
+            };
+            let mut triggers = session.agent_triggers().iter();
+            if triggers.any(|trigger| trigger.id() == trigger_id) {
+                continue;
+            }
+            for (agent_id, current) in store.every_visitor_agent(&session_id, &trigger_id)? {
+                if !current && !VisitorPlace::of(&session_id, &agent_id).exists() {
+                    continue;
+                }
+                if let Err(error) = self.end_visitor_agent(&session_id, &agent_id).await {
+                    tracing::warn!(%error, session_id, agent_id,
+                        "the agent of a deleted trigger's visitor is put away in the next pass");
                 }
             }
-            Ok(())
-        };
-        if let Err(error) = end() {
-            tracing::warn!(%error, session_id, trigger_id,
-                "the agents of a deleted trigger's visitors could not all be ended");
         }
+        Ok(())
+    }
+
+    async fn end_visitor_agent(&self, session_id: &str, agent_id: &str) -> Result<(), DaemonError> {
+        match self.owned.agent_store.get_agent(agent_id) {
+            Ok(agent) => {
+                if !self.owned.visitor_agent_is_idle(&agent)? {
+                    return Ok(());
+                }
+                self.owned.retire_visitor_agent(&agent)?;
+            }
+            Err(DaemonError::AgentNotFound { .. }) => {
+                self.owned
+                    .durable_state_store
+                    .retire_visitor_agent(agent_id)?;
+            }
+            Err(error) => return Err(error),
+        }
+        // A process that still writes would make the folder again.
+        super::session_lifecycle_runtime_state::end_agent_processes(session_id, agent_id).await?;
+        VisitorPlace::of(session_id, agent_id).remove();
+        Ok(())
     }
 }
 

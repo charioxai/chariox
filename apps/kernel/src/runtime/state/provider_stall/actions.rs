@@ -18,11 +18,12 @@ impl RecoveryAction {
     ];
 
     /// A workflow step is recovered only inside its run: a fresh agent would not carry the
-    /// step's node binding or completion authority, so that choice is not offered for it.
-    pub(super) fn choices(workflow_node: bool) -> Vec<RuntimeInteractionChoice> {
+    /// step's node binding or completion authority, so that choice is not offered for it. A
+    /// visitor's agent stays in its place: a fresh one would run a stranger's text as the owner's.
+    pub(super) fn choices(same_agent_only: bool) -> Vec<RuntimeInteractionChoice> {
         Self::CHOICES
             .into_iter()
-            .filter(|(action, _, _)| !(workflow_node && *action == Self::StartFresh))
+            .filter(|(action, _, _)| !(same_agent_only && *action == Self::StartFresh))
             .map(|(_, key, label)| RuntimeInteractionChoice::new(key, label, key, None))
             .collect()
     }
@@ -175,6 +176,9 @@ impl KernelRuntimeState {
                     "A workflow step is recovered with Resume or Cancel, not in a fresh agent."
                         .into(),
             });
+        }
+        if action == RecoveryAction::StartFresh {
+            agent.refuse_copy_of_visitors_agent("recover stalled turn")?;
         }
         if action == RecoveryAction::Resume {
             if let Ok(room) = self.stall_room(&notice.room) {

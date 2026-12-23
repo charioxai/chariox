@@ -193,3 +193,29 @@ fn only_a_folder_without_private_files_is_shared() {
     codex.agent_id = Some("ada".into());
     assert!(enter(codex, Some(&visitors_agent("ada")), &kernel.workspace).is_err());
 }
+
+#[test]
+fn a_process_is_started_again_only_for_a_sign_in_that_lasts_longer() {
+    let _kernel = DummyKernelHome::new();
+    let place = VisitorPlace::of(ROOM, "ada");
+    place.create().unwrap();
+    let now = 1_000_000_000;
+    let minutes = |count: u64| now + count * 60 * 1000;
+    assert!(
+        !place.sign_in_is_outlived(Some(minutes(480)), now),
+        "an account's own token has no end"
+    );
+    place.note_sign_in_end(Some(minutes(4))).unwrap();
+    assert!(place.sign_in_is_outlived(Some(minutes(480)), now));
+    assert!(
+        !place.sign_in_is_outlived(Some(minutes(4)), now),
+        "the renewal failed: a new process would get the same sign-in"
+    );
+    assert!(!place.sign_in_is_outlived(None, now));
+    // Claude renews nothing before its last five minutes, so nothing is asked of it before.
+    place.note_sign_in_end(Some(minutes(6))).unwrap();
+    assert!(!place.sign_in_is_outlived(Some(minutes(480)), now));
+    assert!(ends_soon(minutes(4), now) && !ends_soon(minutes(6), now));
+    place.remove();
+    assert!(!place.exists());
+}

@@ -195,7 +195,7 @@ impl KernelRuntimeState {
         } else {
             message
         };
-        let choices = actions::RecoveryAction::choices(workflow_node);
+        let choices = actions::RecoveryAction::choices(workflow_node || agent.answers_visitor());
         let interaction =
             RuntimeInteraction::for_kernel_operation(&id, &id, "Agent stalled", &message, choices)
                 .without_timeout()

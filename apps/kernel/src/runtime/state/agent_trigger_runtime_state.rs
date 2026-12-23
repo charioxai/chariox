@@ -382,10 +382,11 @@ impl KernelRuntimeState {
             .session_store
             .write()
             .delete_agent_trigger(session_id, trigger_id)?;
-        self.end_visitor_agents(session_id, trigger_id);
         let session = self
             .owned
             .persist_agent_trigger_session(session_id, "agent_trigger_deleted")?;
+        // Its visitors' agents go with it.
+        self.schedule_agent_lifecycle_sweep();
         Ok((trigger, session))
     }
 

@@ -2291,6 +2291,10 @@ impl KernelRuntimeState {
         if let Err(error) = self.reconcile_provider_stalls(now).await {
             tracing::warn!(%error, "provider stall notices will be reconciled in the next pass");
         }
+        step.enter("the agents of deleted addresses");
+        if let Err(error) = Box::pin(self.end_agents_of_gone_triggers()).await {
+            tracing::warn!(%error, "agents of deleted triggers' visitors are put away in the next pass");
+        }
         step.enter("the lost-workspace check");
         Box::pin(self.end_turns_on_lost_workspace()).await;
         if !self.owned.config_projection.snapshot().room_agent_tools {

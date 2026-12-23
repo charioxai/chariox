@@ -171,6 +171,7 @@ impl KernelRuntimeState {
             ));
         }
         let source = self.owned.agent_store.get_agent(&task.agent_id)?;
+        source.refuse_copy_of_visitors_agent("start a fresh agent")?;
         let brief = self.owned.fresh_agent_switch_brief(task)?;
         let spawn_key = format!("switch-recovery:{}:{}", task.task_id, task.blocked_revision);
         let agent = match self
