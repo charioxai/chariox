@@ -13,6 +13,8 @@ import { screenshotStyles } from "../styles/screenshot.js"
 import { NotificationBanners, type BannerTargets } from "./notification-banner.js"
 import { notificationBannerStyles } from "./notification-banner-styles.js"
 import { phoneFloatingStyles } from "./phone-floating-styles.js"
+import PhoneSheetControls from "./phone-sheet-controls.js"
+import { terminalOsStyles } from "./styles.js"
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -109,4 +111,20 @@ test("row 1912: the banner, a page's row, the page zoom and a floating window ta
       assert.doesNotMatch(length.replaceAll(shared, ""), /duration|--ms/, name)
     }
   }
+})
+
+test("row 1912: a card's sheet that opens with the banner leaves the banner alone, it stands above the sheet", async t => {
+  const page = document.createElement("div"), root = createRoot(page)
+  document.body.append(page)
+  t.after(async () => { await act(async () => root.unmount()); page.remove() })
+  await act(async () => root.render(<div className="shell"><div className="desktop" /><div data-notification-banner-layer /><div className="shell-overlay"><section role="dialog" aria-modal="true"><PhoneSheetControls back={() => {}} /></section></div></div>))
+  assert.equal(page.querySelector<HTMLElement>(".desktop")!.inert, true, "what the sheet covers takes no input")
+  assert.notEqual(page.querySelector<HTMLElement>("[data-notification-banner-layer]")!.inert, true)
+})
+
+test("row 1912: what leaves takes no input and still moves", () => {
+  const lines = terminalOsStyles.split("\n").filter(line => line.startsWith(".terminal-os :is(.desktop[data-desk-active") && line.includes('.shell[data-shell-locked="true"]'))
+  assert.equal(lines.length, 4)
+  assert.ok(lines.at(-1)!.includes("animation-play-state: paused !important"), "the rule that holds still what takes no input")
+  for (const line of lines) assert.match(line, /, \[inert\]:not\(\.ap-leave, \[data-leaving\]\), /)
 })

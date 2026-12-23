@@ -30,7 +30,7 @@ function coverBackground() {
     for (let node: HTMLElement | undefined = modalBase; node && shell && node !== shell; node = node.parentElement ?? undefined) {
       for (const sibling of node.parentElement?.children ?? []) {
         const element = sibling as HTMLElement
-        if (element === node || element.tagName === "STYLE" || element.hasAttribute("data-phone-field-dictation") || element.hasAttribute("data-phone-keyboard") || element.contains(top)) continue
+        if (element === node || element.tagName === "STYLE" || element.hasAttribute("data-phone-field-dictation") || element.hasAttribute("data-phone-keyboard") || element.hasAttribute("data-notification-banner-layer") || element.contains(top)) continue
         next.add(element)
       }
     }
