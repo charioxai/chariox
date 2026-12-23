@@ -344,6 +344,7 @@ impl LocalRouterTestHarness {
     ) -> AgentInstance {
         match self
             .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+                instructions: None,
                 initial_task: None,
                 peer_spawn: None,
                 max_context_tokens: None,

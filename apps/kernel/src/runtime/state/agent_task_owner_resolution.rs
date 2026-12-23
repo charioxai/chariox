@@ -197,7 +197,10 @@ impl KernelRuntimeState {
                 if let Some(parent) = source.parent_agent_id() {
                     request = request.with_parent(&self.owned.agent_store.get_agent(parent)?);
                 }
-                self.spawn_agent(request).await?
+                let replacement = self.spawn_agent(request).await?;
+                self.owned
+                    .copy_agent_instructions(source.id(), &replacement)?;
+                replacement
             }
         };
         let attachment = self.ensure_agent_message_attachment(&task.room_id, &agent)?;

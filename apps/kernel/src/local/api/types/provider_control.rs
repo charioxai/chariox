@@ -94,6 +94,9 @@ pub struct UpdateAgentConfigRequest {
     pub worktree_id: Option<String>,
     #[serde(default)]
     pub clear_worktree_id: bool,
+    /// The agent's lasting instructions; given alone, an empty text removes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
     /// Settles the agent's usage-limit stop; given alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_limit: Option<UsageLimitStopAction>,
@@ -127,11 +130,18 @@ pub struct AgentSettings {
     pub worktree_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_profile: Option<crate::agent::PendingAgentProfile>,
+    /// The agent's lasting instructions with who changed them last; room lists leave them out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<crate::agent::AgentInstructions>,
 }
 
-impl From<&crate::agent::AgentInstance> for AgentSettings {
-    fn from(agent: &crate::agent::AgentInstance) -> Self {
+impl AgentSettings {
+    pub(crate) fn of(
+        agent: &crate::agent::AgentInstance,
+        instructions: Option<crate::agent::AgentInstructions>,
+    ) -> Self {
         Self {
+            instructions,
             id: agent.id().to_string(),
             session_id: agent.session_id().to_string(),
             agent_ref: agent.agent_ref().to_string(),

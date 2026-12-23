@@ -1834,6 +1834,7 @@ fn room_environment_reconciles_human_and_agent_presence() {
 
     let spawned = match harness
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+            instructions: None,
             initial_task: None,
             peer_spawn: None,
             max_context_tokens: None,

@@ -204,6 +204,7 @@ async fn kernel_websocket_replays_persisted_events_after_server_restart() {
             "type": "request",
             "request_id": "spawn-agent-for-persisted-replay",
             "request": LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+                instructions: None,
                 initial_task: None,
                 peer_spawn: None,
                 max_context_tokens: None,

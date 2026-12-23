@@ -166,6 +166,7 @@ fn local_daemon_protocol_agent_config_workspace_shape_is_versioned() {
     );
 
     let request = LocalDaemonRequest::UpdateAgentConfig(UpdateAgentConfigRequest {
+        instructions: None,
         max_context_tokens: None,
         clear_max_context_tokens: false,
         session_id: "session-1".to_string(),

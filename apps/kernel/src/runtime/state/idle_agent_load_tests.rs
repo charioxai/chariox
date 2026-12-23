@@ -239,6 +239,7 @@ async fn thirty_working_and_three_hundred_idle_agents_keep_commands_quick_and_th
     assert!(in_task_walk(), "the steer completed during the pass");
     // An agent settings change of an idle agent.
     let request = LocalDaemonRequest::UpdateAgentConfig(crate::local::UpdateAgentConfigRequest {
+        instructions: None,
         session_id: room.clone(),
         agent_id: idle[0].clone(),
         execution_mode: Some(crate::provider::AgentExecutionMode::Plan),

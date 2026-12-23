@@ -97,9 +97,21 @@ impl AgentServiceStore {
         )
     }
 
-    /// `hidden_system_context` plus the one-time note about the agent's failed
-    /// requests, for the next turn delivered to its provider.
-    pub(crate) fn hidden_context_with_failed_requests(
+    /// The hidden context of the next turn delivered to the agent's provider: its lasting
+    /// instructions, `hidden_system_context` and the one-time note about its failed requests.
+    pub(crate) fn delivered_hidden_context(
+        &self,
+        durable_state_store: &DurableKernelStateStore,
+        agent_id: &str,
+        hidden_system_context: &str,
+    ) -> Result<String, DaemonError> {
+        Ok(super::with_agent_instructions(
+            durable_state_store.agent_instructions(agent_id)?.as_ref(),
+            &self.hidden_context_with_failed_requests(agent_id, hidden_system_context),
+        ))
+    }
+
+    fn hidden_context_with_failed_requests(
         &self,
         agent_id: &str,
         hidden_system_context: &str,

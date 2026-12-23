@@ -985,7 +985,13 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
                 }
                 let hook_request_id = event.get("hook_context_request_id").and_then(Value::as_str);
                 let hook_context = if hook_request_id.is_some() {
-                    let base = String::new();
+                    let base = crate::agent::with_agent_instructions(
+                        self.app
+                            .durable_state
+                            .agent_instructions(&agent_id)?
+                            .as_ref(),
+                        "",
+                    );
                     let context = match self.prompt_handoff {
                         Some(policy) => policy.prepare_context(
                             session_id,
@@ -2446,10 +2452,11 @@ impl<'a> ProviderOutputClaudeNativeBridge<'a> {
             // intentionally different from the active turn's prompt id.
             return Ok(());
         }
-        let hidden_system_context = self
-            .app
-            .agents
-            .hidden_context_with_failed_requests(agent_id, prompt.hidden_system_context());
+        let hidden_system_context = self.app.agents.delivered_hidden_context(
+            &self.app.durable_state,
+            agent_id,
+            prompt.hidden_system_context(),
+        )?;
         let prompt = ClaudeNativePromptInjection {
             id: prompt.id(),
             origin_prompt_id: prompt.id(),

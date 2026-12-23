@@ -821,10 +821,7 @@ impl KernelRuntimeState {
             &dispatch.prompt_id,
             dispatch.prompt_origin,
             dispatch.steering,
-            owned.hidden_context_with_failed_requests(
-                &dispatch.agent_id,
-                &dispatch.hidden_system_context,
-            ),
+            owned.delivered_hidden_context(&dispatch.agent_id, &dispatch.hidden_system_context)?,
         );
         if owned.config_projection.snapshot().room_agent_tools
             && !owned
@@ -6407,7 +6404,8 @@ pub(in crate::runtime::state) mod tests {
         assert!(runtime
             .owned
             .agent_store
-            .hidden_context_with_failed_requests(agent.id(), "")
+            .delivered_hidden_context(&runtime.owned.durable_state_store, agent.id(), "")
+            .unwrap()
             .starts_with(&format!(
                 "Your previous request (\"record r372-mcp-1, then r372-mcp-2\") failed ({reason})"
             )));

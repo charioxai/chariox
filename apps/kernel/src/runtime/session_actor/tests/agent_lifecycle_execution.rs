@@ -2,6 +2,7 @@ use super::*;
 
 mod config_invalidation;
 mod destroy_cleanup;
+mod instructions;
 mod max_context;
 mod spawn_account_profiles;
 mod spawn_owned_runtime;

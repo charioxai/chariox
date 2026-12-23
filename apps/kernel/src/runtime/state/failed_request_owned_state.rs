@@ -39,13 +39,16 @@ impl KernelRuntimeOwnedState {
         }
     }
 
-    pub(super) fn hidden_context_with_failed_requests(
+    pub(super) fn delivered_hidden_context(
         &self,
         agent_id: &str,
         hidden_system_context: &str,
-    ) -> String {
-        self.agent_store
-            .hidden_context_with_failed_requests(agent_id, hidden_system_context)
+    ) -> Result<String, DaemonError> {
+        self.agent_store.delivered_hidden_context(
+            &self.durable_state_store,
+            agent_id,
+            hidden_system_context,
+        )
     }
 
     /// Clears the one-time context the provider accepted with a turn: the

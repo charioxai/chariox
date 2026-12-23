@@ -679,10 +679,7 @@ impl KernelRuntimeOwnedState {
                 started_next.id(),
                 started_next.prompt_origin(),
                 false,
-                self.hidden_context_with_failed_requests(
-                    agent_id,
-                    started_next.hidden_system_context(),
-                ),
+                self.delivered_hidden_context(agent_id, started_next.hidden_system_context())?,
             );
             if self.config_projection.snapshot().room_agent_tools
                 && !self

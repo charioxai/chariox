@@ -1132,6 +1132,22 @@ headless CLI accepts `chariox agent settings [set] <agent> [--session ROOM]`. It
 `GetAgentSettings {session_id?, agent}` to read settings by ID, reference or alias, including
 for a sub-agent. An ambiguous name requires a Room or agent ID.
 
+### Lasting instructions of one agent (local 1061)
+
+`UpdateAgentConfig.instructions` sets what one agent follows in every conversation, on every
+provider; an empty text removes it. It is sent alone, counts from the agent's next message and needs
+no confirmation. `SpawnAgent` and each `SpawnAgents` item take the same field, a sub-agent does not
+inherit it, and a copy or replacement of an agent keeps it. A text over 8,192 bytes is refused with
+its size and is never cut. `GetAgentSettings` returns `instructions: {text, changed_at_ms,
+changed_by}`; `changed_by.kind` is `person`, `agent` (with `agent_id` and the `name` it had then) or
+`external_agent`. `agent.settings_changed` records the size of the old and the new text, not the text.
+The room command is `agent settings set [<agent>] --instructions TEXT | --clear-instructions`.
+
+The kernel puts the text into the standing text of each run, after the runtime instructions and the
+rules for all agents, which stay above it. Where it disagrees with AGENTS.md or CLAUDE.md, it wins;
+those files are neither read nor changed. After a compaction Claude gets it again with the turn's
+ids. The home kernel sends a leased agent's text with the launch and prompt messages it already sends.
+
 The user setting `browser.h264` (`true` by default; `SetUserConfigValue`, read back in `GetUserConfig` as
 `config.browser.h264`) says whether Browser and screen video may be H.264, the codec that can use the OpenH264 Video
 Codec provided by Cisco Systems, Inc. Off, the kernel takes `avc1.420033` out of every `display_subscribe` offer and

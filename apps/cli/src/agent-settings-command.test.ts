@@ -51,3 +51,45 @@ test("owner CLI reads a hidden agent and requests a turn-end update on the ordin
     await new Promise<void>(resolve => server.close(() => resolve()))
   }
 })
+
+test("the instructions of an agent are set alone and shown with who changed them", async () => {
+  const server = new WebSocketServer({ host: "127.0.0.1", port: 0 })
+  await new Promise<void>(resolve => server.once("listening", resolve))
+  const previous = { url: process.env.CHARIOX_KERNEL_URL, log: console.log, error: console.error, exit: process.exitCode }
+  const agent = { id: "agent", session_id: "room", alias: "worker", agent_ref: "A2", provider: "codex", model: "current" }
+  const requests: Record<string, unknown>[] = []
+  const output: { settings: { instructions: unknown }; status?: string }[] = []
+  let instructions: unknown = null
+  server.on("connection", socket => socket.on("message", body => {
+    const frame = JSON.parse(String(body))
+    if (frame.type !== "request") return
+    requests.push(frame.request)
+    const update = frame.request.UpdateAgentConfig
+    if (update) instructions = { text: update.instructions, changed_at_ms: 1, changed_by: { kind: "person" } }
+    const response = update ? { AgentConfigUpdated: { agent } } : { AgentSettings: { agent: { ...agent, instructions } } }
+    socket.send(JSON.stringify({ type: "response", request_id: frame.request_id, response, error: null }))
+  }))
+  try {
+    process.env.CHARIOX_KERNEL_URL = `ws://127.0.0.1:${(server.address() as AddressInfo).port}`
+    console.log = value => output.push(JSON.parse(String(value)))
+    console.error = () => {}
+    assert(await runAgentSettingsCommand(["agent", "settings", "set", "worker", "--instructions", "Be brief."]))
+    assert(await runAgentSettingsCommand(["agent", "settings", "set", "worker", "--clear-instructions"]))
+    assert.deepEqual(requests.filter(request => "UpdateAgentConfig" in request), [
+      { UpdateAgentConfig: { session_id: "room", agent_id: "agent", instructions: "Be brief." } },
+      { UpdateAgentConfig: { session_id: "room", agent_id: "agent", instructions: "" } },
+    ])
+    assert.deepEqual(output[0]!.settings.instructions, { text: "Be brief.", changed_at_ms: 1, changed_by: { kind: "person" } })
+    assert.equal(output[0]!.status, "applies from the next message")
+    const before = requests.length
+    assert(await runAgentSettingsCommand(["agent", "settings", "set", "worker", "--instructions", "x", "--model", "next"]))
+    assert.equal(requests.length, before, "together with another setting nothing is sent")
+    assert.notEqual(process.exitCode ?? 0, 0)
+  } finally {
+    Object.assign(console, { log: previous.log, error: previous.error })
+    process.exitCode = previous.exit
+    if (previous.url === undefined) delete process.env.CHARIOX_KERNEL_URL
+    else process.env.CHARIOX_KERNEL_URL = previous.url
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})

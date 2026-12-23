@@ -47,7 +47,7 @@ impl KernelRuntimeState {
                     agent_id: request.agent.clone(),
                 })?;
             return Ok(crate::local::LocalDaemonResponse::AgentSettings {
-                agent: (&agent).into(),
+                agent: self.owned.agent_settings(&agent)?,
             });
         }
         let mut matches = self
@@ -85,7 +85,7 @@ impl KernelRuntimeState {
             });
         }
         Ok(crate::local::LocalDaemonResponse::AgentSettings {
-            agent: (&agent).into(),
+            agent: self.owned.agent_settings(&agent)?,
         })
     }
 

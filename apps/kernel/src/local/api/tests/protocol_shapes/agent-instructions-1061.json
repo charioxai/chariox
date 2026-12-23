@@ -1,0 +1,47 @@
+{
+  "local": 1061,
+  "relayPeer": 469,
+  "requests": [
+    {
+      "SpawnAgent": {
+        "session_id": "room",
+        "alias": "lane",
+        "model": null,
+        "effort": null,
+        "instructions": "Answer in French.",
+        "worktree_id": null,
+        "kernel_ref": null
+      }
+    },
+    {
+      "UpdateAgentConfig": {
+        "session_id": "room",
+        "agent_id": "agent",
+        "instructions": "Answer in French.",
+        "reason": "the person asked",
+        "clear_max_context_tokens": false,
+        "clear_execution_mode": false,
+        "clear_permission_level": false,
+        "clear_workspace_id": false,
+        "clear_worktree_id": false
+      }
+    }
+  ],
+  "instructions": [
+    {
+      "text": "Answer in French.",
+      "changed_at_ms": 1766476800000,
+      "changed_by": { "kind": "person" }
+    },
+    {
+      "text": "",
+      "changed_at_ms": 1766476800000,
+      "changed_by": { "kind": "agent", "agent_id": "agent-1", "name": "lane" }
+    },
+    {
+      "text": "Answer in French.",
+      "changed_at_ms": 1766476800000,
+      "changed_by": { "kind": "external_agent" }
+    }
+  ]
+}

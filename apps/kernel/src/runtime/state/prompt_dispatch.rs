@@ -464,7 +464,8 @@ impl KernelRuntimeState {
             steer_id: prompt.id().to_string(),
             target_home_prompt_id: active_prompt.id().to_string(),
             prompt: remote_prompt,
-            hidden_system_context: prompt.hidden_system_context().to_string(),
+            hidden_system_context: owned
+                .hidden_context_with_instructions(agent_id, prompt.hidden_system_context())?,
             attachments,
         };
         let prepared = self
@@ -1507,7 +1508,10 @@ impl KernelRuntimeState {
             steer_id: prepared.prompt.id().to_string(),
             target_home_prompt_id: prepared.target_active_prompt_id.clone(),
             prompt: remote_prompt,
-            hidden_system_context: prepared.prompt.hidden_system_context().to_string(),
+            hidden_system_context: self.owned.hidden_context_with_instructions(
+                target_agent_id,
+                prepared.prompt.hidden_system_context(),
+            )?,
             attachments,
         };
         let session_id = session_id.to_string();

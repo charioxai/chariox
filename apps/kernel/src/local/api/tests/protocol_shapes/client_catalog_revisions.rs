@@ -15,7 +15,7 @@ fn client_catalog_revisions_534_142_are_versioned_and_hashed() {
             "{:x}",
             Sha256::digest(include_str!("../../types/provider_control.rs").as_bytes())
         ),
-        "e7e6b164d3ba2483229d488960ee7f4bf2d61ec4894df49a386716ac4e97677b"
+        "7d3b011a0fbf7ad80d86c159915f42b2de9bb74712dc7fc36aca52c9aa15d32e"
     );
     let request =
         LocalDaemonRequest::GetClientCatalogRevisions(crate::local::GetProviderCatalogRequest {

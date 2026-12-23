@@ -1822,15 +1822,6 @@ impl<'a> RemoteLeaseRuntime<'a> {
     }
 }
 
-pub(super) fn join_hidden_context(first: &str, second: &str) -> String {
-    match (first.trim(), second.trim()) {
-        ("", "") => String::new(),
-        ("", second) => second.to_string(),
-        (first, "") => first.to_string(),
-        (first, second) => format!("{first}\n\n{second}"),
-    }
-}
-
 #[cfg(test)]
 mod receipt_tests {
     use super::*;

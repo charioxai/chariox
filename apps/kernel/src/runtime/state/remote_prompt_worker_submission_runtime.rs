@@ -925,6 +925,19 @@ impl KernelRuntimeState {
                 };
             }
         }
+        let hidden_system_context = match self
+            .owned
+            .hidden_context_with_instructions(&dispatch.agent_id, &hidden_system_context)
+        {
+            Ok(context) => context,
+            Err(error) => {
+                return RemotePromptSubmissionAttempt {
+                    result: Err(error),
+                    send_boundary: RelaySendBoundary::Send,
+                    request_transport_started: false,
+                };
+            }
+        };
         // A10: an elevated leased turn's worker fence lands before its prompt.
         if let Err(error) = self.fence_leased_turn(dispatch).await {
             return RemotePromptSubmissionAttempt {

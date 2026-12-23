@@ -103,6 +103,7 @@ fn create_publication_test_graph_in_workspace(
     };
     let agent = match harness
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+            instructions: None,
             initial_task: None,
             peer_spawn: None,
             max_context_tokens: None,
@@ -130,6 +131,7 @@ fn create_publication_test_graph_in_workspace(
     let agent = match harness
         .dispatch(LocalDaemonRequest::UpdateAgentConfig(
             UpdateAgentConfigRequest {
+                instructions: None,
                 max_context_tokens: None,
                 clear_max_context_tokens: false,
                 session_id: session.id().to_string(),

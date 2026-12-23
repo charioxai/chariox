@@ -697,6 +697,7 @@ mod tests;
 /// A config change that only takes back or re-arms the usage-limit resume.
 fn only_usage_limit(r: &crate::local::UpdateAgentConfigRequest) -> bool {
     r.usage_limit.is_some()
+        && r.instructions.is_none()
         && r.execution_mode.is_none()
         && !r.clear_execution_mode
         && r.permission_level.is_none()

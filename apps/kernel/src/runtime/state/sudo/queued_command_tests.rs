@@ -7,6 +7,7 @@ use crate::runtime::session_actor::{FocusedAgentProjection, SessionRuntime};
 
 fn spawn(session_id: &str, alias: &str, kernel_ref: Option<&str>) -> LocalDaemonRequest {
     LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+        instructions: None,
         initial_task: None,
         peer_spawn: None,
         max_context_tokens: None,

@@ -5,7 +5,7 @@ import { reportFailure, withAgentKernel } from "./kernels-command.js"
 
 type SettingsAgent = Pick<AgentInstance,
   "id" | "session_id" | "agent_ref" | "alias" | "provider" | "model" | "effort" | "account_profile" |
-  "execution_mode_override" | "permission_level_override" | "worktree_id" | "pending_profile">
+  "execution_mode_override" | "permission_level_override" | "worktree_id" | "pending_profile"> & { readonly instructions?: unknown }
 type SettingsApplies = "now" | "at_step_boundary" | "at_turn_end"
 
 function describeSettings(agent: SettingsAgent, applies?: SettingsApplies) {
@@ -19,6 +19,7 @@ function describeSettings(agent: SettingsAgent, applies?: SettingsApplies) {
       mode: agent.execution_mode_override ?? null,
       permission: agent.permission_level_override ?? null,
       directory: agent.worktree_id,
+      instructions: agent.instructions ?? null,
     },
     pending: agent.pending_profile ?? null,
     ...(applies == null ? {} : {
@@ -47,6 +48,24 @@ function nonBlankFlag(flags: Map<string, string | true>, name: string): string |
   return value
 }
 
+/** Instructions are their own command: they apply from the next message, not like the other settings. */
+async function setInstructions(
+  instructions: string,
+  { flags, positionals }: Pick<ReturnType<typeof parseArguments>, "flags" | "positionals">,
+  send: SendRequest,
+) {
+  const other = [...flags.keys()].find(name => !["--instructions", "--clear-instructions", "--reason", "--session", "--kernel", "--socket", "--command-id"].includes(name))
+  if (other || (instructions && flags.has("--clear-instructions"))) {
+    throw new CommandFailure("usage", `change the instructions alone, without ${other ?? "--clear-instructions"}`)
+  }
+  const read = async () => expectOwnRecord(expectOwnRecord(await send({
+    GetAgentSettings: { session_id: flags.get("--session"), agent: positionals[0] },
+  }), "AgentSettings"), "agent") as unknown as SettingsAgent
+  const agent = await read()
+  expectOwnRecord(await send({ UpdateAgentConfig: { session_id: agent.session_id, agent_id: agent.id, instructions, reason: flags.get("--reason") } }), "AgentConfigUpdated")
+  return { ...describeSettings(await read()), status: "applies from the next message" }
+}
+
 async function runAgentSettings(
   set: boolean,
   { flags, positionals }: ReturnType<typeof parseArguments>,
@@ -58,8 +77,10 @@ async function runAgentSettings(
   const model = nonBlankFlag(flags, "--model")
   const effort = nonBlankFlag(flags, "--effort")
   const clearEffort = flags.has("--clear-effort")
+  const instructions = nonBlankFlag(flags, "--instructions") ?? (flags.has("--clear-instructions") ? "" : undefined)
+  if (instructions !== undefined) return setInstructions(instructions, { flags, positionals }, send)
   if (set && (!provider && !accountProfile && !model && !effort && !clearEffort)) {
-    throw new CommandFailure("usage", "choose a provider, account profile, model or effort to change")
+    throw new CommandFailure("usage", "choose a provider, account profile, model, effort or instructions to change")
   }
   if (effort && clearEffort) throw new CommandFailure("usage", "choose --effort or --clear-effort")
 

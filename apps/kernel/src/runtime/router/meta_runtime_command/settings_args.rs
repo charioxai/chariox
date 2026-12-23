@@ -4,10 +4,11 @@ use super::result::meta_command_error;
 use super::*;
 use crate::local::{UpdateAgentConfigRequest, UpdateAgentProfileRequest};
 
-const USAGE: &str = "usage: agent settings set [<agent>] [--model M] [--effort E | --clear-effort] [--service-tier T | --clear-service-tier] [--account-profile P] [--provider P] [--reason TEXT] [--at-turn-end]  |  agent settings set [<agent>] [--mode build|plan] [--permission required|yolo] [--dir PATH] [--reason TEXT]";
+const USAGE: &str = "usage: agent settings set [<agent>] [--model M] [--effort E | --clear-effort] [--service-tier T | --clear-service-tier] [--account-profile P] [--provider P] [--reason TEXT] [--at-turn-end]  |  agent settings set [<agent>] [--mode build|plan] [--permission required|yolo] [--dir PATH] [--reason TEXT]  |  agent settings set [<agent>] (--instructions TEXT | --clear-instructions) [--reason TEXT]";
 
 /// The request the arguments after `agent settings` ask for: the profile request, or the config
-/// request when they name a mode, permission level or directory. One command changes one kind.
+/// request when they name a mode, permission level, directory or instructions. One command changes
+/// one kind.
 pub(super) fn meta_agent_settings_request(
     session: &crate::session::RuntimeSession,
     actor: &crate::agent::AgentInstance,
@@ -32,6 +33,7 @@ pub(super) fn meta_agent_settings_request(
         mut reason,
     ) = (false, false, None, None, None, None);
     let mut at_turn_end = false;
+    let mut instructions = None;
     let mut index = 0;
     while index < rest.len() {
         let arg = rest[index].as_str();
@@ -52,6 +54,11 @@ pub(super) fn meta_agent_settings_request(
             index += 1;
             continue;
         }
+        if arg == "--clear-instructions" {
+            instructions = Some(String::new());
+            index += 1;
+            continue;
+        }
         if arg == "--at-turn-end" {
             at_turn_end = true;
             index += 1;
@@ -67,6 +74,7 @@ pub(super) fn meta_agent_settings_request(
             "--service-tier" => service_tier = Some(value.clone()),
             "--account-profile" => account_profile = Some(value.clone()),
             "--provider" => provider = Some(value.clone()),
+            "--instructions" => instructions = Some(value.clone()),
             "--reason" => reason = Some(value.clone()),
             "--dir" => directory = Some(value.clone()),
             "--mode" => {
@@ -104,6 +112,11 @@ pub(super) fn meta_agent_settings_request(
         || service_tier.is_some()
         || clear_service_tier;
     let config = mode.is_some() || permission.is_some() || directory.is_some();
+    if instructions.is_some() && (profile || config || at_turn_end) {
+        return Err(meta_command_error(
+            "change the instructions in a command of their own",
+        ));
+    }
     if config && at_turn_end {
         return Err(meta_command_error(
             "--at-turn-end applies to provider profile settings",
@@ -117,7 +130,7 @@ pub(super) fn meta_agent_settings_request(
             "choose --service-tier or --clear-service-tier",
         ));
     }
-    match (profile, config) {
+    match (profile, config || instructions.is_some()) {
         (true, false) => {
             let request = UpdateAgentProfileRequest {
                 session_id: session.id().to_string(),
@@ -139,6 +152,7 @@ pub(super) fn meta_agent_settings_request(
         }
         (false, true) => Ok(LocalDaemonRequest::UpdateAgentConfig(
             UpdateAgentConfigRequest {
+                instructions,
                 session_id: session.id().to_string(),
                 agent_id: target.id().to_string(),
                 execution_mode: mode,

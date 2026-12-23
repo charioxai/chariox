@@ -34,6 +34,7 @@ async fn mixed_spawn_agents_preserves_response_order_and_final_focus() {
         session_id: session_id.clone(),
         agents: vec![
             crate::local::SpawnAgentsRequestItem {
+                instructions: None,
                 max_context_tokens: None,
                 account_profile: None,
                 alias: Some("mixed-owned".to_string()),
@@ -50,6 +51,7 @@ async fn mixed_spawn_agents_preserves_response_order_and_final_focus() {
                 metaagent: false,
             },
             crate::local::SpawnAgentsRequestItem {
+                instructions: None,
                 max_context_tokens: None,
                 account_profile: None,
                 alias: Some("mixed-local-kernel-ref".to_string()),
@@ -127,6 +129,7 @@ async fn local_spawn_agents_batch_rejects_duplicate_aliases_without_partial_crea
         session_id: session_id.clone(),
         agents: vec![
             crate::local::SpawnAgentsRequestItem {
+                instructions: None,
                 max_context_tokens: None,
                 account_profile: None,
                 alias: Some("duplicate".to_string()),
@@ -143,6 +146,7 @@ async fn local_spawn_agents_batch_rejects_duplicate_aliases_without_partial_crea
                 metaagent: false,
             },
             crate::local::SpawnAgentsRequestItem {
+                instructions: None,
                 max_context_tokens: None,
                 account_profile: None,
                 alias: Some(" duplicate ".to_string()),
@@ -211,6 +215,7 @@ async fn local_spawn_agents_batch_recalculates_layout_and_focus_once() {
         session_id: session_id.clone(),
         agents: (0..50)
             .map(|index| crate::local::SpawnAgentsRequestItem {
+                instructions: None,
                 max_context_tokens: None,
                 account_profile: None,
                 alias: Some(format!("bulk-{index}")),
@@ -282,6 +287,7 @@ async fn local_spawn_agent_creates_requested_git_worktree_in_kernel() {
     );
 
     let request = LocalDaemonRequest::SpawnAgent(crate::local::SpawnAgentRequest {
+        instructions: None,
         initial_task: None,
         peer_spawn: None,
         max_context_tokens: None,
@@ -358,6 +364,7 @@ async fn local_spawn_agent_inherits_session_agent_defaults_when_omitted() {
     );
 
     let request = LocalDaemonRequest::SpawnAgent(crate::local::SpawnAgentRequest {
+        instructions: None,
         initial_task: None,
         peer_spawn: None,
         max_context_tokens: None,
@@ -424,6 +431,7 @@ async fn local_spawn_agent_rejects_deprecated_metaagent_creation() {
     );
 
     let request = LocalDaemonRequest::SpawnAgent(crate::local::SpawnAgentRequest {
+        instructions: None,
         initial_task: None,
         peer_spawn: None,
         max_context_tokens: None,

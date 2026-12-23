@@ -22,6 +22,7 @@ use crate::error::DaemonError;
 
 pub(crate) mod acquire_choices;
 mod agent_deletion_provenance;
+mod agent_instructions;
 pub(crate) mod agent_lifecycle;
 pub(crate) mod agent_subtree_deletion;
 pub(crate) mod app_accounts;
@@ -341,6 +342,7 @@ enum DurableWriterRequest {
     AppInbox(Box<app_inbox::AppInboxRequest>),
     AppLog(Box<app_logs::AppLogRequest>),
     UsageAlert(Box<usage_alerts::UsageAlertRequest>),
+    AgentInstructions(Box<agent_instructions::AgentInstructionsRequest>),
     AppKernelEntries(Box<app_logs::AppKernelEntriesRequest>),
     AppOwnerEnrollment(Box<app_owner_enrollment::AppOwnerEnrollmentRequest>),
     LocalUiState(Box<local_ui_state::LocalUiStateRequest>),
@@ -724,6 +726,12 @@ impl DurableKernelStateStore {
         usage_alerts::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.usage_alerts",
             message: error.to_string(),
+        })?;
+        agent_instructions::initialize(&connection).map_err(|error| {
+            DaemonError::LocalTransport {
+                operation: "durable_state.agent_instructions",
+                message: error.to_string(),
+            }
         })?;
         event_connection_imports::initialize(&connection).map_err(|error| {
             DaemonError::LocalTransport {
@@ -2156,6 +2164,10 @@ fn run_durable_writer_with(
             }
             DurableWriterRequest::UsageAlert(request) => {
                 usage_alerts::execute(&mut connection, *request);
+                continue;
+            }
+            DurableWriterRequest::AgentInstructions(request) => {
+                agent_instructions::execute(&mut connection, *request);
                 continue;
             }
             DurableWriterRequest::AppKernelEntries(request) => {

@@ -147,6 +147,8 @@ impl KernelRuntimeState {
             create_request = create_request.with_worktree(worktree_id);
         }
         let mut forked_agent = self.spawn_agent(create_request).await?;
+        self.owned
+            .copy_agent_instructions(source_agent.id(), &forked_agent)?;
         for grant in source_agent.extension_grants() {
             // App bindings take the checked, audited binding path.
             if grant.kind == crate::extension::ExtensionKind::App {

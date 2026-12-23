@@ -1,4 +1,4 @@
-pub(crate) const AGENT_SPAWN_USAGE: &str = "agent spawn [alias] [model] [--provider <provider>] [--model <model>] [--effort <effort>|--variant <variant>] [--dir <directory>] [--worktree <directory> --branch <branch> [--base <ref>]] [--machine <machine-ref>|--kernel <kernel-ref>] [--slice off|new|new:headless|new:headed|<slice-ref>] [--account-profile <profile>] [--permission required|yolo] [--deadline <90s|30m|2h|1d>] [--room <room> [--kernel <kernel-ref>] [--no-follow]] [--command-id <id>] [--task <first-prompt>]";
+pub(crate) const AGENT_SPAWN_USAGE: &str = "agent spawn [alias] [model] [--provider <provider>] [--model <model>] [--effort <effort>|--variant <variant>] [--dir <directory>] [--worktree <directory> --branch <branch> [--base <ref>]] [--machine <machine-ref>|--kernel <kernel-ref>] [--slice off|new|new:headless|new:headed|<slice-ref>] [--account-profile <profile>] [--permission required|yolo] [--deadline <90s|30m|2h|1d>] [--room <room> [--kernel <kernel-ref>] [--no-follow]] [--command-id <id>] [--instructions <lasting-text>] [--task <first-prompt>]";
 
 use super::super::{MetaCommandDoc, MetaCommandPolicy};
 
@@ -639,17 +639,18 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
         policy: MetaCommandPolicy::Allow,
         authority: "the calling agent, agents below it, or a same-owner peer",
         routed: true,
-        description: "Read the current settings and any provider profile pending at turn end.",
+        description: "Read the current settings, the agent's lasting instructions with who changed them last, and any provider profile pending at turn end.",
     },
     MetaCommandDoc {
         name: "agent settings set",
         aliases: &["agent settings set"],
-        usage: "agent settings set [<agent>] [--model M] [--effort E | --clear-effort] [--service-tier T | --clear-service-tier] [--account-profile P] [--provider P] [--reason TEXT] [--at-turn-end]  |  agent settings set [<agent>] [--mode build|plan] [--permission required|yolo] [--dir PATH] [--reason TEXT]",
+        usage: "agent settings set [<agent>] [--model M] [--effort E | --clear-effort] [--service-tier T | --clear-service-tier] [--account-profile P] [--provider P] [--reason TEXT] [--at-turn-end]  |  agent settings set [<agent>] [--mode build|plan] [--permission required|yolo] [--dir PATH] [--reason TEXT]  |  agent settings set [<agent>] (--instructions TEXT | --clear-instructions) [--reason TEXT]",
         examples: &[
             "agent settings set --model claude-sonnet-5-5 --reason 'the review needs more depth'",
             "agent settings set --account-profile work --reason 'the personal account hit its limit'",
             "agent settings set --model claude-sonnet-5-5 --at-turn-end",
             "agent settings set --permission required",
+            "agent settings set worker-1 --instructions 'Answer in French.'",
         ],
         tags: &[
             "agent",
@@ -670,13 +671,14 @@ pub(super) const COMMANDS: &[MetaCommandDoc] = &[
             "switch model for the next turn",
             "change my mode or permission level",
             "change a sub-agent's model",
+            "give an agent lasting instructions",
         ],
         scope: "session",
         mutates: true,
         policy: MetaCommandPolicy::Allow,
         authority: "the calling agent, agents below it, or a same-owner peer within your own authority (never an agent above you)",
         routed: true,
-        description: "Change your own settings, those of an agent below you, or a same-owner peer within your own authority. Applies now when idle, at_step_boundary mid-turn on the same provider family, or at_turn_end with --at-turn-end (or when switching provider family). Switching model or account re-reads the conversation with a cold prompt cache at full cost; pass --reason to record why and prefer --at-turn-end when a running turn can finish first. For an agent above you, ask that agent, an agent above it, or the owner. Mode, permission and directory changes use a separate command.",
+        description: "Change your own settings, those of an agent below you, or a same-owner peer within your own authority. Applies now when idle, at_step_boundary mid-turn on the same provider family, or at_turn_end with --at-turn-end (or when switching provider family). Switching model or account re-reads the conversation with a cold prompt cache at full cost; pass --reason to record why and prefer --at-turn-end when a running turn can finish first. For an agent above you, ask that agent, an agent above it, or the owner. Mode, permission and directory changes use a separate command, and so do `--instructions`: a text of up to 8 KB the agent follows from its next message on, through restarts, compactions and provider changes, ahead of AGENTS.md and CLAUDE.md. It replaces the whole text (read it first with `agent settings`), is never inherited by sub-agents, and the person sees who changed it.",
     },
     MetaCommandDoc {
         name: "agent resume",

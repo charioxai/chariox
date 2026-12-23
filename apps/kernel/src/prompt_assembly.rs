@@ -928,7 +928,10 @@ impl PromptAssemblyService {
                 visible_user_prompt,
                 format!(
                     "Assess only the supplied evidence, including exact kernel-private result data when supplied. Tools and external authority are unavailable.\n\n{}",
-                    additional_hidden_context.unwrap_or_default()
+                    // Evidence is judged on its own, not by the agent's instructions.
+                    additional_hidden_context.map_or("", |context| {
+                        crate::agent::split_agent_instructions(context).1
+                    })
                 ),
                 Vec::new(),
                 PromptManifest::current(),
@@ -938,6 +941,9 @@ impl PromptAssemblyService {
         }
         let mut hidden_fragments = Vec::new();
         let mut manifest = PromptManifest::current();
+        let (agent_instructions, additional_hidden_context) = additional_hidden_context
+            .map(crate::agent::split_agent_instructions)
+            .map_or((None, None), |(block, rest)| (block, Some(rest)));
 
         // An agent another agent started has no use for the room-orchestration
         // text; its note says how to read the task, ask for help and answer.
@@ -954,6 +960,7 @@ impl PromptAssemblyService {
                 "<chariox-user-rules>\n{rules}\n</chariox-user-rules>"
             ));
         }
+        hidden_fragments.extend(agent_instructions.map(str::to_string));
         if let Some(missing) = run.pty_env().get("CHARIOX_PROJECT_MISSING_INPUTS") {
             if let Ok(names) = serde_json::from_str::<Vec<String>>(missing) {
                 hidden_fragments.push(format!("Project setup continues with these inputs missing or left behind: {}. Ask for a value only when the current task needs it; never guess or print secret values.", names.join(", ")));
@@ -1306,6 +1313,7 @@ const CHARIOX_PROMPT_COMPONENT_TAGS: &[&str] = &[
     "outgoing-edge-contracts",
     "node-instruction-reference",
     "control-mailbox",
+    "chariox-agent-instructions",
 ];
 
 fn prompt_io_error(operation: &'static str, path: &Path, error: std::io::Error) -> DaemonError {
@@ -2135,6 +2143,59 @@ Prefer `slice_find_text` before clicking text in the browser or GUI because it r
             .hidden_system_context
             .contains("Prefer clear Project names."));
         assert_eq!(envelope.visible_user_prompt, "Visible request");
+        if let Some(old) = old {
+            std::env::set_var("CHARIOX_CAPABILITY_ISOLATION_ROOT", old);
+        }
+    }
+
+    #[test]
+    fn row_1710_agent_instructions_join_the_standing_text_below_the_rules_for_all_agents() {
+        let _guard = env_lock::lock();
+        let old = std::env::var_os("CHARIOX_CAPABILITY_ISOLATION_ROOT");
+        std::env::remove_var("CHARIOX_CAPABILITY_ISOLATION_ROOT");
+        let _dir = temp_prompt_root("row-1710");
+        let root = _dir.to_path_buf();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("user-rules.md"), "Prefer clear Project names.").unwrap();
+        let registry = PromptTemplateRegistry::new(root.join("prompts"));
+        registry.materialize_bundled_defaults().unwrap();
+        let service = PromptAssemblyService::new(registry);
+        let instructions = crate::agent::AgentInstructions {
+            text: "End every answer with Kestrel.".into(),
+            changed_at_ms: 1,
+            changed_by: crate::agent::AgentInstructionsAuthor::Person,
+        };
+        let context = crate::agent::with_agent_instructions(Some(&instructions), "turn note");
+        let assemble = |mode| {
+            service
+                .assemble_provider_turn(
+                    &test_run(false),
+                    "Visible request",
+                    Some(&context),
+                    Vec::new(),
+                    mode,
+                )
+                .unwrap()
+        };
+
+        let turn = assemble(PromptAssemblyMode::NormalProviderTurn);
+        let at = |text: &str| turn.hidden_base.find(text).expect(text);
+        assert!(at("<runtime-instructions>") < at("Prefer clear Project names."));
+        assert!(at("Prefer clear Project names.") < at("End every answer with Kestrel."));
+        assert!(at("these win") < at("End every answer with Kestrel."));
+        assert_eq!(
+            turn.hidden_system_context
+                .matches("End every answer with Kestrel.")
+                .count(),
+            1
+        );
+        assert!(turn.hidden_turn_context().contains("turn note"));
+        assert!(!turn.hidden_turn_context().contains("Kestrel"));
+
+        // An assessment judges evidence only.
+        let assessment = assemble(PromptAssemblyMode::AssessmentTurn);
+        assert!(assessment.hidden_system_context.contains("turn note"));
+        assert!(!assessment.hidden_system_context.contains("Kestrel"));
         if let Some(old) = old {
             std::env::set_var("CHARIOX_CAPABILITY_ISOLATION_ROOT", old);
         }

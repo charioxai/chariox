@@ -3,6 +3,7 @@
 import { memo, useEffect, useRef, useState, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import type { AgentRef, Navigator, RoomAgent, RoomTranscript } from "@chariox/terminal-domain"
+import { AgentInstructionsEditor, AgentInstructionsOption } from "./agent-instructions.js"
 import { AgentSettingRows, ReadOnlySettingRows } from "./agent-setting-rows.js"
 import { AgentChoices, useAgentSettings, type AgentSettings, type ReportedSettings } from "./agent-settings.js"
 import { ActionControl } from "./action-control.js"
@@ -31,6 +32,7 @@ export const AgentOptionsMenuBody = memo(function AgentOptionsMenuBody({ agent, 
   const controls = useAgentSettings(navigator, target, ready)
   const running = useRunningAgentsForDelete(navigator, target, agent, transcripts)
   const [confirmingDelete, setConfirmingDelete] = useState(false)
+  const [editingInstructions, setEditingInstructions] = useState(false)
   const close = () => { controls.close(); onClose() }
   // An idle agent leaves at once with Undo; running work asks first and names what will stop. The question replaces the menu, so the pane's header loads neither.
   const remove = () => {
@@ -42,9 +44,12 @@ export const AgentOptionsMenuBody = memo(function AgentOptionsMenuBody({ agent, 
     return <DeleteAgentConfirm agentName={agent.name} targetId={target.agentId} running={running} host={trigger.closest<HTMLElement>(".shell") ?? trigger.ownerDocument.body}
       onCancel={() => { onClose(); trigger.focus() }} onConfirm={() => { navigator.prompts.deleteAgentWithUndo(target); onClose() }} />
   }
+  if (editingInstructions) {
+    return <AgentInstructionsEditor navigator={navigator} target={target} name={agent.name} host={trigger.closest<HTMLElement>(".shell") ?? trigger.ownerDocument.body} onClose={() => { onClose(); trigger.focus() }} />
+  }
   return (
     <OptionsMenuFrame name={agent.name} trigger={trigger} onClose={close} onPointerEnter={controls.cancelClose}>
-      <AgentOptions menu controls={controls} navigator={navigator} target={target} onDelete={remove} onDone={close} />
+      <AgentOptions menu controls={controls} navigator={navigator} target={target} onEditInstructions={() => { controls.close(); setEditingInstructions(true) }} onDelete={remove} onDone={close} />
     </OptionsMenuFrame>
   )
 })
@@ -58,7 +63,7 @@ export const SubAgentOptionsMenuBody = memo(function SubAgentOptionsMenuBody({ n
 })
 
 /** The prototype's agent details: the settings, what the agent runs on (`children`), then Archive and Delete. Shared by the pane's menu and the Room panel's hover flyout. */
-export const AgentOptions = memo(function AgentOptions({ controls, navigator, target, onDelete, onDone, children, menu = false }: { readonly menu?: boolean; readonly controls: AgentSettings; readonly navigator: Navigator; readonly target: AgentRef; readonly onDelete: () => void; readonly onDone: () => void; readonly children?: ReactNode }) {
+export const AgentOptions = memo(function AgentOptions({ controls, navigator, target, onEditInstructions, onDelete, onDone, children, menu = false }: { readonly menu?: boolean; readonly controls: AgentSettings; readonly navigator: Navigator; readonly target: AgentRef; readonly onEditInstructions: () => void; readonly onDelete: () => void; readonly onDone: () => void; readonly children?: ReactNode }) {
   const [confirm, setConfirm] = useState<"hide" | null>(null)
   useEffect(() => { if (!confirm) return; const timer = setTimeout(() => setConfirm(null), 2200); return () => clearTimeout(timer) }, [confirm])
   const manage = (action: "hide" | "delete") => {
@@ -71,7 +76,7 @@ export const AgentOptions = memo(function AgentOptions({ controls, navigator, ta
   }
   return (
     <>
-      <div className="agent-option-list agent-details-option-list"><AgentSettingRows settings={controls} menu={menu} /><RemoteJobPolicyOption navigator={navigator} kernelId={target.kernelId} scope={{ sessionId: target.sessionId, agentId: target.agentId }} onOpen={controls.close} otherOpen={controls.open !== null} /></div>
+      <div className="agent-option-list agent-details-option-list"><AgentSettingRows settings={controls} menu={menu} /><AgentInstructionsOption navigator={navigator} target={target} onEdit={onEditInstructions} onEnter={controls.close} /><RemoteJobPolicyOption navigator={navigator} kernelId={target.kernelId} scope={{ sessionId: target.sessionId, agentId: target.agentId }} onOpen={controls.close} otherOpen={controls.open !== null} /></div>
       {children}
       <div className="agent-option-list agent-details-actions">
         <ActionControl action="room.agent_hide"><button type="button" role={menu ? "menuitem" : undefined} className="agent-option-row agent-management-option" onPointerEnter={event => controls.closeOnHover(event.currentTarget)} onFocus={controls.close} data-action={confirm === "hide" ? "confirm-hide-agent" : "hide-agent"} onClick={() => manage("hide")}><span>{confirm === "hide" ? "Confirm hide" : "Hide"}</span><Icon name="eye-closed" /></button></ActionControl>

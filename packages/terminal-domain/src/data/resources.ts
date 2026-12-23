@@ -22,6 +22,7 @@ import { assistantToolLoadingResource, roomAgentToolLoadingResource } from "../t
 import { roomWorkflowsResource } from "../room/room-workflows.js"
 import { deviceLockResource } from "../device/kernel-lock.js"
 import { ownerViewResource } from "./owner-view.js"
+import { agentInstructionsResource } from "../agents/agent-instructions.js"
 import { agentsSearchResource } from "../agents/agents-search.js"
 import { personInboxResource } from "../notification-center/person-inbox.js"
 import { skillsCatalogResource } from "../skills/skills-catalog.js"
@@ -544,4 +545,4 @@ export const slicesResource = defineResource<readonly SliceRecord[], undefined>(
 })
 
 /** Every resource the layer knows, by the name used in storage; the window resources' decoders load with their windows (window-resources.ts). */
-export const resources: readonly AnyResource[] = [kernelsResource, pendingKernelRemovalsResource, roomListResource, roomViewResource, launchCatalogResource, filesExistenceResource, remoteJobPolicyResource, offloadWithoutAskingResource, usageLimitResumeResource, browserH264Resource, assistantToolLoadingResource, roomAgentToolLoadingResource, desktopAppsResource, roomAppsResource, roomWorkflowsResource, finishedRoomWorkResource, machineRoomResources, deviceLockResource, personInboxResource, ownerViewResource, skillsCatalogResource, slicesResource, agentsSearchResource, personDocResource, kernelTerminalsResource, componentUpdatesResource, kernelSourcesResource, kernelAccessGrantsResource, deviceAreasResource, deviceLocationResource, deviceCameraResource, phoneStatusResource, messagesStatusResource, ...windowResources]
+export const resources: readonly AnyResource[] = [kernelsResource, pendingKernelRemovalsResource, roomListResource, roomViewResource, launchCatalogResource, filesExistenceResource, remoteJobPolicyResource, agentInstructionsResource, offloadWithoutAskingResource, usageLimitResumeResource, browserH264Resource, assistantToolLoadingResource, roomAgentToolLoadingResource, desktopAppsResource, roomAppsResource, roomWorkflowsResource, finishedRoomWorkResource, machineRoomResources, deviceLockResource, personInboxResource, ownerViewResource, skillsCatalogResource, slicesResource, agentsSearchResource, personDocResource, kernelTerminalsResource, componentUpdatesResource, kernelSourcesResource, kernelAccessGrantsResource, deviceAreasResource, deviceLocationResource, deviceCameraResource, phoneStatusResource, messagesStatusResource, ...windowResources]

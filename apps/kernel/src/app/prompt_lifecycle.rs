@@ -120,11 +120,12 @@ impl<'a> ProviderPromptDispatcher<'a> {
                 agent_id: "provider run has no agent".to_string(),
             })?
             .to_string();
-        let hidden_with_failed_requests = self
-            .app
-            .agents
-            .hidden_context_with_failed_requests(&agent_id, hidden_system_context);
-        let hidden_system_context = hidden_with_failed_requests.as_str();
+        let delivered_hidden_context = self.app.agents.delivered_hidden_context(
+            &self.app.durable_state,
+            &agent_id,
+            hidden_system_context,
+        )?;
+        let hidden_system_context = delivered_hidden_context.as_str();
         self.app.mark_active_prompt_delivery(
             session_id,
             &agent_id,

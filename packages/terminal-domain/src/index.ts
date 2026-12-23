@@ -139,6 +139,7 @@ export * from "./prompt/drafts.js"
 export * from "@chariox/kernel-transport/agent-configuration"
 export { kernelEntrySupportsServiceTier } from "./platform/service-tier.js"
 export * from "./requests/agent-hide.js"
+export * from "./agents/agent-instructions.js"
 export * from "./requests/agent-parent.js"
 
 export { hasLoadedProfileCatalog, profileChoices, providerModelChoices, serviceTierChoices } from "./prompt/profile-choices.js"

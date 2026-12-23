@@ -30,6 +30,7 @@ pub(super) fn usage_limit_request(
     action: UsageLimitStopAction,
 ) -> LocalDaemonRequest {
     LocalDaemonRequest::UpdateAgentConfig(UpdateAgentConfigRequest {
+        instructions: None,
         session_id: session_id.to_string(),
         agent_id: agent_id.to_string(),
         execution_mode: None,

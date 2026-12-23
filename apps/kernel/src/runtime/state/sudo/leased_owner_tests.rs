@@ -286,6 +286,7 @@ fn an_agents_spawn_through_kernel_request_is_its_own_child() {
             .unwrap();
         assert!(f.state.list_sudo_turns("local").is_empty());
         let spawn = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+            instructions: None,
             initial_task: None,
             peer_spawn: None,
             max_context_tokens: None,

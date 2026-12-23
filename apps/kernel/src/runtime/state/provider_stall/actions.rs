@@ -270,7 +270,10 @@ impl KernelRuntimeState {
         if let Some(remote) = agent.remote_execution() {
             request.kernel_ref = Some(remote.worker_kernel_id.clone());
         }
-        self.spawn_agent(request).await
+        let replacement = self.spawn_agent(request).await?;
+        self.owned
+            .copy_agent_instructions(agent.id(), &replacement)?;
+        Ok(replacement)
     }
 
     pub(in crate::runtime::state) async fn retry_stalled_prompt(

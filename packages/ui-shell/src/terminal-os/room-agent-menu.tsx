@@ -5,6 +5,7 @@ import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 
 import type { AgentRef, Navigator, RoomAgent, RoomTranscript } from "@chariox/terminal-domain"
+import { AgentInstructionsEditor, AgentInstructionsOption } from "./agent-instructions.js"
 import { AgentSettingRows } from "./agent-setting-rows.js"
 import { AgentChoices, useAgentSettings } from "./agent-settings.js"
 import { ActionControl } from "./action-control.js"
@@ -88,11 +89,12 @@ export const RoomAgentMenu = memo(function RoomAgentMenu({ navigator, target, ag
   const openedRef = useRef(opened)
   openedRef.current = opened
   const [confirmingDelete, setConfirmingDelete] = useState(false)
+  const [editingInstructions, setEditingInstructions] = useState(false)
   const compact = useCompact()
   usePlaced(menu, anchor, true)
   useFastTouchTap(menu, compact, ".agent-option-row", ".provider-menu, .agent-option-list")
   useEffect(() => {
-    if (confirmingDelete) return
+    if (confirmingDelete || editingInstructions) return
     const doc = anchor.ownerDocument
     const outside = (event: PointerEvent) => {
       const node = event.target as Node
@@ -106,7 +108,7 @@ export const RoomAgentMenu = memo(function RoomAgentMenu({ navigator, target, ag
     }
     doc.addEventListener("pointerdown", outside, { passive: true }); doc.addEventListener("keydown", escape)
     return () => { doc.removeEventListener("pointerdown", outside); doc.removeEventListener("keydown", escape) }
-  }, [anchor, onClose, confirmingDelete])
+  }, [anchor, onClose, confirmingDelete, editingInstructions])
   // A delete leaves at once and offers Undo (UI-OPTIMISTIC-01) when idle; running work asks first and names what will stop.
   const remove = () => {
     if (running.length > 0) { setOpened(false); controls.close(); setConfirmingDelete(true); return }
@@ -126,6 +128,9 @@ export const RoomAgentMenu = memo(function RoomAgentMenu({ navigator, target, ag
       />
     )
   }
+  if (editingInstructions) {
+    return <AgentInstructionsEditor navigator={navigator} target={target} name={agent.name} host={host} onClose={() => { onClose(); anchor.focus() }} />
+  }
   return createPortal(<>
     <div ref={menu} className="provider-menu agent-options-menu agent-row-options-menu room-agent-menu" role="menu" aria-label={`${agent.name} options`}>
       <div className="agent-option-list">
@@ -134,17 +139,17 @@ export const RoomAgentMenu = memo(function RoomAgentMenu({ navigator, target, ag
         <ActionControl action="room.agent_delete"><button type="button" role="menuitem" className="agent-option-row agent-management-option agent-delete-option" data-action="delete-agent" onPointerEnter={() => { setOpened(false); controls.close() }} onClick={remove}><span>Delete</span><Icon name="trash" /></button></ActionControl>
       </div>
     </div>
-    {opened && configuration.current ? <ConfigurationMenu navigator={navigator} target={target} anchor={configuration.current} reference={submenu} name={agent.name} controls={controls} /> : null}
+    {opened && configuration.current ? <ConfigurationMenu navigator={navigator} target={target} anchor={configuration.current} reference={submenu} name={agent.name} controls={controls} onEditInstructions={() => { controls.close(); setEditingInstructions(true) }} /> : null}
   </>, host)
 })
 
-const ConfigurationMenu = memo(function ConfigurationMenu({ navigator, target, anchor, reference, name, controls }: { readonly navigator: Navigator; readonly target: AgentRef; readonly anchor: HTMLElement; readonly reference: React.RefObject<HTMLDivElement | null>; readonly name: string; readonly controls: ReturnType<typeof useAgentSettings> }) {
+const ConfigurationMenu = memo(function ConfigurationMenu({ navigator, target, anchor, reference, name, controls, onEditInstructions }: { readonly navigator: Navigator; readonly target: AgentRef; readonly anchor: HTMLElement; readonly reference: React.RefObject<HTMLDivElement | null>; readonly name: string; readonly controls: ReturnType<typeof useAgentSettings>; readonly onEditInstructions: () => void }) {
   const compact = useCompact()
   usePlaced(reference, anchor, false)
   useFastTouchTap(reference, compact, ".agent-option-row", ".provider-menu, .agent-option-list")
   return (
     <div ref={reference} className="provider-menu agent-options-menu agent-row-options-menu room-agent-configuration" role="menu" aria-label={`${name} configuration`}>
-      <div className="agent-option-list agent-details-option-list"><AgentSettingRows settings={controls} menu /><RemoteJobPolicyOption navigator={navigator} kernelId={target.kernelId} scope={{ sessionId: target.sessionId, agentId: target.agentId }} onOpen={controls.close} otherOpen={controls.open !== null} /></div>
+      <div className="agent-option-list agent-details-option-list"><AgentSettingRows settings={controls} menu /><AgentInstructionsOption navigator={navigator} target={target} onEdit={onEditInstructions} onEnter={controls.close} /><RemoteJobPolicyOption navigator={navigator} kernelId={target.kernelId} scope={{ sessionId: target.sessionId, agentId: target.agentId }} onOpen={controls.close} otherOpen={controls.open !== null} /></div>
       <AgentChoices settings={controls} hover />
     </div>
   )

@@ -731,6 +731,7 @@ async fn respond_to_interaction_completes_promptly_while_session_lane_is_blocked
     });
 
     let spawn_request = LocalDaemonRequest::SpawnAgent(crate::local::SpawnAgentRequest {
+        instructions: None,
         session_id: session_id.clone(),
         alias: Some("busy-lane-agent".to_string()),
         provider: Some("dev-stub".to_string()),

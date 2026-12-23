@@ -100,9 +100,10 @@ impl ProviderOutputClaudeNativeBridge<'_> {
                 notes_context.unwrap_or_default(),
             ])
         } else {
-            let scheduled_hidden = crate::prompt_assembly::strip_prompt_manifest_entries(&hidden);
+            let (instructions, scheduled_hidden) = crate::agent::split_agent_instructions(&hidden);
             join_claude_context([
-                scheduled_hidden,
+                instructions.unwrap_or_default().to_string(),
+                crate::prompt_assembly::strip_prompt_manifest_entries(scheduled_hidden),
                 origin_context,
                 native_hidden,
                 attachment_context,

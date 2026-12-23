@@ -882,6 +882,7 @@ fn resume_request(
     action: crate::local::UsageLimitStopAction,
 ) -> LocalDaemonRequest {
     LocalDaemonRequest::UpdateAgentConfig(crate::local::UpdateAgentConfigRequest {
+        instructions: None,
         session_id: room.into(),
         agent_id: agent.into(),
         execution_mode: None,

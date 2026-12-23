@@ -134,6 +134,7 @@ async fn revoked_control(operation: Operation, discovery: bool) {
         }
         Operation::Config => {
             LocalDaemonRequest::UpdateAgentConfig(crate::local::UpdateAgentConfigRequest {
+                instructions: None,
                 max_context_tokens: None,
                 clear_max_context_tokens: false,
                 session_id: session.id().into(),

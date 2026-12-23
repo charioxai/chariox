@@ -325,6 +325,7 @@ fn spawning_named_agent_on_unauthenticated_account_names_agent_and_account() {
     let opencode_profile = ensure_unauthenticated_profile(&harness, "opencode", "opencode-1", true);
     let spawn_error = harness
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+            instructions: None,
             initial_task: None,
             peer_spawn: None,
             max_context_tokens: None,
@@ -404,6 +405,7 @@ fn spawning_named_agent_on_unauthenticated_account_names_agent_and_account() {
     );
     let LocalDaemonResponse::AgentSpawned { agent, .. } = harness
         .dispatch(LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+            instructions: None,
             initial_task: None,
             peer_spawn: None,
             max_context_tokens: None,

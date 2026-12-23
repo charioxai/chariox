@@ -93,7 +93,7 @@ pub use api::{
     AbortMetaagentTaskRequest, AckMetaagentEventsRequest, AckWorkflowTurnRequest,
     AcknowledgeAgentOutputSeenRequest, ActivateWorkflowPublicationRuntimeRequest,
     AddWorkflowEdgeRequest, AddWorkflowNodeRequest, AddWorkflowRegistryEntryFromWorkflowRequest,
-    AddWorkflowRegistryEntryRequest, AgentSubstituteAction, AgentTriggerHttpBody,
+    AddWorkflowRegistryEntryRequest, AgentSettings, AgentSubstituteAction, AgentTriggerHttpBody,
     AgentTriggerInvocation, AgentTriggerReply, AgentTriggerSourceRequest, AgentUtilityInput,
     AgentUtilityKind, AgentUtilityOutput, AgentUtilityResult, AliasAgentRequest,
     AliasSessionRequest, AliasWorkflowEndpointRequest, AliasWorkflowRequest, AnswerUiActionRequest,

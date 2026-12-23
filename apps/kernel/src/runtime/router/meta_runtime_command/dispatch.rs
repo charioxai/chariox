@@ -1126,6 +1126,7 @@ impl CommandRouter {
         };
         let same_provider = spawns_same_provider(spawn.provider.as_deref(), metaagent);
         let request = LocalDaemonRequest::SpawnAgent(SpawnAgentRequest {
+            instructions: spawn.instructions,
             initial_task: spawn.initial_task,
             peer_spawn: None,
             max_context_tokens: spawn.max_context_tokens,
