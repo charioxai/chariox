@@ -56,7 +56,6 @@ test("row 1842: text selected inside a phone sheet input or title does not produ
       textarea.focus()
       textarea.setSelectionRange(0, 16)
       assert.equal(readDomNoteTarget("room-1"), null, "textarea selection inside phone sheet must not show Leave a note")
-      assert.equal(readDomNoteTarget("room-1", textarea), null, "explicit control inside phone sheet must not show Leave a note")
       textarea.blur()
       selectNode(doc, "h2")
       assert.equal(readDomNoteTarget("room-1"), null, "text selection inside phone sheet must not show Leave a note")
@@ -118,5 +117,87 @@ test("row 1842: native modal dialog and popover menus suppress Leave a note whil
       menuInput.blur()
       selectNode(doc, "#agent-msg")
       assert.equal(readDomNoteTarget("room-1")?.native.anchor.quote.exact, "Agent reply text", "ordinary agent transcript keeps Leave a note")
+    },
+  ))
+
+test("row 1842: an open model sheet drops the note on the text behind it", () =>
+  withDom(
+    `<div class="shell"><article class="freeform-agent-pane" data-agent-id="a1"><p id="agent-msg">Agent reply text</p></article></div>
+     <div id="sheet-host"></div>`,
+    async doc => {
+      const layer = new NoteSelectionLayer({ binding: () => "owner", scope: () => "owner", changed: () => {} })
+      const unmount = layer.mount(() => false)
+      try {
+        selectNode(doc, "#agent-msg")
+        doc.dispatchEvent(new doc.defaultView!.Event("selectionchange"))
+        await new Promise(resolve => setTimeout(resolve, 0))
+        assert.ok(layer.surface(), "the reply is marked and offers a note")
+
+        // The model sheet is a portal of its own, outside every overlay.
+        const host = doc.querySelector<HTMLElement>("#sheet-host")!
+        host.innerHTML = '<div class="phone-model-sheet-scrim"><div class="phone-model-sheet" role="dialog" aria-modal="true" aria-label="Select model"></div></div>'
+        assert.equal(readDomNoteTarget("room-1"), null, "no note on the text behind the sheet")
+        assert.equal(layer.surface(), null, "the note already offered goes away")
+
+        // A sheet kept ready while it is closed blocks nothing.
+        for (const closed of ["hidden", "inert", "aria-hidden"]) {
+          host.setAttribute(closed, "true")
+          assert.ok(readDomNoteTarget("room-1"), `a closed sheet (${closed}) keeps the note`)
+          host.removeAttribute(closed)
+        }
+      } finally {
+        unmount()
+      }
+    },
+  ))
+
+test("row 1929: a note is offered on content, never on a field, a control or a window's bar", () =>
+  withDom(
+    `<section class="window-frame">
+       <header class="window-header"><span id="window-title">Browser</span></header>
+       <div class="kernel-browser-toolbar"><button id="back">Back</button><input id="address" value="http://127.0.0.1:8099/article.html" /></div>
+     </section>
+     <div class="phone-sheet-controls"><span id="grip-word">Back</span></div>
+     <article class="freeform-agent-pane" data-agent-id="a1">
+       <p id="reply">Agent reply text</p><button id="copy">Copy reply</button><p id="more">More of the reply</p>
+       <div id="field" contenteditable="true">Typed words</div>
+       <details><summary id="step">Read a file</summary><p id="step-text">What the step said</p></details>
+     </article>`,
+    doc => {
+      const address = doc.querySelector<HTMLInputElement>("#address")!
+      const quote = () => readDomNoteTarget("room-1")?.native.anchor.quote.exact ?? null
+      // The words of the page stay marked while the address has a marking of its own.
+      selectNode(doc, "#reply")
+      assert.equal(quote(), "Agent reply text")
+      address.focus()
+      address.setSelectionRange(0, address.value.length)
+      assert.equal(quote(), null, "the address in the Browser")
+      address.setSelectionRange(0, 0)
+      address.blur()
+
+      for (const [selector, what] of [["#window-title", "a window's title"], ["#back", "a button"], ["#grip-word", "a sheet's Back row"], ["#field", "a text field"], ["#step", "a step's opener"]] as const) {
+        selectNode(doc, selector)
+        assert.equal(quote(), null, what)
+      }
+      for (const selector of ["#reply", "#more", "#step-text"]) {
+        selectNode(doc, selector)
+        assert.ok(quote(), selector)
+      }
+
+      const range = doc.createRange(), selection = doc.defaultView!.getSelection()!
+      const mark = (from: string, start: number, to: string, end: number) => {
+        range.setStart(doc.querySelector(from)!.firstChild!, start)
+        range.setEnd(doc.querySelector(to)!.firstChild!, end)
+        selection.removeAllRanges()
+        selection.addRange(range)
+      }
+      // A triple click on the paragraph ends at the start of the button behind it.
+      mark("#reply", 0, "#copy", 0)
+      assert.equal(quote(), "Agent reply text")
+      mark("#reply", 0, "#copy", 4)
+      assert.equal(quote(), null, "a marking that takes in words of a button")
+      // One that runs over a button from text to text is still a quote of the text.
+      mark("#reply", 0, "#more", 4)
+      assert.ok(quote()?.startsWith("Agent reply text"))
     },
   ))

@@ -9,10 +9,14 @@ export type DomNoteTarget = { element: Element; agentId: string | null; native: 
 const elementFor = (node: Node | null) => node instanceof Element ? node : node?.parentElement ?? null
 /** Sheets, modals and popups never show the floating "Leave a note" button (row 1842). */
 export const sheetOrPopupSelector = '.shell-overlay,dialog,[role="alertdialog"],[aria-modal="true"],[data-phone-sheet],.app-popup,.provider-menu,.session-flyout-panel,.sub-agents-popup,.desk-arrangement-popover,.phone-model-sheet,.phone-room-menu'
-const openModalSelector = '.shell-overlay:not([hidden]):not([inert]) > [aria-modal="true"],dialog[open]:not([data-modeless])'
+const openModalSelector = '[aria-modal="true"],dialog[open]:not([data-modeless])'
+/** What the person operates or types into is not content of an App or a page: no note on it (row 1929). */
+const controlSelector = 'button,input,textarea,select,label,summary,[contenteditable]:not([contenteditable="false"]),'
+  + ['button', 'textbox', 'searchbox', 'combobox', 'tab', 'switch', 'checkbox', 'radio', 'slider', 'menu', 'menubar', 'listbox', 'toolbar'].map(role => `[role="${role}"]`).join(",")
+  + ',.window-header,.phone-sheet-controls'
 export function hasOpenNoteBlockingModal(doc: Document = document): boolean {
   for (const modal of doc.querySelectorAll(openModalSelector)) {
-    if (!modal.closest('[hidden],[inert]') && !modal.closest(privateOverlaySelector)) return true
+    if (!modal.closest('[hidden],[inert],[aria-hidden="true"]') && !modal.closest(privateOverlaySelector)) return true
   }
   return false
 }
@@ -29,24 +33,30 @@ function stableId(element: Element): string {
   }
   return path.join("/") || "body"
 }
-export function readDomNoteTarget(sessionId: string | null = null, control?: HTMLInputElement | HTMLTextAreaElement): DomNoteTarget | null {
+/** Does the marked text take in words of a control? A triple click ends at the start of whatever follows, without a word of it. */
+function marksControl(range: Range, end: Element): boolean {
+  const first = elementFor(range.startContainer)?.closest(controlSelector), last = end.closest(controlSelector)
+  return [first, last].some(control => {
+    if (!control) return false
+    const words = document.createRange()
+    words.selectNodeContents(control)
+    if (control.contains(range.startContainer)) words.setStart(range.startContainer, range.startOffset)
+    if (control.contains(range.endContainer)) words.setEnd(range.endContainer, range.endOffset)
+    return words.toString().trim() !== ""
+  })
+}
+export function readDomNoteTarget(sessionId: string | null = null): DomNoteTarget | null {
   if (hasOpenNoteBlockingModal()) return null
-  const active = control ?? document.activeElement
-  if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
-    const hasControlSelection = active.selectionStart !== null && active.selectionEnd !== null && active.selectionStart !== active.selectionEnd
-    if (control || hasControlSelection) {
-      if (!active.isConnected || active.closest(protectedSelector + "," + privateOverlaySelector + "," + sheetOrPopupSelector) || !hasControlSelection) return null
-      const style = getComputedStyle(active), box = active.getBoundingClientRect()
-      if (style.display === "none" || style.visibility === "hidden" || box.width <= 0 || box.height <= 0) return null
-      return makeTarget(active, active.value.slice(active.selectionStart!, active.selectionEnd!), null, sessionId, active)
-    }
-  }
+  const active = document.activeElement
+  if ((active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement)
+    && active.selectionStart !== null && active.selectionStart !== active.selectionEnd) return null
   const selection = window.getSelection()
   if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return null
   const range = selection.getRangeAt(0), start = elementFor(range.startContainer), end = elementFor(range.endContainer)
   if (!start || !end || !start.isConnected || !end.isConnected
     || start.closest(privateOverlaySelector + "," + sheetOrPopupSelector)
-    || end.closest(privateOverlaySelector + "," + sheetOrPopupSelector)) return null
+    || end.closest(privateOverlaySelector + "," + sheetOrPopupSelector)
+    || marksControl(range, end)) return null
   const pane = start.closest('[data-agent-id].freeform-agent-pane')
   if (pane && !pane.contains(end)) return null
   const element = start.closest(stableSelector) ?? start.closest('section,article,main,dialog,aside') ?? document.body
@@ -73,9 +83,7 @@ export function readDomNoteTarget(sessionId: string | null = null, control?: HTM
   if (box.width <= 0 || box.height <= 0) return null
   return makeTarget(element, exact, { x: box.x, y: box.y, width: box.width, height: box.height }, sessionId)
 }
-function makeTarget(element: Element, exact: string, box: NativeSelection["box_css"], sessionId: string | null,
-  control?: HTMLInputElement | HTMLTextAreaElement): DomNoteTarget | null {
-  if (!exact.trim() || new TextEncoder().encode(exact).length > 16384 || exact.includes('\0')) return null
+function makeTarget(element: Element, exact: string, box: NativeSelection["box_css"], sessionId: string | null): DomNoteTarget | null {
   const pane = element.closest('[data-agent-id].freeform-agent-pane')
   const id = stableId(element), agentId = pane?.getAttribute('data-agent-id') ?? null
   const kind = agentId ? "agent_transcript" : element.closest("[data-vault-panel]") ? "vault" : element.closest("[data-extensions-panel]") ? "extensions"
@@ -95,8 +103,7 @@ function makeTarget(element: Element, exact: string, box: NativeSelection["box_c
   return { element, agentId, native, surface: { window: noteWindow, source, page: { width: innerWidth, height: innerHeight },
     rendered: { x: 0, y: 0, width: innerWidth, height: innerHeight },
     selection: async () => {
-      if (control && document.activeElement !== control && !document.activeElement?.closest(privateOverlaySelector)) return null
-      const current = readDomNoteTarget(sessionId, control)
+      const current = readDomNoteTarget(sessionId)
       return current && JSON.stringify(current.surface.window) === JSON.stringify(noteWindow)
         && current.element === element ? current.native : null
     } } }

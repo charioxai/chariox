@@ -579,6 +579,14 @@ test("phoneMaterial beats lazy head-hoisted backdrop-filter rules and avoids roo
   assert.equal(host.dataset.hasCallDock, undefined, "CallDock clears data-has-call-dock on .terminal-os on unmount")
 })
 
+test("rows 1929 and 1934: a sheet's grip and Back row cannot be marked, and example text on the phone is weaker than typed text", () => {
+  const grip = phoneShellStyles.split("\n").find(line => line.includes(".phone-sheet-controls") && line.includes("user-select"))
+  assert.ok(grip, "the sheet's grip row has a rule against marking")
+  for (const part of [".phone-model-sheet-grabber", ".phone-model-sheet-header", "-webkit-user-select: none", "-webkit-touch-callout: none"]) assert.ok(grip.includes(part), part)
+  const example = phoneMaterial.split("\n").find(line => line.includes("::placeholder"))
+  assert.match(example ?? "", /color: var\(--muted\); opacity: 1;/)
+})
+
 test("bindPageGestures caches canvas rect during touch scroll and phoneBrowserStyles avoids :not(:empty) :has()", async () => {
   if (typeof globalThis.Element === "undefined") {
     ;(globalThis as unknown as { Element: unknown }).Element = window.Element
