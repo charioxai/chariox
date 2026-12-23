@@ -158,16 +158,18 @@ impl<'a> RemoteLeaseRuntime<'a> {
             settled_quiet =
                 self.settle_quiet_leased_prompt_if_needed(&leased_agent, provider_run_id)?;
         }
+        pumped_output_records.extend(self.app.terminal.drain_output_records(
+            &leased_agent.backing_session_id,
+            &leased_agent.backing_attachment_id,
+        ));
+        let delivery = self.projection_delivery(leased_agent_id);
         let mut output_chunks = pumped_output_records
             .into_iter()
-            .chain(self.app.terminal.drain_output_records(
-                &leased_agent.backing_session_id,
-                &leased_agent.backing_attachment_id,
-            ))
             .filter(|record| {
                 record.provider_run_id == provider_run_id
                     && record.kind != TerminalOutputKind::PromptEcho
             })
+            .filter_map(|mut record| delivery.keep_unsent_rows(&mut record).then_some(record))
             .map(|record| RelayProjectedOutputChunk {
                 kind: record.kind,
                 merge_key: record.merge_key,
@@ -311,6 +313,8 @@ impl<'a> RemoteLeaseRuntime<'a> {
                         projected_output_stream_keys.insert(stream_key.clone());
                         latest_output_history_completion_key = Some(snapshot_key.clone());
                         output_chunks.push(chunk);
+                        self.projection_delivery(leased_agent_id)
+                            .row_sent_from_history(event.sequence);
                     }
                     history_keys.push(crate::history::leased_projection::ProjectedHistoryKeys {
                         event_id: event.event_id,
