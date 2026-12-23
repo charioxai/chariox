@@ -43,7 +43,7 @@ import {
   assistantKey, defaultAssistantOf, dictationSetupKey, isKernelAwayMessage, isCreationDraftId, newRoomDraftId, rememberCreationDraft, forgetCreationDraft, recoverCreationDrafts, agentsOfRoom, agentContextView, insertDictatedWords, promptTargetKernel, kernelConnectivity, roomsOf, noteFile, noteMime, readNote, promptHistoryKey, promptDraftId, readPromptDraft, resolvePromptTarget, savePromptDraft, holdUnsentPrompt, markUnsentPromptDispatched, refuseUnsentPrompt, releaseUnsentPrompt, recoverUnsentPrompts, PreparedRoomCreationError,
   type KernelId, type NewRoomOptions, type AgentRef, type ClientStorage, type DictationRecorder, type KernelLink, type Navigator, type PersonAssistantRow, type PromptDraft, type PromptTarget,
 } from "@chariox/terminal-domain"
-import { activeDesk, shouldFocusPromptForKey, shellCreatingRoom, shellPromptContext, type CreatingRoom, type ShellState } from "@chariox/terminal-os-model"
+import { activeDesk, shouldFocusPromptForKey, shouldSelectPromptForKey, shellCreatingRoom, shellPromptContext, type CreatingRoom, type ShellState } from "@chariox/terminal-os-model"
 import type { PromptCaptureHost } from "../platform/prompt-capture.js"
 import { ScreenshotVersions, type ScreenshotVersion } from "../screenshot/editor/version.js"
 import { useCarryAgent } from "./carry-state.js"
@@ -1078,11 +1078,69 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const partialCursor = partialInsertion?.cursor ?? null
   const microphoneLabel = dictation.phase === "listening" ? "Stop microphone" : dictation.phase === "transcribing" ? "Transcribing" : "Use microphone"
   useLayoutEffect(() => { if (request) { setPendingNewRoomSend(null); sendFirstPrompt.current = false; setActiveReturnedDraftId(null); setSheet(null); setPanel(request.kind) } }, [request])
+  const changeRef = useRef(change)
+  changeRef.current = change
+  const phoneRouteRef = useRef(phone)
+  phoneRouteRef.current = phone
   useEffect(() => {
     const route = (event: KeyboardEvent) => {
       const active = document.activeElement as HTMLElement | null
-      if (active?.closest("[data-room-browser], .screenshot-capture-overlay, dialog[open]")) return
-      if (shouldFocusPromptForKey(event, { tagName: active?.tagName, inputType: active?.getAttribute("type") ?? undefined, isContentEditable: active?.isContentEditable, inTextRole: !!active?.closest("[role=textbox], [role=combobox], [contenteditable=true]") }, { modalOpen: document.querySelector("[aria-modal=true]") !== null })) input.current?.focus()
+      if (active?.closest("[data-room-browser], .screenshot-capture-overlay, dialog[open], [role=menu], [role=listbox]")) return
+      const activeFacts = {
+        tagName: active?.tagName,
+        inputType: active?.getAttribute("type") ?? undefined,
+        isContentEditable: active?.isContentEditable,
+        inTextRole: !!active?.closest("[role=textbox], [role=combobox], [contenteditable=true]"),
+      }
+      const context = { modalOpen: document.querySelector("[aria-modal=true]") !== null }
+      const element = input.current
+      if (shouldSelectPromptForKey(event, activeFacts, context)) {
+        event.preventDefault()
+        document.defaultView?.getSelection()?.removeAllRanges()
+        if (!element) return
+        if (phoneRouteRef.current.active && phoneRouteRef.current.folded) phoneRouteRef.current.fold(false)
+        element.focus()
+        element.select()
+        return
+      }
+      if (!shouldFocusPromptForKey(event, activeFacts, context) || !element) return
+      if (phoneRouteRef.current.active && phoneRouteRef.current.folded) phoneRouteRef.current.fold(false)
+      if (element.readOnly) { element.focus(); return }
+      const key = event.key || ""
+      // Insert the first typed character synchronously rather than relying on the browser to retarget
+      // an in-flight keydown after focus(), which drops the first letter in WebKit/Firefox and on buttons.
+      if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.isComposing && key.length === 1) {
+        event.preventDefault()
+        element.focus()
+        const start = element.selectionStart ?? element.value.length
+        const end = element.selectionEnd ?? start
+        const next = element.value.slice(0, start) + key + element.value.slice(end)
+        const caret = start + key.length
+        element.value = next
+        element.setSelectionRange(caret, caret)
+        changeRef.current(next, caret)
+        return
+      }
+      if (!event.ctrlKey && !event.metaKey && !event.altKey && !event.isComposing && (key === "Backspace" || key === "Delete")) {
+        event.preventDefault()
+        element.focus()
+        const start = element.selectionStart ?? element.value.length
+        const end = element.selectionEnd ?? start
+        let from = start
+        let to = end
+        if (from === to) {
+          if (key === "Backspace") from = Math.max(0, from - 1)
+          else to = Math.min(element.value.length, to + 1)
+        }
+        if (from !== to) {
+          const next = element.value.slice(0, from) + element.value.slice(to)
+          element.value = next
+          element.setSelectionRange(from, from)
+          changeRef.current(next, from)
+        }
+        return
+      }
+      element.focus()
     }
     document.addEventListener("keydown", route)
     return () => document.removeEventListener("keydown", route)
