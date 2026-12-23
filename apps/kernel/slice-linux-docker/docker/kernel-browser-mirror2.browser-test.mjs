@@ -79,6 +79,22 @@ async function mirrored(html, run, routes = {}, initialOptions = {}, environment
   }
 }
 
+// Row 2059: Chrome answers nothing about a page that is being left for a slow address. Without a display every read of the state
+// asked it and ended in an error after 5 s, for all Tabs.
+for (const [name, two] of [["shown", false], ["behind another Tab", true]]) test(`Row 2059: the state stays readable while a page is being left for a slow one (${name})`, () => mirrored('<title>first</title><a id="go" href="/slow">go</a>', async ({ next, host, evaluate, requested, tab_id }) => {
+  await next(); const shown = host.tabs.get(tab_id), origin = new URL(shown.url).origin, pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const other = two && await host.request({ op: "open", url: `${origin}/other` });
+  await evaluate("setTimeout(() => document.querySelector('#go').click(), 0)"); for (let i = 0; i < 300 && !requested.includes("/slow"); i++) await pause(10);
+  for (let read = 0; read < 2; read++) {
+    const at = performance.now(), state = await host.request({ op: "state" }), ms = performance.now() - at;
+    assert.ok(ms < 2000, `the state was read in ${ms} ms`); assert.equal(state.tabs.length, two ? 2 : 1);
+    const left = state.tabs.find(tab => tab.tab_id === tab_id); assert.equal(left.document_id, shown.document_id, "it still shows its last document"); assert.equal(left.title, "first");
+    if (two) assert.equal(state.tabs.find(tab => tab.tab_id === other.tab_id).title, "other");
+  }
+  for (let i = 0; i < 160 && (await host.request({ op: "state" })).tabs.find(tab => tab.tab_id === tab_id).title !== "next"; i++) await pause(100);
+  const arrived = (await host.request({ op: "state" })).tabs.find(tab => tab.tab_id === tab_id); assert.equal(arrived.title, "next"); assert.notEqual(arrived.document_id, shown.document_id);
+}, { "/slow": { type: "text/html", body: "<!doctype html><title>next</title>", delay_ms: 9000 }, "/other": { type: "text/html", body: "<!doctype html><title>other</title><p>other" } }));
+
 // T1: Chrome reports no target change when a page retitles itself (only URL changes reach Target.targetInfoChanged), so a
 // parked state read showing the Browser tab strip waited out its whole wait. The mirror's drain sees the new title.
 test("T1: a page retitling itself wakes a parked state read within one mirror drain", () => mirrored("<title>one</title><p>retitle</p>", async ({ next, evaluate, host }) => {

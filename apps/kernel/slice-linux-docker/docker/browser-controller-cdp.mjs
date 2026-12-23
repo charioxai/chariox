@@ -104,6 +104,8 @@ function targetGone(error) {
 }
 
 const WEDGED_POPUP_READS = 5;
+// Row 2059: how long a read of the state waits for a page that is being left for another one.
+const LEAVING_READ_MS = 250;
 export class BrowserCdpClient {
   constructor({
     debuggerEndpoint = DEFAULT_DEBUGGER_ENDPOINT,
@@ -171,6 +173,8 @@ export class BrowserCdpClient {
     this.pageFramesByTarget = new Map();
     // Records that loading start retired until a same-document navigation proves the document unchanged.
     this.suspendedPageFrames = new Map();
+    // Whether a page was visible when it last answered.
+    this.visibleByTarget = new Map();
     // Destination URL reported by Page.navigate before Page.frameNavigated seeds pageFramesByTarget.
     this.pendingNavigationByTarget = new Map();
     // Unsent deferred Open session setup (retained across a failed initial attach until Page.navigate is dispatched).
@@ -317,10 +321,11 @@ export class BrowserCdpClient {
       // A home kernel before protocol 379 sends no flag; a 379 worker behind it
       // defaults it to hidden (fullscreen), the new default.
       this.appliedViewport = appliedReconcileKey(viewport, browserBarVisible);
-      const focused = inspected.find((tab) => tab.focused)?.target_id ?? null;
+      // What a page answered now counts before what a page being left said last.
+      const focused = (inspected.find((tab) => tab.focused && !tab.leaving) ?? inspected.find((tab) => tab.focused))?.target_id ?? null;
       return {
         browser_generation: this.browserGeneration,
-        tabs: inspected.map(({ focused: _focused, ...tab }) => tab),
+        tabs: inspected.map(({ focused: _focused, leaving: _leaving, ...tab }) => tab),
         focused_target_id: focused,
         viewport,
         event_cursor: this.eventJournal.cursor(),
@@ -458,7 +463,7 @@ export class BrowserCdpClient {
     this.downloadCancellationReasons.clear();
     this.downloadDiskCheckPending = false;
     this.downloadDiskCheckRequested = false;
-    this.documentIdsByTarget.clear(); this.pageFramesByTarget.clear(); this.suspendedPageFrames.clear(); this.pendingNavigationByTarget.clear();
+    this.documentIdsByTarget.clear(); this.pageFramesByTarget.clear(); this.suspendedPageFrames.clear(); this.visibleByTarget.clear(); this.pendingNavigationByTarget.clear();
     this.fillTargets.clear();
     this.snapshotStateByTarget.clear();
     this.pagePermissions?.clear();
@@ -802,7 +807,7 @@ export class BrowserCdpClient {
     this.responseBodies.drop(sessionId);
     this.sessionsByTarget.delete(targetId);
     this.viewportByTarget.delete(targetId); this.layoutByTarget.delete(targetId); this.layoutQueue.delete(targetId);
-    this.documentIdsByTarget.delete(targetId); this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.delete(targetId); this.pendingNavigationByTarget.delete(targetId);
+    this.documentIdsByTarget.delete(targetId); this.pageFramesByTarget.delete(targetId); this.suspendedPageFrames.delete(targetId); this.visibleByTarget.delete(targetId); this.pendingNavigationByTarget.delete(targetId);
     this.documentHttpStatusByTarget.delete(targetId); this.openNavigationOutcomesByTarget.delete(targetId);
     if (deleteDeferredOpen) this.deferredOpenOptionsByTarget.delete(targetId);
     this.historyEntryDocumentsByTarget?.delete(targetId);
@@ -996,6 +1001,34 @@ export class BrowserCdpClient {
     }
     const metadata = nativeStatePage(this, connection, sessionId, target, visibleTargetId, configured);
     if (metadata) return metadata;
+    const reading = this.readPage(connection, target, sessionId);
+    // Row 2059: Chrome answers nothing about a page once it loads another document in its place, until that document is there.
+    // Such a page keeps its last committed document, so one slow address never holds up the state of every other Tab.
+    for (;;) {
+      let timer;
+      const page = await Promise.race([reading, new Promise(resolve => { timer = setTimeout(resolve, LEAVING_READ_MS, null); })]).finally(() => clearTimeout(timer));
+      if (page) return page;
+      const left = this.leavingPage(target.targetId, connection, sessionId);
+      if (!left) continue;
+      reading.catch(() => {});
+      return { target_id: target.targetId,
+        ...(typeof target.openerId === "string" ? { opener_target_id: target.openerId } : {}),
+        document_id: left.frame.loaderId,
+        url: typeof target.url === "string" ? target.url : "",
+        title: typeof target.title === "string" ? target.title : "",
+        focused: this.visibleByTarget.get(target.targetId) === true, leaving: true };
+    }
+  }
+
+  // The record of the document a page still shows while a navigation to another one is under way.
+  leavingPage(targetId, connection, sessionId) {
+    const left = this.suspendedPageFrames.get(targetId);
+    return left && !this.pageFramesByTarget.has(targetId) && left.connection === connection && this.connection === connection
+      && left.sessionId === sessionId && this.sessionsByTarget.get(targetId) === sessionId
+      && left.frame.loaderId === this.documentIdsByTarget.get(targetId) ? left : null;
+  }
+
+  async readPage(connection, target, sessionId) {
     const frameTree = await connection.send("Page.getFrameTree", {}, sessionId);
     const frame = frameTree?.frameTree?.frame;
     const documentId = frame?.loaderId;
@@ -1016,6 +1049,7 @@ export class BrowserCdpClient {
     if (frames.status === "rejected") throw frames.reason;
     observation.assertCurrent();
     this.documentIdsByTarget.set(target.targetId, documentId);
+    this.visibleByTarget.set(target.targetId, focus.value === true);
     if (!observation.owner) this.pageFramesByTarget.set(target.targetId, { connection, sessionId, frame });
     return {
       target_id: target.targetId,
