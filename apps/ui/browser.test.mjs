@@ -6,6 +6,7 @@ import { join } from "node:path"
 import test from "node:test"
 import { chromium } from "playwright-core"
 import { terminalOsStyles } from "@chariox/ui-shell/terminal-os/styles"
+import { filesStyles, phoneFilesStyles } from "@chariox/ui-shell/terminal-os/programs/files/files-styles"
 
 const executablePath = [process.env.CHROME_PATH, "/usr/bin/google-chrome", "/usr/bin/chromium", chromium.executablePath()].find(path => path && existsSync(path))
 
@@ -86,6 +87,32 @@ test("the standalone directory contains the hosts, styles, fonts and lazy render
   for (const [, file] of fonts) assert.ok(existsSync(join(dir, file)), file)
   assert.ok(bundle.includes("url(./assets/fonts/instrument-sans-latin."))
   assert.ok(!bundle.includes("url(/assets/"))
+})
+
+test("the words in an empty folder stand in the middle of every view", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  const words = `<p class="files-empty">No files yet.</p>`
+  for (const [width, name, view] of [
+    [1440, "columns", `<div class="files-columns"><div class="files-column">${words}</div></div>`],
+    [1440, "icons", `<div class="files-icons">${words}</div>`],
+    [390, "phone list", `<div data-files-finder-mode="list"><div class="phone-files-list">${words}</div></div>`],
+    [390, "phone icons", `<div data-files-finder-mode="icons"><div class="phone-files-list">${words}</div></div>`],
+  ]) {
+    const page = await browser.newPage({ viewport: { width, height: 800 } })
+    await page.setContent(`<!doctype html><html data-theme="light"><style>${terminalOsStyles}${filesStyles}${phoneFilesStyles}</style><body style="margin:0"><div class="terminal-os" style="width:${width}px">${view}</div></body></html>`)
+    const seen = await page.evaluate(() => {
+      const words = document.querySelector(".files-empty"), folder = words.parentElement.getBoundingClientRect(), range = document.createRange()
+      range.selectNodeContents(words)
+      const text = range.getBoundingClientRect()
+      return { aside: Math.round((text.left + text.right - folder.left - folder.right) / 2), above: parseFloat(getComputedStyle(words).marginTop) }
+    })
+    assert.ok(Math.abs(seen.aside) <= 1, `${name}: ${seen.aside} px beside the middle`)
+    assert.equal(seen.above, 48, name)
+    await page.close()
+  }
 })
 
 // The list a menu row opens stands beside the menu, where it was placed on the screen, whole and on top.

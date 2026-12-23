@@ -34,7 +34,7 @@ export const filesStyles = `
 .terminal-os .workspace-files { display: flex; flex-direction: column; }
 .terminal-os .workspace-files > .files-window { flex: 1; height: auto; }
 .terminal-os .files-notice, .terminal-os .files-refusal { white-space: pre-line; margin: 0; padding: var(--density-gap) calc(var(--density-gap) * 1.5); color: var(--danger); line-height: 1.5; overflow-wrap: anywhere; }
-.terminal-os .files-empty { margin: var(--size-48) calc(var(--density-gap) * 1.5) 0; color: var(--muted); text-align: center; }
+.terminal-os .files-empty { grid-column: 1 / -1; margin: calc(var(--px) * 48) calc(var(--density-gap) * 1.5) 0; color: var(--muted); text-align: center; }
 .terminal-os .files-notice { border-top: var(--rule); }
 .terminal-os .files-trashed { color: var(--ink); display: flex; gap: calc(var(--density-gap) * 1.5); align-items: baseline; }
 .terminal-os .files-undo { all: unset; cursor: var(--cursor-pointer); color: var(--accent); }
