@@ -19,6 +19,7 @@ import { appInstallVoiceAccess, appInstallVoiceCapabilities, bindInstalledAppVoi
 import { useOptionalResource } from "./data/use-resource.js"
 import { resolveAccessCardCopy, splitAccessRequester } from "./access-card-copy.js"
 import { interactionCardStyles } from "./interaction-card-styles.js"
+import { AppIconArtwork } from "./app-icon.js"
 import { Overlay } from "./overlay.js"
 import { installInteractionCardStyles } from "./shell-sheets.js"
 import { usePasskeyHub } from "./passkey-context.js"
@@ -269,7 +270,7 @@ const PasskeyPopupActive = memo(function PasskeyPopupActive({
             <div className="app-install-hero">
               {installIconUrl ? (
                 <span className="app-install-icon" data-app-install-icon>
-                  <img src={installIconUrl} alt="" draggable={false} />
+                  <AppIconArtwork src={installIconUrl} />
                 </span>
               ) : null}
               <div className="app-install-title-group">

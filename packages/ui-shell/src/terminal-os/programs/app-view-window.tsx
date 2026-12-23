@@ -55,6 +55,7 @@ import { AppViewFooter } from "./app-view-footer-view.js"
 import { formatRecoveryExport, type AppViewHandoffPhase, type AppViewRecoveryState } from "./app-view-handoff.js"
 import { startAppViewSession, type AppViewFailure, type AppViewSession } from "./app-view-session.js"
 import { ActionControl } from "../action-control.js"
+import { AppIconArtwork } from "../app-icon.js"
 import { InstalledAppIcon } from "../dock.js"
 import { useScreenBlanked, useScreenLocked } from "../screen-lock-context.js"
 import { useCompact } from "../use-compact.js"
@@ -1031,7 +1032,7 @@ export const AppViewWindow = memo(function AppViewWindow({
     ? formatAppViewUpdateNeededMessage(machineLabel, title)
     : `Could not open ${title}. Try again.`
   const appIconNode = appIcon
-    ? <span className="app-view-placeholder-icon" data-app-view-icon="image"><img src={appIcon} alt="" draggable={false} /></span>
+    ? <span className="app-view-placeholder-icon" data-app-view-icon="image"><AppIconArtwork src={appIcon} /></span>
     : <span className="app-view-placeholder-icon" data-app-view-icon="fallback"><InstalledAppIcon icon={null} /></span>
   return (
     <section

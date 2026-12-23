@@ -206,12 +206,18 @@ const STORE_CSS = `
   display: grid;
   place-items: center;
   background: var(--surface-selected);
+  color: var(--ink);
   flex: none;
 }
 .store-card-icon img {
   width: 100%;
   height: 100%;
   object-fit: cover;
+  display: block;
+}
+.store-card-icon .app-icon-monochrome {
+  width: 68%;
+  height: 68%;
   display: block;
 }
 .store-card-monogram {
@@ -302,11 +308,19 @@ const STORE_CSS = `
   height: calc(var(--px) * 64);
   border-radius: calc(var(--density-radius) + var(--density-pad-block));
   overflow: hidden;
+  display: grid;
+  place-items: center;
+  color: var(--ink);
   flex: none;
 }
 .store-detail-icon img {
   width: 100%;
   height: 100%;
+  display: block;
+}
+.store-detail-icon .app-icon-monochrome {
+  width: 70%;
+  height: 70%;
   display: block;
 }
 .store-detail-heading {
