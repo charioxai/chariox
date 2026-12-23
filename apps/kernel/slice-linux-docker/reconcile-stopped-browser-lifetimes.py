@@ -51,7 +51,10 @@ def command(*args, data=None):
                         offset += os.write(child.stdin.fileno(), data[offset:offset + 65536])
                         if offset == len(data):
                             selector.unregister(child.stdin)
-                            child.stdin.close()
+                            # Docker takes a connection closed for writing as a client that went away
+                            # and answers 499, so a request over it stays open until its answer is there.
+                            if args[:2] != ("system", "dial-stdio"):
+                                child.stdin.close()
                         continue
                     chunk = os.read(key.fileobj.fileno(), 65536)
                     if not chunk:

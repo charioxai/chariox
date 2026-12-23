@@ -2,9 +2,13 @@ import importlib.util
 import io
 import base64
 import json
+import os
 from pathlib import Path
+import sys
 import tarfile
+import tempfile
 import unittest
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("reconciliation", Path(__file__).with_name("reconcile-stopped-browser-lifetimes.py"))
 module = importlib.util.module_from_spec(spec)
@@ -244,6 +248,24 @@ class ReconciliationTests(unittest.TestCase):
             self.assertEqual(member.name, "legacy-container-retired.json")
             self.assertEqual((member.uid, member.gid, member.mode), (1001, 1001, 0o600))
             self.assertEqual(json.load(proof.extractfile(member))["entries"], [entry])
+
+    def test_a_missing_path_is_told_apart_from_a_client_that_went_away(self):
+        # As Docker 29.7: a connection closed for writing before its answer is a cancelled request.
+        stand_in = """#!%s
+import os, select, sys
+request = b""
+while b"\\r\\n\\r\\n" not in request:
+    request += os.read(0, 65536)
+gone = select.select([0], [], [], 0.5)[0] and not os.read(0, 1)
+os.write(1, b"HTTP/1.1 499 status code 499\\r\\n\\r\\n" if gone else b"HTTP/1.1 404 Not Found\\r\\n\\r\\n")
+""" % sys.executable
+        with tempfile.TemporaryDirectory() as folder:
+            docker = os.path.join(folder, "docker")
+            with open(docker, "w") as program:
+                program.write(stand_in)
+            os.chmod(docker, 0o700)
+            with mock.patch.dict(os.environ, {"PATH": folder + os.pathsep + os.environ.get("PATH", "")}):
+                self.assertIsNone(module.archive_stat(module.command, IDENTITY, module.UPLOAD_ROOT, directory=True))
 
     def test_legacy_root_stat_rejects_public_or_symlink_directory(self):
         for mode in (0x80000000 | 0o755, 0x08000000 | 0o700, 0o700):
