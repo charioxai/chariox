@@ -26,6 +26,7 @@ function layoutFor({layout_width:width,layout_height:height},viewport) {
   if(!Number.isSafeInteger(width)||!Number.isSafeInteger(height)||width<320||height<200||width>8192||height>8192)throw new Error('MP-11: mirror layout bounds');
   return width>=viewport.css_width?null:{width,height:Math.min(height,viewport.css_height)};
 }
+const MAX_COPIES=8;
 export class MirrorService {
   constructor(host) {this.host=host;this.v2=new Mirror2(this);this.now=()=>performance.now();this.streams=new Map();this.expiry=setInterval(()=>this.expire(),5000);this.expiry.unref?.();}
   invalidate() {for(const stream of this.streams.values()){if(stream.wire===2){this.v2.invalidate(stream);continue;}stream.previous=null;stream.observed=null;stream.resources.clear();stream.cache.clear();stream.policy=null;stream.epochs=[];stream.refinePending=false;}}
@@ -33,6 +34,16 @@ export class MirrorService {
   drop(id) {const stream=this.streams.get(id);this.streams.delete(id);if(stream)this.host.releaseLayout?.(stream.tab_id,id);if(stream?.wire===2){stream.releaseRender?.().catch(()=>{});this.v2.dispose(stream);}else stream?.deflate?.close();}
   // The kernel needs the browser to itself for a moment: every waiting credit answers now and its viewer asks again.
   endWaits() {for(const stream of this.streams.values())if(stream.wire===2)this.v2.hurry(stream);}
+  // Row 1905: viewers keep more Tabs warm than there are places, so a new Tab found every place taken and stayed blank. The
+  // copy opened longest ago of a Tab that is not the shown one gives its place up; its viewer asks again when it is seen.
+  makeRoom() {
+    while(this.streams.size>=MAX_COPIES){
+      const shown=this.host.activeTarget,oldest=shown&&[...this.streams].find(([,stream])=>this.host.tabs?.get(stream.tab_id)?.target_id!==shown);
+      if(!oldest)return false;
+      this.drop(oldest[0]);
+    }
+    return true;
+  }
   removeTab(tabId) {for(const [id,s] of this.streams)if(s.tab_id===tabId)this.drop(id);}
   expire() {for(const [id,s] of this.streams)if(Date.now()>s.expires)this.drop(id);}
   require(id,scope,generation) {
@@ -77,7 +88,7 @@ export class MirrorService {
     // VAUDIT S3 / AU-03: only the kernel names the owner (typed client commands cannot carry it), as for the desktop.
     if(command.audience!==undefined&&command.audience!=='owner')throw new Error('MP-11: mirror audience is kernel-owned');
     const audience=command.audience==='owner'?'owner':'masked';
-    this.expire();if(this.streams.size>=8||![1,2].includes(command.device_scale_factor)||![undefined,1,2].includes(command.wire))throw new Error('MP-11: mirror negotiation bounds');
+    this.expire();if(![1,2].includes(command.device_scale_factor)||![undefined,1,2].includes(command.wire)||!this.makeRoom())throw new Error('MP-11: mirror negotiation bounds');
     // MP-08/MP-10: a v2 viewer reads only its own Tab's live document; a full all-tab reconcile
     // waits for busy (loading) pages and delayed every new Tab's and Tab switch's first paint.
     const resolveTarget=command.wire===2?(this.host.mirrorTarget??this.host.displayTarget):null;

@@ -138,6 +138,7 @@ const CREDIT_PATIENCE_MS = 6_500;
 // One credit as a whole ends this long after its long poll and its busy-renderer wait: calls that make their own
 // default waits (resource bytes, frames, sheets) cannot stack past the controller's 20 s.
 const CREDIT_SLACK_MS = 3_000;
+const QUEUED_CREDIT_MS = 250; // a page that answers has ended every queued wait long before
 // A hung renderer still ends: the one snapshot in flight is abandoned after this.
 const SNAPSHOT_MS = 120_000;
 export const paintHoldExpression = ms => `new Promise(done => { const end = Date.now() + ${ms}; let po; const finish = () => { try { po?.disconnect(); } catch {} done(true); }; const ready = () => document.readyState === 'complete' || performance.getEntriesByType('paint').some(entry => entry.name === 'first-contentful-paint') || Date.now() >= end; if (ready()) return finish(); try { po = new PerformanceObserver(list => { if (list.getEntries().some(entry => entry.name === 'first-contentful-paint')) finish(); }); po.observe({ type: 'paint', buffered: true }); } catch {} const check = () => ready() ? finish() : setTimeout(check, 20); setTimeout(check, Math.min(20, Math.max(0, end - Date.now()))); })`;
@@ -809,6 +810,7 @@ export class Mirror2 {
     }
     // A reset credit (lost base) must not queue behind a waiting long poll.
     if (command.after_sequence === 0 || resend || command.flush) this.hurry(stream);
+    if (command.flush) this.endQueued(stream);
     const hurry = stream.hurry;
     // The credit's own clock starts here: waiting behind an earlier credit of the subscription spends it too.
     const hard = arrival + Math.min(wait + (this.busyMs ?? BUSY_RENDERER_MS) + (this.creditSlackMs ?? CREDIT_SLACK_MS), KERNEL_CONTROLLER_DEADLINE_MS - 1000);
@@ -827,9 +829,21 @@ export class Mirror2 {
     // to send steps aside for it (no packet, no sequence spent) and queues again behind it; the viewer's own urgent credits
     // (reset, resend, flush) are answered as before.
     const plain = command.after_sequence > 0 && !resend && !command.flush;
-    const step = () => plain && stream.regionWaiting > 0 && Date.now() < arrival + wait ? Promise.reject(MIRROR_YIELD) : observe();
+    const place = { queued: true, givenBack: false, end: null };
+    const step = () => {
+      if (place.givenBack) return null;
+      if (plain && stream.regionWaiting > 0 && Date.now() < arrival + wait) return Promise.reject(MIRROR_YIELD);
+      place.queued = false;
+      return observe();
+    };
     const once = () => { const segment = stream.chain.then(step); stream.chain = segment.catch(() => {}); return segment; };
-    const run = (async () => { for (;;) { try { return await once(); } catch (error) { if (error !== MIRROR_YIELD) throw error; } } })();
+    const answered = (async () => { for (;;) { try { return await once(); } catch (error) { if (error !== MIRROR_YIELD) throw error; } } })();
+    let run = answered;
+    if (plain) {
+      const queue = stream.queued ??= new Set(); queue.add(place);
+      const own = { wire: 2, sequence: command.after_sequence }; // the packet this viewer already has: nothing new, and no sequence spent
+      run = Promise.race([answered, new Promise(resolve => { place.end = () => { place.givenBack = true; resolve(own); }; })]).finally(() => queue.delete(place));
+    }
     if (replayKey) { const entry = { run, done: false }; run.finally(() => { entry.done = true; }).catch(() => {}); (stream.replies ??= new Map()).set(replayKey, entry); if (stream.replies.size > 8) stream.replies.delete(stream.replies.keys().next().value); }
     return run;
   }
@@ -838,6 +852,16 @@ export class Mirror2 {
     if (!stored || !world || generation !== this.host.generation || world.connection !== browser.connection || !world.connection.isOpen()) return null;
     const document = browser.documentIdsByTarget?.get(stored.target_id);
     return document === stored.document_id && world.frame?.loaderId === document && browser.sessionsByTarget?.get(stored.target_id) === world.sessionId ? { tab: { ...stored }, world } : null;
+  }
+  // Row 1905: a flush ends the waits of the credits before it, but a page that hangs answers none of them, and each keeps one
+  // of the viewer connection's few places for up to 20 s. Those still queued behind the stuck one shortly after are given
+  // back. That is an answer, not an error: an error would make the viewer give its copy up or ask again at once.
+  endQueued(stream) {
+    const before = [...stream.queued ?? []];
+    if (!before.length) return;
+    setTimeout(() => {
+      for (const place of before) if (place.queued && stream.queued.has(place)) place.end();
+    }, QUEUED_CREDIT_MS).unref?.();
   }
   // Credits that arrived before this point stop waiting (their hurry count is older).
   hurry(stream) { stream.hurry = (stream.hurry ?? 0) + 1; this.wake(stream); }

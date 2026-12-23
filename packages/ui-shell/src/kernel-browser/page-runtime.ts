@@ -212,7 +212,7 @@ export function startBrowserPage(options: {
     if(value){restoreChromeFocus(true);mirror2?.wake?.()}
     if(!value)hideTimer=setTimeout(()=>{hideTimer=undefined;restartMirror?.(UNWATCHED)},options.hideGraceMs??60_000)
     // Row 486: a hidden page keeps one long poll; a flush ends the others now (the kernel admits 64 pending replies for all viewers).
-    if(!value)void mirror2?.synchronize?.().catch(()=>{})
+    if(!value)mirror2?.rest?.()
   })
   // Row 486: a page warmed while hidden (prefetch) never sees a hide: its grace starts now, so a hovered Tab that is not
   // shown gives its stream back like any hidden one and keeps its painted page.
@@ -587,7 +587,9 @@ export function startBrowserPage(options: {
           backoff=options.mirrorRetryMs??250
           continue
         }
-        if(ended.failure instanceof Error&&ended.failure.message===UNWATCHED){parked=!!heldMirror;backoff=options.mirrorRetryMs??250;continue}
+        // Row 1905: the kernel gave a hidden page's stream to another Tab: like one it gave back itself, it asks again when it is seen.
+        const givenAway=!watched.value&&ended.failure instanceof Error&&/\bmirror_subscription_retired\b/.test(ended.failure.message)
+        if(givenAway||ended.failure instanceof Error&&ended.failure.message===UNWATCHED){parked=!!heldMirror;backoff=options.mirrorRetryMs??250;continue}
         if(parked){parked=false;if(typingWaiting)options.onError("Reconnecting… what you typed is kept and goes out when the page is back")}
         // The person's display changed size: the same page is subscribed again at the new layout, never through video.
         if(ended.failure instanceof Error&&ended.failure.message==='layout changed'){backoff=(options.mirrorRetryMs??250)/2;continue}

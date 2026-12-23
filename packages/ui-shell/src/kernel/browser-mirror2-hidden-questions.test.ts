@@ -1,0 +1,62 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { attachBrowserMirror2 } from './browser-mirror2.js'
+
+type Command = Record<string, unknown> & { op: string }
+const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+const packet = (sequence: number, reset: boolean) => reset
+  ? { wire: 2, subscription_id: 's', tab_id: 't', generation: 1, document_id: 'd', sequence, base_sequence: null, reset, css_width: 1280, css_height: 800, device_scale_factor: 1, scroll: [0, 0], focused: null, selection: null, root: 'n1', nodes: [[1, 0, 1], [1, 1, 'html']], ops: [], resources: [], tiles: [], snapshot_complete: true }
+  : { wire: 2, sequence, ops: [] }
+
+/** A page copy of a page that answers its first question and then hangs. `open` holds what the kernel has not answered. */
+async function hangingCopy() {
+  let shown = true, first = true
+  const open: Array<{ command: Command; end(): void }> = []
+  const transport = { protocolVersion: 1051, request: async (request: unknown) => {
+    const command = (request as { KernelBrowser: { command: Command } }).KernelBrowser.command
+    if (command.op !== 'mirror_next') return { KernelBrowser: { result: command.op === 'mirror_subscribe' ? { subscription_id: 's' } : {} } }
+    if (first) { first = false; return { KernelBrowser: { result: packet(1, true) } } }
+    // Given back, a question is answered with the packet the copy already has.
+    return new Promise(resolve => { const entry = { command, end: () => { open.splice(open.indexOf(entry), 1); resolve({ KernelBrowser: { result: { wire: 2, sequence: command.after_sequence } } }) } }; open.push(entry) })
+  } }
+  const renderer = () => ({ frame: { dataset: {} } as unknown as HTMLIFrameElement, ready: async () => {}, close: () => {}, apply: async () => {} })
+  const failures: unknown[] = []
+  const mirror = await attachBrowserMirror2(transport as never, {} as HTMLElement, { tab_id: 't', generation: 1, device_scale_factor: 1 } as never, { failure: error => failures.push(error), diagnostic: (stage, error) => failures.push([stage, error]) },
+    { waitMs: 200, renderer: renderer as never, liveCredits: () => shown ? Number.POSITIVE_INFINITY : 1 })
+  for (let i = 0; i < 100 && open.length < 8; i++) await pause(5)
+  return { mirror, open, failures, hide: () => { shown = false; mirror.rest() }, show: () => { shown = true; mirror.wake() } }
+}
+
+test('row 1905: a hidden copy of a page that hangs asks one last question and opens no more, however long it hangs', async () => {
+  const copy = await hangingCopy()
+  assert.equal(copy.open.length, 8, 'the shown page has its full window')
+  copy.hide(); await pause(20)
+  assert.equal(copy.open.length, 9)
+  assert.equal(copy.open.at(-1)!.command.flush, true)
+  // The kernel ends what queued behind the question the page holds; the copy must not ask again for each.
+  for (const entry of copy.open.slice(1, 8)) entry.end()
+  await pause(1600) // longer than the wait plus the time after which a shown copy asks for a lost answer again
+  assert.equal(copy.open.length, 2, JSON.stringify(copy.open.map(entry => entry.command)))
+  assert.deepEqual(copy.failures, [], 'the copy lives on: given up, its Tab would open a video of the page that hangs')
+  await copy.mirror.close()
+})
+
+test('row 1905: hiding and showing a page that hangs again and again does not pile questions up', async () => {
+  const copy = await hangingCopy()
+  for (let i = 0; i < 6; i++) { copy.hide(); await pause(5); copy.show(); await pause(5) }
+  assert.equal(copy.open.filter(entry => entry.command.flush).length, 1)
+  assert.equal(copy.open.length, 9)
+  await copy.mirror.close()
+})
+
+test('row 1905: a copy shown again asks at full pace again', async () => {
+  const copy = await hangingCopy()
+  copy.hide(); await pause(20)
+  for (const entry of copy.open.slice(1, 8)) entry.end()
+  await pause(20)
+  copy.show(); await pause(20)
+  assert.equal(copy.open.filter(entry => !entry.command.flush).length, 8)
+  await copy.mirror.close()
+})

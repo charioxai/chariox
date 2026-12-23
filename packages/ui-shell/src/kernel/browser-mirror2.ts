@@ -4310,8 +4310,10 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
   // Pipelined credits start once a snapshot is applied; a reset or a resend is a single credit and never waits
   // behind credits in flight (the kernel ends their wait).
   const fill = (): void => {
-    if (!closed && applied && wantReset && !resetOutstanding) credit()
-    else if (!closed && applied && wantResend && !resendOutstanding) credit()
+    // Row 1905: a hidden copy keeps to its one question; what it misses it asks for once that is answered or it is shown again.
+    const quiet = inflight > 0 && liveCredits?.() === 1
+    if (!closed && applied && wantReset && !resetOutstanding && !quiet) credit()
+    else if (!closed && applied && wantResend && !resendOutstanding && !quiet) credit()
     // A packet received before its base (a small one overtaking a large one) still holds its credit: the kernel
     // never runs further ahead of the applied base than the window.
     while (!closed && inflight + buffered.size < (wantReset || !applied || idle() ? 1 : window())) credit()
@@ -4341,6 +4343,9 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
   } else {
     fill()
   }
+  // A page that hangs answers no flush either: hiding and showing it again and again must not leave one behind each time.
+  let ending = false
+  const endWaits = (mirror: { synchronize(): Promise<Mirror2Packet> }): void => { if (ending) return; ending = true; void mirror.synchronize().catch(() => {}).finally(() => { ending = false }) }
   const firstWait=setTimeout(()=>{if(!closed&&!applied)handlers.diagnostic?.("mirror_first_packet_wait","no_applied_packet",0)},8000)
   return {
     renderer,
@@ -4366,9 +4371,11 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
     wake() {
       if (closed) return
       activeAt = performance.now()
-      if (outstanding.some(entry => entry.wait > waitMs)) void this.synchronize().catch(() => {})
+      if (outstanding.some(entry => entry.wait > waitMs)) endWaits(this)
       fill()
     },
+    /** Row 1905: the page is hidden. One flush ends the questions of its window; there is none to end when only one is open. */
+    rest() { if (!closed && outstanding.length > 1) endWaits(this) },
     async close(options?:{preserveFrame?:boolean}) { releasePriority(); releaseRetention(); clearTimeout(firstWait); if (!closed) { closed = true; inflater?.close() } renderer.close(options); await closeRemote() },
     takeover: () => request({ op: 'display_takeover', tab_id: binding.tab_id, generation: binding.generation }),
     release: () => request({ op: 'display_release', tab_id: binding.tab_id, generation: binding.generation }),

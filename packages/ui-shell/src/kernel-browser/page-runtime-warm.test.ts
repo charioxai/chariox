@@ -185,6 +185,36 @@ test("Row 1449: hiding a foreground tab before the 200ms warm timer fires cancel
   assert.equal(displayCalls, 1, "returning to the tab should warm its display")
 })
 
+test("row 1905: a hidden page whose copy the kernel gave to another Tab waits, and asks for a new one when it is shown", async t => {
+  const watched = makeWatched(true), { container, canvas } = makeFakeDom()
+  let copies = 0, displays = 0, end: (error: Error) => void = () => {}
+  const errors: string[] = []
+  const page = startBrowserPage({
+    client: { localDaemonProtocolVersion: 1100, send: async () => ({ KernelBrowser: { result: {} } }) } as unknown as UserAppKernelClient,
+    binding: { tab_id: "t-bg", generation: 1, device_scale_factor: 1 },
+    container, canvas, watched, hideGraceMs: 5_000, mirrorRetryMs: 10, onMode() {}, onError: message => { if (message) errors.push(message) }, onMirror() {},
+  }, {
+    mirror: async () => { throw Error("v1 unused") },
+    mirror2: async (_client, _container, _binding, callbacks) => {
+      copies++
+      end = error => callbacks.failure(error)
+      queueMicrotask(() => callbacks.packet?.(completePacket as never))
+      return { renderer: { frame: { inert: false, focus() {} }, painted: true, documentId: "doc-1" }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {}, rest() {} } as never
+    },
+    display: async () => { displays++; return { park: async () => {}, next: () => new Promise(() => {}), close: async () => {} } as never },
+    preloadDisplay: () => {},
+  })
+  t.after(async () => { await page.close() })
+  await new Promise(resolve => setTimeout(resolve, 40))
+  watched.set(false)
+  end(Error("kernel_browser_failed: MD-2: host browser operation failed; refresh state or check host browser readiness (Error mirror_subscription_retired kernel-browser-mirror.mjs:41)"))
+  await new Promise(resolve => setTimeout(resolve, 150))
+  assert.deepEqual([copies, displays, errors], [1, 0, []], "hidden: no new copy, no video, no message")
+  watched.set(true)
+  await new Promise(resolve => setTimeout(resolve, 80))
+  assert.equal(copies, 2, "shown: a new copy")
+})
+
 test("row 1524: only a video that moves in the shown page holds the screen, never its sound alone", async t => {
   t.mock.timers.enable({ apis: ["setInterval"] })
   let now = 1_000
