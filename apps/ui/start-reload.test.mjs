@@ -111,27 +111,30 @@ test("a slow start is not reloaded", async t => {
   assert.equal(loads.length, 1)
 })
 
-test("a refused sign-in is not reloaded, a sign-in the network cut off is, and the ticket is in no log", async t => {
+test("a refused sign-in is not repeated or reloaded, a sign-in the network cut off is, and the ticket is in no log", async t => {
   const address = "/terminal?local_ui=1#local_ui_ticket=secret-of-this-test"
-  const refused = await open(t, file => file.startsWith("v1/") ? 403 : undefined, address)
+  let refusals = 0
+  const refused = await open(t, file => { if (!file.startsWith("v1/")) return undefined; refusals += 1; return 403 }, address)
   await refused.page.locator('[data-terminal-boot="error"]').waitFor({ state: "attached" })
   await quiet(refused.page)
   assert.equal(refused.loads.length, 1)
+  assert.equal(refusals, 1, "a refusal is an answer: it is not asked for again")
   const methods = []
   const cut = await open(t, (file, load, request) => {
     if (!file.startsWith("v1/")) return undefined
     methods.push(request.method())
     return load === 1 ? "abort" : 401
   }, address)
-  await until(() => methods.length > 1)
+  await until(() => cut.loads.length > 1 && methods.length > 4)
   await quiet(cut.page)
-  assert.deepEqual(methods, ["POST", "GET"], "the ticket is used once; the reloaded page asks with its cookie")
+  assert.deepEqual(methods, ["POST", "POST", "POST", "POST", "POST"], "four tries for a lost answer, then one on the reloaded page, which still has the ticket; the refusal ends it")
   assert.equal(cut.loads.length, 2)
+  const asked = methods.length
   const early = await open(t, (file, load, request) => {
     if (file.startsWith("v1/")) { methods.push(request.postData()); return 403 }
     return file === fixedPart && load === 1 ? "abort" : undefined
   }, address)
-  await until(() => methods.length > 2)
+  await until(() => methods.length > asked)
   await quiet(early.page)
   assert.equal(methods.at(-1), JSON.stringify({ ticket: "secret-of-this-test" }), "a ticket not used yet is still in the address")
   for (const { logs } of [refused, cut, early]) assert.doesNotMatch(logs.join("\n"), /secret-of-this-test/)
