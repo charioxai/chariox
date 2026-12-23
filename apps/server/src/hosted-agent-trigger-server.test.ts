@@ -48,7 +48,7 @@ test("hosted runtime ingress preserves JSON, form, text and large bodies without
   } finally {await f.close()}
 })
 
-test("hosted viewer keeps history browser-to-kernel; GET, HEAD, prefetch and signed-out navigation use admission only", async () => {
+test("opening the hosted page, by GET, HEAD, prefetch or signed out, asks admission only and reads nothing from the kernel", async () => {
   const f = await fixture()
   try {
     for (const headers of [{}, {"sec-purpose": "prefetch"}]) {
