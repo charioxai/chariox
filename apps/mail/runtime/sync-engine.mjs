@@ -258,6 +258,8 @@ export class MailSyncEngine {
     try {
       if (!reused) {
         await client.connect();
+        // The person who just added this account waits for this, not for all of its mail.
+        if (this.db.listFolders(accountId).every((folder) => !folder.uidValidity)) this.onChange('account_connected', { accountId });
       }
 
       // 1. Replay offline pending ops first so local state converges cleanly, reusing the

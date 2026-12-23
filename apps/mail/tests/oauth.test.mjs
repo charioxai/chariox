@@ -256,7 +256,7 @@ describe('Mail Settings Host OAuth UI payload and typed error guidance', () => {
         await oauthBtn.click();
         await [...intervals.values()][0]();
         assert.equal(intervals.size, 0);
-        assert.equal(walk(setupPanel, (n) => n.className === 'setup-status')[0].textContent, 'Connected alice@gmail.com.');
+        assert.equal(walk(setupPanel, (n) => n.className === 'setup-status')[0].textContent, 'Connecting alice@gmail.com…', 'the mail server has not answered yet');
         assert.equal(walk(setupPanel, (n) => n.className === 'setup-error')[0].textContent, '');
         assert.equal(calls.filter((c) => c.method === 'mail_account_register').length, 1);
       },

@@ -1048,17 +1048,29 @@ export function applyFlagPatchToSelection(state, messageIds, flagPatch = {}) {
 export function describeAccountError(errorCode) {
   switch (errorCode) {
     case 'reauth_required':
-      return 'Sign-in expired. Open Account Settings to reconnect this account.';
+      return 'The sign-in is no longer valid. Sign in again in Settings.';
+    case 'app_password_required':
+      return 'The mail server did not accept the password. Some providers want an app password: create one there and save it in Vault.';
     case 'imap_disabled_by_tenant':
-      return 'IMAP access is disabled by your organization admin. Ask your admin to enable IMAP or use another account.';
+      return 'Your organization does not let mail apps read this mailbox. Ask its administrator to allow IMAP.';
+    case 'vault_locked':
+      return 'Vault is locked. Unlock it, then sync again.';
     case 'cert_untrusted':
-      return 'Server TLS certificate could not be verified. Check server hostname and certificate trust in Account Settings.';
+    case 'TLS_HANDSHAKE_FAILED':
+      return 'The mail server could not prove that it is the right one. Check its name in Settings.';
+    case 'CONNECT_FAILED':
+    case 'TLS_HANDSHAKE_TIMEOUT':
+      return 'The mail server does not answer. Check its name and port in Settings.';
+    case 'ACCOUNT_UNKNOWN':
+    case 'ACCOUNT_UNAVAILABLE':
+    case 'ENDPOINT_NOT_BOUND':
+      return 'Mail has no password for this server. Save it in Vault, or sign in again in Settings.';
     case 'ACCOUNT_REBOUND':
-      return 'Account credentials changed. Review paused Outbox messages before sending.';
+      return 'The account was signed in again. Look at the paused messages in the Outbox before you send them.';
     case 'UNSUPPORTED_PORT':
-      return 'Selected port is not supported. Use 143, 465, 587, 993, or 2525.';
+      return 'This port does not work. Use 143, 465, 587, 993 or 2525.';
     default:
-      return errorCode ? 'Connection or sync issue detected. Try syncing again or check Account Settings.' : '';
+      return errorCode ? 'The mail could not be fetched. Sync again, or check the account in Settings.' : '';
   }
 }
 

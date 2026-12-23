@@ -147,6 +147,10 @@ describe('Row 1381: Mail auto first sync, visible progress, and reliable backgro
       }
       assert.equal(db.getAccount('acc-miguel-gmail-com').status, 'connected');
       assert.equal(actions.mailSearch({}).messages.length, 1, 'message synced automatically after registration');
+      const connected = changes.findIndex((c) => c.kind === 'account_connected');
+      assert.ok(connected >= 0 && connected < changes.findIndex((c) => c.kind === 'sync_completed'), 'the form hears of the connection before the mail is there');
+      await sync.syncAccount('acc-miguel-gmail-com');
+      assert.equal(changes.filter((c) => c.kind === 'account_connected').length, 1, 'only the first connection is told');
 
       sync.stopAllIdle();
       db.close();

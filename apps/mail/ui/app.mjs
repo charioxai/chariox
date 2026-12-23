@@ -766,6 +766,9 @@ const composer = createComposerController({
   },
 });
 
+// Accounts whose mail server let them in, while their first mail is still coming.
+const letIn = new Set();
+
 const settings = createSettingsController({
   modalEl: el('settings-modal'),
   tabsEl: el('settings-tabs'),
@@ -781,10 +784,10 @@ const settings = createSettingsController({
     onTabChange: () => settings.render(state),
     onAccountsChanged: (detail) => {
       if (detail?.added) {
-        settings.close();
-        state.syncingAccountId = detail.accountId || null;
-        setStatus('Syncing…');
-        renderAll();
+        // The form stays until the mail server has let the account in, or says why not.
+        letIn.delete(detail.accountId);
+        void refreshAll();
+        return;
       }
       void refreshAll().then(() => {
         if (settings.isOpen()) settings.render(state);
@@ -1192,6 +1195,8 @@ async function refreshAll({ skipAgentCompose = false } = {}) {
       state.remoteImagePolicy.replaceAllowedEntries(prefRes.remoteImageAllowlist);
     }
     composer.accountsLoaded(state);
+    const connected = settings.followNewAccount(state.accounts, letIn);
+    if (connected) showToast(`Connected ${connected}`);
     updateHealthBanner();
     state.syncing = manualSyncInFlight;
     state.syncingAccountId = manualSyncInFlight ? manualSyncAccountId : null;
@@ -1486,6 +1491,7 @@ async function startChangeFeedLoop() {
       errorDelayMs = CHANGE_FEED_ERROR_MIN_MS;
       if (feed?.dropped || (Array.isArray(feed?.changes) && feed.changes.length > 0)) {
         state.revision = feed.latest ?? state.revision;
+        for (const change of feed.changes ?? []) if (change?.delta?.kind === 'account_connected') letIn.add(change.delta.detail?.accountId);
         const composeDelta = Array.isArray(feed.changes)
           ? feed.changes.findLast((c) => c?.delta?.kind === 'open_compose' || c?.delta?.kind === 'close_compose')
           : null;

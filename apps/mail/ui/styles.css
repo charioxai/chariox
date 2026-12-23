@@ -1792,6 +1792,14 @@ button.att-chip:hover:not(:disabled) {
   font-size: var(--text-xs);
   line-height: 1.45;
   color: var(--muted);
+  background: var(--surface);
+}
+/* "Save account" is far below: the answer stays in view. */
+.setup-status,
+.setup-error {
+  position: sticky;
+  top: 0;
+  z-index: 1;
 }
 .setup-status:empty,
 .setup-error:empty {
@@ -1801,7 +1809,7 @@ button.att-chip:hover:not(:disabled) {
   padding: 8px 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--color-danger-border);
-  background: var(--color-danger-bg);
+  background: linear-gradient(var(--color-danger-bg), var(--color-danger-bg)), var(--surface);
   color: var(--color-danger);
   font-size: var(--text-xs);
   line-height: 1.45;

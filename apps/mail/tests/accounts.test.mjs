@@ -38,3 +38,37 @@ test('a Vault label in use is refused in the form, before any sign-in starts', i
   await form.getByRole('button', { name: 'Save account' }).click();
   await page.waitForFunction(() => window.calls.some(([method]) => method === 'mail_account_register'), null, { timeout: 2000 });
 });
+
+test('a new account is called connected only when its mail server let it in', inChrome, async (t) => {
+  const { page, mail } = await packed.open(t);
+  await page.evaluate(() => {
+    const known = window.answers.view_state;
+    const added = { id: 'ben', email: 'ben@example.net', displayName: 'ben@example.net', status: 'syncing', lastErrorCode: null };
+    let revision = 1;
+    const changes = [];
+    window.answers.mail_account_register = () => { window.registered = true; return { account: added }; };
+    window.answers.view_state = () => ({ ...known(), revision, accounts: [...known().accounts, ...(window.registered ? [added] : [])] });
+    window.answers.view_changes = ({ since }) => ({ latest: revision, dropped: false, changes: changes.filter(({ seq }) => seq > since) });
+    window.server = (kind, patch = {}) => { Object.assign(added, patch); revision += 1; changes.push({ seq: revision, delta: { kind, detail: { accountId: added.id } } }); };
+  });
+  await page.setViewportSize({ width: 1280, height: 480 }); // the form is longer than the window
+  await mail.getByRole('button', { name: 'Add account' }).first().click();
+  const form = mail.locator('#settings-panel-setup');
+  await form.locator('input[type=email]').fill('ben@example.net');
+  await form.locator('summary.setup-manual-summary').click();
+  const save = form.getByRole('button', { name: 'Save account' });
+  await save.click();
+  await form.getByText('Connecting ben@example.net…').waitFor({ timeout: 2000 });
+  await page.evaluate(() => window.server('sync_failed', { status: 'error', lastErrorCode: 'app_password_required' }));
+  await form.getByText('The mail server did not accept the password.').waitFor({ timeout: 8000 });
+  assert.doesNotMatch(await form.innerText(), /Connect(ed|ing) ben/);
+  assert.equal(await form.locator('.setup-error').evaluate((said) => {
+    const { left, top, width, height } = said.getBoundingClientRect();
+    return said.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+  }), true, 'the reason is in view beside the pressed button, not above it');
+  assert.equal(await form.locator('input[type=email]').inputValue(), 'ben@example.net', 'what was typed is still there');
+
+  await page.evaluate(() => window.server('account_connected', { status: 'syncing', lastErrorCode: null }));
+  await mail.getByText('Connected ben@example.net').waitFor({ timeout: 8000 });
+  assert.equal(await mail.locator('#settings-modal').isVisible(), false);
+});

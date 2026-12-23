@@ -5,6 +5,7 @@
  */
 import { ask, tell } from './action-modal.mjs';
 import {
+  describeAccountError,
   ACCOUNT_AVATAR_ICONS,
   ACTOR_COLORS,
   validateMailPort,
@@ -125,6 +126,8 @@ export function createSettingsController({
   let latestDiscovery = null;
   // An address another part of Mail (or an agent's mail_open_add_account) wants the setup form to start with.
   let pendingSetupEmail = null;
+  // The account that was just added, until its mail server has let it in.
+  let connecting = null;
   let editingAccountId = null;
   let activeOAuthCleanup = null;
 
@@ -149,15 +152,18 @@ export function createSettingsController({
     callbacks.onTabChange?.(btn.dataset.settingsTab);
   });
 
-  closeBtnEl?.addEventListener('click', () => {
+  function close() {
     activeOAuthCleanup?.();
+    connecting = null;
     modalEl?.classList.add('hidden');
-  });
+  }
+  closeBtnEl?.addEventListener('click', close);
 
   // ---- Tab 1: Add Account (Google-first in plain words; server details tucked behind Manual setup) ----
   function renderSetupTab(panel, state = null) {
     if (!panel) return;
     activeOAuthCleanup?.();
+    connecting = null;
     panel.replaceChildren();
 
     const intro = document.createElement('p');
@@ -543,7 +549,7 @@ export function createSettingsController({
                     flow.bound_account?.vault_binding_id || '',
                   );
                   latestDiscovery = null;
-                  statusMsg.textContent = `Connected ${email}.`;
+                  waitForServer(accountId, email);
                   callbacks.onAccountsChanged?.({ added: true, accountId });
                 } catch (regErr) {
                   errBox.textContent = regErr?.message || 'Sign-in succeeded, but saving the mail account failed.';
@@ -567,6 +573,12 @@ export function createSettingsController({
       }
     });
 
+    const waitForServer = (accountId, email) => {
+      errBox.textContent = '';
+      statusMsg.textContent = `Connecting ${email}…`;
+      connecting = { accountId, email, statusMsg, errBox };
+    };
+
     saveBtn.addEventListener('click', async () => {
       errBox.textContent = '';
       const email = emailInput.value.trim();
@@ -579,7 +591,7 @@ export function createSettingsController({
       try {
         const accountId = await registerAccount();
         latestDiscovery = null;
-        statusMsg.textContent = `Connected ${email}.`;
+        waitForServer(accountId, email);
         callbacks.onAccountsChanged?.({ added: true, accountId });
       } catch (err) {
         errBox.textContent = err?.message || 'Could not save account.';
@@ -1147,9 +1159,20 @@ export function createSettingsController({
   return {
     open,
     render,
-    close: () => {
-      activeOAuthCleanup?.();
-      modalEl?.classList.add('hidden');
+    close,
+    /** Says in the form how the account that was just added got on; answers its address once the server let it in. */
+    followNewAccount(accounts, letIn) {
+      if (!connecting) return null;
+      const { accountId, email, statusMsg, errBox } = connecting;
+      const account = accounts.find(({ id }) => id === accountId);
+      if (letIn.has(accountId) || account?.status === 'connected') {
+        close();
+        return email;
+      }
+      const failed = account?.status === 'error';
+      statusMsg.textContent = failed ? '' : `Connecting ${email}…`;
+      errBox.textContent = failed ? describeAccountError(account.lastErrorCode) : '';
+      return null;
     },
     isOpen: () => !modalEl?.classList.contains('hidden'),
   };
