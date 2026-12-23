@@ -55,6 +55,20 @@ test("OF-04 an agent's commands waiting for room read as Queued stripes in line 
   assert.deepEqual(b!.banners, [{ id: "job:p-13", label: "Queued", text: "make · waiting for memory, needs 9 GB", processId: "p-13", need: "Needs about 9 GB; 2 GB free" }])
 })
 
+test("a message behind a failed turn on another machine says that it waits for the person", () => {
+  const read = (agent: Record<string, unknown>, activity: Record<string, unknown>, prompts: Record<string, unknown> = {}) => readRoomSnapshot({ SessionState: {
+    session: { id: "room", agents: [{ id: "a", ...agent }], prompt_states: { a: { queued_prompts: [{ id: "q", prompt: "Next" }], ...prompts } } },
+    agent_activity: { a: activity },
+  } }, "room").agents[0]!.banners[0]!.launchWait
+  const remote = { remote_execution: { worker_kernel_id: "k" } }
+  const failed = { status: "error", error: true }
+  assert.equal(read(remote, failed), "Waiting for your next message")
+  assert.equal(read(remote, { status: "idle" }), undefined, "nothing failed")
+  assert.equal(read(remote, failed, { active_prompt: { id: "p" } }), undefined, "a turn is active")
+  assert.equal(read({}, failed), undefined, "only an agent on another machine")
+  assert.equal(read(remote, failed, { queued_prompts: [{ id: "q", prompt: "Next", launch_wait: "Waiting for the other machine" }] }), "Waiting for the other machine")
+})
+
 test("notification stripes follow the target agent and keep the kernel's enabled state", () => {
   const snapshot = readRoomSnapshot({ SessionState: { session: { id: "room", agents: [{ id: "a" }, { id: "b" }], agent_triggers: [
     { id: "notification", agent_id: "a", enabled: false, source: { kind: "notification", display_name: "Release pipeline" } },

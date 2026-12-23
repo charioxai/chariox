@@ -306,6 +306,62 @@ async fn remote_queue_advance_returns_successor_and_records_once() {
     assert_busy_activity_is_durable(&fixture.runtime);
 }
 
+/// Row 1894: the turn before failed and holds the queue. The person's next message lets it go on:
+/// the one that waited goes first.
+#[tokio::test]
+async fn a_new_message_releases_the_queue_of_an_agent_on_another_machine() {
+    let fixture = queue_fixture(true, false).await;
+    submit_prompt(&fixture, "failed remote prompt");
+    let waiting = submit_prompt(&fixture, "waiting remote prompt");
+    cancel_active(&fixture);
+    let queued = || {
+        let session = fixture
+            .runtime
+            .owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        let (_, queued) = fixture
+            .runtime
+            .owned
+            .prompt_state_owner
+            .state_parts(&session, &fixture.agent_id);
+        queued
+            .iter()
+            .map(|prompt| prompt.prompt().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(queued(), [waiting.prompt()]);
+
+    let submission = fixture
+        .runtime
+        .submit_prepared_prompt(KernelPreparedPromptSubmission {
+            session_id: fixture.session_id.clone(),
+            prompt: PromptQueueItem::new(
+                "queue-advance-next",
+                &fixture.attachment_id,
+                &fixture.agent_id,
+                "next remote prompt",
+                PromptStatus::Queued,
+            ),
+            force_queue: false,
+            refresh_projection: true,
+        })
+        .await
+        .expect("the next message is taken");
+    assert!(matches!(
+        submission.outcome,
+        PromptSubmissionOutcome::Queued { .. }
+    ));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while queued() != ["next remote prompt"] {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the waiting message was not started: {:?}", queued()));
+}
+
 #[tokio::test]
 async fn local_queue_activation_and_dispatch_transfer_the_activity_guard_once() {
     let fixture = queue_fixture(false, true).await;

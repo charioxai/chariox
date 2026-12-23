@@ -307,7 +307,10 @@ export function readRoomSnapshot(response: unknown, roomId: string): { readonly 
       const unread = current?.unread_idle_output === true
       const outcome = readTurnOutcome(record(current?.last_completed_turn)?.outcome)
       const working = current?.status === "working" || current?.busy === true || current?.working === true || Number(current?.active_prompt_count ?? 0) > 0
+      const failed = !working && (outcome ? turnOutcomeFailed(outcome) : current?.status === "error" || current?.error === true)
       const usageLimit = readUsageLimit(agent.usage_limit_stop)
+      // A failed turn on another machine holds the messages behind it until the person sends one.
+      const heldByFailure = failed && !usageLimit && record(agent.remote_execution) !== null && record(promptState?.active_prompt) === null
       const goalTaskIds = records(session.agent_tasks).filter(task => task.agent_id === id && record(task.goal)).map(task => text(task.task_id)).filter(Boolean)
       const waitEvents = readWaitEvents(record(current?.liveness)?.waiting_events)
       const liveness = readLiveness(current?.liveness)
@@ -322,8 +325,8 @@ export function readRoomSnapshot(response: unknown, roomId: string): { readonly 
         provider: text(agent.provider), model: text(agent.model), ...readAgentSettings(session, agent), unread,
         ...(startedBy ? { startedBy } : {}),
         ...(outcome ? { outcome } : {}),
-        status: agentStatusState({ doneUnread: unread, working, waiting: current?.waiting === true, error: !working && (outcome ? turnOutcomeFailed(outcome) : current?.status === "error" || current?.error === true) }),
-        banners: [...queuedJobBanners(payload!, id), ...agentBanners(session, agent, current, promptState)],
+        status: agentStatusState({ doneUnread: unread, working, waiting: current?.waiting === true, error: failed }),
+        banners: [...queuedJobBanners(payload!, id), ...agentBanners(session, agent, current, promptState, heldByFailure)],
         ...(usageLimit ? { usageLimit } : {}),
         ...(interactions.length ? { interactions } : {}),
         ...(operationStatuses.length ? { operationStatuses } : {}),
@@ -443,14 +446,14 @@ const ordinal = (n: number): string => `${n}${n % 100 >= 11 && n % 100 <= 13 ? "
 /** The kernel's deadline for a wait with none (9999-12-31): an open-ended wait. */
 const OPEN_ENDED_MS = Date.UTC(9999, 0, 1)
 
-function agentBanners(session: Record<string, unknown>, agent: Record<string, unknown>, activity: Record<string, unknown> | null, prompt: Record<string, unknown> | null): RoomBanner[] {
+function agentBanners(session: Record<string, unknown>, agent: Record<string, unknown>, activity: Record<string, unknown> | null, prompt: Record<string, unknown> | null, heldByFailure: boolean): RoomBanner[] {
   const banners: RoomBanner[] = []
   const add = (id: unknown, label: string, content: unknown) => { if (text(content)) banners.push({ id: String(id), label, text: text(content) }) }
   const activityClearedQueue = activity !== null && typeof activity.queued_prompt_count === "number" && activity.queued_prompt_count === 0 && "queued_prompt_controls" in activity
   if (!activityClearedQueue) {
     for (const queued of records(prompt?.queued_prompts)) {
       const control = record(record(activity?.queued_prompt_controls)?.[text(queued.id)])
-      const launchWait = text(queued.launch_wait)
+      const launchWait = text(queued.launch_wait) || (heldByFailure ? "Waiting for your next message" : "")
       if (text(queued.prompt) && text(queued.id)) banners.push({
         id: `queue:${queued.id}`, label: "Queued", text: text(queued.prompt), queuedPromptId: text(queued.id),
         ...(launchWait ? { launchWait } : {}),

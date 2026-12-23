@@ -884,7 +884,7 @@ impl KernelRuntimeState {
                 if let Some(mut submission) =
                     owned.submit_remote_prepared_prompt_with_queue_policy(&prepared, allow_queue)?
                 {
-                    self.finish_owned_prompt_submission(&mut submission, false)
+                    self.finish_owned_prompt_submission(&mut submission, prepared.force_queue)
                         .await?;
                     self.spawn_remote_prompt_projection_drain_if_needed(&submission);
                     return Ok(submission);
@@ -969,8 +969,11 @@ impl KernelRuntimeState {
                                 allow_queue,
                             )?
                         {
-                            self.finish_owned_prompt_submission(&mut submission, false)
-                                .await?;
+                            self.finish_owned_prompt_submission(
+                                &mut submission,
+                                prepared.force_queue,
+                            )
+                            .await?;
                             self.spawn_remote_prompt_projection_drain_if_needed(&submission);
                             return Ok(submission);
                         }
@@ -1124,6 +1127,24 @@ impl KernelRuntimeState {
                     // A previous promotion may have failed while retaining an idle
                     // run. Admission preserves FIFO; retry preparation off the lane.
                     self.spawn_idle_local_prompt_queue_promotion(session_id, agent_id)?;
+                }
+                // A failed turn holds the queue of an agent on another machine too. The next
+                // message lets it go on; that message is accepted, whatever this finds.
+                if !parked_by_caller
+                    && !crate::scheduler::runtime::is_workflow_prompt_attachment(
+                        prompt.source_attachment_id(),
+                    )
+                    && prompt.launch_wait().is_none()
+                    && self
+                        .owned
+                        .agent_store
+                        .get_agent(agent_id)?
+                        .remote_execution()
+                        .is_some()
+                {
+                    if let Err(error) = self.resume_idle_agent_trigger_queue(session_id, agent_id) {
+                        tracing::warn!(%error, session_id, agent_id, "could not start the waiting messages of an agent on another machine");
+                    }
                 }
                 return Ok(());
             }
