@@ -863,6 +863,21 @@ test("UX-ROOM-OPEN a Room opened from the Navigator starts from its listed summa
   await navigator.close()
 })
 
+test("a Room opened from its listed summary does not show a hidden agent until the machine answers", async () => {
+  const { navigator, latest } = setup([entry("k1")])
+  await settle()
+  const list = snapshot([{ id: "r1", alias: "Release", agents: [{ id: "a1", alias: "reviewer" }, { id: "a2", alias: "helper" }] }])
+  const hide = (value: unknown): unknown => Array.isArray(value) ? value.map(hide) : value && typeof value === "object" ? { ...Object.fromEntries(Object.entries(value).map(([key, part]) => [key, hide(part)])), ...("id" in value && value.id === "a1" ? { hidden: true } : {}) } : value
+  latest("k1")!.answer = request => "GetRoomListSnapshot" in request ? reply(hide(list) as typeof list) : new Promise(() => {})
+  ready(latest("k1"))
+  await settle()
+  const room = navigator.openRoom(kernelId("k1"), "r1")
+  assert.equal(room.state.get().phase, "loading")
+  assert.deepEqual(room.state.get().agents.map(agent => [agent.name, agent.hidden]), [["reviewer", true], ["helper", false]])
+  await room.close()
+  await navigator.close()
+})
+
 test("UX-COLD-OPEN a Room restored before the Room list arrives shows the list's agents when it does, and the kernel's state wins after", async () => {
   const { navigator, latest } = setup([entry("k1")])
   await settle()

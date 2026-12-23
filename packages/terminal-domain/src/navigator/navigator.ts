@@ -1277,7 +1277,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
             const chosen = made?.agents.find(candidate => candidate.id === agent.id)
             return {
               id: agent.id, name: agent.name, provider: chosen?.provider ?? agent.provider ?? "", model: chosen?.model ?? agent.model ?? "",
-              ...(chosen ? { effort: chosen.effort, mode: chosen.mode, permission: chosen.permission } : {}), status: agent.status, unread: agent.unread, hidden: false, banners: [],
+              ...(chosen ? { effort: chosen.effort, mode: chosen.mode, permission: chosen.permission } : {}), status: agent.status, unread: agent.unread, hidden: agent.hidden, banners: [],
             }
           }),
         }
