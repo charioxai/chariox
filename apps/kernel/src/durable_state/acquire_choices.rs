@@ -10,6 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use super::{DurableKernelStateStore, DurableWriteOperation, FINISHED_RETENTION_MS};
 use crate::error::DaemonError;
+use crate::local::MachineLogin;
 
 const REPLAY_WINDOW_MS: u64 = FINISHED_RETENTION_MS;
 
@@ -58,6 +59,8 @@ pub(crate) enum AcquireChoiceState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AcquireChoice {
     pub(crate) option: AcquireOption,
+    /// The logins the first try named; no later try of the request copies others.
+    pub(crate) logins: Vec<MachineLogin>,
     pub(crate) state: AcquireChoiceState,
     /// True once the connected service refused and closed this `request_id` with no allocation.
     pub(crate) closed: bool,
@@ -67,13 +70,17 @@ pub(crate) struct AcquireChoice {
 #[derive(Debug)]
 pub(crate) enum AcquireChoiceWrite {
     /// No row becomes pending with `option`; a request's option is never written again.
-    Choose { option: AcquireOption },
+    Choose {
+        option: AcquireOption,
+        logins: Vec<MachineLogin>,
+    },
     /// The row becomes accepted with `option` and the allocation, whatever it was or whether it
     /// was removed meanwhile: the service's acceptance is the truth, and a try that waited for it
     /// past its window must still record it. Only a row accepted under another allocation or
     /// option stays as it is.
     Accept {
         option: AcquireOption,
+        logins: Vec<MachineLogin>,
         allocation_ref: String,
     },
     /// The service closed the request: nothing was or will be allocated under it. The row stays
@@ -97,23 +104,27 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
             state TEXT NOT NULL CHECK (state IN ('pending', 'accepted')),
             allocation_ref TEXT CHECK ((state = 'accepted') = (allocation_ref IS NOT NULL)),
             closed INTEGER NOT NULL DEFAULT 0,
+            logins TEXT NOT NULL DEFAULT '[]',
             touched_ms INTEGER NOT NULL,
             PRIMARY KEY (agent_id, request_id)
         );
         CREATE INDEX IF NOT EXISTS durable_acquire_choices_touched
             ON durable_acquire_choices (touched_ms);",
     )?;
-    let has_closed = connection
+    let columns = connection
         .prepare("PRAGMA table_info(durable_acquire_choices)")?
         .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<Result<Vec<_>, _>>()?
-        .iter()
-        .any(|column| column == "closed");
-    if !has_closed {
-        connection.execute(
-            "ALTER TABLE durable_acquire_choices ADD COLUMN closed INTEGER NOT NULL DEFAULT 0",
-            [],
-        )?;
+        .collect::<Result<Vec<_>, _>>()?;
+    for (name, definition) in [
+        ("closed", "closed INTEGER NOT NULL DEFAULT 0"),
+        ("logins", "logins TEXT NOT NULL DEFAULT '[]'"),
+    ] {
+        if !columns.iter().any(|column| column == name) {
+            connection.execute(
+                &format!("ALTER TABLE durable_acquire_choices ADD COLUMN {definition}"),
+                [],
+            )?;
+        }
     }
     // Rows a restart left past their window: their try is long over.
     connection.execute(
@@ -132,7 +143,7 @@ impl DurableKernelStateStore {
     ) -> Result<Option<AcquireChoice>, DaemonError> {
         self.lock_connection("acquire_choices.read")?
             .query_row(
-                "SELECT class_id, region, state, allocation_ref, closed FROM durable_acquire_choices
+                "SELECT class_id, region, state, allocation_ref, closed, logins FROM durable_acquire_choices
                 WHERE agent_id = ?1 AND request_id = ?2 AND touched_ms > ?3",
                 params![agent_id, request_id, expired_before(now_ms)],
                 |row| {
@@ -149,8 +160,11 @@ impl DurableKernelStateStore {
                         (None, Some(_)) => return Err(rusqlite::Error::InvalidQuery),
                     };
                     let closed = row.get::<_, i64>(4)? != 0;
+                    let logins = serde_json::from_str(&row.get::<_, String>(5)?)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?;
                     Ok(AcquireChoice {
                         option,
+                        logins,
                         state,
                         closed,
                     })
@@ -198,40 +212,45 @@ pub(super) fn apply(
         params![expired_before(*now_ms)],
     )?;
     let changed = match write {
-        AcquireChoiceWrite::Choose { option } => transaction.execute(
+        AcquireChoiceWrite::Choose { option, logins } => transaction.execute(
             "INSERT INTO durable_acquire_choices
-                (agent_id, request_id, class_id, region, state, closed, touched_ms)
-            VALUES (?1, ?2, ?3, ?4, 'pending', 0, ?5)
+                (agent_id, request_id, class_id, region, state, closed, touched_ms, logins)
+            VALUES (?1, ?2, ?3, ?4, 'pending', 0, ?5, ?6)
             ON CONFLICT (agent_id, request_id) DO NOTHING",
             params![
                 agent_id,
                 request_id,
                 option.class_id(),
                 option.region(),
-                *now_ms as i64
+                *now_ms as i64,
+                logins_text(logins)
             ],
         )?,
         AcquireChoiceWrite::Accept {
             option,
+            logins,
             allocation_ref,
         } => transaction.execute(
             "INSERT INTO durable_acquire_choices
-                (agent_id, request_id, class_id, region, state, allocation_ref, closed, touched_ms)
-            VALUES (?1, ?2, ?3, ?4, 'accepted', ?5, 0, ?6)
+                (agent_id, request_id, class_id, region, state, allocation_ref, closed, touched_ms, logins)
+            VALUES (?1, ?2, ?3, ?4, 'accepted', ?5, 0, ?6, ?7)
             ON CONFLICT (agent_id, request_id) DO UPDATE SET
                 class_id = excluded.class_id, region = excluded.region, state = 'accepted',
-                allocation_ref = excluded.allocation_ref, closed = 0, touched_ms = excluded.touched_ms
+                allocation_ref = excluded.allocation_ref, closed = 0, touched_ms = excluded.touched_ms,
+                logins = excluded.logins
             WHERE durable_acquire_choices.state != 'accepted'
                 OR (durable_acquire_choices.allocation_ref = excluded.allocation_ref
                     AND durable_acquire_choices.class_id IS excluded.class_id
-                    AND durable_acquire_choices.region IS excluded.region)",
+                    AND durable_acquire_choices.region IS excluded.region
+                    AND durable_acquire_choices.logins = excluded.logins)",
             params![
                 agent_id,
                 request_id,
                 option.class_id(),
                 option.region(),
                 allocation_ref,
-                *now_ms as i64
+                *now_ms as i64,
+                logins_text(logins)
             ],
         )?,
         AcquireChoiceWrite::Closed { option } => transaction.execute(
@@ -248,6 +267,11 @@ pub(super) fn apply(
         )?,
     };
     Ok(changed as u64)
+}
+
+/// The logins arrive in one order, so equal lists have equal text.
+fn logins_text(logins: &[MachineLogin]) -> String {
+    serde_json::to_string(logins).expect("two plain strings always serialize")
 }
 
 fn state_error(message: String) -> DaemonError {
@@ -275,12 +299,14 @@ mod tests {
     fn choose(class_id: &str) -> AcquireChoiceWrite {
         AcquireChoiceWrite::Choose {
             option: option(class_id),
+            logins: Vec::new(),
         }
     }
 
     fn accept(class_id: &str, allocation_ref: &str) -> AcquireChoiceWrite {
         AcquireChoiceWrite::Accept {
             option: option(class_id),
+            logins: Vec::new(),
             allocation_ref: allocation_ref.into(),
         }
     }
@@ -353,6 +379,7 @@ mod tests {
         let path = directory.path().join("kernel.db");
         let default = || AcquireChoiceWrite::Choose {
             option: AcquireOption::ServiceDefault,
+            logins: Vec::new(),
         };
         {
             let store = DurableKernelStateStore::open(path.clone()).unwrap();
@@ -368,6 +395,7 @@ mod tests {
             store.acquire_choice("agent", "r1", now()).unwrap(),
             Some(AcquireChoice {
                 option: AcquireOption::ServiceDefault,
+                logins: Vec::new(),
                 state: AcquireChoiceState::Pending,
                 closed: false,
             })
@@ -378,6 +406,7 @@ mod tests {
                 "r1",
                 AcquireChoiceWrite::Accept {
                     option: AcquireOption::ServiceDefault,
+                    logins: Vec::new(),
                     allocation_ref: "a1".into()
                 },
                 now()

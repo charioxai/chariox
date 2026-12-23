@@ -66,7 +66,38 @@ fn rent(
         region: region.map(str::to_owned),
         timeout_s: None,
         purpose: None,
+        logins: None,
     }
+}
+
+/// An order that names the Vault login `configure_locked_vault_login` made.
+fn rent_with_vault_login(
+    state: &KernelRuntimeState,
+    request_id: &str,
+) -> MachineAcquisitionRequest {
+    let profile = state
+        .provider_account_profile_registry()
+        .list(crate::session::DEFAULT_LOCAL_USER_ID, Some("claude"))
+        .unwrap()
+        .into_iter()
+        .find(|profile| profile.label == "Vaulted Claude")
+        .expect("the Vault login");
+    rent_naming(request_id, "claude", &profile.profile_id)
+}
+
+fn rent_naming(
+    request_id: &str,
+    provider: &str,
+    account_profile: &str,
+) -> MachineAcquisitionRequest {
+    let mut request = rent(request_id, Some("small"), Some("south"));
+    if let MachineAcquisitionRequest::Acquire { logins, .. } = &mut request {
+        *logins = Some(vec![crate::local::MachineLogin {
+            provider: provider.into(),
+            account_profile: account_profile.into(),
+        }]);
+    }
+    request
 }
 
 fn allocation_ref(result: &MachineAcquisitionResult) -> String {
@@ -388,7 +419,7 @@ async fn grant_revoked_while_vault_preflight_waits_refuses_before_posting_and_wi
     let agent_id = runs[0].agent_instance_id().unwrap().to_string();
     let grant = state.insert_access_grant_for_test(&session_id);
 
-    let request = rent("req-revoke-during-vault", Some("small"), Some("south"));
+    let request = rent_with_vault_login(&state, "req-revoke-during-vault");
     let mut command = rental_command(&request, Some(&grant));
     command.session_id = Some(session_id.clone());
     command.agent_id = Some(agent_id.clone());
@@ -461,7 +492,7 @@ async fn dropping_acquire_future_while_vault_preflight_waits_withdraws_without_a
     let agent_id = runs[0].agent_instance_id().unwrap().to_string();
     let grant = state.insert_access_grant_for_test(&session_id);
 
-    let request = rent("req-drop-during-vault", Some("small"), Some("south"));
+    let request = rent_with_vault_login(&state, "req-drop-during-vault");
     let mut command = rental_command(&request, Some(&grant));
     command.session_id = Some(session_id.clone());
     command.agent_id = Some(agent_id.clone());
@@ -533,7 +564,7 @@ async fn accepted_acquire_replay_succeeds_even_after_vault_locks_following_lost_
     let grant = state.insert_access_grant_for_test(&session_id);
 
     // 1. First acquire reaches Cloud (which accepts & bills allocation-1) then loses the response.
-    let request = rent("req-lost-then-locked", Some("small"), Some("south"));
+    let request = rent_with_vault_login(&state, "req-lost-then-locked");
     let mut command = rental_command(&request, Some(&grant));
     command.session_id = Some(session_id.clone());
     let router = state.job_router.as_ref().unwrap();
@@ -572,7 +603,7 @@ async fn acquire_from_room_drives_vault_unlock_card_and_exports_with_room_carry_
     let agent_id = runs[0].agent_instance_id().unwrap().to_string();
     let grant = state.insert_access_grant_for_test(&session_id);
 
-    let request = rent("req-room-unlock-export", Some("small"), Some("south"));
+    let request = rent_with_vault_login(&state, "req-room-unlock-export");
     let mut command = rental_command(&request, Some(&grant));
     command.session_id = Some(session_id.clone());
     command.agent_id = Some(agent_id.clone());
@@ -671,7 +702,7 @@ async fn concurrent_without_asking_acquire_with_same_request_id_never_bypasses_l
     let agent_id = runs[0].agent_instance_id().unwrap().to_string();
     let grant = state.insert_access_grant_for_test(&session_id);
 
-    let request = rent("req-concurrent-locked", Some("small"), Some("south"));
+    let request = rent_with_vault_login(&state, "req-concurrent-locked");
     let mut first_cmd = rental_command(&request, Some(&grant));
     first_cmd.session_id = Some(session_id.clone());
     first_cmd.agent_id = Some(agent_id.clone());
@@ -739,7 +770,7 @@ async fn prior_posting_lost_before_cloud_receives_it_still_runs_locked_vault_pre
         Some("south"),
     );
 
-    let request = rent("req-never-reached-cloud", Some("small"), Some("south"));
+    let request = rent_with_vault_login(&state, "req-never-reached-cloud");
     acquisition(&state, request, Some(&grant)).await.expect_err(
         "a posting attempt absent from Cloud inventory must still pass Vault preflight",
     );
@@ -775,7 +806,7 @@ async fn inventory_discovery_after_lost_response_and_restart_recovers_original_r
     let session_id = runs[0].session_id().to_string();
     let grant = state.insert_access_grant_for_test(&session_id);
 
-    let request = rent("req-lost-room-recovery", Some("small"), Some("south"));
+    let request = rent_with_vault_login(&state, "req-lost-room-recovery");
     let mut command = rental_command(&request, Some(&grant));
     command.session_id = Some(session_id.clone());
     let router = state.job_router.as_ref().unwrap();
@@ -910,7 +941,7 @@ async fn acquire_replay_from_different_room_preserves_original_acquiring_room() 
     let room_2 = session_2.id().to_string();
     assert_ne!(room_1, room_2);
 
-    let request = rent("req-preserve-room", Some("small"), Some("south"));
+    let request = rent_with_vault_login(&state, "req-preserve-room");
     let mut cmd_room_1 = rental_command(&request, Some(&grant));
     cmd_room_1.session_id = Some(room_1.clone());
     let router = state.job_router.as_ref().unwrap();
@@ -987,7 +1018,7 @@ async fn racing_retry_from_other_room_with_empty_inventory_preserves_first_posti
     let room_2 = session_2.id().to_string();
     assert_ne!(room_1, room_2);
 
-    let request = rent("req-racing-retry", Some("small"), Some("south"));
+    let request = rent_with_vault_login(&state, "req-racing-retry");
     let derived_request_id = super::choice::service_request_id(
         &state.owned.config_projection.snapshot().daemon_id,
         &format!("owner:{}", state.kernel_owner_user_id()),
@@ -1105,7 +1136,7 @@ async fn concurrent_preflights_from_two_rooms_use_distinct_launch_ids_so_export_
     let grant_1 = state.insert_access_grant_for_test(&room_1);
     let grant_2 = state.insert_access_grant_for_test(&room_2);
 
-    let request = rent("req-concurrent-preflight", Some("small"), Some("south"));
+    let request = rent_with_vault_login(&state, "req-concurrent-preflight");
     let mut cmd_1 = rental_command(&request, Some(&grant_1));
     cmd_1.session_id = Some(room_1.clone());
     cmd_1.agent_id = Some(agent_1.clone());
@@ -1327,7 +1358,7 @@ async fn timed_carry_hold_revalidates_and_claims_replacement_single_use_unlock_o
     )
     .expect("timed unlock before preflight");
 
-    let request = rent("req-timed-then-single", Some("small"), Some("south"));
+    let request = rent_with_vault_login(&state, "req-timed-then-single");
     let mut cmd = rental_command(&request, Some(&grant));
     cmd.session_id = Some(room_id.clone());
     cmd.agent_id = Some(agent_id);
@@ -1407,7 +1438,7 @@ async fn timed_carry_hold_routes_to_room_wait_when_replacement_single_use_is_hel
     )
     .expect("timed unlock before preflight");
 
-    let request = rent("req-timed-held-other", Some("small"), Some("south"));
+    let request = rent_with_vault_login(&state, "req-timed-held-other");
     let mut cmd = rental_command(&request, Some(&grant));
     cmd.session_id = Some(room_id.clone());
     cmd.agent_id = Some(agent_id.clone());
@@ -1522,7 +1553,7 @@ async fn overlapping_same_agent_exports_keep_distinct_claims_and_do_not_relock_a
     )
     .expect("single-use unlock for launch 1");
 
-    let req1 = rent("req-overlap-same-agent-1", Some("small"), Some("south"));
+    let req1 = rent_with_vault_login(&state, "req-overlap-same-agent-1");
     let mut cmd1 = rental_command(&req1, Some(&grant));
     cmd1.session_id = Some(room_id.clone());
     cmd1.agent_id = Some(agent_id.clone());
@@ -1544,7 +1575,7 @@ async fn overlapping_same_agent_exports_keep_distinct_claims_and_do_not_relock_a
         .agent_install_binding(&alloc1)
         .expect("launch 1 bound");
 
-    let req2 = rent("req-overlap-same-agent-2", Some("small"), Some("south"));
+    let req2 = rent_with_vault_login(&state, "req-overlap-same-agent-2");
     let mut cmd2 = rental_command(&req2, Some(&grant));
     cmd2.session_id = Some(room_id.clone());
     cmd2.agent_id = Some(agent_id.clone());
@@ -1679,7 +1710,7 @@ async fn preflight_single_use_carry_hold_is_honored_after_second_export_finishes
     )
     .expect("single-use unlock for launch A");
 
-    let req_a = rent("req-carry-honor-a", Some("small"), Some("south"));
+    let req_a = rent_with_vault_login(&state, "req-carry-honor-a");
     let mut cmd_a = rental_command(&req_a, Some(&grant));
     cmd_a.session_id = Some(room_id.clone());
     cmd_a.agent_id = Some(agent_id.clone());
@@ -1701,7 +1732,7 @@ async fn preflight_single_use_carry_hold_is_honored_after_second_export_finishes
         .agent_install_binding(&alloc_a)
         .expect("launch A bound");
 
-    let req_b = rent("req-carry-honor-b", Some("small"), Some("south"));
+    let req_b = rent_with_vault_login(&state, "req-carry-honor-b");
     let mut cmd_b = rental_command(&req_b, Some(&grant));
     cmd_b.session_id = Some(room_id.clone());
     cmd_b.agent_id = Some(agent_id.clone());
@@ -1912,6 +1943,7 @@ async fn repeated_acquire_without_request_id_reuses_open_card_and_does_not_open_
         region: Some("south".into()),
         timeout_s: None,
         purpose: None,
+        logins: None,
     };
 
     let asking = state.clone();
@@ -1977,6 +2009,7 @@ async fn repeated_acquire_without_request_id_reuses_open_card_and_does_not_open_
                 region: Some("north".into()),
                 timeout_s: None,
                 purpose: None,
+                logins: None,
             },
             Some(&grant_big),
         )
@@ -2051,6 +2084,7 @@ async fn concurrent_acquires_without_request_id_open_only_one_card() {
         region: Some("south".into()),
         timeout_s: None,
         purpose: None,
+        logins: None,
     };
     let (s1, g1) = (state.clone(), grant.clone());
     let (s2, g2) = (state.clone(), grant.clone());
@@ -2091,4 +2125,94 @@ async fn concurrent_acquires_without_request_id_open_only_one_card() {
     let rented = winner_task.await.unwrap().unwrap();
     assert_eq!(allocation_ref(&rented), "allocation-1");
     assert_eq!(service.acquires.lock().unwrap().len(), 1);
+}
+
+/// Row 1868: the owner's card says what an order copies before anything is rented, the order carries
+/// nothing the card does not name.
+#[tokio::test]
+async fn the_card_names_the_logins_an_order_copies() {
+    let service = service(vec![option("small", "south", true)], &[]).await;
+    let (state, token, workspace) = agent_kernel(service.api_url.clone()).await;
+    configure_locked_vault_login(&state, workspace.path());
+    let mut config = state.owned.config_projection.snapshot();
+    config.user_config.agents.offload_without_asking = Some(false);
+    state.owned.config_projection.update(config);
+    let runs = state
+        .owned
+        .provider_store
+        .get_runs_by_runtime_mcp_auth_token(&token);
+    let grant = state.insert_access_grant_for_test(runs[0].session_id());
+    let asking = state.clone();
+    let named = rent_with_vault_login(&state, "with-login");
+    let order = tokio::spawn(async move { acquisition(&asking, named, Some(&grant)).await });
+    let text = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(card) = state
+                .owned
+                .user_domain_interactions(&state.kernel_owner_user_id())
+                .into_iter()
+                .find(|card| card.id().starts_with("machine-acquisition-"))
+            {
+                break format!("{card:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the owner's card");
+    order.abort();
+    assert!(
+        text.contains("These logins are copied to it: Claude"),
+        "{text}"
+    );
+    assert!(text.contains("Vaulted Claude"), "{text}");
+    assert!(service.acquires.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_order_without_logins_copies_none() {
+    let service = service(vec![option("small", "south", true)], &[]).await;
+    let (state, _token, workspace) = agent_kernel(service.api_url.clone()).await;
+    // A signed-in login on this kernel is not enough to copy it; its locked Vault is not even asked for.
+    configure_locked_vault_login(&state, workspace.path());
+    let rented = acquisition(&state, rent("r1", Some("small"), Some("south")), None)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&rented, MachineAcquisitionResult::Acquired { logins, .. } if logins.is_empty()),
+        "{rented:?}"
+    );
+    assert!(service.acquires.lock().unwrap()[0].get("logins").is_none());
+    // The order stands: a retry cannot add a login to the machine it already has.
+    let error = acquisition(&state, rent_with_vault_login(&state, "r1"), None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("login"), "{error}");
+    assert_eq!(service.acquires.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_unknown_login_is_refused_with_the_names_that_exist() {
+    let service = service(vec![option("small", "south", true)], &[]).await;
+    let (state, _token, workspace) = agent_kernel(service.api_url.clone()).await;
+    configure_locked_vault_login(&state, workspace.path());
+    let MachineAcquisitionRequest::Acquire {
+        logins: Some(known),
+        ..
+    } = rent_with_vault_login(&state, "known")
+    else {
+        panic!("a named login")
+    };
+    let error = acquisition(&state, rent_naming("r1", "codex", "work"), None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("codex/work"), "{error}");
+    assert!(
+        error.contains(&format!("claude/{}", known[0].account_profile)),
+        "{error}"
+    );
+    assert!(error.contains("Nothing was rented"), "{error}");
+    assert!(service.acquires.lock().unwrap().is_empty());
 }

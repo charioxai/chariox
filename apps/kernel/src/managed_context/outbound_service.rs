@@ -1028,17 +1028,63 @@ fn prepare_managed_context_package_for_ticket(
             ManagedContextPackageDevelopment::FromSource { archives }
         }
     };
-    let provider_accounts =
-        match source_selected_accounts(config, provider_account_profiles, &plan.provider_accounts)?
-        {
-            None => ManagedContextPackageProviderAccounts::None,
-            Some(accounts) => {
-                let owner_user_id = source_account_owner(config)?;
-                let mut materializations = Vec::with_capacity(accounts.len());
-                let mut vault_logins = Vec::new();
-                let mut serialized_component_bytes = 2u64;
-                for account in &accounts {
-                    let unavailable = |_| {
+    let provider_accounts = match &plan.provider_accounts {
+        ManagedContextProviderAccountSelection::None => ManagedContextPackageProviderAccounts::None,
+        ManagedContextProviderAccountSelection::All => {
+            return Err(outbound_service_error(
+                "this machine was ordered before its logins had to be named, so none is copied to it. Order another one and name the logins it needs",
+                false,
+            ))
+        }
+        ManagedContextProviderAccountSelection::Selected { accounts } => {
+            let owner_user_id = source_account_owner(config)?;
+            let mut materializations = Vec::with_capacity(accounts.len());
+            let mut vault_logins = Vec::new();
+            let mut serialized_component_bytes = 2u64;
+            for account in accounts {
+                let unavailable = |_| {
+                    outbound_service_error(
+                        format!(
+                            "selected {} provider account `{}` has no transferable credentials",
+                            account.provider, account.account_profile
+                        ),
+                        false,
+                    )
+                };
+                if provider_account_profiles
+                    .login_is_vault_credential(
+                        &owner_user_id,
+                        &account.provider,
+                        &account.account_profile,
+                    )
+                    .map_err(unavailable)?
+                {
+                    vault_logins.push(
+                        provider_account_profiles
+                            .export_vault_login(
+                                config,
+                                &owner_user_id,
+                                &account.provider,
+                                &account.account_profile,
+                                &crate::account_profile::VaultLoginSeal {
+                                    source_private_key: &config.relay_private_key,
+                                    target_public_key: &ticket.target.relay_public_key,
+                                    context_id: &plan.context_id,
+                                    source_kernel_id: &config.daemon_id,
+                                    target_kernel_id: &ticket.target.kernel_id,
+                                },
+                            )
+                            .map_err(vault_login_export_error)?,
+                    );
+                    continue;
+                }
+                let materialization = provider_account_profiles
+                    .export_managed_context_materialization(
+                        &owner_user_id,
+                        &account.provider,
+                        &account.account_profile,
+                    )
+                    .map_err(|_| {
                         outbound_service_error(
                             format!(
                                 "selected {} provider account `{}` has no transferable credentials",
@@ -1046,84 +1092,42 @@ fn prepare_managed_context_package_for_ticket(
                             ),
                             false,
                         )
-                    };
-                    if provider_account_profiles
-                        .login_is_vault_credential(
-                            &owner_user_id,
-                            &account.provider,
-                            &account.account_profile,
-                        )
-                        .map_err(unavailable)?
-                    {
-                        vault_logins.push(
-                            provider_account_profiles
-                                .export_vault_login(
-                                    config,
-                                    &owner_user_id,
-                                    &account.provider,
-                                    &account.account_profile,
-                                    &crate::account_profile::VaultLoginSeal {
-                                        source_private_key: &config.relay_private_key,
-                                        target_public_key: &ticket.target.relay_public_key,
-                                        context_id: &plan.context_id,
-                                        source_kernel_id: &config.daemon_id,
-                                        target_kernel_id: &ticket.target.kernel_id,
-                                    },
-                                )
-                                .map_err(vault_login_export_error)?,
-                        );
-                        continue;
-                    }
-                    let materialization = provider_account_profiles
-                        .export_managed_context_materialization(
-                            &owner_user_id,
-                            &account.provider,
-                            &account.account_profile,
-                        )
-                        .map_err(|_| {
-                            outbound_service_error(
-                                format!(
-                                "selected {} provider account `{}` has no transferable credentials",
-                                account.provider, account.account_profile
-                            ),
-                                false,
-                            )
-                        })?;
-                    provider_account_profiles
-                        .record_credential_issued(&owner_user_id, &materialization)
-                        .map_err(|error| outbound_service_error(error.to_string(), false))?;
-                    append_bounded_provider_account_materialization(
-                        &mut materializations,
-                        &mut serialized_component_bytes,
-                        materialization,
-                    )?;
-                }
-                // Row 582: logins that live in the Vault need a Vault to land in. A kernel context
-                // carries the source Vault itself; without one, the target creates its own from
-                // this kernel's key, sealed for it, the way a client-created Vault is made.
-                let vault_seed = if !vault_logins.is_empty()
-                    && plan.kernel_context == ManagedContextKernelSelection::Empty
-                {
-                    Some(Box::new(
-                        crate::secret::export_vault_key_seed(
-                            &config.user_config.credential_vault.path,
-                            &config.daemon_id,
-                            &config.relay_private_key,
-                            &ticket.target.kernel_id,
-                            &ticket.target.relay_public_key,
-                        )
-                        .map_err(vault_login_export_error)?,
-                    ))
-                } else {
-                    None
-                };
-                ManagedContextPackageProviderAccounts::Selected {
-                    materializations,
-                    vault_logins,
-                    vault_seed,
-                }
+                    })?;
+                provider_account_profiles
+                    .record_credential_issued(&owner_user_id, &materialization)
+                    .map_err(|error| outbound_service_error(error.to_string(), false))?;
+                append_bounded_provider_account_materialization(
+                    &mut materializations,
+                    &mut serialized_component_bytes,
+                    materialization,
+                )?;
             }
-        };
+            // Row 582: logins that live in the Vault need a Vault to land in. A kernel context
+            // carries the source Vault itself; without one, the target creates its own from
+            // this kernel's key, sealed for it, the way a client-created Vault is made.
+            let vault_seed = if !vault_logins.is_empty()
+                && plan.kernel_context == ManagedContextKernelSelection::Empty
+            {
+                Some(Box::new(
+                    crate::secret::export_vault_key_seed(
+                        &config.user_config.credential_vault.path,
+                        &config.daemon_id,
+                        &config.relay_private_key,
+                        &ticket.target.kernel_id,
+                        &ticket.target.relay_public_key,
+                    )
+                    .map_err(vault_login_export_error)?,
+                ))
+            } else {
+                None
+            };
+            ManagedContextPackageProviderAccounts::Selected {
+                materializations,
+                vault_logins,
+                vault_seed,
+            }
+        }
+    };
     let git_credentials = match &plan.git_credentials {
         ManagedContextGitCredentialSelection::None => ManagedContextPackageGitCredentials::None,
         selection @ ManagedContextGitCredentialSelection::Selected { .. } => {
@@ -2030,30 +2034,6 @@ impl Drop for ArtifactRootCleanup {
     }
 }
 
-/// The accounts a package carries, in the plan's order. `All` (row 582) is resolved here, on the
-/// source, to every login the owner holds; a plan that selects nothing, or an `All` for an owner
-/// with no login, carries none. A login that cannot move is not left out: the export that follows
-/// refuses and names it.
-fn source_selected_accounts(
-    config: &DaemonConfig,
-    provider_account_profiles: &crate::account_profile::ProviderAccountProfileRegistry,
-    selection: &ManagedContextProviderAccountSelection,
-) -> Result<Option<Vec<crate::managed_context::package::ManagedContextProviderAccount>>, DaemonError>
-{
-    match selection {
-        ManagedContextProviderAccountSelection::None => Ok(None),
-        ManagedContextProviderAccountSelection::Selected { accounts } => Ok(Some(accounts.clone())),
-        ManagedContextProviderAccountSelection::All => {
-            let owner_user_id = source_account_owner(config)?;
-            let accounts = crate::runtime::provider_account_portability::all_owner_accounts(
-                provider_account_profiles,
-                &owner_user_id,
-            )?;
-            Ok((!accounts.is_empty()).then_some(accounts))
-        }
-    }
-}
-
 /// A locked Vault is the owner's to open and the same export is repeated afterwards.
 fn source_account_owner(config: &DaemonConfig) -> Result<String, DaemonError> {
     let cloud_user_id = config
@@ -2103,11 +2083,9 @@ fn package_export_reads_vault(
 ) -> Result<bool, DaemonError> {
     let plan = ticket.context_plan.package_binding();
     let mut uses_vault = plan.kernel_context == ManagedContextKernelSelection::SourceKernel;
-    if let Some(accounts) =
-        source_selected_accounts(config, provider_account_profiles, &plan.provider_accounts)?
-    {
+    if let ManagedContextProviderAccountSelection::Selected { accounts } = &plan.provider_accounts {
         let owner_user_id = source_account_owner(config)?;
-        for account in &accounts {
+        for account in accounts {
             uses_vault |= provider_account_profiles
                 .login_is_vault_credential(
                     &owner_user_id,
@@ -2440,10 +2418,11 @@ mod tests {
         let source_thumbprint = public_key_thumbprint(&config_a.relay_public_key);
         let ticket = ManagedContextTransferTicket {
             environment_id: "environment-b".into(),
-            context_plan: ManagedKernelContextPlan::all_providers_for_tests(
+            context_plan: ManagedKernelContextPlan::provider_accounts_for_tests(
                 "context-fresh-unopened-vault",
                 "kernel-a",
                 &source_thumbprint,
+                &[("claude", &profile.profile_id)],
             ),
             target: ManagedContextTransferTarget {
                 relay_realm_id: "realm".into(),

@@ -50,7 +50,6 @@ fn relay_status_control_capabilities_are_versioned_and_hashed() {
             "vault_entry_copy_v1",
             "viewer_density_stills_v1",
             "display_resize_rebind_v1",
-            "managed_context_all_providers_v1",
             "agent_machine_install_v1"
         ])
     );

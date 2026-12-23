@@ -273,6 +273,12 @@ impl KernelRuntimeState {
                 ))
             }
         };
+        let description = match request {
+            ControlPlaneRequest::Acquire { logins, .. } => {
+                format!("{description} {}", self.logins_sentence(logins))
+            }
+            _ => description,
+        };
         let description = match outside_limits {
             Some(reason) => format!("{description} Asked because {reason}."),
             None => description,
@@ -861,7 +867,7 @@ pub(crate) fn machine_tool_specs() -> Vec<crate::transport::runtime_tools::Runti
     let schema = |properties, required| serde_json::json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
     [
         ("chariox.machines.options", "Machines you can acquire: class_id, region, size, rate, architecture, and stock. Filter by query (class, region, architecture, or note), region, architecture, min_vcpu, min_ram_gb, and max_rate_per_minute_micros.", schema(serde_json::json!({"query":{"type":"string"},"region":{"type":"string"},"architecture":{"type":"string"},"min_vcpu":{"type":"integer","minimum":1},"min_ram_gb":{"type":"integer","minimum":1},"max_rate_per_minute_micros":{"type":"integer","minimum":0}}),serde_json::json!([]))),
-        ("chariox.machines.acquire", "Acquire a machine to run work elsewhere. Pass class_id (and region when the class is offered in several) from chariox.machines.options; nothing is picked for you. One out of stock is refused with those in stock. The kernel asks the owner first unless they let agents acquire without asking: then any size goes ahead with no card while the day's cost stays within their daily budget (the Room records class, rate and cost); otherwise the card says why. Unanswered after 60 s it returns waiting_for_owner and the answer (approved, denied, timed_out) reaches your inbox: call again with the same request_id. Returns allocation_ref; poll status until access is available, then reach the kernel with Room commands. timeout_s is the hard stop; release when done. Reuse request_id to retry after a lost response, timeout or refusal: it keeps the first try's option and returns the accepted allocation. Use a new one only when a refusal says the service closed the old one. Say in purpose, in one line, what it is for.", schema(serde_json::json!({"request_id":{"type":"string"},"class_id":{"type":"string"},"region":{"type":"string"},"timeout_s":{"type":"integer","minimum":1},"purpose":{"type":"string"}}),serde_json::json!([]))),
+        ("chariox.machines.acquire", "Acquire a machine to run work elsewhere. Pass class_id (and region when the class is offered in several) from chariox.machines.options; nothing is picked for you. One out of stock is refused with those in stock. The kernel asks the owner first unless they let agents acquire without asking: then any size goes ahead with no card while the day's cost stays within their daily budget (the Room records class, rate and cost); otherwise the card says why. Unanswered after 60 s it returns waiting_for_owner and the answer (approved, denied, timed_out) reaches your inbox: call again with the same request_id. Returns allocation_ref; poll status until access is available, then reach the kernel with Room commands. timeout_s is the hard stop; release when done. Reuse request_id to retry after a lost response, timeout or refusal: it keeps the first try's option and returns the accepted allocation. Use a new one only when a refusal says the service closed the old one. Say in purpose, in one line, what it is for. No login is copied unless logins names it (provider, account_profile); the owner sees which.", schema(serde_json::json!({"request_id":{"type":"string"},"class_id":{"type":"string"},"region":{"type":"string"},"timeout_s":{"type":"integer","minimum":1},"purpose":{"type":"string"},"logins":{"type":"array","items":{"type":"object","properties":{"provider":{"type":"string"},"account_profile":{"type":"string"}},"required":["provider","account_profile"],"additionalProperties":false}}}),serde_json::json!([]))),
         ("chariox.machines.status", "Read an allocation by allocation_ref (state, verified target kernel, build toolchain), read a local acquire request by request_id without calling the service, or pass neither to list the owner's live allocations (ref, class, region, state, created, hard stop). Charges continue until deletion is confirmed.", schema(serde_json::json!({"allocation_ref":{"type":"string"},"request_id":{"type":"string"}}),serde_json::json!([]))),
         ("chariox.machines.release", "Delete an acquired machine when its work is finished. Returns the allocation state; poll status until deleted to confirm the allocation has ended.", schema(serde_json::json!({"allocation_ref":{"type":"string"}}),serde_json::json!(["allocation_ref"]))),
     ].into_iter().map(|(name,description,input_schema)|RuntimeToolSpec{name:name.into(),description:description.into(),input_schema}).collect()
@@ -892,6 +898,7 @@ impl KernelRuntimeState {
             region: Option<String>,
             timeout_s: Option<u64>,
             purpose: Option<String>,
+            logins: Option<Vec<crate::local::MachineLogin>>,
             scope: Option<crate::local::LimitScope>,
             machines_at_once: Option<u32>,
             spend_per_day_micros: Option<u64>,
@@ -904,7 +911,7 @@ impl KernelRuntimeState {
         let args: Args = serde_json::from_value(args).map_err(|_| {
             acquisition_error(
                 "invalid_request",
-                "Use request_id, class_id, region, timeout_s and purpose for acquire, allocation_ref or request_id for status, allocation_ref for release, scope, machines_at_once and spend_per_day_micros for set_limits, query, region, architecture, min_vcpu, min_ram_gb and max_rate_per_minute_micros for options, and no arguments for limits",
+                "Use request_id, class_id, region, timeout_s, purpose and logins (provider and account_profile each) for acquire, allocation_ref or request_id for status, allocation_ref for release, scope, machines_at_once and spend_per_day_micros for set_limits, query, region, architecture, min_vcpu, min_ram_gb and max_rate_per_minute_micros for options, and no arguments for limits",
             )
         })?;
         let runs = self
@@ -945,6 +952,7 @@ impl KernelRuntimeState {
                 region: args.region.clone(),
                 timeout_s: args.timeout_s,
                 purpose: args.purpose.clone(),
+                logins: args.logins.clone(),
             },
             "chariox.machines.status" => MachineAcquisitionRequest::Status {
                 allocation_ref: args.allocation_ref.clone(),
@@ -1186,6 +1194,7 @@ impl KernelRuntimeState {
                 region,
                 timeout_s,
                 purpose,
+                logins,
             } => {
                 let daemon_id = self.owned.config_projection.snapshot().daemon_id;
                 let (request_id, service_request_id, _anonymous_guard) = match request_id {
@@ -1209,6 +1218,7 @@ impl KernelRuntimeState {
                                 option_region: preview.region().map(str::to_owned),
                                 timeout_s,
                                 purpose: pending::normalize_purpose(purpose.as_deref()),
+                                logins: logins.clone(),
                             };
                             let join_in_flight = !self.no_ask_enabled();
                             let (request_id, service_request_id, guard) = self
@@ -1235,8 +1245,8 @@ impl KernelRuntimeState {
                 if let Some(slot) = resolved_request_id {
                     *slot = Some(request_id.clone());
                 }
-                let option =
-                    self.acquire_option(key, &request_id, &capability, class_id, region)?;
+                let (option, logins) =
+                    self.acquire_option(key, &request_id, &capability, class_id, region, logins)?;
                 let _card_tag = self
                     .owned
                     .pending_machine_acquires
@@ -1252,6 +1262,7 @@ impl KernelRuntimeState {
                         class_id: option.class_id().map(str::to_owned),
                         region: option.region().map(str::to_owned),
                         timeout_s,
+                        logins: logins.clone(),
                     },
                     format!("machine:{service_request_id}:acquire"),
                 )
@@ -1288,7 +1299,7 @@ impl KernelRuntimeState {
                         "The service returned no allocation",
                     ));
                 };
-                self.accept_acquire_option(key, &request_id, &option, allocation_ref)?;
+                self.accept_acquire_option(key, &request_id, &option, &logins, allocation_ref)?;
                 // The service decides whether the choice can be acquired, and replays a retry of one it accepted.
                 let chosen = match option {
                     AcquireOption::Named { class_id, region } => MachineAcquisitionChoice::Option {
@@ -1307,6 +1318,7 @@ impl KernelRuntimeState {
                     allocation,
                     chosen,
                     estimate: MachineAcquisitionEstimate::unknown(),
+                    logins,
                 })
             }
             MachineAcquisitionRequest::Status {
@@ -1439,6 +1451,7 @@ mod choice;
 pub(crate) mod limits;
 #[cfg(test)]
 mod limits_tests;
+pub(crate) mod logins;
 pub(in crate::runtime::state) mod pending;
 mod request_status;
 #[cfg(test)]

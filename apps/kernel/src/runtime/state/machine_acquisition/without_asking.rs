@@ -32,6 +32,8 @@ pub(crate) struct AcquisitionHold {
     agent_id: String,
     request_id: String,
     registered: Registered,
+    /// Told to the Room with the machine: nobody saw a card that names them.
+    logins: Vec<crate::local::MachineLogin>,
 }
 
 impl AcquisitionHold {
@@ -167,13 +169,15 @@ impl KernelRuntimeState {
         capability: Option<&MachineAllocationCapability>,
         bound: &limits::AccountBound,
     ) -> Result<Admission, DaemonError> {
-        let (request_id, job_ref) = match request {
-            ControlPlaneRequest::Acquire { request_id, .. } => (request_id, None),
+        let (request_id, job_ref, logins) = match request {
+            ControlPlaneRequest::Acquire {
+                request_id, logins, ..
+            } => (request_id, None, logins.clone()),
             ControlPlaneRequest::AcquireJob {
                 request_id,
                 job_ref,
                 ..
-            } => (request_id, Some(job_ref)),
+            } => (request_id, Some(job_ref), Vec::new()),
             _ => return Ok(Admission::Off),
         };
         let hold = |registered| {
@@ -181,6 +185,7 @@ impl KernelRuntimeState {
                 agent_id: agent.into(),
                 request_id: request_id.clone(),
                 registered,
+                logins: logins.clone(),
             })
         };
         let store = &self.owned.durable_state_store;
@@ -289,7 +294,7 @@ impl KernelRuntimeState {
     ) -> Result<ControlPlaneResponse, DaemonError> {
         match &sent {
             Ok(ControlPlaneResponse::Machine { allocation_ref, .. }) => {
-                self.accept_acquired_machine(hold.key(), allocation_ref);
+                self.accept_acquired_machine(hold.key(), allocation_ref, Some(&hold.logins));
             }
             Err(error) if crate::runtime::cloud_api_client::cloud_error_is_refusal(error) => {
                 self.withdraw_acquisition(hold);
@@ -327,7 +332,7 @@ impl KernelRuntimeState {
         let key = AcquisitionKey::Job(job_ref.into());
         match found {
             Some((allocation_ref, machine_state)) => {
-                self.accept_acquired_machine(key, allocation_ref);
+                self.accept_acquired_machine(key, allocation_ref, None);
                 self.observe_acquired_machine(
                     allocation_ref,
                     machine_state,
@@ -402,7 +407,13 @@ impl KernelRuntimeState {
         }
     }
 
-    fn accept_acquired_machine(&self, key: AcquisitionKey, allocation_ref: &str) {
+    /// `logins` is what the request named; a restart that finds the machine again no longer knows.
+    fn accept_acquired_machine(
+        &self,
+        key: AcquisitionKey,
+        allocation_ref: &str,
+        logins: Option<&[crate::local::MachineLogin]>,
+    ) {
         if !self.record_acquired_machine(AcquiredMachineWrite::Accept {
             key,
             allocation_ref: allocation_ref.into(),
@@ -430,10 +441,14 @@ impl KernelRuntimeState {
         self.tell_room(
             &machine,
             format!(
-                "{} acquired {} without asking at {} per minute. Running without asking: {running}; spent today: {}.",
+                "{} acquired {} without asking at {} per minute.{} Running without asking: {running}; spent today: {}.",
                 capitalized(&self.agent_name(&machine.agent_id)),
                 machine.class_id,
                 amount(machine.rate_micros, &machine.currency),
+                logins
+                    .filter(|_| machine.job_ref.is_none())
+                    .map(|logins| format!(" {}", self.logins_sentence(logins)))
+                    .unwrap_or_default(),
                 amount(spent, &machine.currency),
             ),
         );

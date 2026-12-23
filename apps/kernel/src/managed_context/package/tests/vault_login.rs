@@ -1769,7 +1769,18 @@ fn a_retry_after_a_rollback_that_left_files_behind_imports_the_same_package() {
     request.plan.context_id = context_id.to_string();
     request.plan.development = ManagedContextDevelopmentSelection::Empty;
     request.development = ManagedContextPackageDevelopment::Empty;
-    request.plan.provider_accounts = ManagedContextProviderAccountSelection::All;
+    request.plan.provider_accounts = ManagedContextProviderAccountSelection::Selected {
+        accounts: vec![
+            ManagedContextProviderAccount {
+                provider: "claude".into(),
+                account_profile: profile_id.clone(),
+            },
+            ManagedContextProviderAccount {
+                provider: "codex".into(),
+                account_profile: codex.profile_id.clone(),
+            },
+        ],
+    };
     request.provider_accounts = ManagedContextPackageProviderAccounts::Selected {
         materializations: vec![codex_login],
         vault_logins,

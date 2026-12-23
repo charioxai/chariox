@@ -121,9 +121,9 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: "machine options", brief: "List the machines you can acquire", flags: [{ name: "--query", value: "WORDS" }, { name: "--region", value: "REGION" }, { name: "--arch", value: "ARCH" }, { name: "--min-vcpu", value: "N" }, { name: "--min-ram-gb", value: "N" }, { name: "--max-rate", value: "AMOUNT" }, KERNEL, TIMEOUT, SOCKET], summary: "the machines you can acquire now: class, region, size, rate per minute, architecture and whether each is in stock; one row per class and region. To search a long list, each filter narrows it: --query (words in the class, region, architecture or note), --region, --arch (e.g. x86_64 or arm64), --min-vcpu, --min-ram-gb, --max-rate (per minute, in the account's currency)" },
   {
     name: "machine acquire", brief: "Acquire a machine",
-    flags: [{ name: "--region", value: "auto|REGION" }, { name: "--request-id", value: "ID" }, KERNEL, TIMEOUT, SOCKET],
+    flags: [{ name: "--region", value: "auto|REGION" }, { name: "--request-id", value: "ID" }, { name: "--logins", value: "PROVIDER/ACCOUNT,..." }, KERNEL, TIMEOUT, SOCKET],
     args: ["CLASS"],
-    summary: "acquire a machine of CLASS (and REGION when the class is offered in several); prints the allocation with its state. Reuse --request-id to retry after a lost answer or a refusal: it returns the machine the first try got and never acquires twice; use a new one only when the answer says the old one was closed. When the person asked to approve agent acquisitions, their card is raised and this waits for the answer",
+    summary: "acquire a machine of CLASS (and REGION when the class is offered in several); prints the allocation with its state. Reuse --request-id to retry after a lost answer or a refusal: it returns the machine the first try got and never acquires twice; use a new one only when the answer says the old one was closed. When the person asked to approve agent acquisitions, their card is raised and this waits for the answer. No login is copied to the machine unless --logins names it; the card and the answer say which",
     note: "Charges continue until the machine is deleted: run machine release when finished.",
   },
   {

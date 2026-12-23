@@ -110,7 +110,7 @@ enum ManagedKernelProviderAccounts {
     Selected {
         accounts: Vec<ManagedKernelProviderAccount>,
     },
-    /// Row 582: every login of the owner on the source kernel, resolved when it exports.
+    /// Only in the records of machines ordered before row 1868; see `ManagedContextProviderAccountSelection::All`.
     All,
 }
 
@@ -583,25 +583,6 @@ impl ManagedKernelContextPlan {
         plan
     }
 
-    /// A fresh machine (`kernel_context: Empty`) installing all provider logins from a source kernel.
-    #[cfg(test)]
-    pub(crate) fn all_providers_for_tests(
-        context_id: &str,
-        source_kernel_id: &str,
-        source_key_thumbprint: &str,
-    ) -> Self {
-        let mut plan = Self::provider_accounts_for_tests(
-            context_id,
-            source_kernel_id,
-            source_key_thumbprint,
-            &[],
-        );
-        plan.provider_accounts = ManagedKernelProviderAccounts::All;
-        plan.kernel_context = ManagedKernelContextSelection::Empty;
-        plan.plan_digest = plan.compute_digest().expect("test plan digest");
-        plan
-    }
-
     #[cfg(test)]
     pub(crate) fn empty_for_tests(context_id: &str) -> Self {
         let mut plan = Self {
@@ -964,29 +945,20 @@ mod tests {
         })
     }
 
+    /// A machine rented before row 1868 keeps "all" in its receipt, and its source in the saved
+    /// order: both must open after an update.
     #[test]
-    fn an_all_providers_plan_needs_a_source_and_has_its_own_digest() {
-        let all = plan_with_providers(serde_json::json!({"kind": "all"}), a_source());
-        all.validate().expect("an all plan with a source is valid");
-        assert!(!all.is_empty());
+    fn a_plan_recorded_before_logins_were_named_still_opens() {
+        let recorded = plan_with_providers(serde_json::json!({"kind": "all"}), a_source());
+        recorded.validate().expect("the record is valid");
         assert!(matches!(
-            all.package_binding().provider_accounts,
+            recorded.package_binding().provider_accounts,
             ManagedContextProviderAccountSelection::All
         ));
-        assert_ne!(
-            all.plan_digest,
-            plan_with_providers(serde_json::json!({"kind": "none"}), a_source()).plan_digest
-        );
-        assert!(
-            plan_with_providers(serde_json::json!({"kind": "all"}), serde_json::Value::Null)
-                .validate()
-                .is_err(),
-            "the source holds the logins, so `all` without one is inconsistent"
-        );
     }
 
     #[test]
-    fn an_empty_selected_list_is_refused_for_the_selection_and_all_does_not_loosen_it() {
+    fn an_empty_selected_list_is_refused() {
         let selected = |accounts: serde_json::Value| {
             plan_with_providers(
                 serde_json::json!({"kind": "selected", "accounts": accounts}),

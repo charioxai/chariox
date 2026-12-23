@@ -1127,6 +1127,7 @@ async fn a_retry_that_fails_reauthorization_keeps_a_lost_answer_counted() {
         class_id: Some("small".into()),
         region: Some("north".into()),
         timeout_s: None,
+        logins: Vec::new(),
     };
     let without_asking::Admission::Within(hold) = state
         .admit_without_asking(&room, &agent, &retry, None, &limits::AccountBound::None)

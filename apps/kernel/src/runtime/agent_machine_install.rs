@@ -1088,8 +1088,15 @@ mod tests {
                 class_id: None,
                 region: None,
                 timeout_s: None,
+                logins: Vec::new(),
             }),
         );
+        let selection = crate::local::ProviderAccountTransferSelection::Selected {
+            accounts: vec![crate::local::ProviderAccountTransferProfile {
+                provider: "claude".into(),
+                account_profile: profile.profile_id.clone(),
+            }],
+        };
         // Without a Room session, a closed Vault is refused BEFORE paying for the machine.
         let err = crate::runtime::provider_account_portability::execute_authorized_preflight(
             &runtime,
@@ -1097,7 +1104,7 @@ mod tests {
             &profiles,
             &command,
             &crate::local::PreflightProviderAccountPortabilityRequest {
-                provider_accounts: crate::local::ProviderAccountTransferSelection::All,
+                provider_accounts: selection.clone(),
                 kernel_context:
                     crate::managed_context::package::ManagedContextKernelSelection::Empty,
                 launch_id: Some(launch_id.into()),
@@ -1126,7 +1133,7 @@ mod tests {
             &profiles,
             &command,
             &crate::local::PreflightProviderAccountPortabilityRequest {
-                provider_accounts: crate::local::ProviderAccountTransferSelection::All,
+                provider_accounts: selection.clone(),
                 kernel_context:
                     crate::managed_context::package::ManagedContextKernelSelection::Empty,
                 launch_id: Some(launch_id.into()),
@@ -1859,6 +1866,23 @@ mod tests {
         );
     }
 
+    /// A login the export can read, so an install only fails for the target it cannot reach.
+    fn stand_in_codex_login(app: &crate::DaemonApp) -> String {
+        let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+        let profiles = app.provider_account_profile_registry();
+        let profile = profiles
+            .create_managed(owner, "codex", "Stand-in")
+            .expect("create stand-in login");
+        let environment = profiles
+            .resolve_environment(owner, "codex", &profile.profile_id)
+            .expect("resolve stand-in login");
+        let home = std::path::Path::new(&environment["CODEX_HOME"]);
+        std::fs::create_dir_all(home).expect("create stand-in home");
+        std::fs::write(home.join("auth.json"), r#"{"token":"stand-in"}"#)
+            .expect("write stand-in login");
+        profile.profile_id
+    }
+
     #[tokio::test]
     async fn transient_retryable_install_failure_followed_by_success_never_reports_stopped() {
         use crate::runtime::terminal_pairings::public_key_thumbprint;
@@ -1889,14 +1913,17 @@ mod tests {
             kernel_credential: Some("synthetic-defer-credential".into()),
             ..Default::default()
         });
+        let app = crate::DaemonApp::bootstrap(config.clone()).expect("bootstrap test app");
+        let login = stand_in_codex_login(&app);
         let target_private = crate::transport::relay_crypto::generate_private_key_base64();
         let target_public =
             crate::transport::relay_crypto::public_key_from_private_key_base64(&target_private)
                 .expect("valid X25519 target public key");
-        let plan = ManagedKernelContextPlan::all_providers_for_tests(
+        let plan = ManagedKernelContextPlan::provider_accounts_for_tests(
             "ctx-defer-stopped",
             &config.daemon_id,
             &public_key_thumbprint(&config.relay_public_key),
+            &[("codex", &login)],
         );
         let ticket = ManagedContextTransferTicket {
             environment_id: "env-defer".to_string(),
@@ -1975,7 +2002,6 @@ mod tests {
             }
         });
 
-        let app = crate::DaemonApp::bootstrap(config).expect("bootstrap test app");
         let router = Arc::new(
             crate::runtime::router::CommandRouter::with_interactive_capacity(
                 Arc::new(tokio::sync::Mutex::new(app)),
@@ -2104,14 +2130,17 @@ mod tests {
             kernel_credential: Some("synthetic-exhaust-credential".into()),
             ..Default::default()
         });
+        let app = crate::DaemonApp::bootstrap(config.clone()).expect("bootstrap test app");
+        let login = stand_in_codex_login(&app);
         let target_private = crate::transport::relay_crypto::generate_private_key_base64();
         let target_public =
             crate::transport::relay_crypto::public_key_from_private_key_base64(&target_private)
                 .expect("valid X25519 target public key");
-        let plan = ManagedKernelContextPlan::all_providers_for_tests(
+        let plan = ManagedKernelContextPlan::provider_accounts_for_tests(
             "ctx-exhaust-stopped",
             &config.daemon_id,
             &public_key_thumbprint(&config.relay_public_key),
+            &[("codex", &login)],
         );
         let ticket = ManagedContextTransferTicket {
             environment_id: "env-exhaust".to_string(),
@@ -2187,7 +2216,6 @@ mod tests {
             }
         });
 
-        let app = crate::DaemonApp::bootstrap(config).expect("bootstrap test app");
         let router = Arc::new(
             crate::runtime::router::CommandRouter::with_interactive_capacity(
                 Arc::new(tokio::sync::Mutex::new(app)),
