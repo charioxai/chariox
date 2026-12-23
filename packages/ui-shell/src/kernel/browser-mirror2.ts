@@ -24,6 +24,7 @@ import { isTileInk, paddingOrigin, paintTileInk, tileOutsideBox } from './browse
 import type { Mirror2RegionSend, Mirror2RegionSlot } from './browser-mirror2-regions.js'
 import { Mirror2Wheel } from './browser-mirror2-wheel.js'
 import { WheelScrollAccumulator } from '../screenshot/wheel-scroll.js'
+import { isCaptureShortcut, startScreenshotCapture } from '../screenshot/overlay.js'
 import { Mirror2Navigation, documentModeOf, pressesMirrorLink, writeDocumentMode, type Mirror2HistorySave } from './browser-mirror2-navigation.js'
 import { browserLayoutDeltaProtocolVersion, webFeatureMinimumProtocolVersion } from '@chariox/kernel-transport/web-feature-protocol'
 import { notePageFrame, notePageSite, pageOfFrame, staysOnSite } from './mirror-input-page.js'
@@ -2126,8 +2127,12 @@ export class BrowserMirror2Renderer {
     // Rows 497/489: the person's own pointer or key in any mirrored document, nested frames too (foreground claim). Not focus:
     // the renderer itself moves focus when a packet does (takeFocus), and that event is trusted too.
     for (const type of ['pointerdown', 'keydown']) doc.addEventListener(type, event => { if (event.isTrusted && !this.disposed) this.activity?.() }, true)
-    // A held (inert) frame can retain native keyboard focus, which `on` below ignores: its keys are typed ahead.
-    doc.addEventListener('keydown', event => { this.typedAhead(event as KeyboardEvent) }, true)
+    // A held (inert) frame can retain native keyboard focus, which `on` below ignores: capture shortcuts still arm, and plain keys are typed ahead.
+    doc.addEventListener('keydown', event => {
+      const key = event as KeyboardEvent
+      if (isCaptureShortcut(key) && startScreenshotCapture(key)) { key.preventDefault(); key.stopImmediatePropagation(); return }
+      this.typedAhead(key)
+    }, true)
     const on = (type: string, fn: (event: Event) => void): void => doc.addEventListener(type, event => {
       if (this.disposed || !this.navigation.painted) return
       // A held/retired iframe can retain native keyboard focus. Its event may

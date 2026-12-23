@@ -4,9 +4,11 @@ import type { captureNotice as createCaptureNotice } from "./capture-notice.js"
 import type { RegionOverlay } from "./region-overlay.js"
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 
-const mac=/Mac|iPhone|iPad/.test(navigator.platform)
 /** Cmd+Shift+S on macOS, Ctrl+Shift+S elsewhere (Super+S belongs to the OS, plain Cmd+S is Save). */
-export const isCaptureShortcut=(event: KeyboardEvent)=>event.shiftKey&&!event.altKey&&(mac ? event.metaKey&&!event.ctrlKey : event.ctrlKey&&!event.metaKey)&&event.key.toLowerCase()==="s"
+export const isCaptureShortcut=(event: KeyboardEvent, platform = globalThis.window?.navigator.platform ?? globalThis.navigator?.platform ?? "")=>{
+  const mac=/Mac|iPhone|iPad/.test(platform)
+  return event.shiftKey&&!event.altKey&&(mac ? event.metaKey&&!event.ctrlKey : event.ctrlKey&&!event.metaKey)&&event.key.toLowerCase()==="s"
+}
 
 let armRequest: (() => void) | null = null
 const armListeners = new Set<() => void>()
@@ -51,6 +53,8 @@ export function mountScreenshotCapture(deps: CaptureDeps): (()=>void) | undefine
     )
   }
   const arm=()=>{
+    // Re-hook iframes whose document was rewritten (document.open) before opening so Escape inside them cancels too.
+    hook()
     // Escape, a window blur or unmounting while the overlay's code loads drops this arm.
     const version=++arming
     Promise.all([regionCode(),ensureNotice()]).then(([{regionOverlay},loadedNotice])=>{
@@ -68,8 +72,9 @@ export function mountScreenshotCapture(deps: CaptureDeps): (()=>void) | undefine
   // Focus moving into a page frame of this same document is not a lost window; only a real window blur cancels.
   const blur=()=>{if(document.hasFocus())return;if(region?.active())console.debug("[chariox:browser-diagnostic]",JSON.stringify({event:"capture_blur",document_focused:document.hasFocus()}));++arming;region?.cancel()}
   // The shortcut must also work while the focus is inside a same-origin page frame (the mirrored Browser page).
-  const frames=new Map<Document,{frame: Element; watcher: MutationObserver}>()
-  const rehook=["load","pointerdown","focusin"]
+  const frames=new Map<Document,{frame: HTMLIFrameElement; root: Element; watcher: MutationObserver}>()
+  const frameLoaders=new Set<HTMLIFrameElement>()
+  const rehook=["load","pointerdown","focusin","focusout"]
   const unhook=(doc: Document)=>{
     doc.removeEventListener("keydown",keydown,true);for(const type of rehook)doc.removeEventListener(type,onActivity,true)
     frames.get(doc)?.watcher.disconnect();frames.delete(doc)
@@ -88,11 +93,13 @@ export function mountScreenshotCapture(deps: CaptureDeps): (()=>void) | undefine
   }
   // Child frames are separate documents: walk into every accessible one (nested mirrored iframes included).
   const hook=(root: Document=document)=>{
-    // Mirror navigation replaces frame documents: let go of those that no longer back their frame.
-    if(frames.size>0)for(const [doc,{frame}] of frames){let current: Document | null=null;try{current=(frame as HTMLIFrameElement).contentDocument}catch{ /* cross-origin iframe documents are unreadable */ };if(!frame.isConnected||current!==doc)unhook(doc)}
+    // Mirror navigation replaces frame documents or rewrites them with document.open() (wiping listeners while keeping the same Document reference).
+    if(frames.size>0)for(const [doc,{frame,root:docRoot}] of frames){let current: Document | null=null;try{current=frame.contentDocument}catch{ /* cross-origin iframe documents are unreadable */ };if(!frame.isConnected||current!==doc||current.documentElement!==docRoot)unhook(doc)}
+    if(frameLoaders.size>0)for(const frame of frameLoaders){if(!frame.isConnected){frame.removeEventListener("load",onActivity);frameLoaders.delete(frame)}}
     const iframes=root.getElementsByTagName("iframe")
     for(let index=0;index<iframes.length;index++){
       const frame=iframes[index]!
+      if(!frameLoaders.has(frame)){frame.addEventListener("load",onActivity);frameLoaders.add(frame)}
       let doc: Document | null=null
       try{doc=frame.contentDocument}catch{ /* cross-origin iframe documents are unreadable */ }
       // A document still being created has no root element to observe; the next load re-walks it.
@@ -102,7 +109,7 @@ export function mountScreenshotCapture(deps: CaptureDeps): (()=>void) | undefine
         for(const type of rehook)doc.addEventListener(type,onActivity,{capture:true,passive:true})
         const childDoc=doc
         const watcher=new MutationObserver(records=>{if(hasRelevantMutation(records,childDoc))hook(childDoc)})
-        watcher.observe(doc.documentElement,{childList:true,subtree:true});frames.set(doc,{frame,watcher})
+        watcher.observe(doc.documentElement,{childList:true,subtree:true});frames.set(doc,{frame,root:doc.documentElement,watcher})
       }
       hook(doc)
     }
@@ -117,6 +124,8 @@ export function mountScreenshotCapture(deps: CaptureDeps): (()=>void) | undefine
     disposed=true;armRequest=null;for(const listener of armListeners)listener()
     notice?.dispose();notice=null;++arming;region?.cancel();window.removeEventListener("keydown",keydown,true);window.removeEventListener("blur",blur)
     observer.disconnect();for(const type of rehook)document.removeEventListener(type,onActivity,true)
+    for(const frame of frameLoaders)frame.removeEventListener("load",onActivity)
+    frameLoaders.clear()
     for(const doc of Array.from(frames.keys()))unhook(doc)
   }
 }

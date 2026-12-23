@@ -143,3 +143,21 @@ test("bindBrowserCanvasInput ignores IME Process/keyCode 229 Enter keydowns so c
     unbind()
   }
 })
+
+test("bindBrowserCanvasInput does not forward the capture shortcut to remote Chrome on macOS or Linux/Windows", () => {
+  for (const [platform, mods] of [
+    ["MacIntel", { metaKey: true, shiftKey: true }],
+    ["Linux x86_64", { ctrlKey: true, shiftKey: true }],
+  ] as const) {
+    const { sink, sent, unbind } = setup(platform)
+    try {
+      const enter = sink.dispatch("keydown", { key: "Enter" })
+      assert.equal(enter.defaultPrevented, true)
+      const shortcut = sink.dispatch("keydown", { key: "S", ...mods })
+      assert.equal(shortcut.defaultPrevented, false)
+      assert.deepEqual(sent, [{ kind: "key", key: "Enter" }])
+    } finally {
+      unbind()
+    }
+  }
+})
