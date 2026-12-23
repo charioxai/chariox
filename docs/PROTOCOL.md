@@ -3226,6 +3226,12 @@ Rules:
   `call_still_open`. Only the person may ask, never an agent, and not while the phone is locked.
   `CallServiceStatus.deleted_calls` counts the deletions (absent while there are none); a client that shows the
   call list reads it again when the number changes.
+  Local 1081: once the phone's Vault was open, the words of a call (its text, the summary, the instruction and what
+  the person told the agent) are kept locked, and read only while the Vault is open. A call whose words are missing
+  for that reason carries `text_locked`: `vault` while the Vault is closed, `other_vault` when they were locked with a
+  Vault this kernel no longer has. `CallServiceStatus.texts_locked` is true while the closed Vault hides kept texts;
+  a client that shows a call reads it again when it changes. A summary in the Inbox says instead of its words how
+  to read them.
   A withheld number, missing contact name or unavailable machine name is `null`.
   The title gives the caller's name, number or “Unknown caller”. A viewer on
   another machine can add the phone's name once.

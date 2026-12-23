@@ -936,6 +936,7 @@ pub(crate) use owner_handoff_runtime::{is_handoff_interaction_id, HANDOFF_OBLIGA
 mod call_agent_failure;
 mod call_agent_stall;
 mod call_read;
+mod call_text_lock;
 mod call_texts;
 mod call_tools;
 pub(crate) mod calls_runtime;
@@ -1249,6 +1250,7 @@ impl KernelRuntimeState {
             .write()
             .bind_outside_events(durable_state_store.clone());
         room_terminals.bind_outside_events(durable_state_store.clone());
+        call_text_lock::connect(&durable_state_store, &config_projection);
         let workspace_live_sync_journal =
             match crate::git_observer::WorkspaceLiveSyncJournal::restore_from_durable_state(
                 &durable_state_store,

@@ -180,6 +180,7 @@ export const RecentNumberInfo = memo(function RecentNumberInfo({
   onBack,
   onViewContact,
   onDelete,
+  onOpenVault,
   onOpenVoiceSettings,
 }: {
   readonly entry: CallSnapshot
@@ -190,6 +191,7 @@ export const RecentNumberInfo = memo(function RecentNumberInfo({
   readonly onBack: () => void
   readonly onViewContact?: () => void
   readonly onDelete: () => Promise<void>
+  readonly onOpenVault?: (() => void) | undefined
   readonly onOpenVoiceSettings?: (() => void) | undefined
 }) {
   const [asking, setAsking] = useState(false)
@@ -247,7 +249,16 @@ export const RecentNumberInfo = memo(function RecentNumberInfo({
           <CallTranscript lines={lines} label="Text of the call" />
         </div>
       ) : null}
-      {loaded && lines.length === 0 ? (
+      {entry.text_locked ? (
+        <div className="phone-empty" data-call-detail-locked={entry.text_locked}>
+          <p>{entry.text_locked === "vault"
+            ? "Unlock the Vault to read what was said."
+            : "This text was locked with a Vault that is no longer here. It cannot be read."}</p>
+          {entry.text_locked === "vault" && onOpenVault ? (
+            <button type="button" className="button-secondary" data-action="phone-open-vault" onClick={onOpenVault}>Open Vault</button>
+          ) : null}
+        </div>
+      ) : loaded && lines.length === 0 ? (
         <p className="phone-empty" data-call-detail-empty>No text was kept of this call.</p>
       ) : null}
     </div>

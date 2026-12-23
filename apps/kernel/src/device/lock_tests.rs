@@ -1392,6 +1392,7 @@ async fn direct_call_status_redacts_transcript_policy_and_call_agent_while_locke
                         system_prompt_version: None,
                     },
                     agent_unavailable: None,
+                    text_locked: None,
                 },
                 lines: vec![crate::local::CallTranscriptLine {
                     seq: 1,
@@ -1402,6 +1403,7 @@ async fn direct_call_status_redacts_transcript_policy_and_call_agent_while_locke
                 }],
             }],
             deleted_calls: 0,
+            texts_locked: false,
             missed_count: 0,
             default_system_prompt: None,
         }),

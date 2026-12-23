@@ -935,4 +935,6 @@ pub use workspace::*;
 /// outside Chariox, `call_text_only_in_chariox`.
 /// Local 1077 (row 1802, relay peer unchanged): the person deletes one ended call: `CallCommand::Delete`,
 /// `CallResult::Deleted` and `CallServiceStatus.deleted_calls`.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1077;
+/// Local 1081 (row 1802, relay peer unchanged): the words of a call are kept locked and read only while the person's
+/// Vault is open: optional `CallSnapshot.text_locked` (`CallTextLock`) and `CallServiceStatus.texts_locked`.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1081;

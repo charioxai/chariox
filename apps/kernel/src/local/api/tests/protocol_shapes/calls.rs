@@ -78,7 +78,7 @@ fn calls_wire_types_1042_contract_hash() {
     // Any CallCommand or call wire-shape change in `types/calls.rs` must bump protocol & update this pin.
     assert_eq!(
         format!("{:x}", Sha256::digest(include_str!("../../types/calls.rs"))),
-        "d1fde7919fd77aae2a2df7e85c5f71039108710d3d2f75578e257c7746de5b82"
+        "a79c16bbb9cb6f5a68e21a8a14f9e5d960441f1ca9b7e03b45a2e888a5347a3e"
     );
 }
 
@@ -117,6 +117,7 @@ fn call_mark_missed_seen_and_missed_count_round_trip() {
         open_calls: Vec::new(),
         missed_count: 2,
         deleted_calls: 0,
+        texts_locked: false,
         default_system_prompt: None,
     };
     let encoded = serde_json::to_value(&status).unwrap();
@@ -150,6 +151,7 @@ fn deleting_a_call_round_trips_and_only_the_person_may_ask_for_it() {
         open_calls: Vec::new(),
         missed_count: 0,
         deleted_calls,
+        texts_locked: false,
         default_system_prompt: None,
     };
     let none = serde_json::to_value(status(0)).unwrap();
@@ -161,6 +163,41 @@ fn deleting_a_call_round_trips_and_only_the_person_may_ask_for_it() {
             serde_json::from_value(value.clone()).unwrap();
         assert_eq!(serde_json::to_value(parsed).unwrap(), value);
     }
+}
+
+#[test]
+fn a_call_with_a_locked_text_says_why_it_is_missing() {
+    const { assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1081) };
+    for (lock, word) in [
+        (crate::local::CallTextLock::Vault, "vault"),
+        (crate::local::CallTextLock::OtherVault, "other_vault"),
+    ] {
+        assert_eq!(serde_json::to_value(lock).unwrap(), word);
+        assert_eq!(
+            serde_json::from_value::<crate::local::CallTextLock>(word.into()).unwrap(),
+            lock
+        );
+    }
+    let status = |texts_locked| crate::local::CallServiceStatus {
+        modem: crate::local::CallModemState::NoModem,
+        policy: crate::calls::CallPolicy::default(),
+        policy_warning: None,
+        call_agent: None,
+        open_calls: Vec::new(),
+        missed_count: 0,
+        deleted_calls: 0,
+        texts_locked,
+        default_system_prompt: None,
+    };
+    let open = serde_json::to_value(status(false)).unwrap();
+    assert!(
+        open.get("texts_locked").is_none(),
+        "an older phone sends nothing"
+    );
+    let locked = serde_json::to_value(status(true)).unwrap();
+    assert_eq!(locked["texts_locked"], true);
+    let parsed: crate::local::CallServiceStatus = serde_json::from_value(locked).unwrap();
+    assert!(parsed.texts_locked);
 }
 
 #[test]
@@ -188,6 +225,7 @@ fn call_agent_system_prompt_and_audit_version_round_trip() {
         open_calls: Vec::new(),
         missed_count: 0,
         deleted_calls: 0,
+        texts_locked: false,
         default_system_prompt: Some(crate::local::CallDefaultSystemPrompt::current()),
     };
     let encoded = serde_json::to_value(&status).unwrap();

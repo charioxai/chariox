@@ -110,6 +110,8 @@ use writer_fence::fenced_writer_error;
 pub(crate) mod acquired_machines;
 mod answer_turns;
 mod log_words;
+mod text_lock;
+pub(crate) use text_lock::{locked_words, TextKeys};
 pub(crate) mod messages;
 pub(crate) mod notification_target;
 mod steered_prompts;
@@ -183,6 +185,7 @@ pub struct DurableKernelStateStore {
     workflow_instruction_root: Option<Arc<Path>>,
     deleted_agents: Arc<Mutex<agent_subtree_deletion::DeletedAgents>>,
     active_release_cache: Arc<app_active_release::ActiveReleaseMetadataCache>,
+    text_lock: Arc<text_lock::TextLock>,
 }
 
 /// How long a finished record stays readable before the next write or the next start drops it.
@@ -788,6 +791,11 @@ impl DurableKernelStateStore {
             operation: "durable_state.calls",
             message: error.to_string(),
         })?;
+        let text_lock =
+            text_lock::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.text_lock",
+                message: error.to_string(),
+            })?;
         trigger_firings::initialize(&connection).map_err(|error| DaemonError::LocalTransport {
             operation: "durable_state.trigger_firings",
             message: error.to_string(),
@@ -860,6 +868,7 @@ impl DurableKernelStateStore {
             workflow_instruction_root: None,
             deleted_agents: Default::default(),
             active_release_cache: Default::default(),
+            text_lock: Arc::new(text_lock),
         })
     }
 
@@ -2339,12 +2348,23 @@ fn run_durable_writer_with(
         let records = batch.len();
         let commit_started_at = Instant::now();
         let deletes_for_good = batch.iter().any(|request| match &request.operation {
-            DurableWriteOperation::Call(calls::CallWrite::Delete { .. }) => true,
+            DurableWriteOperation::Call(
+                calls::CallWrite::Delete { .. } | calls::CallWrite::Lock { .. },
+            ) => true,
             DurableWriteOperation::Event { kind, .. } => messages::deletes(kind),
             _ => false,
         });
+        let rewrites = batch.iter().any(|request| {
+            matches!(
+                request.operation,
+                DurableWriteOperation::Call(calls::CallWrite::Rewrite)
+            )
+        });
         commit_durable_write_batch(&mut connection, batch, &health, &event_writes);
-        if deletes_for_good {
+        if rewrites {
+            text_lock::rewrite_file(&connection);
+        }
+        if deletes_for_good || rewrites {
             empty_write_ahead_log(&connection);
         }
         crate::runtime::perf_timing::record_durable_commit(

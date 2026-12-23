@@ -4,7 +4,7 @@
 //! read is decided in `call_texts`; whoever got the words, by this tool or another way, leaves one row in its Room.
 use super::*;
 use crate::local::{
-    CallHandler, CallResult, CallSnapshot, CallTranscriptLine, CallTranscriptSpeaker,
+    CallHandler, CallResult, CallSnapshot, CallTextLock, CallTranscriptLine, CallTranscriptSpeaker,
 };
 
 /// The kernel's own row in the Room: "Read the call with Mia Berg, 2:03 PM". Clients word it.
@@ -16,6 +16,8 @@ const MAX_TEXT_CHARS: usize = 40_000;
 const WITHHELD: &str = "a withheld number";
 const NOT_KEPT: &str = "What was said on the call is not kept in this Room.";
 const NO_TEXT: &str = "No text was kept of this call.";
+const VAULT_CLOSED: &str =
+    "This call has a text. It can be read once the person unlocks the Vault: tell them so.";
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -143,6 +145,14 @@ fn heading(call: &CallSnapshot) -> serde_json::Value {
 fn answer(call: &CallSnapshot, lines: &[CallTranscriptLine], after_line: u64) -> serde_json::Value {
     let summary = given(call.audit.summary.clone());
     let mut payload = serde_json::json!({ "call": heading(call), "summary": summary });
+    if let Some(lock) = call.text_locked {
+        payload["note"] = match lock {
+            CallTextLock::Vault => VAULT_CLOSED,
+            CallTextLock::OtherVault => crate::durable_state::locked_words(lock),
+        }
+        .into();
+        return payload;
+    }
     let kept = || lines.iter().filter(|line| !line.text.trim().is_empty());
     if kept().next().is_none() {
         payload["note"] = NO_TEXT.into();

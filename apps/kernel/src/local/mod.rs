@@ -388,9 +388,9 @@ pub use api::{
     CallActor, CallAgentRemedy, CallAgentState, CallAgentStatus, CallAgentUnavailable,
     CallAudioOwner, CallAudioRoute, CallAudit, CallCard, CallCommand, CallDefaultSystemPrompt,
     CallDirection, CallEndReason, CallHandler, CallHandlerChoice, CallModemState, CallRequest,
-    CallRequester, CallResult, CallServiceStatus, CallSnapshot, CallState, CallTranscriptLine,
-    CallTranscriptSpeaker, CallVoiceMode, CallVoiceStage, CallVoiceStageTiming, CallVoiceTiming,
-    OpenCall, CALL_HISTORY_MAX_LIMIT,
+    CallRequester, CallResult, CallServiceStatus, CallSnapshot, CallState, CallTextLock,
+    CallTranscriptLine, CallTranscriptSpeaker, CallVoiceMode, CallVoiceStage, CallVoiceStageTiming,
+    CallVoiceTiming, OpenCall, CALL_HISTORY_MAX_LIMIT,
 };
 pub use api::{
     CoverKernelAccessJobRequest, CoverKernelAccessProcessRequest, CoveredJob, CoveredJobSummary,

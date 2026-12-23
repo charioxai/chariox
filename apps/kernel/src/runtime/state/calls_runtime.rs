@@ -568,6 +568,7 @@ impl KernelRuntimeState {
                             crate::local::CallDefaultSystemPrompt::current(),
                         ),
                         deleted_calls: self.deleted_calls(),
+                        texts_locked: self.call_texts_locked(),
                         missed_count: self
                             .owned
                             .durable_state_store
@@ -813,6 +814,7 @@ impl KernelRuntimeState {
                             crate::local::CallDefaultSystemPrompt::current(),
                         ),
                         deleted_calls: self.deleted_calls(),
+                        texts_locked: self.call_texts_locked(),
                         missed_count: 0,
                         open_calls: calls
                             .open_calls()
@@ -1327,6 +1329,7 @@ impl KernelRuntimeState {
                 call_agent: self.call_agent_status().await,
                 default_system_prompt: Some(crate::local::CallDefaultSystemPrompt::current()),
                 deleted_calls: self.deleted_calls(),
+                texts_locked: self.call_texts_locked(),
                 missed_count: self
                     .owned
                     .durable_state_store
@@ -1670,6 +1673,9 @@ fn live_voice_failure_notice_body(failure: &str) -> String {
 impl KernelRuntimeState {
     /// Stores a call's audit row and transcript; a failed write is logged (the call goes on).
     pub(super) fn store_call(&self, call: &CallSnapshot, lines: &[CallTranscriptLine]) {
+        if self.owned.durable_state_store.text_public_key().is_none() {
+            self.prepare_call_texts_logged();
+        }
         if let Err(error) = self.owned.durable_state_store.save_call(call, lines) {
             crate::logging::warn_with_fields(
                 "calls.history",
@@ -2022,6 +2028,9 @@ impl KernelRuntimeState {
         {
             self.owned.calls.watch_modem().await;
             self.owned.calls.changes().record_change();
+            if signal == ModemSignal::Modems {
+                self.vault_opened_for_call_texts();
+            }
         }
         let calls = &self.owned.calls;
         match calls.reconcile_for_watcher(minute_of_day_now()).await {
@@ -2314,6 +2323,7 @@ mod card_copy_tests {
                 system_prompt_version: None,
             },
             agent_unavailable: None,
+            text_locked: None,
         };
         let binding = AgentBinding {
             owner_id: "owner-1".into(),
@@ -2383,6 +2393,7 @@ mod card_copy_tests {
                 system_prompt_version: None,
             },
             agent_unavailable: None,
+            text_locked: None,
         };
         let binding = AgentBinding {
             owner_id: "owner-1".into(),

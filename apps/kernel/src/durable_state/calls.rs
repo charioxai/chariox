@@ -1,7 +1,7 @@
 //! Row 1029: the phone's call history. One audit row per call, written as the call changes; no audio.
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
-use super::{person_inbox, DurableKernelStateStore, DurableWriteOperation};
+use super::{person_inbox, text_lock, DurableKernelStateStore, DurableWriteOperation};
 use crate::error::DaemonError;
 use crate::local::{CallSnapshot, CallTranscriptLine};
 
@@ -15,6 +15,10 @@ pub(crate) enum CallWrite {
         started_at_ms: u64,
         snapshot_json: String,
         transcript_json: String,
+        /// Where the words are once there is a key for them; the two above are then without.
+        sealed: Option<text_lock::SealedCall>,
+        /// The call was read behind a closed Vault: what it could not carry stays as it is stored.
+        keeps_words: bool,
     },
     MarkMissedSeen,
     MarkMissedHandledByIds {
@@ -26,6 +30,12 @@ pub(crate) enum CallWrite {
         /// The missed call's cards.
         notice_ids: Vec<String>,
     },
+    /// Writes with this key from now on and locks what is still readable.
+    Lock {
+        public_key: String,
+    },
+    /// After the commit the file is written anew, when that is due.
+    Rewrite,
 }
 
 pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
@@ -54,6 +64,14 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<()> {
             [],
         )?;
     }
+    let has_sealed: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('durable_calls') WHERE name = 'sealed_json')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_sealed {
+        connection.execute("ALTER TABLE durable_calls ADD COLUMN sealed_json TEXT", [])?;
+    }
     Ok(())
 }
 
@@ -64,14 +82,22 @@ impl DurableKernelStateStore {
         call: &CallSnapshot,
         lines: &[CallTranscriptLine],
     ) -> Result<(), DaemonError> {
-        let snapshot_json = serde_json::to_string(call).map_err(|_| state_error())?;
-        let transcript_json = serde_json::to_string(lines).map_err(|_| state_error())?;
+        let (mut call, mut lines) = (call.clone(), lines.to_vec());
+        let keeps_words = call.text_locked.take().is_some();
+        let sealed = match self.text_lock.public_key() {
+            Some(key) => Some(text_lock::seal_call(&key, &mut call, &mut lines)?),
+            None => None,
+        };
+        let snapshot_json = serde_json::to_string(&call).map_err(|_| state_error())?;
+        let transcript_json = serde_json::to_string(&lines).map_err(|_| state_error())?;
         self.writer
             .execute(DurableWriteOperation::Call(CallWrite::Save {
                 call_id: call.call_id.clone(),
                 started_at_ms: call.started_at_ms,
                 snapshot_json,
                 transcript_json,
+                sealed,
+                keeps_words,
             }))
             .map(|_| ())
     }
@@ -197,51 +223,66 @@ impl DurableKernelStateStore {
         before_ms: Option<u64>,
         limit: u32,
     ) -> Result<Vec<CallSnapshot>, DaemonError> {
-        let connection = self.lock_connection("calls.history")?;
-        let mut statement = connection
-            .prepare(
-                "SELECT snapshot_json FROM durable_calls WHERE started_at_ms < ?1
-                 ORDER BY started_at_ms DESC, call_id DESC LIMIT ?2",
-            )
-            .map_err(|_| state_error())?;
         let before = i64::try_from(before_ms.unwrap_or(u64::MAX)).unwrap_or(i64::MAX);
-        let rows = statement
-            .query_map(params![before, i64::from(limit)], |row| {
-                row.get::<_, String>(0)
+        // The Vault is asked after the database is free again.
+        let rows = {
+            let connection = self.lock_connection("calls.history")?;
+            let mut statement = connection
+                .prepare(
+                    "SELECT snapshot_json, sealed_json FROM durable_calls WHERE started_at_ms < ?1
+                     ORDER BY started_at_ms DESC, call_id DESC LIMIT ?2",
+                )
+                .map_err(|_| state_error())?;
+            let rows = statement
+                .query_map(params![before, i64::from(limit)], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })
+                .map_err(|_| state_error())?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|_| state_error())?;
+            rows
+        };
+        let mut opener = self.text_lock.opener();
+        rows.into_iter()
+            .map(|(json, sealed)| {
+                let mut call = serde_json::from_str(&json).map_err(|_| state_error())?;
+                if let Some(sealed) = stored_words(sealed)? {
+                    sealed.open_into(&mut opener, &mut call, None);
+                }
+                Ok(call)
             })
-            .map_err(|_| state_error())?;
-        rows.map(|row| {
-            let json = row.map_err(|_| state_error())?;
-            serde_json::from_str(&json).map_err(|_| state_error())
-        })
-        .collect()
+            .collect()
     }
 
     pub(crate) fn call(
         &self,
         call_id: &str,
     ) -> Result<Option<(CallSnapshot, Vec<CallTranscriptLine>)>, DaemonError> {
-        let connection = self.lock_connection("calls.read")?;
-        let json: Option<(String, String)> = connection
+        let stored: Option<(String, String, Option<String>)> = self
+            .lock_connection("calls.read")?
             .query_row(
-                "SELECT snapshot_json, transcript_json FROM durable_calls WHERE call_id = ?1",
+                "SELECT snapshot_json, transcript_json, sealed_json FROM durable_calls
+                 WHERE call_id = ?1",
                 params![call_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
-            .map(Some)
-            .or_else(|error| match error {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                other => Err(other),
-            })
+            .optional()
             .map_err(|_| state_error())?;
-        json.map(|(call, lines)| {
-            Ok((
-                serde_json::from_str(&call).map_err(|_| state_error())?,
-                serde_json::from_str(&lines).map_err(|_| state_error())?,
-            ))
-        })
-        .transpose()
+        let Some((call, lines, sealed)) = stored else {
+            return Ok(None);
+        };
+        let mut call = serde_json::from_str(&call).map_err(|_| state_error())?;
+        let mut lines = serde_json::from_str(&lines).map_err(|_| state_error())?;
+        if let Some(sealed) = stored_words(sealed)? {
+            sealed.open_into(&mut self.text_lock.opener(), &mut call, Some(&mut lines));
+        }
+        Ok(Some((call, lines)))
     }
+}
+
+fn stored_words(json: Option<String>) -> Result<Option<text_lock::SealedCall>, DaemonError> {
+    json.map(|json| serde_json::from_str(&json).map_err(|_| state_error()))
+        .transpose()
 }
 
 /// Every version of a call's row is overwritten with zeros once it is replaced or deleted, so that nothing of a
@@ -289,6 +330,8 @@ fn apply_write(transaction: &Transaction<'_>, write: &CallWrite) -> rusqlite::Re
             started_at_ms,
             snapshot_json,
             transcript_json,
+            sealed,
+            keeps_words,
         } => {
             let started = i64::try_from(*started_at_ms).unwrap_or(i64::MAX);
             let deleted: bool = transaction.query_row(
@@ -299,16 +342,39 @@ fn apply_write(transaction: &Transaction<'_>, write: &CallWrite) -> rusqlite::Re
             if deleted {
                 return Ok(0);
             }
+            let sealed = match sealed {
+                None => None,
+                Some(sealed) => {
+                    let mut sealed = serde_json::to_string(sealed).map_err(json_error)?;
+                    let stored: Option<Option<String>> = match keeps_words {
+                        false => None,
+                        true => transaction
+                            .query_row(
+                                "SELECT sealed_json FROM durable_calls WHERE call_id = ?1",
+                                params![call_id],
+                                |row| row.get(0),
+                            )
+                            .optional()?,
+                    };
+                    if let Some(Some(stored)) = stored {
+                        let given: text_lock::SealedCall =
+                            serde_json::from_str(&sealed).map_err(json_error)?;
+                        let stored = serde_json::from_str(&stored).map_err(json_error)?;
+                        sealed = serde_json::to_string(&given.or(stored)).map_err(json_error)?;
+                    }
+                    Some(sealed)
+                }
+            };
             // A delayed answer or transcript update must not reopen an ended call
             // and erase its final guidance. Later summaries still update ended rows.
             transaction.execute(
-                "INSERT INTO durable_calls (call_id, started_at_ms, snapshot_json, transcript_json)
-                 VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO durable_calls (call_id, started_at_ms, snapshot_json, transcript_json, sealed_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(call_id) DO UPDATE SET snapshot_json = excluded.snapshot_json,
-                     transcript_json = excluded.transcript_json
+                     transcript_json = excluded.transcript_json, sealed_json = excluded.sealed_json
                  WHERE json_extract(durable_calls.snapshot_json, '$.ended_at_ms') IS NULL
                     OR json_extract(excluded.snapshot_json, '$.ended_at_ms') IS NOT NULL",
-                params![call_id, started, snapshot_json, transcript_json],
+                params![call_id, started, snapshot_json, transcript_json, sealed],
             )?;
             let oldest_kept =
                 i64::try_from(started_at_ms.saturating_sub(CALL_RETENTION_MS)).unwrap_or(0);
@@ -343,8 +409,16 @@ fn apply_write(transaction: &Transaction<'_>, write: &CallWrite) -> rusqlite::Re
             call_id,
             notice_ids,
         } => delete(transaction, call_id, notice_ids)?,
+        CallWrite::Rewrite => {}
+        CallWrite::Lock { public_key } => {
+            return text_lock::lock_stored(transaction, public_key);
+        }
     }
     Ok(0)
+}
+
+fn json_error(error: serde_json::Error) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(error))
 }
 
 fn state_error() -> DaemonError {
@@ -394,6 +468,7 @@ mod tests {
                 system_prompt_version: None,
             },
             agent_unavailable: None,
+            text_locked: None,
         }
     }
 

@@ -178,7 +178,11 @@ impl Rig {
     }
 
     fn before_discovery() -> Self {
-        let harness = LocalRouterTestHarness::with_config(phone_config());
+        Self::with_config(phone_config())
+    }
+
+    fn with_config(config: crate::DaemonConfig) -> Self {
+        let harness = LocalRouterTestHarness::with_config(config);
         // The person chooses the call agent in Phone settings; the phone sets it up in its Phone Room.
         match harness
             .dispatch(LocalDaemonRequest::Call(CallRequest {
@@ -2897,6 +2901,104 @@ fn row_1802_a_summary_after_the_person_deleted_the_call_is_refused_and_tells_nob
     assert!(notices
         .iter()
         .all(|notice| !format!("{:?}", notice.body).contains("SECRET")));
+}
+
+/// Row 1802: with a Vault the words of a call are kept locked. The call agent still leaves its summary while the
+/// Vault is closed, and all of it can be read once the person opens the Vault.
+#[test]
+fn row_1802_the_text_of_a_call_waits_locked_until_the_person_opens_the_vault() {
+    crate::test_support::isolated_env_test!();
+    let dir = crate::test_support::TestTempDir::new("call-text-vault");
+    let vault = dir.path().join("vault.json");
+    let mut config = phone_config();
+    config.user_config.credential_vault.backend =
+        crate::config::CredentialVaultBackend::CharioxEncrypted;
+    config.user_config.credential_vault.path = vault.display().to_string();
+    let rig = Rig::with_config(config);
+    rig.harness.list_mcp_tools(&rig.token);
+    let passphrase = || crate::local::VaultPassphrase::new("words for a test");
+    rig.harness
+        .dispatch(LocalDaemonRequest::CreateCredentialVault(
+            crate::local::CreateCredentialVaultRequest {
+                origin: crate::local::CredentialVaultOrigin::Passphrase {
+                    passphrase: passphrase(),
+                },
+            },
+        ))
+        .expect("create the Vault");
+
+    let ringing = rig.ring("+491701234567");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Ask when they come.".into(),
+        },
+    });
+    rig.until("the disclosure", || {
+        rig.spoken().first().map(String::as_str) == Some(DISCLOSURE_INCOMING)
+    });
+    let speak = rig.tool("chariox.call.speak", serde_json::json!({"text": "Hello?"}));
+    rig.harness.runtime_state().calls().test_voice().close();
+    assert_eq!(rig.finish(speak).unwrap()["event"], "ended");
+    rig.until("the ended call", || rig.open_calls().is_empty());
+
+    crate::secret::lock_chariox_encrypted_vault(&vault).unwrap();
+    crate::secret::clear_vault_secret_process_cache().unwrap();
+    let hang_up = rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({"summary": "They come on Friday."}),
+    );
+    rig.finish(hang_up).unwrap();
+
+    let read = || match rig.call(CallCommand::Read {
+        call_id: ringing.call_id.clone(),
+        after_seq: 0,
+    }) {
+        CallResult::Call { call, lines, .. } => (*call, lines),
+        other => panic!("unexpected {other:?}"),
+    };
+    let notices = || {
+        let state = rig.harness.runtime_state();
+        state
+            .durable_state_store()
+            .person_inbox_all_notices(
+                &state.kernel_owner_user_id(),
+                crate::session::unix_epoch_ms(),
+            )
+            .unwrap()
+            .into_iter()
+            .filter_map(|notice| notice.body)
+            .collect::<Vec<_>>()
+            .join("|")
+    };
+    let (locked, lines) = read();
+    assert_eq!(locked.text_locked, Some(crate::local::CallTextLock::Vault));
+    assert_eq!(locked.number.as_deref(), Some("+491701234567"));
+    assert!(locked.audit.summary.is_none() && lines.is_empty());
+    assert!(!format!("{locked:?}").contains("Ask when they come."));
+    assert!(rig.status().texts_locked);
+    assert!(notices().contains("Unlock the Vault to read what was said."));
+    assert!(!notices().contains("Friday"));
+
+    rig.harness
+        .dispatch(LocalDaemonRequest::UnlockCredentialVault(
+            crate::local::UnlockCredentialVaultRequest {
+                passphrase: passphrase(),
+                duration: crate::local::VaultUnlockDuration::KernelShutdown,
+                surface: crate::local::VaultUnlockSurface::VaultWindow,
+            },
+        ))
+        .expect("open the Vault");
+    let (open, lines) = read();
+    assert_eq!(open.text_locked, None);
+    assert_eq!(open.audit.summary.as_deref(), Some("They come on Friday."));
+    assert!(
+        format!("{:?}", open.handler).contains("Ask when they come."),
+        "the closed Vault cost nothing of the call: {open:?}"
+    );
+    assert!(!lines.is_empty());
+    assert!(!rig.status().texts_locked);
+    assert!(notices().contains("They come on Friday."));
 }
 
 #[test]

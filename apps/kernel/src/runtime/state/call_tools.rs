@@ -630,6 +630,7 @@ impl KernelRuntimeState {
         ended.audit.tools_used = conversation.tools_used();
         ended.audit.voice_timing = conversation.voice_timing();
         self.store_call(&ended, &conversation.lines_after(0));
+        ended.text_locked = None;
         self.owned.calls.changes().record_change();
         // The person may have deleted the call while its agent still wrote the summary.
         if self.owned.durable_state_store.call_was_deleted(call_id)? {

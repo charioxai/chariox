@@ -113,6 +113,7 @@ class FakePhoneClient implements KernelPhoneClient {
       open_calls: this.openCalls,
       missed_count: this.historyCalls.filter(c => c.missed).length,
       ...(this.deletedCalls ? { deleted_calls: this.deletedCalls } : {}),
+      ...(this.textsLocked ? { texts_locked: true } : {}),
       ...(this.policy ? { policy: this.policy } : {}),
       ...(this.callAgent !== undefined ? { call_agent: this.callAgent } : {}),
     }
@@ -202,6 +203,7 @@ class FakePhoneClient implements KernelPhoneClient {
     return { kind: "call", detail: { call, lines, next_seq: lines.length } }
   }
   deletedCalls = 0
+  textsLocked = false
   deleteCallError: Error | null = null
   async deleteCall(callId: string): Promise<void> {
     this.log.push(`delete:${callId}`)
@@ -370,6 +372,37 @@ test("row 1802: a call deleted on another machine leaves the open list and its o
   await settle()
   assert.equal(host.querySelector("[data-recent-number-info]"), null, "its page closes")
   assert.deepEqual([...host.querySelectorAll<HTMLElement>("[data-call-log-entry]")].map(row => row.dataset.callLogEntry), ["h-2"])
+})
+
+test("row 1802: a call's page says that its text is locked, and shows it once the Vault is open", async t => {
+  const client = new FakePhoneClient()
+  const [first, ...others] = client.historyCalls
+  const { summary: _summary, instruction: _instruction, ...bare } = first!
+  client.historyCalls = [{ ...bare, text_locked: "vault" }, ...others]
+  client.textsLocked = true
+  const store = createDataStore({ principal: "person", persistence: null })
+  const { host, click } = await mountPhone(t, client, 52_000, store)
+  await click("[data-phone-tab=recents]")
+  await click("[data-call-log-entry=h-1] [data-action=phone-recent-info]")
+  const page = () => host.querySelector("[data-recent-number-info]")!.textContent!
+  assert.match(page(), /Unlock the Vault to read what was said\./)
+  assert.ok(!page().includes("No text was kept"))
+
+  client.historyCalls = [{ ...bare, summary: "She comes on Friday." }, ...others]
+  await act(async () => {
+    store.put(phoneStatusResource, phoneKernel.id, undefined, { voice_capable: true, open_calls: [], missed_count: 0 })
+  })
+  await settle()
+  assert.match(page(), /She comes on Friday\./)
+  assert.equal(host.querySelector("[data-call-detail-locked]"), null)
+
+  client.historyCalls = [{ ...bare, text_locked: "other_vault" }, ...others]
+  await act(async () => {
+    store.put(phoneStatusResource, phoneKernel.id, undefined, { voice_capable: true, open_calls: [], missed_count: 0, texts_locked: true })
+  })
+  await settle()
+  assert.match(page(), /It cannot be read\./)
+  assert.ok(!page().includes("Friday"), "the words go with the lock")
 })
 
 test("Recents keeps unsaved numbers out of the address book and does not dial on Info", async t => {

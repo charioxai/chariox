@@ -259,6 +259,10 @@ pub struct CallServiceStatus {
     /// calls again (row 1802).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub deleted_calls: u32,
+    /// Kept call texts cannot be read now because the person's Vault is closed. When it changes, an open call is
+    /// read again (row 1802).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub texts_locked: bool,
     /// Versioned read-only Chariox default system prompt for the call agent (row 1281).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_system_prompt: Option<CallDefaultSystemPrompt>,
@@ -508,6 +512,19 @@ pub struct CallSnapshot {
     /// ringing for Answer or Decline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_unavailable: Option<String>,
+    /// The call has a text and it is not in this answer: why (row 1802).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_locked: Option<CallTextLock>,
+}
+
+/// Why the text of an ended call cannot be read now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallTextLock {
+    /// The person's Vault is closed.
+    Vault,
+    /// It was locked with a Vault that this kernel no longer has.
+    OtherVault,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

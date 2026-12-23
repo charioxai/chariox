@@ -84,7 +84,11 @@ export interface CallSnapshot {
   readonly summary?: string
   readonly system_prompt_version?: string
   readonly missed: boolean
+  /** Protocol 1081: the call has a text that is not in this answer: the Vault is closed, or it is another Vault's. */
+  readonly text_locked?: CallTextLock
 }
+
+export type CallTextLock = "vault" | "other_vault"
 
 export interface CallTranscriptLine {
   readonly seq: number
@@ -144,6 +148,8 @@ export interface PhoneStatus {
   readonly missed_count: number
   /** Protocol 1077: how many deleted calls the phone remembers; a shown call list is read again when it changes. */
   readonly deleted_calls?: number
+  /** Protocol 1081: kept texts cannot be read while the Vault is closed; an open call is read again when it changes. */
+  readonly texts_locked?: boolean
   readonly policy?: CallPolicy
   readonly call_agent?: CallAgentStatus | null
   readonly default_system_prompt?: CallDefaultSystemPrompt | null
@@ -281,6 +287,8 @@ export const callSnapshotOf: Read<CallSnapshot> = value => {
     ...given("summary", audit.summary),
     ...given("system_prompt_version", audit.system_prompt_version),
     missed,
+    // A later phone may know another reason; the text is locked all the same.
+    ...given("text_locked", value.text_locked == null ? undefined : value.text_locked === "other_vault" ? "other_vault" as const : "vault" as const),
   }
 }
 
@@ -427,6 +435,7 @@ export const phoneStatusOf: Read<PhoneStatus> = value => {
     open_calls: openCalls,
     missed_count: missedCount,
     ...given("deleted_calls", inner.deleted_calls),
+    ...given("texts_locked", inner.texts_locked === true ? true : undefined),
     ...given("policy", policy),
     ...(callAgent !== undefined ? { call_agent: callAgent } : {}),
     ...(defaultSystemPrompt !== undefined ? { default_system_prompt: defaultSystemPrompt } : {}),

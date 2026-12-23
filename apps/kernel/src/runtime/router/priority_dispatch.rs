@@ -1227,6 +1227,7 @@ pub(crate) fn scrub_snapshot(call: &mut crate::local::CallSnapshot) {
     call.audit.summary = None;
     call.audit.guidance.clear();
     call.audit.tools_used.clear();
+    call.text_locked = None;
 }
 
 /// Row 1936: the calls without anything that was said or agreed on them, for an agent the person did not ask. The

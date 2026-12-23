@@ -70,6 +70,11 @@ fn row_1802_the_answer_says_who_said_what_and_says_so_when_no_text_was_kept() {
     assert_eq!(empty["call"]["with"], "Mia Berg");
     assert_eq!(empty["call"]["length_seconds"], 60);
     assert!(empty.get("said").is_none() && !holds_words(&mia, &[]));
+    let mut locked = mia.clone();
+    locked.text_locked = Some(CallTextLock::Vault);
+    let locked = answer(&locked, &[], 0);
+    assert_eq!(locked["note"], VAULT_CLOSED);
+    assert_eq!(locked["call"]["with"], "Mia Berg");
 
     mia.audit.summary = Some("She comes on Friday.".into());
     let lines = [

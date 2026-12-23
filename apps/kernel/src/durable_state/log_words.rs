@@ -36,6 +36,7 @@ pub(super) fn without_words<'a>(kind: &str, payload_json: &'a str) -> Cow<'a, st
         payload.insert("title".into(), "".into());
         payload.insert("body".into(), Value::Null);
         payload.insert("link".into(), Value::Null);
+        payload.remove(person_inbox::SEALED_BODY);
     }
     Cow::Owned(Value::Object(payload).to_string())
 }

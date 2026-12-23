@@ -1042,6 +1042,7 @@ async fn person_inbox_projects_origins_delivery_app_rules_and_missed_call_cleara
             system_prompt_version: None,
         },
         agent_unavailable: None,
+        text_locked: None,
     };
     router.runtime_state.publish_calls(vec![missed]).await;
 

@@ -67,6 +67,8 @@ export interface PhoneWindowProps {
   readonly onClaimRemoteCall?: (claim: RemoteCallClaim) => void
   readonly onReleaseRemoteCall?: (kernelId: KernelId, callId: string) => void
   readonly onOpenVoiceSettings?: ((kernelId: KernelId) => void) | undefined
+  /** Opens the phone's Vault window, where the person unlocks it. */
+  readonly onOpenVault?: ((kernelId: KernelId) => void) | undefined
   /** Makes a full-screen or expanded call small, so the settings page behind it can be used. */
   readonly onLeaveCall?: (() => void) | undefined
   /** The phone's screen is locked: the call goes on, handing it over waits for the person. */
@@ -102,6 +104,7 @@ export const PhoneWindow = memo(function PhoneWindow({
   onClaimRemoteCall,
   onReleaseRemoteCall,
   onOpenVoiceSettings,
+  onOpenVault,
   onLeaveCall,
   locked = false,
   now = Date.now,
@@ -374,7 +377,7 @@ export const PhoneWindow = memo(function PhoneWindow({
 
   const activeContact = activeCall ? matchContactForNumber(activeCall.number, lookupContacts) : null
   const recentEntry = tab === "recents" ? recent : null
-  const recentDetail = useRecentCallDetail(client, recentEntry, status?.deleted_calls)
+  const recentDetail = useRecentCallDetail(client, recentEntry, status?.deleted_calls, status?.texts_locked)
   useEffect(() => {
     if (!recentDetail.gone) return
     setRecent(null)
@@ -526,6 +529,7 @@ export const PhoneWindow = memo(function PhoneWindow({
             lines={recentDetail.lines}
             loaded={recentDetail.loaded}
             nowMs={now()}
+            onOpenVault={onOpenVault ? () => onOpenVault(client.kernelId) : undefined}
             onBack={() => { setRecent(null); setViewingRecentContact(false) }}
             onViewContact={recentContact ? () => setViewingRecentContact(true) : undefined}
             onDelete={async () => {

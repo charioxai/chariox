@@ -1023,3 +1023,25 @@ test("row 1802: deleting a call asks the phone once, and an older phone is named
   await assert.rejects(client.deleteCall("c-1"), (error: unknown) =>
     error instanceof PhoneServiceError && error.code === "call_still_open" && /not over yet/.test(error.message))
 })
+
+test("row 1802: a call whose text is locked says why, also with a reason of a later phone", () => {
+  const call = (text_locked?: unknown) => ({
+    call_id: "c-1", direction: "incoming", number: "+12025550123", contact_name: null, state: { phase: "ended", reason: "remote_ended" },
+    handler: { kind: "person" }, audio: { muted: false, speaker: false }, started_at_ms: 1, answered_at_ms: 2, ended_at_ms: 3,
+    audit: { voice_mode: "none" }, ...(text_locked === undefined ? {} : { text_locked }),
+  })
+  const read = (text_locked?: unknown, texts_locked?: unknown) => {
+    const status = phoneStatusOf({
+      modem: { state: "watching" }, open_calls: [{ call: call(text_locked), lines: [] }],
+      ...(texts_locked === undefined ? {} : { texts_locked }),
+    })
+    assert.ok(status)
+    return status
+  }
+  assert.equal(read().open_calls[0]!.text_locked, undefined)
+  assert.equal(read().texts_locked, undefined)
+  assert.equal(read("vault").open_calls[0]!.text_locked, "vault")
+  assert.equal(read("other_vault").open_calls[0]!.text_locked, "other_vault")
+  assert.equal(read("later_reason").open_calls[0]!.text_locked, "vault")
+  assert.equal(read("vault", true).texts_locked, true)
+})
