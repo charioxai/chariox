@@ -38,6 +38,8 @@ mod lease_fresh_dir_after_restart;
 #[cfg(unix)]
 mod lease_hot_reload;
 #[cfg(unix)]
+mod lease_hot_reload_admission;
+#[cfg(unix)]
 mod lease_hot_reload_pending;
 #[cfg(unix)]
 mod lease_hot_reload_unclaimed;
