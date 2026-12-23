@@ -116,3 +116,35 @@ fn row_1981_an_agent_that_answered_and_ended_its_turn_is_left_alone_until_the_ca
     assert!(!one_moment_said(&rig));
     assert!(rig.card("call_hand_over").is_none());
 }
+
+/// The agent places the call in a turn it already has and ends that turn before the watchdog looks for the first time.
+#[test]
+fn row_1981_an_agent_that_placed_a_call_and_stopped_at_once_brings_the_person() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1981-placed");
+    rig.person_prompt("Call the clinic and ask for the opening hours.");
+    let dialing = rig
+        .finish(rig.tool(
+            "chariox.call.place",
+            serde_json::json!({"number": "+49 30 1234567", "goal": "Ask for the opening hours."}),
+        ))
+        .unwrap();
+    end_the_agents_turn(&rig);
+    assert_eq!(dialing["event"], "dialing");
+    let call_id = dialing["call"]["call_id"].as_str().unwrap().to_string();
+    let (modem, _) = rig.harness.runtime_state().calls().test_parts();
+    let dialled = harness_calls(&rig, &modem);
+    modem.remote_answer("0", &dialled).unwrap();
+    rig.signal(ModemSignal::Calls);
+    rig.until("the disclosure", || {
+        rig.spoken().first().map(String::as_str) == Some(DISCLOSURE_OUTGOING)
+    });
+    assert!(rig.card("call_hand_over").is_none());
+
+    rig.harness
+        .runtime_state()
+        .calls()
+        .test_voice()
+        .caller_says("Clinic, good morning?");
+    assert_the_person_is_asked(&rig, &call_id);
+}
