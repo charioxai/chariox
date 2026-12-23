@@ -79,6 +79,7 @@ def run(command):
 
     for value in [signal.SIGTERM, signal.SIGINT]:
         signal.signal(value, stop)
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)  # An inherited 'ignore' would hide the children's ends.
     parent = os.getppid()
     libc = ctypes.CDLL(None, use_errno=True)
     libc.prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
@@ -99,6 +100,11 @@ def run(command):
     child = subprocess.Popen(command, pass_fds=descriptors)
     for fd in descriptors:
         os.close(fd)
+    # From here on these signals stay pending until sigwait takes them, so one that
+    # comes between looking at the children and going to sleep is not lost. The child
+    # is already started and does not inherit this.
+    wakes = {signal.SIGCHLD, signal.SIGTERM, signal.SIGINT}
+    signal.pthread_sigmask(signal.SIG_BLOCK, wakes)
     code = None
     adopted_error = None
     try:
@@ -114,7 +120,8 @@ def run(command):
             # Keep owning them until they exit or this supervisor is cancelled.
             if code is not None and (code != 0 or not children()):
                 break
-            time.sleep(.02)
+            if signal.sigwait(wakes) != signal.SIGCHLD:
+                stopping = True
         if report_exit and not stopping and code is not None:
             report_code = code if code != 0 else (adopted_error if adopted_error is not None else code)
             if report_code < 0:
