@@ -18,10 +18,10 @@ const bundle = await build({
 const over = [
   ['scroll bars of the page copy', '#inputs', '<div class="kernel-browser-scroll-thumbs" style="inset:0"></div>'],
   ['pointer of an agent', '#surface', '<div class="kernel-browser-page-pointer"><div class="kernel-browser-agent-pointer" style="left:0;top:0;width:400px;height:300px"></div></div>'],
-  ['recovery line', '#surface', '<p class="kernel-browser-recovery" style="height:280px"></p>'],
+  ['recovery line', '#surface', '<p class="kernel-browser-recovery" style="left:0;top:0;width:400px;height:300px"></p>'],
   ['menu of the page', '#pane', '<div class="kernel-browser-popup" style="left:0;top:0;width:400px;height:300px"></div>'],
   ['loading line of the next Tab', '#pane', '<div class="kernel-browser-tab-loading"></div>'],
-  ['notice', '#pane', '<p class="kernel-browser-notice" style="width:390px;height:280px"></p>'],
+  ['notice', '#pane', '<p class="kernel-browser-notice" style="left:0;top:0;width:400px;height:300px"></p>'],
   ['dialog', '#pane', '<div class="kernel-browser-dialog-layer"></div>'],
   ['the Tab in front, when this one lies behind', '#pane', '<div class="kernel-browser-layer" data-front-tab></div>'],
 ]
