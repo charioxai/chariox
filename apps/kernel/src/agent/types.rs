@@ -314,6 +314,10 @@ pub struct AgentInstance {
     spawn_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     peer_spawn_limit: Option<crate::session::EffectiveAgentExecutionConfig>,
+    /// An agent started it in a turn that a guest of the Room wrote in. It stays the guest's for its whole life: it gets
+    /// no words of the owner's calls, and what it sends counts as the guest's (decision 221).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    works_for_a_guest: bool,
     #[serde(default)]
     role: AgentRole,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -408,6 +412,7 @@ impl AgentInstance {
             parent_agent_id: None,
             spawn_key: None,
             peer_spawn_limit: None,
+            works_for_a_guest: false,
             role: AgentRole::Standard,
             meta_mode: None,
             alias,
@@ -494,6 +499,14 @@ impl AgentInstance {
 
     pub(crate) fn peer_spawn_limit(&self) -> Option<crate::session::EffectiveAgentExecutionConfig> {
         self.peer_spawn_limit
+    }
+
+    pub(crate) fn works_for_a_guest(&self) -> bool {
+        self.works_for_a_guest
+    }
+
+    pub(crate) fn set_works_for_a_guest(&mut self, works: bool) {
+        self.works_for_a_guest = works;
     }
 
     pub(crate) fn set_peer_spawn_limit(
@@ -1204,6 +1217,8 @@ pub struct CreateAgentRequest {
     pub spawn_key: Option<String>,
     #[serde(skip)]
     pub(crate) peer_spawn_limit: Option<crate::session::EffectiveAgentExecutionConfig>,
+    #[serde(skip)]
+    pub(crate) works_for_a_guest: bool,
     /// A kernel recovery can keep the parent edge while the parent has no creating turn.
     #[serde(skip)]
     pub(crate) stall_recovery: bool,
@@ -1236,6 +1251,7 @@ impl CreateAgentRequest {
             parent_agent_id: None,
             spawn_key: None,
             peer_spawn_limit: None,
+            works_for_a_guest: false,
             stall_recovery: false,
             role: AgentRole::Standard,
             alias: None,

@@ -258,6 +258,7 @@ impl KernelRuntimeState {
             .with_account_profile(agent.provider_account_profile())
             .with_spawn_key(id);
         request.stall_recovery = true;
+        request.works_for_a_guest = agent.works_for_a_guest();
         request.model = agent.model().map(str::to_owned);
         request.effort = agent.effort().map(str::to_owned);
         request.worktree_id = agent.worktree_id().map(str::to_owned);
@@ -294,7 +295,11 @@ impl KernelRuntimeState {
             context.push_str("\n\nNotes from the previous agent:\n");
             context.push_str(notes);
         }
-        let prompt = prompt.with_hidden_system_context(context);
+        let mut prompt = prompt.with_hidden_system_context(context);
+        if original.a_guest_wrote() {
+            let guest = crate::session::PromptWriter::Guest;
+            prompt.mark_written_by(guest, crate::session::unix_epoch_ms());
+        }
         let mut prepared = crate::app::KernelPreparedPromptSubmission {
             session_id: room.into(),
             prompt,
