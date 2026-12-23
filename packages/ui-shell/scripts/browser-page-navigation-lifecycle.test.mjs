@@ -256,7 +256,7 @@ test("a picture of the page stays until the copy has its images and fonts; witho
   const display = {
     documentId: "doc-1", viewport: { width: 800, height: 600 },
     next: () => new Promise(resolve => { showFrame = () => resolve(true) }),
-    async input() { return {} }, async close() {},
+    async input() { return {} }, async close() { showFrame?.() },
   }
   const nav = new BrowserNavigationTransition({
     canvas, container, attach: async () => display, video() {}, mirrorPaint() { painted++ }, diagnostic() {},
