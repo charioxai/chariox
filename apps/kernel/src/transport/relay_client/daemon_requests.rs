@@ -1317,7 +1317,13 @@ async fn approved_agent_text_outcome(
             serde_json::to_value(LocalDaemonResponse::Messages { result })
                 .expect("typed Messages response serializes"),
         ),
-        Err(error) => RelayDispatchOutcome::RelayError(map_relay_error(&error)),
+        // Refused for want of the person's yes: the same answer as every such refusal, no retry.
+        Err(error) => RelayDispatchOutcome::RelayError(
+            match crate::runtime::kernel_access::Refusal::exact(&error) {
+                Some(refusal) => relay_error(refusal.code(), refusal.message(), false),
+                None => map_relay_error(&error),
+            },
+        ),
     }
 }
 

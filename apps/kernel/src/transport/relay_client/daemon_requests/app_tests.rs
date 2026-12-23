@@ -2177,6 +2177,7 @@ async fn gateway_forwarded_agent_texts_need_the_persons_approval_and_rules_stay_
                             crate::runtime::kernel_access::Refusal::TextNeedsApproval.message(),
                             "the agent is told how the text can go out"
                         );
+                        assert!(!error.retryable, "{error:?}");
                     }
                 }
                 RelayDispatchOutcome::Response(value) => {
