@@ -287,6 +287,69 @@ async fn a_photo_that_came_is_told_although_the_link_broke_at_the_next_one() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_photo_that_came_does_not_put_off_the_retry_for_the_others() {
+    let (one, other) = (Kernel::new(), Kernel::new());
+    let photos = [b"1", b"2", b"3"].map(|more| {
+        let photo = [PHOTO, more.as_slice()].concat();
+        (sha256_of(&photo), photo)
+    });
+    one.state()
+        .person_assets()
+        .store_validated_batch(&photos)
+        .unwrap();
+    for (index, (sha256, _)) in photos.iter().enumerate() {
+        one.create(
+            &format!("id-{index}"),
+            Details {
+                photo: Some(sha256.clone()),
+                ..person(&format!("Person {index}"), &format!("+99 100 2000{index}"))
+            },
+        );
+    }
+    let state = other.state();
+    let here = || {
+        photos
+            .iter()
+            .filter(|(sha256, _)| state.contact_photo(sha256).is_some())
+            .count()
+    };
+    let until = |wanted: usize| async move {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while here() < wanted {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_ok()
+    };
+    state.set_test_contact_peers(vec![one.id.clone()]);
+    state.set_test_contact_retry(Duration::from_secs(1));
+    // The contacts and one photo come, then the link breaks. That photo wakes the loop at once.
+    one.answers.store(2, Ordering::SeqCst);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let running = tokio::spawn(other.state().run_contact_sync(stopped));
+    assert!(until(1).await, "the first photo comes");
+    // The round is over once it tried to tell the other machine.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !one.asked.lock().unwrap().contains(&"changed") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the broken round ends");
+    assert_eq!(here(), 1, "the link broke at the second photo");
+    one.answers.store(usize::MAX, Ordering::SeqCst);
+    let all = until(photos.len()).await;
+    stop.send(true).unwrap();
+    running.await.unwrap();
+    assert!(
+        all,
+        "the other machine is asked again soon: {} here",
+        here()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_change_reaches_every_machine_and_then_nobody_asks_any_more() {
     let kernels = [Kernel::new(), Kernel::new(), Kernel::new()];
