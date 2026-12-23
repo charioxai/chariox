@@ -190,6 +190,8 @@ export type AgentTrigger = {
   created_at_ms: number
   fired: number
   coalesced: number
+  /** What the agents of an HTTP trigger's visitors may use; a machine names only what it offers. */
+  visitor_access?: Readonly<Record<string, boolean>>
   last_fired_at_ms?: number | null
   last_outcome?: "started" | "queued" | "steered" | "coalesced" | null
   last_error?: string | null

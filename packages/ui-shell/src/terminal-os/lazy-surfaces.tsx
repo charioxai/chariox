@@ -137,6 +137,8 @@ type InteractionCardsProps = ComponentProps<typeof import("./interaction-cards.j
 type OfferNoticesProps = ComponentProps<typeof import("./offer-notices.js")["OfferNotices"]>
 type NoticeRowProps = ComponentProps<typeof import("./notification-center/notice-row.js")["NoticeRow"]>
 type AgentTriggerMenuProps = ComponentProps<typeof import("./agent-trigger-menu.js")["AgentTriggerMenu"]>
+type AddressVisitorsProps = ComponentProps<typeof import("./agent-trigger-menu.js")["AddressVisitors"]>
+type AddressVisitorsMenuProps = ComponentProps<typeof import("./agent-trigger-menu.js")["AddressVisitorsMenu"]>
 type RoomContentsFlyoutProps = ComponentProps<typeof import("./room-contents-flyout.js")["RoomContentsFlyout"]>
 type ModelChooserProps = ComponentProps<typeof import("./model-chooser.js")["ModelChooser"]>
 type VariantChooserProps = ComponentProps<typeof import("./variant-chooser.js")["VariantChooser"]>
@@ -148,6 +150,8 @@ const interactionCards = openedSurface("interaction-cards.load", () => import(".
 const offerNotices = openedSurface("offer-notices.load", () => import("./offer-notices.js"), (module, props: OfferNoticesProps) => <module.OfferNotices {...props} />, () => null)
 const noticeRow = openedSurface("notice-row.load", () => import("./notification-center/notice-row.js"), (module, props: NoticeRowProps) => <module.NoticeRow {...props} />, () => null)
 const agentTriggerMenu = openedSurface("agent-trigger-menu.load", () => import("./agent-trigger-menu.js"), (module, props: AgentTriggerMenuProps) => <module.AgentTriggerMenu {...props} />, props => failedOverlay("Trigger", props.close), props => <DismissWhileLoading anchor={props.anchor} onClose={props.close} />)
+const addressVisitors = openedSurface("address-visitors.load", () => import("./agent-trigger-menu.js"), (module, props: AddressVisitorsProps) => <module.AddressVisitors {...props} />, () => <ChunkLoadFailed message="Visitors did not load." />)
+const addressVisitorsMenu = openedSurface("address-visitors-menu.load", () => import("./agent-trigger-menu.js"), (module, props: AddressVisitorsMenuProps) => <module.AddressVisitorsMenu {...props} />, props => failedOverlay("Visitors", props.close), props => <DismissWhileLoading anchor={props.anchor} onClose={props.close} />)
 const roomContentsFlyout = openedSurface("room-contents-flyout.load", () => import("./room-contents-flyout.js"), (module, props: RoomContentsFlyoutProps) => <module.RoomContentsFlyout {...props} />, () => null, props => <DismissWhileLoading anchor={props.anchor} onClose={props.close} />)
 const modelChooser = openedSurface("model-chooser.load", () => import("./model-chooser.js"), (module, props: ModelChooserProps) => <module.ModelChooser {...props} />, props => failedOverlay("Model", props.onClose), props => <DismissWhileLoading anchor={props.anchor} onClose={props.onClose} />)
 const variantChooser = openedSurface("variant-chooser.load", () => import("./variant-chooser.js"), (module, props: VariantChooserProps) => <module.VariantChooser {...props} />, props => failedOverlay("Effort", props.onClose), props => <DismissWhileLoading anchor={props.anchor} onClose={props.onClose} />)
@@ -167,6 +171,8 @@ export const InteractionCards = interactionCards.Surface
 export const OfferNotices = offerNotices.Surface
 export const NoticeRow = noticeRow.Surface
 export const AgentTriggerMenu = agentTriggerMenu.Surface
+export const AddressVisitors = addressVisitors.Surface
+export const AddressVisitorsMenu = addressVisitorsMenu.Surface
 export const RoomContentsFlyout = roomContentsFlyout.Surface
 export const ModelChooser = modelChooser.Surface
 export const VariantChooser = variantChooser.Surface

@@ -1924,7 +1924,7 @@ export const shellUiDeclarations = [
   },
   {
     "name": "agent.trigger",
-    "description": "Enable, disable or delete an agent trigger in a Room, as the trigger row's Turn on/off and Delete buttons do.",
+    "description": "Enable, disable or delete an agent trigger in a Room, as the trigger row's Turn on/off and Delete buttons do, or change one thing the agents of its address's visitors may use, as the switches under Visitors do.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1948,7 +1948,22 @@ export const shellUiDeclarations = [
           "enum": [
             "enable",
             "disable",
-            "delete"
+            "delete",
+            "allow_visitors",
+            "refuse_visitors"
+          ]
+        },
+        "permission": {
+          "type": "string",
+          "enum": [
+            "change_files",
+            "apps",
+            "connectors",
+            "mcp_servers",
+            "browser",
+            "vault",
+            "other_rooms",
+            "other_machines"
           ]
         }
       },
