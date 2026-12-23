@@ -15,7 +15,8 @@ pub(crate) fn room_name(meta: &str) -> Option<String> {
         | MESSAGES_SEND
         | MESSAGES_GET_RULES
         | MESSAGES_SET_RULES
-        | MESSAGES_PROPOSE_REPLY => meta.into(),
+        | MESSAGES_PROPOSE_REPLY
+        | MESSAGES_DELETE_MESSAGE => meta.into(),
         META_HISTORY_SEARCH_TOOL => "chariox.history.search".into(),
         META_SESSION_OVERVIEW_TOOL => "chariox.room.overview".into(),
         META_RUN_COMMAND_TOOL => "chariox.room.run_command".into(),

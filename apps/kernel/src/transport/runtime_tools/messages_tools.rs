@@ -6,6 +6,7 @@ pub const MESSAGES_SEND: &str = "chariox.messages.send";
 pub const MESSAGES_GET_RULES: &str = "chariox.messages.get_rules";
 pub const MESSAGES_SET_RULES: &str = "chariox.messages.set_rules";
 pub const MESSAGES_PROPOSE_REPLY: &str = "chariox.messages.propose_reply";
+pub const MESSAGES_DELETE_MESSAGE: &str = "chariox.messages.delete_message";
 
 /// Cellular SMS message tools for the Room owner's agents; loaded on demand via `chariox.tools.find`.
 pub fn is_messages_tool(name: &str) -> bool {
@@ -118,6 +119,18 @@ pub fn messages_tool_specs() -> Vec<RuntimeToolSpec> {
                 "properties": {
                     "thread_id": { "type": "string", "minLength": 1 },
                     "body": { "type": "string", "minLength": 1, "maxLength": 1600 }
+                },
+                "additionalProperties": false
+            }),
+        },
+        RuntimeToolSpec {
+            name: MESSAGES_DELETE_MESSAGE.into(),
+            description: "Delete one SMS from this phone for good, by the message_id that read_thread returns. Only when the person asked for it: it cannot be undone, and the person at the other end keeps their copy.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "required": ["message_id"],
+                "properties": {
+                    "message_id": { "type": "string", "minLength": 1 }
                 },
                 "additionalProperties": false
             }),

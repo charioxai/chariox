@@ -9,8 +9,8 @@ use crate::local::{
 };
 use crate::messages::sms_backend::MockSmsBackend;
 use crate::transport::runtime_tools::{
-    MESSAGES_GET_RULES, MESSAGES_LIST_THREADS, MESSAGES_PROPOSE_REPLY, MESSAGES_READ_THREAD,
-    MESSAGES_SEND, MESSAGES_SET_RULES,
+    MESSAGES_DELETE_MESSAGE, MESSAGES_GET_RULES, MESSAGES_LIST_THREADS, MESSAGES_PROPOSE_REPLY,
+    MESSAGES_READ_THREAD, MESSAGES_SEND, MESSAGES_SET_RULES,
 };
 
 fn messages(
@@ -515,7 +515,7 @@ fn check_messages_discovery(meta: bool) {
         "non-SMS machines must not expose chariox.messages.* tools"
     );
 
-    // SMS-capable machine: all 6 chariox.messages.* tools listed (deferred).
+    // SMS-capable machine: all 7 chariox.messages.* tools listed (deferred).
     harness
         .runtime_state()
         .set_messages_backend(Arc::new(MockSmsBackend::capable("qcom-sms")));
@@ -527,7 +527,7 @@ fn check_messages_discovery(meta: bool) {
         .filter(|spec| spec.name.starts_with("chariox.messages."))
         .map(|spec| spec.name.as_str())
         .collect();
-    assert_eq!(msg_names.len(), 6);
+    assert_eq!(msg_names.len(), 7);
     for expected in [
         MESSAGES_LIST_THREADS,
         MESSAGES_READ_THREAD,
@@ -535,6 +535,7 @@ fn check_messages_discovery(meta: bool) {
         MESSAGES_GET_RULES,
         MESSAGES_SET_RULES,
         MESSAGES_PROPOSE_REPLY,
+        MESSAGES_DELETE_MESSAGE,
     ] {
         let normalized = format!("mcp__chariox__{}", expected.replace('.', "_"));
         assert_eq!(
@@ -1688,4 +1689,77 @@ fn messages_sms_send_preview_settlement_wakes_idle_agent_immediately() {
         assert!(event.prompt_id.is_some(), "{event:?}");
         assert_eq!(rig.backend.sent_messages().len(), 2);
     }
+}
+
+#[test]
+fn messages_row1983_the_owners_agent_deletes_one_text_and_a_guest_cannot() {
+    let rig = SendPreviewRig::new();
+    let guest = rig.harness.with_app_mut(|app| {
+        crate::app::KernelSessionService::new(app)
+            .spawn_agent(
+                crate::agent::CreateAgentRequest::new(&rig.session, "dev-stub")
+                    .with_owner_user_id("bob"),
+            )
+            .unwrap()
+    });
+    let receive = |body: &str, at| {
+        let item = rig.backend.push_incoming("+15550000202", body, at);
+        rig.harness.block_on_test_task(async {
+            rig.harness
+                .runtime_state()
+                .messages_service()
+                .ingest_modem_sms("alice", item)
+                .await
+                .unwrap()
+                .expect("incoming message")
+                .message
+        })
+    };
+    let kept = receive("Birnbaum am Zaun", 1_700_000_000_000);
+    let wrong = receive("Kirschkern im Schuh", 1_700_000_000_001);
+    let bodies = || {
+        let thread = rig
+            .tool(
+                MESSAGES_READ_THREAD,
+                serde_json::json!({ "thread_id": kept.thread_id }),
+            )
+            .expect("read_thread");
+        thread.payload["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["body"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    let refused = rig.harness.block_on_test_task(async {
+        rig.harness
+            .runtime_state()
+            .dispatch_meta_runtime_tool_call_for_agent(
+                &rig.session,
+                guest.id(),
+                MESSAGES_DELETE_MESSAGE,
+                serde_json::json!({ "message_id": wrong.message_id }),
+            )
+            .await
+    });
+    assert!(refused.is_err(), "a guest's agent deletes nothing");
+    // The conversation's id is not a text: nothing goes, and the agent is told.
+    let unknown = rig
+        .tool(
+            MESSAGES_DELETE_MESSAGE,
+            serde_json::json!({ "message_id": kept.thread_id }),
+        )
+        .expect_err("an unknown text is not reported as deleted");
+    assert!(unknown.to_string().contains("read_thread"), "{unknown}");
+    assert_eq!(bodies(), ["Birnbaum am Zaun", "Kirschkern im Schuh"]);
+
+    let deleted = rig
+        .tool(
+            MESSAGES_DELETE_MESSAGE,
+            serde_json::json!({ "message_id": wrong.message_id }),
+        )
+        .expect("delete_message");
+    assert_eq!(deleted.payload["id"], wrong.message_id.as_str());
+    assert_eq!(bodies(), ["Birnbaum am Zaun"]);
 }
