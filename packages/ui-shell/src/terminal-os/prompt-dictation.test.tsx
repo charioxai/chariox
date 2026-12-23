@@ -59,11 +59,13 @@ for (const compact of [false, true]) {
     const { materialSurfaces } = await import("./material-surface-styles.js")
     const { dictationBannerStyles } = await import("./dictation-banner.js")
 
+    const materialRules = (materialSurfaces.match(/[^{}]+\{[^{}]*\}/g) ?? []).filter(rule => rule.includes("dictat"))
+    assert.ok(materialRules.some(rule => rule.includes("box-shadow")), "whole rules are checked, not only their selectors")
     const dictationCss = [
       promptBarStyles.split("\n").filter(line => line.includes("dictat")).join("\n"),
       dictationWaveformStyles,
       dictationBannerStyles,
-      materialSurfaces.split("\n").filter(line => line.includes("dictat")).join("\n"),
+      materialRules.join("\n"),
     ].join("\n")
     assert.doesNotMatch(dictationCss, /--danger|\bred\b|rgb\(\s*2\d\d\s*,\s*[0-6]\d/i, "dictation CSS must use neutral glass with no red tint")
 
@@ -104,17 +106,16 @@ for (const compact of [false, true]) {
     assert.ok(waveform, "audio-reactive waveform renders in the lower row")
     assert.equal(waveform.dataset.dictationSilent, "true", "silent waveform starts flat")
 
-    if (onPcm) {
-      const loud = new Uint8Array(640)
-      const view = new DataView(loud.buffer)
-      for (let i = 0; i < 320; i += 1) view.setInt16(i * 2, i % 2 === 0 ? 18000 : -18000, true)
-      await act(async () => {
-        onPcm!(loud)
-        await new Promise(resolve => setTimeout(resolve, 20))
-      })
-      assert.equal(waveform.dataset.dictationSilent, "false", "waveform reacts to live audio input")
-      assert.ok(waveform.querySelector(".dictation-waveform-bar[data-active='true']"), "at least one waveform bar activates on speech")
-    }
+    assert.ok(onPcm, "live dictation started and listens for sound")
+    const loud = new Uint8Array(640)
+    const view = new DataView(loud.buffer)
+    for (let i = 0; i < 320; i += 1) view.setInt16(i * 2, i % 2 === 0 ? 18000 : -18000, true)
+    await act(async () => {
+      onPcm!(loud)
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+    assert.equal(waveform.dataset.dictationSilent, "false", "waveform reacts to live audio input")
+    assert.ok(waveform.querySelector(".dictation-waveform-bar[data-active='true']"), "at least one waveform bar activates on speech")
 
     await shell.click("[data-action='cancel-dictation']")
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })

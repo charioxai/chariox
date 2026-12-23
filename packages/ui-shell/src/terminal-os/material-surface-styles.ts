@@ -161,9 +161,12 @@ ${shell} .prompt-bar[data-dictating="true"] .prompt-box:focus-within {
   box-shadow: var(--glass-shine-top), var(--window-shadow) !important;
 }
 ${shell} .prompt-bar .prompt-icon-button[data-dictation-phase="listening"],
-${shell} .prompt-bar[data-dictating="true"] [data-action="cancel-dictation"],
-${shell} .dictation-inline {
+${shell} .prompt-bar[data-dictating="true"] [data-action="cancel-dictation"] {
   border-color: var(--edge);
   box-shadow: var(--glass-shine-top);
+}
+${shell} .dictation-inline {
+  border-color: var(--edge);
+  box-shadow: var(--glass-shine-top), var(--window-shadow);
 }
 `
