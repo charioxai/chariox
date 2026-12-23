@@ -38,7 +38,11 @@ export class BrowserKernelStreamReads {
     if (!read) return send()
     // A flush ends only what the kernel already has. What its copy still has waiting here goes one at a time from then on: a
     // hidden page that hangs would fill the places again. A new question means the page is seen and asks at full pace.
-    if (read.copy !== null) for (const { read: other } of this.waiting) if (other.copy === read.copy && !other.urgent && (read.flush || !read.urgent)) other.outdated = read.flush
+    if (read.copy !== null && (read.flush || !read.urgent)) {
+      const behind = this.waiting.filter(({ read: other }) => other.copy === read.copy && !other.urgent && other.outdated !== read.flush)
+      for (const { read: other } of behind) other.outdated = read.flush
+      if (!read.flush && behind.length) this.next() // they were asked first
+    }
     const sent = (): Promise<T> => { this.open.add(read); return send().finally(() => { this.open.delete(read); this.next() }) }
     if (this.admits(read)) return sent()
     return new Promise<T>((resolve, reject) => {
