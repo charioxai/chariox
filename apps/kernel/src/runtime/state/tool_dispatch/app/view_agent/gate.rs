@@ -14,13 +14,40 @@ pub(in crate::runtime::state::tool_dispatch::app) struct Admitted {
     pub(in crate::runtime::state::tool_dispatch::app) by_person: bool,
 }
 
+/// An agent's call as it runs, and what the person decides it about: the same input, with the
+/// account the App named where the agent left it out.
+#[derive(Clone, Debug)]
+pub(super) struct Call {
+    pub(super) input: Value,
+    pub(super) about: Value,
+}
+
+impl From<Value> for Call {
+    fn from(input: Value) -> Self {
+        let about = input.clone();
+        Self { input, about }
+    }
+}
+
+impl Call {
+    /// The call runs with the account in its input too where the action takes the field.
+    pub(super) fn as_account(mut self, facts: &AppFacts, name: &str, account: Account) -> Self {
+        let (field, label) = account;
+        if facts.takes(name, &field) {
+            self.input[&field] = json!(label);
+        }
+        self.about[&field] = json!(label);
+        self
+    }
+}
+
+/// A group's `per` field and the account the App named for it.
+pub(super) type Account = (String, String);
+
 /// What to do with a call after the person's rules were read.
 pub(super) enum Door {
     Open(Admitted),
-    Ask {
-        group: AgentActionGroup,
-        input: Value,
-    },
+    Ask { group: AgentActionGroup, call: Call },
     Off(AgentActionGroup),
 }
 
@@ -95,16 +122,16 @@ impl KernelRuntimeState {
         facts: &AppFacts,
         agent_id: &str,
         name: &str,
-        input: Value,
+        call: Call,
     ) -> Result<Door, ViewError> {
         loop {
             let rules = self.agent_rules_for(binding, facts).await?;
-            let by_person = match facts.decide(&rules, agent_id, name, &input) {
+            let by_person = match facts.decide(&rules, agent_id, name, &call.about) {
                 Decision::Off(group) => return Ok(Door::Off(group.clone())),
                 Decision::Ask(group) => {
                     return Ok(Door::Ask {
                         group: group.clone(),
-                        input,
+                        call,
                     })
                 }
                 Decision::Run(Because::StartsAllowed) => false,
@@ -119,7 +146,10 @@ impl KernelRuntimeState {
                     }
                 }
             };
-            return Ok(Door::Open(Admitted { input, by_person }));
+            return Ok(Door::Open(Admitted {
+                input: call.input,
+                by_person,
+            }));
         }
     }
 
@@ -129,13 +159,13 @@ impl KernelRuntimeState {
         binding: &AppViewBinding,
         group: &AgentActionGroup,
         agent_id: &str,
-        input: &Value,
+        call: &Call,
     ) -> Result<(), ViewError> {
         let exception = AgentException {
             id: format!("exception-{:016x}", rand::random::<u64>()),
             group: group.id.clone(),
             agent_id: agent_id.to_owned(),
-            scope: scope_of(group, input),
+            scope: scope_of(group, &call.about),
             created_at_ms: crate::session::unix_epoch_ms(),
             uses: 0,
             last_used_ms: None,
@@ -158,15 +188,20 @@ impl KernelRuntimeState {
         match self.agent_door(agent, context, name, input).await? {
             Door::Open(admitted) => Ok(admitted),
             Door::Off(group) => Err(turned_off(&group)),
-            Door::Ask { group, input } => {
-                self.ask_person(run_id, agent, context, &group, name, &input)
+            Door::Ask { group, call } => {
+                let always = self
+                    .ask_person(run_id, agent, context, &group, name, &call)
                     .await?;
                 // The person may have turned it off while the card waited.
                 if self.agent_rules(context).await?.switch(&group) == AgentSwitch::Off {
                     return Err(turned_off(&group));
                 }
+                if always {
+                    self.except_agent(&context.binding, &group, agent.id(), &call)
+                        .await?;
+                }
                 Ok(Admitted {
-                    input,
+                    input: call.input,
                     by_person: true,
                 })
             }
@@ -225,27 +260,31 @@ impl KernelRuntimeState {
     ) -> Result<Door, ViewError> {
         context.authority.check()?;
         let (binding, facts) = (&context.binding, &context.facts);
-        let door = match self.door(binding, facts, agent.id(), name, input).await? {
-            Door::Ask { group, input } => {
+        let door = match self
+            .door(binding, facts, agent.id(), name, input.into())
+            .await?
+        {
+            Door::Ask { group, call } => {
                 // The card and an exception are for the account the call runs as.
-                let named = self.name_account(context, &group, input.clone()).await;
-                if named == input {
-                    Door::Ask { group, input }
-                } else {
-                    self.door(binding, facts, agent.id(), name, named).await?
+                match self.account_of(context, &group, &call.input).await {
+                    Some(account) => {
+                        let call = call.as_account(facts, name, account);
+                        self.door(binding, facts, agent.id(), name, call).await?
+                    }
+                    None => Door::Ask { group, call },
                 }
             }
             door => door,
         };
         match door {
             // The owner's `/sudo` for this work is their yes to what asks, never to what is off.
-            Door::Ask { input, .. }
+            Door::Ask { call, .. }
                 if self
                     .sudo_task_authorizes_agent(agent.session_id(), agent.id())
                     .await =>
             {
                 Ok(Door::Open(Admitted {
-                    input,
+                    input: call.input,
                     by_person: true,
                 }))
             }
@@ -276,23 +315,20 @@ impl KernelRuntimeState {
     }
 
     /// A call that leaves its account out runs as the one its App picks. A group limited per
-    /// account needs that name for its card and its exceptions, so the App is asked for it, and
-    /// the input then names it. An App that cannot say leaves the input as it was.
-    async fn name_account(
+    /// account needs that name for its card and its exceptions, so the App is asked for it.
+    async fn account_of(
         &self,
         context: &ViewContext,
         group: &AgentActionGroup,
-        input: Value,
-    ) -> Value {
-        let Some((field, known)) = unnamed_account(group, &input) else {
-            return input;
-        };
+        input: &Value,
+    ) -> Option<Account> {
+        let (field, known) = unnamed_account(group, input)?;
         // Not `view_call`: the run itself checks the release, and a wrong label only makes the
         // person be asked again, so only the secret scrub applies here.
         let answer = self
             .backend_view_call(context, BackendCall::Invoke(backend::ACCOUNT_TOOL, known))
             .await;
-        with_account(input, &field, self.scrub_answer(context, answer))
+        named_account(field, self.scrub_answer(context, answer))
     }
 }
 
@@ -311,20 +347,16 @@ pub(super) fn unnamed_account(group: &AgentActionGroup, input: &Value) -> Option
     left_out.map(|field| (field, known))
 }
 
-/// `input` with the account the App named in `answer`; unchanged when it named none.
-pub(super) fn with_account(
-    mut input: Value,
-    field: &str,
-    answer: Result<Value, ViewError>,
-) -> Value {
+/// The account the App named in `answer` for the group's `field`, if it named one.
+pub(super) fn named_account(field: String, answer: Result<Value, ViewError>) -> Option<Account> {
     match answer {
         Ok(answer) => match answer["account"].as_str().filter(|label| !label.is_empty()) {
-            Some(label) => input[field] = json!(label),
+            Some(label) => return Some((field, label.to_owned())),
             None => tracing::debug!("the App answered no account for a call"),
         },
         Err(error) => {
             tracing::debug!(message = %error.message, "the App could not say which account runs a call");
         }
     }
-    input
+    None
 }

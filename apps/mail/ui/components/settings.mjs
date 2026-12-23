@@ -370,8 +370,8 @@ export function createSettingsController({
       if (!checkImap.ok) throw new Error(`${checkImap.code}: ${checkImap.message}`);
       const checkSmtp = validateMailPort(Number(smtpPort.inp.value), 'SMTP');
       if (!checkSmtp.ok) throw new Error(`${checkSmtp.code}: ${checkSmtp.message}`);
-      // Key the Mail account on the same kernel-valid vaultAccountLabel used by GrantAppAccount
-      // and GrantAppStanding so standing send_message grants match mail_send({ accountId }).
+      // Key the Mail account on the same kernel-valid vaultAccountLabel used by GrantAppAccount, so
+      // "Always for this agent" on one account matches mail_send({ accountId }).
       // Treat an untouched placeholder ('mail-acct') or whitespace-only label as unset so direct
       // Manual setup derives a unique email-based label instead of overwriting 'mail-acct'.
       const rawLabel = vaultLabel.inp.value.trim();

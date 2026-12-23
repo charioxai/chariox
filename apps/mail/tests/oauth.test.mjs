@@ -814,7 +814,7 @@ describe('Add Account on a phone: what the screen shows', () => {
         assert.equal(
           registered[0].id,
           registered[0].vaultAccountLabel,
-          'UI-registered account id must match vaultAccountLabel so kernel GrantAppStanding matches mail_send(accountId)',
+          'UI-registered account id must match vaultAccountLabel so an exception for the account matches mail_send(accountId)',
         );
       },
     );

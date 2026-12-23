@@ -276,11 +276,12 @@ deliberate contract change (`CHARIOX_UPDATE_VECTORS=1`) and review the diff.
   release, generation and switch are checked again after the answer.
 - **The account a call runs as.** A backend-served App that leaves the account to
   itself answers the reserved tool `view_account` `{repo}` with `{account}`; the
-  kernel pins that account into the input before the question, so the card, the
-  exception and the call name the same one.
-- **Batch.** Every step is checked first (`plan_batch`), then run in order. It
+  kernel writes that account into the input before the question, so the card, the
+  exception and the call name the same one. A function whose input has no such
+  field runs with its own input; only the exception is for that account.
+- **Batch.** Every step is checked first (`check_batch`), then run in order. It
   stops at the first error and at the first action that asks the person
-  (`ASKS_THE_PERSON`), and reports `completed` and `stopped`; there is no
+  (`asks_the_person`), and reports `completed` and `stopped`; there is no
   rollback.
 - **One queue per view.** `AppViews::agent_queue` serializes the agent calls
   that run App code (`invoke`, `state`, `batch`, the catalog's state read). The

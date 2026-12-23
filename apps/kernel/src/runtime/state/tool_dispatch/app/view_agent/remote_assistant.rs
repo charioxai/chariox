@@ -5,7 +5,7 @@
 //! call they have to be asked about asks on their own kernel-wide card here, the same card a Room
 //! shows, in their Inbox on every client. The forwarded call waits on it.
 
-use super::gate::{refused, turned_off, unanswered, unnamed_account, with_account, Door};
+use super::gate::{named_account, refused, turned_off, unanswered, unnamed_account, Call, Door};
 use super::*;
 use crate::runtime::client_app_view_confirm::{
     card_parts, format_confirmation_input, validate_confirmation_preview_for_installation, Asker,
@@ -51,19 +51,28 @@ impl KernelRuntimeState {
             declared_actions::find_declared(&facts.declared, name).map_err(action_error)?;
         declared_actions::check_input(action, &input).map_err(action_error)?;
         let (input, by_person) = match self
-            .remote_door(call, &binding, &facts, name, input)
+            .remote_door(call, &binding, &facts, name, input.into())
             .await?
         {
             Door::Open(admitted) => (admitted.input, admitted.by_person),
             Door::Off(group) => return Err(turned_off(&group)),
-            Door::Ask { group, input } => {
-                self.ask_the_person_here(call, &binding, &facts, &group, name, &input)
+            Door::Ask { group, call: asked } => {
+                let always = self
+                    .ask_the_person_here(call, &binding, &facts, &group, name, &asked.input)
                     .await?;
+                // First the release: rules read with an old one's groups would be carried back.
+                self.check_inspected_release(None, &binding)
+                    .await
+                    .map_err(|_| stale_release())?;
                 if self.agent_rules_for(&binding, &facts).await?.switch(&group) == AgentSwitch::Off
                 {
                     return Err(turned_off(&group));
                 }
-                (input, true)
+                if always {
+                    self.except_agent(&binding, &group, call.actor, &asked)
+                        .await?;
+                }
+                (asked.input, true)
             }
         };
         // The answer is for the view and release the person saw.
@@ -82,20 +91,23 @@ impl KernelRuntimeState {
         binding: &AppViewBinding,
         facts: &AppFacts,
         name: &str,
-        input: Value,
+        asked: Call,
     ) -> Result<Door, ViewError> {
-        let door = self.door(binding, facts, call.actor, name, input).await?;
-        let Door::Ask { group, input } = &door else {
+        let door = self.door(binding, facts, call.actor, name, asked).await?;
+        let Door::Ask { group, call: asked } = &door else {
             return Ok(door);
         };
-        let Some((field, known)) = unnamed_account(group, input) else {
+        let Some((field, known)) = unnamed_account(group, &asked.input) else {
             return Ok(door);
         };
         let answer = self
             .run_for_remote(call, binding, backend::ACCOUNT_TOOL, known, false)
             .await;
-        let named = with_account(input.clone(), &field, answer);
-        self.door(binding, facts, call.actor, name, named).await
+        let Some(account) = named_account(field, answer) else {
+            return Ok(door);
+        };
+        let asked = asked.clone().as_account(facts, name, account);
+        self.door(binding, facts, call.actor, name, asked).await
     }
 
     /// Runs a function of the App through the person's own view, as the assistant's call.
@@ -145,7 +157,8 @@ impl KernelRuntimeState {
             })
     }
 
-    /// Returns `Ok` only after the person said yes to this call on their kernel-wide card.
+    /// Returns `Ok` only after the person said yes to this call on their kernel-wide card, with
+    /// `true` when they said it for later calls about the same thing too.
     async fn ask_the_person_here(
         &self,
         call: RemoteCall<'_>,
@@ -154,7 +167,7 @@ impl KernelRuntimeState {
         group: &AgentActionGroup,
         name: &str,
         input: &Value,
-    ) -> Result<(), ViewError> {
+    ) -> Result<bool, ViewError> {
         let mut frame = self
             .app_confirmation_frame(binding, group, name)
             .await
@@ -177,8 +190,8 @@ impl KernelRuntimeState {
             .await?
             .as_deref()
         {
-            Some(CONFIRM_CHOICE_ID) => Ok(()),
-            Some(ALWAYS_CHOICE_ID) => self.except_agent(binding, group, call.actor, input).await,
+            Some(CONFIRM_CHOICE_ID) => Ok(false),
+            Some(ALWAYS_CHOICE_ID) => Ok(true),
             Some(_) => Err(refused(&group.name)),
             None => Err(unanswered(
                 &group.name,

@@ -3,6 +3,7 @@
 //! previews the exact input as plain rows, where it can. Only the person's answer lets the
 //! action run: no agent may answer the card.
 
+use super::gate::Call;
 use super::*;
 use crate::local::AppConfirmationFrame;
 use crate::runtime::client_app_view_confirm::{
@@ -23,7 +24,8 @@ pub(super) fn checked_preview(
 }
 
 impl KernelRuntimeState {
-    /// Returns `Ok` only after the person said yes to this call.
+    /// Returns `Ok` only after the person said yes to this call, with `true` when they said it
+    /// for later calls about the same thing too.
     pub(super) async fn ask_person(
         &self,
         run_id: &str,
@@ -31,8 +33,8 @@ impl KernelRuntimeState {
         context: &ViewContext,
         group: &AgentActionGroup,
         name: &str,
-        input: &Value,
-    ) -> Result<(), ViewError> {
+        call: &Call,
+    ) -> Result<bool, ViewError> {
         let current_turn = || {
             self.authorize_room_provider_epoch(Some(agent.id()), Some(run_id))
                 .map_err(|_| {
@@ -53,7 +55,7 @@ impl KernelRuntimeState {
             let prepared = self
                 .view_call(
                     context,
-                    BackendCall::PrepareConfirmation(name, input.clone()),
+                    BackendCall::PrepareConfirmation(name, call.input.clone()),
                 )
                 .await?;
             let rows = validate_confirmation_preview_for_installation(
@@ -64,12 +66,13 @@ impl KernelRuntimeState {
             );
             frame.preview = Some(rows.map_err(|error| failure(error.code(), error.to_string()))?);
         }
-        self.wait_for_answer(run_id, agent, context, group, frame, input)
+        let always = self
+            .wait_for_answer(run_id, agent, context, group, frame, call)
             .await?;
         current_turn()?;
         self.ensure_context_current(context).await?;
         context.authority.check()?;
-        Ok(())
+        Ok(always)
     }
 
     pub(super) async fn wait_for_answer(
@@ -79,8 +82,8 @@ impl KernelRuntimeState {
         context: &ViewContext,
         group: &AgentActionGroup,
         frame: AppConfirmationFrame,
-        input: &Value,
-    ) -> Result<(), ViewError> {
+        call: &Call,
+    ) -> Result<bool, ViewError> {
         let unavailable =
             |error: DaemonError| failure("confirmation_unavailable", error.to_string());
         let session_id = agent.session_id();
@@ -89,7 +92,7 @@ impl KernelRuntimeState {
         // Store the exact kernel-held confirmed input JSON for paginated read-only
         // inspection via `InspectAppConfirmationInput` while this card is live: the guard goes
         // with the card, so it outlives a dropped call and leaves when the card closes.
-        let full_input = serde_json::to_string_pretty(input).unwrap_or_default();
+        let full_input = serde_json::to_string_pretty(&call.input).unwrap_or_default();
         let input_guard = self.app_control().confirmation_inputs().insert(
             id.clone(),
             context.binding.owner.clone(),
@@ -99,7 +102,7 @@ impl KernelRuntimeState {
         // The exact input is formatted here once: the card's frame carries it to every client,
         // and `build_confirmation_interaction` formats the card's title, message, and choices.
         let frame = AppConfirmationFrame {
-            input: format_confirmation_input(input, None, None),
+            input: format_confirmation_input(&call.input, None, None),
             ..frame
         };
         let interaction =
@@ -130,7 +133,7 @@ impl KernelRuntimeState {
             context: context.clone(),
             group: group.clone(),
             action_name,
-            input: input.clone(),
+            call: call.clone(),
         };
         let mut card = self
             .card_call(
@@ -184,11 +187,8 @@ impl KernelRuntimeState {
             .as_ref()
             .and_then(|answer| answer.explicit_choice())
         {
-            Some(CONFIRM_CHOICE_ID) => Ok(()),
-            Some(ALWAYS_CHOICE_ID) => {
-                self.except_agent(&context.binding, group, agent.id(), input)
-                    .await
-            }
+            Some(CONFIRM_CHOICE_ID) => Ok(false),
+            Some(ALWAYS_CHOICE_ID) => Ok(true),
             Some(_) => Err(gate::refused(&group.name)),
             None => Err(gate::unanswered(&group.name, CONFIRMATION_TIMEOUT_SEC / 60)),
         }
@@ -202,7 +202,7 @@ struct LateConfirmation {
     context: ViewContext,
     group: AgentActionGroup,
     action_name: String,
-    input: Value,
+    call: Call,
 }
 
 /// The inbox payload holds at most this much of an action's answer.
@@ -223,7 +223,7 @@ impl KernelRuntimeState {
             context,
             group,
             action_name,
-            input,
+            call,
         } = late;
         let session = context.session.clone();
         let choice = resolution
@@ -257,14 +257,16 @@ impl KernelRuntimeState {
                 ..context
             };
             let run = async {
+                // First the release: rules read with an old one's groups would be carried back.
+                self.ensure_context_current(&approved).await?;
                 if self.agent_rules(&approved).await?.switch(&group) == AgentSwitch::Off {
                     return Err(gate::turned_off(&group));
                 }
                 if choice == Some(ALWAYS_CHOICE_ID) {
-                    self.except_agent(&approved.binding, &group, &agent_id, &input)
+                    self.except_agent(&approved.binding, &group, &agent_id, &call)
                         .await?;
                 }
-                self.run_in_view(&approved, &action_name, input).await
+                self.run_in_view(&approved, &action_name, call.input).await
             };
             match run.await {
                 Ok(answer) => (

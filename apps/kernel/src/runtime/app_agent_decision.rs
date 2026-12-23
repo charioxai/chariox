@@ -6,6 +6,7 @@ use chariox_app_package::v2::{
     group_of, ActionDoes, AgentActionGroup, UiActionDeclaration, VIEW_TOOLS,
 };
 use serde_json::Value;
+use std::collections::BTreeSet;
 
 /// What the active release says about its actions.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -13,6 +14,8 @@ pub(crate) struct AppFacts {
     pub(crate) app_name: String,
     pub(crate) groups: Vec<AgentActionGroup>,
     pub(crate) declared: Vec<UiActionDeclaration>,
+    /// Functions of a group that do not take one of its `per` fields: (function, field).
+    pub(crate) without_field: BTreeSet<(String, String)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -34,11 +37,36 @@ pub(crate) enum Because {
 
 impl AppFacts {
     pub(crate) fn of(catalog: &chariox_app_runtime::app_catalog::AppCatalog) -> Self {
+        let without_field = catalog
+            .tools()
+            .filter_map(|tool| Some((tool, group_of(catalog.agent_actions(), &tool.local_name)?)))
+            .flat_map(|(tool, group)| {
+                group
+                    .per
+                    .iter()
+                    .filter(move |field| !has_field(&tool.input_schema, field))
+                    .map(move |field| (tool.local_name.clone(), field.clone()))
+            })
+            .collect();
         Self {
             app_name: catalog.app_name().to_owned(),
             groups: catalog.agent_actions().to_vec(),
             declared: catalog.ui_actions().to_vec(),
+            without_field,
         }
+    }
+
+    /// Whether `action` takes `field` in its input, by every schema a call of it is checked with.
+    pub(crate) fn takes(&self, action: &str, field: &str) -> bool {
+        !VIEW_TOOLS.contains(&action)
+            && !self
+                .without_field
+                .contains(&(action.to_owned(), field.to_owned()))
+            && self
+                .declared
+                .iter()
+                .filter(|declared| declared.name == action)
+                .all(|declared| has_field(&declared.input_schema, field))
     }
 
     /// The backend function that shows a call of `action` to the person.
@@ -95,6 +123,10 @@ impl AppFacts {
         }
         strictest
     }
+}
+
+fn has_field(schema: &Value, field: &str) -> bool {
+    schema["properties"].get(field).is_some()
 }
 
 /// What an exception made for this call covers: the values of the group's `per` fields. A field
@@ -161,6 +193,7 @@ mod tests {
                 {"name": "send", "description": "Send", "inputSchema": {"type": "object"}, "confirmationView": "send_preview"}
             ]))
             .unwrap(),
+            without_field: BTreeSet::new(),
         }
     }
 
@@ -250,5 +283,25 @@ mod tests {
         let nothing = AppFacts::default();
         let decision = nothing.decide(&rules(&[]), "agent-1", "anything", &json!({}));
         assert_eq!(decision, Decision::Run(Because::StartsAllowed));
+    }
+
+    #[test]
+    fn a_field_is_taken_only_where_every_schema_of_the_action_has_it() {
+        let mut facts = facts();
+        facts.declared = serde_json::from_value(json!([
+            {"name": "send", "description": "Send", "inputSchema": {"type": "object", "properties": {"account": {"type": "string"}}}},
+            {"name": "unsubscribe", "description": "Leave a list", "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}}}
+        ]))
+        .unwrap();
+        assert!(facts.takes("send", "account"));
+        assert!(!facts.takes("unsubscribe", "account"));
+        assert!(!facts.takes("view_state", "account"));
+        facts
+            .without_field
+            .insert(("send".into(), "account".into()));
+        assert!(
+            !facts.takes("send", "account"),
+            "the function itself lacks it"
+        );
     }
 }

@@ -933,6 +933,18 @@ impl KernelRuntimeState {
         services.location_for(command, Some(reach.harness)).await
     }
 
+    /// The agent behind a call: a tool call names its run, and only some commands the agent too.
+    /// Empty when no agent of this machine is behind it, so nobody's exception covers it.
+    pub(super) fn calling_agent(&self, caller: &KernelCommand) -> String {
+        let named = caller.caller.metaagent_id.clone();
+        named
+            .or_else(|| {
+                let run = caller.provider_run_id.as_deref()?;
+                Some(self.reach_caller_for_run(run).ok()?.agent_id)
+            })
+            .unwrap_or_default()
+    }
+
     async fn camera_request_for_caller(
         &self,
         services: &crate::device::DeviceServices,
@@ -944,10 +956,10 @@ impl KernelRuntimeState {
 
         let actor = camera_actor_label(caller);
         if let Some(action) = camera_app_action(&command).filter(|_| agent) {
-            let agent_id = caller.caller.metaagent_id.as_deref().unwrap_or_default();
+            let agent_id = self.calling_agent(caller);
             // The Camera App is one way to the camera and this is the other: one switch for both.
             match self
-                .agent_switch_of_app(&owner, CAMERA_APP_ID, agent_id, action)
+                .agent_switch_of_app(&owner, CAMERA_APP_ID, &agent_id, action)
                 .await?
             {
                 (AgentSwitch::Allow, _) => {}

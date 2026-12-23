@@ -394,7 +394,7 @@ fn groups(declared: &[UiActionDeclaration]) -> Vec<AgentActionGroup> {
     let (asks, runs): (Vec<_>, Vec<_>) = declared
         .iter()
         .map(|action| action.name.as_str())
-        .partition(|name| ["wipe", "pay"].contains(name));
+        .partition(|name| ["wipe", "pay", "leave"].contains(name));
     [
         json!({"id": "add", "name": "Add to lists", "does": "change", "actions": runs}),
         json!({"id": "clear", "name": "Clear lists", "does": "change", "labels": ["permanent"],
@@ -412,6 +412,7 @@ fn facts(declared: Vec<UiActionDeclaration>) -> AppFacts {
         app_name: "com.example.state".into(),
         groups: groups(&declared),
         declared,
+        without_field: Default::default(),
     }
 }
 

@@ -17,14 +17,18 @@ struct Fixture {
 
 /// An App whose release is really installed, with a backend that answers its functions.
 async fn fixture() -> Fixture {
+    fixture_with(declared()).await
+}
+
+async fn fixture_with(declared: Vec<UiActionDeclaration>) -> Fixture {
     let mut rig = rig_with(false, false);
-    let generation = rig.install_signed_v2_actions("1.0.0", &declared(), false);
+    let generation = rig.install_signed_v2_actions("1.0.0", &declared, false);
     rig.grant().await;
-    test_backend::serve(&rig.session, "view_actions", json!(declared()));
-    for name in ["add_todo", "wipe"] {
+    test_backend::serve(&rig.session, "view_actions", json!(declared));
+    for UiActionDeclaration { name, .. } in &declared {
         test_backend::serve(&rig.session, name, json!({"done": name}));
     }
-    let context = rig.context_at(generation, declared());
+    let context = rig.context_at(generation, declared);
     Fixture { rig, context }
 }
 
@@ -308,6 +312,33 @@ async fn a_call_that_leaves_its_account_out_is_asked_about_the_one_it_runs_as() 
         app.call("wipe", json!({}), "cancel").await.asked,
         "another account asks"
     );
+}
+
+/// One function of a group limited per account can lack the field (Mail's unsubscribe names only
+/// the message): it runs with its own input, and the exception is still for the account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_function_that_takes_no_account_runs_with_its_own_input() {
+    let leave = UiActionDeclaration {
+        input_schema: json!({"type": "object", "additionalProperties": false,
+            "properties": {"message": {"type": "string"}}}),
+        ..action("leave")
+    };
+    let app = fixture_with([declared(), vec![leave]].concat()).await;
+    let session = &app.rig.session;
+    let input = json!({"message": "7"});
+    test_backend::serve(session, "view_account", json!({"account": "work"}));
+    let first = app.call("leave", input.clone(), "always").await;
+    assert!(first.asked && first.code.is_none(), "{}", first.message);
+    assert_eq!(test_backend::asked(session, "leave"), [input.clone()]);
+    assert!(!app.call("leave", input.clone(), "cancel").await.asked);
+    assert!(
+        !app.call("wipe", json!({"list": "work"}), "cancel")
+            .await
+            .asked,
+        "the exception is for that account in the whole group"
+    );
+    test_backend::serve(session, "view_account", json!({"account": "home"}));
+    assert!(app.call("leave", input, "cancel").await.asked);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
