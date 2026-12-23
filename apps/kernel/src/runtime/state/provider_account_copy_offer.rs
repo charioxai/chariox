@@ -50,6 +50,9 @@ fn enrolled_owner(
 pub(crate) struct ProviderAccountCopyOfferList {
     pub(crate) offers: Vec<ProviderAccountCopyOffer>,
     pub(crate) unavailable_peers: Vec<ProviderAccountCopyUnavailablePeer>,
+    /// False while this machine itself has no relay connection: the list then
+    /// holds its own accounts only and says nothing about other machines.
+    searched_other_machines: bool,
 }
 
 impl KernelRuntimeState {
@@ -121,6 +124,7 @@ impl KernelRuntimeState {
             return Ok(ProviderAccountCopyOfferList {
                 offers,
                 unavailable_peers: Vec::new(),
+                searched_other_machines: false,
             });
         }
         enrolled_owner(&config, caller)?;
@@ -145,6 +149,7 @@ impl KernelRuntimeState {
             return Ok(ProviderAccountCopyOfferList {
                 offers,
                 unavailable_peers: Vec::new(),
+                searched_other_machines: true,
             });
         }
         let main =
@@ -368,6 +373,7 @@ impl KernelRuntimeState {
         Ok(ProviderAccountCopyOfferList {
             offers,
             unavailable_peers,
+            searched_other_machines: true,
         })
     }
 
@@ -425,6 +431,12 @@ impl KernelRuntimeState {
         }) {
             Some(offer) => offer,
             None => {
+                if !discovered.searched_other_machines {
+                    return Err(failure_with_message(
+                        "provider_account_copy_unavailable",
+                        "This machine is not connected yet, so it cannot reach the machine that has the account. Wait until it is connected, then retry the same operation.",
+                    ));
+                }
                 if let Some(unavailable) = discovered
                     .unavailable_peers
                     .iter()
@@ -829,6 +841,7 @@ fn finish_global_discovery_failure(
     Ok(ProviderAccountCopyOfferList {
         offers,
         unavailable_peers,
+        searched_other_machines: true,
     })
 }
 
