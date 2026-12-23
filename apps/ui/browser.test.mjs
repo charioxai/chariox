@@ -5,6 +5,7 @@ import { existsSync } from "node:fs"
 import { join } from "node:path"
 import test from "node:test"
 import { chromium } from "playwright-core"
+import { terminalOsStyles } from "@chariox/ui-shell/terminal-os/styles"
 
 const executablePath = [process.env.CHROME_PATH, "/usr/bin/google-chrome", "/usr/bin/chromium", chromium.executablePath()].find(path => path && existsSync(path))
 
@@ -85,4 +86,25 @@ test("the standalone directory contains the hosts, styles, fonts and lazy render
   for (const [, file] of fonts) assert.ok(existsSync(join(dir, file)), file)
   assert.ok(bundle.includes("url(./assets/fonts/instrument-sans-latin."))
   assert.ok(!bundle.includes("url(/assets/"))
+})
+
+// The list a menu row opens stands beside the menu, where it was placed on the screen, whole and on top.
+test("a menu's second list is placed on the screen, not inside the menu", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+  for (const menu of ["provider-menu agent-options-menu agent-row-options-menu", "provider-menu prompt-plus-menu", "session-flyout-panel"]) {
+    await page.setContent(`<!doctype html><html data-theme="light"><style>${terminalOsStyles}</style><div class="terminal-os" data-look="" style="--glass-frost: blur(20px)"><div class="shell variant-a">
+      <div class="${menu}" role="menu" data-has-list style="position: fixed; left: 1172px; top: 112px; right: auto; bottom: auto; width: 260px; height: 255px"><button class="agent-option-row">Provider</button>
+        <div class="provider-menu agent-option-submenu" role="menu" style="left: 990px; top: 117px; width: 172px"><div class="agent-option-choices"><button id="choice" class="agent-option-choice">Local</button></div></div></div></div></div></html>`)
+    await page.waitForTimeout(400)
+    const seen = await page.locator(".agent-option-submenu").evaluate(list => {
+      const box = list.getBoundingClientRect(), choice = document.getElementById("choice").getBoundingClientRect(), parent = list.parentElement
+      return { left: Math.round(box.left), top: Math.round(box.top), onTop: document.elementFromPoint(choice.left + 10, choice.top + 5)?.closest("#choice") !== null,
+        blurred: [getComputedStyle(parent), getComputedStyle(parent, "::before")].filter(style => style.backdropFilter.includes("blur")).length }
+    })
+    assert.deepEqual(seen, { left: 990, top: 117, onTop: true, blurred: 1 }, menu)
+  }
 })

@@ -11,6 +11,15 @@ export function isPhoneSheetMenu(menu: HTMLElement): boolean {
   return menu.hasAttribute("data-phone-sheet")
 }
 
+/** Marks the menu a list lies in, so that menu stops blurring by itself: a blurred menu would frame and cut off the list placed beside it. */
+function markHolder(menu: HTMLElement): () => void {
+  const holder = menu.parentElement
+  if (!holder?.matches(".provider-menu, .session-flyout-panel")) return () => {}
+  holder.setAttribute("data-has-list", "")
+  // One list can open while the one before it is still closing.
+  return () => { if (![...holder.children].some(child => child !== menu && child.matches(".agent-option-submenu"))) holder.removeAttribute("data-has-list") }
+}
+
 /** The prototype's flyout, anchored to its control (its start edge, or its end edge with `alignEnd`) and flipped at the viewport edge; "above" always draws it over the control, and "beside" puts it at the side of the menu that holds the control. */
 export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLElement | null>, close: () => void, revision: unknown = null, placement: "auto" | "above" | "beside" | "beside-bottom" = "auto", takeFocus = true, alignEnd = false, returnFocus: HTMLElement | null = null) {
   useLayoutEffect(() => {
@@ -71,6 +80,7 @@ export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLE
       position()
     }
     const phoneSheet = isPhoneSheetMenu(menu)
+    const unmark = phoneSheet ? null : markHolder(menu)
     if (!phoneSheet) {
       position()
       attachDesktop()
@@ -81,7 +91,7 @@ export function useChoiceMenu(anchor: HTMLElement | null, panel: RefObject<HTMLE
       ;(current ?? menu).focus()
     }
     view.addEventListener("resize", onResize)
-    return () => { detachDesktop(); view.removeEventListener("resize", onResize) }
+    return () => { unmark?.(); detachDesktop(); view.removeEventListener("resize", onResize) }
   }, [anchor, panel, revision, placement, takeFocus, alignEnd])
   useMenuKeys(anchor, panel, close, true, returnFocus)
 }
