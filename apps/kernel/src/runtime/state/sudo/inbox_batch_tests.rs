@@ -109,11 +109,13 @@ fn peer_message(f: &Fixture, id: &str, text: &str) -> InboxEvent {
 async fn a_payload_too_large_to_quote_stays_in_the_inbox() {
     let f = fixture_with_options(None, true);
     let (room, agent) = ids(&f);
-    let big = "x".repeat(2_500);
+    let big = "x".repeat(9_500);
     occur_event(&f, peer_message(&f, "big", &big), false);
     f.state.deliver_agent_inbox(&room, &agent).await.unwrap();
     let text = active_prompt(&f).expect("the wake").prompt().to_owned();
-    assert!(!text.contains("xxxxxxxx"), "{text}");
+    // Named with its beginning and its length, but not quoted whole.
+    assert!(!text.contains(&"x".repeat(401)), "{text}");
+    assert!(text.contains("9500 characters, begins:"), "{text}");
     assert!(text.contains("chariox.events.inbox"), "{text}");
     assert_eq!(
         rows(&f)[0].state,

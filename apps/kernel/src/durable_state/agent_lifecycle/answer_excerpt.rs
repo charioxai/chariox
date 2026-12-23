@@ -18,6 +18,13 @@ pub(crate) struct AnswerExcerpt {
     pub missing: usize,
 }
 
+/// What a turn answered with: its last message and, behind a short one, the messages before it.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct TurnAnswer {
+    pub before: String,
+    pub last: String,
+}
+
 fn json_bytes(c: char) -> usize {
     match c {
         '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
@@ -26,14 +33,38 @@ fn json_bytes(c: char) -> usize {
     }
 }
 
-/// `answer` whole when it fits an event. Otherwise its beginning up to the end of a word, and how
-/// many characters are missing; `rest` says how they are read.
-pub(crate) fn event_answer(answer: &str, rest: &str) -> AnswerExcerpt {
+/// What an event carries of `answer`; `rest` says how the missing part is read.
+pub(crate) fn event_turn_answer(answer: &TurnAnswer, rest: &str) -> AnswerExcerpt {
     let room = EVENT_ANSWER_JSON_BYTES.saturating_sub(rest.len());
-    bounded_answer(answer, EVENT_ANSWER_CHARS, room, rest)
+    bounded_turn_answer(answer, EVENT_ANSWER_CHARS, room, rest)
 }
 
-pub(crate) fn bounded_answer(answer: &str, chars: usize, json: usize, rest: &str) -> AnswerExcerpt {
+/// The last message is the answer, so it keeps its place: the messages before it get the room it
+/// leaves, and the line about the rest stands where they are cut.
+pub(crate) fn bounded_turn_answer(
+    answer: &TurnAnswer,
+    chars: usize,
+    json: usize,
+    rest: &str,
+) -> AnswerExcerpt {
+    let before = answer.before.trim();
+    let last = bounded_answer(&answer.last, chars, json, rest);
+    if before.is_empty() || last.missing > 0 {
+        return last;
+    }
+    // The blank line between the two, plain and as JSON.
+    let chars = chars.saturating_sub(last.text.chars().count() + 2);
+    let json = json.saturating_sub(last.text.chars().map(json_bytes).sum::<usize>() + 4);
+    let before = bounded_answer(before, chars, json, rest);
+    AnswerExcerpt {
+        text: format!("{}\n\n{}", before.text, last.text),
+        missing: before.missing,
+    }
+}
+
+/// `answer` whole when it fits. Otherwise its beginning up to the end of a word, and how many
+/// characters are missing.
+fn bounded_answer(answer: &str, chars: usize, json: usize, rest: &str) -> AnswerExcerpt {
     // Before the cut: half a secret at its edge would not be recognised any more.
     let answer: Cow<'_, str> = crate::secret_redaction::redact_secrets(answer.trim());
     let whole =
@@ -82,6 +113,14 @@ mod tests {
 
     const REST: &str = "Read it there.";
 
+    fn event_answer(last: &str, rest: &str) -> AnswerExcerpt {
+        let answer = TurnAnswer {
+            before: String::new(),
+            last: last.into(),
+        };
+        event_turn_answer(&answer, rest)
+    }
+
     #[test]
     fn row2044_an_answer_up_to_the_bound_is_whole() {
         let answer = format!("The number is 4711. {}", "word ".repeat(700));
@@ -106,6 +145,26 @@ mod tests {
             line,
             format!("{} more characters. {REST}]", excerpt.missing)
         );
+    }
+
+    #[test]
+    fn row2044_a_short_last_message_stays_whole_behind_a_long_one() {
+        for (before, last) in [
+            ("word ".repeat(1_000), "FINAL: number is 4711".to_owned()),
+            ("word ".repeat(700), format!("{}4711", "final ".repeat(150))),
+            ("漢字 ".repeat(1_500), "FINAL: number is 4711".to_owned()),
+        ] {
+            let answer = TurnAnswer { before, last };
+            let excerpt = event_turn_answer(&answer, REST);
+            assert!(excerpt.text.ends_with(&answer.last), "{}", excerpt.text);
+            let first = answer.before.split(' ').next().unwrap();
+            assert!(excerpt.text.starts_with(first), "{}", excerpt.text);
+            assert!(excerpt.missing > 0);
+            let line = format!("[{} more characters. {REST}]\n\n", excerpt.missing);
+            assert!(excerpt.text.contains(&line), "{}", excerpt.text);
+            let json = serde_json::to_string(&excerpt.text).unwrap().len();
+            assert!(json <= EVENT_ANSWER_JSON_BYTES + 2, "{json}");
+        }
     }
 
     #[test]

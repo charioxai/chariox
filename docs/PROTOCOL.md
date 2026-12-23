@@ -997,7 +997,8 @@ parent as one urgent `child_finished` inbox event carrying `child_agent_id`,
 `public_answer.excerpt` carries the child's answer or explains why there is no
 text answer and identifies the child agent and prompt to open in
 `chariox.history.turn`. The answer is the turn's last message (behind a short one, under 1,024
-characters, also the messages before it), whole up to 4,000 characters and 7,000 bytes of JSON.
+characters, also the messages before it, which get the room it leaves), whole up to 4,000
+characters and 7,000 bytes of JSON.
 A longer one is its beginning up to the end of a word and one line that says how many characters
 are missing and how to read them; `missing_chars` carries the number. The same text goes to an
 agent on another kernel and to one that asked for a reply and gets the final answer. A reply sent

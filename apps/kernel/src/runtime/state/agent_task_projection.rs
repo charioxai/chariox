@@ -1,5 +1,6 @@
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: bounded public task answer projection.
 use super::*;
+use crate::durable_state::agent_lifecycle::answer_excerpt::TurnAnswer;
 use crate::durable_state::agent_lifecycle::{self as ledger, AgentTaskExecution, ExecutionState};
 /// The task whose live turn an artifact change counts as progress for. A completion check
 /// cannot mutate work, so the change it happens to observe is not progress for it (the ledger
@@ -116,14 +117,22 @@ impl KernelRuntimeOwnedState {
             return Ok(None);
         }
         let rest = answer_rest(task);
-        let bounded = |text: &str| match excerpt_chars {
-            Some(chars) => ledger::answer_excerpt::bounded_answer(text, chars, usize::MAX, &rest),
-            None => ledger::answer_excerpt::event_answer(text, &rest),
+        let bounded = |answer: &TurnAnswer| match excerpt_chars {
+            Some(chars) => {
+                ledger::answer_excerpt::bounded_turn_answer(answer, chars, usize::MAX, &rest)
+            }
+            None => ledger::answer_excerpt::event_turn_answer(answer, &rest),
         };
         if let Some(goal) = &task.goal {
             let answer = serde_json::json!({"goal_id":goal.id,"task_id":task.task_id,"excerpt":goal.final_answer,"evidence":goal.evidence});
             return Ok(Some(match &goal.final_answer {
-                Some(text) => answer_value(answer, bounded(text)),
+                Some(text) => answer_value(
+                    answer,
+                    bounded(&TurnAnswer {
+                        before: String::new(),
+                        last: text.clone(),
+                    }),
+                ),
                 None => answer,
             }));
         }
@@ -396,7 +405,7 @@ pub(super) fn final_answer(
     entries: &[crate::history::SessionHistoryEntry],
     prompt: &str,
     run: Option<&str>,
-) -> String {
+) -> TurnAnswer {
     use crate::history::SessionHistoryEntryKind as Kind;
     let mut outputs = task_public_output_entries(entries, prompt, run)
         .into_iter()
@@ -434,8 +443,12 @@ pub(super) fn final_answer(
             break;
         }
     }
-    shown.reverse();
-    shown.join("\n\n")
+    let last = shown.first().copied().unwrap_or_default().to_owned();
+    let before: Vec<&str> = shown.into_iter().skip(1).rev().collect();
+    TurnAnswer {
+        before: before.join("\n\n"),
+        last,
+    }
 }
 
 /// The same bounded message projection is used for current and prior goal work.
@@ -752,7 +765,13 @@ mod tests {
                 said("provider_output", keys[1], &answer[..half]),
                 said("provider_output", keys[1], &answer[half..]),
             ];
-            assert_eq!(final_answer(&entries, "p", Some("run")), answer.trim());
+            assert_eq!(
+                final_answer(&entries, "p", Some("run")),
+                TurnAnswer {
+                    before: String::new(),
+                    last: answer.trim().to_owned()
+                }
+            );
         }
     }
 
@@ -769,7 +788,10 @@ mod tests {
         ];
         assert_eq!(
             final_answer(&entries, "p", Some("run")),
-            format!("{}\n\nDone.", answer.trim())
+            TurnAnswer {
+                before: answer.trim().to_owned(),
+                last: "Done.".into()
+            }
         );
     }
 }

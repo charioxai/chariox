@@ -159,7 +159,6 @@ mod background_hold;
 mod background_tool_settlement;
 mod browser_import_execution_gate;
 mod child_finished;
-mod whole_answer;
 mod child_receipts;
 mod claude_plan;
 mod cleanup_liveness;
@@ -207,6 +206,7 @@ mod subtree_cascade;
 mod vault_notice_join;
 #[cfg(unix)]
 mod visual_tools;
+mod whole_answer;
 
 #[test]
 fn dev_stub_runtime_mcp_fixture_keeps_its_turn_open_between_requests() {

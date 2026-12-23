@@ -5,6 +5,11 @@ use crate::durable_state::agent_lifecycle::{occurrence, InboxEvent, Operation, O
 use crate::history::SessionHistoryEntry;
 
 async fn finish_with(team: &Team, answer: &str) -> InboxEvent {
+    finish_after(team, "I look into the file first.", answer).await
+}
+
+/// The child says `remark`, then `answer`, and ends its turn.
+async fn finish_after(team: &Team, remark: &str, answer: &str) -> InboxEvent {
     let output = |text: &str, key: &str| {
         SessionHistoryEntry::provider_output(
             &team.room,
@@ -19,11 +24,7 @@ async fn finish_with(team: &Team, answer: &str) -> InboxEvent {
     let mut prompt =
         SessionHistoryEntry::user_prompt(&team.room, prompt_id, &team.child, "find the number");
     prompt.merge_key = Some(format!("prompt:{prompt_id}"));
-    for entry in [
-        prompt,
-        output("I look into the file first.", "remark"),
-        output(answer, "answer"),
-    ] {
+    for entry in [prompt, output(remark, "remark"), output(answer, "answer")] {
         team.runtime
             .owned
             .operational_history_store
@@ -103,6 +104,19 @@ async fn row2044_a_longer_finish_notice_begins_with_the_beginning() {
         text.contains("The number is 4711.") && text.contains("more characters. Read the whole"),
         "the wake must show the notice, not only point at it: {text}"
     );
+}
+
+#[tokio::test]
+async fn row2044_a_short_final_message_is_told_whole_after_a_long_report() {
+    let team = team("row2044-short-final", false, false).await;
+    let report = format!("Interim report. {}", "word ".repeat(1_000));
+    let told = finish_after(&team, &report, "FINAL: number is 4711").await;
+    let excerpt = told.payload["public_answer"]["excerpt"].as_str().unwrap();
+    assert!(excerpt.starts_with("Interim report. word"), "{excerpt}");
+    assert!(excerpt.ends_with("]\n\nFINAL: number is 4711"), "{excerpt}");
+    assert!(told.payload["public_answer"]["missing_chars"].is_number());
+    let text = wake(&team, &told, &[]);
+    assert!(text.contains("FINAL: number is 4711"), "{text}");
 }
 
 /// Three finish notices as long as they get, together in one wake: today's three short ones fit.

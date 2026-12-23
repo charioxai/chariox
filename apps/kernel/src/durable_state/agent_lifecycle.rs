@@ -2820,19 +2820,18 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
         deadlines::ensure_before_deadline(tx, room, agent)?;
     }
     let job: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_wakes WHERE id=?1 AND room_id=?2 AND json_extract(payload,'$.kind')='job')", params![e.source_id, e.room_id], |row| row.get(0)).map_err(sql)?;
-    if encode(&e.payload)?.len()
-        > if job || e.kind == "notification" {
-            256 * 1024
-        } else if replies::is_reply_outcome(&e.occurrence_id) {
-            replies::OUTCOME_LIMIT
-        } else {
-            MESSAGE_LIMIT
-        }
-    {
+    let limit = if job || e.kind == "notification" {
+        256 * 1024
+    } else if replies::is_reply_outcome(&e.occurrence_id) {
+        replies::OUTCOME_LIMIT
+    } else {
+        MESSAGE_LIMIT
+    };
+    let size = encode(&e.payload)?.len();
+    if size > limit {
         // Refused, not cut: the sender reads that its message did not go out, and why.
         return Err(error(format!(
-            "event payload limit: {} of at most {MESSAGE_LIMIT} bytes; send a shorter text or attach a file",
-            encode(&e.payload)?.len()
+            "event payload limit: {size} of at most {limit} bytes; send a shorter text or attach a file"
         )));
     }
     let count: i64 = tx
