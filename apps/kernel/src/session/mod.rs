@@ -6,7 +6,7 @@ mod agent_triggers;
 mod internal_prompts;
 pub(crate) use internal_prompts::{
     is_agent_inbox_prompt_id, is_internal_prompt_echo_id, is_internal_prompt_turn,
-    WORKFLOW_OUTPUT_FOLLOW_UP_PREFIX,
+    is_usage_resume_prompt_id, USAGE_RESUME_DISPLAY_LINE, WORKFLOW_OUTPUT_FOLLOW_UP_PREFIX,
 };
 mod metaagent_task;
 mod owner;

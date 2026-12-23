@@ -170,6 +170,7 @@ button.ap-wait-what:hover { color: var(--ink); }
 .ap-step-body > :last-child { margin-bottom: 0; }
 .ap-step-body .ap-md { color: var(--muted); font-size: var(--ap-small); }
 .ap-thought { margin: 2px 0 4px 17px; color: var(--muted); font-size: var(--ap-small); }
+.ap-system-line { margin: 0 0 var(--ap-gap-small); color: var(--muted); font-size: var(--ap-meta); }
 .ap-compaction { margin: 6px 0 6px 17px; color: var(--muted); font-size: var(--ap-small); }
 .ap-compaction > summary { cursor: pointer; }
 .ap-compaction-summary { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }

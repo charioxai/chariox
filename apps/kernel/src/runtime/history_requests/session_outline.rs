@@ -461,7 +461,11 @@ fn load_visible_outline_prompt_events(
                     || prompt
                         .prompt_id
                         .as_deref()
-                        .is_some_and(crate::session::is_agent_inbox_prompt_id))
+                        .is_some_and(crate::session::is_agent_inbox_prompt_id)
+                    || prompt
+                        .prompt_id
+                        .as_deref()
+                        .is_some_and(crate::session::is_usage_resume_prompt_id))
                 && !external_observed_tool_call_prompt(prompt)
                 && !external_recovery_envelope_prompt(prompt)
         });
@@ -855,14 +859,25 @@ fn outline_turn_from_events_with_lifecycle(
         .prompt_id
         .as_deref()
         .is_some_and(crate::session::is_agent_inbox_prompt_id);
+    let usage_resume = prompt
+        .prompt_id
+        .as_deref()
+        .is_some_and(crate::session::is_usage_resume_prompt_id);
     let system_prompt = inbox_wake
+        || usage_resume
         || matches!(
             prompt_origin,
             crate::session::PromptOrigin::Schedule
                 | crate::session::PromptOrigin::Http
                 | crate::session::PromptOrigin::Notification
         );
-    if !inbox_wake
+    if usage_resume {
+        // Show usage recovery as a short system line, never the machine's raw instruction.
+        user_prompt.entry.text = crate::session::USAGE_RESUME_DISPLAY_LINE.to_string();
+        user_prompt.fragment_start = 0;
+        user_prompt.fragment_end = user_prompt.entry.text.chars().count();
+        user_prompt.total_chars = user_prompt.fragment_end;
+    } else if !inbox_wake
         && prompt
             .prompt_id
             .as_deref()
@@ -876,7 +891,7 @@ fn outline_turn_from_events_with_lifecycle(
         user_prompt.total_chars = 0;
     }
     project_workflow_user_prompt(&mut user_prompt, prompt_origin);
-    if !inbox_wake && prompt.is_internal_prompt_echo() {
+    if !inbox_wake && !usage_resume && prompt.is_internal_prompt_echo() {
         // Preserve the agent's reply and turn identity without a user instruction row.
         user_prompt.entry.text.clear();
         user_prompt.fragment_start = 0;

@@ -3033,6 +3033,90 @@ async fn r16_inbox_only_agent_shows_its_wake_prompt_as_a_system_prompt() {
     }
 }
 
+#[tokio::test]
+async fn row_1727_usage_resume_turn_projects_as_small_system_line_not_user_prompt() {
+    let context = HistoryEventTurnContext {
+        session_id: Some("session-1".into()),
+        agent_id: Some("agent-1".into()),
+        turn_id: Some("usage-resume-agent-1-42".into()),
+        prompt_id: Some("usage-resume-agent-1-42".into()),
+        provider_run_id: Some("run-1".into()),
+        ..Default::default()
+    };
+    let path = std::env::temp_dir().join(format!(
+        "chariox-row-1727-usage-resume-{}-{}.db",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let store = OperationalHistoryStore::open(path.clone()).unwrap();
+    store
+        .append_many(&[
+            HistoryEvent::transcript(
+                1,
+                &SessionHistoryEntry::user_prompt(
+                    "session-1",
+                    "attachment-1",
+                    "agent-1",
+                    "[Chariox usage resume] The provider usage limit has reset. Continue the work you were doing when it stopped. Do not repeat completed work.",
+                ),
+                context.clone(),
+            ),
+            HistoryEvent::transcript(
+                2,
+                &SessionHistoryEntry::provider_output(
+                    "session-1",
+                    "run-1",
+                    Some("agent-1"),
+                    TerminalOutputKind::ProviderOutput,
+                    None,
+                    "Continuing after reset.",
+                ),
+                context,
+            ),
+        ])
+        .unwrap();
+    let LocalDaemonResponse::SessionHistoryOutline { agents, .. } =
+        execute_session_history_outline_request(
+            store.clone(),
+            GetSessionHistoryOutlineRequest {
+                session_id: "session-1".into(),
+                agent_ids: Some(vec!["agent-1".into()]),
+                latest_prompt_count: Some(4),
+                after_sequence: None,
+                include_prefetched_content: false,
+                cursor: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(agents[0].turns.len(), 1);
+    let turn = &agents[0].turns[0];
+    assert!(turn.system_prompt);
+    assert_eq!(turn.user_prompt.entry.text, "Usage is back, work goes on");
+    assert_eq!(
+        turn.user_prompt.total_chars,
+        "Usage is back, work goes on".chars().count()
+    );
+    assert_eq!(
+        turn.summary.as_ref().unwrap().entry.text,
+        "Continuing after reset."
+    );
+    assert!(
+        crate::session::is_internal_prompt_echo_id("usage-resume-agent-1-42"),
+        "usage resume prompt id must stay internal so prompt input history and public history never treat it as user input"
+    );
+    for p in [
+        path.clone(),
+        path.with_extension("db-wal"),
+        path.with_extension("db-shm"),
+    ] {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 // A trigger the kernel fired is a system prompt; a prompt a person typed is not.
 #[tokio::test]
 async fn a_fired_trigger_is_a_system_prompt_and_a_typed_prompt_is_not() {

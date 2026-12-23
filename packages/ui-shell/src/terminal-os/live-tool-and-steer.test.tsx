@@ -96,3 +96,37 @@ test("row 1477: steer prompt in an open turn shows Steered and never worked for 
   assert.match(infoHtml, /delivered into turn/)
   assert.doesNotMatch(infoHtml, /worked for 0s/)
 })
+
+test("row 1727: usage resume renders as a small system line 'Usage is back, work goes on' and never as a person message", () => {
+  const now = Date.now()
+  const makeUsageResumeTurn = (text: string, systemPrompt: boolean) => ({
+    turn_id: "usage-resume-a1-1",
+    prompt_id: "usage-resume-a1-1",
+    system_prompt: systemPrompt,
+    started_at_ms: now - 5_000,
+    completed_at_ms: now - 1_000,
+    lifecycle: "completed",
+    user_prompt: { entry_index: 10, entry: { kind: "user_prompt", text } },
+    summary: { entry_index: 11, entry: { kind: "provider_output", text: "Resumed and finished the remaining step." } },
+    entries: [],
+  }) as unknown as SessionHistoryOutlineTurn
+
+  for (const [label, turn] of [
+    ["kernel-projected outline", makeUsageResumeTurn("Usage is back, work goes on", true)],
+    ["raw legacy/live usage resume text", makeUsageResumeTurn("[Chariox usage resume] The provider usage limit has reset. Continue the work you were doing when it stopped. Do not repeat completed work.", false)],
+  ] as const) {
+    const html = renderToStaticMarkup(
+      <RoomTranscript
+        agentId="a1"
+        transcript={{ turns: [turn], blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null }}
+        session={{ kernelId: "k1" as never, roomId: "r1" } as never}
+      />,
+    )
+    assert.match(html, /data-usage-resume-line/, `${label}: renders dedicated small system line`)
+    assert.match(html, /Usage is back, work goes on/, `${label}: shows exact wording`)
+    assert.doesNotMatch(html, /freeform-user-prompt/, `${label}: must never render a user prompt bubble`)
+    assert.doesNotMatch(html, /Chariox usage resume/, `${label}: must never leak internal resume text`)
+    assert.doesNotMatch(html, /System<\/strong> prompt:/, `${label}: must not render a heavy System prompt box`)
+    assert.match(html, /Resumed and finished the remaining step\./, `${label}: keeps the agent's resumed reply visible`)
+  }
+})

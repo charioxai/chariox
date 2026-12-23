@@ -193,7 +193,8 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
   // Every Room update renders every turn; a turn whose rows and loaded blobs are unchanged keeps its projection.
   const { absorbed, entries, content } = useUnchanged([turn, agentId, ...(turn.blobs ?? []).map(blob => transcript.blobs[blob.blob_id])], () => turnContent(turn, transcript, agentId))
   const prompt = entries.find(entry => entry.role === "user")
-  const hideSystemPrompt = prompt !== undefined && isHiddenKernelWakePrompt(turn, prompt.sourceText ?? prompt.text)
+  const usageResumePrompt = prompt !== undefined && isUsageResumePrompt(turn, prompt.sourceText ?? prompt.text)
+  const hideSystemPrompt = prompt !== undefined && !usageResumePrompt && isHiddenKernelWakePrompt(turn, prompt.sourceText ?? prompt.text)
   // Until the kernel opens the next turn, the outline can list that turn's prompt after this reply; the reply is still the answer.
   const candidate = content.filter(item => item.kind !== "rest" && !(item.kind === "blob" && item.blob.kind === "user_prompt") && !(item.kind === "entry" && item.entry.role === "user")).at(-1)
   const finalKey = candidate?.kind === "entry" && (candidate.entry.role === "assistant" || candidate.entry.role === "error") ? candidate.entry.key : undefined
@@ -202,7 +203,7 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
   // In plan mode the agent's latest settled answer is the plan it proposes.
   const proposing = useContext(PanePlanContext)?.planning === true && latest && turn.lifecycle === "completed"
   const nextPrompt = (item: typeof content[number], index: number) => turn.lifecycle !== "open" && answerAt >= 0 && index > answerAt && (item.kind === "blob" && item.blob.kind === "user_prompt" || item.kind === "entry" && item.entry.role === "user")
-  const hiddenWakeRest = (item: typeof content[number]) => hideSystemPrompt && (item.kind === "rest" && item.message.sequence === prompt?.sequence || item.kind === "blob" && item.blob.kind === "user_prompt" && item.blob.sequence_start === prompt?.sequence)
+  const hiddenWakeRest = (item: typeof content[number]) => (hideSystemPrompt || usageResumePrompt) && (item.kind === "rest" && item.message.sequence === prompt?.sequence || item.kind === "blob" && item.blob.kind === "user_prompt" && item.blob.sequence_start === prompt?.sequence)
   const flow = content.filter((item, index) => !nextPrompt(item, index) && !hiddenWakeRest(item) && (item.kind !== "entry" || item.entry.key !== prompt?.key && !(outcome?.reason && item.entry.role === "error" && item.entry.key === finalKey)))
   // A settled turn runs nothing: a call it left running was stopped with it, except one the agent left running in the background
   // and a job, whose row the kernel ends when the job ends.
@@ -253,10 +254,11 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
     }
   }
   return <article ref={article} className={`terminal-os-turn ap-turn${latest ? " latest" : ""}${turn.lifecycle === "open" ? " live" : ""}`} data-turn-id={turn.turn_id} data-turn-outcome={outcome?.kind} aria-busy={turn.lifecycle === "open"} onKeyDown={event => { if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) { event.preventDefault(); event.stopPropagation(); navigate(event.key === "ArrowUp" ? -1 : 1) } }}>
-    {head && prompt && !hideSystemPrompt ? <UserPrompt turnStart system={turn.system_prompt === true} entry={{ ...prompt, attachments: prompt.attachments?.filter(attachment => attachment.kind !== "image") }} /> : null}
+    {head && prompt && usageResumePrompt ? <p className="ap-system-line" data-turn-prompt="" data-usage-resume-line="" tabIndex={-1}>{USAGE_RESUME_LINE}</p> : null}
+    {head && prompt && !usageResumePrompt && !hideSystemPrompt ? <UserPrompt turnStart system={turn.system_prompt === true} entry={{ ...prompt, attachments: prompt.attachments?.filter(attachment => attachment.kind !== "image") }} /> : null}
     {/* The person's pictures sit under their own prompt, each in its final box from the first frame: loading, then the picture. */}
-    {head && !hideSystemPrompt && prompt?.attachments?.some(attachment => attachment.kind === "image") ? <div className="ap-prompt-images">{prompt.attachments.filter(attachment => attachment.kind === "image").map(attachment => <PaneImage key={attachment.id} src={attachment.previewUrl ?? undefined} caption={attachment.filename} showCaption={false} />)}</div> : null}
-    {head && !hideSystemPrompt ? <PaneTurnInfo turn={turn} steered={prompt?.promptRole === "steering"} onEdit={prompt && turn.system_prompt !== true && turn.lifecycle !== "open" ? () => recallPrompt({ kernelId: session.kernelId, sessionId: session.roomId, agentId }, prompt.text, prompt.attachments?.filter(attachment => attachment.kind === "image") ?? []) : undefined} /> : null}
+    {head && !usageResumePrompt && !hideSystemPrompt && prompt?.attachments?.some(attachment => attachment.kind === "image") ? <div className="ap-prompt-images">{prompt.attachments.filter(attachment => attachment.kind === "image").map(attachment => <PaneImage key={attachment.id} src={attachment.previewUrl ?? undefined} caption={attachment.filename} showCaption={false} />)}</div> : null}
+    {head && !usageResumePrompt && !hideSystemPrompt ? <PaneTurnInfo turn={turn} steered={prompt?.promptRole === "steering"} onEdit={prompt && turn.system_prompt !== true && turn.lifecycle !== "open" ? () => recallPrompt({ kernelId: session.kernelId, sessionId: session.roomId, agentId }, prompt.text, prompt.attachments?.filter(attachment => attachment.kind === "image") ?? []) : undefined} /> : null}
     <PaneStreamingContext.Provider value={turn.lifecycle === "open"}>{drawnParts.map(part => {
       const first = partIndex(part)
       const final = part.kind === "single" && part.item.item.kind === "entry" && part.item.item.entry.key === finalKey
@@ -529,6 +531,16 @@ const HistoryBlob = memo(function HistoryBlob({ blob, turnId, agentId, transcrip
     {loaded ? historyEntries(loaded.entries ?? [], agentId, turnId).map(entry => <TranscriptEntry key={entry.key} entry={entry} />) : <div className="ap-skeleton" role="status" aria-label="Loading output"><b /><b /></div>}
   </section>
 })
+
+const USAGE_RESUME_LINE = "Usage is back, work goes on"
+const USAGE_RESUME_PROMPT_PREFIX = "usage-resume-"
+const USAGE_RESUME_RAW_PREFIX = "[Chariox usage resume]"
+
+function isUsageResumePrompt(turn: SessionHistoryOutlineTurn, rawText: string): boolean {
+  if (turn.prompt_id?.startsWith(USAGE_RESUME_PROMPT_PREFIX) === true) return true
+  if (turn.turn_id.startsWith(USAGE_RESUME_PROMPT_PREFIX)) return true
+  return rawText.trimStart().startsWith(USAGE_RESUME_RAW_PREFIX)
+}
 
 const INLINE_KERNEL_WAKE = /^Inbox:\s+\d+\s+new\s+events?;\s+lines starting with > are quoted from (?:it|them)\./
 const KERNEL_POINTER_WAKE = /^Inbox:\s+at least \d+\s+new\s+events?\s*\(([^)]+)\)\.\s*Read\s+(?:it|them)\s+with\s+chariox\.events\.inbox\b/
