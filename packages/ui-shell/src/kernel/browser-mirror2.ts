@@ -25,6 +25,7 @@ import type { Mirror2RegionSend, Mirror2RegionSlot } from './browser-mirror2-reg
 import { Mirror2Wheel } from './browser-mirror2-wheel.js'
 import { WheelScrollAccumulator } from '../screenshot/wheel-scroll.js'
 import { Mirror2Navigation, documentModeOf, pressesMirrorLink, writeDocumentMode, type Mirror2HistorySave } from './browser-mirror2-navigation.js'
+import { anchorShift, scrollAnchors, type ScrollAnchor } from './scroll-anchor.js'
 import { browserLayoutDeltaProtocolVersion, webFeatureMinimumProtocolVersion } from '@chariox/kernel-transport/web-feature-protocol'
 import { notePageFrame, notePageSite, pageOfFrame, staysOnSite } from './mirror-input-page.js'
 import { Mirror2InputStale, aimOf, reaim, staleMirrorInput, type Aim } from './browser-mirror2-reaim.js'
@@ -1915,17 +1916,18 @@ export class BrowserMirror2Renderer {
     }
     return remaining > 0 ? remaining : 0
   }
+  private keptAnchors: { anchors: readonly ScrollAnchor[]; y: number } | null = null
   private targetScrolling(target: Node): boolean { return this.targetScrollRemainingMs(target) > 0 }
   private rootScrolling(): boolean { return this.doc ? this.targetScrolling(this.doc) : performance.now() - this.localRootScrollAt < 500 || !this.kernelOwnsScroll && ([...this.rootScrollReplies].some(q => q.epoch.document_id === this.documentId) || this.queue.some(q => q.action.kind === 'scroll_to' && q.action.node_id === null && q.epoch.document_id === this.documentId)) }
-  // While the viewer owns root scroll, capture topmost in-flow viewport anchors before applying DOM/CSS deltas
-  // so above-the-fold insertions or resizes (e.g. ads) keep visible content stationary like native scroll anchoring.
-  private pickScrollAnchors(doc: Document, packetOps?: readonly Mirror2Op[]): Array<{ el: Element; top: number }> {
+  // While the viewer owns root scroll, take Chrome's own scroll anchor before applying DOM/CSS deltas, so an insertion or
+  // resize above it (an ad) keeps the visible content where it is. Like Chrome, one anchor stays until the page is scrolled.
+  private pickScrollAnchors(doc: Document, packetOps?: readonly Mirror2Op[]): readonly ScrollAnchor[] {
     const view = doc.defaultView, html = doc.documentElement, body = doc.body
     if (!view || !html || !body || view.scrollY <= 0) return []
     const htmlId = this.ids.get(html), htmlAuthored = htmlId ? this.styled.get(`${htmlId}#style`) : undefined
     if (htmlAuthored?.kind === 'attr' && /\boverflow-anchor\s*:\s*none\b/i.test(htmlAuthored.raw)) return []
-    const vw = view.innerWidth, vh = view.innerHeight
-    if (!(vw > 0 && vh > 0) || typeof doc.elementsFromPoint !== 'function') return []
+    const kept = this.keptAnchors
+    if (kept && kept.y === view.scrollY && kept.anchors[0]!.node.ownerDocument === doc && kept.anchors[0]!.node.isConnected) return kept.anchors
     const packetScrollTargets = new Set<Element>()
     for (const op of packetOps ?? []) {
       if (op.op === 'scroll') {
@@ -1933,54 +1935,21 @@ export class BrowserMirror2Renderer {
         if (node?.nodeType === 1) packetScrollTargets.add(node as Element)
       }
     }
-    const isNestedScroller = (node: Element, st: CSSStyleDeclaration): boolean => {
-      if (node === html || node === body) return false
+    // A box that scrolls on its own is an anchor only as a whole: a scroll inside it is no shift of the page.
+    const scrollsItself = (node: Element, st: CSSStyleDeclaration): boolean => {
+      if (node === body) return false
       if (this.deferred.has(node) || packetScrollTargets.has(node)) return true
       const oy = st.overflowY
       if (oy === 'scroll') return true
       if ((oy === 'auto' || oy === 'overlay') && (node.scrollTop !== 0 || node.scrollHeight > node.clientHeight + 1)) return true
-      if (oy === 'hidden' && node.scrollTop !== 0) return true
-      return false
+      return oy === 'hidden' && node.scrollTop !== 0
     }
-    const anchors: Array<{ el: Element; top: number }> = [], seen = new Set<Element>()
     html.style.removeProperty('overflow-anchor')
     try {
-      if (view.getComputedStyle(html).overflowAnchor === 'none') return []
-      const yRatios = [0.1, 0.22, 0.36, 0.52], xRatios = [0.5, 0.25, 0.75]
-      for (const yr of yRatios) {
-        if (anchors.length >= 3) break
-        const py = Math.min(vh - 1, Math.max(1, Math.round(vh * yr)))
-        for (const xr of xRatios) {
-          if (anchors.length >= 3) break
-          const px = Math.min(vw - 1, Math.max(1, Math.round(vw * xr)))
-          for (const el of doc.elementsFromPoint(px, py)) {
-            if (el === html || el === body) continue
-            // Keep root anchors outside independently scrolling descendants by stepping up to the
-            // outermost nested scroller box so inner feed scrolls do not look like root layout shifts.
-            let candidate = el
-            for (let up = el.parentElement, depth = 0; up && up !== html && up !== body && depth < 64; up = up.parentElement, depth++) {
-              if (isNestedScroller(up, view.getComputedStyle(up))) candidate = up
-            }
-            if (seen.has(candidate)) break
-            let excluded = false
-            for (let cur: Element | null = candidate, depth = 0; cur && cur !== html && depth < 64; cur = cur.parentElement, depth++) {
-              const st = view.getComputedStyle(cur)
-              if (st.overflowAnchor === 'none' || st.position === 'fixed' || st.position === 'sticky' || st.position === 'absolute') { excluded = true; break }
-            }
-            if (excluded) continue
-            const rect = candidate.getBoundingClientRect()
-            if (!(rect.width > 0 && rect.height > 0) || rect.bottom <= 0 || rect.top >= vh) continue
-            seen.add(candidate)
-            anchors.push({ el: candidate, top: rect.top })
-            break
-          }
-        }
-      }
+      return view.getComputedStyle(html).overflowAnchor === 'none' ? [] : scrollAnchors(doc, scrollsItself)
     } finally {
       html.style.setProperty('overflow-anchor', 'none', 'important')
     }
-    anchors.sort((a, b) => (a.top >= 0 ? 0 : 1) - (b.top >= 0 ? 0 : 1) || (a.top >= 0 ? a.top - b.top : b.top - a.top))
-    return anchors
   }
   private clearDeferredScrollFlush(): void {
     if (this.deferredFlushTimer !== undefined) { clearTimeout(this.deferredFlushTimer); this.deferredFlushTimer = undefined }
@@ -3625,7 +3594,7 @@ export class BrowserMirror2Renderer {
       const canAnchorAtRest = this.currentSettled && packet.snapshot_complete !== false && hasDomLayoutOps
       if (packet.reset) this.rootScrollExpected = 0 // a rebuilt page starts at the kernel's position; a scroll still under way is sent again below
       const outdatedScroll = includedScroll !== undefined && includedScroll < this.rootScrollExpected
-      const scrollAnchors = !this.navigation.holding && (outdatedScroll || this.targetScrolling(this.doc) ? hasLayoutOps : canAnchorAtRest) ? this.pickScrollAnchors(this.doc, packet.ops) : []
+      const anchors = !this.navigation.holding && (outdatedScroll || this.targetScrolling(this.doc) ? hasLayoutOps : canAnchorAtRest) ? this.pickScrollAnchors(this.doc, packet.ops) : []
       for (const op of packet.ops ?? []) this.op(op, scrolls)
       mark('apply_ops')
       if (!packet.reset && complete.length > 0) {
@@ -3682,14 +3651,11 @@ export class BrowserMirror2Renderer {
         const kernelRootChanged = !prevKernelRoot || prevKernelRoot[0] !== packet.scroll[0] || prevKernelRoot[1] !== packet.scroll[1]
         const freshAtOrigin = force && packet.document_id !== this.documentId && !prevRoot && !rootScroll && position[0] === 0 && position[1] === 0
         const applyScrollAnchor = (syncKernel: boolean): boolean => {
-          if (!scrollAnchors.length) return false
-          const chosen = scrollAnchors.find(a => a.el.isConnected && a.el.getBoundingClientRect().height > 0)
-          const dy = chosen ? chosen.el.getBoundingClientRect().top - chosen.top : 0
-          if (Math.abs(dy) < 1) return false
-          const beforeY = view.scrollY
-          scrollInstantly(view, view.scrollX, Math.max(0, beforeY + dy))
+          const dy = anchorShift(anchors), beforeY = view.scrollY
+          if (dy) scrollInstantly(view, view.scrollX, Math.max(0, beforeY + dy))
+          this.keptAnchors = anchors.length ? { anchors, y: view.scrollY } : null
           const actualDy = view.scrollY - beforeY
-          if (Math.abs(actualDy) < 0.5) return false
+          if (!actualDy) return false
           this.wheel.shift(this.doc!, 0, actualDy)
           this.applied.set(this.doc!, [view.scrollX, view.scrollY])
           if (syncKernel && (Math.abs(view.scrollX - packet.scroll[0]!) >= 1 || Math.abs(view.scrollY - packet.scroll[1]!) >= 1)) {

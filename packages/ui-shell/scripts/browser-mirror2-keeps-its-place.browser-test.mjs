@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// A page changes above or beside what the person reads. The view of the kernel's page ends where plain Chrome does: the same
+// changes run in both, in one real Chromium, and the two scroll positions are compared.
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+const { build } = await import(process.env.ESBUILD_MODULE ?? 'esbuild')
+const { chromium } = await import(process.env.PLAYWRIGHT_MODULE ?? 'playwright-core')
+const src = relative => fileURLToPath(new URL(relative, import.meta.url))
+const bundle = await build({
+  entryPoints: [src('../src/kernel/browser-mirror2.ts')],
+  alias: { '@chariox/kernel-transport': src('../../kernel-transport/src') },
+  bundle: true, format: 'iife', globalName: 'Mirror', write: false,
+})
+
+const css = '*{margin:0}body{font:16px/1.37 sans-serif}#side,#main{position:relative}#side{float:left;width:200px}#main{margin-left:220px}p{padding:3px 0}.ad{height:0}#head{position:sticky;top:0;height:50px;background:#eee}'
+const rows = (tag, n, height) => Array.from({ length: n }, (_, i) => [`${tag}${i}`, `height:${height}px`])
+// Each: the page's blocks as [id, parent, style], where it is scrolled to, and the changes as [id, style].
+const main = rows('m', 40, 90.4), side = rows('s', 60, 60)
+const page = [['side', 'body', ''], ...side.map(([id, style]) => [id, 'side', style]), ['main', 'body', ''], ['ad', 'main', 'height:0'], ...main.map(([id, style]) => [id, 'main', style])]
+const single = [['main', 'body', 'margin-left:0'], ['ad', 'main', 'height:0'], ['ad2', 'main', 'height:0'], ...main.map(([id, style]) => [id, 'main', style])]
+const CASES = {
+  'a column beside the first one grows': { page, at: 1000, changes: [['ad', 'height:250px']] },
+  'the first column grows above the view': { page, at: 1000, changes: [['s2', 'height:200px']] },
+  'an ad opens above by a part of a pixel': { page: single, at: 1000, changes: [['ad', 'height:43.81px']] },
+  'two ads open one after the other': { page: single, at: 1000, changes: [['ad', 'height:33.3px'], ['ad2', 'height:70.45px']] },
+  'an ad above opens and closes': { page: single, at: 1000, changes: [['ad', 'height:250px'], ['ad', 'height:0']] },
+  'the space for a header is left out': { page: single, at: 1000, root: 'html{scroll-padding-top:120px}', changes: [['m10', 'height:160px']] },
+  'the block cut by the top edge grows': { page: single, at: 1000, changes: [['m11', 'height:160px']] },
+  'what is in view grows below its start': { page: single, at: 1000, changes: [['m14', 'height:300px']] },
+}
+
+test('the page keeps its place as in Chrome', async t => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE, headless: true, args: ['--disable-dev-shm-usage'] })
+  t.after(() => browser.close())
+  for (const [name, { page: blocks, at, changes, root = '' }] of Object.entries(CASES)) await t.test(name, async t => {
+    const context = await browser.newContext({ viewport: { width: 800, height: 600 } })
+    t.after(() => context.close())
+    const plain = await context.newPage()
+    await plain.setContent(`<!doctype html><style>${css}${root}</style><body></body>`)
+    const expected = await plain.evaluate(async ({ blocks, at, changes }) => {
+      const frame = () => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)))
+      for (const [id, parent, style] of blocks) { const el = document.createElement('div'); el.id = id; el.style.cssText = style; (parent === 'body' ? document.body : document.getElementById(parent)).append(el) }
+      scrollTo(0, at); await frame(); await frame()
+      const seen = []
+      for (const [id, style] of changes) { document.getElementById(id).style.cssText = style; await frame(); await frame(); seen.push(scrollY) }
+      return seen
+    }, { blocks, at, changes })
+    const viewer = await context.newPage()
+    await viewer.route('**/*', route => route.request().url() === 'https://viewer.invalid/'
+      ? route.fulfill({ contentType: 'text/html', body: '<!doctype html><style>*{margin:0}#pane{--mirror-frame-width:800px;--mirror-frame-height:600px;width:800px;height:600px}</style><div id="pane"></div>' })
+      : route.abort())
+    await viewer.goto('https://viewer.invalid/')
+    await viewer.addScriptTag({ content: bundle.outputFiles[0].text })
+    const ours = await viewer.evaluate(async ({ blocks, at, changes, css }) => {
+      const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
+      const view = new Mirror.BrowserMirror2Renderer(document.querySelector('#pane'), async () => ({ accepted: true }))
+      await view.ready()
+      const ids = new Map([['body', 'n5']]); blocks.forEach(([id], i) => ids.set(id, `n${10 + i}`))
+      const base = { wire: 2, subscription_id: 's', tab_id: 't', generation: 1, document_id: 'd', css_width: 800, css_height: 600, device_scale_factor: 1, scroll: [0, at], focused: null, selection: null, resources: [], tiles: [] }
+      await view.apply({ ...base, base_sequence: null, sequence: 1, reset: true, snapshot_complete: true, root: 'n1', page_wheel: false, nodes: [
+        { id: 'n1', kind: 'document', parent: null }, { id: 'n2', kind: 'element', tag: 'html', parent: 'n1' }, { id: 'n3', kind: 'element', tag: 'head', parent: 'n2' },
+        { id: 'n4', kind: 'element', tag: 'style', parent: 'n3', css }, { id: 'n5', kind: 'element', tag: 'body', parent: 'n2' },
+        ...blocks.map(([id, parent, style]) => ({ id: ids.get(id), kind: 'element', tag: 'div', parent: ids.get(parent), attrs: { style } })),
+      ] })
+      for (let i = 0; i < 40 && !view.painted; i++) await wait(10)
+      const seen = []; let sequence = 1
+      for (const [id, style] of changes) {
+        await view.apply({ ...base, base_sequence: sequence, sequence: ++sequence, reset: false, ops: [{ op: 'attr', id: ids.get(id), name: 'style', value: style }] })
+        seen.push(view.frame.contentWindow.scrollY)
+      }
+      return seen
+    }, { blocks, at, changes, css: css + root })
+    assert.deepEqual(ours, expected)
+  })
+})
