@@ -11,7 +11,7 @@ fn device_1040_snapshot() {
     let bytes = include_bytes!("device-1040.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "9354807f69af53a080cc2a0a1966d7c6acf95eea61232aee04615a5737b4dff1"
+        "8fd5817617c7a0645be723dd59e93876f6ac36773a49501b968f51feda6f6bb8"
     );
     let snapshot: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     for key in [
@@ -41,6 +41,8 @@ fn device_1040_snapshot() {
         "sound_status_request",
         "sound_set_volume_request",
         "sound_set_muted_request",
+        "sound_set_ringer_volume_request",
+        "sound_set_ringer_muted_request",
         "sound_set_default_request",
         "display_status_request",
         "display_set_brightness_request",
@@ -75,6 +77,7 @@ fn device_1040_snapshot() {
         "mobile_state_carrier_locked",
         "mobile_state_no_sim",
         "sound_state",
+        "sound_state_with_ringer",
         "sound_state_no_devices",
         "display_state",
         "power_state",

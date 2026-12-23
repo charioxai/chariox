@@ -195,6 +195,26 @@
       }
     }
   },
+  "sound_set_ringer_volume_request": {
+    "Device": {
+      "command": {
+        "op": "sound",
+        "action": "set_volume",
+        "target": "ringer",
+        "percent": 35
+      }
+    }
+  },
+  "sound_set_ringer_muted_request": {
+    "Device": {
+      "command": {
+        "op": "sound",
+        "action": "set_muted",
+        "target": "ringer",
+        "muted": true
+      }
+    }
+  },
   "sound_set_default_request": {
     "Device": {
       "command": {
@@ -661,6 +681,29 @@
               "muted": true
             }
           ]
+        }
+      }
+    }
+  },
+  "sound_state_with_ringer": {
+    "Device": {
+      "result": {
+        "op": "sound",
+        "sound": {
+          "outputs": [
+            {
+              "id": 47,
+              "name": "Built-in Audio Speaker",
+              "default": true,
+              "volume_percent": 40,
+              "muted": false
+            }
+          ],
+          "inputs": [],
+          "ringer": {
+            "volume_percent": 35,
+            "muted": false
+          }
         }
       }
     }

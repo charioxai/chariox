@@ -198,10 +198,8 @@ test("wire contract matches OSS Device and SIM PUK fixtures at protocol 1040", {
   await check("sound_set_volume_request", "sound_state", () => device.sound.setVolume(kernelId, "output", 40))
   await check("sound_set_muted_request", "sound_state", () => device.sound.setMuted(kernelId, "input", true))
   await check("sound_set_default_request", "sound_state", () => device.sound.setDefault(kernelId, "output", 46))
-  if (fixture.sound_set_ringer_volume_request && fixture.sound_set_ringer_muted_request && fixture.sound_state_with_ringer) {
-    await check("sound_set_ringer_volume_request", "sound_state_with_ringer", () => device.sound.setVolume(kernelId, "ringer", 35))
-    await check("sound_set_ringer_muted_request", "sound_state_with_ringer", () => device.sound.setMuted(kernelId, "ringer", true))
-  }
+  await check("sound_set_ringer_volume_request", "sound_state_with_ringer", () => device.sound.setVolume(kernelId, "ringer", 35))
+  await check("sound_set_ringer_muted_request", "sound_state_with_ringer", () => device.sound.setMuted(kernelId, "ringer", true))
   await check("display_status_request", "display_state", () => device.display.status(kernelId))
   await check("display_set_brightness_request", "display_state", () => device.display.setBrightness(kernelId, 50))
   await check("power_status_request", "power_state", () => device.power.status(kernelId))
