@@ -3,7 +3,7 @@
 import "../../test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
-import { cleanup, fireEvent, render } from "@testing-library/react"
+import { act, cleanup, fireEvent, render } from "@testing-library/react"
 import type { FileEntry } from "@chariox/terminal-domain"
 
 import { fileViewerStyles } from "./file-viewer-styles.js"
@@ -301,6 +301,41 @@ test("Row 1662: after the pane got narrower, dropping the first page of a wrappe
     scroller.scrollTop = 1500
     rerender(pane([1, 2]))
     assert.equal(scroller.scrollTop, 600, "the dropped page counts with the height it had when it left")
+  } finally {
+    view.ResizeObserver = original
+  }
+})
+
+test("Row 1662: a page dropped while the pane was hidden still counts when the pane reports its size before it is drawn again", async () => {
+  const view = document.defaultView as unknown as { ResizeObserver?: unknown }
+  const original = view.ResizeObserver
+  const resized: Array<() => void> = []
+  view.ResizeObserver = class { constructor(changed: () => void) { resized.push(changed) } observe() {} disconnect() {} }
+  try {
+    const page = (index: number) => ({ index, pages: 4, text: `page ${index}\n`, startOffset: index * 10, endOffset: index * 10 + 7 })
+    const paged = (indexes: readonly number[]) => ({
+      pages: indexes.map(page), total: 4, error: null, startOf: (index: number) => ({ lineEnds: index, continued: false }), previous: () => false, next: () => false, first: () => {}, last: () => {}, clearError: () => {}, state: "ready",
+    }) as unknown as Parameters<typeof TextPane>[0]["paged"]
+    const info = { path: "/var/tmp/long.txt", size: 40 } as unknown as Parameters<typeof TextPane>[0]["info"]
+    const pane = (indexes: readonly number[]) => <TextPane paged={paged(indexes)} info={info} name="long.txt" language={null} line={null} />
+    const height = 400
+    const { container, rerender } = render(pane([0, 1, 2]))
+    const scroller = container.querySelector<HTMLElement>("[data-files-text]")!
+    Object.defineProperty(scroller, "clientWidth", { configurable: true, value: 390 })
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 300 })
+    Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 5000 })
+    for (const each of container.querySelectorAll("[data-files-text-page]")) Object.defineProperty(each, "offsetHeight", { configurable: true, get: () => height })
+
+    // Reading: the heights of all three pages are kept.
+    rerender(pane([0, 1, 2]))
+    container.hidden = true
+    scroller.scrollTop = 1500
+    rerender(pane([1, 2]))
+    assert.equal(scroller.scrollTop, 1500, "a hidden pane is left alone")
+    container.hidden = false
+    for (const changed of resized) changed()
+    await act(async () => { await new Promise(done => setTimeout(done, 0)) })
+    assert.equal(scroller.scrollTop, 1100, "the page dropped meanwhile counts with its height of 400")
   } finally {
     view.ResizeObserver = original
   }

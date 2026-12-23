@@ -205,7 +205,12 @@ export const TextPane = memo(function TextPane({ paged, info, name, language, li
   useLayoutEffect(() => {
     const element = scroller.current, Observer = element?.ownerDocument.defaultView?.ResizeObserver
     if (!wraps || !element || typeof Observer !== "function") return
-    const observer = new Observer(() => { if (layout.current && element.clientWidth > 0) layout.current = { first: layout.current.first, heights: heightsOf(element) } })
+    const observer = new Observer(() => {
+      if (!layout.current || element.clientWidth === 0) return
+      const heights = heightsOf(element)
+      // A page dropped while the pane was hidden is still to be counted: its height is only in the older reading.
+      if (heights.has(layout.current.first)) layout.current = { first: layout.current.first, heights }
+    })
     observer.observe(element)
     return () => observer.disconnect()
   }, [wraps, empty])
