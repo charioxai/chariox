@@ -34,8 +34,9 @@ test('row 1448 the front canvas has its full size at the press, not only with it
 /** A decoded picture as the browser hands it out without a graphics card. */
 const decoded=(width,height,byte,{slow}={})=>({timestamp:0,format:'I420',displayWidth:width,displayHeight:height,visibleRect:{x:0,y:0,width,height},colorSpace:{matrix:'smpte170m',fullRange:false},clone(){return this},close(){},
  async copyTo(raw){await slow;for(let i=0;i<raw.length;i++)raw[i]=byte(i);}});
+const BROWSER=[[[16,128,128],[0,0,0]],[[235,128,128],[255,255,255]],[[81,90,240],[254,0,0]],[[145,54,34],[0,255,2]],[[41,240,110],[0,0,253]],[[120,170,90],[60,136,205]],[[200,100,150],[249,207,158]]];
 class Pixels{constructor(width,height){this.width=width;this.height=height;this.data=new Uint8ClampedArray(width*height*4);}}
-test('row 1448 the worker turns a picture into RGB as the standard says, repeated pixels too',async()=>{
+test('row 1448 the worker turns a picture into RGB as the standard says and exactly as the browser does, repeated pixels too',async()=>{
  globalThis.ImageData=Pixels;
  try{
   const {OwnColours}=await import('./decoder-worker.mjs'),own=new OwnColours(),width=16,height=4,luma=width*height;
@@ -45,8 +46,10 @@ test('row 1448 the worker turns a picture into RGB as the standard says, repeate
   for(let y=0;y<height;y++)for(let x=0;x<width;x++){
    const chroma=(y>>1)*8+(x>>1),l=1.164384*(byte(y*width+x)-16),u=byte(luma+chroma)-128,v=byte(luma+luma/4+chroma)-128;
    const right=[l+1.596027*v,l-.391762*u-.812968*v,l+2.017232*u,255].map(value=>Math.max(0,Math.min(255,value)));
-   right.forEach((value,i)=>assert.ok(Math.abs(data[(y*width+x)*4+i]-value)<=1,`pixel ${x},${y} channel ${i}: ${data[(y*width+x)*4+i]} instead of ${value}`));
+   right.forEach((value,i)=>assert.ok(Math.abs(data[(y*width+x)*4+i]-value)<=2,`pixel ${x},${y} channel ${i}: ${data[(y*width+x)*4+i]} instead of ${value}`));
   }
+  // What Chrome's drawImage makes of single pixels (y, u, v): read from its canvas.
+  for(const [yuv,rgb] of BROWSER){const one=await new OwnColours().convert(decoded(4,2,i=>i<8?yuv[0]:i<10?yuv[1]:yuv[2]),4,2);assert.deepEqual([...one.data.slice(0,3)],rgb,`${yuv}`);}
   // The next picture differs in one luma pixel of row 2 and in the colour of rows 2 and 3 at the end: the rest stays, that changes.
   const changed=i=>i===2*width+5?40:i===luma+luma/4+15?60:byte(i),second=new Uint8ClampedArray((await own.convert(decoded(width,height,changed),width,height)).data);
   const fresh=(await new OwnColours().convert(decoded(width,height,changed),width,height)).data;assert.deepEqual(second,fresh);

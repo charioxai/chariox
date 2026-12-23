@@ -14,8 +14,9 @@ class OwnColours {
    const planes=()=>{const raw=new Uint8Array(luma*3/2);return {raw,fours:new Uint32Array(raw.buffer,0,luma/4),twos:new Uint16Array(raw.buffer)};};
    this.next=planes();this.last=planes();this.known=false;
    this.pixels=new ImageData(width,height);this.words=new Uint32Array(this.pixels.data.buffer);
-   const table=(from,by,add=0)=>Int32Array.from({length:256},(_,i)=>Math.round((i-from)*by*65536)+add);
-   this.y=table(16,1.164384,32768);this.rv=table(128,1.596027);this.gu=table(128,-.391762);this.gv=table(128,-.812968);this.bu=table(128,2.017232);
+   // The browser's own whole-number arithmetic (libyuv, BT.601), so that a picture drawn here and one drawn by it are the same.
+   const table=by=>Int32Array.from({length:256},(_,i)=>(i-128)*by);
+   this.y=Int32Array.from({length:256},(_,i)=>(i*257*18997>>>16)-1160);this.rv=table(102);this.gu=table(-25);this.gv=table(-52);this.bu=table(128);
    this.clamp=Uint8Array.from({length:1024},(_,i)=>Math.max(0,Math.min(255,i-384)));
   }
   const {next,last,known,words,y,rv,gu,gv,bu,clamp}=this,{raw,fours,twos}=next;
@@ -32,7 +33,7 @@ class OwnColours {
     four=nextFour;us=nextUs;vs=nextVs;
     for(let pair=0;pair<2;pair++){
      const red=rv[raw[v+pair]],green=gu[raw[u+pair]]+gv[raw[v+pair]],blue=bu[raw[u+pair]];
-     for(let i=at+pair*2,to=i+2;i<to;i++){const light=y[raw[i]];words[i]=0xff000000|clamp[(light+blue>>16)+384]<<16|clamp[(light+green>>16)+384]<<8|clamp[(light+red>>16)+384];}
+     for(let i=at+pair*2,to=i+2;i<to;i++){const light=y[raw[i]];words[i]=0xff000000|clamp[(light+blue>>6)+384]<<16|clamp[(light+green>>6)+384]<<8|clamp[(light+red>>6)+384];}
     }
    }
   }
