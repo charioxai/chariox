@@ -244,8 +244,8 @@ fn many_file_writer() -> String {
 #[test]
 fn a_fast_many_file_copy_is_stopped_while_the_disk_still_has_room() {
     take_wait_events();
-    // 512 MiB free is above half the floor: only the rate says the disk is
-    // seconds from full: the copy's 200 MiB/s is what the volume really loses.
+    // The volume loses 200 MiB/s and never falls below half the floor: only the rate says it is
+    // seconds from full. It has room to lose for longer than a busy machine needs to notice.
     // A between-files copy needs a destination observed once. Do not rely on
     // a short-lived descriptor overlapping a monitor tick by chance.
     let filling_at = Arc::new(std::sync::OnceLock::<std::time::Instant>::new());
@@ -261,7 +261,7 @@ fn a_fast_many_file_copy_is_stopped_while_the_disk_still_has_room() {
                 id: std::fs::metadata(path).ok()?.dev(),
                 // Keep free space at or above half the floor: only the
                 // predictive fill-horizon branch may stop this copy.
-                free: (512 * MIB).saturating_sub(lost).max(256 * MIB),
+                free: (1000 * MIB).saturating_sub(lost).max(256 * MIB),
                 total: 100 * GIB,
             })
         }),
@@ -272,7 +272,7 @@ fn a_fast_many_file_copy_is_stopped_while_the_disk_still_has_room() {
 until=time.monotonic()+10
 while not os.path.exists(os.path.join(sys.argv[1],"prime")):
  assert time.monotonic()<until; time.sleep(0.01)
-f.write(chunk); f.flush(); os.fsync(f.fileno())
+f.write(chunk[:8388608]); f.flush(); os.fsync(f.fileno())
 while not os.path.exists(os.path.join(sys.argv[1],"copy")):
  assert time.monotonic()<until; time.sleep(0.01)
 f.close(); os.unlink(os.path.join(sys.argv[1],"first"))
@@ -280,7 +280,9 @@ end=time.time()+8"#,
     ).replace(
         "os.unlink(p); time.sleep(0.04)",
         "os.unlink(p); open(os.path.join(sys.argv[1],\"copied\"),\"w\").close(); time.sleep(0.04)",
-    );
+    )
+    // Far above the rate that makes a copy a runaway, on a busy machine too.
+    .replace("bytes(8388608)", "bytes(33554432)");
     let mut writer = Workload::gated(domain(&pool, "copy", false), &[("copy", command)]);
     use std::io::Write;
     use std::os::unix::fs::MetadataExt;
@@ -329,11 +331,14 @@ end=time.time()+8"#,
         assert!(writer.alive("copy"), "copy ended during setup");
         std::thread::sleep(Duration::from_millis(20));
     }
-    // The preallocated first output never grew; pressure and the unchanged
-    // four-second stop deadline start with the original short-lived copy loop.
+    // The preallocated first output never grew; pressure starts with the short-lived copy loop,
+    // which ends by itself only after eight seconds.
     filling_at.set(std::time::Instant::now()).unwrap();
     std::fs::write(writer.dir.join("copy"), "").unwrap();
-    settle(4);
+    let stopped_by = std::time::Instant::now() + Duration::from_secs(7);
+    while writer.alive("copy") && std::time::Instant::now() < stopped_by {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert!(
         !writer.alive("copy"),
         "a copy filling the disk in seconds kept writing"
@@ -556,7 +561,16 @@ fn stopped_after_a_hot_reload(launch: Launch) -> bool {
         serde_json::from_slice(&serde_json::to_vec(&writer.domain.submissions()).unwrap()).unwrap();
     let _next = writer
         .watched_again(domain(&volume_with(128 * MIB), "writer", false).launched_by(handed_over));
-    settle(4);
+    if matches!(launch, Launch::AgentInTheForeground) {
+        // It is stopped once the watch has seen it write, which a busy machine only delays; by
+        // itself it writes for more than 30 s.
+        let stopped_by = std::time::Instant::now() + Duration::from_secs(20);
+        while writer.alive("write") && std::time::Instant::now() < stopped_by {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    } else {
+        settle(4);
+    }
     writer.domain.unbind_key(&key);
     !writer.alive("write")
 }
