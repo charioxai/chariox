@@ -5,7 +5,7 @@
 // Windows show the connection to a machine only through <KernelStatus> and never branch on it: a window that waits for its data
 // also works while a machine is away. `connection-branch` flags a window that reads the connection state itself; the status
 // indicator, the kernel choosers, terminal-os/data and tests may. Reads that existed before the rule are listed in
-// terminal-connection-branch.baseline as "<file> <name>". A line whose read is gone fails too, so the list only shrinks.
+// terminal-connection-branch.baseline as "<file> <name> <how many>". A number that is too high fails too, so the list only shrinks.
 import { readFileSync, readdirSync } from "node:fs"
 import { basename, dirname, join, relative, resolve, sep } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -84,18 +84,26 @@ function connectionRead(node, source) {
   return null
 }
 
-/** The new reads in `files` ([path, text] pairs), and the lines of `known` whose read is gone. */
+/** What differs between the reads in `files` ([path, text] pairs) and the number `known` allows for each "<file> <name>". */
 export function connectionErrors(files, known) {
-  const left = new Set(known)
-  const errors = []
+  const found = new Map()
   for (const [file, text] of files) {
     const path = relative(repo, resolve(repo, file)).split(sep).join("/")
     for (const { line, column, name } of connectionReads(file, text)) {
-      left.delete(`${path} ${name}`)
-      if (!known.has(`${path} ${name}`)) errors.push(`${path}:${line}:${column} connection-branch: a window does not read ${name}; it shows the connection through <KernelStatus> and waits for its data`)
+      const entry = `${path} ${name}`
+      found.set(entry, [...found.get(entry) ?? [], `${path}:${line}:${column}`])
     }
   }
-  return [...errors, ...[...left].map(entry => `scripts/${basename(baselinePath)}: "${entry}" is no longer read; delete the line`)]
+  const errors = []
+  for (const [entry, places] of found) {
+    const allowed = known.get(entry) ?? 0
+    if (places.length > allowed) errors.push(`${places.join(", ")} connection-branch: ${places.length} reads of ${entry.slice(entry.indexOf(" ") + 1)}, ${allowed} known; a window shows the connection through <KernelStatus> and waits for its data`)
+  }
+  for (const [entry, allowed] of known) {
+    const count = found.get(entry)?.length ?? 0
+    if (count < allowed) errors.push(`scripts/${basename(baselinePath)}: "${entry} ${allowed}" has ${count} reads left; ${count ? "lower the number" : "delete the line"}`)
+  }
+  return errors
 }
 
 function isGlobalMember(object, member) {
@@ -132,7 +140,8 @@ if (process.argv[1] && resolve(process.argv[1]) === script) {
   const root = resolve(process.argv[2] ?? "src")
   const files = sourceFiles(root).map(file => [file, readFileSync(file, "utf8")])
   const known = readFileSync(baselinePath, "utf8").split("\n").filter(line => line && !line.startsWith("#") && resolve(repo, line.split(" ")[0]).startsWith(root + sep))
-  const errors = [...files.flatMap(([file, text]) => violations(file, text)), ...connectionErrors(files, new Set(known))]
+    .map(line => [line.slice(0, line.lastIndexOf(" ")), Number(line.slice(line.lastIndexOf(" ") + 1))])
+  const errors = [...files.flatMap(([file, text]) => violations(file, text)), ...connectionErrors(files, new Map(known))]
   if (errors.length) {
     console.error(errors.join("\n"))
     process.exitCode = 1

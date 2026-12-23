@@ -35,8 +35,12 @@ test("a window does not read the connection to a machine", () => {
 
 test("the list of known connection reads only shrinks", () => {
   const file = "packages/ui-shell/src/terminal-os/window.tsx"
-  const known = new Set([`${file} .connectivity`])
-  assert.deepEqual(connectionErrors([[file, "kernel.connectivity"]], known), [])
-  assert.match(connectionErrors([[file, "kernel.connectivity"]], new Set())[0], /window\.tsx:1:1 connection-branch/)
-  assert.match(connectionErrors([[file, ""]], known)[0], /no longer read; delete the line/)
+  const known = count => new Map([[`${file} .connectivity`, count]])
+  const read = "kernel.connectivity\n"
+  assert.deepEqual(connectionErrors([[file, read]], known(1)), [])
+  assert.deepEqual(connectionErrors([[file, read + read]], known(2)), [])
+  assert.match(connectionErrors([[file, read]], new Map())[0], /window\.tsx:1:1 connection-branch: 1 reads of \.connectivity, 0 known/)
+  assert.match(connectionErrors([[file, read + read]], known(1))[0], /window\.tsx:1:1, .*window\.tsx:2:1 connection-branch: 2 reads of \.connectivity, 1 known/)
+  assert.match(connectionErrors([[file, read]], known(2))[0], /1 reads left; lower the number/)
+  assert.match(connectionErrors([[file, ""]], known(1))[0], /0 reads left; delete the line/)
 })
