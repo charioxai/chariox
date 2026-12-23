@@ -1,5 +1,6 @@
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: home-owned task/inbox transactions.
 //! No provider I/O occurs here. Intent commits precede every dispatch.
+pub(crate) mod answer_excerpt;
 #[cfg(test)]
 mod batch_task_tests;
 #[cfg(test)]
@@ -71,7 +72,7 @@ mod plain_tests;
 mod quarantine;
 #[cfg(test)]
 mod queued_message_tests;
-mod replies;
+pub(crate) mod replies;
 #[cfg(test)]
 mod reply_terminal_tests;
 mod settled_waits;
@@ -123,6 +124,8 @@ pub(crate) use types::{
 };
 pub(crate) const SWEEP_MS: u64 = 30_000;
 pub(crate) const DELIVERY_TIMEOUT_MS: u64 = 120_000;
+/// Bytes of an event's payload as JSON: a message between agents is carried whole up to here.
+pub(crate) const MESSAGE_LIMIT: usize = 32_768;
 /// Every wait ends: one without its own deadline times out after 30 minutes, so an agent whose
 /// sources never report still wakes and can tell it is stuck.
 pub(crate) const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30 * 60 * 1_000;
@@ -2820,11 +2823,17 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
     if encode(&e.payload)?.len()
         > if job || e.kind == "notification" {
             256 * 1024
+        } else if replies::is_reply_outcome(&e.occurrence_id) {
+            replies::OUTCOME_LIMIT
         } else {
-            32_768
+            MESSAGE_LIMIT
         }
     {
-        return Err(error("event payload limit"));
+        // Refused, not cut: the sender reads that its message did not go out, and why.
+        return Err(error(format!(
+            "event payload limit: {} of at most {MESSAGE_LIMIT} bytes; send a shorter text or attach a file",
+            encode(&e.payload)?.len()
+        )));
     }
     let count: i64 = tx
         .query_row(

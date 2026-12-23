@@ -419,6 +419,27 @@ fn mp10_a10_leased_requested_reply_carries_worker_answer() {
 }
 
 async fn leased_requested_reply_carries_worker_answer() {
+    let excerpt = leased_requested_reply("MP-10 A10 requested reply answer").await;
+    assert!(
+        excerpt.ends_with("MP-10 A10 requested reply answer"),
+        "{excerpt}"
+    );
+}
+
+/// Row 2044: a final answer that answers a request begins with its beginning, too.
+#[test]
+fn row2044_a_long_final_answer_to_a_request_says_what_is_missing() {
+    run_test(|| async {
+        let answer = format!("The number is 4711. {}", "word ".repeat(2_000));
+        let excerpt = leased_requested_reply(&answer).await;
+        let (shown, line) = excerpt.rsplit_once("\n\n[").unwrap();
+        assert!(shown.contains("The number is 4711. word"), "{shown}");
+        assert!(line.contains(" more characters. Read the whole answer with"));
+    });
+}
+
+/// The excerpt the asker gets when a leased agent ends the requested turn with `answer`.
+async fn leased_requested_reply(answer: &str) -> String {
     let _tools = with_room_tools();
     let mut fixture = LiveWorker::start().await;
     let room = fixture.rooms[0].clone();
@@ -457,7 +478,7 @@ async fn leased_requested_reply_carries_worker_answer() {
     fixture
         .home
         .runtime_state
-        .record_leased_answer_for_test(&room, &child, "MP-10 A10 requested reply answer")
+        .record_leased_answer_for_test(&room, &child, answer)
         .unwrap();
     let remote = binding(&fixture, &child).await;
     complete_worker_turn(&fixture.worker, &remote.leased_agent_id).await;
@@ -482,13 +503,10 @@ async fn leased_requested_reply_carries_worker_answer() {
     fixture.stop().await;
     assert_eq!(replies.len(), 1);
     assert_eq!(replies[0].kind, "source_completed");
-    let excerpt = replies[0].payload["public_answer"]["excerpt"]
+    replies[0].payload["public_answer"]["excerpt"]
         .as_str()
-        .unwrap_or_default();
-    assert!(
-        excerpt.ends_with("MP-10 A10 requested reply answer"),
-        "{excerpt}"
-    );
+        .unwrap_or_default()
+        .to_owned()
 }
 
 #[test]

@@ -151,12 +151,12 @@ impl KernelRuntimeState {
         if task.state == ExecutionState::Done {
             let answer = self
                 .owned
-                .public_agent_task_answer_within(task, None, WORKER_ANSWER_CHARS)?
-                .and_then(|answer| answer["excerpt"].as_str().map(str::to_string))
+                .public_agent_task_answer_within(task, None, Some(WORKER_ANSWER_CHARS))?
                 .unwrap_or_default();
-            if answer.starts_with('…') {
+            if answer.get("missing_chars").is_some() {
                 result["answer_truncated"] = true.into();
             }
+            let answer = answer["excerpt"].as_str().unwrap_or_default();
             result["answer"] = answer.into();
         }
         if end.outcome.kind == crate::provider::TurnOutcomeKind::Completed {

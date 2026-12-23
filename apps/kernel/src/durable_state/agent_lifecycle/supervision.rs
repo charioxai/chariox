@@ -287,7 +287,14 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             if let Some(answer) = public_answer.as_mut() {
                 crate::secret_redaction::redact_json_secrets(answer);
                 let job: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_wakes WHERE id=?1 AND room_id=?2 AND json_extract(payload,'$.kind')='job')", params![source, room], |row| row.get(0)).map_err(sql)?;
-                if encode(answer)?.len() > if job { 256 * 1024 } else { 8_192 } {
+                let limit = if job {
+                    256 * 1024
+                } else if super::replies::is_reply_outcome(&id) {
+                    super::replies::OUTCOME_LIMIT
+                } else {
+                    8_192
+                };
+                if encode(answer)?.len() > limit {
                     return Err(error("public answer excerpt limit"));
                 }
             }

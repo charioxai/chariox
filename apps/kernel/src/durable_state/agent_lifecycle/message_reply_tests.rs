@@ -409,12 +409,12 @@ fn a_message_the_reading_turn_sent_the_asker_is_the_requests_answer() {
 }
 
 #[test]
-fn the_last_message_to_the_asker_answers_with_a_bounded_excerpt() {
+fn row2044_the_last_message_to_the_asker_answers_whole() {
     let f = Fixture::new();
     let question = ask(&f);
     read(&f, &question);
     send_update(&f);
-    let long = "x".repeat(1_500);
+    let long = "x".repeat(20_000);
     f.apply(Operation::Send {
         task: "pt".into(),
         prompt: "pt".into(),
@@ -423,10 +423,46 @@ fn the_last_message_to_the_asker_answers_with_a_bounded_excerpt() {
     peer_task_ends(&f, true, None);
     let results = reply_results(&f, &question);
     assert_eq!(results.len(), 1, "{results:?}");
-    assert_eq!(
-        results[0].payload["public_answer"]["excerpt"],
-        "x".repeat(1_000)
+    assert_eq!(results[0].payload["public_answer"]["excerpt"], long);
+}
+
+/// Row 2044: the sender chose the length of its reply. As long as a message can be, it arrives
+/// whole; a longer one is refused with the reason, never cut.
+#[test]
+fn row2044_a_named_reply_arrives_whole_up_to_the_longest_message() {
+    let f = Fixture::new();
+    let question = ask(&f);
+    read(&f, &question);
+    ack_question(&f, &question, true);
+    let prefix = format!("Reply to message {}: ", question.sequence);
+    let sent = |text: &str| message("peer", "parent", "answer", text, false);
+    let envelope = serde_json::to_string(&sent("").payload).unwrap().len();
+    let longest = "z".repeat(MESSAGE_LIMIT - envelope - prefix.len());
+    let refused = f
+        .store
+        .agent_lifecycle(Operation::Send {
+            task: "pt".into(),
+            prompt: "pt".into(),
+            event: sent(&format!("{prefix}{longest}z")),
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("event payload limit") && refused.contains("shorter text"),
+        "{refused}"
     );
+    assert_eq!(reply_obligation(&f).status, "open");
+    f.apply(Operation::Send {
+        task: "pt".into(),
+        prompt: "pt".into(),
+        event: sent(&format!("{prefix}{longest}")),
+    });
+    let inbox = f.store.agent_inbox("room", "parent", 0).unwrap();
+    let completion = inbox
+        .iter()
+        .find(|event| event.kind == "source_completed")
+        .expect("the request is settled");
+    assert_eq!(completion.payload["public_answer"]["excerpt"], longest);
 }
 
 #[test]
