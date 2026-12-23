@@ -238,11 +238,6 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .shell[data-phone-window="true"] > .desktop > .window-layer > .window-frame:not([hidden]) {
     animation: phone-window-enter var(--move-duration) cubic-bezier(.22, 1, .36, 1) backwards;
   }
-  .terminal-os .shell .window-frame[hidden][data-phone-arriving="true"]:not([data-has-app-view]) {
-    /* Above the open window (a put-away one lies under it), and there to stay when the page needs longer than the movement. */
-    content-visibility: visible; visibility: visible; opacity: 1; z-index: 2 !important; will-change: transform, opacity;
-    animation: phone-window-enter var(--move-duration) cubic-bezier(.22, 1, .36, 1) backwards; animation-play-state: running !important;
-  }
   .terminal-os .phone-switcher-layer { transition: opacity var(--move-duration) cubic-bezier(.22, 1, .36, 1); }
   .terminal-os .phone-agents-backdrop { transition: opacity var(--move-duration) ease-out; }
   .terminal-os .phone-cards { will-change: transform; transition: transform var(--move-duration) cubic-bezier(.22, 1, .36, 1); }

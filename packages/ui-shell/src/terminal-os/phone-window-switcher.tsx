@@ -10,7 +10,6 @@ import { StartButton } from "./start-button.js"
 import { windowIcon, windowTitle } from "./window-title.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import { leaveMoving } from "./phone-leave.js"
-import { arriveWindow, readyWindow } from "./phone-window-arrive.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useWindowPreviews } from "./use-window-previews.js"
 import { isDeliberateSwipeUp, isUpwardSwipeLock, SWIPE_CANCEL_X_PX, useOverviewSwipeClose } from "./use-overview-swipe-close.js"
@@ -63,9 +62,6 @@ export type PhoneWindowSwitcherProps = {
   dismiss: () => void; start: () => void; totals: PersonAgentTotals; status: (tab: WindowTab) => string | undefined; prewarm?: boolean
 }
 
-// The list has come in and its cards stand still.
-const LIST_AT_REST_MS = 320
-
 export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, name, onDesk, onChoose, closeWindow, dismiss, start, totals, status, prewarm = false }: PhoneWindowSwitcherProps) {
   const surface = useRef<HTMLDivElement>(null)
   const track = useRef<HTMLDivElement>(null)
@@ -77,10 +73,8 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
   onDeskRef.current = onDesk
   const closingRef = useRef(false)
   const closeCleanupRef = useRef<(() => void) | null>(null)
-  const undoArrivalRef = useRef<(() => void) | undefined>(undefined)
   const scrollRafRef = useRef<{ readonly view: Window; readonly id: number } | null>(null)
   useEffect(() => () => {
-    undoArrivalRef.current?.()
     closeCleanupRef.current?.()
     closeCleanupRef.current = null
     if (scrollRafRef.current) {
@@ -105,14 +99,12 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
       return
     }
     closingRef.current = true
-    undoArrivalRef.current = arriveWindow(layer, winId)
     let done = false
     const finish = () => {
       if (done) return
       done = true
       closeCleanupRef.current?.()
       closeCleanupRef.current = null
-      undoArrivalRef.current = undefined
       onChoose(winId, tabId)
     }
     const ZOOM_MS = 115
@@ -183,12 +175,6 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
       setSelected(centered()?.card.dataset.phoneCard ?? null)
     }
   }, [windows, selected, prewarm])
-  useEffect(() => {
-    if (prewarm) return
-    let rest: (() => void) | undefined
-    const timer = setTimeout(() => { rest = readyWindow(surface.current, selected) }, LIST_AT_REST_MS)
-    return () => { clearTimeout(timer); rest?.() }
-  }, [prewarm, selected])
   // A chosen card has already moved into its window.
   useLayoutEffect(() => {
     const layer = prewarm ? null : surface.current?.closest<HTMLElement>(".phone-switcher-layer")
@@ -225,8 +211,6 @@ export const PhoneWindowSwitcher = memo(function PhoneWindowSwitcher({ desk, nam
   }
   const onSurfaceClick = (event: React.MouseEvent<HTMLDivElement>) => {
     if (swallowed.current) { swallowed.current = false; return }
-    // A chosen window is on its way in: a second tap beside the cards must not turn it round.
-    if (closingRef.current) return
     const target = event.target as Element | null
     if (!target || target.closest("[data-phone-card], button")) return
     onDesk()

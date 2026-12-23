@@ -4,12 +4,9 @@ export const phoneQuickStyles = `
 @media (max-width: 700px) {
   /* The Dock already represents the Desk. Windows hide it, leaving the edge below the prompt free. */
   .terminal-os .phone-home-edge { display: none; }
-  .terminal-os[data-phone-status-bar="true"] > .shell > .prompt-bar, .terminal-os > .phone-status-bar + .shell > .prompt-bar {
-    --prompt-window-place: translate3d(0, calc(-1 * (calc(18 * var(--px)) + env(safe-area-inset-bottom))), 0);
-  }
   .terminal-os[data-phone-status-bar="true"] > .shell[data-phone-window="true"] > .prompt-bar:not([data-phone-typing="true"]),
   .terminal-os > .phone-status-bar + .shell[data-phone-window="true"] > .prompt-bar:not([data-phone-typing="true"]) {
-    transform: var(--prompt-window-place);
+    transform: translate3d(0, calc(-1 * (calc(18 * var(--px)) + env(safe-area-inset-bottom))), 0);
   }
   .terminal-os[data-phone-window="true"] > .phone-home-edge:not([data-field-focused="true"]):not([data-phone-typing="true"]) {
     display: grid; place-items: center; position: fixed; inset: auto 0 0; height: calc(calc(16 * var(--px)) + env(safe-area-inset-bottom)); z-index: var(--z-raised);

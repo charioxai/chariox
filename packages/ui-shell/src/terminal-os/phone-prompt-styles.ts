@@ -16,12 +16,12 @@ export const phonePromptStyles = `
   .terminal-os .shell > .prompt-bar {
     position: fixed; grid-area: auto; top: auto; bottom: 0;
     left: max(var(--density-gap), env(safe-area-inset-left)); right: max(var(--density-gap), env(safe-area-inset-right)); width: auto; height: auto;
-    padding: 0; --prompt-window-place: translateY(calc(-1 * (env(safe-area-inset-bottom) + var(--density-radius)))); --prompt-desk-place: translateY(calc(-1 * (var(--phone-dock-height, 4rem) + env(safe-area-inset-bottom) + var(--density-radius)))); transform: var(--prompt-desk-place);
+    padding: 0; --prompt-desk-place: translateY(calc(-1 * (var(--phone-dock-height, 4rem) + env(safe-area-inset-bottom) + var(--density-radius)))); transform: var(--prompt-desk-place);
     contain: layout style;
     transition: transform var(--move-duration) cubic-bezier(.22, 1, .36, 1);
   }
   .terminal-os .shell[data-phone-window="true"] > .prompt-bar {
-    transform: var(--prompt-window-place);
+    transform: translateY(calc(-1 * (env(safe-area-inset-bottom) + var(--density-radius))));
   }
   .terminal-os .shell > .prompt-bar[data-phone-typing="true"] {
     transform: translate3d(0, calc(-1 * (max(env(safe-area-inset-bottom), var(--phone-keyboard-inset, 0px)) + var(--density-radius))), 0);
