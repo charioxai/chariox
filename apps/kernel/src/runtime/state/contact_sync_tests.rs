@@ -246,6 +246,47 @@ async fn a_photo_comes_after_its_contact_and_only_one_a_contact_names_is_given()
     assert_eq!(again, now, "nothing came, so nothing is told");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_photo_that_came_is_told_although_the_link_broke_at_the_next_one() {
+    let (one, other) = (Kernel::new(), Kernel::new());
+    // The same picture with one byte behind it is another photo.
+    let photos = [PHOTO.to_vec(), [PHOTO, b"2"].concat()].map(|photo| (sha256_of(&photo), photo));
+    one.state()
+        .person_assets()
+        .store_validated_batch(&photos)
+        .unwrap();
+    for (index, (sha256, _)) in photos.iter().enumerate() {
+        one.create(
+            &format!("id-{index}"),
+            Details {
+                photo: Some(sha256.clone()),
+                ..person(&format!("Person {index}"), &format!("+99 100 2000{index}"))
+            },
+        );
+    }
+    // The contacts come, and no photo.
+    one.answers.store(1, Ordering::SeqCst);
+    assert!(other.read(&one).await.is_err());
+    let here = || {
+        let state = other.state();
+        photos
+            .iter()
+            .filter(|(sha256, _)| state.contact_photo(sha256).is_some())
+            .count()
+    };
+    assert_eq!((other.names().len(), here()), (2, 0));
+    let told = other.state().person_contacts_resource().unwrap();
+    // Now the changes and one photo, then the link breaks again.
+    one.answers.store(2, Ordering::SeqCst);
+    assert!(other.read(&one).await.is_err());
+    assert_eq!(here(), 1);
+    assert_ne!(
+        other.state().person_contacts_resource().unwrap(),
+        told,
+        "a window hears of the photo that came"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_change_reaches_every_machine_and_then_nobody_asks_any_more() {
     let kernels = [Kernel::new(), Kernel::new(), Kernel::new()];

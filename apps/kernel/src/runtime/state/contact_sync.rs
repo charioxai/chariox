@@ -206,36 +206,52 @@ impl KernelRuntimeState {
                 Ok(state.person_assets().missing(&named))
             })
             .await?;
-        let mut kept = false;
+        let (mut came, mut answer) = (false, Ok(()));
         for sha256 in missing {
-            let request = RelayPeerRequest::ReadContactPhoto {
-                sha256: sha256.clone(),
-            };
-            let RelayPeerResponse::ContactPhoto { photo } =
-                self.send_contacts_peer(kernel, request).await?
-            else {
-                return Err(unexpected());
-            };
-            let Some(photo) = photo.and_then(|photo| photo.decode()) else {
-                continue;
-            };
-            if sha256_of(&photo) != sha256 || !vcard::is_photo(&photo) {
-                continue;
+            match self.read_contact_photo_from(kernel, sha256).await {
+                Ok(kept) => came |= kept,
+                Err(error) => {
+                    answer = Err(error);
+                    break;
+                }
             }
-            let photo = photo.to_vec();
-            self.in_background(move |state| {
-                state
-                    .person_assets()
-                    .store_validated_batch(&[(sha256, photo)])
-            })
-            .await?;
-            kept = true;
         }
-        if kept {
-            // Windows read the photo now, and the phone's address book gets it.
+        if came {
+            // Windows read the photo now, and the phone's address book gets it. Also when the link broke at a later
+            // one: nothing else would tell of those that came.
             self.contact_photos_came();
         }
-        Ok(())
+        answer
+    }
+
+    /// Whether `kernel` had the photo and it is kept here now.
+    async fn read_contact_photo_from(
+        &self,
+        kernel: &str,
+        sha256: String,
+    ) -> Result<bool, DaemonError> {
+        let request = RelayPeerRequest::ReadContactPhoto {
+            sha256: sha256.clone(),
+        };
+        let RelayPeerResponse::ContactPhoto { photo } =
+            self.send_contacts_peer(kernel, request).await?
+        else {
+            return Err(unexpected());
+        };
+        let Some(photo) = photo.and_then(|photo| photo.decode()) else {
+            return Ok(false);
+        };
+        if sha256_of(&photo) != sha256 || !vcard::is_photo(&photo) {
+            return Ok(false);
+        }
+        let photo = photo.to_vec();
+        self.in_background(move |state| {
+            state
+                .person_assets()
+                .store_validated_batch(&[(sha256, photo)])
+        })
+        .await?;
+        Ok(true)
     }
 
     /// Answers another machine of the same owner, which the relay's admission has checked.
