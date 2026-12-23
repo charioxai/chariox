@@ -86,6 +86,7 @@ import { canStartFooterNewRoom, isFooterNewRoomWarming, listedRoomSelection, res
 
 
 const noteRetryFirstMs = 3_000, noteRetryMaxMs = 30_000
+const noopSubscribe = () => () => {}
 const PromptSound = lazy(() => import("./prompt-sound.js"))
 const PromptVoiceConversation = lazy(() => import("./prompt-voice-conversation.js"))
 
@@ -391,9 +392,20 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const rooms = useMemo(() => { void roomsSig; return navigator.rooms.get() }, [navigator, roomsSig])
   const agentsSig = useSyncExternalStore(navigator.agents.subscribe, () => promptAgentsSignature(navigator.agents.get(), watchedRooms))
   const agents = useMemo(() => { void agentsSig; return navigator.agents.get() }, [navigator, agentsSig])
-  const resolvedTarget = resolvePromptTarget({ ...shellContext, carried: carriedTarget }, roomAgentsOf)
+  const deletesSig = useSyncExternalStore(
+    navigator.prompts?.pendingDeletes?.subscribe ?? noopSubscribe,
+    () => (navigator.prompts?.pendingDeletes?.get() ?? []).map(row => `${row.agent.kernelId}\0${row.agent.sessionId}\0${row.agent.agentId}\0${row.sent ? 1 : 0}`).join("\n"),
+  )
+  void deletesSig
+  const removedNow = (agentRef: AgentRef) => Boolean(navigator.prompts?.removedNow?.(agentRef))
+  const liveShellContext = shellContext.window?.kind === "room" && shellContext.window.activeAgentId !== null && removedNow({ ...shellContext.window.room, agentId: shellContext.window.activeAgentId })
+    ? { ...shellContext, window: { ...shellContext.window, activeAgentId: null } }
+    : shellContext
+  const resolvedTarget = resolvePromptTarget({ ...liveShellContext, carried: carriedTarget }, roomAgentsOf)
   function roomAgentsOf(room: { readonly kernelId: KernelId; readonly sessionId: string }) {
-    const listed = agents[room.kernelId]?.[room.sessionId]?.filter(agent => !agent.hidden).map(agent => agent.id)
+    const listed = agents[room.kernelId]?.[room.sessionId]
+      ?.filter(agent => !agent.hidden && !removedNow({ kernelId: room.kernelId, sessionId: room.sessionId, agentId: agent.id }))
+      .map(agent => agent.id)
     if (listed) return listed
     const kernel = kernels.byId[room.kernelId]
     const reachable = kernel ? kernelIsListed(kernel) : false

@@ -313,7 +313,8 @@ export const prototypeStyles = `
 .terminal-os .prompt-bar:not([data-has-prompt-settings="true"]) .prompt-icon-button { opacity: .55; }
 .terminal-os .prompt-option-submenu { min-width: 190px; }
 .terminal-os .send-button .icon { width: 16px; }
-.terminal-os .toast { grid-area: notice; position: relative; padding: 9px 12px; border-bottom: var(--rule); background: var(--ink); color: var(--paper); }
+.terminal-os .toast { position: relative; padding: 9px 12px; border-bottom: var(--rule); background: var(--ink); color: var(--paper); }
+.terminal-os .shell > .toast { grid-area: notice; }
 .terminal-os .variant-a[data-has-toast="true"] { grid-template: "system system" var(--system-row-h) "dock notice" auto "dock desktop" minmax(0, 1fr) "dock prompt" calc(var(--prompt-h) + var(--prompt-overlay-extra)) / var(--dock-column) minmax(0, 1fr); }
 @media (max-width: 920px){ .variant-a { --prompt-h: 76px; grid-template: "system system" var(--top-h) "dock desktop" minmax(0, 1fr) "dock prompt" calc(var(--prompt-h) + var(--prompt-overlay-extra)) / var(--dock-column) minmax(0, 1fr); } }
 @media (max-width: 920px){ .terminal-os .desktop-home { padding: 22px; } }

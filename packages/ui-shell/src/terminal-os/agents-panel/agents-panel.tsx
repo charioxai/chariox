@@ -26,7 +26,6 @@ import { RoomSettingsMenu } from "../room-settings.js"
 import { inventoryTableStyles } from "../table-styles.js"
 import { useChoiceMenu } from "../use-choice-menu.js"
 import { useHalfMinuteNow } from "../minute-tick.js"
-import { useStore } from "../use-store.js"
 import { AgentRow, AssistantsMenuSection, CompactFilter, filterSummaries, groupLabel, PanelTop, RoomsSectionHeader, rowPlace, SectionTitle, type RowPlace } from "./agents-panel-parts.js"
 import type { RevealHit } from "../prepared-rooms.js"
 import { installAgentsPanelStyles } from "../shell-sheets.js"
@@ -153,8 +152,6 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
   const toggleHidden = onToggleHidden ?? (() => setLocalHiddenOpen(value => !value))
   const [menu, setMenu] = useState<Menu | null>(null)
   const [roomMenu, setRoomMenu] = useState<RoomMenu | null>(null)
-  // A delete leaves at once and offers Undo until the kernel is asked (the product's pending deletes, as in the Room panel).
-  const deletes = useStore(navigator.prompts.pendingDeletes)
   const [rowMenu, setRowMenu] = useState<{ readonly row: PersonAgentRow; readonly anchor: HTMLElement } | null>(null)
   const hasWaitingTimer = agents.rows.some(row => !row.unreachable && row.status === "waiting" && Boolean(row.waiting_on))
   const now = useHalfMinuteNow(hasWaitingTimer)
@@ -427,15 +424,6 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
       </div>
       <div ref={thumbRef} className="agents-scroll-thumb" aria-hidden="true" />
       </div>
-      {deletes.filter(entry => !entry.sent).map(entry => {
-        const row = agents.rows.find(each => each.kernel_id === entry.agent.kernelId && each.room_id === entry.agent.sessionId && each.agent_id === entry.agent.agentId)
-        return (
-          <div key={`${entry.agent.kernelId}/${entry.agent.sessionId}/${entry.agent.agentId}`} className="toast" role="status" data-undo-delete={entry.agent.agentId}>
-            <span>{`${row?.name ?? "Agent"} deleted`}</span>
-            <ActionControl action="agent.undo_delete"><button type="button" className="window-tab-action" data-action="undo-delete" onClick={() => navigator.prompts.undoDelete(entry.agent)}>Undo</button></ActionControl>
-          </div>
-        )
-      })}
       {popover ? <FilterPopover anchor={popover} values={values} group={groupLabel[group]} open={inPopover ? menu!.kind : null} onRow={openMenu} close={() => { setMenu(null); setPopover(null) }} /> : null}
       {menu?.kind === "assistants-machine" ? <MultiChooser anchor={menu.anchor} beside={false} label="Assistants machine" all={effectiveAssistantMachineId === null} choices={offeredAssistantMachineChoices} chosen={effectiveAssistantMachineId ? [effectiveAssistantMachineId] : []} choose={value => { setAssistantMachineId(value); setMenu(null) }} close={() => setMenu(null)} /> : null}
       {menu?.kind === "machine" ? <MultiChooser anchor={menu.anchor} beside={inPopover && !place.phone} label="Machines" all={filters.machines.length === 0} choices={view.offered.machines} chosen={filters.machines} choose={choose("machines")} close={() => setMenu(null)} /> : null}

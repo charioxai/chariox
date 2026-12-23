@@ -54,8 +54,6 @@ export const agentsPanelMoreStyles = `
 .terminal-os .agents-row-match:hover { color: var(--ink); }
 .terminal-os .agents-row-match > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .agents-row-match mark { border-radius: calc(var(--density-pad-block) / 2); background: var(--accent-soft); color: var(--ink); }
-.terminal-os .agents-panel-body > .toast { flex: none; align-items: center; border-top: var(--rule); border-bottom: 0; }
-.terminal-os .agents-panel-body > .toast .window-tab-action { white-space: nowrap; }
 /* Expanded columns sized to their content: one grid for the whole list, whose sections, items and rows take its tracks
    (subgrid), so every row's columns line up; the agent column (name + status marks) and the Room column each fit their widest line up to
    a compact cap with one gap token between them, while a trailing flexible track, never narrower than the Usage column's widest value or

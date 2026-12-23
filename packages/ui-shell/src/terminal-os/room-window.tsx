@@ -290,7 +290,7 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
       return sig
     },
   )
-  // A deleted agent is gone from every view at once; Undo (shown below) brings it back until the delete is sent.
+  // A deleted agent is gone from every view at once; ShellToasts offers Undo until the delete is sent.
   const deletes = useFilteredStore(
     navigator.prompts.pendingDeletes,
     `${kernelId}\0${roomId}`,
@@ -343,11 +343,17 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
   useLayoutEffect(() => {
     if (!deskActive || state.phase !== "ready") return
     if (requestedAgent && unseen.has(String(requestedAgent))) setUnseen(previous => new Set([...previous].filter(id => id !== String(requestedAgent))))
-    // Hiding the selected agent moves the selection on; a newly created agent missing from the Navigator keeps the draft addressed to it.
-    if (requestedAgent && hiddenNow.has(String(requestedAgent))) onTarget(realSelected)
+    // Hiding or deleting the selected agent moves the selection on; a newly created agent missing from the Navigator keeps the draft addressed to it.
+    if (
+      requestedAgent &&
+      (hiddenNow.has(String(requestedAgent)) ||
+        navigator.prompts.removedNow({ kernelId, sessionId: roomId, agentId: String(requestedAgent) }))
+    ) {
+      onTarget(realSelected)
+    }
     // The Prompt bar uses the tab's target; restore the pane and its prompt together.
     if (requestedAgent === undefined && realSelected === rememberedAgent) onTarget(realSelected)
-  }, [deskActive, state.phase, roomAgents, pendingSettings, requestedAgent, rememberedAgent, realSelected, unseen, onTarget])
+  }, [deskActive, state.phase, roomAgents, deletes, pendingSettings, navigator, kernelId, roomId, requestedAgent, rememberedAgent, realSelected, unseen, onTarget])
   const target = (agentId: string) => {
     // A Room can close immediately after a choice, before the strip's layout save runs.
     if (tab.kind === "room" && live && storage && principal) {
@@ -860,12 +866,6 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
             </div>}
         </div>
         {tab.kind === "room" ? <RoomHidden navigator={navigator} kernelId={kernelId} roomId={roomId} title={settingsTitle || "Room"} agents={orderAgentsByActivity(hiddenAgents.map(agent => shownOnKernel(agent, kernelOffline)), agent => listed.get(agent.id)?.createdAtMs, agentAwaitingDecision)} unseen={unseen} /> : null}
-        {deletes.filter(row => !row.sent && row.agent.kernelId === kernelId && row.agent.sessionId === roomId).map(row => (
-          <div key={row.agent.agentId} className="toast" role="status" data-undo-delete={row.agent.agentId}>
-            <span>{`${state.agents.find(agent => agent.id === row.agent.agentId)?.name ?? "Agent"} deleted`}</span>
-            <ActionControl action="agent.undo_delete"><button type="button" className="window-tab-action" data-action="undo-delete" onClick={() => navigator.prompts.undoDelete(row.agent)}>Undo</button></ActionControl>
-          </div>
-        ))}
       </div>
       <div className="room-workspace">
         <PaneOpenFileContext.Provider value={files && viewerOwnsRoom ? { open: openFile, locate: locateFile } : undefined}>
