@@ -16,6 +16,10 @@ pub(crate) struct PrivateBus {
 
 impl PrivateBus {
     pub(crate) fn start(dir: &std::path::Path, name: &str) -> Self {
+        Self::start_daemon(Command::new("dbus-daemon"), dir, name)
+    }
+
+    fn start_daemon(mut daemon: Command, dir: &std::path::Path, name: &str) -> Self {
         let socket = dir.join(name);
         // The isolated Vault environment can nest TMPDIR beyond the Unix socket
         // path limit. Both the daemon and the client use the same short Linux path.
@@ -41,7 +45,7 @@ impl PrivateBus {
             </busconfig>"#,
         )
         .unwrap();
-        let mut child = Command::new("dbus-daemon")
+        let mut child = daemon
             .arg(format!("--config-file={}", config.display()))
             .args(["--nofork", "--nopidfile", "--print-address=1"])
             .arg(format!("--address={address}"))
@@ -136,4 +140,21 @@ async fn wifi_bus_connects_inside_deep_vault_test_directories() {
     let bus = PrivateBus::start(&dir, "system");
     let _service = bus.serve("org.freedesktop.NetworkManager").await;
     assert!(dir.join("system").exists());
+}
+
+/// A busy machine can stop the daemon between making its socket's file and listening on it.
+#[tokio::test]
+async fn a_bus_is_ready_only_once_it_listens_and_not_when_its_file_is_there() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut slow = Command::new("sh");
+    slow.args([
+        "-c",
+        r#"for arg; do case "$arg" in --address=unix:path=*) file="${arg#--address=unix:path=}";; esac; done
+        : > "$file" && sleep 0.5 && rm "$file" && exec dbus-daemon "$@""#,
+        "sh",
+    ]);
+
+    let bus = PrivateBus::start_daemon(slow, temp.path(), "system");
+
+    let _service = bus.serve("org.freedesktop.NetworkManager").await;
 }
