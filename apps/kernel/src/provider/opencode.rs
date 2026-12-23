@@ -15,6 +15,7 @@ mod discovery;
 mod mcp_config;
 mod ports;
 pub(crate) mod server_access;
+mod sign_ins;
 
 pub(crate) use catalog_cache::{
     get_cached_opencode_skills, load_or_fetch_opencode_catalog, opencode_cache_profile_generation,
@@ -30,6 +31,11 @@ pub(crate) use catalog_endpoint::{
 pub(crate) use discovery::{
     apply_opencode_discovery_environment, isolate_opencode_discovery_configuration,
     OpenCodeDiscoveryConfigDirectory,
+};
+pub(crate) use sign_ins::{
+    add_opencode_key, hand_over_opencode_sign_ins, names_no_sign_in as opencode_names_no_sign_in,
+    opencode_sign_ins, refresh_opencode_sign_ins, refresh_used_opencode_sign_ins,
+    SIGN_INS_FILE as OPENCODE_SIGN_INS_FILE,
 };
 
 const OPENCODE_ENV_OVERRIDE: &str = "CHARIOX_OPENCODE_BIN";
@@ -164,6 +170,7 @@ fn plan_opencode_request_with_port(
     port: u16,
 ) -> Result<ProviderLaunchResult, DaemonError> {
     let executable = resolve_opencode_executable_for_launch(Some(request))?;
+    hand_over_opencode_sign_ins(&request.provider_account_env)?;
     let base_url = (port > 0).then(|| format!("http://127.0.0.1:{port}"));
     let mut environment = runtime_mcp_env(Some(request))?;
     environment.extend(request.provider_account_env.clone());

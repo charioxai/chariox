@@ -827,27 +827,30 @@ fn opencode_scheduled_usage_refresh_preserves_last_go_meters_on_unavailable_prob
         .unwrap();
     let auth_path = std::path::PathBuf::from(env_map.get("XDG_DATA_HOME").unwrap())
         .join("opencode")
-        .join("auth.json");
+        .join("credentials.json");
     std::fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
     std::fs::write(
         &auth_path,
-        serde_json::json!({
-            "opencode": { "type": "api", "key": "sk-test-go-preserve" },
-            "opencode-go": { "type": "api", "key": "sk-test-go-preserve" }
-        })
+        serde_json::json!([
+            {"id": "cred_1", "integrationID": "opencode", "active": true,
+             "value": {"type": "key", "key": "sk-test-go-preserve"}},
+            {"id": "cred_2", "integrationID": "opencode-go", "active": true,
+             "value": {"type": "key", "key": "sk-test-go-preserve"}}
+        ])
         .to_string(),
     )
     .unwrap();
 
-    // Fake official opencode CLI that succeeds for `auth list` and returns local
+    // Fake official opencode CLI that gives its sign-ins and returns local
     // stats (`Partial`) so we prove even local stats cannot erase saved Go meters.
     let bin_temp = crate::test_support::TestTempDir::new("opencode-usage-preserve");
     let fake_bin = bin_temp.path().join("bin");
     std::fs::create_dir_all(&fake_bin).unwrap();
+    crate::test_support::opencode_2::write_program(&fake_bin);
     let opencode_bin = fake_bin.join("opencode");
     std::fs::write(
         &opencode_bin,
-        "#!/bin/sh\nif [ \"$1\" = \"stats\" ]; then\n  printf '{\"tokens\":1234,\"cost\":0.42}\\n'\n  exit 0\nfi\nif [ \"$1\" = \"--version\" ]; then\n  printf '1.19.0\\n'\n  exit 0\nfi\nprintf 'Credentials\\n  OpenCode\\n  OpenCode Go\\n'\nexit 0\n",
+        "#!/bin/sh\nif [ \"$1\" = \"stats\" ]; then\n  printf '{\"tokens\":{\"input\":1200,\"output\":34,\"reasoning\":0,\"cache\":{\"read\":9000}},\"cost\":0.42}\\n'\n  exit 0\nfi\nexec \"$(dirname \"$0\")/opencode-2-stand-in\" \"$@\"\n",
     )
     .unwrap();
     #[cfg(unix)]

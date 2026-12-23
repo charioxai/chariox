@@ -16,7 +16,7 @@ fn source_login(
     let environment = profiles
         .resolve_environment("local", "opencode", &profile.profile_id)
         .unwrap();
-    let auth = Path::new(&environment["XDG_DATA_HOME"]).join("opencode/auth.json");
+    let auth = Path::new(&environment["XDG_DATA_HOME"]).join("opencode/credentials.json");
     std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
     std::fs::write(&auth, login).unwrap();
     profiles
@@ -63,12 +63,12 @@ pub(super) async fn check_opencode_copy(
             .map(|name| (*name, std::env::var_os(name)))
             .collect(),
     );
-    let executable = root.join("opencode-copy-check");
-    std::fs::write(&executable, "#!/bin/sh\n[ \"$1\" = --version ] && { echo 1.19.0; exit 0; }\n[ \"$1 $2\" = 'auth list' ] || exit 2\n[ -s \"$XDG_DATA_HOME/opencode/auth.json\" ] || exit 1\n").unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let executable = crate::test_support::opencode_2::write_program(root);
     std::env::set_var("CHARIOX_OPENCODE_BIN", &executable);
     let canary = "synthetic-opencode-copy";
-    let login = format!(r#"{{"openai":{{"type":"api","key":"{canary}"}}}}"#);
+    let login = format!(
+        r#"[{{"id":"cred_openai","integrationID":"openai","value":{{"type":"key","key":"{canary}"}}}}]"#
+    );
     let (source, source_auth) = source_login(source_profiles, "Native source", login.as_bytes());
     // The target already holds its own default OpenCode profile; count what a copy adds.
     let baseline = target_logins(target_profiles);
@@ -92,7 +92,8 @@ pub(super) async fn check_opencode_copy(
         source_environment["XDG_DATA_HOME"],
         target_environment["XDG_DATA_HOME"]
     );
-    let target_auth = Path::new(&target_environment["XDG_DATA_HOME"]).join("opencode/auth.json");
+    let target_auth =
+        Path::new(&target_environment["XDG_DATA_HOME"]).join("opencode/credentials.json");
     assert_eq!(std::fs::read_to_string(&target_auth).unwrap(), login);
     assert_eq!(
         target_profiles
@@ -138,7 +139,7 @@ pub(super) async fn check_opencode_copy(
 
     // A4: a login over the copy limit is refused at the source, before it is sent.
     let big = format!(
-        r#"{{"openai":{{"type":"api","key":"{}"}}}}"#,
+        r#"[{{"id":"cred_openai","integrationID":"openai","value":{{"type":"key","key":"{}"}}}}]"#,
         "k".repeat(crate::provider_account_copy::MAX_COPY_CREDENTIAL_BYTES)
     );
     let (too_large, _) = source_login(source_profiles, "Too large", big.as_bytes());
@@ -157,7 +158,8 @@ pub(super) async fn check_opencode_copy(
         ("malformed", "not json".to_string()),
         (
             "empty-key",
-            r#"{"openai":{"type":"api","key":""}}"#.to_string(),
+            r#"[{"id":"cred_openai","integrationID":"openai","value":{"type":"key","key":""}}]"#
+                .to_string(),
         ),
     ] {
         let (bad, _) = source_login(source_profiles, name, bytes.as_bytes());
@@ -170,7 +172,7 @@ pub(super) async fn check_opencode_copy(
 
     // A6: an explicit OpenCode Go rejection refuses the copy; an inconclusive usage check
     // does not block a login the official CLI accepted.
-    let go = r#"{"opencode-go":{"type":"api","key":"synthetic-go-login"}}"#;
+    let go = r#"[{"id":"cred_opencode-go","integrationID":"opencode-go","value":{"type":"key","key":"synthetic-go-login"}}]"#;
     let (go_source, _) = source_login(source_profiles, "Go", go.as_bytes());
     std::env::set_var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS", "401");
     assert_code(
@@ -203,7 +205,7 @@ pub(super) async fn check_opencode_copy(
     .unwrap();
     assert!(!verified.to_string().contains("synthetic-go-login"));
     assert_eq!(target_logins(target_profiles), baseline + 2);
-    let go_inconclusive = r#"{"opencode-go":{"type":"api","key":"synthetic-go-inconclusive"}}"#;
+    let go_inconclusive = r#"[{"id":"cred_opencode-go","integrationID":"opencode-go","value":{"type":"key","key":"synthetic-go-inconclusive"}}]"#;
     let (go_inconclusive_source, _) = source_login(
         source_profiles,
         "Go inconclusive",
@@ -228,7 +230,7 @@ pub(super) async fn check_opencode_copy(
         .unwrap();
     assert_eq!(
         std::fs::read_to_string(
-            Path::new(&inconclusive_env["XDG_DATA_HOME"]).join("opencode/auth.json")
+            Path::new(&inconclusive_env["XDG_DATA_HOME"]).join("opencode/credentials.json")
         )
         .unwrap(),
         go_inconclusive
@@ -287,12 +289,12 @@ pub(super) async fn check_machine_enrolled_receiver_pulls(
             .map(|name| (*name, std::env::var_os(name)))
             .collect(),
     );
-    let executable = root.join("opencode-pull-check");
-    std::fs::write(&executable, "#!/bin/sh\n[ \"$1\" = --version ] && { echo 1.19.0; exit 0; }\n[ \"$1 $2\" = 'auth list' ] || exit 2\n[ -s \"$XDG_DATA_HOME/opencode/auth.json\" ] || exit 1\n").unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let executable = crate::test_support::opencode_2::write_program(root);
     std::env::set_var("CHARIOX_OPENCODE_BIN", &executable);
     let canary = "synthetic-machine-pull";
-    let login = format!(r#"{{"openai":{{"type":"api","key":"{canary}"}}}}"#);
+    let login = format!(
+        r#"[{{"id":"cred_openai","integrationID":"openai","value":{{"type":"key","key":"{canary}"}}}}]"#
+    );
     let (profile, _) = source_login(source_profiles, "Pulled", login.as_bytes());
     // The source publishes its new login to the relay in the background.
     let mut offers = serde_json::Value::Null;
@@ -345,7 +347,7 @@ pub(super) async fn check_machine_enrolled_receiver_pulls(
     let environment = target_profiles
         .resolve_environment("local", "opencode", id)
         .unwrap();
-    let auth = Path::new(&environment["XDG_DATA_HOME"]).join("opencode/auth.json");
+    let auth = Path::new(&environment["XDG_DATA_HOME"]).join("opencode/credentials.json");
     assert_eq!(std::fs::read_to_string(auth).unwrap(), login);
     assert_eq!(target.cloud_relay.as_ref().unwrap().kernel_credential, None);
 }

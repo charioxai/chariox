@@ -130,9 +130,12 @@ fn codex_renewable_login(value: &serde_json::Value) -> bool {
 }
 
 fn opencode_renewable_login(value: &serde_json::Value) -> bool {
-    value.get("openai").is_some_and(|auth| {
-        auth.get("type").and_then(serde_json::Value::as_str) == Some("oauth")
-            && nonempty_json_str(auth.get("refresh"))
+    value.as_array().is_some_and(|sign_ins| {
+        sign_ins.iter().any(|sign_in| {
+            sign_in["integrationID"] == "openai"
+                && sign_in["value"]["type"] == "oauth"
+                && nonempty_json_str(sign_in["value"].get("refresh"))
+        })
     })
 }
 

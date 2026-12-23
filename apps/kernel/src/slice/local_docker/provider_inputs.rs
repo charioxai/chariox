@@ -14,7 +14,7 @@ pub(crate) fn home_provider_credential_sources(
     let opencode = || {
         vec![(
             "CHARIOX_SLICE_OPENCODE_AUTH",
-            home.join(".local/share/opencode/auth.json"),
+            home.join(".local/share/opencode/credentials.json"),
             "opencode-auth.json",
         )]
     };

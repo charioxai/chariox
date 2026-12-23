@@ -24,6 +24,8 @@ pub(crate) use codex_executable::TestCodexExecutable;
 #[cfg(unix)]
 pub(crate) use detached_job::{detached_job, detached_sleeper_running, process_alive, session_job};
 #[cfg(unix)]
+pub(crate) mod opencode_2;
+#[cfg(unix)]
 mod pre_exec_child;
 mod provider_retirement;
 mod room_turn;

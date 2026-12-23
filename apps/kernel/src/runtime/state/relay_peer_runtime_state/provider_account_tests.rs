@@ -83,10 +83,10 @@ exit 2
             is_default: false,
         },
         files: vec![crate::account_profile::ProviderAccountMaterializationFile {
-            relative_path: "data/opencode/auth.json".into(),
+            relative_path: "data/opencode/credentials.json".into(),
             contents_base64: base64::Engine::encode(
                 &base64::engine::general_purpose::STANDARD,
-                br#"{"opencode-go":{"type":"api","key":"synthetic-test-only"}}"#,
+                br#"[{"id":"cred_opencode-go","integrationID":"opencode-go","value":{"type":"key","key":"synthetic-test-only"}}]"#,
             ),
         }],
         generated_at_ms: 1,

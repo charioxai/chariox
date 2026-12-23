@@ -55,10 +55,12 @@ impl ProviderAccountProfileRegistry {
                     return Ok(true);
                 }
                 if nonempty(value.get("OPENAI_API_KEY"))
-                    || value
-                        .pointer("/openai/type")
-                        .and_then(serde_json::Value::as_str)
-                        == Some("api")
+                    || value.as_array().is_some_and(|sign_ins| {
+                        sign_ins.iter().any(|sign_in| {
+                            sign_in["integrationID"] == "openai"
+                                && sign_in["value"]["type"] == "key"
+                        })
+                    })
                 {
                     return Ok(false);
                 }
@@ -360,11 +362,15 @@ mod tests {
         ));
         assert!(renewable_login(
             "opencode",
-            &serde_json::json!({"openai":{"type":"oauth","refresh":"synthetic"}})
+            &serde_json::json!([{
+                "integrationID":"openai", "value":{"type":"oauth","refresh":"synthetic"}
+            }])
         ));
         assert!(!renewable_login(
             "opencode",
-            &serde_json::json!({"openai":{"type":"api","key":"synthetic"}})
+            &serde_json::json!([{
+                "integrationID":"openai", "value":{"type":"key","key":"synthetic"}
+            }])
         ));
     }
 

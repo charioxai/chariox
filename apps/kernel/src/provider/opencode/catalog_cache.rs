@@ -184,7 +184,10 @@ fn build_fingerprint(
 
     let mut watched_files: BTreeMap<String, PathBuf> = BTreeMap::new();
     if let Some(data_home) = xdg_data_home {
-        watched_files.insert("auth".into(), data_home.join("opencode/auth.json"));
+        watched_files.insert(
+            "auth".into(),
+            data_home.join(super::sign_ins::SIGN_INS_FILE),
+        );
     }
     if let Some(config_home) = xdg_config_home {
         watched_files.insert(
@@ -647,8 +650,8 @@ mod tests {
         std::fs::create_dir_all(data_home.join("opencode")).unwrap();
         std::fs::create_dir_all(config_home.join("opencode")).unwrap();
         std::fs::create_dir_all(cache_home.join("opencode")).unwrap();
-        let auth_path = data_home.join("opencode/auth.json");
-        std::fs::write(&auth_path, r#"{"opencode":{"type":"api","key":"k1"}}"#).unwrap();
+        let auth_path = data_home.join("opencode/credentials.json");
+        std::fs::write(&auth_path, r#"[{"id":"cred_opencode","integrationID":"opencode","value":{"type":"key","key":"k1"}}]"#).unwrap();
 
         let mut env = BTreeMap::new();
         env.insert("XDG_DATA_HOME".into(), data_home.display().to_string());
@@ -680,10 +683,10 @@ mod tests {
         assert_eq!(fetches.load(Ordering::SeqCst), 1);
         assert!(from_disk.all[0].models.contains_key("model-v1"));
 
-        // 4. Changing auth.json invalidates both memory and disk caches.
+        // 4. Changing the sign-ins invalidates both memory and disk caches.
         std::fs::write(
             &auth_path,
-            r#"{"opencode":{"type":"api","key":"k2-longer-credential"}}"#,
+            r#"[{"id":"cred_opencode","integrationID":"opencode","value":{"type":"key","key":"k2-longer-credential"}}]"#,
         )
         .unwrap();
         let after_auth = run_fetch("model-v2");

@@ -15,22 +15,13 @@ const OPENCODE_SITE: &str = "https://opencode.ai";
 /// A login that, unlike opencode, echoes what it is typed, so the test shows
 /// the kernel masks the screen itself.
 const FAKE_OPENCODE: &str = r#"#!/bin/sh
-if [ "$1" = --version ]; then echo 1.19.0; exit 0; fi
-if [ "$1" = auth ] && [ "$2" = list ]; then exit 0; fi
-[ "$1" = auth ] && [ "$2" = login ] || exit 90
+stand_in="$(dirname "$0")/opencode-2-stand-in"
+[ "$1 $2" = "auth login" ] || exec "$stand_in" "$@"
 provider=opencode-go
-if [ "$3" = --provider ] && [ -n "$4" ]; then provider=$4; fi
+case "$3" in --*) ;; *) provider="$3" ;; esac
 printf 'Enter your API key\n'
 IFS= read -r key
-mkdir -p "$XDG_DATA_HOME/opencode"
-auth="$XDG_DATA_HOME/opencode/auth.json"
-entry="\"$provider\":{\"type\":\"api\",\"key\":\"$key\"}"
-if [ -s "$auth" ] && grep -q '"type":"api"' "$auth" && ! grep -q "\"$provider\":" "$auth"; then
-  prev=$(sed 's/^{//; s/}$//' "$auth")
-  printf '{%s,%s}' "$prev" "$entry" > "$auth"
-else
-  printf '{%s}' "$entry" > "$auth"
-fi
+"$stand_in" store "$provider" "$key"
 printf '%s' "$key" > "$(dirname "$0")/received"
 printf 'Login successful\n'
 "#;
@@ -38,10 +29,9 @@ printf 'Login successful\n'
 /// A login that echoes the key in three fragments and waits between them for
 /// the test to say go, so a status poll lands while only part of it is out.
 const FRAGMENTED_OPENCODE: &str = r#"#!/bin/sh
-if [ "$1" = --version ]; then echo 1.19.0; exit 0; fi
 dir=$(dirname "$0")
-if [ "$1" = auth ] && [ "$2" = list ]; then [ -e "$dir/listfail" ] && exit 5; exit 0; fi
-[ "$1" = auth ] && [ "$2" = login ] || exit 90
+if [ "$1 $2" = "auth export" ] && [ -e "$dir/listfail" ]; then exit 5; fi
+[ "$1 $2" = "auth login" ] || exec "$dir/opencode-2-stand-in" "$@"
 stty -echo 2>/dev/null
 printf 'Enter your API key\n'
 IFS= read -r key

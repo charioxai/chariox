@@ -447,7 +447,9 @@ fn validate_package_relative_path(path: &str) -> Result<(), DaemonError> {
         ));
     }
     for part in path.split('/') {
-        if part.eq_ignore_ascii_case("auth.json") || part.eq_ignore_ascii_case(".credentials.json")
+        if ["auth.json", ".credentials.json", "credentials.json"]
+            .iter()
+            .any(|name| part.eq_ignore_ascii_case(name))
         {
             return Err(failure(&format!(
                 "skill package cannot include provider account file `{part}`; remove it from the skill folder and try again"

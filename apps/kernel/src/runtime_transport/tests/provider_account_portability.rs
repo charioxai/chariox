@@ -59,7 +59,7 @@ fn provider_account_portability_websocket_drill() {
             let (path, bytes): (PathBuf, &[u8]) = match provider {
                 "codex" => (Path::new(&environment["CODEX_HOME"]).join("auth.json"), br#"{"token":"synthetic-codex-only"}"#),
                 "claude" => (Path::new(&environment["CLAUDE_CONFIG_DIR"]).join(".credentials.json"), br#"{"claudeAiOauth":{"refreshToken":"synthetic-claude-only"}}"#),
-                _ => (Path::new(&environment["XDG_DATA_HOME"]).join("opencode/auth.json"), br#"{"synthetic":{"type":"api","key":"synthetic-opencode-only"}}"#),
+                _ => (Path::new(&environment["XDG_DATA_HOME"]).join("opencode/credentials.json"), br#"[{"id":"cred_synthetic","integrationID":"synthetic","value":{"type":"key","key":"synthetic-opencode-only"}}]"#),
             };
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, bytes).unwrap();

@@ -447,7 +447,7 @@ async fn mp11_amfix_exact_profile_launch_matches_admission_and_home_alias() {
             is_default: true,
         },
         files: vec![crate::account_profile::ProviderAccountMaterializationFile {
-            relative_path: "data/opencode/auth.json".into(),
+            relative_path: "data/opencode/credentials.json".into(),
             contents_base64: base64::Engine::encode(
                 &base64::engine::general_purpose::STANDARD,
                 b"{}",

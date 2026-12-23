@@ -12,7 +12,7 @@ fn provider_auth_inspection_paths_follow_verified_layout_and_account() {
         provider_auth_paths(Some(&account), true),
         ProviderAuthPaths {
             codex: "/var/lib/chariox/slice-private/provider-accounts/owner-synthetic/codex/profile-synthetic/codex/auth.json".to_string(),
-            opencode: "/var/lib/chariox/slice-private/provider-accounts/owner-synthetic/opencode/profile-synthetic/data/opencode/auth.json".to_string(),
+            opencode: "/var/lib/chariox/slice-private/provider-accounts/owner-synthetic/opencode/profile-synthetic/data/opencode/credentials.json".to_string(),
             antigravity: "/var/lib/chariox/slice-private/provider-accounts/owner-synthetic/antigravity/profile-synthetic/antigravity/antigravity-acp/antigravity-oauth-token".to_string(),
         }
     );
@@ -36,7 +36,7 @@ fn provider_auth_inspection_paths_follow_verified_layout_and_account() {
         provider_auth_paths(None, false),
         ProviderAuthPaths {
             codex: "/home/slice/.codex/auth.json".to_string(),
-            opencode: "/home/slice/.local/share/opencode/auth.json".to_string(),
+            opencode: "/home/slice/.local/share/opencode/credentials.json".to_string(),
             antigravity: "/home/slice/.gemini/antigravity-acp/antigravity-oauth-token".to_string(),
         }
     );
@@ -152,7 +152,7 @@ fn optional_provider_credential_path_ignores_missing_parents_but_rejects_symlink
     let root = test_root("missing-provider-credential-parent");
     std::fs::create_dir_all(&root).expect("fixture root should create");
     let root = std::fs::canonicalize(root).expect("fixture root should canonicalize");
-    let missing = root.join(".local/share/opencode/auth.json");
+    let missing = root.join(".local/share/opencode/credentials.json");
 
     assert_eq!(
         read_provider_credential_no_symlinks(&missing)

@@ -477,7 +477,7 @@ test("managed slice broker accepts only Chariox resources and shared host paths"
 
   for (const path of [
     "/home/slice/.chariox/daemon/provider-accounts/owner-1/codex/codex-1/codex/auth.json",
-    "/home/slice/.chariox/daemon/provider-accounts/owner-1/opencode/opencode-1/data/opencode/auth.json",
+    "/home/slice/.chariox/daemon/provider-accounts/owner-1/opencode/opencode-1/data/opencode/credentials.json",
   ]) {
     const accountCredential = validate({
       kind: "docker",

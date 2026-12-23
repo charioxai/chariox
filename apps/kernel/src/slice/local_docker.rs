@@ -479,7 +479,7 @@ fn stage_account_provider_inputs(
         )?;
     }
     if let Some(data_home) = account.environment.get("XDG_DATA_HOME") {
-        let source = Path::new(data_home).join("opencode").join("auth.json");
+        let source = Path::new(data_home).join(crate::provider::OPENCODE_SIGN_INS_FILE);
         configure_provider_input(
             command,
             broker_inputs,
@@ -833,7 +833,7 @@ fn provider_auth_paths(
     if protected || account.is_some() {
         ProviderAuthPaths {
             codex: format!("{root}/{owner}/codex/{profile}/codex/auth.json"),
-            opencode: format!("{root}/{owner}/opencode/{profile}/data/opencode/auth.json"),
+            opencode: format!("{root}/{owner}/opencode/{profile}/data/opencode/credentials.json"),
             antigravity: format!(
                 "{root}/{owner}/antigravity/{profile}/antigravity/antigravity-acp/antigravity-oauth-token"
             ),
@@ -841,7 +841,7 @@ fn provider_auth_paths(
     } else {
         ProviderAuthPaths {
             codex: "/home/slice/.codex/auth.json".to_string(),
-            opencode: "/home/slice/.local/share/opencode/auth.json".to_string(),
+            opencode: "/home/slice/.local/share/opencode/credentials.json".to_string(),
             antigravity: "/home/slice/.gemini/antigravity-acp/antigravity-oauth-token".to_string(),
         }
     }

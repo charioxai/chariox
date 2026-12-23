@@ -298,6 +298,15 @@ async fn start_terminal_provider_auth(
         login.overwrite = overwrite;
         login
     });
+    if provider == "opencode" {
+        let environment = environment.clone();
+        // A login of an account copy that OpenCode has not taken yet would replace the new one.
+        tokio::task::spawn_blocking(move || {
+            crate::provider::hand_over_opencode_sign_ins(&environment)
+        })
+        .await
+        .map_err(|error| provider_auth_task_error("hand over the OpenCode login", error))??;
+    }
     let opencode_console_before = (provider == "opencode"
         && operation == crate::runtime::state::ProviderAuthProcessOperation::Login)
         .then(|| crate::local::provider_requests::opencode_console_key_fingerprints(&environment));
@@ -380,10 +389,10 @@ pub(super) fn terminal_provider_auth_args(
         ) => vec![
             "auth".to_string(),
             "login".to_string(),
-            "--provider".to_string(),
             "opencode-go".to_string(),
             "--method".to_string(),
-            "API key".to_string(),
+            "key".to_string(),
+            "--standalone".to_string(),
         ],
         (
             "opencode",
@@ -392,17 +401,24 @@ pub(super) fn terminal_provider_auth_args(
         ) => vec![
             "auth".to_string(),
             "login".to_string(),
-            "--provider".to_string(),
             "opencode".to_string(),
             "--method".to_string(),
-            "API key".to_string(),
+            "key".to_string(),
+            "--standalone".to_string(),
+        ],
+        ("opencode", crate::runtime::state::ProviderAuthProcessOperation::Login, _) => vec![
+            "auth".to_string(),
+            "login".to_string(),
+            "--standalone".to_string(),
         ],
         (_, crate::runtime::state::ProviderAuthProcessOperation::Login, _) => {
             vec!["auth".to_string(), "login".to_string()]
         }
-        (_, crate::runtime::state::ProviderAuthProcessOperation::Logout, _) => {
-            vec!["auth".to_string(), "logout".to_string()]
-        }
+        (_, crate::runtime::state::ProviderAuthProcessOperation::Logout, _) => vec![
+            "auth".to_string(),
+            "logout".to_string(),
+            "--standalone".to_string(),
+        ],
     }
 }
 
@@ -1655,10 +1671,10 @@ mod tests {
             [
                 "auth",
                 "login",
-                "--provider",
                 "opencode-go",
                 "--method",
-                "API key"
+                "key",
+                "--standalone"
             ]
         );
         assert_eq!(
@@ -1670,10 +1686,10 @@ mod tests {
             [
                 "auth",
                 "login",
-                "--provider",
                 "opencode",
                 "--method",
-                "API key"
+                "key",
+                "--standalone"
             ]
         );
     }

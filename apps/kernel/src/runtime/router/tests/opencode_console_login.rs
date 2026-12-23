@@ -13,42 +13,18 @@ use std::os::unix::fs::PermissionsExt;
 const KEY: &str = "oc-console-dummy-key-802a91c0";
 const OPENCODE_SITE: &str = "https://opencode.ai";
 
-/// Mimics `opencode auth login --provider <id> --method "API key"` by merging the
-/// requested provider entry into `$XDG_DATA_HOME/opencode/auth.json` without
-/// clobbering sibling entries, matching OpenCode 1.19.0's `auth.json` behavior.
+/// `opencode auth login [SERVICE] --method key --standalone`; every other command is the stand-in's.
 const MERGING_OPENCODE: &str = r#"#!/bin/sh
-if [ "$1" = --version ]; then echo 1.19.0; exit 0; fi
-if [ "$1" = auth ] && [ "$2" = list ]; then exit 0; fi
-[ "$1" = auth ] && [ "$2" = login ] || exit 90
-provider=""
-shift 2
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --provider|-p) provider="$2"; shift 2 ;;
-    --method|-m) shift 2 ;;
-    *) shift ;;
-  esac
-done
-if [ -z "$provider" ]; then
-  provider="${CHARIOX_TEST_TERMINAL_LOGIN_PROVIDER:-openai}"
-fi
-printf 'Enter your API key\n'
+stand_in="$(dirname "$0")/opencode-2-stand-in"
+[ "$1 $2" = "auth login" ] || exec "$stand_in" "$@"
+case "$3" in
+  --*) provider="${CHARIOX_TEST_TERMINAL_LOGIN_PROVIDER:-openai}" ;;
+  *) provider="$3" ;;
+esac
+printf 'Enter your %s API key\n' "$provider"
 IFS= read -r key
-key=$(printf '%s' "$key" | tr -d '\r')
-mkdir -p "$XDG_DATA_HOME/opencode"
-auth="$XDG_DATA_HOME/opencode/auth.json"
-python3 - "$auth" "$provider" "$key" <<'PY'
-import json, os, sys
-path, prov, key = sys.argv[1:4]
-doc = {}
-if os.path.exists(path):
-    with open(path) as f:
-        doc = json.load(f)
-doc[prov] = {"type": "api", "key": key}
-with open(path, "w") as f:
-    json.dump(doc, f)
-PY
-printf '%s\n' "$provider" >> "$(dirname "$0")/invocations"
+"$stand_in" store "$provider" "$(printf '%s' "$key" | tr -d '\r')"
+printf '%s\n' "$provider" >> "$(dirname "$0")/sign-ins"
 printf 'Done\n'
 "#;
 
@@ -100,6 +76,7 @@ impl Fixture {
         std::env::set_var("CHARIOX_ALLOW_VOLATILE_PROCESS_MEMORY_VAULT", "1");
         let binary = root.join("opencode");
         std::fs::write(&binary, MERGING_OPENCODE).unwrap();
+        crate::test_support::opencode_2::write_program(&root);
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::env::set_var("CHARIOX_OPENCODE_BIN", &binary);
         std::env::set_var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS", "200");
@@ -245,11 +222,16 @@ impl Fixture {
             .provider_account_profiles
             .resolve_environment("local", "opencode", &self.profile)
             .unwrap();
-        std::path::Path::new(&env["XDG_DATA_HOME"]).join("opencode/auth.json")
+        std::path::Path::new(&env["XDG_DATA_HOME"]).join("opencode/credentials.json")
     }
 
     fn auth_doc(&self) -> serde_json::Value {
-        serde_json::from_slice(&std::fs::read(self.auth_path()).unwrap()).unwrap()
+        let env = self
+            .router
+            .provider_account_profiles
+            .resolve_environment("local", "opencode", &self.profile)
+            .unwrap();
+        crate::provider::opencode_sign_ins(&env).unwrap()
     }
 
     fn profile(&self) -> crate::account_profile::ProviderAccountProfile {
@@ -259,8 +241,9 @@ impl Fixture {
             .unwrap()
     }
 
-    fn invocations(&self) -> Vec<String> {
-        std::fs::read_to_string(self.root.join("invocations"))
+    /// The services a person signed in to in the terminal, in order.
+    fn sign_ins(&self) -> Vec<String> {
+        std::fs::read_to_string(self.root.join("sign-ins"))
             .unwrap_or_default()
             .lines()
             .map(str::to_string)
@@ -290,7 +273,7 @@ async fn go_console_login_enrolls_both_go_and_zen_without_a_second_sign_in() {
     let auth = fixture.auth_doc();
     assert_eq!(auth["opencode-go"]["key"], KEY);
     assert_eq!(auth["opencode"]["key"], KEY);
-    assert_eq!(fixture.invocations(), vec!["opencode-go", "opencode"]);
+    assert_eq!(fixture.sign_ins(), vec!["opencode-go"]);
 
     let profile = fixture.profile();
     assert_eq!(profile.auth_state, ProviderAccountAuthState::Authenticated);
@@ -320,7 +303,7 @@ async fn zen_console_login_enrolls_go_companion_when_account_has_go_subscription
     let auth = fixture.auth_doc();
     assert_eq!(auth["opencode"]["key"], KEY);
     assert_eq!(auth["opencode-go"]["key"], KEY);
-    assert_eq!(fixture.invocations(), vec!["opencode", "opencode-go"]);
+    assert_eq!(fixture.sign_ins(), vec!["opencode"]);
 
     let profile = fixture.profile();
     assert_eq!(profile.auth_state, ProviderAccountAuthState::Authenticated);
@@ -353,7 +336,7 @@ async fn zen_only_console_login_does_not_enroll_go_when_not_entitled() {
     let auth = fixture.auth_doc();
     assert_eq!(auth["opencode"]["key"], KEY);
     assert!(auth.get("opencode-go").is_none());
-    assert_eq!(fixture.invocations(), vec!["opencode"]);
+    assert_eq!(fixture.sign_ins(), vec!["opencode"]);
 
     let profile = fixture.profile();
     assert_eq!(profile.auth_state, ProviderAccountAuthState::Authenticated);
@@ -377,7 +360,7 @@ async fn rejected_go_key_does_not_enroll_zen_companion() {
 
     let auth = fixture.auth_doc();
     assert!(auth.get("opencode").is_none());
-    assert_eq!(fixture.invocations(), vec!["opencode-go"]);
+    assert_eq!(fixture.sign_ins(), vec!["opencode-go"]);
     assert_eq!(
         fixture.profile().auth_state,
         ProviderAccountAuthState::Error
@@ -393,7 +376,7 @@ async fn terminal_login_for_unrelated_provider_does_not_add_console_companion() 
     std::fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
     std::fs::write(
         &auth_path,
-        format!(r#"{{"opencode":{{"type":"api","key":"{KEY}"}}}}"#),
+        format!(r#"[{{"id":"cred_opencode","integrationID":"opencode","value":{{"type":"key","key":"{KEY}"}}}}]"#),
     )
     .unwrap();
     std::env::set_var("CHARIOX_TEST_TERMINAL_LOGIN_PROVIDER", "openai");
@@ -408,7 +391,7 @@ async fn terminal_login_for_unrelated_provider_does_not_add_console_companion() 
     assert!(auth.get("openai").is_some());
     assert!(auth.get("opencode").is_some());
     assert!(auth.get("opencode-go").is_none());
-    assert_eq!(fixture.invocations(), vec!["openai"]);
+    assert_eq!(fixture.sign_ins(), vec!["openai"]);
 }
 
 #[tokio::test]
@@ -486,7 +469,7 @@ async fn terminal_login_for_console_service_enrolls_companion() {
     let auth = fixture.auth_doc();
     assert_eq!(auth["opencode-go"]["key"], KEY);
     assert_eq!(auth["opencode"]["key"], KEY);
-    assert_eq!(fixture.invocations(), vec!["opencode-go", "opencode"]);
+    assert_eq!(fixture.sign_ins(), vec!["opencode-go"]);
 }
 
 #[tokio::test]
@@ -593,7 +576,7 @@ async fn refresh_enrolls_go_companion_from_existing_zen_console_login_and_sets_p
     std::fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
     std::fs::write(
         &auth_path,
-        format!(r#"{{"opencode":{{"type":"api","key":"{KEY}"}}}}"#),
+        format!(r#"[{{"id":"cred_opencode","integrationID":"opencode","value":{{"type":"key","key":"{KEY}"}}}}]"#),
     )
     .unwrap();
 
@@ -610,7 +593,7 @@ async fn refresh_enrolls_go_companion_from_existing_zen_console_login_and_sets_p
     let auth = fixture.auth_doc();
     assert_eq!(auth["opencode"]["key"], KEY);
     assert_eq!(auth["opencode-go"]["key"], KEY);
-    assert_eq!(fixture.invocations(), vec!["opencode-go"]);
+    assert!(fixture.sign_ins().is_empty());
     assert_eq!(
         refreshed.auth_state,
         ProviderAccountAuthState::Authenticated
@@ -642,7 +625,7 @@ async fn refresh_enrolls_zen_companion_from_existing_go_console_login_and_sets_p
     std::fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
     std::fs::write(
         &auth_path,
-        format!(r#"{{"opencode-go":{{"type":"api","key":"{KEY}"}}}}"#),
+        format!(r#"[{{"id":"cred_opencode-go","integrationID":"opencode-go","value":{{"type":"key","key":"{KEY}"}}}}]"#),
     )
     .unwrap();
 
@@ -659,7 +642,7 @@ async fn refresh_enrolls_zen_companion_from_existing_go_console_login_and_sets_p
     let auth = fixture.auth_doc();
     assert_eq!(auth["opencode-go"]["key"], KEY);
     assert_eq!(auth["opencode"]["key"], KEY);
-    assert_eq!(fixture.invocations(), vec!["opencode"]);
+    assert!(fixture.sign_ins().is_empty());
     assert_eq!(refreshed.plan.as_deref(), Some("OpenCode Go, OpenCode Zen"));
     assert_eq!(
         refreshed.usage.management_url.as_deref(),
@@ -679,7 +662,7 @@ async fn zen_only_profile_sets_plan_and_console_management_url_without_go() {
     std::fs::write(
         &auth_path,
         format!(
-            r#"{{"opencode":{{"type":"api","key":"{KEY}","metadata":{{"email":"owner@example.test","orgName":"Acme"}}}}}}"#
+            r#"[{{"id":"cred_opencode","integrationID":"opencode","value":{{"type":"key","key":"{KEY}","metadata":{{"email":"owner@example.test","orgName":"Acme"}}}}}}]"#
         ),
     )
     .unwrap();
@@ -696,7 +679,7 @@ async fn zen_only_profile_sets_plan_and_console_management_url_without_go() {
 
     let auth = fixture.auth_doc();
     assert!(auth.get("opencode-go").is_none());
-    assert!(fixture.invocations().is_empty());
+    assert!(fixture.sign_ins().is_empty());
     assert_eq!(
         refreshed.auth_state,
         ProviderAccountAuthState::Authenticated

@@ -118,8 +118,8 @@ async fn wait_for_key_prompt(
     }
 }
 
-/// opencode's password prompt: "Enter your API key". Colour codes and the
-/// terminal's line breaks do not change what the words say.
+/// opencode's password prompt: "Enter your OpenCode Go API key", "API key (service account)".
+/// Colour codes and the terminal's line breaks do not change what the words say.
 pub(crate) fn asks_for_api_key(screen: &[u8]) -> bool {
     let mut words = String::new();
     let mut escape = false;
@@ -132,7 +132,7 @@ pub(crate) fn asks_for_api_key(screen: &[u8]) -> bool {
             _ => words.push(char::from(byte)),
         }
     }
-    words.contains("EnteryourAPIkey")
+    words.contains("APIkey")
 }
 
 #[cfg(test)]
@@ -142,9 +142,10 @@ mod tests {
     #[test]
     fn the_prompt_is_found_through_colour_codes_and_line_breaks() {
         assert!(asks_for_api_key(
-            b"\x1b[36m\xe2\x97\x87\x1b[39m  Enter your\r\n API key\r\n"
+            b"\x1b[36m\xe2\x97\x87\x1b[39m  Enter your OpenCode Go API\r\n key\r\n"
         ));
-        assert!(!asks_for_api_key(b"Select a provider\r\n"));
+        assert!(asks_for_api_key(b"API key (service account)\r\n"));
+        assert!(!asks_for_api_key(b"Connect an integration\r\n"));
         assert!(!asks_for_api_key(b""));
     }
 }

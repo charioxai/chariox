@@ -94,7 +94,7 @@ fn opencode_profile(
     let environment = registry
         .resolve_environment("owner", "opencode", &profile.profile_id)
         .unwrap();
-    let auth = Path::new(&environment["XDG_DATA_HOME"]).join("opencode/auth.json");
+    let auth = Path::new(&environment["XDG_DATA_HOME"]).join("opencode/credentials.json");
     fs::create_dir_all(auth.parent().unwrap()).unwrap();
     fs::write(auth, login).unwrap();
     (registry, profile.profile_id)
@@ -103,7 +103,7 @@ fn opencode_profile(
 #[test]
 fn an_opencode_login_exports_as_the_one_credential_string() {
     let root = crate::test_support::TestWorktree::new("opencode-copy-export");
-    let login = br#"{"openai":{"type":"api","key":"fixture-export-login"}}"#;
+    let login = br#"[{"id":"cred_openai","integrationID":"openai","value":{"type":"key","key":"fixture-export-login"}}]"#;
     let (registry, id) = opencode_profile(&root, login);
     let config = crate::config::DaemonConfig::for_tests();
     let credential = registry
@@ -115,9 +115,10 @@ fn an_opencode_login_exports_as_the_one_credential_string() {
 #[test]
 fn an_opencode_login_over_the_copy_limit_is_refused_by_name() {
     let root = crate::test_support::TestWorktree::new("opencode-copy-too-large");
-    let mut login = br#"{"openai":{"type":"api","key":""#.to_vec();
+    let mut login =
+        br#"[{"id":"cred_openai","integrationID":"openai","value":{"type":"key","key":""#.to_vec();
     login.extend(std::iter::repeat_n(b'k', MAX_COPY_CREDENTIAL_BYTES));
-    login.extend_from_slice(br#""}}"#);
+    login.extend_from_slice(br#""}}]"#);
     let (registry, id) = opencode_profile(&root, &login);
     let config = crate::config::DaemonConfig::for_tests();
     let error = registry

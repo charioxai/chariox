@@ -193,7 +193,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("auth.json"), b"outside-marker").unwrap();
-        let file = ReplicaFile::open(&root, Path::new("data/opencode/auth.json")).unwrap();
+        let file = ReplicaFile::open(&root, Path::new("data/opencode/credentials.json")).unwrap();
         file.replace(Some(b"old-auth")).unwrap();
         let previous = file.read(64).unwrap().unwrap();
         let original = root.join("original-data");
@@ -218,7 +218,7 @@ mod tests {
             fs::read(outside.join("auth.json")).unwrap(),
             b"outside-marker"
         );
-        assert!(ReplicaFile::open(&root, Path::new("data/opencode/auth.json")).is_err());
+        assert!(ReplicaFile::open(&root, Path::new("data/opencode/credentials.json")).is_err());
         assert!(fs::read_dir(&original).unwrap().next().is_none());
     }
 

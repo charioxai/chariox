@@ -173,7 +173,7 @@ fn mp08_mp10_claude_account_export_ignores_large_provider_state() {
 fn opencode_account_export_is_independent_of_local_session_database_size() {
     let source = ProfileFixture::new();
     fs::write(
-        source.path("XDG_DATA_HOME", "opencode/auth.json"),
+        source.path("XDG_DATA_HOME", "opencode/credentials.json"),
         br#"{"fixture":"credential"}"#,
     )
     .unwrap();
@@ -203,7 +203,7 @@ fn opencode_account_export_is_independent_of_local_session_database_size() {
 fn mp08_mp10_opencode_account_round_trip_carries_credentials_only() {
     let source = ProfileFixture::new();
     fs::write(
-        source.path("XDG_DATA_HOME", "opencode/auth.json"),
+        source.path("XDG_DATA_HOME", "opencode/credentials.json"),
         b"fixture-auth",
     )
     .unwrap();
@@ -242,7 +242,7 @@ fn mp08_mp10_opencode_account_round_trip_carries_credentials_only() {
         .iter()
         .map(|file| file.relative_path.as_str())
         .collect();
-    assert_eq!(paths, ["data/opencode/auth.json"]);
+    assert_eq!(paths, ["data/opencode/credentials.json"]);
     let worker =
         ProviderAccountProfileRegistry::open(source.root.join("worker/accounts.json")).unwrap();
     let imported = worker
@@ -252,7 +252,8 @@ fn mp08_mp10_opencode_account_round_trip_carries_credentials_only() {
         .resolve_environment("owner", "opencode", &imported.profile_id)
         .unwrap();
     assert_eq!(
-        fs::read(Path::new(&environment["XDG_DATA_HOME"]).join("opencode/auth.json")).unwrap(),
+        fs::read(Path::new(&environment["XDG_DATA_HOME"]).join("opencode/credentials.json"))
+            .unwrap(),
         b"fixture-auth"
     );
     for name in config_names {
@@ -272,7 +273,7 @@ fn mp08_mp10_opencode_account_round_trip_carries_credentials_only() {
 #[test]
 fn opencode_portable_files_still_obey_the_transfer_size_limit() {
     {
-        let (variable, relative) = ("XDG_DATA_HOME", "opencode/auth.json");
+        let (variable, relative) = ("XDG_DATA_HOME", "opencode/credentials.json");
         let source = ProfileFixture::new();
         fs::File::create(source.path(variable, relative))
             .unwrap()
@@ -289,7 +290,7 @@ fn opencode_portable_files_still_obey_the_transfer_size_limit() {
 #[test]
 fn opencode_account_refresh_preserves_worker_history_and_open_files() {
     let source = ProfileFixture::new();
-    let source_auth = source.path("XDG_DATA_HOME", "opencode/auth.json");
+    let source_auth = source.path("XDG_DATA_HOME", "opencode/credentials.json");
     fs::write(&source_auth, b"old-fixture-auth").unwrap();
     let worker =
         ProviderAccountProfileRegistry::open(source.root.join("worker/accounts.json")).unwrap();
@@ -316,7 +317,7 @@ fn opencode_account_refresh_preserves_worker_history_and_open_files() {
         .unwrap();
 
     assert_eq!(
-        fs::read(data.join("auth.json")).unwrap(),
+        fs::read(data.join("credentials.json")).unwrap(),
         b"new-fixture-auth"
     );
     assert_eq!(
@@ -350,7 +351,7 @@ fn opencode_account_refresh_preserves_worker_history_and_open_files() {
 #[cfg(unix)]
 #[test]
 fn opencode_export_rejects_symlinked_portable_files_and_roots() {
-    for relative in ["opencode/auth.json", "opencode"] {
+    for relative in ["opencode/credentials.json", "opencode"] {
         let source = ProfileFixture::new();
         let path = source.path("XDG_DATA_HOME", relative);
         let outside = source.root.join("outside");
@@ -370,7 +371,7 @@ fn opencode_export_rejects_symlinked_portable_files_and_roots() {
 #[test]
 fn opencode_account_refresh_removes_revoked_portable_files_but_keeps_history() {
     let source = ProfileFixture::new();
-    let auth = source.path("XDG_DATA_HOME", "opencode/auth.json");
+    let auth = source.path("XDG_DATA_HOME", "opencode/credentials.json");
     let config = source.path("XDG_CONFIG_HOME", "opencode/opencode.json");
     fs::write(&auth, b"fixture-auth").unwrap();
     fs::write(&config, b"fixture-provider-config").unwrap();
@@ -392,7 +393,7 @@ fn opencode_account_refresh_removes_revoked_portable_files_but_keeps_history() {
         .unwrap();
 
     assert!(
-        !data.join("auth.json").exists(),
+        !data.join("credentials.json").exists(),
         "revoked source credentials must not survive on the worker"
     );
     assert!(!Path::new(&environment["XDG_CONFIG_HOME"])
@@ -407,7 +408,7 @@ fn opencode_account_refresh_removes_revoked_portable_files_but_keeps_history() {
 #[test]
 fn opencode_account_refresh_rolls_back_files_after_registry_commit_failure() {
     let source = ProfileFixture::new();
-    let auth = source.path("XDG_DATA_HOME", "opencode/auth.json");
+    let auth = source.path("XDG_DATA_HOME", "opencode/credentials.json");
     fs::write(&auth, b"old-fixture-auth").unwrap();
     let worker =
         ProviderAccountProfileRegistry::open(source.root.join("worker/accounts.json")).unwrap();
@@ -426,7 +427,7 @@ fn opencode_account_refresh_rolls_back_files_after_registry_commit_failure() {
     assert!(worker.materialize_replica("owner", &update).is_err());
 
     assert_eq!(
-        fs::read(data.join("auth.json")).unwrap(),
+        fs::read(data.join("credentials.json")).unwrap(),
         b"old-fixture-auth"
     );
     assert_eq!(
@@ -440,7 +441,7 @@ fn opencode_account_refresh_rolls_back_files_after_registry_commit_failure() {
         .is_ok());
     reopened.materialize_replica("owner", &update).unwrap();
     assert_eq!(
-        fs::read(data.join("auth.json")).unwrap(),
+        fs::read(data.join("credentials.json")).unwrap(),
         b"new-fixture-auth"
     );
 }
@@ -487,7 +488,7 @@ fn a_home_claude_replica_defers_its_account_check_to_the_home_launch_credential(
 #[test]
 fn opencode_auth_store_without_services_counts_as_signed_out() {
     let source = ProfileFixture::new();
-    let auth = source.path("XDG_DATA_HOME", "opencode/auth.json");
+    let auth = source.path("XDG_DATA_HOME", "opencode/credentials.json");
     // No file at all: signed out.
     assert!(source.export().unwrap().is_credentialless_opencode());
     assert!(source
@@ -507,7 +508,7 @@ fn opencode_auth_store_without_services_counts_as_signed_out() {
     }
     // A real login, or a store that is not plainly empty, keeps its validation.
     for held in [
-        br#"{"opencode":{"type":"api","key":"synthetic-key"}}"#.as_slice(),
+        br#"[{"id":"cred_opencode","integrationID":"opencode","value":{"type":"key","key":"synthetic-key"}}]"#.as_slice(),
         b"not json".as_slice(),
         b"[]".as_slice(),
         b"null".as_slice(),

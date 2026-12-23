@@ -59,7 +59,7 @@ pub(crate) fn provider_supports_managed_account_profiles(provider: &str) -> bool
 pub(crate) fn native_login_relative_paths(provider: &str) -> Option<&'static [&'static str]> {
     match provider {
         "codex" => Some(&["auth.json"]),
-        "opencode" => Some(&["data/opencode/auth.json"]),
+        "opencode" => Some(&["data/opencode/credentials.json"]),
         "antigravity" => Some(&[
             "antigravity-acp/antigravity-oauth-token",
             "antigravity-acp/jetski_state.pbtxt",
@@ -201,18 +201,9 @@ impl ProviderAccountMaterialization {
                 file.relative_path == auth_store
                     && base64::engine::general_purpose::STANDARD
                         .decode(&file.contents_base64)
-                        .is_ok_and(|contents| opencode_auth_store_lists_no_service(&contents))
+                        .is_ok_and(|contents| crate::provider::opencode_names_no_sign_in(&contents))
             })
     }
-}
-
-/// True only for a plain empty JSON object; anything else is kept as a login to validate.
-fn opencode_auth_store_lists_no_service(contents: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(contents).is_ok_and(|value| {
-        value
-            .as_object()
-            .is_some_and(|services| services.is_empty())
-    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -5448,7 +5439,7 @@ fn opencode_locator_has_no_credentials(
 ) -> Result<bool, DaemonError> {
     match locator {
         ProviderAccountLocator::Opencode { xdg_data_home, .. } => {
-            let auth = xdg_data_home.join("opencode/auth.json");
+            let auth = xdg_data_home.join(crate::provider::OPENCODE_SIGN_INS_FILE);
             if !path_entry_exists(&auth)? {
                 return Ok(true);
             }
@@ -5460,7 +5451,7 @@ fn opencode_locator_has_no_credentials(
             }
             let contents =
                 fs::read(&auth).map_err(registry_io("read account profile auth store"))?;
-            Ok(opencode_auth_store_lists_no_service(&contents))
+            Ok(crate::provider::opencode_names_no_sign_in(&contents))
         }
         _ => Ok(false),
     }
@@ -5731,6 +5722,10 @@ fn collect_native_login_files_bounded_checked(
 ) -> Result<&'static [&'static str], AccountMaterializationExportError> {
     let paths = native_login_relative_paths(provider)
         .ok_or_else(|| AccountMaterializationExportError::Other(unsupported_provider(provider)))?;
+    if provider == "opencode" {
+        crate::provider::refresh_used_opencode_sign_ins(&locator.environment())
+            .map_err(AccountMaterializationExportError::Other)?;
+    }
     for relative_path in paths {
         let source = materialization_destination(locator, relative_path)
             .map_err(AccountMaterializationExportError::Other)?;
@@ -6111,7 +6106,7 @@ fn remove_managed_root(root: &Path, registry_path: &Path) -> Result<(), DaemonEr
     }
 }
 
-fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), DaemonError> {
+pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), DaemonError> {
     atomic_write_private_internal(path, bytes, false)
 }
 
@@ -6653,7 +6648,7 @@ mod tests {
         let registry_path = root.join("accounts.json");
         let mut original = codex_replica_materialization("legacy-opencode", false);
         original.profile.provider = "opencode".to_string();
-        original.files[0].relative_path = "data/opencode/auth.json".to_string();
+        original.files[0].relative_path = "data/opencode/credentials.json".to_string();
         registry
             .materialize_replica_with_rollback_state("owner-a", &original)
             .expect("old OpenCode materialization should commit");
@@ -6687,7 +6682,7 @@ mod tests {
             .expect("failed old OpenCode replica should be retained")
             .expect("old root should exist");
         assert_eq!(
-            fs::read(retained.join("data/opencode/auth.json")).unwrap(),
+            fs::read(retained.join("data/opencode/credentials.json")).unwrap(),
             br#"{"token":"fixture"}"#
         );
         assert!(reopened
@@ -10037,7 +10032,7 @@ mod tests {
         let mut materializations = Vec::new();
         for (provider, environment_key, relative_path) in [
             ("codex", "CODEX_HOME", "auth.json"),
-            ("opencode", "XDG_DATA_HOME", "opencode/auth.json"),
+            ("opencode", "XDG_DATA_HOME", "opencode/credentials.json"),
         ] {
             let profile = source
                 .create_managed("owner-a", provider, provider)
@@ -10225,8 +10220,8 @@ mod tests {
             (
                 "opencode",
                 "XDG_DATA_HOME",
-                "opencode/auth.json",
-                "data/opencode/auth.json",
+                "opencode/credentials.json",
+                "data/opencode/credentials.json",
             ),
         ] {
             let (source_root, source) = fixture();

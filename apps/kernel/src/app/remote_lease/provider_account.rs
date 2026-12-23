@@ -218,17 +218,12 @@ mod tests {
             &executable,
             r#"#!/bin/sh
 set -eu
-if [ "$#" -ge 2 ] && [ "$1" = "auth" ] && [ "$2" = "list" ]; then
+if [ "$#" -ge 2 ] && [ "$1" = "auth" ]; then
   if [ -f "$(dirname "$0")/require-quiescent-auth-probe" ] && [ "${OPENCODE_DISABLE_MODELS_FETCH-}" != "1" ]; then
     mkdir -p "$XDG_STATE_HOME/opencode"
     : > "$XDG_STATE_HOME/opencode/abandoned-model-refresh"
   fi
-  if [ -f "$XDG_DATA_HOME/opencode/auth.json" ]; then
-    printf '%s\n' '1 credential'
-  else
-    printf '%s\n' 'No credentials'
-  fi
-  exit 0
+  exec "$(dirname "$0")/opencode-2-stand-in" "$@"
 fi
 if [ "$#" -eq 2 ] && [ "$1" = "models" ] && [ "$2" = "--refresh" ]; then
   if [ -f "$(dirname "$0")/require-quiescent-auth-probe" ]; then
@@ -240,13 +235,14 @@ if [ "$#" -eq 2 ] && [ "$1" = "models" ] && [ "$2" = "--refresh" ]; then
   exit 0
 fi
 if [ "$#" -ge 1 ] && [ "$1" = "--version" ]; then
-  printf '%s\n' 'opencode 1.2.3'
+  printf '%s\n' 'opencode v2.6.7'
   exit 0
 fi
 exit 2
 "#,
         )
         .expect("OpenCode fixture should write");
+        crate::test_support::opencode_2::write_program(root);
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
             .expect("OpenCode fixture should be executable");
         let previous_bin = std::env::var_os("CHARIOX_OPENCODE_BIN");
@@ -874,7 +870,7 @@ exit 2
         use base64::Engine as _;
         credentialless_opencode_placement_then_login(
             vec![crate::account_profile::ProviderAccountMaterializationFile {
-                relative_path: "data/opencode/auth.json".into(),
+                relative_path: "data/opencode/credentials.json".into(),
                 contents_base64: base64::engine::general_purpose::STANDARD.encode(b"{}"),
             }],
             "remote-opencode-empty-store",
@@ -927,9 +923,9 @@ exit 2
 
         use base64::Engine as _;
         materialization.files = vec![crate::account_profile::ProviderAccountMaterializationFile {
-            relative_path: "data/opencode/auth.json".into(),
+            relative_path: "data/opencode/credentials.json".into(),
             contents_base64: base64::engine::general_purpose::STANDARD
-                .encode(br#"{"opencode":{"type":"api","key":"synthetic-home"}}"#),
+                .encode(br#"[{"id":"cred_opencode","integrationID":"opencode","value":{"type":"key","key":"synthetic-home"}}]"#),
         }];
         let profile = worker
             .ensure_remote_provider_account(context, materialization)
@@ -979,12 +975,14 @@ exit 2
                 is_default: false,
             },
             files: vec![crate::account_profile::ProviderAccountMaterializationFile {
-                relative_path: "data/opencode/auth.json".to_string(),
+                relative_path: "data/opencode/credentials.json".to_string(),
                 contents_base64: base64::Engine::encode(
                     &base64::engine::general_purpose::STANDARD,
-                    serde_json::to_vec(&serde_json::json!({
-                        "opencode": {"type": "api", "key": synthetic_key}
-                    }))
+                    serde_json::to_vec(&serde_json::json!([{
+                    "id": "cred_opencode",
+                    "integrationID": "opencode",
+                    "value": {"type": "key", "key": synthetic_key}
+                    }]))
                     .unwrap(),
                 ),
             }],
@@ -1006,10 +1004,12 @@ exit 2
         std::fs::write(&settings_path, br#"{"model":"worker-model"}"#).unwrap();
         std::fs::write(&provider_state_path, b"worker-state").unwrap();
         let auth_path =
-            std::path::Path::new(&environment["XDG_DATA_HOME"]).join("opencode/auth.json");
-        let worker_auth = serde_json::to_vec(&serde_json::json!({
-            "opencode": {"type": "api", "key": "synthetic-worker"}
-        }))
+            std::path::Path::new(&environment["XDG_DATA_HOME"]).join("opencode/credentials.json");
+        let worker_auth = serde_json::to_vec(&serde_json::json!([{
+        "id": "cred_opencode",
+        "integrationID": "opencode",
+        "value": {"type": "key", "key": "synthetic-worker"}
+        }]))
         .unwrap();
         std::fs::write(&auth_path, &worker_auth).unwrap();
 
@@ -1054,12 +1054,14 @@ exit 2
                 is_default: false,
             },
             files: vec![crate::account_profile::ProviderAccountMaterializationFile {
-                relative_path: "data/opencode/auth.json".to_string(),
+                relative_path: "data/opencode/credentials.json".to_string(),
                 contents_base64: base64::Engine::encode(
                     &base64::engine::general_purpose::STANDARD,
-                    serde_json::to_vec(&serde_json::json!({
-                        "opencode": {"type": "api", "key": "synthetic-home"}
-                    }))
+                    serde_json::to_vec(&serde_json::json!([{
+                    "id": "cred_opencode",
+                    "integrationID": "opencode",
+                    "value": {"type": "key", "key": "synthetic-home"}
+                    }]))
                     .unwrap(),
                 ),
             }],
@@ -1228,7 +1230,7 @@ exit 2
         let (mut app, context) = remote_account_fixture(root.path());
         let registry = app.provider_account_profile_registry();
 
-        // Install a transferred OpenCode copy whose auth.json is malformed (fails validation).
+        // Install a transferred OpenCode copy whose sign-in is malformed (fails validation).
         let broken_transfer = ProviderAccountMaterialization {
             profile: crate::account_profile::ProviderAccountReplicaMetadata {
                 provider_account_id: None,
@@ -1240,10 +1242,10 @@ exit 2
                 is_default: false,
             },
             files: vec![crate::account_profile::ProviderAccountMaterializationFile {
-                relative_path: "data/opencode/auth.json".to_string(),
+                relative_path: "data/opencode/credentials.json".to_string(),
                 contents_base64: base64::Engine::encode(
                     &base64::engine::general_purpose::STANDARD,
-                    b"{\"opencode\":{\"type\":\"api\",\"key\":\"\"}}",
+                    br#"[{"id":"cred_opencode","integrationID":"opencode","value":{"type":"key","key":""}}]"#,
                 ),
             }],
             generated_at_ms: 1,
@@ -1280,12 +1282,14 @@ exit 2
                 is_default: false,
             },
             files: vec![crate::account_profile::ProviderAccountMaterializationFile {
-                relative_path: "data/opencode/auth.json".to_string(),
+                relative_path: "data/opencode/credentials.json".to_string(),
                 contents_base64: base64::Engine::encode(
                     &base64::engine::general_purpose::STANDARD,
-                    serde_json::to_vec(&serde_json::json!({
-                        "opencode": {"type": "api", "key": "synthetic-home"}
-                    }))
+                    serde_json::to_vec(&serde_json::json!([{
+                    "id": "cred_opencode",
+                    "integrationID": "opencode",
+                    "value": {"type": "key", "key": "synthetic-home"}
+                    }]))
                     .unwrap(),
                 ),
             }],
@@ -1342,12 +1346,14 @@ exit 2
                 is_default: false,
             },
             files: vec![crate::account_profile::ProviderAccountMaterializationFile {
-                relative_path: "data/opencode/auth.json".to_string(),
+                relative_path: "data/opencode/credentials.json".to_string(),
                 contents_base64: base64::Engine::encode(
                     &base64::engine::general_purpose::STANDARD,
-                    serde_json::to_vec(&serde_json::json!({
-                        "opencode": {"type": "api", "key": "synthetic-home"}
-                    }))
+                    serde_json::to_vec(&serde_json::json!([{
+                    "id": "cred_opencode",
+                    "integrationID": "opencode",
+                    "value": {"type": "key", "key": "synthetic-home"}
+                    }]))
                     .unwrap(),
                 ),
             }],
@@ -1589,7 +1595,7 @@ exit 2
                 is_default: true,
             },
             files: vec![crate::account_profile::ProviderAccountMaterializationFile {
-                relative_path: "data/opencode/auth.json".to_string(),
+                relative_path: "data/opencode/credentials.json".to_string(),
                 contents_base64: "eyJvcGVuY29kZSI6eyJ0eXBlIjoiYXBpIiwia2V5IjoiIn19".to_string(),
             }],
             generated_at_ms: 1,
@@ -1649,7 +1655,7 @@ exit 2
                 is_default: false,
             },
             files: vec![crate::account_profile::ProviderAccountMaterializationFile {
-                relative_path: "data/opencode/auth.json".into(),
+                relative_path: "data/opencode/credentials.json".into(),
                 contents_base64: "eyJvcGVuY29kZSI6eyJ0eXBlIjoiYXBpIiwia2V5IjoiemVuLXNlY3JldCJ9fQ=="
                     .into(),
             }],
@@ -1688,7 +1694,7 @@ exit 2
                     is_default: false,
                 },
                 files: vec![crate::account_profile::ProviderAccountMaterializationFile {
-                    relative_path: "data/opencode/auth.json".to_string(),
+                    relative_path: "data/opencode/credentials.json".to_string(),
                     contents_base64: contents_base64.to_string(),
                 }],
                 generated_at_ms: 1,
@@ -1702,7 +1708,7 @@ exit 2
                     "eyJvcGVuY29kZSI6eyJ0eXBlIjoiYXBpIiwia2V5IjoiemVuLXNlY3JldCJ9fQ==",
                 ),
             )
-            .expect("provider-native auth list should validate transferred credentials");
+            .expect("OpenCode itself should take transferred credentials");
         assert_eq!(
             profile.auth_state,
             crate::account_profile::ProviderAccountAuthState::Authenticated
@@ -1751,8 +1757,8 @@ exit 2
             .expect("corrected profile should resolve on the worker");
         let auth_path = std::path::Path::new(&environment["XDG_DATA_HOME"])
             .join("opencode")
-            .join("auth.json");
-        let worker_owned_auth = br#"{"opencode":{"type":"api","key":"worker-secret"}}"#;
+            .join("credentials.json");
+        let worker_owned_auth = br#"[{"id":"cred_opencode","integrationID":"opencode","value":{"type":"key","key":"worker-secret"}}]"#;
         std::fs::write(&auth_path, worker_owned_auth)
             .expect("test should simulate provider-owned credential rotation");
 
@@ -1842,10 +1848,10 @@ exit 2
                 None,
             )
             .expect("stale old failure should persist");
-        let worker_auth = parent.join("fixed-worker/data/opencode/auth.json");
+        let worker_auth = parent.join("fixed-worker/data/opencode/credentials.json");
         std::fs::create_dir_all(worker_auth.parent().unwrap())
             .expect("worker credential directory should be writable");
-        let worker_owned_auth = br#"{"opencode":{"type":"api","key":"worker-secret"}}"#;
+        let worker_owned_auth = br#"[{"id":"cred_opencode","integrationID":"opencode","value":{"type":"key","key":"worker-secret"}}]"#;
         std::fs::write(&worker_auth, worker_owned_auth)
             .expect("worker should be able to repair credentials locally");
         let mut transient = fixed.clone();
@@ -1865,7 +1871,7 @@ exit 2
                 None,
             )
             .expect("transient old failure should persist");
-        let transient_auth = parent.join("transient-worker/data/opencode/auth.json");
+        let transient_auth = parent.join("transient-worker/data/opencode/credentials.json");
         std::fs::create_dir_all(transient_auth.parent().unwrap()).unwrap();
         std::fs::write(&transient_auth, worker_owned_auth).unwrap();
         drop(registry);
@@ -1902,7 +1908,7 @@ exit 2
         };
         let corrected = ProviderAccountMaterialization {
             files: vec![crate::account_profile::ProviderAccountMaterializationFile {
-                relative_path: "data/opencode/auth.json".to_string(),
+                relative_path: "data/opencode/credentials.json".to_string(),
                 contents_base64: "eyJvcGVuY29kZSI6eyJ0eXBlIjoiYXBpIiwia2V5IjoiemVuLXNlY3JldCJ9fQ=="
                     .to_string(),
             }],
@@ -1925,7 +1931,9 @@ exit 2
             std::fs::read(retained.join("worker-note")).unwrap(),
             b"worker-owned"
         );
-        assert!(parent.join("old-worker/data/opencode/auth.json").is_file());
+        assert!(parent
+            .join("old-worker/data/opencode/credentials.json")
+            .is_file());
         let repaired = RemoteLeaseRuntime::new(&mut app)
             .ensure_remote_provider_account(context.clone(), fixed)
             .expect("worker-repaired credentials must win over another home transfer");
@@ -2023,7 +2031,7 @@ exit 2
         };
         let corrected = ProviderAccountMaterialization {
             files: vec![crate::account_profile::ProviderAccountMaterializationFile {
-                relative_path: "data/opencode/auth.json".to_string(),
+                relative_path: "data/opencode/credentials.json".to_string(),
                 contents_base64: "eyJvcGVuY29kZSI6eyJ0eXBlIjoiYXBpIiwia2V5IjoiemVuLXNlY3JldCJ9fQ=="
                     .to_string(),
             }],
@@ -2034,7 +2042,7 @@ exit 2
             .expect("successful unauthenticated probe should allow corrected materialization");
         assert_eq!(profile.auth_state, ProviderAccountAuthState::Authenticated);
         assert!(provider_parent
-            .join("old-worker/data/opencode/auth.json")
+            .join("old-worker/data/opencode/credentials.json")
             .is_file());
     }
 
@@ -2065,7 +2073,7 @@ exit 2
                 is_default: false,
             },
             files: vec![crate::account_profile::ProviderAccountMaterializationFile {
-                relative_path: "data/opencode/auth.json".to_string(),
+                relative_path: "data/opencode/credentials.json".to_string(),
                 contents_base64: "eyJvcGVuY29kZSI6eyJ0eXBlIjoiYXBpIiwia2V5Ijoiem9tYmllLXRva2VuIn19"
                     .to_string(),
             }],
@@ -2127,7 +2135,7 @@ exit 2
         };
         let corrected = ProviderAccountMaterialization {
             files: vec![crate::account_profile::ProviderAccountMaterializationFile {
-                relative_path: "data/opencode/auth.json".to_string(),
+                relative_path: "data/opencode/credentials.json".to_string(),
                 contents_base64: "eyJvcGVuY29kZSI6eyJ0eXBlIjoiYXBpIiwia2V5IjoiemVuLXNlY3JldCJ9fQ=="
                     .to_string(),
             }],
@@ -2138,8 +2146,8 @@ exit 2
             .expect("stale auth state must not bless a replacement directory");
         assert_eq!(profile.auth_state, ProviderAccountAuthState::Authenticated);
         assert_eq!(
-            std::fs::read(managed_root.join("data/opencode/auth.json")).unwrap(),
-            br#"{"opencode":{"type":"api","key":"zen-secret"}}"#
+            std::fs::read(managed_root.join("data/opencode/credentials.json")).unwrap(),
+            br#"[{"id":"cred_opencode","integrationID":"opencode","value":{"type":"key","key":"zen-secret"}}]"#
         );
     }
 }

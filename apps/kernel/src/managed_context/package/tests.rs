@@ -930,7 +930,7 @@ fn provider_account_rollback_attempts_every_import_after_one_failure() {
     let mut materializations = Vec::new();
     for (provider, environment_key, relative_path) in [
         ("codex", "CODEX_HOME", "auth.json"),
-        ("opencode", "XDG_DATA_HOME", "opencode/auth.json"),
+        ("opencode", "XDG_DATA_HOME", "opencode/credentials.json"),
     ] {
         let profile = source
             .create_managed("owner-a", provider, provider)
