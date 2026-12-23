@@ -112,13 +112,13 @@ export const notificationCenterStyles = `
 @container (max-width: 704px) {
   .terminal-os .center-split { flex-direction:column; gap:calc(var(--density-gap) * 1.5); }
   .terminal-os .center-split[data-has-inspector="true"] > .inventory-table-scroll { flex:0 1 auto; max-height:44%; }
-  .terminal-os .center-view [data-inventory-table] > tbody > tr { --center-value-gap:calc(var(--density-gap) * 2.5); --center-ring-room:3px; flex-wrap:wrap; align-items:center; gap:var(--density-pad-block) var(--center-value-gap); padding:var(--density-gap) var(--density-pad-inline) var(--density-gap) var(--center-ring-room); border-left:calc(var(--density-pad-inline) - var(--center-ring-room)) solid transparent; border-radius:var(--density-radius); overflow:clip; }
+  .terminal-os .center-view [data-inventory-table] > tbody > tr { --center-value-gap:calc(var(--density-pad-inline) * 2 + 6px); flex-wrap:wrap; align-items:center; gap:var(--density-pad-block) var(--center-value-gap); padding:var(--density-gap) var(--density-pad-inline); border-radius:var(--density-radius); overflow:clip; }
   .terminal-os .center-view [data-inventory-table] > tbody > tr > :is(th, td:first-child) { display:block; flex:1 1 0; order:0; min-width:0; padding:0; border:0; color:var(--ink); font-weight:500; }
   .terminal-os .center-view [data-inventory-table] > tbody > tr[aria-selected="true"] > :is(th, td:first-child) { font-weight:600; }
   .terminal-os .center-view [data-inventory-table] > tbody > tr > td:last-child { display:flex; align-items:center; flex:0 0 auto; order:1; margin-left:calc(var(--density-gap) - var(--center-value-gap)); padding:0; border:0; }
   .terminal-os .center-view [data-inventory-table] > tbody > tr > td:nth-child(2):not(:last-child) { display:block; flex:1 0 100%; order:2; padding:0; border:0; color:var(--muted); }
   .terminal-os .center-view [data-inventory-table] > tbody > tr > td:nth-child(n+3):not(:last-child) { position:relative; display:inline-flex; align-items:baseline; order:3; padding:0; border:0; color:var(--muted); line-height:1.45; }
-  /* The dot stands in the gap before its value. A value that starts a line has its gap outside the row, where the row cuts it off. */
+  /* The dot stands in the middle of the gap before its value. The gap is wider than the row's padding on both sides of the dot, so the dot of a value that starts a line lies outside the row, which cuts it off. */
   .terminal-os .center-view [data-inventory-table] > tbody > tr > td:nth-child(n+4):not(:last-child)::before { content:"·"; position:absolute; right:100%; width:var(--center-value-gap); text-align:center; opacity:0.65; }
   .terminal-os .center-inspector { flex:0 0 auto; width:100%; min-width:0; max-width:100%; height:auto; align-self:stretch; }
 }
