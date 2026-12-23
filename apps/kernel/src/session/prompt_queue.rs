@@ -267,9 +267,10 @@ pub(crate) struct DurablePromptPrivateState {
     /// and no longer rewrites the prompt from its occurrences.
     #[serde(default, skip_serializing_if = "is_false_bool")]
     queued_text_edited: bool,
-    /// An agent sent this through a kernel request, not the person from a client of theirs.
+    /// An agent sent this through a kernel request, or a guest of the Room wrote it: not the person whose kernel
+    /// this is, from a client of theirs.
     #[serde(default, skip_serializing_if = "is_false_bool")]
-    sent_by_an_agent: bool,
+    not_the_persons: bool,
     /// When the person wrote into this turn while it ran, once per message that is on its way or arrived.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     person_joined_at_ms: Vec<u64>,
@@ -309,7 +310,7 @@ struct PromptPrivateMetadata {
     queued_notifications: Vec<QueuedNotification>,
     inbox_wakes: Vec<u64>,
     queued_text_edited: bool,
-    sent_by_an_agent: bool,
+    not_the_persons: bool,
     person_joined_at_ms: Vec<u64>,
     pending_goal: Option<PendingGoal>,
     /// Never stored: see [`PromptQueueItem::with_text_for_provider`].
@@ -396,7 +397,7 @@ impl DurablePromptPrivateState {
             queued_notifications: metadata.queued_notifications,
             inbox_wakes: metadata.inbox_wakes,
             queued_text_edited: metadata.queued_text_edited,
-            sent_by_an_agent: metadata.sent_by_an_agent,
+            not_the_persons: metadata.not_the_persons,
             person_joined_at_ms: metadata.person_joined_at_ms,
             pending_goal: metadata.pending_goal,
         })
@@ -645,7 +646,7 @@ impl PromptQueueItem {
                     && metadata.recovery_operation_id.is_none()
                     && metadata.source_client_id.is_none()
                     && metadata.source_user_id.is_none()
-                    && !metadata.sent_by_an_agent
+                    && !metadata.not_the_persons
                     && metadata.person_joined_at_ms.is_empty()
                 {
                     self.private_metadata = None;
@@ -1351,7 +1352,7 @@ impl PromptQueueItem {
             && private.remote_steer_uncertainty.is_none()
             && !private.local_steer_submitted
             && !private.question_wait_stopped
-            && !private.sent_by_an_agent
+            && !private.not_the_persons
             && private.person_joined_at_ms.is_empty()
             && private.pending_goal.is_none()
         {
@@ -1389,7 +1390,7 @@ impl PromptQueueItem {
             queued_notifications: private.queued_notifications.clone(),
             inbox_wakes: private.inbox_wakes.clone(),
             queued_text_edited: private.queued_text_edited,
-            sent_by_an_agent: private.sent_by_an_agent,
+            not_the_persons: private.not_the_persons,
             person_joined_at_ms: private.person_joined_at_ms.clone(),
             pending_goal: private.pending_goal.clone(),
             // Never written to a file, so nothing comes back.
@@ -1417,7 +1418,7 @@ impl PromptQueueItem {
 
     /// The person wrote this message themselves. `PromptOrigin::Chariox` alone does not say so: a turn that another
     /// agent's message or an outside event began, a spawning agent's first prompt, a workflow's step and a prompt an
-    /// agent sent through a kernel request carry it too, and so do the turns the kernel starts for a phone call or
+    /// agent sent through a kernel request or a guest of the Room wrote carry it too, and so do the turns the kernel starts for a phone call or
     /// an App (`KERNEL_PROMPT_CLIENT_PREFIX`).
     pub(crate) fn is_the_persons_own(&self) -> bool {
         let private = self.private_metadata.as_deref();
@@ -1425,7 +1426,7 @@ impl PromptQueueItem {
             && self.prompt_author.is_none()
             && self.workflow_run_id.is_none()
             && !super::is_internal_prompt_echo_id(&self.id)
-            && !private.is_some_and(|metadata| metadata.sent_by_an_agent)
+            && !private.is_some_and(|metadata| metadata.not_the_persons)
             && !self.source_client_id().is_some_and(|client| {
                 client.starts_with("agent:")
                     || client.starts_with("metaagent:")
@@ -1439,10 +1440,10 @@ impl PromptQueueItem {
             .max(self.is_the_persons_own().then_some(self.created_at_ms))
     }
 
-    pub(crate) fn mark_sent_by_an_agent(&mut self) {
+    pub(crate) fn mark_not_the_persons(&mut self) {
         self.private_metadata
             .get_or_insert_with(|| Box::new(PromptPrivateMetadata::default()))
-            .sent_by_an_agent = true;
+            .not_the_persons = true;
     }
 
     pub(crate) fn mark_person_joined(&mut self, at_ms: u64) {
@@ -1619,7 +1620,7 @@ mod tests {
             ),
             ("an agent's kernel request", {
                 let mut sent = prompt("prompt-8");
-                sent.mark_sent_by_an_agent();
+                sent.mark_not_the_persons();
                 sent
             }),
             (

@@ -131,11 +131,20 @@ impl KernelRuntimeState {
         }
     }
 
-    pub(crate) fn note_an_agent_edits(&self, session_id: &str, agent_id: &str, prompt_id: &str) {
+    /// Whether this client belongs to the person whose phone this is, not to a guest of a Room.
+    pub(crate) fn is_the_phone_owners_client(&self, attachment_id: &str) -> bool {
+        self.owned
+            .attachment_store
+            .get_attachment(attachment_id)
+            .is_ok_and(|client| self.acts_for_kernel_owner(client.owner_user_id()))
+    }
+
+    /// Someone other than the person changes a waiting message: it is no longer the person's own.
+    pub(crate) fn note_another_edits(&self, session_id: &str, agent_id: &str, prompt_id: &str) {
         if let Ok(session) = self.owned.session_store.get_session(session_id) {
             self.owned
                 .prompt_state_owner
-                .mark_queued_prompt_edited_by_an_agent(&session, agent_id, prompt_id);
+                .mark_queued_prompt_edited_by_another(&session, agent_id, prompt_id);
         }
     }
 

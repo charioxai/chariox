@@ -2556,7 +2556,7 @@ impl PromptStateOwner {
         }
     }
 
-    pub(crate) fn mark_queued_prompt_edited_by_an_agent(
+    pub(crate) fn mark_queued_prompt_edited_by_another(
         &self,
         session: &RuntimeSession,
         agent_id: &str,
@@ -2571,7 +2571,7 @@ impl PromptStateOwner {
             .iter_mut()
             .find(|queued| queued.id() == prompt_id)
         {
-            queued.mark_sent_by_an_agent();
+            queued.mark_not_the_persons();
         }
     }
 

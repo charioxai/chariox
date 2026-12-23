@@ -129,7 +129,7 @@ async fn row_1936_a_message_that_did_not_reach_the_turn_is_not_the_person_asking
         "another agent's turn",
         PromptStatus::Queued,
     );
-    turn.mark_sent_by_an_agent();
+    turn.mark_not_the_persons();
     let PromptSubmissionOutcome::Started { prompt: active } = app
         .prompt_owner_submit_prepared_prompt(session.id(), turn, false)
         .expect("the turn should become active")
