@@ -133,6 +133,7 @@ export function createComposerController({
   let stagedParts = []; // [{ stagedPartId, filename, contentType, disposition, sizeBytes }]
   let availableIdentities = [];
   let selectedIdentity = null;
+  let wantedSender = {};
   const identityMenu = createCharioxMenu({
     triggerEl: identityBtnEl,
     menuEl: identityMenuEl,
@@ -489,7 +490,9 @@ export function createComposerController({
     void stageFiles(e.dataTransfer?.files);
   });
 
-  function populateIdentities(state) {
+  /** `wanted`: the account and identity a message belongs to, and the addresses it was sent to. */
+  function populateIdentities(state, wanted) {
+    wantedSender = wanted;
     const accounts = state.accounts ?? [];
     availableIdentities = [];
     for (const acc of accounts) {
@@ -522,7 +525,7 @@ export function createComposerController({
     });
     identityMenuEl.replaceChildren(...choices);
     identityBtnEl.disabled = !choices.length;
-    selectIdentity(choices[0]);
+    chooseSender(wanted);
 
     // Update autocomplete correspondents from cached messages
     if (correspondentDatalistEl) {
@@ -543,6 +546,15 @@ export function createComposerController({
         }),
       );
     }
+  }
+
+  function chooseSender({ accountId, identityId, addresses = [] }) {
+    const ofAccount = availableIdentities.filter((identity) => !accountId || identity.accountId === accountId);
+    const sender = ofAccount.find((identity) => identityId && identity.id === identityId)
+      ?? ofAccount.find((identity) => addresses.includes(normalizeSenderEmail(identity.email)))
+      ?? ofAccount[0]
+      ?? availableIdentities[0];
+    selectIdentity(identityMenuEl.children[availableIdentities.indexOf(sender)]);
   }
 
   function selectIdentity(item) {
@@ -663,7 +675,11 @@ export function createComposerController({
   }
 
   function open(state, { mode = 'new', message = null, restoreDraft = null, title = null } = {}) {
-    populateIdentities(state);
+    const received = mode === 'new' ? null : message;
+    populateIdentities(state, restoreDraft ?? {
+      accountId: received?.accountId ?? (state.unifiedInbox ? null : state.selectedAccountId),
+      addresses: [...(received?.to ?? []), ...(received?.cc ?? [])].map(normalizeSenderEmail),
+    });
     isOpen = true;
     dirty = false;
     const restorable = hasRestorableDraftContent(restoreDraft);
@@ -679,20 +695,6 @@ export function createComposerController({
     };
 
     if (restoreDraft) {
-      if (restoreDraft.identityId || restoreDraft.accountId) {
-        let matchedIndex = availableIdentities.findIndex(
-          (i) =>
-            (!restoreDraft.accountId || i.accountId === restoreDraft.accountId) &&
-            restoreDraft.identityId &&
-            i.id === restoreDraft.identityId,
-        );
-        if (matchedIndex < 0 && restoreDraft.accountId) {
-          matchedIndex = availableIdentities.findIndex((i) => i.accountId === restoreDraft.accountId);
-        }
-        if (matchedIndex >= 0 && identityMenuEl?.children?.[matchedIndex]) {
-          selectIdentity(identityMenuEl.children[matchedIndex]);
-        }
-      }
       if (titleEl) titleEl.textContent = title || 'Draft';
       toField.setValues(restoreDraft.to ?? []);
       ccField.setValues(restoreDraft.cc ?? []);
@@ -865,6 +867,10 @@ export function createComposerController({
       draft: JSON.stringify({
         draftId: activeDraftId,
         draftVersion: activeDraftVersion,
+        accountId: selectedIdentity?.accountId,
+        identityId: selectedIdentity?.id,
+        inReplyTo: replyContext.inReplyTo,
+        references: replyContext.references,
         to: toField.getValues(),
         cc: ccField.getValues(),
         bcc: bccField.getValues(),
@@ -1004,6 +1010,10 @@ export function createComposerController({
     saveDraft,
     sendMail,
     isOpen: () => isOpen,
+    /** A message restored after an update of Mail is open before the accounts are known. */
+    accountsLoaded(state) {
+      if (isOpen && !selectedIdentity) populateIdentities(state, wantedSender);
+    },
     flushBeforeUpdate,
     openOutbox(outboxRows) {
       renderOutboxDrawer(outboxRows);

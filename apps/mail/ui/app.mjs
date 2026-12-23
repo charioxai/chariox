@@ -1153,6 +1153,7 @@ async function refreshAll({ skipAgentCompose = false } = {}) {
     if (Array.isArray(prefRes?.remoteImageAllowlist)) {
       state.remoteImagePolicy.replaceAllowedEntries(prefRes.remoteImageAllowlist);
     }
+    composer.accountsLoaded(state);
     updateHealthBanner();
     state.syncing = manualSyncInFlight;
     state.syncingAccountId = manualSyncInFlight ? manualSyncAccountId : null;
