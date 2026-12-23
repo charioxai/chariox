@@ -199,6 +199,7 @@ impl KernelRuntimeState {
         {
             result["other_tasks_unfinished"] = true.into();
         }
+        self.owned.tell_work_going_on(task, &mut result)?;
         crate::secret_redaction::redact_json_secrets(&mut result);
         Ok(result)
     }

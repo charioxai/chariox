@@ -191,10 +191,7 @@ impl KernelRuntimeState {
                 "public_answer": event_answer,
             }),
         );
-        let still_running = self.owned.work_left_running(task)?;
-        if !still_running.is_empty() {
-            event.payload["background_work_still_running"] = still_running.into();
-        }
+        self.owned.tell_work_going_on(task, &mut event.payload)?;
         event.urgent = true;
         self.child_end_told(task, told_claim, Some(event))?;
         crate::logging::info_with_fields(

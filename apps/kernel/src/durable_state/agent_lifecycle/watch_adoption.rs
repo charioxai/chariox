@@ -170,8 +170,13 @@ pub(super) fn transfer(
         )
         .map_err(sql)?;
     }
+    let first_moved = own.len();
     own.extend(moved);
     let reason = format!("adopted by work {}", task.task_id);
+    // A task that ended before keeps its own end; its parent heard then what it left running.
+    if holder.wait.is_some() || holder.state == ExecutionState::Waiting || holder.reason == reason {
+        wait_takeovers::record(tx, &holder.task_id, &own[first_moved..])?;
+    }
     if holder.wait.is_some() {
         settled_waits::close(tx, &mut holder, reason)?;
     } else {

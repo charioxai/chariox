@@ -4,7 +4,7 @@ use super::*;
 use crate::durable_state::agent_lifecycle::InboxEvent;
 
 /// A parent parked on its sub-agent `agent`, which has a running turn and no task yet.
-async fn child_fixture(name: &str) -> Fixture {
+pub(super) async fn child_fixture(name: &str) -> Fixture {
     let worktree = crate::test_support::TestWorktree::new(name);
     let mut config = crate::config::DaemonConfig::for_tests();
     config.room_agent_tools = true;
@@ -94,7 +94,7 @@ async fn child_fixture(name: &str) -> Fixture {
 }
 
 impl Fixture {
-    fn child_finished(&self) -> Vec<InboxEvent> {
+    pub(super) fn child_finished(&self) -> Vec<InboxEvent> {
         self.store()
             .agent_inbox(&self.room, self.parent.as_ref().unwrap(), 0)
             .unwrap()
@@ -140,7 +140,7 @@ impl Fixture {
 
     /// Ends the child's running turn on `prompt` the way the output pump does: the ledger
     /// settles it, the prompt completes, and the task's end is published.
-    async fn end_turn(&self, prompt: &str) -> AgentTaskExecution {
+    pub(super) async fn end_turn(&self, prompt: &str) -> AgentTaskExecution {
         let Outcome::Settled { task, correction } = self
             .store()
             .agent_lifecycle(Operation::Settle {
@@ -183,7 +183,7 @@ impl Fixture {
         self.next_turn_of(task).await
     }
 
-    async fn next_turn_of(&self, task: &AgentTaskExecution) -> AgentTaskExecution {
+    pub(super) async fn next_turn_of(&self, task: &AgentTaskExecution) -> AgentTaskExecution {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 let woken = self.task(&task.task_id);
@@ -207,7 +207,7 @@ impl Fixture {
     }
 
     /// The agent reads and handles every event its turn was woken for.
-    fn handle_inbox(&self) {
+    pub(super) fn handle_inbox(&self) {
         for event in self
             .store()
             .agent_inbox(&self.room, &self.agent, 0)

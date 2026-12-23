@@ -1,0 +1,146 @@
+//! Row 1892: a newer wait takes over what an earlier task waited for, and the earlier task ends
+//! while its command runs. The parent hears that the command goes on and which task waits for it,
+//! and the end of that task tells it that the earlier one is over too.
+use super::watch_open::child_fixture;
+use super::*;
+
+/// A watched command of `task`, which its agent called `label`.
+fn start_command(f: &Fixture, task: &AgentTaskExecution, id: &str, label: &str) -> String {
+    let mut wake = f.wake(task, id);
+    wake.kind = "process".into();
+    wake.label = label.into();
+    f.store()
+        .agent_lifecycle(Operation::ArmWake {
+            task: task.task_id.clone(),
+            prompt: task.prompt_id.clone(),
+            wake: Box::new(wake.clone()),
+        })
+        .unwrap();
+    f.store()
+        .agent_lifecycle(Operation::ProcessStarted {
+            id: id.into(),
+            pid: 42,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    wake.registration_id
+}
+
+/// The turn of `task` ends waiting on `registration`.
+fn end_turn_waiting(f: &Fixture, task: &AgentTaskExecution, registration: &str) {
+    f.wait_on(task, registration);
+    f.runtime
+        .owned
+        .complete_local_prompt_without_advance(&f.room, &f.agent, Some(&f.run))
+        .unwrap();
+}
+
+/// The command ends, and the turn that this starts reads and handles it.
+async fn end_command(f: &Fixture, id: &str, waiting: &AgentTaskExecution) -> AgentTaskExecution {
+    f.store()
+        .agent_lifecycle(Operation::ProcessExited {
+            id: id.into(),
+            exit_code: Some(0),
+            tail: String::new(),
+            now: crate::session::unix_epoch_ms(),
+        })
+        .unwrap();
+    f.runtime
+        .deliver_agent_inbox(&f.room, &f.agent)
+        .await
+        .unwrap();
+    let turn = f.next_turn_of(waiting).await;
+    f.handle_inbox();
+    turn
+}
+
+async fn told_about(f: &Fixture, task: &AgentTaskExecution) -> serde_json::Value {
+    f.runtime.sweep_agent_lifecycle().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let told: Vec<_> = f
+                .child_finished()
+                .into_iter()
+                .filter(|event| event.payload["child_task_id"] == task.task_id.as_str())
+                .collect();
+            assert!(told.len() < 2, "one end for each task: {told:?}");
+            if let Some(event) = told.into_iter().next() {
+                return event.payload;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the parent hears the task's end")
+}
+
+/// The measured case: a command of 40 s in the first task, one of 6 s in the second.
+#[tokio::test]
+async fn row1892_the_parent_hears_what_goes_on_in_which_task_and_its_real_end() {
+    let f = child_fixture("row1892-taken-over").await;
+    let first = f.begin(&f.prompt_id);
+    let long = start_command(&f, &first, "long", "build of 40 s");
+    end_turn_waiting(&f, &first, &long);
+    let second = f.begin("turn-second");
+    let short = start_command(&f, &second, "short", "check of 6 s");
+    end_turn_waiting(&f, &second, &short);
+    assert_eq!(f.task(&first.task_id).state, ExecutionState::Done);
+
+    let told = told_about(&f, &first).await;
+    assert_eq!(told["success"], true, "{told}");
+    assert_eq!(
+        told["background_work_still_running"],
+        serde_json::json!(["build of 40 s"]),
+        "only the command of this task: {told}"
+    );
+    assert_eq!(told["continues_in_task"], second.task_id.as_str(), "{told}");
+    assert!(
+        told["note"].as_str().is_some_and(
+            |note| note.contains("Replaced by a newer wait") && note.contains("nothing to do")
+        ),
+        "{told}"
+    );
+    assert_eq!(told["other_tasks_unfinished"], true, "{told}");
+    assert!(told.get("ends_earlier_tasks").is_none(), "{told}");
+
+    // The short command ends; its turn waits on for the long one.
+    let next = end_command(&f, "short", &second).await;
+    end_turn_waiting(&f, &next, &long);
+    f.runtime.sweep_agent_lifecycle().await.unwrap();
+    assert_eq!(f.child_finished().len(), 1, "the long command still runs");
+
+    let last = end_command(&f, "long", &next).await;
+    f.end_turn(&last.prompt_id).await;
+    let told = told_about(&f, &second).await;
+    assert_eq!(
+        told["ends_earlier_tasks"],
+        serde_json::json!([first.task_id]),
+        "the real end names the task the parent asked for: {told}"
+    );
+    assert!(
+        told.get("background_work_still_running").is_none(),
+        "{told}"
+    );
+    assert!(told.get("continues_in_task").is_none(), "{told}");
+    assert_eq!(told["other_tasks_unfinished"], false, "{told}");
+}
+
+/// A task that nothing took over is told as before.
+#[tokio::test]
+async fn row1892_a_task_that_ended_by_itself_names_no_other_task() {
+    let f = child_fixture("row1892-own-end").await;
+    let only = f.begin(&f.prompt_id);
+    let build = start_command(&f, &only, "own", "own build");
+    end_turn_waiting(&f, &only, &build);
+    let last = end_command(&f, "own", &only).await;
+    f.end_turn(&last.prompt_id).await;
+    let told = told_about(&f, &only).await;
+    for field in [
+        "continues_in_task",
+        "note",
+        "ends_earlier_tasks",
+        "background_work_still_running",
+    ] {
+        assert!(told.get(field).is_none(), "{field}: {told}");
+    }
+}

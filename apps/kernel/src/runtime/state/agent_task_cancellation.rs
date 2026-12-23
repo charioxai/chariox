@@ -174,19 +174,30 @@ impl KernelRuntimeOwnedState {
         &self,
         task: &AgentTaskExecution,
     ) -> Result<Vec<String>, DaemonError> {
-        const NAMED: usize = 8;
         if !self.finished_task_left_work(task)? {
             return Ok(Vec::new());
         }
+        self.names_of_running_work(task, &task.task_id, |_| true)
+    }
+
+    /// The names of the work `holder`, a task of `task`'s agent, still has running, where `of`
+    /// takes the obligation's id.
+    fn names_of_running_work(
+        &self,
+        task: &AgentTaskExecution,
+        holder: &str,
+        of: impl Fn(&str) -> bool,
+    ) -> Result<Vec<String>, DaemonError> {
+        const NAMED: usize = 8;
         let wakes = self
             .durable_state_store
             .agent_wakes(Some(&task.room_id), Some(&task.agent_id))?;
         Ok(self
             .durable_state_store
-            .agent_task(&task.task_id)?
+            .agent_task(holder)?
             .into_iter()
             .flat_map(|current| current.obligations)
-            .filter(|o| o.status == "open" && !o.is_person_card())
+            .filter(|o| o.status == "open" && !o.is_person_card() && of(&o.id))
             .take(NAMED)
             .map(|o| {
                 wakes
@@ -195,6 +206,37 @@ impl KernelRuntimeOwnedState {
                     .map_or(o.kind, |wake| wake.label.chars().take(200).collect())
             })
             .collect())
+    }
+
+    /// Adds to what the parent reads of the finished `task` the work that goes on after it: what its
+    /// turn left running, or what a newer task of its agent took over and still waits for (row
+    /// 1892), and the earlier tasks whose taken-over work ended with this one.
+    pub(super) fn tell_work_going_on(
+        &self,
+        task: &AgentTaskExecution,
+        told: &mut serde_json::Value,
+    ) -> Result<(), DaemonError> {
+        let store = &self.durable_state_store;
+        let mut still_running = self.work_left_running(task)?;
+        if let Some(takeover) = store.agent_wait_takeover(&task.task_id)? {
+            still_running = self.names_of_running_work(task, &takeover.task_id, |id| {
+                takeover.obligation_ids.iter().any(|taken| taken == id)
+            })?;
+            told["continues_in_task"] = takeover.task_id.as_str().into();
+            told["note"] = format!(
+                "Replaced by a newer wait of the same agent; nothing was interrupted and there is nothing to do. The work named in background_work_still_running still runs. Task {} waits for it, and the end of that task names this one in ends_earlier_tasks.",
+                takeover.task_id
+            )
+            .into();
+        }
+        if !still_running.is_empty() {
+            told["background_work_still_running"] = still_running.into();
+        }
+        let earlier = store.agent_tasks_ended_in(&task.task_id)?;
+        if !earlier.is_empty() {
+            told["ends_earlier_tasks"] = earlier.into();
+        }
+        Ok(())
     }
 
     /// Row 777: whether `task` is done and only work its turn may leave running is still open (a
