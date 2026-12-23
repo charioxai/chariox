@@ -7,6 +7,7 @@ import { act, type ReactNode } from "react"
 import { createRoot } from "react-dom/client"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { createDataStore, personInboxResource, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { bannerEntries } from "./app-requests.js"
 import { DataProvider } from "./data/data-context.js"
 import type { InboxEntry } from "./data/use-person-inbox.js"
 import { NotificationBanners } from "./notification-banner.js"
@@ -116,4 +117,12 @@ test("a banner for such a request opens the center, where it can be answered", a
   const { press } = await show(t, <NotificationBanners waiting={[{ entries: [], loadedKernels, ...quiet }]} entries={[link()]} loadedKernels={loadedKernels} {...quiet} hidden={false} compact={false} targets={targets} />)
   await press(".notification-banner-body")
   assert.deepEqual(went, ["center"])
+})
+
+test("a request the App's window in front shows raises no banner, until that window is behind", async t => {
+  const targets = {} as unknown as Parameters<typeof NotificationBanners>[0]["targets"], loadedKernels = new Set([kernel.id]), quiet = { doNotDisturb: false, quietKernels: new Set<OutlineKernel["id"]>() }
+  const app = (installationId: string, kernelId = "k1") => ({ id: "w", kind: "app-view", kernel: kernelId, installationId, title: "Docs" }) as unknown as Parameters<typeof bannerEntries>[1]
+  const banner = async (front: Parameters<typeof bannerEntries>[1]) => (await show(t, <NotificationBanners waiting={[{ entries: [], loadedKernels, ...quiet }]} entries={bannerEntries([link()], front)} loadedKernels={loadedKernels} {...quiet} hidden={false} compact={false} targets={targets} />)).host.textContent ?? ""
+  assert.equal(await banner(app("docs")), "", "its own window shows it with its buttons")
+  for (const front of [null, app("other-app"), app("docs", "k2"), { id: "w", kind: "room", title: "Docs" } as unknown as Parameters<typeof bannerEntries>[1]]) assert.match(await banner(front), /wants to open a link/)
 })

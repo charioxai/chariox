@@ -89,6 +89,7 @@ import { usePersonAgentTotals } from "./data/use-person-agents.js"
 import { useDock } from "./use-dock.js"
 import { AgentsPanelSlot, useAgentsPanel, type AgentsPanelControls } from "./agents-panel-slot.js"
 import type { BannerTargets } from "./notification-banner.js"
+import { bannerEntries } from "./app-requests.js"
 import { useFavoriteRooms } from "./use-favorite-rooms.js"
 import { useNewRoomWarmth } from "./use-new-room-warmth.js"
 import { loadShellFonts } from "./fonts.js"
@@ -859,7 +860,6 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
     if (previousLocked && previousLocked !== currentLocked) passkeys.wake(previousLocked)
   }, [enforcedLock?.kernel.id, passkeys])
   const cameraBuiltIn = dockApp("camera")
-  const banners = useNotificationBanners(inbox, inboxLoadedKernels, enforcedLock?.kernel.id ?? phoneKernel ?? localKernelId ?? null, storage, noticePrincipal)
   const dismissShellNotice = useCallback(() => setShellNoticeQueue(queue => queue.slice(1)), [])
   const dismissAnnouncement = useCallback(() => recordAnnouncement(null), [])
   const cancelCreatingMachineRef = useRef<CancelCreatingMachine | null>(null)
@@ -946,6 +946,8 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
   }, [assistantRows, openAssistant])
   const navFrame = shown ? activeDesk(shown).windows.find(candidate => candidate.id === activeDesk(shown).focusedWindowId && !candidate.minimized) : null
   const navTab = navFrame ? (tabsForFrame(navFrame).find(tab => tab.id === (navFrame as { activeTabId?: string }).activeTabId) ?? tabsForFrame(navFrame)[0]) : null
+  const bannerInbox = useMemo(() => bannerEntries(inbox, navTab), [inbox, navTab])
+  const banners = useNotificationBanners(bannerInbox, inboxLoadedKernels, enforcedLock?.kernel.id ?? phoneKernel ?? localKernelId ?? null, storage, noticePrincipal)
   // Row 1135: any pointer, key or input the person uses in the shell. A New assistant that answers after the person did
   // anything else (typed, reselected the same Room) is listed, not opened: it never moves the composer.
   // For the composer (`shellPerson`): outside the Prompt bar's text field, `acting` is set until the event's own updates have
@@ -1386,7 +1388,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, assista
       {banners ? (
         <banners.Host
           waiting={banners.waiting}
-          entries={inbox}
+          entries={bannerInbox}
           loadedKernels={inboxLoadedKernels}
           doNotDisturb={banners.doNotDisturb}
           quietKernels={banners.quietKernels}

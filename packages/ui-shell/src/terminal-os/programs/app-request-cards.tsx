@@ -4,6 +4,7 @@
 import { grantAppFiles, takeAppFile, takeAppHostAction, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import { memo, useContext, useMemo, useState } from "react"
 import type { OfferNotice } from "../app-offers.js"
+import { appRequestsOf } from "../app-requests.js"
 import { answerInboxCard } from "../data/use-inbox-answer.js"
 import type { InboxEntry } from "../data/use-person-inbox.js"
 import { InteractionCards } from "../interaction-cards.js"
@@ -11,15 +12,6 @@ import type { InteractionActions } from "../interaction-stripes.js"
 import { keepNotice, offerActions } from "../offer-actions.js"
 import { OfferNotices } from "../offer-notices.js"
 import { KioskLinkContext } from "../shell-link.js"
-
-/** The open requests of one App, raised in this window's Room or, while the person has the App open, outside any Room. */
-export function appRequestsOf(inbox: readonly InboxEntry[] | undefined, kernelId: KernelId, installationId: string, roomId: string | null): readonly InboxEntry[] {
-  return (inbox ?? []).filter(({ answerable, kernel, card }) => {
-    if (!answerable || kernel.id !== kernelId || card.kind !== "needs_you" || (card.roomId !== "" && card.roomId !== roomId)) return false
-    const { filePick, hostAction, fileExport } = card.interaction
-    return (filePick ?? hostAction ?? fileExport)?.installationId === installationId
-  })
-}
 
 const AppRequestCard = memo(function AppRequestCard({ navigator, entry, keep }: { readonly navigator: Navigator; readonly entry: InboxEntry; readonly keep: (notice: OfferNotice) => void }) {
   const kioskLink = useContext(KioskLinkContext)
