@@ -35,6 +35,7 @@ const askForReload = (document: Document) => { document.dispatchEvent(new docume
 
 export function showTerminalStartupFailure(document: Document, message: string): void {
   document.documentElement.dataset.terminalBoot = "error"
+  document.title = "Chariox — Could not start"
   for (const placeholder of document.querySelectorAll("[data-terminal-boot-placeholder], [data-terminal-loading-delay]")) placeholder.remove()
   const status = document.createElement("p")
   status.className = "terminal-initial-view-error"

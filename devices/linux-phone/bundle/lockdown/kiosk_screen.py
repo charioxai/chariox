@@ -36,8 +36,9 @@ TOUCH_ACTIVITY_COALESCE_SECS = 0.25
 
 MM = "org.freedesktop.ModemManager1"
 VOICE = MM + ".Modem.Voice"
-# MMCallState: RINGING_IN = 3. Wake on incoming call and keep lit while ringing.
+# MMCallState: DIALING=1, RINGING_OUT=2, RINGING_IN=3, ACTIVE=4, HELD=5, WAITING=6, TERMINATED=7.
 MM_CALL_RINGING_IN = 3
+MM_CALL_IN_PROGRESS_STATES = (1, 2, 4, 5, 6)
 
 WLR_OUTPUT_POWER_MANAGER = "zwlr_output_power_manager_v1"
 WLR_OUTPUT_POWER_OFF = 0
@@ -914,6 +915,7 @@ class ScreenGuard:
     use = None
     _use_watch = None
     _blanked = False
+    call_active = False
     _page = None
     _page_source = None
     _neutral = None
@@ -1343,11 +1345,13 @@ class ScreenGuard:
             self._update_calls()
 
     def _update_calls(self, *_):
-        ringing = any(
-            self._cached(proxy, "State") == MM_CALL_RINGING_IN
+        states = [
+            self._cached(proxy, "State")
             for proxy in self._calls.values()
             if proxy
-        )
+        ]
+        ringing = any(state == MM_CALL_RINGING_IN for state in states)
+        self.call_active = any(state in MM_CALL_IN_PROGRESS_STATES for state in states)
         self.controller.on_call_ringing(ringing, time.monotonic())
 
     def dispose(self):

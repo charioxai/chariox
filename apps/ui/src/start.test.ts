@@ -75,6 +75,7 @@ test("showTerminalStartupFailure renders plain recovery notice and clears boot p
       "Local Chariox session could not start. Reload this page, or reopen Chariox on this device. ",
     )
     assert.equal(dom.window.document.documentElement.dataset.terminalBoot, "error")
+    assert.equal(dom.window.document.title, "Chariox — Could not start")
     assert.ok(!dom.window.document.querySelector("[data-terminal-boot-placeholder]"))
     const alert = dom.window.document.querySelector("[role=\"alert\"]")
     assert.ok(alert)

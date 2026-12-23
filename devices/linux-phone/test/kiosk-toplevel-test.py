@@ -178,6 +178,7 @@ class KioskToplevelTests(unittest.TestCase):
             "404 Not Found",
             "403 Forbidden",
             "Aw, Snap! - Chromium",
+            "Chariox — Could not start",
             "522: Connection timed out | Cloudflare",
         ):
             self.assertFalse(kt.classify_toplevel_title(err), err)
@@ -189,8 +190,111 @@ class KioskToplevelTests(unittest.TestCase):
             "Sign in \u00b7 Chariox",
             "Sign in - Google Accounts",
             "Ready - Chromium",
+            f"Chariox{kt.GLASS_REPORT_MARK}{kt.GLASS_ALIVE_MARK}",
         ):
             self.assertTrue(kt.classify_toplevel_title(ok), ok)
+
+    def test_page_hang_watch_reopens_hung_or_crashed_page_and_protects_slow_sleeping_and_call_pages(self):
+        watch = kt.PageHangWatch(hang_secs=25.0, error_reopen_secs=8.0, missing_window_secs=10.0)
+
+        def snap(*, connected=True, has_window=True, status=True, reports=True, page_call=False, alive_mark=False, title_seq=1):
+            return {
+                "connected": connected,
+                "has_window": has_window,
+                "status": status,
+                "reports": reports,
+                "page_call": page_call,
+                "alive_mark": alive_mark,
+                "title_seq": title_seq,
+            }
+
+        # Reporting page that freezes permanently before its first pulse reopens at >= 25 s.
+        early_hang_watch = kt.PageHangWatch(hang_secs=25.0)
+        self.assertIsNone(early_hang_watch.check(snap(title_seq=1, alive_mark=False), now=0.0))
+        self.assertIsNone(early_hang_watch.check(snap(title_seq=1, alive_mark=False), now=24.0))
+        self.assertEqual(early_hang_watch.check(snap(title_seq=1, alive_mark=False), now=25.0), "page_hung")
+
+        # Slow reporting page before its first pulse stays open once the pulse arrives (< 25 s).
+        self.assertIsNone(watch.check(snap(title_seq=1, alive_mark=False), now=0.0))
+        self.assertIsNone(watch.check(snap(title_seq=1, alive_mark=False), now=15.0))
+
+        # First pulse arrives -> refreshes liveness deadline.
+        self.assertIsNone(watch.check(snap(title_seq=2, alive_mark=True), now=20.0))
+        # Slow page stalls 15 s (< 25 s) then pulses again -> must NOT close.
+        self.assertIsNone(watch.check(snap(title_seq=2, alive_mark=True), now=35.0))
+        self.assertIsNone(watch.check(snap(title_seq=3, alive_mark=False), now=36.0))
+        self.assertIsNone(watch.check(snap(title_seq=3, alive_mark=False), now=60.0))
+
+        # Display sleeps for an hour -> never closes; waking grants a full fresh 25 s grace window.
+        self.assertIsNone(watch.check(snap(title_seq=3, alive_mark=False), screen_off=True, now=100.0))
+        self.assertIsNone(watch.check(snap(title_seq=3, alive_mark=False), screen_off=True, now=3700.0))
+        self.assertIsNone(watch.check(snap(title_seq=3, alive_mark=False), screen_off=False, now=3720.0))
+
+        # Page showing a call (GLASS_CALL_MARK) -> NEVER closed even if quiet past 25 s.
+        self.assertIsNone(watch.check(snap(title_seq=3, page_call=True), now=3760.0))
+        # Active voice call on modem -> NEVER closed even without page_call mark.
+        self.assertIsNone(watch.check(snap(title_seq=3, page_call=False), call_active=True, now=3820.0))
+        # After call ends, gets a full fresh 25 s window before hang detection fires.
+        self.assertIsNone(watch.check(snap(title_seq=3, page_call=False), call_active=False, now=3844.0))
+        # Hangs for good -> reopens at >= 25 s.
+        self.assertEqual(watch.check(snap(title_seq=3, page_call=False), call_active=False, now=3845.0), "page_hung")
+
+        # Stuck cover_neutral catches a hung page even without alive_mark (e.g. hung right after start).
+        neutral_watch = kt.PageHangWatch(hang_secs=25.0)
+        self.assertIsNone(neutral_watch.check(snap(title_seq=1, alive_mark=False), cover_neutral=True, now=10.0))
+        self.assertIsNone(neutral_watch.check(snap(title_seq=1, alive_mark=False), cover_neutral=True, now=34.0))
+        self.assertEqual(
+            neutral_watch.check(snap(title_seq=1, alive_mark=False), cover_neutral=True, now=35.0),
+            "cover_neutral_stuck",
+        )
+
+        # Third-party sign-in host (reports=False) is never closed for silence, only on sustained error page.
+        oauth_watch = kt.PageHangWatch(hang_secs=25.0, error_reopen_secs=8.0)
+        self.assertIsNone(oauth_watch.check(snap(title_seq=2, reports=True, alive_mark=True), now=0.0))
+        self.assertIsNone(oauth_watch.check(snap(title_seq=3, reports=False, alive_mark=False), now=1.0))
+        self.assertIsNone(oauth_watch.check(snap(title_seq=3, reports=False, alive_mark=False), now=120.0))
+        self.assertIsNone(oauth_watch.check(snap(title_seq=4, reports=False, status=False), now=121.0))
+        self.assertIsNone(oauth_watch.check(snap(title_seq=4, reports=False, status=False), now=128.0))
+        self.assertEqual(oauth_watch.check(snap(title_seq=4, reports=False, status=False), now=129.0), "error_page")
+
+        # Missing Chromium window for >= 10 s reopens; brief disappearance does not.
+        missing_watch = kt.PageHangWatch(missing_window_secs=10.0)
+        self.assertIsNone(missing_watch.check(snap(has_window=False, status=None, reports=False), now=10.0))
+        self.assertIsNone(missing_watch.check(snap(has_window=False, status=None, reports=False), now=19.0))
+        self.assertEqual(missing_watch.check(snap(has_window=False, status=None, reports=False), now=20.0), "window_missing")
+
+    def test_page_snapshot_tracks_title_sequence_and_alive_mark(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = pathlib.Path(tmp) / "wayland-snap"
+            server = MockToplevelServer(sock_path)
+            self.addCleanup(server.close)
+            watcher = kt.ToplevelWatcher("http://127.0.0.1:45001/terminal?kiosk=1", socket_path=sock_path)
+            self.addCleanup(watcher.close)
+
+            snap0 = watcher.page_snapshot()
+            self.assertTrue(snap0["connected"])
+            self.assertFalse(snap0["has_window"])
+
+            server.emit_toplevel(0xFF000010, "chromium", f"Chariox{kt.GLASS_REPORT_MARK}")
+            time.sleep(0.05)
+            snap1 = watcher.page_snapshot()
+            self.assertTrue(snap1["has_window"])
+            self.assertTrue(snap1["status"])
+            self.assertTrue(snap1["reports"])
+            self.assertFalse(snap1["alive_mark"])
+            self.assertFalse(snap1["page_call"])
+
+            server.emit_title_update(0xFF000010, f"Chariox{kt.GLASS_REPORT_MARK}{kt.GLASS_ALIVE_MARK}")
+            time.sleep(0.05)
+            snap2 = watcher.page_snapshot()
+            self.assertTrue(snap2["alive_mark"])
+            self.assertGreater(snap2["title_seq"], snap1["title_seq"])
+
+            server.emit_title_update(0xFF000010, f"Chariox{kt.GLASS_REPORT_MARK}{kt.GLASS_CALL_MARK}")
+            time.sleep(0.05)
+            snap3 = watcher.page_snapshot()
+            self.assertTrue(snap3["page_call"])
+            self.assertGreater(snap3["title_seq"], snap2["title_seq"])
 
     def test_watcher_grace_period_allows_slow_loads_and_retries_stuck_bare_hosts(self):
         now = [100.0]
