@@ -908,6 +908,27 @@ test('row 1100: headless screencast region closes candidate BrowserEncoder and f
  assert.equal(closedContext,true,'candidate BrowserEncoder isolated world must be closed on probe refusal');
 });
 
+test('row 1742: a region never gets a picture of another size than its page',async()=>{
+ const {RegionScreencast,jpegSize}=await import('./kernel-browser-screencast-region.mjs');
+ const jpeg=(width,height,tail,before=0)=>{const b=Buffer.alloc(before+27+tail.length);b.writeUInt16BE(0xffd8,0);b.writeUInt16BE(0xffe2,2);b.writeUInt16BE(before+2,4);const at=before+6;b.writeUInt16BE(0xffc0,at);b.writeUInt16BE(17,at+2);b[at+4]=8;b.writeUInt16BE(height,at+5);b.writeUInt16BE(width,at+7);b.write(tail,at+9);return b.toString('base64');};
+ assert.deepEqual(jpegSize(jpeg(528,662,'a')),{width:528,height:662});
+ assert.deepEqual(jpegSize(jpeg(528,662,'a',9000)),{width:528,height:662},'also behind a long colour profile');
+ assert.equal(jpegSize('AAAA'),null);
+ const policy={},listeners=new Set(),acks=[],marks=[],connection={subscribe:fn=>(listeners.add(fn),()=>listeners.delete(fn)),send:async method=>{if(method==='Page.screencastFrameAck')acks.push(method);}};
+ const cast=await new RegionScreencast({connection,sessionId:'s',tab:{tab_id:'t',document_id:'d'},width:528,height:662,policy,allowed:p=>p===policy,timing:stage=>marks.push(stage)}).start();
+ const got=[];cast.subscribe(frame=>got.push(frame.data_base64));
+ const send=data=>{for(const fn of listeners)fn({sessionId:'s',method:'Page.screencastFrame',params:{data,sessionId:1,metadata:{timestamp:Date.now()/1000}}});};
+ const old=jpeg(528,328,'old'),right=jpeg(528,662,'new');
+ send(old);
+ assert.deepEqual(got,[],'the old window shape, shrunk, never reaches a region');assert.equal(cast.sample(),null);
+ assert.equal(acks.length,1,'Chrome is told to go on');assert.deepEqual(marks,['region_screencast_other_size']);
+ send(right);
+ assert.deepEqual(got,[right]);assert.equal(cast.sample().data_base64,right);
+ // Never by waiting long enough; a rounding difference is the same page.
+ for(let i=0;i<40;i++)send(old);assert.equal(got.length,1);assert.equal(marks.length,2,'one mark per run of them');
+ send(jpeg(529,661,'rounded'));assert.equal(got.length,2);
+ await cast.close();
+});
 test('row 1742: a video check without an answer is asked again; only a real no ends live video for the document',async()=>{
  const {BrowserEncoder}=await import('./kernel-browser-webcodecs.mjs');
  const {subscribeScreencastRegion}=await import('./kernel-browser-screencast-region.mjs');

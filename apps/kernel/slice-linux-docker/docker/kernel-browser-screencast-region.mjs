@@ -299,10 +299,29 @@ export class ScreencastRegionCapture {
 // replacement (a Vault fill registers its target first) fences at once, and a frame captured at or after a fence never reaches
 // a lease (each frame carries its capture time and the fence generation it was taken under, checked again at publication).
 import {regionProtectionChanged} from './kernel-browser-region-protection.mjs';
+// Row 1742: a JPEG's own size, from its frame header; null when there is none.
+export function jpegSize(base64){
+ for(const bytes of [Buffer.from(base64.slice(0,4096),'base64'),Buffer.from(base64,'base64')]){
+  if(bytes[0]!==0xff||bytes[1]!==0xd8)return null;
+  for(let at=2;at+9<=bytes.length&&bytes[at]===0xff;at+=2+bytes.readUInt16BE(at+2)){
+   const marker=bytes[at+1];
+   if(marker>=0xc0&&marker<=0xcf&&marker!==0xc4&&marker!==0xc8&&marker!==0xcc)return {width:bytes.readUInt16BE(at+7),height:bytes.readUInt16BE(at+5)};
+  }
+ }
+ return null;
+}
 export class RegionScreencast {
  constructor({connection,sessionId,tab,width,height,policy,allowed,quality=80,timing=()=>{},now=()=>Date.now()}){
   Object.assign(this,{connection,sessionId,tab,width,height,policy,allowed,quality,timing,now});
-  this.listeners=new Set();this.latest=null;this.serial=0;this.generation=0;this.fenceAt=0;this.fenced=false;this.closed=false;this.regionRevision=0;this.changedAt=0;
+  this.listeners=new Set();this.latest=null;this.serial=0;this.generation=0;this.fenceAt=0;this.fenced=false;this.closed=false;this.regionRevision=0;this.changedAt=0;this.otherSize=false;
+ }
+ // Row 1742: a still of one region makes Chrome lay the page out at that region's size for a moment, and right after a resize the
+ // old surface comes once more; both arrive here scaled into our bounds. A region's crop does not fit such a picture: the encoder
+ // failed on it, the page took another still, and that spoilt the next stream too. The page's own picture follows by itself.
+ fits(data){
+  const size=jpegSize(data),off=size?Math.max(Math.abs(size.width-this.width),Math.abs(size.height-this.height)):0;
+  if(off>2&&!this.otherSize)this.timing('region_screencast_other_size',performance.timeOrigin+performance.now());
+  return !(this.otherSize=off>2);
  }
  subscribe(fn){this.listeners.add(fn);return()=>this.listeners.delete(fn);}
  // Synchronous: called by the host before a policy replacement takes effect, and on every protection or navigation event.
@@ -316,7 +335,7 @@ export class RegionScreencast {
   if(message.method!=='Page.screencastFrame')return;
   void this.connection.send('Page.screencastFrameAck',{sessionId:message.params?.sessionId},this.sessionId).catch(()=>{});
   const data=message.params?.data,stamp=message.params?.metadata?.timestamp;
-  if(typeof data!=='string'||data.length>4*1024*1024||!Number.isFinite(stamp))return;
+  if(typeof data!=='string'||data.length>4*1024*1024||!Number.isFinite(stamp)||!this.fits(data))return;
   // CDP stamps the frame's capture in seconds since the epoch.
   const frame={data_base64:data,format:'jpeg',width:this.width,height:this.height,capturedAt:stamp*1000,generation:this.generation,document_id:this.tab.document_id,tab_id:this.tab.tab_id,motion:true};
   if(!this.admits(frame))return;

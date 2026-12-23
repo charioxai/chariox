@@ -2856,6 +2856,47 @@ test("Row 1742: a region whose first video check got no answer streams at the ne
     assert(video >= 3, `the next try gives moving pictures (${video})`);
     await host.request({ op: "display_unsubscribe", subscription_id: reply.subscription_id }).catch(() => {});
   }, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+// Row 1742: the page is still busy with its new size when a region's stream starts (Settings opened beside a running film). Chrome's
+// first picture then has the old window's shape. The region waits for the right one; it used to fail on this one and start over.
+test("Row 1742: a region opened while the page is busy with a new size gets only pictures of that size", () => mirrored(
+  '<style>body{margin:0}canvas{position:absolute;left:24px;top:213px;width:480px;height:270px}</style><canvas id="c" width="480" height="270"></canvas><script>const g=document.getElementById("c").getContext("2d");let n=0;(function f(){g.fillStyle=`hsl(${(n++*7)%360},80%,50%)`;g.fillRect(0,0,480,270);requestAnimationFrame(f)})();onresize=()=>{const end=performance.now()+400;while(performance.now()<end);}</script>',
+  async ({ host, tab_id }) => {
+    const { RegionScreencast, ScreencastRegionCapture } = await import("./kernel-browser-screencast-region.mjs"), { BrowserEncoder } = await import("./kernel-browser-webcodecs.mjs");
+    const tab = host.tabs.get(tab_id), { connection, sessionId } = await host.browser.resolvePageTarget(tab.target_id), policy = {}, size = { width: 528, height: 662 };
+    await host.browser.setLayout(tab.target_id, { width: 1066, height: 662 }); await settle(600);
+    await host.browser.setLayout(tab.target_id, size);
+    const source = new RegionScreencast({ connection, sessionId, tab, ...size, policy, allowed: p => p === policy }), sent = [];
+    const off = connection.subscribe(m => { if (m.method === "Page.screencastFrame" && m.sessionId === sessionId) sent.push(m.params.data); });
+    const region = new ScreencastRegionCapture({ shared: { source, ready: source.start() }, tab, scale: 1, policy, rect: { left: 24, top: 213, width: 480, height: 268 }, allowed: p => p === policy }), frames = [];
+    region.subscribe(frame => frames.push(frame)); await region.start(); await settle(1500);
+    const encoder = new BrowserEncoder(host.browser, tab.target_id, null, { preferSoftware: true });
+    try {
+      assert(frames.length > 5, `the region gets pictures (${frames.length} of ${sent.length})`);
+      const video = await encoder.encode(frames[0].data_base64, 2_000_000, true, "avc1.420033", [], { crop: frames[0].crop });
+      assert(video.key && video.data_base64.length > 0, "the first picture given to the encoder holds the whole region");
+      assert(sent[0] !== frames[0]?.data_base64, "fixture: Chrome's first picture was not yet the page at its new size");
+    } finally { off(); await encoder.close(); await region.close(); await source.close(); }
+  }, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+// Row 1742: a still of one region makes Chrome show the whole page at that region's size for a moment, and the stream of the page
+// gets pictures of it. They ended the video, the page asked for another still, and that one ended the next video too.
+test("Row 1742: a still of a region does not spoil the running video of its page", () => mirrored(
+  '<style>body{margin:0}canvas{position:absolute;left:24px;top:213px;width:480px;height:270px}</style><canvas id="c" width="480" height="270"></canvas><script>const g=document.getElementById("c").getContext("2d");let n=0;(function f(){g.fillStyle=`hsl(${(n++*7)%360},80%,50%)`;g.fillRect(0,0,480,270);requestAnimationFrame(f)})()</script>',
+  async ({ host, tab_id }) => {
+    const { RegionScreencast, ScreencastRegionCapture } = await import("./kernel-browser-screencast-region.mjs"), { BrowserEncoder } = await import("./kernel-browser-webcodecs.mjs");
+    const tab = host.tabs.get(tab_id), { connection, sessionId } = await host.browser.resolvePageTarget(tab.target_id), policy = {}, size = { width: 528, height: 662 };
+    await host.browser.setLayout(tab.target_id, size); await settle(600);
+    const source = new RegionScreencast({ connection, sessionId, tab, ...size, policy, allowed: p => p === policy }), sent = [];
+    const off = connection.subscribe(m => { if (m.method === "Page.screencastFrame" && m.sessionId === sessionId) sent.push(m.params.data); });
+    const region = new ScreencastRegionCapture({ shared: { source, ready: source.start() }, tab, scale: 1, policy, rect: { left: 24, top: 213, width: 480, height: 268 }, allowed: p => p === policy }), frames = [];
+    const encoder = new BrowserEncoder(host.browser, tab.target_id, null, { preferSoftware: true });
+    try {
+      await region.start(); await settle(500); region.subscribe(frame => frames.push(frame)); sent.length = 0;
+      for (let i = 0; i < 3; i++) { await connection.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false, clip: { x: 24, y: 213, width: 480, height: 268, scale: 1 } }, sessionId); await settle(250); }
+      assert(frames.length > 5, `the video goes on (${frames.length} of ${sent.length})`);
+      for (const [i, frame] of frames.entries()) assert((await encoder.encode(frame.data_base64, 2_000_000, i === 0, "avc1.420033", [], { crop: frame.crop })).data_base64.length > 0);
+      assert(sent.length > frames.length, "fixture: the stills put pictures of another size into the stream");
+    } finally { off(); await encoder.close(); await region.close(); await source.close(); }
+  }, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
 // R1 review 1 (P1): once a screencast region stops moving, its lossless exact still is the region's own crop at the viewer's
 // density (the presenter accepts only css size x DPR), never the whole viewport.
 for (const dpr of [1, 2]) test(`R1: a screencast region at rest gets its exact still at the region's size (viewer DPR${dpr})`, () => mirrored(
