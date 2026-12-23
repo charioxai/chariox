@@ -1917,7 +1917,8 @@ mod receipt_reconciliation {
 
     // The answer to the submission was lost, the provider signed in again and finished the turn on
     // a new run. The receipt still names the first run: the ending counts all the same, or the
-    // agent shows a running turn for good and the next message waits behind it.
+    // agent shows a running turn for good and the next message waits behind it. A guard: today's
+    // worker first calls such a turn active, and the home then follows its drain.
     #[tokio::test]
     async fn an_ending_on_the_run_after_a_relaunch_settles_a_prompt_whose_acceptance_was_lost() {
         let (fixture, _claim) = reconcile_receipt_answered_by_a_later_run("relaunched", None).await;
