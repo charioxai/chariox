@@ -1374,7 +1374,8 @@ test('Back to a slow page of a restored tab keeps the browser running', () => us
     if (method === 'Page.navigate') { asked++; throw new BrowserControllerError('browser_cdp_timeout', 'browser CDP method Page.navigate timed out after 5000ms'); }
     return send(method, params, session);
   };
-  await host.request({ op: 'input', tab_id: tab.tab_id, generation, document_id: tab.document_id, input: { kind: 'key', key: 'BrowserBack' } });
+  const reply = await host.request({ op: 'input', tab_id: tab.tab_id, generation, document_id: tab.document_id, input: { kind: 'key', key: 'BrowserBack' } });
+  assert.equal(reply.still_loading, true);
   assert.equal(asked, 1);
   assert.equal(host.generation, generation, 'a slow server never restarts the browser');
   assert.ok(host.tabs.has(other.tab_id));
@@ -5913,6 +5914,24 @@ test("row 663: crash-quarantined tab resumed via toolbar Reload (navigate about:
   const afterFwd2 = await host.request({ op: "state" });
   assert.equal(afterFwd2.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/next", "toolbar Reload on a quarantined tab must preserve restored forward history");
 }));
+
+for (const way of ["the reload button", "Ctrl+R"]) test(`${way} brings back a held-back tab whose server answers late`, { timeout: 10000 }, () => using(async (ctx, root) => {
+  const { host, connection } = ctx, tabId = "host-tab-held-slow";
+  await setupQuarantinedHistoryTab(ctx, root, tabId);
+  const before = await host.request({ op: "state" }), send = connection.send;
+  connection.send = async (method, params, session) => {
+    if (["Page.navigate", "Page.getFrameTree", "Runtime.evaluate"].includes(method)) throw new BrowserControllerError("browser_cdp_timeout", `browser CDP method ${method} timed out after 5000ms`);
+    return send(method, params, session);
+  };
+  const target = { tab_id: tabId, generation: before.generation };
+  const reply = await host.request(way === "Ctrl+R"
+    ? { ...target, op: "input", document_id: before.tabs.find(tab => tab.tab_id === tabId).document_id, input: { kind: "key", key: "r", modifiers: 2 } }
+    : { ...target, op: "navigate", url: "about:blank" });
+  assert.equal(reply.still_loading, true);
+  assert.equal(reply.tabs.find(tab => tab.tab_id === tabId).url, "https://example.test/crashed", "the tab keeps the address it loads");
+  assert.equal(host.quarantinedRestoreUrls.has(tabId), false);
+  assert.equal(host.generation, before.generation);
+}, { realCdp: true }));
 
 test("row 663: pressing Back while a tab is still crash-quarantined preserves the held-back URL in forward history and tabs.json", { timeout: 10000 }, () => using(async (ctx, root) => {
   const { host } = ctx;

@@ -328,7 +328,7 @@ export class TabHistoryRegistry {
         }
       }
     } catch (error) {
-      if (committed && navigationStillLoading(error)) return;
+      if (committed && navigationStillLoading(error)) return { still_loading: true };
       restore();
       throw error;
     }

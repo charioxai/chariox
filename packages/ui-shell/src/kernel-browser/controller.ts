@@ -199,7 +199,7 @@ export class KernelBrowserController {
   error: string | null = null
   /** Last failure caused by a direct user action (open, navigate, close, history, mute), distinct from background polls. */
   actionError: { readonly id: number; readonly message: string } | null = null
-  /** The latest navigation's server has not answered yet: Chrome keeps loading and the page appears by itself. */
+  /** The latest navigation left for a document that is not there yet: Chrome keeps loading and the page appears by itself. */
   stillLoading = false
   private actionErrorSeq = 0
   private deliveredActionErrorSeq = 0
@@ -1172,6 +1172,7 @@ export class KernelBrowserController {
     if ((view.client.localDaemonProtocolVersion ?? 0) < browserHeaderMinimumProtocol) {
       this.error = "Update the connected machine to use browser history (protocol 577)."; this.publish(); return
     }
+    this.stillLoading = false
     const key = direction === "back" ? "BrowserBack" : "BrowserForward"
     const attempt = ++this.historyAttempt
     const previewer = this.historyPreviewers.get(view.tab.tab_id)
@@ -1182,10 +1183,12 @@ export class KernelBrowserController {
     const previewed = typeof predictedUrl === "string" && predictedUrl.length > 0 ? Boolean(previewer?.preview(predictedUrl, expectedEpoch)) : false
     const previewEpoch = previewed ? previewer?.epoch() : expectedEpoch
     try {
-      const reply = await view.client.send<{ KernelBrowser?: { result?: { history_url?: string } } }>({ KernelBrowser: { command: { op: "input", tab_id: view.tab.tab_id, generation: view.generation, input: { kind: "key", key } } } })
+      const reply = await view.client.send<{ KernelBrowser?: { result?: { history_url?: string; still_loading?: true } } }>({ KernelBrowser: { command: { op: "input", tab_id: view.tab.tab_id, generation: view.generation, input: { kind: "key", key } } } })
       const historyUrl = reply?.KernelBrowser?.result?.history_url
       if (this.current === view && this.historyAttempt === attempt) {
         const activePreviewer = this.historyPreviewers.get(view.tab.tab_id)
+        // The kernel names the URL only of an entry in another document, and before that document is there.
+        this.stillLoading = reply?.KernelBrowser?.result?.still_loading === true || typeof historyUrl === "string" && historyUrl.length > 0
         if (typeof historyUrl === "string" && historyUrl) {
           if (!previewed || historyUrl !== predictedUrl) {
             if (!activePreviewer?.preview(historyUrl, previewEpoch) && previewed) activePreviewer?.cancel?.(previewEpoch)

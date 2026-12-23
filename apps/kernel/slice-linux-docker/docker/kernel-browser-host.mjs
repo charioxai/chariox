@@ -19,7 +19,7 @@ import { DesktopDisplay } from './kernel-desktop-display.mjs';
 import {displayGeometry as geometry,hostViewport,featureOn,chromeBandHeight,pageBound} from './kernel-browser-geometry.mjs';
 import {DisplayCpuGovernor} from './kernel-browser-cpu-governor.mjs';
 // MD-2: sessionless host adapter over the shared controller/CDP implementation.
-import { classifyNavigationLoadError, navigationStillLoading } from "./browser-controller-compatibility.mjs";
+import { classifyNavigationLoadError, navigationStillLoading, sendNavigation } from "./browser-controller-compatibility.mjs";
 import { AgentToolRefusal, CaptureRefusal, PointerOutsideViewport, ResizeRefusal, UserDomainRefusal, isTransientTabGroupsError } from "./kernel-browser-refusal.mjs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
@@ -1685,28 +1685,28 @@ export class KernelBrowserHost {
     const connection = await this.browser.ensureConnection();
     const sessionId = await this.browser.ensureTargetSession(connection, tab.target_id);
     this.tabHistory.noteTabCreated(tabId, deferred.url);
-    await connection.send("Page.navigate", { url: deferred.url }, sessionId);
+    await sendNavigation(connection, deferred.url, sessionId);
     this.webBotAuthRestoreUrls.delete(tabId);
     tab.url = deferred.url;
     this.stateSignal.notify();
   }
   async resumeQuarantinedRestore(tabId) {
     const url = this.quarantinedRestoreUrls.get(tabId);
-    if (!url) return false;
+    if (!url) return { still_loading: false };
     const tab = this.tabs.get(tabId);
     if (!tab) {
       this.quarantinedRestoreUrls.delete(tabId);
-      return false;
+      return { still_loading: false };
     }
     const connection = await this.browser.ensureConnection();
     const sessionId = await this.browser.ensureTargetSession(connection, tab.target_id);
     this.tabHistory.noteTabCreated(tabId, url);
-    await connection.send("Page.navigate", { url }, sessionId);
+    const sent = await sendNavigation(connection, url, sessionId);
     this.quarantinedRestoreUrls.delete(tabId);
     tab.url = url;
     await this.save().catch(() => {});
     this.stateSignal.notify();
-    return true;
+    return sent;
   }
   async target(command) {
     const started = timestamp();
@@ -2574,9 +2574,12 @@ export class KernelBrowserHost {
       }
       this.header.invalidate(tab.tab_id);
       this.restoredOpeners.delete(tab.tab_id);
-      // Reading the pages waits for the same server: answer with what is known, later state reads bring the new document.
-      if (navigated?.still_loading) return { ...this.observe(this.tabState(), null, scope), still_loading: true };
       const stored = this.tabs.get(tab.tab_id);
+      // Reading the pages waits for the same server: answer with what is known, later state reads bring the new document.
+      if (navigated?.still_loading) {
+        if (stored && (wasDeferred || wasQuarantined)) stored.url = targetUrl;
+        return { ...this.observe(this.tabState(), null, scope), still_loading: true };
+      }
       if (!stored || typeof navigated?.document_id !== 'string' || !navigated.document_id) return withLoadError(this.observe(await this.reconcile(), null, scope));
       // A redirect commits another address: read the committed target, fenced to this document.
       const committed = await this.displayTarget({ generation: this.generation, tab_id: tab.tab_id });
@@ -2621,7 +2624,8 @@ export class KernelBrowserHost {
       if (!observed || observed !== tab.document_id) throw new UserDomainRefusal("stale_reference");
       // Reloading a crash-quarantined tab resumes its saved URL instead of reloading about:blank.
       if (isReloadKey && this.quarantinedRestoreUrls.has(tab.tab_id) && tab.url === 'about:blank') {
-        await this.resumeQuarantinedRestore(tab.tab_id);
+        const resumed = await this.resumeQuarantinedRestore(tab.tab_id);
+        if (resumed.still_loading) return { ...this.observe(this.tabState(), null, scope), still_loading: true };
         return this.observe(await this.reconcile(), null, scope);
       }
       if (isReloadKey && this.browser?.rendererRecovery?.crashed?.has(tab.target_id)) {
@@ -2629,7 +2633,7 @@ export class KernelBrowserHost {
         return this.observe(await this.reconcile(), null, scope);
       }
       const at = timestamp();
-      let dispatched = false, uploadResult, historyUrl = null, contextMenu = null;
+      let dispatched = false, uploadResult, historyUrl = null, stillLoading = false, contextMenu = null;
       // MD-DISPLAY-02/04: input retires exact verification through its epoch.
       // MP-08/MP-10: all physical input keeps bounded video dependencies.
       // Retiring an encoded row on each key forces an IDR and can delay echo
@@ -2701,6 +2705,7 @@ export class KernelBrowserHost {
           const result = await dispatch();
           if (command.input.kind === 'upload') uploadResult = result;
           if (historyKey && typeof result?.history_url === 'string' && result.history_url) historyUrl = result.history_url;
+          if (historyKey) stillLoading = result?.still_loading === true;
           if (result?.context_menu && typeof result.context_menu === 'object') contextMenu = result.context_menu;
           rememberSelection();
           return result;
@@ -2790,7 +2795,7 @@ export class KernelBrowserHost {
             void this.reconcile().catch(() => {});
           }, () => { clearTimeout(watchExpire); });
         }
-        return this.observe({ ...this.tabState(), ...(historyUrl ? { history_url: historyUrl } : {}) }, null, scope);
+        return this.observe({ ...this.tabState(), ...(historyUrl ? { history_url: historyUrl } : {}), ...(stillLoading ? { still_loading: true } : {}) }, null, scope);
       }
       // A human mirror/display click without file upload does not block mirror2's echo drain behind a synchronous
       // Tab-list reconcile: target creation/destruction events and a short background reconcile update state_wait.

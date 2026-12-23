@@ -549,7 +549,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
             windowGeneration={chromeWindow.window_generation} unscaled={liveResize} wanted={windowDemand.wanted} immediate={windowDemand.immediate} displayReady={controller.displayReadinessFor(current.generation, undefined, { windowGeneration: chromeWindow.window_generation, tabId: bandTab.current!.tabId })} onPainted={setWindowPainted} /> : null}
           {pages}
           {leaving ? <div className="kernel-browser-tab-loading" role="progressbar" aria-label={`Loading ${tabLabel(incoming!.tab)}`} aria-busy="true"><span className="kernel-browser-tab-loading-bar" /><span className="kernel-browser-tab-loading-spinner" /></div>
-            : !phone && !nativeBand && headerNavigation.navigating && current ? <div className="kernel-browser-tab-loading" data-same-tab role="progressbar" aria-label={`Loading ${tabLabel(current.tab)}`} aria-busy="true"><span className="kernel-browser-tab-loading-bar" /></div> : null}
+            : !phone && !nativeBand && headerNavigation.navigating && current ? <div className="kernel-browser-tab-loading" role="progressbar" aria-label={`Loading ${tabLabel(current.tab)}`} aria-busy="true"><span className="kernel-browser-tab-loading-bar" /></div> : null}
         </div>
         {nativeBand && native.box && popups?.length && supportsBrowserChromePopups(current.client.localDaemonProtocolVersion) ?
           <ChromePopups client={controller.bandClient() ?? current.client} tabId={bandTab.current!.tabId} generation={current.generation} deviceScaleFactor={current.deviceScaleFactor}

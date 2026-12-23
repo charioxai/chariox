@@ -227,7 +227,7 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
               const historyUrl = knownCrossDocumentHistoryUrl(browser, tab.target_id, nav.liveEntry, nav.currentUrl ?? currentUrl, tab.document_id);
               return historyUrl ? { history_url: historyUrl } : undefined;
             }
-            return undefined;
+            return nav?.still_loading ? { still_loading: true } : undefined;
           }
           const entry = rawHistory?.entries?.[rawHistory?.currentIndex + delta];
           if (!entry) return;
