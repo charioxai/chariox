@@ -19,6 +19,7 @@ import {
   createDataStore,
   decodeWindowResources,
   deviceAreasResource,
+  personDocResource,
   createStore,
   type ClientStorage,
   type KernelId,
@@ -481,8 +482,9 @@ test("the code of Customize comes with the Appearance section, before the first 
 test("Customize whose code did not load says so and offers the reload, instead of a press that does nothing", async t => {
   captureUiErrors(t)
   const harness = makeHarness(t, { kernels: [], areasByKernel: {} })
+  harness.data.put(personDocResource, null, undefined, { themes: {}, appearance: { overrides: {} }, layout: { desktop: { dock: { apps: {} } }, phone: { dock: { apps: {} } } }, deviceOnly: [] })
   await harness.render()
-  for (let i = 0; i < 100 && !harness.shell.querySelector("[data-action='customize']"); i++) await flush()
+  for (let i = 0; i < 100 && !harness.shell.querySelector("[data-action='customize']:enabled"); i++) await flush()
   t.mock.method(customizeChunk, "state", () => "failed")
   t.mock.method(customizeChunk, "load", () => Promise.reject(new Error("Failed to fetch dynamically imported module")))
   await act(async () => { harness.shell.querySelector<HTMLElement>("[data-action='customize']")!.click() })
