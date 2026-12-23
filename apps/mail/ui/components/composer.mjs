@@ -83,6 +83,9 @@ function createChipField(containerEl, inputEl, datalistId, onChange) {
   };
 }
 
+const AUTOSAVE_PAUSE_MS = 1500;
+const AUTOSAVE_LATEST_MS = 6000;
+
 export function createComposerController({
   modalEl,
   titleEl,
@@ -128,6 +131,9 @@ export function createComposerController({
   let isOpen = false;
   let dirty = false;
   let edits = 0;
+  let opened = 0;
+  let typingSince = 0;
+  let saving = Promise.resolve();
   let autosaveTimer = null;
   let activeDraftId = null;
   let activeDraftVersion = 0;
@@ -153,16 +159,32 @@ export function createComposerController({
   const ccField = createChipField(ccWrapEl, ccInputEl, correspondentDatalistEl?.id, markDirty);
   const bccField = createChipField(bccWrapEl, bccInputEl, correspondentDatalistEl?.id, markDirty);
 
+  function setDirty(value) {
+    dirty = value;
+    callbacks.onUnsavedChanges?.(value);
+  }
+
   function markDirty() {
     edits += 1;
-    dirty = true;
+    if (!dirty || !autosaveTimer) typingSince = Date.now();
+    setDirty(true);
     if (autosaveStatusEl) autosaveStatusEl.textContent = 'Unsaved changes';
     clearTimeout(autosaveTimer);
-    autosaveTimer = setTimeout(() => {
-      if (isOpen && dirty && toField.getValues().length > 0) {
-        void saveDraft({ silent: true });
-      }
-    }, 3000);
+    // After a pause, and every few seconds while the person goes on typing.
+    autosaveTimer = setTimeout(saveUnsaved, Math.max(0, Math.min(AUTOSAVE_PAUSE_MS, typingSince + AUTOSAVE_LATEST_MS - Date.now())));
+  }
+
+  /** Saves what is typed and not saved yet. False when the machine did not take it. */
+  async function saveUnsaved() {
+    clearTimeout(autosaveTimer);
+    autosaveTimer = null;
+    if (!isOpen || !dirty || !selectedIdentity) return true;
+    try {
+      await saveDraft({ silent: true });
+      return !filesMissing();
+    } catch {
+      return false;
+    }
   }
 
   subjectInputEl?.addEventListener('input', markDirty);
@@ -696,22 +718,32 @@ export function createComposerController({
     return payload;
   }
 
-  async function saveDraft({ silent = false, asCopy = false } = {}) {
+  // One save at a time: a second one waits for the first, or a new message would become two drafts.
+  function saveDraft(options) {
+    saving = saving.catch(() => {}).then(() => saveNow(options));
+    return saving;
+  }
+
+  async function saveNow({ silent = false, asCopy = false } = {}) {
+    clearTimeout(autosaveTimer);
+    autosaveTimer = null;
     try {
       if (!silent) await filesArrived();
       const prefs = callbacks.getPreferences?.() ?? {};
       const input = buildDraftInput(prefs, { omitDraftId: asCopy });
       const saved = edits;
+      const openThen = opened;
       if (!silent && autosaveStatusEl) autosaveStatusEl.textContent = 'Saving draft…';
       const res = await callBackend('mail_draft', input);
+      if (openThen !== opened) return res;
       activeDraftId = res.draftId;
       activeDraftVersion = res.draftVersion;
-      // What came or was typed while this ran is not in the draft yet.
-      if (saved === edits) dirty = filesMissing();
-      if (autosaveStatusEl) autosaveStatusEl.textContent = `Draft saved (v${res.draftVersion})`;
+      // What was typed while this ran is saved by the timer that typing started. A file still on its way is not in the draft.
+      if (saved === edits) setDirty(filesMissing());
+      if (autosaveStatusEl) autosaveStatusEl.textContent = 'Draft saved';
       return res;
     } catch (err) {
-      if (!silent && autosaveStatusEl) autosaveStatusEl.textContent = err?.message || 'Draft save failed';
+      if (autosaveStatusEl) autosaveStatusEl.textContent = silent ? `Not saved yet. ${err?.message || ''}`.trim() : err?.message || 'Draft save failed';
       throw err;
     }
   }
@@ -765,7 +797,8 @@ export function createComposerController({
       addresses: [...(received?.to ?? []), ...(received?.cc ?? [])].map(normalizeSenderEmail),
     });
     isOpen = true;
-    dirty = false;
+    opened += 1;
+    setDirty(false);
     const restorable = hasRestorableDraftContent(restoreDraft);
     activeDraftId = restorable ? (restoreDraft?.draftId || null) : null;
     activeDraftVersion = restorable ? (restoreDraft?.draftVersion || 0) : 0;
@@ -873,7 +906,8 @@ export function createComposerController({
     if (dictationPending || dictationPhase !== 'idle') void Promise.resolve(dictation?.cancel?.()).catch(() => {});
     resetDictationState();
     isOpen = false;
-    dirty = false;
+    opened += 1;
+    setDirty(false);
     modalEl?.classList.add('hidden');
     callbacks.onClosed?.();
   }
@@ -911,6 +945,11 @@ export function createComposerController({
   }
 
   async function discardDraft() {
+    // Something the person wrote can be brought back; an answer they never touched is just closed.
+    const written = dirty || activeDraftId ? { ...snapshot(), draftId: null, draftVersion: 0 } : null;
+    clearTimeout(autosaveTimer);
+    autosaveTimer = null;
+    await saving.catch(() => {});
     const draftIdToDelete = activeDraftId;
     if (draftIdToDelete) {
       try {
@@ -925,7 +964,7 @@ export function createComposerController({
     activeDraftId = null;
     activeDraftVersion = 0;
     close();
-    callbacks.onDraftDiscarded?.();
+    if (written) callbacks.onDraftDiscarded?.(written);
     return true;
   }
 
@@ -941,32 +980,32 @@ export function createComposerController({
   // Handoff snapshot for `chariox.view.beforeUpdate`
   async function flushBeforeUpdate() {
     if (!isOpen) return null;
-    if (dirty && toField.getValues().length > 0) {
-      try {
-        await saveDraft({ silent: true });
-      } catch {
-        // Still hand off raw editor contents to host so zero typing is lost.
-      }
-    }
+    // Not saved is no loss here: the whole message is handed over.
+    await saveUnsaved();
     return {
       entityId: activeDraftId || 'compose-unsaved',
       baseRevision: String(activeDraftVersion || 0),
-      draft: JSON.stringify({
-        draftId: activeDraftId,
-        draftVersion: activeDraftVersion,
-        accountId: selectedIdentity?.accountId,
-        identityId: selectedIdentity?.id,
-        inReplyTo: replyContext.inReplyTo,
-        references: replyContext.references,
-        to: toField.getValues(),
-        cc: ccField.getValues(),
-        bcc: bccField.getValues(),
-        subject: subjectInputEl?.value || '',
-        isHtmlMode,
-        textBody: plainTextareaEl?.value || '',
-        htmlBody: htmlEditorEl?.innerHTML || '',
-        stagedParts: stagedParts.map(({ arriving: _arriving, failed: _failed, ...part }) => part),
-      }),
+      draft: JSON.stringify(snapshot()),
+    };
+  }
+
+  /** The open message as it is, for `open({ restoreDraft })`. */
+  function snapshot() {
+    return {
+      draftId: activeDraftId,
+      draftVersion: activeDraftVersion,
+      accountId: selectedIdentity?.accountId,
+      identityId: selectedIdentity?.id,
+      inReplyTo: replyContext.inReplyTo,
+      references: replyContext.references,
+      to: toField.getValues(),
+      cc: ccField.getValues(),
+      bcc: bccField.getValues(),
+      subject: subjectInputEl?.value || '',
+      isHtmlMode,
+      textBody: plainTextareaEl?.value || '',
+      htmlBody: htmlEditorEl?.innerHTML || '',
+      stagedParts: stagedParts.map(({ arriving: _arriving, failed: _failed, ...part }) => part),
     };
   }
 
@@ -1094,6 +1133,14 @@ export function createComposerController({
     getActiveDraftId: () => activeDraftId,
     requestClose,
     discardDraft,
+    /** Opens a discarded message again; it is saved again like something just typed. False when another one is open and cannot be saved. */
+    async bringBack(state, written) {
+      if (!(await requestClose())) return false;
+      open(state, { restoreDraft: written });
+      markDirty();
+      return true;
+    },
+    saveUnsaved,
     saveDraft,
     sendMail,
     isOpen: () => isOpen,

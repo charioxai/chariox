@@ -730,6 +730,17 @@ export function createRemoteImagePolicy(initialAllowed = []) {
   };
 }
 
+/** What `mail_draft` takes, from what `mail_draft_get` answered. */
+export function draftInput({ draftId, accountId, identityId, to, cc, bcc, subject, replyTo, inReplyTo, references, textBody, htmlBody, stagedParts }) {
+  return {
+    draftId, accountId, identityId, openCompose: false, to, cc, bcc, subject, references, textBody,
+    ...(replyTo ? { replyTo } : {}),
+    ...(inReplyTo ? { inReplyTo } : {}),
+    ...(htmlBody ? { htmlBody } : {}),
+    parts: stagedParts.map(({ stagedPartId, filename, contentType, disposition, contentId }) => ({ stagedPartId, filename, contentType, disposition, ...(contentId ? { contentId } : {}) })),
+  };
+}
+
 /**
  * Chunks a Uint8Array attachment into `<= 256 KiB` raw chunks for `mail_attachment_stage`.
  */

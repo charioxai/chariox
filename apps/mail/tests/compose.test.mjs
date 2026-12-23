@@ -17,6 +17,9 @@ const received = {
   to: [{ name: 'Alice', address: 'alice@work.example' }, { name: 'Carol', address: 'carol@example.net' }],
 };
 
+const sender = (mail) => mail.locator('#cmp-identity').innerText();
+const text = (mail) => mail.locator('#cmp-plain-body').inputValue();
+
 describe('the sender of a message', inChrome, () => {
   let work;
   let info;
@@ -27,9 +30,6 @@ describe('the sender of a message', inChrome, () => {
     ]);
   });
   after(() => Promise.all([work?.stop(), info?.stop()]));
-
-  const sender = (mail) => mail.locator('#cmp-identity').innerText();
-  const text = (mail) => mail.locator('#cmp-plain-body').inputValue();
 
   for (const [key, title] of [['r', 'Reply'], ['a', 'Reply All'], ['f', 'Forward']]) {
     test(`${title} writes from the account the email reached`, async (t) => {
@@ -88,5 +88,117 @@ describe('the sender of a message', inChrome, () => {
     const { mail } = await work.open(t);
     await mail.click('#btn-compose');
     assert.match(await sender(mail), /alice@example\.com/);
+  });
+});
+
+describe('what the person typed', inChrome, () => {
+  let packed;
+  before(async () => { packed = await startPackedMail(received, { accounts, identitiesByAccount }); });
+  after(() => packed?.stop());
+
+  /** Mail with a machine that keeps drafts by their number. */
+  async function open(t) {
+    const opened = await packed.open(t);
+    await opened.page.evaluate(() => {
+      const kept = window.kept = new Map();
+      window.answers.mail_draft = async (input) => {
+        await window.slow;
+        const draftId = input.draftId ?? `d-${kept.size + 1}`;
+        const draftVersion = (kept.get(draftId)?.draftVersion ?? 0) + 1;
+        kept.set(draftId, { ...input, draftVersion });
+        return { draftId, draftVersion, sendSnapshot: { ...input, draftId } };
+      };
+      window.answers.mail_undo = ({ undoToken }) => ({ undone: kept.delete(undoToken.slice(6)) });
+    });
+    const kept = () => opened.page.evaluate(() => [...window.kept.values()]);
+    const bodies = async (expected, ms = 4000) => {
+      const until = Date.now() + ms;
+      let now;
+      do {
+        now = (await kept()).map((draft) => draft.textBody.split('\n')[0]);
+        if (JSON.stringify(now) === JSON.stringify(expected)) return;
+        await opened.page.waitForTimeout(50);
+      } while (Date.now() < until);
+      assert.deepEqual(now, expected);
+    };
+    const write = async (text) => {
+      await opened.mail.locator('#cmp-plain-body').focus();
+      await opened.page.keyboard.press('Control+Home');
+      await opened.page.keyboard.type(text);
+    };
+    return { ...opened, kept, bodies, write };
+  }
+
+  test('is saved without a recipient, and while the person goes on typing', async (t) => {
+    const { page, mail, bodies, write, kept } = await open(t);
+    await mail.click('#btn-compose');
+    await write('Dear Carol');
+    await bodies(['Dear Carol']);
+    const from = Date.now();
+    while (!(await kept())[0].textBody.startsWith('x') && Date.now() - from < 9000) {
+      await write('x');
+      await page.waitForTimeout(300);
+    }
+    assert.ok(Date.now() - from < 8000, 'someone who never pauses is saved too');
+  });
+
+  test('during a save is saved after it, in the same draft', async (t) => {
+    const { page, mail, bodies, write } = await open(t);
+    await page.evaluate(() => { window.slow = new Promise((done) => { window.saved = done; }); });
+    await mail.click('#btn-compose');
+    await write('one');
+    await page.waitForFunction(() => window.calls.some(([method]) => method === 'mail_draft'));
+    await write('two ');
+    await page.evaluate(() => window.saved());
+    await bodies(['two one']);
+  });
+
+  test('is saved before the window closes', async (t) => {
+    const { page, mail, bodies, write } = await open(t);
+    await mail.click('#btn-compose');
+    await write('Last words');
+    assert.equal(await page.evaluate(() => window.shown.hasUnsavedChanges()), true, 'so the browser asks before a reload');
+    await page.evaluate(() => window.shown.close());
+    await bodies(['Last words'], 0);
+  });
+
+  test('is kept when a discarded message comes back in its place', async (t) => {
+    const { page, mail, bodies, write } = await open(t);
+    await mail.click('#btn-compose');
+    await write('Thrown away');
+    await mail.click('#btn-discard-draft');
+    await mail.locator('#compose-modal.hidden').waitFor({ state: 'attached' });
+    await mail.click('#btn-compose');
+    await write('The next one');
+    await page.evaluate(() => { window.refuse = 'mail_draft'; });
+    await mail.click('#btn-toast-undo');
+    await mail.locator('#compose-autosave', { hasText: /was not saved|Could not save/ }).waitFor({ timeout: 2000 });
+    assert.match(await text(mail), /^The next one/, 'what cannot be saved stays open');
+    await page.evaluate(() => { window.refuse = null; });
+    await mail.click('#btn-toast-undo');
+    await mail.waitForFunction(() => document.getElementById('cmp-plain-body').value.startsWith('Thrown away'), null, { timeout: 2000 });
+    await bodies(['The next one', 'Thrown away']);
+  });
+
+  test('comes back after Discard, with its recipients and its sender', async (t) => {
+    const { page, mail, bodies, write } = await open(t);
+    await mail.click('.msg-row');
+    await mail.locator('.reader-toolbar-group').first().waitFor();
+    await page.keyboard.press('r');
+    await mail.click('#btn-discard-draft');
+    assert.equal(await mail.locator('#toast-bar:not(.hidden)').count(), 0, 'an answer never touched is just closed');
+    await page.keyboard.press('r');
+    await write('It costs ten.');
+    await bodies(['It costs ten.']);
+    await write('Hello Bob. ');
+    await mail.click('#btn-discard-draft');
+    await mail.locator('#compose-modal.hidden').waitFor({ state: 'attached' });
+    await bodies([]);
+    await mail.click('#btn-toast-undo');
+    await mail.locator('#compose-modal:not(.hidden)').waitFor();
+    assert.match(await text(mail), /^Hello Bob\. It costs ten\./);
+    assert.match(await sender(mail), /alice@work\.example/);
+    assert.match(await mail.locator('#cmp-to-wrap').textContent(), /bob@example\.net/);
+    await bodies(['Hello Bob. It costs ten.']);
   });
 });

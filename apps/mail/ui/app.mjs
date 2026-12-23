@@ -24,6 +24,7 @@ import {
   applyFlagPatchToSelection,
   createRemoteImagePolicy,
   describeAccountError,
+  draftInput,
   formatCount,
   pluralize,
   resolveKeyboardShortcut,
@@ -115,7 +116,7 @@ const state = {
   remoteImagePolicy: createRemoteImagePolicy([]),
   // Remote images the kernel loaded on the person's request, by address (chariox.images.load).
   loadedImages: new Map(),
-  lastUndoToken: null,
+  lastUndo: null,
   hostThemeTokens: null,
   syncing: false,
   syncingAccountId: null,
@@ -167,14 +168,15 @@ function setStatus(text) {
 }
 
 let toastTimer = null;
-function showToast(text, { undoToken = null } = {}) {
+/** `undoToken`: what the machine takes back; `undo`: what this page takes back, and says so itself. */
+function showToast(text, { undoToken = null, undo = null } = {}) {
   const bar = el('toast-bar');
   const txt = el('toast-text');
   const undoBtn = el('btn-toast-undo');
   if (!bar || !txt) return;
   txt.textContent = text;
-  state.lastUndoToken = undoToken;
-  undoBtn?.classList.toggle('hidden', !undoToken);
+  state.lastUndo = undo ?? (undoToken ? () => undoOnMachine(undoToken) : null);
+  undoBtn?.classList.toggle('hidden', !state.lastUndo);
   bar.classList.remove('hidden');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
@@ -716,7 +718,10 @@ const composer = createComposerController({
       showToast('Draft saved');
       void refreshAll();
     },
-    onDraftDiscarded: () => showToast('Draft discarded'),
+    onDraftDiscarded: function offer(written) {
+      showToast('Draft discarded', { undo: async () => { if (!(await composer.bringBack(state, written))) offer(written); } });
+    },
+    onUnsavedChanges: (unsaved) => window.chariox?.view?.setUnsavedChanges?.(unsaved),
     onSent: (res) => {
       showToast(res?.sent ? 'Message sent' : `Message queued (${res?.status || 'outbox'})`);
       void refreshAll();
@@ -914,11 +919,13 @@ async function runDelete(rawIds) {
     const confirmLabel = draftIds.length === 0 ? 'Move to Trash' : messageIds.length === 0 ? 'Discard' : 'Delete';
     if (!(await ask({ title: 'Delete', text: promptText, confirmLabel, danger: true }))) return;
   }
-  let discarded = 0;
+  const discardedDrafts = [];
   for (const draftId of draftIds) {
+    const draft = await callBackend('mail_draft_get', { draftId }).catch(() => null);
     const res = await callBackend('mail_undo', { undoToken: `draft:${draftId}` });
-    if (res?.undone) discarded += 1;
+    if (res?.undone) discardedDrafts.push(draft);
   }
+  const discarded = discardedDrafts.length;
   let moveRes = null;
   if (messageIds.length > 0) {
     moveRes = await callBackend('mail_delete', { messageIds });
@@ -929,13 +936,20 @@ async function runDelete(rawIds) {
   }
   if (discarded > 0 && messageIds.length > 0) {
     showToast(`Discarded ${formatCount(discarded, 'draft')} and moved ${formatCount(moveRes?.moved ?? messageIds.length, 'message')} to Trash`, {
-      undoToken: moveRes?.undoToken ?? null,
+      undo: () => restoreDrafts(discardedDrafts, moveRes?.undoToken),
     });
   } else if (discarded > 0) {
-    showToast(`Discarded ${formatCount(discarded, 'draft')}`);
+    showToast(`Discarded ${formatCount(discarded, 'draft')}`, { undo: () => restoreDrafts(discardedDrafts) });
   } else if (messageIds.length > 0) {
     showToast(`Moved ${formatCount(moveRes?.moved ?? messageIds.length, 'message')} to Trash`, { undoToken: moveRes?.undoToken });
   }
+  await refreshAll();
+}
+
+async function restoreDrafts(drafts, undoToken = null) {
+  for (const draft of drafts) if (draft) await callBackend('mail_draft', draftInput(draft));
+  if (undoToken) await callBackend('mail_undo', { undoToken });
+  showToast('Action undone');
   await refreshAll();
 }
 
@@ -1213,14 +1227,18 @@ el('btn-action-cancel')?.addEventListener('click', closeActionModal);
 el('btn-banner-dismiss')?.addEventListener('click', () => showGlobalBanner(''));
 el('btn-toast-close')?.addEventListener('click', () => el('toast-bar')?.classList.add('hidden'));
 el('btn-toast-undo')?.addEventListener('click', async () => {
-  if (!state.lastUndoToken) return;
-  const tok = state.lastUndoToken;
-  state.lastUndoToken = null;
+  const undo = state.lastUndo;
+  if (!undo) return;
+  state.lastUndo = null;
   el('toast-bar')?.classList.add('hidden');
-  await callBackend('mail_undo', { undoToken: tok });
+  await undo();
+});
+
+async function undoOnMachine(undoToken) {
+  await callBackend('mail_undo', { undoToken });
   showToast('Action undone');
   await refreshAll();
-});
+}
 
 el('btn-clear-search')?.addEventListener('click', () => {
   el('search-input').value = '';
@@ -1339,7 +1357,7 @@ document.addEventListener('keydown', (event) => {
       el('search-input')?.select();
       break;
     case 'undo':
-      if (state.lastUndoToken) el('btn-toast-undo')?.click();
+      if (state.lastUndo) el('btn-toast-undo')?.click();
       break;
     case 'help':
       showToast('Shortcuts: j/k next/prev · c compose · r reply · a reply all · f forward · e archive · # delete · s star · / search · u undo');
@@ -1354,6 +1372,12 @@ if (window.chariox?.view?.beforeUpdate) {
     return flushed || undefined;
   });
 }
+
+// What is typed is saved before the window closes, and as soon as the person looks at something else.
+window.chariox?.view?.beforeClose?.(() => composer.saveUnsaved());
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) void composer.saveUnsaved();
+});
 
 function handleHandoffRestore(restore) {
   if (!restore?.draft) return;

@@ -464,8 +464,10 @@ export function createReaderView({
         chip.setAttribute('aria-label', `Save ${att.filename}, ${formatBytes(att.sizeBytes)}`);
         chip.addEventListener('click', async () => {
           chip.disabled = true;
+          size.textContent = 'Saving…';
           await callbacks.onSaveFile(msg.id, att);
           chip.disabled = false;
+          size.textContent = formatBytes(att.sizeBytes);
         });
         const name = document.createElement('span');
         name.textContent = `📎 ${att.filename}`;
