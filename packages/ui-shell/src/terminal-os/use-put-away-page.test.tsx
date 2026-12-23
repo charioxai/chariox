@@ -12,7 +12,7 @@ test("a phone keeps the page of the window put away last for a minute, and only 
   t.mock.timers.enable({ apis: ["setTimeout"] })
   const gone: Record<string, boolean> = {}
   const Page = ({ id, putAway, plays = false }: { readonly id: string; readonly putAway: boolean; readonly plays?: boolean }) => {
-    gone[id] = usePutAwayPage(putAway, () => plays)
+    gone[id] = usePutAwayPage(putAway, plays)
     return null
   }
   const host = document.createElement("div"), root = createRoot(host)
@@ -34,6 +34,16 @@ test("a phone keeps the page of the window put away last for a minute, and only 
     await show("b")
     await show(null, "b")
     assert.equal(gone.b, true, "a playing page stops with its window")
+    await show("a")
+    await show(null)
+    assert.equal(gone.a, false)
+    await show(null, "a")
+    assert.equal(gone.a, true, "a page that starts to play, or a screen that is locked, within the minute ends it")
+    await show(null)
+    await wait(1_000)
+    assert.equal(gone.a, true, "and nothing builds the page again behind the Desk")
+    await show("a")
+    assert.equal(gone.a, false)
   } finally {
     await act(async () => { root.unmount() })
     t.mock.timers.reset()

@@ -92,6 +92,7 @@ export class KernelBrowserController {
     const key = view.attachmentRevision
     if (key === undefined || playing === this.playing.has(key)) return
     if (playing) this.playing.add(key); else this.playing.delete(key)
+    this.publish()
   }
   /** Whether the shown Tab plays video or audio now. */
   get currentPlays(): boolean {

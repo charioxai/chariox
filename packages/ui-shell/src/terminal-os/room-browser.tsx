@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { claimFocus } from "./claim-focus.js"
 import { useActionFailureNotice } from "./data/data-context.js"
 import { reportUiError } from "./ui-error.js"
@@ -20,7 +20,7 @@ import type { BoundRoomBrowserContext } from "@chariox/ui-web-platform/room-brow
 import { LoadingMark } from "./loading-mark.js"
 import { PERSON_BROWSER_KEY, registerRoomBrowserAudio } from "./browser-audio.js"
 import { useScreenBlanked, useScreenLocked } from "./screen-lock-context.js"
-import { batteryMode } from "./battery-mode.js"
+import { useBatteryMode } from "./battery-mode.js"
 import { usePutAwayPage } from "./use-put-away-page.js"
 import { useCompact } from "./use-compact.js"
 import { ActionControl } from "./action-control.js"
@@ -313,9 +313,12 @@ const KernelRoomBrowser = memo(function KernelRoomBrowser({ chooseRoom, selected
     const parked = peekParkedRoomBrowser<KernelBrowserController>(host, kernelId, parkKey)
     return parked ? { controller: parked.controller } : null
   })
+  const controller = browser?.controller
+  const plays = useSyncExternalStore(useCallback((changed: () => void) => controller?.subscribe(changed) ?? (() => {}), [controller]), () => Boolean(controller?.currentPlays), () => false)
+  const unseen = !pageVisible || screenLocked || screenBlanked, saving = useBatteryMode() === "saving"
   // The page itself stays a while with a window that was only put away. Battery saving, a playing page and a dark or locked screen do not keep it.
-  const pageGone = usePutAwayPage(Boolean(givesWay && !visible), () => batteryMode(document) === "saving" || Boolean(browser?.controller.currentPlays))
-  const pageSuspended = Boolean(givesWay && (pageGone || !pageVisible || screenLocked || screenBlanked))
+  const pageGone = usePutAwayPage(Boolean(givesWay && !visible), unseen || saving || plays)
+  const pageSuspended = Boolean(givesWay && (pageGone || unseen))
   const chromeToken = useRef(Symbol("room-browser")).current
   useEffect(() => {
     const publish = () => setBrowserChromeSnapshot(chromeToken, browserSnapshot(browser?.controller ?? null, section.current, kernelId, roomId, hasCardPage))
