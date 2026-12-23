@@ -4,27 +4,53 @@ import { batteryMode } from "./battery-mode.js"
 
 /** A surface that is gone is taken away by its movement's end, and at the latest after this long (ms). */
 const latest = 600
+const leaving = new WeakMap<HTMLElement, () => void>()
+
+interface Leave {
+  /** Keeps its place. */
+  readonly scroller?: HTMLElement
+  /** The surface was in the browser's top layer and goes back there. */
+  readonly topLayer?: boolean
+  /** Gives the surface the look it had while it was open. Returns what takes that look off again. */
+  readonly dress?: () => () => void
+}
 
 /**
- * A closed phone surface moves out instead of vanishing (row 1394). Call it from the layout cleanup of the surface: React then lets go of `layer`,
- * and the same element goes back for the length of its movement, without input, focus or name, so the next touch reaches what is below at once.
- * `scroller` keeps its place. In the saving mode, and where the person wants no movement, the surface is just gone.
+ * A closed phone surface moves out instead of vanishing (row 1394). Call it from the layout cleanup of the surface: React then lets go of `layer`
+ * or hides it, and the same element is shown for the length of its movement, without input, focus or name, so the next touch reaches what is below
+ * at once. In the saving mode, and where the person wants no movement, the surface is just gone.
  */
-export function leaveMoving(layer: HTMLElement, scroller: HTMLElement | null = null, topLayer = false): void {
+export function leaveMoving(layer: HTMLElement, { scroller, topLayer = false, dress }: Leave = {}): void {
   const doc = layer.ownerDocument, host = layer.parentElement
   if (!host || typeof layer.animate !== "function" || batteryMode(doc) === "saving" || !doc.defaultView?.matchMedia?.("(max-width: 700px) and (prefers-reduced-motion: no-preference)")?.matches) return
   const top = scroller?.scrollTop ?? 0
   queueMicrotask(() => {
-    if (layer.isConnected || !host.isConnected) return
+    const kept = layer.isConnected
+    if (kept ? !layer.hidden || leaving.has(layer) : !host.isConnected) return
     for (const named of [layer, ...layer.querySelectorAll("[aria-modal]")]) named.removeAttribute("aria-modal")
     layer.inert = true
     layer.setAttribute("aria-hidden", "true")
     layer.dataset.leaving = ""
-    host.append(layer)
+    const undress = dress?.()
+    if (!kept) host.append(layer)
     if (topLayer && layer.showPopover) { layer.popover = "manual"; layer.showPopover() }
     if (scroller && top) scroller.scrollTop = top
-    const gone = () => { clearTimeout(timer); layer.remove() }
+    const end = (event: AnimationEvent) => { if (event.target === layer && !event.pseudoElement) gone() }
+    const gone = () => {
+      clearTimeout(timer)
+      leaving.delete(layer)
+      layer.removeEventListener("animationend", end)
+      if (!kept) { layer.remove(); return }
+      layer.inert = false
+      layer.removeAttribute("aria-hidden")
+      delete layer.dataset.leaving
+      undress?.()
+    }
     const timer = setTimeout(gone, latest)
-    layer.addEventListener("animationend", event => { if (event.target === layer && !event.pseudoElement) gone() })
+    leaving.set(layer, gone)
+    layer.addEventListener("animationend", end)
   })
 }
+
+/** The surface is opened again while it is still on its way out. */
+export function stopLeaving(layer: HTMLElement): void { leaving.get(layer)?.() }

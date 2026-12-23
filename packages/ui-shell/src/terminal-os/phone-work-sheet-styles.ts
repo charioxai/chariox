@@ -74,8 +74,8 @@ export const phoneWorkSheetStyles = `
     }
     /* A full-height sheet comes up from below like a short one, from the edge of the screen even while the keyboard makes it shorter; closed, every
      * sheet goes down again (phone-leave.ts). */
-    .terminal-os .shell :is(.shell-overlay, .session-flyout-panel) > [data-phone-sheet], .terminal-os .shell .session-flyout-panel[data-phone-sheet] { will-change: transform; }
-    .terminal-os .shell .shell-overlay > [data-phone-sheet]:not([data-sheet-dragging]), .terminal-os .shell .session-flyout-panel[data-phone-sheet]:not([data-sheet-dragging]) {
+    .terminal-os .shell :is(.shell-overlay > *, .session-flyout-panel, .provider-menu)[data-phone-sheet] { will-change: transform; }
+    .terminal-os .shell :is(.shell-overlay > *, .session-flyout-panel, .provider-menu)[data-phone-sheet]:not([data-sheet-dragging]) {
       transition: transform var(--move-duration) cubic-bezier(0.22, 1, 0.36, 1);
       @starting-style { transform: translate3d(0, 100dvh, 0); }
     }
@@ -83,9 +83,9 @@ export const phoneWorkSheetStyles = `
     .terminal-os .shell .shell-overlay[data-has-phone-sheet="true"]:not(.phone-switcher-layer, [data-leaving]) { animation: phone-shade-comes var(--move-duration) cubic-bezier(0.22, 1, 0.36, 1) backwards; }
     /* Put back for its way out, a sheet must not come in once more. */
     .terminal-os .shell [data-leaving], .terminal-os .shell [data-leaving] > * { transition: none !important; }
-    .terminal-os .shell .shell-overlay[data-leaving] { --phone-sheet-level: 0 !important; pointer-events: none; }
+    .terminal-os .shell [data-leaving], .terminal-os .shell [data-leaving] > * { pointer-events: none; }
     .terminal-os .shell :is(.shell-overlay, .phone-menu-scrim)[data-leaving] { animation: phone-shade-leaves var(--move-duration) cubic-bezier(0.3, 0.2, 0.6, 0.9) forwards; }
-    .terminal-os .shell .shell-overlay[data-leaving] > [data-phone-sheet], .terminal-os .shell .provider-menu[data-phone-sheet][data-leaving] { pointer-events: none; animation: phone-sheet-leaves var(--move-duration) cubic-bezier(0.3, 0.2, 0.6, 0.9) forwards; }
+    .terminal-os .shell :is(.shell-overlay[data-leaving] > *, [data-leaving])[data-phone-sheet] { animation: phone-sheet-leaves var(--move-duration) cubic-bezier(0.3, 0.2, 0.6, 0.9) forwards; }
     .terminal-os .shell .phone-menu-scrim { will-change: opacity; }
     .terminal-os .shell .phone-menu-scrim:not([data-sheet-dragging]) {
       transition: opacity var(--move-duration) ease-out;

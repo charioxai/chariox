@@ -630,7 +630,7 @@ test("bindPageGestures caches canvas rect during touch scroll and phoneBrowserSt
 
 test("row 1394: phone sheets, switcher, windows and keyboard move over the whole slide, not in two pictures", () => {
   for (const [name, css] of Object.entries({ phoneShellStyles, phonePromptStyles, phoneWorkSheetStyles, phoneQuickStyles, phoneKeyboardStyles })) {
-    assert.match(css, /transition:[^;]*transform var\(--move-duration\)/, `${name} moves`)
+    assert.match(css, /transition:[^;]*transform var\(--move-duration(?:, 260ms)?\)/, `${name} moves`)
   }
   assert.match(phoneShellStyles, /animation: phone-window-enter var\(--move-duration\)/)
 })

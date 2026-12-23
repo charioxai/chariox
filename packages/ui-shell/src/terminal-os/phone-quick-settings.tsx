@@ -271,7 +271,7 @@ export const QuickSettings = memo(function QuickSettings({ navigator, kernel, st
     return () => {
       if (frame && typeof view?.cancelAnimationFrame === "function") view.cancelAnimationFrame(frame)
       element.close()
-      leaveMoving(element, null, true)
+      leaveMoving(element, { topLayer: true })
     }
   }, [])
   return <dialog ref={dialog} className="phone-quick" aria-label="Quick settings" onCancel={close}
