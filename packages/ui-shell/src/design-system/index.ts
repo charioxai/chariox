@@ -38,3 +38,6 @@ export { toast, useToastStore } from "./toast-store.js"
 export type { ToastTone, ToastItem } from "./toast-store.js"
 
 export { Menu } from "./Menu.js"
+
+export { SteadyTitle } from "./SteadyTitle.js"
+export type { SteadyTitleProps } from "./SteadyTitle.js"

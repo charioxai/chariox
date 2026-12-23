@@ -71,6 +71,8 @@ export const prototypeStyles = `
 .terminal-os .system-window-reference.minimized:not(.active) .icon { opacity: 0.62; }
 .terminal-os .system-window-reference .icon { width: 13px; height: 13px; flex: 0 0 13px; }
 .terminal-os .system-window-reference span { min-width: 0; overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-os .steady-title::before { content: attr(data-width-of); display: block; height: 0; overflow: hidden; visibility: hidden; }
+.terminal-os .steady-title > span { display: block; width: 0; min-width: 100%; text-align: start; }
 .terminal-os .provider-icon { display: inline-block; width: 16px; height: 16px; flex: 0 0 auto; fill: currentColor; }
 .terminal-os .provider-menu { position: absolute; top: calc(100% + var(--tooltip-offset)); right: 0; z-index: 140; width: 224px; overflow: hidden; border: var(--rule); border-color: color-mix(in srgb, var(--line) 84%, var(--ink)); border-radius: calc(var(--density-radius) + 2px); background: var(--panel); color: var(--ink); box-shadow: var(--window-shadow) !important; }
 .terminal-os .tree, .terminal-os .tree ul { margin: 0; padding: 0; list-style: none; }

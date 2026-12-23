@@ -59,8 +59,10 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .phone-controls > :not(.phone-switch-edge) { pointer-events: auto; height: var(--touch-target); border: var(--rule); border-radius: calc(22 * var(--px)); background: color-mix(in srgb, var(--panel) 96%, transparent); backdrop-filter: none; box-shadow: var(--window-shadow) !important; }
   .terminal-os .phone-menu-trigger { flex: 0 0 var(--touch-target); }
   .terminal-os .phone-window-title { flex: 0 1 auto; justify-self: center; display: inline-flex; align-items: center; justify-content: center; width: auto; min-width: calc(var(--density-gap) * 5 + var(--density-pad-block)); max-width: 100%; padding: 0 var(--density-gap); text-align: center; color: var(--ink); }
-  .terminal-os .phone-controls:not([data-folded]) .phone-window-title { margin-inline: auto; }
-  .terminal-os .phone-controls:not([data-folded]):not([data-has-menu-trigger="true"]) .phone-window-title { margin-inline: 0 auto; }
+  /* The title takes the room that is left: a new title is cut with dots and never pushes a button. */
+  .terminal-os .phone-controls:not([data-folded]) .phone-window-title { flex: 1 1 0; }
+  /* A new workflow has no menu until it has its Room: its place is kept. */
+  .terminal-os .phone-controls[data-menu-place] { padding-inline-start: calc(var(--touch-target) + var(--density-pad-block)); }
   .terminal-os .phone-window-title > * { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.33; }
   .terminal-os .phone-window-title strong { font-weight: 600; }
   .terminal-os .phone-status-group { flex: 0 0 auto; min-width: 0; display: flex; align-items: center; padding: 0 calc(var(--px) * 2); }
@@ -72,7 +74,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .phone-status-group .machine-chip > .kernel-status-dot { margin-inline: 0; }
   .terminal-os .phone-status-group .machine-chip > .icon { width: calc(var(--px) * 12); height: calc(var(--px) * 12); }
   .terminal-os .phone-controls[data-has-menu-trigger="true"] .phone-window-title { padding: 0 calc(var(--density-pad-block) * 1.5); }
-  .terminal-os .phone-controls[data-has-menu-trigger="true"] .phone-status-group .machine-chip { max-width: calc(118 * var(--px)); }
+  .terminal-os .phone-status-group .machine-chip { max-width: calc(118 * var(--px)); }
   .terminal-os :is(.phone-bar, .phone-status-group, .phone-controls[data-has-menu-trigger="true"] .phone-status-group) .machine-chip[data-connectivity-state] { max-width: calc(168 * var(--px)); }
   .terminal-os :is(.phone-bar, .phone-status-group) .machine-chip[data-connectivity-state] .machine-chip-status { color: var(--muted); font-weight: 500; }
   .terminal-os .phone-connectivity-notice { position: fixed; inset: calc(var(--system-row-h) + var(--density-gap)) var(--density-gap) auto; z-index: calc(var(--z-toast) + var(--z-modal)); display: flex; justify-content: center; pointer-events: none; }
