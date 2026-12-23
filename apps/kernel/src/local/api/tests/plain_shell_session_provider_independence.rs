@@ -617,6 +617,10 @@ fn default_opencode_agent_without_configured_model_lazily_resolves_go_default_an
 ) {
     crate::test_support::isolated_env_test!();
     let worktree = crate::test_support::TestWorktree::new("lazy-opencode-go-refusal");
+    std::env::set_var(
+        "CHARIOX_OPENCODE_BIN",
+        crate::test_support::opencode_2::write_program(worktree.path()),
+    );
     let harness = LocalRouterTestHarness::new();
     let profile = ensure_unauthenticated_profile(&harness, "opencode", "opencode-1", true);
     set_config(&harness, "providers.default", "opencode");
@@ -894,6 +898,10 @@ fn workflow_invoke_on_default_opencode_agent_without_configured_model_lazily_res
 ) {
     crate::test_support::isolated_env_test!();
     let worktree = crate::test_support::TestWorktree::new("workflow-lazy-opencode-go-refusal");
+    std::env::set_var(
+        "CHARIOX_OPENCODE_BIN",
+        crate::test_support::opencode_2::write_program(worktree.path()),
+    );
     let harness = LocalRouterTestHarness::new();
     let profile = ensure_unauthenticated_profile(&harness, "opencode", "opencode-1", true);
     set_config(&harness, "providers.default", "opencode");

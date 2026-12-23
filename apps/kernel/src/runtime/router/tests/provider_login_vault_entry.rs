@@ -108,6 +108,7 @@ impl Fixture {
         let binary = root.join("opencode");
         std::fs::write(&binary, program).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_support::opencode_2::write_program(&root);
         std::env::set_var("CHARIOX_OPENCODE_BIN", &binary);
         std::env::set_var("CHARIOX_TEST_OPENCODE_GO_USAGE_STATUS", "200");
         let mut config = DaemonConfig::for_tests().with_session_history_root(root.join("history"));

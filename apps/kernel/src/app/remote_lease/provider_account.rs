@@ -871,7 +871,7 @@ exit 2
         credentialless_opencode_placement_then_login(
             vec![crate::account_profile::ProviderAccountMaterializationFile {
                 relative_path: "data/opencode/credentials.json".into(),
-                contents_base64: base64::engine::general_purpose::STANDARD.encode(b"{}"),
+                contents_base64: base64::engine::general_purpose::STANDARD.encode(b"[]"),
             }],
             "remote-opencode-empty-store",
         );
@@ -1596,7 +1596,7 @@ exit 2
             },
             files: vec![crate::account_profile::ProviderAccountMaterializationFile {
                 relative_path: "data/opencode/credentials.json".to_string(),
-                contents_base64: "eyJvcGVuY29kZSI6eyJ0eXBlIjoiYXBpIiwia2V5IjoiIn19".to_string(),
+                contents_base64: "W3siaWQiOiJjcmVkX29wZW5jb2RlIiwiaW50ZWdyYXRpb25JRCI6Im9wZW5jb2RlIiwidmFsdWUiOnsidHlwZSI6ImtleSIsImtleSI6IiJ9fV0=".to_string(),
             }],
             generated_at_ms: 1,
         };
@@ -1656,7 +1656,7 @@ exit 2
             },
             files: vec![crate::account_profile::ProviderAccountMaterializationFile {
                 relative_path: "data/opencode/credentials.json".into(),
-                contents_base64: "eyJvcGVuY29kZSI6eyJ0eXBlIjoiYXBpIiwia2V5IjoiemVuLXNlY3JldCJ9fQ=="
+                contents_base64: "W3siaWQiOiJjcmVkX29wZW5jb2RlIiwiaW50ZWdyYXRpb25JRCI6Im9wZW5jb2RlIiwidmFsdWUiOnsidHlwZSI6ImtleSIsImtleSI6Inplbi1zZWNyZXQifX1d"
                     .into(),
             }],
             generated_at_ms: 1,
@@ -1705,7 +1705,7 @@ exit 2
                 context.clone(),
                 materialization(
                     "opencode-valid",
-                    "eyJvcGVuY29kZSI6eyJ0eXBlIjoiYXBpIiwia2V5IjoiemVuLXNlY3JldCJ9fQ==",
+                    "W3siaWQiOiJjcmVkX29wZW5jb2RlIiwiaW50ZWdyYXRpb25JRCI6Im9wZW5jb2RlIiwidmFsdWUiOnsidHlwZSI6ImtleSIsImtleSI6Inplbi1zZWNyZXQifX1d",
                 ),
             )
             .expect("OpenCode itself should take transferred credentials");
@@ -1720,7 +1720,7 @@ exit 2
                 context.clone(),
                 materialization(
                     "opencode-invalid",
-                    "eyJvcGVuY29kZSI6eyJ0eXBlIjoiYXBpIiwia2V5IjoiIn19",
+                    "W3siaWQiOiJjcmVkX29wZW5jb2RlIiwiaW50ZWdyYXRpb25JRCI6Im9wZW5jb2RlIiwidmFsdWUiOnsidHlwZSI6ImtleSIsImtleSI6IiJ9fV0=",
                 ),
             )
             .expect_err("malformed transferred credentials must fail closed");
@@ -1736,13 +1736,13 @@ exit 2
         assert!(message.contains("not authenticated"), "{message}");
         assert!(message.contains("Provider Accounts"), "{message}");
         assert!(message.contains("OpenCode Zen"), "{message}");
-        assert!(!message.contains("eyJvcGVuY29kZSI"), "{message}");
+        assert!(!message.contains("W3siaWQiOiJjcmVkX29wZW5j"), "{message}");
         let corrected = RemoteLeaseRuntime::new(&mut app)
             .ensure_remote_provider_account(
                 context.clone(),
                 materialization(
                     "opencode-invalid",
-                    "eyJvcGVuY29kZSI6eyJ0eXBlIjoiYXBpIiwia2V5IjoiemVuLXNlY3JldCJ9fQ==",
+                    "W3siaWQiOiJjcmVkX29wZW5jb2RlIiwiaW50ZWdyYXRpb25JRCI6Im9wZW5jb2RlIiwidmFsdWUiOnsidHlwZSI6ImtleSIsImtleSI6Inplbi1zZWNyZXQifX1d",
                 ),
             )
             .expect("corrected materialization should replace the failed fresh replica");
@@ -1767,7 +1767,7 @@ exit 2
                 context,
                 materialization(
                     "opencode-invalid",
-                    "eyJvcGVuY29kZSI6eyJ0eXBlIjoiYXBpIiwia2V5IjoiaG9tZS1yZWZyZXNoIn19",
+                    "W3siaWQiOiJjcmVkX29wZW5jb2RlIiwiaW50ZWdyYXRpb25JRCI6Im9wZW5jb2RlIiwidmFsdWUiOnsidHlwZSI6ImtleSIsImtleSI6ImhvbWUtcmVmcmVzaCJ9fV0=",
                 ),
             )
             .expect("repeated ensure should preserve the authenticated worker profile");
@@ -1909,7 +1909,7 @@ exit 2
         let corrected = ProviderAccountMaterialization {
             files: vec![crate::account_profile::ProviderAccountMaterializationFile {
                 relative_path: "data/opencode/credentials.json".to_string(),
-                contents_base64: "eyJvcGVuY29kZSI6eyJ0eXBlIjoiYXBpIiwia2V5IjoiemVuLXNlY3JldCJ9fQ=="
+                contents_base64: "W3siaWQiOiJjcmVkX29wZW5jb2RlIiwiaW50ZWdyYXRpb25JRCI6Im9wZW5jb2RlIiwidmFsdWUiOnsidHlwZSI6ImtleSIsImtleSI6Inplbi1zZWNyZXQifX1d"
                     .to_string(),
             }],
             ..old
@@ -2032,7 +2032,7 @@ exit 2
         let corrected = ProviderAccountMaterialization {
             files: vec![crate::account_profile::ProviderAccountMaterializationFile {
                 relative_path: "data/opencode/credentials.json".to_string(),
-                contents_base64: "eyJvcGVuY29kZSI6eyJ0eXBlIjoiYXBpIiwia2V5IjoiemVuLXNlY3JldCJ9fQ=="
+                contents_base64: "W3siaWQiOiJjcmVkX29wZW5jb2RlIiwiaW50ZWdyYXRpb25JRCI6Im9wZW5jb2RlIiwidmFsdWUiOnsidHlwZSI6ImtleSIsImtleSI6Inplbi1zZWNyZXQifX1d"
                     .to_string(),
             }],
             ..old
@@ -2074,7 +2074,7 @@ exit 2
             },
             files: vec![crate::account_profile::ProviderAccountMaterializationFile {
                 relative_path: "data/opencode/credentials.json".to_string(),
-                contents_base64: "eyJvcGVuY29kZSI6eyJ0eXBlIjoiYXBpIiwia2V5Ijoiem9tYmllLXRva2VuIn19"
+                contents_base64: "W3siaWQiOiJjcmVkX29wZW5jb2RlIiwiaW50ZWdyYXRpb25JRCI6Im9wZW5jb2RlIiwidmFsdWUiOnsidHlwZSI6ImtleSIsImtleSI6InpvbWJpZS10b2tlbiJ9fV0="
                     .to_string(),
             }],
             generated_at_ms: 1,
@@ -2136,7 +2136,7 @@ exit 2
         let corrected = ProviderAccountMaterialization {
             files: vec![crate::account_profile::ProviderAccountMaterializationFile {
                 relative_path: "data/opencode/credentials.json".to_string(),
-                contents_base64: "eyJvcGVuY29kZSI6eyJ0eXBlIjoiYXBpIiwia2V5IjoiemVuLXNlY3JldCJ9fQ=="
+                contents_base64: "W3siaWQiOiJjcmVkX29wZW5jb2RlIiwiaW50ZWdyYXRpb25JRCI6Im9wZW5jb2RlIiwidmFsdWUiOnsidHlwZSI6ImtleSIsImtleSI6Inplbi1zZWNyZXQifX1d"
                     .to_string(),
             }],
             ..old

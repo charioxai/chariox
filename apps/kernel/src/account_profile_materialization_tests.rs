@@ -496,7 +496,7 @@ fn opencode_auth_store_without_services_counts_as_signed_out() {
         .opencode_profile_has_no_credentials("owner", &source.profile_id)
         .unwrap());
     // An empty native store has no connected service: the same as no file.
-    for empty in ["{}", " {\n}\n"] {
+    for empty in ["[]", " [\n]\n"] {
         fs::write(&auth, empty).unwrap();
         let exported = source.export().unwrap();
         assert_eq!(exported.files.len(), 1, "the empty store is still exported");
@@ -510,7 +510,7 @@ fn opencode_auth_store_without_services_counts_as_signed_out() {
     for held in [
         br#"[{"id":"cred_opencode","integrationID":"opencode","value":{"type":"key","key":"synthetic-key"}}]"#.as_slice(),
         b"not json".as_slice(),
-        b"[]".as_slice(),
+        b"{}".as_slice(),
         b"null".as_slice(),
     ] {
         fs::write(&auth, held).unwrap();
