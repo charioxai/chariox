@@ -62,7 +62,7 @@ export const PhoneInCall = memo(function PhoneInCall({
   readonly handOverUnavailable?: CallAgentUnavailable | null | undefined
   readonly kernelId?: KernelId | undefined
   readonly onLeaveCall?: (() => void) | undefined
-  readonly onHandToAgent?: ((instruction: string) => void) | undefined
+  readonly onHandToAgent?: ((instruction: string) => Promise<boolean>) | undefined
   readonly onOpenVoiceSettings?: (() => void) | undefined
 }) {
   const containerRef = useRef<HTMLDivElement>(null)
@@ -76,7 +76,8 @@ export const PhoneInCall = memo(function PhoneInCall({
   const isAgentHandled = call.handler.kind === "agent" || call.handler.kind === "message_taker"
   const personTalks = call.state === "active" && call.handler.kind === "person" && Boolean(onHandToAgent)
   const canHandOver = personTalks && handOverUnavailable === null
-  const handOver = () => { onHandToAgent?.(instruction.trim()); setInstruction("") }
+  // The words stay for the next press when the agent could not start.
+  const handOver = () => { void onHandToAgent?.(instruction.trim()).then(done => { if (done) setInstruction("") }) }
 
   return (
     <div ref={containerRef} className="phone-incall" data-phone-incall={call.call_id} data-call-state={call.state} data-has-keypad={keypadOpen && !isRingingIn ? "true" : undefined}>

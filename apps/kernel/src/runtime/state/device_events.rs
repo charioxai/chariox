@@ -140,18 +140,23 @@ impl KernelRuntimeState {
             let device = self.device_services();
             let mut network = device.follow(Followed::Area(DeviceArea::Network));
             let mut modem = device.follow(Followed::Area(DeviceArea::Modem));
-            let mut cut = device.mobile_data_cut().await;
-            while calls.call_open() {
+            // A client may have read the call before this watch began: a cut found first is news to it as well.
+            let mut cut = false;
+            loop {
+                // Read before the call's state, so its end is never missed.
                 let seen = calls.changes().sequence();
-                tokio::select! {
-                    () = calls.changes().wait_for_change_after(seen) => {}
-                    () = network.changed() => {}
-                    () = modem.changed() => {}
+                if !calls.call_open() {
+                    break;
                 }
                 let now = device.mobile_data_cut().await;
                 if now != cut {
                     cut = now;
                     calls.changes().record_change();
+                }
+                tokio::select! {
+                    () = calls.changes().wait_for_change_after(seen) => {}
+                    () = network.changed() => {}
+                    () = modem.changed() => {}
                 }
             }
         }

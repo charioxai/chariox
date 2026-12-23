@@ -1126,6 +1126,7 @@ test("row 1801: the call banner on another device hands over with the optional l
   const reason = "Your agent can’t take over: this call cuts the phone’s internet. On Wi-Fi it can."
   const agent = { provider: "claude", model: "demo-model", account_id: null }
   let state: unknown = "ready"
+  let refuse = false
   const commands: unknown[] = []
   const send = kernel.send.bind(kernel)
   kernel.send = async <T,>(request: KernelRequest): Promise<T> => {
@@ -1135,6 +1136,7 @@ test("row 1801: the call banner on another device hands over with the optional l
       return { Call: { result: { event: "status", status: { modem: { state: "watching", modem_id: "0" }, policy: { call_agent: agent }, call_agent: { ...agent, name: "Call agent", state }, open_calls: [{ call, lines: [] }] } } } } as T
     }
     if (command.op === "history") return { Call: { result: { event: "history", calls: [] } } } as T
+    if (refuse && command.op === "hand_to_agent") throw new Error("Your agent is already on another call.")
     if (command.op !== "read") commands.push(command)
     return { Call: { result: { event: "call", call, lines: [], next_seq: 0 } } } as T
   }
@@ -1149,7 +1151,12 @@ test("row 1801: the call banner on another device hands over with the optional l
     setValue.call(line, "Take a message")
     line.dispatchEvent(new line.ownerDocument.defaultView!.Event("input", { bubbles: true }))
   })
+  refuse = true
   await click(`${banner} [data-action='phone-hand-to-agent']`)
+  assert.equal(line.value, "Take a message", "a refusal keeps the words for the next press")
+  refuse = false
+  await click(`${banner} [data-action='phone-hand-to-agent']`)
+  assert.equal(doc.querySelector<HTMLInputElement>(`${banner} [data-hand-over-instruction]`)?.value ?? "", "")
   assert.deepEqual(commands, [{ op: "hand_to_agent", call_id: "call-1801", instruction: "Take a message" }])
 
   state = { unavailable: { reason, remedy: "wifi" } }

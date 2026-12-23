@@ -496,7 +496,7 @@ export const PhoneWindow = memo(function PhoneWindow({
             onHandToAgent={instruction => {
               const callId = activeCall.call_id
               const kernelId = client.kernelId
-              void runAction(async () => {
+              return runAction(async () => {
                 const outcome = await client.handToAgent(callId, instruction || undefined)
                 if (outcome.detail.call.handler.kind === "agent") onReleaseRemoteCall?.(kernelId, callId)
                 return outcome

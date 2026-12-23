@@ -1296,6 +1296,10 @@ test("row 1801: the optional line goes to the agent with the hand-over, and the 
     setValue.call(line, "  Ask for a callback number ")
     line.dispatchEvent(new line.ownerDocument.defaultView!.Event("input", { bubbles: true }))
   })
+  client.handToAgentError = new Error("Your agent is already on another call.")
+  await click("[data-action='phone-hand-to-agent']")
+  assert.equal(line.value, "  Ask for a callback number ", "a refusal keeps the words for the next press")
+  client.handToAgentError = null
   await click("[data-action='phone-hand-to-agent']")
   assert.equal(client.log.at(-1), "hand_to_agent:live-1:Ask for a callback number")
   assert.ok(!host.querySelector("[data-hand-over-instruction]"), "the line leaves with the hand-over")

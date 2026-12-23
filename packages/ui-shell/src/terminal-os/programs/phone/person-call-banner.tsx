@@ -165,7 +165,7 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
   const canHandOver = personTalks && handOverUnavailable === null
   const handOver = () => {
     if (controlsDisabled) return
-    void callAction.run(() => bannerActions.handToAgent(activeCall.call_id, instruction.trim() || undefined)).then(() => setInstruction(""), () => {})
+    void callAction.run(() => bannerActions.handToAgent(activeCall.call_id, instruction.trim() || undefined)).then(done => { if (done) setInstruction("") })
   }
 
   if (expanded) {
