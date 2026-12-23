@@ -796,7 +796,7 @@ impl StopWorld {
 
     /// The window that sent the messages closes, and the person goes on in another one.
     async fn person_takes_another_window(&mut self) {
-        let next = attach_window(&mut self.app.lock().await, &self.session_id);
+        let next = attach_window(&mut *self.app.lock().await, &self.session_id);
         let closed = std::mem::replace(&mut self.attachment_id, next);
         self.dispatch(LocalDaemonRequest::DetachFromSession(
             crate::local::DetachFromSessionRequest {
