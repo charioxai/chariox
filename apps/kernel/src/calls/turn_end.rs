@@ -36,8 +36,9 @@ pub(super) struct FinishedTurn {
 pub(super) struct CallerTurn {
     /// The service ended the turn here, and the caller has not gone on since.
     stopped_at: Option<Instant>,
-    /// The parts the service cut this turn into, and the words of those it has written down.
+    /// The parts the service cut this turn into, those it is done writing down, and their words. A part can have none.
     parts: usize,
+    written: usize,
     lines: Vec<String>,
 }
 
@@ -63,7 +64,15 @@ impl CallerTurn {
             return Some(text);
         }
         self.lines.push(text);
+        self.written += 1;
         None
+    }
+
+    /// The last part had no words (a breath, a click, or not understood): the turn does not wait for them.
+    pub(super) fn wordless(&mut self) {
+        if self.parts > 0 {
+            self.written += 1;
+        }
     }
 
     /// Whether the caller has finished, given the last frame that carried their voice. True once for each turn.
@@ -74,7 +83,7 @@ impl CallerTurn {
     ) -> Option<FinishedTurn> {
         let stopped_at = self.stopped_at?;
         let words_stand =
-            self.lines.len() >= self.parts && !self.lines.last().is_some_and(|l| unfinished(l));
+            self.written >= self.parts && self.lines.last().is_some_and(|line| !unfinished(line));
         let needed = if words_stand {
             FINISHED_SILENCE
         } else {
@@ -98,7 +107,7 @@ impl CallerTurn {
 
     /// What the caller said in a turn that is not over, for a call that ends in the middle of it.
     pub(super) fn take_text(&mut self) -> Option<String> {
-        self.parts = 0;
+        (self.parts, self.written) = (0, 0);
         let lines = std::mem::take(&mut self.lines);
         (!lines.is_empty()).then(|| lines.join(" "))
     }
@@ -212,6 +221,36 @@ mod tests {
         assert_eq!(over_at(&[], 1), 2_000);
         // Only the first of two parts is known: the last words may still be anything.
         assert_eq!(over_at(&["Hi, this is Alex calling."], 2), 2_000);
+    }
+
+    /// A click after the sentence is a part of its own, and the service has no words for it.
+    #[test]
+    fn row1334_a_part_without_words_does_not_hold_the_turn() {
+        let base = Instant::now();
+        let over_at = |line: Option<&str>| {
+            let mut turn = CallerTurn::default();
+            turn.service_stopped(base);
+            if let Some(line) = line {
+                assert_eq!(turn.caller_said(line.to_owned()), None);
+                turn.caller_started();
+                turn.service_stopped(base);
+            }
+            turn.wordless();
+            (0..5_000)
+                .step_by(20)
+                .find(|at| turn.finished(None, base + ms(*at)).is_some())
+                .expect("the turn ends")
+        };
+        assert_eq!(over_at(Some("Can he call me back?")), 500);
+        assert_eq!(over_at(Some("My number is")), 1_500);
+        // Nothing at all was understood: what they said is not known.
+        assert_eq!(over_at(None), 1_500);
+
+        // One that comes after the turn belongs to no turn.
+        let mut turn = CallerTurn::default();
+        turn.wordless();
+        turn.service_stopped(base);
+        assert_eq!(turn.finished(None, base + ms(500)), None);
     }
 
     #[test]

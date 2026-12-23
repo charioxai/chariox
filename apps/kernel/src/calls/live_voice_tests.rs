@@ -2167,9 +2167,23 @@ async fn row1334_a_reply_that_is_ready_early_waits_until_the_caller_has_finished
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     // The service has heard half a second of silence when it tells us.
-    for (text, at_least, at_most) in [
-        ("Can he call me back?", 480, 1_200),
-        ("Mi número es.", 1_480, 2_400),
+    // A click after the sentence is a part without words; the service says so, or that it did not understand it.
+    let click = |words: Value| {
+        vec![
+            json!({"type": "input_audio_buffer.speech_started"}),
+            json!({"type": "input_audio_buffer.speech_stopped"}),
+            words,
+        ]
+    };
+    let empty =
+        json!({"type": "conversation.item.input_audio_transcription.completed", "transcript": ""});
+    let unclear =
+        json!({"type": "conversation.item.input_audio_transcription.failed", "error": {}});
+    for (text, then, at_least, at_most) in [
+        ("Can he call me back?", vec![], 480, 1_200),
+        ("Can he call me today?", click(empty), 480, 1_200),
+        ("Can he call me soon?", click(unclear), 480, 1_200),
+        ("Mi número es.", vec![], 1_480, 2_400),
     ] {
         let before = phone.voice.sink.pcm_bytes().len();
         let mut frames = vec![
@@ -2178,6 +2192,7 @@ async fn row1334_a_reply_that_is_ready_early_waits_until_the_caller_has_finished
             json!({"type": "conversation.item.input_audio_transcription.completed",
                    "transcript": text}),
         ];
+        frames.extend(then);
         frames.extend(reply("Okay."));
         let sent = Instant::now();
         for frame in frames {

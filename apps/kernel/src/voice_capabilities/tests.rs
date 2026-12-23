@@ -248,6 +248,15 @@ fn openai_realtime_codec_parses_ga_server_events() {
         })
     );
     assert_eq!(
+        parse(
+            r#"{"type":"conversation.item.input_audio_transcription.failed","error":{"message":"unclear"}}"#
+        ),
+        Some(DuplexEvent::TranscriptFinal {
+            role: "user".into(),
+            text: String::new(),
+        })
+    );
+    assert_eq!(
         parse(r#"{"type":"input_audio_buffer.speech_started"}"#),
         Some(DuplexEvent::BargeIn)
     );

@@ -1119,7 +1119,12 @@ async fn run_duplex_session(
                         lines.push(role, &text);
                     }
                     Ok(Some(DuplexEvent::TranscriptFinal { role, text })) => {
-                        lines.finish(role, &text).into_iter().for_each(send);
+                        let caller = role == "user";
+                        match lines.finish(role, &text) {
+                            Some(line) => send(line),
+                            None if caller => send(DuplexAction::Mark(DuplexMark::CallerWordless)),
+                            None => {}
+                        }
                     }
                     Ok(Some(DuplexEvent::BargeIn)) => {
                         send(DuplexAction::Mark(DuplexMark::CallerSpeechStarted));

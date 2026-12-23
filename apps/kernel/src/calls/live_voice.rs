@@ -768,6 +768,7 @@ pub async fn run_live_voice(
                             }
                             conversation.set_speaking(response_active || !outbound.is_empty() || held.is_some(), Some(false));
                         }
+                        DuplexMark::CallerWordless => caller_turn.wordless(),
                         DuplexMark::ResponseStarted => {
                             // An answer means the caller's turn is over, also for a service that never marks its end.
                             caller_turn_open = false;

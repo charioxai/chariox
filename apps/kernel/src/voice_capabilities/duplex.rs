@@ -275,6 +275,8 @@ pub trait AgentToolInvoker: Send + Sync {
 pub enum DuplexMark {
     CallerSpeechStarted,
     CallerSpeechStopped,
+    /// The service is done with the words of what the caller said last, and there are none.
+    CallerWordless,
     ResponseStarted,
     ResponseFinished,
 }
@@ -522,6 +524,13 @@ impl OpenAiRealtimeCodec {
                 Some(DuplexEvent::TranscriptFinal {
                     role: "user".into(),
                     text: value.get("transcript")?.as_str()?.to_owned(),
+                })
+            }
+            // Said, but not understood: nothing more comes for it.
+            "conversation.item.input_audio_transcription.failed" => {
+                Some(DuplexEvent::TranscriptFinal {
+                    role: "user".into(),
+                    text: String::new(),
                 })
             }
             "input_audio_buffer.speech_started" => Some(DuplexEvent::BargeIn),
