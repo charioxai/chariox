@@ -240,7 +240,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .phone-agents-backdrop { transition: opacity var(--move-duration) ease-out; }
   .terminal-os .phone-cards { will-change: transform; transition: transform var(--move-duration) cubic-bezier(.22, 1, .36, 1); }
   /* .phone-switcher-layer is opaque, so fading the 4 shell layers beneath it only burns per-frame invalidation work. */
-  .terminal-os .shell.variant-a .agents-panel[data-phone-start-panel] { transition: transform var(--move-duration) cubic-bezier(.22, 1, .36, 1); }
+  .terminal-os .shell.variant-a .agents-panel[data-phone-start-panel] { will-change: transform, opacity; animation: phone-sheet-comes var(--move-duration) cubic-bezier(.22, 1, .36, 1); transition: transform var(--move-duration) cubic-bezier(.22, 1, .36, 1); }
   @keyframes phone-start-leaves { to { transform: translate3d(0, 100dvh, 0); } }
   @keyframes phone-start-shade-leaves { to { opacity: 0; } }
   .terminal-os .shell .agents-panel-host > [data-leaving] { pointer-events: none; }
@@ -252,7 +252,6 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   @starting-style {
     .terminal-os :is(.phone-switcher-layer, .phone-agents-backdrop) { opacity: 0; }
     .terminal-os .phone-cards { transform: scale(1.08); }
-    .terminal-os .shell.variant-a .agents-panel[data-phone-start-panel] { transform: translate3d(0, 100dvh, 0); }
   }
 }
 @media (max-width: 700px) and (prefers-reduced-motion: reduce) {

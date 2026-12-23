@@ -91,7 +91,7 @@ test("row 1394: no style holds or outranks the way out of a phone surface", () =
 
 test("row 1394: every phone sheet has the one shade of the design tokens, starts at the screen's edge and leaves together with its shade", () => {
   assert.match(phoneWorkSheetStyles, /\.shell-overlay\[data-has-phone-sheet="true"\] \{ background: var\(--sheet-shade\); \}/)
-  assert.match(phoneWorkSheetStyles, /@starting-style \{ transform: translate3d\(0, 100dvh, 0\); \}/)
+  assert.match(phoneWorkSheetStyles, /@keyframes phone-sheet-comes \{ 0% \{ opacity: 0\.01; transform: none; \} 0\.1% \{ opacity: 1; transform: translate3d\(0, var\(--sheet-way, 100dvh\), 0\); \} \}/, "drawn unseen in its place first, then up from the edge")
   const curve = (name: string) => new RegExp(`animation: ${name} var\\(--move-duration\\) (cubic-bezier\\([^)]*\\))`).exec(phoneWorkSheetStyles)?.[1]
   assert.ok(curve("phone-sheet-leaves")); assert.equal(curve("phone-shade-leaves"), curve("phone-sheet-leaves"))
 })
