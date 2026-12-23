@@ -54,6 +54,9 @@ struct Worker {
     /// The ended first turn's last output and completion, not collected yet: only they tell that
     /// it is over, and the worker would tie them to the prompt it gets next.
     rest: bool,
+    /// The home was sent that rest. As the real one, the worker keeps it under its number, apart
+    /// from what it says next, and repeats it to a question that does not name the number.
+    rest_sent: bool,
     /// A healthy worker: the stop ends the run at once.
     ends_at_stop: bool,
     /// The answer with the first turn's completion is on its way and does not arrive yet.
@@ -66,7 +69,8 @@ struct Worker {
     receipt_asked: bool,
     /// The home's Room and agent.
     home: (String, String),
-    /// A later prompt arrived while the first one's run still worked or its rest was still there.
+    /// A later prompt arrived while the first one's run still worked or its rest was not sent yet,
+    /// or the rest was repeated after that prompt.
     overlapped: bool,
     /// The worker keeps this one run for every prompt.
     one_run: Option<crate::provider::RuntimeProviderRun>,
@@ -255,7 +259,7 @@ impl Worker {
                 let first = self.submitted.is_empty();
                 self.overlapped |= !first
                     && (!self.first_run_over
-                        || self.rest
+                        || (self.rest && !self.rest_sent)
                         || self.acknowledged < self.said.len() as u64);
                 self.submitted.push(home_prompt_id.clone());
                 if first && self.first_submit == Answer::Never {
@@ -391,6 +395,7 @@ impl Worker {
                     return Some(Ok(self.drain_one_run(run, acknowledged_projection_sequence)));
                 }
                 self.rest &= acknowledged_projection_sequence == 0;
+                self.overlapped |= self.rest && self.submitted.len() > 1;
                 if self.first_run_over && provider_run_id == run_of(&self.submitted[0]) {
                     return Some(Ok(rest_of_first_turn(
                         &self.home,
@@ -512,6 +517,7 @@ impl StopWorld {
             submitted: Vec::new(),
             cancelled: Vec::new(),
             rest: false,
+            rest_sent: false,
             ends_at_stop: false,
             holds_completion: false,
             receipt_stays_active: false,
@@ -572,6 +578,7 @@ impl StopWorld {
                         while worker.lock().unwrap().holds_completion {
                             sleep(Duration::from_millis(5)).await;
                         }
+                        worker.lock().unwrap().rest_sent = true;
                     }
                     if matches!(
                         &answer,
@@ -792,6 +799,17 @@ impl StopWorld {
         }
     }
 
+    async fn home_shows(&self, text: &str) -> bool {
+        self.app
+            .lock()
+            .await
+            .operational_history_store()
+            .load_session_history_entries(&self.session_id, Some(&self.agent_id))
+            .expect("the home's history should be readable")
+            .iter()
+            .any(|entry| entry.text.contains(text))
+    }
+
     fn owed_stops(&self) -> usize {
         self.router.runtime_state().unstopped_worker_runs_for_test()
     }
@@ -927,7 +945,19 @@ fn an_ending_on_its_way_while_the_home_ends_the_turn_still_counts() {
         world.stop_turn(&first).await;
         world.worker.lock().unwrap().holds_completion = false;
         world.waiting_message_runs(&waiting).await;
+        world
+            .until(
+                "the home names the number of the ending it took",
+                Duration::from_secs(10),
+                |worker| !worker.rest,
+            )
+            .await;
         assert!(!world.worker.lock().unwrap().overlapped);
+        assert!(
+            !world.home_shows("late answer of the stopped turn").await,
+            "nothing of the stopped turn appears under the next message"
+        );
+        assert_eq!(world.worker.lock().unwrap().submitted, [first, waiting]);
         assert_eq!(world.owed_stops(), 0);
         world.end().await;
     });
