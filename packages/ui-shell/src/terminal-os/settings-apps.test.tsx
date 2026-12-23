@@ -110,7 +110,7 @@ test("row 1163: reopening Settings > Apps renders remembered installations on th
   assert.equal(container.querySelector("[data-settings-installed-app='inst-bg']")?.getAttribute("data-app-state"), "Background · Paused")
 })
 
-test("Row 1637: Settings > Apps shows Browser as Stopped when signed-in sites reports the browser is stopped, and Running when ready", async t => {
+test("Row 1637: Settings > Apps shows Browser as Stopped when signed-in sites reports the browser is stopped, and Running once it started", { timeout: 30_000 }, async t => {
   const kernelId = "k-1637" as KernelId
   const kernel: OutlineKernel = {
     id: kernelId,
@@ -165,18 +165,8 @@ test("Row 1637: Settings > Apps shows Browser as Stopped when signed-in sites re
     "Browser state label must say Stopped (not Running) when browser is stopped",
   )
 
-  // Now switch host to report ready and remount with a fresh host reference to reload.
+  // The person starts the Browser beside this page, which stays open.
   browserReply = { KernelBrowser: { result: { state: "ready", sites: [] } } }
-  const readyHost = { ...host } as Parameters<typeof AppsSettings>[0]["host"]
-  await act(async () => {
-    root.render(
-      <DataProvider store={store}>
-        <SelectedMachineContext.Provider value={{ kernel, select: () => undefined }}>
-          <AppsSettings kernels={[kernel]} host={readyHost} navigator={navigator} openApp={() => {}} />
-        </SelectedMachineContext.Provider>
-      </DataProvider>,
-    )
-  })
   await shown("[data-signed-in-sites-empty]")
   assert.equal(
     container.querySelector("[data-settings-app='browser'] [data-settings-app-state]")?.textContent,

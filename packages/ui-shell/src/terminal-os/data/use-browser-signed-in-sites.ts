@@ -9,6 +9,7 @@ import {
   type KernelId,
 } from "@chariox/terminal-domain"
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
+import { pollWhileVisible } from "../visible-poll.js"
 import { useKeyedAction } from "./use-action.js"
 
 export type BrowserSitesState =
@@ -42,31 +43,34 @@ export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kerne
     setByKernel(previous => {
       const current = previous.get(id)
       const next = updater(current)
-      if (next === current) return previous
+      if (next === current || (current && next.status === current.status && JSON.stringify(next.sites) === JSON.stringify(current.sites))) return previous
       const updated = new Map(previous)
       updated.set(id, next)
       return updated
     })
   }, [])
 
-  const loadOne = useCallback(async (id: KernelId) => {
-    if (!host) return
+  /** Says whether the machine answered. A repeated read (`again`) shows nothing until its answer is there. */
+  const loadOne = useCallback(async (id: KernelId, again = false): Promise<boolean> => {
+    if (!host) return false
     const seq = (seqRef.current.get(id) ?? 0) + 1
     seqRef.current.set(id, seq)
     const isCurrent = () => mountedRef.current && hostRef.current === host && activeIdsRef.current.has(id) && seqRef.current.get(id) === seq
     // Keep last-known site rows visible during background refreshes instead of flashing empty loading.
-    updateKernelState(id, previous => (hasKnownSites(previous) ? previous! : { status: "loading", sites: [] }))
+    if (!again) updateKernelState(id, previous => (hasKnownSites(previous) ? previous! : { status: "loading", sites: [] }))
     const link = host.open(id)
     try {
       const client = await link.client
       const reply = await client.send(browserSignedInSitesRequest, { timeoutMs: 15_000, retryOnTimeout: false })
-      if (!isCurrent()) return
+      if (!isCurrent()) return true
       const parsed = parseBrowserSignedInSitesReply(reply)
       updateKernelState(id, () => ({ status: parsed.state, sites: parsed.sites }))
+      return true
     } catch {
-      if (!isCurrent()) return
+      if (!isCurrent()) return false
       // Keep last-known site rows when a background refresh fails; only show error when nothing was loaded yet.
       updateKernelState(id, previous => (hasKnownSites(previous) ? previous! : { status: "error", sites: [] }))
+      return false
     } finally {
       await link.close().catch(() => {})
     }
@@ -114,6 +118,16 @@ export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kerne
     }
   }, [host, idsKey, loadOne])
 
+  // The machine does not tell when its Browser starts or stops: ask again while the person looks at the page.
+  useEffect(() => {
+    if (!host || !idsKey) return
+    const ids = idsKey.split("\0") as KernelId[]
+    return pollWhileVisible(async () => {
+      const answered = await Promise.all(ids.map(id => loadOne(id, true)))
+      if (!answered.includes(true)) throw Error("no machine answered")
+    }, { intervalMs: 5000, immediate: false })
+  }, [host, idsKey, loadOne])
+
   const markSigningOut = (key: string, active: boolean) => setSigningOut(previous => {
     const next = new Set(previous)
     if (active) next.add(key); else next.delete(key)
@@ -157,7 +171,7 @@ export function useBrowserSignedInSites(host: RoomBrowserHost | undefined, kerne
   return {
     byKernel,
     signingOut,
-    refresh: (id: KernelId) => loadOne(id),
+    refresh: async (id: KernelId): Promise<void> => { await loadOne(id) },
     signOut: signOutAction.run,
   }
 }
