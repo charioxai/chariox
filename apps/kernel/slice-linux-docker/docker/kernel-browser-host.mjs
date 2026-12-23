@@ -118,11 +118,19 @@ const SHOWN_IDLE_CHECK_MS = 5_000;
 // while leaving <audio> / Web Audio music playing on Home or behind another tab (Row 1566).
 const PAUSE_VIDEO_EXPRESSION = `(() => {
   let paused = 0;
+  let pausedAudible = 0;
   let audioPlaying = 0;
   const visit = (doc) => {
     if (!doc) return;
     for (const video of doc.querySelectorAll('video')) {
-      try { if (!video.paused) { video.pause(); paused++; } } catch {}
+      try {
+        if (!video.paused) {
+          const audible = !video.muted && (video.volume ?? 1) > 0;
+          video.pause();
+          paused++;
+          if (audible) pausedAudible++;
+        }
+      } catch {}
     }
     for (const audio of doc.querySelectorAll('audio')) {
       try { if (!audio.paused && !audio.muted) audioPlaying++; } catch {}
@@ -132,7 +140,7 @@ const PAUSE_VIDEO_EXPRESSION = `(() => {
     }
   };
   visit(document);
-  return { paused, audioPlaying };
+  return { paused, pausedAudible, audioPlaying };
 })()`;
 // A group's mark: a dot at rest, a spinner while the agent acts, and "needs you" while a card asks the person to act in one of its Tabs.
 const SPINNER = ['◐', '◓', '◑', '◒'], IDLE_MARK = '●', NEEDS_MARK = '▲';
@@ -2002,9 +2010,12 @@ export class KernelBrowserHost {
   parsePauseVideoResult(evalResult) {
     const raw = evalResult?.result?.value;
     if (typeof raw === 'object' && raw !== null) {
-      return { pausedCount: Number(raw.paused ?? 0), audioPlaying: Number(raw.audioPlaying ?? 0) };
+      const pausedCount = Number(raw.paused ?? 0);
+      const pausedAudibleCount = raw.pausedAudible !== undefined ? Number(raw.pausedAudible) : pausedCount;
+      return { pausedCount, pausedAudibleCount, audioPlaying: Number(raw.audioPlaying ?? 0) };
     }
-    return { pausedCount: Number(raw ?? 0), audioPlaying: 0 };
+    const pausedCount = Number(raw ?? 0);
+    return { pausedCount, pausedAudibleCount: pausedCount, audioPlaying: 0 };
   }
   async pauseUnwatchedMedia() {
     if (this.running || !this.browser) return;
@@ -2030,12 +2041,14 @@ export class KernelBrowserHost {
         continue;
       }
       if (now - unwatchedSince < this.unwatchedMediaPauseMs || this.mediaPausedTargets.has(tab.target_id) || this.frozenTargets.has(tab.target_id)) continue;
+      // Already confirmed playing background music and still audible: avoid waking JS every 5 s until audio stops or tab is muted.
+      if (this.audioPlayingTargets.has(tab.target_id) && tab.audible && !tab.muted) continue;
       try {
         const { connection, sessionId } = await this.browser.resolvePageTarget(tab.target_id);
         if (this.running || this.isTabActiveOrProtected(tab)) continue;
         const evalResult = await connection.send('Runtime.evaluate', { expression: PAUSE_VIDEO_EXPRESSION, returnByValue: true }, sessionId);
-        const { pausedCount, audioPlaying } = this.parsePauseVideoResult(evalResult);
-        const keepsAudio = !tab.muted && (audioPlaying > 0 || (pausedCount === 0 && Boolean(tab.audible)));
+        const { pausedCount, pausedAudibleCount, audioPlaying } = this.parsePauseVideoResult(evalResult);
+        const keepsAudio = !tab.muted && (audioPlaying > 0 || (pausedAudibleCount === 0 && Boolean(tab.audible)));
         if (keepsAudio) {
           this.audioPlayingTargets.add(tab.target_id);
         } else {
@@ -2047,7 +2060,7 @@ export class KernelBrowserHost {
           this.mediaPausedTargets.add(tab.target_id);
           this.frozenTargets.set(tab.target_id, entry);
           if (tab.target_id === this.activeTarget) this.frozen = entry;
-          if (tab.audible) {
+          if (pausedAudibleCount > 0 && tab.audible) {
             tab.audible = false;
             this.stateSignal.notify();
           }
@@ -2079,15 +2092,15 @@ export class KernelBrowserHost {
         const { connection, sessionId } = await this.browser.resolvePageTarget(tab.target_id);
         if (this.running || tab.target_id === this.activeTarget || this.isTabActiveOrProtected(tab) || this.isTabPlayingBackgroundAudio(tab) || this.frozenTargets.has(tab.target_id)) continue;
         const evalResult = await connection.send('Runtime.evaluate', { expression: PAUSE_VIDEO_EXPRESSION, returnByValue: true }, sessionId).catch(() => null);
-        const { pausedCount, audioPlaying } = this.parsePauseVideoResult(evalResult);
-        if (!tab.muted && (audioPlaying > 0 || (pausedCount === 0 && Boolean(tab.audible)))) {
+        const { pausedCount, pausedAudibleCount, audioPlaying } = this.parsePauseVideoResult(evalResult);
+        if (!tab.muted && (audioPlaying > 0 || (pausedAudibleCount === 0 && Boolean(tab.audible)))) {
           this.audioPlayingTargets.add(tab.target_id);
           continue;
         }
         if (this.running || tab.target_id === this.activeTarget || this.isTabActiveOrProtected(tab) || this.frozenTargets.has(tab.target_id)) continue;
         await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
         this.frozenTargets.set(tab.target_id, { connection, sessionId, targetId: tab.target_id });
-        if (pausedCount > 0 && tab.audible) {
+        if (pausedAudibleCount > 0 && tab.audible) {
           tab.audible = false;
           this.stateSignal.notify();
         }
