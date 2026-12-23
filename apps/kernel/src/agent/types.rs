@@ -892,6 +892,46 @@ impl AgentInstance {
         self.account_profile = normalized_agent_account_profile(account_profile);
     }
 
+    /// Puts the default account of that provider in the place of the matching one, wherever this
+    /// agent names it.
+    pub(crate) fn fallback_account_profile_to_default(
+        &mut self,
+        provider_family: Option<&str>,
+        mut matches_profile: impl FnMut(&str) -> bool,
+    ) -> bool {
+        let mut changed = false;
+        if crate::provider::canonical_provider_family(&self.provider) == provider_family
+            && matches_profile(self.provider_account_profile())
+        {
+            // A native session belongs to the account it began on.
+            self.provider_resume_state = self.provider_resume_state.after_profile_change(
+                &self.provider,
+                self.provider_account_profile(),
+                &self.provider,
+                "default",
+            );
+            self.set_account_profile(None);
+            changed = true;
+        }
+        // Another account chosen for after the turn stays chosen.
+        if self.pending_profile.as_ref().is_some_and(|pending| {
+            crate::provider::canonical_provider_family(&pending.provider) == provider_family
+                && matches_profile(&pending.account_profile)
+        }) {
+            self.pending_profile = None;
+            changed = true;
+        }
+        for substitute in &mut self.substitutes {
+            if crate::provider::canonical_provider_family(&substitute.provider) == provider_family
+                && matches_profile(substitute.account_profile.as_deref().unwrap_or("default"))
+            {
+                substitute.account_profile = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn set_execution_mode_override(&mut self, execution_mode: Option<AgentExecutionMode>) {
         self.execution_mode_override = execution_mode;
     }

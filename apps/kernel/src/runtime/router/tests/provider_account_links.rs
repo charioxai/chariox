@@ -422,8 +422,12 @@ async fn refused_removal_with_bound_agent_does_not_cancel_running_login() {
     .await
     .expect_err("bound agent must still block account removal");
     assert!(
-        error.to_string().contains("assigned to agent(s)"),
+        error.to_string().contains("still uses this account"),
         "{error}"
+    );
+    assert_eq!(
+        crate::transport::kernel_protocol::map_kernel_error(&error).code,
+        "provider_account_in_use",
     );
     assert!(
         router
@@ -438,6 +442,281 @@ async fn refused_removal_with_bound_agent_does_not_cancel_running_login() {
         serde_json::json!({ "CancelProviderLogin": { "login_id": login_id } }),
     )
     .await;
+    router.runtime_state().shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn row_1809_broken_unauthenticated_trial_bound_agent_falls_back_to_default_on_removal() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let root = crate::test_support::TestWorktree::new("row-1809-broken-fallback");
+    std::env::set_var("CHARIOX_HOME", root.path().join("state"));
+    std::env::set_var("HOME", root.path().join("home"));
+    let config = DaemonConfig::for_tests().with_session_history_root(root.path().join("history"));
+    let router = CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap())),
+        4,
+    );
+    let profile = router
+        .provider_account_profiles
+        .create_managed("local", "codex", "broken-trial")
+        .unwrap();
+    let created = request(
+        &router,
+        serde_json::json!({
+            "CreateSession": root.session_request()
+                .with_alias("Design")
+                .with_agent_defaults(
+                    crate::session::SessionAgentDefaults::new("codex")
+                        .with_account_profile(&profile.profile_id)
+                )
+        }),
+    )
+    .await
+    .expect("session bound to broken trial should be created");
+    let LocalDaemonResponse::SessionCreated { session, .. } = created else {
+        panic!("expected SessionCreated");
+    };
+    let agent_id = session.agents()[0].id().to_string();
+
+    let removed = request(
+        &router,
+        serde_json::json!({
+            "RemoveProviderAccountProfile": {
+                "provider": "codex",
+                "account_profile": profile.profile_id,
+            }
+        }),
+    )
+    .await
+    .expect("removing never-signed-in broken trial must succeed and fall back bound agent");
+    assert!(matches!(
+        removed,
+        LocalDaemonResponse::ProviderAccountProfileRemoved { .. }
+    ));
+
+    let state = request(
+        &router,
+        serde_json::json!({ "GetSessionState": { "session_id": session.id() } }),
+    )
+    .await
+    .expect("session state should load");
+    let LocalDaemonResponse::SessionState { session, .. } = state else {
+        panic!("expected SessionState");
+    };
+    let agent = session
+        .agents()
+        .iter()
+        .find(|entry| entry.id() == agent_id)
+        .expect("agent should still exist");
+    assert_eq!(
+        agent.provider_account_profile(),
+        "default",
+        "bound agent must fall back to the default account"
+    );
+    let notices = router
+        .runtime_state()
+        .session_notices_for_test(session.id());
+    assert!(
+        notices
+            .iter()
+            .any(|text| text.contains("fell back to the default") && text.contains("broken-trial")),
+        "Room must record a clear fallback notice, got {notices:?}",
+    );
+    router.runtime_state().shutdown_cleanup().await.unwrap();
+}
+
+/// A Room whose agent uses a new account, and that account's id and the agent's.
+async fn room_on_a_new_account(
+    root: &crate::test_support::TestWorktree,
+) -> (CommandRouter, String, String) {
+    std::env::set_var("CHARIOX_HOME", root.path().join("state"));
+    std::env::set_var("HOME", root.path().join("home"));
+    let config = DaemonConfig::for_tests().with_session_history_root(root.path().join("history"));
+    let router = CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap())),
+        4,
+    );
+    let account = router
+        .provider_account_profiles
+        .create_managed("local", "codex", "second")
+        .unwrap()
+        .profile_id;
+    let created = request(
+        &router,
+        serde_json::json!({
+            "CreateSession": root.session_request()
+                .with_alias("Design")
+                .with_agent_defaults(
+                    crate::session::SessionAgentDefaults::new("codex")
+                        .with_account_profile(&account)
+                )
+        }),
+    )
+    .await
+    .expect("the Room should be created");
+    let LocalDaemonResponse::SessionCreated { session, .. } = created else {
+        panic!("expected SessionCreated");
+    };
+    let agent = session.agents()[0].id().to_string();
+    (router, account, agent)
+}
+
+async fn assert_removal_refused_and_agent_unchanged(
+    router: &CommandRouter,
+    account: &str,
+    agent: &str,
+    why: &str,
+) {
+    let agent_before = router.runtime_state().agent(agent).unwrap();
+    let error = request(
+        router,
+        serde_json::json!({
+            "RemoveProviderAccountProfile": { "provider": "codex", "account_profile": account }
+        }),
+    )
+    .await
+    .expect_err(why);
+    assert_eq!(
+        crate::transport::kernel_protocol::map_kernel_error(&error).code,
+        "provider_account_in_use",
+        "{why}: {error}",
+    );
+    assert_eq!(
+        router.runtime_state().agent(agent).unwrap(),
+        agent_before,
+        "{why}: the agent stays as it was",
+    );
+    assert!(
+        router
+            .provider_account_profiles
+            .get("local", "codex", account)
+            .is_ok(),
+        "{why}: the account stays",
+    );
+}
+
+#[tokio::test]
+async fn an_account_that_once_signed_in_keeps_its_agents_whatever_its_state_is_now() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let root = crate::test_support::TestWorktree::new("row-1809-once-signed-in");
+    let (router, account, agent) = room_on_a_new_account(&root).await;
+    let observe = |state| {
+        router
+            .provider_account_profiles
+            .update_observation("local", "codex", &account, state, None, None, None, None)
+            .unwrap();
+    };
+    observe(ProviderAccountAuthState::Authenticated);
+    for state in [
+        ProviderAccountAuthState::Error,
+        ProviderAccountAuthState::Unknown,
+        ProviderAccountAuthState::Expired,
+    ] {
+        observe(state);
+        assert_removal_refused_and_agent_unchanged(
+            &router,
+            &account,
+            &agent,
+            &format!("{state:?} after a sign-in"),
+        )
+        .await;
+    }
+    router
+        .provider_account_profiles
+        .mark_logged_out("local", "codex", &account)
+        .unwrap();
+    assert_removal_refused_and_agent_unchanged(&router, &account, &agent, "signed out").await;
+    router.runtime_state().shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_account_of_an_agent_on_another_machine_is_not_removed() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let root = crate::test_support::TestWorktree::new("row-1809-other-machine");
+    let (router, account, agent) = room_on_a_new_account(&root).await;
+    router
+        .app
+        .lock()
+        .await
+        .agents
+        .bind_remote_execution(
+            &agent,
+            crate::agent::RemoteAgentBinding {
+                worker_kernel_id: "other-kernel".to_string(),
+                worker_machine_id: "other-machine".to_string(),
+                execution_lease_id: "lease".to_string(),
+                leased_agent_id: "leased-agent".to_string(),
+                active_worker_provider_run_id: None,
+                relay_url: None,
+                relay_token: None,
+                relay_peer_protocol_version: None,
+                worker_worktree_id: None,
+            },
+        )
+        .unwrap();
+    assert_removal_refused_and_agent_unchanged(&router, &account, &agent, "other machine").await;
+    router.runtime_state().shutdown_cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn row_1809_in_use_removal_refusal_names_room_in_plain_words() {
+    crate::test_support::isolated_env_test!();
+    let _env = crate::env_lock::lock();
+    let root = crate::test_support::TestWorktree::new("row-1809-in-use-room");
+    std::env::set_var("CHARIOX_HOME", root.path().join("state"));
+    std::env::set_var("HOME", root.path().join("home"));
+    let config = DaemonConfig::for_tests().with_session_history_root(root.path().join("history"));
+    let router = CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap())),
+        4,
+    );
+    let linked_dir = root.path().join("linked-codex");
+    std::fs::create_dir_all(&linked_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&linked_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let profile = router
+        .provider_account_profiles
+        .link_existing("local", "codex", "work-acct", &linked_dir)
+        .unwrap();
+    request(
+        &router,
+        serde_json::json!({
+            "CreateSession": root.session_request()
+                .with_alias("Design")
+                .with_agent_defaults(
+                    crate::session::SessionAgentDefaults::new("codex")
+                        .with_account_profile(&profile.profile_id)
+                )
+        }),
+    )
+    .await
+    .expect("session should be created");
+
+    let error = request(
+        &router,
+        serde_json::json!({
+            "RemoveProviderAccountProfile": {
+                "provider": "codex",
+                "account_profile": profile.profile_id,
+            }
+        }),
+    )
+    .await
+    .expect_err("linked profile in use must refuse removal");
+    assert_eq!(
+        error.to_string(),
+        "An agent in Room design still uses this account. Choose another account for it or stop it, then remove."
+    );
+    assert_eq!(
+        crate::transport::kernel_protocol::map_kernel_error(&error).code,
+        "provider_account_in_use",
+    );
     router.runtime_state().shutdown_cleanup().await.unwrap();
 }
 

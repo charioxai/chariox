@@ -1323,6 +1323,10 @@ struct StoredProviderAccountProfile {
     /// Only same-kernel copies depend on another registration; remote provenance is independent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_credential_source: Option<String>,
+    /// Whether a check ever found this account signed in. `None` on records written before this
+    /// was kept: nobody knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signed_in_once: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1626,6 +1630,7 @@ impl ProviderAccountProfileRegistry {
                 managed_context_replica: None,
                 transferred_from: None,
                 local_credential_source: None,
+                signed_in_once: None,
             });
             changed = true;
         }
@@ -2016,6 +2021,9 @@ impl ProviderAccountProfileRegistry {
         let profile = &mut document.profiles[profile_index];
         let previous_identity = profile.public.identity_summary.take();
         profile.public.auth_state = auth_state;
+        if auth_state == ProviderAccountAuthState::Authenticated {
+            profile.signed_in_once = Some(true);
+        }
         profile.public.auth_error = matches!(
             auth_state,
             ProviderAccountAuthState::Error | ProviderAccountAuthState::Expired
@@ -2045,6 +2053,9 @@ impl ProviderAccountProfileRegistry {
             }
             // One native credential has one authentication state, including across aliases.
             peer.public.auth_state = result.auth_state;
+            if auth_state == ProviderAccountAuthState::Authenticated {
+                peer.signed_in_once = Some(true);
+            }
             peer.public.auth_error = result
                 .auth_error
                 .as_ref()
@@ -2481,6 +2492,7 @@ impl ProviderAccountProfileRegistry {
             managed_context_replica: None,
             transferred_from: None,
             local_credential_source: None,
+            signed_in_once: Some(false),
         });
         self.persist_locked(&document)?;
         Ok(profile)
@@ -2559,6 +2571,7 @@ impl ProviderAccountProfileRegistry {
             managed_context_replica: None,
             transferred_from: None,
             local_credential_source: None,
+            signed_in_once: None,
         });
         self.persist_locked(&document)?;
         Ok(profile)
@@ -2628,6 +2641,7 @@ impl ProviderAccountProfileRegistry {
             managed_context_replica: None,
             transferred_from: None,
             local_credential_source: None,
+            signed_in_once: None,
         });
         self.persist_locked(&document)?;
         Ok(profile)
@@ -3521,6 +3535,44 @@ impl ProviderAccountProfileRegistry {
         Ok(())
     }
 
+    /// An account made here whose sign-in never worked and that holds no credential: no agent can
+    /// have run on it. An account that worked once, or of which that is not known, is none.
+    pub(crate) fn is_failed_sign_in_trial(
+        &self,
+        owner_user_id: &str,
+        provider: &str,
+        profile_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let provider = normalize_provider(provider)?;
+        let stored = {
+            let document = self.read_document()?;
+            resolve_stored_profile(&document, owner_user_id, provider, profile_id)?.clone()
+        };
+        let public = &stored.public;
+        let never_signed_in = match public.auth_state {
+            ProviderAccountAuthState::NotConfigured => stored.signed_in_once != Some(true),
+            ProviderAccountAuthState::Unknown | ProviderAccountAuthState::Error => {
+                stored.signed_in_once == Some(false)
+            }
+            ProviderAccountAuthState::Authenticated | ProviderAccountAuthState::Expired => false,
+        };
+        Ok(never_signed_in
+            && !public.is_default
+            && public.origin == ProviderAccountProfileOrigin::CharioxCreated
+            && !stored.materialized_replica
+            && public.identity_summary.is_none()
+            && public.plan.is_none()
+            && !public
+                .services
+                .iter()
+                .any(|service| service.auth_state == ProviderAccountAuthState::Authenticated)
+            && !crate::provider::provider_account_credential_registered(
+                owner_user_id,
+                provider,
+                &public.profile_id,
+            )?)
+    }
+
     /// A lease replica of a home Claude account carries no credential file:
     /// the worker refuses one and the home supplies its token to every launch.
     /// A deployment replica must carry one and validate it first.
@@ -4324,6 +4376,7 @@ impl ProviderAccountProfileRegistry {
                 managed_context_replica: managed_context_binding,
                 transferred_from: None,
                 local_credential_source: None,
+                signed_in_once: None,
             });
             public
         };
@@ -4452,6 +4505,7 @@ impl ProviderAccountProfileRegistry {
                 managed_context_replica: None,
                 transferred_from: None,
                 local_credential_source: replaced.local_credential_source,
+                signed_in_once: None,
             };
         } else {
             document.profiles.remove(index);

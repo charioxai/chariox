@@ -375,6 +375,43 @@ impl KernelRuntimeOwnedState {
         Ok(agent)
     }
 
+    pub(super) fn fallback_broken_provider_account_agents(
+        &self,
+        bindings: &[(String, String, String)],
+        provider: &str,
+        profile_label: &str,
+        matches_profile: impl Fn(&str) -> bool,
+    ) -> Result<(), DaemonError> {
+        let provider_family = crate::provider::canonical_provider_family(provider);
+        let provider_display = crate::provider::provider_descriptor(provider)
+            .map(|descriptor| descriptor.display_name)
+            .unwrap_or(provider);
+        for (session_id, agent_id, agent_label) in bindings {
+            let updated = {
+                let mut agents = self.agent_store.write();
+                let Ok(mut agent) = agents.get_agent(agent_id) else {
+                    continue;
+                };
+                if !agent.fallback_account_profile_to_default(provider_family, &matches_profile) {
+                    continue;
+                }
+                agents.restore_agent(agent)
+            };
+            self.persist_agent_profile_record(&updated)?;
+            let _ = self.session_snapshot(session_id);
+            self.record_notice(
+                session_id,
+                Some(agent_id),
+                self.attachment_store
+                    .list_session_attachment_ids(session_id),
+                format!(
+                    "{agent_label} fell back to the default {provider_display} account because \"{profile_label}\" could not sign in and was removed."
+                ),
+            );
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn commit_remote_agent_profile_update(
         &self,

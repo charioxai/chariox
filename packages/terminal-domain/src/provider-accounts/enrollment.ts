@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {
   createProviderAccountProfileRequest,
+  deleteProviderAccountProfileDataRequest,
+  removeProviderAccountProfileRequest,
 } from "@chariox/kernel-transport/provider-account-requests"
 
 import type { VaultEntry } from "../vault/entries.js"
@@ -96,8 +98,19 @@ export async function enrollProviderAccount(
   const profile = responseField<{ provider: string; profile_id: string }>(created, "ProviderAccountProfile", "profile")
   requireProviderAccountScope(dependencies)
   if (profile.provider !== request.provider || typeof profile.profile_id !== "string" || !profile.profile_id) throw Error("Machine returned an invalid provider account profile.")
-  const login = await signInProviderAccount(dependencies, { ...profile, label: request.label }, request.method)
-  return { login, kernelRef: dependencies.kernelRef }
+  try {
+    const login = await signInProviderAccount(dependencies, { ...profile, label: request.label }, request.method)
+    return { login, kernelRef: dependencies.kernelRef }
+  } catch (failure) {
+    // Do not leave an unauthenticated half-account behind when starting sign-in fails.
+    if (dependencies.currentKernelRef() === dependencies.kernelRef) {
+      await dependencies
+        .send(deleteProviderAccountProfileDataRequest(profile.provider, profile.profile_id))
+        .catch(() => dependencies.send(removeProviderAccountProfileRequest(profile.provider, profile.profile_id)))
+        .catch(() => undefined)
+    }
+    throw failure
+  }
 }
 
 function responseField<T>(response: Record<string, unknown>, variant: string, field: string): T {

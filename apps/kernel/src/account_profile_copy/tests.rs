@@ -714,6 +714,7 @@ fn agy_copy_unsupported_provider_gives_honest_error_while_signed_out_keeps_sign_
                     managed_context_replica: None,
                     transferred_from: None,
                     local_credential_source: None,
+                    signed_in_once: None,
                 });
             }
             registry.persist_locked(&document).unwrap();

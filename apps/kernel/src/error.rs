@@ -82,6 +82,8 @@ pub(crate) fn format_duplicate_provider_account_message(
 pub enum DaemonError {
     #[error("An account named {label} already exists. Choose another name.")]
     ProviderAccountNameTaken { label: String },
+    #[error("{message}")]
+    ProviderAccountInUse { message: String },
     #[error(
         "{}",
         format_duplicate_provider_account_message(provider, existing_label)

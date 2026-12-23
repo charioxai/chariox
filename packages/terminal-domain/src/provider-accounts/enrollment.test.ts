@@ -10,6 +10,7 @@ import {
   providerLoginVaultEntries,
   providerLoginVaultOrigin,
 } from "./enrollment.js"
+import { providerAccountFailure } from "./failure.js"
 import type { VaultEntry } from "../vault/entries.js"
 
 test("enrollment starts login for the exact newly created profile and chosen method", async () => {
@@ -93,4 +94,38 @@ test("the offered Vault entries are the owner's secrets bound to exactly that si
     entry("agent-made", { ownerCreated: false, kind: "Generated password" }), entry("card", { kind: "Payment card", usage: "Asks before every payment" }),
   ], "https://opencode.ai")
   assert.deepEqual(offered.map(item => item.id), ["key", "password"])
+})
+
+test("row 1809: failed StartProviderLogin deletes the half-created profile and rethrows the start error", async () => {
+  const requests: unknown[] = []
+  const startError = Object.assign(new Error("codex not found"), { code: "provider_executable_not_found" })
+  await assert.rejects(
+    () => enrollProviderAccount({
+      currentKernelRef: () => "kernel-a",
+      kernelRef: "kernel-a",
+      protocolVersion: 567,
+      send: async (request) => {
+        const req = request as Record<string, unknown>
+        requests.push(req)
+        if ("CreateProviderAccountProfile" in req) {
+          return { ProviderAccountProfile: { profile: { provider: "codex", profile_id: "half-created" } } }
+        }
+        if ("StartProviderLogin" in req) {
+          throw startError
+        }
+        return { ProviderAccountProfileDataDeleted: { profile: { provider: "codex", profile_id: "half-created" } } }
+      },
+    }, { provider: "codex", label: "Broken", method: "device_code" }),
+    (err: unknown) => err === startError,
+  )
+  assert.deepEqual(requests, [
+    { CreateProviderAccountProfile: { provider: "codex", label: "Broken" } },
+    { StartProviderLogin: { provider: "codex", account_profile: "half-created", method: "device_code" } },
+    { DeleteProviderAccountProfileData: { provider: "codex", account_profile: "half-created", confirmation_profile_id: "half-created" } },
+  ])
+})
+
+test("row 1809: providerAccountFailure preserves plain-word provider_account_in_use refusal naming the Room", () => {
+  const message = "An agent in Room Design still uses this account. Choose another account for it or stop it, then remove."
+  assert.equal(providerAccountFailure({ code: "provider_account_in_use", message }), message)
 })

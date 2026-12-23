@@ -321,6 +321,7 @@ const AddDialog = memo(function AddDialog({ model, kernel, provider: initial, on
   const [label, setLabel] = useState("")
   const [method, setMethod] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
   const supported = supportedProviders.some(entry => entry.id === provider)
   const options = supported ? supportedProviders : [...supportedProviders, ...providerAccountProviders().filter(entry => entry.id === provider)]
   const methods = providerLoginMethodOptions(provider)
@@ -330,27 +331,29 @@ const AddDialog = memo(function AddDialog({ model, kernel, provider: initial, on
     event.preventDefault()
     const name = label.trim()
     if (!canSubmit || !name) return
+    setError(null)
     setBusy(true)
     model.add({ provider, label: name, method: methodFor(kernel, chosen.value) })
       .then(login => onStarted({ provider, profile_id: login.account_profile, label: name }, login, chosen.value))
-      .catch(failure => { reportUiError("accounts.add", failure); setBusy(false) })
+      .catch(failure => { reportUiError("accounts.add", failure); setError(reason(failure)); setBusy(false) })
   }
   return (
     <Overlay label="Add account" className="app-popup settings-account-popup" layer="app-popup-layer" onClose={() => { if (!busy) onClose() }}>
       <form data-add-account className="app-popup-body" onSubmit={submit}>
         <div className="room-setup-list">
           <label className="room-setup-row"><span className="room-setup-label">Provider</span>
-            <select className="ui-select" aria-label="Provider" disabled={busy} value={provider} onChange={event => { setProvider(event.target.value); setMethod(null) }}>{options.map(entry => <option key={entry.id} value={entry.id}>{entry.label}</option>)}</select></label>
+            <select className="ui-select" aria-label="Provider" disabled={busy} value={provider} onChange={event => { setProvider(event.target.value); setMethod(null); setError(null) }}>{options.map(entry => <option key={entry.id} value={entry.id}>{entry.label}</option>)}</select></label>
           <label className="room-setup-row"><span className="room-setup-label">Name</span>
-            <input className="ui-input" aria-label="Name" data-autofocus required disabled={busy} maxLength={80} autoComplete="off" value={label} onChange={event => setLabel(event.target.value)} /></label>
+            <input className="ui-input" aria-label="Name" data-autofocus required disabled={busy} maxLength={80} autoComplete="off" value={label} onChange={event => { setLabel(event.target.value); setError(null) }} /></label>
           <label className="room-setup-row"><span className="room-setup-label">Sign in with</span>
             {methods.length > 1
-              ? <select className="ui-select" aria-label="Sign in with" disabled={busy} value={chosen.value} onChange={event => setMethod(event.target.value)}>{methods.map(entry => <option key={entry.value} value={entry.value}>{entry.label}</option>)}</select>
+              ? <select className="ui-select" aria-label="Sign in with" disabled={busy} value={chosen.value} onChange={event => { setMethod(event.target.value); setError(null) }}>{methods.map(entry => <option key={entry.value} value={entry.value}>{entry.label}</option>)}</select>
               : <span className="settings-account-fixed">{chosen.label}</span>}</label>
         </div>
+        {error ? <p className="settings-account-error" role="alert" data-add-account-error>{error}</p> : null}
         <footer className="dialog-actions">
           <button type="button" className="button-secondary" disabled={busy} onClick={onClose}>Cancel</button>
-          <button type="submit" className="button-inverted" disabled={!canSubmit}>{busy ? "Adding…" : "Add & sign in"}</button>
+          <button type="submit" className="button-inverted" disabled={!canSubmit}>{busy ? "Adding…" : error ? "Try again" : "Add & sign in"}</button>
         </footer>
       </form>
     </Overlay>
@@ -359,15 +362,18 @@ const AddDialog = memo(function AddDialog({ model, kernel, provider: initial, on
 
 const RemoveDialog = memo(function RemoveDialog({ model, account, onClose, notify }: { readonly model: ProviderAccountsModel; readonly account: ProviderAccountIdentity; readonly onClose: () => void; readonly notify: (message: string) => void }) {
   const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
   const remove = () => {
+    setError(null)
     setBusy(true)
-    model.remove(account).then(() => { notify(`Removed ${account.label}`); onClose() }).catch(failure => { reportUiError("accounts.remove", failure); setBusy(false) })
+    model.remove(account).then(() => { notify(`Removed ${account.label}`); onClose() }).catch(failure => { reportUiError("accounts.remove", failure); setError(reason(failure)); setBusy(false) })
   }
   return (
     <Overlay label={`Remove ${account.label}`} className="app-popup settings-account-popup" layer="app-popup-layer" onClose={() => { if (!busy) onClose() }}>
       <div className="app-popup-body" data-remove-account>
         <p>Remove this {providerLabel(account.provider)} account from this machine?</p>
         <p className="settings-account-hint">Its provider data stays on the machine.</p>
+        {error ? <p className="settings-account-error" role="alert" data-remove-account-error>{error}</p> : null}
         <footer className="dialog-actions">
           <button type="button" className="button-secondary" data-autofocus disabled={busy} onClick={onClose}>Cancel</button>
           <button type="button" className="button-danger settings-account-remove" data-solid="true" disabled={busy} onClick={remove}><Icon name="trash" /><span>Remove account</span></button>

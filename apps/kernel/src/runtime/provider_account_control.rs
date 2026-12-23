@@ -312,13 +312,7 @@ async fn execute_profile_removal(
         let account_profile = account_profile.clone();
         let confirmation_profile_id = confirmation_profile_id.clone();
         tokio::task::spawn_blocking(move || {
-            let profile = ensure_profile_has_no_active_agents_or_runs(
-                &runtime_for_checks,
-                &registry,
-                &owner_user_id,
-                &provider,
-                &account_profile,
-            )?;
+            let profile = registry.get(&owner_user_id, &provider, &account_profile)?;
             if let Some(confirmation_profile_id) = confirmation_profile_id.as_deref() {
                 registry.ensure_managed_profile_deletable(
                     &owner_user_id,
@@ -334,6 +328,7 @@ async fn execute_profile_removal(
                     false,
                 )?;
             }
+            agents_of_removed_profile(&runtime_for_checks, &registry, &owner_user_id, &profile)?;
             Ok::<_, DaemonError>(profile)
         })
         .await
@@ -358,13 +353,6 @@ async fn execute_profile_removal(
         } else {
             profile.profile_id.as_str()
         };
-        ensure_profile_idle(
-            &runtime_for_checks,
-            &registry,
-            &owner_user_id,
-            &profile.provider,
-            target_profile,
-        )?;
         if let Some(confirmation_profile_id) = confirmation_profile_id.as_deref() {
             registry.ensure_managed_profile_deletable(
                 &owner_user_id,
@@ -380,6 +368,30 @@ async fn execute_profile_removal(
                 false,
             )?;
         }
+        // The last step before the removal: a refused removal leaves every agent as it was.
+        let agents =
+            agents_of_removed_profile(&runtime_for_checks, &registry, &owner_user_id, &profile)?;
+        runtime_for_checks.fallback_broken_provider_account_agents(
+            &agents,
+            &profile.provider,
+            &profile.label,
+            |account_profile| {
+                account_profile_reference_matches(
+                    &registry,
+                    &owner_user_id,
+                    &profile.provider,
+                    account_profile,
+                    &profile.profile_id,
+                )
+            },
+        )?;
+        ensure_profile_idle(
+            &runtime_for_checks,
+            &registry,
+            &owner_user_id,
+            &profile.provider,
+            target_profile,
+        )?;
         invalidate_profile_endpoint(&owner_user_id, &profile.provider, &profile.profile_id);
         let removed = if let Some(confirmation_profile_id) = confirmation_profile_id.as_deref() {
             registry.delete_managed_profile_data(
@@ -421,7 +433,7 @@ fn ensure_profile_has_no_active_agents_or_runs(
     profile_id: &str,
 ) -> Result<crate::account_profile::ProviderAccountProfile, DaemonError> {
     let profile = registry.get(owner_user_id, provider, profile_id)?;
-    let bound_agents = bound_agent_labels(
+    let bound_agents = bound_agent_bindings(
         &runtime_state.list_session_snapshots(),
         &profile.provider,
         |agent_owner_user_id| {
@@ -439,16 +451,25 @@ fn ensure_profile_has_no_active_agents_or_runs(
         },
     );
     if !bound_agents.is_empty() {
-        return Err(DaemonError::LocalTransport {
-            operation: "mutate provider account profile",
-            message: format!(
-                "account profile `{}` is assigned to agent(s) {}; choose another account for those agents before removing or deleting it",
-                profile.label,
-                bound_agents.join(", "),
-            ),
+        return Err(DaemonError::ProviderAccountInUse {
+            message: format_in_use_agents_message(&bound_agents),
         });
     }
-    let active = runtime_state
+    if has_active_provider_run_for_profile(runtime_state, registry, owner_user_id, &profile) {
+        return Err(DaemonError::ProviderAccountInUse {
+            message: "An active run still uses this account. Stop it, then remove.".to_string(),
+        });
+    }
+    Ok(profile)
+}
+
+fn has_active_provider_run_for_profile(
+    runtime_state: &KernelRuntimeState,
+    registry: &crate::account_profile::ProviderAccountProfileRegistry,
+    owner_user_id: &str,
+    profile: &crate::account_profile::ProviderAccountProfile,
+) -> bool {
+    runtime_state
         .provider_runs_for_external_session_attachment()
         .into_iter()
         .any(|run| {
@@ -456,7 +477,7 @@ fn ensure_profile_has_no_active_agents_or_runs(
                 runtime_state.provider_account_authority_owner_user_id(run.owner_user_id());
             run_owner_user_id == owner_user_id
                 && crate::provider::canonical_provider_family(run.provider())
-                    == crate::provider::canonical_provider_family(provider)
+                    == crate::provider::canonical_provider_family(&profile.provider)
                 && account_profile_reference_matches(
                     registry,
                     &run_owner_user_id,
@@ -465,17 +486,62 @@ fn ensure_profile_has_no_active_agents_or_runs(
                     &profile.profile_id,
                 )
                 && run.state() != ProviderRunState::Ended
-        });
-    if active {
-        return Err(DaemonError::LocalTransport {
-            operation: "mutate provider account profile",
-            message: format!(
-                "account profile `{}` has an active provider run; end the run before removing or deleting it",
-                profile.label
-            ),
+        })
+}
+
+/// The agents that fall back to the default account when `profile` is removed: those of an account
+/// whose sign-in never worked. Any other use of the account refuses the removal.
+fn agents_of_removed_profile(
+    runtime_state: &KernelRuntimeState,
+    registry: &crate::account_profile::ProviderAccountProfileRegistry,
+    owner_user_id: &str,
+    profile: &crate::account_profile::ProviderAccountProfile,
+) -> Result<Vec<(String, String, String)>, DaemonError> {
+    if has_active_provider_run_for_profile(runtime_state, registry, owner_user_id, profile) {
+        return Err(DaemonError::ProviderAccountInUse {
+            message: "An active run still uses this account. Stop it, then remove.".to_string(),
         });
     }
-    Ok(profile)
+    let bound = bound_agent_bindings(
+        &runtime_state.list_session_snapshots(),
+        &profile.provider,
+        |agent_owner_user_id| {
+            runtime_state.provider_account_authority_owner_user_id(agent_owner_user_id)
+                == owner_user_id
+        },
+        |account_profile| {
+            account_profile_reference_matches(
+                registry,
+                owner_user_id,
+                &profile.provider,
+                account_profile,
+                &profile.profile_id,
+            )
+        },
+    );
+    if bound.is_empty() {
+        return Ok(Vec::new());
+    }
+    let signing_in = runtime_state
+        .provider_login_process_store()
+        .has_running_for_profile(owner_user_id, &profile.provider, &profile.profile_id);
+    // The other machine holds its own copy of a leased agent's account.
+    if signing_in
+        || bound.iter().any(|entry| entry.on_other_machine)
+        || !registry.is_failed_sign_in_trial(
+            owner_user_id,
+            &profile.provider,
+            &profile.profile_id,
+        )?
+    {
+        return Err(DaemonError::ProviderAccountInUse {
+            message: format_in_use_agents_message(&bound),
+        });
+    }
+    Ok(bound
+        .into_iter()
+        .map(|entry| (entry.session_id, entry.agent_id, entry.agent_label))
+        .collect())
 }
 
 pub(crate) fn ensure_profile_idle(
@@ -496,36 +562,98 @@ pub(crate) fn ensure_profile_idle(
         .provider_login_process_store()
         .has_running_for_profile(owner_user_id, &profile.provider, &profile.profile_id)
     {
-        return Err(DaemonError::LocalTransport {
-            operation: "mutate provider account profile",
-            message: format!(
-                "account profile `{}` has an active provider authentication workflow; cancel it before removing or deleting the profile",
-                profile.label
-            ),
+        return Err(DaemonError::ProviderAccountInUse {
+            message: "A sign-in is still running for this account. Cancel it, then remove."
+                .to_string(),
         });
     }
     Ok(())
 }
 
+struct BoundAgentBinding {
+    session_id: String,
+    room_alias: Option<String>,
+    agent_id: String,
+    agent_label: String,
+    on_other_machine: bool,
+}
+
+fn format_in_use_agents_message(bindings: &[BoundAgentBinding]) -> String {
+    let mut named_rooms = bindings
+        .iter()
+        .filter_map(|entry| entry.room_alias.as_deref())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    named_rooms.sort();
+    named_rooms.dedup();
+    let has_unnamed = bindings.iter().any(|entry| entry.room_alias.is_none());
+    let plural = bindings.len() > 1;
+    match (named_rooms.as_slice(), has_unnamed, plural) {
+        ([room], false, false) => format!(
+            "An agent in Room {room} still uses this account. Choose another account for it or stop it, then remove."
+        ),
+        ([room], false, true) => format!(
+            "Agents in Room {room} still use this account. Choose another account for them or stop them, then remove."
+        ),
+        ([], true, false) => {
+            "An agent in a Room still uses this account. Choose another account for it or stop it, then remove."
+                .to_string()
+        }
+        (rooms, false, _) if !rooms.is_empty() => format!(
+            "Agents in Rooms {} still use this account. Choose another account for them or stop them, then remove.",
+            rooms.join(", ")
+        ),
+        _ => "Agents in open Rooms still use this account. Choose another account for them or stop them, then remove."
+            .to_string(),
+    }
+}
+
+fn bound_agent_bindings(
+    sessions: &[crate::session::RuntimeSession],
+    provider: &str,
+    owner_matches: impl Fn(&str) -> bool,
+    account_profile_matches: impl Fn(&str) -> bool,
+) -> Vec<BoundAgentBinding> {
+    let provider_family = crate::provider::canonical_provider_family(provider);
+    let mut bindings = Vec::new();
+    for session in sessions {
+        let room_alias = session
+            .alias()
+            .map(str::trim)
+            .filter(|alias| !alias.is_empty())
+            .map(str::to_string);
+        for agent in session.agents() {
+            if owner_matches(agent.owner_user_id())
+                && agent_provider_account_references(agent).any(|(provider, account_profile)| {
+                    crate::provider::canonical_provider_family(provider) == provider_family
+                        && account_profile_matches(account_profile)
+                })
+            {
+                bindings.push(BoundAgentBinding {
+                    session_id: session.id().to_string(),
+                    room_alias: room_alias.clone(),
+                    agent_id: agent.id().to_string(),
+                    agent_label: agent.alias().unwrap_or(agent.id()).to_string(),
+                    on_other_machine: agent.remote_execution().is_some(),
+                });
+            }
+        }
+    }
+    bindings
+}
+
+#[cfg(test)]
 fn bound_agent_labels(
     sessions: &[crate::session::RuntimeSession],
     provider: &str,
     owner_matches: impl Fn(&str) -> bool,
     account_profile_matches: impl Fn(&str) -> bool,
 ) -> Vec<String> {
-    let provider_family = crate::provider::canonical_provider_family(provider);
-    let mut labels = sessions
-        .iter()
-        .flat_map(|session| session.agents())
-        .filter(|agent| {
-            owner_matches(agent.owner_user_id())
-                && agent_provider_account_references(agent).any(|(provider, account_profile)| {
-                    crate::provider::canonical_provider_family(provider) == provider_family
-                        && account_profile_matches(account_profile)
-                })
-        })
-        .map(|agent| agent.alias().unwrap_or(agent.id()).to_string())
-        .collect::<Vec<_>>();
+    let mut labels =
+        bound_agent_bindings(sessions, provider, owner_matches, account_profile_matches)
+            .into_iter()
+            .map(|entry| entry.agent_label)
+            .collect::<Vec<_>>();
     labels.sort();
     labels.dedup();
     labels
@@ -534,14 +662,18 @@ fn bound_agent_labels(
 fn agent_provider_account_references(
     agent: &crate::agent::AgentInstance,
 ) -> impl Iterator<Item = (&str, &str)> {
-    std::iter::once((agent.provider(), agent.provider_account_profile())).chain(
-        agent.substitutes().iter().map(|profile| {
+    std::iter::once((agent.provider(), agent.provider_account_profile()))
+        .chain(
+            agent
+                .pending_profile()
+                .map(|pending| (pending.provider.as_str(), pending.account_profile.as_str())),
+        )
+        .chain(agent.substitutes().iter().map(|profile| {
             (
                 profile.provider.as_str(),
                 profile.account_profile.as_deref().unwrap_or("default"),
             )
-        }),
-    )
+        }))
 }
 
 fn account_profile_reference_matches(
@@ -647,13 +779,33 @@ mod tests {
         );
         assert_eq!(
             bound_agent_labels(
-                &[session],
+                &[session.clone()],
                 "opencode",
                 |owner| owner == "owner-a",
                 |account_profile| account_profile == "substitute-account",
             ),
             vec!["reviewer".to_string()],
             "every configured substitute remains an account binding",
+        );
+
+        let mut chosen = session.agents()[0].clone();
+        chosen.set_pending_profile(Some(crate::agent::PendingAgentProfile {
+            provider: "claude".to_string(),
+            model: None,
+            effort: None,
+            service_tier: None,
+            account_profile: "chosen-account".to_string(),
+        }));
+        session.set_agents(vec![chosen]);
+        assert_eq!(
+            bound_agent_labels(
+                &[session],
+                "claude",
+                |owner| owner == "owner-a",
+                |account_profile| account_profile == "chosen-account",
+            ),
+            vec!["reviewer".to_string()],
+            "an account chosen for after the turn is an account binding",
         );
     }
 

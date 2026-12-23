@@ -1,5 +1,6 @@
 use super::{
     calculate_agent_layout, AgentInstance, AgentState, AgentSubstituteProfile, GridPosition,
+    PendingAgentProfile,
 };
 
 #[test]
@@ -267,4 +268,50 @@ fn an_agent_the_previous_release_let_go_of_stays_a_room_member() {
 
     assert_eq!(restored.parent_agent_id(), None);
     assert!(!restored.is_sub_agent());
+}
+
+#[test]
+fn falling_back_to_the_default_account_drops_only_what_belongs_to_the_removed_one() {
+    let on_removed = |account: &str| account == "removed";
+    let pending = |account: &str| PendingAgentProfile {
+        provider: "codex".to_string(),
+        model: None,
+        effort: None,
+        service_tier: None,
+        account_profile: account.to_string(),
+    };
+
+    let mut bound = agent("codex", "gpt-6.1-sol");
+    bound.set_account_profile(Some("removed".to_string()));
+    bound.set_provider_resume_state(crate::provider::ProviderResumeState::from_codex_thread_id(
+        "thread-of-the-removed-account",
+    ));
+    bound.set_pending_profile(Some(pending("work")));
+    assert!(bound.fallback_account_profile_to_default(Some("codex"), on_removed));
+    assert_eq!(bound.provider_account_profile(), "default");
+    assert_eq!(
+        bound.provider_resume_state().provider_session_id("codex"),
+        None
+    );
+    assert_eq!(bound.pending_profile(), Some(&pending("work")));
+
+    let mut only_pending = agent("codex", "gpt-6.1-sol");
+    only_pending.set_account_profile(Some("work".to_string()));
+    only_pending.set_provider_resume_state(
+        crate::provider::ProviderResumeState::from_codex_thread_id("thread-of-the-kept-account"),
+    );
+    only_pending.set_pending_profile(Some(pending("removed")));
+    assert!(only_pending.fallback_account_profile_to_default(Some("codex"), on_removed));
+    assert_eq!(only_pending.provider_account_profile(), "work");
+    assert_eq!(
+        only_pending
+            .provider_resume_state()
+            .provider_session_id("codex"),
+        Some("thread-of-the-kept-account")
+    );
+    assert_eq!(only_pending.pending_profile(), None);
+
+    let mut untouched = only_pending.clone();
+    assert!(!untouched.fallback_account_profile_to_default(Some("codex"), on_removed));
+    assert_eq!(untouched, only_pending);
 }

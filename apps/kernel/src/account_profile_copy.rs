@@ -507,6 +507,7 @@ impl ProviderAccountProfileRegistry {
                 managed_context_replica: None,
                 transferred_from,
                 local_credential_source: None,
+                signed_in_once: Some(true),
             });
         }
         next.account_copies[operation].phase = AccountCopyPhase::Installed;

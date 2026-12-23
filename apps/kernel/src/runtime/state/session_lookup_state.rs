@@ -128,6 +128,21 @@ impl KernelRuntimeState {
             .collect()
     }
 
+    pub(crate) fn fallback_broken_provider_account_agents(
+        &self,
+        bindings: &[(String, String, String)],
+        provider: &str,
+        profile_label: &str,
+        matches_profile: impl Fn(&str) -> bool,
+    ) -> Result<(), DaemonError> {
+        self.owned.fallback_broken_provider_account_agents(
+            bindings,
+            provider,
+            profile_label,
+            matches_profile,
+        )
+    }
+
     pub(crate) fn list_session_health_snapshots(&self) -> Vec<crate::session::RuntimeSession> {
         self.attach_session_agents(self.owned.session_store.list_sessions())
     }
