@@ -319,3 +319,24 @@ test("row 1448 a page that never gets a parked stream is asked three times, not 
   for (let i = 0; i < 60; i++) { t.mock.timers.tick(1000); await settle() }
   assert.equal(displayCalls, 3); assert.equal(closes, 3)
 })
+
+test("row 1448 a press in the page copy lets the first video picture through, only with a parked stream", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const { container, canvas } = makeFakeDom()
+  let armed = 0
+  const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve() }
+  const page = startBrowserPage({
+    client: { localDaemonProtocolVersion: 1100, send: async () => ({ KernelBrowser: { result: {} } }) } as unknown as UserAppKernelClient,
+    binding: { tab_id: "t-bg", generation: 1, device_scale_factor: 1 }, container, canvas, watched: makeWatched(true), onMode() {}, onError() {}, onMirror() {},
+  }, {
+    mirror: async () => { throw Error("v1 unused") },
+    mirror2: async (_client, _container, _binding, callbacks) => {
+      queueMicrotask(() => callbacks.packet?.(completePacket as never))
+      return { renderer: { frame: { inert: false, focus() {} }, painted: true, documentId: "doc-1" }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} } as never
+    },
+    display: async () => ({ tabDisplay: true, armReveal: () => { armed++ }, park: async () => {}, next: () => new Promise(() => {}), close: async () => {} }) as never,
+  })
+  await settle(); page.pressed(); assert.equal(armed, 0)
+  t.mock.timers.tick(200); await settle(); page.pressed(); assert.equal(armed, 1)
+  await page.close(); page.pressed(); assert.equal(armed, 1)
+})

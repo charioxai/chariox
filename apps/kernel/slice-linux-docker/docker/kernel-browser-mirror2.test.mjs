@@ -7909,6 +7909,8 @@ test('a size fallback unparks the same viewer\'s parked Tab display without a vi
   const mirror = new Mirror2({ host });
   mirror.unparkForFallback('t', 'viewer');
   assert.equal(mine.parked, false);
+  assert.equal(mine.revealNext, true, 'its first picture may be shown at once');
+  for (const d of [otherTab, otherViewer, region]) assert.equal(d.revealNext, undefined);
   assert.ok(mine.expires > Date.now());
   assert.deepEqual(governed, [[mine.subscription_id, false]]);
   assert.deepEqual(armed, [mine]);

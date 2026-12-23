@@ -484,7 +484,10 @@ export class DisplayStream {
       width: source.motion ? (this.css_width??1280)*this.device_scale_factor : current.width, height: source.motion ? (this.css_height??800)*this.device_scale_factor : current.height, css_width: this.css_width??1280, css_height: this.css_height??800,
       device_scale_factor: source.motion ? this.device_scale_factor : density, colour: 'srgb',
       // Row 487: the window epoch input must name; a resize rebind raises it.
-      ...(this.resizeRebind === true && this.regionLease ? { binding_sequence: this.regionLease.sequence } : {}) });
+      ...(this.resizeRebind === true && this.regionLease ? { binding_sequence: this.regionLease.sequence } : {}),
+      // Row 1448: the kernel itself switched this page to video. The viewer may show this picture at once, ahead of the
+      // message that ends its page copy.
+      ...(this.revealNext === true && payload.kind === 'video' ? { reveal: true } : {}) });
     let packet = envelope(payload);
     if (payload.kind === 'png' && egressBytes(packet,this.relay_binary) > egressLimit) {
       // Existing repair certificates belong to the replaced video canvas,
@@ -554,12 +557,13 @@ export class DisplayStream {
     // the untouched raster before the whole frame becomes exact.
     this.exact = source.native_tiles ? wasExact : !['video','stripes'].includes(payload.kind) && !this.repair; this.sequence++;
     if(this.exact&&!wasExact)this.shiftHold=false;
+    if(packet.reveal===true)this.revealNext=false;
     if(!['video','stripes'].includes(payload.kind))this.producer?.retireUnsent(source.refinement_serial??source.serial,'exact_frame');
     // L3 stage 2b: only a push-delivered whole video frame from the worker's
     // unprotected auto packet, with references on and no repair owed.
     if(payload.kind==='video'){const at=this.now();this.streak=at-this.streakAt<=LEASE_GAP_MS?this.streak+1:1;this.streakAt=at;}
     if(this.leases&&this.streak>=this.leaseStreak&&offer&&payload.kind==='video'&&payload.native_packet&&source.push_delivery===true&&this.dependencies&&!this.repair&&(!this.regionTarget||['visible_page','browser_chrome','browser_window','region'].includes(this.regionTarget.kind))){
-      const {key,sequence,native_packet,...template}=packet;
+      const {key,sequence,native_packet,reveal,...template}=packet;
       packet[directLease]=()=>{
         if(!offer.current()||!leaseCurrent())return null;
         const lease=offer.grant({generation:offer.generation,sequence,chain:offer.chain,template});
@@ -579,6 +583,7 @@ export class DisplayStream {
     if (watch && parked) this.endStandby(); // nobody watches: nothing is kept current
     if (this.parked === was) return;
     this.standbyOpen = false; this.standbyDueAt = undefined;
+    if (this.parked) this.revealNext = false;
     // A parked stream takes single pictures and leaves others out. The worker must not encode one ahead then: the picture
     // after an unused one refers to it, and the switch back to video would need a key.
     if (this.parked) this.encoder?.nativeRetireState?.(this.encoder.nativeSession);

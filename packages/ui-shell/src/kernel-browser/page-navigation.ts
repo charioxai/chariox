@@ -17,6 +17,8 @@ export type NavigationDisplay = {
  close(options?: {preserveFrame?: boolean;suspend?:boolean;skipRemote?:boolean}): Promise<void>
  /** P1 (protocol 720): the Tab's one page display. Parked between navigations; the kernel unparks it at the next commit. */
  readonly tabDisplay?: boolean; park?(parked: boolean): Promise<unknown>
+ /** Row 1448: for a short time, the first picture of the kernel's own switch to video may go on the screen ahead of this page. */
+ armReveal?(): void
  /** The presented picture is a blank page (Chrome's white before the document's first paint). */
  blank?(): boolean
 }
@@ -191,6 +193,10 @@ export class BrowserNavigationTransition {
   if (this.closed || !this.showingHistory || !this.pendingHistoryUrl) return false
   if (expectedEpoch !== undefined && expectedEpoch !== this.commitEpoch) return false
   return this.rollbackPendingHistory()
+ }
+ arm(): void {
+  if(this.closed||this.active||this.running||this.showingHistory||!this.display?.tabDisplay)return
+  this.display.armReveal?.()
  }
  /** A size refusal leaves the same page on screen. Resume its parked Tab
   * display while the mirror releases its resources, including the read already
