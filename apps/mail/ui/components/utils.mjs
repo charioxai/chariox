@@ -1011,7 +1011,7 @@ export function composeBodyWithSignatureAndQuote({
   }
 
   const fromLabel = formatAddress(originalMessage.from);
-  const dateLabel = originalMessage.dateMs ? new Date(originalMessage.dateMs).toLocaleString() : '';
+  const dateLabel = formatTimestamp(originalMessage.dateMs, 'full');
   const origText = quotable(String(originalMessage.textBody || ''));
 
   let quoteBlock = '';

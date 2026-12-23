@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
+import { LINK_REPORTER_HASH } from '../../../packages/app-view-host/link-reporter.mjs';
 import { inChrome, startPackedMail } from './app-host.mjs';
 import { readLink, splitTextLinks } from '../ui/components/link-address.mjs';
 import { sanitizeEmailHtmlForFrame } from '../ui/components/utils.mjs';
@@ -34,9 +35,27 @@ describe('in the App host', inChrome, () => {
   });
   after(() => Promise.all([formatted?.stop(), plain?.stop()]));
 
+  // An older Chariox does not let the email's own links be pressed: then Mail lists them.
+  const listed = async (t, options) => {
+    const opened = await formatted.open(t, options);
+    await opened.mail.evaluate((hash) => {
+      const rules = document.querySelector('meta[http-equiv="Content-Security-Policy"]');
+      if (!rules.content.includes(hash)) throw new Error('the page rules do not name the link reporter');
+      rules.content = rules.content.replace(hash, '');
+    }, LINK_REPORTER_HASH);
+    return opened;
+  };
+
+  test('links that can be pressed in the email are not listed again below it', async (t) => {
+    const { mail } = await formatted.open(t);
+    await mail.click('.msg-row');
+    await mail.frameLocator('.reader-html-frame').getByText('Your order').first().waitFor({ timeout: 5000 });
+    assert.equal(await mail.locator('.reader-links-bar').count(), 0);
+  });
+
   for (const width of [1280, 360]) {
-    test(`a click opens the link outside Mail (${width} px)`, async (t) => {
-      const { context, mail, question, calls } = await formatted.open(t, { width });
+    test(`a click in the list opens the link outside Mail (${width} px)`, async (t) => {
+      const { context, mail, question, calls } = await listed(t, { width });
       await mail.click('.msg-row');
       const opened = context.waitForEvent('page', { timeout: 3000 });
       await mail.locator('.reader-links-bar button', { hasText: 'Your order' }).click();
@@ -64,7 +83,7 @@ describe('in the App host', inChrome, () => {
   }
 
   test('a mail address opens a new message in Mail', async (t) => {
-    const { context, mail } = await formatted.open(t);
+    const { context, mail } = await listed(t);
     await mail.click('.msg-row');
     await mail.locator('.reader-links-bar button', { hasText: 'Write to us' }).click();
     const compose = mail.locator('#compose-modal:not(.hidden)');
@@ -78,7 +97,7 @@ describe('in the App host', inChrome, () => {
   });
 
   test('where the link cannot be opened, Mail shows its address', async (t) => {
-    const { mail, asked } = await formatted.open(t, { older: true });
+    const { mail, asked } = await listed(t, { older: true });
     await mail.click('.msg-row');
     await mail.locator('.reader-links-bar button', { hasText: 'Your order' }).click();
     assert.match(await asked(), /not opened[\s\S]*https:\/\/shop\.example\.com\/order\?id=7&from=mail/);

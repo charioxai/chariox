@@ -108,3 +108,13 @@ test('only Compose and Send are filled; the chosen filter is marked as elsewhere
   assert.equal(await fill('#btn-send-mail'), primary);
   assert.notEqual(await fill('.pill-btn.active'), primary);
 });
+
+test('a long title is cut, and the buttons beside it stay on its line', inChrome, async (t) => {
+  const { mail } = await packed.open(t, { width });
+  await mail.click('#btn-mobile-fab');
+  await mail.evaluate(() => { document.getElementById('compose-title').textContent = 'Send this to leave the list of a very long name'; });
+  const [title, mode, close] = [await box(mail, '#compose-title'), await box(mail, '#btn-compose-mode'), await box(mail, '#btn-compose-close')];
+  assert.equal(await lines(mail, '#compose-title'), 1);
+  assert.ok(title.right <= mode.left && mode.right <= close.left && close.right <= width, 'title, Rich text and the cross side by side');
+  assert.ok(close.top < title.bottom && title.top < close.bottom, 'on one line');
+});

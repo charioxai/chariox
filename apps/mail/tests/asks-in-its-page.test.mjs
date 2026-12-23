@@ -45,7 +45,7 @@ test('removing an account asks first, removes it on yes and keeps it on no', inC
 test('deleting asks first when the person wants to be asked', inChrome, async (t) => {
   const { page, mail, calls, question, asked, yes, no } = await packedMail.open(t);
   await mail.click('.msg-row');
-  await mail.locator('.reader-links-bar').waitFor();
+  await mail.frameLocator('.reader-html-frame').locator('[data-chx-link]').first().waitFor();
   await page.keyboard.press('#');
   assert.match(await asked(), /Move 1 message to Trash\?/);
   await no();
@@ -60,7 +60,7 @@ test('deleting asks first when the person wants to be asked', inChrome, async (t
 test('a link whose text names another address asks before it opens', inChrome, async (t) => {
   const { context, mail, asked, yes, no } = await packedMail.open(t);
   await mail.click('.msg-row');
-  const link = mail.locator('.reader-links-bar button').first();
+  const link = mail.frameLocator('.reader-html-frame').locator('[data-chx-link]').first();
   await link.click();
   const text = await asked();
   assert.match(text, /https:\/\/bank\.example\.com/);

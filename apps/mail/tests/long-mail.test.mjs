@@ -32,7 +32,7 @@ async function openLong(t, text, html = '') {
     };
   }, { text, html, people, PIECE });
   await opened.mail.click('.msg-row');
-  await opened.mail.locator('.reader-toolbar-group').first().waitFor();
+  await opened.mail.locator('#reader-subject', { hasText: 'Your account' }).waitFor();
   return opened;
 }
 

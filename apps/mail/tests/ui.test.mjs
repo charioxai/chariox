@@ -1764,4 +1764,10 @@ it('uses the same 24-hour clock in the list and the reader, even at midnight', a
   const midnight = new Date(2026, 11, 15, 0, 7).getTime();
   assert.equal(formatTimestamp(midnight, 'contextual', midnight), '00:07');
   assert.match(formatTimestamp(midnight, 'full'), /00:07/);
+  // The line above a quoted text says it the same way: the person's own format, without seconds.
+  for (const replyMode of ['reply', 'forward']) {
+    const quote = composeBodyWithSignatureAndQuote({ replyMode, originalMessage: { from: 'bob@example.net', dateMs: midnight, subject: 'Report', textBody: 'Hello' } });
+    assert.ok(quote.includes(formatTimestamp(midnight, 'full')), quote);
+    assert.doesNotMatch(quote, /00?:07:/);
+  }
 });

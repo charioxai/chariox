@@ -12,6 +12,7 @@
  * - Reply / Reply All / Forward / Forward as Attachment / Edit as New / Archive / Move / Label / Star / Delete
  */
 import { readLink, splitTextLinks } from './link-address.mjs';
+import { LINK_REPORTER_HASH } from '../../../../packages/app-view-host/link-reporter.mjs';
 import { createCharioxMenu } from './menu.mjs';
 import {
   blockedImageUrls,
@@ -49,6 +50,12 @@ function readFrameLinks({ html, hrefs }) {
     if (texts.has(number)) links.set(number, readLink(href, texts.get(number).replace(/\s+/g, ' ').trim()));
   }
   return links;
+}
+
+/** Links in an email are pressed through the one script its frame may run. The page around it must allow that script too; an older Chariox does not. */
+function bodyLinksWork() {
+  const rules = document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.content;
+  return !rules || rules.includes(LINK_REPORTER_HASH);
 }
 
 function resolveReaderPalette(hostThemeTokens) {
@@ -360,9 +367,9 @@ export function createReaderView({
       frameLinks.set(iframe, links);
       bodyWrap.append(iframe);
 
-      // Links bar: the same links with their real sites, for whoever wants to see them before pressing (RD-01, docs/MAIL.md §6).
+      // Where a link cannot be pressed in the email itself, the same links are listed below it (docs/MAIL.md §6).
       const extractedLinks = [...new Map([...links.values()].map((link) => [`${link.href}|${link.text}`, link])).values()];
-      if (extractedLinks.length > 0) {
+      if (extractedLinks.length > 0 && !bodyLinksWork()) {
         const linksBar = document.createElement('div');
         linksBar.className = 'reader-links-bar';
         linksBar.style.marginTop = '10px';
