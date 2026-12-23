@@ -2,7 +2,7 @@
 //! could not start, stopped during the call or was not used, each with the true reason, and once that a saved key made
 //! `auto` use it. Each call tells this at most once.
 use super::KernelRuntimeState;
-use crate::local::{CallSnapshot, CallVoiceMode};
+use crate::local::{CallSnapshot, CallState, CallVoiceMode};
 use crate::runtime::person_inbox::PersonNotice;
 
 /// How a call came to the phone's own voice.
@@ -26,6 +26,10 @@ impl KernelRuntimeState {
         ) else {
             return;
         };
+        // While the phone still dials nobody has heard a voice, and maybe nobody will.
+        if call.state != CallState::Active {
+            return;
+        }
         let owner = binding.owner_id.as_str();
         // With no service chosen, `auto` decided; with one chosen the person knows.
         let chosen = binding.live_voice.provider.is_some();
@@ -99,49 +103,57 @@ impl KernelRuntimeState {
     }
 }
 
-fn first_use_notice(service: &str) -> PersonNotice {
-    PersonNotice {
-        title: format!("Calls now use {service}"),
-        body: Some(
-            "Your saved API key is used for it, and the service may charge you for each call. Change this in Settings → Voice."
-                .to_owned(),
-        ),
-        link: None,
-        priority: Default::default(),
-    }
+/// The words, from the registered copy of the card type these notices carry (`docs/runtime-card-types.json`).
+fn words(key: &str, values: &[(&str, &str)]) -> String {
+    super::calls_runtime::card_copy("notify_person_notice_origin_agent", key, values)
 }
 
-fn fallback_notice(who: &str, how: Fallback, reason: &str) -> PersonNotice {
-    let (what, body) = match how {
-        Fallback::CouldNotStart => ("live voice couldn't start", with_settings_hint(reason)),
-        Fallback::StoppedDuringTheCall => ("live voice stopped", with_settings_hint(reason)),
-        // The reason says what to do itself; for a locked Vault that is not in the voice settings.
-        Fallback::NotUsed => (
-            "live voice wasn't used",
-            format!("{} The phone's voice was used.", reason.trim()),
-        ),
-    };
+fn notice(title: String, body: String) -> PersonNotice {
     PersonNotice {
-        title: format!("Call with {who}: {what}"),
+        title,
         body: Some(body),
         link: None,
         priority: Default::default(),
     }
 }
 
+fn first_use_notice(service: &str) -> PersonNotice {
+    notice(
+        words("live_voice_first_use_title", &[("service", service)]),
+        words("live_voice_first_use_body", &[]),
+    )
+}
+
+fn fallback_notice(who: &str, how: Fallback, reason: &str) -> PersonNotice {
+    let (title, body) = match how {
+        Fallback::CouldNotStart => ("live_voice_not_started_title", with_settings_hint(reason)),
+        Fallback::StoppedDuringTheCall => ("live_voice_stopped_title", with_settings_hint(reason)),
+        // The reason says what to do itself; for a locked Vault that is not in the voice settings.
+        Fallback::NotUsed => (
+            "live_voice_not_used_title",
+            words("live_voice_not_used_body", &[("reason", reason.trim())]),
+        ),
+    };
+    notice(words(title, &[("name", who)]), body)
+}
+
 fn with_settings_hint(failure: &str) -> String {
     let trimmed = failure.trim();
     if trimmed.is_empty() {
-        return "Live voice was unavailable, so the phone's voice was used. Fix in Settings → Voice."
-            .to_owned();
+        return words("live_voice_failed_without_reason_body", &[]);
     }
     if trimmed.contains("Settings → Voice") || trimmed.contains("Settings -> Voice") {
-        trimmed.to_owned()
-    } else if trimmed.ends_with(['.', '!', '?']) {
-        format!("{trimmed} Fix in Settings → Voice.")
-    } else {
-        format!("{trimmed}. Fix in Settings → Voice.")
+        return trimmed.to_owned();
     }
+    let stop = if trimmed.ends_with(['.', '!', '?']) {
+        ""
+    } else {
+        "."
+    };
+    words(
+        "live_voice_failed_body",
+        &[("reason", &format!("{trimmed}{stop}"))],
+    )
 }
 
 #[cfg(test)]
@@ -184,5 +196,18 @@ mod tests {
             ),
             "a locked Vault is not fixed in the voice settings"
         );
+    }
+
+    #[test]
+    fn row_1965_a_failure_without_a_reason_or_a_full_stop_still_reads_well() {
+        for (reason, body) in [
+            (" ", "Live voice was unavailable, so the phone's voice was used. Fix in Settings → Voice."),
+            ("The key was refused", "The key was refused. Fix in Settings → Voice."),
+        ] {
+            assert_eq!(with_settings_hint(reason), body);
+        }
+        let first = first_use_notice("OpenAI live voice");
+        assert_eq!(first.title, "Calls now use OpenAI live voice");
+        assert_eq!(first.body.as_deref(), Some("Your saved API key is used for it, and the service may charge you for each call. Change this in Settings → Voice."));
     }
 }

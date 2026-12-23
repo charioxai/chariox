@@ -397,7 +397,15 @@
       "kernel_relay_link_lost_title": "This machine lost its connection",
       "kernel_relay_link_lost_body": "Your other machines and devices cannot reach this machine. This notice goes when the connection is back.",
       "kernel_degraded_title": "This machine is degraded",
-      "kernel_degraded_body": "One operation has held it too long to keep its connection alive, and nothing would start it again. Restart it to recover."
+      "kernel_degraded_body": "One operation has held it too long to keep its connection alive, and nothing would start it again. Restart it to recover.",
+      "live_voice_first_use_title": "Calls now use {service}",
+      "live_voice_first_use_body": "Your saved API key is used for it, and the service may charge you for each call. Change this in Settings → Voice.",
+      "live_voice_not_started_title": "Call with {name}: live voice couldn't start",
+      "live_voice_stopped_title": "Call with {name}: live voice stopped",
+      "live_voice_not_used_title": "Call with {name}: live voice wasn't used",
+      "live_voice_not_used_body": "{reason} The phone's voice was used.",
+      "live_voice_failed_body": "{reason} Fix in Settings → Voice.",
+      "live_voice_failed_without_reason_body": "Live voice was unavailable, so the phone's voice was used. Fix in Settings → Voice."
     }
   },
   {

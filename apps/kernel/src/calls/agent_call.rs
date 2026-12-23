@@ -306,11 +306,11 @@ impl AgentConversation {
         })
     }
 
-    /// Carries accumulated final transcript lines, sequence counter, and recorded tools from an
-    /// earlier agent segment on the same call (e.g. `take_over` followed by `hand_to_agent`), so
+    /// Carries accumulated final transcript lines, sequence counter, recorded tools and what the person was told
+    /// about the voice from an earlier agent segment on the same call (e.g. `take_over` followed by `hand_to_agent`), so
     /// prior lines survive `read` and persisted history and `seq` stays strictly monotonic.
     pub(crate) fn carry_transcript_from(&self, prior: &AgentConversation) {
-        let (lines, next_seq, tools_used) = {
+        let (lines, next_seq, tools_used, fallback_told) = {
             let prior_state = prior.lock();
             let max_seq = prior_state
                 .lines
@@ -322,12 +322,14 @@ impl AgentConversation {
                 prior_state.lines.clone(),
                 prior_state.next_seq.max(max_seq),
                 prior_state.tools_used.clone(),
+                prior_state.fallback_told,
             )
         };
         let mut state = self.lock();
         state.lines = lines;
         state.next_seq = next_seq;
         state.tools_used = tools_used;
+        state.fallback_told = fallback_told;
     }
 
     pub fn is_muted(&self) -> bool {

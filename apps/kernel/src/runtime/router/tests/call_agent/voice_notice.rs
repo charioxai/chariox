@@ -28,7 +28,7 @@ fn row_1965_a_chosen_live_voice_without_its_key_tells_the_person_once() {
             },
         }))
         .expect("the choice is saved");
-    agent_on_a_call(&rig, "+12025550185");
+    let call = agent_on_a_call(&rig, "+12025550185");
     rig.until("the notice", || !voice_notices(&rig).is_empty());
     // The watchdog looks again every second and must not repeat it.
     rig.harness
@@ -41,6 +41,22 @@ fn row_1965_a_chosen_live_voice_without_its_key_tells_the_person_once() {
         body.as_deref(),
         Some("Save your OpenAI API key in Settings → Voice to use its live voice. The phone's voice was used.")
     );
+
+    // The person takes the call over and gives it back: still the same call.
+    rig.call(CallCommand::TakeOver {
+        call_id: call.call_id.clone(),
+    });
+    rig.harness.with_app_mut(|app| {
+        app.prompt_owner_complete_active_prompt_only(&rig.session_id, &rig.agent_id)
+            .expect("the agent's first turn ends");
+    });
+    rig.call(CallCommand::HandToAgent {
+        call_id: call.call_id,
+        instruction: "Take a message.".into(),
+    });
+    rig.harness
+        .block_on_test_task(tokio::time::sleep(Duration::from_millis(2500)));
+    assert_eq!(voice_notices(&rig), notices);
 }
 
 #[test]
