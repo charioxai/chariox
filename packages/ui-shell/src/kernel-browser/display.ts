@@ -138,6 +138,8 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
  const module=loadPresenter?await loadPresenter():await loadModule<PresenterModule>(new URL(__CHARIOX_BROWSER_DISPLAY_PRESENTER_URL__,canvas.ownerDocument.location.href).href)
  const document=canvas.ownerDocument,abort=new AbortController()
  let documentId: string | undefined
+ // The kernel marks the first picture after its own switch to video. A later one may be painted in its place.
+ let switchReceived=false,switchShown=false
  let closed=false,skipRemoteClose=false,remoteRetired=false,paint=0,acknowledged=0,viewport: BrowserViewport | null = null,closing: Promise<void> | undefined
  // A paint wakes a waiting next() at once; the short poll only notices errors and the deadline.
  let painted:(()=>void)|undefined
@@ -176,13 +178,14 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
   ...(callbacks?.tabDisplay?{tabDisplay:true}:{}),
   // a validated hidden key can establish or change the viewport
   // while the source is quiet. Geometry does not count as a visible paint.
-  onAccepted:(frame:{css_width:number;css_height:number})=>{
+  onAccepted:(frame:{css_width:number;css_height:number;reveal?:boolean})=>{
+   if(frame.reveal===true)switchReceived=true
    viewport={width:frame.css_width,height:frame.css_height}
   },
   onPresented:(frame:{document_id:string;css_width:number;css_height:number;sequence:number;kind:string;codec?:string;stripes?:Array<{codec:string}>},timing?:{decodedAt:number;committedAt?:number;writtenAt?:number;mediaTimestamp?:number})=>{
    // A canvas projected later than its paint shows a new-size frame stretched for a frame (live resize).
    callbacks?.presentedSize?.({width:frame.css_width,height:frame.css_height})
-   documentId=frame.document_id
+   documentId=frame.document_id;switchShown=switchReceived
    const presentedSubId=(Reflect.get(frame,displaySubscriptionIdSymbol) as string|undefined)??negotiatedId
    if(presentedSubId&&canvas.dataset.displaySubId!==presentedSubId)canvas.dataset.displaySubId=presentedSubId
    const received=Reflect.get(frame,displayReceivedAtSymbol)
@@ -272,7 +275,8 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
   input:(input:KernelBrowserInput)=>display.input(input),
   // The kernel unparks a Tab display at the Tab's next commit; its first frame then needs no request.
   tabDisplay:(display.binding as {tab_display?:unknown}|undefined)?.tab_display===true&&typeof display.park==='function',
-  park:(parked:boolean)=>display.park?display.park(parked):Promise.reject(Error('Browser display cannot park')),
+  switched:()=>switchShown,
+  park:(parked:boolean)=>{if(parked)switchReceived=switchShown=false;return display.park?display.park(parked):Promise.reject(Error('Browser display cannot park'))},
   armReveal:()=>{if(!closed)display.presenter?.videoSink.armFront?.()},
   blank:()=>{const sink=display.presenter?.videoSink;return !!sink&&canvasIsBlank(canvas,context=>sink.snapshot(context))},
   close(options?:{preserveFrame?:boolean;suspend?:boolean;skipRemote?:boolean}){
