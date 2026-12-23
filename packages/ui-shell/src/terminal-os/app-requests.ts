@@ -5,17 +5,17 @@ import type { KernelId, RoomInteraction } from "@chariox/terminal-domain"
 import type { WindowTab } from "@chariox/terminal-os-model"
 import type { InboxEntry } from "./data/use-person-inbox.js"
 
-/** A file, a link or a text an App asks about: what its own window shows. Its other questions, such as a sign-in, stand in their Room and in the center. */
-export function isAppOwnRequest({ filePick, hostAction, fileExport }: RoomInteraction): boolean {
-  return Boolean(filePick ?? hostAction ?? fileExport)
+/** A file, a folder, a link or a text an App asks about: what its own window shows. Its other questions, such as a sign-in, stand in their Room and in the center. */
+export function isAppOwnRequest({ filePick, folderPick, hostAction, fileExport }: RoomInteraction): boolean {
+  return Boolean(filePick ?? folderPick ?? hostAction ?? fileExport)
 }
 
 /** The open requests of one App, raised in this window's Room or, while the person has the App open, outside any Room. */
 export function appRequestsOf(inbox: readonly InboxEntry[] | undefined, kernelId: KernelId, installationId: string, roomId: string | null): readonly InboxEntry[] {
   return (inbox ?? []).filter(({ answerable, kernel, card }) => {
     if (!answerable || kernel.id !== kernelId || card.kind !== "needs_you" || (card.roomId !== "" && card.roomId !== roomId)) return false
-    const { filePick, hostAction, fileExport } = card.interaction
-    return (filePick ?? hostAction ?? fileExport)?.installationId === installationId
+    const { filePick, folderPick, hostAction, fileExport } = card.interaction
+    return (filePick ?? folderPick ?? hostAction ?? fileExport)?.installationId === installationId
   })
 }
 

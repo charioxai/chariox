@@ -313,10 +313,11 @@ impl KernelRuntimeState {
         {
             Ok(receiver) => receiver,
             Err(error) => {
-                tracing::warn!(
-                    %error,
-                    operation_id = %operation_id,
-                    "app folder request card admission failed"
+                // The person never sees this question, so the machine's own log has to say why.
+                crate::logging::warn_with_fields(
+                    "apps.folder",
+                    "an App's folder request could not be shown",
+                    serde_json::json!({ "operation_id": operation_id, "error": error.to_string() }),
                 );
                 self.app_control().end_validation_prompt(&operation_id);
                 return;

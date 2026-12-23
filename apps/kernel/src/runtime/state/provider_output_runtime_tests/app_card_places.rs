@@ -190,3 +190,84 @@ async fn an_answered_link_card_makes_room_for_the_fifth_at_once() {
     room.decline(&format!("{LINK}{}", shown[0]));
     room.shows_when_called(LINK, &fifth).await;
 }
+
+/// A person who has an App open is asked outside any Room. The folder question is the one card with
+/// a typed answer, and it was refused there: the App waited for a question nobody saw.
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+#[tokio::test]
+async fn a_folder_asked_for_by_an_open_app_shows_outside_any_room_and_is_answered_there() {
+    use crate::local::{AppFolderAccessMode, GrantAppFolderRequest};
+    let room = Room::new("card-folder-outside-room", &["docs"]).await;
+    let binding = crate::runtime::app_views::AppViewBinding {
+        owner: room.owner.clone(),
+        installation: "docs".into(),
+        generation: 1,
+        logical_tab: None,
+        panel: Default::default(),
+    };
+    room.runtime
+        .app_control()
+        .user_views()
+        .open(&room.owner, binding, "a")
+        .unwrap();
+    let shown = || room.runtime.owned.user_domain_interactions(&room.owner);
+
+    let declined = room.pick_folder().await;
+    room.pass().await;
+    let cards = shown();
+    assert_eq!(cards.len(), 1, "the person is asked once");
+    assert_eq!(cards[0].id(), format!("{FOLDER}{declined}"));
+    assert_eq!(cards[0].installation_id(), Some("docs"));
+    assert_eq!(
+        cards[0].custom_choice().map(|choice| choice.id()),
+        Some("approve_folder")
+    );
+    assert!(room.cards(FOLDER).is_empty(), "no Room shows it, too");
+    // The path goes by its own request; a bare "approve" names no folder and settles nothing.
+    let answer = |card: String, choice: &'static str| {
+        let (runtime, owner) = (room.runtime.clone(), room.owner.clone());
+        async move {
+            runtime
+                .resolve_terminal_runtime_interaction("", &card, choice, None, Some(&owner))
+                .await
+        }
+    };
+    assert!(answer(format!("{FOLDER}{declined}"), "approve_folder")
+        .await
+        .is_err());
+    assert_eq!(shown().len(), 1);
+    answer(format!("{FOLDER}{declined}"), "decline")
+        .await
+        .unwrap();
+    assert!(shown().is_empty());
+    let folders = room.runtime.app_control().folder_grants().clone();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while folders.is_request_pending(&declined).unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Decline reaches the App's request");
+
+    let granted = room.pick_folder().await;
+    room.pass().await;
+    assert_eq!(shown().len(), 1);
+    let folder = tempfile::tempdir().unwrap();
+    let grant = |path: String| {
+        let request = GrantAppFolderRequest {
+            installation_id: "docs".into(),
+            operation_id: Some(granted.clone()),
+            path,
+            mode: AppFolderAccessMode::ReadOnly,
+        };
+        room.runtime
+            .grant_app_folder(room.owner.clone(), "docs".into(), true, request)
+    };
+    assert!(grant("not/a/full/path".into()).await.is_err());
+    assert_eq!(shown().len(), 1, "a path it does not take leaves the card");
+    grant(folder.path().to_str().unwrap().to_owned())
+        .await
+        .unwrap();
+    assert!(shown().is_empty(), "the answered question is gone at once");
+    assert!(!folders.is_request_pending(&granted).unwrap());
+}

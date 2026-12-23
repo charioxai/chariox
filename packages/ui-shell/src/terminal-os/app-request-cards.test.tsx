@@ -39,6 +39,28 @@ const link = () => entry("host_action:op-link", "app_open_link", { url: "https:/
 const copy = () => entry("host_action:op-copy", "app_clipboard_write", { text: "\"copied words\"" }, "accept_host_action")
 const file = () => entry("file_export:op-file", "app_file_export", { file: "notes.md", size: "2 bytes" }, "save_file")
 
+/** The one question with a typed answer: the folder's path on the machine. */
+function folder(installation = "docs"): InboxEntry {
+  const asked = link(), copy = runtimeCardCopy.card_action, words = (text: string) => text.replace("{app}", "Docs").replace("{machine}", "Desk")
+  const inbox = personInboxResource.sanitize({ mutes: [], cards: [{
+    card_id: "card-folder", session_id: "", snoozed_until_ms: null, delivery: "banner_and_sound",
+    origin: { kind: "app", label: "Docs", app_id: "com.example.docs", app_name: "Docs", item_target: { kind: "open_app", kernel_id: "k1", app_id: "com.example.docs" } },
+    body: { needs_you: { interaction: {
+      surface: "card", card_type: "card_action", id: "card-folder", kind: "choice", level: "info", title: words(copy.app_folder_title), message: words(copy.app_folder_message_read), requested_at_ms: 2_000,
+      kernel_operation_id: "folder_grant:op-folder", installation_id: installation, folder_request: { operation_id: "op-folder", installation_id: installation, mode: "read_only" },
+      choices: [{ id: "decline", label: "Decline", reply: "deny" }],
+      custom_choice: { id: "approve_folder", label: "Approve", description: words(copy.app_folder_path), placeholder: "~/Documents/Notes", min_length: 1, max_length: 4096 },
+    } } },
+  }] })
+  const card = inbox?.cards[0]
+  assert.ok(card, "the screen reads the machine's card")
+  return { ...asked, key: "k1:card-folder", card }
+}
+const granted = (path: string) => ({ GrantAppFolder: { installation_id: "docs", operation_id: "op-folder", path, mode: "read_only" } })
+async function type(field: HTMLInputElement, value: string) {
+  await act(async () => { Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(field, value); field.dispatchEvent(new window.Event("input", { bubbles: true })) })
+}
+
 function machine() {
   const sent: Record<string, any>[] = []
   const navigator = {
@@ -51,6 +73,7 @@ function machine() {
       // As the machine does it: an answer sent to a Room needs one, and these cards belong to none.
       if (request.RespondToInteraction) { if (!request.RespondToInteraction.session_id) throw new Error("session `` was not found"); return { InteractionResponded: request.RespondToInteraction } }
       if (request.AnswerUserDomainInteraction) return { UserDomainInteractionAnswered: { interaction_id: request.AnswerUserDomainInteraction.interaction_id } }
+      if (request.GrantAppFolder) return request.GrantAppFolder.path === "/missing" ? { AppRequestFailed: { code: "not_found", message: "There is no folder /missing on Desk." } } : { AppFolderGranted: { installation_id: "docs", operation_id: "op-folder", grant: {} } }
       throw new Error(`unexpected ${Object.keys(request)[0]}`)
     },
   } as unknown as Navigator
@@ -107,6 +130,44 @@ for (const [place, view] of [["the notification center", center], ["the App's ow
     assert.doesNotMatch(second.host.textContent ?? "", /was not found|did not confirm/)
   })
 }
+
+test("a folder an App asks for is named on the App's own window, and a path the machine does not take says why", async t => {
+  const { navigator, sent } = machine()
+  const { host, press } = await show(t, window_(navigator, [folder()]))
+  assert.match(host.textContent ?? "", /Docs asks for a folder/)
+  await type(host.querySelector<HTMLInputElement>("[data-inline-reply] input")!, "/missing")
+  await press('[data-action="reply-interaction-inline"]')
+  assert.match(host.querySelector("[role=alert]")?.textContent ?? "", /There is no folder \/missing on Desk/)
+  assert.equal(host.querySelector<HTMLInputElement>("[data-inline-reply] input")!.value, "/missing", "the path stays to correct")
+  await type(host.querySelector<HTMLInputElement>("[data-inline-reply] input")!, "~/Music")
+  await press('[data-action="reply-interaction-inline"]')
+  assert.deepEqual(sent, [granted("/missing"), granted("~/Music")])
+  assert.equal((await show(t, window_(navigator, [folder("other-app")]))).host.textContent, "", "another App's window does not show it")
+})
+
+test("a folder is answered from the notification center, too", async t => {
+  const { navigator, sent } = machine()
+  const { host, press } = await show(t, center(navigator, [folder()]))
+  await type(host.querySelector<HTMLInputElement>("[data-inline-reply] input")!, "~/Music")
+  await press('[data-action="reply-interaction-inline"]')
+  assert.deepEqual(sent.filter(request => request.GrantAppFolder), [granted("~/Music")])
+})
+
+test("on the phone the sheet for a folder has a field for its path", async t => {
+  const before = window.matchMedia
+  window.matchMedia = ((query: string) => ({ matches: query.includes("max-width: 700px"), media: query, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
+  t.after(() => { window.matchMedia = before })
+  const { navigator, sent } = machine()
+  await show(t, window_(navigator, [folder()]))
+  const sheet = document.querySelector<HTMLElement>("[role=dialog].short-sheet")!
+  const approve = sheet.querySelector<HTMLButtonElement>('[data-choice-id="approve_folder"]')!
+  assert.match(sheet.querySelector("label")?.textContent ?? "", /The folder on Desk/)
+  assert.equal(approve.disabled, true, "nothing named yet")
+  await type(sheet.querySelector("input")!, "~/Music")
+  assert.equal(approve.disabled, false)
+  await act(async () => { approve.click(); await new Promise(done => setTimeout(done, 20)) })
+  assert.deepEqual(sent, [granted("~/Music")])
+})
 
 test("an App's window shows only its own requests", async t => {
   const { navigator } = machine()

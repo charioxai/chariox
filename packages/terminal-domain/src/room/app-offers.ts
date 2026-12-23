@@ -10,6 +10,14 @@ export async function grantAppFiles(send: Send, roomId: string, operationId: str
   if (record(reply?.AppFileGranted)?.operation_id !== operationId) throw new Error("The machine did not take the files. Choose them again.")
 }
 
+/** The folder the person named for an App. The machine says in its own words why it does not take one. */
+export async function grantAppFolder(send: Send, folder: { readonly operationId: string; readonly installationId: string; readonly mode: "read_only" | "read_write" }, path: string): Promise<void> {
+  const reply = record(await send({ GrantAppFolder: { installation_id: folder.installationId, operation_id: folder.operationId, path: path.trim(), mode: folder.mode } }))
+  if (record(reply?.AppFolderGranted)?.operation_id === folder.operationId) return
+  const refused = record(reply?.AppRequestFailed)?.message
+  throw new Error(typeof refused === "string" && refused ? refused : "The machine did not take the folder. Try again.")
+}
+
 export async function takeAppHostAction(send: Send, roomId: string, operationId: string): Promise<{ readonly kind: "clipboard_write"; readonly text: string } | { readonly kind: "open_link"; readonly url: string }> {
   const accepted = record(record(await send({ AcceptAppHostAction: { session_id: roomId, operation_id: operationId } }))?.AppHostActionAccepted)
   const action = record(accepted?.action)

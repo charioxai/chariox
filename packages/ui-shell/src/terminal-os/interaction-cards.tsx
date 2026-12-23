@@ -162,8 +162,8 @@ export const InteractionCards = memo(function InteractionCards({ roomId, interac
       return
     }
     setPending(interaction.id)
-    // An approval that is the act itself (a Vault unlock, a payment, files) keeps its card until the answer is in.
-    const leaves = !("unlock" in choice && choice.unlock) && !interaction.payment && !interaction.filePick && !interaction.hostAction && !interaction.fileExport
+    // An approval that is the act itself (a Vault unlock, a payment, files, a folder) keeps its card until the answer is in.
+    const leaves = !("unlock" in choice && choice.unlock) && !interaction.payment && !interaction.filePick && !(interaction.folderPick && reply !== undefined) && !interaction.hostAction && !interaction.fileExport
     if (leaves) { setAnswered(rows => new Map([...rows, [interaction.id, requestSignature(interaction)]])); setReading(null) }
     // The kernel removes an answered card; an acknowledgement alone must not close a same-id retry.
     // Accept and Save are the offered act itself: the dedicated request hands the payload to this client, which does it.

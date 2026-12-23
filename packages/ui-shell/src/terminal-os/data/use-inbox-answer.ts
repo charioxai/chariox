@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { personInboxResource, respondToInteractionRequest, setInboxMuteRequest, type Navigator, type PersonInbox } from "@chariox/terminal-domain"
+import { grantAppFolder, personInboxResource, respondToInteractionRequest, setInboxMuteRequest, type Navigator, type PersonInbox } from "@chariox/terminal-domain"
 
 import { useOptimisticMultiResourceAction } from "./use-action.js"
 import type { InboxEntry } from "./use-person-inbox.js"
@@ -13,6 +13,11 @@ export async function answerInboxCard(navigator: Navigator, entry: InboxEntry, c
   if (roomId === "" && reply === undefined) {
     const answered = await navigator.requestKernel(entry.kernel.id, { AnswerUserDomainInteraction: { interaction_id: interaction.id, choice_id: choiceId, passkey: null, passkey_remember_minutes: null } })
     if (!answered || typeof answered !== "object" || !("UserDomainInteractionAnswered" in answered)) throw new Error("The machine did not confirm the answer.")
+    return
+  }
+  const { folderPick } = interaction
+  if (roomId === "" && reply !== undefined && folderPick?.installationId) {
+    await grantAppFolder(request => navigator.requestKernel(entry.kernel.id, request as Parameters<typeof navigator.requestKernel>[1]), { operationId: folderPick.operationId, installationId: folderPick.installationId, mode: folderPick.requestedMode ?? "read_only" }, reply)
     return
   }
   const response = await navigator.requestKernel(entry.kernel.id, respondToInteractionRequest(entry.card.roomId, entry.card.interaction.id, choiceId, reply ?? null))
