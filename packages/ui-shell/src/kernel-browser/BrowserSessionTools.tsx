@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react"
 import { useCompact } from "../terminal-os/use-compact.js"
+import { Icon } from "../terminal-os/icon.js"
 import { Overlay } from "../terminal-os/overlay.js"
 import { IconDotsVertical, IconLayoutSidebarRightCollapse } from "@tabler/icons-react"
 import type { KernelBrowserController } from "./controller.js"
@@ -141,9 +142,9 @@ export function BrowserSessionTools({ controller, capture, onClose, onVaultFille
   </>
   const current = controller.current
   if (vaultOnly) return <div className="kernel-browser-session" ref={root}>
-    <button type="button" className="button-secondary" aria-haspopup="menu" aria-expanded={open} disabled={pending || !current}
+    <button type="button" className="button-secondary kernel-browser-vault-button" aria-label="Fill from Vault" title="Fill from Vault" aria-haspopup="menu" aria-expanded={open} disabled={pending || !current}
       onKeyDown={handleTriggerKeyDown}
-      onClick={() => { if (open) { closeMenu(); return } setOpen(true); setLogins(null); void chooseVault() }}>Fill from Vault</button>
+      onClick={() => { if (open) { closeMenu(); return } setOpen(true); setLogins(null); void chooseVault() }}><Icon name="vault" /><span className="kernel-browser-vault-label">Fill from Vault</span></button>
     {open && (logins || failure) ? phone ? <Overlay label="Fill from Vault" className="phone-browser-logins" onClose={closeMenu}><div className="phone-browser-logins-list" role="menu">{choices}</div></Overlay> : <div ref={menuRef} className="kernel-browser-menu" role="menu" onKeyDown={handleMenuKeyDown}>{choices}</div> : null}
   </div>
   return <div className="kernel-browser-session" ref={root}>

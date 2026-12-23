@@ -6,6 +6,7 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { BrowserSessionTools } from "./BrowserSessionTools.js"
 import type { KernelBrowserController } from "./controller.js"
+import { screenshotStyles } from "../styles/screenshot.js"
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
@@ -66,4 +67,36 @@ test("BrowserSessionTools clears pending on dismiss, ignores stale vaultLogins r
     innerDoc.dispatchEvent(new window.Event("pointerdown", { bubbles: true }))
   })
   assert.equal(host.querySelector(".kernel-browser-menu"), null)
+})
+
+test("row 1741 vaultOnly trigger keeps an accessible icon-only narrow form and toolbar styles adapt by container width without overflowing", async (t) => {
+  const host = document.createElement("div")
+  document.body.append(host)
+  const controller = {
+    current: { tab: { tab_id: "tab-1" } },
+    lockdownUnavailable: false,
+    vaultLogins: async () => [],
+    pasteVaultLogin: async () => {},
+  } as unknown as KernelBrowserController
+
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+  })
+
+  await act(async () => {
+    root.render(<BrowserSessionTools controller={controller} vaultOnly />)
+  })
+
+  const trigger = host.querySelector<HTMLButtonElement>("button.kernel-browser-vault-button")
+  assert.ok(trigger, "vaultOnly button must carry kernel-browser-vault-button class for narrow container styling")
+  assert.equal(trigger.getAttribute("aria-label"), "Fill from Vault")
+  assert.equal(trigger.getAttribute("title"), "Fill from Vault")
+  assert.ok(trigger.querySelector("svg.icon-vault"), "vaultOnly button must render the vault icon for icon-only narrow layout")
+  assert.equal(trigger.querySelector(".kernel-browser-vault-label")?.textContent, "Fill from Vault")
+
+  assert.match(screenshotStyles, /container:\s*kernel-browser-bar\s*\/\s*inline-size/)
+  assert.match(screenshotStyles, /\.kernel-browser-omnibox\s*\{[^}]*min-width:\s*0\b/)
+  assert.match(screenshotStyles, /@container\s+kernel-browser-bar\s*\(max-width:\s*520px\)[\s\S]*\.kernel-browser-vault-label\s*\{\s*display:\s*none;\s*\}/)
 })

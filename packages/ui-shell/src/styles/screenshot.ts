@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 export const screenshotStyles = `
 .kernel-browser-window { position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; margin: 0; padding: 0; border: 0; z-index: var(--z-modal);
-  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr); background: var(--paper); color: var(--text); font-family: var(--ui-font); font-size: var(--ui-text); line-height: 1.3; overflow: hidden; }
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr); background: var(--paper); color: var(--text); font-family: var(--ui-font); font-size: var(--ui-text); line-height: 1.3; overflow: hidden; container: kernel-browser-bar / inline-size; }
 .kernel-browser-window button { font: inherit; color: inherit; background: none; border: 0; cursor: var(--cursor-pointer); }
 .kernel-browser-window button:disabled { opacity: .45; cursor: var(--cursor-default); }
 .kernel-browser-window[data-embedded] { position: relative; width: 100%; height: 100%; z-index: auto; }
 .kernel-browser-window[data-phone] { grid-template-rows: minmax(0, 1fr); }
 .kernel-browser-window[data-phone][data-inline-header="true"] { grid-template-rows: auto minmax(0, 1fr); }
 .kernel-browser-window[aria-hidden="true"] { visibility: hidden; opacity: 0; pointer-events: none; }
-.kernel-browser-tabstrip { display: flex; align-items: flex-end; gap: calc(var(--px) * 4); height: calc(var(--px) * 36); padding: calc(var(--px) * 4) var(--density-gap) 0; background: var(--paper); user-select: none; }
+.kernel-browser-tabstrip { display: flex; align-items: flex-end; gap: calc(var(--px) * 4); min-width: 0; height: calc(var(--px) * 36); padding: calc(var(--px) * 4) var(--density-gap) 0; background: var(--paper); user-select: none; }
 .kernel-browser-tabs { display: flex; align-items: flex-end; min-width: 0; flex: 0 1 auto; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; height: 100%; }
 .kernel-browser-tab { position: relative; display: flex; align-items: center; gap: calc(var(--px) * 4); flex: 0 1 calc(var(--px) * 240); width: calc(var(--px) * 240); max-width: calc(var(--px) * 240); min-width: calc(var(--px) * 36); height: calc(var(--px) * 32); padding: 0 calc(var(--px) * 6) 0 calc(var(--px) * 10); border-radius: calc(var(--px) * 8) calc(var(--px) * 8) 0 0; box-sizing: border-box; container-type: inline-size; }
 .kernel-browser-tab[data-selected] { background: var(--surface-selected); }
@@ -45,11 +45,25 @@ export const screenshotStyles = `
 .kernel-browser-menu button:hover { background: var(--panel); }
 .kernel-browser-menu button[aria-pressed="true"] { color: var(--accent); }
 .kernel-browser-warning { color: var(--warning); }
-.kernel-browser-toolbar { display: flex; align-items: center; gap: var(--density-radius); height: calc(var(--px) * 40); padding: 0 var(--density-gap); background: var(--surface-selected); border-bottom: var(--rule); }
+.kernel-browser-toolbar { display: flex; align-items: center; gap: var(--density-radius); min-width: 0; height: calc(var(--px) * 40); padding: 0 var(--density-gap); background: var(--surface-selected); border-bottom: var(--rule); }
 .kernel-browser-tool { width: calc(var(--px) * 32); height: calc(var(--px) * 32); font-size: var(--ui-text); }
-.kernel-browser-omnibox { flex: 1; min-width: calc(var(--px) * 120); height: calc(var(--px) * 30); padding: 0 calc(var(--px) * 14); border: 0; border-radius: var(--ap-text); background: var(--paper); color: var(--text); font: inherit; font-size: var(--ui-text); outline: none; }
+.kernel-browser-omnibox { flex: 1 1 0; min-width: 0; height: calc(var(--px) * 30); padding: 0 calc(var(--px) * 14); border: 0; border-radius: var(--ap-text); background: var(--paper); color: var(--text); font: inherit; font-size: var(--ui-text); outline: none; }
 .kernel-browser-omnibox:focus { outline: calc(var(--px) * 2) solid var(--accent); outline-offset: 0; }
-@media (max-width: 480px) { .kernel-browser-toolbar { gap: var(--density-pad-block); padding-inline: var(--ap-gap-small); } .kernel-browser-tool { width: calc(var(--px) * 28); } .kernel-browser-omnibox { padding-inline: var(--density-gap); } }
+@container kernel-browser-bar (max-width: 520px) {
+  .kernel-browser-toolbar { gap: var(--density-pad-block); padding-inline: var(--density-pad-block); }
+  .kernel-browser-tool { width: calc(var(--px) * 28); height: calc(var(--px) * 28); }
+  .kernel-browser-omnibox { padding-inline: calc(var(--px) * 10); }
+  .kernel-browser-vault-label { display: none; }
+  .kernel-browser-session .kernel-browser-vault-button.button-secondary.button-secondary { width: calc(var(--px) * 28); min-width: calc(var(--px) * 28); padding: 0; gap: 0; }
+  .kernel-browser-session .kernel-browser-vault-button.button-secondary.button-secondary .icon { width: calc(var(--px) * 15); height: calc(var(--px) * 15); }
+  .kernel-browser-band-actions { gap: var(--density-pad-block); padding-inline: var(--density-pad-block); }
+  .kernel-browser-band-actions::before { width: calc(var(--px) * 16); }
+}
+@container kernel-browser-bar (max-width: 280px) {
+  .kernel-browser-toolbar { gap: calc(var(--px) * 2); }
+  .kernel-browser-tool { width: calc(var(--px) * 24); height: calc(var(--px) * 24); }
+  .kernel-browser-tool[data-browser-nav="forward"] { display: none; }
+}
 .kernel-browser-page { position: relative; min-height: 0; overflow: hidden; background: var(--paper); }
 .kernel-browser-window[data-band] { grid-template-rows: auto minmax(0, 1fr); }
 /* Embedded windows can omit the session bar; the page still occupies the flexible row. */
@@ -59,7 +73,7 @@ export const screenshotStyles = `
 .kernel-browser-sessionbar { display: flex; justify-content: flex-end; height: calc(var(--px) * 32); padding: 0 var(--density-gap); background: var(--paper); }
 .kernel-browser-band-actions::before { content: ""; position: absolute; right: 100%; top: 0; bottom: 0; width: calc(var(--px) * 28); background: linear-gradient(to right, transparent, var(--band-toolbar-bg)); pointer-events: none; }
 .kernel-browser-native { position: absolute; display: flex; flex-direction: column; }
-.kernel-browser-band-slot { --band-toolbar-bg: var(--paper); position: relative; flex: none; background: var(--paper); }
+.kernel-browser-band-slot { --band-toolbar-bg: var(--paper); position: relative; flex: none; background: var(--paper); container: kernel-browser-bar / inline-size; }
 /* Chrome's toolbar row is the lower 46 of the band's 87 px; the actions cover its right end (menu and profile icons). The actions share the page layers' stacking level and sit above them, popups and the drawer: the Vault menu opens down over the page. */
 .kernel-browser-band-actions { position: absolute; right: 0; bottom: 0; z-index: var(--z-overlay); display: flex; align-items: center; gap: var(--density-gap); height: 53%; padding: 0 var(--density-gap); background: var(--band-toolbar-bg); }
 .kernel-browser-band { display: block; width: 100%; height: 100%; outline: none; }

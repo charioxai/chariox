@@ -511,7 +511,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
     </div>
     <form className="kernel-browser-toolbar" onSubmit={event => { event.preventDefault(); submitAddress(url) }}>
       {headerAvailable ? <><button type="button" className="kernel-browser-tool" aria-label="Back" title="Back" disabled={!historyAvailable || current?.tab.can_go_back !== true} onClick={() => { void controller.history("back") }}><IconArrowLeft size={18} aria-hidden="true" /></button>
-      <button type="button" className="kernel-browser-tool" aria-label="Forward" title="Forward" disabled={!historyAvailable || current?.tab.can_go_forward !== true} onClick={() => { void controller.history("forward") }}><IconArrowRight size={18} aria-hidden="true" /></button></> : null}
+      <button type="button" className="kernel-browser-tool" data-browser-nav="forward" aria-label="Forward" title="Forward" disabled={!historyAvailable || current?.tab.can_go_forward !== true} onClick={() => { void controller.history("forward") }}><IconArrowRight size={18} aria-hidden="true" /></button></> : null}
       <button type="button" className="kernel-browser-tool" aria-label="Reload" title="Reload" disabled={!current} onClick={() => { void controller.reload() }}><IconReload size={18} aria-hidden="true" /></button>
       <input ref={address} className="kernel-browser-omnibox" aria-label="Browser address" placeholder="Search Google or type a URL" spellCheck={false} autoComplete="off"
         // Like Chrome's omnibox, Enter hands focus back to the page: a focused field would keep its selected address (a
