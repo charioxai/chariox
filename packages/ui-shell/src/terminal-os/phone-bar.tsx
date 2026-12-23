@@ -78,8 +78,8 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
   const choose = (action: () => void) => { setMenu(null); action() }
   const direct = !navigation.choices.some(choice => choice.tabId || choice.attribute === "data-room-panel") && navigation.choices.find(choice => choice.attribute === "data-phone-service-menu")
   const windowMenu = navigation.choices.length > 0 && !(folded && direct)
-  // A new workflow gets its own menu with its Room; until then the button is there and opens the window's actions, so nothing moves when the Room comes.
-  const earlyMenu = !windowMenu && !folded && tab?.kind === "workflow" && !tab.roomId
+  // A workflow gets its own menu when its Room is drawn; until then the button is there and opens the window's actions, so nothing moves when the Room comes.
+  const earlyMenu = !windowMenu && !folded && tab?.kind === "workflow"
   const more = (icon: "menu" | "more-vertical") => <button className={`bar-button ${icon === "menu" ? "phone-fold-trigger" : "phone-more-trigger"}`} data-phone-window-menu={icon === "menu" ? "" : undefined} aria-label="More window actions" aria-haspopup="menu" aria-expanded={menu === "window"} onClick={e => toggle("window", e.currentTarget)}><Icon name={icon} /></button>
   const dismissSwitcher = useCallback(() => {
     returnToSwitcherButton.current = true

@@ -70,6 +70,9 @@ test("on a phone a new title moves no button, and a new workflow has its menu bu
   assert.equal(await menu.getAttribute("aria-expanded"), "true")
   await menu.click()
   await bar.page.locator(".phone-bar-menu").waitFor({ state: "detached" })
+  // The workflow has its Room, but the Room is not drawn yet.
+  await bar.page.evaluate(title => globalThis.bars.phone({ title, kernel: "k", roomId: "r" }), long)
+  assert.deepEqual(await bar.boxes(parts), before)
   await bar.page.evaluate(title => {
     document.querySelector("[data-window-id]").innerHTML = '<button data-room-panel="agents">Agents</button>'
     globalThis.bars.phone({ title, kernel: "k", roomId: "r" })
