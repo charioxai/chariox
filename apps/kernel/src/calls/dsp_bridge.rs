@@ -571,6 +571,58 @@ fn routes_front_end(control: &str, front_end: u8) -> bool {
         || (control.contains(" Mixer ") && control.ends_with(&format!(" MultiMedia{front_end}")))
 }
 
+impl DspCallBridge {
+    /// The person's output of this call, while its audio is still used that way.
+    fn open_person_output_during(
+        &self,
+        handle: &BridgeHandle,
+        audio_use: CallAudioUse,
+    ) -> Option<Arc<dyn CallAudioSink>> {
+        let names = self.profile.person_output.as_ref()?;
+        let mut active = self.lock();
+        let current = active.as_mut().filter(|current| {
+            current.call_id == handle.call_id && current.audio_use == audio_use
+        })?;
+        self.close_person_output(current);
+        let opened = self.mixer.read().and_then(|now| {
+            let mut saved = MixerValues::new();
+            for control in [&names.earpiece, &names.speaker] {
+                let value = now.get(control).ok_or_else(|| {
+                    super::refuse(
+                        "calls_audio_path_missing",
+                        format!("This phone's sound driver has no `{control}`."),
+                        false,
+                    )
+                })?;
+                saved.insert(control.clone(), value.clone());
+            }
+            let config = self.players.streams(&BridgeHandle {
+                playback_target: names.pcm.clone(),
+                ..handle.clone()
+            })?;
+            Ok((saved, config))
+        });
+        let (saved, config) = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "calls.audio",
+                    "the person does not hear the agent on the phone",
+                    serde_json::json!({ "modem_call_id": current.call_id, "error": error.to_string() }),
+                );
+                return None;
+            }
+        };
+        let sink = Arc::new(PersonCallOutput::new(config, &current.call_id));
+        current.person = Some(PersonOutput {
+            sink: Arc::clone(&sink),
+            saved,
+        });
+        self.route_person_output(current, current.route.speaker);
+        Some(sink)
+    }
+}
+
 impl CallAudioBridge for DspCallBridge {
     fn start_bridge(
         &self,
@@ -790,51 +842,8 @@ impl CallAudioBridge for DspCallBridge {
     }
 
     fn open_person_output(&self, handle: &BridgeHandle) -> Option<Arc<dyn CallAudioSink>> {
-        let names = self.profile.person_output.as_ref()?;
-        let mut active = self.lock();
-        let current = active
-            .as_mut()
-            // The person may have taken the call over while the agent's voice was opening.
-            .filter(|current| {
-                current.call_id == handle.call_id && current.audio_use == CallAudioUse::KernelVoice
-            })?;
-        self.close_person_output(current);
-        let opened = self.mixer.read().and_then(|now| {
-            let mut saved = MixerValues::new();
-            for control in [&names.earpiece, &names.speaker] {
-                let value = now.get(control).ok_or_else(|| {
-                    super::refuse(
-                        "calls_audio_path_missing",
-                        format!("This phone's sound driver has no `{control}`."),
-                        false,
-                    )
-                })?;
-                saved.insert(control.clone(), value.clone());
-            }
-            let config = self.players.streams(&BridgeHandle {
-                playback_target: names.pcm.clone(),
-                ..handle.clone()
-            })?;
-            Ok((saved, config))
-        });
-        let (saved, config) = match opened {
-            Ok(opened) => opened,
-            Err(error) => {
-                crate::logging::warn_with_fields(
-                    "calls.audio",
-                    "the person does not hear the agent on the phone",
-                    serde_json::json!({ "modem_call_id": current.call_id, "error": error.to_string() }),
-                );
-                return None;
-            }
-        };
-        let sink = Arc::new(PersonCallOutput::new(config, &current.call_id));
-        current.person = Some(PersonOutput {
-            sink: Arc::clone(&sink),
-            saved,
-        });
-        self.route_person_output(current, current.route.speaker);
-        Some(sink)
+        // The person may have taken the call over while the agent's voice was opening.
+        self.open_person_output_during(handle, CallAudioUse::KernelVoice)
     }
 
     fn plays_end_tones(&self) -> bool {
@@ -843,7 +852,7 @@ impl CallAudioBridge for DspCallBridge {
 
     fn play_end_tones(&self, call_id: &str) {
         let started = std::time::Instant::now();
-        let Some(person) = self.open_person_output(&BridgeHandle {
+        let handle = BridgeHandle {
             call_id: call_id.to_string(),
             playback_target: self.profile.playback_pcm.clone(),
             capture_source: self.profile.capture_pcm.clone(),
@@ -851,7 +860,8 @@ impl CallAudioBridge for DspCallBridge {
             channels: 1,
             call_audio_mode: CallAudioModeState::Call,
             audio_use: CallAudioUse::Person,
-        }) else {
+        };
+        let Some(person) = self.open_person_output_during(&handle, CallAudioUse::Person) else {
             return;
         };
         let _ = person.write_16khz_pcm(&super::end_tones::pcm());
