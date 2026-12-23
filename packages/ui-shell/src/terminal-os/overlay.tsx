@@ -26,6 +26,14 @@ function takesNoInput(node: Element): boolean {
   return false
 }
 
+/** Whether another open modal overlay remains behind `current` and should keep focus when `current` closes. */
+function hasOtherOpenModal(current: Element | null): boolean {
+  for (const node of document.querySelectorAll(".shell-overlay > [aria-modal='true']")) {
+    if (node !== current && !node.closest("[hidden]")) return true
+  }
+  return false
+}
+
 export const Overlay = memo(function Overlay({ label, className, layer = "", host, open = true, dismissible = true, scoped = false, deferFocus = false, prewarm = false, Sheet = PhoneSheet, onClose, children }: { readonly label: string; readonly className: string; readonly layer?: string; readonly open?: boolean; readonly dismissible?: boolean; readonly scoped?: boolean; readonly deferFocus?: boolean | "after-transition"; readonly prewarm?: boolean; readonly Sheet?: ComponentType<ComponentProps<typeof PhoneSheet>>; readonly host?: HTMLElement; readonly onClose: () => void; readonly children: ReactNode }) {
   const active = open && !prewarm
   const panel = useRef<HTMLDivElement | null>(null)
@@ -117,7 +125,7 @@ export const Overlay = memo(function Overlay({ label, className, layer = "", hos
     }
   }, [active, scoped, deferFocus])
   return createPortal(
-    <div hidden={!open} inert={prewarm || undefined} data-phone-prewarm={prewarm ? "true" : undefined} className={`shell-overlay ${layer}`.trim()} onPointerDown={event => { if (active && event.target === event.currentTarget) onClose() }}>
+    <div hidden={!open} inert={prewarm || undefined} data-phone-prewarm={prewarm ? "true" : undefined} className={`shell-overlay ${layer}`.trim()} onPointerDown={event => { if (active && event.target === event.currentTarget) { if (hasOtherOpenModal(panel.current)) event.preventDefault(); onClose() } }}>
       <div ref={panel} tabIndex={-1} className={className} role={prewarm ? undefined : "dialog"} aria-modal={scoped || prewarm ? undefined : (open || undefined)} aria-hidden={prewarm || undefined} aria-label={label} onKeyDown={key}>
         {active && !scoped && className !== "phone-switcher" && <Sheet back={dismissible ? onClose : undefined} deferFocus={Boolean(deferFocus)} />}
         {children}

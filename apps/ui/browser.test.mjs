@@ -224,3 +224,85 @@ test("the terminal screen uses the really computed pixel text size without overl
     await page.close()
   }
 })
+
+// Row 1694: pressing outside an approval card over an open sheet (Rooms / New Room) on desktop closes only the card and keeps keyboard focus inside the sheet underneath.
+test("pressing outside a stacked overlay on desktop keeps focus in the sheet underneath", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const esbuild = await import("esbuild")
+  const built = await esbuild.build({
+    stdin: {
+      contents: `
+        import React, { useState } from "react"
+        import { createRoot } from "react-dom/client"
+        import { Overlay } from "@chariox/ui-shell/terminal-os/overlay"
+        function Harness() {
+          const [rooms, setRooms] = useState(true)
+          const [card, setCard] = useState(false)
+          return React.createElement(React.Fragment, null,
+            React.createElement("button", { id: "behind", type: "button" }, "Behind window"),
+            rooms ? React.createElement(Overlay, { label: "Rooms", className: "rooms-sheet", onClose: () => setRooms(false) },
+              React.createElement("button", { id: "room-item", type: "button", onClick: () => setCard(true) }, "Open moving_house")
+            ) : null,
+            card ? React.createElement(Overlay, { label: "Access request", className: "app-popup passkey-popup", layer: "passkey-popup-layer", onClose: () => setCard(false) },
+              React.createElement("button", { id: "approve", type: "button" }, "Allow")
+            ) : null,
+          )
+        }
+        createRoot(document.getElementById("app")).render(React.createElement(Harness))
+      `,
+      resolveDir: import.meta.dirname,
+      loader: "js",
+    },
+    bundle: true,
+    write: false,
+    format: "esm",
+  })
+  const js = built.outputFiles[0].text
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+  const origin = "http://127.0.0.1:4175"
+  await page.route("**/*", route => {
+    const url = new URL(route.request().url())
+    if (url.pathname === "/check") {
+      return route.fulfill({
+        contentType: "text/html",
+        body: `<!doctype html><html data-theme="light"><head><style>${terminalOsStyles}</style></head>
+          <body style="margin:0"><div class="terminal-os" data-look="opal-light">
+            <div class="shell variant-a" tabindex="-1" style="width:100vw;height:100vh"><div id="app"></div></div>
+          </div><script type="module" src="/harness.js"></script></body></html>`,
+      })
+    }
+    if (url.pathname === "/harness.js") return route.fulfill({ contentType: "application/javascript", body: js })
+    return route.abort()
+  })
+  await page.goto(`${origin}/check`)
+  await page.locator("#room-item").waitFor({ timeout: 5000 })
+  await page.locator("#room-item").click()
+  await page.locator("#approve").waitFor({ timeout: 5000 })
+  // Click outside the top approval card over the backdrop at top-left (same as cards2.mjs).
+  await page.mouse.click(8, 8)
+  await page.locator("#approve").waitFor({ state: "detached", timeout: 5000 })
+  const afterCard = await page.evaluate(() => ({
+    activeId: document.activeElement?.id ?? "",
+    activeClass: document.activeElement?.className ?? "",
+    focusIn: document.activeElement?.closest("[role=dialog]")?.getAttribute("aria-label") ?? null,
+    openDialogs: [...document.querySelectorAll(".shell-overlay > [role=dialog]")].map(n => n.getAttribute("aria-label")),
+  }))
+  assert.deepEqual(afterCard.openDialogs, ["Rooms"], "only the top approval card closes")
+  assert.equal(afterCard.focusIn, "Rooms", `focus must stay in Rooms instead of ${afterCard.activeClass || afterCard.activeId}`)
+  assert.equal(afterCard.activeId, "room-item")
+  // Clicking outside the single remaining sheet over the background button lets focus move outside.
+  const behindBox = await page.locator("#behind").boundingBox()
+  assert.ok(behindBox)
+  await page.mouse.click(behindBox.x + 8, behindBox.y + 8)
+  await page.locator("#room-item").waitFor({ state: "detached", timeout: 5000 })
+  const afterSingle = await page.evaluate(() => ({
+    openDialogs: [...document.querySelectorAll(".shell-overlay > [role=dialog]")].map(n => n.getAttribute("aria-label")),
+    activeId: document.activeElement?.id ?? "",
+  }))
+  assert.deepEqual(afterSingle.openDialogs, [])
+  assert.equal(afterSingle.activeId, "behind", "single-sheet outside press keeps existing window focus behavior")
+  await page.close()
+})
