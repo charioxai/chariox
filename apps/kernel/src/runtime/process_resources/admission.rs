@@ -2168,7 +2168,11 @@ pub(super) fn display(argv: &[String]) -> String {
             .unwrap_or_else(|| script.clone()),
         None => argv.join(" "),
     };
-    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Before it is cut: the text goes to the kernel log and to the memory view.
+    let line = crate::secret_redaction::redact_secrets(&line)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     match line.char_indices().nth(160) {
         Some((at, _)) => format!("{}…", &line[..at]),
         None => line,
@@ -2403,6 +2407,10 @@ mod display_tests {
                 "rg -n 'pear' src | head -3"
             );
         }
+        let script = r#"eval 'curl -H '"'"'Authorization: Bearer abcdef0123456789abcdef'"'"' https://service.test' < /dev/null"#;
+        let shown = display(&["/bin/bash", "-c", script].map(String::from));
+        assert!(!shown.contains("abcdef0123456789"), "{shown}");
+        assert!(shown.starts_with("curl -H 'Authorization:"), "{shown}");
         assert_eq!(
             display(&["sh", "-c", "pnpm   test"].map(String::from)),
             "pnpm test"
