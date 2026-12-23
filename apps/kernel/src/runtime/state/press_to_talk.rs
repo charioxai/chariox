@@ -449,7 +449,7 @@ impl KernelRuntimeState {
                 .replies()
                 .listen(&agent.session_id, &agent.agent_id),
             settled: self.owned.durable_state_store.subscribe_appended_events(),
-            splitter: Default::default(),
+            splitter: SentenceSplitter::starting_early(),
             began: false,
             ended: false,
             ready: Default::default(),
