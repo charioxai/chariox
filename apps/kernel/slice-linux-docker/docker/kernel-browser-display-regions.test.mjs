@@ -22,6 +22,12 @@ function fixture(kind='region') {
   target:kind==='region'?{kind,mirror_subscription_id:'mirror',document_id:'doc',sequence:3,region_id:'n1'}:{kind,window_generation:7}};
  return {host,tab,lease,binding,calls,command,Capture,activate:target=>{front=target;},retire:()=>{alive=false;}};
 }
+// Chrome that answers "no" when asked whether it can make H.264 video (row 1742: no answer at all is asked again).
+const chromeWithoutVideo=()=>({resolvePageTarget:async()=>({sessionId:'s',connection:{send:async(method,params)=>{
+ if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f1',loaderId:'d'}}};
+ if(method==='Page.createIsolatedWorld')return {executionContextId:41};
+ return params?.functionDeclaration?.includes('.probe(')?{result:{value:false}}:{result:{type:'undefined'}};
+}}})});
 test('MP-08/MP-11 §2a lease supplies crop; viewer density never selects geometry',async()=>{
  const f=fixture();f.command.codecs.push('chariox-stripes-v1');const result=await subscribeRegion(f.host,f.command,'terminal:a',undefined,{Capture:f.Capture});
  assert.deepEqual(f.calls[0],[{mirror_subscription_id:'mirror',generation:2,document_id:'doc',sequence:3,region_id:'n1'},'terminal:a']);
@@ -450,12 +456,6 @@ test('R1c: a protected page gets no screencast region video',async()=>{
  for(const stream of [...g.host.displays.values()])await stream.close();
 });
 
-// Chrome that answers "no" when asked whether it can make H.264 video (row 1742: no answer at all is asked again).
-const chromeWithoutVideo=()=>({resolvePageTarget:async()=>({sessionId:'s',connection:{send:async(method,params)=>{
- if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f1',loaderId:'d'}}};
- if(method==='Page.createIsolatedWorld')return {executionContextId:41};
- return params?.functionDeclaration?.includes('.probe(')?{result:{value:false}}:{result:{type:'undefined'}};
-}}})});
 test('row 1100: headless screencast region fails fast with region_video_no_display when portable encoder is unavailable',async()=>{
  const f=fixture();delete f.host.chromium.display;f.host.chromeWindows={current:()=>null};
  f.host.screencastFor=async()=>({source:{closed:false,fenced:false,subscribe:()=>()=>{},sample:()=>null},ready:Promise.resolve(),release:()=>{}});
