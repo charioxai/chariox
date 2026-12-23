@@ -64,6 +64,14 @@ fn local_request_api_two_workflow_multi_node_collision_drill() {
     );
 }
 
+#[test]
+fn raising_max_instances_and_max_concurrent_starts_waiting_queued_prompts_immediately() {
+    run_workflow_run_lifecycle_large_stack_test(
+        "raising-max-instances-and-max-concurrent-starts-waiting-queued-prompts",
+        raising_max_instances_and_max_concurrent_starts_waiting_queued_prompts_immediately_inner,
+    );
+}
+
 fn run_workflow_run_lifecycle_large_stack_test(name: &str, test: impl FnOnce() + Send + 'static) {
     let handle = std::thread::Builder::new()
         .name(name.to_string())
@@ -1742,4 +1750,185 @@ fn wait_for_workflow_run_matching(
     panic!(
         "workflow run `{workflow_run_id}` did not reach expected state ({reason}); last observation: {last:?}"
     );
+}
+
+fn raising_max_instances_and_max_concurrent_starts_waiting_queued_prompts_immediately_inner() {
+    let worktree = crate::test_support::TestWorktree::new("r1701-raise-concurrency");
+    let harness = LocalRouterTestHarness::new();
+    let session = match harness
+        .dispatch(LocalDaemonRequest::CreateSession(
+            worktree.session_request(),
+        ))
+        .expect("session create should succeed")
+    {
+        LocalDaemonResponse::SessionCreated { session, .. } => session,
+        _ => panic!("unexpected local response"),
+    };
+    let agent = harness.spawn_workflow_test_agent(session.id(), "r1701-agent");
+    match harness
+        .dispatch(LocalDaemonRequest::LaunchProviderRun(
+            LaunchProviderRunRequest {
+                session_id: session.id().to_string(),
+                agent_id: Some(agent.id().to_string()),
+                adapter_key: "dev-stub".to_string(),
+                provider: "slow-structured".to_string(),
+                account_profile: "default".to_string(),
+                model: "default".to_string(),
+                variant: None,
+                structured_endpoint: None,
+                provider_session_id: None,
+                native_tui: false,
+                native_checkpoint_binding: None,
+            },
+        ))
+        .expect("provider should launch")
+    {
+        LocalDaemonResponse::ProviderRunLaunched { .. }
+        | LocalDaemonResponse::ProviderRunLaunchAccepted { .. } => {}
+        _ => panic!("unexpected local response"),
+    }
+    let _ = harness.wait_for_active_provider_run(session.id());
+    let workflow = match harness
+        .dispatch(LocalDaemonRequest::CreateWorkflow(CreateWorkflowRequest {
+            session_id: session.id().to_string(),
+            alias: Some("r1701-raise-concurrency".to_string()),
+        }))
+        .expect("workflow should create")
+    {
+        LocalDaemonResponse::WorkflowCreated { workflow, .. } => workflow,
+        _ => panic!("unexpected local response"),
+    };
+    let node = harness.add_workflow_test_node(session.id(), workflow.id(), agent.id());
+    let endpoint = match harness
+        .dispatch(LocalDaemonRequest::CreateWorkflowEndpoint(
+            CreateWorkflowEndpointRequest {
+                session_id: session.id().to_string(),
+                workflow_ref: workflow.id().to_string(),
+                entry_node_id: node.id().to_string(),
+                alias: Some("entry".to_string()),
+                expected_workflow_revision: None,
+            },
+        ))
+        .expect("workflow endpoint should create")
+    {
+        LocalDaemonResponse::WorkflowEndpointCreated { endpoint, .. } => endpoint,
+        _ => panic!("unexpected local response"),
+    };
+
+    // Start 1 run and enqueue 3 waiting prompts while max_instances = 1.
+    match harness
+        .dispatch(LocalDaemonRequest::InvokeWorkflowEndpoint(
+            InvokeWorkflowEndpointRequest {
+                session_id: session.id().to_string(),
+                workflow_ref: workflow.id().to_string(),
+                endpoint_ref: endpoint.id().to_string(),
+                prompt: Some("run 1".to_string()),
+                queue_ref: None,
+                publication_invocation: None,
+            },
+        ))
+        .expect("first workflow should start")
+    {
+        LocalDaemonResponse::WorkflowRunInvoked { .. } => {}
+        other => panic!("expected first workflow run to start, got {other:?}"),
+    }
+    for n in 2..=4 {
+        match harness
+            .dispatch(LocalDaemonRequest::InvokeWorkflowEndpoint(
+                InvokeWorkflowEndpointRequest {
+                    session_id: session.id().to_string(),
+                    workflow_ref: workflow.id().to_string(),
+                    endpoint_ref: endpoint.id().to_string(),
+                    prompt: Some(format!("run {n}")),
+                    queue_ref: None,
+                    publication_invocation: None,
+                },
+            ))
+            .expect("queued workflow prompt should enqueue")
+        {
+            LocalDaemonResponse::WorkflowPromptEnqueued { .. } => {}
+            other => panic!("expected prompt {n} to enqueue, got {other:?}"),
+        }
+    }
+
+    // Raise max_concurrent and max_instances from 1 -> 3 while 3 prompts wait in line.
+    match harness
+        .dispatch(LocalDaemonRequest::ApplyWorkflowDesignOp(
+            crate::local::ApplyWorkflowDesignOpRequest {
+                session_id: session.id().to_string(),
+                origin_client_id: "r1701-test".to_string(),
+                op_id: "op-raise-max-concurrent".to_string(),
+                op: crate::local::WorkflowDesignOp::WorkflowUpdate {
+                    workflow_id: workflow.id().to_string(),
+                    patch: crate::local::WorkflowDesignWorkflowPatch {
+                        alias: None,
+                        prompt: None,
+                        flush_agent_context_before_run: None,
+                        max_concurrent: Some(3),
+                        run_output_schema_ref: None,
+                    },
+                },
+            },
+        ))
+        .expect("max_concurrent update should succeed")
+    {
+        LocalDaemonResponse::WorkflowDesignOpAccepted { .. } => {}
+        other => panic!("expected WorkflowUpdate accepted, got {other:?}"),
+    }
+    match harness
+        .dispatch(LocalDaemonRequest::ApplyWorkflowDesignOp(
+            crate::local::ApplyWorkflowDesignOpRequest {
+                session_id: session.id().to_string(),
+                origin_client_id: "r1701-test".to_string(),
+                op_id: "op-raise-max-instances".to_string(),
+                op: crate::local::WorkflowDesignOp::EndpointUpdate {
+                    workflow_id: workflow.id().to_string(),
+                    endpoint_id: endpoint.id().to_string(),
+                    patch: crate::local::WorkflowDesignEndpointPatch {
+                        alias: None,
+                        entry_node_id: None,
+                        max_instances: Some(3),
+                    },
+                },
+            },
+        ))
+        .expect("max_instances update should succeed")
+    {
+        LocalDaemonResponse::WorkflowDesignOpAccepted { .. } => {}
+        other => panic!("expected EndpointUpdate accepted, got {other:?}"),
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        harness.pump_transport_runtime();
+        let (active_runs, queued_count, distinct_agents) = harness.with_app(|app| {
+            let current = app
+                .sessions()
+                .get_session(session.id())
+                .expect("session should exist");
+            let active = current
+                .workflow_runs()
+                .iter()
+                .filter(|run| !run.status().is_terminal())
+                .collect::<Vec<_>>();
+            let agents = active
+                .iter()
+                .filter_map(|run| run.node_runs().first().map(|n| n.agent_id().to_string()))
+                .collect::<std::collections::BTreeSet<_>>();
+            (
+                active.len(),
+                current.workflow_queued_prompts().len(),
+                agents.len(),
+            )
+        });
+        if active_runs == 3 && queued_count == 1 && distinct_agents == 3 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "raising max_instances/max_concurrent 1 -> 3 did not start waiting prompts on distinct agents: active_runs={active_runs}, queued_count={queued_count}, distinct_agents={distinct_agents}"
+            );
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
 }

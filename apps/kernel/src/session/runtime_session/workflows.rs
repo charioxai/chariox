@@ -468,6 +468,25 @@ impl RuntimeSession {
         }
     }
 
+    pub(crate) fn retarget_matching_workflow_runtime_instances_revision(
+        &mut self,
+        workflow_id: &str,
+        from_revision: u64,
+        to_revision: u64,
+    ) {
+        for instance in self
+            .workflow_runtime_instances
+            .iter_mut()
+            .filter(|instance| {
+                instance.workflow_id() == workflow_id
+                    && instance.workflow_revision() == from_revision
+                    && instance.status() != WorkflowEndpointRuntimeInstanceStatus::Stale
+            })
+        {
+            instance.retarget_workflow_revision(to_revision);
+        }
+    }
+
     pub(crate) fn invalidate_workflow_runtime_instances_for_agent_change(
         &mut self,
         agent_id: &str,

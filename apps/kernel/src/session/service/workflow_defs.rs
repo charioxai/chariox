@@ -40,6 +40,7 @@ impl SessionService {
                 });
             }
         }
+        let previous_revision = workflow.revision();
         workflow.bind_code_source(
             source.artifact_name,
             source.language,
@@ -47,7 +48,13 @@ impl SessionService {
             source.origin,
             bindings,
         );
-        Ok(workflow.clone())
+        let updated = workflow.clone();
+        session.retarget_matching_workflow_runtime_instances_revision(
+            &workflow_id,
+            previous_revision,
+            updated.revision(),
+        );
+        Ok(updated)
     }
 
     pub fn add_workflow_node(
