@@ -102,10 +102,10 @@ export function extensionManagementUrl(url) {
 
 export const EXTENSIONS_REFUSED = "MP-11: extensions are the person's own; an agent cannot open the Web Store or chrome://extensions or act on them";
 
-// Row 1591: Chrome starts built-in component background pages (e.g. Hangouts Services)
-// briefly on launch. They have ManifestLocation::kComponent and never appear in CDP's
-// Extensions.getExtensions registry, unlike any user-installed or unpacked extension —
-// even one forged with the same extension key/id.
+// Chrome starts built-in component background pages (e.g. Hangouts Services) briefly on launch.
+// CDP's Extensions.getExtensions lists unpacked extensions only, never a built-in one; an
+// unpacked extension that carries the same id is therefore named there. A packed one cannot
+// carry it: the id belongs to the signing key.
 const BUILTIN_COMPONENT_BACKGROUND_PAGES = new Map([
   ["chrome-extension://nkeimhogjdpnpccoofpliimaahmaaome/background.html", "nkeimhogjdpnpccoofpliimaahmaaome"],
   ["chrome-extension://nmmhkkegccagdldgiimedpiccmgmieda/_generated_background_page.html", "nmmhkkegccagdldgiimedpiccmgmieda"],
