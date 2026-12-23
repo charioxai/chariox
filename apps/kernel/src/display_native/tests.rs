@@ -1907,3 +1907,122 @@ fn mp08_v4l2m2m_sessions_arms_idle_refine_on_eagain_and_clears_after_final_drain
         "idle drain must not submit duplicate frames"
     );
 }
+
+#[test]
+fn mp08_hardware_path_falls_back_cleanly_to_software_with_masked_decode_check() {
+    // The codec reads its encoder switch from the environment: each case runs in a child process of its own.
+    const CASE: &str = "CHARIOX_TEST_CODEC_FALLBACK_CASE";
+    let Some(case) = std::env::var_os(CASE) else {
+        for (case, software) in [("default", None), ("software", Some("1"))] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", "--nocapture"])
+                .arg("display_native::tests::mp08_hardware_path_falls_back_cleanly_to_software_with_masked_decode_check")
+                .env(CASE, case)
+                .env_remove("CHARIOX_BROWSER_DISPLAY_SOFTWARE");
+            if let Some(value) = software {
+                child.env("CHARIOX_BROWSER_DISPLAY_SOFTWARE", value);
+            }
+            let output = child.output().unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && text.contains("1 passed"),
+                "{case}: {text}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+
+    let (w, h) = (320usize, 240usize);
+    let regions = [Rect {
+        left: 32,
+        top: 24,
+        right: 96,
+        bottom: 88,
+    }];
+
+    // 1. Default mode (hardware requested): on a host without VAAPI or V4L2 M2M hardware,
+    //    opening must fall back cleanly to software, preserve diagnostics, encode masked
+    //    keyframes and deltas, and pass the independent H.264 decode check.
+    if case == "software" {
+        return software_only_codec_checks(w, h, &regions);
+    }
+    let hw_requested = Codec(unsafe { ffi::cx_codec_open(w as i32, h as i32, 800_000, 1, 0) });
+    assert!(!hw_requested.0.is_null());
+    let backend = unsafe { ffi::cx_codec_backend(hw_requested.0) };
+    let hw_backend = unsafe { ffi::cx_codec_hardware_backend(hw_requested.0) };
+    if hw_backend == 0 {
+        assert_eq!(
+            backend, 2,
+            "without a hardware encoder, default open must report software fallback (2)"
+        );
+        let diagnostic =
+            unsafe { std::ffi::CStr::from_ptr(ffi::cx_codec_diagnostic(hw_requested.0)) }
+                .to_string_lossy();
+        assert!(
+            !diagnostic.is_empty(),
+            "software fallback must retain hardware probe diagnostics"
+        );
+    } else {
+        // A chip that is there may hold its first pictures back, so what follows holds for the software only. The V4L2 tests
+        // above cover the chip's own way.
+        assert_eq!(backend, 1);
+        return;
+    }
+    let mut prev_guards = unsafe { ffi::cx_codec_guard_decodes(hw_requested.0) };
+    for cycle in 0..3u8 {
+        let source = vec![if cycle % 2 == 0 { 210 } else { 140 }; w * h * 4];
+        let before = source.clone();
+        let mut rows = [RowResult::default(); 8];
+        let count = unsafe {
+            ffi::cx_codec_encode(
+                hw_requested.0,
+                source.as_ptr(),
+                if cycle == 0 { 255 } else { 0 },
+                regions.as_ptr(),
+                regions.len(),
+                rows.as_mut_ptr(),
+            )
+        };
+        assert_eq!(
+            source, before,
+            "fallback masking must not mutate source frame"
+        );
+        assert_eq!(count, 1, "fallback must emit one whole-frame H.264 packet");
+        assert!(rows[0].length > 0 && rows[0].length < 1024 * 1024);
+        assert_eq!(rows[0].key != 0, cycle == 0);
+        assert_eq!(rows[0].sequence, (cycle as u64) + 1);
+        let guards = unsafe { ffi::cx_codec_guard_decodes(hw_requested.0) };
+        assert!(
+            guards > prev_guards,
+            "masked frame on software fallback must run the independent decode check"
+        );
+        prev_guards = guards;
+        assert_eq!(unsafe { ffi::cx_codec_pending_hardware(hw_requested.0) }, 0);
+    }
+}
+
+/// CHARIOX_BROWSER_DISPLAY_SOFTWARE=1 disables hardware probing and encodes through the same masked
+/// independent-decode path.
+fn software_only_codec_checks(w: usize, h: usize, regions: &[Rect]) {
+    let sw_only = Codec(unsafe { ffi::cx_codec_open(w as i32, h as i32, 800_000, 1, 0) });
+    assert!(!sw_only.0.is_null());
+    assert_eq!(unsafe { ffi::cx_codec_backend(sw_only.0) }, 0);
+    assert_eq!(unsafe { ffi::cx_codec_hardware_backend(sw_only.0) }, 0);
+    let source = vec![180u8; w * h * 4];
+    let mut rows = [RowResult::default(); 8];
+    let count = unsafe {
+        ffi::cx_codec_encode(
+            sw_only.0,
+            source.as_ptr(),
+            255,
+            regions.as_ptr(),
+            regions.len(),
+            rows.as_mut_ptr(),
+        )
+    };
+    assert_eq!(count, 1);
+    assert!(rows[0].length > 0 && rows[0].key != 0);
+    assert!(unsafe { ffi::cx_codec_guard_decodes(sw_only.0) } >= 1);
+}
