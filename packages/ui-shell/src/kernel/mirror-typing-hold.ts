@@ -45,9 +45,11 @@ export type TypingSend<T=unknown> = (()=>Promise<T>) & {written?():boolean}
 
 /** How long input waits for its node to appear in the replacement mirror before it is dropped. */
 const PLACE_MS = 3000
+/** Maximum consecutive stale-reference/epoch replay retries on the same document before dropping. */
+const MAX_STALE_RETRIES = 6
 
 export class MirrorTypingHold {
-  private held: { action: HeldAction; at: number; ticket: number; page?: string; retry?: TypingSend; pin?: Pin; unplacedAt?: number }[] = []
+  private held: { action: HeldAction; at: number; ticket: number; page?: string; retry?: TypingSend; pin?: Pin; unplacedAt?: number; staleRetries?: number; stalePage?: string }[] = []
   /** Typing is ordered by when it was typed, never by when it failed: tickets are taken in send order. */
   private ticket = 0
   private readonly inflight = new Set<number>()
@@ -115,13 +117,14 @@ export class MirrorTypingHold {
       this.inflight.add(ticket)
       let queued = false
       try { return await send() } catch (error) {
-        if (!isTypingLinkFailure(error) && !unappliedMirrorInput(error)) {
+        const staleWhileHeld = staleMirrorRefusal(error) && this.held.length > 0
+        if (!isTypingLinkFailure(error) && !unappliedMirrorInput(error) && !staleWhileHeld) {
           if (!this.closed) this.dropDependentsOf(ticket, error)
           throw error
         }
         // One the link may have taken keeps its request: the replay reconciles that command's receipt and never clicks twice.
         queued = true
-        this.add(action, ticket, page, unappliedMirrorInput(error) || send.written?.() === false ? undefined : send, pin)
+        this.add(action, ticket, page, unappliedMirrorInput(error) || staleWhileHeld || send.written?.() === false ? undefined : send, pin)
         return held
       } finally {
         this.inflight.delete(ticket)
@@ -295,11 +298,28 @@ export class MirrorTypingHold {
           // A click waits for its own document only. On another page of the site it presses nothing: the typing behind it still finds its field.
           next.action = bound.kind === 'click' && next.page !== page ? { kind: 'focus', node_id: bound.node_id } : bound
         }
+        const hadRetry = !!next.retry
         next.retry ??= this.options.prepare(next.action)
         try { await next.retry() } catch (error) {
           // Only a definitive pre-dispatch refusal proves the old request did not apply.
           // An uncertain timeout always reconciles the same kernel command receipt.
           if (unappliedMirrorInput(error) || next.retry.written?.() === false) next.retry = undefined
+          else if (staleMirrorRefusal(error)) {
+            if (hadRetry && next.page !== page) {
+              next.retry = undefined
+              this.options.trace?.('replay_failed', next.ticket)
+              continue
+            }
+            if (next.stalePage !== page) { next.stalePage = page; next.staleRetries = 0 }
+            const retries = (next.staleRetries ?? 0) + 1
+            if (retries <= MAX_STALE_RETRIES) {
+              next.staleRetries = retries
+              next.retry = undefined
+              this.options.trace?.('replay_failed', next.ticket); return
+            }
+            if (isTyping(next.action) && next.action.kind !== 'selection') { this.held.shift(); this.report(); this.options.refused?.(error) } else this.dropDependents(error)
+            continue
+          }
           else if (error instanceof BrowserKernelRequestError && !isTypingLinkFailure(error)) {
             // A refused focus change or selection leaves the kernel where it was: the edits queued for it must not go there.
             if (isTyping(next.action) && next.action.kind !== 'selection') { this.held.shift(); this.report(); this.options.refused?.(error) } else this.dropDependents(error)
@@ -329,6 +349,12 @@ function unappliedMirrorInput(error: unknown): boolean {
       || /\binput_focus_unavailable\b|unavailable native text focus/.test(error.message)
       // The stream is taking a new snapshot (its protection policy was replaced): the input waits for that snapshot.
       || /\bmirror_policy_stale\b|stale mirror protection policy/.test(error.message))
+}
+
+/** Kernel stale-reference and stale-epoch checks precede all input effects. */
+function staleMirrorRefusal(error: unknown): error is BrowserKernelRequestError {
+  return error instanceof BrowserKernelRequestError
+    && (error.code === 'user_domain_stale_reference' || error.code === 'user_domain_stale_epoch')
 }
 
 /** A transport refusal does not establish whether the kernel applied an input. */
