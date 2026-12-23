@@ -203,10 +203,12 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .desktop[data-desk-active] { z-index: 0; }
 .terminal-os .desktop[data-desk-active="true"] { z-index: 1; }
 .terminal-os .desktop[data-desk-active="false"] { will-change: opacity; pointer-events: none; }
-.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[data-shell-locked="true"], :is([hidden], [inert]):not([data-leaving]), .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)),
-.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[data-shell-locked="true"], :is([hidden], [inert]):not([data-leaving]), .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *,
-.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[data-shell-locked="true"], :is([hidden], [inert]):not([data-leaving]), .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *::before,
-.terminal-os :is(.desktop[data-desk-active="false"], .desktop-home[inert], .shell[data-shell-locked="true"], :is([hidden], [inert]):not([data-leaving]), .shell[data-phone-window="true"] > .dock, .shell[data-phone-switcher="true"] > .desktop, .shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)) *::after { animation-play-state: paused !important; }
+/* Only marks that sit on the hidden part itself: a mark of the whole shell in front of the * would make the browser work out every element of the
+   page again each time it changes. A Desk, the Desk's home and the shell are inert whenever they are out of use. */
+.terminal-os :is([hidden], [inert]):not([data-leaving]),
+.terminal-os :is([hidden], [inert]):not([data-leaving]) *,
+.terminal-os :is([hidden], [inert]):not([data-leaving]) *::before,
+.terminal-os :is([hidden], [inert]):not([data-leaving]) *::after { animation-play-state: paused !important; }
 @keyframes m-sw-a { from { opacity: 0.78; } }
 @keyframes m-sw-b { from { opacity: 0.78; } }
 .terminal-os .window-layer[data-machine-switch="a"] { animation: m-sw-a calc(150 * var(--ms)) ease-out; }

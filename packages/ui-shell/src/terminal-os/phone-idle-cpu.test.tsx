@@ -100,24 +100,27 @@ test("row 1433: ap-shimmer and freeform-title-shimmer use compositor-only opacit
   )
 })
 
-test("row 1433: hidden phone dock, hidden retained AppViews, inert surfaces, and locked shell all pause descendant animations", () => {
-  const pauseRule = /\.terminal-os\s+:is\(([^)]*(?:\([^)]*\)[^)]*)*)\)\s*\*,\s*[\s\S]*?animation-play-state:\s*paused\s*!important;/.exec(terminalOsStyles)
-  assert.ok(pauseRule, "terminalOsStyles has a paused-animation rule")
-  const selectors = pauseRule[1]
-  for (const required of [
-    '.desktop[data-desk-active="false"]',
-    ".desktop-home[inert]",
-    '.shell[data-shell-locked="true"]',
-    ":is([hidden], [inert]):not([data-leaving])",
-    '.shell[data-phone-window="true"] > .dock',
-    '.shell[data-phone-switcher="true"] > .desktop',
-    '.shell[data-phone-switcher="true"] :is(.prompt-bar, .dock)',
-  ]) {
-    assert.ok(
-      selectors.includes(required),
-      `paused-animation selector must cover ${required} so hidden/off-screen animations cannot burn CPU`,
-    )
-  }
+test("row 1433: hidden and inert parts, a Desk out of use and a locked shell among them, pause their animations", () => {
+  const paused = [...terminalOsStyles.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{\s*animation-play-state:\s*paused\s*!important;\s*\}/g)].map(([, selector]) => selector!.trim())
+  assert.equal(paused.length, 1)
+  const inside = paused[0]!.split(",\n").filter(selector => !selector.includes("::")).join(",")
+  const place = document.createElement("div"); place.className = "terminal-os"
+  place.innerHTML = '<div class="shell"><i data-seen></i><div hidden><i></i></div><main class="desktop" inert><i></i></main><aside class="dock" inert><i></i></aside><div hidden inert data-leaving><i data-seen></i></div></div>'
+  document.body.append(place)
+  try {
+    for (const element of place.querySelectorAll("i")) assert.equal(element.matches(inside), !element.hasAttribute("data-seen"), element.parentElement!.outerHTML)
+    place.querySelector(".shell")!.setAttribute("inert", "")
+    assert.equal(place.querySelector(".shell > i")!.matches(inside), true, "the locked shell")
+  } finally { place.remove() }
+  // The two marks go on and off together, so the rule needs only the one that sits on the part itself.
+  for (const [file, both] of [["index.tsx", /data-shell-locked=\{screenLocked \? "true" : undefined\} inert=\{screenLocked \|\| undefined\}/], ["desktop.tsx", /data-desk-active=\{active\}[^>]* inert=\{!active\}/]] as const)
+    assert.match(readFileSync(fileURLToPath(new URL(`../../src/terminal-os/${file}`, import.meta.url)), "utf8"), both)
+})
+
+test("row 1394: opening or leaving a window on the phone does not make the browser work out the whole page again", () => {
+  const css = [stylesheet, designSystemStyles, terminalOsStyles, phoneShellStyles].join("\n").replace(/\/\*[\s\S]*?\*\//g, "")
+  const found = [...css.matchAll(/([^{}]+)\{/g)].flatMap(([, rule]) => rule!.split(/,\s*\n/)).filter(selector => /\[data-(phone-window|phone-switcher)\b/.test(selector) && /[\s>]\*(::[\w-]+)?\s*$/.test(selector))
+  assert.deepEqual(found, [], "a mark of the shell in front of a * reaches every element of the page")
 })
 
 test("row 1394: no movement is stepped or cut short outside the battery saving mode", () => {
