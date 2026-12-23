@@ -103,6 +103,10 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os { line-height: normal; --ui-font: "Instrument Sans", "Avenir Next", sans-serif; font-family: var(--ui-font); }
 .terminal-os .window-frame.tiled-window { position: absolute; }
 .terminal-os .window-body { display: flex; flex-direction: column; overflow: hidden; }
+.terminal-os .window-body > .chunk-load-failed, .terminal-os .window-body > .workflow-settings:has(> .chunk-load-failed) { flex: 1 1 auto; min-height: 0; width: 100%; height: 100%; box-sizing: border-box; }
+.terminal-os .workflow-settings:has(> .chunk-load-failed) { display: flex; flex-direction: column; padding: 0; }
+.terminal-os .chunk-load-failed { flex: 1 1 auto; width: 100%; min-height: 100%; box-sizing: border-box; background: transparent; }
+.terminal-os .chunk-load-failed .button-inverted { width: auto; }
 .terminal-os .room-card-state.needs-input { background: var(--accent); }
 .terminal-os .room-card-state.error { background: var(--danger); }
 .terminal-os .project-view { min-height: 0; flex: 1; overflow: auto; }
