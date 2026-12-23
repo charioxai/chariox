@@ -381,7 +381,7 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .prompt-file-tile:hover .prompt-file-remove, .terminal-os .prompt-file-tile:focus-within .prompt-file-remove { opacity: 1; }
 .terminal-os .prompt-file-remove:hover, .terminal-os .prompt-file-remove:focus-visible { background: var(--surface-selected); color: var(--ink); outline: 0; }
 .terminal-os .prompt-file-remove .icon { width: 9px; height: 9px; }
-.terminal-os .prompt-plus-menu { position: fixed; z-index: 260; top: 0; right: auto; overflow-y: auto; width: 200px; padding: var(--density-pad-block); transform: translateY(calc(var(--density-gap) * -1)); }
+.terminal-os .prompt-plus-menu { position: fixed; z-index: 260; top: 0; right: auto; overflow-y: auto; width: 200px; padding: var(--density-pad-block); margin-top: calc(var(--density-gap) * -1); }
 .terminal-os .prompt-setting-slot { position: relative; display: inline-flex; }
 .terminal-os span.prompt-setting { cursor: default; }
 .terminal-os .prompt-setting:disabled { color: var(--muted); opacity: .5; cursor: default; }
