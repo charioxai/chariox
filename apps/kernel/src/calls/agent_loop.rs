@@ -50,6 +50,11 @@ pub trait CallTranscriber: Send + Sync {
         false
     }
 
+    /// Takes about as long as the person spoke, and cannot be stopped.
+    fn decodes_slowly(&self) -> bool {
+        false
+    }
+
     fn transcribe_16khz_pcm<'a>(&'a self, pcm_16khz_s16le: &'a [u8]) -> CallFuture<'a, String>;
 }
 
@@ -94,6 +99,10 @@ impl CallTranscriber for LocalCallTranscriber {
 
     fn early_decode(&self) -> bool {
         self.service.uses_parakeet()
+    }
+
+    fn decodes_slowly(&self) -> bool {
+        crate::phone_cores::SpeechCores::default().are_few()
     }
 
     fn transcribe_16khz_pcm<'a>(&'a self, pcm: &'a [u8]) -> CallFuture<'a, String> {

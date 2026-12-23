@@ -34,6 +34,15 @@ const PAUSE: usize = 60;
 /// The same for a short request that reads as a finished sentence.
 const PAUSE_AFTER_SHORT_SENTENCE: usize = 25;
 const SHORT: usize = SECOND_OF_SOUND * 3;
+/// Where working out the words is slow, as on a phone, it starts at a breath of this many frames and at no other time.
+/// Such a machine works on one piece of sound at a time and cannot drop it, so a piece begun while the person speaks
+/// only delays the last words. Reckoned with a phone's times on 1600 open recordings: what takes 10 to 14 s to say is
+/// understood 4.9 s after its last word, and 14.6 s after it with a new try each second from the fourth on.
+const BREATH: usize = 12;
+/// After a breath, the words of a piece this long stay, and only what follows is worked out.
+const KEPT: usize = SECOND_OF_SOUND * 4;
+/// Silence that belongs to the piece after the breath as well, for a soft first sound.
+const SOFT_START: usize = VAD_FRAME_BYTES * 6;
 /// One bar of the level sign, short enough that it answers a voice within 100 ms.
 const BAR: usize = VAD_FRAME_BYTES * 3;
 /// As many bars as the level sign of dictation has.
@@ -106,6 +115,14 @@ fn decode_words(transcriber: &Arc<dyn CallTranscriber>, heard: &[u8]) -> Early<S
         let words = transcriber.transcribe_16khz_pcm(&sound).await?;
         Ok(words.trim().to_owned())
     })
+}
+
+fn joined(kept: &str, following: &str) -> String {
+    [kept, following]
+        .into_iter()
+        .filter(|words| !words.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Whose voice it is, and when that was known.
@@ -229,6 +246,11 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
     let mut understood = 0;
     let mut words = String::new();
     let mut decode: Option<Early<String>> = None;
+    let slow = transcriber.decodes_slowly();
+    // The words that stay, and where the sound begins that they do not stand for. `keep`: those being worked out stay too.
+    let (mut kept, mut piece, mut keep) = (String::new(), 0, false);
+    let after_the_breath = |decoded: usize| (decoded - SOFT_START) & !1;
+    let mut silence = 0;
     // Started with each pause, like the words, so that the answer does not wait for it.
     let (mut recognise, mut compared) = (None, 0);
     let (mut first_sound, mut voiced_at) = (None, started);
@@ -252,11 +274,16 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
                 decode = None;
                 if let Ok(so_far) = result {
                     understood = decoded;
+                    let so_far = joined(&kept, &so_far);
+                    if keep {
+                        (kept, piece) = (so_far.clone(), after_the_breath(decoded));
+                    }
                     if so_far != words {
                         words = so_far;
                         listening(&words, &levels);
                     }
                 }
+                keep = false;
                 continue;
             }
             () = tokio::time::sleep_until(started + limit) => break speaking,
@@ -287,6 +314,7 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
                 heard.drain(..heard.len() - PRE_ROLL);
                 (voiced_until, decoded, compared, understood) = (0, 0, 0, 0);
                 (decode, recognise) = (None, None);
+                (kept, piece, keep, silence) = (String::new(), 0, false, 0);
                 if !words.is_empty() {
                     words.clear();
                     listening("", &levels);
@@ -295,9 +323,17 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
             continue;
         }
         if detector.voiced_frame() {
+            let at_a_breath = silence >= BREATH && decoded > voiced_until;
+            if slow && at_a_breath && decoded - piece >= KEPT {
+                keep = decode.is_some();
+                if understood == decoded {
+                    (kept, piece) = (words.clone(), after_the_breath(decoded));
+                }
+            }
             voiced_until = heard.len();
             voiced_at = Instant::now();
         }
+        silence = detector.pause_frames();
         if understood > voiced_until
             && voiced_until < SHORT
             && detector.pause_frames() >= PAUSE_AFTER_SHORT_SENTENCE
@@ -311,13 +347,11 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
             compared = heard.len();
             recognise = Some(compare_voice(owner, &heard));
         }
-        let paused = pause && voiced_until > decoded;
-        if decode.is_none()
-            && transcriber.early_decode()
-            && (paused || heard.len() - decoded >= SECOND_OF_SOUND)
-        {
+        let paused = pause && voiced_until > decoded && (!slow || silence >= BREATH);
+        let in_between = !slow && heard.len() - decoded >= SECOND_OF_SOUND;
+        if decode.is_none() && transcriber.early_decode() && (paused || in_between) {
             decoded = heard.len();
-            decode = Some(decode_words(&transcriber, &heard));
+            decode = Some(decode_words(&transcriber, &heard[piece..]));
         }
     };
     drop(recorder);
@@ -348,12 +382,18 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
         );
     }
     show(talk(Understanding, &words));
-    if decoded < voiced_until || (decode.is_none() && understood < voiced_until) {
-        decode = Some(decode_words(&transcriber, &heard));
-    }
     let understand = async {
+        if decoded < voiced_until || (decode.is_none() && understood < voiced_until) {
+            if let Some(before) = decode.as_mut().filter(|_| keep) {
+                // Failed: everything after the last kept words is worked out again.
+                if let Ok(before) = before.result().await {
+                    (kept, piece) = (joined(&kept, &before), after_the_breath(decoded));
+                }
+            }
+            decode = Some(decode_words(&transcriber, &heard[piece..]));
+        }
         let said = match decode {
-            Some(mut last) => last.result().await,
+            Some(mut last) => last.result().await.map(|last| joined(&kept, &last)),
             None => Ok(words),
         };
         (said, voiced_at.elapsed())

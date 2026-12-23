@@ -49,6 +49,11 @@ impl SpeechCores {
         Self(big.map(|big| Arc::new(Cores::new(small, big))))
     }
 
+    /// Whether speech has to do with the few cores of a phone.
+    pub(crate) fn are_few(&self) -> bool {
+        self.0.is_some()
+    }
+
     #[cfg(test)]
     pub(crate) fn only(small: &[usize], big: usize) -> Self {
         Self(Some(Arc::new(Cores::new(small.to_vec(), big))))
