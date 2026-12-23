@@ -373,11 +373,13 @@ struct Phone {
     /// How much sound each piece had, in milliseconds.
     pieces: Mutex<Vec<usize>>,
     fails: Option<usize>,
+    /// Without the speech library: the small recogniser works once, at the end.
+    small: bool,
 }
 
 impl CallTranscriber for Phone {
     fn early_decode(&self) -> bool {
-        true
+        !self.small
     }
 
     fn decodes_slowly(&self) -> bool {
@@ -543,15 +545,34 @@ async fn a_phone_that_still_works_on_an_earlier_piece_loses_no_words() {
             assert_eq!(last.words, heard(4000..4000 + words), "{fails}: {pieces:?}");
         }
     }
-    // A short start and a short breath are no reason to cut.
-    for parts in [
-        [spoken(4000, 2), vec![(ROOM, 400)], spoken(4002, 2)],
-        [spoken(4000, 2), vec![(ROOM, 100)], spoken(4002, 2)],
-    ] {
-        let (last, _, pieces, _) = on_a_phone(&after_a_moment(&parts), None).await;
-        assert_eq!(last.words, heard(4000..4004));
-        assert!(*pieces.last().unwrap() > 2000, "{pieces:?}");
-    }
+    // A short start is no reason to cut.
+    let start = after_a_moment(&[spoken(4000, 2), vec![(ROOM, 400)], spoken(4002, 2)]);
+    let (last, _, pieces, _) = on_a_phone(&start, None).await;
+    assert_eq!(last.words, heard(4000..4004));
+    assert!(*pieces.last().unwrap() > 2000, "{pieces:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_phone_does_not_take_a_short_gap_for_a_breath() {
+    // Long enough to be cut at a breath, too short to be cut without one.
+    let gap = after_a_moment(&[spoken(4000, 4), vec![(ROOM, 140)], spoken(4004, 2)]);
+    let (last, _, pieces, _) = on_a_phone(&gap, None).await;
+    assert_eq!(last.words, heard(4000..4006));
+    assert_eq!(pieces.len(), 1, "{pieces:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_phone_without_the_speech_library_works_once_at_the_end() {
+    let mut parts = after_a_moment(&[spoken(4000, 6), vec![(ROOM, 400)], spoken(4006, 20)]);
+    parts.push((ROOM, 5000));
+    let phone = Arc::new(Phone {
+        small: true,
+        ..Phone::default()
+    });
+    let (last, _, _) = hear(&parts, phone.clone()).await;
+    assert_eq!(last.words, heard(4000..4026));
+    let pieces = phone.pieces.lock().unwrap().clone();
+    assert_eq!(pieces.len(), 1, "{pieces:?}");
 }
 
 fn files(dir: &Path, into: &mut BTreeSet<PathBuf>) {

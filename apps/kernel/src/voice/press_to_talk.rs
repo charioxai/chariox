@@ -381,7 +381,12 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
         if decode.is_none() && transcriber.early_decode() && (paused || in_between) {
             decoded = heard.len();
             decode = Some(decode_words(&transcriber, &heard[piece..]));
-        } else if slow && decode.is_none() && silence == 0 && heard.len() - piece >= NO_BREATH {
+        } else if slow
+            && transcriber.early_decode()
+            && decode.is_none()
+            && silence == 0
+            && heard.len() - piece >= NO_BREATH
+        {
             decoded = piece + quietest(&heard[piece..]);
             keep = Some(decoded);
             decode = Some(decode_words(&transcriber, &heard[piece..decoded]));
