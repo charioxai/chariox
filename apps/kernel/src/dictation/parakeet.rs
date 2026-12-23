@@ -215,6 +215,7 @@ impl SpeechEngine for Parakeet {
         })
     }
 
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     fn stop_loading(&self) {
         let loading = self.loading();
         if let Some(pid) = *loading {
@@ -267,6 +268,6 @@ pub(super) fn validate(codes: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
 #[path = "parakeet_tests.rs"]
 mod tests;

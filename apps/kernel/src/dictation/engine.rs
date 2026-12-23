@@ -87,10 +87,7 @@ pub(crate) trait SpeechEngine: Send + Sync {
     }
 
     /// Ends a load that has begun; whoever waits for it gets an error.
-    #[cfg_attr(
-        not(all(target_os = "linux", not(chariox_device_unsupported))),
-        allow(dead_code)
-    )]
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     fn stop_loading(&self) {}
 
     /// Whether streaming partials finish fast enough not to stall final transcription on Stop.
