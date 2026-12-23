@@ -188,6 +188,25 @@ fn only_a_finished_opencode_record_has_a_final_answer() {
             "{finish}: {turns:?}"
         );
     }
+    // The provider named an error in the message it closed.
+    let temp = temp_dir("opencode-final-answer-error");
+    let db_path = temp.path().join("opencode.db");
+    seed_opencode_sqlite(&db_path);
+    Connection::open(&db_path)
+        .expect("sqlite fixture should reopen")
+        .execute(
+            "update message set data = json_set(data, '$.finish', 'stop', '$.error', \
+             json('{\"name\":\"APIError\"}')) where id = 'msg_assistant'",
+            [],
+        )
+        .unwrap();
+    let turns = read_opencode_observed_turns(temp.path(), "ses_sqlite_1");
+    assert_eq!(
+        crate::provider::ExternalProviderObservationPolicy::for_provider("opencode")
+            .final_answer_since(&turns, 0),
+        None,
+        "{turns:?}"
+    );
 }
 
 #[test]

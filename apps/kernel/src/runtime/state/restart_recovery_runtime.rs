@@ -7815,9 +7815,6 @@ mod tests {
         }
     }
 
-    /// Row 361: after a cold restart every agent's turn resumes at once. No transcript names
-    /// these Claude turns, so each waits out its whole transcript scan before its continuation:
-    /// agents recovered one after another would start their continuations a scan apart.
     /// What the old kernel left of a turn when it stopped.
     #[derive(Clone, Copy, PartialEq)]
     enum StoppedTurn {
@@ -7829,9 +7826,12 @@ mod tests {
         BackgroundCommandRuns,
         /// The provider had not reported the end.
         StillWorking,
+        /// Claude Code wrote that the sign-in expired in place of an answer.
+        SignInExpired,
     }
 
     const FINISHED_ANSWER: &str = "All three files are written.\n\nThe tests pass.";
+    const SIGN_IN_EXPIRED: &str = "Login expired · Please run /login";
 
     /// The provider's own record of one turn, in the shape Claude Code and Codex write it.
     fn write_provider_record(
@@ -7840,8 +7840,9 @@ mod tests {
         provider_session_id: &str,
         worktree: &str,
         prompt: &str,
-        ended: bool,
+        left: StoppedTurn,
     ) {
+        let ended = left != StoppedTurn::StillWorking;
         let now = chrono::Utc::now();
         let at = |ms: i64| {
             (now + chrono::Duration::milliseconds(ms))
@@ -7849,16 +7850,24 @@ mod tests {
         };
         let (folder, lines) = if provider == "claude" {
             let stop_reason = if ended { "end_turn" } else { "tool_use" };
+            let mut answer = serde_json::json!({"type": "assistant", "uuid": "a-1",
+                "sessionId": provider_session_id, "cwd": worktree, "timestamp": at(2),
+                "message": {"role": "assistant", "stop_reason": stop_reason,
+                    "content": [{"type": "text", "text": FINISHED_ANSWER}]}});
+            if left == StoppedTurn::SignInExpired {
+                answer["isApiErrorMessage"] = true.into();
+                answer["error"] = "authentication_failed".into();
+                answer["message"]["model"] = "<synthetic>".into();
+                answer["message"]["stop_reason"] = "stop_sequence".into();
+                answer["message"]["content"][0]["text"] = SIGN_IN_EXPIRED.into();
+            }
             (
                 root.join("projects/-work"),
                 vec![
                     serde_json::json!({"type": "user", "uuid": "u-1", "sessionId": provider_session_id,
                         "cwd": worktree, "timestamp": at(1),
                         "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}}),
-                    serde_json::json!({"type": "assistant", "uuid": "a-1", "sessionId": provider_session_id,
-                        "cwd": worktree, "timestamp": at(2),
-                        "message": {"role": "assistant", "stop_reason": stop_reason,
-                            "content": [{"type": "text", "text": FINISHED_ANSWER}]}}),
+                    answer,
                     serde_json::json!({"type": "last-prompt", "sessionId": provider_session_id,
                         "timestamp": at(3)}),
                 ],
@@ -7993,10 +8002,10 @@ mod tests {
             );
             boundary.merge_key = Some(format!("prompt:{}", prompt.id()));
             let mut rows = vec![boundary];
-            let shown = if left == StoppedTurn::AnswerCutShort {
-                "All three files are written."
-            } else {
-                FINISHED_ANSWER
+            let shown = match left {
+                StoppedTurn::AnswerCutShort => "All three files are written.",
+                StoppedTurn::SignInExpired => SIGN_IN_EXPIRED,
+                _ => FINISHED_ANSWER,
             };
             let output = |kind, key: &str, text: String| {
                 crate::history::SessionHistoryEntry::provider_output(
@@ -8033,7 +8042,7 @@ mod tests {
                 &provider_session_id,
                 &worktree,
                 request,
-                left != StoppedTurn::StillWorking,
+                left,
             );
             (
                 session.id().to_string(),
@@ -8126,8 +8135,12 @@ mod tests {
                 a_turn_stopped_at_its_end(provider, left).await;
             }
         }
+        a_turn_stopped_at_its_end("claude", StoppedTurn::SignInExpired).await;
     }
 
+    /// Row 361: after a cold restart every agent's turn resumes at once. No transcript names
+    /// these Claude turns, so each waits out its whole transcript scan before its continuation:
+    /// agents recovered one after another would start their continuations a scan apart.
     #[tokio::test]
     async fn restart_recovery_resumes_each_agents_turn_without_waiting_on_the_others() {
         crate::test_support::isolated_env_test!();

@@ -454,6 +454,7 @@ impl<'a> ExternalProviderObservationPolicy<'a> {
         self.status_settles(text)
             && !text.contains("turn_aborted")
             && !status_reports_a_failure(text)
+            && !status_details_carry_an_error(text)
             && !["max_tokens", "refusal", "pause_turn", "length"]
                 .iter()
                 .any(|reason| text.contains(&format!("\"{reason}\"")))
@@ -478,6 +479,14 @@ fn status_reports_a_failure(text: &str) -> bool {
     ["error", "failed", "aborted"]
         .iter()
         .any(|word| name.contains(word))
+}
+
+/// Whether the details of a status, one field per line below its name, have an error of their own.
+fn status_details_carry_an_error(text: &str) -> bool {
+    text.lines().skip(1).any(|line| {
+        line.strip_prefix("  \"error\": ")
+            .is_some_and(|error| error.trim_end_matches(',') != "null")
+    })
 }
 
 fn status_text_starts_with(text: &str, prefix: &str) -> bool {

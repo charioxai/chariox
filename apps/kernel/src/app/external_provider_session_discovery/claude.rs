@@ -475,10 +475,17 @@ pub(super) fn claude_assistant_completion_status(
     let provider_turn_id = string_field(value, &["uuid", "id", "message_id"])
         .or_else(|| string_field(message, &["id"]))
         .map(|id| format!("{id}:completed"));
-    let details = compact_json_text(serde_json::json!({
+    let mut details = serde_json::json!({
         "type": "claude_message_completed",
         "stop_reason": stop_reason,
-    }));
+    });
+    // Claude Code writes a failed request as an answer of its own that holds the error's text.
+    if value.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true) {
+        details["error"] = string_field(value, &["error"])
+            .unwrap_or_else(|| "api_error".to_string())
+            .into();
+    }
+    let details = compact_json_text(details);
     Some(ObservedExternalProviderTurn {
         role: ObservedExternalProviderTurnRole::Status,
         text: format!("claude message completed\n{details}"),
