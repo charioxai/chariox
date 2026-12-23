@@ -109,7 +109,7 @@ export const materialStyles = materialThemes + materialSurfaces + `
 .terminal-os .shell :is([data-tile="phone"],[data-tile="files"],[data-tile="browser"]) { --tone: var(--cool); }
 .terminal-os .shell :is([data-tile="workflows"],[data-tile="notifications"],.desktop-room-icon) { --tone: var(--warm); }
 .terminal-os .shell :is([data-tile="machines"],[data-tile="vault"],[data-tile="apps"]) { --tone: var(--sun); }
-.terminal-os .shell .desktop-icon-bubble > .icon { color: var(--tile-ink) !important; }
+.terminal-os .shell .desktop-icon-bubble > :is(.icon, .app-icon-monochrome) { color: var(--tile-ink) !important; }
 /* Signed icons can be transparent dark strokes. Outline their alpha, keeping
    the original artwork, dimensions and colours intact. */
 :root[data-theme="dark"] .terminal-os .desktop-app-icon > img {

@@ -16,6 +16,7 @@ import { dockApp, removableFromDock, settingsApp, type DockApp } from "./dock-ap
 import { preloadPhoneFeatureChunk } from "./programs/program-windows-chunk.js"
 import type { DockDrag } from "./use-dock-drag.js"
 import { Icon } from "./icon.js"
+import { AppIconArtwork } from "./app-icon.js"
 import { useCompact } from "./use-compact.js"
 import { StartButton } from "./start-button.js"
 import { useMenuKeys } from "./use-choice-menu.js"
@@ -38,7 +39,7 @@ export const AppTile = memo(function AppTile({ app }: { readonly app: DockApp })
 
 /** An installed Chariox App's tile artwork: its signed PNG/SVG icon, or the Chariox App fallback icon (never a letter monogram). */
 export const InstalledAppIcon = memo(function InstalledAppIcon({ icon, compact = false }: { readonly icon: string | null; readonly compact?: boolean }) {
-  return <span className={`desktop-icon-bubble desktop-app-icon${compact ? " settings-app-icon" : ""}`} data-fallback-icon={icon ? undefined : "true"}>{icon ? <img src={icon} alt="" draggable={false} /> : <Icon name="chariox-app" />}</span>
+  return <span className={`desktop-icon-bubble desktop-app-icon${compact ? " settings-app-icon" : ""}`} data-fallback-icon={icon ? undefined : "true"}>{icon ? <AppIconArtwork src={icon} /> : <Icon name="chariox-app" />}</span>
 })
 
 /** The count on an app's tile, Settings row, or machine picker row: a circle that grows into a pill; nothing at zero. */

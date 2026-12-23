@@ -114,6 +114,7 @@ export const prototypeStyles = `
 .terminal-os .desktop-icon-bubble { position: relative; display: grid; width: 76px; height: 76px; align-self: center; place-items: center; overflow: hidden; border: var(--rule); border-radius: 21px; background: linear-gradient(160deg, color-mix(in srgb, var(--panel) 84%, var(--accent-soft)), color-mix(in srgb, var(--panel) 94%, var(--surface-selected))); box-shadow: 0 2px 6px color-mix(in srgb, var(--ink) 8%, transparent); }
 .terminal-os .desktop-icon-bubble > .icon { z-index: 1; width: 31px; height: 31px; color: color-mix(in srgb, var(--accent) 78%, var(--ink)); stroke-width: 1.7; }
 .terminal-os .desktop-app-icon > img { z-index: 1; width: 70%; height: 70%; min-width: 0; min-height: 0; object-fit: contain; }
+.terminal-os .desktop-app-icon > .app-icon-monochrome { z-index: 1; width: 58%; height: 58%; min-width: 0; min-height: 0; color: color-mix(in srgb, var(--accent) 78%, var(--ink)); display: block; }
 .terminal-os .settings-app-icon { width: 32px; height: 32px; border-radius: 9px; flex: 0 0 auto; box-shadow: none; }
 .terminal-os .settings-app-icon::after { display: none; }
 .terminal-os .settings-app-icon > .icon { width: 18px; height: 18px; }

@@ -7,6 +7,7 @@ import { memo, useCallback, useEffect, useRef, useState } from "react"
 import type { KernelId } from "@chariox/terminal-domain"
 import type { NotificationDeliveryPreferences } from "@chariox/terminal-os-model"
 import type { InboxEntry } from "./data/use-person-inbox.js"
+import { AppIconArtwork } from "./app-icon.js"
 import { Icon } from "./icon.js"
 import { BANNER_AUTO_HIDE_MS, bannerContent, dismissBannerKey, emptyBannerQueueState, hasSeenBannerArrival, isQuietEntry, reconcileBannerQueue, recordBannerArrival, shouldPlayNotificationSound } from "./notification-banner-state.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
@@ -284,7 +285,7 @@ export const NotificationBanner = memo(function NotificationBanner({
           >
             <span className="notification-banner-icon" aria-hidden="true">
               {entry.card.origin.kind === "app" && entry.appIcon
-                ? <img src={entry.appIcon} alt="" className="notification-banner-app-icon" draggable={false} />
+                ? <AppIconArtwork src={entry.appIcon} className="notification-banner-app-icon" />
                 : <Icon name={content.icon} />}
             </span>
             <span className="notification-banner-copy">

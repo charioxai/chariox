@@ -177,8 +177,9 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .passkey-popup-layer { z-index: calc(var(--z-toast) * 5 + var(--z-dropdown) + var(--z-sidebar)); inset: 0; }
 .terminal-os .passkey-popup-meta { margin: 0 0 var(--density-gap); color: var(--muted); overflow-wrap: anywhere; }
 .terminal-os .app-install-hero { display: flex; align-items: center; gap: calc(var(--density-gap) * 1.5); margin: 0 0 calc(var(--density-gap) * 1.5); }
-.terminal-os .app-install-icon { width: calc(var(--px) * 40); height: calc(var(--px) * 40); border-radius: var(--density-radius); overflow: hidden; flex: none; display: grid; place-items: center; }
+.terminal-os .app-install-icon { width: calc(var(--px) * 40); height: calc(var(--px) * 40); border-radius: var(--density-radius); overflow: hidden; flex: none; display: grid; place-items: center; color: var(--ink); }
 .terminal-os .app-install-icon img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.terminal-os .app-install-icon .app-icon-monochrome { width: 72%; height: 72%; display: block; }
 .terminal-os .app-install-title-group { min-width: 0; display: grid; gap: calc(var(--px) * 2); }
 .terminal-os .app-install-heading { margin: 0; font-weight: 600; color: var(--ink); line-height: 1.3; }
 .terminal-os .app-install-machine { display: block; margin: 0; color: var(--muted); }
