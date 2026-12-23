@@ -796,7 +796,7 @@ impl StopWorld {
 
     /// The window that sent the messages closes, and the person goes on in another one.
     async fn person_takes_another_window(&mut self) {
-        let next = attach_window(&mut self.app.lock().await, &self.session_id);
+        let next = attach_window(&mut *self.app.lock().await, &self.session_id);
         let closed = std::mem::replace(&mut self.attachment_id, next);
         self.dispatch(LocalDaemonRequest::DetachFromSession(
             crate::local::DetachFromSessionRequest {
@@ -966,9 +966,10 @@ impl StopWorld {
             server_task,
             ..
         } = self;
-        let (config, store) = {
+        let (config, store, last_number) = {
             let app = app.lock().await;
-            (app.config().clone(), app.durable_state_store())
+            let last_number = app.prompt_id_allocator().next_prompt_id();
+            (app.config().clone(), app.durable_state_store(), last_number)
         };
         store.fence_writer().unwrap();
         drop((home, app, router, store));
@@ -991,6 +992,8 @@ impl StopWorld {
                 Err(error) => panic!("the home should start from its stored state: {error}"),
             }
         };
+        // A real home never gives a number out twice; a test build counts from one again.
+        app.prompt_id_allocator().observe_prompt_id(&last_number);
         let attachment_id = attach_window(&mut app, &session_id);
         let app = Arc::new(Mutex::new(app));
         let router = home.run(async { new_router(&app) }).await;
@@ -1583,6 +1586,7 @@ fn a_message_sent_after_a_home_restart_still_waits_for_the_stopped_run() {
         let world = world.restart_home().await;
 
         let waiting = world.message(WAITING).await;
+        assert_ne!(waiting, first, "each message has its own number");
         sleep(Duration::from_secs(1)).await;
         assert_eq!(
             world.worker.lock().unwrap().submitted,

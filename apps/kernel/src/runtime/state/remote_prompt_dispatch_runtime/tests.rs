@@ -8137,16 +8137,18 @@ mod lost_worker_run {
                 .session_store
                 .get_session(&fixture.session_id)
                 .unwrap();
-            if owned
+            // The waiting message starts right after the ending, so an agent without any turn is
+            // seen by chance only.
+            let active = owned
                 .prompt_state_owner
                 .active_prompt_for_agent(&session, &fixture.agent_id)
-                .is_none()
-            {
+                .map(|prompt| prompt.id().to_string());
+            if active.as_deref() == Some(fixture.successor_prompt_id.as_str()) {
                 break;
             }
             assert!(
                 restarted.elapsed() < std::time::Duration::from_secs(2),
-                "the stopped turn is still open after the restart"
+                "the waiting message has not started after the restart; active is {active:?}"
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -8588,6 +8590,22 @@ mod projection_acknowledgement {
         }
     }
 
+    /// What a restarted home asks the worker of a stopped turn, without the home's own ending half
+    /// a second later: on a busy machine that would cut the exchange short. The ending has its own
+    /// tests (`a_restart_ends_a_stopped_turn_...`).
+    async fn resume_the_cancellation_with_the_worker(fixture: &ReceiptReconciliationFixture) {
+        if fixture
+            .runtime
+            .resume_delivered_remote_prompt_cancellation_after_restart(&fixture.dispatch)
+            .await
+            .is_err()
+        {
+            fixture
+                .runtime
+                .spawn_delivered_remote_cancellation_resume(fixture.dispatch.clone());
+        }
+    }
+
     // MP-08 / MP-10 A10-S02 (#1065 review P1): the worker keeps an output-only
     // projection whose drain reply was lost, then settles the turn. A home that
     // restarts while cancelling it must apply that output before the completion
@@ -8705,15 +8723,7 @@ mod projection_acknowledgement {
             )
             .expect("Ctrl+C starts the cancellation")
             .expect("the delivered prompt is cancelling");
-        runtime
-            .recover_remote_prompt_after_kernel_restart(
-                &fixture.session_id,
-                &fixture.agent_id,
-                Some(crate::session::DurablePromptDeliveryPhase::Delivered),
-                Some(run),
-            )
-            .await
-            .expect("restart recovery runs");
+        resume_the_cancellation_with_the_worker(&fixture).await;
         let drains = tokio::time::timeout(std::time::Duration::from_secs(10), server)
             .await
             .expect("fake worker should see the recovery drains")
@@ -8874,15 +8884,7 @@ mod projection_acknowledgement {
             )
             .expect("Ctrl+C starts the cancellation")
             .expect("the delivered prompt is cancelling");
-        runtime
-            .recover_remote_prompt_after_kernel_restart(
-                &fixture.session_id,
-                &fixture.agent_id,
-                Some(crate::session::DurablePromptDeliveryPhase::Delivered),
-                Some(run),
-            )
-            .await
-            .expect("restart recovery runs");
+        resume_the_cancellation_with_the_worker(&fixture).await;
         let seen = tokio::time::timeout(std::time::Duration::from_secs(20), server)
             .await
             .expect("the cancellation should reach the worker once it answers")
@@ -9079,15 +9081,7 @@ mod projection_acknowledgement {
             )
             .expect("Ctrl+C starts the cancellation")
             .expect("the delivered prompt is cancelling");
-        runtime
-            .recover_remote_prompt_after_kernel_restart(
-                &fixture.session_id,
-                &fixture.agent_id,
-                Some(crate::session::DurablePromptDeliveryPhase::Delivered),
-                Some(run),
-            )
-            .await
-            .expect("restart recovery runs");
+        resume_the_cancellation_with_the_worker(&fixture).await;
         let seen = tokio::time::timeout(std::time::Duration::from_secs(20), server)
             .await
             .expect("the cancellation should reach the successor run")
@@ -9188,15 +9182,7 @@ mod projection_acknowledgement {
             )
             .expect("Ctrl+C starts the cancellation")
             .expect("the delivered prompt is cancelling");
-        runtime
-            .recover_remote_prompt_after_kernel_restart(
-                &fixture.session_id,
-                &fixture.agent_id,
-                Some(crate::session::DurablePromptDeliveryPhase::Delivered),
-                None,
-            )
-            .await
-            .expect("restart recovery runs");
+        resume_the_cancellation_with_the_worker(&fixture).await;
         let seen = tokio::time::timeout(std::time::Duration::from_secs(20), server)
             .await
             .expect("the worker output should still be drained")
