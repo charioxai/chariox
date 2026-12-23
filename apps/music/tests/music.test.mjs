@@ -155,6 +155,8 @@ test('what goes wrong is one sentence with the next step', async (t) => {
   assert.equal((await tools.music_now()).message, '“One” is coming back in a moment.');
   world.sound.set({ state: 'paused', reason: 'in_call', inCall: true });
   assert.equal((await tools.music_now()).message, '“One” starts after the call.');
+  world.sound.set({ state: 'paused', reason: 'no_screen', inCall: false });
+  assert.equal((await tools.music_now()).message, '“One” is paused: the device it played on is closed. Press Play where you want to hear it.');
   for (const reason of ['file_missing', 'cannot_play', 'browser_stopped']) {
     world.sound.set({ state: 'failed', reason });
     const { message } = await tools.music_now();

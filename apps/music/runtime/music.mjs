@@ -224,6 +224,7 @@ export function createMusic({ file, sound, folders, host, fetch, now = Date.now,
     };
     const name = item && quoted(item.title);
     if (status.reason === 'in_call' || (wanted && status.inCall && status.state === 'paused')) answer.message = `${name} starts after the call.`;
+    else if (status.reason === 'no_screen') answer.message = `${name} is paused: the device it played on is closed. Press Play where you want to hear it.`;
     else if (status.state === 'waiting') answer.message = `${name} is coming back in a moment.`;
     else if (status.state === 'failed') {
       const others = item.kind === 'station' ? saved.stars.filter((s) => s.id !== item.id).slice(0, 3) : [];
