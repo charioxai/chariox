@@ -19,6 +19,7 @@ import type { KernelBrowserInput } from "../kernel/kernel-types-kernel-browser.j
 import { BrowserKernelRequestError, isRetiredBrowserLifecycleFailure, isRetiredDisplayReference } from "@chariox/kernel-transport/browser-kernel-errors"
 import { MirrorTypingHold, isHeldAction, isTypingLinkFailure, type TypingAction } from "../kernel/mirror-typing-hold.js"
 import { captureRecoveryTyping, type RecoveryCapture } from "./recovery-typing.js"
+import { pageOfFrame } from "../kernel/mirror-input-page.js"
 import { LinkProbe } from "@chariox/kernel-transport/link-probe"
 import { Mirror2RegionConsumer, pageRegionMinimumProtocolVersion, type Mirror2RegionBinding } from '../kernel/browser-mirror2-regions.js'
 import { BrowserMirrorFlow, MirrorAttachmentChanged, MirrorFlowClosed } from "./mirror-transport.js"
@@ -185,6 +186,7 @@ export function startBrowserPage(options: {
   // A 15 s outage plus mirror reconstruction can exceed the old 20 s limit.
   // Keep a bounded minute of typing; the existing 256-action cap still applies.
   const typing=new MirrorTypingHold({now:()=>performance.now(),maxAgeMs:60_000,max:256,retryMs:500,slowMs:1500,trace:(event,detail)=>diagnostic('typing_'+event,'ok',{detail:String(detail)}),
+    page:()=>epoch?.document_id,
     ready:()=>!!(active&&!typingPaused&&displayReady?.value!==false&&mirror2&&epoch&&probe.answering),
     prepare:(action:TypingAction)=>{
       const request={KernelBrowser:{command:{op:'mirror_input',...epoch!,action}}}
@@ -196,7 +198,7 @@ export function startBrowserPage(options: {
     refused:error=>{diagnostic('typing_refused',error,{detail:error.code??'unknown'});options.onError(browserInputRefused(browserFailureReason(error)))},
     changed:waiting=>{typingWaiting=waiting;if(active&&!parked)options.onError(waiting?"Reconnecting… what you typed is kept and goes out when the page is back":"");if(waiting){if(displayReady?.value!==false)probe.start()}else probe.stop()}})
   // The link is back (the kernel answered after not answering): a retry wait ends now and a stalled mirror subscribes again at once.
-  const handOverTyping=(handed:Mirror2)=>handed.renderer.holdPendingTyping?.((action,pin)=>typing.hold(action,pin),outcome=>typing.awaiting(outcome))
+  const handOverTyping=(handed:Mirror2)=>handed.renderer.holdPendingTyping?.((action,page,pin)=>typing.hold(action,page,pin),outcome=>typing.awaiting(outcome))
   let wake=new AbortController(), restartMirror:((reason?:string)=>void)|undefined, previewHistory:((url:string,expectedEpoch?:number)=>boolean)|undefined, cancelHistory:((expectedEpoch?:number)=>boolean)|undefined, previewHistoryEpoch:(()=>number|undefined)|undefined
   // A stream runs only while a person can see it: the mirror is released when the page stops being watched and
   // subscribed again (one snapshot, the painted frame held meanwhile) when it is seen. The display streams follow `watched` themselves.
@@ -251,7 +253,7 @@ export function startBrowserPage(options: {
   let captureOff:RecoveryCapture|undefined
   const captureKeys=(frame:HTMLIFrameElement)=>{
     if(captureOff){captureOff.refocus();return}
-    captureOff=frame.ownerDocument&&options.container.ownerDocument?captureRecoveryTyping(frame,options.container,(action,pin)=>typing.hold(action,pin)):undefined
+    captureOff=frame.ownerDocument&&options.container.ownerDocument?captureRecoveryTyping(frame,options.container,(action,pin)=>typing.hold(action,pageOfFrame(frame),pin)):undefined
   }
   function restoreChromeFocus(includeBand=false) {
     if(!active||!watched.value||options.inputAllowed?.()===false)return
@@ -464,7 +466,7 @@ export function startBrowserPage(options: {
         // allow 19s of queued/busy renderer work under the controller's 20s bound, plus slow/jittery transport time.
         const sendOptions={commandIdentity,timeoutMs:command?.op==='mirror_next'||command?.op==='mirror_subscribe'?30000:8000,retryOnTimeout:false,...(lifecycle?{expectedFailure:isRetiredBrowserLifecycleFailure}:{}),...(write?.onWritten?{onWritten:write.onWritten}:{})}
         const send=input?.op==='mirror_input'?typingRequest(r,sendOptions):()=>options.client.send(r,sendOptions)
-        return input?.op==='mirror_input'?typing.send(input.action,send,{KernelBrowser:{result:{}}},own?.renderer.pin?.(input.action as Mirror2Action)):send()
+        return input?.op==='mirror_input'?typing.send(input.action,send,{KernelBrowser:{result:{}}},(command as {document_id?:string}).document_id,own?.renderer.pin?.(input.action as Mirror2Action)):send()
       }},options.container,{...options.binding,...appliedLayout},{
         ...(options.videoFallback !== false ? {preparing:prepareNavigation} : {}),
         prepareReset:(packet:Mirror2Packet)=>{
@@ -483,7 +485,7 @@ export function startBrowserPage(options: {
           if(stage==='mirror_credit_retry'&&isTypingLinkFailure(error)&&!first&&mirror2&&!isBrowserUnavailableError(error)){typingPaused=true;handOverTyping(mirror2);captureKeys(mirror2.renderer.frame);if(displayReady?.value!==false){probe.start(true);options.onError("Reconnecting… what you type is kept")}}
           diagnostic(stage,error,{wire:2,sequence})
         }},
-        heldTyping:(action,pin)=>{if(isHeldAction(action))typing.hold(action,pin)},
+        heldTyping:(action,page,pin)=>{if(isHeldAction(action))typing.hold(action,page,pin)},
         inputFailure:error=>{if(active&&current)options.onError(browserInputRefused(browserFailureReason(error)))},
         failure:error=>{if(current)settle(error)},packet:packet=>{
           if(!active||!current)return

@@ -323,7 +323,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   const holdWindowClick = (root: HTMLElement, event: MouseEvent) => {
     clearTimeout(windowClick.current?.timer); windowClick.current = null
     if (!windowFront && liveFrame(root)) return
-    const held = captureWindowClick(root, event, performance.now())
+    const held = captureWindowClick(root, event, performance.now(), current?.tab.document_id)
     if (held && holdRecoveryClick(root, event)) return
     if (held) { windowClick.current = { held, target: windowTarget }; emitBrowserDiagnostic(root, { stage: "window_click", reason: "held", elapsed_ms: 0 }); replayWindowClick() }
   }

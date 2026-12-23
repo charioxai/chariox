@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { BrowserNetworkError } from "@chariox/kernel-transport/errors"
 import { BrowserKernelRequestError } from "@chariox/kernel-transport/browser-kernel-errors"
+import { staysOnSite } from "./mirror-input-page.js"
 
 /** (BROWSER-OUTAGE-RECOVERY): typing the mirror could not deliver because the link was down waits here, in order,
  * and goes out through the live mirror once the link is back. A kernel refusal is not an interrupted link: it is not held.
@@ -46,7 +47,7 @@ export type TypingSend<T=unknown> = (()=>Promise<T>) & {written?():boolean}
 const PLACE_MS = 3000
 
 export class MirrorTypingHold {
-  private held: { action: HeldAction; at: number; ticket: number; retry?: TypingSend; pin?: Pin; unplacedAt?: number }[] = []
+  private held: { action: HeldAction; at: number; ticket: number; page?: string; retry?: TypingSend; pin?: Pin; unplacedAt?: number }[] = []
   /** Typing is ordered by when it was typed, never by when it failed: tickets are taken in send order. */
   private ticket = 0
   private readonly inflight = new Set<number>()
@@ -67,6 +68,8 @@ export class MirrorTypingHold {
     trace?(event: string, detail: number): void
     /** A live mirror and an answered link are needed before retrying. */
     ready(): boolean
+    /** The document that takes input now. */
+    page(): string | undefined
     /** Bind an unattempted action once. Every uncertain retry uses this exact request and identity. */
     prepare(action: HeldAction): TypingSend
     /** Where an action's nodes sit in the mirror that is live now, taken before it is sent (ids die with that mirror). */
@@ -104,7 +107,7 @@ export class MirrorTypingHold {
 
   /** `held` is the reply the caller sees for typing that waits (it is delivered later, in order). */
   /** `pin` is where the action's nodes sit in the mirror that issued it (ids die with that mirror); the live one is not asked. */
-  async send<T, H>(action: unknown, send: TypingSend<T>, held: H, issuedPin?: Pin): Promise<T | H> {
+  async send<T, H>(action: unknown, send: TypingSend<T>, held: H, page: string | undefined, issuedPin?: Pin): Promise<T | H> {
     if (!isHeldAction(action) || this.closed) return send()
     // Focus changes queue behind waiting input. Sent alone they go out at once; one the link failed to deliver is kept too.
     if (isFocusChange(action) && !this.held.length) {
@@ -118,7 +121,7 @@ export class MirrorTypingHold {
         }
         // One the link may have taken keeps its request: the replay reconciles that command's receipt and never clicks twice.
         queued = true
-        this.add(action, ticket, unappliedMirrorInput(error) || send.written?.() === false ? undefined : send, pin)
+        this.add(action, ticket, page, unappliedMirrorInput(error) || send.written?.() === false ? undefined : send, pin)
         return held
       } finally {
         this.inflight.delete(ticket)
@@ -126,7 +129,7 @@ export class MirrorTypingHold {
       }
     }
     const ticket = ++this.ticket, pin = issuedPin ?? this.options.pin?.(action)
-    if (this.held.length) { this.add(action, ticket, undefined, pin); return held }
+    if (this.held.length) { this.add(action, ticket, page, undefined, pin); return held }
     this.inflight.add(ticket)
     let queued = false
     let countedSlow = false
@@ -145,7 +148,7 @@ export class MirrorTypingHold {
         throw error
       }
       queued = true
-      this.add(action, ticket, unappliedMirrorInput(error) || send.written?.() === false ? undefined : send, pin)
+      this.add(action, ticket, page, unappliedMirrorInput(error) || send.written?.() === false ? undefined : send, pin)
       return held
     } finally {
       this.inflight.delete(ticket)
@@ -156,10 +159,10 @@ export class MirrorTypingHold {
   }
 
   /** Typing taken where no mirror was live to send it (the frame between two mirrors): it waits like the rest, in typed order. */
-  hold(action: HeldAction, pin?: Pin): void {
+  hold(action: HeldAction, page: string | undefined, pin?: Pin): void {
     if (this.closed) return
     this.options.trace?.('captured', this.held.length + 1)
-    this.add(action, ++this.ticket, undefined, pin)
+    this.add(action, ++this.ticket, page, undefined, pin)
   }
 
   /** A click, focus change or range the retiring mirror wrote whose outcome has not come back. The typing handed over after it
@@ -193,11 +196,11 @@ export class MirrorTypingHold {
     this.timer = null
   }
 
-  private add(action: HeldAction, ticket: number, retry?: TypingSend, pin?: Pin): void {
+  private add(action: HeldAction, ticket: number, page: string | undefined, retry?: TypingSend, pin?: Pin): void {
     if(this.closed)return
     let at = this.held.length
     while (at > 0 && this.held[at - 1]!.ticket > ticket) at--
-    this.held.splice(at, 0, { action, at: this.options.now(), ticket, retry, pin })
+    this.held.splice(at, 0, { action, at: this.options.now(), ticket, page, retry, pin })
     this.options.trace?.('held', this.held.length)
     if (this.held.length > this.options.max) this.evict(this.held.length - this.options.max)
     this.report()
@@ -276,6 +279,9 @@ export class MirrorTypingHold {
         // A key typed before this one that has not been answered yet may still come back to be held: it goes first.
         for (const ticket of this.inflight) if (ticket < next.ticket) return
         if (!this.options.ready()) { this.options.trace?.('no_mirror', this.held.length); return }
+        // A request already prepared names its own document, and the kernel refuses it on any other.
+        const page = this.options.page()
+        if (!next.retry && !staysOnSite(next.page, page)) { this.held.shift(); this.options.trace?.('other_site', next.ticket); this.report(); continue }
         if (!next.retry && next.pin) {
           const bound = next.pin(locator => this.options.resolve?.(locator) ?? null, this.options.frame?.())
           if (bound === undefined) return // layout has not painted yet; no missing-node timeout
@@ -286,7 +292,8 @@ export class MirrorTypingHold {
             if (this.options.now() - next.unplacedAt < PLACE_MS) { this.options.trace?.('unplaced', this.held.length); return }
             this.dropDependents(new BrowserKernelRequestError({ code: 'mirror_node_gone', message: 'The field this input was for is no longer on the page' })); continue
           }
-          next.action = bound
+          // A click waits for its own document only. On another page of the site it presses nothing: the typing behind it still finds its field.
+          next.action = bound.kind === 'click' && next.page !== page ? { kind: 'focus', node_id: bound.node_id } : bound
         }
         next.retry ??= this.options.prepare(next.action)
         try { await next.retry() } catch (error) {
