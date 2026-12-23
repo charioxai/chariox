@@ -11,13 +11,15 @@ import { createStore, noAgentsPanelFilters, type Navigator, type PersonAgentRow,
 import type { PhoneStartState } from "./agents-panel/phone-start-state.js"
 
 const rowPx = 50, listTop = 100
-const agents = (count: number, first = 0): PersonAgents => {
-  const rows = Array.from({ length: count }, (_, at): PersonAgentRow => ({
-    kernel_id: "kernel-1" as PersonAgentRow["kernel_id"], room_id: "room-1", agent_id: `agent-${first + at}`, name: `Agent ${first + at}`, status: "idle",
-    machine_name: "Studio", room_name: "Release", project: null, branch: null, directory: null, activity_line: null, last_said: null, last_active_ms: 1, hidden: false, unreachable: false,
-  } as unknown as PersonAgentRow))
-  return { rows, totals: { working: 0, waiting: 0, blocked: 0, done: 0, idle: count }, groups: { machines: [], projects: [], rooms: [] } }
-}
+const kernel = "kernel-1" as PersonAgentRow["kernel_id"]
+const agents = (count: number, first = 0): PersonAgents => ({
+  rows: Array.from({ length: count }, (_, at) => ({
+    kernel_id: kernel, room_id: "room-1", agent_id: `agent-${first + at}`, name: `Agent ${first + at}`, status: "idle", provider: "claude", worktree: null,
+    machine: "Studio", project: null, room_name: "Release", activity_line: null, last_said: null, last_active_ms: 1, hidden: false, unreachable: false,
+  } as unknown as PersonAgentRow)),
+  totals: { working: 0, waiting: 0, blocked: 0, done: 0, idle: count },
+  groups: { machines: [{ id: kernel, name: "Studio" }], projects: [], rooms: [{ kernel_id: kernel, room_id: "room-1", name: "Release", project_id: null }] },
+})
 
 test("row 1939: Start on the phone opens at the agent the person left at the top, before the first picture", async t => {
   const view = window as unknown as Window & typeof globalThis
@@ -38,7 +40,7 @@ test("row 1939: Start on the phone opens at the agent the person left at the top
   const { AgentsPanel } = await import("./agents-panel/agents-panel.js")
   const { DataProvider } = await import("./data/data-context.js")
   const { createDataStore } = await import("@chariox/terminal-domain")
-  const navigator = { prompts: { pendingDeletes: createStore(new Map()) } } as unknown as Navigator
+  const navigator = { prompts: { pendingDeletes: createStore([]) } } as unknown as Navigator
   const phone: PhoneStartState = {}
   const open = async (shown: PersonAgents, selected: string | null = null) => {
     const host = document.body.appendChild(document.createElement("div")), root = createRoot(host)
@@ -51,7 +53,7 @@ test("row 1939: Start on the phone opens at the agent the person left at the top
     const list = host.querySelector<HTMLElement>(".agents-list")!
     return {
       list,
-      atTop: () => { const row = [...list.querySelectorAll<HTMLElement>("[data-agent]")].find(each => each.getBoundingClientRect().bottom > listTop)!; return { name: row.textContent!.match(/Agent \d+/)![0], offset: row.getBoundingClientRect().top - listTop } },
+      atTop: () => { const row = [...list.querySelectorAll<HTMLElement>("[data-agent]")].find(each => each.getBoundingClientRect().bottom > listTop)!; return { agent: row.dataset.agent!.split("/").at(-1), offset: row.getBoundingClientRect().top - listTop } },
       rows: () => list.querySelectorAll("[data-agent]").length,
       drawRest: async () => { for (let i = 0; i < 4; i++) await act(async () => { for (const run of frames.splice(0)) run(0) }) },
       close: async () => { await act(async () => root.unmount()); host.remove(); frames.length = 0 },
@@ -67,15 +69,15 @@ test("row 1939: Start on the phone opens at the agent the person left at the top
   await first.close()
 
   const again = await open(agents(40), "kernel-1/room-1/agent-0")
-  assert.deepEqual(again.atTop(), { name: "Agent 20", offset: -20 }, "in the first picture, not after it")
+  assert.deepEqual(again.atTop(), { agent: "agent-20", offset: -20 }, "in the first picture, not after it")
   assert.ok(again.rows() >= 28 && again.rows() < 40, `the first picture draws the rows down to that place and a screen more, not all: ${again.rows()}`)
   await again.drawRest()
-  assert.deepEqual(again.atTop(), { name: "Agent 20", offset: -20 }, "and it stays when the rest is drawn, also with another agent selected")
+  assert.deepEqual(again.atTop(), { agent: "agent-20", offset: -20 }, "and it stays when the rest is drawn, also with another agent selected")
   await again.close()
 
   // Two agents that came in above do not push the place away.
   const more = await open(agents(42, -2))
-  assert.deepEqual(more.atTop(), { name: "Agent 20", offset: -20 })
+  assert.deepEqual(more.atTop(), { agent: "agent-20", offset: -20 })
   more.list.scrollTop = 0
   await more.close()
   const top = await open(agents(40))
