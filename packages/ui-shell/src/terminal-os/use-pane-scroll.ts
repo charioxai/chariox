@@ -61,7 +61,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
   // Called whenever the reader navigates the pane (scroll gestures, keys, the jump buttons): what the pane saved of their place no longer applies.
   const moved = useRef<(() => void) | null>(null)
   const topTurn = useRef<string | undefined>(undefined)
-  const stayed = useRef(false)
+  const stayed = useRef<boolean | undefined>(undefined)
   const reserveHeight = useRef("")
   // Where the reader last scrolled up from; while set, being near the end is not being at the end.
   const upFrom = useRef<number | null>(null)
@@ -119,15 +119,22 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
     const laidOut = trackLayout ? hasLayout(pane) : false
     setDisplay(old => old.following === state.current.following && old.unread === unread && old.away === away && old.scrolled === scrolled && old.awayStart === awayStart && old.laidOut === laidOut ? old : { ...state.current, unread, away, scrolled, awayStart, laidOut })
   }
-  // Whether the new prompt's turn is already near the top of the pane, decided once per send: it then stays where it is, and
-  // no space is reserved under it, since nothing has to scroll it up.
+  // Whether the new prompt's turn is already near the top of the pane, decided once per send once both the pane and prompt have layout:
+  // it then stays where it is, and no space is reserved under it, since nothing has to scroll it up.
   const stays = () => {
-    const pane = area.current, target = sentPrompt.current
-    if (!pane || !target?.element.isConnected) return stayed.current
+    const pane = area.current
+    if (!pane || !hasBox(pane)) return true
+    let target = sentPrompt.current
+    if (!target?.element.isConnected) {
+      if (stayed.current !== undefined) return stayed.current
+      const prompt = [...pane.querySelectorAll<HTMLElement>("[data-turn-prompt]")].at(-1)
+      if (!prompt) return true
+      target = sentPrompt.current = { element: prompt, top: Number.NaN }
+    }
     if (target.stay === undefined) {
       const turn = target.element.closest<HTMLElement>(".ap-turn") ?? target.element
       const offset = turn.getBoundingClientRect().top - pane.getBoundingClientRect().top
-      target.stay = stayed.current = offset >= 0 && offset < pane.clientHeight / 3
+      target.stay = stayed.current = offset >= 0 && offset < Math.max(pane.clientHeight / 3, 96)
     }
     return target.stay
   }
@@ -145,18 +152,18 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
     pane.scrollTo?.({ top, behavior: reduced() ? "instant" : "smooth" })
   }
   // While the reply streams too: once it fills the space under the prompt, the pane follows its end until the person scrolls away.
-  const resumeIfAtEnd = () => {
+  const resumeIfAtEnd = (reserved = 0) => {
     const pane = area.current
-    if (!resumeAtEnd.current || !pane || (!wasAtEnd.current && pane.scrollHeight - pane.scrollTop - pane.clientHeight > END_GAP)) return
+    if (!resumeAtEnd.current || reserved > 0 || (live && topTurn.current === turnId && stayed.current === undefined) || !pane || (!wasAtEnd.current && pane.scrollHeight - pane.scrollTop - pane.clientHeight > END_GAP)) return
     resumeAtEnd.current = false
     state.current = paneScrollUpdate(state.current, { kind: "latest" })
   }
   const resize = () => {
     const pane = area.current
     if (!pane) return
-    const reserved = live && topTurn.current === turnId && !stays()
-      ? reservedTurnSpace(pane.clientHeight, pane.querySelector<HTMLElement>(".ap-turn:last-of-type")?.offsetHeight ?? 0, true)
-      : 0
+    const turn = live && topTurn.current === turnId && !stays() ? pane.querySelector<HTMLElement>(".ap-turn:last-of-type") : null
+    const padBottom = turn ? Number.parseFloat(pane.ownerDocument.defaultView?.getComputedStyle(pane).paddingBottom ?? "0") || 0 : 0
+    const reserved = turn ? reservedTurnSpace(Math.max(0, pane.clientHeight - padBottom), turn.offsetHeight, true) : 0
     // No reserve is no height: writing "0px" over "" changes a style the browser must recompute before the next pane's read, once
     // per pane in the frame that opens a Room (A6: 28 panes, 1 s).
     const height = reserved > 0 ? `${reserved}px` : ""
@@ -169,13 +176,13 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
     }
     // Once the first reply fills the space under its prompt (or its turn has settled), a reader who has not scrolled since
     // sending follows it, even while the send scroll is still under way: a reply that arrives in one burst is never left below the fold.
-    if (topTurn.current === turnId && reserved === 0 && (resumeAtEnd.current || (state.current.following && Date.now() < scrollingUntil.current))) {
+    if (topTurn.current === turnId && reserved === 0 && (stayed.current !== undefined || !live) && (resumeAtEnd.current || (state.current.following && Date.now() < scrollingUntil.current))) {
       resumeAtEnd.current = false
       scrollingUntil.current = -Infinity
       sentPrompt.current = null
       state.current = paneScrollUpdate(state.current, { kind: "latest" })
     }
-    resumeIfAtEnd()
+    resumeIfAtEnd(reserved)
     if (Date.now() < scrollingUntil.current) { aim(); publish(); return }
     if (state.current.following) pane.scrollTop = pane.scrollHeight
     else if (held.current && !touched.current && Date.now() < held.current.until) {
@@ -303,7 +310,8 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
     const sent = previous.current.turnId === undefined && turnId !== undefined && onlyTurn && live
     if (sent) {
       topTurn.current = turnId
-      stayed.current = false
+      stayed.current = undefined
+      wasAtEnd.current = false
       state.current = paneScrollUpdate(state.current, { kind: "sent" })
       resumeAtEnd.current = true
       anchor.current = null
@@ -316,6 +324,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
         sentPrompt.current = null
         scrollingUntil.current = -Infinity
         resumeAtEnd.current = false
+        stayed.current = undefined
       }
       if (previous.current.outputRevision !== outputRevision) state.current = paneScrollUpdate(state.current, { kind: "output" })
       // On initial mount with ResizeObserver active, let ResizeObserver fire after natural layout before paint instead of scheduling a pre-layout rAF that forces synchronous scrollHeight layout.
