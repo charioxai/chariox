@@ -1,6 +1,7 @@
 //! Reading vCard files into the contacts, twice and in doubt, against the real store. Made-up contacts only.
 use super::import::{plan, read, CardBecomes, ImportPlan};
 use super::*;
+use crate::durable_state::person_contacts::ContactChange;
 use crate::durable_state::DurableKernelStateStore;
 use crate::local::ContactPhoneLabel;
 use crate::test_temp_dir::TestTempDir;
@@ -199,13 +200,11 @@ fn an_undo_takes_back_what_the_import_did_and_nothing_since() {
     contacts
         .store
         .change_person_contacts(
-            vec![
-                crate::durable_state::person_contacts::ContactChange::Write {
-                    id: carl.ids[0].clone(),
-                    was: carl.details,
-                    now: edited,
-                },
-            ],
+            vec![ContactChange::Write {
+                id: carl.ids[0].clone(),
+                was: carl.details,
+                now: edited,
+            }],
             NOW,
         )
         .unwrap();
@@ -227,13 +226,11 @@ fn edit(contacts: &Contacts, number: &str, change: impl FnOnce(&mut Details)) {
     contacts
         .store
         .change_person_contacts(
-            vec![
-                crate::durable_state::person_contacts::ContactChange::Write {
-                    id: shown.ids[0].clone(),
-                    was: shown.details,
-                    now: edited,
-                },
-            ],
+            vec![ContactChange::Write {
+                id: shown.ids[0].clone(),
+                was: shown.details,
+                now: edited,
+            }],
             NOW,
         )
         .unwrap();
@@ -300,6 +297,48 @@ fn an_undo_keeps_what_was_changed_on_a_contact_the_import_added_to() {
     );
     assert_eq!(bert.organization, None);
     assert!(shown.with_number("+99 100 20003")[0].details == carl.details);
+}
+
+#[test]
+fn an_undo_says_that_a_contact_joined_into_another_since_stays() {
+    let mut contacts = Contacts::new();
+    contacts.import(&file(&[
+        &["FN:Robert", "TEL:+99 100 20001"],
+        &["FN:Bert", "TEL:+99 100 20002"],
+    ]));
+    let done = contacts.import(&file(&[
+        &["FN:Bert", "TEL:+99 100 20002", "ORG:Imported"],
+        &["FN:Rob", "TEL:+99 100 20003"],
+        &["FN:Carl", "TEL:+99 100 20004"],
+    ]));
+    // The person says that Bert and Rob are Robert, and deletes Carl.
+    let id_of = |number: &str| contacts.shown().with_number(number)[0].ids[0].clone();
+    let (robert, bert, rob, carl) = (
+        id_of("+99 100 20001"),
+        id_of("+99 100 20002"),
+        id_of("+99 100 20003"),
+        id_of("+99 100 20004"),
+    );
+    let was = contacts.records()[&robert].details();
+    let mut now = was.clone();
+    now.organization = Some("Imported".into());
+    now.items
+        .extend([&bert, &rob].map(|id| Item::JoinedId(id.clone())));
+    let mut changes = vec![ContactChange::Write {
+        id: robert.clone(),
+        was,
+        now,
+    }];
+    changes.extend([bert, rob, carl].map(|id| ContactChange::Delete { id }));
+    contacts.store.change_person_contacts(changes, NOW).unwrap();
+
+    let undo = done.undo.plan(&contacts.records());
+    assert_eq!(
+        (undo.removed, undo.restored, undo.kept),
+        (0, 0, 2),
+        "two went into Robert and stay there; the deleted one is nobody's any more"
+    );
+    assert!(undo.changes.is_empty(), "nothing is taken from Robert");
 }
 
 #[test]

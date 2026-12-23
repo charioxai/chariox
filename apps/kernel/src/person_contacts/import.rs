@@ -267,6 +267,7 @@ pub(crate) struct UndoPlan {
     pub(crate) removed: usize,
     pub(crate) restored: usize,
     /// Contacts of the import that were changed since; they stay, without what the import wrote and nobody changed.
+    /// One that became part of another contact stays there with everything.
     pub(crate) kept: usize,
 }
 
@@ -279,9 +280,11 @@ impl ImportUndo {
             kept: 0,
         };
         let live = |id: &str| records.get(id).filter(|record| !record.is_deleted());
+        // A contact that became part of another since: what the import wrote is there now, and stays.
+        let mut gone = Vec::new();
         for (id, imported) in &self.created {
             match live(id).map(ContactRecord::details) {
-                None => {}
+                None => gone.push(id),
                 Some(now) if says_the_same(&now, imported) => {
                     plan.changes.push(ContactChange::Delete { id: id.clone() });
                     plan.removed += 1;
@@ -291,6 +294,7 @@ impl ImportUndo {
         }
         for (id, before, after) in &self.changed {
             let Some(now) = live(id).map(ContactRecord::details) else {
+                gone.push(id);
                 continue;
             };
             let (restored, changed_since) = taken_back(&now, before, after);
@@ -306,6 +310,18 @@ impl ImportUndo {
                     now: restored,
                 });
             }
+        }
+        if !gone.is_empty() {
+            let joined: BTreeSet<String> = records
+                .values()
+                .filter(|record| !record.is_deleted())
+                .flat_map(|record| record.details().items)
+                .filter_map(|item| match item {
+                    Item::JoinedId(id) => Some(id),
+                    _ => None,
+                })
+                .collect();
+            plan.kept += gone.iter().filter(|id| joined.contains(**id)).count();
         }
         plan
     }
