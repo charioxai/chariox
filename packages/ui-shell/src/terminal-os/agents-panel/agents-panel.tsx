@@ -30,7 +30,7 @@ import { useStore } from "../use-store.js"
 import { AgentRow, AssistantsMenuSection, CompactFilter, filterSummaries, groupLabel, PanelTop, RoomsSectionHeader, rowPlace, SectionTitle, type RowPlace } from "./agents-panel-parts.js"
 import type { RevealHit } from "../prepared-rooms.js"
 import { installAgentsPanelStyles } from "../shell-sheets.js"
-import { useScrollIndicator } from "./agents-panel-motion.js"
+import { useScrollIndicator, useStatusRowFlip } from "./agents-panel-motion.js"
 import { agentsPanelMoreStyles } from "./agents-panel-more-styles.js"
 import { agentsPanelUsageStyles } from "./agents-panel-usage-styles.js"
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
@@ -295,6 +295,9 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
         ? `No assistants on ${assistantMachineLabel}.`
         : `No assistants match “${query}”.`
   const roomAgentCount = view.sections.reduce((total, section) => total + (section.hidden ? 0 : section.rows.length), 0)
+  const statusSignature = group === "status" ? view.sections.map(s => `${s.key}:${s.rows.map(r => personAgentKey(r.row)).join(",")}`).join("|") : ""
+  const flipResetKey = `${group}|${width}|${tableSort ? `${tableSort.key}:${tableSort.direction}` : "default"}|${hiddenOpen}|${collapsedStatuses.join(",")}|${query}|${JSON.stringify(filters)}`
+  useStatusRowFlip(listRef, group === "status", ".agents-item", "data-section", el => el.querySelector<HTMLElement>("[data-agent]")?.dataset.agent ?? null, flipResetKey, statusSignature, Boolean(place.phone))
   const setFilters = (next: (current: typeof filters) => typeof filters) => change(current => ({ ...current, filters: narrowFilters(agents, next(narrowFilters(agents, current.filters))) }))
   const toggle = (values: readonly string[], value: string) => values.includes(value) ? values.filter(entry => entry !== value) : [...values, value]
   const choose = (kind: "machines" | "projects" | "rooms") => (value: string | null) => setFilters(current => ({ ...current, [kind]: value === null ? [] : toggle(current[kind], value) }))

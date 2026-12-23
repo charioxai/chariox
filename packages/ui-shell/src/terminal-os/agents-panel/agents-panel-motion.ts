@@ -1,7 +1,277 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// Thin overlay scroll indicator (Row 1078); loaded strictly with the lazy agents-panel and phone-start chunks.
-import { useCallback, useEffect, useRef, type RefObject } from "react"
+// Soft FLIP moves between status groups (Row 1073, Row 1717) and thin overlay scroll indicator (Row 1078);
+// loaded strictly with the lazy agents-panel and phone-start chunks.
+import { useCallback, useEffect, useLayoutEffect, useRef, type RefObject } from "react"
+
+export const STATUS_FLIP_MS = 220
+export const STATUS_FLIP_EASING = "cubic-bezier(0.2, 0, 0, 1)"
+
+interface ItemRect {
+  readonly kind: "header" | "row"
+  readonly top: number
+  readonly bottom: number
+  readonly section: string
+}
+
+interface Snapshot {
+  readonly resetKey: string
+  readonly positions: Map<string, ItemRect>
+}
+
+interface MeasuredEntry extends ItemRect {
+  readonly element: HTMLElement
+  readonly key: string
+}
+
+function headerKey(section: string): string {
+  return `header:${section}`
+}
+
+/**
+ * Animates agents-panel rows and headers when an agent moves between status groups without ever covering
+ * another row or heading: staying rows slide into their new slots while rows that changed group (and newly
+ * created group headers) fade in at their new place over 220 ms with the same easing. Skips all motion
+ * under prefers-reduced-motion and resets its baseline on grouping, width, filter, search, or collapse changes.
+ */
+export function useStatusRowFlip(
+  listRef: RefObject<HTMLElement | null>,
+  active: boolean,
+  rowSelector: string,
+  sectionAttr: string,
+  rowKey: (element: HTMLElement) => string | null,
+  resetKey: string,
+  signature: string,
+  deferInitial = false,
+  headerSelector = ".agents-section-header",
+): void {
+  const prevRef = useRef<Snapshot>({ resetKey: "", positions: new Map() })
+  const mountedRef = useRef(false)
+  const cleanupsRef = useRef<Set<() => void>>(new Set())
+
+  useLayoutEffect(() => {
+    const list = listRef.current
+    if (!list) return
+    const view = list.ownerDocument.defaultView
+    const combinedSelector = headerSelector ? `${headerSelector}, ${rowSelector}` : rowSelector
+
+    // Cancel any in-flight FLIP timers, listeners, and inline motion styles so final layout measures cleanly.
+    if (cleanupsRef.current.size > 0) {
+      for (const cleanup of cleanupsRef.current) cleanup()
+      cleanupsRef.current.clear()
+      for (const el of list.querySelectorAll<HTMLElement>('[data-moving="true"], [data-entering="true"]')) {
+        el.style.transition = "none"
+        el.style.transform = ""
+        el.style.opacity = ""
+        delete el.dataset.moving
+        delete el.dataset.entering
+      }
+    }
+
+    if (!active || view?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches) {
+      prevRef.current = { resetKey, positions: new Map() }
+      return
+    }
+
+    const captureSnapshot = () => {
+      const elements = [...list.querySelectorAll<HTMLElement>(combinedSelector)]
+      const listTop = list.getBoundingClientRect().top
+      const scrollTop = list.scrollTop
+      const nextPositions = new Map<string, ItemRect>()
+      const entries: MeasuredEntry[] = []
+      for (const element of elements) {
+        const isRow = element.matches(rowSelector)
+        const section = element.closest<HTMLElement>(`[${sectionAttr}]`)?.getAttribute(sectionAttr)
+          ?? element.getAttribute(sectionAttr) ?? ""
+        const key = isRow ? rowKey(element) : (section ? headerKey(section) : null)
+        if (!key) continue
+        const rect = element.getBoundingClientRect()
+        if (rect.height <= 0) continue
+        const top = rect.top - listTop + scrollTop
+        const bottom = rect.bottom - listTop + scrollTop
+        const kind: "header" | "row" = isRow ? "row" : "header"
+        nextPositions.set(key, { kind, top, bottom, section })
+        entries.push({ element, key, kind, top, bottom, section })
+      }
+      return { nextPositions, entries }
+    }
+
+    const prev = prevRef.current
+    // On phone Start panel initial mount or filter reset, defer baseline measurement past first paint to avoid forced layout on open.
+    if (prev.resetKey !== resetKey || prev.positions.size === 0) {
+      if (!deferInitial || !view?.requestAnimationFrame) {
+        prevRef.current = { resetKey, positions: captureSnapshot().nextPositions }
+        return
+      }
+      prevRef.current = { resetKey, positions: new Map() }
+      let cancelled = false
+      let raf2 = 0
+      let transitionTimer: ReturnType<typeof setTimeout> | null = null
+      let transitionCleanup: (() => void) | null = null
+      const commitBaseline = () => {
+        if (cancelled || !list.isConnected) return
+        prevRef.current = { resetKey, positions: captureSnapshot().nextPositions }
+      }
+      const isInitialMount = !mountedRef.current
+      mountedRef.current = true
+      const raf1 = view.requestAnimationFrame(() => {
+        if (cancelled) return
+        const panel = isInitialMount ? list.closest<HTMLElement>("[data-phone-start-panel]") : null
+        if (panel) {
+          // Under no-preference motion, [data-phone-start-panel] always slides in via CSS transition; attach end listeners directly without forcing getComputedStyle() on raf1.
+          let captured = false
+          const finish = () => {
+            if (captured || cancelled) return
+            captured = true
+            transitionCleanup?.()
+            transitionCleanup = null
+            commitBaseline()
+          }
+          const onAnimEnd = (event: AnimationEvent) => { if (event.target === panel) finish() }
+          const onTransEnd = (event: TransitionEvent) => { if (event.target === panel && (event.propertyName === "transform" || event.propertyName === "translate")) finish() }
+          panel.addEventListener("animationend", onAnimEnd)
+          panel.addEventListener("transitionend", onTransEnd)
+          transitionTimer = setTimeout(finish, STATUS_FLIP_MS)
+          transitionCleanup = () => {
+            panel.removeEventListener("animationend", onAnimEnd)
+            panel.removeEventListener("transitionend", onTransEnd)
+            if (transitionTimer !== null) { clearTimeout(transitionTimer); transitionTimer = null }
+          }
+          return
+        }
+        raf2 = view.requestAnimationFrame(commitBaseline)
+      })
+      return () => {
+        cancelled = true
+        transitionCleanup?.()
+        if (transitionTimer !== null) { clearTimeout(transitionTimer); transitionTimer = null }
+        view.cancelAnimationFrame(raf1)
+        if (raf2) view.cancelAnimationFrame(raf2)
+      }
+    }
+
+    const { nextPositions, entries } = captureSnapshot()
+    prevRef.current = { resetKey, positions: nextPositions }
+
+    const movedAcrossSections = entries.some(entry => {
+      if (entry.kind !== "row") return false
+      const before = prev.positions.get(entry.key)
+      return before !== undefined && before.section !== entry.section
+    })
+    if (!movedAcrossSections) return
+
+    // Compute per-element starting offset dy[i] and fade-in flag entering[i].
+    // Invariant: bottom[i-1] + dy[i-1] <= top[i] + dy[i] for every adjacent pair in DOM order.
+    // Because every animated item uses the same 220 ms easing curve, non-overlap at t=0 and t=1
+    // guarantees non-overlap between every row and heading at every intermediate frame.
+    const dy = new Array<number>(entries.length).fill(0)
+    const entering = new Array<boolean>(entries.length).fill(false)
+    const sectionHeaderDy = new Map<string, number>()
+    const currentHeaderTop = new Map<string, number>()
+
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i]!
+      const before = prev.positions.get(entry.key)
+      let desired = 0
+      if (entry.kind === "header") {
+        currentHeaderTop.set(entry.section, entry.top)
+        if (before) {
+          desired = before.top - entry.top
+        } else {
+          entering[i] = true
+        }
+      } else if (!before || before.section !== entry.section) {
+        // Row changed status groups (or appeared): fade in at its new place rather than crossing other rows.
+        entering[i] = true
+        desired = 0
+      } else {
+        // Row stayed in the same status group: preserve its intra-group slide relative to its section header.
+        const beforeHdr = prev.positions.get(headerKey(entry.section))
+        const curHdrTop = currentHeaderTop.get(entry.section)
+        const hdrDy = sectionHeaderDy.get(entry.section)
+        if (beforeHdr !== undefined && curHdrTop !== undefined && hdrDy !== undefined) {
+          const oldOffset = before.top - beforeHdr.top
+          const newOffset = entry.top - curHdrTop
+          desired = hdrDy + (oldOffset - newOffset)
+        } else {
+          desired = before.top - entry.top
+        }
+      }
+
+      if (i === 0) {
+        desired = Math.max(0, desired)
+      } else {
+        const minTop = entries[i - 1]!.bottom + dy[i - 1]!
+        if (entry.top + desired < minTop) {
+          desired = minTop - entry.top
+        }
+      }
+
+      dy[i] = Math.abs(desired) < 1 ? 0 : desired
+      if (entry.kind === "header") {
+        sectionHeaderDy.set(entry.section, dy[i]!)
+      }
+    }
+
+    const animated: { readonly element: HTMLElement; readonly hasTransform: boolean; readonly hasOpacity: boolean }[] = []
+    for (let i = 0; i < entries.length; i += 1) {
+      const hasTransform = Math.abs(dy[i]!) >= 1
+      const hasOpacity = entering[i]!
+      if (!hasTransform && !hasOpacity) continue
+      const element = entries[i]!.element
+      element.style.transition = "none"
+      if (hasTransform) {
+        element.style.transform = `translate3d(0, ${dy[i]!}px, 0)`
+        element.dataset.moving = "true"
+      }
+      if (hasOpacity) {
+        element.style.opacity = "0"
+        element.dataset.entering = "true"
+      }
+      animated.push({ element, hasTransform, hasOpacity })
+    }
+    if (animated.length === 0) return
+
+    // Single layout flush so inverted start states commit before transitioning to identity.
+    void list.offsetHeight
+    for (const { element, hasTransform, hasOpacity } of animated) {
+      const transitions: string[] = []
+      if (hasTransform) transitions.push(`transform ${STATUS_FLIP_MS}ms ${STATUS_FLIP_EASING}`)
+      if (hasOpacity) transitions.push(`opacity ${STATUS_FLIP_MS}ms ${STATUS_FLIP_EASING}`)
+      element.style.transition = transitions.join(", ")
+      if (hasTransform) element.style.transform = ""
+      if (hasOpacity) element.style.opacity = ""
+      let done = false
+      const cleanup = () => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        element.removeEventListener("transitionend", onEnd)
+        cleanupsRef.current.delete(cleanup)
+      }
+      const finish = () => {
+        cleanup()
+        if (element.dataset.moving !== "true" && element.dataset.entering !== "true") return
+        element.style.transition = ""
+        element.style.transform = ""
+        element.style.opacity = ""
+        delete element.dataset.moving
+        delete element.dataset.entering
+      }
+      const onEnd = (event: TransitionEvent) => {
+        if (event.target === element && (event.propertyName === "transform" || event.propertyName === "opacity")) finish()
+      }
+      element.addEventListener("transitionend", onEnd)
+      const timer = setTimeout(finish, STATUS_FLIP_MS + 60)
+      cleanupsRef.current.add(cleanup)
+    }
+  }, [listRef, active, rowSelector, headerSelector, sectionAttr, resetKey, signature])
+
+  useLayoutEffect(() => () => {
+    for (const cleanup of cleanupsRef.current) cleanup()
+    cleanupsRef.current.clear()
+  }, [])
+}
 
 const SCROLL_FADE_MS = 1000
 const THUMB_INSET_PX = 4
@@ -38,17 +308,13 @@ export function useScrollIndicator(
     const top = THUMB_INSET_PX + Math.round((Math.min(Math.max(list.scrollTop, 0), maxScroll) / maxScroll) * maxTop)
     thumb.style.height = `${height}px`
     thumb.style.transform = `translate3d(0, ${top}px, 0)`
-    thumb.dataset.scrolling = "true"
-    if (!observerRef.current) {
-      const Observer = list.ownerDocument.defaultView?.MutationObserver
-      if (Observer) {
-        const observer = new Observer(() => {
-          const currentThumb = thumbRef.current
-          if (!currentThumb || !currentThumb.dataset.scrolling) { stopObserving(); return }
-          if (list.scrollHeight - list.clientHeight <= 1) {
-            if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null }
+    if (thumb.dataset.scrolling !== "true") {
+      thumb.dataset.scrolling = "true"
+      if (typeof MutationObserver !== "undefined" && !observerRef.current) {
+        const observer = new MutationObserver(() => {
+          if (list.scrollHeight <= list.clientHeight + 1) {
             stopObserving()
-            delete currentThumb.dataset.scrolling
+            if (thumbRef.current) delete thumbRef.current.dataset.scrolling
           }
         })
         observer.observe(list, { childList: true, subtree: true })

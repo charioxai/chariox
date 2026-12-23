@@ -55,8 +55,60 @@ function makeAgents(rows: readonly PersonAgentRow[]): PersonAgents {
   }
 }
 
-test("Row 1717: moving an agent across status groups never applies overlapping FLIP transforms to rows", async t => {
+function parseTranslateY(transform: string): number {
+  const match = /translate3d\(\s*0(?:px)?\s*,\s*(-?\d+(?:\.\d+)?)px\s*,\s*0(?:px)?\s*\)/.exec(transform)
+  return match ? Number(match[1]) : 0
+}
+
+interface CapturedItem {
+  readonly element: HTMLElement
+  readonly isHeader: boolean
+  readonly label: string
+  readonly top: number
+  readonly bottom: number
+  readonly dy: number
+  readonly opacity: string
+  readonly moving: boolean
+  readonly entering: boolean
+}
+
+function assertZeroOverlapEveryFrame(items: readonly CapturedItem[], context: string): void {
+  const fractions = [0, 0.1, 0.25, 0.5, 0.75, 0.9, 1]
+  for (const progress of fractions) {
+    const boxes = items.map(item => ({
+      label: item.label,
+      top: item.top + (1 - progress) * item.dy,
+      bottom: item.bottom + (1 - progress) * item.dy,
+    }))
+    for (let i = 0; i < boxes.length; i += 1) {
+      for (let j = i + 1; j < boxes.length; j += 1) {
+        const overlap = Math.min(boxes[i]!.bottom, boxes[j]!.bottom) - Math.max(boxes[i]!.top, boxes[j]!.top)
+        assert.ok(
+          overlap <= 0.5,
+          `${context}: overlap ${overlap.toFixed(1)}px at t=${progress} between ${boxes[i]!.label} [${boxes[i]!.top.toFixed(1)}..${boxes[i]!.bottom.toFixed(1)}] and ${boxes[j]!.label} [${boxes[j]!.top.toFixed(1)}..${boxes[j]!.bottom.toFixed(1)}]`,
+        )
+      }
+    }
+  }
+}
+
+async function runScenario(
+  t: test.TestContext,
+  opts: { readonly phone: boolean; readonly reducedMotion: boolean; readonly initial: PersonAgents; readonly next: PersonAgents },
+) {
   const dom = new JSDOM("<!doctype html><body></body>")
+  const rafQueue: FrameRequestCallback[] = []
+  let rafId = 0
+  Object.assign(dom.window, {
+    matchMedia: (query: string) => ({
+      matches: opts.reducedMotion && query.includes("prefers-reduced-motion"),
+      media: query,
+      addEventListener() {},
+      removeEventListener() {},
+    }),
+    requestAnimationFrame: (cb: FrameRequestCallback) => { rafQueue.push(cb); return ++rafId },
+    cancelAnimationFrame: () => {},
+  })
   Object.assign(globalThis, {
     IS_REACT_ACT_ENVIRONMENT: true,
     window: dom.window,
@@ -64,6 +116,8 @@ test("Row 1717: moving an agent across status groups never applies overlapping F
     Element: dom.window.Element,
     HTMLElement: dom.window.HTMLElement,
     ResizeObserver: globalThis.ResizeObserver ?? StubResizeObserver,
+    requestAnimationFrame: dom.window.requestAnimationFrame,
+    cancelAnimationFrame: dom.window.cancelAnimationFrame,
   })
   const { createRoot } = await import("react-dom/client")
   const host = document.createElement("div")
@@ -74,25 +128,68 @@ test("Row 1717: moving an agent across status groups never applies overlapping F
     host.remove()
   })
 
-  // Stub deterministic non-zero row tops based on DOM order so any FLIP transform computation sees real deltaY.
+  // Assign deterministic non-overlapping vertical layout rects to every section header and agent row.
+  const layoutRect = (el: HTMLElement): { top: number; bottom: number; height: number } => {
+    const nodes = [...host.querySelectorAll<HTMLElement>(".agents-section-header, .agents-item")]
+    let cursor = 0
+    for (const node of nodes) {
+      const h = node.classList.contains("agents-section-header") ? 28 : 44
+      if (node === el) return { top: cursor, bottom: cursor + h, height: h }
+      cursor += h
+    }
+    return { top: 0, bottom: 0, height: 0 }
+  }
   const origRect = window.HTMLElement.prototype.getBoundingClientRect
   window.HTMLElement.prototype.getBoundingClientRect = function () {
-    if (this.classList?.contains("agents-item")) {
-      const all = [...host.querySelectorAll(".agents-item")]
-      const idx = all.indexOf(this)
-      const top = 60 + Math.max(0, idx) * 48
-      return { top, bottom: top + 44, left: 0, right: 240, width: 240, height: 44, x: 0, y: top, toJSON() { return {} } }
+    if (this.classList?.contains("agents-list")) {
+      return { top: 0, bottom: 600, left: 0, right: 260, width: 260, height: 600, x: 0, y: 0, toJSON() { return {} } }
+    }
+    if (this.classList?.contains("agents-section-header") || this.classList?.contains("agents-item")) {
+      const { top, bottom, height } = layoutRect(this)
+      return { top, bottom, left: 0, right: 240, width: 240, height, x: 0, y: top, toJSON() { return {} } }
     }
     return origRect.call(this)
   }
   t.after(() => { window.HTMLElement.prototype.getBoundingClientRect = origRect })
+
+  // Capture every item's inverted start transform and opacity at the exact FLIP layout flush (offsetHeight read).
+  let capturedAtFlush: CapturedItem[] = []
+  const origOffsetHeight = Object.getOwnPropertyDescriptor(window.HTMLElement.prototype, "offsetHeight")
+  Object.defineProperty(window.HTMLElement.prototype, "offsetHeight", {
+    configurable: true,
+    get() {
+      if ((this as HTMLElement).classList?.contains("agents-list")) {
+        capturedAtFlush = [...host.querySelectorAll<HTMLElement>(".agents-section-header, .agents-item")].map(el => {
+          const { top, bottom } = layoutRect(el)
+          const isHeader = el.classList.contains("agents-section-header")
+          const section = el.closest<HTMLElement>("[data-section]")?.getAttribute("data-section") ?? ""
+          const agent = el.querySelector<HTMLElement>("[data-agent]")?.dataset.agent ?? ""
+          return {
+            element: el,
+            isHeader,
+            label: isHeader ? `header:${section}` : `row:${agent}@${section}`,
+            top,
+            bottom,
+            dy: parseTranslateY(el.style.transform),
+            opacity: el.style.opacity,
+            moving: el.dataset.moving === "true",
+            entering: el.dataset.entering === "true",
+          }
+        })
+      }
+      return origOffsetHeight?.get ? origOffsetHeight.get.call(this) : 0
+    },
+  })
+  t.after(() => {
+    if (origOffsetHeight) Object.defineProperty(window.HTMLElement.prototype, "offsetHeight", origOffsetHeight)
+  })
 
   const choices: AgentsPanelChoices = { group: "status", filters: noAgentsPanelFilters }
   const emptyDeletes: readonly never[] = []
   const emptyStore = { get: () => emptyDeletes, subscribe: () => () => {} }
   const commonProps = {
     navigator: { prompts: { pendingDeletes: emptyStore } } as unknown as Navigator,
-    place: { width: "compact" as const, pinned: true, setWidth() {}, setPinned() {}, close() {} },
+    place: { width: "compact" as const, pinned: true, phone: opts.phone ? {} : undefined, setWidth() {}, setPinned() {}, close() {} },
     choices,
     change() {},
     search: "",
@@ -110,28 +207,90 @@ test("Row 1717: moving an agent across status groups never applies overlapping F
     pinnedProjects: [],
     toggleProjectPin() {},
   }
+  const fakeStore = { subscribe: () => () => {}, snapshot: () => undefined, peek: () => undefined } as unknown as DataStore
 
-  const initial = makeAgents([
+  await act(async () => { root.render(<DataProvider store={fakeStore}><AgentsPanel {...commonProps} agents={opts.initial} /></DataProvider>) })
+  // Flush deferred RAF baseline on phone Start panel.
+  while (rafQueue.length > 0) {
+    const batch = rafQueue.splice(0, rafQueue.length)
+    await act(async () => { for (const cb of batch) cb(performance.now()) })
+  }
+
+  capturedAtFlush = []
+  await act(async () => { root.render(<DataProvider store={fakeStore}><AgentsPanel {...commonProps} agents={opts.next} /></DataProvider>) })
+
+  const itemsAfter = [...host.querySelectorAll<HTMLElement>(".agents-section-header, .agents-item")]
+  return { capturedAtFlush, itemsAfter }
+}
+
+test("Row 1717: moving an agent across status groups animates without ever overlapping rows or headings (desktop and phone)", async t => {
+  const initialDown = makeAgents([
     makeRow("a-idle-1", "agent-1", "idle"),
     makeRow("a-idle-2", "Boss", "idle"),
-    makeRow("a-w1", "Worker1", "blocked"),
-    makeRow("a-w2", "Worker2", "blocked"),
+    makeRow("a-w1", "Worker1", "idle"),
+    makeRow("a-w2", "Worker2", "idle"),
   ])
-  const fakeStore = { subscribe: () => () => {}, snapshot: () => undefined, peek: () => undefined } as unknown as DataStore
-  await act(async () => { root.render(<DataProvider store={fakeStore}><AgentsPanel {...commonProps} agents={initial} /></DataProvider>) })
+  const movedDown = makeAgents([
+    makeRow("a-idle-1", "agent-1", "idle"),
+    makeRow("a-idle-2", "Boss", "idle"),
+    makeRow("a-w2", "Worker2", "idle"),
+    makeRow("a-w1", "Worker1", "blocked"),
+  ])
 
-  const moved = makeAgents([
+  const desktopDown = await runScenario(t, { phone: false, reducedMotion: false, initial: initialDown, next: movedDown })
+  const phoneDown = await runScenario(t, { phone: true, reducedMotion: false, initial: initialDown, next: movedDown })
+
+  for (const [label, run] of [["desktop-down", desktopDown], ["phone-down", phoneDown]] as const) {
+    assert.ok(run.capturedAtFlush.length > 0, `${label}: FLIP layout flush must run so motion is present`)
+    assertZeroOverlapEveryFrame(run.capturedAtFlush, label)
+
+    const movingRows = run.capturedAtFlush.filter(item => !item.isHeader && item.moving && !item.entering && Math.abs(item.dy) >= 1)
+    const enteringRows = run.capturedAtFlush.filter(item => !item.isHeader && item.entering && item.opacity === "0")
+    assert.equal(movingRows.length, 1, `${label}: staying row below vacated slot (Worker2) must slide smoothly`)
+    assert.equal(enteringRows.length, 1, `${label}: changed-group row (Worker1) must fade in at its new group`)
+    assert.match(movingRows[0]!.element.style.transition, /transform 220ms cubic-bezier\(0\.2, 0, 0, 1\)/)
+    assert.match(enteringRows[0]!.element.style.transition, /opacity 220ms cubic-bezier\(0\.2, 0, 0, 1\)/)
+  }
+
+  // Same animated agent-row count at desktop 1440 and phone 390.
+  assert.equal(
+    desktopDown.capturedAtFlush.filter(i => !i.isHeader && (i.moving || i.entering)).length,
+    phoneDown.capturedAtFlush.filter(i => !i.isHeader && (i.moving || i.entering)).length,
+  )
+
+  // Moving UP across groups (Idle -> Working above Idle): headings are never covered and staying rows still slide.
+  const movedUp = makeAgents([
     makeRow("a-w1", "Worker1", "working"),
     makeRow("a-idle-1", "agent-1", "idle"),
     makeRow("a-idle-2", "Boss", "idle"),
-    makeRow("a-w2", "Worker2", "blocked"),
+    makeRow("a-w2", "Worker2", "idle"),
   ])
-  await act(async () => { root.render(<DataProvider store={fakeStore}><AgentsPanel {...commonProps} agents={moved} /></DataProvider>) })
+  const desktopUp = await runScenario(t, { phone: false, reducedMotion: false, initial: initialDown, next: movedUp })
+  assert.ok(desktopUp.capturedAtFlush.length > 0, "desktop-up: FLIP layout flush must run")
+  assertZeroOverlapEveryFrame(desktopUp.capturedAtFlush, "desktop-up")
+  const upEntering = desktopUp.capturedAtFlush.find(i => !i.isHeader && i.label.includes("a-w1"))
+  assert.ok(upEntering?.entering && upEntering.opacity === "0" && upEntering.dy === 0, "desktop-up: moved row fades in at its new place without crossing rows")
+  const upSliding = desktopUp.capturedAtFlush.find(i => !i.isHeader && i.label.includes("a-w2"))
+  assert.ok(upSliding?.moving && upSliding.dy > 0, "desktop-up: staying row below vacated slot slides up smoothly")
+})
 
-  const items = [...host.querySelectorAll<HTMLElement>(".agents-item")]
-  assert.equal(items.length, 4)
-  for (const item of items) {
-    assert.notEqual(item.dataset.moving, "true", "re-sorted rows must not run overlapping FLIP motion")
-    assert.equal(item.style.transform, "", "re-sorted rows must keep identity transform so rows never cover each other")
+test("Row 1717: prefers-reduced-motion disables all status-group movement and fades", async t => {
+  const initial = makeAgents([
+    makeRow("a-idle-1", "agent-1", "idle"),
+    makeRow("a-w1", "Worker1", "idle"),
+    makeRow("a-w2", "Worker2", "idle"),
+  ])
+  const moved = makeAgents([
+    makeRow("a-idle-1", "agent-1", "idle"),
+    makeRow("a-w2", "Worker2", "idle"),
+    makeRow("a-w1", "Worker1", "blocked"),
+  ])
+  const run = await runScenario(t, { phone: false, reducedMotion: true, initial, next: moved })
+  assert.equal(run.capturedAtFlush.length, 0, "reduced motion must skip FLIP entirely")
+  for (const el of run.itemsAfter) {
+    assert.notEqual(el.dataset.moving, "true")
+    assert.notEqual(el.dataset.entering, "true")
+    assert.equal(el.style.transform, "")
+    assert.equal(el.style.opacity, "")
   }
 })

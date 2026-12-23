@@ -70,8 +70,10 @@ export const agentsPanelMoreStyles = `
 .terminal-os .agents-panel[data-width="expanded"] .agents-row.room-agent-row { grid-column: 1 / -1; grid-template-columns: subgrid; column-gap: 0; width: auto; align-items: center; align-content: center; }
 /* The row's menu button sits flush at the agent column's end, whatever that column's width: placed in the item's first grid track. */
 .terminal-os .agents-panel[data-width="expanded"] .agents-row ~ .room-agent-menu-trigger { grid-column: 1 / 2; grid-row: 1 / 2; left: auto; right: 0; }
+.terminal-os .agents-item[data-moving="true"], .terminal-os .agents-section-header[data-moving="true"] { will-change: transform; }
+.terminal-os .agents-item[data-entering="true"], .terminal-os .agents-section-header[data-entering="true"] { will-change: opacity, transform; }
 .terminal-os .agents-list-wrap { position: relative; display: flex; flex: 1; min-height: 0; flex-direction: column; }
 .terminal-os .agents-scroll-thumb { position: absolute; top: 0; right: calc(var(--density-pad-block) / 2); width: var(--density-pad-block); border-radius: var(--density-radius); background: color-mix(in srgb, var(--muted) 52%, transparent); pointer-events: none; opacity: 0; transition: opacity var(--desk-slide-duration) ease; }
 .terminal-os .agents-scroll-thumb[data-scrolling="true"] { opacity: 1; transition: opacity calc(var(--desk-slide-duration) / 3) ease; }
-@media (prefers-reduced-motion: reduce) { .terminal-os .agents-scroll-thumb { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .terminal-os .agents-item[data-moving="true"], .terminal-os .agents-section-header[data-moving="true"], .terminal-os .agents-item[data-entering="true"], .terminal-os .agents-section-header[data-entering="true"] { transition: none !important; transform: none !important; opacity: 1 !important; } .terminal-os .agents-scroll-thumb { transition: none; } }
 `
