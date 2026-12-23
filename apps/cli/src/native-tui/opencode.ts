@@ -34,7 +34,6 @@ import {
   type OpenCodeNativeProxy,
 } from "./opencode-proxy.js"
 import { startNativeKernelPumpLoop } from "./native-kernel-pump.js"
-import { bridgeRemoteNativeProviderEndpoint } from "./remote-endpoint-bridge.js"
 import {
   formatNativeTuiRuntimeBanner,
   NATIVE_PROMPT_POLICY,
@@ -88,7 +87,6 @@ export async function runOpenCodeNativeTui(args: string[]): Promise<void> {
     : undefined)
 
   let proxy: OpenCodeNativeProxy | null = null
-  let endpointBridge: { close: () => Promise<void> } | null = null
   let pump: { stop: () => void } | null = null
   let active = true
   let detach: (() => Promise<void>) | undefined
@@ -126,25 +124,21 @@ export async function runOpenCodeNativeTui(args: string[]): Promise<void> {
     // The kernel chose the model on the provider that runs the agent, or refused the spawn.
     const model = agent.model?.trim() || options.model
     await grantNativeCapabilities(client, workspace, agent.id, options.grantMcps)
-    // Only this client, its proxy and the kernel know the password of the server the kernel starts.
-    const password = randomBytes(32).toString("base64url")
     const launched = await requestNativeProviderRunLaunch(client, {
       sessionId: session.id,
       provider: "opencode",
       model,
       effort: "",
       agentId: agent.id,
-      native: { serverPassword: password },
     })
     const run = await waitForOpenCodeRunReady(client, launched.id)
     const providerSessionId = run.provider_session_id
-    if (!run.structured_endpoint || !providerSessionId) {
-      throw new Error("OpenCode started without an address or a conversation")
+    if (!providerSessionId) {
+      throw new Error("OpenCode started without a conversation")
     }
-    const bridge = await bridgeRemoteNativeProviderEndpoint(run.structured_endpoint, "OpenCode")
-    endpointBridge = bridge
+    // For the way between OpenCode's client and the proxy only.
+    const password = randomBytes(32).toString("base64url")
     proxy = await startOpenCodeProxy({
-      upstreamBaseUrl: bridge.endpoint,
       password,
       client,
       sessionId: session.id,
@@ -174,7 +168,6 @@ export async function runOpenCodeNativeTui(args: string[]): Promise<void> {
       grantedMcps: options.grantMcps,
       providerLines: [
         `  opencode sess:  ${providerSessionId}`,
-        `  opencode server:${bridge.endpoint}`,
         `  proxy:          ${proxyUrl}`,
       ],
       promptPolicy: NATIVE_PROMPT_POLICY.throughKernel,
@@ -199,7 +192,6 @@ export async function runOpenCodeNativeTui(args: string[]): Promise<void> {
     if (proxy) {
       await new Promise<void>((resolve) => proxy!.server.close(() => resolve()))
     }
-    await endpointBridge?.close()
     await client.close()
   }
 }
@@ -362,13 +354,7 @@ async function waitForOpenCodeRunReady(
   let latest: RuntimeProviderRun | null = null
   while (Date.now() < deadline) {
     latest = await getNativeProviderRun(client, providerRunId)
-    if (
-      latest.state === "Running"
-      && latest.structured_endpoint
-      && latest.provider_session_id
-    ) {
-      return latest
-    }
+    if (latest.state === "Running" && latest.provider_session_id) return latest
     if (latest.state === "Ended") {
       throw new Error(`OpenCode provider run ended before it was ready: ${providerRunId}`)
     }

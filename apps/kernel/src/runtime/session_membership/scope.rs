@@ -273,6 +273,9 @@ pub(crate) fn request_session_scope(
         LocalDaemonRequest::RequestNativeProviderTurnInteraction(request) => Some(
             SessionMembershipScope::SessionId(request.session_id.clone()),
         ),
+        LocalDaemonRequest::NativeProviderServer(request) => Some(
+            SessionMembershipScope::SessionId(request.session_id.clone()),
+        ),
         LocalDaemonRequest::GetAgentUsageSnapshot(request) => Some(
             SessionMembershipScope::SessionId(request.session_id.clone()),
         ),
@@ -1263,7 +1266,6 @@ mod tests {
             structured_endpoint: None,
             provider_session_id: None,
             native_tui: false,
-            native_server_password: None,
             native_checkpoint_binding: None,
         }
     }

@@ -86,7 +86,6 @@ fn kernel_websocket_prompt_submit_acks_while_history_read_is_slow() {
                 provider_session_id: None,
                 native_checkpoint_binding: None,
                 native_tui: false,
-                native_server_password: None,
             }),
         )
         .await;
@@ -289,7 +288,6 @@ fn kernel_websocket_prompt_submit_acks_while_provider_catalog_is_slow() {
                 provider_session_id: None,
                 native_checkpoint_binding: None,
                 native_tui: false,
-                native_server_password: None,
             }),
         )
         .await;
@@ -424,7 +422,6 @@ fn kernel_websocket_prompt_submit_acks_while_provider_process_list_is_slow() {
                 provider_session_id: None,
                 native_checkpoint_binding: None,
                 native_tui: false,
-                native_server_password: None,
             }),
         )
         .await;
@@ -564,7 +561,6 @@ fn kernel_websocket_prompt_submit_acks_while_provider_launch_is_initializing() {
                 provider_session_id: None,
                 native_checkpoint_binding: None,
                 native_tui: false,
-                native_server_password: None,
                 }),
             }),
         )
@@ -744,7 +740,6 @@ fn kernel_websocket_prompt_submit_acks_while_shell_capability_is_slow() {
                 provider_session_id: None,
                 native_checkpoint_binding: None,
                 native_tui: false,
-                native_server_password: None,
             }),
         )
         .await;

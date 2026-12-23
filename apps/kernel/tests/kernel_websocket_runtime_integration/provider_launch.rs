@@ -89,7 +89,6 @@ fn kernel_websocket_reports_async_provider_launch_failure() {
                 provider_session_id: None,
                 native_checkpoint_binding: None,
                 native_tui: false,
-                native_server_password: None,
             }),
         )
         .await;
@@ -176,7 +175,6 @@ fn kernel_websocket_joins_an_identical_starting_launch_and_refuses_a_different_o
                 provider_session_id: None,
                 native_checkpoint_binding: None,
                 native_tui: false,
-                native_server_password: None,
             }),
         )
         .await;
@@ -199,7 +197,6 @@ fn kernel_websocket_joins_an_identical_starting_launch_and_refuses_a_different_o
                 provider_session_id: None,
                 native_checkpoint_binding: None,
                 native_tui: false,
-                native_server_password: None,
             })
         };
 

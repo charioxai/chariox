@@ -142,6 +142,7 @@ mod tests {
     mod local_ui_state;
     mod metaagent_task_owner;
     mod native_interaction_owner;
+    mod native_provider_server;
     mod person_assets;
     mod person_doc;
     mod prompt_input_history_owner;

@@ -16,7 +16,7 @@ test("a refused OpenCode prompt names the reason in the status line", async (t) 
     },
   } as unknown as LocalIpcClient
   const proxy = await startOpenCodeProxy({
-    upstreamBaseUrl: "http://127.0.0.1:1", password: "made-up", client,
+    password: "made-up", client,
     sessionId: "home-session", attachmentId: "attachment-1", agentId: "agent-1",
     inlineLocalAttachments: true, debug: () => {},
   })
@@ -55,7 +55,7 @@ test("a LocalIpcError unauthenticated provider refusal strips transport wrappers
     },
   } as unknown as LocalIpcClient
   const proxy = await startOpenCodeProxy({
-    upstreamBaseUrl: "http://127.0.0.1:1", password: "made-up", client,
+    password: "made-up", client,
     sessionId: "home-session", attachmentId: "attachment-1", agentId: "agent-1",
     inlineLocalAttachments: true, debug: (label, payload) => logged.push({ label, payload }),
   })

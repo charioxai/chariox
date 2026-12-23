@@ -51,7 +51,6 @@ impl NativeLeaseFixture {
                 None,
                 None,
                 None,
-                None,
                 Vec::new(),
                 crate::extension::RemoteExtensionManifest::default(),
             )
@@ -225,7 +224,6 @@ async fn concurrent_relay_native_launches_serialize_and_reuse_one_worker_run() {
                 None,
                 None,
                 None,
-                None,
                 Vec::new(),
                 crate::extension::RemoteExtensionManifest::default(),
             )
@@ -241,7 +239,6 @@ async fn concurrent_relay_native_launches_serialize_and_reuse_one_worker_run() {
                 "claude",
                 "work",
                 "sonnet",
-                None,
                 None,
                 None,
                 None,

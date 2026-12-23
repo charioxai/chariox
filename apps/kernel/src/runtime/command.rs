@@ -407,30 +407,7 @@ fn local_request_payload(request: &LocalDaemonRequest) -> Value {
             };
             serde_json::json!({ "Messages": { "command": redacted } })
         }
-        LocalDaemonRequest::LaunchProviderRun(_) | LocalDaemonRequest::LaunchProviderRuns(_) => {
-            let mut payload = serde_json::to_value(request).unwrap_or(Value::Null);
-            redact_server_passwords(&mut payload);
-            payload
-        }
         _ => serde_json::to_value(request).unwrap_or(Value::Null),
-    }
-}
-
-/// The password a terminal client made for the server a launch starts, in one launch or in several.
-fn redact_server_passwords(payload: &mut Value) {
-    let redact = |launch: &mut Value| {
-        if let Some(password) = launch.get_mut("native_server_password") {
-            *password = "[redacted]".into();
-        }
-    };
-    if let Some(launch) = payload.get_mut("LaunchProviderRun") {
-        redact(launch);
-    }
-    if let Some(launches) = payload
-        .pointer_mut("/LaunchProviderRuns/launches")
-        .and_then(Value::as_array_mut)
-    {
-        launches.iter_mut().for_each(redact);
     }
 }
 
@@ -1017,45 +994,6 @@ mod tests {
         let preview_debug = format!("{preview:?}");
         for word in ["Ana", "García", "555", "ana@example.org", "Existing"] {
             assert!(!preview_debug.contains(word), "{word} in {preview_debug}");
-        }
-    }
-
-    #[test]
-    fn redacts_the_server_password_of_a_native_terminal_launch() {
-        let password = "made-up-server-password-0123456789-0123456789";
-        let launch = serde_json::json!({
-            "session_id": "session-1", "agent_id": "agent-1", "adapter_key": "opencode",
-            "provider": "opencode", "account_profile": "default", "model": "default",
-            "variant": null, "native_tui": true, "native_server_password": password,
-        });
-        let mut plain = launch.clone();
-        plain
-            .as_object_mut()
-            .unwrap()
-            .remove("native_server_password");
-        for (request, redacted) in [
-            (
-                serde_json::json!({ "LaunchProviderRun": launch }),
-                "/LaunchProviderRun/native_server_password",
-            ),
-            (
-                serde_json::json!({ "LaunchProviderRuns": { "launches": [plain, launch] } }),
-                "/LaunchProviderRuns/launches/1/native_server_password",
-            ),
-        ] {
-            let request: LocalDaemonRequest = serde_json::from_value(request).unwrap();
-            let command = KernelCommand::from_local_request("launch", None, None, &request);
-            assert_eq!(
-                command.payload.pointer(redacted).unwrap(),
-                "[redacted]",
-                "{redacted}"
-            );
-            assert!(!format!("{command:?}").contains(password), "{redacted}");
-            // A launch without a password names none.
-            assert!(command
-                .payload
-                .pointer("/LaunchProviderRuns/launches/0/native_server_password")
-                .is_none());
         }
     }
 

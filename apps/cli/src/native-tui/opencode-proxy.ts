@@ -1,7 +1,7 @@
 import { sendWithRecoveredAttachment, type RemoteAttachmentRecovery } from "./remote-attachment-recovery.js"
 import { timingSafeEqual } from "node:crypto"
+import { once } from "node:events"
 import http, { type IncomingMessage, type ServerResponse } from "node:http"
-import { Readable } from "node:stream"
 
 import {
   type RuntimeProviderRun,
@@ -10,6 +10,10 @@ import { LocalIpcClient } from "../ipc.js"
 import { describeCliError } from "../runtime.js"
 import {
   cancelActivePromptRequest,
+  nativeProviderServerRequest,
+  type NativeProviderServerResponse,
+  type NativeServerOperation,
+  type NativeServerResult,
   submitPromptRequest,
   updateProviderRunSelectionRequest,
 } from "../ipc-requests.js"
@@ -17,11 +21,6 @@ import {
   preparePromptAttachmentsForSubmit,
 } from "../prompt-attachment-transfer.js"
 import { redactHiddenInstructions } from "./hidden-instructions.js"
-import {
-  createHiddenInstructionRedactor,
-  createSseHiddenInstructionRedactor,
-  requestHeadersForFetch,
-} from "./opencode-event-stream.js"
 import {
   openCodeNativePermissionChoice,
   resolveActiveOpenCodePermissionInteraction,
@@ -52,8 +51,7 @@ type OpenCodeProxyState = {
 }
 
 type OpenCodeProxyOptions = {
-  upstreamBaseUrl: string
-  /** The server's password; the client shows it to this proxy as well. */
+  /** What the client shows this proxy. The server has another one, which only its kernel knows. */
   password: string
   client: LocalIpcClient
   sessionId: string
@@ -118,12 +116,13 @@ export async function startOpenCodeProxy(options: OpenCodeProxyOptions): Promise
 
 const MAX_PROXY_BODY_BYTES = 64 * 1024 * 1024
 
-function resolveUpstreamTarget(rawPath: string, upstreamBaseUrl: string): URL | null {
+/** The address in its one plain spelling, or null if it names another host. */
+function serverAddress(rawPath: string): URL | null {
   if (!rawPath.startsWith("/") || rawPath.startsWith("//")) return null
+  const base = "http://opencode.invalid"
   try {
-    const base = new URL(upstreamBaseUrl)
     const target = new URL(rawPath, base)
-    return target.origin === base.origin ? target : null
+    return target.origin === base ? target : null
   } catch {
     return null
   }
@@ -137,7 +136,7 @@ async function handleProxyRequest(
 ): Promise<void> {
   const method = request.method ?? "GET"
   const path = request.url ?? "/"
-  const target = resolveUpstreamTarget(path, options.upstreamBaseUrl)
+  const target = serverAddress(path)
   if (!target) {
     sendJson(response, 400, { message: "Invalid proxy request URL" })
     return
@@ -194,7 +193,11 @@ async function handleProxyRequest(
     sendEmpty(response)
     return
   }
-  await proxyToOpenCode(request, response, target, state, session && !session[2] && method === "GET" ? state.initialModel : null)
+  if (method === "GET" && target.pathname === "/api/event") {
+    await streamOpenCodeEvents(response, options, state)
+    return
+  }
+  await proxyToOpenCode(request, response, `${target.pathname}${target.search}`, options, state, session && !session[2] && method === "GET" ? state.initialModel : null)
 }
 
 async function submitNativePrompt(
@@ -249,50 +252,82 @@ async function submitNativePrompt(
   })
 }
 
+/** Everything the kernel does not decide itself. The kernel that runs the server asks it and adds its password. */
+async function askServer<K extends NativeServerResult["result"]>(
+  options: OpenCodeProxyOptions,
+  state: OpenCodeProxyState,
+  operation: NativeServerOperation,
+  expected: K,
+): Promise<Extract<NativeServerResult, { result: K }>> {
+  if (!state.providerRunId) throw new Error("OpenCode is not ready yet.")
+  const response = await options.client.send<Record<string, unknown>>(
+    nativeProviderServerRequest(options.sessionId, options.agentId, state.providerRunId, operation),
+  )
+  const { result } = expectVariant<NativeProviderServerResponse["NativeProviderServer"]>(response, "NativeProviderServer")
+  if (result.result !== expected) throw new Error(`unexpected answer: expected ${expected}`)
+  return result as Extract<NativeServerResult, { result: K }>
+}
+
 async function proxyToOpenCode(
   request: IncomingMessage,
   response: ServerResponse,
-  target: URL,
+  path: string,
+  options: OpenCodeProxyOptions,
   state: OpenCodeProxyState,
   sessionModel: OpenCodeProxyState["initialModel"],
 ): Promise<void> {
-  const method = request.method ?? "GET"
-  const init: RequestInit = { method, headers: requestHeadersForFetch(request) }
-  if (method !== "GET" && method !== "HEAD") {
-    init.body = await readRequestBuffer(request) as unknown as BodyInit
-  }
-  // The client's end ends the upstream read as well: an event stream never ends by itself.
-  const ended = new AbortController()
-  response.once("close", () => ended.abort())
-  const upstream = await fetch(target, { ...init, signal: ended.signal })
-
-  response.statusCode = upstream.status
-  upstream.headers.forEach((value, key) => {
-    const lowerKey = key.toLowerCase()
-    if (lowerKey !== "content-encoding" && lowerKey !== "content-length") {
-      response.setHeader(key, value)
-    }
-  })
+  const sent = await readRequestBuffer(request)
+  const answer = await askServer(options, state, {
+    operation: "request",
+    method: request.method ?? "GET",
+    path,
+    ...(sent.length > 0 ? { body: JSON.parse(sent.toString("utf8")) as unknown } : {}),
+  }, "response")
+  let body = answer.body
   // MP-08 / MP-10 / MP-11: a new conversation has no model yet. Name the one the
   // agent was started with, so the client does not show and send OpenCode's default.
-  if (sessionModel && upstream.ok) {
-    const answer = await upstream.json() as { data?: Record<string, unknown> }
-    if (answer.data && !answer.data.model) answer.data.model = sessionModel
-    response.end(redactHiddenInstructions(JSON.stringify(answer)))
-    return
+  if (sessionModel && answer.status === 200) {
+    const shown = JSON.parse(body) as { data?: Record<string, unknown> }
+    if (shown.data && !shown.data.model) shown.data.model = sessionModel
+    body = JSON.stringify(shown)
   }
-  if (!upstream.body) {
+  response.writeHead(answer.status, { "content-type": "application/json" })
+  response.end(redactHiddenInstructions(body))
+}
+
+/** The kernel client asks again after 5 s without an answer, so one read waits less. */
+const EVENT_WAIT_MS = 4_000
+
+async function streamOpenCodeEvents(response: ServerResponse, options: OpenCodeProxyOptions, state: OpenCodeProxyState): Promise<void> {
+  const { stream_id } = await askServer(options, state, { operation: "open_events" }, "events_opened")
+  let closed = false
+  const close = () => {
+    closed = true
+    askServer(options, state, { operation: "close_events", stream_id }, "events_closed").catch(() => {})
+  }
+  if (response.destroyed) return close()
+  response.once("close", close)
+  response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" })
+  response.flushHeaders()
+  // When the events end, for whatever reason, the client connects again by itself and reads the conversation anew.
+  try {
+    for (let after = 0; !closed;) {
+      const read = await askServer(options, state, { operation: "read_events", stream_id, after, wait_ms: EVENT_WAIT_MS }, "events")
+      if (closed) return
+      after = read.next
+      for (const event of read.events) {
+        const inserted = state.typedMessages.cancelCopyBefore(event, state.providerSessionId)
+        if (inserted) response.write(`${inserted}\n\n`)
+        response.write(`${redactHiddenInstructions(event)}\n\n`)
+      }
+      if (read.ended) return
+      if (response.writableNeedDrain) await Promise.race([once(response, "drain"), once(response, "close")])
+    }
+  } catch (error) {
+    options.debug("events_failed", { error: formatError(error) })
+  } finally {
     response.end()
-    return
   }
-  const events = upstream.headers.get("content-type")?.startsWith("text/event-stream")
-  await new Promise<void>((resolve, reject) => {
-    Readable.fromWeb(upstream.body as never)
-      .once("error", (error) => ended.signal.aborted ? resolve() : reject(error))
-      .pipe(events ? createSseHiddenInstructionRedactor((frame) => state.typedMessages.cancelCopyBefore(frame, state.providerSessionId)) : createHiddenInstructionRedactor())
-      .once("end", resolve)
-      .pipe(response)
-  })
 }
 
 function openCodeModel(run: RuntimeProviderRun): OpenCodeProxyState["initialModel"] {

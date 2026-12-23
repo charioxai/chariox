@@ -326,6 +326,9 @@ pub(crate) fn is_repeatable(request: &crate::local::LocalDaemonRequest) -> bool 
                 | RoomTerminalOperation::Wait { .. }
         );
     }
+    if let crate::local::LocalDaemonRequest::NativeProviderServer(request) = request {
+        return request.operation.is_repeatable();
+    }
     // Listing the device areas and reading the state of one of them changes nothing.
     if let crate::local::LocalDaemonRequest::Device(request) = request {
         return request.command.is_read();
@@ -415,6 +418,7 @@ pub(crate) fn deadline_for(request: &crate::local::LocalDaemonRequest) -> std::t
                 crate::local::RunCommandOperation::ExecRead { wait_ms, .. } => wait_ms,
                 _ => 0,
             },
+            LocalDaemonRequest::NativeProviderServer(request) => request.operation.wait_ms(),
             _ => 0,
         },
     };
@@ -1002,6 +1006,45 @@ mod tests {
             after_offset: None,
             timeout_ms: 60_000,
         })));
+    }
+
+    /// Reads of the conversation never enter the ledger or the answer cache, which reach the disk.
+    #[test]
+    fn what_opencodes_window_reads_is_repeated_and_what_it_changes_is_not() {
+        use crate::local::NativeServerOperation as Op;
+        let ask = |operation| {
+            LocalDaemonRequest::NativeProviderServer(crate::local::NativeProviderServerRequest {
+                session_id: "s".into(),
+                agent_id: "a".into(),
+                provider_run_id: "r".into(),
+                operation,
+            })
+        };
+        let request = |method: &str| Op::Request {
+            method: method.into(),
+            path: "/api/session/ses_1".into(),
+            body: None,
+        };
+        let read = Op::ReadEvents {
+            stream_id: "e".into(),
+            after: 0,
+            wait_ms: 4_000,
+        };
+        assert_eq!(
+            deadline_for(&ask(read.clone())),
+            super::super::REQUEST_DEADLINE + std::time::Duration::from_secs(4)
+        );
+        let close = Op::CloseEvents {
+            stream_id: "e".into(),
+        };
+        for repeats in [request("GET"), Op::OpenEvents, read, close] {
+            let ask = ask(repeats);
+            assert!(is_repeatable(&ask));
+            assert!(!crate::runtime_transport::command_cache::request_is_cacheable(&ask));
+        }
+        for changes in [request("POST"), request("DELETE")] {
+            assert!(!is_repeatable(&ask(changes)));
+        }
     }
 
     #[test]

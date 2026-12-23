@@ -196,6 +196,7 @@ fn request_kind(request: &RelayPeerRequest) -> &'static str {
         }
         RelayPeerRequest::ResizeLeasedProviderTerminal { .. } => "resize_leased_provider_terminal",
         RelayPeerRequest::RoomTerminal { .. } => "room_terminal",
+        RelayPeerRequest::LeasedNativeProviderServer { .. } => "leased_native_provider_server",
         RelayPeerRequest::RunAgentCommand { .. } => "run_agent_command",
         RelayPeerRequest::SubmitLeasedPrompt { .. } => "submit_leased_prompt",
         RelayPeerRequest::UpdateLeasedSudo { .. } => "update_leased_sudo",

@@ -565,7 +565,6 @@ fn local_request_surface_supports_prompt_queue_and_config_updates_inner() {
                 provider_session_id: None,
                 native_checkpoint_binding: None,
                 native_tui: false,
-                native_server_password: None,
             },
         ))
         .expect("provider launch should succeed")

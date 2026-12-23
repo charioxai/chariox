@@ -884,7 +884,6 @@ fn local_daemon_protocol_batch_launch_and_prompt_shape_is_versioned() {
                 structured_endpoint: None,
                 provider_session_id: None,
                 native_tui: false,
-                native_server_password: None,
                 native_checkpoint_binding: None,
             },
             LaunchProviderRunRequest {
@@ -898,7 +897,6 @@ fn local_daemon_protocol_batch_launch_and_prompt_shape_is_versioned() {
                 structured_endpoint: Some("http://127.0.0.1:4567".to_string()),
                 provider_session_id: None,
                 native_tui: false,
-                native_server_password: None,
                 native_checkpoint_binding: None,
             },
         ],

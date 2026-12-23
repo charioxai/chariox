@@ -16,6 +16,7 @@ mod mcp_config;
 mod ports;
 pub(crate) mod server_access;
 mod sign_ins;
+pub(crate) mod window;
 
 pub(crate) use catalog_cache::{
     get_cached_opencode_skills, load_or_fetch_opencode_catalog, opencode_cache_profile_generation,
@@ -226,15 +227,14 @@ fn plan_opencode_request_with_port(
     request
         .provider_cli_env
         .apply_to_process_env(&mut environment, request.working_directory.as_deref());
-    managed_launch(
+    Ok(managed_launch(
         executable,
         port,
         resolve_opencode_bind_host(),
         base_url,
         environment,
         request.provider_env_remove.clone(),
-        request.native_server_password.as_ref(),
-    )
+    ))
 }
 
 fn plan_opencode_launch_unlocked(
@@ -270,7 +270,7 @@ fn plan_opencode_launch_unlocked(
     if let Some(request) = request {
         environment.extend(request.provider_account_env.clone());
     }
-    managed_launch(
+    Ok(managed_launch(
         executable,
         port,
         resolve_opencode_bind_host(),
@@ -279,8 +279,7 @@ fn plan_opencode_launch_unlocked(
         request
             .map(|request| request.provider_env_remove.clone())
             .unwrap_or_default(),
-        None,
-    )
+    ))
 }
 
 fn managed_launch(
@@ -290,8 +289,7 @@ fn managed_launch(
     base_url: Option<String>,
     pty_env: BTreeMap<String, String>,
     pty_env_remove: Vec<String>,
-    server_password: Option<&server_access::NativeServerPassword>,
-) -> Result<ProviderLaunchResult, DaemonError> {
+) -> ProviderLaunchResult {
     // MP-08 / MP-10 / MP-11: OpenCode's Linux native watcher can synchronously
     // block its server before the upstream subscription timeout can run.
     #[cfg(target_os = "linux")]
@@ -310,12 +308,12 @@ fn managed_launch(
         OPENCODE_DISABLE_AUTOUPDATE.0.into(),
         OPENCODE_DISABLE_AUTOUPDATE.1.into(),
     );
-    let password = server_access::server_password(server_password)?;
+    let password = server_access::new_password();
     if let Some(base_url) = base_url.as_deref() {
         server_access::remember_password(base_url, &password);
     }
     pty_env.insert(server_access::PASSWORD_ENV.into(), password);
-    Ok(ProviderLaunchResult {
+    ProviderLaunchResult {
         endpoint_mode: AgentEndpointMode::Managed,
         process_label: "opencode:serve".to_string(),
         pty_target: None,
@@ -331,7 +329,7 @@ fn managed_launch(
         pty_env_remove,
         working_directory: None,
         structured_endpoint: base_url,
-    })
+    }
 }
 
 fn resolve_opencode_bind_host() -> String {
@@ -423,9 +421,7 @@ mod tests {
             Some("http://127.0.0.1:4096".into()),
             std::collections::BTreeMap::new(),
             Vec::new(),
-            None,
-        )
-        .unwrap();
+        );
         assert_eq!(
             launch
                 .pty_env

@@ -271,6 +271,7 @@ pub(super) fn relay_request_kind(request: &LocalDaemonRequest) -> &'static str {
             "terminal.room.snapshot"
         }
         LocalDaemonRequest::RoomTerminal(_) => "terminal.room",
+        LocalDaemonRequest::NativeProviderServer(_) => "native_provider.server",
         LocalDaemonRequest::KernelTerminal(_) => "terminal.kernel",
         LocalDaemonRequest::RunCommand(_) => "command.run",
         LocalDaemonRequest::CaptureVisibleRegion(_) => "screenshot.capture",

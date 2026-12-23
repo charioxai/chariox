@@ -198,7 +198,6 @@ impl KernelRuntimeState {
             structured_endpoint: source_run.structured_endpoint().map(str::to_string),
             provider_session_id: None,
             native_tui: !source_run.client_interface().is_chariox(),
-            native_server_password: None,
             native_checkpoint_binding: None,
         };
         let provider_run = self

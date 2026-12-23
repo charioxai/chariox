@@ -33,6 +33,7 @@ const features: Record<string, FeatureMinimum> = {
   UpdateQueuedPrompt: { feature: "Queued prompt controls", minimum: requests.promptControlReceiptMinimumProtocolVersion },
   ...Object.fromEntries(["GetProjectEnvironment", "SaveProjectEnvironment", "SetProjectEnvironmentSecret", "RunProjectEnvironmentSetup", "ImportProjectEnvironmentEntries", "DraftProjectEnvironment", "RunRemoteProjectEnvironmentSetup", "RemoteEnvironmentOperation", "CheckProjectEnvironment", "ResolveEnvironmentProposal", "GetEnvironmentOperation", "CancelEnvironmentOperation"].map(name => [name, { feature: "Project Environment", minimum: requests.projectEnvironmentMinimumProtocolVersion }])),
   ...Object.fromEntries(["OpenUserAppView", "ListUserAppViews", "CloseUserAppView", "GetUserAppViewFrontend", "CallUserAppView", "SubscribeUserAppViews", "AnswerUserDomainInteraction"].map(name => [name, { feature: "User-domain App views", minimum: requests.userAppViewsMinimumProtocolVersion }])),
+  NativeProviderServer: { feature: "OpenCode's own window", minimum: requests.nativeProviderServerMinimumProtocolVersion },
   CaptureVisibleRegion: { feature: "Visible region capture", minimum: requests.visibleRegionCaptureMinimumProtocolVersion },
   KernelBrowser: { feature: "Kernel browser", minimum: requests.kernelBrowserMinimumProtocolVersion },
   AcceptAppHostAction: { feature: "App host actions", minimum: requests.appHostActionMinimumProtocolVersion },

@@ -16,11 +16,12 @@ test("native OpenCode accepts an exact model override", () => {
   assert.equal(options.model, "opencode/kimi-k2.7-code")
 })
 
-test("the client gets the password of the server it asked for, and it is not in its command line", async (t) => {
+test("the client gets a password for the proxy, and neither its command line nor the kernel sees it", async (t) => {
   const h = nativeLaunchHarness(t)
   await runOpenCodeNativeTui(h.args)
+  assert.equal(h.passwords.length, 1)
   assert.match(h.passwords[0]!, /^[A-Za-z0-9_-]{43}$/)
-  assert.deepEqual(h.passwords, [h.launchPassword(), h.launchPassword()])
+  assert(!h.sent().includes(h.passwords[0]!))
 })
 
 for (const [placement, flags] of [
@@ -87,15 +88,16 @@ function nativeLaunchHarness(t: TestContext, outcome: "ready" | "ended" | "timeo
   const createdSessions: Record<string, unknown>[] = []
   const launchedModels: unknown[] = []
   const passwords: (string | undefined)[] = []
-  let launchPassword: string | undefined
+  let sent = ""
   const agent = { id: "agent-1", session_id: "home-session", provider: "opencode", alias: "A1", model: "opencode/big-pickle", extension_grants: [] }
   const run = {
     id: "home-projected-run", session_id: "home-session", agent_instance_id: agent.id,
     provider: "opencode", adapter_key: "opencode", client_interface: "native_tui",
     working_directory: workingDirectory,
-    state: "Running", structured_endpoint: "http://127.0.0.1:1", provider_session_id: null,
+    state: "Running", provider_session_id: null,
   }
   t.mock.method(LocalIpcClient.prototype, "send", async (request: Record<string, unknown>) => {
+    sent += JSON.stringify(request)
     if ("CreateSession" in request) {
       const created = request.CreateSession as Record<string, unknown>
       createdSessions.push(created)
@@ -114,8 +116,6 @@ function nativeLaunchHarness(t: TestContext, outcome: "ready" | "ended" | "timeo
     if ("AttachToSession" in request) return { SessionAttached: { attachment: { id: "attachment-1" } } }
     if ("LaunchProviderRun" in request) {
       launchedModels.push((request.LaunchProviderRun as Record<string, unknown>).model)
-      launchPassword = (request.LaunchProviderRun as Record<string, string>).native_server_password
-      passwords.push(launchPassword)
       launches += 1
       return { ProviderRunLaunchAccepted: { provider_run: run } }
     }
@@ -138,7 +138,7 @@ function nativeLaunchHarness(t: TestContext, outcome: "ready" | "ended" | "timeo
     attachedSessions.push(args[args.indexOf("--session") + 1]!)
     attachedDirectories.push(args.at(-1)!)
     passwords.push(spawned.env.OPENCODE_PASSWORD)
-    assert(!args.some((arg) => arg.includes(launchPassword!)))
+    assert(!args.some((arg) => arg.includes(spawned.env.OPENCODE_PASSWORD!)))
     const child = new EventEmitter()
     setImmediate(() => child.emit("exit", 0, null))
     return child
@@ -148,6 +148,6 @@ function nativeLaunchHarness(t: TestContext, outcome: "ready" | "ended" | "timeo
   t.mock.method(process.stderr, "write", () => true)
   return {
     args: ["--kernel-url", "ws://127.0.0.1:1/kernel", "--workspace", "/fixture", "--worktree", "/fixture"],
-    attachedSessions, attachedDirectories, createdSessions, launchedModels, passwords, launchPassword: () => launchPassword, reads: () => reads, launches: () => launches, closes: () => closes,
+    attachedSessions, attachedDirectories, createdSessions, launchedModels, passwords, sent: () => sent, reads: () => reads, launches: () => launches, closes: () => closes,
   }
 }

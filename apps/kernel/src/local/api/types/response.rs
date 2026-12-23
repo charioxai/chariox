@@ -117,6 +117,7 @@ pub enum LocalDaemonResponse {
     VoiceConversation { result: VoiceConversationResult, },
     VisibleRegionCaptured { capture: VisibleRegionCapture },
     RoomTerminal { result: RoomTerminalResult },
+    NativeProviderServer { result: NativeServerResult },
     AppPublisherEnrollmentStatus { operation: AppPublisherEnrollmentSummary, },
     AppInstallOperationStatus { operation: AppInstallOperationSummary, },
     AppPackageUploadStatus { upload: AppPackageUploadSummary, },

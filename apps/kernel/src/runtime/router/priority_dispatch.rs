@@ -281,6 +281,11 @@ impl CommandRouter {
                     .await
                 })
             }
+            LocalDaemonRequest::NativeProviderServer(request) => boxed_handler(|| async move {
+                self.runtime_state
+                    .native_provider_server_for_client(&command_caller_user_id(&command), request)
+                    .await
+            }),
             LocalDaemonRequest::LaunchProviderRun(request) => boxed_handler(|| async move {
                 execute_provider_launch_command(&self.runtime_state, &command, request).await
             }),

@@ -130,18 +130,11 @@ test("downloadRoomEnvironmentScreenshot rejects backslash/NUL display_name and m
   }
 })
 
-test("opencode-proxy rejects protocol-relative cross-origin request URLs before proxying upstream", async () => {
-  const originalFetch = globalThis.fetch
-  const requestedUrls: string[] = []
-  globalThis.fetch = (async (input: string | URL | Request) => {
-    requestedUrls.push(String(input))
-    return new Response("upstream-hit", { status: 200 })
-  }) as typeof fetch
-
+test("opencode-proxy rejects protocol-relative cross-origin request URLs before asking the kernel", async () => {
+  const asked: unknown[] = []
   const proxy = await startOpenCodeProxy({
-    upstreamBaseUrl: "http://127.0.0.1:43991",
     password: "made-up",
-    client: {} as LocalIpcClient,
+    client: { send: async (request: unknown) => { asked.push(request); throw new Error("asked") } } as unknown as LocalIpcClient,
     sessionId: "sess-1",
     attachmentId: "att-1",
     agentId: "agent-1",
@@ -162,9 +155,8 @@ test("opencode-proxy rejects protocol-relative cross-origin request URLs before 
       sock.on("end", () => resolve(data))
     })
     assert.match(rawResponse, /^HTTP\/1\.1 400 /)
-    assert.deepEqual(requestedUrls, [], "proxy must never forward cross-origin URLs to fetch")
+    assert.deepEqual(asked, [], "an address of another host is refused here")
   } finally {
-    globalThis.fetch = originalFetch
     await new Promise<void>((resolve) => proxy.server.close(() => resolve()))
   }
 })

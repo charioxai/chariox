@@ -424,6 +424,7 @@ pub enum LocalDaemonRequest {
     ArmDeploymentCredentialEnrollment(ArmDeploymentCredentialEnrollmentRequest),
     RequestCredentialEnrollmentInteraction(RequestCredentialEnrollmentInteractionRequest),
     RequestNativeProviderTurnInteraction(RequestNativeProviderTurnInteractionRequest),
+    NativeProviderServer(NativeProviderServerRequest),
     SubmitPrompt(SubmitPromptRequest),
     SubmitPrompts(SubmitPromptsRequest),
     CreateAgentTrigger(CreateAgentTriggerRequest),

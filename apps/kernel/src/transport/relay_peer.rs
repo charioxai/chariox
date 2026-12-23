@@ -1409,8 +1409,6 @@ pub enum RelayPeerRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         structured_endpoint: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        native_server_password: Option<crate::provider::NativeServerPassword>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         provider_session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         required_mcps: Vec<RequiredRemoteMcp>,
@@ -1438,6 +1436,13 @@ pub enum RelayPeerRequest {
         leased_agent_id: String,
         actor: crate::room_terminal::TerminalActor,
         operation: crate::local::RoomTerminalOperation,
+    },
+    /// What OpenCode's own window asks of the server of this agent's run. The worker adds the
+    /// server's password.
+    LeasedNativeProviderServer {
+        leased_agent_id: String,
+        provider_run_id: String,
+        operation: crate::local::NativeServerOperation,
     },
     RunAgentCommand {
         leased_agent_id: String,
@@ -2041,6 +2046,9 @@ pub enum RelayPeerResponse {
     },
     RoomTerminal {
         result: crate::local::RoomTerminalResult,
+    },
+    LeasedNativeProviderServer {
+        result: crate::local::NativeServerResult,
     },
     RunAgentCommand {
         result: crate::local::RunCommandResult,

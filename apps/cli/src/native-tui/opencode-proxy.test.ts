@@ -1,6 +1,5 @@
 import assert from "node:assert/strict"
-import http from "node:http"
-import { once } from "node:events"
+import type http from "node:http"
 import test, { type TestContext } from "node:test"
 
 import type { RuntimeProviderRun } from "../cli-types.js"
@@ -112,33 +111,91 @@ test("a refused message is not mistaken for a later one with the same words", as
   assert.doesNotMatch(text, /msg_refused/)
 })
 
+test("everything else goes to the kernel that runs the server, with its status and body", async (t) => {
+  const h = await harness(t)
+  const viewed = await h.call("POST", `${own}/view`, { at: 1 })
+  assert.equal(viewed.status, 204)
+  const missing = await h.call("GET", "/api/missing?location%5Bdirectory%5D=%2Fwork")
+  assert.equal(missing.status, 404)
+  assert.deepEqual(await missing.json(), { message: "unknown" })
+  await h.call("POST", "/api/rpc/opencode.goal/get")
+  // One plain spelling: the kernel judges the address that is meant.
+  await h.call("GET", "/api/x/../info")
+  assert.deepEqual(h.upstream, [
+    `POST ${own}/view {"at":1}`, "GET /api/missing?location%5Bdirectory%5D=%2Fwork", "POST /api/rpc/opencode.goal/get", "GET /api/info",
+  ])
+})
+
+test("a client that leaves ends its events in the kernel at once", async (t) => {
+  const h = await harness(t)
+  h.silence()
+  const leave = new AbortController()
+  const response = await h.call("GET", "/api/event", undefined, leave.signal)
+  assert.equal(response.headers.get("content-type"), "text/event-stream")
+  leave.abort()
+  for (let tries = 0; !h.upstream.includes("events closed"); tries += 1) {
+    assert(tries < 100, "the stream was never closed")
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+})
+
+test("events that cannot be read end the client's stream, so that it connects again", async (t) => {
+  const h = await harness(t)
+  h.refuse(true)
+  assert.equal((await h.call("GET", "/api/event")).status, 502)
+  h.refuse(false)
+  h.events.push({ type: "one" }, { type: "two" })
+  const response = await h.call("GET", "/api/event")
+  assert.equal(await response.text(), 'data: {"type":"one"}\n\ndata: {"type":"two"}\n\n')
+})
+
 async function harness(t: TestContext) {
   const events: unknown[] = []
   let refused = false
-  const upstreamRequests: string[] = []
+  const upstream: string[] = []
   const hidden = `visible ${hiddenInstructionsStart}secret words${hiddenInstructionsEnd}`
-  const upstream = http.createServer((request, response) => {
-    upstreamRequests.push(`${request.method} ${request.url}`)
-    if (request.url === "/api/event") {
-      response.writeHead(200, { "content-type": "text/event-stream" })
-      const shown = events.length ? events : [{ type: "message", text: hidden }]
-      response.end(shown.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""))
-      return
-    }
-    response.setHeader("content-type", "application/json")
-    response.end(JSON.stringify({ data: request.url === own ? { id: "ses_1" } : [{ text: hidden }] }))
-  })
-  upstream.listen(0, "127.0.0.1")
-  await once(upstream, "listening")
   let run = {
     id: "run", session_id: "session", agent_instance_id: "agent", provider: "opencode",
     state: "Running", model: "openai/gpt-6.1-sol", provider_session_id: "ses_1",
   } as RuntimeProviderRun
   const requests: any[] = []
+  let silent = false
+  let wake = () => {}
+  /** The kernel with OpenCode's server behind it. */
+  const server = async (request: any) => {
+    const { operation, ...of } = request
+    assert.deepEqual(of, { session_id: "session", agent_id: "agent", provider_run_id: "run" })
+    if (operation.operation === "request") {
+      upstream.push(`${operation.method} ${operation.path}${operation.body === undefined ? "" : ` ${JSON.stringify(operation.body)}`}`)
+      if (operation.path.endsWith("/view")) return { result: "response", status: 204, body: "" }
+      if (operation.path.startsWith("/api/missing")) return { result: "response", status: 404, body: "{\"message\":\"unknown\"}" }
+      return { result: "response", status: 200, body: JSON.stringify({ data: operation.path === own ? { id: "ses_1" } : [{ text: hidden }] }) }
+    }
+    if (operation.operation === "open_events") return { result: "events_opened", stream_id: "stream" }
+    assert.equal(operation.stream_id, "stream")
+    if (operation.operation === "close_events") {
+      upstream.push("events closed")
+      wake()
+      return { result: "events_closed" }
+    }
+    assert(operation.wait_ms < 5_000, "the kernel client repeats a request it waits 5 s for")
+    if (silent) {
+      await new Promise<void>((resolve) => { wake = resolve })
+      return { result: "events", events: [], next: operation.after, ended: true }
+    }
+    // One event with each read, as the kernel hands them out while they arrive.
+    const shown = events.length ? events : [{ type: "message", text: hidden }]
+    const event = shown[operation.after]
+    return { result: "events", events: event ? [`data: ${JSON.stringify(event)}`] : [], next: operation.after + (event ? 1 : 0), ended: !event }
+  }
   const proxy = await startOpenCodeProxy({
-    upstreamBaseUrl: `http://127.0.0.1:${port(upstream)}`, password: "made-up",
+    password: "made-up",
     sessionId: "session", attachmentId: "attachment", agentId: "agent", inlineLocalAttachments: false, debug: () => {},
     client: { send: async (request: any) => {
+      if (request.NativeProviderServer) {
+        if (refused) throw new Error("the machine that runs this agent could not be reached")
+        return { NativeProviderServer: { result: await server(request.NativeProviderServer) } }
+      }
       requests.push(request)
       if (request.GetProviderRun) return { ProviderRun: { provider_run: run } }
       if (request.UpdateProviderRunSelection) {
@@ -150,16 +207,16 @@ async function harness(t: TestContext) {
     } } as unknown as LocalIpcClient,
   })
   proxy.bindProviderRun(run)
-  t.after(async () => {
-    for (const server of [proxy.server, upstream]) await new Promise<void>((resolve) => server.close(() => resolve()))
-  })
+  t.after(() => new Promise<void>((resolve) => { proxy.server.close(() => resolve()); proxy.server.closeAllConnections() }))
   const url = (path: string) => `http://127.0.0.1:${port(proxy.server)}${path}`
   return {
-    requests, upstream: upstreamRequests, url, events,
+    requests, upstream, url, events,
     refuse: (value: boolean) => { refused = value },
-    call: (method: string, path: string, body?: unknown) => fetch(url(path), {
+    silence: () => { silent = true },
+    call: (method: string, path: string, body?: unknown, signal?: AbortSignal) => fetch(url(path), {
       method,
       headers: { authorization: `Basic ${btoa("opencode:made-up")}`, "content-type": "application/json" },
+      ...(signal ? { signal } : {}),
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     }),
   }

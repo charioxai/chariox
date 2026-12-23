@@ -825,7 +825,6 @@ async fn assert_remote_native_terminal_resize(
         structured_endpoint: None,
         provider_session_id: None,
         native_tui: true,
-        native_server_password: None,
         native_checkpoint_binding: None,
     });
     let launch_command = KernelCommand::from_local_request(

@@ -159,3 +159,58 @@ async fn prompt_completion_uses_the_connected_worker_without_new_discovery() {
     ));
     assert_eq!(result.unwrap().unwrap().completed.id(), prompt_id);
 }
+
+// MP-08 / MP-11: OpenCode's window at home asks the worker that runs the agent. No message
+// carries the server's password.
+#[tokio::test]
+async fn a_request_of_opencodes_window_goes_to_the_worker_that_runs_the_agent() {
+    use crate::local::{
+        LocalDaemonResponse, NativeProviderServerRequest, NativeServerOperation, NativeServerResult,
+    };
+
+    let mut home = leased_home("leased-route-window").await;
+    let owner = home
+        .state
+        .owned
+        .agent_store
+        .get_agent(&home.agent_id)
+        .unwrap()
+        .owner_user_id()
+        .to_string();
+    let operation = NativeServerOperation::Request {
+        method: "GET".into(),
+        path: "/api/session/ses_1".into(),
+        body: None,
+    };
+    let ask = NativeProviderServerRequest {
+        session_id: home.session_id.clone(),
+        agent_id: home.agent_id.clone(),
+        provider_run_id: format!("leased:{LEASED_AGENT}:{WORKER_RUN}"),
+        operation: operation.clone(),
+    };
+    let answer = NativeServerResult::Response {
+        status: 200,
+        body: "{}".into(),
+    };
+    let call = home.state.native_provider_server_for_client(&owner, ask);
+    let reply = home
+        .rig
+        .answer(|_| RelayPeerResponse::LeasedNativeProviderServer {
+            result: answer.clone(),
+        });
+    let (result, request) = tokio::join!(call, reply);
+    assert_eq!(
+        result.unwrap(),
+        LocalDaemonResponse::NativeProviderServer {
+            result: answer.clone()
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(&request).unwrap(),
+        serde_json::json!({
+            "kind": "leased_native_provider_server", "leased_agent_id": LEASED_AGENT,
+            "provider_run_id": WORKER_RUN,
+            "operation": serde_json::to_value(&operation).unwrap(),
+        })
+    );
+}

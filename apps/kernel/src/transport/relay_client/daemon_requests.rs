@@ -620,10 +620,15 @@ pub(super) async fn handle_prepared_daemon_request(
 /// A reply is never bigger than this once serialized; one that is would hold the relay (and the
 /// client's link) for the whole answer, so the client is told to ask for it in pages.
 pub(crate) const MAX_REPLY_BYTES: usize = 1024 * 1024;
-/// The answers a caller cannot ask for in pages: a terminal snapshot and a captured image have
-/// no offset, length or cursor, so refusing them at the ceiling would leave no way to get them.
+/// The answers a caller cannot ask for in pages: a terminal snapshot, a captured image and an
+/// answer of OpenCode's server to its own window have no offset, length or cursor, so refusing
+/// them at the ceiling would leave no way to get them.
 /// They travel as bounded chunks like any bulk reply and stay below what one transfer carries.
-const UNPAGED_REPLY_KINDS: [&str; 2] = ["terminal.room.snapshot", "screenshot.capture"];
+const UNPAGED_REPLY_KINDS: [&str; 3] = [
+    "terminal.room.snapshot",
+    "screenshot.capture",
+    "native_provider.server",
+];
 const MAX_UNPAGED_REPLY_BYTES: usize = 24 * 1024 * 1024;
 const REPLY_TOO_LARGE: &str =
     "the answer is larger than one relay reply; ask for it in pages (offset/length or the list's cursor)";

@@ -16,10 +16,6 @@ import {
   redactHiddenInstructionsFromJson,
 } from "./native-tui/hidden-instructions.js"
 import {
-  createHiddenInstructionRedactor,
-  createSseHiddenInstructionRedactor,
-} from "./native-tui/opencode-event-stream.js"
-import {
   extractOpenCodeSelection,
   extractPromptAttachments,
   extractPromptText,
@@ -42,26 +38,6 @@ test("redactHiddenInstructionsFromJson handles circular objects without stack ov
   assert.deepEqual(redacted.second, { text: "Hi " })
   assert.equal(redacted.self, "[Circular]")
   assert.doesNotThrow(() => JSON.stringify(redacted))
-})
-
-test("opencode-event-stream preserves split multi-byte UTF-8 across chunks", async () => {
-  const frameBytes = Buffer.from('data: {"text":"🚀"}\n\n', "utf8")
-  const splitAt = frameBytes.indexOf(0xf0) + 2
-
-  for (const redactor of [createSseHiddenInstructionRedactor(), createHiddenInstructionRedactor()]) {
-    const out: string[] = []
-    const done = new Promise<string>((resolve, reject) => {
-      redactor.on("data", (chunk: Buffer | string) => out.push(String(chunk)))
-      redactor.on("error", reject)
-      redactor.on("end", () => resolve(out.join("")))
-    })
-    redactor.write(frameBytes.subarray(0, splitAt))
-    redactor.write(frameBytes.subarray(splitAt))
-    redactor.end()
-    const result = await done
-    assert.equal(result, 'data: {"text":"🚀"}\n\n')
-    assert.equal(result.includes("\uFFFD"), false)
-  }
 })
 
 test("deployed-workflow-setup-api rejects blank setupId and non-JSON 200 responses cleanly", async () => {

@@ -646,7 +646,6 @@ impl CommandRouter {
         model: &str,
         variant: Option<String>,
         structured_endpoint: Option<String>,
-        native_server_password: Option<crate::provider::NativeServerPassword>,
         provider_session_id: Option<String>,
         required_mcps: Vec<crate::transport::relay_peer::RequiredRemoteMcp>,
         remote_extension_manifest: crate::extension::RemoteExtensionManifest,
@@ -660,7 +659,6 @@ impl CommandRouter {
             model,
             variant,
             structured_endpoint,
-            native_server_password,
             provider_session_id,
             required_mcps,
             remote_extension_manifest,
@@ -693,6 +691,17 @@ impl CommandRouter {
     ) -> Result<crate::local::RoomTerminalResult, DaemonError> {
         self.runtime_state
             .relay_room_terminal(leased_agent_id, actor, operation)
+            .await
+    }
+
+    pub(crate) async fn relay_native_provider_server(
+        &self,
+        leased_agent_id: &str,
+        provider_run_id: &str,
+        operation: crate::local::NativeServerOperation,
+    ) -> Result<crate::local::NativeServerResult, DaemonError> {
+        self.runtime_state
+            .relay_native_provider_server(leased_agent_id, provider_run_id, operation)
             .await
     }
 

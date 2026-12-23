@@ -165,6 +165,7 @@ fn history_page_entry(
     }
 }
 
+mod native_provider_server;
 mod owner_handoff;
 mod relay_transport;
 mod room_list_workspace;

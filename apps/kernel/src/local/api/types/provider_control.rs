@@ -16,9 +16,6 @@ pub struct LaunchProviderRunRequest {
     pub provider_session_id: Option<String>,
     #[serde(default)]
     pub native_tui: bool,
-    /// The password a terminal client chose for the server this launch starts.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_server_password: Option<crate::provider::NativeServerPassword>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_checkpoint_binding: Option<crate::provider::NativeCheckpointBinding>,
 }

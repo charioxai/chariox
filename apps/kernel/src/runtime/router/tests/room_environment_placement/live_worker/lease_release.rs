@@ -105,7 +105,6 @@ async fn check_lease_release(fixture: &LiveWorker) {
                 model: "default".to_string(),
                 variant: None,
                 structured_endpoint: None,
-                native_server_password: None,
                 provider_session_id: None,
                 required_mcps: Vec::new(),
                 remote_extension_manifest: Default::default(),

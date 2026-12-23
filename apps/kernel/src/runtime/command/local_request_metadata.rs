@@ -463,6 +463,11 @@ pub(super) fn local_request_metadata(request: &LocalDaemonRequest) -> LocalReque
                 .session(&request.session_id)
                 .agent(&request.agent_id)
         }
+        LocalDaemonRequest::NativeProviderServer(request) => {
+            LocalRequestMetadata::new("native_provider.server", Normal)
+                .session(&request.session_id)
+                .agent(&request.agent_id)
+        }
         LocalDaemonRequest::UpdateSessionConfig(request) => {
             LocalRequestMetadata::new("session.config.update", Interactive)
                 .session(&request.session_id)
@@ -1173,6 +1178,7 @@ fn local_request_command_type(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::RequestNativeProviderTurnInteraction(_) => {
             "native_provider.interaction.request"
         }
+        LocalDaemonRequest::NativeProviderServer(_) => "native_provider.server",
         LocalDaemonRequest::CompletePrompt(_) => "prompt.complete",
         LocalDaemonRequest::CreateAgentTrigger(_) => "agent_trigger.create",
         LocalDaemonRequest::UpdateAgentTrigger(_) => "agent_trigger.update",

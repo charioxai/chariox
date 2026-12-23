@@ -1685,7 +1685,6 @@ pub(super) async fn handle_daemon_peer_request_inner(
                     model,
                     variant,
                     structured_endpoint,
-                    native_server_password,
                     provider_session_id,
                     required_mcps,
                     remote_extension_manifest,
@@ -1699,7 +1698,6 @@ pub(super) async fn handle_daemon_peer_request_inner(
                             &model,
                             variant,
                             structured_endpoint,
-                            native_server_password,
                             provider_session_id,
                             required_mcps,
                             remote_extension_manifest,
@@ -1783,6 +1781,23 @@ pub(super) async fn handle_daemon_peer_request_inner(
                     .await
                 {
                     Ok(result) => RelayPeerResponse::RoomTerminal { result },
+                    Err(error) => {
+                        return RelayRequestOutcome {
+                            display_event: None,
+                            encrypted_response: None,
+                            error: Some(map_relay_error(&error)),
+                        };
+                    }
+                },
+                RelayPeerRequest::LeasedNativeProviderServer {
+                    leased_agent_id,
+                    provider_run_id,
+                    operation,
+                } => match router
+                    .relay_native_provider_server(&leased_agent_id, &provider_run_id, operation)
+                    .await
+                {
+                    Ok(result) => RelayPeerResponse::LeasedNativeProviderServer { result },
                     Err(error) => {
                         return RelayRequestOutcome {
                             display_event: None,
@@ -3175,6 +3190,9 @@ fn lease_resource(request: &RelayPeerRequest) -> Option<LeaseResource<'_>> {
             leased_agent_id, ..
         }
         | RelayPeerRequest::RoomTerminal {
+            leased_agent_id, ..
+        }
+        | RelayPeerRequest::LeasedNativeProviderServer {
             leased_agent_id, ..
         }
         | RelayPeerRequest::RunAgentCommand {

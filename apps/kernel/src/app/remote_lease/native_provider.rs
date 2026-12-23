@@ -1,5 +1,3 @@
-#[cfg(test)]
-use crate::provider::RuntimeProviderRun;
 use std::path::PathBuf;
 
 use base64::Engine;
@@ -7,6 +5,7 @@ use base64::Engine;
 use crate::error::DaemonError;
 use crate::provider::{
     LaunchProviderRequest, ProviderClientInterface, ProviderResumeState, ProviderRunState,
+    RuntimeProviderRun,
 };
 use crate::transport::relay_peer::RequiredRemoteMcp;
 
@@ -166,23 +165,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
         attachment_id: &str,
         data_base64: &str,
     ) -> Result<usize, DaemonError> {
-        let leased_agent = self
-            .app
-            .leased_agents
-            .get(leased_agent_id)
-            .cloned()
-            .ok_or_else(|| DaemonError::LeasedAgentNotFound {
-                leased_agent_id: leased_agent_id.to_string(),
-            })?;
-        let mut provider_run = self.app.providers.get_run(provider_run_id)?;
-        if provider_run.session_id() != leased_agent.backing_session_id
-            || provider_run.agent_instance_id() != Some(leased_agent.backing_agent_id.as_str())
-        {
-            return Err(DaemonError::ProviderRunNotInSession {
-                session_id: leased_agent.backing_session_id,
-                provider_run_id: provider_run_id.to_string(),
-            });
-        }
+        let mut provider_run = self.leased_provider_run(leased_agent_id, provider_run_id)?;
         if provider_run.state() == ProviderRunState::Parked {
             let backing_session_id = provider_run.session_id().to_string();
             let outcome = self
@@ -216,6 +199,29 @@ impl<'a> RemoteLeaseRuntime<'a> {
         Ok(byte_count)
     }
 
+    /// The run, if it is one of this leased agent.
+    pub(crate) fn leased_provider_run(
+        &self,
+        leased_agent_id: &str,
+        provider_run_id: &str,
+    ) -> Result<RuntimeProviderRun, DaemonError> {
+        let leased_agent = self.app.leased_agents.get(leased_agent_id).ok_or_else(|| {
+            DaemonError::LeasedAgentNotFound {
+                leased_agent_id: leased_agent_id.to_string(),
+            }
+        })?;
+        let provider_run = self.app.providers.get_run(provider_run_id)?;
+        if provider_run.session_id() != leased_agent.backing_session_id
+            || provider_run.agent_instance_id() != Some(leased_agent.backing_agent_id.as_str())
+        {
+            return Err(DaemonError::ProviderRunNotInSession {
+                session_id: leased_agent.backing_session_id.clone(),
+                provider_run_id: provider_run_id.to_string(),
+            });
+        }
+        Ok(provider_run)
+    }
+
     /// The worker-side Room and folder a leased agent runs in.
     pub(crate) fn leased_terminal_target(
         &self,
@@ -243,23 +249,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
         cols: u16,
         rows: u16,
     ) -> Result<(), DaemonError> {
-        let leased_agent = self
-            .app
-            .leased_agents
-            .get(leased_agent_id)
-            .cloned()
-            .ok_or_else(|| DaemonError::LeasedAgentNotFound {
-                leased_agent_id: leased_agent_id.to_string(),
-            })?;
-        let provider_run = self.app.providers.get_run(provider_run_id)?;
-        if provider_run.session_id() != leased_agent.backing_session_id
-            || provider_run.agent_instance_id() != Some(leased_agent.backing_agent_id.as_str())
-        {
-            return Err(DaemonError::ProviderRunNotInSession {
-                session_id: leased_agent.backing_session_id,
-                provider_run_id: provider_run_id.to_string(),
-            });
-        }
+        let provider_run = self.leased_provider_run(leased_agent_id, provider_run_id)?;
         let backing_session_id = provider_run.session_id().to_string();
         crate::app::KernelSessionService::new(self.app).resize_provider_terminal(
             &backing_session_id,

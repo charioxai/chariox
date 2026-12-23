@@ -1,6 +1,4 @@
 import assert from "node:assert/strict"
-import http from "node:http"
-import { once } from "node:events"
 import test from "node:test"
 
 import type { LocalIpcClient } from "../ipc.js"
@@ -29,17 +27,6 @@ for (const [route, body, expectedStatus, choice] of [
   ["/api/session/another-session/permission/per-current/reply", { decision: "once" }, 409, null],
 ] as const) {
   test(`MP-08/MP-10/MP-11 ${route} ${JSON.stringify(body)} resolves only its matching interaction`, async (t) => {
-    let upstreamReplies = 0
-    const upstream = http.createServer((_request, response) => {
-      upstreamReplies += 1
-      response.writeHead(200, { "content-type": "application/json" })
-      response.end("true")
-    })
-    upstream.listen(0, "127.0.0.1")
-    await once(upstream, "listening")
-    const address = upstream.address()
-    assert(address && typeof address !== "string")
-    t.after(() => new Promise<void>((resolve) => upstream.close(() => resolve())))
     const responses: Record<string, unknown>[] = []
     const client = {
       async send(request: Record<string, unknown>) {
@@ -56,11 +43,12 @@ for (const [route, body, expectedStatus, choice] of [
           responses.push(request)
           return { InteractionResponded: { session: {} } }
         }
+        // A reply passed on to OpenCode would end here as well: native replies go through kernel admission.
         throw new Error(`unexpected request ${Object.keys(request)}`)
       },
     } as unknown as LocalIpcClient
     const proxy = await startOpenCodeProxy({
-      upstreamBaseUrl: `http://127.0.0.1:${address.port}`, password: "made-up", client,
+      password: "made-up", client,
       sessionId: "home-session", attachmentId: "attachment-1", agentId: "agent-1",
       inlineLocalAttachments: true, debug: () => {},
     })
@@ -78,7 +66,6 @@ for (const [route, body, expectedStatus, choice] of [
     })
     await response.arrayBuffer()
     assert.equal(response.status, expectedStatus)
-    assert.equal(upstreamReplies, 0, "native replies must pass through kernel admission")
     assert.deepEqual(responses, choice === null ? [] : [{ RespondToInteraction: {
       session_id: "home-session", interaction_id: "opencode-permission-per-current",
       choice_id: choice, custom_reply: null,

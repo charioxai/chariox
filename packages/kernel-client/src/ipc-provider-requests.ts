@@ -218,8 +218,6 @@ export function launchProviderRunRequest(
     structuredEndpoint?: string | null
     providerSessionId?: string | null
     nativeTui?: boolean | null
-    /** The password a terminal client made for the server this launch starts. */
-    serverPassword?: string
     checkpointBinding?: NativeProviderCheckpointBinding | null
   } | null,
 ) {
@@ -239,7 +237,6 @@ export function launchProviderRunRequest(
       structured_endpoint: native?.structuredEndpoint ?? null,
       provider_session_id: native?.providerSessionId ?? null,
       native_tui: native?.nativeTui ?? false,
-      ...(native?.serverPassword ? { native_server_password: native.serverPassword } : {}),
       ...(native?.checkpointBinding ? { native_checkpoint_binding: native.checkpointBinding } : {}),
     },
   }

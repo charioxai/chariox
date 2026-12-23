@@ -14,6 +14,9 @@ const MAX_RESPONSE_BODY_BYTES: usize = 32 * 1024 * 1024;
 const RESPONSE_LIMIT_MESSAGE: &str =
     "OpenCode response exceeds the 32 MiB limit; narrow the requested output and retry";
 
+/// What the window tells the server about itself: pictures come as references, not as text.
+const WINDOW_HEADERS: &str = "X-OpenCode-Capabilities: experimental-media-uri\r\n";
+
 impl OpenCodeClient {
     const REQUEST_RETRY_ATTEMPTS: usize = 5;
     const REQUEST_RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -71,7 +74,7 @@ impl OpenCodeClient {
                 serde_json::json!({"provider_run_id": self.provider_run_id,
                     "operation": method_to_operation(method, path), "attempt": attempt}),
             );
-            let result = self.send_request_once(method, path, body, read_timeout);
+            let result = self.send_request_once(method, path, body, read_timeout, "");
             crate::logging::debug_with_fields(
                 "daemon.provider.opencode.timing",
                 "http request finished",
@@ -113,12 +116,26 @@ impl OpenCodeClient {
         Err(self.protocol_error(operation, message))
     }
 
+    /// One request of OpenCode's own window, with the server's answer whatever its status is. It is
+    /// tried once: the window repeats what it wants repeated.
+    pub(crate) fn window_request(
+        &self,
+        method: &'static str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+        limit: Duration,
+    ) -> Result<(u16, Vec<u8>), DaemonError> {
+        self.send_request_once(method, path, body, limit, WINDOW_HEADERS)
+            .map_err(|error| error.into_daemon_error(self, method, path))
+    }
+
     fn send_request_once(
         &self,
         method: &'static str,
         path: &str,
         body: Option<&serde_json::Value>,
         read_timeout: Duration,
+        more_headers: &str,
     ) -> Result<(u16, Vec<u8>), OpenCodeHttpFailure> {
         let address = self.base_url.strip_prefix("http://").ok_or_else(|| {
             OpenCodeHttpFailure::protocol(format!(
@@ -140,7 +157,7 @@ impl OpenCodeClient {
             .map_err(|error| OpenCodeHttpFailure::protocol(error.to_string()))?
             .unwrap_or_default();
         let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nX-Chariox-Provider-Client: kernel\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nX-Chariox-Provider-Client: kernel\r\n{more_headers}{}Content-Length: {}\r\nConnection: close\r\n\r\n",
             crate::provider::opencode::server_access::authorization_header(&self.base_url),
             body_bytes.len()
         );

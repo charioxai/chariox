@@ -50,6 +50,7 @@ mod machine_acquire;
 mod managed_context;
 mod messages;
 mod metaagent;
+mod native_provider_server;
 mod notes;
 mod notification_subscription;
 mod outside_events;
@@ -127,6 +128,7 @@ pub use machine_acquire::*;
 pub use managed_context::*;
 pub use messages::*;
 pub use metaagent::*;
+pub use native_provider_server::*;
 pub use notes::*;
 pub use notification_subscription::*;
 pub use outside_events::*;
@@ -926,4 +928,6 @@ pub use workspace::*;
 /// - o#3152/o#3145 (rows 883/908): C1 Shell UI catalogue (156 actions; `app.open` takes any built-in app, service or installed App).
 /// - o#3515 (row 1449): optional `continued` on the mirror v2 `children` op (a later part of the first build).
 /// - o#3533 (row 1503): the user config key `browser.h264` (`CharioxUserConfig.browser`), whether Browser and screen video may be H.264.
+/// Local 1069 (row 1715, peer 470): `NativeProviderServer` (peer `leased_native_provider_server`), what OpenCode's own
+/// window asks of the server of its agent; the kernel that runs the server adds the password.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1069;
