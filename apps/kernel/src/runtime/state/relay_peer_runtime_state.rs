@@ -60,8 +60,8 @@ pub(crate) mod admission_cut {
     }
 }
 
-/// Why an admission failed before the worker had a prompt of its own. A stopping kernel starts no
-/// provider: the prompt never reached one, and the provider's setup is not the reason.
+/// Why an admission failed once it had a provider run. A stopping kernel starts no provider: the
+/// prompt never reached one, and the provider's setup is not the reason.
 fn failed_admission(error: &DaemonError) -> LeasedPromptRejection {
     if crate::process_spawn::closed() {
         LeasedPromptRejection::NotReceived
@@ -91,6 +91,43 @@ impl KernelRuntimeState {
             )
         })
         .await
+    }
+
+    /// Ends an admission that failed before it had a provider run, and returns what the home is
+    /// told. A stopping kernel only makes the prompt wait: nothing of it ran, and the home sends
+    /// it again to the next program, in its place before the messages behind it.
+    async fn refuse_leased_prompt_before_its_run(
+        &self,
+        leased_agent_id: &str,
+        home_prompt_id: Option<&str>,
+        error: DaemonError,
+    ) -> Result<DaemonError, DaemonError> {
+        let Some(home_prompt_id) = home_prompt_id else {
+            return Ok(error);
+        };
+        let (phase, answer) = if crate::process_spawn::closed() {
+            let machine = self.machine_name();
+            (
+                WorkerPromptReceiptPhase::WaitingForMemory,
+                super::provider_turn_admission::provider_memory_wait_error(format!(
+                    "Waiting for {}",
+                    machine.as_deref().unwrap_or("the other machine")
+                )),
+            )
+        } else {
+            (
+                WorkerPromptReceiptPhase::Rejected(LeasedPromptRejection::from_error(&error)),
+                error,
+            )
+        };
+        self.update_relay_leased_prompt_admission_receipt(
+            leased_agent_id,
+            home_prompt_id,
+            phase,
+            None,
+        )
+        .await?;
+        Ok(answer)
     }
 
     /// The computer's name now, read without the app lock: a heartbeat must not wait behind work that holds it.
@@ -1010,16 +1047,13 @@ impl KernelRuntimeState {
         {
             Ok(prepared) => prepared,
             Err(error) => {
-                if let Some(home_prompt_id) = context_for_prepare.as_deref().filter(|_| new_receipt)
-                {
-                    self.update_relay_leased_prompt_admission_receipt(
+                let error = self
+                    .refuse_leased_prompt_before_its_run(
                         &leased_agent_id,
-                        home_prompt_id,
-                        WorkerPromptReceiptPhase::Rejected(failed_admission(&error)),
-                        None,
+                        context_for_prepare.as_deref().filter(|_| new_receipt),
+                        error,
                     )
                     .await?;
-                }
                 if matches!(
                     &error,
                     DaemonError::LocalTransport {
@@ -1047,16 +1081,13 @@ impl KernelRuntimeState {
             })
             .await
         {
-            if let Some(home_prompt_id) = home_prompt_id.as_deref().filter(|_| new_receipt) {
-                self.update_relay_leased_prompt_admission_receipt(
+            return Err(self
+                .refuse_leased_prompt_before_its_run(
                     &leased_agent_id,
-                    home_prompt_id,
-                    WorkerPromptReceiptPhase::Rejected(failed_admission(&error)),
-                    None,
+                    home_prompt_id.as_deref().filter(|_| new_receipt),
+                    error,
                 )
-                .await?;
-            }
-            return Err(error);
+                .await?);
         }
         // The worker owns the deadline: a request the home sent before it can arrive after it.
         self.ensure_leased_prompt_before_deadline(
@@ -1087,18 +1118,13 @@ impl KernelRuntimeState {
                 {
                     Ok(run) => run.id().to_string(),
                     Err(error) => {
-                        if let Some(home_prompt_id) =
-                            home_prompt_id.as_deref().filter(|_| new_receipt)
-                        {
-                            self.update_relay_leased_prompt_admission_receipt(
+                        return Err(self
+                            .refuse_leased_prompt_before_its_run(
                                 &leased_agent_id,
-                                home_prompt_id,
-                                WorkerPromptReceiptPhase::Rejected(failed_admission(&error)),
-                                None,
+                                home_prompt_id.as_deref().filter(|_| new_receipt),
+                                error,
                             )
-                            .await?;
-                        }
-                        return Err(error);
+                            .await?);
                     }
                 }
             }

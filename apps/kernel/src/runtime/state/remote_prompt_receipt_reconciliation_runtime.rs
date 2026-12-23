@@ -190,7 +190,7 @@ impl KernelRuntimeState {
         }
         if action == RemotePromptReceiptAction::WaitForMemory {
             return Err(super::provider_turn_admission::provider_memory_wait_error(
-                "Waiting for memory on the worker".into(),
+                "Waiting for the other machine".into(),
             ));
         }
         let completed = remote_prompt_receipt_action_requires_projection(&action);

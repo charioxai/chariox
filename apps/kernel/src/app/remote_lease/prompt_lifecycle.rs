@@ -404,9 +404,9 @@ impl<'a> RemoteLeaseRuntime<'a> {
     /// An admission still open here was interrupted, by a restart or a hot reload that kept the
     /// lease: the reconciliation holds the admission lock, so none is still running. Its receipt
     /// tells how far it got. Before the provider run was bound the prompt never reached the
-    /// provider; after, the turn may have started and nothing will finish it. One whose worker
-    /// prompt exists is Accepted already. One that waits for memory was answered, not
-    /// interrupted: while the lease is held the home sends it again.
+    /// provider: while the lease is held it waits, and the home sends it again. After, the turn
+    /// may have started and nothing will finish it. One whose worker prompt exists is Accepted
+    /// already. One that waits was answered, not interrupted.
     fn settle_interrupted_leased_prompt_admission(
         &mut self,
         leased_agent_id: &str,
@@ -431,6 +431,13 @@ impl<'a> RemoteLeaseRuntime<'a> {
             WorkerPromptReceiptPhase::Dispatching => {
                 if record.receipt.worker_provider_run_id.is_some() {
                     crate::transport::relay_peer::LeasedPromptRejection::Interrupted
+                } else if lease_held {
+                    return self.update_leased_prompt_receipt(
+                        leased_agent_id,
+                        home_prompt_id,
+                        WorkerPromptReceiptPhase::WaitingForMemory,
+                        None,
+                    );
                 } else {
                     crate::transport::relay_peer::LeasedPromptRejection::NotReceived
                 }
@@ -2027,10 +2034,7 @@ mod receipt_tests {
             )
             .unwrap();
         for (home_prompt, phase) in [
-            (
-                "before-the-run",
-                LeasedPromptReceiptPhase::AdmissionRejected(LeasedPromptRejection::NotReceived),
-            ),
+            ("before-the-run", LeasedPromptReceiptPhase::WaitingForMemory),
             (
                 "after-the-run",
                 LeasedPromptReceiptPhase::AdmissionRejected(LeasedPromptRejection::Interrupted),

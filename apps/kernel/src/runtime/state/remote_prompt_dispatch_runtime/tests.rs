@@ -1854,7 +1854,7 @@ mod receipt_reconciliation {
         assert_eq!(queued[0].id(), fixture.dispatch.prompt_id);
         assert_eq!(
             queued[0].launch_wait(),
-            Some("Waiting for memory on the worker")
+            Some("Waiting for the other machine")
         );
         assert!(!queued[0].durable_delivery_reconciliation_pending());
         assert_eq!(queued[1].id(), fixture.successor_prompt_id);
