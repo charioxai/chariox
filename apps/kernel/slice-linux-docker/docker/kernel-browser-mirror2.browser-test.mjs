@@ -1203,6 +1203,20 @@ test("Y3-C1a: the header says whether the page's own script takes the wheel, on 
     assert.equal((await next(0, true)).page_wheel, true, "Y3-C1a: a snapshot carries it");
   }));
 
+// A first copy of a busy page goes out before the page has answered who takes the wheel. Until then the view scrolls its own
+// copy; that position holds on a page that takes the wheel itself, and the next step goes on from it.
+test("Y3-C1a: a scroll made before the wheel answer is in reaches its place, and the page's own steps go on from there", () => mirrored(
+  `<div id="a" style="height:3000px">a</div><script>addEventListener('wheel', event => { event.preventDefault(); scrollBy(0, event.deltaY); }, { passive: false });
+addEventListener('load', () => { const until = Date.now() + 4000; (function busy() { for (const end = performance.now() + 150; performance.now() < end;); if (Date.now() < until) setTimeout(busy); })(); })</script>`, async ({ next, evaluate, input }) => {
+    let packet = await next(0, true), wheel = packet.page_wheel, { sequence } = packet; const [node] = elements(packet).find(([, , attrs]) => attrs.id === "a");
+    await input(sequence, { kind: "scroll_to", node_id: null, x: 0, y: 360 });
+    for (const end = Date.now() + 6000; wheel !== true && Date.now() < end;) { packet = await next(1000); if (Object.hasOwn(packet, "page_wheel")) wheel = packet.page_wheel; if (Object.hasOwn(packet, "scroll")) assert.deepEqual(packet.scroll, [0, 360]); ({ sequence } = packet); }
+    assert.equal(wheel, true); assert.equal(await evaluate("scrollY"), 360, "the view's position reached the page");
+    await input(sequence, { kind: "scroll", node_id: node, x: 40, y: 100, delta_x: 0, delta_y: 120 });
+    for (let i = 0; i < 80 && await evaluate("scrollY") === 360; i++) await settle(25);
+    assert.equal(await evaluate("scrollY"), 480, "the page's own step goes on from there");
+  }));
+
 // Y3-C1a review: adding or removing a wheel listener changes no DOM; a page that sets its handler up later (a timer, no
 // mutation) or drops it is asked again on its own schedule, so the header follows within a few seconds.
 test("Y3-C1a: a wheel listener added or removed without any DOM change still reaches the header", () => mirrored(
