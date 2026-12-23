@@ -801,3 +801,57 @@ test("Row 1449: TabHistoryRegistry does not clobber explicit navigation on abort
     forward: [],
   });
 });
+
+const history = { currentIndex: 1, entries: [{ id: 1, url: "https://example.com/a" }, { id: 2, url: "https://example.com/b" }] };
+const settled = () => new Promise(resolve => setImmediate(resolve));
+/** A viewer that reads the state again only when it is told that something changed. */
+function viewerOf(tab) {
+  const revisions = new Map([[tab.target_id, 1]]);
+  const reads = [];
+  const browser = {
+    historyRevisionByTarget: revisions,
+    resolvePageTarget: async () => ({
+      sessionId: "s1",
+      connection: { send: () => { const read = Promise.withResolvers(); reads.push(read); return read.promise; } },
+    }),
+  };
+  const header = new BrowserHeaderState(() => header.update([tab], tab.tab_id, browser));
+  header.update([tab], tab.tab_id, browser);
+  return { header, reads, revisions };
+}
+
+for (const [what, settle] of [
+  ["Chrome refuses while it puts the page in place", ({ reads }) => reads[0].reject(new Error("Page.getNavigationHistory: Not attached to an active page"))],
+  ["a change retires the answer", ({ reads, revisions }) => { revisions.set("t1", 2); reads[0].resolve(history); }],
+  ["a change retires the refusal", ({ reads, revisions }) => { revisions.set("t1", 2); reads[0].reject(new Error("page is navigating")); }],
+]) {
+  test(`Row 2003: the history is asked for again without another event when ${what}`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const tab = { tab_id: "tab-1", target_id: "t1", document_id: "doc-1", url: "https://example.com/b" };
+    const viewer = viewerOf(tab);
+    await settled();
+    settle(viewer);
+    await settled();
+    t.mock.timers.tick(50);
+    await settled();
+    assert.equal(viewer.reads.length, 2, "the history was asked for again");
+    viewer.reads[1].resolve(history);
+    await settled();
+    assert.equal(viewer.header.read(tab).can_go_back, true);
+    t.mock.timers.tick(60_000);
+    await settled();
+    assert.equal(viewer.reads.length, 2, "an accepted answer asks nothing more");
+  });
+}
+
+test("Row 2003: a page that keeps refusing its history is asked ever less often", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const viewer = viewerOf({ tab_id: "tab-1", target_id: "t1", document_id: "doc-1", url: "https://example.com/b" });
+  for (let ms = 0; ms < 60_000; ms += 50) {
+    await settled();
+    viewer.reads.at(-1).reject(new Error("Not attached to an active page"));
+    await settled();
+    t.mock.timers.tick(50);
+  }
+  assert.ok(viewer.reads.length < 25, `${viewer.reads.length} reads in a minute`);
+});
