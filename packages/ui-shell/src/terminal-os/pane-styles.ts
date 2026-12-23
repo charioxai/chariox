@@ -109,10 +109,14 @@ pointer-events: none;
 .ap-clock-time { flex: 0 0 auto; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .ap-clock-quiet { flex: 0 0 auto; color: var(--muted); white-space: nowrap; }
 .ap-clock[data-stalled="true"] .ap-clock-step, .ap-clock[data-stalled="true"] .ap-clock-quiet { color: var(--danger, var(--ink)); }
-.ap-info .ap-edit { display: grid; place-items: center; margin-left: 0; border: 0; padding: 4px; background: transparent; color: var(--muted); cursor: pointer; opacity: 0; }
-.ap-turn:hover .ap-info .ap-edit, .ap-turn:focus-within .ap-info .ap-edit { opacity: 1; }
+.ap-info .ap-edit { display: grid; place-items: center; margin-left: 0; border: 0; padding: 4px; background: transparent; color: var(--muted); cursor: pointer; opacity: 0; pointer-events: none; }
+.ap-turn:hover .ap-info .ap-edit, .ap-turn:focus-within .ap-info .ap-edit { opacity: 1; pointer-events: auto; }
 .ap-info .ap-edit:hover, .ap-info .ap-edit:focus-visible { color: var(--ink); outline: 0; }
 .ap-edit .icon { width: var(--ap-icon); height: var(--ap-icon); }
+@media (max-width: 700px), (hover: none) {
+.ap-info .ap-edit { flex: 0 0 auto; width: var(--touch-target); height: var(--touch-target); min-width: var(--touch-target); min-height: var(--touch-target); margin: -10px -12px -10px -8px; padding: 0; border-radius: var(--density-radius); opacity: 1; pointer-events: auto; }
+.ap-info .ap-edit:active { background: var(--surface-hover); color: var(--ink); }
+}
 .ap-steps { margin: 2px 0 0; }
 .ap-step-row { display: flex; min-width: 0; align-items: center; gap: 5px; padding: 3px 2px; border-radius: 4px; color: var(--muted); font-size: var(--ap-meta); }
 .ap-step-row .ap-what { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
