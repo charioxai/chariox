@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useState, type ReactNode } from "react"
 import { ActionControl } from "./action-control.js"
+import { Icon } from "./icon.js"
 import { Overlay } from "./overlay.js"
 import { useCompact } from "./use-compact.js"
 
@@ -14,7 +15,7 @@ export const ServiceSection = memo(function ServiceSection({label, children, ini
     <ActionControl action="pane.disclosure"><button type="button" className="nav-row phone-service-row" aria-haspopup="dialog" aria-expanded={visit === "open"} onClick={event => {
       event.currentTarget.focus({preventScroll: true})
       setVisit("open")
-    }}>{label}</button></ActionControl>
+    }}><span>{label}</span><Icon name="chevron" /></button></ActionControl>
     {visit !== "new" && <Overlay className="phone-service-section workflow-settings" label={label} open={visit === "open"} deferFocus="after-transition" onClose={() => setVisit("closed")}>{children}</Overlay>}
   </>
 })
