@@ -21,8 +21,20 @@ async fn fixture() -> Fixture {
 }
 
 async fn fixture_with(declared: Vec<UiActionDeclaration>) -> Fixture {
-    let mut rig = rig_with(false, false);
-    let generation = rig.install_signed_v2_actions("1.0.0", &declared, false);
+    fixture_of("com.example.state", declared).await
+}
+
+async fn fixture_of(app_id: &str, declared: Vec<UiActionDeclaration>) -> Fixture {
+    let mut config = DaemonConfig::for_tests();
+    // Alice owns this kernel, so what her other machines forward reaches it.
+    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+        relay_url: "wss://cloud-relay".into(),
+        user_id: "alice".into(),
+        realm_id: "test".into(),
+        ..Default::default()
+    });
+    let mut rig = rig_from(false, false, config);
+    let generation = rig.install_signed_v2_app(app_id, "1.0.0", &declared, false);
     rig.grant().await;
     test_backend::serve(&rig.session, "view_actions", json!(declared));
     for UiActionDeclaration { name, .. } in &declared {
@@ -89,6 +101,14 @@ impl Fixture {
         self.rig
             .runtime
             .app_agent_rule_request("alice".into(), APP.into(), by_agent, request)
+            .await
+    }
+
+    /// The answer to a request another machine of the person forwards under `grant`.
+    async fn forwarded(&self, grant: &str, request: LocalDaemonRequest) -> Result<Value, String> {
+        let command = format!("forwarded-{:016x}", rand::random::<u64>());
+        let router = &self.rig.router;
+        crate::transport::relay_client::forwarded_answer(router, "alice", grant, &command, request)
             .await
     }
 
@@ -447,6 +467,51 @@ async fn an_agent_may_only_make_a_switch_stricter() {
             ("clear", AgentSwitch::Ask, AgentSwitch::Off)
         ]
     );
+}
+
+/// Grants of agents on another machine: a Room agent's run, one under `/sudo`, an outside agent's.
+const FORWARDED_FOR_AGENTS: [&str; 3] = ["reach:run-1", "sudo:window-1", "outside-grant"];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_on_another_machine_cannot_loosen_a_switch() {
+    let app = fixture().await;
+    let allow = || {
+        LocalDaemonRequest::SetAppAgentRule(SetAppAgentRuleRequest {
+            installation_id: APP.into(),
+            change: switch("clear", AgentSwitch::Allow),
+        })
+    };
+    let refused = Ok(json!({"AppRequestFailed": {"code": "person_only"}}));
+    for value in [AgentSwitch::Ask, AgentSwitch::Off] {
+        app.set("clear", value).await;
+        for grant in FORWARDED_FOR_AGENTS {
+            let said = app.forwarded(grant, allow()).await;
+            assert_eq!(said, refused, "{grant} {value:?}");
+        }
+    }
+    let theirs = app.forwarded("owner:alice", allow()).await.unwrap();
+    assert!(theirs.get("AppAgentRules").is_some(), "{theirs}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cameras_switch_holds_for_an_agent_on_another_machine() {
+    let photo = action("camera_capture_photo");
+    let app = fixture_of("com.chariox.camera", vec![photo]).await;
+    app.set("add", AgentSwitch::Off).await;
+    let take = || {
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Camera(
+                serde_json::from_value(json!({"action": "capture_photo"})).unwrap(),
+            ),
+        })
+    };
+    for grant in FORWARDED_FOR_AGENTS {
+        let said = app.forwarded(grant, take()).await;
+        assert_eq!(said.unwrap_err(), "TURNED_OFF", "{grant}");
+    }
+    // The switch is about agents; the person's own request goes on to the camera.
+    let theirs = app.forwarded("owner:alice", take()).await;
+    assert_ne!(theirs.err().as_deref(), Some("TURNED_OFF"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

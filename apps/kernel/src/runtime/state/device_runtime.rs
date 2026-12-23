@@ -92,7 +92,7 @@ fn camera_actor_label(caller: &KernelCommand) -> String {
     {
         return format!("agent:{meta}");
     }
-    if caller.caller.connection_class == Some(KernelConnectionClass::KernelAgent) {
+    if is_agent_caller(caller) {
         return "agent".into();
     }
     "ui".into()

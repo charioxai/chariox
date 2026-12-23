@@ -123,7 +123,9 @@ pub(in crate::runtime) mod kernel_access;
 pub(crate) use kernel_access::force_open_access_decision_error_for_test;
 pub(crate) use kernel_access::reach;
 pub(crate) use kernel_access::AccessSubmission;
-pub(crate) use kernel_access::{is_agent_messages_write, is_sms_send};
+pub(crate) use kernel_access::{
+    is_agent_messages_write, is_decided_by_agent_switches, is_sms_send,
+};
 mod outside_events;
 use outside_events::InteractionPhase;
 pub(crate) use outside_events::{is_outside_event_request, source_not_available, OutsideWaitGuard};

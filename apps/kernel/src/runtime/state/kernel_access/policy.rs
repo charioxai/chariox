@@ -516,6 +516,18 @@ pub(crate) fn is_agent_messages_write(request: &LocalDaemonRequest) -> bool {
     )
 }
 
+/// Requests the person's switches for agents decide: a change of a switch itself, and the camera,
+/// which the Camera App's switches cover too. From an agent they never run as the person's own.
+pub(crate) fn is_decided_by_agent_switches(request: &LocalDaemonRequest) -> bool {
+    matches!(
+        request,
+        LocalDaemonRequest::SetAppAgentRule(_)
+            | LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                command: crate::local::DeviceCommand::Camera(_)
+            })
+    )
+}
+
 /// Request shapes a grant holder never sends, locally or through the gateway:
 /// credentials, pairing, relay and Cloud identity, remote admission, protected
 /// configuration. It reads no state, so the origin and the target call the same function.

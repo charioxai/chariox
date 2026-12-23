@@ -19,6 +19,7 @@ const APP: &str = "installed";
 const GENERATION: u64 = 3;
 
 struct Rig {
+    router: CommandRouter,
     runtime: KernelRuntimeState,
     session: String,
     agent: crate::agent::AgentInstance,
@@ -108,9 +109,10 @@ fn rig_from(install_fixture: bool, with_tools: bool, config: DaemonConfig) -> Ri
     // The agent is mid-turn, as it is whenever it calls a tool: the approval is tied to that turn.
     crate::test_support::admit_room_test_turn(&mut app, session.id(), agent.id());
     let session = session.id().to_owned();
-    let runtime =
-        CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4).runtime_state();
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+    let runtime = router.runtime_state();
     Rig {
+        router,
         runtime,
         session,
         agent,
@@ -165,6 +167,16 @@ impl Rig {
         actions: &[UiActionDeclaration],
         update: bool,
     ) -> u64 {
+        self.install_signed_v2_app("com.example.state", version, actions, update)
+    }
+
+    fn install_signed_v2_app(
+        &self,
+        app_id: &str,
+        version: &str,
+        actions: &[UiActionDeclaration],
+        update: bool,
+    ) -> u64 {
         use crate::durable_state::{
             app_installation_staging::AppVerifiedInstallationMutation,
             app_publishers::AppPublisherMutation,
@@ -207,8 +219,9 @@ impl Rig {
         });
 
         let key = SigningKey::from_bytes(&[71; 32]);
+        let publisher_id = app_id.rsplit_once('.').unwrap().0;
         let publisher = TrustedPublisher {
-            publisher_id: "com.example".into(),
+            publisher_id: publisher_id.into(),
             key_id: "state-key".into(),
             public_key: key.verifying_key(),
         };
@@ -227,9 +240,9 @@ impl Rig {
             .collect();
         let manifest = serde_json::from_value(json!({
             "schema": "chariox.app.v2",
-            "appId": "com.example.state",
+            "appId": app_id,
             "version": version,
-            "publisher": {"id": "com.example", "keyId": "state-key", "name": "Developer"},
+            "publisher": {"id": publisher_id, "keyId": "state-key", "name": "Developer"},
             "appContractVersion": 3,
             "resourcePolicy": "chariox.app.resources.v1",
             "world": chariox_app_package::v2::APP_WORLD,
@@ -303,7 +316,7 @@ impl Rig {
             )
             .unwrap();
         let trust = store
-            .trusted_app_publisher("alice", "com.example", "state-key")
+            .trusted_app_publisher("alice", publisher_id, "state-key")
             .unwrap();
         let candidate = VerifiedInstallCandidate::from_verified(&verified, &trust).unwrap();
         let mutation = if update {
