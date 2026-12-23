@@ -253,7 +253,7 @@ export function PhoneBrowserPages({
   const gridRef = useRef<HTMLDivElement>(null)
   const swallowedSwipe = useRef(false)
   const tileDrag = useRef<{ id: number; x: number; y: number; tile: HTMLElement; tabId: string; locked: boolean; width: number } | null>(null)
-  const [portal, setPortal] = useState<{ target: HTMLElement | null; active: boolean }>({ target: null, active: false })
+  const [portal, setPortal] = useState<{ target: HTMLElement | null; active: boolean; inline: boolean }>({ target: null, active: false, inline: false })
   useHeadStyle("phone-browser-pages", phoneBrowserStyles)
 
   useLayoutEffect(() => {
@@ -270,7 +270,10 @@ export function PhoneBrowserPages({
       const tile = el.closest<HTMLElement>(".room-view-surface")
       const tileFocused = !tile || tile.classList.contains("view-focused")
       const active = Boolean(target && !hidden && focused && tileFocused)
-      setPortal(prev => prev.target === target && prev.active === active ? prev : { target, active })
+      // A put-away window has no controls above it. A header in their place would make the web page shorter until the window is back,
+      // and the page would be laid out again on the way out and on the way in.
+      const inline = !target && !el.parentElement?.closest("[hidden]")
+      setPortal(prev => prev.target === target && prev.active === active && prev.inline === inline ? prev : { target, active, inline })
     }
     compute()
     if (!shell) return
@@ -300,12 +303,12 @@ export function PhoneBrowserPages({
   }, [portal.target, portal.active, editing])
 
   useLayoutEffect(() => {
-    if (portal.target) return
+    if (!portal.inline) return
     const browserWin = anchorRef.current?.closest<HTMLElement>(".kernel-browser-window")
     if (!browserWin) return
     browserWin.dataset.inlineHeader = "true"
     return () => { delete browserWin.dataset.inlineHeader }
-  }, [portal.target])
+  }, [portal.inline])
 
   const current = controller.current
   const tabs = controller.tabs.filter(tab => !controller.closing.has(tab.tab_id))
@@ -595,7 +598,7 @@ export function PhoneBrowserPages({
   return <>
     {portal.target
       ? (portal.active ? createPortal(<>{historyButtons}{urlBlob}{tabsButton}</>, portal.target) : null)
-      : <div className="phone-browser-inline-header">{tabsButton}{historyButtons}{urlBlob}</div>}
+      : portal.inline ? <div className="phone-browser-inline-header">{tabsButton}{historyButtons}{urlBlob}</div> : null}
     {/* The shell's Window menu lists these actions; its back gesture and Escape use the history pair. */}
     <button type="button" hidden data-phone-service-menu data-phone-service-action aria-label={`Tabs (${tabBadge})`} onClick={() => setOpen(true)}>Tabs</button>
     <button type="button" hidden data-phone-service-action aria-label="Reload" disabled={!current} onClick={onReload}>Reload</button>

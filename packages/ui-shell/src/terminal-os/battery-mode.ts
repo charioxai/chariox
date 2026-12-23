@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { useSyncExternalStore } from "react"
+
 /** Row 1394: the one switch for how much a movement may cost. `<html data-battery-mode="saving">` is the battery saving mode, anything else the
  * normal mode: every movement at the screen's own rate, over its whole length. It is the mode of the device this page is shown on, not of the
  * machine it looks at. No part decides for itself: whatever is coarser or shorter in the saving mode stands in this file. */
@@ -12,6 +14,14 @@ export function setBatteryMode(doc: Document, mode: BatteryMode): void {
 export function batteryMode(doc: Document): BatteryMode {
   return doc.documentElement.dataset.batteryMode === "saving" ? "saving" : "normal"
 }
+
+const watchMode = (changed: () => void) => {
+  const watch = new document.defaultView!.MutationObserver(changed)
+  watch.observe(document.documentElement, { attributes: true, attributeFilter: ["data-battery-mode"] })
+  return () => watch.disconnect()
+}
+
+export const useBatteryMode = (): BatteryMode => useSyncExternalStore(watchMode, () => batteryMode(document), () => "normal")
 
 // A dialog can stand beside the interface, on the page itself (the picture editor), and the keyboard goes into it.
 const root = ':root[data-battery-mode="saving"]', saving = `${root} .terminal-os`
