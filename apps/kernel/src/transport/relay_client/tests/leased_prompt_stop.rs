@@ -436,6 +436,18 @@ fn new_router(app: &Arc<Mutex<DaemonApp>>) -> crate::runtime::router::CommandRou
     crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(app), 4)
 }
 
+fn attach_window(app: &mut DaemonApp, session_id: &str) -> String {
+    crate::app::KernelSessionService::new(app)
+        .attach(AttachRequest::new(
+            session_id,
+            "stop-client",
+            ClientCapabilityLevel::InteractiveStructured,
+        ))
+        .expect("the person attaches again")
+        .id()
+        .to_string()
+}
+
 /// What the home's program runs on. A program that ends takes its background work with it, and so
 /// does this.
 struct HomeProgram(Option<tokio::runtime::Runtime>);
@@ -778,9 +790,20 @@ impl StopWorld {
         }
     }
 
-    /// Presses Stop on `prompt_id` and returns once the home shows the turn as over.
-    async fn stop_turn(&self, prompt_id: &str) {
-        let pressed = Instant::now();
+    /// The window that sent the messages closes, and the person goes on in another one.
+    async fn person_takes_another_window(&mut self) {
+        let next = attach_window(&mut self.app.lock().await, &self.session_id);
+        let closed = std::mem::replace(&mut self.attachment_id, next);
+        self.dispatch(LocalDaemonRequest::DetachFromSession(
+            crate::local::DetachFromSessionRequest {
+                attachment_id: closed,
+            },
+        ))
+        .await
+        .expect("the window should close");
+    }
+
+    async fn press_stop(&self, prompt_id: &str) {
         self.dispatch(LocalDaemonRequest::CancelActivePrompt(
             crate::local::CancelActivePromptRequest {
                 session_id: self.session_id.clone(),
@@ -792,6 +815,12 @@ impl StopWorld {
         ))
         .await
         .expect("Stop should be taken");
+    }
+
+    /// Presses Stop on `prompt_id` and returns once the home shows the turn as over.
+    async fn stop_turn(&self, prompt_id: &str) {
+        let pressed = Instant::now();
+        self.press_stop(prompt_id).await;
         while self.active().await.as_deref() == Some(prompt_id) {
             assert!(
                 pressed.elapsed() < AT_ONCE,
@@ -839,6 +868,25 @@ impl StopWorld {
         wait_for_home_remote_prompt_receipt(&self.app, &self.session_id, &self.agent_id, prompt_id)
             .await;
         assert_eq!(self.active().await.as_deref(), Some(prompt_id));
+    }
+
+    /// The worker answers again and ends the stopped run: then the waiting message goes out.
+    async fn the_waiting_message_goes_out_once(
+        &self,
+        stopped: &str,
+        waiting: &str,
+        worker_fails: impl Fn(&mut Worker, bool),
+    ) {
+        {
+            let mut worker = self.worker.lock().unwrap();
+            assert_eq!(worker.submitted, [stopped]);
+            worker.ends_at_stop = true;
+            worker_fails(&mut worker, false);
+        }
+        self.waiting_message_runs(waiting).await;
+        let worker = self.worker.lock().unwrap();
+        assert_eq!(worker.submitted, [stopped, waiting]);
+        assert!(!worker.overlapped);
     }
 
     /// The waiting message ends without its worker.
@@ -923,13 +971,7 @@ impl StopWorld {
                 Err(error) => panic!("the home should start from its stored state: {error}"),
             }
         };
-        let attachment = crate::app::KernelSessionService::new(&mut app)
-            .attach(AttachRequest::new(
-                &session_id,
-                "stop-client",
-                ClientCapabilityLevel::InteractiveStructured,
-            ))
-            .expect("the person attaches again");
+        let attachment_id = attach_window(&mut app, &session_id);
         let app = Arc::new(Mutex::new(app));
         let router = home.run(async { new_router(&app) }).await;
         Self {
@@ -939,7 +981,7 @@ impl StopWorld {
             router,
             session_id,
             agent_id,
-            attachment_id: attachment.id().to_string(),
+            attachment_id,
             commands,
             sweeps,
             stop_worker_tx,
@@ -1055,6 +1097,96 @@ fn a_turn_its_worker_restores_after_the_stop_is_stopped_as_well() {
             assert!(worker.cancelled.contains(&(first.clone(), run_of(&first))));
             assert!(!worker.overlapped);
         }
+        world.end().await;
+    });
+}
+
+/// The window that sent the message is gone, and the worker does not end the turn itself: Stop in
+/// another window still ends it, and the waiting message goes out once.
+async fn stop_ends_a_turn_whose_window_is_gone(worker_fails: impl Fn(&mut Worker, bool)) {
+    let _relay_test_guard = relay_client_test_guard().await;
+    let _test_home = RelayTestHome::new();
+    let mut world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+    let first = world.message(STOPPED).await;
+    wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+        .await;
+    let waiting = world.message(WAITING).await;
+    world.person_takes_another_window().await;
+    worker_fails(&mut world.worker.lock().unwrap(), true);
+
+    world.stop_turn(&first).await;
+    world.press_stop(&first).await;
+    assert_eq!(world.active().await.as_ref(), Some(&waiting));
+    world
+        .the_waiting_message_goes_out_once(&first, &waiting, worker_fails)
+        .await;
+    world.end().await;
+}
+
+#[test]
+fn stop_ends_a_turn_whose_window_is_gone_and_whose_worker_no_longer_has_it() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stop-window-gone-no-turn", || {
+        stop_ends_a_turn_whose_window_is_gone(|worker, fails| {
+            worker.restoring = fails.then_some("no_active_prompt");
+        })
+    });
+}
+
+#[test]
+fn stop_ends_a_turn_whose_window_is_gone_and_whose_worker_stays_silent() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stop-window-gone-silent", || {
+        stop_ends_a_turn_whose_window_is_gone(|worker, fails| worker.away = fails)
+    });
+}
+
+/// The home restarts right after Stop, and its worker stays silent: no window that sent a message
+/// is attached to the new program. The turn ends, and the waiting message goes out once.
+#[test]
+fn a_home_that_restarts_after_stop_ends_the_turn_without_its_window() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stop-restart-window-gone", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        let first = world.message(STOPPED).await;
+        wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+            .await;
+        let waiting = world.message(WAITING).await;
+        world.worker.lock().unwrap().away = true;
+        tokio::select! {
+            () = world.press_stop(&first) => {}
+            () = async {
+                while world.active_status().await != Some(crate::session::PromptStatus::Cancelling) {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            } => {}
+        }
+
+        let world = world.restart_home().await;
+        let state = world.router.runtime_state();
+        world
+            .home
+            .run(async {
+                tokio::spawn(async move { state.recover_durable_runtime_after_restart().await });
+            })
+            .await;
+        let started = Instant::now();
+        while world.active().await.as_ref() == Some(&first) {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the stopped turn is still open after the restart"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+        world.press_stop(&first).await;
+        assert_eq!(world.active().await.as_ref(), Some(&waiting));
+        world
+            .the_waiting_message_goes_out_once(&first, &waiting, |worker, fails| {
+                worker.away = fails
+            })
+            .await;
         world.end().await;
     });
 }

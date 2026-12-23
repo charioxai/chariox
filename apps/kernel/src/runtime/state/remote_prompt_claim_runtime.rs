@@ -317,6 +317,7 @@ impl KernelRuntimeState {
                         session_id,
                         agent_id,
                         prompt.source_attachment_id(),
+                        Some(prompt.id()),
                     )?;
                     return Ok(true);
                 }
@@ -860,10 +861,11 @@ impl KernelRuntimeState {
                 && prompt.durable_delivery_phase()
                     == Some(crate::session::DurablePromptDeliveryPhase::Accepted)
         }) {
-            self.finalize_remote_prompt_cancellation_and_advance(
+            self.finalize_expected_remote_prompt_cancellation_and_advance(
                 session_id,
                 agent_id,
                 prompt.source_attachment_id(),
+                Some(prompt.id()),
             )?;
             return Ok(false);
         }
@@ -1183,10 +1185,11 @@ impl KernelRuntimeState {
             if prompt.durable_delivery_phase()
                 == Some(crate::session::DurablePromptDeliveryPhase::Accepted)
             {
-                self.finalize_remote_prompt_cancellation_and_advance(
+                self.finalize_expected_remote_prompt_cancellation_and_advance(
                     session_id,
                     agent_id,
                     prompt.source_attachment_id(),
+                    Some(prompt.id()),
                 )?;
             }
             return Ok(None);

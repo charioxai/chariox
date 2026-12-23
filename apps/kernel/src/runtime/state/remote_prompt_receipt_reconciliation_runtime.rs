@@ -368,10 +368,11 @@ impl KernelRuntimeState {
                                 .is_none_or(|run| run == expected_provider_run_id)
                     })
                 {
-                    self.finalize_remote_prompt_cancellation_and_advance(
+                    self.finalize_expected_remote_prompt_cancellation_and_advance(
                         &dispatch.session_id,
                         &dispatch.agent_id,
                         prompt.source_attachment_id(),
+                        Some(prompt.id()),
                     )?;
                 }
                 Ok(())

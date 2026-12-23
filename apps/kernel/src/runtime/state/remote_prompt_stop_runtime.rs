@@ -141,11 +141,16 @@ impl KernelRuntimeState {
         self.owned
             .agent_store
             .set_remote_execution_active_worker_provider_run_id(agent_id, None)?;
-        let cancellation = self.finalize_remote_prompt_cancellation_and_advance(
+        let cancellation = match self.finalize_expected_remote_prompt_cancellation_and_advance(
             session_id,
             agent_id,
             prompt.source_attachment_id(),
-        )?;
+            Some(prompt.id()),
+        ) {
+            // Its worker's own ending came first.
+            Err(DaemonError::NoActivePrompt { .. }) => return Ok(None),
+            ended => ended?,
+        };
         // A submission or receipt question of the ended turn holds the agent's claim, and the
         // next message waits behind it.
         super::remote_prompt_claim_runtime::note_remote_prompt_ended(

@@ -306,10 +306,11 @@ impl KernelRuntimeState {
         self.end_stopped_remote_prompt_after_grace(session_id, target_agent_id, active_prompt.id());
         match active_prompt.durable_delivery_phase() {
             Some(crate::session::DurablePromptDeliveryPhase::Accepted) => {
-                self.finalize_remote_prompt_cancellation_and_advance(
+                self.finalize_expected_remote_prompt_cancellation_and_advance(
                     session_id,
                     target_agent_id,
                     active_prompt.source_attachment_id(),
+                    Some(active_prompt.id()),
                 )?;
             }
             Some(crate::session::DurablePromptDeliveryPhase::Delivered) => {
@@ -507,11 +508,14 @@ impl KernelRuntimeState {
                     &remote_execution.leased_agent_id,
                     &delivered_run_id,
                 )?;
-                Ok(Some(self.finalize_remote_prompt_cancellation_and_advance(
-                    session_id,
-                    target_agent_id,
-                    attachment_id,
-                )?))
+                Ok(Some(
+                    self.finalize_expected_remote_prompt_cancellation_and_advance(
+                        session_id,
+                        target_agent_id,
+                        attachment_id,
+                        Some(&prompt_id),
+                    )?,
+                ))
             }
             Err(error) => Err(error),
         }
@@ -611,10 +615,11 @@ impl KernelRuntimeState {
             }
             owned.mirror_prompt_owner_agent_state(room, agent)?;
         }
-        self.finalize_remote_prompt_cancellation_and_advance(
+        self.finalize_expected_remote_prompt_cancellation_and_advance(
             room,
             agent,
             prompt.source_attachment_id(),
+            Some(prompt.id()),
         )?;
         Ok(())
     }
@@ -627,6 +632,7 @@ impl KernelRuntimeState {
         session_id: &str,
         target_agent_id: &str,
         attachment_id: &str,
+        expected: Option<&str>,
     ) -> Result<crate::app::KernelPromptCancellation, DaemonError> {
         let settlement_guard = self
             .owned
@@ -652,6 +658,7 @@ impl KernelRuntimeState {
                 session_id,
                 target_agent_id,
                 attachment_id,
+                expected,
             )?;
         let prompt = &cancellation.cancellation.prompt;
         if let Some(task) =
@@ -664,16 +671,18 @@ impl KernelRuntimeState {
         Ok(cancellation)
     }
 
-    pub(super) fn finalize_remote_prompt_cancellation_and_advance(
+    pub(super) fn finalize_expected_remote_prompt_cancellation_and_advance(
         &self,
         session_id: &str,
         target_agent_id: &str,
         attachment_id: &str,
+        expected: Option<&str>,
     ) -> Result<crate::app::KernelPromptCancellation, DaemonError> {
         let mut cancellation = self.finalize_remote_prompt_cancellation_at_home(
             session_id,
             target_agent_id,
             attachment_id,
+            expected,
         )?;
         // Local cancellation finalization cannot dispatch to the worker, so
         // advance the remote queue here and report the promoted prompt.

@@ -1509,10 +1509,11 @@ mod receipt_reconciliation {
             .expect("cancellation intent should persist before advancement");
         fixture
             .runtime
-            .finalize_remote_prompt_cancellation_and_advance(
+            .finalize_expected_remote_prompt_cancellation_and_advance(
                 &fixture.session_id,
                 &fixture.agent_id,
                 &fixture.dispatch.source_attachment_id,
+                None,
             )
             .expect("settled cancellation should promote the queued successor");
 
@@ -7721,6 +7722,7 @@ async fn a10_settled_remote_cancellation_cancels_only_its_durable_task() {
             &fixture.session_id,
             &fixture.agent_id,
             &fixture.dispatch.source_attachment_id,
+            None,
         )
         .unwrap();
     let tasks = fixture
@@ -8084,6 +8086,10 @@ mod lost_worker_run {
             )
             .expect("Stop starts the cancellation")
             .expect("the prompt is cancelling");
+        fixture
+            .runtime
+            .detach_attachment(&fixture.dispatch.source_attachment_id)
+            .expect("no window is attached to a home that just started");
         let restarted = std::time::Instant::now();
         let recovery = tokio::spawn({
             let runtime = fixture.runtime.clone();
@@ -9479,6 +9485,7 @@ mod agent_issued_remote_cancel {
                 &fixture.session_id,
                 &fixture.agent_id,
                 &fixture.dispatch.source_attachment_id,
+                None,
             )
             .unwrap();
         assert_agent_cancelled(&turn_task(&fixture));
@@ -9643,6 +9650,7 @@ mod agent_issued_remote_cancel {
                 &fixture.session_id,
                 &fixture.agent_id,
                 &fixture.dispatch.source_attachment_id,
+                None,
             )
             .unwrap();
         assert_agent_cancelled(&turn_task(&fixture));
@@ -9689,6 +9697,7 @@ mod agent_issued_remote_cancel {
                 &fixture.session_id,
                 &fixture.agent_id,
                 &fixture.dispatch.source_attachment_id,
+                None,
             )
             .unwrap();
         let task = turn_task(&fixture);
