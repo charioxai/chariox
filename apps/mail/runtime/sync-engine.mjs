@@ -10,6 +10,20 @@ import { classifyMailAuthError } from './oauth-setup.mjs';
 // IDLE loops, and post-insert mail_received emissions do not inherit an earlier
 // caller's aborted or expired AsyncLocalStorage call scope.
 const runDetached = AsyncLocalStorage.snapshot();
+const MAX_ROUNDS = 50;
+
+/**
+ * Syncs every folder of an account. One round stops after its time budget; the folders left over follow in further
+ * rounds, which nobody waits for. Answers the first round.
+ */
+export async function syncWhole(sync, accountId) {
+  const first = await sync.syncAccount(accountId);
+  void runDetached(async () => {
+    let round = first;
+    for (let rounds = 1; round?.deferredFolders > 0 && rounds < MAX_ROUNDS; rounds += 1) round = await sync.syncAccount(accountId);
+  }).catch(() => {}); // The account says what went wrong, and the next sync goes on.
+  return first;
+}
 
 const SPECIAL_USE_MAP = {
   '\\Inbox': 'inbox',
@@ -57,7 +71,7 @@ export class MailSyncEngine {
     const results = [];
     for (const acc of accounts) {
       try {
-        results.push(await this.syncAccount(acc.id));
+        results.push(await syncWhole(this, acc.id));
       } catch (err) {
         results.push({ accountId: acc.id, ok: false, error: err?.message ?? String(err) });
       }

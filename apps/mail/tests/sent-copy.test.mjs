@@ -13,8 +13,10 @@ test('a sent mail is kept in Sent, unless the server that sent it keeps it by it
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const db = new MailDatabase(dir);
   let copies = 0;
+  const fetched = [];
   const outbox = new MailOutboxService({
     db,
+    onSent: (accountId) => fetched.push([accountId, copies]),
     tcp: null,
     createSmtpTransport: () => ({
       authState: { user: 'alice', pass: 'placeholder' },
@@ -34,6 +36,7 @@ test('a sent mail is kept in Sent, unless the server that sent it keeps it by it
   assert.equal(await sendFrom('own', 'google', 'mail.example.com'), 1, 'set up by hand from the Google form, as Mail 0.1.4 kept it');
   assert.equal(await sendFrom('google', 'google', 'smtp.gmail.com'), 0);
   assert.equal(await sendFrom('microsoft', 'microsoft', 'smtp.office365.com'), 0);
+  assert.deepEqual(fetched, [['own', 1], ['google', 0], ['microsoft', 0]], 'Sent is fetched after its copy is there');
 });
 
 let packed;

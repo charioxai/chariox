@@ -178,9 +178,10 @@ const SERVERS_THAT_FILE_SENT_MAIL = new Set([
 export class MailOutboxService {
   #scheduledTimer = null;
 
-  constructor({ db, tcp, log, onChange, createSmtpTransport = null, createImapClient = null }) {
+  constructor({ db, tcp, log, onChange, onSent = null, createSmtpTransport = null, createImapClient = null }) {
     this.db = db;
     this.tcp = tcp;
+    this.onSent = onSent ?? (() => {});
     this.log = log;
     this.onChange = onChange ?? (() => {});
     this.createSmtpTransport =
@@ -576,6 +577,7 @@ export class MailOutboxService {
         expectedSmtpBindingId,
         { ...mailOptions, messageId: finalMsgId },
       );
+      this.onSent(account.id);
 
       return {
         outboxId,

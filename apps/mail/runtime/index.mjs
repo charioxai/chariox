@@ -11,7 +11,7 @@ import { MailDatabase } from './db.mjs';
 import { MailOutboxService } from './outbox.mjs';
 import { createStandingRulesEngine } from './standing-rules.mjs';
 import { ReceivedFiles } from './received-files.mjs';
-import { MailSyncEngine } from './sync-engine.mjs';
+import { MailSyncEngine, syncWhole } from './sync-engine.mjs';
 
 const BROKER = globalThis[Symbol.for('chariox.app.broker.v1')];
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -44,6 +44,8 @@ const outbox = new MailOutboxService({
   tcp,
   log,
   onChange: (kind, detail) => actions?.recordChange(kind, detail),
+  // What was just sent is there when the person looks into Sent.
+  onSent: (accountId) => void sync.syncAccount(accountId, 'sent').catch(() => {}),
 });
 
 actions = new MailActions({
@@ -146,7 +148,7 @@ export default {
       const accounts = db.listAccounts();
       for (const acc of accounts) {
         sync.startIdle(acc.id);
-        sync.syncAccount(acc.id).catch((err) => {
+        syncWhole(sync, acc.id).catch((err) => {
           log.write('debug', 'startup catch-up sync failed', JSON.stringify({ accountId: acc.id, error: err?.message ?? String(err) }));
         });
       }

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { MailActions } from '../runtime/actions.mjs';
 import { MailDatabase } from '../runtime/db.mjs';
-import { MailSyncEngine } from '../runtime/sync-engine.mjs';
+import { MailSyncEngine, syncWhole } from '../runtime/sync-engine.mjs';
 import { createMessageListView } from '../ui/components/message-list.mjs';
 import { createSettingsController } from '../ui/components/settings.mjs';
 
@@ -157,6 +157,21 @@ describe('Row 1381: Mail auto first sync, visible progress, and reliable backgro
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('fetches the folders one round had no time for, without another press', async () => {
+    const left = [3, 2, 2, undefined];
+    let rounds = 0;
+    const sync = { syncAccount: async () => ({ ok: true, deferredFolders: left[rounds++] }) };
+    assert.equal((await syncWhole(sync, 'alice')).deferredFolders, 3, 'only the first round is waited for');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(rounds, 4);
+
+    const actions = new MailActions({ db: null, sync, outbox: null, uiActions: [] });
+    rounds = 0;
+    await actions.mailSync({ accountId: 'alice' });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(rounds, 4);
   });
 
   it('OAuth registration forwards vaultBindingId from bound_account and notifies onAccountsChanged({ added: true })', async () => {

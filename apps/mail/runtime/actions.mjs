@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { discoverMailConfig } from './autoconfig.mjs';
 import { ISPDB_PROVIDERS } from './ispdb-snapshot.mjs';
+import { syncWhole } from './sync-engine.mjs';
 import { classifyMailAuthError, mailSetupPlan } from './oauth-setup.mjs';
 import { canonicalPinnedMessage, computeMessageDigest, sha256Hex } from './canonical.mjs';
 import { sanitizeHtml } from './html-sanitize.mjs';
@@ -304,7 +305,7 @@ export class MailActions {
       this.db.setAccountStatus(account.id, 'syncing', null);
       this.recordChange('account_registered', { accountId: account.id });
       queueMicrotask(() => {
-        this.sync.syncAccount(account.id).catch((err) => {
+        syncWhole(this.sync, account.id).catch((err) => {
           this.log?.write?.(
             'debug',
             'initial account sync failed',
@@ -331,7 +332,7 @@ export class MailActions {
 
   async mailSync({ accountId = null, folder = null } = {}) {
     if (accountId) {
-      return await this.sync.syncAccount(accountId, folder);
+      return folder ? await this.sync.syncAccount(accountId, folder) : await syncWhole(this.sync, accountId);
     }
     return { results: await this.sync.syncAllAccounts() };
   }
