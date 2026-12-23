@@ -75,7 +75,7 @@ async function mountAccounts(
   return { host, notifications }
 }
 
-test("row 1809: AddDialog shows sign-in start error with Try again and leaves no half account behind", async t => {
+test("row 1809: AddDialog shows sign-in start error, and Try again signs in on the same account", async t => {
   const profiles: ProviderAccountProfile[] = [defaultProfile]
   let failStart = true
   const { host } = await mountAccounts(t, profiles, async request => {
@@ -83,18 +83,14 @@ test("row 1809: AddDialog shows sign-in start error with Try again and leaves no
       return { ProviderAccountProfilesListed: { profiles: [...profiles] } }
     }
     if ("CreateProviderAccountProfile" in request) {
-      const created = { ...secondProfile, profile_id: "acct-half", label: "Broken", origin: "chariox_created" as const, auth_state: "not_configured" as const }
-      profiles.push(created)
+      // The machine answers with the account of that name while nobody is signed in on it.
+      const created = profiles.find(entry => entry.label === "Broken") ?? { ...secondProfile, profile_id: "acct-half", label: "Broken", origin: "chariox_created" as const, auth_state: "not_configured" as const }
+      if (!profiles.includes(created)) profiles.push(created)
       return { ProviderAccountProfile: { profile: created } }
     }
     if ("StartProviderLogin" in request) {
       if (failStart) throw Object.assign(new Error("missing cli"), { code: "provider_executable_not_found" })
       return { ProviderLoginStarted: { login: { login_id: "login-1", provider: "codex", account_profile: "acct-half", login_kind: "chatgptDeviceCode" } } }
-    }
-    if ("DeleteProviderAccountProfileData" in request) {
-      const index = profiles.findIndex(entry => entry.profile_id === "acct-half")
-      if (index >= 0) profiles.splice(index, 1)
-      return { ProviderAccountProfileDataDeleted: { profile: { ...secondProfile, profile_id: "acct-half" } } }
     }
     throw new Error(`unexpected request ${Object.keys(request).join(",")}`)
   })
@@ -118,7 +114,7 @@ test("row 1809: AddDialog shows sign-in start error with Try again and leaves no
   assert.match(alert.textContent!, /Install the provider on this machine and try again/)
   const submit = document.querySelector<HTMLButtonElement>('form[data-add-account] button[type="submit"]')!
   assert.equal(submit.textContent, "Try again")
-  assert.equal(profiles.length, 1, "half-created account must be removed so no orphan remains")
+  assert.deepEqual(profiles.map(entry => entry.profile_id), [defaultProfile.profile_id, "acct-half"], "the account stays, ready to sign in again or to remove")
 
   failStart = false
   await act(async () => {
@@ -126,6 +122,7 @@ test("row 1809: AddDialog shows sign-in start error with Try again and leaves no
   })
   await settle()
   assert.ok(document.querySelector('[data-account-login]'), "Try again starts sign-in when the failure clears")
+  assert.equal(profiles.length, 2, "Try again makes no second account")
 })
 
 test("row 1809: RemoveDialog shows plain-word refusal naming the Room when an account is still in use", { timeout: 30_000 }, async t => {

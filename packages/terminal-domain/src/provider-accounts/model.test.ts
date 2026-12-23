@@ -48,7 +48,7 @@ test("MP-08 / MP-11 add starts sign-in for the created account; sign-in reuses a
   const h = harness(); await h.model.refresh()
   const added = await h.model.add({ provider: "codex", label: "Work", method: "device_code" })
   assert.equal(added.account_profile, "created")
-  assert.deepEqual(h.requests.slice(2, 4), [{ CreateProviderAccountProfile: { provider: "codex", label: "Work" } }, { StartProviderLogin: { provider: "codex", account_profile: "created", method: "device_code" } }])
+  assert.deepEqual(h.requests.slice(1, 3), [{ CreateProviderAccountProfile: { provider: "codex", label: "Work" } }, { StartProviderLogin: { provider: "codex", account_profile: "created", method: "device_code" } }])
   await h.model.signIn(profile("two"), "device_code")
   assert.equal(h.requests.filter(r => "CreateProviderAccountProfile" in r).length, 1)
   assert.deepEqual(h.requests.at(-1), { StartProviderLogin: { provider: "codex", account_profile: "two", method: "device_code" } })

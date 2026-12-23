@@ -2,13 +2,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {
   createProviderAccountProfileRequest,
-  deleteProviderAccountProfileDataRequest,
-  removeProviderAccountProfileRequest,
 } from "@chariox/kernel-transport/provider-account-requests"
 
 import type { VaultEntry } from "../vault/entries.js"
 import type { ProviderAccountPort, ProviderLoginStart } from "./types.js"
-import { listProviderAccounts, requireProviderAccountScope, signInProviderAccount } from "./accounts.js"
+import { requireProviderAccountScope, signInProviderAccount } from "./accounts.js"
 export type EnrolledProviderLogin = ProviderLoginStart
 
 export type ProviderLoginMethodOption = {
@@ -94,27 +92,12 @@ export async function enrollProviderAccount(
   request: EnrollmentRequest,
 ): Promise<{ readonly login: EnrolledProviderLogin; readonly kernelRef: string }> {
   requireProviderAccountScope(dependencies)
-  // The machine answers with an account that is already there when its name matches and nobody is signed in on it.
-  const before = await listProviderAccounts(dependencies).catch(() => null)
-  requireProviderAccountScope(dependencies)
   const created = await dependencies.send(createProviderAccountProfileRequest(request.provider, request.label))
   const profile = responseField<{ provider: string; profile_id: string }>(created, "ProviderAccountProfile", "profile")
   requireProviderAccountScope(dependencies)
   if (profile.provider !== request.provider || typeof profile.profile_id !== "string" || !profile.profile_id) throw Error("Machine returned an invalid provider account profile.")
-  try {
-    const login = await signInProviderAccount(dependencies, { ...profile, label: request.label }, request.method)
-    return { login, kernelRef: dependencies.kernelRef }
-  } catch (failure) {
-    // Only an account this call made goes away again; one that may have been there before stays.
-    const isNew = before !== null && !before.some(account => account.provider === profile.provider && account.profile_id === profile.profile_id)
-    if (isNew && dependencies.currentKernelRef() === dependencies.kernelRef) {
-      await dependencies
-        .send(deleteProviderAccountProfileDataRequest(profile.provider, profile.profile_id))
-        .catch(() => dependencies.send(removeProviderAccountProfileRequest(profile.provider, profile.profile_id)))
-        .catch(() => undefined)
-    }
-    throw failure
-  }
+  const login = await signInProviderAccount(dependencies, { ...profile, label: request.label }, request.method)
+  return { login, kernelRef: dependencies.kernelRef }
 }
 
 function responseField<T>(response: Record<string, unknown>, variant: string, field: string): T {

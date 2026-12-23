@@ -21,15 +21,13 @@ test("enrollment starts login for the exact newly created profile and chosen met
     protocolVersion: 287,
     send: async (request) => {
       requests.push(request)
-      if ("ListProviderAccountProfiles" in (request as object)) return { ProviderAccountProfilesListed: { profiles: [] } }
-      return "CreateProviderAccountProfile" in (request as object)
+      return requests.length === 1
         ? { ProviderAccountProfile: { profile: { provider: "codex", profile_id: "opaque-new" } } }
         : { ProviderLoginStarted: { login: { provider: "codex", account_profile: "opaque-new", login_kind: "chatgptDeviceCode" } } }
     },
   }, { provider: "codex", label: "Second", method: "device_code" })
 
   assert.deepEqual(requests, [
-    { ListProviderAccountProfiles: { provider: null } },
     { CreateProviderAccountProfile: { provider: "codex", label: "Second" } },
     { StartProviderLogin: { provider: "codex", account_profile: "opaque-new", method: "device_code" } },
   ])
@@ -39,19 +37,18 @@ test("enrollment starts login for the exact newly created profile and chosen met
 
 test("enrollment never sends a created profile id to a replacement machine", async () => {
   let kernelRef = "kernel-a"
-  const sent: string[] = []
+  let sends = 0
   await assert.rejects(() => enrollProviderAccount({
     currentKernelRef: () => kernelRef,
     kernelRef,
     protocolVersion: 287,
-    send: async request => {
-      sent.push(Object.keys(request as object)[0]!)
-      if ("ListProviderAccountProfiles" in (request as object)) return { ProviderAccountProfilesListed: { profiles: [] } }
+    send: async () => {
+      sends += 1
       kernelRef = "kernel-b"
       return { ProviderAccountProfile: { profile: { provider: "claude", profile_id: "opaque-new" } } }
     },
   }, { provider: "claude", label: "Other", method: "terminal" }), /connected machine changed/)
-  assert.deepEqual(sent, ["ListProviderAccountProfiles", "CreateProviderAccountProfile"])
+  assert.equal(sends, 1)
 })
 
 test("Claude has one sign-in: the account's own login runs all of its agents", () => {
@@ -78,17 +75,8 @@ test("MP-08 / MP-11 enrollment refuses a stale machine before creating an accoun
 })
 
 test("MP-08 / MP-11 enrollment rejects a login returned for a different profile", async () => {
-  await assert.rejects(enrollProviderAccount({
-    kernelRef: "a",
-    currentKernelRef: () => "a",
-    protocolVersion: 567,
-    send: async request => {
-      if ("ListProviderAccountProfiles" in (request as object)) return { ProviderAccountProfilesListed: { profiles: [] } }
-      if ("CreateProviderAccountProfile" in (request as object)) return { ProviderAccountProfile: { profile: { provider: "codex", profile_id: "new" } } }
-      if ("StartProviderLogin" in (request as object)) return { ProviderLoginStarted: { login: { provider: "codex", account_profile: "other", login_kind: "chatgptDeviceCode" } } }
-      return { ProviderAccountProfileDataDeleted: { profile: { provider: "codex", profile_id: "new" } } }
-    },
-  }, { provider: "codex", label: "New", method: "device_code" }), /provider login response/)
+  let sends = 0
+  await assert.rejects(enrollProviderAccount({ kernelRef: "a", currentKernelRef: () => "a", protocolVersion: 567, send: async () => ++sends === 1 ? { ProviderAccountProfile: { profile: { provider: "codex", profile_id: "new" } } } : { ProviderLoginStarted: { login: { provider: "codex", account_profile: "other", login_kind: "chatgptDeviceCode" } } } }, { provider: "codex", label: "New", method: "device_code" }), /provider login response/)
 })
 
 test("only the OpenCode API-key sign-ins take a Vault entry, bound to opencode.ai", () => {
@@ -106,43 +94,6 @@ test("the offered Vault entries are the owner's secrets bound to exactly that si
     entry("agent-made", { ownerCreated: false, kind: "Generated password" }), entry("card", { kind: "Payment card", usage: "Asks before every payment" }),
   ], "https://opencode.ai")
   assert.deepEqual(offered.map(item => item.id), ["key", "password"])
-})
-
-test("row 1809: a failed start of the sign-in deletes the account only when this call made it", async () => {
-  const startError = Object.assign(new Error("codex not found"), { code: "provider_executable_not_found" })
-  const account = (profile_id: string) => ({ owner_user_id: "local", provider: "codex", profile_id, label: "Work", origin: "chariox_created", auth_state: "not_configured", is_default: false })
-  const enroll = async (before: readonly unknown[] | null) => {
-    const requests: Record<string, unknown>[] = []
-    await assert.rejects(
-      () => enrollProviderAccount({
-        currentKernelRef: () => "kernel-a",
-        kernelRef: "kernel-a",
-        protocolVersion: 567,
-        send: async (request) => {
-          const req = request as Record<string, unknown>
-          requests.push(req)
-          if ("ListProviderAccountProfiles" in req) {
-            if (!before) throw Error("no answer")
-            return { ProviderAccountProfilesListed: { profiles: before } }
-          }
-          if ("CreateProviderAccountProfile" in req) return { ProviderAccountProfile: { profile: account("work") } }
-          if ("StartProviderLogin" in req) throw startError
-          return { ProviderAccountProfileDataDeleted: { profile: account("work") } }
-        },
-      }, { provider: "codex", label: "Work", method: "device_code" }),
-      (err: unknown) => err === startError,
-    )
-    assert.deepEqual(requests.slice(1, 3), [
-      { CreateProviderAccountProfile: { provider: "codex", label: "Work" } },
-      { StartProviderLogin: { provider: "codex", account_profile: "work", method: "device_code" } },
-    ])
-    return requests.slice(3)
-  }
-  assert.deepEqual(await enroll([account("other")]), [
-    { DeleteProviderAccountProfileData: { provider: "codex", account_profile: "work", confirmation_profile_id: "work" } },
-  ], "a new account goes away again")
-  assert.deepEqual(await enroll([account("other"), account("work")]), [], "an account that was there before stays")
-  assert.deepEqual(await enroll(null), [], "an account stays when nobody can tell whether it is new")
 })
 
 test("row 1809: providerAccountFailure preserves plain-word provider_account_in_use refusal naming the Room", () => {
