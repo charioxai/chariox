@@ -94,11 +94,12 @@ test("row 1394: no style holds or outranks the way in of a phone sheet", () => {
   for (const file of readdirSync(source, { recursive: true, encoding: "utf8" })) {
     if (!/\.tsx?$/.test(file) || /\.test\./.test(file)) continue
     for (const [, selectors, body] of readFileSync(new URL(file, source), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}`;]+)\{([^{}]*)\}/g)) {
-      if (!/(?:^|;)\s*animation(?:-name)?:\s*none/.test(body!)) continue
+      const animation = /(?:^|;)\s*animation(?:-name)?:\s*([^;]+)/.exec(body!)?.[1]
+      if (!animation || /^phone-sheet-(comes|leaves)\b/.test(animation)) continue
       for (const selector of selectors!.split(/,(?![^(]*\))/)) if (/\[data-phone-sheet\]|\.shell-overlay\s*>/.test(selector.replaceAll(":not([data-phone-sheet])", "")) && !selector.includes(":not([data-phone-sheet])")) held.push(`${file}: ${selector.trim()}`)
     }
   }
-  assert.deepEqual(held, [], "a sheet comes in by an animation, so a rule that turns it off makes the sheet just stand there")
+  assert.deepEqual(held, [], "a sheet comes in by an animation, so a rule that turns it off or puts another in its place makes the sheet just stand there")
 })
 
 test("row 1394: every phone sheet has the one shade of the design tokens, starts at the screen's edge and leaves together with its shade", () => {
