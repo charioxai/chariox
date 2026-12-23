@@ -447,11 +447,11 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
       hasTransfers={rows.length > 0} progress={runningProgress(rows)} transfersOpen={transfersAnchor !== null} toggleTransfers={button => setTransfersAnchor(anchor => anchor ? null : button)} />
     {phone && locations && <Overlay label="Files navigation" className="phone-files-navigation" deferFocus="after-transition" onClose={() => setLocations(false)}>
       {picker}
-      {(folder || startRefusal) && <nav aria-label="Folders">{pathChain(folder ?? "/").map(path => <ActionControl key={path} action="files.navigate"><button type="button" className="nav-row" aria-current={path === folder ? "location" : undefined} onClick={() => {
+      {(folder || startRefusal) && <nav aria-label="Folders">{pathChain(folder ?? "/").map(path => <ActionControl key={path} action="files.navigate"><button type="button" className="nav-row nav-row-primary" aria-current={path === folder ? "location" : undefined} onClick={() => {
         if (folder) go(path)
         else dispatch({ type: "start", kernel: kernel.id, folder: path })
         setLocations(false)
-      }}><Icon name="folder" />{path}</button></ActionControl>)}</nav>}
+      }}><Icon name="folder" /><span>{path}</span></button></ActionControl>)}</nav>}
       <FilesLayouts view={state.view} mode={state.mode} setView={view => { dispatch({ type: "view", kernel: kernel.id, view }); setLocations(false) }} setMode={mode => { dispatch({ type: "mode", mode }); setLocations(false) }} />
       {state.view === "editor" && machine?.tabs.map(path => <div key={path} className="phone-file-row">
         <ActionControl action="files.tab"><button type="button" data-files-tab={path} onClick={() => { dispatch({ type: "reveal", kernel: kernel.id, path }); setLocations(false) }}>{nameOf(path)}</button></ActionControl>
