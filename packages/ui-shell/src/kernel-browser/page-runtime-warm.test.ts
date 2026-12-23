@@ -263,3 +263,35 @@ test("row 1524: only a video that moves in the shown page holds the screen, neve
   await page.close()
   assert.equal(moving, false, "a page that ends holds nothing")
 })
+
+for (const [name, busy] of [["failed", false], ["found the display not ready", true]] as const) test(`row 1448 preparing the parked stream comes again after it ${name}, and stops once it is there`, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const watched = makeWatched(true), displayReady = makeWatched(true)
+  const { container, canvas } = makeFakeDom()
+  let displayCalls = 0
+  const parks: boolean[] = []
+  const settle = async () => { for (let i = 0; i < 20; i++) await Promise.resolve() }
+  const page = startBrowserPage({
+    client: { localDaemonProtocolVersion: 1100, send: async () => ({ KernelBrowser: { result: {} } }) } as unknown as UserAppKernelClient,
+    binding: { tab_id: "t-bg", generation: 1, device_scale_factor: 1 }, container, canvas, watched, displayReady, onMode() {}, onError() {}, onMirror() {},
+  }, {
+    mirror: async () => { throw Error("v1 unused") },
+    mirror2: async (_client, _container, _binding, callbacks) => {
+      queueMicrotask(() => callbacks.packet?.(completePacket as never))
+      return { renderer: { frame: { inert: false, focus() {} }, painted: true, documentId: "doc-1" }, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} } as never
+    },
+    display: async () => {
+      if (++displayCalls === 1 && !busy) throw Error("display busy")
+      return { tabDisplay: true, park: async (parked: boolean) => { parks.push(parked) }, next: () => new Promise(() => {}), close: async () => {} } as never
+    },
+  })
+  t.after(async () => { await page.close() })
+  await settle(); if (busy) displayReady.set(false)
+  t.mock.timers.tick(200); await settle()
+  assert.equal(displayCalls, busy ? 0 : 1); assert.deepEqual(parks, [])
+  if (busy) displayReady.set(true)
+  t.mock.timers.tick(1000); await settle()
+  assert.equal(displayCalls, busy ? 1 : 2); assert.deepEqual(parks, [true])
+  for (let i = 0; i < 40; i++) { t.mock.timers.tick(1000); await settle() }
+  assert.equal(displayCalls, busy ? 1 : 2, "a prepared stream is not asked for again")
+})

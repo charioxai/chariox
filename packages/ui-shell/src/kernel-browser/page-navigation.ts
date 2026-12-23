@@ -58,6 +58,7 @@ export class BrowserNavigationTransition {
  private retryTimer: ReturnType<typeof setTimeout> | undefined
  private running: Promise<void> | undefined
  private warming: Promise<void> | undefined
+ private warmRefused = false
  private closed = false
  private presented: {documentId:string;viewport:BrowserViewport;cropped:boolean} | undefined
  private restart = false
@@ -232,14 +233,17 @@ export class BrowserNavigationTransition {
   this.beginDocument(packet.document_id)
  }
  /** Pre-attach and park the Tab display after initial mirror paint so the first navigation avoids a cold subscribe RTT. */
- warm(allowHistory = false): void {
-  if(this.closed||(this.active&&!(allowHistory&&this.showingHistory))||this.display||this.running||this.displayless||this.warming)return
+ /** Prepares the parked Tab display. True while it is still missing and asking again can help. */
+ warm(allowHistory = false): boolean {
+  if(this.closed||(this.active&&!(allowHistory&&this.showingHistory))||this.display||this.running||this.displayless||this.warmRefused)return false
+  if(this.warming)return true
   this.warming=this.options.attach().then(async display=>{
    if(this.closed||this.display){await display.close({preserveFrame:true}).catch(()=>{});return}
-   if(!display.tabDisplay||!display.park){await display.close({preserveFrame:true}).catch(()=>{});return}
+   if(!display.tabDisplay||!display.park){this.warmRefused=true;await display.close({preserveFrame:true}).catch(()=>{});return}
    this.display=display
    if(!this.active||this.showingHistory){await display.park(true).catch(()=>{});if(!this.closed&&this.display===display&&(!this.active||this.showingHistory)&&!this.running&&!this.pending){this.noteParked();this.watch(display)}}
-  },()=>{/* cold attach will retry on actual navigation */}).finally(()=>{this.warming=undefined})
+  },error=>{this.warmRefused=regionNeverBinds(error)||tabVideoIsOff(error)/* else asked again; an actual navigation attaches by itself */}).finally(()=>{this.warming=undefined})
+  return true
  }
  private markSuperseded(documentId: string | undefined): void {
   if(!documentId)return
