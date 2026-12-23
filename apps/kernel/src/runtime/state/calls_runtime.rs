@@ -663,10 +663,21 @@ impl KernelRuntimeState {
                 call_id,
                 instruction,
             } => {
+                let peer = calls.open_call(&call_id);
+                // Never an id a client made up: only an open call is logged.
+                let step = |step| {
+                    if peer.is_some() {
+                        crate::calls::log_step(&call_id, step);
+                    }
+                };
+                step("pressed");
                 // Before anything changes: the person keeps the microphone when the agent could not speak.
                 self.require_call_internet(false).await?;
-                let peer = calls.open_call(&call_id).and_then(|call| call.number);
-                let context = self.resolve_call_context(peer.as_deref()).await;
+                step("internet_checked");
+                let context = self
+                    .resolve_call_context(peer.as_ref().and_then(|call| call.number.as_deref()))
+                    .await;
+                step("contact_known");
                 let binding = if instruction.trim().is_empty() {
                     self.call_agent_binding(
                         "The person just handed this active call to you mid-conversation. Briefly greet the caller, explain you are taking over, and help them or take a message.",

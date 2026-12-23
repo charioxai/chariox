@@ -18,7 +18,7 @@ use super::agent_call::{AgentConversation, Heard, DISCLOSURE_INCOMING, VOICE_RES
 use super::modem::{MockModemBackend, ModemCallState};
 use super::policy::{CallAgentChoice, CallPolicy};
 use super::voice_fixture::ScriptedVoiceKit;
-use super::CallService;
+use super::{BufferCallAudioSink, CallService};
 use crate::config::UserCredentialVaultConfig;
 use crate::error::DaemonError;
 use crate::local::{CallActor, CallState, CallTranscriptSpeaker, CallVoiceMode, CallVoiceStage};
@@ -710,6 +710,9 @@ async fn row1053_a_caller_talking_over_the_live_voice_interrupts_it() {
         LiveVoiceSettings::default(),
     )
     .await;
+    // Row 1845: a live voice is heard on the person's phone as well.
+    let ear = Arc::new(BufferCallAudioSink::new());
+    *phone.voice.person.lock().unwrap() = Some(ear.clone());
     let (_call_id, _modem_call, conversation) = phone.agent_answers().await.unwrap();
     voice
         .until_received("conversation.item.create", |frame| {
@@ -747,6 +750,9 @@ async fn row1053_a_caller_talking_over_the_live_voice_interrupts_it() {
         played,
         "the rest of the reply never reaches the line"
     );
+    assert_eq!(ear.pcm_bytes(), phone.voice.sink.pcm_bytes());
+    assert_eq!(ear.stop_count(), phone.voice.sink.stop_count());
+    assert!(ear.stop_count() > 0, "the interruption stops both outputs");
 }
 
 #[tokio::test]

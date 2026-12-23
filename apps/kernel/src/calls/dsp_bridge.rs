@@ -9,18 +9,22 @@
 //! the length of a call the bridge owns three front ends no UCM verb of the phone uses during a call:
 //! MultiMedia6 records what the caller says, MultiMedia5 records what goes to the caller (the uplink, for echo
 //! checks), MultiMedia4 plays into the uplink. It cuts the phone's microphone at the codec, so the caller hears
-//! only what is played, and asks callaudiod for call mode; a refusal is logged and shown on the call, and the call
+//! only what is played. While an agent talks, MultiMedia3 plays its voice on the earpiece or the loudspeaker as well,
+//! mixed by the DSP with the caller, so the person hears both at the call's volume. The bridge asks callaudiod for call mode; a refusal is logged and shown on the call, and the call
 //! goes on. At the end it puts back every control it changed.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
+use super::alsa_bridge::AlsaCallBridge;
 use super::bridge::{
     BridgeHandle, CallAudioBridge, CallAudioModeState, CallAudioUse, DEFAULT_CALL_SAMPLE_RATE_HZ,
 };
 use super::callaudiod::{CallAudioDaemon, CallAudioMode};
 use super::mixer::{AlsaMixer, MixerValues};
 use super::modem::validate_call_id;
+use super::person_output::PersonCallOutput;
 use super::speaker_profile::SpeakerProfileSwitcher;
+use super::CallAudioSink;
 use crate::error::DaemonError;
 use crate::local::CallAudioRoute;
 
@@ -61,6 +65,11 @@ pub const CALL_ROUTES: [CallRoute; 3] = [
 /// The mixer switch that feeds agent playback (`MultiMedia4`) into the cellular uplink.
 pub const PLAYBACK_MIXER: &str = "VOICE_PLAYBACK_TX Audio Mixer MultiMedia4";
 
+/// The phone's own output of the agent's voice: a front end no "Voice Call" device uses, so PipeWire keeps its own.
+pub const PERSON_PLAYBACK_PCM: &str = "hw:0,2";
+pub const PERSON_EARPIECE: &str = "SLIMBUS_0_RX Audio Mixer MultiMedia3";
+pub const PERSON_SPEAKER: &str = "QUAT_MI2S_RX Audio Mixer MultiMedia3";
+
 /// The codec channel of the bottom microphone, the one the UCM "Voice Call" verb sends to the modem.
 pub const MIC_MUX: &str = "CDC_IF TX7 MUX";
 pub const MIC_CUT: &str = "ZERO";
@@ -80,6 +89,14 @@ struct ActiveCallAudio {
     daemon_muted: bool,
     /// PipeWire/PulseAudio default source mute state before the call switched into Voice Call mode.
     pre_call_source_muted: Option<bool>,
+    /// The agent's voice on the phone's own output, while an agent talks.
+    person: Option<PersonOutput>,
+}
+
+struct PersonOutput {
+    sink: Arc<PersonCallOutput>,
+    /// Its two routes as they were.
+    saved: MixerValues,
 }
 
 /// What a refused route change had already applied when it stopped.
@@ -106,6 +123,18 @@ pub struct DspProfile {
     pub mic_cut: String,
     /// The voice stream owner's reopen socket; `null` when the device has none.
     pub voice_stream_socket: Option<std::path::PathBuf>,
+    /// Where the person hears the agent; `null` when the device cannot play it beside the call.
+    pub person_output: Option<DspPersonOutput>,
+}
+
+/// A playback front end and its switch to each of the phone's outputs. q6routing gives a front end one output at a
+/// time.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DspPersonOutput {
+    pub pcm: String,
+    pub earpiece: String,
+    pub speaker: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -132,6 +161,11 @@ impl Default for DspProfile {
             mic_mux: MIC_MUX.into(),
             mic_cut: MIC_CUT.into(),
             voice_stream_socket: Some(VOICE_STREAM_SOCKET.into()),
+            person_output: Some(DspPersonOutput {
+                pcm: PERSON_PLAYBACK_PCM.into(),
+                earpiece: PERSON_EARPIECE.into(),
+                speaker: PERSON_SPEAKER.into(),
+            }),
         }
     }
 }
@@ -145,6 +179,7 @@ pub struct DspCallBridge {
     call_audio: CallAudioDaemon,
     speaker_profile: SpeakerProfileSwitcher,
     pub(super) voice_socket: Option<std::path::PathBuf>,
+    pub(super) players: AlsaCallBridge,
     active: Mutex<Option<ActiveCallAudio>>,
 }
 
@@ -191,6 +226,7 @@ impl DspCallBridge {
             speaker_profile: SpeakerProfileSwitcher::new(pactl),
             voice_socket: profile.voice_stream_socket.clone(),
             profile,
+            players: AlsaCallBridge::new(),
             active: Mutex::new(None),
         }
     }
@@ -244,6 +280,51 @@ impl DspCallBridge {
                 .set(self.profile.mic_mux.as_str(), self.profile.mic_cut.as_str())?;
         }
         Ok(())
+    }
+
+    /// Lets the agent's voice out at the ear or on the loudspeaker. A refusal leaves the person without it and the
+    /// call as it is.
+    fn route_person_output(&self, current: &ActiveCallAudio, speaker: bool) {
+        let (Some(person), Some(names)) = (&current.person, &self.profile.person_output) else {
+            return;
+        };
+        let (on, off) = if speaker {
+            (&names.speaker, &names.earpiece)
+        } else {
+            (&names.earpiece, &names.speaker)
+        };
+        match self
+            .mixer
+            .set(off, OFF)
+            .and_then(|()| self.mixer.set(on, ON))
+        {
+            Ok(()) => person.sink.resume(),
+            Err(error) => crate::logging::warn_with_fields(
+                "calls.audio",
+                "the person does not hear the agent on the phone",
+                serde_json::json!({ "modem_call_id": current.call_id, "error": error.to_string() }),
+            ),
+        }
+    }
+
+    /// Ends the agent's voice on the phone's own output and gives its front end back.
+    fn close_person_output(&self, current: &mut ActiveCallAudio) {
+        let Some(person) = current.person.take() else {
+            return;
+        };
+        person.sink.end();
+        // Off first: the front end goes back to the output that had it.
+        for wanted in [OFF, ON] {
+            for (control, value) in person.saved.iter().filter(|(_, value)| *value == wanted) {
+                if let Err(error) = self.mixer.set(control, value) {
+                    crate::logging::warn_with_fields(
+                        "calls.audio",
+                        "the phone's own output of the agent was not put back",
+                        serde_json::json!({ "modem_call_id": current.call_id, "error": error.to_string() }),
+                    );
+                }
+            }
+        }
     }
 
     /// The modem hears the codec directly. A successful MuteMic alone says nothing about
@@ -552,6 +633,7 @@ impl CallAudioBridge for DspCallBridge {
             route: CallAudioRoute::default(),
             daemon_muted: false,
             pre_call_source_muted,
+            person: None,
         });
         Ok(BridgeHandle {
             call_id: call_id.to_string(),
@@ -567,9 +649,10 @@ impl CallAudioBridge for DspCallBridge {
     fn stop_bridge(&self, call_id: &str) -> Result<(), DaemonError> {
         validate_call_id(call_id)?;
         let mut active = self.lock();
-        let Some(current) = active.take_if(|current| current.call_id == call_id) else {
+        let Some(mut current) = active.take_if(|current| current.call_id == call_id) else {
             return Ok(());
         };
+        self.close_person_output(&mut current);
         let speaker = if current.route.speaker {
             self.call_audio.enable_speaker(false)
         } else {
@@ -653,6 +736,8 @@ impl CallAudioBridge for DspCallBridge {
                     false,
                 )
             })?;
+        // The agent falls silent on the phone before the microphone can carry it to the caller.
+        self.close_person_output(current);
         // Reconcile callaudiod's mic mute state when returning to a person call: a call muted on
         // the phone (daemon_muted = true) and later unmuted while in KernelVoice must unmute
         // callaudiod before reopening the handset mic, and a call muted remotely must sync mute.
@@ -704,6 +789,51 @@ impl CallAudioBridge for DspCallBridge {
         Ok(())
     }
 
+    fn open_person_output(&self, handle: &BridgeHandle) -> Option<Arc<dyn CallAudioSink>> {
+        let names = self.profile.person_output.as_ref()?;
+        let mut active = self.lock();
+        let current = active
+            .as_mut()
+            .filter(|current| current.call_id == handle.call_id)?;
+        self.close_person_output(current);
+        let opened = self.mixer.read().and_then(|now| {
+            let mut saved = MixerValues::new();
+            for control in [&names.earpiece, &names.speaker] {
+                let value = now.get(control).ok_or_else(|| {
+                    super::refuse(
+                        "calls_audio_path_missing",
+                        format!("This phone's sound driver has no `{control}`."),
+                        false,
+                    )
+                })?;
+                saved.insert(control.clone(), value.clone());
+            }
+            let config = self.players.streams(&BridgeHandle {
+                playback_target: names.pcm.clone(),
+                ..handle.clone()
+            })?;
+            Ok((saved, config))
+        });
+        let (saved, config) = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "calls.audio",
+                    "the person does not hear the agent on the phone",
+                    serde_json::json!({ "modem_call_id": current.call_id, "error": error.to_string() }),
+                );
+                return None;
+            }
+        };
+        let sink = Arc::new(PersonCallOutput::new(config, &current.call_id));
+        current.person = Some(PersonOutput {
+            sink: Arc::clone(&sink),
+            saved,
+        });
+        self.route_person_output(current, current.route.speaker);
+        Some(sink)
+    }
+
     fn set_audio_route(
         &self,
         call_id: &str,
@@ -727,6 +857,10 @@ impl CallAudioBridge for DspCallBridge {
         let kernel_voice = current.audio_use == CallAudioUse::KernelVoice;
         let mut daemon_muted = current.daemon_muted;
         let mut profile_applied = false;
+        // The card's outputs change under it: the agent's voice on the phone pauses and comes back on the new one.
+        if let Some(person) = current.person.as_ref().filter(|_| switching) {
+            person.sink.hold();
+        }
         let result = (|| {
             // Cut the uplink before waiting on the shell. While the voice path moves it stays cut:
             // the microphone opens again only after the new path is confirmed (and never while the
@@ -802,7 +936,7 @@ impl CallAudioBridge for DspCallBridge {
             }
         })();
         if let Err(error) = result {
-            return Err(self.settle_failed_route(
+            let settled = self.settle_failed_route(
                 current,
                 previous,
                 RouteAttempt {
@@ -812,10 +946,17 @@ impl CallAudioBridge for DspCallBridge {
                     daemon_muted,
                 },
                 error,
-            ));
+            );
+            if switching {
+                self.route_person_output(current, current.route.speaker);
+            }
+            return Err(settled);
         }
         current.route = CallAudioRoute { muted, speaker };
         current.daemon_muted = daemon_muted;
+        if switching {
+            self.route_person_output(current, speaker);
+        }
         Ok(())
     }
 }

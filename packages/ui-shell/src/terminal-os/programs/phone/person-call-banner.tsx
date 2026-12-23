@@ -18,7 +18,7 @@ import { formatCallDuration, isCallMovedOn, matchContactForNumber } from "@chari
 import { useAction } from "../../data/use-action.js"
 import { useCallBannerActions, usePhoneData } from "../../data/use-phone-client.js"
 import { Icon } from "../../icon.js"
-import { displayParty } from "./caller-heading.js"
+import { displayParty, muteLabel } from "./caller-heading.js"
 import { CallAgentWhy } from "./call-agent-why.js"
 import { handOverInstructionMaxLength } from "./phone-in-call.js"
 import { PhoneWindow } from "./phone-window.js"
@@ -272,7 +272,7 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
             onClick={() => { void callAction.run(() => bannerActions.setAudioRoute(activeCall.call_id, !activeCall.muted, activeCall.speaker)) }}
           >
             <Icon name={activeCall.muted ? "mic-off" : "mic"} />
-            <span>{activeCall.muted ? "Muted" : "Mute"}</span>
+            <span>{muteLabel(activeCall)}</span>
           </button>
           <button
             type="button"

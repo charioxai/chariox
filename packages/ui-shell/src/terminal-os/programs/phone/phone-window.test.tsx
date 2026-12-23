@@ -1226,6 +1226,36 @@ test("row 1425: active person call offers Let agent take over when Call Agent is
   assert.ok(host.querySelector("[data-action='phone-hand-to-agent']"), "returning to person restores Let agent take over")
 })
 
+test("row 1845: the mute button names whom it silences and stays the same button", async t => {
+  const client = new FakePhoneClient()
+  client.policy = {
+    mode: "ask_first",
+    call_agent: { provider: "openai", model: "demo-model", account_id: null },
+    allowlist: [],
+    blocklist: [],
+    quiet_hours: null,
+  }
+  const { host, click } = await mountPhone(t, client)
+  await click("[data-dial-key='1']")
+  await click("[data-action='phone-place-call']")
+  const button = host.querySelector<HTMLButtonElement>("[data-action='phone-mute']")!
+  const shown = () => [button.textContent, button.getAttribute("aria-pressed")]
+  assert.deepEqual(shown(), ["Mute", "false"])
+
+  await click("[data-action='phone-hand-to-agent']")
+  assert.deepEqual(shown(), ["Mute agent", "false"])
+  await click("[data-action='phone-mute']")
+  assert.deepEqual(shown(), ["Agent muted", "true"])
+
+  // The kernel answers a take-over with the person's own microphone state.
+  client.openCalls = [{ ...client.openCalls[0]!, muted: false }]
+  await click("[data-action='phone-take-over']")
+  assert.deepEqual(shown(), ["Mute", "false"])
+  await click("[data-action='phone-mute']")
+  assert.deepEqual(shown(), ["Muted", "true"])
+  assert.equal(host.querySelector("[data-action='phone-mute']"), button)
+})
+
 test("row 1425: Let agent take over is hidden without a configured Call Agent and surfaces plain inline errors on refusal", async t => {
   const client = new FakePhoneClient()
   const { host, click } = await mountPhone(t, client)

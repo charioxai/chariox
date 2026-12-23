@@ -1684,7 +1684,7 @@ test("row 1406 full-screen agent call on phone offers Speaker and Mute over set_
   assert.equal(speakerBtn.getAttribute("aria-pressed"), "true", "Speaker reflects confirmed speaker: true immediately")
   assert.equal(muteBtn.getAttribute("aria-pressed"), "false")
 
-  // 3. Clicking Mute preserves speaker: true and updates label to Muted.
+  // 3. Clicking Mute preserves speaker: true and the label says the agent is muted.
   const mutedAndSpeaker = { ...speakerOn, muted: true }
   nextReply = async () => ({ Call: { result: { event: "call", call: wireCall(mutedAndSpeaker), lines: [], next_seq: 0 } } })
   await act(async () => { muteBtn.click() })
@@ -1692,7 +1692,7 @@ test("row 1406 full-screen agent call on phone offers Speaker and Mute over set_
     Call: { command: { op: "set_audio_route", call_id: "call-agent-1406", muted: true, speaker: true } },
   })
   assert.equal(muteBtn.getAttribute("aria-pressed"), "true")
-  assert.equal(muteBtn.textContent?.trim(), "Muted")
+  assert.equal(muteBtn.textContent?.trim(), "Agent muted")
   assert.equal(speakerBtn.getAttribute("aria-pressed"), "true")
 
   // 4. Kernel refusal renders inline inside the modal CallScreen (no outer ActionNoticeProvider) and preserves confirmed state.

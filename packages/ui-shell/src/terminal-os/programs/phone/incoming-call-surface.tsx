@@ -12,7 +12,7 @@
 //     - On the phone itself: full-screen with red Hang up / dark Take over + normal phone prompt area with dictation mic.
 //     - On every other device: floating banner with live guidance, Hang up and desktop audio takeover
 //       + one compact prompt line with dictation mic directly beneath.
-import { CallerAvatar, CallerHeading, HangUpButton, conversationMaterial, displayParty } from "./caller-heading.js"
+import { CallerAvatar, CallerHeading, HangUpButton, conversationMaterial, displayParty, muteLabel } from "./caller-heading.js"
 import { CallAgentWhy, callAgentWhyStyles } from "./call-agent-why.js"
 import { CallVoiceFallbackBanner, callVoiceFallbackStyles } from "./call-voice-fallback-banner.js"
 import { useMachinePhoneClient } from "../../data/use-phone-client.js"
@@ -522,7 +522,7 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
             onClick={() => onAgentCallAudioRoute?.(entry, !entry.call.muted, entry.call.speaker)}
           >
             <Icon name={entry.call.muted ? "mic-off" : "mic"} />
-            <span>{entry.call.muted ? "Muted" : "Mute"}</span>
+            <span>{muteLabel(entry.call)}</span>
           </button>
           <button
             type="button"

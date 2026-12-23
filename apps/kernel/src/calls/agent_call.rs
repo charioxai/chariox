@@ -109,6 +109,8 @@ pub(crate) fn strip_spoken_summary_tail(text: &str) -> &str {
 pub struct CallVoiceParts {
     pub capture: Box<dyn CallAudioCapture>,
     pub sink: Arc<dyn CallAudioSink>,
+    /// The phone's own output, where the person hears the agent beside the caller.
+    pub person: Option<Arc<dyn CallAudioSink>>,
     pub transcriber: Arc<dyn CallTranscriber>,
     pub tts: Arc<dyn TtsEngine>,
     pub voice_dir: PathBuf,
@@ -162,6 +164,7 @@ impl CallVoiceKit for PhoneVoiceKit {
         Ok(CallVoiceParts {
             capture,
             sink,
+            person: self.bridge.open_person_output(handle),
             transcriber: Arc::new(super::LocalCallTranscriber::for_phone_call(
                 self.dictation.clone(),
                 owner,
@@ -334,7 +337,8 @@ impl AgentConversation {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = sink;
     }
 
-    /// Silences the agent's speech while muted and resumes when unmuted.
+    /// Silences the agent for the caller while muted and resumes when unmuted. The person hears the sentence out; what
+    /// the agent says next waits, so the caller misses none of it.
     pub fn set_muted(&self, muted: bool) {
         let was_muted = self.muted.swap(muted, Ordering::AcqRel);
         if muted {
@@ -344,7 +348,7 @@ impl AgentConversation {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             if let Some(sink) = sink {
-                let _ = sink.stop_playback();
+                let _ = sink.silence_line();
             }
             self.lock().agent_speaking = false;
         }
@@ -913,6 +917,7 @@ impl AgentConversation {
     /// One line per reply with its stage times (no audio, text or numbers), as the reply reaches the line.
     pub(super) fn log_reply_timing(&self) {
         let Some(marks) = self.lock().timer.reply_marks() else {
+            super::log_step(&self.call_id, "first_sound");
             return;
         };
         let stages = marks
@@ -945,6 +950,7 @@ impl CallAgentResponder for ToConversation {
         let now = Instant::now();
         self.0
             .time(|timer| timer.mark(CallVoiceStage::Delivered, now));
+        super::log_step(&self.0.call_id, "passed_to_agent");
         self.0.caller_said(turn.caller_transcript);
         Box::pin(async { Ok(String::new()) })
     }
@@ -984,9 +990,11 @@ impl DuplexConversation for LoopHook {
                 self.0.time(|timer| timer.caller_frame(voiced, now))
             }
             LoopStage::Endpoint => self.0.time(|timer| timer.endpoint(now)),
-            LoopStage::Recognized => self
-                .0
-                .time(|timer| timer.mark(CallVoiceStage::Recognized, now)),
+            LoopStage::Recognized => {
+                self.0
+                    .time(|timer| timer.mark(CallVoiceStage::Recognized, now));
+                super::log_step(&self.0.call_id, "understood");
+            }
             LoopStage::SynthFirstAudio => self
                 .0
                 .time(|timer| timer.mark(CallVoiceStage::SynthFirstAudio, now)),
@@ -1038,30 +1046,51 @@ impl DuplexConversation for LoopHook {
     }
 }
 
-/// Drops outbound agent audio while the call is muted so nothing reaches the caller.
-struct MutedCallAudioSink {
-    inner: Arc<dyn CallAudioSink>,
+/// Where the agent's voice goes, whichever engine makes it: to the caller, and to the person on the phone's own output
+/// (row 1845). A mute takes it from the caller only.
+struct AgentVoiceSink {
+    line: Arc<dyn CallAudioSink>,
+    person: Option<Arc<dyn CallAudioSink>>,
     muted: Arc<AtomicBool>,
 }
 
-impl CallAudioSink for MutedCallAudioSink {
+impl CallAudioSink for AgentVoiceSink {
     fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
-        if self.muted.load(Ordering::Acquire) {
-            return Ok(());
+        let sent = if self.muted.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            let written = self.line.write_16khz_pcm(pcm_16khz_s16le);
+            // Muted meanwhile: these words may have reached the line after it was silenced.
+            if self.muted.load(Ordering::Acquire) {
+                let _ = self.line.stop_playback();
+            }
+            written
+        };
+        // The caller's side alone decides whether the call goes on.
+        if let Some(person) = &self.person {
+            let _ = person.write_16khz_pcm(pcm_16khz_s16le);
         }
-        self.inner.write_16khz_pcm(pcm_16khz_s16le)
+        sent
     }
 
     fn stop_playback(&self) -> Result<(), DaemonError> {
-        self.inner.stop_playback()
+        let stopped = self.line.stop_playback();
+        if let Some(person) = &self.person {
+            let _ = person.stop_playback();
+        }
+        stopped
+    }
+
+    fn silence_line(&self) -> Result<(), DaemonError> {
+        self.line.stop_playback()
     }
 
     fn underrun_count(&self) -> u64 {
-        self.inner.underrun_count()
+        self.line.underrun_count()
     }
 
     fn spawn_count(&self) -> u64 {
-        self.inner.spawn_count()
+        self.line.spawn_count()
     }
 }
 
@@ -1119,12 +1148,14 @@ pub fn start_voice(
             let CallVoiceParts {
                 capture,
                 sink,
+                person,
                 transcriber,
                 tts,
                 ..
             } = parts;
-            let sink: Arc<dyn CallAudioSink> = Arc::new(MutedCallAudioSink {
-                inner: sink,
+            let sink: Arc<dyn CallAudioSink> = Arc::new(AgentVoiceSink {
+                line: sink,
+                person,
                 muted: Arc::clone(&conversation.muted),
             });
             conversation.attach_sink(Some(Arc::clone(&sink)));
@@ -1226,8 +1257,10 @@ mod mute_tests {
             Box::new(|| {}),
         );
         let raw_sink = Arc::new(BufferCallAudioSink::new());
-        let gated_sink = Arc::new(MutedCallAudioSink {
-            inner: raw_sink.clone(),
+        let person = Arc::new(BufferCallAudioSink::new());
+        let gated_sink = Arc::new(AgentVoiceSink {
+            line: raw_sink.clone(),
+            person: Some(person.clone()),
             muted: Arc::clone(&conv.muted),
         });
         conv.attach_sink(Some(gated_sink.clone()));
@@ -1246,6 +1279,12 @@ mod mute_tests {
             "muted sink must drop outbound agent audio"
         );
         assert_eq!(
+            person.pcm_bytes(),
+            [1_u8; 640],
+            "the person still hears the sentence the mute took from the caller"
+        );
+        assert_eq!(person.stop_count(), 0);
+        assert_eq!(
             conv.take_speech(),
             None,
             "queued agent speech stays held while muted"
@@ -1256,6 +1295,11 @@ mod mute_tests {
         conv.set_muted(false);
         assert_eq!(conv.take_speech().as_deref(), Some("Hello caller."));
         gated_sink.write_16khz_pcm(&[2_u8; 640]).unwrap();
-        assert_eq!(raw_sink.pcm_bytes().len(), 640);
+        assert_eq!(raw_sink.pcm_bytes(), [2_u8; 640]);
+        assert_eq!(person.pcm_bytes().len(), 1280);
+
+        // The caller interrupts, or the person takes over: both outputs stop.
+        gated_sink.stop_playback().unwrap();
+        assert_eq!((raw_sink.stop_count(), person.stop_count()), (2, 1));
     }
 }

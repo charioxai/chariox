@@ -16,6 +16,7 @@ pub mod generic_bridge;
 pub mod live_voice;
 pub mod mixer;
 pub mod modem;
+pub mod person_output;
 pub mod piper_worker;
 pub mod playback_pacer;
 pub mod policy;
@@ -59,6 +60,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) use agent_book::log_step;
 pub use agent_book::{AgentBinding, AgentHangUp};
 pub use agent_loop::{
     normalize_call_pcm, resample_pcm16_linear, run_call_voice_duplex, split_spoken_sentences,

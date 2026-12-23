@@ -68,6 +68,40 @@ pub trait CallAudioBridge: Send + Sync {
         let _ = call_id;
         Ok(())
     }
+    /// Moves the call between the person and the agent with the mute of the part that starts: the person's muted
+    /// microphone and a muted agent are two things, neither carries over to the other (row 1845).
+    fn hand_over(&self, call_id: &str, to: CallAudioUse, muted: bool) -> Result<(), DaemonError> {
+        let route = self.audio_route(call_id);
+        let settle = |wanted: bool| match route {
+            Some(route) if route.muted != wanted => {
+                self.set_audio_route(call_id, wanted, route.speaker)
+            }
+            _ => Ok(()),
+        };
+        // Silence first, sound last: nobody is heard for a moment in between.
+        if muted {
+            settle(true)?;
+        }
+        match to {
+            CallAudioUse::Person => self.hand_to_person(call_id)?,
+            CallAudioUse::KernelVoice => self.hand_to_kernel_voice(call_id)?,
+        }
+        if muted {
+            Ok(())
+        } else {
+            settle(false)
+        }
+    }
+    /// The phone's own output during the agent's part: the person hears the agent there beside the caller, at the
+    /// ear or on the loudspeaker. `None` when this device cannot do it. It ends with [`Self::hand_to_person`] and
+    /// [`Self::stop_bridge`].
+    fn open_person_output(
+        &self,
+        handle: &BridgeHandle,
+    ) -> Option<std::sync::Arc<dyn super::CallAudioSink>> {
+        let _ = handle;
+        None
+    }
     /// Opens the kernel's own streams of a bridged call: what the caller says, and a sink into what the caller
     /// hears. The kernel's call voice (an agent on the call) and remote call audio use them. By default they are
     /// the ALSA PCMs the handle names, played and recorded with `aplay`/`arecord`.
@@ -259,6 +293,11 @@ impl CallAudioBridge for LoopbackCallBridge {
         state.tx_pcm.remove(call_id);
         state.routes.remove(call_id);
         Ok(())
+    }
+
+    fn audio_route(&self, call_id: &str) -> Option<crate::local::CallAudioRoute> {
+        let (muted, speaker) = Self::audio_route(self, call_id)?;
+        Some(crate::local::CallAudioRoute { muted, speaker })
     }
 
     fn hand_to_person(&self, call_id: &str) -> Result<(), DaemonError> {

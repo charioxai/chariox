@@ -6,7 +6,7 @@ import { type CallAgentUnavailable, type CallSnapshot, type CallTranscriptLine, 
 import { formatCallDuration } from "@chariox/terminal-domain/phone"
 import { Icon } from "../../icon.js"
 import { useFastTouchTap } from "../../use-fast-touch-tap.js"
-import { CallerAvatar, CallerHeading, HangUpButton, displayParty } from "./caller-heading.js"
+import { CallerAvatar, CallerHeading, HangUpButton, displayParty, muteLabel } from "./caller-heading.js"
 import { CallAgentWhy } from "./call-agent-why.js"
 import { CallVoiceFallbackBanner } from "./call-voice-fallback-banner.js"
 import { PhoneKeypad } from "./phone-keypad.js"
@@ -102,7 +102,7 @@ export const PhoneInCall = memo(function PhoneInCall({
             onClick={onToggleMute}
           >
             <Icon name={call.muted ? "mic-off" : "mic"} />
-            <span>{call.muted ? "Muted" : "Mute"}</span>
+            <span>{muteLabel(call)}</span>
           </button>
           <button
             type="button"

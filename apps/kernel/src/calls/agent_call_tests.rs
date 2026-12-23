@@ -1225,6 +1225,146 @@ async fn row_1425_hand_to_agent_cuts_handset_mic_switches_handler_and_round_trip
     phone.service.hangup(&call_id, person()).await.unwrap();
 }
 
+/// The person's muted microphone and the muted agent are two things: neither carries over at the hand-over (row 1845).
+#[tokio::test]
+async fn row_1845_each_part_of_the_call_has_its_own_mute() {
+    let phone = Phone::new("calls-1845-mutes").await;
+    let (ringing, modem_call_id) = phone.ring("+491701234567").await;
+    let call_id = ringing.call_id;
+    phone.service.answer(&call_id, person()).await.unwrap();
+    phone.service.audio_settled().await;
+    for (own, agent) in [(false, true), (true, false), (true, true), (false, false)] {
+        phone
+            .service
+            .set_audio_route(&call_id, own, true)
+            .await
+            .unwrap();
+        let (handed, conversation) = phone
+            .service
+            .hand_to_agent(&call_id, binding("Help the caller.", None), person())
+            .await
+            .unwrap();
+        assert!(!handed.audio.muted, "the agent starts heard: {own}");
+        assert!(handed.audio.speaker, "the loudspeaker stays");
+        assert!(!conversation.is_muted());
+        assert_eq!(
+            phone.bridge.audio_route(&modem_call_id),
+            Some((false, true))
+        );
+        phone
+            .service
+            .set_audio_route(&call_id, agent, true)
+            .await
+            .unwrap();
+        assert_eq!(conversation.is_muted(), agent);
+        let taken = phone.service.take_over(&call_id, person()).await.unwrap();
+        assert_eq!(taken.audio.muted, own, "own {own}, agent {agent}");
+        assert_eq!(phone.bridge.audio_route(&modem_call_id), Some((own, true)));
+    }
+    phone.service.hangup(&call_id, person()).await.unwrap();
+}
+
+/// What the agent says goes to the caller and to the person's phone, the same sound once each; a take-over stops both.
+#[tokio::test]
+async fn row_1845_the_person_hears_what_the_agent_tells_the_caller() {
+    let phone = Phone::new("calls-1845-hears").await;
+    let ear = Arc::new(BufferCallAudioSink::new());
+    *phone.voice.person.lock().unwrap() = Some(ear.clone());
+    let (call_id, _, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+    phone.until_quiet(&conversation).await;
+    assert!(ear.total_bytes_written() > 0);
+    phone.service.take_over(&call_id, person()).await.unwrap();
+    assert_eq!(ear.pcm_bytes(), phone.voice.sink.pcm_bytes());
+    assert_eq!(ear.stop_count(), phone.voice.sink.stop_count());
+}
+
+/// The caller's side of the line with the time of its last sound and of the stop that cut it.
+#[derive(Default)]
+struct TimedLine {
+    frames: std::sync::atomic::AtomicUsize,
+    last: std::sync::Mutex<(Option<Instant>, Option<Instant>)>,
+}
+
+impl CallAudioSink for TimedLine {
+    fn write_16khz_pcm(&self, _pcm: &[u8]) -> Result<(), crate::DaemonError> {
+        self.frames
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.last.lock().unwrap().0 = Some(Instant::now());
+        Ok(())
+    }
+
+    fn stop_playback(&self) -> Result<(), crate::DaemonError> {
+        self.last.lock().unwrap().1 = Some(Instant::now());
+        Ok(())
+    }
+}
+
+/// "Mute agent" in the middle of a sentence: the caller hears nothing more within 0.2 s of the press, while the person
+/// hears the sentence to its end; what the agent says next waits for the unmute (row 1845).
+#[tokio::test]
+async fn row_1845_a_muted_agent_is_silent_for_the_caller_at_once() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let phone = Phone::new("calls-1845-mute-time").await;
+    let line = Arc::new(TimedLine::default());
+    let ear = Arc::new(BufferCallAudioSink::new());
+    phone.voice.set_sink_override(line.clone());
+    *phone.voice.person.lock().unwrap() = Some(ear.clone());
+    let (call_id, _, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+    let mut taken = Vec::new();
+    for turn in 0..5 {
+        // The agent speaks once the caller has answered what it said before.
+        phone.caller_starts(&conversation).await;
+        let (sent, heard) = (line.frames.load(SeqCst), ear.total_bytes_written());
+        conversation
+            .speak(&format!("Sentence number {turn}."), false)
+            .await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while line.frames.load(SeqCst) < sent + 3 {
+            assert!(Instant::now() < deadline, "the agent never spoke");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let pressed = Instant::now();
+        phone
+            .service
+            .set_audio_route(&call_id, true, false)
+            .await
+            .unwrap();
+        let silent_at = line.frames.load(SeqCst);
+        while ear.total_bytes_written() < heard + SENTENCE_BYTES {
+            assert!(Instant::now() < deadline, "the person lost the sentence");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            line.frames.load(SeqCst),
+            silent_at,
+            "no sound reaches the caller after the mute"
+        );
+        let (last, stop) = *line.last.lock().unwrap();
+        let (last, stop) = (last.unwrap(), stop.unwrap());
+        assert!(stop >= last, "the cut comes after the last sound");
+        taken.push(stop.duration_since(pressed));
+        assert_eq!(
+            ear.total_bytes_written() - heard,
+            SENTENCE_BYTES,
+            "the person hears the sentence out"
+        );
+        phone
+            .service
+            .set_audio_route(&call_id, false, false)
+            .await
+            .unwrap();
+    }
+    taken.sort();
+    println!("press to silence on the line: {taken:?}");
+    assert!(taken[2] < Duration::from_millis(200), "{taken:?}");
+    phone.service.hangup(&call_id, person()).await.unwrap();
+}
+
 #[tokio::test]
 async fn row_1425_hand_to_agent_refuses_non_active_and_ended_calls() {
     let phone = Phone::new("calls-1425-refusals").await;
