@@ -18,15 +18,15 @@ async function browser(name: string, kind: "copy" | "video", first: string | und
   const { document } = dom.window, section = document.querySelector("section")!, container = document.querySelector("div")!, canvas = document.querySelector("canvas")!
   canvas.hidden = true
   const tab_id = `address-${name}`, got: string[] = [], lost: string[] = [], frames: ((changed: boolean) => void)[] = []
-  let sequence = 0, handlers: any, video: string | undefined, refusing = false
+  let sequence = 0, handlers: any, video: string | undefined, refusing = false, copy: any
   const note = (page: string | undefined, action: { text?: string; key?: string }) => { got.push(`${page} ${action.text ?? action.key}`) }
   const frame = document.createElement("iframe"); container.append(frame)
-  const renderer = { frame, painted: true, acceptsInput: true, documentId: first, typeFor: note }
+  const renderer = { frame, painted: true, acceptsInput: true, documentId: first, typeFor: note, readyForHandover: async () => true, handover() {} }
   const runtime = startBrowserPage(
     { client: { localDaemonProtocolVersion: kind === "copy" ? 1040 : 432, send: async <T>() => ({} as T) }, binding: { tab_id, generation: 1, device_scale_factor: 1 }, container, canvas, videoFallback: kind === "video" || undefined, shownPage: shownPageOfTab(tab_id), onMode() {}, onError: message => { if (message) lost.push(message) }, onMirror() {} },
     {
       mirror: async () => assert.fail("not used"),
-      mirror2: (async (_t: any, _c: any, _b: any, h: any) => { handlers ??= h; return { renderer, close: async () => {}, input: async () => {}, synchronize: async () => {}, wake() {} } }) as any,
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => { handlers ??= h; return { renderer, close: async () => {}, input: async () => {}, synchronize: async () => copy, wake() {} } }) as any,
       display: (async () => ({ tabDisplay: true, viewport: { width: 910, height: 460 }, get documentId() { return video }, park: async () => {}, next: () => new Promise<boolean>(resolve => { frames.push(resolve) }), input: async (action: object) => { if (refusing) throw Object.assign(Error("refused"), { code: "user_domain_stale_reference" }); note(video, action) }, close: async () => {} })) as any,
     },
   )
@@ -46,6 +46,13 @@ async function browser(name: string, kind: "copy" | "video", first: string | und
     type: (text: string, target: Element = section) => { for (const key of text) target.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })) },
     answer: async (document_id: string | undefined) => { answer(document_id ? { tab_id, document_id } : undefined); await settle() },
     answerNewTab: async (document_id?: string, url?: string) => { answer({ tab_id, document_id, url }); await settle() },
+    /** A navigation shows its page as video first; the copy takes over with the next packet. */
+    preview: async (page: string) => {
+      renderer.documentId = page; copy = { wire: 2, sequence: ++sequence, document_id: page, reset: true, css_width: 910, css_height: 460, scroll: [0, 0], resources: [], tiles: [] }
+      handlers.preparing(copy); await settle(); video = page; for (const resolve of frames.splice(0)) resolve(true); await settle()
+      assert.equal(canvas.hidden, false, "the preview is on screen")
+    },
+    handOver: async () => { copy = { ...copy, sequence: ++sequence, snapshot_complete: true }; handlers.packet(copy); for (let i = 0; i < 60 && !canvas.hidden; i++) await settle() },
     input: (text: string) => { runtime.input({ kind: "text", text }) },
     refuse: (value: boolean) => { refusing = value },
     close: async () => { end(); const closing = runtime.close(); for (const resolve of frames) resolve(false); await closing; dom.window.close() },
@@ -122,6 +129,16 @@ for (const [name, then, arrives] of [["the same page gets it again, in order", "
     if (then !== "new") await b.show(then)
     b.refuse(false); await new Promise(resolve => setTimeout(resolve, 250))
     assert.deepEqual(b.got, arrives ? ["new a", "new b", "new c", "new d"] : ["new a"]); assert.equal(b.lost.length, arrives ? 0 : 1)
+  } finally { await b.close() }
+})
+
+for (const copied of [true, false]) test(`row 1698: a preview passes the letters on to ${copied ? "the page's copy" : "nobody else when it stays: it takes them itself"}`, async () => {
+  const b = await browser(`preview-${copied}`, "copy", "old")
+  try {
+    b.type("a"); await b.answer("new"); await b.preview("new"); b.type("b")
+    assert.deepEqual(b.got, [], "not yet: the copy is on its way")
+    if (copied) await b.handOver(); else await new Promise(resolve => setTimeout(resolve, 2_700))
+    assert.deepEqual(b.got, ["new a", "new b"]); assert.deepEqual(b.lost, [])
   } finally { await b.close() }
 })
 
