@@ -200,12 +200,13 @@ ${shell} .agent-pane.pane-active {
   .terminal-os[data-look] .person-call-dock-layer { backdrop-filter: var(--frost); }
   /* Only the wallpaper lies behind the pinned panel, the dock and the Prompt bar. A live blur
      there runs again for every picture of a video beside it, so they show the still copy.
-     The filter changes no colour: like the blur, it keeps the smooth letters and holds fixed menus. */
+     The filter changes no colour: like the blur, it keeps the smooth letters and holds fixed menus.
+     The colour under the copy is the live one, so nothing fades when they change places. */
   ${frosted} .dock:not(.auto-hidden) { --wash: var(--chrome); }
   ${frosted}.agents-panel-beside .agents-panel.pinned:not([data-width="expanded"]),
   ${frosted} .dock:not(.auto-hidden),
   ${frosted} .prompt-bar .prompt-box {
-    background: linear-gradient(var(--wash, var(--glass)), var(--wash, var(--glass))), var(--wall-frosted), var(--desktop);
+    background: linear-gradient(var(--wash, var(--glass)), var(--wash, var(--glass))), var(--wall-frosted), var(--wash, var(--glass));
     background-attachment: fixed;
     backdrop-filter: none;
     filter: opacity(1);
