@@ -633,6 +633,87 @@ fn flash_on_fires_the_torch_during_the_capture_and_puts_it_out_after() {
     }
 }
 
+/// The whole way of the Camera App: its button saves the flash mode, its shutter names none, and the viewfinder is open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flash_mode_saved_by_the_app_lights_the_led_for_a_photo_taken_from_the_open_viewfinder() {
+    use super::camera::CameraController;
+    use super::camera_linux::LinuxCameraBackend;
+    use super::panel::Panels;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    let temp = TestTempDir::new("camera-flash-from-the-app");
+    let led = temp.path().join("white-flash-brightness");
+    std::fs::write(&led, "0").unwrap();
+    let (tools, _) = fake_camera_tools(temp.path(), &led);
+    let bin = std::path::PathBuf::from(&tools);
+    let log = temp.path().join("events.log");
+    let write_tool = |name: &str, body: String| {
+        let path = bin.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_tool("gst-inspect-1.0", "exit 0".into());
+    // The viewfinder streams small pictures until it is stopped; a photo notes the LED at its beginning and its end.
+    write_tool(
+        "gst-launch-1.0",
+        format!(
+            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{log}'; LED='{led}'; out=; stream=0\n\
+             for a in \"$@\"; do case \"$a\" in location=*) out=\"${{a#location=}}\";; fdsink) stream=1;; esac; done\n\
+             if [ $stream = 0 ]; then\n\
+               first=$(cat \"$LED\"); sleep 0.1; echo \"photo $first $(cat \"$LED\")\" >> \"$LOG\"\n\
+               printf '\\377\\330\\377\\376\\000\\007photo\\377\\331' > \"$out\"; exit 0\n\
+             fi\n\
+             trap 'exit 0' INT TERM; echo \"viewfinder $(cat \"$LED\")\" >> \"$LOG\"\n\
+             while :; do printf '\\377\\330\\377\\300\\000\\013\\010\\002\\200\\001\\150\\001\\001\\021\\000\\377\\331'; sleep 0.02; done",
+            log = log.display(),
+            led = led.display()
+        ),
+    );
+    let backend = LinuxCameraBackend::new(
+        Some(temp.path().to_path_buf()),
+        Some(tools),
+        Duration::from_secs(10),
+    )
+    .with_quirks(reference_pack_quirks())
+    .with_flash_leds(vec![led.clone()])
+    .with_viewfinder_idle(Duration::from_secs(10));
+    let controller = Arc::new(CameraController::with_backend(
+        Arc::new(backend),
+        temp.path().join("camera.json"),
+        temp.path().join("Pictures/Camera"),
+    ));
+    let panels = Panels::new();
+    let events = || std::fs::read_to_string(&log).unwrap_or_default();
+
+    for (mode, during) in [("on", "180"), ("auto", "180"), ("off", "0")] {
+        std::fs::write(&log, "").unwrap();
+        for request in [
+            serde_json::json!({"action": "start_viewfinder", "lens": "back"}),
+            serde_json::json!({"action": "preview_frame"}),
+            serde_json::json!({"action": "set_settings", "flash": mode}),
+            serde_json::json!({"action": "capture_photo"}),
+        ] {
+            let command: CameraCommand = serde_json::from_value(request.clone()).unwrap();
+            controller
+                .run(command, "ui", &panels)
+                .await
+                .unwrap_or_else(|error| panic!("{mode}: {request}: {error}"));
+        }
+        // Without a flash the picture may come straight from the viewfinder.
+        assert!(
+            if during == "0" {
+                !events().contains("180")
+            } else {
+                events().contains(&format!("photo {during} {during}\n"))
+            },
+            "flash {mode}: {}",
+            events()
+        );
+        assert_eq!(std::fs::read_to_string(&led).unwrap().trim(), "0");
+    }
+}
+
 #[test]
 fn discovery_keeps_the_last_camera_list_and_never_reads_libcamera_sensors_as_raw_v4l2() {
     use super::camera::CameraBackend;
