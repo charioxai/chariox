@@ -47,6 +47,10 @@ test('row 1448 the worker turns a picture into RGB as the standard says, repeate
    const right=[l+1.596027*v,l-.391762*u-.812968*v,l+2.017232*u,255].map(value=>Math.max(0,Math.min(255,value)));
    right.forEach((value,i)=>assert.ok(Math.abs(data[(y*width+x)*4+i]-value)<=1,`pixel ${x},${y} channel ${i}: ${data[(y*width+x)*4+i]} instead of ${value}`));
   }
+  // The next picture differs in one luma pixel of row 2 and in the colour of rows 2 and 3 at the end: the rest stays, that changes.
+  const changed=i=>i===2*width+5?40:i===luma+luma/4+15?60:byte(i),second=new Uint8ClampedArray((await own.convert(decoded(width,height,changed),width,height)).data);
+  const fresh=(await new OwnColours().convert(decoded(width,height,changed),width,height)).data;assert.deepEqual(second,fresh);
+  assert.deepEqual((await own.convert(frame,width,height)).data,(await new OwnColours().convert(frame,width,height)).data,'and back again');
   for(const other of [{format:'NV12'},{colorSpace:{matrix:'bt709',fullRange:false}},{colorSpace:{matrix:'smpte170m',fullRange:true}},{visibleRect:{x:0,y:2,width,height}}])assert.equal(own.accepts({...frame,...other},width,height),false);
  }finally{delete globalThis.ImageData;}
 });

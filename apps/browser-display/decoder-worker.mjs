@@ -1,9 +1,9 @@
 // MP-08/MP-10/MP-11: one worker, eight repair chains and a <=3 video queue.
 /** Row 1448: without a graphics card the browser turns a video picture into RGB only with the help of the page's main thread,
- * and right after a click that is busy replacing the page copy. This does it in the worker alone. Pages are mostly flat:
- * four pixels like the four before them are copied. */
+ * and right after a click that is busy replacing the page copy. This does it in the worker alone. Rows like those of the
+ * picture before keep their pixels, and as pages are mostly flat, four pixels like the four before them are copied. */
 class OwnColours {
- constructor(){this.raw=null;this.pixels=null;}
+ constructor(){this.next=null;this.last=null;this.pixels=null;this.known=false;}
  accepts(frame,width,height){
   const part=frame.visibleRect,colour=frame.colorSpace;
   return frame.format==='I420'&&width%4===0&&height%2===0&&part?.width===width&&part.height===height&&!part.x&&!part.y&&colour?.fullRange===false&&colour.matrix==='smpte170m';
@@ -11,16 +11,21 @@ class OwnColours {
  async convert(frame,width,height){
   const luma=width*height,chroma=width/2;
   if(this.pixels?.width!==width||this.pixels.height!==height){
-   this.raw=new Uint8Array(luma*3/2);this.fours=new Uint32Array(this.raw.buffer,0,luma/4);this.twos=new Uint16Array(this.raw.buffer);
+   const planes=()=>{const raw=new Uint8Array(luma*3/2);return {raw,fours:new Uint32Array(raw.buffer,0,luma/4),twos:new Uint16Array(raw.buffer)};};
+   this.next=planes();this.last=planes();this.known=false;
    this.pixels=new ImageData(width,height);this.words=new Uint32Array(this.pixels.data.buffer);
    const table=(from,by,add=0)=>Int32Array.from({length:256},(_,i)=>Math.round((i-from)*by*65536)+add);
    this.y=table(16,1.164384,32768);this.rv=table(128,1.596027);this.gu=table(128,-.391762);this.gv=table(128,-.812968);this.bu=table(128,2.017232);
    this.clamp=Uint8Array.from({length:1024},(_,i)=>Math.max(0,Math.min(255,i-384)));
   }
-  const {raw,fours,twos,words,y,rv,gu,gv,bu,clamp}=this;
+  const {next,last,known,words,y,rv,gu,gv,bu,clamp}=this,{raw,fours,twos}=next;
   await frame.copyTo(raw,{layout:[{offset:0,stride:width},{offset:luma,stride:chroma},{offset:luma*5/4,stride:chroma}]});
+  const same=(now,before,from,to)=>{while(from<to&&now[from]===before[from])from++;return from===to;};
+  let colours=false;
   for(let row=0;row<height;row++){
    let at=row*width,u=luma+(row>>1)*chroma,v=u+luma/4,four=0,us=-1,vs=0;
+   if(row%2===0)colours=known&&same(twos,last.twos,u>>1,u+chroma>>1)&&same(twos,last.twos,v>>1,v+chroma>>1);
+   if(colours&&same(fours,last.fours,at>>2,at+width>>2))continue;
    for(const end=at+width;at<end;at+=4,u+=2,v+=2){
     const nextFour=fours[at>>2],nextUs=twos[u>>1],nextVs=twos[v>>1];
     if(nextFour===four&&nextUs===us&&nextVs===vs){words[at]=words[at-4];words[at+1]=words[at-3];words[at+2]=words[at-2];words[at+3]=words[at-1];continue;}
@@ -31,6 +36,7 @@ class OwnColours {
     }
    }
   }
+  this.next=last;this.last=next;this.known=true;
   return this.pixels;
  }
 }
