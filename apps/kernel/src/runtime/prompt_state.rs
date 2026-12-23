@@ -657,6 +657,13 @@ impl PromptStateOwner {
                 None
             }
         };
+        if !matches!(delivery, RemotePromptDelivery::WaitingForMemory(_)) {
+            // The worker answered: nothing behind this prompt waits for that machine any more. A
+            // mark left there would start the next one even after this one failed.
+            for prompt in &mut queued {
+                prompt.set_launch_wait(None);
+            }
+        }
         if !commit(current, &state.queued_prompts, next.clone(), queued.clone())? {
             return Ok(None);
         }

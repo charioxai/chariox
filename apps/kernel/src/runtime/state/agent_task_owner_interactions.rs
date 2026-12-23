@@ -224,6 +224,29 @@ impl KernelRuntimeOwnedState {
         Ok(false)
     }
 
+    /// True while this agent has an open blocked task that a later turn may not replace: its own
+    /// question, a goal or open work. The person's next message starts the queue behind any other
+    /// one, and the turn that starts retires it (`retire_superseded_restart_task`).
+    pub(super) fn agent_has_blocked_task_a_message_keeps(
+        &self,
+        room: &str,
+        agent_id: &str,
+    ) -> Result<bool, DaemonError> {
+        for task in self
+            .durable_state_store
+            .agent_unfinished_tasks(room, Some(agent_id))?
+        {
+            if (task.owner_action
+                == Some(crate::durable_state::agent_lifecycle::TaskOwnerAction::Question)
+                || task.owns_unfinished_work())
+                && self.blocked_task_is_open(&task)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// True while this agent has a committed leased turn ending whose post-commit steps
     /// (including blocking the task on refusal) have not finished yet.
     pub(super) fn agent_has_pending_remote_prompt_settlement(

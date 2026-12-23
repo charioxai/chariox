@@ -226,6 +226,7 @@ impl DaemonApp {
             session_id,
             agent_id,
             crate::runtime::prompt_state::TurnTake::Any,
+            None,
         )
     }
 
@@ -239,12 +240,18 @@ impl DaemonApp {
         session_id: &str,
         agent_id: &str,
         take: crate::runtime::prompt_state::TurnTake,
+        turn_run_id: Option<&str>,
     ) -> Result<PromptQueueItem, DaemonError> {
         let session = self.sessions.get_session(session_id)?;
-        let provider_run_id = self
-            .providers
-            .get_run_for_agent(session_id, agent_id)
-            .map(|run| run.id().to_string());
+        // A stopped turn's run may have ended before the turn does, and the agent then has no
+        // current run: the turn keeps the name of the run it ran on. A home finds its turn's end
+        // by that name.
+        let provider_run_id = turn_run_id.map(str::to_string).or_else(|| {
+            self.providers
+                .get_run_for_agent(session_id, agent_id)
+                .map(|run| run.id().to_string())
+        });
+        let settled_run_id = provider_run_id.clone();
         let removal = self
             .prompt_state_owner
             .begin_turn_removal(&session, agent_id, None, take, |taken| {
@@ -292,7 +299,12 @@ impl DaemonApp {
                 }),
             );
         }
-        self.record_cancelled_prompt_settlement(session_id, agent_id, &ended_turn.prompt);
+        self.record_cancelled_prompt_settlement(
+            session_id,
+            agent_id,
+            &ended_turn.prompt,
+            settled_run_id.as_deref(),
+        );
         self.prompt_state_owner
             .release_ended_turn(session_id, agent_id, ended_turn.prompt.id());
         Ok(ended_turn.prompt)
@@ -406,10 +418,21 @@ impl DaemonApp {
         session_id: &str,
         agent_id: &str,
     ) -> Result<PromptQueueItem, DaemonError> {
+        self.prompt_owner_finalize_cancellation_of_run(session_id, agent_id, None)
+    }
+
+    /// `turn_run_id` is the run the stopped turn ran on, where the caller knows it.
+    pub(crate) fn prompt_owner_finalize_cancellation_of_run(
+        &mut self,
+        session_id: &str,
+        agent_id: &str,
+        turn_run_id: Option<&str>,
+    ) -> Result<PromptQueueItem, DaemonError> {
         self.prompt_owner_end_turn(
             session_id,
             agent_id,
             crate::runtime::prompt_state::TurnTake::Cancelling,
+            turn_run_id,
         )
     }
 
@@ -418,21 +441,18 @@ impl DaemonApp {
         session_id: &str,
         agent_id: &str,
         prompt: &PromptQueueItem,
+        provider_run_id: Option<&str>,
     ) {
-        let provider_run_id = self
-            .providers
-            .get_run_for_agent(session_id, agent_id)
-            .map(|run| {
-                super::clear_claude_context_delivery_for_settled_prompt(&run, prompt.id());
-                run.id().to_string()
-            });
+        if let Some(run) = provider_run_id.and_then(|id| self.providers.get_run(id).ok()) {
+            super::clear_claude_context_delivery_for_settled_prompt(&run, prompt.id());
+        }
         let settled_at_ms = crate::session::unix_epoch_ms();
         self.operational_history_store().record_prompt_settlement(
             self.history_archive_enabled(),
             session_id,
             agent_id,
             prompt.id(),
-            provider_run_id.as_deref(),
+            provider_run_id,
             settled_at_ms,
             "cancelled",
             None,
@@ -441,9 +461,7 @@ impl DaemonApp {
             .record_prompt_settlement(
                 session_id,
                 agent_id,
-                provider_run_id
-                    .as_deref()
-                    .unwrap_or("provider-run-cancelled"),
+                provider_run_id.unwrap_or("provider-run-cancelled"),
                 prompt,
                 settled_at_ms,
                 Some(prompt.created_at_ms()),

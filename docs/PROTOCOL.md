@@ -9652,6 +9652,12 @@ and execution lease before reporting `provider_memory_wait` to the home kernel.
 The receipt carries no worker provider run. The home kernel can recover a lost
 response by querying this receipt, then return the same prompt to its queue.
 
+A worker that is stopping for a restart answers the same way: `waiting_for_memory` and
+`provider_memory_wait` then mean that nothing of the prompt ran and that it waits for
+that machine. The home kernel keeps the prompt in its place and sends it again until the
+restarted worker takes it. Once the worker accepts or rejects the prompt, the home kernel
+clears `launch_wait` from the prompts behind it.
+
 ### Machine acquisition for the owner and their agents — local 1014 / relay peer 451
 
 `MachineAcquisition { action }` is the owner's acquisition request, and the request an agent acting for the owner through an

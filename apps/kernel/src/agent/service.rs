@@ -65,13 +65,52 @@ impl AgentService {
         self.create_agents_with_operation(requests, sessions, "create agents")
     }
 
+    /// The agent `request` would create now. It is not in the Room: `create_placed_agent` puts
+    /// it there once its worker has it.
+    pub(crate) fn draft_agent(
+        &mut self,
+        request: CreateAgentRequest,
+        sessions: &SessionService,
+    ) -> Result<AgentInstance, DaemonError> {
+        let mut drafts = self.admit_agents(vec![request], sessions, "create agent")?;
+        Ok(drafts.remove(0))
+    }
+
+    /// Creates the drafted agent with its worker. The Room is checked again: it may have ended,
+    /// or taken the alias, while the worker answered.
+    pub(crate) fn create_placed_agent(
+        &mut self,
+        request: CreateAgentRequest,
+        draft: &AgentInstance,
+        binding: RemoteAgentBinding,
+        sessions: &mut SessionService,
+    ) -> Result<AgentInstance, DaemonError> {
+        let mut agent = self
+            .admit_agents(vec![request], sessions, "create agent")?
+            .remove(0);
+        agent.take_identity(draft);
+        agent.set_remote_execution(Some(binding));
+        Ok(self
+            .insert_admitted_agents(vec![agent], sessions)?
+            .remove(0))
+    }
+
     fn create_agents_with_operation(
         &mut self,
         requests: Vec<CreateAgentRequest>,
         sessions: &mut SessionService,
         operation: &'static str,
     ) -> Result<Vec<AgentInstance>, DaemonError> {
-        let mut requests = requests;
+        let agents = self.admit_agents(requests, sessions, operation)?;
+        self.insert_admitted_agents(agents, sessions)
+    }
+
+    fn admit_agents(
+        &mut self,
+        mut requests: Vec<CreateAgentRequest>,
+        sessions: &SessionService,
+        operation: &'static str,
+    ) -> Result<Vec<AgentInstance>, DaemonError> {
         for request in &mut requests {
             request.alias = normalize_agent_alias(request.alias.take());
         }
@@ -166,7 +205,18 @@ impl AgentService {
             agent.set_max_context_tokens(request.max_context_tokens);
             created_agents.push(agent);
         }
+        Ok(created_agents)
+    }
 
+    fn insert_admitted_agents(
+        &mut self,
+        created_agents: Vec<AgentInstance>,
+        sessions: &mut SessionService,
+    ) -> Result<Vec<AgentInstance>, DaemonError> {
+        let Some(first) = created_agents.first() else {
+            return Ok(created_agents);
+        };
+        let session = sessions.get_session(first.session_id())?;
         let new_focus_target =
             new_agent_focus_target(&created_agents).map(|agent| agent.id().to_string());
         let focused_agent_id = new_focus_target

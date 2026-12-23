@@ -621,16 +621,74 @@ impl KernelRuntimeState {
                 Err(error) => Err(self.discard_unused_checkouts(checkout, error)),
             };
         }
-        if let Some(worker_ref) = request.kernel_ref.clone() {
-            self.prepare_claude_login_for_worker(&request, &worker_ref)
-                .await?;
+        let worker_ref = request.kernel_ref.clone().unwrap_or_default();
+        self.prepare_claude_login_for_worker(&request, &worker_ref)
+            .await?;
+        if worker_ref.trim() == self.owned.config_projection.snapshot().daemon_id {
+            return self
+                .with_app_side_effect(|app| {
+                    crate::app::KernelSessionService::new(app)
+                        .spawn_agent_authorized(request, &|| {
+                            self.authorize_current_external_command()
+                        })
+                })
+                .await;
         }
-        self.with_app_side_effect(|app| {
-            self.authorize_current_external_command()?;
-            crate::app::KernelSessionService::new(app)
-                .spawn_agent_authorized(request, &|| self.authorize_current_external_command())
-        })
+        // A caller that goes away must not leave an agent on the worker that no Room has.
+        let state = self.clone();
+        tokio::spawn(Box::pin(async move {
+            state.place_agent_on_worker(request, &worker_ref).await
+        }))
         .await
+        .map_err(|error| DaemonError::LocalTransport {
+            operation: "agent.spawn",
+            message: format!("placing the agent on its worker failed: {error}"),
+        })?
+    }
+
+    /// The worker may be waiting for this kernel at the same moment, so the app lock is free
+    /// while it answers.
+    async fn place_agent_on_worker(
+        &self,
+        request: crate::agent::CreateAgentRequest,
+        worker_ref: &str,
+    ) -> Result<crate::agent::AgentInstance, DaemonError> {
+        let (obligation, mut plan) = self
+            .with_authorized_app_side_effect(|app| {
+                crate::app::KernelSessionService::new(app).begin_remote_spawn(request, worker_ref)
+            })
+            .await?;
+        let authorizer = self.clone();
+        plan.authorizer = Arc::new(move || authorizer.authorize_current_external_command());
+        let placed = Box::pin(plan.execute()).await;
+        let (result, unused) = self
+            .with_app_side_effect(|app| {
+                let (agent, unused) = match placed {
+                    Ok(placed) => match self
+                        .authorize_current_external_command()
+                        .and_then(|()| app.commit_remote_agent_spawn(&placed))
+                    {
+                        Ok(agent) => (Ok(agent), None),
+                        Err(refusal) => {
+                            let refused = crate::app::KernelSessionService::new(app)
+                                .refuse_placed_spawn(obligation.as_deref(), refusal);
+                            return (refused, Some(placed));
+                        }
+                    },
+                    Err(error) => (Err(error), None),
+                };
+                let result = crate::app::KernelSessionService::new(app).finish_remote_spawn(
+                    obligation.as_deref(),
+                    worker_ref,
+                    agent,
+                );
+                (result, unused)
+            })
+            .await;
+        if let Some(unused) = unused {
+            Box::pin(unused.release()).await;
+        }
+        result
     }
 
     /// A sub-agent's explicit folder stays in its parent's folders or Git repository (A5).
@@ -918,31 +976,10 @@ impl KernelRuntimeState {
         self.owned
             .ensure_agent_owner(agent.id(), caller_user_id, "destroy agent")?;
         self.authorize_destroy(cascade)?;
-        // Relay projection ingestion also owns the app lock. Keep the worker
-        // acknowledgement and home deletion in one critical section so an
-        // already-admitted snapshot cannot revive the run after it is ended.
         // Local deletion retains its app-lock-independent owned-state path.
         let destroyed = if agent.remote_execution().is_some() {
-            let state = self.clone();
-            let agent_id = agent_id.to_owned();
-            let caller_user_id = caller_user_id.to_owned();
-            // A private connector owns a current-thread runtime. Its reader and
-            // writer must keep polling while synchronous cleanup waits for ACKs.
-            self.with_app_side_effect_blocking(move |app| {
-                state.authorize_destroy(cascade)?;
-                crate::app::KernelSessionService::new(app)
-                    .destroy_agent_worker_execution_authorized(&agent, &|| {
-                        state.authorize_destroy(cascade)
-                    })
-                    .map_err(|error| DaemonError::AgentWorkerCleanup {
-                        agent_id: agent_id.clone(),
-                        source: Box::new(error),
-                    })?;
-                // Worker cleanup has committed. Finish home deletion under the
-                // same app lock so a queued projection cannot revive the run.
-                state.owned.destroy_agent(&agent_id, &caller_user_id)
-            })
-            .await?
+            self.destroy_agent_on_worker(&agent, caller_user_id, cascade)
+                .await?
         } else {
             self.owned.destroy_agent(agent_id, caller_user_id)?
         };
@@ -981,6 +1018,64 @@ impl KernelRuntimeState {
         Ok(destroyed)
     }
 
+    /// The worker ends the agent first. Relay projection ingestion also owns the app lock, so
+    /// the home deletes under it: an already-admitted snapshot cannot revive the ended run. A
+    /// prompt that met the ended lease meanwhile may have renewed it; then the new one ends too.
+    async fn destroy_agent_on_worker(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        caller_user_id: &str,
+        cascade: bool,
+    ) -> Result<crate::agent::AgentInstance, DaemonError> {
+        let agent_id = agent.id();
+        let mut binding = agent.remote_execution().cloned();
+        loop {
+            if let Some(leased) = &binding {
+                self.authorize_destroy(cascade)?;
+                self.end_worker_execution(leased, &|| self.authorize_destroy(cascade))
+                    .await
+                    .map_err(|error| DaemonError::AgentWorkerCleanup {
+                        agent_id: agent_id.to_owned(),
+                        source: Box::new(error),
+                    })?;
+            }
+            let step = self
+                .with_app_side_effect(|app| {
+                    let now = app
+                        .agents()
+                        .get_agent(agent_id)?
+                        .remote_execution()
+                        .cloned();
+                    let lease = |binding: &Option<crate::agent::RemoteAgentBinding>| {
+                        binding.as_ref().map(|b| b.execution_lease_id.clone())
+                    };
+                    if now.is_some() && lease(&now) != lease(&binding) {
+                        return Ok(Err(now));
+                    }
+                    self.owned.destroy_agent(agent_id, caller_user_id).map(Ok)
+                })
+                .await?;
+            match step {
+                Ok(destroyed) => return Ok(destroyed),
+                Err(renewed) => binding = renewed,
+            }
+        }
+    }
+
+    /// Ends the leased agent and its lease; the app lock is free while the worker answers.
+    pub(super) async fn end_worker_execution(
+        &self,
+        binding: &crate::agent::RemoteAgentBinding,
+        authorize: &(dyn Fn() -> Result<(), DaemonError> + Send + Sync),
+    ) -> Result<(), DaemonError> {
+        let plan = self
+            .with_app_side_effect(|app| app.prepare_remote_execution_cleanup(binding))
+            .await;
+        let result = Box::pin(plan.execute(authorize)).await;
+        self.with_app_side_effect(|app| app.commit_remote_execution_cleanup(result))
+            .await
+    }
+
     fn authorize_destroy(&self, cascade: bool) -> Result<(), DaemonError> {
         if cascade {
             self.authorize_current_external_response()
@@ -1006,14 +1101,8 @@ impl KernelRuntimeState {
             let Some(binding) = agent.remote_execution() else {
                 continue;
             };
-            let plan = self
-                .with_app_side_effect(|app| app.prepare_remote_execution_cleanup(binding))
-                .await;
-            let result = plan
-                .execute(&|| self.authorize_current_external_command())
-                .await;
             let released = self
-                .with_app_side_effect(|app| app.commit_remote_execution_cleanup(result))
+                .end_worker_execution(binding, &|| self.authorize_current_external_command())
                 .await;
             if let Err(error) = released {
                 crate::logging::error_with_fields(

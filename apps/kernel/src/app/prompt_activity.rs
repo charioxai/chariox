@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::runtime::workspace_coordinator::{WorkspaceClaimGuard, WorkspaceOperationClaimSnapshot};
 use crate::session::{PromptOrigin, PromptQueueItem};
@@ -643,9 +643,64 @@ fn merge_active_turn_start(
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PromptActivityStore {
     inner: Arc<Mutex<BTreeMap<String, ActivePromptState>>>,
+    /// Runs whose output was taken from their program and is not stored yet.
+    output_being_stored: Arc<Mutex<BTreeSet<String>>>,
+}
+
+/// Output on its way from a program to history. Its turn is not over before this is dropped.
+pub(crate) struct OutputBeingStored {
+    store: PromptActivityStore,
+    provider_run_id: String,
+}
+
+impl Drop for OutputBeingStored {
+    fn drop(&mut self) {
+        // The silence that ends a turn begins once its output is stored.
+        if let Some(last_output_at) = self
+            .store
+            .write()
+            .get_mut(&self.provider_run_id)
+            .and_then(|state| state.last_output_at.as_mut())
+        {
+            *last_output_at = Instant::now();
+        }
+        self.store
+            .output_being_stored()
+            .remove(&self.provider_run_id);
+    }
 }
 
 impl PromptActivityStore {
+    /// Call it under the app lock that took the output, so that no one sees the turn in between.
+    pub(crate) fn store_output(&self, provider_run_id: &str) -> OutputBeingStored {
+        self.output_being_stored()
+            .insert(provider_run_id.to_string());
+        OutputBeingStored {
+            store: self.clone(),
+            provider_run_id: provider_run_id.to_string(),
+        }
+    }
+
+    fn output_being_stored(&self) -> MutexGuard<'_, BTreeSet<String>> {
+        self.output_being_stored
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn output_quiet_after_response(
+        &self,
+        provider_run_id: &str,
+        quiet_for: Duration,
+    ) -> bool {
+        !self.output_being_stored().contains(provider_run_id)
+            && self.read().get(provider_run_id).is_some_and(|state| {
+                state.saw_response_content
+                    && state
+                        .last_output_at
+                        .is_some_and(|last_output_at| last_output_at.elapsed() >= quiet_for)
+            })
+    }
+
     pub(crate) fn take_failed_provider_tools(
         &self,
         provider_run_id: &str,

@@ -120,6 +120,12 @@ pub(crate) fn close() {
     CLOSED.store(true, Ordering::Release);
 }
 
+/// The next program of a hot reload starts with its spawns open.
+#[cfg(test)]
+pub(crate) fn reopen() {
+    CLOSED.store(false, Ordering::Release);
+}
+
 /// What the spawn owner starts. The stop's close refuses every spawn, never
 /// the in-place exec of the next kernel program: a hot reload execs it after
 /// its stop began, as the stop's last step.
@@ -129,8 +135,13 @@ enum Start {
     NextProgram,
 }
 
+/// Whether the kernel has begun to stop, for its end or for a hot reload.
+pub(crate) fn closed() -> bool {
+    CLOSED.load(Ordering::Acquire)
+}
+
 fn refused(start: Start) -> bool {
-    start == Start::Spawn && CLOSED.load(Ordering::Acquire)
+    start == Start::Spawn && closed()
 }
 
 // Keep shell/native entry policies aligned with the standard pre-exec hook.

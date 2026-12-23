@@ -15,6 +15,61 @@ use super::*;
 #[path = "relay_peer_runtime_state/provider_account_tests.rs"]
 mod remote_provider_account_tests;
 
+#[cfg(test)]
+#[path = "relay_peer_runtime_state/stopping_worker_tests.rs"]
+mod stopping_worker_tests;
+
+/// Lets a test replace the worker's program inside the admission of a leased prompt. The cut
+/// admission fails without another durable write, as in a process that is gone.
+#[cfg(test)]
+pub(crate) mod admission_cut {
+    use crate::error::DaemonError;
+    use tokio::sync::oneshot;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Point {
+        /// The receipt names the provider run; the worker has no prompt of its own yet.
+        RunBound,
+        /// The turn is started; the home has no answer yet.
+        TurnStarted,
+    }
+
+    type Cut = (Point, oneshot::Sender<()>, oneshot::Receiver<()>);
+    static NEXT: std::sync::Mutex<Option<Cut>> = std::sync::Mutex::new(None);
+
+    /// Cuts the next admission at `point`: the receiver tells when it is there, the sender ends
+    /// it.
+    pub(crate) fn next_admission(point: Point) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, is_reached) = oneshot::channel();
+        let (program_gone, is_gone) = oneshot::channel();
+        *NEXT.lock().unwrap() = Some((point, reached, is_gone));
+        (is_reached, program_gone)
+    }
+
+    pub(super) async fn at(point: Point) -> Result<(), DaemonError> {
+        let cut = NEXT.lock().unwrap().take_if(|(next, ..)| *next == point);
+        let Some((_, reached, is_gone)) = cut else {
+            return Ok(());
+        };
+        let _ = reached.send(());
+        let _ = is_gone.await;
+        Err(DaemonError::LocalTransport {
+            operation: "submit remote leased prompt",
+            message: "the worker's program was replaced".to_string(),
+        })
+    }
+}
+
+/// Why an admission failed once it had a provider run. A stopping kernel starts no provider: the
+/// prompt never reached one, and the provider's setup is not the reason.
+fn failed_admission(error: &DaemonError) -> LeasedPromptRejection {
+    if crate::process_spawn::closed() {
+        LeasedPromptRejection::NotReceived
+    } else {
+        LeasedPromptRejection::from_error(error)
+    }
+}
+
 impl KernelRuntimeState {
     async fn update_relay_leased_prompt_admission_receipt(
         &self,
@@ -36,6 +91,43 @@ impl KernelRuntimeState {
             )
         })
         .await
+    }
+
+    /// Ends an admission that failed before it had a provider run, and returns what the home is
+    /// told. A stopping kernel only makes the prompt wait: nothing of it ran, and the home sends
+    /// it again to the next program, in its place before the messages behind it.
+    async fn refuse_leased_prompt_before_its_run(
+        &self,
+        leased_agent_id: &str,
+        home_prompt_id: Option<&str>,
+        error: DaemonError,
+    ) -> Result<DaemonError, DaemonError> {
+        let Some(home_prompt_id) = home_prompt_id else {
+            return Ok(error);
+        };
+        let (phase, answer) = if crate::process_spawn::closed() {
+            let machine = self.machine_name();
+            (
+                WorkerPromptReceiptPhase::WaitingForMemory,
+                super::provider_turn_admission::provider_memory_wait_error(format!(
+                    "Waiting for {}",
+                    machine.as_deref().unwrap_or("the other machine")
+                )),
+            )
+        } else {
+            (
+                WorkerPromptReceiptPhase::Rejected(LeasedPromptRejection::from_error(&error)),
+                error,
+            )
+        };
+        self.update_relay_leased_prompt_admission_receipt(
+            leased_agent_id,
+            home_prompt_id,
+            phase,
+            None,
+        )
+        .await?;
+        Ok(answer)
     }
 
     /// The computer's name now, read without the app lock: a heartbeat must not wait behind work that holds it.
@@ -955,18 +1047,13 @@ impl KernelRuntimeState {
         {
             Ok(prepared) => prepared,
             Err(error) => {
-                if let Some(home_prompt_id) = context_for_prepare.as_deref().filter(|_| new_receipt)
-                {
-                    self.update_relay_leased_prompt_admission_receipt(
+                let error = self
+                    .refuse_leased_prompt_before_its_run(
                         &leased_agent_id,
-                        home_prompt_id,
-                        WorkerPromptReceiptPhase::Rejected(LeasedPromptRejection::from_error(
-                            &error,
-                        )),
-                        None,
+                        context_for_prepare.as_deref().filter(|_| new_receipt),
+                        error,
                     )
                     .await?;
-                }
                 if matches!(
                     &error,
                     DaemonError::LocalTransport {
@@ -994,16 +1081,13 @@ impl KernelRuntimeState {
             })
             .await
         {
-            if let Some(home_prompt_id) = home_prompt_id.as_deref().filter(|_| new_receipt) {
-                self.update_relay_leased_prompt_admission_receipt(
+            return Err(self
+                .refuse_leased_prompt_before_its_run(
                     &leased_agent_id,
-                    home_prompt_id,
-                    WorkerPromptReceiptPhase::Rejected(LeasedPromptRejection::from_error(&error)),
-                    None,
+                    home_prompt_id.as_deref().filter(|_| new_receipt),
+                    error,
                 )
-                .await?;
-            }
-            return Err(error);
+                .await?);
         }
         // The worker owns the deadline: a request the home sent before it can arrive after it.
         self.ensure_leased_prompt_before_deadline(
@@ -1034,20 +1118,13 @@ impl KernelRuntimeState {
                 {
                     Ok(run) => run.id().to_string(),
                     Err(error) => {
-                        if let Some(home_prompt_id) =
-                            home_prompt_id.as_deref().filter(|_| new_receipt)
-                        {
-                            self.update_relay_leased_prompt_admission_receipt(
+                        return Err(self
+                            .refuse_leased_prompt_before_its_run(
                                 &leased_agent_id,
-                                home_prompt_id,
-                                WorkerPromptReceiptPhase::Rejected(
-                                    LeasedPromptRejection::from_error(&error),
-                                ),
-                                None,
+                                home_prompt_id.as_deref().filter(|_| new_receipt),
+                                error,
                             )
-                            .await?;
-                        }
-                        return Err(error);
+                            .await?);
                     }
                 }
             }
@@ -1068,9 +1145,10 @@ impl KernelRuntimeState {
             )
             .await?;
         }
+        #[cfg(test)]
+        admission_cut::at(admission_cut::Point::RunBound).await?;
         let finish_leased_agent_id = leased_agent_id.clone();
         let finish_home_prompt_id = home_prompt_id.clone();
-        let finish_provider_run_id = provider_run_id.clone();
         let outcome = self
             .with_app_side_effect(move |app| {
                 let backing_session_id = prepared.leased_agent.backing_session_id.clone();
@@ -1108,9 +1186,7 @@ impl KernelRuntimeState {
                     self.update_relay_leased_prompt_admission_receipt(
                         &finish_leased_agent_id,
                         home_prompt_id,
-                        WorkerPromptReceiptPhase::Rejected(LeasedPromptRejection::from_error(
-                            &error,
-                        )),
+                        WorkerPromptReceiptPhase::Rejected(failed_admission(&error)),
                         None,
                     )
                     .await?;
@@ -1126,15 +1202,8 @@ impl KernelRuntimeState {
                     .map(|_| (run, outcome));
             }
         }
-        if let Some(home_prompt_id) = finish_home_prompt_id.as_deref().filter(|_| new_receipt) {
-            self.update_relay_leased_prompt_admission_receipt(
-                &finish_leased_agent_id,
-                home_prompt_id,
-                WorkerPromptReceiptPhase::Accepted,
-                Some(finish_provider_run_id.clone()),
-            )
-            .await?;
-        }
+        #[cfg(test)]
+        admission_cut::at(admission_cut::Point::TurnStarted).await?;
         Ok((run, outcome))
     }
 
@@ -1525,17 +1594,20 @@ impl KernelRuntimeState {
                 }
             }
         }
-        self.with_app_side_effect(move |app| {
-            let mut runtime = RemoteLeaseRuntime::new(app);
-            runtime.drain_acknowledged_leased_runtime_projection(
-                &leased_agent_id,
-                &provider_run_id,
-                pump_output,
-                replay_settled_completion,
-                acknowledged_projection_sequence,
-            )
-        })
-        .await
+        let drained = self
+            .with_app_side_effect(|app| {
+                let mut runtime = RemoteLeaseRuntime::new(app);
+                runtime.drain_acknowledged_leased_runtime_projection(
+                    &leased_agent_id,
+                    &provider_run_id,
+                    pump_output,
+                    replay_settled_completion,
+                    acknowledged_projection_sequence,
+                )
+            })
+            .await;
+        self.owned.skill_receipts.settled(&leased_agent_id).await;
+        drained
     }
 
     pub(crate) async fn project_relay_remote_runtime_projection(

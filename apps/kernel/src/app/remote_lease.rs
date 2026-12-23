@@ -28,6 +28,7 @@ mod prompt_lifecycle;
 mod provider_account;
 mod provider_capacity;
 mod provider_run;
+mod queued_prompt_stop;
 mod relay_context;
 mod skill_sync;
 mod turn_capacity;

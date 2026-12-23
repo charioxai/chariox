@@ -1529,6 +1529,53 @@ async fn leased_agents_are_spawned_and_destroyed_through_peer_transport() {
         assert_eq!(RemoteLeaseRuntime::new(&mut app).leased_agent_count(), 1);
     }
 
+    // A stop for an agent this worker knows nothing of, not even its owner, is answered with its
+    // absence: the home waits for that before it goes on. An agent of another home stays refused.
+    let refused_stop = |leased_agent_id: String| {
+        let (app_a, state_a) = (Arc::clone(&app_a), Arc::clone(&state_a));
+        let worker = config_b.daemon_id.clone();
+        async move {
+            match send_peer_request_via_relay(
+                &app_a,
+                &state_a,
+                ClientTarget {
+                    daemon_id: Some(worker),
+                    daemon_alias: None,
+                },
+                RelayPeerRequest::CancelLeasedPrompt {
+                    leased_agent_id,
+                    home_prompt_id: "home-prompt".to_string(),
+                    worker_provider_run_id: "worker-run".to_string(),
+                },
+            )
+            .await
+            {
+                Err(crate::error::DaemonError::RelayTransport {
+                    code, retryable, ..
+                }) => (code, retryable),
+                other => panic!("the stop should be refused: {other:?}"),
+            }
+        }
+    };
+    assert_eq!(
+        refused_stop("leased-agent-lost-with-its-records".to_string()).await,
+        ("leased_agent_not_found".to_string(), false)
+    );
+    {
+        let mut app = app_b.lock().await;
+        RemoteLeaseRuntime::new(&mut app)
+            .set_execution_lease_home_kernel_for_test(&lease.id, "daemon-other-home");
+    }
+    assert_eq!(
+        refused_stop(leased_agent.id.clone()).await,
+        ("unauthorized".to_string(), false)
+    );
+    {
+        let mut app = app_b.lock().await;
+        RemoteLeaseRuntime::new(&mut app)
+            .set_execution_lease_home_kernel_for_test(&lease.id, &config_a.daemon_id);
+    }
+
     let destroyed = send_peer_request_via_relay(
         &app_a,
         &state_a,

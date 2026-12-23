@@ -332,39 +332,6 @@ impl KernelRuntimeState {
         Ok(settlement)
     }
 
-    async fn refresh_remote_agent_binding_for_steer(
-        &self,
-        agent_id: &str,
-        expected_binding: &crate::agent::RemoteAgentBinding,
-    ) -> Result<crate::agent::AgentInstance, DaemonError> {
-        let expected_binding = expected_binding.clone();
-        let agent_id = agent_id.to_string();
-        self.authorize_current_external_command()?;
-        let mut plan = self
-            .with_authorized_app_side_effect(move |app| {
-                app.prepare_remote_agent_binding_refresh(&agent_id, &expected_binding)
-            })
-            .await?;
-        let authorizer = self.clone();
-        plan.authorizer = Arc::new(move || authorizer.authorize_current_external_command());
-        let refresh = crate::app::DaemonApp::execute_remote_agent_binding_refresh(plan).await?;
-        let (committed, binding_committed) = self
-            .with_app_side_effect(|app| match self.authorize_current_external_command() {
-                Ok(()) => app.commit_remote_agent_binding_refresh(&refresh),
-                Err(error) => (Err(error), false),
-            })
-            .await;
-        match committed {
-            Ok(agent) => Ok(agent),
-            Err(error) => {
-                if !binding_committed {
-                    crate::app::DaemonApp::cleanup_remote_agent_binding_refresh(&refresh).await;
-                }
-                Err(error)
-            }
-        }
-    }
-
     pub(in crate::runtime::state) async fn steer_remote_agent_message(
         &self,
         session_id: &str,
@@ -917,7 +884,7 @@ impl KernelRuntimeState {
                 if let Some(mut submission) =
                     owned.submit_remote_prepared_prompt_with_queue_policy(&prepared, allow_queue)?
                 {
-                    self.finish_owned_prompt_submission(&mut submission, false)
+                    self.finish_owned_prompt_submission(&mut submission, prepared.force_queue)
                         .await?;
                     self.spawn_remote_prompt_projection_drain_if_needed(&submission);
                     return Ok(submission);
@@ -1002,8 +969,11 @@ impl KernelRuntimeState {
                                 allow_queue,
                             )?
                         {
-                            self.finish_owned_prompt_submission(&mut submission, false)
-                                .await?;
+                            self.finish_owned_prompt_submission(
+                                &mut submission,
+                                prepared.force_queue,
+                            )
+                            .await?;
                             self.spawn_remote_prompt_projection_drain_if_needed(&submission);
                             return Ok(submission);
                         }
@@ -1157,6 +1127,33 @@ impl KernelRuntimeState {
                     // A previous promotion may have failed while retaining an idle
                     // run. Admission preserves FIFO; retry preparation off the lane.
                     self.spawn_idle_local_prompt_queue_promotion(session_id, agent_id)?;
+                }
+                // A failed turn holds the queue of an agent on another machine too. The next
+                // message lets it go on; that message is accepted, whatever this finds.
+                // On this machine only the person's own message replaces the stopped turn.
+                if !parked_by_caller
+                    && !crate::scheduler::runtime::is_workflow_prompt_attachment(
+                        prompt.source_attachment_id(),
+                    )
+                    && prompt.launch_wait().is_none()
+                    && (self
+                        .owned
+                        .agent_store
+                        .get_agent(agent_id)?
+                        .remote_execution()
+                        .is_some()
+                        || (prompt.comes_from_person()
+                            && self
+                                .owned
+                                .agent_has_open_blocked_task(session_id, agent_id)?))
+                {
+                    if let Err(error) = self.resume_idle_agent_queue(
+                        session_id,
+                        agent_id,
+                        prompt.comes_from_person(),
+                    ) {
+                        tracing::warn!(%error, session_id, agent_id, "could not start the waiting messages behind a stopped turn");
+                    }
                 }
                 return Ok(());
             }

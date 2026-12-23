@@ -535,7 +535,7 @@ async fn send_now_that_the_provider_refuses_keeps_the_message_and_delivers_it_on
             probe
                 .wait_for_submit_count(1, Duration::from_secs(10))
                 .await;
-            assert_eq!(probe.submitted_prompt_ids(), [queued.clone()]);
+            assert_eq!(probe.submitted_prompt_ids(), std::slice::from_ref(&queued));
             // The write is over once the provider is free again.
             drop(rig.lanes.acquire(&rig.run_id).await);
             assert!(

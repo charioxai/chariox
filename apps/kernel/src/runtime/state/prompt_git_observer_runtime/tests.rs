@@ -753,6 +753,114 @@ async fn assert_pending_git_snapshot_finalizes_canonical_turn(steering: bool) {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// Row 1896: the picture of a turn that a restart dispatched again was still pending when the
+/// next turn ended. It was stored then and named as the latest turn, so the end of the next
+/// turn never reached its home.
+#[tokio::test]
+async fn a_late_picture_of_a_resumed_turn_does_not_hide_the_end_of_the_next_turn() {
+    let root = crate::test_support::TestTempDir::new("resumed-turn-picture");
+    init_repo_with_file(root.path(), "src/lib.rs", "seed\n");
+    let mut app = crate::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+        .expect("daemon bootstrap should succeed");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(crate::session::CreateSessionRequest::new(
+            root.path().to_string_lossy(),
+            root.path().to_string_lossy(),
+        ))
+        .expect("session should be created");
+    let provider_run = app
+        .providers
+        .start_run_provider_only(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "codex",
+                "default",
+                "gpt-5",
+            )
+            .with_agent_id(agent.id())
+            .with_working_directory(root.path().to_path_buf()),
+        )
+        .expect("provider should start")
+        .into_run();
+    app.update_provider_run_projection(provider_run.clone());
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+
+    // The restarted kernel has no active turn for the prompt it dispatches again.
+    assert!(runtime.owned.active_turns.get(provider_run.id()).is_none());
+    runtime
+        .observe_git_before_prompt_dispatch(
+            &crate::app::KernelPromptDispatch {
+                session_id: session.id().to_string(),
+                provider_run_id: provider_run.id().to_string(),
+                agent_id: agent.id().to_string(),
+                prompt_id: "resumed-prompt".to_string(),
+                target_active_prompt_id: None,
+                source_attachment_id: "attachment-1".to_string(),
+                prompt: "first".to_string(),
+                hidden_system_context: String::new(),
+                attachments: Vec::new(),
+                prompt_origin: crate::session::PromptOrigin::Chariox,
+                external_provider: None,
+                external_provider_session_id: None,
+                external_provider_turn_id: None,
+                steering: false,
+            },
+            &provider_run,
+        )
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+    let next_prompt = crate::session::PromptQueueItem::new(
+        "next-prompt",
+        "attachment-1",
+        agent.id(),
+        "again",
+        crate::session::PromptStatus::Running,
+    );
+    let next_started_at_ms = crate::session::unix_epoch_ms();
+    runtime
+        .owned
+        .completed_git_turn_snapshots
+        .record_prompt_settlement(
+            session.id(),
+            agent.id(),
+            provider_run.id(),
+            &next_prompt,
+            next_started_at_ms,
+            Some(next_started_at_ms),
+            crate::git_observer::CompletedTurnSettlementStatus::Completed,
+        );
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    // Ending the next turn also stores the picture that was still pending.
+    runtime
+        .observe_git_after_completed_prompt(
+            Some(session.id()),
+            Some(provider_run.id()),
+            &next_prompt,
+        )
+        .await;
+    assert_eq!(
+        runtime
+            .owned
+            .git_turn_snapshots
+            .get_for_provider_run(provider_run.id()),
+        None,
+        "the pending picture should have been stored"
+    );
+
+    assert_eq!(
+        runtime
+            .owned
+            .completed_git_turn_snapshots
+            .latest_projection_for_agent(session.id(), agent.id())
+            .expect("a turn ended")
+            .prompt_id,
+        "next-prompt"
+    );
+}
+
 #[tokio::test]
 async fn pending_git_snapshot_waits_for_prompt_owner_when_session_mirror_is_stale() {
     let root = std::env::temp_dir().join(format!(

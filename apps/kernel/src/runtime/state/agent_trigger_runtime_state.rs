@@ -843,6 +843,17 @@ impl KernelRuntimeState {
         session_id: &str,
         agent_id: &str,
     ) -> Result<(), DaemonError> {
+        self.resume_idle_agent_queue(session_id, agent_id, false)
+    }
+
+    /// `person_sent`: the person just sent this agent a message. It replaces a stopped turn, as a
+    /// message to an agent with an empty queue does.
+    pub(super) fn resume_idle_agent_queue(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        person_sent: bool,
+    ) -> Result<(), DaemonError> {
         let session = self.owned.session_store.get_session(session_id)?;
         let (active, queued) = self
             .owned
@@ -851,9 +862,14 @@ impl KernelRuntimeState {
         if active.is_some() || queued.is_empty() {
             return Ok(());
         }
-        if self
-            .owned
-            .agent_has_open_blocked_task(session_id, agent_id)?
+        let held = if person_sent {
+            self.owned
+                .agent_has_blocked_task_a_message_keeps(session_id, agent_id)?
+        } else {
+            self.owned
+                .agent_has_open_blocked_task(session_id, agent_id)?
+        };
+        if held
             || self
                 .owned
                 .agent_has_pending_remote_prompt_settlement(session_id, agent_id)?
@@ -1513,9 +1529,9 @@ pub(super) mod tests {
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Meanwhile {
-        ThePersonStopsTheTurn,
-        TheTurnEnds,
-        TheTerminalIsGone,
+        PersonStopsTheTurn,
+        TurnEnds,
+        TerminalIsGone,
     }
 
     /// "Send now" on a Claude that shows `question` (or none), with something in between.
@@ -1541,17 +1557,17 @@ pub(super) mod tests {
             claude.wait_for_attempt(runtime).await;
             let turns = &runtime.owned.prompt_state_owner;
             match meanwhile {
-                Meanwhile::ThePersonStopsTheTurn => {
+                Meanwhile::PersonStopsTheTurn => {
                     turns
                         .begin_cancelling_prompt_if_matches(&session, agent_id, None)
                         .expect("the running turn is stopped");
                 }
-                Meanwhile::TheTurnEnds => {
+                Meanwhile::TurnEnds => {
                     turns
                         .complete_active_prompt_only(&session, agent_id)
                         .expect("the running turn ends");
                 }
-                Meanwhile::TheTerminalIsGone => {
+                Meanwhile::TerminalIsGone => {
                     let mut app = runtime.app.lock().await;
                     app.pty_mut()
                         .remove_process_retrying(&waiting.run_id)
@@ -1590,7 +1606,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_turn_that_is_over_while_claude_waits_leaves_the_persons_message_waiting() {
         for question in [PERMISSION_OPEN, TRUST_QUESTION_OPEN] {
-            for meanwhile in [Meanwhile::ThePersonStopsTheTurn, Meanwhile::TheTurnEnds] {
+            for meanwhile in [Meanwhile::PersonStopsTheTurn, Meanwhile::TurnEnds] {
                 let (sent, _, shown, marker) = send_now_to_claude(question, meanwhile).await;
                 assert!(!sent, "{question} {meanwhile:?}: Claude never got it");
                 assert_eq!(marker, question, "nothing was typed");
@@ -1609,11 +1625,11 @@ pub(super) mod tests {
     async fn a_message_typed_into_claude_is_not_sent_again_when_the_rest_fails() {
         for (meanwhile, note) in [
             (
-                Meanwhile::ThePersonStopsTheTurn,
+                Meanwhile::PersonStopsTheTurn,
                 steer_delivery_notes::TURN_ENDED_FIRST,
             ),
             (
-                Meanwhile::TheTerminalIsGone,
+                Meanwhile::TerminalIsGone,
                 steer_delivery_notes::NOT_CONFIRMED_IN_TIME,
             ),
         ] {

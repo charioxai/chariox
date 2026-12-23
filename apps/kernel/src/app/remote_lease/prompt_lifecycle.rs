@@ -371,14 +371,17 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 execution_lease_id: Some(execution_lease_id.to_string()),
             });
         }
-        if held_lease.is_none() {
-            self.settle_interrupted_leased_prompt_admission(leased_agent_id, home_prompt_id)?;
-        }
+        let lease_held = held_lease.is_some();
+        self.settle_interrupted_leased_prompt_admission(
+            leased_agent_id,
+            home_prompt_id,
+            lease_held,
+        )?;
         if let Some(receipt) = self.leased_prompt_receipt(leased_agent_id, home_prompt_id)? {
             return Ok(receipt);
         }
         if self.leased_prompt_receipt_recorded(leased_agent_id, home_prompt_id) {
-            // A recorded receipt that reads as none (a completion of a later run) stays as it is.
+            // A recorded receipt that reads as none (a completion of an unknown run) stays as it is.
             return Err(DaemonError::LocalTransport {
                 operation: "reconcile leased prompt receipt",
                 message: "the worker receipt of this prompt is not settled yet".to_string(),
@@ -398,14 +401,17 @@ impl<'a> RemoteLeaseRuntime<'a> {
             })
     }
 
-    /// An admission whose leased agent the worker no longer holds was interrupted: the
-    /// reconciliation holds the admission lock, so none is still running, and none can start.
-    /// Its receipt tells how far it got. Before the provider run was bound the prompt never
-    /// reached the provider; after, the turn may have started and nothing will finish it.
+    /// An admission still open here was interrupted, by a restart or a hot reload that kept the
+    /// lease: the reconciliation holds the admission lock, so none is still running. Its receipt
+    /// tells how far it got. Before the provider run was bound the prompt never reached the
+    /// provider: while the lease is held it waits, and the home sends it again. After, the turn
+    /// may have started and nothing will finish it. One whose worker prompt exists is Accepted
+    /// already. One that waits was answered, not interrupted.
     fn settle_interrupted_leased_prompt_admission(
         &mut self,
         leased_agent_id: &str,
         home_prompt_id: &str,
+        lease_held: bool,
     ) -> Result<(), DaemonError> {
         let Some(record) = self
             .app
@@ -418,12 +424,20 @@ impl<'a> RemoteLeaseRuntime<'a> {
             WorkerPromptReceiptPhase::Accepted | WorkerPromptReceiptPhase::Rejected(_) => {
                 return Ok(())
             }
+            WorkerPromptReceiptPhase::WaitingForMemory if lease_held => return Ok(()),
             WorkerPromptReceiptPhase::WaitingForMemory => {
                 crate::transport::relay_peer::LeasedPromptRejection::NotReceived
             }
             WorkerPromptReceiptPhase::Dispatching => {
                 if record.receipt.worker_provider_run_id.is_some() {
                     crate::transport::relay_peer::LeasedPromptRejection::Interrupted
+                } else if lease_held {
+                    return self.update_leased_prompt_receipt(
+                        leased_agent_id,
+                        home_prompt_id,
+                        WorkerPromptReceiptPhase::WaitingForMemory,
+                        None,
+                    );
                 } else {
                     crate::transport::relay_peer::LeasedPromptRejection::NotReceived
                 }
@@ -477,8 +491,14 @@ impl<'a> RemoteLeaseRuntime<'a> {
                             })
                     {
                         // Admission proves acceptance, not permanent liveness. A
-                        // settled exact-run completion supersedes its Active projection.
-                        if completed.provider_run_id != projection.worker_provider_run_id
+                        // settled completion supersedes its Active projection: of the exact run, or
+                        // of the run a relaunch went on with. The receipt keeps the admitted run,
+                        // and a drain that names it is answered for the later one.
+                        if completed.provider_run_id
+                            != self.successor_provider_run_id(
+                                leased_agent,
+                                &projection.worker_provider_run_id,
+                            )
                             || !self
                                 .app
                                 .providers
@@ -1059,8 +1079,11 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 .get(&leased_agent.id, home)
                 .cloned()
         }) {
+            // Accepted together with its worker prompt: from here on the turn runs, also in the
+            // program a hot reload hands it to, and the home learns it from this receipt alone.
             receipt.backing_prompt_id = Some(accepted_prompt.id().to_string());
             receipt.receipt.worker_provider_run_id = Some(provider_run_id.clone());
+            receipt.receipt.phase = WorkerPromptReceiptPhase::Accepted;
             self.app.worker_prompt_receipts.persist(receipt)?;
         }
         let backing_active = self.app.prompt_owner_active_prompt_for_agent(
@@ -1665,11 +1688,28 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .ok_or_else(|| DaemonError::LeasedAgentNotFound {
                 leased_agent_id: leased_agent_id.to_string(),
             })?;
-        if let Some(cancellation) = self.stop_run_working_without_a_prompt(
+        // A relaunch keeps the home turn on a successor run. A home that has not heard of it, or
+        // ended the turn before it could, still names the ended run.
+        let stopped_run = self.run_a_stop_means(
             &leased_agent,
             expected_home_prompt_id,
             expected_worker_provider_run_id,
+        );
+        if let Some(cancellation) = self.stop_run_working_without_a_prompt(
+            &leased_agent,
+            expected_home_prompt_id,
+            &stopped_run,
         )? {
+            return Ok(cancellation);
+        }
+        if self.refuse_prompt_waiting_for_memory(&leased_agent, expected_home_prompt_id)? {
+            return Err(DaemonError::NoActivePrompt {
+                session_id: leased_agent.backing_session_id.clone(),
+            });
+        }
+        if let Some(cancellation) =
+            self.stop_queued_leased_prompt(&leased_agent, expected_home_prompt_id)?
+        {
             return Ok(cancellation);
         }
         // Completion projection retires the active binding before the home can
@@ -1681,7 +1721,8 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .as_ref()
             .is_some_and(|completion| {
                 completion.home_prompt_id.as_deref() == Some(expected_home_prompt_id)
-                    && completion.provider_run_id == expected_worker_provider_run_id
+                    && [expected_worker_provider_run_id, &stopped_run]
+                        .contains(&completion.provider_run_id.as_str())
                     && leased_agent.projected_completion_keys.contains(
                         &super::projection::leased_provider_run_completion_key(
                             &leased_agent,
@@ -1696,6 +1737,11 @@ impl<'a> RemoteLeaseRuntime<'a> {
             });
         }
         if leased_agent.active_home_prompt_id.as_deref() != Some(expected_home_prompt_id) {
+            if self.leased_turn_is_certainly_over(&leased_agent, expected_home_prompt_id)? {
+                return Err(DaemonError::NoActivePrompt {
+                    session_id: leased_agent.backing_session_id.clone(),
+                });
+            }
             return Err(DaemonError::LocalTransport {
                 operation: "cancel leased prompt",
                 message: "active home prompt did not match the cancellation identity".to_string(),
@@ -1737,11 +1783,10 @@ impl<'a> RemoteLeaseRuntime<'a> {
         let cancelled_run_matches = provider_run_id.is_none()
             && self
                 .cancelled_leased_prompt_provider_run_id(&leased_agent, &active_prompt)
-                .as_deref()
-                == Some(expected_worker_provider_run_id);
-        if provider_run_id.as_deref() != Some(expected_worker_provider_run_id)
-            && !cancelled_run_matches
-        {
+                .is_some_and(|run| {
+                    self.successor_provider_run_id(&leased_agent, &run) == stopped_run
+                });
+        if provider_run_id.as_deref() != Some(stopped_run.as_str()) && !cancelled_run_matches {
             return Err(DaemonError::LocalTransport {
                 operation: "cancel leased prompt",
                 message: "active worker provider run did not match the cancellation identity"
@@ -1767,7 +1812,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
         self.app.leased_workflow_turns.retain(|_, binding| {
             binding.leased_agent_id != leased_agent_id
                 || binding.home_prompt_id != expected_home_prompt_id
-                || binding.provider_run_id != expected_worker_provider_run_id
+                || binding.provider_run_id != stopped_run
         });
         Ok(cancellation)
     }
@@ -1880,6 +1925,18 @@ mod receipt_tests {
         leased_agent: &LeasedAgent,
         suffix: &str,
     ) -> (String, String) {
+        let (home_prompt_id, provider_run_id, outcome) =
+            offer_home_prompt(app, lease, leased_agent, suffix);
+        assert!(matches!(outcome, PromptSubmissionOutcome::Started { .. }));
+        (home_prompt_id, provider_run_id)
+    }
+
+    fn offer_home_prompt(
+        app: &mut crate::app::DaemonApp,
+        lease: &crate::execution_lease::ExecutionLease,
+        leased_agent: &LeasedAgent,
+        suffix: &str,
+    ) -> (String, String, PromptSubmissionOutcome) {
         let home_prompt_id = format!("home-prompt-{suffix}");
         let context = RemoteGitTurnContext {
             home_session_id: lease.home_session_id.clone(),
@@ -1908,16 +1965,176 @@ mod receipt_tests {
                 crate::extension::RemoteExtensionManifest::default(),
             )
             .expect("worker should accept the prompt");
-        assert!(matches!(outcome, PromptSubmissionOutcome::Started { .. }));
+        (home_prompt_id, provider_run_id, outcome)
+    }
+
+    fn reconciled_phase(
+        app: &mut crate::app::DaemonApp,
+        leased_agent_id: &str,
+        home_prompt_id: &str,
+    ) -> LeasedPromptReceiptPhase {
+        let lease_id = app
+            .leased_agents
+            .get(leased_agent_id)
+            .unwrap()
+            .lease_id
+            .clone();
         RemoteLeaseRuntime::new(app)
+            .reconcile_leased_prompt_receipt(leased_agent_id, home_prompt_id, &lease_id)
+            .expect("the worker should settle its receipt")
+            .phase
+    }
+
+    // A hot reload can take the worker's program between the turn's start and the answer to the
+    // home. The home then asks for the receipt, and must learn that the turn runs or has finished.
+    #[test]
+    fn a_turn_the_worker_started_is_accepted_without_its_answer_to_the_home() {
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let (leased, _, _, home_prompt, run) = submit_cancellable_prompt(&mut app, "answer-lost");
+        assert_eq!(
+            reconciled_phase(&mut app, &leased, &home_prompt),
+            LeasedPromptReceiptPhase::Active
+        );
+        RemoteLeaseRuntime::new(&mut app)
+            .settle_leased_prompt(&leased)
+            .expect("worker prompt should complete");
+        RemoteLeaseRuntime::new(&mut app)
+            .drain_leased_runtime_projection(&leased, &run, false)
+            .unwrap()
+            .expect("the finished turn should project");
+        assert_eq!(
+            reconciled_phase(&mut app, &leased, &home_prompt),
+            LeasedPromptReceiptPhase::Completed
+        );
+    }
+
+    // A hot reload keeps the lease, but not an admission that was still running: no worker
+    // prompt exists for it, so the home must not wait for its outcome for ever.
+    #[test]
+    fn an_admission_interrupted_under_a_held_lease_is_settled() {
+        use crate::transport::relay_peer::LeasedPromptRejection;
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let (leased, _, _, running, run) = submit_cancellable_prompt(&mut app, "interrupted");
+        let mut runtime = RemoteLeaseRuntime::new(&mut app);
+        for home_prompt in ["before-the-run", "after-the-run"] {
+            runtime
+                .begin_leased_prompt_receipt(&leased, home_prompt)
+                .unwrap();
+        }
+        runtime
             .update_leased_prompt_receipt(
-                &leased_agent.id,
-                &home_prompt_id,
-                WorkerPromptReceiptPhase::Accepted,
-                Some(&provider_run_id),
+                &leased,
+                "after-the-run",
+                WorkerPromptReceiptPhase::Dispatching,
+                Some(&run),
             )
             .unwrap();
-        (home_prompt_id, provider_run_id)
+        for (home_prompt, phase) in [
+            ("before-the-run", LeasedPromptReceiptPhase::WaitingForMemory),
+            (
+                "after-the-run",
+                LeasedPromptReceiptPhase::AdmissionRejected(LeasedPromptRejection::Interrupted),
+            ),
+            (running.as_str(), LeasedPromptReceiptPhase::Active),
+        ] {
+            assert_eq!(reconciled_phase(&mut app, &leased, home_prompt), phase);
+        }
+    }
+
+    // A program replaced while the provider started leaves the accepted message in the queue and no
+    // turn running. A stop that finds no turn must not leave it there: it would start later.
+    #[test]
+    fn a_stop_ends_a_leased_prompt_that_waits_in_the_queue() {
+        use crate::transport::relay_peer::LeasedPromptRejection;
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let (leased, session, agent, running, run) = submit_cancellable_prompt(&mut app, "runs");
+        let leased_agent = app.leased_agents.get(&leased).cloned().unwrap();
+        let lease = app
+            .execution_leases
+            .get(&leased_agent.lease_id)
+            .cloned()
+            .unwrap();
+        let stop_waiting = |app: &mut crate::app::DaemonApp, waiting: &str| {
+            assert_eq!(
+                app.prompt_owner_queued_prompt_count_for_agent(&session, &agent)
+                    .unwrap(),
+                1
+            );
+            let stopped = RemoteLeaseRuntime::new(app)
+                .cancel_leased_prompt(&leased, waiting, &run)
+                .expect("the worker stops the message that waits");
+            assert_eq!(
+                stopped.prompt.status(),
+                crate::session::PromptStatus::Cancelled
+            );
+            assert_eq!(
+                app.prompt_owner_queued_prompt_count_for_agent(&session, &agent)
+                    .unwrap(),
+                0,
+                "nothing is left that could start later"
+            );
+            assert_eq!(
+                reconciled_phase(app, &leased, waiting),
+                LeasedPromptReceiptPhase::AdmissionRejected(LeasedPromptRejection::NotReceived),
+                "the home learns that it is over"
+            );
+        };
+
+        let (behind, _, outcome) = offer_home_prompt(&mut app, &lease, &leased_agent, "behind");
+        assert!(matches!(outcome, PromptSubmissionOutcome::Queued { .. }));
+        stop_waiting(&mut app, &behind);
+        assert_eq!(
+            reconciled_phase(&mut app, &leased, &running),
+            LeasedPromptReceiptPhase::Active,
+            "the running turn goes on"
+        );
+
+        let (alone, _, _) = offer_home_prompt(&mut app, &lease, &leased_agent, "alone");
+        app.prompt_owner_complete_active_prompt_only(&session, &agent)
+            .unwrap();
+        app.leased_agents
+            .get_mut(&leased)
+            .unwrap()
+            .active_home_prompt_id = Some(alone.clone());
+        stop_waiting(&mut app, &alone);
+        assert!(app
+            .leased_agents
+            .get(&leased)
+            .unwrap()
+            .active_home_prompt_id
+            .is_none());
+    }
+
+    // A worker short of memory answers the home, which keeps the message and sends it again. That
+    // is over only when the lease is.
+    #[test]
+    fn a_prompt_that_waits_for_memory_is_settled_only_without_its_lease() {
+        use crate::transport::relay_peer::LeasedPromptRejection;
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let (leased, ..) = submit_cancellable_prompt(&mut app, "before-the-wait");
+        RemoteLeaseRuntime::new(&mut app)
+            .wait_for_leased_prompt_memory(&leased, "waits")
+            .unwrap();
+        assert_eq!(
+            reconciled_phase(&mut app, &leased, "waits"),
+            LeasedPromptReceiptPhase::WaitingForMemory
+        );
+        let lease_id = app.leased_agents.remove(&leased).unwrap().lease_id;
+        assert_eq!(
+            RemoteLeaseRuntime::new(&mut app)
+                .reconcile_leased_prompt_receipt(&leased, "waits", &lease_id)
+                .unwrap()
+                .phase,
+            LeasedPromptReceiptPhase::AdmissionRejected(LeasedPromptRejection::NotReceived)
+        );
     }
 
     // MP-08 / MP-10 / MP-11: queue admission journals the native invocation,
@@ -2027,6 +2244,321 @@ mod receipt_tests {
                 "mismatched cancellation must not change the active provider run"
             );
         }
+    }
+
+    /// The provider signs in again: its run ends and the turn goes on on a new one.
+    fn relaunch(app: &mut crate::app::DaemonApp, session: &str, agent: &str, run: &str) -> String {
+        app.providers
+            .terminate_run_provider_only(session, run)
+            .unwrap();
+        let request = crate::provider::LaunchProviderRequest::new(
+            session,
+            "managed-dev-stub",
+            "managed-dev-stub",
+            "default",
+            "sonnet",
+        )
+        .with_agent_id(agent);
+        let successor = app
+            .providers
+            .start_run_provider_only(request)
+            .unwrap()
+            .run()
+            .id()
+            .to_string();
+        app.providers.mark_run_running(&successor).unwrap();
+        assert_ne!(run, successor);
+        successor
+    }
+
+    // A relaunch after a provider sign-in keeps the turn on a new run. The home can end the turn
+    // before it hears of that: its stop still names the ended run and must reach the turn.
+    #[test]
+    fn a_stop_that_names_the_run_before_a_relaunch_stops_the_turn_on_its_successor() {
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let (leased, session, agent, home_prompt, first_run) =
+            submit_cancellable_prompt(&mut app, "relaunched");
+        let successor = relaunch(&mut app, &session, &agent, &first_run);
+
+        for process_is_gone in [false, false, true] {
+            if process_is_gone {
+                app.providers
+                    .terminate_run_provider_only(&session, &successor)
+                    .unwrap();
+            }
+            let stopped = RemoteLeaseRuntime::new(&mut app)
+                .cancel_leased_prompt(&leased, &home_prompt, &first_run)
+                .expect("the stop follows the turn to its new run, and may be repeated");
+            assert_eq!(
+                stopped.prompt.status(),
+                crate::session::PromptStatus::Cancelling
+            );
+        }
+        assert!(RemoteLeaseRuntime::new(&mut app)
+            .cancel_leased_prompt(&leased, "another-home-prompt", &first_run)
+            .is_err());
+    }
+
+    // The turn has ended on its new run and the home never got that answer: its stop must learn
+    // that the turn is over, or every next message to the agent waits for it in vain.
+    #[test]
+    fn a_stop_that_names_the_run_before_a_relaunch_learns_that_the_turn_is_over() {
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let (leased, session, agent, home_prompt, first_run) =
+            submit_cancellable_prompt(&mut app, "relaunched-and-over");
+        let successor = relaunch(&mut app, &session, &agent, &first_run);
+        RemoteLeaseRuntime::new(&mut app)
+            .complete_leased_prompt(&leased, &home_prompt, &successor)
+            .unwrap();
+        let ending = |app: &mut crate::app::DaemonApp| {
+            let (
+                _,
+                crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
+                    completions,
+                    ..
+                },
+            ) = RemoteLeaseRuntime::new(app)
+                .drain_leased_runtime_projection_with_recovery(&leased, &first_run, false, true)
+                .unwrap()
+                .expect("the worker answers for the run that carried the turn");
+            completions
+        };
+        let lost = ending(&mut app);
+        assert_eq!(lost.len(), 1, "{lost:?}");
+        assert_eq!(
+            lost[0].home_prompt_id.as_deref(),
+            Some(home_prompt.as_str())
+        );
+
+        let stopped = RemoteLeaseRuntime::new(&mut app).cancel_leased_prompt(
+            &leased,
+            &home_prompt,
+            &first_run,
+        );
+        assert!(
+            matches!(stopped, Err(DaemonError::NoActivePrompt { .. })),
+            "{stopped:?}"
+        );
+        assert_eq!(
+            ending(&mut app),
+            lost,
+            "the home can still fetch the ending"
+        );
+
+        // What the turn left running on the new run is stopped by the same stop.
+        start_background_command(&mut app, &session, &agent, &successor);
+        RemoteLeaseRuntime::new(&mut app)
+            .cancel_leased_prompt(&leased, &home_prompt, &first_run)
+            .expect("the background command of the turn is stopped");
+        assert!(app.providers.get_run_for_agent(&session, &agent).is_none());
+    }
+
+    // The provider signed in twice during one turn, and the home names the run in between: neither
+    // the receipt nor the ending knows that one.
+    #[test]
+    fn a_stop_that_names_the_run_between_two_relaunches_reaches_the_ended_turn() {
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let (leased, session, agent, home_prompt, first_run) =
+            submit_cancellable_prompt(&mut app, "relaunched-twice");
+        let middle_run = relaunch(&mut app, &session, &agent, &first_run);
+        let last_run = relaunch(&mut app, &session, &agent, &middle_run);
+        RemoteLeaseRuntime::new(&mut app)
+            .complete_leased_prompt(&leased, &home_prompt, &last_run)
+            .unwrap();
+        RemoteLeaseRuntime::new(&mut app)
+            .drain_leased_runtime_projection_with_recovery(&leased, &first_run, false, true)
+            .unwrap()
+            .expect("the ended turn should project");
+
+        let stopped = RemoteLeaseRuntime::new(&mut app).cancel_leased_prompt(
+            &leased,
+            &home_prompt,
+            &middle_run,
+        );
+        assert!(
+            matches!(stopped, Err(DaemonError::NoActivePrompt { .. })),
+            "{stopped:?}"
+        );
+        start_background_command(&mut app, &session, &agent, &last_run);
+        RemoteLeaseRuntime::new(&mut app)
+            .cancel_leased_prompt(&leased, &home_prompt, &middle_run)
+            .expect("the background command of the turn is stopped");
+        assert!(app.providers.get_run_for_agent(&session, &agent).is_none());
+    }
+
+    // The person stopped the message before the home knew its run, the run was replaced, and the
+    // turn ended there. That stop names no run, and must still learn that the turn is over.
+    #[test]
+    fn a_stop_without_a_run_learns_that_the_relaunched_turn_is_over() {
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let (leased, session, agent, home_prompt, first_run) =
+            submit_cancellable_prompt(&mut app, "stopped-without-a-run");
+        let successor = relaunch(&mut app, &session, &agent, &first_run);
+        let stop = |app: &mut crate::app::DaemonApp| {
+            RemoteLeaseRuntime::new(app).cancel_leased_prompt(&leased, &home_prompt, "no-run")
+        };
+        assert!(
+            matches!(stop(&mut app), Err(DaemonError::LocalTransport { .. })),
+            "the turn still runs"
+        );
+        RemoteLeaseRuntime::new(&mut app)
+            .complete_leased_prompt(&leased, &home_prompt, &successor)
+            .unwrap();
+        RemoteLeaseRuntime::new(&mut app)
+            .drain_leased_runtime_projection_with_recovery(&leased, &first_run, false, true)
+            .unwrap()
+            .expect("the ended turn should project");
+
+        let lease_id = app.leased_agents.get(&leased).unwrap().lease_id.clone();
+        let receipt = RemoteLeaseRuntime::new(&mut app)
+            .reconcile_leased_prompt_receipt(&leased, &home_prompt, &lease_id)
+            .expect("the receipt says that the turn is over");
+        assert_eq!(receipt.phase, LeasedPromptReceiptPhase::Completed);
+        assert_eq!(
+            receipt.worker_provider_run_id, first_run,
+            "a drain for the admitted run is answered for its successor"
+        );
+        let stopped = stop(&mut app);
+        assert!(
+            matches!(stopped, Err(DaemonError::NoActivePrompt { .. })),
+            "{stopped:?}"
+        );
+
+        // What the turn left running still writes: the home may not go on as if it were over.
+        start_background_command(&mut app, &session, &agent, &successor);
+        let stopped = stop(&mut app);
+        assert!(
+            matches!(stopped, Err(DaemonError::LocalTransport { .. })),
+            "{stopped:?}"
+        );
+        assert!(app.providers.get_run_for_agent(&session, &agent).is_some());
+    }
+
+    // The agent works on a later message and has dropped the ending of the one before it. A stop
+    // for that one must learn that it is over, and may not touch the later one.
+    #[test]
+    fn a_stop_for_an_earlier_turn_learns_that_it_is_over_while_a_later_one_runs() {
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let (leased, session, agent, earlier, run) = submit_cancellable_prompt(&mut app, "earlier");
+        complete_and_project(&mut app, &leased, &earlier, &run);
+        let leased_agent = app.leased_agents.get(&leased).cloned().unwrap();
+        let lease = app
+            .execution_leases
+            .get(&leased_agent.lease_id)
+            .cloned()
+            .unwrap();
+        let (later, _) = submit_home_prompt(&mut app, &lease, &leased_agent, "later");
+        let running = app
+            .prompt_owner_active_prompt_for_agent(&session, &agent)
+            .unwrap()
+            .unwrap();
+        assert!(app
+            .leased_agents
+            .get(&leased)
+            .unwrap()
+            .replayable_completion
+            .is_none());
+
+        for named_run in [run.as_str(), "no-run"] {
+            let stopped = RemoteLeaseRuntime::new(&mut app)
+                .cancel_leased_prompt(&leased, &earlier, named_run);
+            assert!(
+                matches!(stopped, Err(DaemonError::NoActivePrompt { .. })),
+                "{named_run}: {stopped:?}"
+            );
+        }
+        let stopped =
+            RemoteLeaseRuntime::new(&mut app).cancel_leased_prompt(&leased, "never-received", &run);
+        assert!(
+            matches!(stopped, Err(DaemonError::LocalTransport { .. })),
+            "a prompt this worker does not know is not over for certain: {stopped:?}"
+        );
+        assert_eq!(
+            app.prompt_owner_active_prompt_for_agent(&session, &agent)
+                .unwrap()
+                .unwrap(),
+            running
+        );
+        assert_eq!(
+            app.leased_agents
+                .get(&leased)
+                .unwrap()
+                .active_home_prompt_id
+                .as_deref(),
+            Some(later.as_str())
+        );
+    }
+
+    // Only a turn that can no longer start, run or write is over for certain.
+    #[test]
+    fn a_turn_that_may_still_run_is_never_called_over() {
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let (leased, session, agent, running, _) =
+            submit_cancellable_prompt(&mut app, "still-running");
+        let leased_agent = app.leased_agents.get(&leased).cloned().unwrap();
+        let lease = app
+            .execution_leases
+            .get(&leased_agent.lease_id)
+            .cloned()
+            .unwrap();
+        let (queued, _, outcome) =
+            offer_home_prompt(&mut app, &lease, &leased_agent, "still-queued");
+        assert!(matches!(outcome, PromptSubmissionOutcome::Queued { .. }));
+        let over = |app: &mut crate::app::DaemonApp, home_prompt: &str| {
+            let leased_agent = app.leased_agents.get(&leased).cloned().unwrap();
+            RemoteLeaseRuntime::new(app)
+                .leased_turn_is_certainly_over(&leased_agent, home_prompt)
+                .unwrap()
+        };
+        assert!(!over(&mut app, &running), "it is the agent's turn");
+        assert!(!over(&mut app, &queued), "it waits in the queue");
+        // The worker names another home prompt, but its own turn is still the first one.
+        app.leased_agents
+            .get_mut(&leased)
+            .unwrap()
+            .active_home_prompt_id = Some("another-home-prompt".into());
+        assert!(!over(&mut app, &running), "its own prompt is active");
+        app.leased_agents
+            .get_mut(&leased)
+            .unwrap()
+            .active_home_prompt_id = None;
+
+        // The turn is taken out while its end is written, and its end is not published at once.
+        let runtime_session = app.sessions.get_session(&session).unwrap();
+        let owner = app.prompt_state_owner.clone();
+        let removal = owner
+            .begin_turn_removal(
+                &runtime_session,
+                &agent,
+                None,
+                crate::runtime::prompt_state::TurnTake::Any,
+                |taken| crate::durable_prompt_state::EndedTurnSettlement {
+                    prompt: taken.clone(),
+                    provider_run_id: None,
+                    workflow_step: None,
+                    failure: None,
+                    failed_thread: None,
+                    provider_termination: None,
+                },
+            )
+            .unwrap();
+        let ended = removal.commit();
+        assert!(!over(&mut app, &running), "its end is not published yet");
+        owner.release_ended_turn(&session, &agent, ended.prompt.id());
+        assert!(over(&mut app, &running));
+        assert!(!over(&mut app, &queued), "it still waits in the queue");
     }
 
     #[test]
@@ -2195,19 +2727,21 @@ mod receipt_tests {
             ),
             "MP-08/MP-09/MP-10/MP-11: exact completed cancellation must report settlement"
         );
-        for (prompt, provider_run) in [
-            ("other-prompt", run.as_str()),
-            (home_prompt.as_str(), "other-run"),
-        ] {
-            assert!(matches!(
+        assert!(matches!(
+            RemoteLeaseRuntime::new(&mut app).cancel_leased_prompt(&leased, "other-prompt", &run),
+            Err(DaemonError::LocalTransport { .. })
+        ));
+        assert!(
+            matches!(
                 RemoteLeaseRuntime::new(&mut app).cancel_leased_prompt(
                     &leased,
-                    prompt,
-                    provider_run
+                    &home_prompt,
+                    "other-run"
                 ),
-                Err(DaemonError::LocalTransport { .. })
-            ));
-        }
+                Err(DaemonError::NoActivePrompt { .. })
+            ),
+            "the turn is over whatever run the stop names"
+        );
         assert!(app
             .prompt_owner_active_prompt_for_agent(&session, &agent)
             .unwrap()

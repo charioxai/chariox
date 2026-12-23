@@ -290,6 +290,8 @@ pub(crate) struct KernelRuntimeState {
     provider_history_appends: provider_history_runtime::ProviderHistoryAppends,
     in_flight_reads: Arc<in_flight_reads::InFlightReads>,
     leased_agent_operations: leased_agent_operations::LeasedAgentOperations,
+    /// By home agent id: one renewal of an agent's lease at a time.
+    remote_binding_renewals: leased_agent_operations::LeasedAgentOperations,
     detached_workflow_provider_launches: Arc<std::sync::Mutex<BTreeSet<String>>>,
     assistant_prewarm_claims: Arc<std::sync::Mutex<BTreeSet<String>>>,
     /// Recovery operations this kernel life dispatched. One from an earlier life has no provider
@@ -548,6 +550,7 @@ struct KernelRuntimeOwnedState {
     skill_inventories: Arc<skills_native_inventory::SkillInventories>,
     installed_skill_inventories: Arc<skills_installed_inventory::InstalledSkillInventories>,
     settled_worker_runs: Arc<skills_settled_worker_runs::SettledWorkerRuns>,
+    skill_receipts: Arc<skills_receipt_outbox::SkillReceiptOutbox>,
     owner_view: Arc<owner_view::OwnerView>,
     person_inbox_changes: Arc<RuntimeChangeSignal>,
     person_doc: Arc<person_doc::PersonDocLive>,
@@ -615,6 +618,8 @@ struct KernelRuntimeOwnedState {
     remote_prompt_projection_drains:
         remote_prompt_claim_runtime::RemotePromptProjectionDrainClaimStore,
     remote_prompt_projection_serial: Arc<remote_prompt_claim_runtime::RemotePromptProjectionSerialStore>,
+    /// Rung on every Stop of a remote turn.
+    remote_prompt_stopped: Arc<tokio::sync::Notify>,
     remote_prompt_recoveries: remote_prompt_claim_runtime::RemotePromptRecoveryClaimStore,
     remote_steer_receipt_reconciliations:
         Arc<std::sync::Mutex<BTreeSet<(String, String, String)>>>,
@@ -842,6 +847,9 @@ mod provider_stall;
 mod provider_substitute_runtime;
 mod provider_turn_admission;
 mod relay_peer_runtime_state;
+#[cfg(test)]
+pub(crate) use relay_peer_runtime_state::admission_cut;
+mod remote_binding_refresh;
 mod remote_completion_harvest;
 mod remote_native_provider_launch;
 mod remote_prompt_claim_runtime;
@@ -853,11 +861,14 @@ mod remote_prompt_lifecycle_runtime;
 mod remote_prompt_owned_state;
 mod remote_prompt_projection_drain_runtime;
 mod remote_prompt_receipt_reconciliation_runtime;
+mod remote_prompt_stop_runtime;
 mod remote_prompt_worker_submission_runtime;
 mod remote_provider_failure_runtime;
 #[cfg(test)]
 mod remote_queue_advance_tests;
 mod restart_recovery_runtime;
+#[cfg(test)]
+mod stopped_turn_queue_tests;
 mod worker_lease_trust;
 pub(crate) use restart_recovery_runtime::is_internal_recovery_prompt_attachment;
 mod agent_batch_runtime_state;
@@ -967,6 +978,7 @@ pub(crate) use voice_runtime::PromptAnswer;
 mod skills_dispatch;
 mod skills_installed_inventory;
 mod skills_native_inventory;
+mod skills_receipt_outbox;
 mod skills_remote;
 mod skills_settled_worker_runs;
 mod skills_subscription;
@@ -1423,6 +1435,7 @@ impl KernelRuntimeState {
             provider_history_appends: Default::default(),
             in_flight_reads: Default::default(),
             leased_agent_operations: leased_agent_operations::LeasedAgentOperations::default(),
+            remote_binding_renewals: leased_agent_operations::LeasedAgentOperations::default(),
             detached_workflow_provider_launches: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             assistant_prewarm_claims: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             restart_recovery_dispatched: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
@@ -1650,6 +1663,7 @@ impl KernelRuntimeState {
                 skill_inventories: Arc::default(),
                 installed_skill_inventories: Arc::default(),
                 settled_worker_runs: Arc::default(),
+                skill_receipts: Arc::default(),
                 owner_view: Arc::new(owner_view::OwnerView::default()),
                 person_inbox_changes,
                 person_doc: Arc::new(person_doc::PersonDocLive::new(
@@ -1712,6 +1726,7 @@ impl KernelRuntimeState {
                 kernel_presence_watch: Default::default(),
                 remote_prompt_projection_drains: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
                 remote_prompt_projection_serial: Arc::default(),
+                remote_prompt_stopped: Arc::default(),
                 remote_prompt_recoveries: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
                 remote_steer_receipt_reconciliations: Arc::new(std::sync::Mutex::new(
                     BTreeSet::new(),
