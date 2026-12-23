@@ -147,6 +147,27 @@ async fn a_follower_runs_only_while_somebody_watches_and_one_serves_every_watch(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_level_of_a_voice_reaches_the_lock_screen_without_the_pause_between_changes() {
+    let temp = TestTempDir::new("device-panel-talk");
+    let services = DeviceServices::new(DeviceEnvironment::without_buses(temp.path()));
+    let mut watch = services.follow(Followed::Area(DeviceArea::Lock));
+    for level in 1..=8 {
+        services.show_talk(Some(crate::local::LockTalk {
+            state: crate::local::LockTalkState::Listening,
+            words: String::new(),
+            levels: vec![level],
+        }));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), watch.changed())
+                .await
+                .is_ok(),
+            "level {level} waited for the pause"
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_made_through_the_kernel_is_said_and_one_nobody_watches_costs_nothing() {
     let temp = TestTempDir::new("device-panel-request");
     let services = DeviceServices::new(DeviceEnvironment::without_buses(temp.path()));

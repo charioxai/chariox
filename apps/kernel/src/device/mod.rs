@@ -759,7 +759,7 @@ impl DeviceServices {
 
     pub(crate) fn show_talk(&self, talk: Option<crate::local::LockTalk>) {
         if self.lock.set_talk(talk) {
-            self.panels.tell(Followed::Area(DeviceArea::Lock));
+            self.panels.tell_at_once(Followed::Area(DeviceArea::Lock));
         }
     }
 

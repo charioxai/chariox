@@ -146,6 +146,22 @@ impl Panels {
         }
     }
 
+    /// As `tell`, for what a person watches while they act, such as the level of their own voice: every change is
+    /// passed on when it is said. Whoever says them sets how often.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(crate) fn tell_at_once(&self, followed: Followed) {
+        let slot = &self.slots[followed.index()];
+        let watched = slot
+            .following
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .strong_count()
+            > 0;
+        if watched {
+            slot.changes.send_modify(|count| *count += 1);
+        }
+    }
+
     /// A mark of `followed` that moves with every change said for it and is never the mark of
     /// another run of the kernel.
     pub(crate) fn mark(&self, followed: Followed) -> String {

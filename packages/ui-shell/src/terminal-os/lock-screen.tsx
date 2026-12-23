@@ -180,7 +180,7 @@ function talkStatus(state: LockTalk["state"]): string {
   if (state === "heard") return "You said"
   if (state === "nothing_heard") return "Nothing heard."
   if (state === "no_microphone") return "The microphone gives no sound. Check that it is not muted."
-  if (state === "no_speech_model") return "Speech recognition is not set up yet. Unlock, then open Settings → Voice."
+  if (state === "no_speech_model") return "Unlock, then set up speech recognition in Settings → Voice."
   return "That did not work."
 }
 
