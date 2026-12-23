@@ -804,8 +804,10 @@ fn receive_credentials(fd: i32, providers: &mut [ProviderHandover]) {
         for (name, value) in runs.remove(&provider.run_id).unwrap_or_default() {
             credentials.insert(name, zeroize::Zeroizing::new(value));
         }
-        if let HandedOverProcess::Claude(claude) = &mut provider.process {
-            claude.set_credentials(credentials);
+        match &mut provider.process {
+            HandedOverProcess::Claude(claude) => claude.set_credentials(credentials),
+            HandedOverProcess::OpenCode { turn, .. } => turn.set_credentials(credentials),
+            HandedOverProcess::Codex { .. } | HandedOverProcess::Antigravity(_) => {}
         }
     }
 }
@@ -856,9 +858,10 @@ fn send_credentials(providers: &[ProviderHandover]) -> std::io::Result<Option<i3
             HandedOverProcess::Claude(claude) => {
                 Some((p.run_id.as_str(), claude.credentials().iter().collect()))
             }
-            HandedOverProcess::Codex { .. }
-            | HandedOverProcess::Antigravity(_)
-            | HandedOverProcess::OpenCode { .. } => None,
+            HandedOverProcess::OpenCode { turn, .. } => {
+                Some((p.run_id.as_str(), turn.credentials().iter().collect()))
+            }
+            HandedOverProcess::Codex { .. } | HandedOverProcess::Antigravity(_) => None,
         })
         .collect();
     let body = zeroize::Zeroizing::new(serde_json::to_vec(&runs)?);
@@ -1243,11 +1246,19 @@ pub(crate) fn take_opencode(run_id: &str) -> Option<crate::provider::OpenCodeHan
     }
 }
 
+/// Takes the turn over as the next program does, and returns what the handover file said.
 #[cfg(test)]
-pub(crate) fn adopt_opencode_for_tests(run_id: &str, turn: crate::provider::OpenCodeHandover) {
-    lock(&ADOPTING).insert(
-        run_id.to_string(),
-        HandedOverProcess::OpenCode {
+pub(crate) fn adopt_opencode_for_tests(
+    run_id: &str,
+    turn: crate::provider::OpenCodeHandover,
+) -> String {
+    let sent = [ProviderHandover {
+        session_id: String::new(),
+        agent_id: None,
+        run_id: run_id.to_string(),
+        runtime_mcp_auth_token: None,
+        identity: None,
+        process: HandedOverProcess::OpenCode {
             pty: crate::pty::PtyHandover {
                 master_fd: -1,
                 pid: 0,
@@ -1258,7 +1269,16 @@ pub(crate) fn adopt_opencode_for_tests(run_id: &str, turn: crate::provider::Open
             },
             turn: Box::new(turn),
         },
-    );
+        tree: None,
+        deferred_stop: false,
+    }];
+    let credentials = send_credentials(&sent).unwrap();
+    let file = serde_json::to_string(&sent).unwrap();
+    let mut received: Vec<ProviderHandover> = serde_json::from_str(&file).unwrap();
+    receive_credentials(credentials.unwrap(), &mut received);
+    let received = received.remove(0);
+    lock(&ADOPTING).insert(received.run_id, received.process);
+    file
 }
 
 /// A new run of a leased agent takes its reserved run's id: the home names it. A run whose

@@ -2,21 +2,23 @@
 //! gave the server, and whether the server speaks the version 2 interface.
 //!
 //! The password never enters the server's address, which logs and views show.
-//! A run keeps it in its private launch environment, so a restarted kernel
-//! finds it there again. Keyed by address, so a reused port replaces its entry.
+//! Keyed by address, so a reused port replaces its entry.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
 use base64::Engine as _;
 use rand::RngCore as _;
+use zeroize::Zeroizing;
+
+use crate::provider::ProviderCredentialEnvironment;
 
 /// OpenCode 2 reads its server password here; version 1 ignores it.
 pub(crate) const PASSWORD_ENV: &str = "OPENCODE_PASSWORD";
 
 #[derive(Default)]
 struct Server {
-    authorization: Option<String>,
+    password: Option<Zeroizing<String>>,
     version_2: bool,
 }
 
@@ -38,18 +40,29 @@ pub(super) fn new_password() -> String {
 
 /// Every later request to `base_url` carries this password.
 pub(crate) fn remember_password(base_url: &str, password: &str) {
-    // The user name is fixed: OpenCode knows no other.
-    let credentials =
-        base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}"));
     with_servers(|servers| {
         servers.insert(
             base_url.to_string(),
             Server {
-                authorization: Some(format!("Basic {credentials}")),
+                password: Some(Zeroizing::new(password.to_string())),
                 version_2: false,
             },
         );
     });
+}
+
+/// The password of the server at `base_url`, for the next kernel that takes the server over.
+pub(crate) fn credentials(base_url: &str) -> ProviderCredentialEnvironment {
+    let mut credentials = ProviderCredentialEnvironment::default();
+    with_servers(|servers| {
+        if let Some(password) = servers
+            .get(base_url)
+            .and_then(|server| server.password.clone())
+        {
+            credentials.insert(PASSWORD_ENV, password);
+        }
+    });
+    credentials
 }
 
 /// The `Authorization` header line for a request to `base_url`, or nothing.
@@ -57,8 +70,13 @@ pub(crate) fn authorization_header(base_url: &str) -> String {
     with_servers(|servers| {
         servers
             .get(base_url)
-            .and_then(|server| server.authorization.as_deref())
-            .map(|value| format!("Authorization: {value}\r\n"))
+            .and_then(|server| server.password.as_deref())
+            .map(|password| {
+                // The user name is fixed: OpenCode knows no other.
+                let credentials = base64::engine::general_purpose::STANDARD
+                    .encode(format!("opencode:{password}"));
+                format!("Authorization: Basic {credentials}\r\n")
+            })
             .unwrap_or_default()
     })
 }

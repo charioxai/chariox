@@ -34,6 +34,9 @@ pub(crate) struct OpenCodeHandover {
     active_prompt_usage_dirty: bool,
     #[serde(default)]
     version_2: bool,
+    // The server's password. Passed through memory, never through the handover file.
+    #[serde(skip)]
+    credentials: crate::provider::ProviderCredentialEnvironment,
 }
 
 impl OpenCodeHandover {
@@ -48,6 +51,18 @@ impl OpenCodeHandover {
     /// Whether the server speaks the interface of OpenCode 2.
     pub(crate) fn version_2(&self) -> bool {
         self.version_2
+    }
+
+    /// The password the running server was started with.
+    pub(crate) fn credentials(&self) -> &crate::provider::ProviderCredentialEnvironment {
+        &self.credentials
+    }
+
+    pub(crate) fn set_credentials(
+        &mut self,
+        credentials: crate::provider::ProviderCredentialEnvironment,
+    ) {
+        self.credentials = credentials;
     }
 }
 
@@ -80,6 +95,7 @@ pub(crate) fn hand_over_opencode_turn(
         active_prompt_message_usage: std::mem::take(&mut state.active_prompt_message_usage),
         active_prompt_usage_dirty: state.active_prompt_usage_dirty,
         version_2: crate::provider::opencode::server_access::is_version_2(&state.base_url),
+        credentials: crate::provider::opencode::server_access::credentials(&state.base_url),
     };
     // Close only the old SSE client reader; never abort the OpenCode server session.
     state.stop();
@@ -196,17 +212,16 @@ mod tests {
             OpenCodeEventSubscription::for_tests(rx),
         );
         before.note_prompt_submitted("user-1".into());
-        let handover = serde_json::to_vec(&hand_over_opencode_turn(before).unwrap()).unwrap();
-        // The new kernel knows nothing of the server but what it is handed.
-        server_access::note_version_2(&base_url, false);
+        let handover = hand_over_opencode_turn(before).unwrap();
+        assert!(!format!("{handover:?}").contains("made-up"));
+        // The next kernel plans the run anew, with a password the running server does not know.
+        server_access::remember_password(&base_url, "another");
         let run_id = format!("run-oc-v2-{}", rand::random::<u32>());
-        crate::hot_reload::adopt_opencode_for_tests(
-            &run_id,
-            serde_json::from_slice(&handover).unwrap(),
-        );
+        let file = crate::hot_reload::adopt_opencode_for_tests(&run_id, handover);
+        assert!(file.contains("sess-1") && !file.contains("made-up"));
         let env = [(
             server_access::PASSWORD_ENV.to_string(),
-            "made-up".to_string(),
+            "another".to_string(),
         )];
         let run = test_opencode_run_with_env(&run_id, &base_url, env.into());
 
@@ -214,7 +229,11 @@ mod tests {
 
         let request = server.join().unwrap();
         assert!(request.starts_with("GET /api/event "), "{request}");
-        assert!(request.contains("Authorization: Basic "), "{request}");
+        // "opencode:made-up", the password the server was started with.
+        assert!(
+            request.contains("Authorization: Basic b3BlbmNvZGU6bWFkZS11cA==\r\n"),
+            "{request}"
+        );
     }
 
     #[test]
