@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
-import test from "node:test"
+import test, { type TestContext } from "node:test"
 import { JSDOM } from "jsdom"
 import { act } from "react"
 
@@ -15,7 +15,8 @@ class StubResizeObserver {
   disconnect() {}
 }
 
-test("MP-08/MP-10 Row 1549: ChromeBand keeps fresh input behind an in-flight drained click batch", async t => {
+/** A mounted bar with one picture painted, and hands on its frames, its connection and the replies to its input. */
+async function mountBand(t: TestContext) {
   const dom = new JSDOM("<!doctype html><body></body>")
   Object.assign(globalThis, {
     IS_REACT_ACT_ENVIRONMENT: true,
@@ -91,12 +92,18 @@ test("MP-08/MP-10 Row 1549: ChromeBand keeps fresh input behind an in-flight dra
   let resolveNextFrame: ((painted: boolean) => void) | null = null
   let resolveDeferredClick: (() => void) | null = null
   let deferNextClick = false
+  let failNextClick: Error | null = null
 
   const attachDisplay = (async () => ({
     viewport,
     next: () => new Promise<boolean>(resolve => { resolveNextFrame = resolve }),
     input: (input: KernelBrowserInput) => {
       delivered.push(input)
+      if (input.kind === "click" && failNextClick) {
+        const error = failNextClick
+        failNextClick = null
+        return Promise.reject(error)
+      }
       if (input.kind === "click" && deferNextClick) {
         deferNextClick = false
         return new Promise<Record<string, never>>(resolve => {
@@ -133,43 +140,79 @@ test("MP-08/MP-10 Row 1549: ChromeBand keeps fresh input behind an in-flight dra
   })
   sink.focus()
 
-  // Paint initial frame so lastViewport is known, then drop transport so subsequent input queues in outbox.
+  const frame = () => act(async () => { resolveNextFrame!(true); for (let i = 0; i < 8; i += 1) await Promise.resolve() })
   assert.ok(resolveNextFrame, "display loop must wait for first frame")
-  await act(async () => { resolveNextFrame!(true); await Promise.resolve() })
-  await act(async () => { eventListener?.({ event: "display_transport_lost" }) })
+  await frame()
+  return {
+    frame,
+    lose: () => act(async () => { eventListener?.({ event: "display_transport_lost" }) }),
+    click: () => act(async () => { fireTrusted(canvas, "click", { clientX: 520, clientY: 63 }) }),
+    type: (text: string) => act(async () => { for (const data of text) fireTrusted(sink, "beforeinput", { inputType: "insertText", data }) }),
+    wait: (ms: number) => act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) }),
+    got: () => delivered.map(item => item.kind === "text" ? item.text : item.kind),
+    deferClick: () => { deferNextClick = true },
+    answerClick: () => act(async () => { assert.ok(resolveDeferredClick, "deferred click promise must be pending"); resolveDeferredClick(); for (let i = 0; i < 8; i += 1) await Promise.resolve() }),
+    failClick: () => { failNextClick = new Error("transport closed") },
+  }
+}
 
-  // Queue an omnibox click followed by text "abc" while disconnected.
-  await act(async () => {
-    fireTrusted(canvas, "click", { clientX: 520, clientY: 63 })
-    for (const ch of ["a", "b", "c"]) {
-      fireTrusted(sink, "beforeinput", { inputType: "insertText", data: ch })
-    }
-  })
-  assert.equal(delivered.length, 0, "input while disconnected waits in the outbox")
+test("MP-08/MP-10 Row 1549: ChromeBand keeps fresh input behind an in-flight drained click batch", async t => {
+  const band = await mountBand(t)
+  await band.lose()
+  await band.click()
+  await band.type("abc")
+  assert.deepEqual(band.got(), [], "input while disconnected waits in the outbox")
+  band.deferClick()
+  await band.wait(260)
+  await band.frame()
+  assert.deepEqual(band.got(), ["click"], "only the queued click should be in flight")
+  await band.type("d")
+  assert.deepEqual(band.got(), ["click"], "fresh key 'd' must wait behind the draining batch")
+  await band.answerClick()
+  assert.deepEqual(band.got(), ["click", "a", "b", "c", "d"], "fresh input typed during an in-flight click drain must stay behind the entire drained batch")
+})
 
-  // Reconnect: next frame triggers batch drain with the click reply held pending.
-  deferNextClick = true
-  await new Promise(resolve => setTimeout(resolve, 260))
-  await act(async () => { resolveNextFrame!(true); await Promise.resolve() })
-  assert.equal(delivered.length, 1, "only the queued click should be in flight")
-  assert.equal(delivered[0]?.kind, "click")
-  assert.ok(resolveDeferredClick, "deferred click promise must be pending")
+test("MP-08/MP-10 Row 1549: a click taken while the keys of a dropped one are ignored needs no further frame of a bar that stands still", async t => {
+  const band = await mountBand(t)
+  await band.lose()
+  await band.click()
+  await band.type("q")
+  await band.wait(2100)
+  await band.frame()
+  await band.type("q")
+  assert.deepEqual(band.got(), [], "the old click is too old and its keys are gone with it")
+  await band.click()
+  await band.type("hello")
+  await band.wait(300)
+  assert.deepEqual(band.got(), ["click", ..."hello"])
+  await band.type("!")
+  assert.equal(band.got().at(-1), "!", "the bar goes on taking input")
+})
 
-  // Type "d" while the replayed click reply is still pending: it must NOT overtake "a", "b", "c".
-  await act(async () => {
-    fireTrusted(sink, "beforeinput", { inputType: "insertText", data: "d" })
-  })
-  assert.equal(delivered.length, 1, "fresh key 'd' must wait behind the draining batch")
+test("MP-08/MP-10 Row 1549: keys behind a click that failed never reach the field that had the focus before", async t => {
+  const band = await mountBand(t)
+  await band.lose()
+  await band.click()
+  await band.type("ab")
+  band.failClick()
+  await band.wait(260)
+  await band.frame()
+  await band.type("c")
+  await band.wait(300)
+  assert.deepEqual(band.got(), ["click"])
+  await band.click()
+  await band.type("d")
+  await band.wait(300)
+  assert.deepEqual(band.got(), ["click", "click", "d"])
+})
 
-  // Release the deferred click and flush microtasks.
-  await act(async () => {
-    resolveDeferredClick!()
-    for (let i = 0; i < 8; i += 1) await Promise.resolve()
-  })
-
-  assert.deepEqual(
-    delivered.map(item => (item.kind === "text" ? item.text : item.kind)),
-    ["click", "a", "b", "c", "d"],
-    "fresh input typed during an in-flight click drain must stay behind the entire drained batch",
-  )
+test("MP-08/MP-10 Row 1549: a display that outlives a lost connection takes input again without a frame", async t => {
+  const band = await mountBand(t)
+  await band.lose()
+  await band.wait(2000)
+  await band.click()
+  await band.type("x")
+  assert.deepEqual(band.got(), [])
+  await band.wait(1300)
+  assert.deepEqual(band.got(), ["click", "x"])
 })

@@ -81,10 +81,12 @@ export class BandKeyOutbox {
     return true
   }
 
-  /** Re-queues items from an interrupted drain ahead of fresher input while preserving original deadlines. */
-  prepend(items: readonly KernelBrowserInput[], aim?: string): boolean {
-    if (items.length === 0) return true
+  /** Re-queues items from an interrupted drain ahead of fresher input while preserving original deadlines.
+   * `lostClick`: the click before them failed for good, so the keys up to the next click go with it. */
+  prepend(items: readonly KernelBrowserInput[], aim?: string, lostClick = false): boolean {
+    if (items.length === 0 && !lostClick) return true
     this.prune()
+    if (lostClick) this.lost = { at: this.options.now() }
     const existing = this.held
     this.held = []
     let accepted = true

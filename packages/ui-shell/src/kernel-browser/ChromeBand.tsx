@@ -37,6 +37,9 @@ function matchToolbar(screen: HTMLCanvasElement): void {
   } catch { /* an unreadable canvas keeps the surface colour */ }
 }
 
+/** How long after a lost connection a display that never ended counts as alive again. */
+const DISPLAY_OUTLIVES_MS = 3000
+
 /** (BROWSER-UX-14): the kernel Chrome's own tab strip and omnibox,
  * streamed as the protocol 519 `browser_chrome` region. The kernel binds the window,
  * crops the band and routes its input to the natively active Tab; this canvas only
@@ -96,9 +99,25 @@ export const ChromeBand = memo(function ChromeBand({ client, tabId, generation, 
     const interruption = interruptionNotice(message => inputError.current(message))
     const started = performance.now()
     // Input taken while the display reconnects, or refused because the band's Tab just closed, waits (bounded) and goes out in order once a frame is observed again.
-    let ready = false, draining = false, lastDrain = 0, heldAt: number | null = null
+    let ready = false, draining = false, lastDrain = 0, heldAt: number | null = null, flushTimer: ReturnType<typeof setTimeout> | undefined, outlivesTimer: typeof flushTimer
     const aimOf = (viewport: BrowserViewport | null) => viewport ? `${viewport.width}x${viewport.height}` : undefined
-    const markAway = () => { ready = false; outbox.away() }
+    const markAway = () => {
+      const lost = display
+      ready = false
+      outbox.away()
+      // A display that outlives the lost connection sends no picture while Chrome's bar stands still: it takes input again without one.
+      clearTimeout(outlivesTimer)
+      outlivesTimer = setTimeout(() => { if (active && lost && display === lost && !ready) { ready = true; flush() } }, DISPLAY_OUTLIVES_MS)
+    }
+    /** Held input goes out as soon as the band can take it, at most once per 250 ms: a bar that stands still paints no further frame to wait for. */
+    const flush = () => {
+      if (!active || !ready || !display || draining || flushTimer !== undefined || !outbox.pending) return
+      const wait = lastDrain + 250 - performance.now()
+      if (wait > 0) { flushTimer = setTimeout(() => { flushTimer = undefined; flush() }, wait); return }
+      lastDrain = performance.now()
+      deliverBatch(outbox.drain(aimOf(display.viewport ?? lastViewport.current)))
+      if (heldAt !== null) { emitBrowserDiagnostic(screen,{stage:"band_input_released",reason:"drained",elapsed_ms:Math.round(lastDrain-started),duration_ms:Math.round(lastDrain-heldAt)}); heldAt = null }
+    }
     const unwatchTransport = client.onKernelEvent?.(event => {
       if (active && (event.event === "display_transport_lost" || event.event === "transport_closed")) markAway()
     })
@@ -124,12 +143,13 @@ export const ChromeBand = memo(function ChromeBand({ client, tabId, generation, 
             if (aim) wheelHold.push(input, aim)
             return "failed" as const
           }
-          markAway()
+          outbox.away()
           if (!requeueOnRefusal) {
             setTimeout(() => { if (active && outbox.pending) inputError.current(browserInputWaiting(reason)) }, 3000)
             return "requeue" as const
           }
           if (outbox.push(input, aimOf(lastViewport.current))) {
+            flush()
             setTimeout(() => { if (active && outbox.pending) inputError.current(browserInputWaiting(reason)) }, 3000)
             return "failed" as const
           }
@@ -159,8 +179,8 @@ export const ChromeBand = memo(function ChromeBand({ client, tabId, generation, 
               if (outcome !== "ok") {
                 if (active) {
                   const aim = aimOf(lastViewport.current)
-                  const rest = outcome === "requeue" ? batch.slice(i) : batch.slice(i + 1)
-                  outbox.prepend(rest, aim)
+                  if (outcome === "requeue") outbox.prepend(batch.slice(i), aim)
+                  else outbox.prepend(batch.slice(i + 1), aim, item.kind === "click")
                 }
                 return
               }
@@ -170,6 +190,7 @@ export const ChromeBand = memo(function ChromeBand({ client, tabId, generation, 
           }
         } finally {
           draining = false
+          flush()
         }
       })()
     }
@@ -183,6 +204,7 @@ export const ChromeBand = memo(function ChromeBand({ client, tabId, generation, 
         }
         if (heldAt === null) { heldAt = performance.now(); emitBrowserDiagnostic(screen,{stage:"band_input_held",reason:!display?"no_display":!ready?"not_ready":draining?"draining":"pending",elapsed_ms:Math.round(heldAt-started)}) }
         if (!outbox.push(input, aimOf(lastViewport.current))) inputError.current(browserInputWaiting(lastFailure))
+        flush()
         return
       }
       void deliver(input)
@@ -221,9 +243,7 @@ export const ChromeBand = memo(function ChromeBand({ client, tabId, generation, 
           display = await attachDisplay(client, { tab_id: tabId, generation, device_scale_factor: deviceScaleFactor, target: { kind: "browser_chrome", window_generation: windowGeneration } }, screen, undefined, { resume, watched, presentedSize: viewport => { lastViewport.current = viewport; if (fit.current) { const extra = viewport.width - fit.current; if (extra >= 0 && extra <= 32) frameExtra.current = extra } projectNow() } })
           deadline = firstFrameDeadline(watched)
           while (active) { if (await (painted ? display.next() : deadline.within(display.next()))) { painted = true; matchToolbar(screen); lastViewport.current = display.viewport ?? lastViewport.current; ready = true
-            // Input a refusal sent back waits for a later frame (at most one retry per 250 ms), so a refusal never strands the queue.
-            if (!draining && outbox.pending && performance.now() - lastDrain >= 250) { lastDrain = performance.now(); deliverBatch(outbox.drain(aimOf(display.viewport)))
-              if (heldAt !== null) { emitBrowserDiagnostic(screen,{stage:"band_input_released",reason:"drained",elapsed_ms:Math.round(lastDrain-started),duration_ms:Math.round(lastDrain-heldAt)}); heldAt = null } }
+            flush()
             if (!draining && !outbox.pending && wheelHold.pending && display.viewport) {
               const queuedWheel = wheelHold.drain(display.viewport)
               if (queuedWheel) deliver(queuedWheel)
@@ -254,7 +274,7 @@ export const ChromeBand = memo(function ChromeBand({ client, tabId, generation, 
       }
     })()
     // A re-bind (live resize, another Tab) keeps the last band frame on this same canvas until the new binding paints.
-    return () => { active = false; unwatchTransport?.(); unwatchReady?.(); outbox.away(); abort.abort(); watched.close(); interruption.healed(); releaseKeys(); releaseWheel(); releaseGestures(); void display?.close({ preserveFrame: true }).catch(() => {}) }
+    return () => { active = false; clearTimeout(flushTimer); clearTimeout(outlivesTimer); unwatchTransport?.(); unwatchReady?.(); outbox.away(); abort.abort(); watched.close(); interruption.healed(); releaseKeys(); releaseWheel(); releaseGestures(); void display?.close({ preserveFrame: true }).catch(() => {}) }
   }, [client, tabId, generation, deviceScaleFactor, windowGeneration, unscaled, displayReady, onViewport])
   return <canvas ref={canvas} className="kernel-browser-band" tabIndex={0} role="img" aria-label="Browser tab strip and address bar" />
 })
