@@ -111,7 +111,7 @@ pub(crate) mod acquired_machines;
 mod answer_turns;
 mod log_words;
 mod text_lock;
-pub(crate) use text_lock::{locked_words, TextKeys};
+pub(crate) use text_lock::locked_words;
 pub(crate) mod messages;
 pub(crate) mod notification_target;
 mod steered_prompts;

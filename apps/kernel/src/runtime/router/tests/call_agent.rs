@@ -2917,14 +2917,21 @@ fn row_1802_the_text_of_a_call_waits_locked_until_the_person_opens_the_vault() {
     let rig = Rig::with_config(config);
     rig.harness.list_mcp_tools(&rig.token);
     let passphrase = || crate::local::VaultPassphrase::new("words for a test");
+    let state = rig.harness.runtime_state();
+    let owner = state.kernel_owner_user_id();
     rig.harness
-        .dispatch(LocalDaemonRequest::CreateCredentialVault(
-            crate::local::CreateCredentialVaultRequest {
-                origin: crate::local::CredentialVaultOrigin::Passphrase {
-                    passphrase: passphrase(),
-                },
-            },
-        ))
+        .block_on_test_task(async {
+            state
+                .create_credential_vault_for_owner(
+                    &owner,
+                    crate::local::CreateCredentialVaultRequest {
+                        origin: crate::local::CredentialVaultOrigin::Passphrase {
+                            passphrase: passphrase(),
+                        },
+                    },
+                )
+                .await
+        })
         .expect("create the Vault");
 
     let ringing = rig.ring("+491701234567");
@@ -2981,13 +2988,18 @@ fn row_1802_the_text_of_a_call_waits_locked_until_the_person_opens_the_vault() {
     assert!(!notices().contains("Friday"));
 
     rig.harness
-        .dispatch(LocalDaemonRequest::UnlockCredentialVault(
-            crate::local::UnlockCredentialVaultRequest {
-                passphrase: passphrase(),
-                duration: crate::local::VaultUnlockDuration::UntilKernelStops,
-                surface: crate::local::VaultUnlockSurface::VaultWindow,
-            },
-        ))
+        .block_on_test_task(async {
+            state
+                .unlock_credential_vault_for_owner(
+                    &owner,
+                    crate::local::UnlockCredentialVaultRequest {
+                        passphrase: passphrase(),
+                        duration: crate::local::VaultUnlockDuration::UntilKernelStops,
+                        surface: crate::local::VaultUnlockSurface::VaultWindow,
+                    },
+                )
+                .await
+        })
         .expect("open the Vault");
     let (open, lines) = read();
     assert_eq!(open.text_locked, None);

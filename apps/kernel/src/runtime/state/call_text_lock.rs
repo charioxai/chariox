@@ -8,7 +8,7 @@ use crate::secret::private_text;
 /// Lets the store ask the Vault of the present configuration when it reads a locked text.
 pub(super) fn connect(store: &DurableKernelStateStore, config: &DaemonConfigProjectionStore) {
     let config = config.clone();
-    store.set_text_keys(std::sync::Arc::new(move |name| {
+    store.set_text_keys(std::sync::Arc::new(move |name: &str| {
         private_text::read_key(&config.snapshot().user_config.credential_vault, name)
     }));
 }

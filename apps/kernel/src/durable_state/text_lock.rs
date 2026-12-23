@@ -507,7 +507,7 @@ mod tests {
         let vault = Arc::new(Mutex::new(TextKey::Open(Zeroizing::new(private_key))));
         let open = |store: &DurableKernelStateStore| {
             let vault = vault.clone();
-            store.set_text_keys(Arc::new(move |_| vault.lock().unwrap().clone()));
+            store.set_text_keys(Arc::new(move |_: &str| vault.lock().unwrap().clone()));
         };
         let store = DurableKernelStateStore::open(path.clone()).unwrap();
         open(&store);
