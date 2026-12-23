@@ -30,14 +30,13 @@ for (const scenario of ["isolated_password", "nested_password", "local_password"
   });
 }
 
-// A Room App Tab lays out beside the trusted panel, so its page is narrower
-// than the canonical desktop; its image is that page.
-test("MP-08/MP-10/MP-11 same-tab image of an App Tab laid out beside its panel", async () => {
+// A Tab with an explicit narrower layout is smaller than the canonical desktop;
+// its same-tab image reports that layout geometry.
+test("MP-08/MP-10/MP-11 same-tab image of a Tab laid out narrower than the canonical desktop", async () => {
   const { browser, request } = fixture("unprotected", 6);
-  browser.appViewport = { viewport, panelCssWidth: 2 };
-  browser.appTabs = { apps: new Map([["session", { targetId: "tab", page: undefined }]]) };
-  const metrics = browser.appMetrics(undefined);
-  assert.equal(metrics.width, 6, "the App page is narrower than the desktop");
+  browser.layoutByTarget.set("tab", { width: 6, height: 6 });
+  const metrics = browser.layoutMetrics("tab", viewport);
+  assert.equal(metrics.width, 6, "the laid-out page is narrower than the desktop");
   browser.viewportByTarget.set("tab", { key: JSON.stringify(metrics), metrics });
   const capture = await browser.captureArtifact(request);
   assert.equal(capture.target_id, "tab");
