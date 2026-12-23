@@ -5,7 +5,7 @@ import type { HeldInput, TypingAction } from './mirror-typing-hold.js'
 
 /** Typing and clicks stay with the page they were made for. Input that had to wait names the document it was made in; before it
  * goes out, that document is compared with the one that would receive it. */
-const PAGES = 256
+const PAGES = 256, WAITING_MS = 60_000
 /** Site of each document a mirror showed (document ids are Chrome's own and never repeat); null: a page without a site of its own. */
 const sites = pageRuntimeState('browser-page-sites', () => new Map<string, string | null>())
 const shown = new WeakMap<HTMLIFrameElement, string>()
@@ -59,8 +59,12 @@ export interface ShownPage {
 /** A view of the tab ended with this input still waiting. The tab's other view takes it now, or else its next one does. */
 export function handOverWaiting(page: ShownPage, waiting: HeldInput[]): void {
   if (!waiting.length) return
-  page.waiting = [...page.waiting ?? [], ...waiting]
+  const kept = page.waiting = [...page.waiting ?? [], ...waiting]
   page.adopting?.()
+  // No other view came: what was typed is not kept longer than a view keeps it.
+  if (page.waiting !== kept) return
+  const drop = setTimeout(() => { if (page.waiting === kept) page.waiting = undefined }, WAITING_MS) as ReturnType<typeof setTimeout> & { unref?(): void }
+  drop.unref?.()
 }
 const tabs = pageRuntimeState('browser-shown-pages', () => new Map<string, ShownPage>())
 export function shownPageOfTab(tab_id: string): ShownPage {

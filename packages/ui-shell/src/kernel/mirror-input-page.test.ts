@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { notePageSite, staysOnSite } from './mirror-input-page.js'
+import { notePageSite, staysOnSite, handOverWaiting, type ShownPage } from './mirror-input-page.js'
 import { MirrorTypingHold, type HeldAction, type Pin } from './mirror-typing-hold.js'
 
 const pages = { form: 'https://a.example/form', next: 'https://a.example/next', other: 'https://b.example/form', port: 'https://a.example:8443/form', blank: 'about:blank' }
@@ -62,4 +62,13 @@ test('on another page of the same site a waiting click presses nothing and the t
   const q = made('form')
   await q.open('next')
   assert.deepEqual(q.played, ['focus n7', 'm', 'a', 'd', 'e'])
+})
+
+test('row 1692: input no view of the tab takes is dropped after a minute, and a view that is there takes it at once', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const input = [{ action: { kind: 'text', text: 'a' }, at: 0, ticket: 1 }] as never, alone: ShownPage = {}
+  handOverWaiting(alone, input); assert.equal(alone.waiting?.length, 1)
+  t.mock.timers.tick(59_000); assert.equal(alone.waiting?.length, 1); t.mock.timers.tick(1_000); assert.equal(alone.waiting, undefined)
+  let taken = 0; const next: ShownPage = { adopting() { taken = next.waiting!.length; next.waiting = undefined } }
+  handOverWaiting(next, input); assert.equal(taken, 1)
 })
