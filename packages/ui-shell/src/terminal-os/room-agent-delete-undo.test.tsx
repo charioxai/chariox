@@ -57,23 +57,30 @@ test("Row 1671: deleting a focused agent renders one shell Undo toast, leaves .r
     shell.navigator.prompts.deleteAgentWithUndo({ kernelId: id("k1"), sessionId: "room-1", agentId: "agent-2" })
   })
 
-  // Strictly one Undo toast in the entire document, mounted directly on .shell, never inside .room-panel or .agents-panel.
+  // Strictly one Undo toast in the entire document, mounted in a floating .ds-toast-region overlay
+  // (never inside .room-panel, .agents-panel, or .shell > .toast grid-area: notice that shifts the window).
   const allUndoToasts = shell.doc.querySelectorAll("[data-undo-delete]")
   assert.equal(allUndoToasts.length, 1, "only one deleted/Undo toast may appear at a time")
-  assert.equal(allUndoToasts[0]!.parentElement, shellRoot(), "agent delete Undo toast must mount directly under .shell")
-  assert.match(allUndoToasts[0]!.textContent ?? "", /agent-2 deleted/, "Undo toast names the deleted agent")
-  assert.equal(shellRoot().dataset.hasToast, "true", "shell marks data-has-toast while Undo toast is visible")
+  const undoToast = allUndoToasts[0]!
+  assert.ok(undoToast.classList.contains("ds-toast"), "agent delete Undo renders as a floating ds-toast")
+  assert.ok(undoToast.parentElement?.classList.contains("ds-toast-region"), "agent delete Undo mounts inside .ds-toast-region")
+  assert.match(undoToast.textContent ?? "", /agent-2 deleted/, "Undo toast names the deleted agent")
+  assert.equal(shellRoot().dataset.hasToast, undefined, "floating Undo ds-toast must not set data-has-toast or shift the shell grid")
   assert.equal(shell.doc.querySelector(".room-panel .toast, .room-panel [data-undo-delete]"), null, ".room-panel must not contain an Undo toast")
   assert.equal(shell.doc.querySelector(".agents-panel .toast, .agents-panel [data-undo-delete]"), null, ".agents-panel must not render a duplicate Undo toast")
+
+  // Both the Room panel and the left Agents panel hide the deleted agent immediately during Undo.
+  assert.equal(shell.doc.querySelector("[data-room-agent='agent-2']"), null, "Room panel hides agent-2 immediately during Undo")
+  assert.equal(shell.doc.querySelector(".agents-panel [data-agent*='agent-2']"), null, "Agents panel hides agent-2 immediately during Undo")
 
   // Prompt bar immediately switches away from the deleted agent during the Undo window.
   assert.notEqual(promptInput().placeholder, "Message agent-2…", "Prompt bar must not stay addressed to the deleted agent")
   assert.equal(promptInput().placeholder, "Message reviewer…", "Prompt bar switches immediately to the remaining Room agent")
 
-  // Clicking Undo brings the agent back and clears the shell toast.
+  // Clicking Undo brings the agent back in both panels and clears the floating toast.
   await shell.click("[data-action='undo-delete']")
   assert.equal(shell.doc.querySelectorAll("[data-undo-delete]").length, 0, "Undo dismisses the toast")
-  assert.equal(shellRoot().dataset.hasToast, undefined, "clearing the Undo toast clears data-has-toast")
+  assert.equal(shellRoot().dataset.hasToast, undefined, "clearing the Undo toast leaves data-has-toast unset")
   assert.ok(shell.doc.querySelector("[data-room-agent='agent-2']"), "Undo restores agent-2 in the Room panel")
 })
 
@@ -98,7 +105,7 @@ test("Row 1671: deleting a second agent keeps one Undo toast and clearing the la
   assert.equal(promptInput().placeholder, "This Room has no agent yet. Add one to start.", "deleting the last agent clears the agent placeholder immediately")
 })
 
-test("Row 1671: deleting an agent while a download notice is visible keeps one shell toast and restores the download notice after Undo", async t => {
+test("Row 1671: floating agent Undo ds-toast coexists with a download notice without overlapping grid-area: notice", async t => {
   const shell = await mount(t, {
     storage: memoryStorage({ freshPanel: true }),
     beforeStart: ({ kernel }) => { kernel.moreAgents = ["agent-2"] },
@@ -134,29 +141,25 @@ test("Row 1671: deleting an agent while a download notice is visible keeps one s
     )
   })
 
-  // Before agent delete: download toast occupies the single shell notice slot.
+  // Before agent delete: download toast occupies the shell notice slot.
   assert.equal(shellEl.querySelectorAll(":scope > .toast").length, 1, "exactly one shell toast before delete")
   assert.ok(shellEl.querySelector(":scope > .toast.toast-download"), "download toast is visible")
   assert.equal(shellEl.dataset.hasToast, "true")
 
-  // Deleting an agent shows only the Undo toast in the notice grid cell (never overlapping the download toast).
+  // Deleting an agent floats a ds-toast without duplicating or displacing the shell notice.
   await act(async () => {
     shell.navigator.prompts.deleteAgentWithUndo({ kernelId: id("k1"), sessionId: "room-1", agentId: "agent-2" })
   })
-  assert.equal(shellEl.querySelectorAll(":scope > .toast").length, 1, "agent Undo and download toast must never overlap in grid-area: notice")
-  assert.equal(shellEl.querySelector(":scope > .toast.toast-download"), null, "download toast yields the notice cell while Undo is active")
-  assert.ok(shellEl.querySelector(":scope > .toast[data-undo-delete='agent-2']"), "agent Undo toast occupies the notice cell")
-  assert.equal(shellEl.dataset.hasToast, "true")
+  assert.equal(shellEl.querySelectorAll(":scope > .toast").length, 1, "shell notice grid cell still holds only the download toast")
+  assert.ok(shellEl.querySelector(".ds-toast-region > .ds-toast[data-undo-delete='agent-2']"), "agent Undo renders in floating .ds-toast-region")
 
-  // Undoing the agent delete restores the retained download notice with its controls intact.
+  // Undoing the agent delete dismisses the floating ds-toast and keeps the download notice intact.
   await act(async () => {
     shell.navigator.prompts.undoDelete({ kernelId: id("k1"), sessionId: "room-1", agentId: "agent-2" })
   })
-  assert.equal(shellEl.querySelectorAll(":scope > .toast").length, 1, "retained download toast returns cleanly after Undo")
+  assert.equal(shellEl.querySelector(".ds-toast-region [data-undo-delete]"), null, "floating agent Undo toast clears after Undo")
   const restored = shellEl.querySelector<HTMLElement>(":scope > .toast.toast-download")
-  assert.ok(restored, "download toast is restored after agent Undo clears")
-  assert.match(restored.textContent ?? "", /report\.pdf/)
-  assert.equal(shellEl.dataset.hasToast, "true")
+  assert.ok(restored, "download toast remains intact after Undo")
   restored.querySelector<HTMLButtonElement>("[aria-label='Show in folder']")!.click()
-  assert.equal(revealed, true, "restored download notice controls keep working")
+  assert.equal(revealed, true, "download notice controls keep working")
 })

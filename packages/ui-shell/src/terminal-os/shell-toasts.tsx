@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shell-level toast and delete-Undo subscriptions isolated from the root shell component.
-import { memo, useLayoutEffect } from "react"
+import { memo, useLayoutEffect, useState } from "react"
 import { agentsOfRoom, createStore, type Navigator } from "@chariox/terminal-domain"
 import type { DownloadAnnouncement } from "./download-announcement.js"
 import type { ShellNotice } from "./shell-notice.js"
@@ -9,6 +9,20 @@ import { Toast } from "./toast.js"
 import { useStore } from "./use-store.js"
 
 const emptyAgentDeletes = createStore<ReturnType<Navigator["prompts"]["pendingDeletes"]["get"]>>([])
+
+function floatingUndoBottom(doc: Document): string | undefined {
+  const view = doc.defaultView
+  if (!view) return undefined
+  let highestTop = view.innerHeight
+  for (const el of doc.querySelectorAll<HTMLElement>(".prompt-bar, .room-window-footer")) {
+    const box = el.getBoundingClientRect()
+    if (box.height > 0 && box.width > 0 && box.top < highestTop && box.top > view.innerHeight * 0.4) {
+      highestTop = box.top
+    }
+  }
+  const clearance = Math.max(0, Math.ceil(view.innerHeight - highestTop))
+  return clearance > 0 ? `calc(${clearance}px + var(--density-gap))` : undefined
+}
 
 export interface ShellToastsProps {
   readonly host: HTMLElement
@@ -31,35 +45,56 @@ export const ShellToasts = memo(function ShellToasts({
   announcement,
   onDismissAnnouncement,
 }: ShellToastsProps) {
-  // Room refusals and pending Room/agent delete Undos render in one shell-level notice strip, never inside a Room panel.
+  // Room refusals and pending Room deletes use the shell notice strip; pending agent deletes float in a ds-toast
+  // overlay above the bottom controls so deleting an agent never shifts the desktop/phone window or squeezes .room-panel.
   const roomNotice = useStore(navigator.roomNotice)
   const roomDeletes = useStore(navigator.pendingRoomDeletes)
   const agentDeletes = useStore(navigator.prompts?.pendingDeletes ?? emptyAgentDeletes)
   const notice = announcement?.message ?? roomNotice ?? null
   const latestRoomDelete = roomDeletes.at(-1) ?? null
-  const latestAgentDelete = latestRoomDelete ? null : (agentDeletes.filter(entry => !entry.sent).at(-1) ?? null)
+  const latestAgentDelete = agentDeletes.filter(entry => !entry.sent).at(-1) ?? null
   const deletedAgentName = latestAgentDelete
     ? (navigator.agents
       ? agentsOfRoom(navigator.agents.get(), latestAgentDelete.agent.kernelId, latestAgentDelete.agent.sessionId)
         .find(agent => agent.id === latestAgentDelete.agent.agentId)?.name
       : undefined) ?? "Agent"
     : null
-  const hasUndoDeletes = latestRoomDelete !== null || latestAgentDelete !== null
+  const hasRoomDeletes = latestRoomDelete !== null
   useLayoutEffect(() => {
     const shell = [...host.children].find(el => el.classList.contains("shell")) as HTMLElement | undefined
     if (!shell) return
-    if (hasUndoDeletes) {
+    if (hasRoomDeletes) {
       shell.dataset.hasToast = "true"
       return () => {
         if (![...shell.children].some(child => child.classList.contains("toast"))) delete shell.dataset.hasToast
       }
     }
     if (![...shell.children].some(child => child.classList.contains("toast"))) delete shell.dataset.hasToast
-  }, [host, hasUndoDeletes])
+  }, [host, hasRoomDeletes])
+
+  const [undoBottom, setUndoBottom] = useState<string | undefined>(undefined)
+  useLayoutEffect(() => {
+    if (!latestAgentDelete) { setUndoBottom(undefined); return }
+    const doc = host.ownerDocument
+    const update = () => setUndoBottom(floatingUndoBottom(doc))
+    update()
+    const view = doc.defaultView
+    if (!view) return
+    const ResizeObs = view.ResizeObserver
+    const observer = ResizeObs ? new ResizeObs(update) : null
+    if (observer) {
+      for (const el of doc.querySelectorAll<HTMLElement>(".prompt-bar, .room-window-footer")) observer.observe(el)
+    }
+    view.addEventListener("resize", update)
+    return () => {
+      observer?.disconnect()
+      view.removeEventListener("resize", update)
+    }
+  }, [host, latestAgentDelete])
 
   return (
     <>
-      {!hasUndoDeletes ? (
+      {!hasRoomDeletes ? (
         <Toast
           key={download?.key ?? shellNotice?.id ?? (announcement ? `announcement-${announcement.sequence}` : notice)}
           message={download?.name ?? shellNotice?.message ?? notice}
@@ -84,9 +119,11 @@ export const ShellToasts = memo(function ShellToasts({
         </div>
       ) : null}
       {latestAgentDelete ? (
-        <div key={`${latestAgentDelete.agent.kernelId}/${latestAgentDelete.agent.sessionId}/${latestAgentDelete.agent.agentId}`} className="toast" role="status" data-undo-delete={latestAgentDelete.agent.agentId}>
-          <span>{`${deletedAgentName} deleted`}</span>
-          <ActionControl action="agent.undo_delete"><button type="button" className="window-tab-action" data-action="undo-delete" onClick={() => navigator.prompts.undoDelete(latestAgentDelete.agent)}>Undo</button></ActionControl>
+        <div className="ds-toast-region" style={undoBottom ? { bottom: undoBottom } : undefined} onKeyDown={event => event.stopPropagation()}>
+          <div key={`${latestAgentDelete.agent.kernelId}/${latestAgentDelete.agent.sessionId}/${latestAgentDelete.agent.agentId}`} className="ds-toast" role="status" data-undo-delete={latestAgentDelete.agent.agentId}>
+            <span className="ds-toast-message">{`${deletedAgentName} deleted`}</span>
+            <ActionControl action="agent.undo_delete"><button type="button" className="window-tab-action" data-action="undo-delete" onClick={() => navigator.prompts.undoDelete(latestAgentDelete.agent)}>Undo</button></ActionControl>
+          </div>
         </div>
       ) : null}
     </>

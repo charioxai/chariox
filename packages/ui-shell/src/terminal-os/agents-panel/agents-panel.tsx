@@ -26,6 +26,7 @@ import { RoomSettingsMenu } from "../room-settings.js"
 import { inventoryTableStyles } from "../table-styles.js"
 import { useChoiceMenu } from "../use-choice-menu.js"
 import { useHalfMinuteNow } from "../minute-tick.js"
+import { useStore } from "../use-store.js"
 import { AgentRow, AssistantsMenuSection, CompactFilter, filterSummaries, groupLabel, PanelTop, RoomsSectionHeader, rowPlace, SectionTitle, type RowPlace } from "./agents-panel-parts.js"
 import type { RevealHit } from "../prepared-rooms.js"
 import { installAgentsPanelStyles } from "../shell-sheets.js"
@@ -142,7 +143,14 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
     onUsageVisible(width === "expanded")
     return () => onUsageVisible(false)
   }, [onUsageVisible, width])
-  const filters = useMemo(() => narrowFilters(agents, choices.filters), [agents, choices.filters])
+  const deletes = useStore(navigator.prompts.pendingDeletes)
+  const visibleAgents = useMemo(() => {
+    if (deletes.length === 0) return agents
+    const pending = new Set(deletes.map(entry => `${entry.agent.kernelId}\n${entry.agent.sessionId}\n${entry.agent.agentId}`))
+    const rows = agents.rows.filter(row => !pending.has(`${row.kernel_id}\n${row.room_id}\n${row.agent_id}`))
+    return rows.length === agents.rows.length ? agents : { ...agents, rows }
+  }, [agents, deletes])
+  const filters = useMemo(() => narrowFilters(visibleAgents, choices.filters), [visibleAgents, choices.filters])
   /** The newest conversation line of each agent that holds the search text (`kernel/room/agent`). */
   const hits = useAgentsSearch(navigator, search)
   // Opened from a matching line, the Room shows that line: the hit rides with the opening to the browser tab that shows the Room.
@@ -153,11 +161,11 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
   const [menu, setMenu] = useState<Menu | null>(null)
   const [roomMenu, setRoomMenu] = useState<RoomMenu | null>(null)
   const [rowMenu, setRowMenu] = useState<{ readonly row: PersonAgentRow; readonly anchor: HTMLElement } | null>(null)
-  const hasWaitingTimer = agents.rows.some(row => !row.unreachable && row.status === "waiting" && Boolean(row.waiting_on))
+  const hasWaitingTimer = visibleAgents.rows.some(row => !row.unreachable && row.status === "waiting" && Boolean(row.waiting_on))
   const now = useHalfMinuteNow(hasWaitingTimer)
   const waitClock = hasWaitingTimer ? now : Date.now()
   // An agent that leaves the list (deleted, or its Room archived) takes its menu with it.
-  useEffect(() => { if (rowMenu && !agents.rows.some(row => personAgentKey(row) === personAgentKey(rowMenu.row))) setRowMenu(null) }, [rowMenu, agents.rows])
+  useEffect(() => { if (rowMenu && !visibleAgents.rows.some(row => personAgentKey(row) === personAgentKey(rowMenu.row))) setRowMenu(null) }, [rowMenu, visibleAgents.rows])
   // Outside click and Esc: a pinned expanded panel goes back to compact (the slot closes an unpinned one). A menu or the search field takes Esc first.
   useEffect(() => {
     if (!pinned || width !== "expanded") return
@@ -166,7 +174,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
     const key = (event: KeyboardEvent) => { if (event.key === "Escape" && !event.defaultPrevented && !menu && !rowMenu && !roomMenu) { event.preventDefault(); away() } }
     const outside = (event: PointerEvent) => {
       const target = event.target as Element
-      if (panel.current?.contains(target) || startButton()?.contains(target) || target.closest?.(".provider-menu, .app-popup-layer, .session-flyout-panel, [data-dock], .toast, .undo-toast")) return
+      if (panel.current?.contains(target) || startButton()?.contains(target) || target.closest?.(".provider-menu, .app-popup-layer, .session-flyout-panel, [data-dock], .toast, .undo-toast, .ds-toast, .ds-toast-region")) return
       away()
     }
     doc.addEventListener("keydown", key); doc.addEventListener("pointerdown", outside, { passive: true })
@@ -209,7 +217,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
     if (row) box.scrollTop += row.getBoundingClientRect().top - box.getBoundingClientRect().top - kept.offset
   }, [width])
 
-  const baseView = useMemo(() => agentsPanelView(agents, filters, group, { query: search, hits }), [agents, filters, group, search, hits])
+  const baseView = useMemo(() => agentsPanelView(visibleAgents, filters, group, { query: search, hits }), [visibleAgents, filters, group, search, hits])
   const agentColumns = useMemo((): readonly DataTableColumn<AgentsPanelRow>[] => width !== "expanded" ? [] : [
     {
       key: "agent",

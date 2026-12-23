@@ -113,6 +113,9 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .browser-popout-shell[data-has-toast="true"] { grid-template: "notice" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr); }
 .terminal-os .toast .window-tab-action { width: auto; min-width: 24px; padding: 0 6px; flex: 0 0 auto; color: inherit; }
 .terminal-os .toast .toast-open { width: auto; padding: 0 4px; }
+.terminal-os .ds-toast[data-undo-delete] { align-items: center; }
+.terminal-os .ds-toast[data-undo-delete] .window-tab-action { width: auto; min-width: 24px; height: auto; padding: 2px 8px; flex: 0 0 auto; white-space: nowrap; color: inherit; border: var(--rule); border-radius: calc(var(--px) * 3); background: transparent; cursor: var(--cursor-pointer); }
+.terminal-os .ds-toast[data-undo-delete] .window-tab-action:hover { background: color-mix(in srgb, var(--ink) 8%, transparent); }
 .terminal-os .window-body > .room-shell { flex: 1 1 auto; min-height: 0; }
 .terminal-os .room-shell { display: grid; grid-template-columns: var(--room-panel-w) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; min-width: 0; min-height: 0; }
 .terminal-os .room-shell > .room-window-footer { grid-column: 1 / -1; }
