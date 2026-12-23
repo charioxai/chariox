@@ -158,6 +158,152 @@ impl<'a> RemoteLeaseRuntime<'a> {
             settled_quiet =
                 self.settle_quiet_leased_prompt_if_needed(&leased_agent, provider_run_id)?;
         }
+        // How far the turn is comes first and its output second: the worker writes the answer before
+        // the end of its turn, so an end seen here never leaves behind an answer that would then
+        // land in the next turn.
+        let workflow_backing_prompt_id = self
+            .app
+            .leased_workflow_turns
+            .values()
+            .find(|binding| {
+                binding.leased_agent_id == leased_agent.id
+                    && binding.provider_run_id == provider_run_id
+                    && home_prompt_id.as_deref() == Some(binding.home_prompt_id.as_str())
+            })
+            .map(|binding| binding.backing_prompt_id.clone());
+        // Ordinary leased turns also have different home and worker prompt IDs.
+        let receipt_backing_prompt_id = home_prompt_id.as_deref().and_then(|home| {
+            self.app
+                .worker_prompt_receipts
+                .get(&leased_agent.id, home)
+                .filter(|record| {
+                    if record.receipt.execution_lease_id != leased_agent.lease_id {
+                        return false;
+                    }
+                    if record.receipt.worker_provider_run_id.as_deref() == Some(provider_run_id) {
+                        return true;
+                    }
+                    // Admission retains the original run even when a successor
+                    // completes the same home turn and backing prompt.
+                    if record.receipt.phase
+                        != crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase::Accepted
+                        || record.receipt.worker_provider_run_id.as_deref()
+                            != Some(requested_provider_run_id)
+                    {
+                        return false;
+                    }
+                    let owns_run = |id: &str| {
+                        self.app.providers.get_run(id).ok().filter(|run| {
+                            run.session_id() == leased_agent.backing_session_id
+                                && run.agent_instance_id()
+                                    == Some(leased_agent.backing_agent_id.as_str())
+                        })
+                    };
+                    owns_run(requested_provider_run_id)
+                        .is_some_and(|run| run.state() == crate::provider::ProviderRunState::Ended)
+                        && owns_run(provider_run_id).is_some()
+                })
+                .and_then(|record| record.backing_prompt_id.clone())
+        });
+        let termination_prompt_id = receipt_backing_prompt_id
+            .as_deref()
+            .or(workflow_backing_prompt_id.as_deref())
+            .or(home_prompt_id.as_deref());
+        let completed_turn = self
+            .app
+            .completed_git_turn_snapshot_store()
+            .latest_projection_for_agent(
+                &leased_agent.backing_session_id,
+                &leased_agent.backing_agent_id,
+            )
+            .filter(|turn| {
+                turn.provider_run_id == provider_run_id
+                    && termination_prompt_id.is_none_or(|prompt_id| turn.prompt_id == prompt_id)
+            });
+        let settlement_recorded = completed_turn.is_some();
+        let provider_termination = completed_turn
+            .as_ref()
+            .and_then(|turn| turn.provider_termination.clone());
+        let failure = completed_turn
+            .as_ref()
+            .and_then(|turn| turn.outcome.as_ref())
+            .filter(|outcome| outcome.is_error())
+            .cloned();
+        let mut drained_completions = self
+            .app
+            .terminal
+            .drain_completion_records(
+                &leased_agent.backing_session_id,
+                &leased_agent.backing_attachment_id,
+            )
+            .into_iter()
+            .filter(|record| record.provider_run_id == provider_run_id)
+            .filter(|record| {
+                record.message_id.starts_with(
+                    crate::transport::relay_peer::LEASED_NOTIFICATION_COMPLETION_PREFIX,
+                ) || home_prompt_started_at_ms
+                    .is_none_or(|started_at_ms| record.completed_at_ms >= started_at_ms)
+            })
+            .map(|record| {
+                let is_notification = record.message_id.starts_with(
+                    crate::transport::relay_peer::LEASED_NOTIFICATION_COMPLETION_PREFIX,
+                );
+                let is_notification_failure = record.message_id.starts_with(
+                    crate::transport::relay_peer::LEASED_NOTIFICATION_FAILED_COMPLETION_PREFIX,
+                );
+                let completion_failure = if is_notification_failure {
+                    failure.clone().or_else(|| {
+                        Some(crate::provider::TurnOutcome {
+                            kind: crate::provider::TurnOutcomeKind::Other,
+                            reason: "The worker's background follow-up turn failed".to_string(),
+                            retryable: false,
+                            answered_in_turn: None,
+                        })
+                    })
+                } else if !is_notification {
+                    failure.clone()
+                } else {
+                    None
+                };
+                RelayProjectedCompletion {
+                    model_usage: Vec::new(),
+                    background_notifications: Vec::new(),
+                    failure: completion_failure,
+                    message_id: record.message_id,
+                    completed_at_ms: record.completed_at_ms,
+                    home_prompt_id: (!is_notification)
+                        .then(|| active_home_prompt_id.clone())
+                        .flatten(),
+                    provider_termination: (!is_notification || is_notification_failure)
+                        .then(|| provider_termination.clone())
+                        .flatten(),
+                }
+            })
+            .collect::<Vec<_>>();
+        drained_completions.retain(|completion| {
+            let completion_key = leased_provider_run_completion_key(
+                &leased_agent,
+                provider_run_id,
+                &completion.message_id,
+            );
+            !leased_agent
+                .projected_completion_keys
+                .iter()
+                .any(|key| key == &completion_key)
+        });
+        // Notification-end records belong to a held background task rather than any active prompt:
+        // keep them separate so prompt-completion deferral, replay, and active-prompt settlement
+        // never swallow them or settle a newer home prompt.
+        let (notification_completions, mut completions): (Vec<_>, Vec<_>) = drained_completions
+            .into_iter()
+            .partition(RelayProjectedCompletion::is_notification_end);
+        let backing_active_prompt = self.app.prompt_owner_active_prompt_for_agent(
+            &leased_agent.backing_session_id,
+            &leased_agent.backing_agent_id,
+        )?;
+        let mut provider_run = self.app.providers.get_run(provider_run_id).ok();
+        #[cfg(test)]
+        test_pause::between_reads(self.app);
         pumped_output_records.extend(self.app.terminal.drain_output_records(
             &leased_agent.backing_session_id,
             &leased_agent.backing_attachment_id,
@@ -348,148 +494,6 @@ impl<'a> RemoteLeaseRuntime<'a> {
             })
             .map(|record| record.message)
             .collect::<Vec<_>>();
-        #[cfg(test)]
-        test_pause::between_reads(self.app);
-        let workflow_backing_prompt_id = self
-            .app
-            .leased_workflow_turns
-            .values()
-            .find(|binding| {
-                binding.leased_agent_id == leased_agent.id
-                    && binding.provider_run_id == provider_run_id
-                    && home_prompt_id.as_deref() == Some(binding.home_prompt_id.as_str())
-            })
-            .map(|binding| binding.backing_prompt_id.clone());
-        // Ordinary leased turns also have different home and worker prompt IDs.
-        let receipt_backing_prompt_id = home_prompt_id.as_deref().and_then(|home| {
-            self.app
-                .worker_prompt_receipts
-                .get(&leased_agent.id, home)
-                .filter(|record| {
-                    if record.receipt.execution_lease_id != leased_agent.lease_id {
-                        return false;
-                    }
-                    if record.receipt.worker_provider_run_id.as_deref() == Some(provider_run_id) {
-                        return true;
-                    }
-                    // Admission retains the original run even when a successor
-                    // completes the same home turn and backing prompt.
-                    if record.receipt.phase
-                        != crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase::Accepted
-                        || record.receipt.worker_provider_run_id.as_deref()
-                            != Some(requested_provider_run_id)
-                    {
-                        return false;
-                    }
-                    let owns_run = |id: &str| {
-                        self.app.providers.get_run(id).ok().filter(|run| {
-                            run.session_id() == leased_agent.backing_session_id
-                                && run.agent_instance_id()
-                                    == Some(leased_agent.backing_agent_id.as_str())
-                        })
-                    };
-                    owns_run(requested_provider_run_id)
-                        .is_some_and(|run| run.state() == crate::provider::ProviderRunState::Ended)
-                        && owns_run(provider_run_id).is_some()
-                })
-                .and_then(|record| record.backing_prompt_id.clone())
-        });
-        let termination_prompt_id = receipt_backing_prompt_id
-            .as_deref()
-            .or(workflow_backing_prompt_id.as_deref())
-            .or(home_prompt_id.as_deref());
-        let completed_turn = self
-            .app
-            .completed_git_turn_snapshot_store()
-            .latest_projection_for_agent(
-                &leased_agent.backing_session_id,
-                &leased_agent.backing_agent_id,
-            )
-            .filter(|turn| {
-                turn.provider_run_id == provider_run_id
-                    && termination_prompt_id.is_none_or(|prompt_id| turn.prompt_id == prompt_id)
-            });
-        let settlement_recorded = completed_turn.is_some();
-        let provider_termination = completed_turn
-            .as_ref()
-            .and_then(|turn| turn.provider_termination.clone());
-        let failure = completed_turn
-            .as_ref()
-            .and_then(|turn| turn.outcome.as_ref())
-            .filter(|outcome| outcome.is_error())
-            .cloned();
-        let mut drained_completions = self
-            .app
-            .terminal
-            .drain_completion_records(
-                &leased_agent.backing_session_id,
-                &leased_agent.backing_attachment_id,
-            )
-            .into_iter()
-            .filter(|record| record.provider_run_id == provider_run_id)
-            .filter(|record| {
-                record.message_id.starts_with(
-                    crate::transport::relay_peer::LEASED_NOTIFICATION_COMPLETION_PREFIX,
-                ) || home_prompt_started_at_ms
-                    .is_none_or(|started_at_ms| record.completed_at_ms >= started_at_ms)
-            })
-            .map(|record| {
-                let is_notification = record.message_id.starts_with(
-                    crate::transport::relay_peer::LEASED_NOTIFICATION_COMPLETION_PREFIX,
-                );
-                let is_notification_failure = record.message_id.starts_with(
-                    crate::transport::relay_peer::LEASED_NOTIFICATION_FAILED_COMPLETION_PREFIX,
-                );
-                let completion_failure = if is_notification_failure {
-                    failure.clone().or_else(|| {
-                        Some(crate::provider::TurnOutcome {
-                            kind: crate::provider::TurnOutcomeKind::Other,
-                            reason: "The worker's background follow-up turn failed".to_string(),
-                            retryable: false,
-                            answered_in_turn: None,
-                        })
-                    })
-                } else if !is_notification {
-                    failure.clone()
-                } else {
-                    None
-                };
-                RelayProjectedCompletion {
-                    model_usage: Vec::new(),
-                    background_notifications: Vec::new(),
-                    failure: completion_failure,
-                    message_id: record.message_id,
-                    completed_at_ms: record.completed_at_ms,
-                    home_prompt_id: (!is_notification)
-                        .then(|| active_home_prompt_id.clone())
-                        .flatten(),
-                    provider_termination: (!is_notification || is_notification_failure)
-                        .then(|| provider_termination.clone())
-                        .flatten(),
-                }
-            })
-            .collect::<Vec<_>>();
-        drained_completions.retain(|completion| {
-            let completion_key = leased_provider_run_completion_key(
-                &leased_agent,
-                provider_run_id,
-                &completion.message_id,
-            );
-            !leased_agent
-                .projected_completion_keys
-                .iter()
-                .any(|key| key == &completion_key)
-        });
-        // Notification-end records belong to a held background task rather than any active prompt:
-        // keep them separate so prompt-completion deferral, replay, and active-prompt settlement
-        // never swallow them or settle a newer home prompt.
-        let (notification_completions, mut completions): (Vec<_>, Vec<_>) = drained_completions
-            .into_iter()
-            .partition(RelayProjectedCompletion::is_notification_end);
-        let backing_active_prompt = self.app.prompt_owner_active_prompt_for_agent(
-            &leased_agent.backing_session_id,
-            &leased_agent.backing_agent_id,
-        )?;
         let mut prompts = Vec::new();
         let mut latest_home_origin_prompt_key = history_cursor.latest_home_prompt_key.clone();
         {
@@ -574,7 +578,6 @@ impl<'a> RemoteLeaseRuntime<'a> {
         let current_batch_has_provider_output = output_chunks
             .iter()
             .any(|chunk| chunk.kind == TerminalOutputKind::ProviderOutput);
-        let mut provider_run = self.app.providers.get_run(provider_run_id).ok();
         let provider_run_projection = provider_run
             .as_ref()
             .map(|run| (run.id().to_string(), run.state()));
