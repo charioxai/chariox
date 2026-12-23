@@ -2984,7 +2984,7 @@ fn row_1802_the_text_of_a_call_waits_locked_until_the_person_opens_the_vault() {
         .dispatch(LocalDaemonRequest::UnlockCredentialVault(
             crate::local::UnlockCredentialVaultRequest {
                 passphrase: passphrase(),
-                duration: crate::local::VaultUnlockDuration::KernelShutdown,
+                duration: crate::local::VaultUnlockDuration::UntilKernelStops,
                 surface: crate::local::VaultUnlockSurface::VaultWindow,
             },
         ))

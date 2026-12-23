@@ -8,7 +8,7 @@ fn daemon_health_cpu_protocol_shape() {
     let bytes = include_bytes!("daemon-health-cpu-1048.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "9c1c4a57c0499ccc66b30466b9cbbddf3d57f5f76837571d9c73c697fe6e2b33"
+        "2094c4e7c69370ad1604faf27d4c304668f50def2b2f8404a6fdbd6d576f6ca4"
     );
     let fixture: Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);
