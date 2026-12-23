@@ -1,8 +1,9 @@
 //! Which cores speech programs use on a phone.
 //!
 //! On all cores of a phone, loading one speech model brings the hottest core to 86 °C within 10 s, and that heat stays
-//! in the hand. So a phone loads and runs them on its small cores. The machine finds out by itself whether it is a
-//! phone and which cores are the small ones; every other computer keeps all its cores.
+//! in the hand. So a phone runs them on its small cores, and gives one big core to what cannot wait: loading, which
+//! takes 2 to 7 s there instead of 6 to 17 s, and the voice check. That stayed at 71 °C and below. The machine finds out
+//! by itself whether it is a phone and which cores are which; every other computer keeps all its cores.
 
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
@@ -13,7 +14,15 @@ const CHASSIS: &str = "/proc/device-tree/chassis-type";
 
 /// The cores speech programs may use; `None` for all of them. The default is what this machine needs.
 #[derive(Clone)]
-pub(crate) struct SpeechCores(Option<Arc<[usize]>>);
+pub(crate) struct SpeechCores(Option<Arc<Cores>>);
+
+struct Cores {
+    small: Vec<usize>,
+    big: usize,
+    /// The small ones and the big one. A speech library starts as many threads as it has cores while it loads, so it
+    /// must not load on the big core alone.
+    loading: Vec<usize>,
+}
 
 impl Default for SpeechCores {
     fn default() -> Self {
@@ -27,23 +36,42 @@ impl SpeechCores {
     fn of(chassis: &Path, cpus: &Path) -> Self {
         let phone = std::fs::read_to_string(chassis)
             .is_ok_and(|kind| kind.trim_end_matches(['\0', '\n']) == "handset");
-        Self(
-            phone
-                .then(|| small_cores(cpus))
-                .flatten()
-                .map(|cores| cores.into()),
-        )
+        if !phone {
+            return Self(None);
+        }
+        let Some(small) = small_cores(cpus) else {
+            return Self(None);
+        };
+        let big = core_sizes(cpus)
+            .into_iter()
+            .map(|(core, _)| core)
+            .rfind(|core| !small.contains(core));
+        Self(big.map(|big| Arc::new(Cores::new(small, big))))
     }
 
     #[cfg(test)]
-    pub(crate) fn only(cores: &[usize]) -> Self {
-        Self(Some(cores.into()))
+    pub(crate) fn only(small: &[usize], big: usize) -> Self {
+        Self(Some(Arc::new(Cores::new(small.to_vec(), big))))
     }
 
-    /// Holds a program and all its threads to these cores. Threads it starts later inherit them.
+    /// Lets a program that has just been started load quickly. Once it has answered, it is held to its own cores.
+    pub(crate) fn hold_for_loading(&self, pid: u32) {
+        if let Some(cores) = &self.0 {
+            hold_threads(pid, &cores.loading);
+        }
+    }
+
+    /// Holds a program with one thread, which must not take time from the others, to one big core.
+    pub(crate) fn hold_on_big(&self, pid: u32) {
+        if let Some(cores) = &self.0 {
+            hold_threads(pid, &[cores.big]);
+        }
+    }
+
+    /// Holds a program and all its threads to the small cores. Threads it starts later inherit them.
     pub(crate) fn hold(&self, pid: u32) {
         if let Some(cores) = &self.0 {
-            hold_threads(pid, cores);
+            hold_threads(pid, &cores.small);
         }
     }
 
@@ -54,7 +82,7 @@ impl SpeechCores {
         std::thread::spawn(move || {
             let (mut before, mut same) = (0, 0);
             for _ in 0..600 {
-                let now = hold_threads(pid, &cores);
+                let now = hold_threads(pid, &cores.small);
                 same = if now == before { same + 1 } else { 0 };
                 // Ended, or its threads are all there.
                 if now == 0 || (now > 1 && same >= 25) {
@@ -72,9 +100,21 @@ impl SpeechCores {
             #[cfg(target_os = "linux")]
             before: self.0.as_ref().and_then(|cores| {
                 let before = affinity(0)?;
-                set_affinity(0, cores).then_some(before)
+                set_affinity(0, &cores.small).then_some(before)
             }),
             _own_thread: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Cores {
+    fn new(small: Vec<usize>, big: usize) -> Self {
+        let mut loading = small.clone();
+        loading.push(big);
+        Self {
+            small,
+            big,
+            loading,
         }
     }
 }
@@ -147,7 +187,28 @@ fn affinity(thread: i32) -> Option<Vec<usize>> {
 /// `cpu0..cpu3` capacity 407 / 1.77 GHz vs `cpu4..cpu7` capacity 1024 / 2.65 GHz) from sysfs.
 /// Returns `None` on symmetric machines so desktop/server CPUs are never artificially restricted.
 pub(crate) fn small_cores(cpu_root: &Path) -> Option<Vec<usize>> {
-    let entries = std::fs::read_dir(cpu_root).ok()?;
+    let scored = core_sizes(cpu_root);
+    if scored.len() < 2 {
+        return None;
+    }
+    let min_score = scored.iter().map(|&(_, s)| s).min()?;
+    let max_score = scored.iter().map(|&(_, s)| s).max()?;
+    if min_score >= max_score {
+        return None;
+    }
+    let mut little: Vec<usize> = scored
+        .into_iter()
+        .filter_map(|(idx, score)| (score == min_score).then_some(idx))
+        .collect();
+    little.sort_unstable();
+    (!little.is_empty()).then_some(little)
+}
+
+/// The cores that are switched on, in their order, each with its size.
+fn core_sizes(cpu_root: &Path) -> Vec<(usize, u64)> {
+    let Ok(entries) = std::fs::read_dir(cpu_root) else {
+        return Vec::new();
+    };
     let mut scored: Vec<(usize, u64)> = Vec::new();
     for entry in entries.filter_map(Result::ok) {
         let name = entry.file_name();
@@ -170,20 +231,8 @@ pub(crate) fn small_cores(cpu_root: &Path) -> Option<Vec<usize>> {
             scored.push((cpu_idx, score));
         }
     }
-    if scored.len() < 2 {
-        return None;
-    }
-    let min_score = scored.iter().map(|&(_, s)| s).min()?;
-    let max_score = scored.iter().map(|&(_, s)| s).max()?;
-    if min_score >= max_score {
-        return None;
-    }
-    let mut little: Vec<usize> = scored
-        .into_iter()
-        .filter_map(|(idx, score)| (score == min_score).then_some(idx))
-        .collect();
-    little.sort_unstable();
-    (!little.is_empty()).then_some(little)
+    scored.sort_unstable();
+    scored
 }
 
 fn read_sysfs_u64(path: &Path) -> Option<u64> {
@@ -194,10 +243,11 @@ fn read_sysfs_u64(path: &Path) -> Option<u64> {
         .ok()
 }
 
-/// One core this test may use.
+/// Two cores this test may use.
 #[cfg(all(test, target_os = "linux"))]
-pub(crate) fn first_core() -> usize {
-    affinity(0).expect("own cores")[0]
+pub(crate) fn two_cores() -> (usize, usize) {
+    let own = affinity(0).expect("own cores");
+    (own[0], own[1])
 }
 
 #[cfg(all(test, target_os = "linux"))]

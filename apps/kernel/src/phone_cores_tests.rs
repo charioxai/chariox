@@ -18,7 +18,8 @@ fn machine(kind: Option<&str>, sizes: &[u32]) -> TestTempDir {
     machine
 }
 
-fn chosen(kind: Option<&str>, sizes: &[u32]) -> Option<Vec<usize>> {
+/// The small cores and the big one.
+fn chosen(kind: Option<&str>, sizes: &[u32]) -> Option<(Vec<usize>, usize)> {
     let machine = machine(kind, sizes);
     let (chassis, cpus) = (
         machine.path().join("chassis-type"),
@@ -26,13 +27,13 @@ fn chosen(kind: Option<&str>, sizes: &[u32]) -> Option<Vec<usize>> {
     );
     SpeechCores::of(&chassis, &cpus)
         .0
-        .map(|cores| cores.to_vec())
+        .map(|cores| (cores.small.clone(), cores.big))
 }
 
 #[test]
-fn row_1409_only_a_phone_keeps_speech_to_its_small_cores() {
+fn row_1409_only_a_phone_keeps_speech_to_its_small_cores_and_one_big_one() {
     let phone = [407, 407, 407, 407, 1024, 1024, 1024, 1024];
-    assert_eq!(chosen(Some("handset"), &phone), Some(vec![0, 1, 2, 3]));
+    assert_eq!(chosen(Some("handset"), &phone), Some((vec![0, 1, 2, 3], 7)));
     // Laptops and computers also have cores of two sizes, but a fan.
     assert_eq!(chosen(Some("laptop"), &phone), None);
     assert_eq!(chosen(None, &phone), None);
@@ -69,8 +70,12 @@ fn row_1409_a_program_that_takes_all_cores_while_it_loads_is_held_to_its_own() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let own = first_core();
-    let cores = SpeechCores::only(&[own]);
+    let (own, big) = two_cores();
+    let cores = SpeechCores::only(&[own], big);
+    cores.hold_for_loading(program.id());
+    assert_eq!(cores_of(program.id()), [[own, big]]);
+    cores.hold_on_big(program.id());
+    assert_eq!(cores_of(program.id()), [[big]]);
     cores.hold(program.id());
     assert_eq!(cores_of(program.id()), [[own]]);
     cores.hold_while_loading(program.id());
@@ -97,7 +102,7 @@ fn row_1409_whisper_gives_the_thread_its_cores_back() {
     let before = affinity(0).unwrap();
     let own = before[0];
     {
-        let _held = SpeechCores::only(&[own]).hold_this_thread();
+        let _held = SpeechCores::only(&[own], own).hold_this_thread();
         assert_eq!(affinity(0).unwrap(), [own]);
         // The threads it starts are held too.
         let started = std::thread::spawn(|| affinity(0).unwrap());

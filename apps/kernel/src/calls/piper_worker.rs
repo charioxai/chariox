@@ -41,8 +41,10 @@ struct RunningPiper {
     finished: Receiver<String>,
     temp_dir: tempfile::TempDir,
     next_seq: u64,
-    /// Piper itself brings every sentence to full volume; the library leaves that to the caller.
-    full_volume: bool,
+    /// Whether the phone's speech library speaks in Piper's place.
+    library: bool,
+    /// It has spoken once, so it is loaded.
+    answered: bool,
     cores: SpeechCores,
 }
 
@@ -113,8 +115,12 @@ impl RunningPiper {
                 true,
             )
         })?;
-        cores.hold(child.id());
-        cores.hold_while_loading(child.id());
+        if library.is_some() {
+            cores.hold_for_loading(child.id());
+        } else {
+            cores.hold(child.id());
+            cores.hold_while_loading(child.id());
+        }
         let Some(stdin) = child.stdin.take() else {
             terminate_and_reap(&mut child);
             return Err(super::refuse(
@@ -152,7 +158,8 @@ impl RunningPiper {
             finished,
             temp_dir,
             next_seq: 0,
-            full_volume: library.is_none(),
+            library: library.is_some(),
+            answered: false,
             cores: cores.clone(),
         })
     }
@@ -185,8 +192,10 @@ impl RunningPiper {
             )
         })?;
 
-        // Its threads may have come after the voice was loaded.
-        self.cores.hold(self.child.id());
+        // The library may still load, with one core more. Piper's own threads may have come after it was loaded.
+        if self.answered || !self.library {
+            self.cores.hold(self.child.id());
+        }
         writeln!(self.stdin, "{payload}")
             .and_then(|()| self.stdin.flush())
             .map_err(|_| {
@@ -214,6 +223,7 @@ impl RunningPiper {
             });
         }
 
+        self.answered = true;
         let wav_bytes = std::fs::read(&wav_path);
         // Never retain call audio on disk: remove immediately once read into memory.
         let _ = std::fs::remove_file(&wav_path);
@@ -243,7 +253,8 @@ impl RunningPiper {
                 true,
             ));
         }
-        if !self.full_volume {
+        // Piper itself brings every sentence to full volume.
+        if self.library {
             to_full_volume(&mut pcm);
         }
         Ok(SynthesizedAudio {
@@ -560,9 +571,9 @@ done
                 "  grep Cpus_allowed_list /proc/$$/status | cut -f 2 >> \"$here/cores\"\n  cp ",
             );
         std::fs::write(&program, script).expect("program");
-        let own = crate::phone_cores::first_core();
+        let (own, big) = crate::phone_cores::two_cores();
         let mut engine = PersistentPiperEngine::new();
-        engine.cores = SpeechCores::only(&[own]);
+        engine.cores = SpeechCores::only(&[own], big);
 
         for sentence in ["Milk is on your list.", "You have three things to do."] {
             engine
@@ -611,8 +622,11 @@ class OfflineTts:
         with open(model["vits"]["model"], "rb") as file: voice = file.read()
         with open(model["vits"]["tokens"]) as file: note("tokens " + file.read().strip())
         note(f"{model['num_threads']} threads, {voice.startswith(b'voice')}, {b'sample_rate' in voice}")
+        self.cores()
+    def cores(self): note(f"cores {sorted(os.sched_getaffinity(0))}")
     def generate(self, text, wanted):
         note("".join(map(chr, wanted.phoneme_codepoints[0])))
+        if text == "Again.": self.cores()
         return types.SimpleNamespace(samples=[0.25, -0.5])
 def write_wave(name, samples, rate):
     data = b"".join(struct.pack("<h", int(sample * 32767)) for sample in samples)
@@ -624,6 +638,8 @@ def write_wave(name, samples, rate):
         .expect("library");
         let mut engine = PersistentPiperEngine::new();
         engine.library = Some(library.clone());
+        let (small, big) = crate::phone_cores::two_cores();
+        engine.cores = SpeechCores::only(&[small], big);
 
         let audio = engine
             .synthesize(dir.path(), &voice, "Milk?! Yes...\nNo")
@@ -649,12 +665,14 @@ def write_wave(name, samples, rate):
             [
                 "tokens a 7",
                 "4 threads, True, True",
+                &format!("cores [{small}, {big}]"),
                 "Milk?!",
                 " Yes...",
                 " No",
-                "Again."
+                "Again.",
+                &format!("cores [{small}]"),
             ],
-            "loaded once, and each sentence spoken by itself"
+            "loaded once with a big core, then on the small ones; each sentence spoken by itself"
         );
         assert!(
             lines(dir.path(), "starts").is_empty(),

@@ -487,7 +487,7 @@ impl Worker {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        cores.hold(child.id());
+        cores.hold_on_big(child.id());
         let answers = child
             .stdout
             .take()

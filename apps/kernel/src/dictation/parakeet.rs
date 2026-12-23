@@ -74,6 +74,8 @@ impl Parakeet {
 struct Worker {
     child: Child,
     output: BufReader<ChildStdout>,
+    /// Until its first answer, while it loads.
+    loading: Option<SpeechCores>,
 }
 
 impl Worker {
@@ -87,9 +89,13 @@ impl Worker {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("Cannot start phone speech recognition. Check Python 3 ({e})."))?;
-        cores.hold(child.id());
+        cores.hold_for_loading(child.id());
         let output = BufReader::new(child.stdout.take().expect("piped output"));
-        Ok(Self { child, output })
+        Ok(Self {
+            child,
+            output,
+            loading: Some(cores.clone()),
+        })
     }
 
     fn decode(&mut self, samples: &[f32]) -> std::io::Result<String> {
@@ -99,6 +105,9 @@ impl Worker {
         input.write_all(&bytes)?;
         let mut line = String::new();
         self.output.read_line(&mut line)?;
+        if let Some(cores) = self.loading.take() {
+            cores.hold(self.child.id());
+        }
         Ok(serde_json::from_str(&line)?)
     }
 }
