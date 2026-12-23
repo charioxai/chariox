@@ -451,7 +451,7 @@ mod tests {
     use super::{
         claude_native_hidden_context_room, claude_native_hook_handler, claude_native_tui_args,
         ensure_claude_native_hidden_context_fits, prepare_claude_native_tui_files,
-        CLAUDE_NATIVE_CONTEXT_CHUNK_BYTES, CLAUDE_NATIVE_CONTEXT_HOOK_CHUNKS,
+        ClaudeNativeTuiFiles, CLAUDE_NATIVE_CONTEXT_CHUNK_BYTES, CLAUDE_NATIVE_CONTEXT_HOOK_CHUNKS,
         CLAUDE_NATIVE_MAX_HIDDEN_CONTEXT_BYTES, CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_SECS,
     };
     use crate::error::DaemonError;
@@ -868,7 +868,12 @@ mod tests {
     /// wait with a deadline ends and one without keeps waiting.
     fn run_hook_until_the_clock_jumps(
         tool_name: &str,
-    ) -> (std::process::Child, std::path::PathBuf) {
+    ) -> (
+        ClaudeNativeTuiFiles,
+        std::process::Child,
+        String,
+        std::path::PathBuf,
+    ) {
         let request = LaunchProviderRequest::new(
             format!("session-hook-clock-{tool_name}"),
             "claude",
@@ -884,13 +889,24 @@ mod tests {
             .expect("events file should have a root")
             .to_path_buf();
         let jump = root.join("jump");
+        let saw_jump = root.join("saw-jump");
         let preload = root.join("clock.cjs");
         fs::write(
             &preload,
             format!(
                 "const fs = require('node:fs'); const now = Date.now; \
-                 Date.now = () => now() + (fs.existsSync({:?}) ? 86400000 : 0);",
-                jump.to_string_lossy()
+                 let jumpedChecks = 0, noted = false; \
+                 Date.now = () => {{ \
+                   if (!fs.existsSync({:?})) return now(); \
+                   jumpedChecks += 1; \
+                   if (jumpedChecks >= 2 && !noted) {{ \
+                     noted = true; \
+                     fs.writeFileSync({:?}, String(jumpedChecks)); \
+                   }} \
+                   return now() + 86400000; \
+                 }};",
+                jump.to_string_lossy(),
+                saw_jump.to_string_lossy(),
             ),
         )
         .expect("clock preload should write");
@@ -924,20 +940,29 @@ mod tests {
                 .as_bytes(),
             )
             .expect("hook input should write");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !fs::read_to_string(&native.events_file)
-            .unwrap_or_default()
-            .contains("hook_context_request_id")
-        {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let request_id = loop {
+            if let Some(request_id) = fs::read_to_string(&native.events_file)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .find_map(|event| {
+                    event
+                        .get("hook_context_request_id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                })
+            {
+                break request_id;
+            }
             assert!(
                 std::time::Instant::now() < deadline,
                 "the hook never asked for a decision"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        };
         fs::write(&jump, "").expect("clock jump should write");
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        (child, jump)
+        (native, child, request_id, saw_jump)
     }
 
     #[test]
@@ -949,18 +974,60 @@ mod tests {
         {
             return;
         }
-        let (mut approval, _) = run_hook_until_the_clock_jumps("Bash");
+        let (_approval_native, mut approval, _, _) = run_hook_until_the_clock_jumps("Bash");
+        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let approval_status = loop {
+            if let Some(status) = approval.try_wait().expect("hook state") {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < exit_deadline,
+                "an approval nobody answers returns to Claude's own dialog"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         assert!(
-            approval.try_wait().expect("hook state").is_some(),
-            "an approval nobody answers returns to Claude's own dialog"
+            approval_status.success(),
+            "expired approval hook should exit cleanly: {approval_status}"
         );
-        let (mut question, _) = run_hook_until_the_clock_jumps("AskUserQuestion");
+
+        let (question_native, mut question, question_request_id, saw_jump) =
+            run_hook_until_the_clock_jumps("AskUserQuestion");
+        let jump_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !saw_jump.exists() {
+            assert!(
+                question.try_wait().expect("hook state").is_none(),
+                "a question waits for the person, however long it takes"
+            );
+            assert!(
+                std::time::Instant::now() < jump_deadline,
+                "the question hook never checked the jumped clock"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(
             question.try_wait().expect("hook state").is_none(),
             "a question waits for the person, however long it takes"
         );
-        question.kill().expect("question hook should stop");
-        let _ = question.wait();
+        crate::app::write_claude_permission_payload(
+            question_native.context_file.to_str().unwrap(),
+            &question_request_id,
+            serde_json::json!({ "behavior": "allow" }),
+        );
+        let output = question
+            .wait_with_output()
+            .expect("question hook should finish once answered");
+        assert!(
+            output.status.success(),
+            "answered question hook should exit cleanly: {}",
+            output.status
+        );
+        let response: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("hook response should be JSON");
+        assert_eq!(
+            response["hookSpecificOutput"]["decision"]["behavior"],
+            "allow"
+        );
     }
 
     #[test]
