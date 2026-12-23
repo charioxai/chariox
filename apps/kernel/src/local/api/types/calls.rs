@@ -132,7 +132,8 @@ pub enum CallCommand {
         policy: crate::calls::CallPolicy,
     },
     /// Asks this phone's call agent to call a number with a goal: any agent of the owner, on any of the owner's
-    /// kernels. The outcome and the summary go back to `requester` as an agent message when the call ends.
+    /// kernels. `requester` gets an agent message that says how the call ended, without what was said; the agent that
+    /// sent this request may then `read` that call.
     RequestCall {
         number: String,
         goal: String,

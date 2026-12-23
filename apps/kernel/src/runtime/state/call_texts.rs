@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1936: who gets the words of a call. The person's own clients do. An agent does only in a turn that the
 //! person's own message began, and no agent does while this phone is locked, from whichever machine it asks.
+//! Decision 217: the agent that asked for a call reads that one call without the person asking again.
 use super::*;
+use crate::calls::CallAsker;
 use crate::local::{CallCommand, CallResult, PersonInboxCard, PersonInboxCardBody};
-use crate::runtime::command::ForwardedAgent;
+use crate::runtime::command::{ForwardedAgent, KernelCommand};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CallTexts {
@@ -64,6 +66,15 @@ impl CallTexts {
             redact_call_result_for_lock(result);
         } else if self != Self::Open {
             redact_call_words(result);
+        }
+    }
+
+    /// An agent the person did not ask still reads the call it asked for itself. A locked phone stays locked.
+    fn or_asked_for(self, asked_for: impl FnOnce() -> bool) -> Self {
+        if self == Self::NotAsked && asked_for() {
+            Self::Open
+        } else {
+            self
         }
     }
 
@@ -193,12 +204,57 @@ impl KernelRuntimeState {
         }
     }
 
-    pub(crate) fn call_texts_for(
+    /// The same for one call: an agent of this phone that asked for it needs no question of the person.
+    pub(super) fn call_texts_for_agent_and_call(
         &self,
-        command: &crate::runtime::command::KernelCommand,
+        session: &crate::session::RuntimeSession,
+        agent_id: &str,
+        call_id: Option<&str>,
     ) -> CallTexts {
-        let agent = match command.forwarded_for_agent {
-            Some(agent) => agent,
+        let asker = CallAsker::Here {
+            agent_id: agent_id.to_owned(),
+        };
+        self.call_texts_for_agent(session, agent_id)
+            .or_asked_for(|| {
+                call_id.is_some_and(|call| self.owned.calls.asked_for_ended_call(call, &asker))
+            })
+    }
+
+    /// The agent that sent this request, when it is one that may ask for a call. Never what the request says of it.
+    pub(super) fn call_asker(&self, command: &KernelCommand) -> Option<CallAsker> {
+        match &command.forwarded_for_agent {
+            Some(ForwardedAgent::InChariox {
+                kernel, grant_id, ..
+            }) => Some(CallAsker::There {
+                kernel: kernel.clone(),
+                grant_id: grant_id.clone(),
+            }),
+            Some(ForwardedAgent::OutsideChariox) => None,
+            None => self
+                .reach_for_id(&command.caller.caller_id)
+                .map(|reach| CallAsker::Here {
+                    agent_id: reach.agent_id,
+                }),
+        }
+    }
+
+    pub(crate) fn call_texts_for_request(
+        &self,
+        command: &KernelCommand,
+        call: &CallCommand,
+    ) -> CallTexts {
+        self.call_texts_for(command).or_asked_for(|| match call {
+            CallCommand::Read { call_id, .. } => self
+                .call_asker(command)
+                .is_some_and(|asker| self.owned.calls.asked_for_ended_call(call_id, &asker)),
+            _ => false,
+        })
+    }
+
+    pub(crate) fn call_texts_for(&self, command: &KernelCommand) -> CallTexts {
+        let person_asked = match &command.forwarded_for_agent {
+            Some(ForwardedAgent::InChariox { person_asked, .. }) => Some(*person_asked),
+            Some(ForwardedAgent::OutsideChariox) => None,
             // The person's own client, or the kernel itself (no connection).
             None if command.is_terminal_caller() || command.caller.connection_class.is_none() => {
                 return CallTexts::Open
@@ -206,17 +262,16 @@ impl KernelRuntimeState {
             None if command.caller.connection_class
                 == Some(crate::local::KernelConnectionClass::ExternalAgent) =>
             {
-                ForwardedAgent::OutsideChariox
+                None
             }
-            None if self.reach_person_asked(&command.caller.caller_id) => ForwardedAgent::Asked,
-            None => ForwardedAgent::NotAsked,
+            None => Some(self.reach_person_asked(&command.caller.caller_id)),
         };
         let locked = self.device_services().is_locked();
-        match agent {
-            ForwardedAgent::OutsideChariox => CallTexts::OutsideChariox { locked },
-            _ if locked => CallTexts::Locked,
-            ForwardedAgent::Asked => CallTexts::Open,
-            ForwardedAgent::NotAsked => CallTexts::NotAsked,
+        match person_asked {
+            None => CallTexts::OutsideChariox { locked },
+            Some(_) if locked => CallTexts::Locked,
+            Some(true) => CallTexts::Open,
+            Some(false) => CallTexts::NotAsked,
         }
     }
 }

@@ -1227,7 +1227,7 @@ async fn dispatch_on_behalf_of(
         None,
         &request,
     );
-    command.forwarded_for_agent = forwarded_for_agent;
+    command.forwarded_for_agent = forwarded_for_agent.clone();
     let fingerprint = CommandFingerprint::for_app_control(&command, &request)
         .with_gateway_grant(&on_behalf_of.grant_id);
     let key = ledger::key(gateway_public_key, &command_id);

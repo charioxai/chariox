@@ -167,7 +167,7 @@ impl CommandRouter {
             Some(command.command_id.clone()),
             &request,
         );
-        component_command.forwarded_for_agent = command.forwarded_for_agent;
+        component_command.forwarded_for_agent = command.forwarded_for_agent.clone();
         Box::pin(self.dispatch(component_command, request)).await
     }
 }

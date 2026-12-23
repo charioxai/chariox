@@ -53,11 +53,14 @@ pub struct KernelCommand {
 }
 
 /// The agent a request was forwarded for, as its own kernel describes it (row 1936).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ForwardedAgent {
-    /// An agent in Chariox, and its kernel vouches that the person asked in its current turn.
-    Asked,
-    NotAsked,
+    InChariox {
+        kernel: String,
+        grant_id: String,
+        /// Its kernel vouches that the person asked in its current turn.
+        person_asked: bool,
+    },
     /// It runs outside Chariox and has no turn there: it came in with an access grant.
     OutsideChariox,
 }
@@ -67,10 +70,13 @@ impl ForwardedAgent {
         let in_chariox = [crate::runtime::state::reach::REACH_PREFIX, "sudo:"]
             .iter()
             .any(|prefix| on_behalf_of.grant_id.starts_with(prefix));
-        match (in_chariox, on_behalf_of.person_asked) {
-            (false, _) => Self::OutsideChariox,
-            (true, true) => Self::Asked,
-            (true, false) => Self::NotAsked,
+        if !in_chariox {
+            return Self::OutsideChariox;
+        }
+        Self::InChariox {
+            kernel: on_behalf_of.origin_kernel.clone(),
+            grant_id: on_behalf_of.grant_id.clone(),
+            person_asked: on_behalf_of.person_asked,
         }
     }
 }

@@ -54,7 +54,7 @@ pub(super) struct AgentCall {
     binding: AgentBinding,
     /// Person-editable system prompt additions captured at call bind (used when outgoing voice starts on answer).
     system_prompt_additions: Option<String>,
-    /// The agent that asked for this call (`request_call`): it gets the outcome and the summary.
+    /// The agent that asked for this call (`request_call`): it gets one message that says how the call ended.
     requester: Option<crate::local::CallRequester>,
     /// The person's own microphone was muted when they handed the call over: it is so again when they take it back.
     person_muted: bool,
@@ -71,6 +71,22 @@ fn live_service_name(provider_id: &str, stand_in: bool) -> String {
         format!("{name} live voice")
     }
 }
+
+/// The agent whose own request placed a call, as this kernel knows it and not as the request names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CallAsker {
+    Here {
+        agent_id: String,
+    },
+    /// An agent of another of the owner's kernels, by the grant that kernel gave its run.
+    There {
+        kernel: String,
+        grant_id: String,
+    },
+}
+
+/// The kernel remembers who asked for this many calls, the newest ones.
+const MAX_ASKED_CALLS: usize = 64;
 
 /// What the agent's `hang_up` found.
 pub enum AgentHangUp {
@@ -1264,6 +1280,29 @@ impl CallService {
         {
             call.requester = Some(requester);
         }
+    }
+
+    /// Decision 217: the agent that asked for a call may read its text without the person asking again. Kept until the
+    /// kernel stops; after that the person asks, as for any other call.
+    pub(crate) fn keep_asker(&self, call_id: &str, asker: CallAsker) {
+        let mut asked = self
+            .asked_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if asked.len() == MAX_ASKED_CALLS {
+            asked.pop_front();
+        }
+        asked.push_back((call_id.to_owned(), asker));
+    }
+
+    /// Whether this agent asked for the call, and the call is over.
+    pub(crate) fn asked_for_ended_call(&self, call_id: &str, asker: &CallAsker) -> bool {
+        self.asked_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .any(|(asked, by)| asked == call_id && by == asker)
+            && self.open_call(call_id).is_none()
     }
 
     pub fn requester_of(&self, call_id: &str) -> Option<crate::local::CallRequester> {

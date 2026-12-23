@@ -174,6 +174,34 @@ impl LocalRouterTestHarness {
         })
     }
 
+    /// As an agent of another of the owner's kernels, through the gateway; `asked`: its kernel's word that the person
+    /// asked. The answer, or the refusal's code.
+    pub(crate) fn dispatch_from_another_kernels_agent(
+        &self,
+        grant_id: &str,
+        command_id: &str,
+        asked: bool,
+        request: LocalDaemonRequest,
+    ) -> Result<serde_json::Value, String> {
+        let (router, grant_id, command_id) = (
+            self.router.clone(),
+            grant_id.to_owned(),
+            command_id.to_owned(),
+        );
+        self.block_on_test_task(async move {
+            let owner = router.runtime_state().kernel_owner_user_id();
+            crate::transport::relay_client::forwarded_answer_asked(
+                &router,
+                &owner,
+                &grant_id,
+                &command_id,
+                asked,
+                request,
+            )
+            .await
+        })
+    }
+
     pub(crate) fn dispatch_with_caller(
         &self,
         request: LocalDaemonRequest,

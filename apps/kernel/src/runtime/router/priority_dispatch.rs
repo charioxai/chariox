@@ -103,7 +103,9 @@ impl CommandRouter {
             LocalDaemonRequest::Call(request) => boxed_handler(|| async move {
                 let locked_screen =
                     self.is_device_screen_locked(&command.caller, command.same_computer);
-                let texts = self.runtime_state.call_texts_for(&command);
+                let texts = self
+                    .runtime_state
+                    .call_texts_for_request(&command, &request.command);
                 texts.admit(&request.command)?;
                 let mut result = self
                     .runtime_state

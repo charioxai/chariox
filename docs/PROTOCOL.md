@@ -3221,6 +3221,9 @@ Rules:
   `call_text_only_in_chariox`. The same agent's `person_inbox` says that a call took place, without
   the summary. A forwarded `Call` or Inbox request says that the person asked in the optional
   `on_behalf_of.person_asked`, sent only to a kernel that advertises `person_asked_v1`; absent means not asked.
+  The agent that sent a `request_call` may `read` that one call once it ended, without the person asking again and
+  under the same lock. The kernel goes by who sent the request, not by its `requester`, and forgets it when it restarts.
+  The message to `requester` says how the call ended and nothing of what was said.
   Local 1077: `Call` with `command: { op: "delete", call_id }` deletes one ended call: its entry, its text and its
   notices. The answer is `{ event: "deleted", call_id }`, also when the call was deleted before. An open call answers
   `call_still_open`. Only the person may ask, never an agent, and not while the phone is locked.

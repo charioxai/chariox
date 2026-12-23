@@ -3712,6 +3712,218 @@ fn call_agent_cell_3_and_7_another_agent_asks_for_a_call_and_gets_the_outcome() 
     let ended = rig.finish(hang_up).unwrap();
 
     assert_eq!(ended["requester_told"], true, "{ended}");
+    let told = turn_of(&rig, &helper);
+    assert!(
+        told.contains(&call_id) && told.contains("chariox.call.read"),
+        "{told}"
+    );
+    assert!(!told.contains("Open nine to five"), "{told}");
+}
+
+/// The text of the turn the agent works on now.
+fn turn_of(rig: &Rig, agent_id: &str) -> String {
+    rig.harness.with_app(|app| {
+        app.sessions()
+            .get_session(&rig.session_id)
+            .unwrap()
+            .active_prompt_for_agent(agent_id)
+            .expect("the message starts a turn")
+            .text_for_provider()
+            .to_owned()
+    })
+}
+
+/// The other side answers the call that was asked for, and the call agent ends it with `summary`.
+fn asked_call_ends(rig: &Rig, summary: &str) {
+    let state = rig.harness.runtime_state();
+    let (modem, _) = state.calls().test_parts();
+    let dialled = rig.open_calls().remove(0).call_id;
+    let (modem_id, modem_call) = state.calls().modem_identity(&dialled).unwrap();
+    modem.remote_answer(&modem_id, &modem_call).unwrap();
+    rig.signal(ModemSignal::Calls);
+    rig.until("the disclosure", || {
+        rig.spoken().first().map(String::as_str) == Some(DISCLOSURE_OUTGOING)
+    });
+    let hang_up = rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({ "summary": summary }),
+    );
+    let ended = rig.finish(hang_up).unwrap();
+    assert_eq!(ended["requester_told"], true, "{ended}");
+}
+
+/// Decision 217: the agent that asked for a call hears only how it ended and reads the words by itself. That holds for
+/// this agent and this call, ends at a locked phone and a closed Vault, and leaves no word in any file of its Room.
+#[test]
+fn row_1967_the_agent_that_asked_for_a_call_reads_it_by_itself_and_its_room_keeps_no_word() {
+    use crate::provider::{ProviderPromptChunk, ProviderPromptSignalBatch};
+    crate::test_support::isolated_env_test!();
+    let dir = crate::test_support::TestTempDir::new("asked-call-vault");
+    let (rig, vault) = rig_with_vault(&dir);
+    let (helper, helper_token) = rig.second_agent("helper");
+    let (_, other_token) = rig.second_agent("other");
+    let state = rig.harness.runtime_state();
+    let read = |token: &str, call_id: &str| {
+        rig.tool_as(
+            token,
+            "chariox.call.read",
+            serde_json::json!({ "call_id": call_id }),
+        )
+        .map(|answer| answer.to_string())
+    };
+    let not_asked = |answer: Result<String, String>| {
+        let refused = answer.unwrap_err();
+        assert!(refused.contains("the person's own question"), "{refused}");
+    };
+
+    let missed = rig.ring("+491701234567");
+    rig.call(CallCommand::Decline {
+        call_id: missed.call_id.clone(),
+    });
+    rig.until("the declined call", || rig.open_calls().is_empty());
+
+    let requested = rig
+        .tool_as(
+            &helper_token,
+            "chariox.call.request",
+            serde_json::json!({"number": "+49 30 1234567", "goal": "Ask for the opening hours."}),
+        )
+        .unwrap();
+    let call_id = requested["request_id"].as_str().unwrap().to_string();
+    not_asked(read(&helper_token, &call_id));
+    asked_call_ends(&rig, "SECRETWORD, nine to five.");
+
+    let told = turn_of(&rig, &helper);
+    assert!(
+        told.contains(&call_id) && told.contains("chariox.call.read"),
+        "{told}"
+    );
+    assert!(!told.contains("SECRETWORD"), "{told}");
+
+    let answer = read(&helper_token, &call_id).unwrap();
+    assert!(answer.contains("SECRETWORD, nine to five."), "{answer}");
+    not_asked(read(&other_token, &call_id));
+    not_asked(read(&helper_token, &missed.call_id));
+    not_asked(
+        rig.tool_as(&helper_token, "chariox.call.read", serde_json::json!({}))
+            .map(|answer| answer.to_string()),
+    );
+
+    // What the provider reports of the tool, with the whole answer in it.
+    let run_id = rig.harness.with_app(|app| {
+        app.providers()
+            .get_run_for_agent(&rig.session_id, &helper)
+            .unwrap()
+            .id()
+            .to_string()
+    });
+    let row = serde_json::json!({
+        "id": "read-1", "tool": "mcp__chariox__chariox_call_read", "status": "completed",
+        "input": { "call_id": call_id }, "output": answer,
+    });
+    rig.harness
+        .block_on_test_task(state.apply_owned_structured_output_batch(
+            &rig.session_id,
+            &run_id,
+            Vec::new(),
+            ProviderPromptSignalBatch {
+                chunks: vec![ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderTool,
+                    merge_key: Some("read-1".into()),
+                    bytes: row.to_string().into_bytes(),
+                }],
+                ..Default::default()
+            },
+        ))
+        .expect("the output applies");
+    assert!(
+        !files_with("read-1").is_empty(),
+        "the Room keeps the tool's row"
+    );
+    assert_eq!(files_with("SECRETWORD"), Vec::<String>::new());
+    let shown = state
+        .latest_kernel_row_for_test(&rig.session_id, &helper, "call-text:")
+        .expect("the Room shows that the call was read");
+    assert_eq!(shown["input"]["call_id"], call_id.as_str(), "{shown}");
+
+    state.device_services_arc().set_shell_lock_for_test(true);
+    let refused = read(&helper_token, &call_id).unwrap_err();
+    assert!(refused.contains("The phone is locked"), "{refused}");
+    state.device_services_arc().set_shell_lock_for_test(false);
+
+    close_vault(&vault);
+    let answer = read(&helper_token, &call_id).unwrap();
+    assert!(
+        answer.contains("once the person unlocks the Vault") && !answer.contains("SECRETWORD"),
+        "{answer}"
+    );
+    open_vault(&rig);
+    assert!(read(&helper_token, &call_id)
+        .unwrap()
+        .contains("SECRETWORD"));
+}
+
+/// Decision 217 for an agent of another kernel: the phone goes by who sent the request. The agent that the request
+/// names gets the message and no words.
+#[test]
+fn row_1967_the_kernel_knows_itself_which_agent_asked_for_a_call() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("asked-call-there");
+    let (helper, helper_token) = rig.second_agent("helper");
+    let send = |grant: &str, id: &str, command| {
+        rig.harness
+            .dispatch_from_another_kernels_agent(
+                grant,
+                id,
+                false,
+                LocalDaemonRequest::Call(CallRequest { command }),
+            )
+            .map(|answer| answer.to_string())
+    };
+    send(
+        "reach:run-there",
+        "request-1",
+        CallCommand::RequestCall {
+            number: "+49301234567".into(),
+            goal: "Ask for the opening hours.".into(),
+            requester: Some(crate::local::CallRequester {
+                kernel_id: None,
+                session_id: rig.session_id.clone(),
+                agent_id: helper.clone(),
+            }),
+        },
+    )
+    .unwrap();
+    let call_id = rig.open_calls().remove(0).call_id;
+    let read = || CallCommand::Read {
+        call_id: call_id.clone(),
+        after_seq: 0,
+    };
+    asked_call_ends(&rig, "Open nine to five.");
+
+    let answer = send("reach:run-there", "read-1", read()).unwrap();
+    assert!(answer.contains("Open nine to five."), "{answer}");
+    assert_eq!(
+        send("reach:another-run", "read-2", read()).unwrap_err(),
+        "call_text_not_asked"
+    );
+    assert!(!turn_of(&rig, &helper).contains("Open nine to five."));
+    let refused = rig
+        .tool_as(
+            &helper_token,
+            "chariox.call.read",
+            serde_json::json!({ "call_id": call_id }),
+        )
+        .unwrap_err();
+    assert!(refused.contains("the person's own question"), "{refused}");
+    rig.harness
+        .runtime_state()
+        .device_services_arc()
+        .set_shell_lock_for_test(true);
+    assert_eq!(
+        send("reach:run-there", "read-3", read()).unwrap_err(),
+        "call_text_locked"
+    );
 }
 
 #[test]

@@ -751,7 +751,10 @@ impl KernelRuntimeState {
                     },
                     None => actor,
                 };
-                return self.request_call(&number, &goal, requester, actor).await;
+                let asker = self.call_asker(command_context);
+                return self
+                    .request_call(&number, &goal, requester, asker, actor)
+                    .await;
             }
             CallCommand::SetPolicy { policy } => return self.set_call_policy(policy).await,
             CallCommand::Decline { call_id } => calls.decline(&call_id, actor).await?,
@@ -1507,6 +1510,7 @@ impl KernelRuntimeState {
         number: &str,
         goal: &str,
         requester: Option<crate::local::CallRequester>,
+        asker: Option<crate::calls::CallAsker>,
         actor: CallActor,
     ) -> Result<CallResult, DaemonError> {
         let dial = crate::calls::emergency::normalize_dial_number(number)
@@ -1543,6 +1547,9 @@ impl KernelRuntimeState {
         };
         if let Some(requester) = requester {
             self.owned.calls.set_requester(&call.call_id, requester);
+        }
+        if let Some(asker) = asker {
+            self.owned.calls.keep_asker(&call.call_id, asker);
         }
         self.submit_call_prompt(&binding, &call, requested_by.as_deref())
             .await?;

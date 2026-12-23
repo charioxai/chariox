@@ -61,6 +61,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 
 pub(crate) use agent_book::log_step;
+pub(crate) use agent_book::CallAsker;
 pub use agent_book::{AgentBinding, AgentHangUp};
 pub use agent_loop::{
     normalize_call_pcm, resample_pcm16_linear, run_call_voice_duplex, split_spoken_sentences,
@@ -226,6 +227,8 @@ pub struct CallService {
     unpublished: Mutex<Vec<crate::local::CallSnapshot>>,
     /// The agent calls, by kernel call id; an ended one stays until its agent has left its summary.
     agent_calls: Mutex<BTreeMap<String, agent_book::AgentCall>>,
+    /// Which agent asked for which call, oldest first (decision 217).
+    asked_calls: Mutex<std::collections::VecDeque<(String, CallAsker)>>,
     /// Factory opening capture/playback streams for remote call audio (row 1052).
     remote_audio_factory: Arc<dyn remote_audio::RemoteAudioFactory>,
     /// Exclusive active remote call audio sessions, keyed by kernel call id (row 1052).
@@ -575,6 +578,7 @@ impl CallService {
                 start_retry_backoffs: live_voice::default_start_retry_backoffs(),
             },
             agent_calls: Mutex::new(BTreeMap::new()),
+            asked_calls: Mutex::default(),
             remote_audio_factory,
             remote_audio: Mutex::new(BTreeMap::new()),
             pending_remote_card: Mutex::new(BTreeMap::new()),

@@ -54,11 +54,17 @@ pub(super) struct ReadArgs {
     after_line: Option<u64>,
 }
 
+impl ReadArgs {
+    pub(super) fn call_id(&self) -> Option<&str> {
+        self.call_id.as_deref().map(str::trim)
+    }
+}
+
 pub(super) fn schema() -> serde_json::Value {
     serde_json::json!({"type":"object","properties":{
         "who":{"type":"string","description":"The other person's name, or their number"},
         "day":{"type":"string","description":"The day of the call: 2026-12-23, today or yesterday"},
-        "call_id":{"type":"string","description":"One call of a list you got before"},
+        "call_id":{"type":"string","description":"One call: of a list you got before, or the one you asked for"},
         "after_line":{"type":"integer","minimum":0,"description":"Go on with a long call: more_after_line of the last answer"}
     },"additionalProperties":false})
 }
