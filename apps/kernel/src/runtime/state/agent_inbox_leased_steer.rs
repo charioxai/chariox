@@ -141,33 +141,45 @@ impl KernelRuntimeState {
         }
         let state = self.clone();
         tokio::spawn(async move {
-            let mut attempt = 0_u64;
-            let mut delay = std::time::Duration::from_secs(1);
-            loop {
-                match state
-                    .reconcile_leased_inbox_steer_once(&room, &agent, &steer_id)
+            let target = state
+                .owned
+                .durable_state_store
+                .agent_event_for_prompt(&room, &agent, &steer_id)
+                .ok()
+                .flatten()
+                .and_then(|event| event.target_prompt_id);
+            let answered = super::held_remote_steer::ask_until_settled(
+                "inbox steer",
+                serde_json::json!({
+                    "session_id": room,
+                    "agent_id": agent,
+                    "steer_id": steer_id,
+                }),
+                || state.leased_inbox_steer_turn_runs(&room, &agent, target.as_deref()),
+                || async {
+                    state
+                        .reconcile_leased_inbox_steer_once(&room, &agent, &steer_id)
+                        .await
+                        .map(|outcome| matches!(outcome, LeasedInboxSteerReconciliation::Settled))
+                },
+            )
+            .await;
+            if !answered {
+                if let Err(error) = state
+                    .end_unconfirmed_leased_inbox_steer(&room, &agent, &steer_id)
                     .await
                 {
-                    Ok(LeasedInboxSteerReconciliation::Settled) => break,
-                    Ok(LeasedInboxSteerReconciliation::Pending) => {}
-                    Err(error) => {
-                        if attempt.is_multiple_of(30) {
-                            crate::logging::warn_with_fields(
-                                "daemon.agent_lifecycle",
-                                "uncertain leased inbox steer is waiting for its exact worker receipt",
-                                serde_json::json!({
-                                    "session_id": room,
-                                    "agent_id": agent,
-                                    "steer_id": steer_id,
-                                    "error": crate::secret_redaction::redact_secrets(&error.to_string()),
-                                }),
-                            );
-                        }
-                    }
+                    crate::logging::warn_with_fields(
+                        "daemon.agent_lifecycle",
+                        "an unanswered leased inbox steer could not be ended",
+                        serde_json::json!({
+                            "session_id": room,
+                            "agent_id": agent,
+                            "steer_id": steer_id,
+                            "error": crate::secret_redaction::redact_secrets(&error.to_string()),
+                        }),
+                    );
                 }
-                attempt = attempt.saturating_add(1);
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(std::time::Duration::from_secs(30));
             }
             state
                 .owned
@@ -176,6 +188,34 @@ impl KernelRuntimeState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&key);
         });
+    }
+
+    /// Whether the agent still runs the turn `target`, which an unconfirmed event was steered into.
+    fn leased_inbox_steer_turn_runs(&self, room: &str, agent: &str, target: Option<&str>) -> bool {
+        self.owned
+            .session_store
+            .get_session(room)
+            .ok()
+            .and_then(|session| {
+                self.owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent(&session, agent)
+            })
+            .is_some_and(|active| Some(active.id()) == target)
+    }
+
+    /// Nobody can say whether the worker's lost turn had the event: it ends as an interrupted
+    /// delivery does after a restart. A message is not sent again and its sender hears of it.
+    async fn end_unconfirmed_leased_inbox_steer(
+        &self,
+        room: &str,
+        agent: &str,
+        steer_id: &str,
+    ) -> Result<(), DaemonError> {
+        self.settle_interrupted_inbox_delivery_after_restart(room, agent, steer_id)
+            .await?;
+        self.schedule_agent_lifecycle_sweep();
+        Ok(())
     }
 
     async fn reconcile_leased_inbox_steer_once(
@@ -264,6 +304,13 @@ impl KernelRuntimeState {
                 "accepted"
             }
             crate::transport::relay_peer::LeasedPromptReceiptPhase::SteerRejected => "rejected",
+            crate::transport::relay_peer::LeasedPromptReceiptPhase::AdmissionRejected(
+                crate::transport::relay_peer::LeasedPromptRejection::Interrupted,
+            ) => {
+                self.end_unconfirmed_leased_inbox_steer(room, agent, steer_id)
+                    .await?;
+                return Ok(LeasedInboxSteerReconciliation::Settled);
+            }
             _ => return Ok(LeasedInboxSteerReconciliation::Pending),
         };
         self.record_agent_delivery_receipt(room, agent, event.sequence, receipt)?;

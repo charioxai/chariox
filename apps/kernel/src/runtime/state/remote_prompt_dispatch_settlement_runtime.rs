@@ -321,6 +321,16 @@ pub(super) fn remote_dispatch_failure_outcome(
         {
             return crate::provider::TurnOutcome::new(TurnOutcomeKind::Other, false, message);
         }
+        DaemonError::LocalTransport { operation, .. }
+            if *operation
+                == super::remote_prompt_worker_submission_runtime::UNREACHED_BEFORE_SEND_OPERATION =>
+        {
+            return crate::provider::TurnOutcome::new(
+                TurnOutcomeKind::Network,
+                true,
+                "The other machine could not be reached in time, so the message was not sent. Send it again.",
+            );
+        }
         DaemonError::RemotePromptRejected { reason } => *reason,
         DaemonError::RelayTransport { code, .. } => match code.as_str() {
             REMOTE_PROVIDER_ACCOUNT_MISSING_CODE | "provider_profile_unavailable" => {

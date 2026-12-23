@@ -634,16 +634,40 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 worker_provider_run_id,
                 execution_lease_id,
             )?;
-            return Ok(leased_prompt_steer_receipt_projection(&record.receipt));
+            let mut answer = leased_prompt_steer_receipt_projection(&record.receipt);
+            if record.receipt.phase == LeasedPromptSteerReceiptPhase::Dispatching
+                && !self.app.leased_agents.contains_key(leased_agent_id)
+            {
+                // The worker lost the leased agent (a restart or a dropped lease) inside the
+                // delivery: nobody can finish it, and nobody knows whether the provider has it.
+                answer.phase = LeasedPromptReceiptPhase::AdmissionRejected(
+                    crate::transport::relay_peer::LeasedPromptRejection::Interrupted,
+                );
+            }
+            return Ok(answer);
         }
-        let leased_agent = self
-            .app
-            .leased_agents
-            .get(leased_agent_id)
-            .cloned()
-            .ok_or_else(|| DaemonError::LeasedAgentNotFound {
-                leased_agent_id: leased_agent_id.to_string(),
-            })?;
+        let Some(leased_agent) = self.app.leased_agents.get(leased_agent_id).cloned() else {
+            // The receipt is stored before the provider gets the steer, and leased agent ids are
+            // never reused: without a receipt this steer never reached the provider, and a late
+            // request for it finds no agent. The retained lease proves whose question this is.
+            let retained_lease = self
+                .retained_leased_agent_caller(leased_agent_id)?
+                .map(|retained| retained.execution_lease_id);
+            if retained_lease.as_deref() != Some(execution_lease_id) {
+                return Err(DaemonError::LeasedAgentNotFound {
+                    leased_agent_id: leased_agent_id.to_string(),
+                });
+            }
+            return Ok(leased_prompt_steer_receipt_projection(
+                &LeasedPromptSteerReceipt {
+                    steer_id: steer_id.to_string(),
+                    target_home_prompt_id: target_home_prompt_id.to_string(),
+                    worker_provider_run_id: worker_provider_run_id.to_string(),
+                    execution_lease_id: execution_lease_id.to_string(),
+                    phase: LeasedPromptSteerReceiptPhase::Rejected,
+                },
+            ));
+        };
         if leased_agent.lease_id != execution_lease_id {
             return Err(DaemonError::LocalTransport {
                 operation: "reconcile leased prompt steer receipt",

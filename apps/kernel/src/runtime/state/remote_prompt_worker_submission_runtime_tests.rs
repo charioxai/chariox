@@ -1716,6 +1716,27 @@ fn a_prompt_that_cannot_start_on_a_worker_says_why() {
     );
 }
 
+#[test]
+fn only_a_missing_answer_counts_as_a_worker_that_was_not_reached() {
+    let renewed = |message: &str| {
+        let error = super::unreached_before_send(DaemonError::LocalTransport {
+            operation: "read temporary relay peer response",
+            message: message.to_string(),
+        });
+        matches!(
+            error,
+            DaemonError::LocalTransport { operation, .. }
+                if operation == super::UNREACHED_BEFORE_SEND_OPERATION
+        )
+    };
+    assert!(renewed(
+        "timed out waiting for relay peer response after 60000ms"
+    ));
+    assert!(!renewed(
+        "local transport `remote runtime tool catalog reload` failed: not ready"
+    ));
+}
+
 // MP-08/MP-10/MP-11: failed idle admission must retry through the real peer
 // dispatch path, rather than consuming a resend with no dispatch left to run.
 #[tokio::test]

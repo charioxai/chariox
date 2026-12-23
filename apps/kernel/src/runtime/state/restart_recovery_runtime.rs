@@ -758,7 +758,7 @@ impl KernelRuntimeState {
     /// When restart recovery ends an interrupted prompt whose inbox delivery was never confirmed
     /// accepted by its provider, fail `"message"` deliveries (waking local senders) and recover
     /// non-message wakes to `"pending"` so resumed tasks' obligations stay settleable after Resume.
-    async fn settle_interrupted_inbox_delivery_after_restart(
+    pub(super) async fn settle_interrupted_inbox_delivery_after_restart(
         &self,
         session_id: &str,
         agent_id: &str,

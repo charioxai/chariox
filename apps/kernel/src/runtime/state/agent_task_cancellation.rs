@@ -10,6 +10,13 @@ thread_local! {
     /// Runs once on the delegate cascade thread after reading the child task, before cancelling it.
     pub(super) static AFTER_DELEGATE_CASCADE_TASK_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
 }
+/// A queued prompt the kernel wrote itself to go on with work that already ran (a reload's
+/// continuation, a resume, a goal's next step). An agent's or a person's message is none.
+fn continues_started_work(prompt: &str) -> bool {
+    crate::session::is_internal_prompt_echo_id(prompt)
+        && !crate::session::is_agent_inbox_prompt_id(prompt)
+}
+
 impl KernelRuntimeOwnedState {
     /// Commits `cancellation`, which ends a task of `room`'s `agent`, under the prompt-owner
     /// lock queued activation decides in: the task's queued turn either started first, and is
@@ -280,6 +287,19 @@ impl KernelRuntimeState {
         else {
             return Ok(None);
         };
+        // The stopped work may have held the queue (a failed turn waits for the person): what waits
+        // behind it goes on, as after Cancel on its card.
+        if let Err(error) = self.resume_idle_agent_trigger_queue(session.id(), agent) {
+            crate::logging::warn_with_fields(
+                "daemon.agent_lifecycle",
+                "waiting messages could not go on after Stop",
+                serde_json::json!({
+                    "session_id": session.id(),
+                    "agent_id": agent,
+                    "error": crate::secret_redaction::redact_secrets(&error.to_string()),
+                }),
+            );
+        }
         self.agent_cancellation_response(session.id(), &last)
             .map(Some)
     }
@@ -337,8 +357,16 @@ impl KernelRuntimeState {
             .owned
             .durable_state_store
             .agent_tasks(Some(session.id()), Some(agent))?;
+        // A message that still waits for its first turn is no parked work: Stop leaves it in the
+        // queue, as the Stop of a running turn does. Only its sender's removal takes it out.
+        let (_, waiting) = self.owned.prompt_state_owner.state_parts(&session, agent);
         let parked: Vec<_> = tasks
             .into_iter()
+            .filter(|task| {
+                !waiting.iter().any(|prompt| {
+                    prompt.id() == task.prompt_id && !continues_started_work(prompt.id())
+                })
+            })
             .filter(|task| {
                 turn.is_none_or(|turn| {
                     task.prompt_id != turn && task.pending_prompt_id.as_deref() != Some(turn)

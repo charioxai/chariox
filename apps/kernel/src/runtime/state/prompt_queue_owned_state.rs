@@ -30,6 +30,8 @@ pub(super) enum RemoteQueuedPromptSteerReceiptSettlement {
     Pending,
     Accepted,
     Rejected,
+    /// Nobody can say whether the agent has the message: it is in the transcript with a note.
+    Unconfirmed,
     AlreadySettled,
 }
 
@@ -112,19 +114,6 @@ impl KernelRuntimeOwnedState {
                 ),
             });
         };
-        let agent = self.agent_store.get_agent(agent_id)?;
-        if !agent.remote_execution().is_some_and(|binding| {
-            binding.worker_kernel_id == worker_kernel_id
-                && binding.worker_machine_id == worker_machine_id
-                && binding.execution_lease_id == execution_lease_id
-                && binding.leased_agent_id == leased_agent_id
-        }) {
-            return Err(DaemonError::LocalTransport {
-                operation: "query queued steer receipt",
-                message: "current remote worker binding no longer matches the durable queued steer"
-                    .to_string(),
-            });
-        }
         Ok(Some(RemoteQueuedPromptSteerReceiptQuery {
             target_home_prompt_id,
             worker_provider_run_id,
@@ -2102,8 +2091,7 @@ impl KernelRuntimeOwnedState {
         receipt: &crate::transport::relay_peer::LeasedPromptReceipt,
     ) -> Result<RemoteQueuedPromptSteerReceiptSettlement, DaemonError> {
         let session = self.session_store.get_session(session_id)?;
-        let (active_prompt, queued_prompts) =
-            self.prompt_state_owner.state_parts(&session, agent_id);
+        let (_, queued_prompts) = self.prompt_state_owner.state_parts(&session, agent_id);
         let Some(queued_prompt) = queued_prompts
             .iter()
             .find(|prompt| prompt.id() == queued_prompt_id)
@@ -2154,30 +2142,6 @@ impl KernelRuntimeOwnedState {
                         .to_string(),
             });
         }
-        let current_agent = self.agent_store.get_agent(agent_id)?;
-        let binding = current_agent
-            .remote_execution()
-            .filter(|binding| {
-                binding.worker_kernel_id == worker_kernel_id
-                    && binding.worker_machine_id == worker_machine_id
-                    && binding.execution_lease_id == expected_execution_lease_id
-                    && binding.leased_agent_id == leased_agent_id
-            })
-            .ok_or_else(|| DaemonError::LocalTransport {
-                operation: "reconcile remote queued prompt steer",
-                message: "current worker binding no longer matches the durable steer receipt"
-                    .to_string(),
-            })?;
-        if active_prompt
-            .as_ref()
-            .is_some_and(|active| active.id() != target_home_prompt_id)
-        {
-            return Err(DaemonError::LocalTransport {
-                operation: "reconcile remote queued prompt steer",
-                message: "a different home prompt is active; the uncertain steer remains held"
-                    .to_string(),
-            });
-        }
         if receipt.phase == crate::transport::relay_peer::LeasedPromptReceiptPhase::SteerDispatching
         {
             return Ok(RemoteQueuedPromptSteerReceiptSettlement::Pending);
@@ -2189,7 +2153,7 @@ impl KernelRuntimeOwnedState {
                     queued_prompt.source_attachment_id(),
                 )?;
                 let projected_provider_run_id = crate::provider::projected_leased_provider_run_id(
-                    &binding.leased_agent_id,
+                    &leased_agent_id,
                     &receipt.worker_provider_run_id,
                 );
                 // The stable prompt merge key makes this idempotent if a crash
@@ -2258,12 +2222,117 @@ impl KernelRuntimeOwnedState {
                 self.mirror_prompt_owner_agent_state(session_id, agent_id)?;
                 Ok(RemoteQueuedPromptSteerReceiptSettlement::Rejected)
             }
+            crate::transport::relay_peer::LeasedPromptReceiptPhase::AdmissionRejected(
+                crate::transport::relay_peer::LeasedPromptRejection::Interrupted,
+            ) => self.settle_held_remote_steer_unconfirmed(session_id, agent_id, queued_prompt_id),
             _ => Err(DaemonError::LocalTransport {
                 operation: "reconcile remote queued prompt steer",
                 message: "worker returned a prompt receipt without a queued-steer outcome"
                     .to_string(),
             }),
         }
+    }
+
+    /// The turn a held message was sent into, while the agent still runs it. A turn is over once
+    /// the prompt owner no longer holds it as the agent's active prompt.
+    pub(super) fn held_remote_steer_turn_runs(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        queued_prompt_id: &str,
+    ) -> bool {
+        let Ok(session) = self.session_store.get_session(session_id) else {
+            return false;
+        };
+        let (active, queued) = self.prompt_state_owner.state_parts(&session, agent_id);
+        queued
+            .iter()
+            .find(|prompt| prompt.id() == queued_prompt_id)
+            .and_then(crate::session::PromptQueueItem::remote_steer_outcome_uncertainty)
+            .is_some_and(|(target, ..)| active.is_some_and(|active| active.id() == target))
+    }
+
+    /// Ends the hold of a message when nobody can say whether the agent on the other machine has
+    /// it. It is not sent again by itself: the transcript keeps its text and says so.
+    pub(super) fn settle_held_remote_steer_unconfirmed(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        queued_prompt_id: &str,
+    ) -> Result<RemoteQueuedPromptSteerReceiptSettlement, DaemonError> {
+        let session = self.session_store.get_session(session_id)?;
+        let (_, queued) = self.prompt_state_owner.state_parts(&session, agent_id);
+        let Some((position, prompt)) = queued
+            .iter()
+            .enumerate()
+            .find(|(_, prompt)| prompt.id() == queued_prompt_id)
+        else {
+            return Ok(RemoteQueuedPromptSteerReceiptSettlement::AlreadySettled);
+        };
+        let Some((target_prompt_id, worker_run_id, _, _, _, leased_agent_id)) =
+            prompt.remote_steer_outcome_uncertainty()
+        else {
+            return Ok(RemoteQueuedPromptSteerReceiptSettlement::AlreadySettled);
+        };
+        let worker_run_id = worker_run_id.unwrap_or_default();
+        self.append_steering_prompt_history(
+            session_id,
+            &worker_run_id,
+            &target_prompt_id,
+            prompt.source_attachment_id(),
+            agent_id,
+            prompt.id(),
+            prompt.prompt(),
+            prompt.attachments(),
+            prompt.prompt_origin(),
+        )?;
+        if let Some(trigger_id) = prompt.agent_trigger_id() {
+            self.settle_steered_firing(
+                session_id,
+                prompt.trigger_resend_of().is_none().then_some(trigger_id),
+                prompt.id(),
+                Some(crate::session::TriggerDelivery::not_confirmed(
+                    prompt.id(),
+                    trigger_id,
+                    agent_id,
+                    prompt.prompt_origin(),
+                    prompt.prompt(),
+                    crate::session::AgentTriggerBusyPolicy::Steer,
+                    crate::session::unix_epoch_ms(),
+                )),
+            )?;
+        }
+        self.persist_queued_prompt_steer_handoff(
+            session_id,
+            agent_id,
+            prompt.id(),
+            &target_prompt_id,
+        )?;
+        let Some(removed) =
+            self.prompt_state_owner
+                .remove_queued_prompt(&session, agent_id, prompt.id())
+        else {
+            return Ok(RemoteQueuedPromptSteerReceiptSettlement::AlreadySettled);
+        };
+        if let Err(error) = self.mirror_prompt_owner_agent_state(session_id, agent_id) {
+            // The stored queue still holds the message: keep it here too, for the next attempt.
+            self.prompt_state_owner
+                .restore_queued_prompt(&session, agent_id, position, removed);
+            return Err(error);
+        }
+        let run_id = if worker_run_id.is_empty() {
+            worker_run_id
+        } else {
+            crate::provider::projected_leased_provider_run_id(&leased_agent_id, &worker_run_id)
+        };
+        self.record_steer_delivery_note(
+            session_id,
+            agent_id,
+            &run_id,
+            &target_prompt_id,
+            steer_delivery_notes::TURN_ENDED_FIRST,
+        );
+        Ok(RemoteQueuedPromptSteerReceiptSettlement::Unconfirmed)
     }
 
     pub(super) fn cancel_queued_prompt(

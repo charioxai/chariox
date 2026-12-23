@@ -204,53 +204,37 @@ impl KernelRuntimeState {
         }
         let state = self.clone();
         tokio::spawn(async move {
-            let mut attempt = 0_u64;
-            let mut delay = std::time::Duration::from_secs(1);
-            loop {
-                match state
-                    .reconcile_remote_queued_steer_receipt_once(
+            let answered = super::held_remote_steer::ask_until_settled(
+                "queued steer",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "queued_prompt_id": queued_prompt_id,
+                }),
+                || {
+                    state.owned.held_remote_steer_turn_runs(
                         &session_id,
                         &agent_id,
                         &queued_prompt_id,
                     )
-                    .await
-                {
-                    Ok(
-                        super::prompt_queue_owned_state::RemoteQueuedPromptSteerReceiptSettlement::Accepted
-                        | super::prompt_queue_owned_state::RemoteQueuedPromptSteerReceiptSettlement::Rejected
-                        | super::prompt_queue_owned_state::RemoteQueuedPromptSteerReceiptSettlement::AlreadySettled,
-                    ) => break,
-                    Ok(super::prompt_queue_owned_state::RemoteQueuedPromptSteerReceiptSettlement::Pending) => {
-                        if attempt == 0 || attempt % 60 == 0 {
-                            crate::logging::warn_with_fields(
-                                "daemon.remote_prompt_dispatch",
-                                "queued steer remains held because its exact worker receipt is still dispatching",
-                                serde_json::json!({
-                                    "session_id": session_id,
-                                    "agent_id": agent_id,
-                                    "queued_prompt_id": queued_prompt_id,
-                                }),
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        if attempt == 0 || attempt % 60 == 0 {
-                            crate::logging::warn_with_fields(
-                                "daemon.remote_prompt_dispatch",
-                                "queued steer remains held while waiting for its exact worker receipt",
-                                serde_json::json!({
-                                    "session_id": session_id,
-                                    "agent_id": agent_id,
-                                    "queued_prompt_id": queued_prompt_id,
-                                    "error": error.to_string(),
-                                }),
-                            );
-                        }
-                    }
-                }
-                attempt = attempt.saturating_add(1);
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(std::time::Duration::from_secs(30));
+                },
+                || async {
+                    use super::prompt_queue_owned_state::RemoteQueuedPromptSteerReceiptSettlement::Pending;
+                    state
+                        .reconcile_remote_queued_steer_receipt_once(
+                            &session_id,
+                            &agent_id,
+                            &queued_prompt_id,
+                        )
+                        .await
+                        .map(|settlement| !matches!(settlement, Pending))
+                },
+            )
+            .await;
+            if !answered {
+                state
+                    .end_unanswered_remote_queued_steer(&session_id, &agent_id, &queued_prompt_id)
+                    .await;
             }
             state
                 .owned
@@ -259,6 +243,64 @@ impl KernelRuntimeState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&key);
         });
+    }
+
+    /// The turn is over and the other machine gave no exact answer: the message counts as maybe
+    /// sent, and what waits behind it goes on.
+    async fn end_unanswered_remote_queued_steer(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        queued_prompt_id: &str,
+    ) {
+        let owned = &self.owned;
+        loop {
+            let ended = self
+                .with_app_side_effect(|app| {
+                    owned.settle_held_remote_steer_unconfirmed(
+                        session_id,
+                        agent_id,
+                        queued_prompt_id,
+                    )?;
+                    let remote = owned
+                        .agent_store
+                        .get_agent(agent_id)?
+                        .remote_execution()
+                        .is_some();
+                    if remote {
+                        advance_next_remote_prompt_if_idle(app, session_id, agent_id)?;
+                    }
+                    Ok::<_, DaemonError>(remote)
+                })
+                .await;
+            let error = match ended {
+                Ok(true) => return,
+                // The agent moved to this machine meanwhile.
+                Ok(false) => {
+                    match self.spawn_idle_local_prompt_queue_promotion(session_id, agent_id) {
+                        Ok(()) => return,
+                        Err(error) => error,
+                    }
+                }
+                Err(error) => error,
+            };
+            crate::logging::warn_with_fields(
+                "daemon.remote_prompt_dispatch",
+                "a held queued steer could not be ended yet; it is tried again",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "agent_id": agent_id,
+                    "queued_prompt_id": queued_prompt_id,
+                    "error": error.to_string(),
+                }),
+            );
+            if owned.session_store.get_session(session_id).is_err()
+                || owned.agent_store.get_agent(agent_id).is_err()
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        }
     }
 
     async fn reconcile_remote_queued_steer_receipt_once(
@@ -320,10 +362,11 @@ impl KernelRuntimeState {
                     queued_prompt_id,
                     &receipt,
                 )?;
-                if matches!(
+                if !matches!(
                     &settlement,
-                    super::prompt_queue_owned_state::RemoteQueuedPromptSteerReceiptSettlement::Rejected
+                    super::prompt_queue_owned_state::RemoteQueuedPromptSteerReceiptSettlement::Pending
                 ) {
+                    // The hold may have outlived its turn: what waits now goes out.
                     advance_next_remote_prompt_if_idle(app, session_id, agent_id)?;
                 }
                 Ok::<_, DaemonError>(settlement)

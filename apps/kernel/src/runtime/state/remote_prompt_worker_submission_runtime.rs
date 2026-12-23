@@ -335,13 +335,10 @@ where
         .filter(|binding| {
             binding.worker_kernel_id == worker_kernel_id
                 && binding.worker_machine_id == worker_machine_id
-                && binding.leased_agent_id == leased_agent_id
-                && binding.execution_lease_id == execution_lease_id
         })
         .ok_or_else(|| DaemonError::LocalTransport {
             operation: "query queued steer receipt",
-            message: "the current remote worker binding no longer matches the queued steer"
-                .to_string(),
+            message: "the agent is no longer on the worker that took the queued steer".to_string(),
         })?;
     if !remote_execution.relay_peer_protocol_compatible() {
         return Err(DaemonError::LocalTransport {
@@ -656,7 +653,8 @@ async fn refresh_remote_prompt_binding(
     let agent_id = dispatch.agent_id.clone();
     let agent = state
         .refresh_remote_agent_binding_authorized(&agent_id)
-        .await?;
+        .await
+        .map_err(unreached_before_send)?;
     let Some(remote_execution) = agent.remote_execution().cloned() else {
         return Err(DaemonError::LocalTransport {
             operation: "refresh remote prompt binding",
@@ -772,6 +770,26 @@ pub(super) fn remote_prompt_error_is_definitely_pre_send_after_transport_start(
             | "read relay metadata response"
             | "decode relay metadata response"
     )
+}
+
+/// The other machine did not answer in time before anything of the message was sent.
+pub(super) const UNREACHED_BEFORE_SEND_OPERATION: &str = "reach the worker before sending";
+
+/// Renewing the lease asks for no message yet: a missing answer there means that the message never
+/// left this machine. Any other error of the worker keeps its own words.
+fn unreached_before_send(error: DaemonError) -> DaemonError {
+    match error {
+        DaemonError::LocalTransport {
+            operation: "read relay peer response" | "read temporary relay peer response",
+            message,
+        } if message.starts_with(crate::transport::relay_client::RELAY_PEER_RESPONSE_TIMED_OUT) => {
+            DaemonError::LocalTransport {
+                operation: UNREACHED_BEFORE_SEND_OPERATION,
+                message,
+            }
+        }
+        error => error,
+    }
 }
 
 pub(super) const UNAVAILABLE_SLICE_OPERATION: &str = "submit remote prompt to unavailable slice";
