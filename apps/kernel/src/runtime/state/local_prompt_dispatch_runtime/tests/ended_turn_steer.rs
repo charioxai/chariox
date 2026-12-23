@@ -172,11 +172,18 @@ impl Window {
             .apply_owned_structured_output_batch(&self.room, &self.run, Vec::new(), ended)
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        self.runtime
-            .settle_owned_provider_prompt(&self.room, &self.run, false, false, false)
-            .await
-            .unwrap();
+        // The output pump comes back until the turn is closed, and leaves the next one alone.
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while self.active().is_some_and(|active| active.id() == self.turn) {
+                self.runtime
+                    .settle_owned_provider_prompt(&self.room, &self.run, false, false, false)
+                    .await
+                    .unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the ended turn closes");
     }
 
     /// `text` runs as a turn of its own that the kernel shows as running, and arrived once.
