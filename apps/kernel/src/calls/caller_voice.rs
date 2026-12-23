@@ -25,6 +25,9 @@ pub enum VoiceMatch {
 
 /// Compares speech with the owner's voice print, on this machine.
 pub trait CallerVoiceCheck: Send + Sync {
+    /// Loads what a comparison needs; it waits for that.
+    fn prepare(&self) {}
+
     /// `speech` is 16 kHz mono s16le without its pauses.
     fn compare(&self, speech: Vec<u8>) -> CallFuture<'static, VoiceMatch>;
 }

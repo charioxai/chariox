@@ -31,7 +31,7 @@ def install(archive, directory):
         staging.rename(directory)
 
 
-def serve(directory, runtime):
+def serve(directory, runtime, threads):
     sys.path.insert(0, str(runtime))
     import numpy as np
     import sherpa_onnx
@@ -41,9 +41,10 @@ def serve(directory, runtime):
         decoder=str(directory / "decoder.int8.onnx"),
         joiner=str(directory / "joiner.int8.onnx"),
         tokens=str(directory / "tokens.txt"),
-        model_type="nemo_transducer", num_threads=4, provider="cpu",
+        model_type="nemo_transducer", num_threads=int(threads.name), provider="cpu",
     )
     signal.alarm(0)
+    print("loaded", flush=True)
     source = sys.stdin.buffer
     while header := source.read(4):
         signal.alarm(120)

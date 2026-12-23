@@ -18,8 +18,7 @@ fn machine(kind: Option<&str>, sizes: &[u32]) -> TestTempDir {
     machine
 }
 
-/// The small cores and the big one.
-fn chosen(kind: Option<&str>, sizes: &[u32]) -> Option<(Vec<usize>, usize)> {
+fn chosen(kind: Option<&str>, sizes: &[u32]) -> Option<Vec<usize>> {
     let machine = machine(kind, sizes);
     let (chassis, cpus) = (
         machine.path().join("chassis-type"),
@@ -27,13 +26,13 @@ fn chosen(kind: Option<&str>, sizes: &[u32]) -> Option<(Vec<usize>, usize)> {
     );
     SpeechCores::of(&chassis, &cpus)
         .0
-        .map(|cores| (cores.small.clone(), cores.big))
+        .map(|cores| cores.to_vec())
 }
 
 #[test]
-fn row_1409_only_a_phone_keeps_speech_to_its_small_cores_and_one_big_one() {
+fn row_1409_only_a_phone_keeps_speech_to_its_small_cores() {
     let phone = [407, 407, 407, 407, 1024, 1024, 1024, 1024];
-    assert_eq!(chosen(Some("handset"), &phone), Some((vec![0, 1, 2, 3], 7)));
+    assert_eq!(chosen(Some("handset"), &phone), Some(vec![0, 1, 2, 3]));
     // Laptops and computers also have cores of two sizes, but a fan.
     assert_eq!(chosen(Some("laptop"), &phone), None);
     assert_eq!(chosen(None, &phone), None);
@@ -70,12 +69,8 @@ fn row_1409_a_program_that_takes_all_cores_while_it_loads_is_held_to_its_own() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let (own, big) = two_cores();
-    let cores = SpeechCores::only(&[own], big);
-    cores.hold_for_loading(program.id());
-    assert_eq!(cores_of(program.id()), [[own, big]]);
-    cores.hold_on_big(program.id());
-    assert_eq!(cores_of(program.id()), [[big]]);
+    let own = own_core();
+    let cores = SpeechCores::only(&[own]);
     cores.hold(program.id());
     assert_eq!(cores_of(program.id()), [[own]]);
     cores.hold_while_loading(program.id());
@@ -102,7 +97,7 @@ fn row_1409_whisper_gives_the_thread_its_cores_back() {
     let before = affinity(0).unwrap();
     let own = before[0];
     {
-        let _held = SpeechCores::only(&[own], own).hold_this_thread();
+        let _held = SpeechCores::only(&[own]).hold_this_thread();
         assert_eq!(affinity(0).unwrap(), [own]);
         // The threads it starts are held too.
         let started = std::thread::spawn(|| affinity(0).unwrap());
@@ -111,4 +106,32 @@ fn row_1409_whisper_gives_the_thread_its_cores_back() {
     assert_eq!(affinity(0).unwrap(), before);
     drop(SpeechCores(None).hold_this_thread());
     assert_eq!(affinity(0).unwrap(), before);
+}
+
+#[test]
+fn row_1409_a_phone_works_on_few_threads_and_on_fewer_when_it_is_warm() {
+    let phone = SpeechCores::only(&[0, 1, 2, 3]);
+    assert_eq!(phone.threads_at(Some(48.0)), 3);
+    assert_eq!(phone.threads_at(Some(60.0)), 3);
+    assert_eq!(phone.threads_at(Some(60.5)), 2);
+    assert_eq!(phone.threads_at(None), 3, "it does not say how warm it is");
+    assert_eq!(SpeechCores(None).threads_at(Some(90.0)), 4, "a computer");
+}
+
+#[test]
+fn row_1409_on_a_phone_one_model_loads_after_the_other() {
+    let phone = SpeechCores::only(&[0]);
+    let first = phone.loading_turn();
+    assert!(first.is_some());
+    // Not held up by a phone's model, and not counted as one.
+    assert!(SpeechCores(None).loading_turn().is_none());
+    let (loads, seen) = std::sync::mpsc::channel();
+    let second = std::thread::spawn(move || {
+        let _turn = phone.loading_turn();
+        loads.send(()).unwrap();
+    });
+    assert!(seen.recv_timeout(Duration::from_millis(200)).is_err());
+    drop(first);
+    seen.recv_timeout(Duration::from_secs(20)).unwrap();
+    second.join().unwrap();
 }

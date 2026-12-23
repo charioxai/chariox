@@ -39,6 +39,8 @@ def serve(model, runtime):
 
     signal.alarm(0)
     source, answer = sys.stdin.buffer, sys.stdout.buffer
+    answer.write(b"L")  # loaded
+    answer.flush()
     while header := source.read(8):
         signal.alarm(SECONDS)
         size, microphone = struct.unpack("<II", header)

@@ -92,6 +92,7 @@ def main(runtime, piper, model, config, folder, threads):
         )
     )
     os.unlink(own)  # it is loaded now
+    print("loaded", flush=True)
 
     for line in sys.stdin:
         asked = json.loads(line)

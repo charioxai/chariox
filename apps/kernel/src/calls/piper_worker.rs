@@ -6,7 +6,7 @@
 //! (measured on OnePlus 6 sdm845: cold 2.00 s -> warm 0.83 s / RTF 0.21).
 //!
 //! With the phone's speech library installed, `piper_voice.py` speaks the same voices in its place and with the same
-//! lines: it starts as many threads as the phone has small cores, and Piper one for every core of the machine.
+//! lines: it starts a few threads, and Piper one for every core of the machine.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -21,9 +21,6 @@ use crate::phone_cores::SpeechCores;
 use crate::runtime::bounded_process::BoundedChildExt as _;
 use crate::voice::catalog::VoiceSpec;
 use crate::voice::engine::{SynthesizedAudio, TtsEngine, PIPER_MAX_OUTPUT_BYTES, PIPER_TIMEOUT};
-
-/// Threads of `piper_voice.py`: one for each small core of a phone.
-const LIBRARY_THREADS: &str = "4";
 
 #[derive(Serialize)]
 struct PiperJsonRequest<'a> {
@@ -41,10 +38,6 @@ struct RunningPiper {
     finished: Receiver<String>,
     temp_dir: tempfile::TempDir,
     next_seq: u64,
-    /// Whether the phone's speech library speaks in Piper's place.
-    library: bool,
-    /// It has spoken once, so it is loaded.
-    answered: bool,
     cores: SpeechCores,
 }
 
@@ -90,7 +83,7 @@ impl RunningPiper {
                 .args(["-I", "-S", "-B", "-c", include_str!("piper_voice.py")])
                 .args([library, &lib_dir, &model_path, &config_path])
                 .arg(temp_dir.path())
-                .arg(LIBRARY_THREADS);
+                .arg(cores.threads().to_string());
             command
         } else {
             let mut command = crate::process_spawn::command(&binary);
@@ -108,6 +101,7 @@ impl RunningPiper {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
+        let _turn = library.and_then(|_| cores.loading_turn());
         let mut child = command.spawn().map_err(|_| {
             super::refuse(
                 "voice_synthesis_failed",
@@ -115,10 +109,8 @@ impl RunningPiper {
                 true,
             )
         })?;
-        if library.is_some() {
-            cores.hold_for_loading(child.id());
-        } else {
-            cores.hold(child.id());
+        cores.hold(child.id());
+        if library.is_none() {
             cores.hold_while_loading(child.id());
         }
         let Some(stdin) = child.stdin.take() else {
@@ -149,6 +141,16 @@ impl RunningPiper {
             }
         });
 
+        // Piper's own program does not say when it is loaded.
+        if library.is_some() && finished.recv_timeout(PIPER_TIMEOUT).is_err() {
+            terminate_and_reap(&mut child);
+            return Err(super::refuse(
+                "voice_synthesis_failed",
+                "Local voice synthesis did not start. Try again.",
+                false,
+            ));
+        }
+
         Ok(Self {
             dir: dir.to_path_buf(),
             voice_id: voice.id.clone(),
@@ -158,8 +160,6 @@ impl RunningPiper {
             finished,
             temp_dir,
             next_seq: 0,
-            library: library.is_some(),
-            answered: false,
             cores: cores.clone(),
         })
     }
@@ -192,10 +192,8 @@ impl RunningPiper {
             )
         })?;
 
-        // The library may still load, with one core more. Piper's own threads may have come after it was loaded.
-        if self.answered || !self.library {
-            self.cores.hold(self.child.id());
-        }
+        // Piper's own threads may have come after it was loaded.
+        self.cores.hold(self.child.id());
         writeln!(self.stdin, "{payload}")
             .and_then(|()| self.stdin.flush())
             .map_err(|_| {
@@ -223,7 +221,6 @@ impl RunningPiper {
             });
         }
 
-        self.answered = true;
         let wav_bytes = std::fs::read(&wav_path);
         // Never retain call audio on disk: remove immediately once read into memory.
         let _ = std::fs::remove_file(&wav_path);
@@ -365,10 +362,8 @@ impl TtsEngine for PersistentPiperEngine {
     }
 
     fn prepare(&self, dir: &Path, voice: &VoiceSpec) {
-        // Whoever speaks now has it loaded. A failure shows with the first sentence.
-        if let Ok(mut worker) = self.worker.try_lock() {
-            let _ = self.load(&mut worker, dir, voice);
-        }
+        // A failure shows with the first sentence.
+        let _ = self.load(&mut self.lock(), dir, voice);
     }
 
     fn release(&self) {
@@ -553,9 +548,9 @@ done
                 "  grep Cpus_allowed_list /proc/$$/status | cut -f 2 >> \"$here/cores\"\n  cp ",
             );
         std::fs::write(&program, script).expect("program");
-        let (own, big) = crate::phone_cores::two_cores();
+        let own = crate::phone_cores::own_core();
         let mut engine = PersistentPiperEngine::new();
-        engine.cores = SpeechCores::only(&[own], big);
+        engine.cores = SpeechCores::only(&[own]);
 
         for sentence in ["Milk is on your list.", "You have three things to do."] {
             engine
@@ -567,8 +562,7 @@ done
     }
 
     #[test]
-    fn row_1409_the_phones_speech_library_speaks_the_same_voice_on_as_many_threads_as_small_cores()
-    {
+    fn row_1409_the_phones_speech_library_speaks_the_same_voice_on_small_cores() {
         let dir = tempfile::tempdir().expect("dir");
         let voice = VoiceSpec::default_en();
         install(dir.path(), &voice);
@@ -621,8 +615,8 @@ def write_wave(name, samples, rate):
         .expect("library");
         let mut engine = PersistentPiperEngine::new();
         engine.library = Some(library.clone());
-        let (small, big) = crate::phone_cores::two_cores();
-        engine.cores = SpeechCores::only(&[small], big);
+        let small = crate::phone_cores::own_core();
+        engine.cores = SpeechCores::only(&[small]);
 
         let audio = engine
             .synthesize(dir.path(), &voice, "Milk?! Yes...\nNo")
@@ -649,15 +643,15 @@ def write_wave(name, samples, rate):
             notes.lines().collect::<Vec<_>>(),
             [
                 "tokens a 7",
-                "4 threads, True, True",
-                &format!("cores [{small}, {big}]"),
+                "3 threads, True, True",
+                &format!("cores [{small}]"),
                 "Milk?!",
                 " Yes...",
                 " No",
                 "Again.",
                 &format!("cores [{small}]"),
             ],
-            "loaded once with a big core, then on the small ones; each sentence spoken by itself"
+            "loaded once, on the small cores; each sentence spoken by itself"
         );
         assert!(
             lines(dir.path(), "starts").is_empty(),

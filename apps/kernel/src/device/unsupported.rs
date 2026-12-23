@@ -43,6 +43,11 @@ pub(crate) use pairing::{
 };
 pub(crate) use panel::{Followed, PanelWatch};
 
+/// This machine is not asked how warm it is.
+pub(crate) fn hottest_celsius() -> Option<f64> {
+    None
+}
+
 pub(crate) fn same_phone_number(one: &str, other: &str) -> bool {
     phone_number::same_number(one, other)
 }
@@ -150,9 +155,14 @@ impl DeviceServices {
     pub(crate) fn note_battery_low(&self, _low: bool) {}
 
     /// There is no lock screen to talk to, and no reading of the battery or the heat.
-    pub(crate) fn speech_rest(&self, on_call: bool) -> crate::speech_rest::Rest {
+    pub(crate) fn speech_rest(
+        &self,
+        on_call: bool,
+        loads_slowly: bool,
+    ) -> crate::speech_rest::Rest {
         crate::speech_rest::Machine {
             talks_while_locked: false,
+            loads_slowly,
             in_use: on_call,
             memory_short: crate::speech_rest::memory_is_short(),
             battery_low: false,

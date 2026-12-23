@@ -70,6 +70,8 @@ struct Lines {
 
 /// Turns up to 10 s of speech into a voice print, on this machine.
 pub(super) trait VoiceModel: Send + Sync {
+    /// Loads it, so that the first check does not wait. A failure shows with that check.
+    fn prepare(&self, _model: &Path) {}
     /// `microphone`: the speech comes from this machine's own microphone and is to be recognised on calls.
     fn vector(
         &self,
@@ -373,6 +375,14 @@ struct OwnerCheck {
 }
 
 impl CallerVoiceCheck for OwnerCheck {
+    fn prepare(&self) {
+        if self.voice.has_print(&self.owner) {
+            self.voice.uses.fetch_add(1, Ordering::SeqCst);
+            self.voice.model.prepare(&self.voice.model_path());
+            self.voice.release_when_idle();
+        }
+    }
+
     fn compare(&self, speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
         let (voice, owner) = (Arc::clone(&self.voice), self.owner.clone());
         let microphone = self.microphone;
@@ -479,7 +489,9 @@ struct Worker {
 }
 
 impl Worker {
+    /// Returns once the model is loaded.
     fn start(runtime: &Path, model: &Path, cores: &SpeechCores) -> std::io::Result<Self> {
+        let _turn = cores.loading_turn();
         let mut command: Command = crate::process_spawn::command("/usr/bin/python3");
         let mut child = command
             .env_clear()
@@ -492,12 +504,14 @@ impl Worker {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        cores.hold_on_big(child.id());
+        cores.hold(child.id());
         let answers = child
             .stdout
             .take()
             .ok_or_else(|| std::io::Error::other("no answer pipe"))?;
-        Ok(Self { child, answers })
+        let mut worker = Self { child, answers };
+        worker.answers.read_exact(&mut [0])?;
+        Ok(worker)
     }
 
     fn vector(&mut self, speech: &[f32], microphone: bool) -> std::io::Result<Zeroizing<Vec<f32>>> {
@@ -528,6 +542,13 @@ impl Drop for Worker {
 }
 
 impl VoiceModel for LocalModel {
+    fn prepare(&self, model: &Path) {
+        let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Worker::start(&self.runtime, model, &self.cores).ok();
+        }
+    }
+
     fn vector(
         &self,
         model: &Path,

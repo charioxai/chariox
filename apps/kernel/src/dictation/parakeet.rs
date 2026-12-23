@@ -59,6 +59,8 @@ pub(super) struct Parakeet {
     runtime: PathBuf,
     cores: SpeechCores,
     worker: Mutex<Option<Worker>>,
+    /// The program that loads now. It is not reaped before this is empty again.
+    loading: Mutex<Option<u32>>,
 }
 
 impl Parakeet {
@@ -67,35 +69,56 @@ impl Parakeet {
             runtime,
             cores: SpeechCores::default(),
             worker: Mutex::new(None),
+            loading: Mutex::new(None),
         }
+    }
+
+    /// Returns once the model is loaded.
+    fn start(&self, model: &Path) -> Result<Worker, String> {
+        let _turn = self.cores.loading_turn();
+        let mut worker = Worker::spawn(&self.runtime, model, &self.cores)?;
+        *self.loading() = Some(worker.child.id());
+        let loaded = worker.line();
+        *self.loading() = None;
+        // Threads that came while it loaded.
+        self.cores.hold(worker.child.id());
+        match loaded {
+            Ok(line) if line == "loaded\n" => Ok(worker),
+            _ => Err("Phone speech recognition did not start. Retry or reinstall the phone speech runtime.".into()),
+        }
+    }
+
+    fn loading(&self) -> std::sync::MutexGuard<'_, Option<u32>> {
+        self.loading.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 struct Worker {
     child: Child,
     output: BufReader<ChildStdout>,
-    /// Until its first answer, while it loads.
-    loading: Option<SpeechCores>,
 }
 
 impl Worker {
-    fn start(runtime: &Path, model: &Path, cores: &SpeechCores) -> Result<Self, String> {
+    fn spawn(runtime: &Path, model: &Path, cores: &SpeechCores) -> Result<Self, String> {
         let mut child = command("serve")
             .arg(model)
             .arg(runtime)
+            .arg(cores.threads().to_string())
             .env("LD_LIBRARY_PATH", runtime.join("sherpa_onnx/lib"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("Cannot start phone speech recognition. Check Python 3 ({e})."))?;
-        cores.hold_for_loading(child.id());
+        cores.hold(child.id());
         let output = BufReader::new(child.stdout.take().expect("piped output"));
-        Ok(Self {
-            child,
-            output,
-            loading: Some(cores.clone()),
-        })
+        Ok(Self { child, output })
+    }
+
+    fn line(&mut self) -> std::io::Result<String> {
+        let mut line = String::new();
+        self.output.read_line(&mut line)?;
+        Ok(line)
     }
 
     fn decode(&mut self, samples: &[f32]) -> std::io::Result<String> {
@@ -103,12 +126,7 @@ impl Worker {
         let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
         input.write_all(&(bytes.len() as u32).to_le_bytes())?;
         input.write_all(&bytes)?;
-        let mut line = String::new();
-        self.output.read_line(&mut line)?;
-        if let Some(cores) = self.loading.take() {
-            cores.hold(self.child.id());
-        }
-        Ok(serde_json::from_str(&line)?)
+        Ok(serde_json::from_str(&self.line()?)?)
     }
 }
 
@@ -158,16 +176,14 @@ impl Drop for Worker {
 
 impl SpeechEngine for Parakeet {
     fn is_loaded(&self) -> bool {
-        self.worker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+        // Held while it loads or works: nobody waits for that only to ask.
+        self.worker.try_lock().is_ok_and(|worker| worker.is_some())
     }
 
     fn warm(&self, model: &Path) -> Result<(), String> {
         let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
-            *slot = Some(Worker::start(&self.runtime, model, &self.cores)?);
+            *slot = Some(self.start(model)?);
         }
         Ok(())
     }
@@ -184,7 +200,7 @@ impl SpeechEngine for Parakeet {
         let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
         let mut worker = match slot.take() {
             Some(worker) => worker,
-            None => Worker::start(&self.runtime, model, &self.cores)?,
+            None => self.start(model)?,
         };
         let spans = decode_spans_for_languages(samples, languages);
         let text = decode_spans(&mut worker, samples, &spans).map_err(|_| {
@@ -197,6 +213,14 @@ impl SpeechEngine for Parakeet {
             text,
             language: String::new(),
         })
+    }
+
+    fn stop_loading(&self) {
+        let loading = self.loading();
+        if let Some(pid) = *loading {
+            // SAFETY: a plain call. The process is not reaped while `loading` is held, so the number is still its own.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        }
     }
 
     fn release(&self) {
@@ -242,3 +266,7 @@ pub(super) fn validate(codes: &[String]) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "parakeet_tests.rs"]
+mod tests;

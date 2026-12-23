@@ -1,15 +1,21 @@
-//! When the speech models give their memory back. All three together hold about 1.1 GB, and a phone needs 7 s to load them.
+//! When the speech models give their memory back, and when one is loaded for later. All three together hold about
+//! 1.1 GB. On its small cores a phone needs 17 s for the recogniser, so only that one is kept for the next question.
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use tokio::time::Instant;
 
 pub(crate) const SOON: Duration = Duration::from_secs(5 * 60);
-const LATER: Duration = Duration::from_secs(30 * 60);
 /// "At once" still lets somebody who dictates come to the next sentence.
 const QUIET: Duration = Duration::from_secs(10);
-/// How often the machine is looked at while models stay for long. Without a loaded model it is not looked at.
+/// How often the machine is looked at while a model stays. Without a loaded model it is not looked at.
 const LOOK: Duration = Duration::from_secs(5);
+/// Somebody who locks the phone only to unlock it again does not need the recogniser.
+#[cfg(any(test, all(target_os = "linux", not(chariox_device_unsupported))))]
+const SETTLED: Duration = Duration::from_secs(5);
+/// How often a phone that is too warm to load is looked at.
+#[cfg(any(test, all(target_os = "linux", not(chariox_device_unsupported))))]
+const LOOK_AGAIN: Duration = Duration::from_secs(30);
 /// Hotter than this, nothing stays loaded for later.
 const HOT_CELSIUS: f64 = 75.0;
 /// The models are only a convenience: they go long before anything else has to.
@@ -19,8 +25,8 @@ const MEMORY_SHARE: u64 = 8;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Rest {
     Soon,
-    /// The person talks to the locked phone, and the next question must not wait for the models.
-    Later,
+    /// The person talks to the locked phone, and the next question must not wait for this model.
+    Kept,
     AtOnce,
     /// Somebody talks right now; it is asked again.
     InUse,
@@ -30,6 +36,8 @@ pub(crate) enum Rest {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Machine {
     pub talks_while_locked: bool,
+    /// The model is the one that takes longest to load.
+    pub loads_slowly: bool,
     pub in_use: bool,
     pub memory_short: bool,
     pub battery_low: bool,
@@ -49,7 +57,11 @@ impl Machine {
             } => Rest::Soon,
             Self { in_use: true, .. } => Rest::InUse,
             _ if short || hot => Rest::AtOnce,
-            _ => Rest::Later,
+            Self {
+                loads_slowly: false,
+                ..
+            } => Rest::Soon,
+            _ => Rest::Kept,
         }
     }
 }
@@ -92,8 +104,8 @@ impl ModelRest {
             let rest = self.0.get().map_or(Rest::Soon, |rule| rule());
             let left = |stays: Duration| stays.saturating_sub(last_use.elapsed());
             let wait = match rest {
-                Rest::Soon => left(SOON),
-                Rest::Later => left(LATER).min(LOOK),
+                Rest::Soon => left(SOON).min(LOOK),
+                Rest::Kept => LOOK,
                 Rest::AtOnce => left(QUIET),
                 Rest::InUse => LOOK,
             };
@@ -104,6 +116,40 @@ impl ModelRest {
             if !unused() {
                 return false;
             }
+        }
+    }
+}
+
+/// Loads the recogniser once the phone was locked for a moment: with a person's programs at work as well, the phone gets
+/// too hot. Unlocked before it was loaded, the load ends. Once for each lock, so that a phone short of memory does not
+/// load and drop it again and again.
+#[cfg(any(test, all(target_os = "linux", not(chariox_device_unsupported))))]
+pub(crate) async fn load_while_locked<Loading: std::future::Future<Output = ()>>(
+    mut locked: tokio::sync::watch::Receiver<bool>,
+    rest: impl Fn() -> Rest,
+    load: impl Fn() -> Loading,
+    stop: impl Fn(),
+) {
+    while locked.wait_for(|locked| *locked).await.is_ok() {
+        let load = async {
+            tokio::time::sleep(SETTLED).await;
+            loop {
+                match rest() {
+                    Rest::Kept => return load().await,
+                    // Not turned on.
+                    Rest::Soon => return,
+                    Rest::AtOnce | Rest::InUse => tokio::time::sleep(LOOK_AGAIN).await,
+                }
+            }
+        };
+        let loaded = tokio::select! {
+            _ = locked.wait_for(|locked| !locked) => false,
+            () = load => true,
+        };
+        if !loaded {
+            stop();
+        } else if locked.wait_for(|locked| !locked).await.is_err() {
+            return;
         }
     }
 }

@@ -1874,13 +1874,13 @@ async fn row_1409_talking_while_locked_is_off_until_the_person_says_yes() {
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[tokio::test]
-async fn row_1409_speech_models_stay_longer_only_for_who_talks_to_the_locked_phone() {
+async fn row_1409_the_recogniser_stays_only_for_who_talks_to_the_locked_phone() {
     use crate::local::{LockTalk, LockTalkState};
     use crate::speech_rest::Rest;
     let temp = TestTempDir::new("device-speech-rest");
     let device = DeviceServices::new(DeviceEnvironment::without_buses(temp.path()));
     device.note_battery_low(true);
-    assert_eq!(device.speech_rest(true), Rest::Soon, "not turned on");
+    assert_eq!(device.speech_rest(true, true), Rest::Soon, "not turned on");
     device
         .lock
         .run_command(LockCommand::SetTalkWhileLocked { on: true }, None, async {
@@ -1889,18 +1889,23 @@ async fn row_1409_speech_models_stay_longer_only_for_who_talks_to_the_locked_pho
         .await
         .unwrap();
     assert_eq!(
-        device.speech_rest(false),
+        device.speech_rest(false, true),
         Rest::AtOnce,
         "the battery is low"
     );
-    assert_eq!(device.speech_rest(true), Rest::InUse, "a call");
+    assert_eq!(device.speech_rest(true, true), Rest::InUse, "a call");
     for (state, rest) in [
         (LockTalkState::Listening, Rest::InUse),
         (LockTalkState::Answering, Rest::InUse),
         (LockTalkState::Answered, Rest::AtOnce),
     ] {
         device.show_talk(Some(LockTalk::new(state)));
-        assert_eq!(device.speech_rest(false), rest, "{state:?}");
+        assert_eq!(device.speech_rest(false, true), rest, "{state:?}");
+    }
+    device.note_battery_low(false);
+    if !crate::speech_rest::memory_is_short() {
+        assert_eq!(device.speech_rest(false, true), Rest::Kept);
+        assert_eq!(device.speech_rest(false, false), Rest::Soon);
     }
 }
 

@@ -1253,7 +1253,13 @@ pub fn start_voice(
                     }
                 }
             };
-            transcriber.warm();
+            // The greeting first: a phone loads one model at a time.
+            let (first, then) = (Arc::clone(&tts), Arc::clone(&transcriber));
+            let (voice_dir, voice) = (config.voice_dir.clone(), config.voice.clone());
+            std::thread::spawn(move || {
+                first.prepare(&voice_dir, &voice);
+                then.warm();
+            });
             let to_conversation = Arc::new(ToConversation(conversation.clone()));
             let session = CallAgentSession::new(
                 config,

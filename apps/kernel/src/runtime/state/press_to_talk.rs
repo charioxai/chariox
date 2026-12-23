@@ -139,8 +139,44 @@ impl KernelRuntimeState {
     /// An answer is still said to its end after the unlock.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(super) async fn run_press_to_talk(&self) {
-        let device = self.device_services();
         self.keep_speech_loaded();
+        tokio::join!(
+            self.listen_to_presses(),
+            self.load_recogniser_while_locked()
+        );
+    }
+
+    /// So that the first question does not wait for it either.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    async fn load_recogniser_while_locked(&self) {
+        let dictation = &self.owned.dictation;
+        if !dictation.uses_parakeet() {
+            return;
+        }
+        let device = self.device_services();
+        let on_call = || self.owned.calls.call_open();
+        crate::speech_rest::load_while_locked(
+            device.subscribe_lock_changes(),
+            || device.speech_rest(on_call(), true),
+            || {
+                let dictation = Arc::clone(dictation);
+                async {
+                    let _ = tokio::task::spawn_blocking(move || dictation.warm_for_call()).await;
+                }
+            },
+            // A call needs it now.
+            || {
+                if !on_call() {
+                    dictation.stop_loading();
+                }
+            },
+        )
+        .await;
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    async fn listen_to_presses(&self) {
+        let device = self.device_services();
         let mut presses = device.subscribe_talk_press();
         loop {
             let pressed = *presses.borrow_and_update();
@@ -164,18 +200,21 @@ impl KernelRuntimeState {
         }
     }
 
-    /// Loading takes longer than the question. Who talks to the locked phone finds the models loaded for longer.
+    /// Loading takes longer than the question. Who talks to the locked phone finds the recogniser loaded.
     fn keep_speech_loaded(&self) {
         let owned = &self.owned;
-        let rule = || {
+        let rule = |loads_slowly| {
             // The calls own the models that ask.
             let (device, calls) = (Arc::clone(&owned.device), Arc::downgrade(&owned.calls));
-            move || device.speech_rest(calls.upgrade().is_some_and(|calls| calls.call_open()))
+            move || {
+                let on_call = calls.upgrade().is_some_and(|calls| calls.call_open());
+                device.speech_rest(on_call, loads_slowly)
+            }
         };
-        owned.dictation.rest().follow(rule());
-        owned.voice.rest().follow(rule());
+        owned.dictation.rest().follow(rule(true));
+        owned.voice.rest().follow(rule(false));
         if let Some(voice) = owned.calls.owner_voice() {
-            voice.rest().follow(rule());
+            voice.rest().follow(rule(false));
         }
     }
 
@@ -298,12 +337,31 @@ impl KernelRuntimeState {
                 dictation,
                 &self.kernel_owner_user_id(),
             ));
-        transcriber.warm();
-        self.owned
-            .voice
-            .prepare_to_speak(&self.kernel_owner_user_id());
+        self.load_for_a_question(voice.clone());
         let show = |talk| device.show_talk(Some(named(talk)));
         named(listen(recorder, transcriber, voice, show).await)
+    }
+
+    /// What is needed first loads first: a phone loads one model at a time.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    fn load_for_a_question(
+        &self,
+        check: Option<Arc<dyn crate::calls::caller_voice::CallerVoiceCheck>>,
+    ) {
+        let (dictation, voice) = (self.dictation_service(), Arc::clone(&self.owned.voice));
+        let owner = self.kernel_owner_user_id();
+        tokio::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                if dictation.uses_parakeet() {
+                    dictation.warm_for_call();
+                }
+                if let Some(check) = check {
+                    check.prepare();
+                }
+            })
+            .await;
+            voice.prepare_to_speak(&owner);
+        });
     }
 
     /// Gives the words to the agent as the person's own turn, shows the answer on the lock screen and says it, both

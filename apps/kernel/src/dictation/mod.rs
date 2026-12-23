@@ -346,6 +346,12 @@ impl DictationService {
         }
     }
 
+    /// The phone is in use again before the model was loaded for later.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(crate) fn stop_loading(&self) {
+        self.engine.stop_loading();
+    }
+
     pub(crate) async fn recognize_caller(
         self: &Arc<Self>,
         kernel: &tokio::runtime::Handle,

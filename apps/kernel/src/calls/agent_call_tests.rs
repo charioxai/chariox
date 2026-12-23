@@ -276,6 +276,24 @@ async fn cell_4_the_person_steers_a_screening_agent() {
 }
 
 #[tokio::test]
+async fn row_1409_a_call_loads_the_voice_for_its_greeting_before_the_recogniser() {
+    let phone = Phone::new("call-loads").await;
+    let (_, _, conversation) = phone
+        .agent_answers("+34600000001", "Take the call.", None)
+        .await;
+    phone.caller_starts(&conversation).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while phone.voice.tts.loads.lock().unwrap().len() < 2 {
+        assert!(Instant::now() < deadline, "it never loaded both");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        *phone.voice.tts.loads.lock().unwrap(),
+        ["voice", "recogniser"]
+    );
+}
+
+#[tokio::test]
 async fn incoming_greeting_waits_for_words_after_an_empty_transcription() {
     let phone = Phone::new("calls-greeting-empty").await;
     let (_, _, conversation) = phone
