@@ -489,6 +489,9 @@ test('row 1448 the front canvas lies over the page copy only after a press and l
   sink.armFront();canvas.hidden=false;observe();assert.equal(front.hidden,false,'the video canvas is not on the screen yet');assert.equal(front.style.zIndex,'','with the video canvas again');
   rafs.shift()();rafs.shift()();assert.equal(front.hidden,true);assert.deepEqual(shown,[true,false,true,false]);
   sink.armFront();assert.equal(front.hidden,true,'video is showing already');
+  canvas.hidden=true;observe();sink.armFront();canvas.hidden=false;observe();assert.equal(front.hidden,false);
+  canvas.hidden=true;observe();assert.equal(front.hidden,true,'the page copy is back before the front canvas had left: it does not stay over the page');
+  sink.armFront();rafs.splice(0).forEach(f=>f());rafs.splice(0).forEach(f=>f());assert.equal(front.hidden,false,'a late frame of the visit before does not take the next one away');
   sink.close();assert.equal(front.removed,true);
  }finally{sink.close();globalThis.MutationObserver=prior;}
 });

@@ -59,7 +59,11 @@ export class VideoSink {
   this.front=front;
   const sync=()=>{
    video.hidden=this.canvas.hidden;
-   if(front&&!front.hidden&&!this.canvas.hidden)this.dropFrontAfterPaint();
+   if(front&&!front.hidden){
+    if(!this.canvas.hidden)this.dropFrontAfterPaint();
+    // Back to the page copy before the front canvas had left: it must not stay over the living page.
+    else if(this.frontLeaving)this.dropFront();
+   }
    const style=document.defaultView?.getComputedStyle(this.canvas);
    const box={
     left:`${this.canvas.offsetLeft??0}px`,
@@ -105,12 +109,12 @@ export class VideoSink {
   this.decoder.showFront(true);this.front.hidden=false;
  }
  dropFront(){
-  clearTimeout(this.frontTimer);this.frontTimer=undefined;
+  clearTimeout(this.frontTimer);this.frontTimer=undefined;this.frontLeaving=false;
   if(!this.front||this.front.hidden)return;
   this.front.hidden=true;this.decoder?.showFront?.(false);
  }
  dropFrontAfterPaint(){
-  const view=this.canvas.ownerDocument?.defaultView,front=this.front;
+  const view=this.canvas.ownerDocument?.defaultView,front=this.front;this.frontLeaving=true;
   if(!view?.requestAnimationFrame||this.canvas.ownerDocument.hidden){this.dropFront();return;}
   view.requestAnimationFrame(()=>view.requestAnimationFrame(()=>{if(this.front===front&&!this.canvas.hidden)this.dropFront();}));
  }
