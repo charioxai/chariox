@@ -536,6 +536,7 @@ impl CallService {
         }
         let mut snapshot = tracked.snapshot;
         snapshot.state = CallState::Active;
+        snapshot.agent_unavailable = None;
         snapshot.answered_at_ms = Some(crate::session::unix_epoch_ms());
         snapshot.audit.handler_chosen_by = Some(actor);
         snapshot.audit.disclosure_played = true;

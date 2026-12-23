@@ -345,6 +345,8 @@ impl MachineCallParts {
     }
 }
 
+/// The kernel's voice did not get the call: the phone's microphone would have stayed on the line.
+pub(crate) const MICROPHONE_STAYED_ON: &str = "calls_microphone_stayed_on";
 const DEFAULT_DECLINE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1800);
 const MMCLI_DECLINE_RETRY_DELAYS: &[std::time::Duration] = &[
     std::time::Duration::from_millis(150),
@@ -856,9 +858,10 @@ impl CallService {
             })?
     }
 
-    /// Accepts an incoming call on the modem and starts its audio bridge. The kernel's call voice needs the call
-    /// audio and hangs up without it. A person's call is theirs as soon as the modem accepted it: its audio starts
-    /// in the background (callaudiod's mode switch takes seconds) and the call goes on without it when it fails.
+    /// Accepts an incoming call on the modem and starts its audio bridge. For the kernel's call voice the audio comes
+    /// first: the caller is connected only once the phone's microphone is off (row 1904), and without the call audio
+    /// the call is not accepted and rings on. A person's call is theirs as soon as the modem accepted it: its audio
+    /// starts in the background (callaudiod's mode switch takes seconds) and the call goes on without it when it fails.
     pub async fn answer_call(
         &self,
         modem_id: &str,
@@ -868,17 +871,19 @@ impl CallService {
         validate_modem_id(modem_id)?;
         validate_call_id(call_id)?;
 
-        let mut accepted = self.backend.accept_call(modem_id, call_id).await?;
         let bridge = match audio_use {
             CallAudioUse::Person => None,
             CallAudioUse::KernelVoice => {
-                match self.start_bridge_blocking(call_id, audio_use).await {
-                    Ok(handle) => Some(handle),
-                    Err(error) => {
-                        let _ = self.backend.hangup_call(modem_id, call_id).await;
-                        return Err(error);
-                    }
+                Some(self.start_bridge_blocking(call_id, audio_use).await?)
+            }
+        };
+        let mut accepted = match self.backend.accept_call(modem_id, call_id).await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                if let Some(bridge) = bridge {
+                    self.give_back_unaccepted(modem_id, call_id, bridge).await;
                 }
+                return Err(error);
             }
         };
         let started_at_ms = accepted
@@ -899,6 +904,46 @@ impl CallService {
             self.start_person_audio(modem_id, call_id).await;
         }
         Ok((accepted, bridge))
+    }
+
+    /// The modem did not confirm that it accepted the call for the kernel's voice. It may have accepted it all the same:
+    /// the call is over before the phone's microphone goes back to it.
+    async fn give_back_unaccepted(&self, modem_id: &str, call_id: &str, bridge: BridgeHandle) {
+        let now = self.backend.read_call(modem_id, call_id).await;
+        let not_connected = matches!(
+            &now,
+            Ok(call) if matches!(
+                call.state,
+                ModemCallState::RingingIn | ModemCallState::Waiting | ModemCallState::Terminated
+            )
+        );
+        if !not_connected {
+            if let (Err(error), Ok(call)) = (self.backend.hangup_call(modem_id, call_id).await, now)
+            {
+                crate::logging::warn_with_fields(
+                    "calls.modem",
+                    "a call without its voice did not hang up; the phone's microphone stays off until it ends",
+                    serde_json::json!({ "call_id": call_id, "error": error.to_string() }),
+                );
+                self.lock().active_calls.insert(
+                    (modem_id.to_string(), call_id.to_string()),
+                    ActiveCall {
+                        modem_id: modem_id.to_string(),
+                        started_at_ms: crate::session::unix_epoch_ms(),
+                        call,
+                        bridge: Some(bridge),
+                    },
+                );
+                return;
+            }
+        }
+        if let Err(error) = self.stop_bridge_blocking(call_id).await {
+            crate::logging::warn_with_fields(
+                "calls.audio",
+                "the call audio of a call that was not accepted did not stop cleanly",
+                serde_json::json!({ "modem_call_id": call_id, "error": error.to_string() }),
+            );
+        }
     }
 
     /// Starts the audio of the person's call (an entry in `active_calls` without its bridge yet) in the background.

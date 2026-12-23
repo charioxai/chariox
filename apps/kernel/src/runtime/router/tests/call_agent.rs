@@ -600,6 +600,52 @@ fn row_1568_a_call_the_policy_gives_the_agent_rings_for_the_person_when_it_cuts_
     });
 }
 
+/// Row 1904: with the phone's microphone still on, the caller would hear the room. The agent does not answer then,
+/// whether the person tapped or a rule chose it; the card says why and the person can answer.
+#[test]
+fn row_1904_the_card_says_why_the_agent_did_not_answer_when_the_microphone_stays_on() {
+    crate::test_support::isolated_env_test!();
+    const WHY: &str = "Your agent did not answer: the phone couldn’t switch its microphone off. Answer it yourself, or try again.";
+    let rig = Rig::new("row-1904-card");
+    let (_, bridge) = rig.harness.runtime_state().calls().test_parts();
+    bridge.refuse_starts(Some(crate::calls::MICROPHONE_STAYED_ON));
+    let says_why = || {
+        rig.card("incoming_call").is_some_and(|(_, card)| {
+            card.message() == WHY && card.choice("agent_answers").is_some()
+        })
+    };
+
+    rig.ring("+12025550146");
+    rig.answer_card("incoming_call", "agent_answers");
+    rig.until("the card with the reason", says_why);
+    assert_eq!(rig.open_calls()[0].state, CallState::RingingIn);
+    assert!(rig.spoken().is_empty());
+
+    // The microphone goes off at the second try.
+    bridge.refuse_starts(None);
+    rig.answer_card("incoming_call", "agent_answers");
+    rig.until("the agent's call", || {
+        rig.open_calls().first().is_some_and(|call| {
+            call.state == CallState::Active && matches!(call.handler, CallHandler::Agent { .. })
+        })
+    });
+    let call_id = rig.open_calls()[0].call_id.clone();
+    assert_eq!(rig.open_calls()[0].agent_unavailable, None);
+    rig.call(CallCommand::Hangup { call_id });
+    rig.until("the end", || rig.open_calls().is_empty());
+
+    bridge.refuse_starts(Some(crate::calls::MICROPHONE_STAYED_ON));
+    let caller = allow_automatic_answer(&rig, true);
+    rig.ring(&caller);
+    rig.until("the card after the automatic answer", says_why);
+    rig.answer_card("incoming_call", "answer");
+    rig.until("the person's call", || {
+        rig.open_calls().first().is_some_and(|call| {
+            call.state == CallState::Active && call.handler == CallHandler::Person
+        })
+    });
+}
+
 const CANNOT_ANSWER: &str =
     "Your agent can’t answer: this call cuts the phone’s internet. On Wi-Fi it can.";
 const CANNOT_TAKE_OVER: &str =

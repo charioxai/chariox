@@ -296,6 +296,9 @@ impl From<Refusal> for CallAgentUnavailable {
     }
 }
 
+/// The card text for a call the agent did not get because the phone's microphone would have stayed on in it.
+const MICROPHONE_ON_WORDS: &str = "agent_microphone_on";
+
 /// The words for a call that takes away the phone's internet, for a ringing call or one the person is on.
 fn no_internet(ringing: bool) -> Refusal {
     Refusal {
@@ -1742,7 +1745,10 @@ impl KernelRuntimeState {
     /// The ringing card: Answer or Decline, from any client of the owner. The first answer wins; the card closes
     /// on every client when the call stops ringing.
     fn ring(&self, call: &CallSnapshot) {
-        self.ring_after(call, None);
+        // The agent was to take it and the phone's microphone stayed on: the card says so.
+        let microphone_on = call.agent_unavailable.as_deref()
+            == Some(registered_words(CALL_CARD_TYPE, MICROPHONE_ON_WORDS));
+        self.ring_after(call, microphone_on.then_some(MICROPHONE_ON_WORDS));
     }
 
     /// `failed` names the card text for the choice that did not go through, when the card comes up again after one.
@@ -1961,6 +1967,11 @@ impl KernelRuntimeState {
             }
             Err(DaemonError::RelayTransport { code, .. }) if code == "call_agent_busy" => {
                 unavailable(CALL_AGENT_ON_CALL)
+            }
+            Err(DaemonError::RelayTransport { code, .. })
+                if code == crate::calls::MICROPHONE_STAYED_ON =>
+            {
+                unavailable(registered_words(CALL_CARD_TYPE, MICROPHONE_ON_WORDS))
             }
             Err(error) => Err(error),
         }
@@ -2384,6 +2395,7 @@ mod card_copy_tests {
             "instruction_placeholder",
             "decline_failed",
             "answer_failed",
+            "agent_microphone_on",
             "action_failed",
         ]
         .into_iter()
