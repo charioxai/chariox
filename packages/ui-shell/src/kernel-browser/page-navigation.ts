@@ -7,6 +7,7 @@ import type { BrowserViewport } from './input.js'
 import { browserCanvasInputState } from './canvas-text-input.js'
 import { isBrowserUnavailableError } from './display-readiness.js'
 import { HeldClickKeeper } from './held-click.js'
+import { uncoverVideo } from './video-uncover.js'
 
 // lifecycle of the existing protected whole-page display.
 // Kernel leases, protection, video codecs and input admission remain unchanged.
@@ -351,9 +352,9 @@ export class BrowserNavigationTransition {
      if(!showingCurrent)this.options.diagnostic('navigation_preview','shown')
      this.presented={documentId:this.documentId!,viewport:{...this.display.viewport},cropped:this.display.region?.source_kind==='region'}
      this.showing=true;this.previewFailed=false;this.attempts=1 // a source that painted earned its retry: the next retired one rebinds again
-     // Both already-painted surfaces switch in the same task. React receives
+     // Both already-painted surfaces switch without a gap. React receives
      // the mode afterward; it never exposes an empty canvas between them.
-     this.options.canvas.hidden=false;this.options.container.style.opacity='0';this.options.container.inert=true
+     uncoverVideo(this.options.canvas,this.options.container)
      this.options.video(this.documentId!)
     }
     await this.consider()

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { BrowserNavigationTransition, type NavigationDisplay, browserChromeFocus, mirrorViewportSettled } from './page-navigation.js'
 import { HeldClickKeeper } from './held-click.js'
+import { uncoverVideo, uncoveringVideo } from './video-uncover.js'
 import { browserFailureDetail, browserFailureReason, emitBrowserDiagnostic, type BrowserPageDiagnostic } from "./diagnostics.js"
 import { isBrowserUnavailableError, isDisplayUnavailableError, waitForReadiness, waitUntilDisplayReady, type DisplayReadiness } from "./display-readiness.js"
 import { browserInputRefused, browserVideoInterrupted, browserViewInterrupted } from "./failure-wording.js"
@@ -832,16 +833,14 @@ export function startBrowserPage(options: {
             resizeRetries=0
             clearInterruptionNotice()
             if(recovering||warned){recovering=false;warned=false;options.onError("")}
-            // Expose the painted video canvas in the same task before notifying React or tearing down the held mirror.
-            options.canvas.hidden=false
-            if(options.container.style)options.container.style.opacity="0"
-            options.container.inert=true
+            // Expose the painted video canvas before notifying React. The held mirror covers it until it is on the screen.
             videoPainted=true
-            if(fromResumed&&options.canvas.ownerDocument?.defaultView?.requestAnimationFrame){
-              deferredHeldRelease=()=>releaseHeld(true)
-            }else{
-              releaseHeld(true)
-            }
+            const release=()=>releaseHeld(true)
+            let after:(()=>void)|undefined
+            if(fromResumed&&options.canvas.ownerDocument?.defaultView?.requestAnimationFrame)deferredHeldRelease=release
+            else if(options.canvas.hidden&&heldMirror){deferredHeldRelease=release;after=()=>{if(deferredHeldRelease===release){deferredHeldRelease=undefined;release()}}}
+            else if(!uncoveringVideo(options.canvas))release()
+            uncoverVideo(options.canvas,options.container,after)
             options.onMode("video")
             flushHeldTyping()
           }
