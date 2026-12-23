@@ -64,9 +64,9 @@ const mapRow = (
 const agentNameInRoom = (entry: SubscriptionEntry, agentId: string): string =>
   entry.kernel.projects.flatMap(project => project.rooms).find(room => room.room.id === entry.roomId)?.agents.find(agent => agent.id === agentId)?.name ?? agentId
 
-/** Only a list that every connected machine has answered can be called empty. */
-export const subscriptionsKnown = (kernels: readonly Pick<OutlineKernel, "id" | "connectivity">[], held: readonly { readonly kernel: KernelId | null; readonly data: unknown }[]): boolean =>
-  held.some(holder => holder.data) && kernels.every(kernel => kernel.connectivity.state !== "connected" || held.some(holder => holder.kernel === kernel.id && holder.data))
+/** The list can only be called empty when every machine that can be reached has answered since the tab was opened: a remembered empty list may be out of date, and a machine still connecting may have some. */
+export const subscriptionsKnown = (kernels: readonly Pick<OutlineKernel, "id" | "connectivity">[], answered: ReadonlySet<KernelId>): boolean =>
+  answered.size > 0 && kernels.every(({ id, connectivity: { state } }) => state === "connected" ? answered.has(id) : state !== "connecting" && state !== "reconnecting")
 
 /** How long after each refused read of a kernel its list is asked for again; after the last, it waits for the Inbox to move. */
 export const subscriptionReadRetryMs: readonly number[] = [1_000, 3_000, 9_000]
@@ -124,7 +124,11 @@ export function usePersonSubscriptions(navigator: Navigator, kernels: readonly O
     failureDetails: (_previous, entry) => ({ machineName: entry.kernel.name }),
   })
   const reachable = kernels.filter(kernel => kernel.connectivity.state === "connected").map(kernel => kernel.id).join("\n")
+  const [answered, setAnswered] = useState<ReadonlySet<KernelId>>(new Set())
   useEffect(() => {
+    const asked = shown ? reachable.split("\n").filter(Boolean) as KernelId[] : []
+    // A machine that went away, or a tab that was closed, has to answer again.
+    setAnswered(before => { const kept = asked.filter(id => before.has(id)); return kept.length === before.size ? before : new Set(kept) })
     if (!shown) return
     let current = true
     const retries = new Map<KernelId, ReturnType<typeof setTimeout>>()
@@ -134,7 +138,11 @@ export function usePersonSubscriptions(navigator: Navigator, kernels: readonly O
       clearTimeout(retries.get(kernelId))
       const fresh = pause.fence(kernelId, undefined)
       void navigator.requestKernel(kernelId, listNotificationSubscriptionsRequest()).then(confirmed)
-        .then(list => { if (current && fresh()) store.put(personSubscriptionsResource, kernelId, undefined, list) })
+        .then(list => {
+          if (!current) return
+          if (fresh()) store.put(personSubscriptionsResource, kernelId, undefined, list)
+          setAnswered(before => before.has(kernelId) ? before : new Set([...before, kernelId]))
+        })
         .catch(error => {
           reportBackgroundReadError("subscriptions.list", error)
           const delay = subscriptionReadRetryMs[failures]
@@ -142,7 +150,7 @@ export function usePersonSubscriptions(navigator: Navigator, kernels: readonly O
         })
     }
     // A kernel moves its Inbox's revision when a subscription changes on any client, or a flag comes or goes with one's health.
-    const stops = (reachable.split("\n").filter(Boolean) as KernelId[]).map(kernelId => navigator.watchKernelResource(kernelId, personInboxResource, undefined, {}, () => read(kernelId, 0)))
+    const stops = asked.map(kernelId => navigator.watchKernelResource(kernelId, personInboxResource, undefined, {}, () => read(kernelId, 0)))
     return () => { current = false; for (const timer of retries.values()) clearTimeout(timer); for (const stop of stops) stop() }
   }, [navigator, store, reachable, shown])
   const entries = kernels.flatMap((kernel): SubscriptionEntry[] => {
@@ -156,7 +164,7 @@ export function usePersonSubscriptions(navigator: Navigator, kernels: readonly O
       ...list.responsibilities.map(responsibility => ({ key: `${kernel.id}\u0000${responsibility.roomId}\u0000${responsibility.workflowId}`, kernel, roomId: responsibility.roomId, roomTitle: roomTitle(responsibility.roomId), connected, line: { kind: "person", responsibility } as const })),
     ]
   })
-  return { entries, known: subscriptionsKnown(kernels, remembered), pause, mode, move, remove }
+  return { entries, known: subscriptionsKnown(kernels, answered), pause, mode, move, remove }
 }
 
 /** A dry run on the subscription's kernel: who the source's latest event would wake. Nothing is sent and no counter moves. */
