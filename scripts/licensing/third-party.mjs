@@ -47,7 +47,7 @@ const debian = [
   { name: 'x264 (libx264-164)', version: '2:0.164.3095+gitbaee400-3', licence: 'GPL-2.0-or-later', source: 'https://tracker.debian.org/pkg/x264' },
   { name: 'x265 (libx265-199)', version: '3.5-2+b1', licence: 'GPL-2.0-or-later', source: 'https://tracker.debian.org/pkg/x265' },
   { name: 'OpenH264 (libopenh264-7)', version: '2.3.1+dfsg-3+deb12u2', licence: 'BSD-2-Clause', source: 'https://tracker.debian.org/pkg/openh264' },
-  { name: 'FFmpeg (libavcodec59, libavutil57, libswresample4)', version: '7:5.1.8-0+deb12u1', licence: 'GPL-2.0-or-later', source: 'https://tracker.debian.org/pkg/ffmpeg' },
+  { name: 'FFmpeg (libavcodec59, libavdevice59, libavfilter8, libavformat59, libavutil57, libpostproc56, libswresample4, libswscale6)', version: '7:5.1.8-0+deb12u1', licence: 'GPL-2.0-or-later', source: 'https://tracker.debian.org/pkg/ffmpeg' },
 ].map(entry => ({ ...entry, name: `${entry.name}, Debian's build in the Linux desktop image`, file: 'debian-video.md' }))
 const inventory = new Set(storedText('slice-packages.md').split('\n').map(line => line.split(' · ')[0]))
 const { dependencies } = JSON.parse(readFileSync(join(root, 'apps/kernel/slice-linux-docker/toolchain/package.json'), 'utf8'))
