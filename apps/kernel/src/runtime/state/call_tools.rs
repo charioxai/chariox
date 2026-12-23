@@ -631,6 +631,10 @@ impl KernelRuntimeState {
         ended.audit.voice_timing = conversation.voice_timing();
         self.store_call(&ended, &conversation.lines_after(0));
         self.owned.calls.changes().record_change();
+        // The person may have deleted the call while its agent still wrote the summary.
+        if self.owned.durable_state_store.call_was_deleted(call_id)? {
+            return Err(refusal("call_not_found", "The person deleted this call."));
+        }
         self.call_summary_notice(session, agent_id, &ended, conversation.live_voice_failure());
         Ok(ended)
     }
@@ -828,7 +832,12 @@ impl KernelRuntimeState {
             priority: Default::default(),
         };
         if let Err(error) = crate::runtime::person_inbox::notify_person_of_call(
-            self, session, agent_id, &owner, notice,
+            self,
+            session,
+            agent_id,
+            &owner,
+            &call.call_id,
+            notice,
         ) {
             crate::logging::warn_with_fields(
                 "calls.notice",

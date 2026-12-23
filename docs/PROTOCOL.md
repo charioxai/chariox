@@ -3221,6 +3221,11 @@ Rules:
   `call_text_only_in_chariox`. The same agent's `person_inbox` says that a call took place, without
   the summary. A forwarded `Call` or Inbox request says that the person asked in the optional
   `on_behalf_of.person_asked`, sent only to a kernel that advertises `person_asked_v1`; absent means not asked.
+  Local 1077: `Call` with `command: { op: "delete", call_id }` deletes one ended call: its entry, its text and its
+  notices. The answer is `{ event: "deleted", call_id }`, also when the call was deleted before. An open call answers
+  `call_still_open`. Only the person may ask, never an agent, and not while the phone is locked.
+  `CallServiceStatus.deleted_calls` counts the deletions (absent while there are none); a client that shows the
+  call list reads it again when the number changes.
   A withheld number, missing contact name or unavailable machine name is `null`.
   The title gives the caller's name, number or “Unknown caller”. A viewer on
   another machine can add the phone's name once.

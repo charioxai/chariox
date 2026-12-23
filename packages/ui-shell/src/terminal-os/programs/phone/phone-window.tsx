@@ -120,6 +120,7 @@ export const PhoneWindow = memo(function PhoneWindow({
     contactsUnavailable: phoneContactsUnavailable,
     readError,
     applyOutcome,
+    forgetCall,
     resync,
     clearReadError,
     syncCount,
@@ -373,7 +374,12 @@ export const PhoneWindow = memo(function PhoneWindow({
 
   const activeContact = activeCall ? matchContactForNumber(activeCall.number, lookupContacts) : null
   const recentEntry = tab === "recents" ? recent : null
-  const recentDetail = useRecentCallDetail(client, recentEntry)
+  const recentDetail = useRecentCallDetail(client, recentEntry, status?.deleted_calls)
+  useEffect(() => {
+    if (!recentDetail.gone) return
+    setRecent(null)
+    setViewingRecentContact(false)
+  }, [recentDetail.gone])
   const recentContact = recentEntry ? matchContactForNumber(recentEntry.number, effectiveContactsData.contacts) : null
   const showRecentContact = recentEntry !== null && recentContact !== null && viewingRecentContact
 
@@ -514,6 +520,7 @@ export const PhoneWindow = memo(function PhoneWindow({
           />
         ) : recentEntry && !showRecentContact ? (
           <RecentNumberInfo
+            key={recentEntry.call_id}
             entry={recentDetail.call ?? recentEntry}
             contactName={recentContact?.name ?? null}
             lines={recentDetail.lines}
@@ -521,6 +528,13 @@ export const PhoneWindow = memo(function PhoneWindow({
             nowMs={now()}
             onBack={() => { setRecent(null); setViewingRecentContact(false) }}
             onViewContact={recentContact ? () => setViewingRecentContact(true) : undefined}
+            onDelete={async () => {
+              const callId = recentEntry.call_id
+              await client.deleteCall(callId)
+              forgetCall(callId)
+              setRecent(null)
+              setViewingRecentContact(false)
+            }}
             onOpenVoiceSettings={onOpenVoiceSettings ? () => onOpenVoiceSettings(client.kernelId) : undefined}
           />
         ) : tab === "recents" && !showRecentContact ? (

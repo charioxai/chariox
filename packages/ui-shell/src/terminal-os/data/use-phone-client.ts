@@ -123,6 +123,8 @@ export interface PhoneDataState {
   readonly contactsUnavailable: string | null
   readonly readError: string | null
   readonly applyOutcome: (outcome: PhoneActionOutcome) => string | null
+  /** Takes a deleted call out of the shown list at once. */
+  readonly forgetCall: (callId: string) => void
   /** Reads the phone's status again from the kernel (after a call moved on); resolves once it is shown. */
   readonly resync: () => Promise<void>
   readonly clearReadError: () => void
@@ -230,6 +232,20 @@ export function usePhoneData(
     void client.history().then(publishHistory, err => reportBackgroundReadError("phone.history", err))
   }, [client, activeCallId, publishHistory])
 
+  // A call was deleted, here or on another machine: it leaves an open list too.
+  const deletedCalls = status ? status.deleted_calls ?? 0 : null
+  const deletedCallsRef = useRef<{ readonly client: KernelPhoneClient | null; readonly count: number | null }>({ client, count: deletedCalls })
+  useEffect(() => {
+    const previous = deletedCallsRef.current
+    deletedCallsRef.current = { client, count: deletedCalls }
+    if (!client || previous.client !== client || previous.count === null || deletedCalls === null || previous.count === deletedCalls) return
+    void client.history().then(publishHistory, err => reportBackgroundReadError("phone.history", err))
+  }, [client, deletedCalls, publishHistory])
+
+  const forgetCall = useCallback((callId: string) => {
+    publishHistory(historyRef.current.filter(call => call.call_id !== callId))
+  }, [publishHistory])
+
   useEffect(() => {
     if (!client || !status?.voice_capable) return
     let cancelled = false
@@ -294,6 +310,7 @@ export function usePhoneData(
     contactsUnavailable,
     readError,
     applyOutcome,
+    forgetCall,
     resync: refresh,
     clearReadError,
     syncCount,

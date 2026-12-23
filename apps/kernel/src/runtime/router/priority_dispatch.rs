@@ -1248,7 +1248,8 @@ pub(crate) fn redact_call_words(result: &mut crate::local::CallResult) {
         crate::local::CallResult::CallRequested { .. }
         | crate::local::CallResult::EmergencyNumber { .. }
         | crate::local::CallResult::AudioAttached { .. }
-        | crate::local::CallResult::AudioAccepted { .. } => {}
+        | crate::local::CallResult::AudioAccepted { .. }
+        | crate::local::CallResult::Deleted { .. } => {}
     }
 }
 
@@ -1286,6 +1287,7 @@ pub(crate) fn redact_call_result_for_lock(result: &mut crate::local::CallResult)
         }
         crate::local::CallResult::EmergencyNumber { .. }
         | crate::local::CallResult::AudioAttached { .. }
-        | crate::local::CallResult::AudioAccepted { .. } => {}
+        | crate::local::CallResult::AudioAccepted { .. }
+        | crate::local::CallResult::Deleted { .. } => {}
     }
 }

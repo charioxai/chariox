@@ -36,6 +36,9 @@ const APP_RULE: &str = "person_inbox.app_rule";
 const REMOVE_NOTICE_PREFIX: &str = "person_inbox.notice_prefix_removed";
 /// Origin prefix of Phone missed-call App notifications (row 1225).
 pub(crate) const PHONE_NOTICE_PREFIX: &str = "phone:";
+/// The card id of the notice the kernel writes after an agent's call: `call_notice_{call id}:{random}`. Its body is
+/// what was said and agreed, which another agent gets only when the person asked (row 1936).
+pub(crate) const CALL_SUMMARY_NOTICE_PREFIX: &str = "call_notice_";
 /// Origin prefix of generic installed-App notifications (row 1225, e.g. Mail).
 pub(crate) const APP_NOTICE_PREFIX: &str = "app:";
 const SMS_NOTICE_PATTERN: &str = "sms:*";
@@ -51,6 +54,8 @@ const NOTICES_PER_OWNER: i64 = 1_024;
 /// card flagged Noisy (plan 5.1, 7.6).
 pub(crate) const NOTICE_RATE_LIMIT: usize = 5;
 pub(crate) const NOTICE_WINDOW_MS: u64 = 60_000;
+/// An older kernel wrote a call's summary under an id with the time only; the agent leaves it soon after the call.
+const OLD_SUMMARY_WITHIN_MS: u64 = 60 * 60 * 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StoredNotice {
@@ -417,6 +422,63 @@ pub(super) fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> ru
     }
 }
 
+/// Forgets the notices about a deleted call: `notice_ids`, its summary, and a `summary` (when the call ended, the
+/// text) that an older kernel wrote without the call's id. The event log keeps every notice as it was written, so
+/// the words go there too; the event itself stays, because readers count on the sequence.
+pub(super) fn forget_call_notices(
+    tx: &Transaction<'_>,
+    call_id: &str,
+    notice_ids: &[String],
+    summary: Option<(u64, &str)>,
+) -> rusqlite::Result<()> {
+    let mut card_ids = notice_ids.to_vec();
+    let mut events = tx.prepare(
+        "SELECT subject_id, payload_json FROM durable_state_events
+         WHERE kind = ?1 AND subject_id >= ?2 AND subject_id < ?3",
+    )?;
+    let mut written = |from: String, to: String| {
+        events
+            .query_map(params![NOTICE, from, to], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+    };
+    // `;` follows `:`, so this is every card id that starts with the call's own prefix.
+    let own = format!("{CALL_SUMMARY_NOTICE_PREFIX}{call_id}");
+    card_ids.extend(
+        written(format!("{own}:"), format!("{own};"))?
+            .into_iter()
+            .map(|(card_id, _)| card_id),
+    );
+    if let Some((ended_at_ms, summary)) = summary {
+        let until = ended_at_ms.saturating_add(OLD_SUMMARY_WITHIN_MS);
+        let old = written(format!("notice_{ended_at_ms}"), format!("notice_{until}"))?;
+        card_ids.extend(old.into_iter().filter_map(|(card_id, payload)| {
+            let notice: StoredNotice = serde_json::from_str(&payload).ok()?;
+            let same = notice.title.starts_with("Call with ")
+                && notice.body.as_deref()?.starts_with(summary);
+            same.then_some(card_id)
+        }));
+    }
+    for card_id in card_ids {
+        tx.execute(
+            "UPDATE durable_state_events
+             SET payload_json = json_set(payload_json, '$.title', '', '$.body', NULL, '$.link', NULL)
+             WHERE kind IN (?1, ?2) AND subject_id = ?3",
+            params![NOTICE, REPLACE_NOTICE, card_id],
+        )?;
+        tx.execute(
+            "DELETE FROM person_inbox_snoozes WHERE card_id = ?1",
+            params![card_id],
+        )?;
+        tx.execute(
+            "DELETE FROM person_inbox_notices WHERE card_id = ?1",
+            params![card_id],
+        )?;
+    }
+    Ok(())
+}
+
 /// Drops expired and excess notices. Seen notices expire after 24 hours; unseen notices expire
 /// after 7 days (row 1225). Refused workflow starts, device alerts, and App notifications leave
 /// by explicit resolution instead of the notice clock.
@@ -569,7 +631,11 @@ impl DurableKernelStateStore {
                 && stored.agent_id == notice.agent_id
                 && stored.created_at_ms > window_start
         });
-        if recent.clone().filter(|stored| stored.folded == 0).count() >= NOTICE_RATE_LIMIT {
+        // A call's summary keeps its own card: it goes when the person deletes the call.
+        let of_a_call = notice.card_id.starts_with(CALL_SUMMARY_NOTICE_PREFIX);
+        if !of_a_call
+            && recent.clone().filter(|stored| stored.folded == 0).count() >= NOTICE_RATE_LIMIT
+        {
             if let Some(noisy) = recent.find(|stored| stored.folded > 0) {
                 notice.card_id = noisy.card_id.clone();
             }

@@ -154,6 +154,11 @@ pub enum CallCommand {
     /// Marks missed calls seen on this phone (clears Phone missed-call Inbox cards and drops the
     /// Phone icon missed count across every client; row 1225).
     MarkMissedSeen,
+    /// Deletes one ended call from this phone: its entry, its text and its notices (row 1802). Asking again for a
+    /// call that was deleted answers the same.
+    Delete {
+        call_id: String,
+    },
     /// Let the owner receive a call refusal for an unknown action instead of losing the request at decode.
     #[serde(other)]
     Unsupported,
@@ -212,6 +217,10 @@ pub enum CallResult {
     AudioAccepted {
         seq: u64,
     },
+    /// The call is gone from this phone (row 1802).
+    Deleted {
+        call_id: String,
+    },
 }
 
 /// Read-only versioned Chariox default system prompt for the call agent (row 1281).
@@ -246,6 +255,10 @@ pub struct CallServiceStatus {
     /// Unhandled missed incoming calls since the person last viewed Recents or called back (row 1225).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub missed_count: u32,
+    /// How many deleted calls this phone remembers. When it changes, an open call list on any machine reads the
+    /// calls again (row 1802).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub deleted_calls: u32,
     /// Versioned read-only Chariox default system prompt for the call agent (row 1281).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_system_prompt: Option<CallDefaultSystemPrompt>,

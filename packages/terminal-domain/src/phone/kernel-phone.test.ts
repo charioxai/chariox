@@ -36,6 +36,8 @@ import {
   kernelSupportsHandToAgent,
   handToAgentMinimumProtocolVersion,
   handToAgentUpdateNeededMessage,
+  deleteCallMinimumProtocolVersion,
+  deleteCallUpdateNeededMessage,
   callAnswerRequest,
   callPlaceRequest,
   callSendDtmfRequest,
@@ -995,4 +997,29 @@ test("Row 1364: phoneStatusOf preserves CallAudit.voice_fallback from wire and m
   })
   assert.ok(withoutFallback)
   assert.equal(withoutFallback.open_calls[0]?.voice_fallback, undefined, "blank voice_fallback is omitted")
+})
+
+test("row 1802: deleting a call asks the phone once, and an older phone is named as the reason", async () => {
+  const sent: unknown[] = []
+  let reply: () => unknown = () => ({ Call: { result: { event: "deleted", call_id: "c-1" } } })
+  let protocol = deleteCallMinimumProtocolVersion
+  const client = createKernelPhoneClient("k" as KernelId, {
+    send: async <T,>(request: KernelRequest): Promise<T> => { sent.push(request); return reply() as T },
+    status: () => ({ state: "ready", protocol }) as KernelLinkStatus,
+  })
+  await client.deleteCall("c-1")
+  assert.deepEqual(sent, [{ Call: { command: { op: "delete", call_id: "c-1" } } }])
+
+  const updateNeeded = (error: unknown) =>
+    error instanceof PhoneServiceError && error.code === "protocol_update_required" && error.message === deleteCallUpdateNeededMessage
+  reply = () => { throw callRefusal("call_unsupported_operation", "This phone does not support that call action.", false) }
+  await assert.rejects(client.deleteCall("c-1"), updateNeeded)
+  protocol = deleteCallMinimumProtocolVersion - 1
+  await assert.rejects(client.deleteCall("c-1"), updateNeeded)
+  assert.equal(sent.length, 2, "an older phone is not asked")
+
+  protocol = deleteCallMinimumProtocolVersion
+  reply = () => { throw callRefusal("call_still_open", "This call is not over yet. Hang up, then delete it.", false) }
+  await assert.rejects(client.deleteCall("c-1"), (error: unknown) =>
+    error instanceof PhoneServiceError && error.code === "call_still_open" && /not over yet/.test(error.message))
 })

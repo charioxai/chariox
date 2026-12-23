@@ -59,9 +59,12 @@ export interface RecentCallDetail {
   readonly call: CallSnapshot | null
   readonly lines: Lines
   readonly loaded: boolean
+  /** The call was deleted while its page was open. */
+  readonly gone: boolean
 }
 
-export function useRecentCallDetail(client: KernelPhoneClient | null, entry: CallSnapshot | null): RecentCallDetail {
+/** One ended call with its text. `deletedCalls` is the phone's count of deletions: the call is read again when it changes. */
+export function useRecentCallDetail(client: KernelPhoneClient | null, entry: CallSnapshot | null, deletedCalls = 0): RecentCallDetail {
   const callId = entry?.call_id ?? null
   const [fetched, setFetched] = useState<{
     readonly client: KernelPhoneClient
@@ -69,10 +72,12 @@ export function useRecentCallDetail(client: KernelPhoneClient | null, entry: Cal
     readonly call: CallSnapshot
     readonly lines: Lines
   } | null>(null)
+  const [goneCall, setGoneCall] = useState<string | null>(null)
 
   useEffect(() => {
     if (!client || !callId) {
       setFetched(null)
+      setGoneCall(null)
       return
     }
     let closed = false
@@ -89,7 +94,8 @@ export function useRecentCallDetail(client: KernelPhoneClient | null, entry: Cal
         },
         error => {
           if (closed || current !== attempt) return
-          reportBackgroundReadError("phone.callDetail", error)
+          if ((error as { code?: unknown } | null)?.code === "call_not_found") setGoneCall(callId)
+          else reportBackgroundReadError("phone.callDetail", error)
         },
       )
     }
@@ -98,7 +104,7 @@ export function useRecentCallDetail(client: KernelPhoneClient | null, entry: Cal
     })
     load()
     return () => { closed = true; stop() }
-  }, [client, callId])
+  }, [client, callId, deletedCalls])
 
   const matched = fetched !== null && fetched.client === client && fetched.callId === callId
   const call = matched ? fetched.call : entry
@@ -106,5 +112,5 @@ export function useRecentCallDetail(client: KernelPhoneClient | null, entry: Cal
     () => mergeAll(entry?.lines ?? empty, matched ? fetched.lines : empty),
     [entry?.lines, matched, fetched],
   )
-  return { call, lines, loaded: matched }
+  return { call, lines, loaded: matched, gone: callId !== null && goneCall === callId }
 }

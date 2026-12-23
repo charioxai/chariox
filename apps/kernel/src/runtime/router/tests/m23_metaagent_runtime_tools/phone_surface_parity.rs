@@ -806,6 +806,7 @@ async fn row_1936_the_inbox_says_that_a_call_took_place_without_the_summary() {
             &session,
             "the-call-agent",
             &owner,
+            "the-call",
             notice("Call with Mia Berg, 3 min"),
         )
         .unwrap();
@@ -904,6 +905,7 @@ async fn row_1936_an_agent_of_another_machine_needs_its_kernels_word_that_the_pe
             &session,
             "the-call-agent",
             &owner,
+            "the-call",
             crate::runtime::person_inbox::PersonNotice {
                 title: "Call with Mia Berg, 3 min".into(),
                 body: Some("WORDS of the summary".into()),

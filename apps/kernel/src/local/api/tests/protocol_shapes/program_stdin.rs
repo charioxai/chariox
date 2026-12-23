@@ -9,7 +9,7 @@ fn program_stdin_open_snapshot_and_hash() {
     let bytes = include_bytes!("program-stdin-1014.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "fdb91d56e9bbf829dccd4baa978afdbec12ef35b32fc7da116d1715a3af98be0"
+        "ccd86bd9b87a8b08ffa1a7c2cdea19b5e3b092ef588efa5604d5688d203524e8"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["protocol_version"], LOCAL_DAEMON_PROTOCOL_VERSION);

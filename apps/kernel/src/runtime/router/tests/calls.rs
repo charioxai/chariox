@@ -1446,3 +1446,75 @@ fn an_ended_call_is_deleted_from_modem_manager_once_stored_and_an_open_or_unknow
         }
     );
 }
+
+/// Row 1802: the person deletes an ended call. Its entry and its Inbox card go, on every client; a call that is
+/// not over stays.
+#[test]
+fn row_1802_the_person_deletes_an_ended_call_and_not_one_that_still_rings() {
+    let harness = LocalRouterTestHarness::new();
+    let (modem, _) = harness.runtime_state().calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+    let incoming = modem.simulate_incoming_call("0", "+491705550189").unwrap();
+    signal(&harness, ModemSignal::Calls);
+    wait_until(&harness, "the ringing card", || {
+        !ringing_cards(&harness, "phone").is_empty()
+    });
+    let call_id = open_calls(&harness).remove(0).call_id;
+    let delete = |client: &str, call_id: &str| {
+        try_call(
+            &harness,
+            client,
+            CallCommand::Delete {
+                call_id: call_id.into(),
+            },
+        )
+    };
+    let refused = delete("phone", &call_id).unwrap_err().to_string();
+    assert!(refused.contains("not over yet"), "{refused}");
+    assert_eq!(open_calls(&harness).len(), 1);
+
+    modem.remote_hangup("0", &incoming.id).unwrap();
+    signal(&harness, ModemSignal::Calls);
+    let state = harness.runtime_state();
+    let owner = state.kernel_owner_user_id();
+    let cards = || {
+        state
+            .durable_state_store()
+            .person_inbox_all_notices(&owner, crate::session::unix_epoch_ms())
+            .unwrap()
+            .iter()
+            .filter(|notice| notice.is_phone_missed_call())
+            .count()
+    };
+    wait_until(&harness, "the missed call's card", || cards() == 1);
+    let status = || match call(&harness, "laptop", CallCommand::Status) {
+        CallResult::Status { status } => (status.missed_count, status.deleted_calls),
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(status(), (1, 0));
+
+    // From another machine, and once more: the answer is the same.
+    for client in ["laptop", "phone"] {
+        assert_eq!(
+            delete(client, &call_id).unwrap(),
+            CallResult::Deleted {
+                call_id: call_id.clone()
+            }
+        );
+    }
+    assert_eq!(status(), (0, 1));
+    assert_eq!(cards(), 0);
+    let CallResult::History { calls } = call(
+        &harness,
+        "phone",
+        CallCommand::History {
+            before_ms: None,
+            limit: 10,
+        },
+    ) else {
+        panic!("expected history");
+    };
+    assert!(calls.is_empty(), "{calls:?}");
+    let unknown = delete("phone", "call-unknown").unwrap_err().to_string();
+    assert!(unknown.contains("There is no such call."), "{unknown}");
+}

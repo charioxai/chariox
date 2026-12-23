@@ -78,8 +78,9 @@ pub(crate) use messages::StoredSmsRecord;
 pub(crate) use person_inbox::DEVICE_NOTICE_PREFIX;
 pub(crate) use person_inbox::{
     PersonInboxState, StoredNotice, APP_NOTICE_PREFIX, APP_NOTIFY_NOTICE_PREFIX,
-    CLOUD_MACHINE_NOTICE_PREFIX, KERNEL_PRESENCE_NOTICE_PREFIX, PHONE_NOTICE_PREFIX, RETENTION_MS,
-    USAGE_ALERT_ACCOUNT_PREFIX, WORKFLOW_RELINK_ORIGIN, WORKFLOW_START_NOTICE_PREFIX,
+    CALL_SUMMARY_NOTICE_PREFIX, CLOUD_MACHINE_NOTICE_PREFIX, KERNEL_PRESENCE_NOTICE_PREFIX,
+    PHONE_NOTICE_PREFIX, RETENTION_MS, USAGE_ALERT_ACCOUNT_PREFIX, WORKFLOW_RELINK_ORIGIN,
+    WORKFLOW_START_NOTICE_PREFIX,
 };
 pub(crate) use usage_alerts::StoredUsageAlertRule;
 mod event_connection_imports;
@@ -2332,7 +2333,16 @@ fn run_durable_writer_with(
         });
         let records = batch.len();
         let commit_started_at = Instant::now();
+        let deletes_call = batch.iter().any(|request| {
+            matches!(
+                request.operation,
+                DurableWriteOperation::Call(calls::CallWrite::Delete { .. })
+            )
+        });
         commit_durable_write_batch(&mut connection, batch, &health, &event_writes);
+        if deletes_call {
+            empty_write_ahead_log(&connection);
+        }
         crate::runtime::perf_timing::record_durable_commit(
             records,
             commit_started_at.duration_since(received_at).as_micros(),
@@ -2353,6 +2363,38 @@ fn collect_ready_durable_batch(
         batch.push(next);
     }
     batch
+}
+
+/// What rusqlite gives every connection.
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Runs `write` so that SQLite overwrites what it deletes with zeros instead of leaving it in the file's free space.
+/// Only for what a person can delete for good: it costs a write for every freed page.
+fn overwriting_deleted<T>(
+    connection: &Connection,
+    write: impl FnOnce() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    connection.execute_batch("PRAGMA secure_delete=ON;")?;
+    let written = write();
+    connection.execute_batch("PRAGMA secure_delete=OFF;")?;
+    written
+}
+
+/// The write-ahead log still holds the pages as they were before a deletion. A reader in the way is not waited for:
+/// the log then empties with a later checkpoint.
+fn empty_write_ahead_log(connection: &Connection) {
+    let _ = connection.busy_timeout(Duration::from_millis(250));
+    let emptied = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
+        row.get::<_, i64>(0)
+    });
+    let _ = connection.busy_timeout(SQLITE_BUSY_TIMEOUT);
+    if emptied != Ok(0) {
+        crate::logging::warn_with_fields(
+            "calls.history",
+            "a deleted call leaves the log file with a later checkpoint",
+            serde_json::json!({ "result": format!("{emptied:?}") }),
+        );
+    }
 }
 
 fn commit_durable_write_batch(
@@ -2435,7 +2477,13 @@ fn commit_durable_write_batch(
                     event_connection_imports::apply_event(&transaction, kind, payload_json)?;
                     decision_holders::apply_event(&transaction, kind, payload_json)?;
                     owner_view::apply_event(&transaction, kind, payload_json)?;
-                    person_inbox::apply_event(&transaction, kind, payload_json)?;
+                    if kind.starts_with("person_inbox.") {
+                        overwriting_deleted(&transaction, || {
+                            person_inbox::apply_event(&transaction, kind, payload_json)
+                        })?;
+                    } else {
+                        person_inbox::apply_event(&transaction, kind, payload_json)?;
+                    }
                     messages::apply_event(&transaction, kind, payload_json)?;
                     if kind == crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND {
                         let prompt_state =

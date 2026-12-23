@@ -142,6 +142,8 @@ export interface PhoneStatus {
   readonly modem_name?: string
   readonly open_calls: readonly CallSnapshot[]
   readonly missed_count: number
+  /** Protocol 1077: how many deleted calls the phone remembers; a shown call list is read again when it changes. */
+  readonly deleted_calls?: number
   readonly policy?: CallPolicy
   readonly call_agent?: CallAgentStatus | null
   readonly default_system_prompt?: CallDefaultSystemPrompt | null
@@ -390,7 +392,7 @@ export const phoneStatusOf: Read<PhoneStatus> = value => {
   if (voiceCapable === undefined || !optional(inner.modem_name, words)) return undefined
   const openCalls = listOf(inner.open_calls ?? [], openCallOf)
   const missedCount = inner.missed_count === undefined ? 0 : whole(inner.missed_count) ? inner.missed_count : undefined
-  if (!openCalls || missedCount === undefined) return undefined
+  if (!openCalls || missedCount === undefined || !optional(inner.deleted_calls, whole)) return undefined
   const rawPolicy = isRecord(inner.policy) ? inner.policy : undefined
   const policyCallAgent = rawPolicy
     ? (rawPolicy.call_agent === null ? null : callAgentConfigOf(rawPolicy.call_agent))
@@ -424,6 +426,7 @@ export const phoneStatusOf: Read<PhoneStatus> = value => {
     ...given("modem_name", inner.modem_name),
     open_calls: openCalls,
     missed_count: missedCount,
+    ...given("deleted_calls", inner.deleted_calls),
     ...given("policy", policy),
     ...(callAgent !== undefined ? { call_agent: callAgent } : {}),
     ...(defaultSystemPrompt !== undefined ? { default_system_prompt: defaultSystemPrompt } : {}),

@@ -567,6 +567,7 @@ impl KernelRuntimeState {
                         default_system_prompt: Some(
                             crate::local::CallDefaultSystemPrompt::current(),
                         ),
+                        deleted_calls: self.deleted_calls(),
                         missed_count: self
                             .owned
                             .durable_state_store
@@ -811,6 +812,7 @@ impl KernelRuntimeState {
                         default_system_prompt: Some(
                             crate::local::CallDefaultSystemPrompt::current(),
                         ),
+                        deleted_calls: self.deleted_calls(),
                         missed_count: 0,
                         open_calls: calls
                             .open_calls()
@@ -823,10 +825,43 @@ impl KernelRuntimeState {
                     }),
                 });
             }
+            CallCommand::Delete { call_id } => {
+                self.delete_call(&call_id)?;
+                return Ok(CallResult::Deleted { call_id });
+            }
         };
         let lines = calls.lines(&changed.call_id, 0);
         self.publish_calls(vec![changed.clone()]).await;
         Ok(call_reply(changed, lines))
+    }
+
+    /// Deletes one ended call: its entry, its text and its notices, on every machine that shows them.
+    fn delete_call(&self, call_id: &str) -> Result<(), DaemonError> {
+        let store = &self.owned.durable_state_store;
+        if self.owned.calls.open_call(call_id).is_some() {
+            return Err(call_error(
+                "call_still_open",
+                "This call is not over yet. Hang up, then delete it.",
+            ));
+        }
+        if store.call(call_id)?.is_none() {
+            return if store.call_was_deleted(call_id)? {
+                Ok(())
+            } else {
+                Err(call_error("call_not_found", "There is no such call."))
+            };
+        }
+        store.delete_call(call_id, self.missed_call_notice_ids(call_id))?;
+        self.record_person_inbox_change();
+        self.owned.calls.changes().record_change();
+        Ok(())
+    }
+
+    fn deleted_calls(&self) -> u32 {
+        self.owned
+            .durable_state_store
+            .deleted_call_count()
+            .unwrap_or(0)
     }
 
     /// This phone's call agent as the person chose it, its name, and whether it can take a call now; none when no
@@ -1291,6 +1326,7 @@ impl KernelRuntimeState {
                 policy_warning: calls.policy_warning(),
                 call_agent: self.call_agent_status().await,
                 default_system_prompt: Some(crate::local::CallDefaultSystemPrompt::current()),
+                deleted_calls: self.deleted_calls(),
                 missed_count: self
                     .owned
                     .durable_state_store
