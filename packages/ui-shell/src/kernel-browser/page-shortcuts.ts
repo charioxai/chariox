@@ -54,11 +54,11 @@ export function isMacPageShortcutPlatform(platform?: string): boolean {
 }
 
 /**
- * True for a key of a non-Latin layout (Cyrillic, Greek, ...), where the physical key names the shortcut.
+ * True for a letter of a non-Latin layout (Cyrillic, Greek, ...), where the physical key names the shortcut.
  * A Latin layout's own key is what the person pressed: German Ctrl+- is not Ctrl+/, Dvorak Ctrl+V is not Ctrl+.
  */
 function isNonLatinKey(key: string): boolean {
-  return [...key].length === 1 && !/[\x20-\x7e]|\p{Script=Latin}/u.test(key)
+  return /^[\p{L}\p{M}]$/u.test(key) && !/\p{Script=Latin}/u.test(key)
 }
 
 function normalizedLetter(key: string, code?: string): string | null {
@@ -110,7 +110,7 @@ export function mirrorPageShortcut(event: ShortcutEvent, platform?: string): Mir
   }
   if (letter) return null
   if (!mac && event.key === "Enter") return { kind: "key", key: "Enter", modifiers: 10 }
-  const digit = (event.code ? SHIFTED_DIGITS[event.code] : undefined) ?? SHIFTED_DIGITS[event.key]
+  const digit = SHIFTED_DIGITS[event.code || event.key]
   if (digit) return { kind: "key", key: digit, modifiers: 10 }
   const punct = SHIFTED_PUNCT[event.key] ?? (event.code ? SHIFTED_PUNCT[event.code] : undefined)
   if (punct) return { kind: "key", key: punct, modifiers: 10 }

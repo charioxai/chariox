@@ -90,6 +90,10 @@ test("a Latin layout's own key is never replaced by the US key in the same place
     ["German Ctrl++", key("+", { code: "BracketRight", ctrlKey: true })],
     ["German Ctrl+ü", key("ü", { code: "BracketLeft", ctrlKey: true })],
     ["German Ctrl+^", key("Dead", { code: "Backquote", ctrlKey: true })],
+    ["French Ctrl+²", key("²", { code: "Backquote", ctrlKey: true })],
+    ["Swedish Ctrl+§", key("§", { code: "Backquote", ctrlKey: true })],
+    ["German Ctrl+Shift+6", key("&", { code: "Digit6", ctrlKey: true, shiftKey: true })],
+    ["German Ctrl+Shift++", key("*", { code: "BracketRight", ctrlKey: true, shiftKey: true })],
     ["Dvorak Ctrl+V", key("v", { code: "Period", ctrlKey: true })],
     ["Dvorak Ctrl+W", key("w", { code: "Comma", ctrlKey: true })],
     ["Dvorak Ctrl+Shift+V", key("V", { code: "Period", ctrlKey: true, shiftKey: true })],
@@ -98,6 +102,7 @@ test("a Latin layout's own key is never replaced by the US key in the same place
   assert.deepEqual(mirrorPageShortcut(key("z", { code: "KeyY", ctrlKey: true }), pc), { kind: "key", key: "z", modifiers: 2 }, "German Ctrl+Z")
   assert.deepEqual(mirrorPageShortcut(key(".", { code: "KeyE", ctrlKey: true }), pc), { kind: "key", key: ".", modifiers: 2 }, "Dvorak Ctrl+.")
   assert.deepEqual(mirrorPageShortcut(key("/", { code: "Digit7", ctrlKey: true, shiftKey: true }), pc), { kind: "key", key: "7", modifiers: 10 }, "German Ctrl+Shift+7")
+  assert.deepEqual(mirrorPageShortcut(key("ิ", { code: "KeyB", ctrlKey: true }), pc), { kind: "key", key: "b", modifiers: 2 }, "Thai key in the place of B")
   assert.deepEqual(mirrorPageShortcut(key("х", { code: "BracketLeft", ctrlKey: true }), pc), { kind: "key", key: "[", modifiers: 2 }, "Russian key in the place of [")
 })
 
