@@ -66,9 +66,8 @@ pub(crate) fn record(recorder: &Path, runtime_dir: &Path) -> std::io::Result<Rec
     })
 }
 
-/// Words being worked out from the first `sound` bytes; dropping it stops the work.
+/// Words being worked out; dropping it stops the work.
 struct Decode {
-    sound: usize,
     words: JoinHandle<Result<String, DaemonError>>,
 }
 
@@ -76,7 +75,6 @@ impl Decode {
     fn start(transcriber: &Arc<dyn CallTranscriber>, heard: &[u8]) -> Self {
         let (transcriber, sound) = (Arc::clone(transcriber), heard.to_vec());
         Self {
-            sound: heard.len(),
             words: tokio::spawn(async move { transcriber.transcribe_16khz_pcm(&sound).await }),
         }
     }
