@@ -23,7 +23,13 @@ if(inWorker){
   if(data.op==='front'){
    if(data.canvas)front=data.canvas.getContext('2d');
    frontOn=data.on===true;frontShown=false;
-   if(front&&!data.canvas)front.clearRect(0,0,front.canvas.width,front.canvas.height);
+   if(front&&!data.canvas){
+    // Its full size now, while the click is still on its way: a canvas that grows with its first picture reaches the screen a frame later.
+    const {canvas}=front,full=frontOn&&lastSinkFrame&&offscreen?offscreen:{width:1,height:1};
+    if(canvas.width!==full.width)canvas.width=full.width;
+    if(canvas.height!==full.height)canvas.height=full.height;
+    front.clearRect(0,0,canvas.width,canvas.height);
+   }
    return;
   }
   if(data.op==='last'){const f=lastSinkFrame?lastSinkFrame.clone():null;if(f)self.postMessage({id:data.id,frame:f},[f]);else self.postMessage({id:data.id,frame:null});return;}
