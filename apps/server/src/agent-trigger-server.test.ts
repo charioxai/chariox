@@ -185,6 +185,15 @@ test("MP-08/MP-10/MP-11: a request cannot escape the page's JSON script", async 
     assert.equal(f.invocations.length, 1)
   } finally { await f.app.close() }
 })
+test("the trigger page follows the light or dark setting of the visitor's device", async () => {
+  const f = await fixture()
+  try {
+    const { body } = await f.app.inject("/local-test/")
+    assert.doesNotMatch(body, /<html[^>]*data-theme/)
+    assert.match(body, /:root\{color-scheme:light dark;/)
+    assert.match(body, /@media\(prefers-color-scheme:light\)\{:root\{--text:/)
+  } finally { await f.app.close() }
+})
 test("AT-10: a malformed JSON body is a 400 while the agent is online, and never enqueues", async () => {
   const f = await fixture()
   try {

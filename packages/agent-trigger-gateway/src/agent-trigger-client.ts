@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto"
+import { requestText } from "@chariox/kernel-client/trigger-request"
 import type { KernelClient, VisitorPage, VisitorTurn } from "./types.js"
 import type { Unconfirmed } from "./agent-trigger-unconfirmed.js"
 import type { TerminalOutputEntry, TerminalTurnState } from "@chariox/transcript-view"
 import { answeredElsewhere, type AgentHttpOptions, type HttpBody, type Invocation, type TriggerReply } from "./agent-trigger-http.js"
-import { requestText } from "./agent-trigger-request.js"
 export type { Invocation } from "./agent-trigger-http.js"
 
 /** What the page of one visitor shows: their own requests and the answers to them. */

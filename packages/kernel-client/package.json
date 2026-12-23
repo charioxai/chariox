@@ -36,6 +36,7 @@
     "./kernel-types": "./dist/kernel-types.js",
     "./person-doc": "./dist/person-doc.js",
     "./prompt-origin": "./dist/prompt-origin.js",
+    "./trigger-request": "./dist/trigger-request.js",
     "./prompt-history": "./dist/prompt-history.js",
     "./prompt-meta": "./dist/prompt-meta.js",
     "./prompt-provider-selection": "./dist/prompt-provider-selection.js",
