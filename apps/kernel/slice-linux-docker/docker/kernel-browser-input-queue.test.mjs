@@ -142,3 +142,46 @@ test('Row 1449: stop() aborts in-flight submit attempts and active draining retr
  releaseAttempt();
  await assert.rejects(inFlight, { code: 'browser_cdp_timeout' });
 });
+
+// Row 1768: a parked input counts as done for its viewer, and is dropped with the old document. While the page is on its way to
+// another document the input is answered only when Chrome answers its fences, so the viewer learns that it was refused.
+test('Row 1768: an input for a page that is being left waits for its answer and is refused, not parked and lost', async () => {
+ let leaving = true, asked = 0; const events = [];
+ const run = async () => { asked++; if (leaving) throw busy(); throw Object.assign(new Error('stale'), { code: 'user_domain_stale_reference' }); };
+ const queue = new BusyInputQueue(async (...args) => { await new Promise(resolve => setTimeout(resolve, 5)); return run(...args); }, () => ({ parked: true }), { retryMs: 5, leaving: () => leaving, event: name => events.push(name) });
+ const submitted = queue.submit('terminal:a', { id: 'Z', input: { kind: 'mirror' } });
+ submitted.catch(() => {});
+ await new Promise(resolve => setTimeout(resolve, 40));
+ assert.equal(queue.parked('terminal:a'), 0, 'nothing is parked while the page is being left');
+ leaving = false;
+ await assert.rejects(submitted, { code: 'user_domain_stale_reference' });
+ assert.ok(asked > 1); assert.ok(events.includes('input_waits_for_page')); assert.ok(!events.some(name => name.startsWith('input_dropped')));
+ queue.stop();
+});
+
+test('Row 1768: a load that comes to nothing admits the waiting input once', async () => {
+ let answers = false; const ran = [];
+ const run = async command => { await new Promise(resolve => setTimeout(resolve, 5)); if (!answers) throw busy(); ran.push(command.id); return { ok: true }; };
+ const queue = new BusyInputQueue(run, () => ({ parked: true }), { retryMs: 5, leaving: () => !answers });
+ const submitted = queue.submit('terminal:a', { id: 'Z' });
+ await new Promise(resolve => setTimeout(resolve, 30)); answers = true;
+ assert.deepEqual(await submitted, { ok: true }); assert.deepEqual(ran, ['Z']);
+ queue.stop();
+});
+
+test('Row 1768: a retirement, a stop, a cancel and the time limit each end the wait without dispatching', async () => {
+ for (const end of ['retire', 'stop', 'cancel', 'limit']) {
+  let answers = false; const ran = [], controller = new AbortController();
+  const run = async (command, { signal }) => { await new Promise(resolve => setTimeout(resolve, 5)); if (!answers) throw busy(); if (signal.aborted) throw Object.assign(new Error('cancelled'), { code: 'browser_action_cancelled' }); ran.push(command.id); };
+  const queue = new BusyInputQueue(run, () => ({ parked: true }), { retryMs: 1000, ttlMs: end === 'limit' ? 20 : 60_000, leaving: () => true });
+  const submitted = queue.submit('terminal:a', { id: 'Z' }, { signal: controller.signal });
+  submitted.catch(() => {});
+  await new Promise(resolve => setTimeout(resolve, 12));
+  if (end === 'retire') queue.retire(key => key === 'terminal:a'); else if (end === 'stop') queue.stop(); else if (end === 'cancel') controller.abort();
+  if (end === 'limit') assert.deepEqual(await submitted, { parked: true }, 'after the limit the input is parked as before');
+  else await assert.rejects(submitted, { code: 'browser_cdp_timeout' });
+  answers = true; queue.stop();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(ran, [], end);
+ }
+});

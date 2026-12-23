@@ -7573,3 +7573,24 @@ test('Row 1449: author attribute mutation activating an initially pruned selecto
     },
   );
 });
+
+// Row 1768: Chrome answers nothing for a page that is on its way to a slow next one. What is typed meanwhile was parked, counted
+// as typed for its viewer and dropped with the old page; it is refused now, and its viewer types it into the next page.
+const leavingPage = '<a id="go" href="/slow">go on</a><input id="f" autofocus>';
+const whileLeaving = async ({ next, evaluate, input, host, requested }) => {
+  const snapshot = await next(), [field] = elements(snapshot).find(([, tag]) => tag === "input");
+  await evaluate("setTimeout(() => document.querySelector('#go').click(), 0)");
+  for (let i = 0; i < 200 && !requested.includes("/slow"); i++) await settle(10);
+  const outcome = await input(snapshot.sequence, { kind: "text", node_id: field, text: "Z" }).then(() => "taken", error => error.code);
+  return { outcome, parked: host.busyInputs.parked("adapter") };
+};
+test("Row 1768: typing while a slow next page loads is refused with the old page, never counted as typed", () => mirrored(leavingPage, async context => {
+  const { outcome, parked } = await whileLeaving(context);
+  assert.notEqual(outcome, "taken", "the viewer learns that the letter reached no page"); assert.equal(parked, 0);
+  assert.equal(await context.evaluate("document.title + '|' + document.querySelector('input').value"), "next|", "nothing leaks into the next page by itself");
+}, { "/slow": { type: "text/html", body: "<!doctype html><title>next</title><input autofocus>", delay_ms: 7000 } }));
+test("Row 1768: typing while a load comes to nothing arrives once in the page that stays", () => mirrored(leavingPage, async context => {
+  const { outcome, parked } = await whileLeaving(context);
+  assert.equal(outcome, "taken"); assert.equal(parked, 0);
+  assert.equal(await context.evaluate("document.querySelector('#f').value"), "Z");
+}, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 7000 } }));

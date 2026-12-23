@@ -173,7 +173,7 @@ export class KernelBrowserHost {
     // r55: a Node event loop that stalls delays every request behind it without any step to name: mark the stall itself.
     let tick = timestamp();
     setInterval(() => { const now = timestamp(), late = now - tick - 100; tick = now; if (late > 400) this.timing('node_loop_stall', now - late); }, 100).unref();
-    this.busyInputs = new BusyInputQueue(this.requestNow.bind(this), command => this.parkedState(command.observed_by ?? "adapter"), { lane: command => this.inputLane(command), sameDocument: command => command.generation === this.generation && typeof command.document_id === 'string' && this.tabs.get(command.tab_id)?.document_id === command.document_id, event: (name, cause) => this.timing(cause ? hostErrorLabel(cause).replace('host_error', `busy_${name} by`) : `busy_${name}`, timestamp()) });
+    this.busyInputs = new BusyInputQueue(this.requestNow.bind(this), command => this.parkedState(command.observed_by ?? "adapter"), { lane: command => this.inputLane(command), sameDocument: command => command.generation === this.generation && typeof command.document_id === 'string' && this.tabs.get(command.tab_id)?.document_id === command.document_id, leaving: command => this.leaving(command), event: (name, cause) => this.timing(cause ? hostErrorLabel(cause).replace('host_error', `busy_${name} by`) : `busy_${name}`, timestamp()) });
     this.retiredEpochs = new Map();
     this.chromium = chromium;
     // MP-08/MP-10/MP-11 (§2b): the native Chrome window binding and its input arbiter.
@@ -1834,6 +1834,13 @@ export class KernelBrowserHost {
     for (const current of tabs) observed.set(current.tab_id, current.document_id);
     for (const id of observed.keys()) if (!this.tabs.has(id)) observed.delete(id);
     return result;
+  }
+  // Row 1768: a page copy's input whose document is still the tab's while Chrome loads another one in its place. Only a copy's
+  // viewer brings a refused input to the next page. After a cancelled load this may stay true: a busy page's input then waits and arrives.
+  leaving(command) {
+    const target = this.tabs.get(command.tab_id)?.target_id, browser = this.browser;
+    return command.input?.kind === 'mirror' && !browser?.pageFramesByTarget?.has(target)
+      && typeof command.document_id === 'string' && browser?.suspendedPageFrames?.get(target)?.frame?.loaderId === command.document_id;
   }
   // The surface a person's input acts on: Chrome's own band (no page renderer behind its fences) or the page.
   inputLane(command) {

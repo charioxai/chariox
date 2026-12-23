@@ -23,8 +23,8 @@ const sameScroll = (a, b) => a.input?.kind === 'scroll' && b.input?.kind === 'sc
 export class BusyInputQueue {
   // `lane` names the surface an input acts on (the page, or Chrome's own band): each observer has one queue per lane, so an
   // input that waits for the page's renderer never holds back the band's keys, which do not depend on it.
-  constructor(run, reply, { retryMs = 500, limit = LIMIT, ttlMs = TTL_MS, staleMs = STALE_MS, sameDocument = () => false, event = () => {}, lane = () => '' } = {}) {
-    Object.assign(this, { run, reply, retryMs, limit, ttlMs, staleMs, sameDocument, event, lane }); this.queues = new Map(); this.attempts = new Set(); this.stopped = false;
+  constructor(run, reply, { retryMs = 500, limit = LIMIT, ttlMs = TTL_MS, staleMs = STALE_MS, sameDocument = () => false, leaving = () => false, event = () => {}, lane = () => '' } = {}) {
+    Object.assign(this, { run, reply, retryMs, limit, ttlMs, staleMs, sameDocument, leaving, event, lane }); this.queues = new Map(); this.attempts = new Set(); this.stopped = false;
   }
 
   /** How many inputs of `key` (an observer) wait, across its lanes. */
@@ -37,8 +37,19 @@ export class BusyInputQueue {
     const attempt = { key, command, abort: new AbortController() };
     this.attempts.add(attempt);
     const signal = options?.signal ? AbortSignal.any([options.signal, attempt.abort.signal]) : attempt.abort.signal;
-    try { return await this.run(command, { ...options, signal }); }
-    catch (error) {
+    const expires = Date.now() + this.ttlMs;
+    try {
+      for (;;) {
+        try { return await this.run(command, { ...options, signal }); }
+        catch (error) {
+          // Row 1768: Chrome answers nothing for a page that is on its way to another document until that one arrives. Parked, this
+          // input would count as done and then be dropped with the old document; unanswered, its viewer learns that it was refused
+          // and brings it to the new page. A navigation that comes to nothing answers the fences too, and the input is admitted.
+          if (this.stopped || signal.aborted || !busy(error) || !this.leaving(command) || Date.now() > expires) throw error;
+          this.event('input_waits_for_page');
+        }
+      }
+    } catch (error) {
       if (this.stopped || signal.aborted || !busy(error)) throw error;
       const created = { key, slot, entries: [], draining: false };
       this.queues.set(slot, created);
