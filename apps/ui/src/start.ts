@@ -37,7 +37,7 @@ export function showTerminalStartupFailure(document: Document, message: string):
   document.documentElement.dataset.terminalBoot = "error"
   for (const placeholder of document.querySelectorAll("[data-terminal-boot-placeholder], [data-terminal-loading-delay]")) placeholder.remove()
   const status = document.createElement("p")
-  status.className = "terminal-initial-view-error"
+  status.className = "terminal-document-loading"
   status.setAttribute("role", "alert")
   const retry = document.createElement("a")
   retry.href = document.location.href

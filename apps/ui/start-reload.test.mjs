@@ -117,6 +117,12 @@ test("a refused sign-in is not reloaded, a sign-in the network cut off is, and t
   await refused.page.locator('[data-terminal-boot="error"]').waitFor({ state: "attached" })
   await quiet(refused.page)
   assert.equal(refused.loads.length, 1)
+  assert.deepEqual(await refused.page.evaluate(() => {
+    const alert = document.querySelector('[role="alert"]'), link = alert.querySelector("a"), light = color => { const [r, g, b] = color.match(/[\d.]+/g).map(Number); return (r + g + b) / 3 }
+    const inside = element => { const at = element.getBoundingClientRect(); return at.height > 0 && at.top >= 0 && at.bottom <= innerHeight && at.left >= 0 && at.right <= innerWidth }
+    const look = getComputedStyle(alert), middle = link.getBoundingClientRect()
+    return { text: inside(alert), link: inside(link), onTop: document.elementFromPoint(middle.x + middle.width / 2, middle.y + middle.height / 2) === link, readable: Math.abs(light(look.color) - light(look.backgroundColor)) > 100 }
+  }), { text: true, link: true, onTop: true, readable: true }, "row 1793: the person sees why it did not start, and Reload")
   const methods = []
   const cut = await open(t, (file, load, request) => {
     if (!file.startsWith("v1/")) return undefined
