@@ -267,8 +267,16 @@ export const prototypeStyles = `
 .terminal-os .work-copy:hover, .terminal-os .work-copy:focus-visible { background: var(--surface-hover); outline: 0; }
 .terminal-os .work-copy span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: inherit; overflow-wrap: inherit; color: var(--ink); font-weight: 400; line-height: inherit; }
 .terminal-os .work-actions { display: flex; flex: 0 0 auto; align-items: center; gap: var(--density-pad-block); padding-right: 0; }
-/* The buttons are gone while a queued prompt is sent; the row keeps their height. A narrow row never has them and gets no mark. */
+/* While a queued prompt is sending or explaining a refused steer, omit the "Queued" column so one state shows at a time. */
+.terminal-os .pane-work-status[data-sending="true"] { grid-template-columns: minmax(0, 1fr) auto; }
 .terminal-os .pane-work-status[data-sending="true"] .work-actions { min-height: calc(var(--density-row-compact) - var(--density-pad-block) / 2); }
+.terminal-os .pane-work-status[data-sending="true"] > .work-copy { cursor: default; }
+.terminal-os .pane-work-status[data-sending="true"] > .work-copy:hover { background: transparent; }
+.terminal-os .pane-work-status[data-steer-refused="true"] { grid-template-columns: minmax(0, 1fr); }
+.terminal-os .pane-work-status > .work-copy.work-steer-refusal { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: calc(var(--px) * 2); padding: var(--density-pad-block) 0; white-space: normal; cursor: default; }
+.terminal-os .pane-work-status > .work-copy.work-steer-refusal:hover { background: transparent; }
+.terminal-os .pane-work-status .work-copy.work-steer-refusal .work-steer-prompt { width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.terminal-os .pane-work-status .work-copy.work-steer-refusal .work-steer-note { color: var(--muted); line-height: 1.35; white-space: normal; }
 .terminal-os .work-icon-action { display: grid; width: calc(var(--density-row-compact) - var(--density-pad-block)); height: calc(var(--density-row-compact) - var(--density-pad-block)); padding: 0; place-items: center; border: 0; border-radius: calc(var(--density-radius) - var(--density-pad-block) / 2); background: transparent; color: color-mix(in srgb, var(--ink) 74%, var(--muted)); cursor: pointer; }
 .terminal-os .work-icon-action:hover, .terminal-os .work-icon-action:focus-visible { background: var(--surface-hover); color: var(--ink); }
 .terminal-os .work-icon-action .icon { width: calc(var(--nav-compact-icon-size) - var(--density-pad-block) / 2); height: calc(var(--nav-compact-icon-size) - var(--density-pad-block) / 2); }
