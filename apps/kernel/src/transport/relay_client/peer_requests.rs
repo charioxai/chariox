@@ -594,12 +594,14 @@ pub(super) async fn handle_daemon_peer_request_inner(
             if let Err(error) = authorization {
                 // Caller identity/enrollment was authenticated above. When a
                 // restart lost both the resource and its caller map, report its
-                // absence only for cleanup. Existing/mismatched owners remain
+                // absence only for cleanup, and for a stop: a home that gave the
+                // turn up waits for that answer. Existing/mismatched owners remain
                 // unauthorized, and other operations retain their auth gating.
                 let absent_cleanup = matches!(
                     (&request, &error),
                     (
-                        RelayPeerRequest::DestroyLeasedAgent { .. },
+                        RelayPeerRequest::DestroyLeasedAgent { .. }
+                            | RelayPeerRequest::CancelLeasedPrompt { .. },
                         DaemonError::LeasedAgentNotFound { .. }
                     ) | (
                         RelayPeerRequest::DestroyExecutionLease { .. },

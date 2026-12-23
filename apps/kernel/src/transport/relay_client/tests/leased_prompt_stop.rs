@@ -1124,6 +1124,56 @@ fn a_turn_its_worker_restores_after_the_stop_is_stopped_as_well() {
     });
 }
 
+/// The worker says that it has no such turn, and nothing ever tells more about it: the waiting
+/// message goes out once the worker has said so for the whole patience. `doubt`: an answer in
+/// between that leaves it open, and the message is not sent.
+async fn a_worker_without_the_stopped_turn(doubt: bool) {
+    let _relay_test_guard = relay_client_test_guard().await;
+    let _test_home = RelayTestHome::new();
+    let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+    let first = world.message(STOPPED).await;
+    wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+        .await;
+    let waiting = world.message(WAITING).await;
+    world.worker.lock().unwrap().restoring = Some("no_active_prompt");
+
+    world.stop_turn(&first).await;
+    sleep(Duration::from_secs(10)).await;
+    if doubt {
+        world.worker.lock().unwrap().restoring = Some("request_failed");
+        sleep(Duration::from_millis(1_500)).await;
+        world.worker.lock().unwrap().restoring = Some("no_active_prompt");
+    }
+    sleep(Duration::from_secs(10)).await;
+    assert_eq!(world.worker.lock().unwrap().submitted, [first.as_str()]);
+    if doubt {
+        world.nothing_is_open_within(Duration::from_secs(30)).await;
+        assert_eq!(world.worker.lock().unwrap().submitted, [first.as_str()]);
+        assert_eq!(world.owed_stops(), 1, "the stop is still owed");
+    } else {
+        world.waiting_message_runs(&waiting).await;
+        assert_eq!(world.worker.lock().unwrap().submitted, [first, waiting]);
+        assert_eq!(world.owed_stops(), 0);
+    }
+    world.end().await;
+}
+
+#[test]
+fn a_worker_that_never_has_the_stopped_turn_again_gets_the_waiting_message() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stop-always-absent", || {
+        a_worker_without_the_stopped_turn(false)
+    });
+}
+
+#[test]
+fn a_worker_in_doubt_about_the_stopped_turn_does_not_get_the_waiting_message() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stop-once-in-doubt", || {
+        a_worker_without_the_stopped_turn(true)
+    });
+}
+
 /// The window that sent the message is gone, and the worker does not end the turn itself: Stop in
 /// another window still ends it, and the waiting message goes out once.
 async fn stop_ends_a_turn_whose_window_is_gone(worker_fails: impl Fn(&mut Worker, bool)) {
