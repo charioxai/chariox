@@ -82,19 +82,32 @@ async function difference(page, screen, area) {
   }, { screen: screen.toString("base64"), area })
 }
 
+/** The screen once it has stopped changing: a slow machine draws a new wallpaper late, and a picture taken before that differs from the saved one. */
+async function stillScreen(page) {
+  let shown = await page.screenshot({ caret: "initial" })
+  for (let wait = 0; wait < 40; wait++) {
+    await page.waitForTimeout(250)
+    const next = await page.screenshot({ caret: "initial" })
+    if (next.equals(shown)) return next
+    shown = next
+  }
+  assert.fail("the page did not come to rest within 10 s")
+}
+
 // Themes differ in wallpaper, colours and corner shape.
 for (const { id } of themes) test(`a region over the desktop saves the picture on screen (${id})`, async t => {
   const page = await openTerminal(t)
   if (!page) return
+  // Chrome 151 draws a blurred panel larger than its box once the page is an image, over what lies beside it; 152 draws it right.
+  if (parseInt(page.context().browser().version()) === 151) return t.skip("Chrome 151 paints backdrop blur outside its box in an SVG image")
   if (id !== await page.evaluate(() => document.querySelector("[data-look]").dataset.look)) {
     const wallpaper = page.waitForResponse(response => response.url().endsWith("/" + landscapeAssets(id, false).full))
     await loadModules(page, 'export * from "@chariox/ui-shell/terminal-os/theme-paint"')
     await page.evaluate(id => shell.paintTheme(document.querySelector("[data-look]"), id), id)
     await (await wallpaper).finished()
-    await page.waitForTimeout(1000)
   }
   const area = { x: 4, y: 4, width: 1270, height: 600 }
-  const screen = await page.screenshot({ caret: "initial" })
+  const screen = await stillScreen(page)
   assert.deepEqual(await capture(page, area), [])
   // Text keeps its shape but may shift by part of a pixel, so its edges differ.
   const differing = await difference(page, screen, area)
@@ -177,10 +190,10 @@ test("an underline keeps its inset", async t => {
 test("a corner shape the capture does not know is refused", async t => {
   const page = await openPage(t, route => route.fulfill({ contentType: "text/html", body: cornerPage("bevel") }))
   if (!page) return
-  // A later browser may answer with a shape function that does not exist today.
+  // A later browser may answer with a shape function that does not exist today. Chrome names a bevel by its word or, since a later version, as superellipse(0).
   await page.addInitScript(() => {
     const read = CSSStyleDeclaration.prototype.getPropertyValue
-    CSSStyleDeclaration.prototype.getPropertyValue = function (name) { const value = read.call(this, name); return name === "corner-top-left-shape" && value === "superellipse(0)" ? "wave(3)" : value }
+    CSSStyleDeclaration.prototype.getPropertyValue = function (name) { const value = read.call(this, name); return name === "corner-top-left-shape" && (value === "superellipse(0)" || value === "bevel") ? "wave(3)" : value }
   })
   await loadCapture(page)
   assert.equal(await page.evaluate(captureAlone, cornerArea), "Couldn't capture this area exactly — try scrolling it into view")
