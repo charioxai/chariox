@@ -126,6 +126,24 @@ function networkAccessLines(network: unknown): string[] {
   return lines
 }
 
+function tcpAccessLine(tcp: unknown): string | null {
+  if (!record(tcp)) return null
+  const dynamic = tcp["allowDynamicHosts"] === true
+  const rawPorts = tcp["allowedPorts"]
+  const portSet = new Set<number>()
+  if (Array.isArray(rawPorts)) {
+    for (let i = 0; i < rawPorts.length; i++) {
+      const port = rawPorts[i]
+      if (typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65535) portSet.add(port)
+    }
+  }
+  const ports = Array.from(portSet).sort((a, b) => a - b)
+  if (!dynamic && ports.length === 0) return null
+  const target = dynamic ? "any server you choose" : "network servers"
+  if (ports.length === 0) return `Connects to ${target}`
+  return `Connects to ${target} (${ports.length === 1 ? `port ${ports[0]}` : `ports ${ports.join(", ")}`})`
+}
+
 /** The review's capabilities as the lines the owner reads before approving. */
 export function appInstallSummary(install: AppInstallPrompt): AppInstallSummary {
   const { review } = install
@@ -134,6 +152,8 @@ export function appInstallSummary(install: AppInstallPrompt): AppInstallSummary 
   const capabilities = record(review["capabilities"]) ? review["capabilities"] : null
   const access: string[] = capabilities ? networkAccessLines(capabilities["network"]) : []
   if (capabilities) {
+    const tcpLine = tcpAccessLine(capabilities["tcp"])
+    if (tcpLine) access.push(tcpLine)
     const clipboard = capabilities["clipboard"]
     if (Array.isArray(clipboard)) {
       for (let i = 0; i < clipboard.length; i++) {

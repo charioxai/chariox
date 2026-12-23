@@ -87,6 +87,36 @@ test("an update and a reinstall say so, and an App with no capabilities says it 
   assert.deepEqual(appInstallSummary(appInstallFromWire({ ...wire, review: { ...review, capabilities: {} } })!).access, ["No access beyond its own data"])
 })
 
+test("capabilities.tcp names server reachability and ports in plain words instead of no-access fallback", () => {
+  const summarize = (tcp: unknown) =>
+    appInstallSummary(appInstallFromWire({ request_id: "i-tcp", operation: "install", review: { appId: "com.chariox.mail", version: "0.1.4", capabilities: { tcp } } })!).access
+
+  assert.deepEqual(
+    summarize({ allowedPorts: [143, 443, 465, 587, 993, 2525], allowDynamicHosts: true, requireTls: true, allowStartTls: true }),
+    ["Connects to any server you choose (ports 143, 443, 465, 587, 993, 2525)"],
+  )
+  assert.deepEqual(
+    summarize({ allowedPorts: [443], allowDynamicHosts: true, requireTls: true }),
+    ["Connects to any server you choose (port 443)"],
+  )
+  assert.deepEqual(
+    summarize({ allowedPorts: [993, 465, 993], allowDynamicHosts: true }),
+    ["Connects to any server you choose (ports 465, 993)"],
+  )
+  assert.deepEqual(
+    summarize({ allowedPorts: [443], allowDynamicHosts: false }),
+    ["Connects to network servers (port 443)"],
+  )
+  assert.deepEqual(
+    summarize({ allowDynamicHosts: true, allowedPorts: [] }),
+    ["Connects to any server you choose"],
+  )
+  assert.deepEqual(
+    summarize({ allowedPorts: [0, 70000, -1], allowDynamicHosts: false }),
+    ["No access beyond its own data"],
+  )
+})
+
 test("a prompt without a request, an App or a known operation is not an install prompt", () => {
   assert.equal(appInstallFromWire({ ...wire, request_id: "" }), undefined)
   assert.equal(appInstallFromWire({ ...wire, operation: "sideload" }), undefined)

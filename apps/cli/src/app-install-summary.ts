@@ -23,6 +23,17 @@ export function appInstallSummary(install: AppInstallPrompt): { readonly action:
   for (const destination of Array.isArray(capabilities["network"]) ? capabilities["network"] : []) {
     if (isRecord(destination) && isText(destination["origin"])) access.push(`Connect to ${destination["origin"]} (${strings(destination["methods"]).join(", ")})`)
   }
+  if (isRecord(capabilities["tcp"])) {
+    const tcp = capabilities["tcp"]
+    const dynamic = tcp["allowDynamicHosts"] === true
+    const rawPorts = Array.isArray(tcp["allowedPorts"]) ? tcp["allowedPorts"] : []
+    const ports = Array.from(new Set(rawPorts.filter((p): p is number => typeof p === "number" && Number.isInteger(p) && p >= 1 && p <= 65535))).sort((a, b) => a - b)
+    if (dynamic || ports.length > 0) {
+      const target = dynamic ? "any server you choose" : "network servers"
+      const suffix = ports.length === 0 ? "" : ` (${ports.length === 1 ? `port ${ports[0]}` : `ports ${ports.join(", ")}`})`
+      access.push(`Connects to ${target}${suffix}`)
+    }
+  }
   for (const mode of strings(capabilities["clipboard"])) access.push(mode === "write" ? "Write to your clipboard" : "Read your clipboard")
   if (strings(capabilities["externalFiles"]).length > 0) access.push("Open files you choose")
   for (const kind of ["workflows", "agents"] as const) {
