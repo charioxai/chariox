@@ -141,3 +141,35 @@ test("Row 1636: submitting VaultUnlockForm with an empty passphrase shows an ale
   assert.ok(unlockAlert && unlockAlert.textContent?.trim().length, "unlock empty submit shows a visible validation message")
   assert.equal(document.activeElement, unlockInput, "unlock empty submit focuses the passphrase input")
 })
+
+test("Row 1636: a refused request of another button shows its reason after an empty submit", async t => {
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+  let refuse!: (outcome: { ok: false; message: string }) => void
+  await act(async () => {
+    root.render(
+      <VaultUnlockPopup
+        machine="studio"
+        options={unlockOptions}
+        submit={async () => ({ ok: true, current: true })}
+        onClose={() => {}}
+        creation={{
+          create: async () => ({ ok: true, current: true }),
+          sources: [{ machine: "laptop", use: () => new Promise(resolve => { refuse = resolve as typeof refuse }) }],
+        }}
+      />,
+    )
+  })
+  const dialog = document.querySelector("[role='dialog']")!
+  const said = () => dialog.querySelector("[role='alert']")?.textContent ?? null
+  await act(async () => { dialog.querySelector<HTMLButtonElement>("button[type='submit']")!.click() })
+  assert.equal(said(), "Enter a passphrase.")
+  await act(async () => { dialog.querySelector<HTMLButtonElement>("[data-vault-same-passphrase]")!.click() })
+  assert.equal(said(), null, "the message about the field ends when the request starts")
+  await act(async () => { refuse({ ok: false, message: "The Vault could not be created. Try again." }) })
+  assert.equal(said(), "The Vault could not be created. Try again.")
+  await act(async () => { dialog.querySelector<HTMLButtonElement>("button[type='submit']")!.click() })
+  assert.equal(said(), "Enter a passphrase.", "a new empty submit speaks about the field again")
+})

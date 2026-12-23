@@ -4,7 +4,7 @@
 // A machine with no Vault gets the same form with a second passphrase field and no duration. The passphrase is read once on submit and the field is cleared at once.
 import { memo, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react"
 
-import { vaultUnlockDurationKey, vaultUnlockDurationLabel, type VaultUnlockDuration, type VaultUnlockOptions } from "@chariox/terminal-domain"
+import { copyWording, vaultUnlockDurationKey, vaultUnlockDurationLabel, type VaultUnlockDuration, type VaultUnlockOptions } from "@chariox/terminal-domain"
 
 type Step =
   | { readonly options: VaultUnlockOptions; readonly onUnlock: (passphrase: string, duration: VaultUnlockDuration) => void; readonly create?: undefined }
@@ -23,6 +23,8 @@ export const VaultUnlockForm = memo(function VaultUnlockForm({ label, action, bu
   const field = useRef<HTMLInputElement>(null), again = useRef<HTMLInputElement>(null)
   const [chosen, setChosen] = useState(() => step.options ? vaultUnlockDurationKey(step.options.default) : "")
   const [validation, setValidation] = useState<"empty" | "mismatch" | null>(null)
+  // What the form said about the input ends with the next request and gives way to what that one answers.
+  useEffect(() => { if (busy || notice !== null) setValidation(null) }, [busy, notice])
   useEffect(() => { if (focus && !busy) field.current?.focus() }, [busy, focus])
   const submit = (event: FormEvent) => {
     event.preventDefault()
@@ -41,7 +43,7 @@ export const VaultUnlockForm = memo(function VaultUnlockForm({ label, action, bu
     setValidation(null)
     step.onUnlock(passphrase, step.options.durations.find(duration => vaultUnlockDurationKey(duration) === chosen) ?? step.options.default)
   }
-  const validationNotice = validation === "empty" ? "Enter a passphrase." : validation === "mismatch" && step.create ? step.create.mismatch : null
+  const validationNotice = validation === "empty" ? copyWording.emptyPassphrase : validation === "mismatch" && step.create ? step.create.mismatch : null
   const alertNotice = validationNotice ?? notice
   return (
     <form className="vault-unlock-form" data-vault-unlock={step.create ? "create" : ""} data-has-alert={alertNotice ? "true" : undefined} onSubmit={submit}>
