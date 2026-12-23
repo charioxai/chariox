@@ -5,6 +5,7 @@
 use super::app_request_card::{one_line_label, AppRequestNames};
 use super::KernelRuntimeState;
 use crate::durable_state::app_validations::{ValidationCommand, ValidationOperation};
+use crate::runtime::app_wake_pump::{AppWakePump, WakePass, REQUESTED_GAP_MS};
 use crate::session::{RuntimeInteraction, RuntimeInteractionChoice};
 
 /// Installations considered per pass; each shows its oldest pending operation.
@@ -13,6 +14,16 @@ const CARD_TYPE: &str = "app_validation";
 
 impl KernelRuntimeState {
     pub(crate) fn schedule_app_validation_pump(&self) {
+        self.begin_app_validation_pump(|pump, now_ms| pump.try_begin(now_ms));
+    }
+
+    /// An App just asked, or an answer lets its next request show: the card comes now
+    /// rather than on the next periodic tick, which an idle kernel runs every five seconds.
+    pub(crate) fn request_app_validation_pump(&self) {
+        self.begin_app_validation_pump(|pump, now_ms| pump.try_begin_requested(now_ms));
+    }
+
+    fn begin_app_validation_pump(&self, begin: impl FnOnce(&AppWakePump, u64) -> Option<WakePass>) {
         let now_ms = crate::session::unix_epoch_ms();
         if self
             .owned
@@ -22,17 +33,26 @@ impl KernelRuntimeState {
         {
             return;
         }
-        let Some(pass) = self.app_control().validation_pump().try_begin(now_ms) else {
+        let Some(mut pass) = begin(self.app_control().validation_pump(), now_ms) else {
             return;
         };
         let runtime = self.clone();
         tokio::spawn(async move {
-            let _pass = pass;
-            runtime.app_validation_pass(now_ms).await;
-            runtime.app_file_pick_pass(now_ms).await;
-            runtime.app_file_export_pass(now_ms).await;
-            runtime.app_host_action_pass(now_ms).await;
-            runtime.app_folder_request_pass().await;
+            let mut now_ms = now_ms;
+            loop {
+                runtime.app_validation_pass(now_ms).await;
+                runtime.app_file_pick_pass(now_ms).await;
+                runtime.app_file_export_pass(now_ms).await;
+                runtime.app_host_action_pass(now_ms).await;
+                runtime.app_folder_request_pass().await;
+                // A request made while this pass ran gets a pass of its own.
+                match pass.finish(crate::session::unix_epoch_ms()) {
+                    Some(next) => pass = next,
+                    None => break,
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(REQUESTED_GAP_MS)).await;
+                now_ms = crate::session::unix_epoch_ms();
+            }
         });
     }
 

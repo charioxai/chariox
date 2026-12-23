@@ -49,6 +49,7 @@ pub(crate) mod app_logs;
 pub(crate) mod app_owner_enrollment;
 pub(crate) mod app_publisher_operations;
 pub(crate) mod app_publishers;
+mod app_requests;
 pub(crate) mod app_snapshot_restore;
 pub(crate) mod app_snapshots;
 pub(crate) mod app_standing;
@@ -166,6 +167,7 @@ pub struct DurableKernelStateStore {
     writer: Arc<DurableStateWriter>,
     workflow_runtime_transition_lock: Arc<Mutex<()>>,
     app_wake_changed: Arc<tokio::sync::Notify>,
+    app_request_changed: Arc<tokio::sync::Notify>,
     #[cfg(test)]
     app_wake_poll_count: Arc<AtomicU64>,
     agent_lifecycle_committed: Arc<tokio::sync::Notify>,
@@ -839,6 +841,7 @@ impl DurableKernelStateStore {
             writer: Arc::new(writer),
             workflow_runtime_transition_lock: Arc::new(Mutex::new(())),
             app_wake_changed: Arc::new(tokio::sync::Notify::new()),
+            app_request_changed: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
             app_wake_poll_count: Arc::new(AtomicU64::new(0)),
             agent_lifecycle_committed: Arc::new(tokio::sync::Notify::new()),

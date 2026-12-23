@@ -146,6 +146,7 @@ impl AppFolderGrantBroker {
                 crate::session::unix_epoch_ms(),
             )
             .map_err(folder_control_error)?;
+        self.store.signal_app_request();
         Ok(json!({
             "operationId": summary.operation_id,
             "state": "pending",

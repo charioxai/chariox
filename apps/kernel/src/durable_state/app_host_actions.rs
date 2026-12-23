@@ -103,6 +103,8 @@ impl DurableKernelStateStore {
         command: HostActionCommand,
         budget: Option<AppOperationBudget>,
     ) -> Result<Option<HostOffer>, &'static str> {
+        // The pass that shows the cards expires old requests itself; only that must not call for one more.
+        let shows_cards = !matches!(command, HostActionCommand::Expire { .. });
         let (response, receiver) = mpsc::channel();
         self.writer
             .enqueue(DurableWriterRequest::AppHostAction(Box::new(
@@ -113,7 +115,12 @@ impl DurableKernelStateStore {
                 },
             )))
             .map_err(|_| "STORAGE_UNAVAILABLE")?;
-        crate::durable_state::await_writer_response(receiver).map_err(|_| "STORAGE_UNAVAILABLE")?
+        let reply = crate::durable_state::await_writer_response(receiver)
+            .map_err(|_| "STORAGE_UNAVAILABLE")?;
+        if shows_cards && reply.is_ok() {
+            self.signal_app_request();
+        }
+        reply
     }
 
     pub(crate) fn pending_app_host_actions(

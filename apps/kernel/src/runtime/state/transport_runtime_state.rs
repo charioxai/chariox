@@ -418,6 +418,17 @@ impl KernelRuntimeState {
             .await;
     }
 
+    /// Resolves when an App asked the person for something, or an answer lets its next request show.
+    pub(crate) async fn wait_for_app_request(&self) {
+        self.owned.durable_state_store.wait_for_app_request().await;
+    }
+
+    /// Shows what an App just asked, without a whole maintenance pass.
+    pub(crate) fn show_app_requests(&self) {
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+        self.request_app_validation_pump();
+    }
+
     /// Resolves when something wakes the App event pump, so its pass runs at the
     /// one-second floor and not at the next idle tick.
     pub(crate) async fn wait_for_app_event_wake(&self) {

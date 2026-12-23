@@ -122,13 +122,20 @@ impl DurableKernelStateStore {
         &self,
         command: FileExportCommand,
     ) -> Result<FileExportReply, &'static str> {
+        // The pass that shows the cards expires old requests itself; only that must not call for one more.
+        let shows_cards = !matches!(command, FileExportCommand::Expire { .. });
         let (response, receiver) = mpsc::channel();
         self.writer
             .enqueue(DurableWriterRequest::AppFileExport(Box::new(
                 FileExportRequest { command, response },
             )))
             .map_err(|_| "STORAGE_UNAVAILABLE")?;
-        crate::durable_state::await_writer_response(receiver).map_err(|_| "STORAGE_UNAVAILABLE")?
+        let reply = crate::durable_state::await_writer_response(receiver)
+            .map_err(|_| "STORAGE_UNAVAILABLE")?;
+        if shows_cards && reply.is_ok() {
+            self.signal_app_request();
+        }
+        reply
     }
 
     /// The oldest pending offer of each installation, oldest first.

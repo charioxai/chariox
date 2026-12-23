@@ -858,6 +858,7 @@ where
                 _ = pump_router.wait_for_pty_output_change_after(pty_output_sequence) => pass_requested = true,
                 _ = pump_router.wait_for_started_app_refreshes() => pass_requested = true,
                 _ = pump_state.wait_for_app_event_wake() => pass_requested = true,
+                _ = pump_state.wait_for_app_request() => pump_state.show_app_requests(),
                 _ = pump_state.wait_for_provider_output_ready_after(output_ready_sequence) => pass_requested = true,
                 // The pass sweeps grants when it starts. While one runs, a holder that
                 // exited after that sweep would resolve this wake on every iteration;
