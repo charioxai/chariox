@@ -34,13 +34,14 @@ export class TypedMessages {
     if (typed) typed.queuedAs = promptId
   }
 
-  get anyQueued(): boolean {
-    return this.messages.some(isQueued)
+  /** The ids of the messages that wait. Ask before the queue is read: an older answer does not know a later message. */
+  get waiting(): string[] {
+    return this.messages.filter(isQueued).map(({ id }) => id)
   }
 
-  /** The events that remove the copies of messages that were removed or changed in the queue. */
-  cancelCopiesNotIn(prompts: AgentPromptState, sessionId: string | null): string[] {
-    const gone = this.messages.filter(isQueued).filter(({ queuedAs, text }) => {
+  /** The events that remove the copies of those `waiting` messages that were removed or changed in the queue. */
+  cancelCopiesNotIn(prompts: AgentPromptState, waiting: string[], sessionId: string | null): string[] {
+    const gone = this.messages.filter((message) => isQueued(message) && waiting.includes(message.id)).filter(({ queuedAs, text }) => {
       if (prompts.active_prompt?.id === queuedAs) return false
       return prompts.queued_prompts.find(({ id }) => id === queuedAs)?.prompt.trim() !== text
     })

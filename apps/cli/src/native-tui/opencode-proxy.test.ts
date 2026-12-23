@@ -131,6 +131,19 @@ test("the copy of a waiting message goes when the message is removed or changed 
   assert.equal(h.roomReads(), reads, "nor after the last one")
 })
 
+test("a message typed while the room is read keeps its copy", async (t) => {
+  const h = await harness(t)
+  h.busy(true)
+  const type = (id: string) => h.call("POST", `${own}/prompt`, { id: `msg_${id}`, text: id })
+  await type("first")
+  // The room's answer is already made when the second message comes.
+  h.whileRoomIsRead(async () => { await type("second") })
+  const events = await (await h.call("GET", "/api/event")).text()
+  assert.equal(h.roomReads(), 1)
+  assert.equal(h.prompts.queued_prompts.length, 2)
+  assert.doesNotMatch(events, /session.inbox.cancelled/)
+})
+
 test("a refused message is not mistaken for a later one with the same words", async (t) => {
   const h = await harness(t)
   h.refuse(true)
@@ -385,6 +398,7 @@ async function harness(t: TestContext) {
   let launchFails = false
   let busy = false
   let roomReads = 0
+  let whileRoomIsRead = async () => {}
   const prompts: { active_prompt: { id: string; prompt: string } | null; queued_prompts: { id: string; prompt: string }[] } = { active_prompt: null, queued_prompts: [] }
   let restarted = false
   let wake: (() => void) | null = null
@@ -431,7 +445,9 @@ async function harness(t: TestContext) {
     if (request.ListAgents) return { AgentsListed: { agents: [{ id: "somebody-else", provider: "claude" }, { ...agent }] } }
     if (request.GetSessionState) {
       roomReads += 1
-      return { SessionState: { session: { prompt_states: { agent: structuredClone(prompts) } } } }
+      const read = structuredClone(prompts)
+      await whileRoomIsRead()
+      return { SessionState: { session: { prompt_states: { agent: read } } } }
     }
     requests.push(request)
     if (request.UpdateAgentProfile) {
@@ -466,6 +482,7 @@ async function harness(t: TestContext) {
     requests, upstream, url, events, agent, prompts,
     busy: (value: boolean) => { busy = value },
     roomReads: () => roomReads,
+    whileRoomIsRead: (run: () => Promise<void>) => { whileRoomIsRead = run },
     refuse: (value: boolean) => { refused = value },
     silence: (value = true) => { silent = value },
     restart: () => { restarted = true; kernelRun = null; wake?.() },

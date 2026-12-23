@@ -329,11 +329,12 @@ async function launchRun({ client, sessionId, agentId }: OpenCodeProxyOptions, {
 
 /** Reads the room only while a message typed in the window waits for the agent. */
 async function copiesNoLongerQueued(options: OpenCodeProxyOptions, state: OpenCodeProxyState): Promise<string[]> {
-  if (!state.typedMessages.anyQueued || Date.now() - state.queueReadAt < QUEUE_READ_EVERY_MS) return []
+  const waiting = state.typedMessages.waiting
+  if (waiting.length === 0 || Date.now() - state.queueReadAt < QUEUE_READ_EVERY_MS) return []
   state.queueReadAt = Date.now()
   const { SessionState } = await options.client.send<{ SessionState?: { session: RuntimeSession } }>(getSessionStateRequest(options.sessionId))
   const prompts = SessionState?.session.prompt_states?.[options.agentId]
-  return SessionState ? state.typedMessages.cancelCopiesNotIn(normalizeAgentPromptState(prompts), state.providerSessionId) : []
+  return SessionState ? state.typedMessages.cancelCopiesNotIn(normalizeAgentPromptState(prompts), waiting, state.providerSessionId) : []
 }
 
 async function streamOpenCodeEvents(response: ServerResponse, options: OpenCodeProxyOptions, state: OpenCodeProxyState): Promise<void> {
