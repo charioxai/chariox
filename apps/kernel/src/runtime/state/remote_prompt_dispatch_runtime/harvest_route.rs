@@ -9,22 +9,32 @@ use crate::transport::relay_peer::{RelayPeerRequest, RelayPeerResponse, RemoteGi
 
 #[test]
 fn completion_harvest_answers_on_a_current_thread_connector_runtime() {
+    on_a_current_thread_runtime(false);
+}
+
+/// The end of the turn does not wait for an answer that is late; the answer is still recorded.
+#[test]
+fn a_late_completion_harvest_is_recorded_after_the_turn_ended() {
+    on_a_current_thread_runtime(true);
+}
+
+fn on_a_current_thread_runtime(late: bool) {
     std::thread::Builder::new()
         .name("harvest-current-thread".into())
         .stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
-        .spawn(|| {
+        .spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(harvest_over_current_thread_runtime())
+                .block_on(harvest_over_current_thread_runtime(late))
         })
         .unwrap()
         .join()
         .unwrap();
 }
 
-async fn harvest_over_current_thread_runtime() {
+async fn harvest_over_current_thread_runtime(late: bool) {
     let mut config = crate::config::DaemonConfig::for_tests();
     config.relay_url = Some("ws://fixture.invalid".into());
     config.relay_token = Some("home-token".into());
@@ -96,24 +106,34 @@ async fn harvest_over_current_thread_runtime() {
         git_observations: vec![observation],
         workspace_live_sync_change: None,
     });
-    let (projected, request) = tokio::join!(projected, worker);
+    let (projected, request) = if late {
+        (projected.await, worker.await)
+    } else {
+        tokio::join!(projected, worker)
+    };
     projected.expect("the completion projects");
     assert!(matches!(
         request,
         RelayPeerRequest::ObserveLeasedGitAfter { provider_run_id: run, .. } if run == provider_run_id
     ));
-    let events = runtime
-        .owned
-        .operational_history_store
-        .query_events(crate::history::HistoryEventQuery {
-            session_id: Some(session.id().to_string()),
-            ..Default::default()
-        })
-        .unwrap();
-    assert!(
-        events
+    let recorded = || {
+        runtime
+            .owned
+            .operational_history_store
+            .query_events(crate::history::HistoryEventQuery {
+                session_id: Some(session.id().to_string()),
+                ..Default::default()
+            })
+            .unwrap()
             .iter()
-            .any(|event| event.content.as_deref() == Some("slice commit")),
+            .any(|event| event.content.as_deref() == Some("slice commit"))
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while late && !recorded() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        recorded(),
         "the worker's git observation reaches the home history"
     );
 }

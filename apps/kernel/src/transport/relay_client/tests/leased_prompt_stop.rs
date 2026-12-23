@@ -88,6 +88,10 @@ struct Worker {
     said_before: usize,
     /// The questions for output answered with nothing new.
     asked_in_vain: usize,
+    /// It takes the question for a turn's file changes and never answers it.
+    keeps_file_changes: bool,
+    /// The home has asked for them.
+    file_changes_asked: bool,
 }
 
 type Said = (
@@ -423,11 +427,17 @@ impl Worker {
             }
             RelayPeerRequest::ObserveLeasedGitAfter {
                 provider_run_id, ..
-            } if !self.away => Ok(RelayPeerResponse::LeasedGitObserved {
-                provider_run_id,
-                git_observations: Vec::new(),
-                workspace_live_sync_change: None,
-            }),
+            } if !self.away => {
+                self.file_changes_asked = true;
+                if self.keeps_file_changes {
+                    return None;
+                }
+                Ok(RelayPeerResponse::LeasedGitObserved {
+                    provider_run_id,
+                    git_observations: Vec::new(),
+                    workspace_live_sync_change: None,
+                })
+            }
             // Nothing else decides about a turn here.
             _ => return None,
         };
@@ -598,6 +608,8 @@ impl StopWorld {
             said_sent: 0,
             said_before: 0,
             asked_in_vain: 0,
+            keeps_file_changes: false,
+            file_changes_asked: false,
         }));
         let (stop_worker_tx, mut stop_worker_rx) = oneshot::channel::<()>();
         let worker_task = tokio::spawn({
@@ -1858,5 +1870,49 @@ fn a_run_that_settles_its_stop_late_holds_a_later_background_command() {
     crate::test_support::isolated_env_test!();
     run_async_with_large_test_stack("stop-one-run-late", || {
         the_run_that_outlives_a_stop_holds_a_later_background_command(false)
+    });
+}
+
+/// A turn on another machine ends by itself, and that machine never says which files it changed.
+/// Nothing about the turn depends on that: the message behind it goes out.
+#[test]
+fn the_waiting_message_does_not_wait_for_the_file_changes_of_an_ended_turn() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stop-file-changes", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        {
+            let mut run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+                "the-one-run",
+                "worker-session".to_string(),
+                Some(LEASED_AGENT.to_string()),
+                "managed-dev-stub".to_string(),
+            );
+            run.mark_running();
+            let mut worker = world.worker.lock().unwrap();
+            worker.one_run = Some(run);
+            worker.keeps_file_changes = true;
+        }
+        let first = world.message(STOPPED).await;
+        wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+            .await;
+        let waiting = world.message(WAITING).await;
+        world.worker.lock().unwrap().end_first_turn_of_one_run();
+        world
+            .until(
+                "the home asks which files the turn changed",
+                Duration::from_secs(20),
+                |worker| worker.file_changes_asked,
+            )
+            .await;
+        // The home gives that question a minute.
+        world.waiting_message_runs(&waiting).await;
+        {
+            let worker = world.worker.lock().unwrap();
+            assert_eq!(worker.submitted, [first, waiting]);
+            assert!(!worker.overlapped);
+        }
+        world.end().await;
     });
 }

@@ -10,10 +10,27 @@ use chariox_relay::protocol::ClientTarget;
 const REMOTE_COMPLETION_HARVEST_RESPONSE_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(60);
 
+/// How long the end of a turn waits for that answer. It decides nothing about the turn: the
+/// messages behind it and everyone who waits for its result go on without it.
+const REMOTE_COMPLETION_HARVEST_HOLD: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl KernelRuntimeState {
+    /// Asks the worker before the next message goes out, so its answer covers this turn. A late
+    /// answer is still recorded.
+    pub(super) async fn harvest_remote_completion_observations(
+        &self,
+        harvest: crate::app::RemoteCompletionHarvest,
+    ) {
+        let state = self.clone();
+        let recorded = tokio::spawn(async move {
+            state.record_remote_completion_observations(harvest).await;
+        });
+        let _ = tokio::time::timeout(REMOTE_COMPLETION_HARVEST_HOLD, recorded).await;
+    }
+
     /// A harvest failure is logged, never raised: the completion itself is
     /// already projected.
-    pub(super) async fn harvest_remote_completion_observations(
+    async fn record_remote_completion_observations(
         &self,
         harvest: crate::app::RemoteCompletionHarvest,
     ) {
