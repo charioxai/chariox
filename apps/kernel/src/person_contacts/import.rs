@@ -266,7 +266,7 @@ pub(crate) struct UndoPlan {
     pub(crate) changes: Vec<ContactChange>,
     pub(crate) removed: usize,
     pub(crate) restored: usize,
-    /// Contacts of the import that were changed since; they stay.
+    /// Contacts of the import that were changed since; they stay, without what the import wrote and nobody changed.
     pub(crate) kept: usize,
 }
 
@@ -289,19 +289,72 @@ impl ImportUndo {
                 Some(_) => plan.kept += 1,
             }
         }
-        // Only what the import wrote goes; what was changed since stays.
         for (id, before, after) in &self.changed {
-            if live(id).is_some() {
+            let Some(now) = live(id).map(ContactRecord::details) else {
+                continue;
+            };
+            let (restored, changed_since) = taken_back(&now, before, after);
+            if changed_since {
+                plan.kept += 1;
+            } else {
+                plan.restored += 1;
+            }
+            if restored != now {
                 plan.changes.push(ContactChange::Write {
                     id: id.clone(),
-                    was: after.clone(),
-                    now: before.clone(),
+                    was: now,
+                    now: restored,
                 });
-                plan.restored += 1;
             }
         }
         plan
     }
+}
+
+/// The contact without what the import wrote on it, and whether something of that was changed since: that stays.
+fn taken_back(now: &Details, before: &Details, after: &Details) -> (Details, bool) {
+    fn field<T: Clone + PartialEq>(now: &mut T, before: &T, after: &T) -> bool {
+        if before == after || now == before {
+            return false;
+        }
+        if now != after {
+            return true;
+        }
+        now.clone_from(before);
+        false
+    }
+    let mut restored = now.clone();
+    let mut changed = [
+        field(&mut restored.name, &before.name, &after.name),
+        field(
+            &mut restored.organization,
+            &before.organization,
+            &after.organization,
+        ),
+        field(&mut restored.note, &before.note, &after.note),
+        field(&mut restored.photo, &before.photo, &after.photo),
+        field(&mut restored.favorite, &before.favorite, &after.favorite),
+        field(&mut restored.is_me, &before.is_me, &after.is_me),
+    ]
+    .contains(&true);
+    // An import puts its items after those that were there, and may give one of those its country code.
+    for (index, wrote) in after.items.iter().enumerate() {
+        let was = before.items.get(index);
+        if was == Some(wrote) {
+            continue;
+        }
+        if let Some(at) = restored.items.iter().position(|item| item == wrote) {
+            match was {
+                Some(was) => restored.items[at] = was.clone(),
+                None => {
+                    restored.items.remove(at);
+                }
+            }
+        } else {
+            changed |= restored.items.iter().any(|item| item.key() == wrote.key());
+        }
+    }
+    (restored, changed)
 }
 
 /// Equal but for the order of the items.

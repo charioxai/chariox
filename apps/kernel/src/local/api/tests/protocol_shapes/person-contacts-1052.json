@@ -537,6 +537,7 @@
       "snapshot": {
         "data": {
           "sequence": 7,
+          "photos": 0,
           "book": {
             "state": "no_address_book"
           }

@@ -174,14 +174,16 @@ export function useContactsData(
   useEffect(() => {
     setBook(null)
     if (!client || typeof navigator?.watchKernelResource !== "function") return
-    let seen: number | null = null
+    let seen: number | null = null, photosSeen: number | null = null
     return navigator.watchKernelResource(client.kernelId, contactsFeedResource, undefined, {}, next => {
       if (store) store.put(contactsFeedResource, client.kernelId, undefined, next)
       setBook(next.book)
       if (seen !== null && next.sequence !== seen) void refresh()
       seen = next.sequence
+      if (next.photos !== photosSeen) photos?.readAgain()
+      photosSeen = next.photos
     })
-  }, [client, navigator, store, refresh])
+  }, [client, navigator, store, refresh, photos])
 
   const actions = useMemo(() => {
     const machine = (purpose: string): KernelContactsClient => {

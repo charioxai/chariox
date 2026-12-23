@@ -439,7 +439,7 @@ async fn the_person_contacts_resource_moves_with_a_contact_and_says_nothing_of_i
     let (_, body) = next_change(&mut events).await;
     assert_eq!(
         body["snapshot"]["data"],
-        json!({ "sequence": 0, "book": { "state": "not_taken_over" } })
+        json!({ "sequence": 0, "photos": 0, "book": { "state": "not_taken_over" } })
     );
 
     let details = crate::local::ContactDetails {
@@ -461,7 +461,7 @@ async fn the_person_contacts_resource_moves_with_a_contact_and_says_nothing_of_i
     let (_, body) = next_change(&mut events).await;
     assert_eq!(
         body["snapshot"]["data"],
-        json!({ "sequence": 1, "book": { "state": "not_taken_over" } })
+        json!({ "sequence": 1, "photos": 0, "book": { "state": "not_taken_over" } })
     );
 
     let (inbox, _events) = kernel.feed();

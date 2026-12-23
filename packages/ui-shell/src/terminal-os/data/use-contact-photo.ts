@@ -7,6 +7,10 @@ import { createContext, useContext, useEffect, useState, type RefObject } from "
 export interface ContactPhotos {
   /** An address of the photo for an `<img>`. */
   url(sha256: string): Promise<string>
+  /** Calls `ask` once, when a photo that could not be read may be there now. Answers how to take that back. */
+  whenMore(ask: () => void): () => void
+  /** Photos came to the machine: asks again for those that could not be read. */
+  readAgain(): void
   /** Gives back the memory of every photo read. */
   release(): void
 }
@@ -17,7 +21,9 @@ const photosKept = 300
 export function contactPhotos(read: (sha256: string) => Promise<Uint8Array<ArrayBuffer>>): ContactPhotos {
   const urls = new Map<string, Promise<string>>()
   const waiting: (() => void)[] = []
+  const missing = new Set<() => void>()
   let reading = 0
+  let came = 0
   const forget = (sha256: string, url: Promise<string>) => {
     urls.delete(sha256)
     void url.then(address => URL.revokeObjectURL(address), () => undefined)
@@ -26,7 +32,15 @@ export function contactPhotos(read: (sha256: string) => Promise<Uint8Array<Array
     if (reading >= photosAtOnce) await new Promise<void>(start => waiting.push(start))
     else reading++
     try {
-      return URL.createObjectURL(new Blob([await read(sha256)]))
+      for (;;) {
+        const before = came
+        try {
+          return URL.createObjectURL(new Blob([await read(sha256)]))
+        } catch (error) {
+          // It may have come while this read was on its way.
+          if (came === before) throw error
+        }
+      }
     } finally {
       // The next one takes this one's place.
       const next = waiting.shift()
@@ -46,6 +60,16 @@ export function contactPhotos(read: (sha256: string) => Promise<Uint8Array<Array
       if (urls.size > photosKept && oldest) forget(...oldest)
       return url
     },
+    whenMore: ask => {
+      missing.add(ask)
+      return () => { missing.delete(ask) }
+    },
+    readAgain: () => {
+      came++
+      const asking = [...missing]
+      missing.clear()
+      for (const ask of asking) ask()
+    },
     release: () => { for (const [sha256, url] of [...urls]) forget(sha256, url) },
   }
 }
@@ -60,8 +84,13 @@ export function useContactPhoto(element: RefObject<HTMLElement | null>, sha256: 
     const target = element.current
     if (!photos || !sha256 || !target) return
     let live = true
+    let forget = () => {}
     const show = () => {
-      photos.url(sha256).then(url => { if (live) setShown({ sha256, url }) }, () => undefined)
+      photos.url(sha256).then(
+        url => { if (live) setShown({ sha256, url }) },
+        // It may still be on its way from another machine.
+        () => { if (live) forget = photos.whenMore(show) },
+      )
     }
     const View = target.ownerDocument.defaultView?.IntersectionObserver
     const view = View && new View(entries => {
@@ -73,6 +102,7 @@ export function useContactPhoto(element: RefObject<HTMLElement | null>, sha256: 
     else show()
     return () => {
       live = false
+      forget()
       view?.disconnect()
     }
   }, [photos, sha256, element])

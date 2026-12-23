@@ -31,7 +31,7 @@ async function mountContacts(t: test.TestContext, client: KernelContactsClient, 
   document.body.append(host)
   const root = createRoot(host)
   t.after(() => { act(() => root.unmount()); host.remove() })
-  let tell: (feed: { readonly sequence: number; readonly book: ContactBookState }) => void = () => {}
+  let tell: (feed: { readonly sequence: number; readonly photos: number; readonly book: ContactBookState }) => void = () => {}
   const navigator = {
     openViewLink: () => { throw new Error("the test's client is used") },
     watchKernelResource: (_kernel: unknown, _resource: unknown, _params: unknown, _feed: unknown, show: typeof tell) => {
@@ -67,8 +67,8 @@ async function mountContacts(t: test.TestContext, client: KernelContactsClient, 
         input.dispatchEvent(new window.Event("input", { bubbles: true }))
       })
     },
-    tell: async (sequence: number, book: ContactBookState = { state: "no_address_book" }) => {
-      await act(async () => tell({ sequence, book }))
+    tell: async (sequence: number, book: ContactBookState = { state: "no_address_book" }, photos = 0) => {
+      await act(async () => tell({ sequence, photos, book }))
       await settle()
     },
   }
@@ -214,6 +214,36 @@ test("a photo is read once however often it is shown, and the initials are there
   assert.equal(host.querySelector(".contacts-detail-hero img")?.getAttribute("src"), "blob:test/1")
   assert.deepEqual(client.log.filter(entry => entry.startsWith("photo:")), ["photo:a"])
   assert.deepEqual(given, [])
+})
+
+test("a photo that reaches the machine after its contact replaces the initials", async t => {
+  const create = URL.createObjectURL
+  let made = 0
+  URL.createObjectURL = () => `blob:test/${++made}`
+  t.after(() => { URL.createObjectURL = create })
+  const client = new FakeContacts([
+    madeUpContact("c-1", "Ana", { photo: "a".repeat(64) }),
+    madeUpContact("c-2", "Bea", { photo: "b".repeat(64) }),
+  ])
+  const here = new Set(["b".repeat(64)])
+  const photo = client.photo.bind(client)
+  client.photo = async sha256 => {
+    const bytes = await photo(sha256)
+    if (!here.has(sha256)) throw new Error("The photo is not on this machine.")
+    return bytes
+  }
+  const asked = () => client.log.filter(entry => entry.startsWith("photo:"))
+  const { host, find, tell } = await mountContacts(t, client)
+  await tell(1)
+  assert.equal(find("[data-phone-contact=c-1] .contacts-avatar").textContent, "A")
+  const before = asked().length
+  await tell(1)
+  assert.equal(asked().length, before, "nothing came, so nothing is asked for")
+  here.add("a".repeat(64))
+  await tell(1, undefined, 1)
+  assert.ok(host.querySelector("[data-phone-contact=c-1] img"), "the photo is there")
+  assert.deepEqual(asked().slice(before), ["photo:a"], "only the missing one is read again")
+  assert.equal(client.log.filter(entry => entry.startsWith("list:")).length, 1, "the list did not change")
 })
 
 test("a machine from before the person's own contacts is asked for nothing and says it needs an update", async t => {
