@@ -108,9 +108,8 @@ html[data-route-shell="terminal"] { line-height: normal; }
 .terminal-os .project-view { min-height: 0; flex: 1; overflow: auto; }
 .terminal-os .toast { display: flex; min-width: 0; align-items: flex-start; gap: var(--density-gap); overflow-wrap: anywhere; }
 .terminal-os .toast > span { flex: 1; min-width: 0; }
-:root[data-theme="dark"] .terminal-os .toast { background: color-mix(in srgb, var(--accent) 16%, var(--chrome)); color: var(--ink); border-bottom-color: color-mix(in srgb, var(--accent) 42%, var(--line)); }
-.terminal-os .toast.toast-download { position: fixed; inset: auto 16px 16px auto; z-index: 100; max-width: min(420px, calc(100vw - 32px)); align-items: center; }
-.terminal-os .browser-popout-shell[data-has-toast="true"] { grid-template: "notice" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr); }
+:root[data-theme="dark"] .terminal-os .toast { background: color-mix(in srgb, var(--accent) 16%, var(--chrome)); color: var(--ink); border-color: color-mix(in srgb, var(--accent) 42%, var(--line)); }
+.terminal-os .toast.toast-download { align-items: center; }
 .terminal-os .toast .window-tab-action { width: auto; min-width: 24px; padding: 0 6px; flex: 0 0 auto; color: inherit; }
 .terminal-os .toast .toast-open { width: auto; padding: 0 4px; }
 .terminal-os .window-body > .room-shell { flex: 1 1 auto; min-height: 0; }

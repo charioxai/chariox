@@ -315,8 +315,9 @@ export const prototypeStyles = `
 .terminal-os .prompt-bar:not([data-has-prompt-settings="true"]) .prompt-icon-button { opacity: .55; }
 .terminal-os .prompt-option-submenu { min-width: 190px; }
 .terminal-os .send-button .icon { width: 16px; }
-.terminal-os .toast { grid-area: notice; position: relative; padding: 9px 12px; border-bottom: var(--rule); background: var(--ink); color: var(--paper); }
-.terminal-os .variant-a[data-has-toast="true"] { grid-template: "system system" var(--system-row-h) "dock notice" auto "dock desktop" minmax(0, 1fr) "dock prompt" calc(var(--prompt-h) + var(--prompt-overlay-extra)) / var(--dock-column) minmax(0, 1fr); }
+/* A message lies over the windows (message-place.ts finds the free place): a row of its own would push every window down when it comes and up again when it goes. */
+.terminal-os .toast { position: relative; padding: 9px 12px; border-bottom: var(--rule); background: var(--ink); color: var(--paper); }
+.terminal-os .shell > .toast { position: absolute; z-index: var(--z-toast); width: max-content; max-width: min(calc(var(--px) * 560), calc(100% - calc(var(--px) * 24))); border: var(--rule); border-radius: var(--density-radius); box-shadow: var(--window-shadow); }
 @media (max-width: 920px){ .variant-a { --prompt-h: 76px; grid-template: "system system" var(--top-h) "dock desktop" minmax(0, 1fr) "dock prompt" calc(var(--prompt-h) + var(--prompt-overlay-extra)) / var(--dock-column) minmax(0, 1fr); } }
 @media (max-width: 920px){ .terminal-os .desktop-home { padding: 22px; } }
 .terminal-os .room-shell { position: relative; display: grid; width: 100%; height: 100%; min-width: 0; min-height: 0; }

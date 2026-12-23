@@ -46,13 +46,9 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os[data-phone-status-bar="true"] > :is(.phone-model-sheet-scrim, .device-lock-screen) { top: var(--phone-status-height); }
   .terminal-os .shell.variant-a { --phone-dock-height: 4rem; --dock-column: 0px; --dock-room: 0px; --top-h: calc(var(--touch-target) + env(safe-area-inset-top)); --system-row-h: var(--top-h); }
   .terminal-os .shell.variant-a, .terminal-os .shell.variant-a[data-has-toast="true"] {
-    grid-template: "system" 0px "notice" auto "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr);
+    grid-template: "system" 0px "desktop" minmax(0, 1fr) "prompt" auto / minmax(0, 1fr);
   }
   .terminal-os .shell.variant-a[data-phone-window="true"] { background: var(--panel); }
-  /* When a notice appears, keep the floating controls with the window below it. */
-  .terminal-os .shell[data-phone-window="true"][data-has-toast="true"] > .phone-bar-host > .phone-controls { grid-area: desktop; }
-  .terminal-os .shell:not([data-phone-window="true"]) > .toast { margin-top: var(--system-row-h); }
-  .terminal-os .shell[data-phone-window="true"] > .toast { margin-top: env(safe-area-inset-top); }
   .terminal-os .shell > .toast { align-items: center; padding-block: var(--density-pad-block); }
   .terminal-os .shell > .toast .window-tab-action { min-width: var(--touch-target); height: var(--touch-target); }
   .terminal-os .phone-controls { position: absolute; z-index: calc(var(--z-toast) + var(--z-modal) - 1); inset: max(calc(8 * var(--px)), env(safe-area-inset-top)) max(calc(8 * var(--px)), env(safe-area-inset-right)) auto max(calc(8 * var(--px)), env(safe-area-inset-left)); display: flex; align-items: center; gap: var(--density-pad-block); pointer-events: none; }
@@ -105,7 +101,6 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
     padding-bottom: var(--density-gap);
     scroll-padding-bottom: var(--density-gap);
   }
-  .terminal-os .shell[data-has-toast="true"] > .desktop > .desktop-home { top: 0; }
   .terminal-os .shell .window-frame :is(.room-shell[data-room-window],[data-window-id] .agent-terminal,.project-view,.settings-view,.skills-page,.files-list,.files-icons,.files-column,.vault-credentials-page,.vault-table-scroll,.room-section-items,.extensions-window,.workspace-extensions) {
     padding-bottom: var(--phone-prompt-reserve, 4rem); scroll-padding-bottom: var(--phone-prompt-reserve, 4rem);
   }

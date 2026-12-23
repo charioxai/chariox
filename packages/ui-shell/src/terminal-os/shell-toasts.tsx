@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Shell-level toast and Room-delete Undo subscriptions isolated from the root shell component.
-import { memo, useLayoutEffect } from "react"
+import { memo, useLayoutEffect, useRef } from "react"
 import type { Navigator } from "@chariox/terminal-domain"
 import type { DownloadAnnouncement } from "./download-announcement.js"
 import type { ShellNotice } from "./shell-notice.js"
 import { ActionControl } from "./action-control.js"
+import { useMessagePlace } from "./message-place.js"
 import { Toast } from "./toast.js"
 import { useStore } from "./use-store.js"
 
@@ -65,11 +66,17 @@ export const ShellToasts = memo(function ShellToasts({
         }
       />
       {roomDeletes.map(row => (
-        <div key={`${row.kernelId}\n${row.roomId}`} className="toast" role="status" data-undo-room-delete={row.roomId}>
-          <span>{`${row.title} deleted`}</span>
-          <ActionControl action="room.undo_delete"><button type="button" className="window-tab-action" data-action="undo-room-delete" onClick={() => navigator.undoRoomDelete(row.kernelId, row.roomId)}>Undo</button></ActionControl>
-        </div>
+        <RoomDeleted key={`${row.kernelId}\n${row.roomId}`} roomId={row.roomId} title={row.title} undo={() => navigator.undoRoomDelete(row.kernelId, row.roomId)} />
       ))}
     </>
   )
 })
+
+function RoomDeleted({ roomId, title, undo }: { readonly roomId: string; readonly title: string; readonly undo: () => void }) {
+  const ref = useRef<HTMLDivElement>(null)
+  useMessagePlace(ref, true)
+  return <div ref={ref} className="toast" role="status" data-undo-room-delete={roomId}>
+    <span>{`${title} deleted`}</span>
+    <ActionControl action="room.undo_delete"><button type="button" className="window-tab-action" data-action="undo-room-delete" onClick={undo}>Undo</button></ActionControl>
+  </div>
+}

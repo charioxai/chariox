@@ -4,10 +4,8 @@
 // so Notification center's `.prompt-box.center-prompt` stays untouched. No font-size declarations (TS1).
 export const promptBarStyles = `
 .terminal-os .variant-a:not(.browser-popout-shell) { grid-template-rows: var(--system-row-h) minmax(0, 1fr) auto; }
-.terminal-os .variant-a:not(.browser-popout-shell)[data-has-toast="true"] { grid-template-rows: var(--system-row-h) auto minmax(0, 1fr) auto; }
 @media (max-width: 920px) {
 .terminal-os .variant-a:not(.browser-popout-shell) { grid-template-rows: var(--top-h) minmax(0, 1fr) auto; }
-.terminal-os .variant-a:not(.browser-popout-shell)[data-has-toast="true"] { grid-template-rows: var(--system-row-h) auto minmax(0, 1fr) auto; }
 }
 .terminal-os .prompt-bar { background: transparent; border-top: 0; padding: var(--density-pad-block) var(--density-gap) var(--density-gap); gap: 0; }
 .terminal-os .prompt-bar .prompt-box { position: relative; display: flex; flex-direction: column; gap: 6px; height: auto; min-height: 0; padding: 10px 10px 8px 12px; border: var(--rule); border-radius: 14px; background: var(--panel); box-shadow: 0 2px 10px color-mix(in srgb, var(--ink) 8%, transparent), 0 1px 2px color-mix(in srgb, var(--ink) 5%, transparent) !important; }
