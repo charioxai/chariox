@@ -10,6 +10,16 @@ import {BrowserEncoder} from './kernel-browser-webcodecs.mjs';
 import {DirectVideoCapture,DirectVideoEncoder} from './kernel-browser-direct-video.mjs';
 import {displayMaskRegions,displayFullMaskRegions} from './kernel-browser-pixels.mjs';
 const refuse=()=>{throw new UserDomainRefusal('stale_reference');};
+// Whether this page's screencast must stay away from its viewers. Agents never get it: their pictures and page text are masked where
+// they are taken. The owner alone sees the page as it is, like every other display (`display_masked` false). With a guest watching, a
+// Vault-filled field on this page stops it. The policy also names each value and fill of other pages and earlier runs: one saved
+// password stopped all page video for good (row 1524).
+export function screencastProtected(host,tab,policy){
+ if(policy.unknown)return true;
+ if(policy.display_masked===false)return false;
+ const elsewhere=target=>target?.kind==='browser'&&typeof target.target_id==='string'&&typeof target.document_id==='string'&&(target.target_id!==tab.target_id||target.document_id!==tab.document_id);
+ return [...policy.targets??[],...host.browser?.fillTargets?.values?.()??[]].some(target=>!elsewhere(target));
+}
 // Row 401 F2 (webperf-r19 A1): a stream's encoder helper needs ~96 ms on b3 before its first key frame (process start, imports,
 // first decode and crop). A region a mirror reset retires is re-subscribed 15-65 ms later, so warming at subscribe hides only part
 // of it: closing a screencast region stream also warms one fresh helper (it never encoded anything), which the next screencast
@@ -68,7 +78,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
   if(!element||![element.x,element.y].every(v=>Number.isFinite(v)&&v>=0))refuse();
   const placement=Object.freeze({x:element.x+offset.x,y:element.y+offset.y});
   if(![placement.x,placement.y].every(v=>Number.isFinite(v)&&v>=0))refuse();
-  const allowed=p=>host.protection===p&&!p.unknown&&!p.values?.length&&!p.targets?.length&&host.generation===generation;
+  const allowed=p=>host.protection===p&&!screencastProtected(host,tab,p)&&host.generation===generation;
   const originMatches=(a,b)=>a&&b&&a.scale===1&&b.scale===1&&Math.abs(a.pageX-b.pageX)<=1e-3&&Math.abs(a.pageY-b.pageY)<=1e-3;
   const sampleMatches=(a,b)=>originMatches(a,b)&&a.scroll_gen===b.scroll_gen;
   const makeExact=getTarget=>async()=>{
@@ -157,7 +167,7 @@ export async function subscribeScreencastRegion(host,command,scope,signal,{Scree
    const shared=await host.screencastFor(tab,motion);
    assertNotCancelled(signal);
    source=new Screencast({shared,tab,scale:motion,policy,rect:{left,top,width,height},
-    // As the whole-tab screencast: no pixels while Vault-protected values or targets are on the page (R1c).
+    // No pixels for a guest while a Vault-filled field is on the page (R1c).
     allowed,validateCurrent:()=>lease.isCurrent(),timing:host.timing,
     // The lossless still at rest: the protected capture cropped to this region (CSS pixels), never the whole viewport.
     // At the viewer's density (the presenter accepts css size x DPR), re-rasterized by Chrome through the clip scale when the page
@@ -293,9 +303,9 @@ export class ScreencastRegionCapture {
  }
 }
 // orch14 decision 11-22 04:4xZ under AGENTS.md "Secrets and agents" (Mac informed): a region crop may use Chrome's raw screencast
-// pixels while the page's protection policy is known and has no Vault values or Vault-fill targets; the pixel-exact start check
+// pixels while the page's protection policy is known and only the owner watches, or the page has no Vault-filled field; the pixel-exact start check
 // and the per-frame protected screenshot of the whole-tab fallback (CompositorSource, unchanged) protect nothing in that state.
-// Every other MP-11 fence holds: no frame while a value or target is present; a navigation, a protection change or a policy
+// Every other MP-11 fence holds: no frame for a guest while the page has a filled field; a navigation, a protection change or a policy
 // replacement (a Vault fill registers its target first) fences at once, and a frame captured at or after a fence never reaches
 // a lease (each frame carries its capture time and the fence generation it was taken under, checked again at publication).
 import {regionProtectionChanged} from './kernel-browser-region-protection.mjs';
