@@ -843,6 +843,17 @@ impl KernelRuntimeState {
         session_id: &str,
         agent_id: &str,
     ) -> Result<(), DaemonError> {
+        self.resume_idle_agent_queue(session_id, agent_id, false)
+    }
+
+    /// `person_sent`: the person just sent this agent a message. It replaces a stopped turn, as a
+    /// message to an agent with an empty queue does.
+    pub(super) fn resume_idle_agent_queue(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        person_sent: bool,
+    ) -> Result<(), DaemonError> {
         let session = self.owned.session_store.get_session(session_id)?;
         let (active, queued) = self
             .owned
@@ -851,9 +862,14 @@ impl KernelRuntimeState {
         if active.is_some() || queued.is_empty() {
             return Ok(());
         }
-        if self
-            .owned
-            .agent_has_open_blocked_task(session_id, agent_id)?
+        let held = if person_sent {
+            self.owned
+                .agent_has_blocked_task_a_message_keeps(session_id, agent_id)?
+        } else {
+            self.owned
+                .agent_has_open_blocked_task(session_id, agent_id)?
+        };
+        if held
             || self
                 .owned
                 .agent_has_pending_remote_prompt_settlement(session_id, agent_id)?

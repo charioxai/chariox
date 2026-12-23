@@ -1142,7 +1142,11 @@ impl KernelRuntimeState {
                         .remote_execution()
                         .is_some()
                 {
-                    if let Err(error) = self.resume_idle_agent_trigger_queue(session_id, agent_id) {
+                    if let Err(error) = self.resume_idle_agent_queue(
+                        session_id,
+                        agent_id,
+                        prompt.comes_from_person(),
+                    ) {
                         tracing::warn!(%error, session_id, agent_id, "could not start the waiting messages of an agent on another machine");
                     }
                 }

@@ -56,8 +56,8 @@ test("OF-04 an agent's commands waiting for room read as Queued stripes in line 
 })
 
 test("a message behind a failed turn on another machine says that it waits for the person", () => {
-  const read = (agent: Record<string, unknown>, activity: Record<string, unknown>, prompts: Record<string, unknown> = {}) => readRoomSnapshot({ SessionState: {
-    session: { id: "room", agents: [{ id: "a", ...agent }], prompt_states: { a: { queued_prompts: [{ id: "q", prompt: "Next" }], ...prompts } } },
+  const read = (agent: Record<string, unknown>, activity: Record<string, unknown>, prompts: Record<string, unknown> = {}, work: Record<string, unknown> | null = null) => readRoomSnapshot({ SessionState: {
+    session: { id: "room", agents: [{ id: "a", ...agent }], prompt_states: { a: { queued_prompts: [{ id: "q", prompt: "Next" }], ...prompts } }, agent_work: work ? [{ work_id: "t", agent_id: "a", state: "blocked", ...work }] : [] },
     agent_activity: { a: activity },
   } }, "room").agents[0]!.banners[0]!.launchWait
   const remote = { remote_execution: { worker_kernel_id: "k" } }
@@ -67,6 +67,13 @@ test("a message behind a failed turn on another machine says that it waits for t
   assert.equal(read(remote, failed, { active_prompt: { id: "p" } }), undefined, "a turn is active")
   assert.equal(read({}, failed), undefined, "only an agent on another machine")
   assert.equal(read(remote, failed, { queued_prompts: [{ id: "q", prompt: "Next", launch_wait: "Waiting for the other machine" }] }), "Waiting for the other machine")
+  // The next message replaces the refused turn, but not work with a goal, open work or a question.
+  assert.equal(read(remote, failed, {}, {}), "Waiting for your next message", "a refused turn")
+  assert.equal(read(remote, failed, {}, { owner_action: "question" }), "Waiting for an answer")
+  assert.equal(read(remote, failed, {}, { goal: { id: "g", objective: "Ship it" } }), "Waiting for Resume or Cancel")
+  assert.equal(read(remote, failed, {}, { obligations: [{ status: "open" }] }), "Waiting for Resume or Cancel")
+  assert.equal(read(remote, failed, {}, { obligations: [{ status: "settled" }] }), "Waiting for your next message")
+  assert.equal(read(remote, failed, {}, { agent_id: "b", owner_action: "question" }), "Waiting for your next message", "another agent's work")
 })
 
 test("notification stripes follow the target agent and keep the kernel's enabled state", () => {
