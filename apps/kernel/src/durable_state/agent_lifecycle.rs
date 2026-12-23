@@ -627,13 +627,15 @@ impl DurableKernelStateStore {
     }
     /// Row 1256: tasks in `room` (waiting or settled) holding a cancelled `"delegate"` obligation,
     /// so `agent_liveness` keeps suppressing that cancelled delegation after the parent settles.
-    pub(crate) fn agent_tasks_with_cancelled_delegate_waits(
+    /// Row 777: and done tasks with an open one, whose sub-agent may have left work running.
+    pub(crate) fn agent_tasks_with_cancelled_or_left_delegates(
         &self,
         room: &str,
     ) -> Result<Vec<AgentTaskExecution>, DaemonError> {
         self.read_tasks(
             "agent.lifecycle.cancelled_delegate_waits",
-            "room_id=?1 AND obligated=1 AND payload LIKE '%\"delegate\"%' AND payload LIKE '%\"cancelled\"%'",
+            "room_id=?1 AND obligated=1 AND payload LIKE '%\"delegate\"%' \
+             AND (payload LIKE '%\"cancelled\"%' OR (state='done' AND payload LIKE '%\"open\"%'))",
             [room],
         )
     }
@@ -759,6 +761,37 @@ impl DurableKernelStateStore {
             terminal: terminal.map(Box::new),
         })?;
         Ok(())
+    }
+
+    /// Whether telling the task's parent was claimed, told or not.
+    pub(crate) fn agent_task_publication_claimed(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<bool, DaemonError> {
+        Ok(self.agent_task_publication(task)?.is_some())
+    }
+
+    /// Whether the task's parent was told of its finish.
+    pub(crate) fn agent_task_publication_told(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<bool, DaemonError> {
+        Ok(self.agent_task_publication(task)? == Some(true))
+    }
+
+    fn agent_task_publication(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<Option<bool>, DaemonError> {
+        self.lock_connection("agent.lifecycle.publication")?
+            .query_row(
+                "SELECT success FROM agent_source_occurrences \
+                 WHERE room_id=?1 AND source_id=?2 AND occurrence_id='published'",
+                params![task.room_id, publication_source(&task.task_id)],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql)
     }
 
     /// What a claimed publication still has to tell the task's parent; none once it was told,
@@ -2858,7 +2891,8 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
     }
     Ok(e)
 }
-/// The receipt `e` of a task's end whose `child_finished` the recipient has already handled.
+/// The receipt `e` of a task's end whose `child_finished` the recipient has already handled, or
+/// whose result its blocking call returned.
 fn folded_into_handled_child_end(
     tx: &Transaction<'_>,
     e: &InboxEvent,
@@ -2866,7 +2900,7 @@ fn folded_into_handled_child_end(
     let Some(task) = e.occurrence_id.strip_prefix("task-terminal-") else {
         return Ok(false);
     };
-    tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND occurrence_id=?3 AND json_extract(payload,'$.kind')='child_finished' AND json_extract(payload,'$.state')='handled')", params![e.room_id, e.agent_id, format!("child-finished-{task}")], |r| r.get(0)).map_err(sql)
+    tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND occurrence_id=?3 AND json_extract(payload,'$.kind')='child_finished' AND json_extract(payload,'$.state')='handled') OR EXISTS(SELECT 1 FROM agent_source_occurrences WHERE room_id=?1 AND source_id=?4 AND occurrence_id=?2)", params![e.room_id, e.agent_id, format!("child-finished-{task}"), format!("worker-result-returned:{task}")], |r| r.get(0)).map_err(sql)
 }
 /// Prefix of the occurrence id of a workflow run's end: `<prefix><run id>-<completed at ms>`.
 pub(crate) const RUN_END_OCCURRENCE: &str = "source-terminal-";
@@ -2899,7 +2933,8 @@ fn receipt_folded(tx: &Transaction<'_>, e: &InboxEvent) -> Result<bool, DaemonEr
     if !matches!(e.kind.as_str(), "source_completed" | "source_lost") {
         return Ok(false);
     }
-    tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND occurrence_id=?3 AND json_extract(payload,'$.kind')='child_finished')", params![e.room_id, e.agent_id, format!("child-finished-{task}")], |r| r.get(0)).map_err(sql)
+    // A blocking call that returned the worker's result told that end too.
+    tx.query_row("SELECT EXISTS(SELECT 1 FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND occurrence_id=?3 AND json_extract(payload,'$.kind')='child_finished') OR EXISTS(SELECT 1 FROM agent_source_occurrences WHERE room_id=?1 AND source_id=?4 AND occurrence_id=?2)", params![e.room_id, e.agent_id, format!("child-finished-{task}"), format!("worker-result-returned:{task}")], |r| r.get(0)).map_err(sql)
 }
 // Retain occurrence identity for replay dedup; age the delivered message window.
 // Source outcomes and unresolved reply links keep their handling authority.

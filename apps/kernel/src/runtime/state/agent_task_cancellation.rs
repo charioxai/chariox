@@ -149,21 +149,77 @@ impl KernelRuntimeOwnedState {
                             "starting" | "running" | "cancelling" | "scheduled"
                         )
                 })
-            || self
-                .prompt_state_owner
-                .active_prompt_for_agent(&session, &task.agent_id)
-                .is_some_and(|p| {
-                    p.id() == current.prompt_id
-                        || current.pending_prompt_id.as_deref() == Some(p.id())
-                })
+            || self.agent_task_has_prompt(&session, &current))
+    }
+
+    /// Whether a turn of `task` runs or waits in its agent's queue.
+    fn agent_task_has_prompt(
+        &self,
+        session: &crate::session::RuntimeSession,
+        task: &AgentTaskExecution,
+    ) -> bool {
+        let of_task = |prompt: &crate::session::PromptQueueItem| {
+            prompt.id() == task.prompt_id || task.pending_prompt_id.as_deref() == Some(prompt.id())
+        };
+        self.prompt_state_owner
+            .active_prompt_for_agent(session, &task.agent_id)
+            .is_some_and(|prompt| of_task(&prompt))
             || session
                 .queued_prompts_for_agent(&task.agent_id)
-                .is_some_and(|q| {
-                    q.iter().any(|p| {
-                        p.id() == current.prompt_id
-                            || current.pending_prompt_id.as_deref() == Some(p.id())
-                    })
-                }))
+                .is_some_and(|queue| queue.iter().any(of_task))
+    }
+
+    /// What a finished turn left running, by the names its agent gave it, for the parent to read.
+    pub(super) fn work_left_running(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<Vec<String>, DaemonError> {
+        const NAMED: usize = 8;
+        if !self.finished_task_left_work(task)? {
+            return Ok(Vec::new());
+        }
+        let wakes = self
+            .durable_state_store
+            .agent_wakes(Some(&task.room_id), Some(&task.agent_id))?;
+        Ok(self
+            .durable_state_store
+            .agent_task(&task.task_id)?
+            .into_iter()
+            .flat_map(|current| current.obligations)
+            .filter(|o| o.status == "open" && !o.is_person_card())
+            .take(NAMED)
+            .map(|o| {
+                wakes
+                    .iter()
+                    .find(|wake| wake.id == o.id && !wake.label.is_empty())
+                    .map_or(o.kind, |wake| wake.label.chars().take(200).collect())
+            })
+            .collect())
+    }
+
+    /// Row 777: whether `task` is done and only work its turn may leave running is still open (a
+    /// watched process, a command left in the background, a job). Its parent hears of the finish
+    /// now; the task's sources stay unsettled until that work ends, so Stop still reaches it.
+    pub(super) fn finished_task_left_work(
+        &self,
+        task: &AgentTaskExecution,
+    ) -> Result<bool, DaemonError> {
+        let Some(current) = self
+            .durable_state_store
+            .agent_task(&task.task_id)?
+            .filter(|current| current.state == ExecutionState::Done)
+        else {
+            return Ok(false);
+        };
+        let mut open = current
+            .obligations
+            .iter()
+            .filter(|o| o.status == "open" && !o.is_person_card())
+            .peekable();
+        Ok(open.peek().is_some()
+            && open.all(|o| o.outlives_turn())
+            && !self
+                .agent_task_has_prompt(&self.session_store.get_session(&task.room_id)?, &current))
     }
 }
 impl KernelRuntimeState {

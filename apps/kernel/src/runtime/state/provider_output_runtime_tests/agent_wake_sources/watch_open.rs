@@ -103,6 +103,41 @@ impl Fixture {
             .collect()
     }
 
+    /// Row 777: the parent heard of `task` once, at its turn's end, with what still ran then.
+    fn assert_told_once(&self, task: &AgentTaskExecution, still_running: &[&str]) {
+        let told: Vec<_> = self
+            .child_finished()
+            .into_iter()
+            .map(|event| {
+                (
+                    event.payload["child_task_id"].clone(),
+                    event.payload["background_work_still_running"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [(
+                serde_json::json!(task.task_id),
+                serde_json::json!(still_running)
+            )]
+        );
+    }
+
+    fn published(&self, task: &AgentTaskExecution) -> bool {
+        self.store().agent_task_terminal_recorded(task).unwrap()
+    }
+
+    async fn publishes(&self, task: &AgentTaskExecution) -> bool {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !self.published(task) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
     /// Ends the child's running turn on `prompt` the way the output pump does: the ledger
     /// settles it, the prompt completes, and the task's end is published.
     async fn end_turn(&self, prompt: &str) -> AgentTaskExecution {
@@ -346,7 +381,7 @@ async fn a_turn_end_publishes_every_finished_task_of_its_agent_without_a_sweep()
 /// Row 816: a finished task whose turn ended while its timer was armed publishes the moment the
 /// owner ends that timer, while its agent is idle: no sweep and no later turn carries it.
 #[tokio::test]
-async fn a_finished_task_publishes_when_its_last_wait_ends_while_its_agent_is_idle() {
+async fn a_finished_task_is_told_at_its_end_and_publishes_when_its_last_wait_ends() {
     let f = child_fixture("watch-open-idle-wait-end").await;
     let publisher = {
         let runtime = f.runtime.clone();
@@ -377,10 +412,10 @@ async fn a_finished_task_publishes_when_its_last_wait_ends_while_its_agent_is_id
     assert_eq!(ended.state, ExecutionState::Done, "{ended:?}");
     // Work the turn end started (a sweep it asked for) runs out before the wait ends.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    f.assert_told_once(&task, &["check in"]);
     assert!(
-        f.child_finished().is_empty(),
-        "the armed timer keeps the task open: {:?}",
-        f.child_finished()
+        !f.published(&task),
+        "the armed timer keeps the task's sources open"
     );
 
     f.store()
@@ -390,24 +425,10 @@ async fn a_finished_task_publishes_when_its_last_wait_ends_while_its_agent_is_id
             owner: f.task(&task.task_id).owner_user_id,
         })
         .unwrap();
-    let heard = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            if !f.child_finished().is_empty() {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await;
+    let published = f.publishes(&task).await;
     publisher.abort();
-    assert!(
-        heard.is_ok(),
-        "the parent hears the task's end when its last wait ends"
-    );
-    assert_eq!(
-        f.child_finished()[0].payload["child_task_id"],
-        task.task_id.as_str()
-    );
+    assert!(published, "the task publishes when its last wait ends");
+    f.assert_told_once(&task, &["check in"]);
     assert_eq!(
         swept_tasks_of(&f),
         Vec::<String>::new(),
@@ -479,11 +500,8 @@ async fn a_task_whose_wait_ends_during_a_turn_whose_correction_cannot_start_stil
         })
         .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    assert!(
-        f.child_finished().is_empty(),
-        "the agent is in a turn: {:?}",
-        f.child_finished()
-    );
+    f.assert_told_once(&task, &["check in"]);
+    assert!(!f.published(&task), "the agent is in a turn");
 
     // The newer turn ends needing a correction, which cannot start.
     let Outcome::Settled {
@@ -523,26 +541,13 @@ async fn a_task_whose_wait_ends_during_a_turn_whose_correction_cannot_start_stil
         .unwrap();
     assert_eq!(f.task(&newer.task_id).state, ExecutionState::Blocked);
 
-    let heard = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            if !f.child_finished().is_empty() {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await;
+    let published = f.publishes(&task).await;
     publisher.abort();
     assert!(
-        heard.is_ok(),
+        published,
         "the older task is published once its agent is idle"
     );
-    let ended: Vec<_> = f
-        .child_finished()
-        .iter()
-        .map(|event| event.payload["child_task_id"].clone())
-        .collect();
-    assert_eq!(ended, vec![serde_json::json!(task.task_id)]);
+    f.assert_told_once(&task, &["check in"]);
 }
 
 /// Row 1389 helper: a `dev-stub` child whose agent profile stays `"dev-stub"` so retiring its

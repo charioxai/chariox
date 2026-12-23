@@ -993,7 +993,9 @@ an existing directory; `--worktree <path> --branch <branch>` creates a worktree
 from the parent's repository, including outside the parent's folders. An unrelated
 existing directory or repository outside those folders is refused. The end of a child's work reaches its
 parent as one urgent `child_finished` inbox event carrying `child_agent_id`,
-`success`, the typed turn `outcome` and `deadline_reached`. Its
+`success`, the typed turn `outcome` and `deadline_reached`. It comes when the
+turn ends; work the child left running is named in `background_work_still_running`
+(absent when there is none), and its later end is the child's own event. Its
 `public_answer.excerpt` carries the child's answer or explains why there is no
 text answer and identifies the child agent and prompt to open in
 `chariox.history.turn`. A turn that waited on a question when the kernel

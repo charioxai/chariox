@@ -1883,9 +1883,11 @@ impl KernelRuntimeState {
             .await?;
         }
         let resources_unsettled = self.owned.agent_task_resources_unsettled(&task)?;
+        // Row 777: a done turn that only left work running is over for its parent.
+        let left_work = resources_unsettled && self.owned.finished_task_left_work(&task)?;
         let publishes_own = !correction
             && matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled)
-            && !resources_unsettled;
+            && (!resources_unsettled || left_work);
         let mut turn_ended = !correction && task.state != ExecutionState::Working;
         if correction {
             let mut text = self.owned.task_correction_text(&task)?;
@@ -1977,8 +1979,13 @@ impl KernelRuntimeState {
             }
         }
         if publishes_own {
-            self.publish_agent_task_completion(&task, failure, public_answer)
-                .await?;
+            if left_work {
+                self.tell_parent_of_finish(&task, failure, public_answer)
+                    .await?;
+            } else {
+                self.publish_agent_task_completion(&task, failure, public_answer)
+                    .await?;
+            }
             if let Some(run) = task.provider_run_id.as_deref() {
                 for (held_id, _) in
                     self.owned

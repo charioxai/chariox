@@ -161,6 +161,16 @@ async fn stop_after_a_turn_ended_with_a_running_process_kills_the_process() {
 /// and the child still has a process running.
 #[tokio::test]
 async fn stop_after_the_turns_ended_kills_the_process_a_done_delegate_retains() {
+    stop_reaches_the_work_a_done_delegate_retains(false).await;
+}
+
+/// Row 777: the same while the child works on a later task, which that Stop does not touch.
+#[tokio::test]
+async fn stop_after_the_turns_ended_names_a_child_that_works_again() {
+    stop_reaches_the_work_a_done_delegate_retains(true).await;
+}
+
+async fn stop_reaches_the_work_a_done_delegate_retains(child_works_again: bool) {
     let f = fixture_with_run_profile(None, true, "claude", "claude");
     let session_id = f.request.session_id.clone();
     let parent = f.request.target_agent_id.clone().unwrap();
@@ -280,6 +290,30 @@ async fn stop_after_the_turns_ended_kills_the_process_a_done_delegate_retains() 
         store.agent_wake(&wake_id).unwrap().unwrap().state,
         "running"
     );
+    // Row 777: the parent hears of the child's finish while the process runs, and Stop still
+    // reaches the process.
+    let source = crate::session::PromptQueueItem::new(
+        "child-turn",
+        "kernel-supervisor",
+        child.id(),
+        "",
+        crate::session::PromptStatus::Completed,
+    );
+    f.state
+        .finish_agent_task_settlement(Some((child_done.clone(), false)), &source)
+        .await
+        .unwrap();
+    let told: Vec<_> = store
+        .agent_inbox(&session_id, &parent, 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "child_finished")
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(
+        told[0].payload["background_work_still_running"],
+        serde_json::json!(["child sleep"])
+    );
 
     // A lifecycle sweep before Stop must not take the Done child for finished work.
     f.state.sweep_agent_lifecycle().await.unwrap();
@@ -293,20 +327,76 @@ async fn stop_after_the_turns_ended_kills_the_process_a_done_delegate_retains() 
         parent_after_sweep.obligations
     );
 
-    let request = LocalDaemonRequest::CancelActivePrompt(CancelActivePromptRequest {
-        session_id: f.request.session_id.clone(),
-        attachment_id: f.request.attachment_id.clone(),
-        target_agent_id: None,
-        expected_prompt_id: None,
-        expected_stop_ends: None,
+    let later = child_works_again.then(|| {
+        let Outcome::Task(later) = store
+            .agent_lifecycle(Operation::Begin {
+                owner: child.owner_user_id().into(),
+                room: session_id.clone(),
+                agent: child.id().into(),
+                prompt: "child-later-turn".into(),
+                run: Some(f.run.id().into()),
+                now: crate::session::unix_epoch_ms(),
+            })
+            .unwrap()
+        else {
+            panic!("later task missing")
+        };
+        later
     });
-    let command = crate::runtime::command::KernelCommand::from_local_request(
-        "stop-done-delegate",
-        None,
-        None,
-        &request,
+    let agents = f
+        .state
+        .owned
+        .agent_store
+        .get_session_sub_agents(&session_id);
+    let listed = crate::runtime::projection::stop_ends(
+        &parent,
+        &crate::runtime::projection::YieldedSources::of_room(store, &session_id, &agents),
+        &crate::runtime::projection::SourceLabels::default(),
+        |_| true,
     );
-    f.router.dispatch(command, request).await.unwrap();
+    assert_eq!(
+        listed.len(),
+        1,
+        "Stop names the child that left work running: {listed:?}"
+    );
+
+    // The notice may have started the parent's next turn. The person's Stop shows what it ends and
+    // sends that list back, as the screen does, whether or not a turn runs.
+    let (mut expected_prompt_id, mut expected_stop_ends) = (None, Some(Vec::new()));
+    let mut stopped = false;
+    for _ in 0..10 {
+        let request = LocalDaemonRequest::CancelActivePrompt(CancelActivePromptRequest {
+            session_id: f.request.session_id.clone(),
+            attachment_id: f.request.attachment_id.clone(),
+            target_agent_id: None,
+            expected_prompt_id: expected_prompt_id.take(),
+            expected_stop_ends: expected_stop_ends.take(),
+        });
+        let command = crate::runtime::command::KernelCommand::from_local_request(
+            "stop-done-delegate",
+            None,
+            None,
+            &request,
+        );
+        match f.router.dispatch(command, request).await.unwrap() {
+            LocalDaemonResponse::StopScopeChanged {
+                stop_ends,
+                active_prompt_id,
+                ..
+            } => {
+                assert!(
+                    !stop_ends.is_empty(),
+                    "Stop names the child that left work running"
+                );
+                (expected_prompt_id, expected_stop_ends) = (active_prompt_id, Some(stop_ends));
+            }
+            _ => {
+                stopped = true;
+                break;
+            }
+        }
+    }
+    assert!(stopped, "Stop goes through once its list is current");
 
     let ended = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
@@ -324,6 +414,10 @@ async fn stop_after_the_turns_ended_kills_the_process_a_done_delegate_retains() 
     );
     let child_after = store.agent_task(&child_done.task_id).unwrap().unwrap();
     assert_eq!(child_after.state, ExecutionState::Done);
+    if let Some(later) = later {
+        let later = store.agent_task(&later.task_id).unwrap().unwrap();
+        assert_eq!(later.state, ExecutionState::Working, "its new task goes on");
+    }
     f.state.owned.agent_wakes.processes.shutdown();
 }
 

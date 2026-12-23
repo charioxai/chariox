@@ -119,7 +119,8 @@ impl KernelRuntimeState {
         ends: impl IntoIterator<Item = &'a WorkerEnd>,
     ) -> Result<(), DaemonError> {
         let store = &self.owned.durable_state_store;
-        let tasks = ends.into_iter().map(|end| &end.task).collect::<Vec<_>>();
+        let ends = ends.into_iter().collect::<Vec<_>>();
+        let tasks = ends.iter().map(|end| &end.task).collect::<Vec<_>>();
         if tasks.is_empty() {
             return Ok(());
         }
@@ -133,7 +134,24 @@ impl KernelRuntimeState {
             }
             std::ops::ControlFlow::Continue(())
         })?;
-        store.record_agent_worker_results_returned(room, caller, tasks, handled)
+        store.record_agent_worker_results_returned(room, caller, tasks, handled)?;
+        // Row 777: work a worker left running can end while the call still holds its end. Nobody
+        // settled the delegation in the caller's Room then: the receipt above does.
+        // The caller has its answer by now, so a failure here never takes that back.
+        for end in ends {
+            let settled =
+                self.owned
+                    .finished_task_left_work(&end.task)
+                    .and_then(|left| match left {
+                        true => Ok(()),
+                        false => self.settle_in_parent_room(&end.task, end.public_answer.as_ref()),
+                    });
+            if let Err(error) = settled {
+                tracing::warn!(%error, agent_id=%end.task.agent_id,
+                    "the delegation of a returned worker was not settled in its caller's Room");
+            }
+        }
+        Ok(())
     }
 
     /// One worker of a finished call: its status and, for a worker that finished, its answer.

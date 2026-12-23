@@ -614,6 +614,48 @@ async fn finished_cleanup_preserves_scheduled_wake() {
         "scheduled wake must survive finished cleanup"
     );
 
+    // Row 777: `wmid` hears that `wtimer`'s turn ended though its timer goes on, and answers that
+    // notice in a turn of its own.
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let mut app = world.app.lock().await;
+            let active = app
+                .sessions()
+                .get_session(&world.room)
+                .unwrap()
+                .active_prompt_for_agent(&mid)
+                .map(|prompt| prompt.id().to_owned());
+            let task = store
+                .agent_tasks(Some(&world.room), Some(&mid))
+                .unwrap()
+                .into_iter()
+                .find(|task| active.as_ref() == Some(&task.prompt_id));
+            if let Some((task, run)) = task.and_then(|task| {
+                let run = task.provider_run_id.clone()?;
+                Some((task, run))
+            }) {
+                store
+                    .agent_lifecycle(Operation::Settle {
+                        room: world.room.clone(),
+                        agent: mid.clone(),
+                        prompt: task.prompt_id,
+                        run,
+                        has_answer: true,
+                        cancelled: false,
+                        now: crate::session::unix_epoch_ms(),
+                    })
+                    .unwrap();
+                app.prompt_owner_complete_active_prompt_only(&world.room, &mid)
+                    .unwrap();
+                return;
+            }
+            drop(app);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the parent hears of the ended turn");
+
     // Once the scheduled wake is cancelled in a successor turn, finished cleanup deletes the tree.
     store
         .agent_lifecycle(Operation::Begin {

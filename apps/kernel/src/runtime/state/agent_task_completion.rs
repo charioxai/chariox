@@ -144,23 +144,56 @@ impl KernelRuntimeState {
 
     /// Publishes a finished task that has not published yet, with the answer from its own
     /// history, once it is ready. False while it is not (the end of the agent's turn or of the
-    /// task's last wait publishes it), or when another path published it first.
+    /// task's last wait publishes it), or when another path published it first. A task that only
+    /// left work running tells its parent now and publishes when that work ends.
     pub(super) async fn publish_finished_task(
         &self,
         task: &AgentTaskExecution,
         session: &crate::session::RuntimeSession,
     ) -> Result<bool, DaemonError> {
         if !self.finished_task_ready(task, session)? {
-            return Ok(false);
+            let store = &self.owned.durable_state_store;
+            if self.task_is_settling(&task.task_id)
+                || store.agent_task_terminal_recorded(task)?
+                || store.agent_task_publication_claimed(task)?
+                || !self.owned.finished_task_left_work(task)?
+            {
+                return Ok(false);
+            }
+            let answer = self.finished_task_answer(task)?;
+            return self.tell_parent_of_finish(task, None, answer).await;
         }
         let answer = self.finished_task_answer(task)?;
         self.publish_agent_task_completion(task, None, answer).await
     }
 
+    /// Row 777: tells the parent that `task` is finished while work its turn left running goes
+    /// on. The task's sources are recorded when that work ends (`publish_agent_task_completion`),
+    /// and that receipt reaches the parent already handled.
+    pub(super) async fn tell_parent_of_finish(
+        &self,
+        task: &AgentTaskExecution,
+        failure: Option<&crate::provider::TurnOutcome>,
+        public_answer: Option<serde_json::Value>,
+    ) -> Result<bool, DaemonError> {
+        let recovered = if failure.is_none() {
+            self.owned.recover_background_answer_outcome(task)?
+        } else {
+            None
+        };
+        self.publish_to_parent_once(
+            task,
+            failure.or(recovered.as_ref()),
+            public_answer.as_ref(),
+            None,
+        )
+        .await
+    }
+
     /// The answer a finished task publishes, the same whoever publishes it first. A wait that
     /// receipt turns resolved takes the answer of the turn that handled its newest outcome, the
-    /// turn whose end closed the wait, once that turn is done with nothing left running, as the
-    /// end of that turn gives it: the first recorded answer is kept, so the publisher, running
+    /// turn whose end closed the wait, once that turn is over (work it left running may go on), as
+    /// the end of that turn gives it: the first recorded answer is kept, so the publisher, running
     /// between the turn's prompt and its settlement, must not pick another. Any other task
     /// answers from its own history.
     fn finished_task_answer(
@@ -180,7 +213,10 @@ impl KernelRuntimeState {
             None => None,
         };
         match receipt_turn {
-            Some(turn) if !self.owned.agent_task_resources_unsettled(&turn)? => {
+            Some(turn)
+                if !self.owned.agent_task_resources_unsettled(&turn)?
+                    || self.owned.finished_task_left_work(&turn)? =>
+            {
                 self.owned.public_agent_task_answer(&turn)
             }
             _ => self.owned.public_agent_task_answer(task),
@@ -249,15 +285,21 @@ impl KernelRuntimeState {
         // Clear any prior sweep ask backoff before announcing so callers observing child_finished
         // also observe the settled task state without a post-commit race.
         self.owned.agent_wakes.task_settled(&task.task_id);
+        let told_while_work_ran = self
+            .owned
+            .durable_state_store
+            .agent_task_publication_told(task)?;
         // The parent hears of every ended task, whatever else the child still has open.
-        if !self
+        let told = self
             .publish_to_parent_once(task, failure, public_answer.as_ref(), terminal)
-            .await?
-        {
-            return Ok(false);
+            .await?;
+        // Whoever tells the parent right now settles its Room afterwards, a blocking call with its
+        // receipt.
+        if !told && told_while_work_ran {
+            self.settle_in_parent_room(task, public_answer.as_ref())?;
         }
         self.spawn_peer_agent_outcome_delivery();
-        Ok(true)
+        Ok(told)
     }
 
     /// Tells the parent of a finished task once, whichever path asks first: false when the

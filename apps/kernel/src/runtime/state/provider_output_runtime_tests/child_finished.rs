@@ -14,6 +14,7 @@ pub(super) struct Kid {
 pub(super) struct Family {
     pub(super) runtime: KernelRuntimeState,
     pub(super) room: String,
+    pub(super) child_room: String,
     pub(super) parent: String,
     pub(super) parent_run: String,
     pub(super) kids: Vec<Kid>,
@@ -22,7 +23,9 @@ pub(super) struct Family {
 
 pub(super) struct Team {
     pub(super) runtime: KernelRuntimeState,
+    /// The parent's Room, and the child's unless the team works apart.
     pub(super) room: String,
+    pub(super) child_room: String,
     pub(super) parent: String,
     pub(super) child: String,
     pub(super) child_prompt: crate::session::PromptQueueItem,
@@ -43,14 +46,25 @@ pub(super) async fn team_with(
     settle_cancelled: Option<bool>,
     parent_running: bool,
 ) -> Team {
+    team_of(family(label, 1, settle_cancelled, parent_running).await)
+}
+
+/// A parent and its working child in another Room.
+pub(super) async fn team_apart(label: &str) -> Team {
+    let config = crate::config::DaemonConfig::for_tests();
+    team_of(family_from_config(label, 1, None, true, true, true, config).await)
+}
+
+fn team_of(family: Family) -> Team {
     let Family {
         runtime,
         room,
+        child_room,
         parent,
         mut kids,
         _worktree,
         ..
-    } = family(label, 1, settle_cancelled, parent_running).await;
+    } = family;
     let Kid {
         child,
         child_prompt,
@@ -61,6 +75,7 @@ pub(super) async fn team_with(
     Team {
         runtime,
         room,
+        child_room,
         parent,
         child,
         child_prompt,
@@ -138,17 +153,20 @@ async fn family_in(
         settle_cancelled,
         parent_running,
         with_spawn_key,
+        false,
         config,
     )
     .await
 }
 
+/// `apart` puts the children in a Room of their own.
 async fn family_from_config(
     label: &str,
     children: usize,
     settle_cancelled: Option<bool>,
     parent_running: bool,
     with_spawn_key: bool,
+    apart: bool,
     mut config: crate::config::DaemonConfig,
 ) -> Family {
     let worktree = crate::test_support::TestWorktree::new(label);
@@ -159,22 +177,36 @@ async fn family_from_config(
         .unwrap();
     // Spawning a child needs the parent's live turn.
     crate::test_support::admit_room_test_turn(&mut app, session.id(), parent.id());
+    let child_room = if apart {
+        crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request().with_alias("apart"))
+            .unwrap()
+            .0
+    } else {
+        session.clone()
+    };
     let attachment = crate::app::KernelSessionService::new(&mut app)
         .attach(crate::attachment::AttachRequest::new(
-            session.id(),
+            child_room.id(),
             "team-client",
             crate::attachment::ClientCapabilityLevel::FullTerminal,
         ))
         .unwrap();
     let mut spawned = Vec::new();
     for index in 0..children {
-        let mut request = crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+        let mut request = crate::agent::CreateAgentRequest::new(child_room.id(), "dev-stub")
             .with_alias(if index == 0 {
                 "child".to_owned()
             } else {
                 format!("child{}", index + 1)
-            })
-            .with_parent_agent_id(parent.id());
+            });
+        request = if apart {
+            // The delegate is registered below: this service only spawns into the parent's Room.
+            request.stall_recovery = true;
+            request.with_parent(&parent)
+        } else {
+            request.with_parent_agent_id(parent.id())
+        };
         if with_spawn_key {
             request = request.with_spawn_key(format!("spawn-{label}-{index}"));
         }
@@ -184,7 +216,7 @@ async fn family_from_config(
         let run = app
             .launch_provider(
                 crate::provider::LaunchProviderRequest::new(
-                    session.id(),
+                    child_room.id(),
                     "dev-stub",
                     "claude-code",
                     "default",
@@ -195,7 +227,7 @@ async fn family_from_config(
             .unwrap();
         let crate::session::PromptSubmissionOutcome::Started { prompt } = app
             .submit_prompt(
-                session.id(),
+                child_room.id(),
                 attachment.id(),
                 Some(child.id()),
                 "do the work",
@@ -216,10 +248,22 @@ async fn family_from_config(
     let store = &runtime.owned.durable_state_store;
     let mut kids = Vec::new();
     for (child, child_run, prompt) in spawned {
+        if apart {
+            let delegate = runtime
+                .owned
+                .register_room_dispatch_obligation(parent.id(), "delegate", None)
+                .unwrap();
+            crate::runtime::room_dispatch_registration::spawn_receipt(
+                store,
+                delegate.as_deref(),
+                &runtime.owned.agent_store.get_agent(&child).unwrap(),
+            )
+            .unwrap();
+        }
         let Outcome::Task(begun) = store
             .agent_lifecycle(Operation::Begin {
                 owner: "local".into(),
-                room: session.id().into(),
+                room: child_room.id().into(),
                 agent: child.clone(),
                 prompt: prompt.id().into(),
                 run: Some(child_run.clone()),
@@ -234,7 +278,7 @@ async fn family_from_config(
             Some(cancelled) => {
                 let Outcome::Settled { task, correction } = store
                     .agent_lifecycle(Operation::Settle {
-                        room: session.id().into(),
+                        room: child_room.id().into(),
                         agent: child.clone(),
                         prompt: prompt.id().into(),
                         run: child_run.clone(),
@@ -248,7 +292,11 @@ async fn family_from_config(
                 };
                 runtime
                     .owned
-                    .complete_local_prompt_without_advance(session.id(), &child, Some(&child_run))
+                    .complete_local_prompt_without_advance(
+                        child_room.id(),
+                        &child,
+                        Some(&child_run),
+                    )
                     .unwrap();
                 (task, correction)
             }
@@ -270,6 +318,7 @@ async fn family_from_config(
     }
     Family {
         room: session.id().into(),
+        child_room: child_room.id().into(),
         parent: parent.id().into(),
         parent_run: parent_run.id().into(),
         kids,
@@ -663,7 +712,17 @@ fn provider_failure_reason_survives_kernel_restart() {
             parent_run,
             kids,
             _worktree,
-        } = family_from_config("provider-failure-cold", 1, None, true, true, config.clone()).await;
+            ..
+        } = family_from_config(
+            "provider-failure-cold",
+            1,
+            None,
+            true,
+            true,
+            false,
+            config.clone(),
+        )
+        .await;
         let kid = &kids[0];
         runtime
             .fail_owned_provider_prompt(&room, &kid.child_run, reason, true)
