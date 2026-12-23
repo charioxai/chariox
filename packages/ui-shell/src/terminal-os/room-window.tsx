@@ -312,7 +312,9 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
   const failedSpawn = spawns.find(row => row.failed)
   const listedAgents = useMemo(() => roomAgents.map(agent => agent.id), [roomAgents])
   const standIns = useStandIns(spawns, listedAgents, state.phase === "ready")
-  const shownAgents = useMemo(() => roomAgents.filter(agent => !isHidden(agent) && !standIns.waiting.has(agent.id)), [roomAgents, isHidden, standIns])
+  // One answer for the panes, the list and the selection: an agent whose pane waits behind its stand-in cannot be chosen either.
+  const isShown = useCallback((agent: RoomAgent) => !isHidden(agent) && !standIns.waiting.has(agent.id), [isHidden, standIns])
+  const shownAgents = useMemo(() => roomAgents.filter(isShown), [roomAgents, isShown])
   const templateAgent = shownAgents[0] ?? roomAgents[0]
   const pendingAgents: readonly RoomAgent[] = useMemo(() => spawns
     .filter(row => !row.failed && !(row.agentId && shownAgents.some(agent => agent.id === row.agentId)))
@@ -459,8 +461,8 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
   }), [roomAgents, kernelOffline, state.transcripts, focused, state.refreshing, state.presentedOutput])
   const agentAwaitingDecision = useCallback((agent: RoomAgent) => (agent.interactions?.length ?? 0) > 0 || (decisions[agent.id]?.length ?? 0) > 0 || state.interactions.some(interaction => interaction.shownInAgentId === agent.id), [decisions, state.interactions])
   const orderedDisplayAgents = useMemo(() => orderAgentsByActivity(displayAgents, agent => listed.get(agent.id)?.createdAtMs, agentAwaitingDecision), [displayAgents, listed, agentAwaitingDecision])
-  const shownDisplay = useMemo(() => displayAgents.filter(agent => !isHidden(agent) && !standIns.waiting.has(agent.id)), [displayAgents, isHidden, standIns])
-  const orderedShownDisplay = useMemo(() => orderedDisplayAgents.filter(agent => !isHidden(agent)), [orderedDisplayAgents, isHidden])
+  const shownDisplay = useMemo(() => displayAgents.filter(isShown), [displayAgents, isShown])
+  const orderedShownDisplay = useMemo(() => orderedDisplayAgents.filter(isShown), [orderedDisplayAgents, isShown])
   const displayAgentsById = useMemo(() => new Map(displayAgents.map(agent => [agent.id, agent] as const)), [displayAgents])
   // The Sub-agents view exists while the Room agent has sub-agents, finished ones included, because the stripe and the card list them; a click on a sub-agent in the list card shows the view and moves the focus to that sub-agent's panel.
   useSubAgentFeed(navigator, kernelId, roomId, state, live)
