@@ -20,24 +20,33 @@ async function readFirst(feature: "vault" | "files", navigator: Navigator, data:
 }
 
 /**
- * The Vault and Files ask their machine for their first content once they are open, and stand empty until it answers. The pointer or the finger is on
- * the tile a moment earlier: the question goes out then, at most once in ten seconds. A failed read is said by the window itself, when it asks again.
+ * The Vault and Files ask their machine for their first content once they are open, and stand empty until it answers. So each machine is asked once
+ * while the browser is idle: a quick tap leaves no time for an answer. The pointer or the finger on the tile asks again for what is new since then, at
+ * most once in ten seconds. A failed read is said by the window itself, when it asks again.
  */
 export function usePreparedWindowData(navigator: Navigator, data: DataStore, kernel: KernelId | null, phone: boolean, read = readFirst): void {
   const asked = useRef(new Map<string, number>())
   useEffect(() => {
     if (!kernel) return
-    const prepare = (event: Event) => {
-      const at = (event.target as Element | null)?.closest?.<HTMLElement>(tile)
-      const feature = at?.dataset.dockItem ?? at?.dataset.desktopBuiltin ?? at?.dataset.launcherBuiltin
-      if (feature !== "vault" && feature !== "files") return
+    const ask = (feature: "vault" | "files") => {
       const key = `${kernel} ${feature}`, now = Date.now()
       if (now - (asked.current.get(key) ?? -again) < again) return
       asked.current.set(key, now)
       read(feature, navigator, data, kernel, phone).catch(() => asked.current.delete(key))
     }
+    const prepare = (event: Event) => {
+      const at = (event.target as Element | null)?.closest?.<HTMLElement>(tile)
+      const feature = at?.dataset.dockItem ?? at?.dataset.desktopBuiltin ?? at?.dataset.launcherBuiltin
+      if (feature === "vault" || feature === "files") ask(feature)
+    }
+    const first = () => { ask("vault"); ask("files") }
+    const whenIdle = window.requestIdleCallback as typeof window.requestIdleCallback | undefined
+    const idle = whenIdle ? whenIdle(first, { timeout: 2_000 }) : window.setTimeout(first, 200)
     const events = ["pointerover", "pointerdown", "focusin"] as const
     for (const event of events) document.addEventListener(event, prepare, { passive: true, capture: true })
-    return () => { for (const event of events) document.removeEventListener(event, prepare, { capture: true }) }
+    return () => {
+      if (whenIdle) window.cancelIdleCallback(idle); else window.clearTimeout(idle)
+      for (const event of events) document.removeEventListener(event, prepare, { capture: true })
+    }
   }, [navigator, data, kernel, phone, read])
 }
