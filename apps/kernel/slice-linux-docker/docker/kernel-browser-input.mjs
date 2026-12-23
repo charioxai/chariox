@@ -275,6 +275,8 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           return;
         }
         input=resolved.input;
+        // Row 1448: the page names the point now, and the press follows without another question unless a further guard waits in between.
+        if(resolved.aim){assertNotCancelled(signal);input={...input,...await resolved.aim(Boolean(inputGuard))};}
       }
       if (input.kind === "text") {
         if (typeof input.text !== "string" || input.text.length > 16384) throw new Error("MD-2: input text exceeds limit");

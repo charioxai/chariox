@@ -315,6 +315,25 @@ test('MP-08/MP-10/MP-11: a fenced mirror click leaves its document fence to the 
   }
 });
 
+test('MP-08/MP-11: a late mirror click takes its point inside the capture; a refusal or cancellation presses nothing', async () => {
+  const run = async ({ aim, inputGuard, signal }) => {
+    const { browser, sent } = fixture(), order = [];
+    browser.inputCapture.run = async (_c, _s, operation) => { order.push('capture'); return operation(); };
+    const click = { input: { kind: 'click' }, fenced: true, guard: async () => { order.push('guard'); }, aim: async again => { order.push(`aim ${again}`); return aim(); } };
+    const error = await inputHostTab(browser, tab, { kind: 'mirror' }, { signal, resolveMirror: async () => click, ...(inputGuard ? { inputGuard: async () => { order.push('further guard'); } } : {}) }).then(() => null, value => value);
+    return { order, error, mouse: sent.filter(call => call.method === 'Input.dispatchMouseEvent').map(({ params }) => [params.type, params.x, params.y]) };
+  };
+  const pressed = [['mousePressed', 10, 20], ['mouseReleased', 10, 20]], at = async () => ({ x: 10, y: 20 });
+  assert.deepEqual(await run({ aim: at }), { order: ['capture', 'aim false', 'guard'], error: null, mouse: pressed });
+  assert.deepEqual(await run({ aim: at, inputGuard: true }), { order: ['capture', 'aim true', 'further guard', 'guard'], error: null, mouse: pressed });
+  const refused = await run({ aim: async () => { throw new Error('MP-11: changed mirror input target'); } });
+  assert.match(refused.error.message, /changed mirror input target/); assert.deepEqual(refused.mouse, []);
+  const outside = await run({ aim: async () => ({ x: 100000, y: 20 }) });
+  assert(outside.error); assert.deepEqual(outside.mouse, []);
+  const stop = new AbortController(), cancelled = await run({ signal: stop.signal, aim: async () => { stop.abort(); return at(); } });
+  assert.equal(cancelled.error?.code, 'browser_action_cancelled'); assert.deepEqual(cancelled.mouse, []);
+});
+
 test('MP-08/MP-11: a mirror click without a guard still fences navigation during capture before press', async () => {
   const { browser, sent } = fixture();
   const { connection } = await browser.resolvePageTarget();

@@ -2222,7 +2222,7 @@ export class Mirror2 {
     }
     return out;
   }
-  async resolveInput(stream, tab, input, scope, signal) {
+  async resolveInput(stream, tab, input, scope, signal, { late = false } = {}) {
     this.service.require(input.subscription_id, scope, this.host.generation);
     if (stream.tab_id !== tab.tab_id || stream.document_id !== tab.document_id) throw new Error('MP-11: stale mirror input document');
     if (stream.policy !== this.host.protection) throw new Error('MP-11: stale mirror protection policy');
@@ -2318,6 +2318,26 @@ export class Mirror2 {
     }
     if (action.kind === 'click' || action.kind === 'scroll') {
       const entry = frameOf(action.node_id);
+      const askPage = async () => {
+        const pointAt = () => call(`${m}.point(${JSON.stringify({ node_id: action.node_id, x: action.x, y: action.y, ...(action.kind === 'scroll' ? { wheel: true } : {}) })})`);
+        try { return await retryOffscreen(pointAt); } catch (error) {
+          // Still outside the native viewport: scroll the native page to the node the viewer showed (the echo is this viewer's own).
+          if (error?.mirrorReason !== 'offscreen_node') throw error;
+          stream.ownScrolls.set(null, JSON.stringify(await call(`${m}.reveal(${JSON.stringify({ node_id: action.node_id })})`))); stream.ownRootTarget = null; stream.movedAt = Date.now(); this.regions?.endDirectLeases?.(stream, null);
+          return await pointAt();
+        }
+      };
+      // Row 1448: a left click on the page itself asks the page once, as the last step before the press. Asking for the point
+      // here and checking it again after the capture made each press wait for two answers. The capture must be held already:
+      // else its own question about the page's visibility comes in between.
+      if (late && !entry && action.kind === 'click' && action.button === undefined && this.host.browser.inputCapture?.displayLeases?.has(world.sessionId)) {
+        let pt, recheck = true;
+        return {
+          input: { kind: 'click' }, fenced: true,
+          aim: async again => { assertEpoch(); assertNotCancelled(signal); const at = await askPage(); recheck = again; return pt = { x: at.x, y: at.y }; },
+          guard: async () => { assertEpoch(); assertNotCancelled(signal); if (recheck) await call(`${m}.hitCheck(${JSON.stringify(pt)},${JSON.stringify(action.node_id)})`); recheck = false; },
+        };
+      }
       let at, local = null;
       const chain = entry ? hosts(entry) : [], hostPoints = [];
       if (entry) {
@@ -2350,13 +2370,7 @@ export class Mirror2 {
         const {width,height} = this.host.pageSize(tab.tab_id);
         if (at.x < 0 || at.y < 0 || at.x >= width || at.y >= height) throw new Error('MP-11: changed mirror input target');
       } else {
-        const pointAt = () => call(`${m}.point(${JSON.stringify({ node_id: action.node_id, x: action.x, y: action.y, ...(action.kind === 'scroll' ? { wheel: true } : {}) })})`);
-        try { at = await retryOffscreen(pointAt); } catch (error) {
-          // Still outside the native viewport: scroll the native page to the node the viewer showed (the echo is this viewer's own).
-          if (error?.mirrorReason !== 'offscreen_node') throw error;
-          stream.ownScrolls.set(null, JSON.stringify(await call(`${m}.reveal(${JSON.stringify({ node_id: action.node_id })})`))); stream.ownRootTarget = null; stream.movedAt = Date.now(); this.regions?.endDirectLeases?.(stream, null);
-          at = await pointAt();
-        }
+        at = await askPage();
       }
       const pt = { x: at.x, y: at.y };
       const visible = !entry && at.visible === true;
