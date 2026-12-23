@@ -194,7 +194,7 @@ impl KernelRuntimeState {
             ));
         }
         let completed = remote_prompt_receipt_action_requires_projection(&action);
-        let worker_provider_run_id = match action {
+        let mut worker_provider_run_id = match action {
             RemotePromptReceiptAction::AssociateActiveRun(provider_run_id) => provider_run_id,
             RemotePromptReceiptAction::DrainCompletedProjection(provider_run_id) => provider_run_id,
             RemotePromptReceiptAction::RejectUnadmitted(_)
@@ -221,12 +221,15 @@ impl KernelRuntimeState {
         }
 
         if completed {
-            if let Err(detail) = self
+            worker_provider_run_id = match self
                 .drain_completed_remote_prompt_receipt_projection(dispatch, &worker_provider_run_id)
                 .await
             {
-                return Err(self.hold_remote_prompt_receipt_reconciliation(dispatch, detail));
-            }
+                Ok(ended_on) => ended_on,
+                Err(detail) => {
+                    return Err(self.hold_remote_prompt_receipt_reconciliation(dispatch, detail));
+                }
+            };
         }
         Ok(worker_provider_run_id)
     }
@@ -334,15 +337,16 @@ impl KernelRuntimeState {
                         )?;
                     self.owned.session_snapshot(&dispatch.session_id)?;
                 }
-                self.drain_completed_remote_prompt_receipt_projection(
-                    dispatch,
-                    expected_provider_run_id,
-                )
-                .await
-                .map_err(|detail| DaemonError::LocalTransport {
-                    operation: "resume remote prompt cancellation",
-                    message: detail,
-                })?;
+                let ended_on = self
+                    .drain_completed_remote_prompt_receipt_projection(
+                        dispatch,
+                        expected_provider_run_id,
+                    )
+                    .await
+                    .map_err(|detail| DaemonError::LocalTransport {
+                        operation: "resume remote prompt cancellation",
+                        message: detail,
+                    })?;
                 let binding = self
                     .remote_prompt_receipt_binding(dispatch)
                     .map_err(|detail| DaemonError::LocalTransport {
@@ -359,13 +363,12 @@ impl KernelRuntimeState {
                             && prompt.status() == crate::session::PromptStatus::Cancelling
                             && prompt.durable_delivery_phase()
                                 == Some(crate::session::DurablePromptDeliveryPhase::Delivered)
-                            && prompt.durable_delivery_provider_run_id()
-                                == Some(expected_provider_run_id)
+                            && prompt.durable_delivery_provider_run_id() == Some(ended_on.as_str())
                             && same_remote_prompt_worker_binding(&binding_after, &binding)
                             && binding
                                 .active_worker_provider_run_id
                                 .as_deref()
-                                .is_none_or(|run| run == expected_provider_run_id)
+                                .is_none_or(|run| run == ended_on)
                     })
                 {
                     self.finalize_expected_remote_prompt_cancellation_and_advance(
