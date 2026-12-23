@@ -10,14 +10,15 @@ import { constants, inflateRawSync } from "node:zlib";
 import { KernelBrowserHost } from "./kernel-browser-host.mjs";
 
 const SHEET_MS = 4000; // later than the wait for the first paint of a new Tab
-async function viewed(t, sheetStatus, tail = "") {
+async function viewed(t, sheetStatus, { tail = "", sheet = "/late.css" } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), "styles-")), apps = await mkdtemp(path.join(tmpdir(), "styles-apps-"));
   let sheetAt = 0; const held = new Set();
   const server = createServer((request, response) => {
     if (request.url === "/late.css") { setTimeout(() => { sheetAt = Date.now(); response.writeHead(sheetStatus, { "Content-Type": "text/css" }); response.end("body{margin:0;color:rgb(1,2,3)}"); }, SHEET_MS); return; }
+    if (request.url === "/imports.css") { response.setHeader("Content-Type", "text/css"); response.end('@import url("/late.css"); h1{color:red}'); return; }
     if (request.url === "/never.png") { held.add(response); return; }
     response.setHeader("Content-Type", "text/html");
-    response.end(`<!doctype html><link rel="stylesheet" href="/late.css"><link rel="stylesheet" media="print" href="/never.png"><h1>page</h1>${tail}`);
+    response.end(`<!doctype html><link rel="stylesheet" href="${sheet}"><link rel="stylesheet" media="print" href="/never.png"><h1>page</h1>${tail}`);
   });
   await new Promise(resolve => server.listen(0, resolve)); const port = server.address().port;
   const host = new KernelBrowserHost(root, { appStorageRoot: apps });
@@ -51,7 +52,21 @@ test("a page is not complete on screen before its stylesheet", async t => {
 });
 
 test("a stylesheet that fails holds nothing, nor does one for print", async t => {
-  const seen = await viewed(t, 404, `<img src="/never.png">`);
+  const seen = await viewed(t, 404, { tail: `<img src="/never.png">` });
+  assert(seen, "the page was never complete");
+  assert.equal(seen.complete, false, "a picture still loads");
+  assert(seen.at - seen.sheetAt < 1500, `complete ${seen.at - seen.sheetAt} ms after the stylesheet failed`);
+});
+
+test("nor before a stylesheet that its stylesheet imports", async t => {
+  const seen = await viewed(t, 200, { sheet: "/imports.css" });
+  assert(seen, "the page was never complete");
+  assert(seen.sheetAt > 0, "complete before the imported stylesheet arrived");
+  assert.match(seen.text, /1, ?2, ?3/);
+});
+
+test("an imported stylesheet that fails holds nothing", async t => {
+  const seen = await viewed(t, 404, { sheet: "/imports.css", tail: `<img src="/never.png">` });
   assert(seen, "the page was never complete");
   assert.equal(seen.complete, false, "a picture still loads");
   assert(seen.at - seen.sheetAt < 1500, `complete ${seen.at - seen.sheetAt} ms after the stylesheet failed`);

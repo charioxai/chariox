@@ -632,7 +632,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // While a snapshot continues, a record about a node it has not reached is moot (the walk reads that node
     // live) unless a protected box or a style element holds it; consecutive child-list changes of one parent are
     // one change. A parsing document (WHATWG, 15.8 MB) otherwise overflows and restarts its whole snapshot.
-    const failedSheets = new WeakSet();
+    const settledSheets = new WeakSet(); // links whose load or error event came: their sheet and its imports are here or failed
     const isStylesheetLink = node => node?.nodeType === 1 && node.namespaceURI === HTML && node.localName === 'link' && /(^|\s)stylesheet(\s|$)/i.test(node.rel) && !/(^|\s)alternate(\s|$)/i.test(node.rel);
     const moot = record => {
       if (!continuation || record.target.parentNode?.localName === 'style') return false;
@@ -1071,8 +1071,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           if (!dirty.attrs.has(target)) dirty.attrs.set(target, new Set());
           dirty.attrs.get(target).add('src'); wake(); return true;
         };
-        listen('load', event => { if (imageEvent(event)) return; const target = event.target; if (target?.localName === 'iframe') dirty.frames.add(target); else if (target?.localName === 'link') dirty.sheets.add(target); else return; wake(); });
-        listen('error', event => { if (!imageEvent(event) && isStylesheetLink(event.target)) { failedSheets.add(event.target); wake(); } });
+        listen('load', event => { if (imageEvent(event)) return; const target = event.target; if (target?.localName === 'iframe') dirty.frames.add(target); else if (target?.localName === 'link') { dirty.sheets.add(target); settledSheets.add(target); } else return; wake(); });
+        listen('error', event => { if (!imageEvent(event) && isStylesheetLink(event.target)) { settledSheets.add(event.target); wake(); } });
       }
     };
     let budget = { nodes: 0, bytes: 0 }, continuation = null, progressive = false, yielded = false;
@@ -2175,11 +2175,12 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const fontsChanged = () => [...roots].some(([id, root]) => root.nodeType === 9 && reportedRequirements.get(id) !== JSON.stringify(fontRequirements(root, fontDescriptor, sha256)));
     let reported = '', reportedComplete = false;
     const complete = () => continuation === null && document.readyState === 'complete';
-    // Chrome paints a new page once the stylesheets it links have arrived or failed. Its records alone would show it unstyled.
+    const importing = sheet => { try { return [...sheet.cssRules].some(rule => rule.type === 3 && matchMedia(rule.media.mediaText).matches && (!rule.styleSheet || importing(rule.styleSheet))); } catch { return false; } };
+    // Chrome paints a new page once the stylesheets it links, with those they import, have arrived or failed. Its records alone would show it unstyled.
     let styled = false, reportedViewport = false;
     const awaitsStyles = () => {
       styled ||= document.readyState === 'complete' || performance.getEntriesByName('first-contentful-paint').length > 0
-        || ![...document.querySelectorAll('link')].some(link => isStylesheetLink(link) && link.href && !link.sheet && !link.disabled && !failedSheets.has(link) && matchMedia(link.media).matches);
+        || ![...document.querySelectorAll('link')].some(link => isStylesheetLink(link) && link.href && !link.disabled && !settledSheets.has(link) && matchMedia(link.media).matches && (!link.sheet || importing(link.sheet)));
       return !styled;
     };
     const viewportComplete = () => viewportFirst && (deferral ? deferral.walked : continuation === null) && document.readyState !== 'loading' && !awaitsStyles();
