@@ -149,9 +149,14 @@ test("a folder an App asks for is named on the App's own window, and a path the 
 test("a folder is answered from the notification center, too", async t => {
   const { navigator, sent } = machine()
   const { host, press } = await show(t, center(navigator, [folder()]))
-  await type(host.querySelector<HTMLInputElement>("[data-inline-reply] input")!, "~/Music")
+  const field = () => host.querySelector<HTMLInputElement>("[data-inline-reply] input")!
+  await type(field(), "/missing")
   await press('[data-action="reply-interaction-inline"]')
-  assert.deepEqual(sent.filter(request => request.GrantAppFolder), [granted("~/Music")])
+  assert.match(host.textContent ?? "", /There is no such folder on that machine/)
+  assert.equal(field().value, "/missing", "the path stays to correct")
+  await type(field(), "~/Music")
+  await press('[data-action="reply-interaction-inline"]')
+  assert.deepEqual(sent.filter(request => request.GrantAppFolder), [granted("/missing"), granted("~/Music")])
 })
 
 test("on the phone the sheet for a folder has a field for its path", async t => {

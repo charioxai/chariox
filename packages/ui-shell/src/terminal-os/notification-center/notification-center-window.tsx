@@ -8,7 +8,7 @@ import type { RoomBrowserPage } from "@chariox/terminal-os-model"
 import { grantAppFiles, navigatorOutline, personInboxResource, takeAppFile, takeAppHostAction, type ClientStorage, type KernelId, type Navigator, type NotificationTraceTurn, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
 import { useNotificationPreferences } from "../data/use-notification-preferences.js"
 
-import { useInboxAnswer, useInboxMute } from "../data/use-inbox-answer.js"
+import { answerInboxCard, useInboxAnswer, useInboxMute } from "../data/use-inbox-answer.js"
 import {
   inboxEntries,
   isAppNotification,
@@ -102,6 +102,7 @@ interface NotificationCenterCardActions {
   readonly openRoom: (entry: InboxEntry) => void
   readonly openPage: (entry: InboxEntry, page: RoomBrowserPage) => void
   readonly openTargetAndMarkRead: (entry: InboxEntry) => void
+  readonly nameFolder: (entry: InboxEntry, choiceId: string, path: string) => Promise<void>
   readonly offers: (entry: InboxEntry) => ReturnType<typeof offerActions>
 }
 
@@ -164,7 +165,11 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
     />
   }
   const actions: InteractionActions = {
-    answer: async (_interaction, choiceId, reply) => { if (!(await actionsRef.current.answer.run(entry, choiceId, reply))) throw new Error("The machine did not take your answer. Try again.") },
+    answer: async (interaction, choiceId, reply) => {
+      // A path the machine does not take is corrected in its field, so this card waits for the answer instead of leaving at once.
+      if (entry.card.roomId === "" && interaction.folderPick && reply !== undefined) return actionsRef.current.nameFolder(entry, choiceId, reply)
+      if (!(await actionsRef.current.answer.run(entry, choiceId, reply))) throw new Error("The machine did not take your answer. Try again.")
+    },
     ...actionsRef.current.offers(entry),
     sudo: async () => undefined,
     passkey: (sessionId, interactionId) => actionsRef.current.passkeys?.show(sessionId, interactionId, entry.kernel.id) ?? false,
@@ -543,8 +548,9 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
       keep: notice => setOfferNotices(keepNotice(notice)),
     })
   }
-  const cardActionsRef = useRef<NotificationCenterCardActions>({ change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead, offers })
-  cardActionsRef.current = { change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead, offers }
+  const nameFolder = (entry: InboxEntry, choiceId: string, path: string) => answerInboxCard(navigator, entry, choiceId, path)
+  const cardActionsRef = useRef<NotificationCenterCardActions>({ change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead, nameFolder, offers })
+  cardActionsRef.current = { change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead, nameFolder, offers }
   const hasOpenAssistant = Boolean(openAssistant)
 
   const card = (entry: InboxEntry) => (
