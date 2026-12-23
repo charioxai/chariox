@@ -34,13 +34,16 @@ export class MirrorService {
   drop(id) {const stream=this.streams.get(id);this.streams.delete(id);if(stream)this.host.releaseLayout?.(stream.tab_id,id);if(stream?.wire===2){stream.releaseRender?.().catch(()=>{});this.v2.dispose(stream);}else stream?.deflate?.close();}
   // The kernel needs the browser to itself for a moment: every waiting credit answers now and its viewer asks again.
   endWaits() {for(const stream of this.streams.values())if(stream.wire===2)this.v2.hurry(stream);}
-  // Row 1905: viewers keep more Tabs warm than there are places, so a new Tab found every place taken and stayed blank. The
-  // copy opened longest ago of a Tab that is not the shown one gives its place up; its viewer asks again when it is seen.
+  // Row 1905: viewers keep more Tabs warm than there are places, so a new Tab found every place taken and stayed blank. A
+  // copy nobody sees gives its place up, the one hidden longest ago first; its viewer asks again when it is seen. Then one
+  // that was never seen, and one a person looks at (in a second pane, a card or on another device) only when no other is
+  // left. The Tab in front of the browser's own window keeps its copies.
   makeRoom() {
     while(this.streams.size>=MAX_COPIES){
-      const shown=this.host.activeTarget,oldest=shown&&[...this.streams].find(([,stream])=>this.host.tabs?.get(stream.tab_id)?.target_id!==shown);
-      if(!oldest)return false;
-      this.drop(oldest[0]);
+      const front=this.host.activeTarget,others=front?[...this.streams].filter(([,stream])=>this.host.tabs?.get(stream.tab_id)?.target_id!==front):[];
+      if(!others.length)return false;
+      const turn=stream=>stream.hiddenAt??(stream.wire===2&&!stream.seen?Number.MAX_SAFE_INTEGER:Infinity);
+      this.drop(others.reduce((first,other)=>turn(other[1])<turn(first[1])?other:first)[0]);
     }
     return true;
   }

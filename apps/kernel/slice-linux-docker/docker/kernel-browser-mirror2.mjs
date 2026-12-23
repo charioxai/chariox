@@ -810,7 +810,7 @@ export class Mirror2 {
     }
     // A reset credit (lost base) must not queue behind a waiting long poll.
     if (command.after_sequence === 0 || resend || command.flush) this.hurry(stream);
-    if (command.flush) this.endQueued(stream);
+    if (command.flush) { this.endQueued(stream); this.noteHidden(stream); }
     const hurry = stream.hurry;
     // The credit's own clock starts here: waiting behind an earlier credit of the subscription spends it too.
     const hard = arrival + Math.min(wait + (this.busyMs ?? BUSY_RENDERER_MS) + (this.creditSlackMs ?? CREDIT_SLACK_MS), KERNEL_CONTROLLER_DEADLINE_MS - 1000);
@@ -841,8 +841,9 @@ export class Mirror2 {
     let run = answered;
     if (plain) {
       const queue = stream.queued ??= new Set(); queue.add(place);
+      const settled = this.noteAsked(stream, place);
       const own = { wire: 2, sequence: command.after_sequence }; // the packet this viewer already has: nothing new, and no sequence spent
-      run = Promise.race([answered, new Promise(resolve => { place.end = () => { place.givenBack = true; resolve(own); }; })]).finally(() => queue.delete(place));
+      run = Promise.race([answered, new Promise(resolve => { place.end = () => { place.givenBack = true; resolve(own); }; })]).finally(() => { queue.delete(place); settled(); });
     }
     if (replayKey) { const entry = { run, done: false }; run.finally(() => { entry.done = true; }).catch(() => {}); (stream.replies ??= new Map()).set(replayKey, entry); if (stream.replies.size > 8) stream.replies.delete(stream.replies.keys().next().value); }
     return run;
@@ -862,6 +863,15 @@ export class Mirror2 {
     setTimeout(() => {
       for (const place of before) if (place.queued && stream.queued.has(place)) place.end();
     }, QUEUED_CREDIT_MS).unref?.();
+  }
+  // Row 1905: which copies a person sees, for the choice of the one that gives its place up. A viewer sends a flush when it
+  // hides a page and then keeps to one question; a page that is seen has several open, also after any other flush. So a flush
+  // counts as a hide until two questions that came after it are open together.
+  noteHidden(stream) { stream.hiddenAt = this.hides = (this.hides ?? 0) + 1; stream.asked = new Set(); }
+  noteAsked(stream, place) {
+    const asked = stream.asked ??= new Set(); asked.add(place);
+    if (asked.size > 1) { stream.seen = true; stream.hiddenAt = undefined; }
+    return () => { asked.delete(place); };
   }
   // Credits that arrived before this point stop waiting (their hurry count is older).
   hurry(stream) { stream.hurry = (stream.hurry ?? 0) + 1; this.wake(stream); }

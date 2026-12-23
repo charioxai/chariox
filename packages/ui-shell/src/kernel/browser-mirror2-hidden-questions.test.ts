@@ -60,3 +60,36 @@ test('row 1905: a copy shown again asks at full pace again', async () => {
   assert.equal(copy.open.filter(entry => !entry.command.flush).length, 8)
   await copy.mirror.close()
 })
+
+const flushes = (copy: Awaited<ReturnType<typeof hangingCopy>>) => copy.open.filter(entry => entry.command.flush)
+
+test('row 1905: the kernel is told of every hide, also when only one question is open or an earlier flush still waits', async () => {
+  const copy = await hangingCopy()
+  copy.hide(); await pause(20)
+  for (const entry of copy.open.slice(1)) entry.end()
+  await pause(20)
+  assert.equal(copy.open.length, 1)
+  copy.hide(); await pause(20)
+  assert.equal(flushes(copy).length, 1, 'one question open: told all the same')
+  copy.show(); await pause(5); copy.hide(); await pause(20)
+  assert.equal(flushes(copy).length, 1, 'the earlier flush still waits')
+  flushes(copy)[0]!.end(); await pause(20)
+  assert.equal(flushes(copy).length, 1, 'told once that is answered')
+  copy.show(); flushes(copy)[0]!.end(); await pause(20)
+  assert.equal(flushes(copy).length, 0, 'a page that is seen again tells nothing')
+  await copy.mirror.close()
+})
+
+test('row 1905: a page that is seen asks on after a flush, however long it was quiet, so the kernel does not take it for a hide', async () => {
+  const copy = await hangingCopy()
+  await pause(3100) // quiet long enough to keep to one question
+  for (const entry of [...copy.open]) entry.end()
+  await pause(50)
+  assert.equal(copy.open.length, 1)
+  const before = copy.open.length
+  void copy.mirror.synchronize().catch(() => {}); await pause(20)
+  const after = copy.open.slice(before)
+  assert.equal(after[0]!.command.flush, true)
+  assert.ok(after.filter(entry => !entry.command.flush).length >= 2, `${after.length} questions`)
+  await copy.mirror.close()
+})

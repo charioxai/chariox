@@ -97,3 +97,53 @@ test("row 1905: questions lost with a dropped connection do not hold places on t
   await link.settle()
   assert.equal(link.ops("mirror_next", "f"), 8)
 })
+
+const hide = (subscription_id: string) => ({ ...read(subscription_id), wait_ms: 0, flush: true })
+
+test("row 1905: hanging Tabs opened and hidden one after the other hold two questions each, however many they are", async () => {
+  const link = connection(), tabs = ["a", "b", "c", "d", "e", "f", "g"]
+  for (const tab of tabs) {
+    for (let credit = 0; credit < 8; credit++) link.ask(read(tab))
+    await link.settle()
+    link.ask(hide(tab))
+    await link.settle()
+    assert.equal([...link.open.values()].filter(command => command.subscription_id === tab && command.flush).length, 1, `the hide of ${tab} reaches the kernel`)
+    // The kernel gives back what queued behind the question the page holds; the flush itself waits for the page too.
+    for (let queued = link.ops("mirror_next", tab) - 2; queued > 0; queued--) link.answer(command => command.subscription_id === tab && !command.flush)
+    await link.settle()
+    for (const seen of tabs.slice(0, tabs.indexOf(tab) + 1)) assert.equal(link.ops("mirror_next", seen), 2, `${seen} after ${tab} was hidden`)
+  }
+  link.ask(read("new")); link.ask(read("new")); link.ask(click)
+  await link.settle()
+  assert.equal(link.ops("mirror_next", "new"), 2, "a page that answers has more than one question")
+  assert.equal(link.ops("mirror_input"), 1)
+  assert.deepEqual(link.refused, [])
+})
+
+test("row 1905: a resend and a reset do not wait for the places of the questions they end", async () => {
+  const link = connection()
+  for (const tab of ["a", "b", "c"]) for (let credit = 0; credit < 8; credit++) link.ask(read(tab))
+  await link.settle()
+  link.ask({ ...read("c"), resend: true })
+  link.ask({ ...read("c"), after_sequence: 0 })
+  await link.settle()
+  const sent = [...link.open.values()].filter(command => command.subscription_id === "c")
+  assert.ok(sent.some(command => command.resend), "the resend left")
+  assert.ok(sent.some(command => command.after_sequence === 0), "the reset left")
+})
+
+test("row 1905: what a page had waiting when it was hidden leaves one at a time; seen again it has its full window", async () => {
+  const link = connection()
+  for (const tab of ["a", "b", "c"]) for (let credit = 0; credit < 8; credit++) link.ask(read(tab))
+  await link.settle()
+  const others = (command: any) => command.subscription_id !== "c", plain = (command: any) => command.subscription_id === "c"
+  link.ask(hide("c"))
+  await link.settle()
+  while (link.ops("mirror_next", "c")) link.answer(plain) // the kernel answers what it has of c
+  for (let place = 0; place < 16; place++) link.answer(others)
+  await link.settle()
+  assert.equal(link.ops("mirror_next", "c"), 1, "places are free, and still one at a time")
+  link.ask(read("c"))
+  await link.settle()
+  assert.ok(link.ops("mirror_next", "c") > 2, "seen again")
+})

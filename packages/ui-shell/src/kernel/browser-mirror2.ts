@@ -4192,7 +4192,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
   if (supportsPointerCursor(transport.protocolVersion)) renderer.frameCursor = async (x, y) => String(((await request({ op: 'pointer_cursor', tab_id: binding.tab_id, generation: binding.generation, x, y })) as { cursor?: unknown }).cursor)
   if (handlers.regions) renderer.bindRegions?.(subscription_id, handlers.regions, (id, action) => handlers.regionInput?.(id, action) ?? false)
   renderer.onInputDropped = why => handlers.diagnostic?.('mirror_input_dropped', `input_${why}`, renderer.sequence ?? 0)
-  renderer.onPositionDue = () => { if (!closed && applied > 0) credit(true) }
+  renderer.onPositionDue = () => { if (!closed && applied > 0) { credit(true); askOn() } }
   renderer.onTiming = sample => { if (sample.stage === 'mirror_navigation_paint') releasePriority(); handlers.timing?.(sample) }
   try { await readyPromise } catch (error) { releasePriority(); releaseRetention(); renderer.close(); await request({ op: 'mirror_close', subscription_id, generation: binding.generation }).catch(() => {}); throw error }
   // Notify consumers when the empty-page timer presents the last applied
@@ -4307,6 +4307,8 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
       })
       .finally(() => { outstanding.splice(outstanding.indexOf(entry), 1); if (outstanding[0] && !outstanding[0].oldestAt) outstanding[0].oldestAt = performance.now(); if (resend) resendOutstanding = false; inflight--; if (!closed) { if (failures) setTimeout(fill, Math.min(4000, 250 * 2 ** (failures - 1))); else queueMicrotask(fill) } })
   }
+  // Row 1905: the kernel takes a flush for a hide unless several questions follow it, so a page that is seen asks on.
+  const askOn = (): void => { if (applied > 0 && liveCredits?.() !== 1) { activeAt = performance.now(); fill() } }
   // Pipelined credits start once a snapshot is applied; a reset or a resend is a single credit and never waits
   // behind credits in flight (the kernel ends their wait).
   const fill = (): void => {
@@ -4344,8 +4346,9 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
     fill()
   }
   // A page that hangs answers no flush either: hiding and showing it again and again must not leave one behind each time.
-  let ending = false
-  const endWaits = (mirror: { synchronize(): Promise<Mirror2Packet> }): void => { if (ending) return; ending = true; void mirror.synchronize().catch(() => {}).finally(() => { ending = false }) }
+  // A hide that finds one still open is told once that is answered, if the page is still hidden then.
+  let ending = false, hideUntold = false
+  const endWaits = (mirror: { synchronize(): Promise<Mirror2Packet>; rest(): void }): void => { if (ending) return; ending = true; void mirror.synchronize().catch(() => {}).finally(() => { ending = false; if (hideUntold && liveCredits?.() === 1) mirror.rest() }) }
   const firstWait=setTimeout(()=>{if(!closed&&!applied)handlers.diagnostic?.("mirror_first_packet_wait","no_applied_packet",0)},8000)
   return {
     renderer,
@@ -4354,7 +4357,9 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
     async synchronize(): Promise<Mirror2Packet> {
       if (closed) throw Error('mirror closed')
       const includes = renderer.rootScrollIncluded
-      const wire = await request({op:'mirror_next',subscription_id,generation:binding.generation,after_sequence:applied,drift_nodes:[],wait_ms:0,flush:true}) as Mirror2WirePacket
+      const asked = request({op:'mirror_next',subscription_id,generation:binding.generation,after_sequence:applied,drift_nodes:[],wait_ms:0,flush:true})
+      askOn()
+      const wire = await asked as Mirror2WirePacket
       if (!wire || wire.wire !== 2 || !Number.isSafeInteger(wire.sequence) || wire.sequence <= 0) throw Error('foreign mirror packet')
       if (wire.sequence > applied) { buffered.set(wire.sequence,wire); if (includes !== undefined) included.set(wire.sequence,includes) }
       await drain()
@@ -4374,8 +4379,8 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
       if (outstanding.some(entry => entry.wait > waitMs)) endWaits(this)
       fill()
     },
-    /** Row 1905: the page is hidden. One flush ends the questions of its window; there is none to end when only one is open. */
-    rest() { if (!closed && outstanding.length > 1) endWaits(this) },
+    /** Row 1905: the page is hidden. One flush ends the questions of its window and tells the kernel that nobody sees this copy. */
+    rest() { hideUntold = ending; if (!closed) endWaits(this) },
     async close(options?:{preserveFrame?:boolean}) { releasePriority(); releaseRetention(); clearTimeout(firstWait); if (!closed) { closed = true; inflater?.close() } renderer.close(options); await closeRemote() },
     takeover: () => request({ op: 'display_takeover', tab_id: binding.tab_id, generation: binding.generation }),
     release: () => request({ op: 'display_release', tab_id: binding.tab_id, generation: binding.generation }),

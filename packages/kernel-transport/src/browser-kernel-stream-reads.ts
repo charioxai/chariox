@@ -7,16 +7,22 @@
 const READ_PLACES = 24
 /** Page copies that already wait for an answer share this many; the rest is for a copy that has no question open yet. */
 const COPY_PLACES = 16
+/** A copy's flush, resend and reset end the questions it has open, so they never wait for the places those hold. A copy has at
+ * most one of each open; past this many reads they wait too, and a person's actions keep the last places. */
+const URGENT_PLACES = 28
 
-type Command = { op?: unknown; subscription_id?: unknown; command?: Command }
-type Read = { readonly copy: string | null; readonly commandId: string }
+type Command = { op?: unknown; subscription_id?: unknown; after_sequence?: unknown; flush?: unknown; resend?: unknown; command?: Command }
+type Read = { readonly copy: string | null; readonly commandId: string; readonly flush: boolean; readonly urgent: boolean; /** Asked before its copy's flush, and not sent yet. */ outdated: boolean }
 
 /** The read a request is, or null for a request that is no read. */
 function streamRead(request: unknown, commandId: string): Read | null {
   const outer = (request as { KernelBrowser?: { command?: Command } } | null)?.KernelBrowser?.command
   const command = outer?.op === "room" ? outer.command : outer
-  if (command?.op === "mirror_next") return { copy: String(command.subscription_id), commandId }
-  return command?.op === "display_next" || command?.op === "state_wait" ? { copy: null, commandId } : null
+  if (command?.op === "mirror_next") {
+    const flush = command.flush === true
+    return { copy: String(command.subscription_id), commandId, flush, urgent: flush || command.resend === true || command.after_sequence === 0, outdated: false }
+  }
+  return command?.op === "display_next" || command?.op === "state_wait" ? { copy: null, commandId, flush: false, urgent: false, outdated: false } : null
 }
 
 export class BrowserKernelStreamReads {
@@ -30,6 +36,9 @@ export class BrowserKernelStreamReads {
   run<T>(request: unknown, commandId: string, signal: AbortSignal | undefined, send: () => Promise<T>): Promise<T> {
     const read = streamRead(request, commandId)
     if (!read) return send()
+    // A flush ends only what the kernel already has. What its copy still has waiting here goes one at a time from then on: a
+    // hidden page that hangs would fill the places again. A new question means the page is seen and asks at full pace.
+    if (read.copy !== null) for (const { read: other } of this.waiting) if (other.copy === read.copy && !other.urgent && (read.flush || !read.urgent)) other.outdated = read.flush
     const sent = (): Promise<T> => { this.open.add(read); return send().finally(() => { this.open.delete(read); this.next() }) }
     if (this.admits(read)) return sent()
     return new Promise<T>((resolve, reject) => {
@@ -49,7 +58,8 @@ export class BrowserKernelStreamReads {
       if (other.copy !== null) copies++
       if (other.copy !== null && other.copy === read.copy) own = true
     }
-    return open < READ_PLACES && (read.copy === null || !own || copies < COPY_PLACES)
+    if (read.urgent) return open < URGENT_PLACES
+    return open < READ_PLACES && (read.copy === null || !own || !read.outdated && copies < COPY_PLACES)
   }
 
   private next(): void {

@@ -80,3 +80,44 @@ test('row 1905: the shown Tab never gives way, however old its copy is, and nobo
     await assert.rejects(it.copy('t0', 'terminal:last'), /negotiation bounds/, 'eight viewers of the shown Tab: the bound stays');
   } finally { it.close(); }
 });
+
+/** The same browser with viewers: a seen page has several questions open, a hidden one sends a flush and keeps to one. */
+function viewers(tabs) {
+  const it = browser(tabs), ids = new Map(); let command = 0;
+  it.service.v2.packet = async stream => { await sleep(1); return { sequence: ++stream.issued }; };
+  const ask = (tab, more) => it.service.next({ subscription_id: ids.get(tab), generation: 1, after_sequence: 1, wait_ms: 1000, command_id: `q${++command}`, ...more }, 'terminal:a');
+  const see = tab => Promise.all([ask(tab), ask(tab), ask(tab)]), flush = tab => ask(tab, { wait_ms: 0, flush: true });
+  return { ...it, see, async card(tab) { ids.set(tab, await it.copy(tab)); await see(tab); }, async open(tab) { ids.set(tab, await it.show(tab)); await see(tab); }, async warm(tab) { ids.set(tab, await it.copy(tab)); await ask(tab); },
+    async hide(tab) { await flush(tab); await ask(tab); }, async handover(tab) { await Promise.all([flush(tab), see(tab)]); } };
+}
+
+test('row 1905: a page seen in a card or a second pane keeps its copy while hidden ones, all newer, give way', async () => {
+  const tabs = Array.from({ length: 12 }, (_, n) => `t${n}`), it = viewers(['card', ...tabs]);
+  try {
+    await it.open('t0'); await it.card('card'); await it.hide('t0');
+    for (const tab of tabs.slice(1)) { await it.open(tab); if (tab !== 't11') await it.hide(tab); }
+    assert.deepEqual(it.copies(), ['card', ...tabs.slice(5)]);
+  } finally { it.close(); }
+});
+
+test('row 1905: the copy hidden longest ago goes first, one seen again or asked for a handover counts as seen', async () => {
+  const tabs = Array.from({ length: 11 }, (_, n) => `t${n}`), it = viewers(tabs);
+  try {
+    for (const tab of tabs.slice(0, 8)) await it.open(tab);
+    for (const tab of ['t5', 't0', 't3', 't1']) await it.hide(tab);
+    await it.see('t0'); await it.handover('t2');
+    await it.open('t8'); assert.deepEqual(it.copies(), ['t0', 't1', 't2', 't3', 't4', 't6', 't7', 't8'], 't5 was hidden first');
+    await it.open('t9'); assert.deepEqual(it.copies(), ['t0', 't1', 't2', 't4', 't6', 't7', 't8', 't9'], 't0 is seen again, so t3 is next');
+    await it.open('t10'); assert.ok(!it.copies().includes('t1') && it.copies().includes('t2'), 'a flush of a page that is seen is no hide');
+  } finally { it.close(); }
+});
+
+test('row 1905: a copy warmed and never seen gives way before a page somebody looks at', async () => {
+  const it = viewers(['card', 'front', 'w1', 'w2', 'w3', 'w4', 'w5', 'w6', 'new', 'newer']);
+  try {
+    await it.card('card'); await it.open('front');
+    for (let n = 1; n < 7; n++) await it.warm(`w${n}`);
+    await it.open('new');
+    assert.deepEqual(it.copies(), ['card', 'front', 'w2', 'w3', 'w4', 'w5', 'w6', 'new']);
+  } finally { it.close(); }
+});
