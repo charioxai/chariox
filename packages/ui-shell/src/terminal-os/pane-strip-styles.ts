@@ -69,16 +69,18 @@ export const paneStripStyles = `
 .terminal-os .room-agent-item:is(:hover, :focus-within, .menu-open) .room-agent-state .agent-dot { animation-play-state: paused; }
 .terminal-os .room-agent-menu-trigger:hover, .terminal-os .room-agent-menu-trigger[aria-expanded="true"] { background: var(--surface-hover); color: var(--ink); }
 .terminal-os .room-agent-item.menu-open > .room-agent-row { background: var(--surface-hover); color: var(--ink); }
-.terminal-os .inner-panel-collapsed .room-agent-row { position: relative; width: 100%; min-height: var(--touch-target); height: var(--touch-target); grid-template-rows: auto auto; align-content: center; justify-items: center; gap: calc(var(--density-pad-block) / 2); padding: var(--density-pad-block) 0; border: var(--rule); border-color: color-mix(in srgb, var(--line) 58%, transparent); border-radius: var(--density-radius); background: color-mix(in srgb, var(--panel) 65%, transparent); transition: background calc(var(--ms) * 120) ease, border-color calc(var(--ms) * 120) ease; }
+.terminal-os .inner-panel-collapsed .room-agent-row { position: relative; width: 100%; min-height: var(--touch-target); height: var(--touch-target); grid-template-columns: auto auto; grid-template-rows: auto auto; align-content: center; justify-content: center; align-items: center; justify-items: center; column-gap: calc(var(--px) * 3); row-gap: calc(var(--density-pad-block) / 2); padding: var(--density-pad-block) calc(var(--px) * 2); border: var(--rule); border-color: color-mix(in srgb, var(--line) 58%, transparent); border-radius: var(--density-radius); background: color-mix(in srgb, var(--panel) 65%, transparent); transition: background calc(var(--ms) * 120) ease, border-color calc(var(--ms) * 120) ease; }
 .terminal-os .inner-panel-collapsed .room-agent-row:hover { border-color: color-mix(in srgb, var(--line) 90%, var(--ink)); background: var(--surface-hover); }
 .terminal-os .inner-panel-collapsed .room-agent-row.active { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--surface-selected)); outline: 0; }
-.terminal-os .inner-panel-collapsed .room-agent-row .compact-item-initial { display: block; font-weight: 600; line-height: 1.25; color: var(--ink); }
+.terminal-os .inner-panel-collapsed .room-agent-row .compact-item-initial { grid-column: 1; grid-row: 1; display: block; font-weight: 600; line-height: 1.25; color: var(--ink); }
+.terminal-os .inner-panel-collapsed .room-agent-row[data-status="idle"] .compact-item-initial { grid-column: 1 / -1; }
 .terminal-os .inner-panel-collapsed .room-agent-content, .terminal-os .inner-panel-collapsed .room-agent-primary { display: contents; }
 .terminal-os .inner-panel-collapsed .room-agent-primary > strong, .terminal-os .inner-panel-collapsed .room-agent-state time, .terminal-os .inner-panel-collapsed .room-agent-worktree, .terminal-os .inner-panel-collapsed .room-agent-route, .terminal-os .inner-panel-collapsed .room-agent-menu-trigger { display: none; }
-.terminal-os .inner-panel-collapsed .room-agent-state { position: absolute; top: var(--density-pad-block); right: var(--density-pad-block); width: auto; height: auto; display: grid; grid-template-columns: auto; place-items: center; }
-.terminal-os .inner-panel-collapsed .room-agent-state .agent-dot { grid-area: 1 / 1; outline: calc(var(--px) * 2) solid var(--paper); }
+.terminal-os .inner-panel-collapsed .room-agent-state { position: static; grid-column: 2; grid-row: 1; width: auto; height: auto; display: grid; grid-template-columns: auto; place-items: center; }
+.terminal-os .inner-panel-collapsed .room-agent-row[data-status="idle"] .room-agent-state { display: none; }
+.terminal-os .inner-panel-collapsed .room-agent-state .agent-dot { grid-area: 1 / 1; outline: 0; }
 .terminal-os .inner-panel-collapsed .room-agent-item:is(:hover, :focus-within, .menu-open) .room-agent-state { visibility: visible; }
-.terminal-os .inner-panel-collapsed .room-agent-secondary { display: grid; grid-template-columns: auto; justify-content: center; }
+.terminal-os .inner-panel-collapsed .room-agent-secondary { grid-column: 1 / -1; grid-row: 2; display: grid; grid-template-columns: auto; justify-content: center; }
 .terminal-os .room-agent-menu .agent-option-row { grid-template-columns: minmax(0, 1fr) var(--nav-compact-icon-size); cursor: var(--cursor-pointer); text-align: left; }
 .terminal-os .room-agent-menu .agent-option-row > span { color: var(--ink); }
 .terminal-os .room-agent-menu .agent-option-row > .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); justify-self: end; }

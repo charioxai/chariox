@@ -62,10 +62,10 @@ export const subAgentStyles = `
 .terminal-os .inner-panel-collapsed .sub-agent-tree-row { grid-template-columns: minmax(0, 1fr); padding: 0; }
 .terminal-os .inner-panel-collapsed .sub-agent-tree-toggle,
 .terminal-os .inner-panel-collapsed .sub-agent-tree-name { display: none; }
-.terminal-os .inner-panel-collapsed .sub-agent-tree-open { position: relative; min-height: 36px; justify-content: center; padding: 2px 0; border: 1px solid transparent; }
+.terminal-os .inner-panel-collapsed .sub-agent-tree-open { position: relative; min-height: 36px; justify-content: center; align-items: center; gap: calc(var(--px) * 3); padding: 2px calc(var(--px) * 2); border: 1px solid transparent; }
 .terminal-os .inner-panel-collapsed .sub-agent-tree-open.active { border-color: color-mix(in srgb, var(--accent) 42%, var(--line)); }
 .terminal-os .inner-panel-collapsed .sub-agent-tree-open .compact-item-initial { display: block; font-weight: 600; color: var(--ink); }
-.terminal-os .inner-panel-collapsed .sub-agent-tree-state { position: absolute; top: var(--density-pad-block); right: var(--density-pad-block); width: auto; height: auto; }
+.terminal-os .inner-panel-collapsed .sub-agent-tree-state { position: static; width: auto; height: auto; }
 
 /* Reduced 7-item footer on the Sub-agents sub-view. */
 .terminal-os .room-window-footer[data-sub-agents-footer] { justify-content: flex-start; }

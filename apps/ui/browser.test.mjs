@@ -224,3 +224,57 @@ test("the terminal screen uses the really computed pixel text size without overl
     await page.close()
   }
 })
+
+// Row 1718: In the Room's collapsed narrow rail, the red E error badge gets its own place beside the agent's initial instead of overlapping it.
+test("collapsed Room agent rail keeps error mark separate from the agent initial at 14px and 20px", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const { paneStripStyles } = await import("@chariox/ui-shell/terminal-os/pane-strip-styles")
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+  for (const spec of [
+    { name: "phone-390-14px", textSize: "14px" },
+    { name: "phone-390-20px", textSize: "20px" },
+  ]) {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
+    await page.setContent(`<!doctype html><html data-theme="light"><head><style>${terminalOsStyles}\n${paneStripStyles}</style></head>
+      <body style="margin:0"><div class="terminal-os" data-look="opal-light" style="--ui-text:${spec.textSize};--ui-text-user:${spec.textSize};font-size:${spec.textSize}">
+        <div class="shell variant-a">
+          <section class="room-shell inner-panel-collapsed" style="display:grid;grid-template-columns:42px minmax(0,1fr);width:390px">
+            <aside class="inner-panel">
+              <div class="room-section-items">
+                <div class="room-agent-item">
+                  <button type="button" class="inner-list-row nav-row nav-row-compact room-agent-row" data-room-agent="a1" data-status="error">
+                    <span class="compact-item-initial">W</span>
+                    <span class="room-agent-content">
+                      <span class="room-agent-primary" data-active-dot="true">
+                        <strong>Worker4</strong>
+                        <span class="room-agent-state"><span class="agent-dot error">E</span></span>
+                      </span>
+                      <span class="room-agent-secondary"><span class="room-agent-provider">*</span></span>
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </aside>
+          </section>
+        </div>
+      </div></body></html>`)
+    const report = await page.evaluate(() => {
+      const row = document.querySelector(".room-agent-row").getBoundingClientRect()
+      const initial = document.querySelector(".compact-item-initial").getBoundingClientRect()
+      const state = document.querySelector(".room-agent-state").getBoundingClientRect()
+      return {
+        rowRight: Math.round(row.right),
+        initialLeft: Math.round(initial.left),
+        initialRight: Math.round(initial.right),
+        stateLeft: Math.round(state.left),
+        stateRight: Math.round(state.right),
+        overlaps: initial.right > state.left + 0.5 && initial.left < state.right - 0.5 && initial.bottom > state.top + 0.5 && initial.top < state.bottom - 0.5,
+      }
+    })
+    assert.equal(report.overlaps, false, `${spec.name} red E must not overlap initial W (${JSON.stringify(report)})`)
+    assert.ok(report.stateRight <= report.rowRight + 1, `${spec.name} error mark must stay inside the collapsed row (${JSON.stringify(report)})`)
+    await page.close()
+  }
+})
