@@ -637,7 +637,7 @@ export const prototypeStyles = `
 .terminal-os .agent-option-row strong .icon { margin-right: 0; flex: 0 0 auto; }
 .terminal-os .agent-option-row:has(> .agent-option-after-turn) { row-gap: calc(var(--density-pad-block) / 2); }
 .terminal-os .agent-option-row:has(> .agent-option-after-turn) > .icon { grid-column: 3; grid-row: 1; }
-.terminal-os .agent-option-row > .agent-option-after-turn { grid-column: 1 / 3; grid-row: 2; justify-self: end; color: var(--muted); font-size: var(--ui-text-small, 0.85em); line-height: 1.2; white-space: nowrap; }
+.terminal-os .agent-option-row > .agent-option-after-turn { grid-column: 1 / 3; grid-row: 2; justify-self: end; color: var(--muted); line-height: 1.2; white-space: nowrap; }
 .terminal-os .prompt-settings-collapsed { display: none; width: 100%; min-width: 0; align-items: center; gap: 1px; }
 .terminal-os .prompt-settings-compact { display: none; width: calc(var(--nav-compact-icon-size) + var(--density-pad-inline) + var(--density-pad-inline)); height: var(--density-row-compact); padding: 0; place-items: center; border: 0; border-radius: var(--density-radius); background: transparent; color: var(--muted); cursor: pointer; }
 .terminal-os .prompt-settings-compact .provider-icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); }
