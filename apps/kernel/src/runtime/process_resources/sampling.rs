@@ -783,15 +783,32 @@ impl ProcessTree {
         commands
     }
 
+    /// The processes of each command the harness itself started, by its top process: a shell
+    /// with all its jobs is one here, also where each job is a command of its own.
+    pub fn whole_commands(&self, samples: &[ProcessSample]) -> BTreeMap<u32, Vec<u32>> {
+        let mut commands = BTreeMap::<u32, Vec<u32>>::new();
+        for sample in samples {
+            let top = self.top_through(sample.pid, true);
+            if !self.harness.contains(&top) {
+                commands.entry(top).or_default().push(sample.pid);
+            }
+        }
+        commands
+    }
+
     /// The command a process belongs to.
     fn top(&self, pid: u32) -> u32 {
+        self.top_through(pid, false)
+    }
+
+    fn top_through(&self, pid: u32, launchers: bool) -> u32 {
         let mut top = pid;
         for _ in 0..self.parents.len() {
             match self.parents.get(&top) {
                 Some(parent)
                     if !self.harness.contains(&top)
                         && !self.harness.contains(parent)
-                        && !self.launchers.contains_key(parent)
+                        && (launchers || !self.launchers.contains_key(parent))
                         && self.owned.contains_key(parent) =>
                 {
                     top = *parent

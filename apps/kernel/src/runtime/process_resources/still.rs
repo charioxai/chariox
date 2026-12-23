@@ -11,7 +11,7 @@ use super::{observation_for_key, Observation, ProcessSample};
 /// How long no process of a command may have run for the person and the parent to hear of it.
 pub(crate) const STILL_AFTER_MS: u64 = 10 * 60 * 1000;
 /// How often the processes are looked at: a look reads two small files per process.
-const LOOK_EVERY_MS: u64 = 15_000;
+const LOOK_EVERY_MS: u64 = if cfg!(test) { 300 } else { 15_000 };
 
 /// What the processor did for a process so far: its time, and how often it was switched to.
 type Ran = (u64, u64);
@@ -23,7 +23,9 @@ pub(super) struct Watch {
     commands: BTreeMap<u32, Seen>,
 }
 
-struct Seen {
+/// What each process of a command did so far, and since when none of them did more.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Seen {
     ran: BTreeMap<u32, Ran>,
     since_ms: u64,
 }
@@ -33,14 +35,15 @@ impl Watch {
         now_ms.saturating_sub(self.looked_at_ms) >= LOOK_EVERY_MS
     }
 
-    /// Looks at `commands` (each with its processes) and returns since when each stands still.
+    /// Looks at `commands` and returns since when each stands still. Each is a whole command with
+    /// all its jobs: the shell of a pipeline, and its `tail`, rightly wait while a build runs.
     pub(super) fn look(
         &mut self,
-        commands: &[(u32, Vec<u32>)],
+        commands: BTreeMap<u32, Vec<u32>>,
         samples: &[ProcessSample],
         now_ms: u64,
         ran: impl Fn(u32) -> Option<Ran>,
-    ) -> BTreeMap<u32, u64> {
+    ) -> BTreeMap<u32, Seen> {
         self.looked_at_ms = now_ms;
         let mut before = std::mem::take(&mut self.commands);
         for (command, pids) in commands {
@@ -55,15 +58,12 @@ impl Watch {
                 .filter(|_| !sleeps);
             let Some(ran) = read else { continue };
             let since_ms = before
-                .remove(command)
+                .remove(&command)
                 .filter(|seen| seen.ran == ran)
                 .map_or(now_ms, |seen| seen.since_ms);
-            self.commands.insert(*command, Seen { ran, since_ms });
+            self.commands.insert(command, Seen { ran, since_ms });
         }
-        self.commands
-            .iter()
-            .map(|(command, seen)| (*command, seen.since_ms))
-            .collect()
+        self.commands.clone()
     }
 }
 
@@ -120,35 +120,46 @@ fn still_command(
 ) -> Option<StillCommand> {
     let sample_of = |pid: u32| observation.samples.iter().find(|sample| sample.pid == pid);
     observation
-        .commands
+        .still
         .iter()
-        .filter(|command| !command.root)
-        // One the kernel itself holds or paused is told as that.
-        .filter(|command| {
-            !observation.frozen.contains_key(&command.pid)
-                && observation
-                    .admission
-                    .get(&command.pid)
-                    .is_none_or(|entry| entry.wait.is_none())
-        })
-        .filter_map(|command| {
-            let since_ms = *observation.still.get(&command.pid)?;
-            let sample = sample_of(command.pid).filter(|sample| !sample.outlived)?;
-            if now_ms.saturating_sub(since_ms) < STILL_AFTER_MS
+        .filter_map(|(top, seen)| {
+            let sample = sample_of(*top).filter(|sample| !sample.outlived)?;
+            if now_ms.saturating_sub(seen.since_ms) < STILL_AFTER_MS
                 || sample.sampled_at_ms.saturating_sub(sample.age_ms) < started_after_ms
             {
                 return None;
             }
-            // What stands still is the program, not the shell around it.
-            let runs = super::admission::arguments_of(command.effective)
+            let parts = observation
+                .commands
+                .iter()
+                .filter(|command| seen.ran.contains_key(&command.pid))
+                .collect::<Vec<_>>();
+            // One the kernel itself holds or paused is told as that.
+            if parts.iter().any(|command| {
+                command.root
+                    || observation.frozen.contains_key(&command.pid)
+                    || observation
+                        .admission
+                        .get(&command.pid)
+                        .is_some_and(|entry| entry.wait.is_some())
+            }) {
+                return None;
+            }
+            // What stands still is the program, not the shell around it; of several jobs the
+            // whole line, as the agent wrote it.
+            let shown = match parts[..] {
+                [command] => command.effective,
+                _ => *top,
+            };
+            let runs = super::admission::arguments_of(shown)
                 .map(|argv| super::command_line(&argv))
                 .filter(|line| !line.is_empty())
-                .or_else(|| sample_of(command.effective).map(|sample| sample.command.clone()))
+                .or_else(|| sample_of(shown).map(|sample| sample.command.clone()))
                 .unwrap_or_else(|| sample.command.clone());
             Some(StillCommand {
                 process_id: sample.process_id.clone(),
                 command: crate::secret_redaction::redact_secrets(&runs).into_owned(),
-                since_ms,
+                since_ms: seen.since_ms,
             })
         })
         .min_by_key(|command| command.since_ms)
@@ -184,16 +195,21 @@ mod tests {
             sample(30, "make"),
             sample(40, "gone"),
         ];
-        let commands = [
+        let commands = BTreeMap::from([
             (10, vec![10, 11]),
             (20, vec![20, 21]),
             (30, vec![30]),
             (40, vec![40]),
-        ];
+        ]);
+        let since = |seen: BTreeMap<u32, Seen>| {
+            seen.into_iter()
+                .map(|(top, seen)| (top, seen.since_ms))
+                .collect::<BTreeMap<_, _>>()
+        };
         let mut watch = Watch::default();
         assert!(watch.due(LOOK_EVERY_MS));
         let look = |watch: &mut Watch, now: u64| {
-            watch.look(&commands, &samples, now, |pid| match pid {
+            watch.look(commands.clone(), &samples, now, |pid| match pid {
                 30 => Some((5, now)),
                 40 => None,
                 _ => Some((5, 7)),
@@ -201,18 +217,70 @@ mod tests {
         };
         let first = 1_000_000;
         look(&mut watch, first);
-        assert!(!watch.due(first + 1_000));
+        assert!(!watch.due(first + LOOK_EVERY_MS - 1));
         let later = look(&mut watch, first + STILL_AFTER_MS);
         // The search waits; the sleep ends by itself; the build ran; the last cannot be read.
         assert_eq!(
-            later,
+            since(later),
             BTreeMap::from([(10, first), (30, first + STILL_AFTER_MS)])
         );
         // A part of a command that begins or ends is the command going on.
-        let went_on = watch.look(&[(10, vec![10])], &samples, first + 2_000_000, |_| {
-            Some((5, 7))
-        });
-        assert_eq!(went_on, BTreeMap::from([(10, first + 2_000_000)]));
+        let only = BTreeMap::from([(10, vec![10])]);
+        let went_on = watch.look(only, &samples, first + 2_000_000, |_| Some((5, 7)));
+        assert_eq!(since(went_on), BTreeMap::from([(10, first + 2_000_000)]));
+    }
+
+    /// Two tool calls side by side, each a pipeline: in one a job works and `tail` is quiet, in
+    /// the other nothing runs. The shell and `tail` of the first must not count as standing still.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn row1964_a_quiet_part_of_a_working_pipeline_does_not_stand_still() {
+        use std::process::Stdio;
+        let mut provider = crate::process_spawn::command("sh")
+            .args([
+                "-c",
+                "exec 3<&0; sh -c 'cat | tail -n 5' <&3 & sh -c 'timeout 40 sh -c \"while :; do :; done\" | tail -n 7' & wait",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let domain = super::super::PreparedDomain::for_tests()
+            .start(provider.id())
+            .unwrap();
+        let key = "row1964-pipelines";
+        domain.bind_key(key);
+        let mut told = None;
+        for _ in 0..200 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let since = {
+                let state = observation_for_key(key).expect("watched");
+                let observation = state.lock().unwrap();
+                let mut since = observation
+                    .still
+                    .values()
+                    .map(|seen| seen.since_ms)
+                    .collect::<Vec<_>>();
+                since.sort_unstable();
+                since
+            };
+            // Both are seen, and one of them has run again since the other stopped.
+            if let [quiet, works] = since[..] {
+                if works > quiet + 2 * LOOK_EVERY_MS {
+                    told = Some((
+                        still_command_for_key(key, 0, quiet + STILL_AFTER_MS - 1),
+                        still_command_for_key(key, 0, quiet + STILL_AFTER_MS),
+                    ));
+                    break;
+                }
+            }
+        }
+        provider.kill().unwrap();
+        provider.wait().unwrap();
+        drop(domain);
+        let (before, after) = told.expect("each pipeline is one command");
+        assert_eq!(before, None);
+        assert_eq!(after.expect("one stands still").command, "cat | tail -n 5");
     }
 
     #[cfg(target_os = "linux")]

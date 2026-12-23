@@ -86,7 +86,9 @@ impl KernelRuntimeState {
                 let Some(current) = activity.get(agent.id()) else {
                     continue;
                 };
-                if let Some(notice) = stall_notice(&room, agent.id(), current, now) {
+                let notice = stall_notice(&room, agent.id(), current, now)
+                    .filter(|notice| notice.still.is_some() || current.liveness.stalled);
+                if let Some(notice) = notice {
                     stalled.insert(agent.id().to_owned(), notice);
                 }
             }
@@ -333,7 +335,7 @@ fn stall_notice(
         return None;
     }
     let (quiet_since_ms, still) = match wait.kind {
-        AgentWaitKind::Provider if activity.liveness.stalled => (wait.since_ms, None),
+        AgentWaitKind::Provider => (wait.since_ms, None),
         // Only a command of the tool call the turn waits for: a server that a tool started
         // earlier may rightly stand still.
         AgentWaitKind::Tool if now.saturating_sub(wait.since_ms) >= STALLED_AFTER_MS => {

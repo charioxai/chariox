@@ -1053,15 +1053,16 @@ impl PreparedDomain {
                     .filter(|(_, entry)| entry.wait.is_some())
                     .map(|(pid, _)| *pid)
                     .collect::<std::collections::BTreeSet<_>>();
-                let grouped = tree.commands(&samples);
                 let stands_still = still.due(sampled_at).then(|| {
-                    let commands = grouped
-                        .iter()
-                        .map(|(pid, (_, pids))| (*pid, pids.clone()))
-                        .collect::<Vec<_>>();
-                    still.look(&commands, &samples, sampled_at, still::ran)
+                    still.look(
+                        tree.whole_commands(&samples),
+                        &samples,
+                        sampled_at,
+                        still::ran,
+                    )
                 });
-                let commands = grouped
+                let commands = tree
+                    .commands(&samples)
                     .into_iter()
                     .map(|(pid, (resident, pids))| {
                         let writes = pids.iter().filter_map(|pid| written.get(pid)).sum();
@@ -1848,8 +1849,8 @@ struct Observation {
     outside_ended: bool,
     samples: Vec<ProcessSample>,
     commands: Vec<pool::CommandUse>,
-    /// Per command: since when none of its processes ran.
-    still: std::collections::BTreeMap<u32, u64>,
+    /// Per command of the harness, with all its jobs: since when none of its processes ran.
+    still: std::collections::BTreeMap<u32, still::Seen>,
     disk_writes: std::collections::BTreeMap<u32, Vec<disk_use::VolumeWrites>>,
     /// Admission per command, by the command's top process.
     admission: std::collections::BTreeMap<u32, admission::Entry>,
