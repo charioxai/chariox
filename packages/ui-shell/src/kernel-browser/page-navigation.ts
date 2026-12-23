@@ -242,11 +242,11 @@ export class BrowserNavigationTransition {
   if(this.historyPaintPending!==packet.document_id)this.historyPaintPending=undefined
   this.beginDocument(packet.document_id)
  }
- /** Attaches and parks the Tab display before the first navigation needs it. "busy": an attempt or a switch is still under way, look again later; "done": it is there, or can never be. */
- warm(allowHistory = false): "started" | "busy" | "done" {
-  if(this.closed||this.displayless||this.warmRefused)return "done"
-  if(this.warming||this.running||(this.active&&!(allowHistory&&this.showingHistory)))return "busy"
-  if(this.display)return "done"
+ /** Pre-attach and park the Tab display after initial mirror paint so the first navigation avoids a cold subscribe RTT. */
+ /** Prepares the parked Tab display. True while it is still missing and asking again can help. */
+ warm(allowHistory = false): boolean {
+  if(this.closed||(this.active&&!(allowHistory&&this.showingHistory))||this.display||this.running||this.displayless||this.warmRefused)return false
+  if(this.warming)return true
   this.warming=this.options.attach().then(async display=>{
    if(this.closed||this.display){await display.close({preserveFrame:true}).catch(()=>{});return}
    if(!display.tabDisplay||!display.park){
@@ -256,7 +256,7 @@ export class BrowserNavigationTransition {
    this.display=display
    if(!this.active||this.showingHistory){await display.park(true).catch(()=>{});if(!this.closed&&this.display===display&&(!this.active||this.showingHistory)&&!this.running&&!this.pending){this.noteParked();this.watch(display)}}
   },error=>{this.warmRefused=regionNeverBinds(error)||tabVideoIsOff(error)/* else asked again; an actual navigation attaches by itself */}).finally(()=>{this.warming=undefined})
-  return "started"
+  return true
  }
  private markSuperseded(documentId: string | undefined): void {
   if(!documentId)return
