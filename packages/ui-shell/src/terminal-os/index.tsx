@@ -116,7 +116,7 @@ import type { LinkCarriers } from "./link-developer-tool.js"
 import { LinkCarriersContext } from "./link-carriers-context.js"
 import { useWindowClose } from "./use-window-close.js"
 import { ProviderUsage } from "./provider-usage.js"
-import { useCompact, useOverlayPanel } from "./use-compact.js"
+import { compactScreen, useCompact, useOverlayPanel } from "./use-compact.js"
 import { usePhoneKeyboard } from "./use-phone-keyboard.js"
 import { LocalDeviceKernelContext } from "./use-dictation.js"
 import { startTalkEvent, unfoldPromptEvent } from "./use-phone-prompt.js"
@@ -201,6 +201,8 @@ export type TerminalOsOptions = {
   readonly assistants?: AssistantsController
 }
 
+const phoneLookWaitMs = 1000
+
 export function startTerminalOs(document: Document, options: TerminalOsOptions): () => void {
   const app = document.getElementById("app")
   if (!app) throw new Error("The Chariox document has no #app element to mount the Web terminal in")
@@ -219,13 +221,17 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
   // Attach at its final size so panes can measure before the existing startup surface is replaced.
   root.style.visibility = "hidden"
   app.append(root)
+  // The phone's own rules come with its bar. Without them the page shows once in the desktop's shape and then moves, so its first picture waits for them, but not for long.
+  const phoneLook = document.defaultView?.matchMedia?.(compactScreen).matches && !windowPopoutTarget(document.URL)
+    ? Promise.race([phoneBarChunk.load().catch(() => {}), new Promise<void>(late => { setTimeout(late, phoneLookWaitMs) })])
+    : null
   let revealed = false
   const reveal = () => { if (disposed || revealed) return; revealed = true; app.replaceChildren(root); root.style.removeProperty("visibility"); app.inert = false; app.removeAttribute("aria-hidden"); document.documentElement.dataset.terminalBoot = "ready"; document.querySelector("[data-terminal-boot-placeholder]")?.remove(); document.querySelector("[data-terminal-loading-delay]")?.remove() }
   const reactRoot = createRoot(root)
   let disposed = false
   // Owned here, not by a render: the first render opens the remembered Rooms, and React may start that render over, which must reuse them.
   const roomViews = new RoomViewRegistry()
-  const shell = <RoomViewRegistryContext.Provider value={roomViews}><PaneClipboardContext.Provider value={options.clipboard ?? null}><TerminalOs href={document.URL} {...options} host={root} roomViews={roomViews} onPrepared={reveal} /></PaneClipboardContext.Provider></RoomViewRegistryContext.Provider>
+  const shell = <RoomViewRegistryContext.Provider value={roomViews}><PaneClipboardContext.Provider value={options.clipboard ?? null}><TerminalOs href={document.URL} {...options} host={root} roomViews={roomViews} onPrepared={phoneLook ? () => { void phoneLook.then(reveal) } : reveal} /></PaneClipboardContext.Provider></RoomViewRegistryContext.Provider>
   // The prepared desktop reveals the shell from its layout effect. Until React commits it,
   // the startup surface can stay visible without forcing the first render into this task.
   reactRoot.render(<DataProvider store={options.data}>{shell}</DataProvider>)
