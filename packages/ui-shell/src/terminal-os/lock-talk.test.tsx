@@ -117,7 +117,7 @@ test("a tap on the microphone stops, and Talk again starts, with an answer at on
 
   for (const state of ["nothing_heard", "no_microphone", "heard", "failed"]) {
     await phone.hears(state)
-    const before = phone.asked.length
+    const before: number = phone.asked.length
     await phone.click("[data-action='lock-talk-again']")
     assert.deepEqual(phone.asked.slice(before), [{ op: "lock", action: "talk", on: true }], state)
     assert.equal(phone.text(".device-lock-talk-status"), "Starting…")
