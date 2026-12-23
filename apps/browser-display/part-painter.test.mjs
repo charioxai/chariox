@@ -15,9 +15,9 @@ const rgb=(p,x,y)=>[p.y[y*W+x],p.u[(y>>1)*W/2+(x>>1)],p.v[(y>>1)*W/2+(x>>1)],255
 const frame=(p,{format='I420',copyWait=null,size=[W,H]}={})=>({format,visibleRect:{x:0,y:0,width:size[0],height:size[1]},displayWidth:size[0],displayHeight:size[1],timestamp:0,close(){},clone(){return this;},
  async copyTo(target,options){
   await copyWait;
-  if(options.format==='RGBX'){const r=options.rect;assert.equal(target.byteLength,r.width*r.height*4);for(let y=0;y<r.height;y++)for(let x=0;x<r.width;x++)target.set(rgb(p,r.x+x,r.y+y),(y*r.width+x)*4);return;}
+  if(options.format==='RGBX'){const r=options.rect;if(r.x%2||r.y%2)throw new TypeError('rect is not sample-aligned');assert.equal(target.byteLength,r.width*r.height*4);for(let y=0;y<r.height;y++)for(let x=0;x<r.width;x++)target.set(rgb(p,r.x+x,r.y+y),(y*r.width+x)*4);return;}
   const bytes=new Uint8Array(target.buffer);
-  [[p.y,W,H],[p.u,W/2,H/2],[p.v,W/2,H/2]].forEach(([plane,w,h],i)=>{const{offset,stride}=options.layout[i];for(let y=0;y<h;y++)bytes.set(plane.subarray(y*w,(y+1)*w),offset+y*stride);});
+  [[p.y,W,H],[p.u,W/2,H/2],[p.v,W/2,H/2]].forEach(([plane,w,h],i)=>{const{offset,stride}=options.layout[i];for(let y=0;y<h;y++)bytes.set(plane.subarray(y*w,y*w+(w===W?size[0]:size[0]/2)),offset+y*stride);});
  },picture:p});
 const screen=()=>{
  const pixels=new Uint8Array(W*H*4),calls=[];
@@ -32,10 +32,10 @@ test('row 1448 the changed part covers every changed pixel, up to the picture ed
  const stride=256,luma=stride*H,words=async p=>{const o=new Uint32Array(luma*3/8);await frame(p).copyTo(o,{layout:[{offset:0,stride},{offset:luma,stride:stride/2},{offset:luma*5/4,stride:stride/2}]});return o;};
  const a=picture(),base=await words(a),part=async p=>changedPart(await words(p),base,W,H,stride);
  assert.equal(await part(picture(a)),null);
- assert.deepEqual(await part(picture(a).set(0,0,90)),{x:0,y:0,width:4,height:1});
- assert.deepEqual(await part(picture(a).set(W-1,H-1,90)),{x:196,y:H-1,width:4,height:1});
+ assert.deepEqual(await part(picture(a).set(0,0,90)),{x:0,y:0,width:4,height:2});
+ assert.deepEqual(await part(picture(a).set(W-1,H-1,90)),{x:196,y:H-2,width:4,height:2});
  assert.deepEqual(await part(picture(a).tint(50,21,90)),{x:48,y:20,width:8,height:2});
- assert.deepEqual(await part(picture(a).set(17,5,90).tint(120,30,90)),{x:16,y:5,width:112,height:27});
+ assert.deepEqual(await part(picture(a).set(17,5,90).tint(120,30,90)),{x:16,y:4,width:112,height:28});
 });
 
 test('row 1448 part-wise painting shows exactly the picture that whole drawing shows',()=>withImageData(async()=>{
@@ -57,6 +57,17 @@ test('row 1448 a large change, another pixel format, a new size or a cleared can
  p=picture(p).set(9,9,1);await painter.paint(frame(p),W,H);shows(s,p);
  painter.forget();s.pixels.fill(0);p=picture(p).set(5,5,1);await painter.paint(frame(p),W,H);shows(s,p);
  assert.deepEqual(s.calls,Array(5).fill('whole'));
+}));
+
+test('row 1448 a change of one odd line stays a part, also after the picture became a little narrower',()=>withImageData(async()=>{
+ const s=screen(),painter=new PartPainter(s);let p=picture();for(let x=0;x<W;x++)for(let y=0;y<H;y++)p.set(x,y,(x*7+y*3)%200);
+ await painter.paint(frame(p),W,H);p=picture(p).set(30,7,201);await painter.paint(frame(p),W,H);shows(s,p);
+ assert.deepEqual(s.calls,['whole',[28,6,4,2]]);
+ const narrow=W-6,size=[narrow,H];s.calls.length=0;
+ await painter.paint(frame(p,{size}),narrow,H);
+ for(const x of[31,33]){p=picture(p).set(x,11,x);await painter.paint(frame(p,{size}),narrow,H);}
+ await painter.paint(frame(p,{size}),narrow,H);
+ assert.deepEqual(s.calls,['whole',[28,10,4,2],[32,10,4,2]],'the old width leaves nothing behind that looks like a change');
 }));
 
 test('row 1448 after a failed copy nothing is compared with the picture that never reached the canvas',()=>withImageData(async()=>{

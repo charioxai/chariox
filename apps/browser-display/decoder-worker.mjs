@@ -15,6 +15,8 @@ function changedPart(next,shown,width,height,stride){
  const luma=stride/4*height,colour=stride/8*(height/2);
  plane(0,stride/4,height,1);plane(luma,stride/8,height/2,2);plane(luma+colour,stride/8,height/2,2);
  right=Math.min(right,width);
+ // A part of an I420 picture starts and ends on whole 2x2 colour blocks; the browser refuses any other.
+ top&=~1;bottom=(bottom+1)&~1;
  return right>left&&bottom>top?{x:left,y:top,width:right-left,height:bottom-top}:null;
 }
 /** Row 1448: draws pictures on a canvas without a graphics card. There drawImage converts the whole 1920x1080 picture to
@@ -26,10 +28,12 @@ class PartPainter {
  async paint(frame,width,height){
   const whole=()=>{this.context.drawImage(frame,0,0,width,height);};
   const visible=frame.visibleRect;
-  if(this.context===null||frame.format!=='I420'||width%2||height%2||visible?.width!==width||visible?.height!==height){this.forget();whole();return;}
+  if(this.context===null||frame.format!=='I420'||width%2||height%2||visible?.width!==width||visible?.height!==height||visible.x||visible.y){this.forget();whole();return;}
   const stride=Math.ceil(width/64)*64,luma=stride*height,colour=luma/4,size=`${width}:${height}`;
   if(this.next?.byteLength!==luma*3/2){this.next=new Uint32Array(luma*3/8);this.shown=new Uint32Array(luma*3/8);this.forget();}
   const known=this.size===size;
+  // A copy leaves the bytes behind each row as they are: after another width they would look like a change on every row.
+  if(!known){this.next.fill(0);this.shown.fill(0);}
   // Until this picture is on the canvas, nothing may be compared with it.
   this.forget();
   await frame.copyTo(this.next,{layout:[{offset:0,stride},{offset:luma,stride:stride/2},{offset:luma+colour,stride:stride/2}]});
