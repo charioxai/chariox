@@ -935,6 +935,7 @@ pub(crate) use owner_handoff_runtime::{is_handoff_interaction_id, HANDOFF_OBLIGA
 mod call_agent_failure;
 mod call_agent_stall;
 mod call_tools;
+mod call_voice_notice;
 pub(crate) mod calls_runtime;
 mod declined_workspace_trust_runtime;
 // Device events come only from the Linux device services.

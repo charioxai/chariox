@@ -15,6 +15,7 @@ use crate::session::RuntimeInteraction;
 
 mod left_the_call;
 mod startup;
+mod voice_notice;
 
 struct Rig {
     harness: LocalRouterTestHarness,

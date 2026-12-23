@@ -1343,12 +1343,7 @@ impl KernelRuntimeState {
         requested_by: Option<&str>,
     ) -> Result<(), DaemonError> {
         let conversation = self.owned.calls.conversation(&call.call_id);
-        if let Some(failure) = conversation
-            .as_ref()
-            .and_then(|conversation| conversation.live_voice_failure())
-        {
-            self.live_voice_failure_notice(binding, call, failure);
-        }
+        self.tell_the_person_about_the_voice(&call.call_id);
         let prompt_text = call_prompt(
             call,
             binding,
@@ -1404,59 +1399,6 @@ impl KernelRuntimeState {
         Ok(())
     }
 
-    /// The person hears at once that their live voice could not start: the call goes on with the phone's own voice.
-    fn live_voice_failure_notice(
-        &self,
-        binding: &AgentBinding,
-        call: &CallSnapshot,
-        failure: String,
-    ) {
-        let who = call_peer_label(call);
-        let notice = crate::runtime::person_inbox::PersonNotice {
-            title: format!("Call with {who}: live voice couldn't start"),
-            body: Some(live_voice_failure_notice_body(&failure)),
-            link: None,
-            priority: Default::default(),
-        };
-        let sent = self
-            .owned
-            .session_store
-            .get_session(&binding.session_id)
-            .and_then(|session| {
-                crate::runtime::person_inbox::notify_person(
-                    self,
-                    &session,
-                    &binding.agent_id,
-                    &binding.owner_id,
-                    notice,
-                )
-            });
-        if let Err(error) = sent {
-            crate::logging::warn_with_fields(
-                "calls.notice",
-                "the live voice failure notice was not stored",
-                serde_json::json!({ "call_id": call.call_id, "error": error.to_string() }),
-            );
-        }
-    }
-}
-
-fn live_voice_failure_notice_body(failure: &str) -> String {
-    let trimmed = failure.trim();
-    if trimmed.is_empty() {
-        return "Live voice was unavailable, so the phone's voice was used. Fix in Settings → Voice."
-            .to_owned();
-    }
-    if trimmed.contains("Settings → Voice") || trimmed.contains("Settings -> Voice") {
-        trimmed.to_owned()
-    } else if trimmed.ends_with(['.', '!', '?']) {
-        format!("{trimmed} Fix in Settings → Voice.")
-    } else {
-        format!("{trimmed}. Fix in Settings → Voice.")
-    }
-}
-
-impl KernelRuntimeState {
     /// Stores a call's audit row and transcript; a failed write is logged (the call goes on).
     pub(super) fn store_call(&self, call: &CallSnapshot, lines: &[CallTranscriptLine]) {
         if let Err(error) = self.owned.durable_state_store.save_call(call, lines) {
@@ -2333,20 +2275,6 @@ mod card_copy_tests {
         assert!(
             calls.take_pending_remote_card("call-2"),
             "hand-over card answered from laptop over relay must stay remote"
-        );
-    }
-
-    #[test]
-    fn row1364_live_voice_failure_notice_preserves_reason_and_points_to_voice_settings() {
-        let connection_failure = "Live voice was unavailable: Could not connect to live voice. Check your connection and API key. The phone's voice was used.";
-        assert_eq!(
-            live_voice_failure_notice_body(connection_failure),
-            "Live voice was unavailable: Could not connect to live voice. Check your connection and API key. The phone's voice was used. Fix in Settings → Voice."
-        );
-        let already_points = "Live voice was unavailable: Save your OpenAI API key in Settings → Voice to use its live voice. The phone's voice was used.";
-        assert_eq!(
-            live_voice_failure_notice_body(already_points),
-            already_points
         );
     }
 }

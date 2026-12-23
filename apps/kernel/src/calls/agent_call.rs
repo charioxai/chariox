@@ -248,6 +248,11 @@ struct ConversationState {
     farewell: bool,
     /// Why the live voice could not start or stopped, as the person reads it.
     live_failure: Option<String>,
+    /// The live voice talked and then stopped during the call.
+    live_stopped: bool,
+    /// The person was told why this call has the phone's voice, and its live voice was counted (row 1965).
+    fallback_told: bool,
+    live_use_counted: bool,
     /// Why the agent cannot go on (its provider turn failed, row 1273); the kernel holds the line for the person.
     agent_failed: Option<String>,
     /// The kernel follows the agent's turns on this call (row 1273).
@@ -783,6 +788,21 @@ impl AgentConversation {
         self.lock().live_failure.clone()
     }
 
+    /// The live voice had started and stopped during the call.
+    pub fn live_voice_stopped(&self) -> bool {
+        self.lock().live_stopped
+    }
+
+    /// True once per call: the caller tells the person why the call has the phone's voice.
+    pub fn claim_voice_fallback_notice(&self) -> bool {
+        !std::mem::replace(&mut self.lock().fallback_told, true)
+    }
+
+    /// True once per call: the caller counts that a live voice talks on it.
+    pub fn claim_live_voice_use(&self) -> bool {
+        !std::mem::replace(&mut self.lock().live_use_counted, true)
+    }
+
     /// The disclosure plays first: the agent's words wait for it, and an incoming caller's first words answer it.
     fn greeting_playing(&self, direction: super::modem::ModemCallDirection) {
         let mut state = self.lock();
@@ -1195,6 +1215,7 @@ pub fn start_voice(
                                 config.max_call_duration_secs.saturating_sub(used).max(1);
                             let note = super::live_voice::fallback_mid_call_note(&reason);
                             // The record first: whoever the agent's event wakes reads the voice the call has now.
+                            conversation.lock().live_stopped = true;
                             on_fallback(note.clone());
                             conversation.live_voice_failed(&note, true);
                             conversation.greeting_playing(config.direction);

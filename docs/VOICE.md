@@ -397,6 +397,10 @@ microphone and speaker.
   - **Fallback**: a live voice that cannot connect at answer time starts the cascade (`audit.voice_fallback` says
     why); one that fails mid-call hands the same streams to the cascade, which says a short apology, and the agent
     gets `voice_changed` and talks itself from then on. The caller is never hung up on for a voice failure.
+  - **What the person is told** (row 1965, `runtime/state/call_voice_notice.rs`): one inbox notice per call when the
+    live voice could not start, stopped during the call or was not used (Vault locked, key missing), with the true
+    reason. A person who chose no live voice and never had one on a call is not told about a missing key or a locked
+    Vault. The first call on which `auto` uses a saved key says so once for each service.
   - **Timing**: every reply is marked `speech_end`, `endpoint`, `response_start`, `first_audio`, `line_audio`
     (`calls/turn_timing.rs`, see Response latency); the call audit's `voice_timing` holds each interval's p50/p95
     and count, plus greetings, interruptions and unanswered turns, and each reply logs one `calls.voice.turn` line

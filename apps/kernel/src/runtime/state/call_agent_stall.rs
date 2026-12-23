@@ -50,6 +50,7 @@ impl KernelRuntimeState {
             if self.owned.calls.open_call(call_id).is_none() {
                 return;
             }
+            self.tell_the_person_about_the_voice(call_id);
             let now_ms = crate::session::unix_epoch_ms();
             let on_this_call = self
                 .owned

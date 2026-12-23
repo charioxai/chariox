@@ -1727,3 +1727,24 @@ async fn live_piper_to_whisper_roundtrip() {
         "expected transcript matching {sentence:?}, got {transcript:?} (normalized: {normalized:?})"
     );
 }
+
+/// Row 1965: the first call on a live voice is told once, also after a restart, and for each owner separately.
+#[test]
+fn row_1965_the_first_use_of_a_live_voice_is_remembered_for_each_owner() {
+    let tmp = TestTempDir::new("voice-live-used");
+    let service = VoiceService::new(tmp.path().to_path_buf());
+    assert!(!service.live_voice_was_used(OWNER));
+    assert!(service
+        .note_live_voice_used(OWNER, "OpenAI live voice")
+        .unwrap());
+    assert!(!service
+        .note_live_voice_used(OWNER, "OpenAI live voice")
+        .unwrap());
+
+    let reloaded = VoiceService::new(tmp.path().to_path_buf());
+    assert!(reloaded.live_voice_was_used(OWNER));
+    assert!(!reloaded
+        .note_live_voice_used(OWNER, "OpenAI live voice")
+        .unwrap());
+    assert!(!reloaded.live_voice_was_used("another-owner"));
+}

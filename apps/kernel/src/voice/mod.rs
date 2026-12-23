@@ -135,6 +135,8 @@ struct Settings {
     voices: HashMap<String, BTreeMap<VoiceProvider, String>>,
     languages: HashMap<String, String>,
     live_voices: HashMap<String, LiveVoiceSettings>,
+    /// The live voice services that already talked on a call of each owner (row 1965).
+    live_voices_used: HashMap<String, std::collections::BTreeSet<String>>,
 }
 
 impl Settings {
@@ -604,6 +606,27 @@ impl VoiceService {
             .get(owner)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// A live voice talked on a call of this owner before.
+    pub fn live_voice_was_used(&self, owner: &str) -> bool {
+        self.lock().settings.live_voices_used.contains_key(owner)
+    }
+
+    /// Remembers that `service` talks on a call of this owner; true the first time.
+    pub fn note_live_voice_used(&self, owner: &str, service: &str) -> Result<bool, DaemonError> {
+        let mut inner = self.lock();
+        let mut next = inner.settings.clone();
+        let first = next
+            .live_voices_used
+            .entry(owner.to_string())
+            .or_default()
+            .insert(service.to_string());
+        if first {
+            self.save_settings(&next)?;
+            inner.settings = next;
+        }
+        Ok(first)
     }
 
     pub fn set_live_voice(

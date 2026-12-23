@@ -774,6 +774,10 @@ async fn row1053_a_live_voice_that_fails_mid_call_hands_the_call_to_the_cascade(
         panic!("the agent is told the live voice stopped, got {told:?}");
     };
     assert!(!conversation.is_live());
+    assert!(
+        conversation.live_voice_stopped(),
+        "the person reads that it stopped, not that it could not start"
+    );
     let open = phone.service.open_call(&call_id).unwrap();
     assert_eq!(
         open.audit.voice_mode,
