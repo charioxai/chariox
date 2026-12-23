@@ -1249,12 +1249,13 @@ export class Mirror2 {
       this.host.timing?.(`mirror2_fallback_${fallback}`, timestamp());
     }
     let tiles = [];
-    // Protocol 1015: a page size the viewer has not been told yet travels in this delta; region stills were taken at the
-    // old size, so they are taken again now. The delta names the size (and layout key) the stills are taken at: a resize
-    // during the capture stays due for the next delta, which takes them again.
-    const follows = !reset && !fallback && this.followsLayout(stream);
+    // Protocol 1015: a page size the viewer has not been told yet travels in this packet; region stills were taken at the
+    // old size, so they are taken again now. The packet names the size (and layout key) the stills are taken at: a resize
+    // during the capture stays due for the next delta, which takes them again. A first copy follows like a delta: the
+    // viewer's own size reaches the page while that copy is read, and a busy page would take seconds to be read again.
+    const follows = !fallback && (reset ? this.followsLayout(stream, source.snapshot_complete === true, layoutKey) : this.followsLayout(stream));
     const capturedKey = follows ? this.layoutKey(tab.tab_id) : layoutKey, capturedSize = follows ? this.host.pageSize(tab.tab_id) : null;
-    const sized = follows && stream.layoutKey !== undefined && stream.layoutKey !== capturedKey;
+    const sized = !reset && follows && stream.layoutKey !== undefined && stream.layoutKey !== capturedKey;
     // Stills, like image bytes, never ride on a DOM change during recent viewer input:
     // an interactive echo must not queue behind a lossless region. When no viewer input
     // is recent, overdue tile refreshes (tilesDue / settled scrollTilesDue) still capture
@@ -1281,7 +1282,7 @@ export class Mirror2 {
     if (this.host.protection !== policy || this.host.generation !== command.generation || this.service.streams.get(command.subscription_id) !== stream) {
       stream.policy = null; throw new Error('MP-11: stale mirror protection policy or subscription');
     }
-    // Another viewer's layout change during the observation: this packet describes the old page size. A delta that
+    // Another viewer's layout change during the observation: this packet describes the old page size. A packet that
     // follows the layout (protocol 1015) names the size its stills were taken at instead; a later change goes in the next one.
     if (!follows) this.layoutMoved(stream, tab, layoutKey);
     const packetKey = capturedKey, size = capturedSize ?? this.host.pageSize(tab.tab_id);
@@ -1480,9 +1481,12 @@ export class Mirror2 {
     return delta;
   }
   empty(stream, source) { return this.emptyDom(stream, source) && !this.tilesDue(stream) && !this.inputTilesDue(stream) && !(this.followsLayout(stream) && this.sizeDue(stream)); }
-  // Protocol 1015: a stream whose viewer asked for `layout_delta` and holds the whole document (no deferred boxes, which
-  // keep the old layout's geometry) follows page size changes by delta. A packet's size and layout key are read together.
-  followsLayout(stream) { return stream.layoutDelta === true && stream.header?.snapshot_complete === 'true'; }
+  // Protocol 1015: a stream whose viewer asked for `layout_delta` follows page size changes by delta: the viewer lays its
+  // copy out itself. Deferred boxes (an incomplete copy) keep the old layout's geometry, which holds while the page stays
+  // as wide. A packet's size and layout key are read together.
+  followsLayout(stream, complete = stream.header?.snapshot_complete === 'true', layoutKey = stream.layoutKey) {
+    return stream.layoutDelta === true && (complete || Number.parseInt(layoutKey) === this.host.pageSize?.(stream.tab_id)?.width);
+  }
   sizeDue(stream) { return stream.layoutKey !== undefined && stream.layoutKey !== this.layoutKey(stream.tab_id); }
   // The page was laid out at another size: the credit waiting for the page wakes and sends that size (its wait loop
   // sees sizeDue). Credits queued behind it keep their own wait: `hurry` would answer each of them with an empty packet.
