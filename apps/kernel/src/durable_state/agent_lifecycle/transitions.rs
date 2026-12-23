@@ -796,6 +796,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             }
             super::unread_steers::turn_ended(tx, &t.room_id, &t.agent_id, &prompt)?;
             super::replies::held_turn_ended(tx, &t.room_id, &t.task_id, &prompt)?;
+            super::settled_waits::finish_agent_waits(tx, &t.room_id, &t.agent_id, &prompt)?;
             Ok(Outcome::Task(t))
         }
         Operation::Settle {
@@ -859,6 +860,8 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 let correction = super::goals::work_end(&mut t, has_answer, valid_wait, now);
                 t.revision += 1;
                 save(tx, &t)?;
+                // The goal goes on; the turn that ended handled what it handled.
+                super::settled_waits::finish_agent_waits(tx, &t.room_id, &t.agent_id, &prompt)?;
                 return Ok(Outcome::Settled {
                     task: t,
                     correction,
@@ -869,6 +872,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 && (t.goal.as_ref().is_some_and(|g| g.paused)
                     || (super::goals::is_check(&t, &prompt) && t.state == ExecutionState::Blocked))
             {
+                super::settled_waits::finish_agent_waits(tx, &t.room_id, &t.agent_id, &prompt)?;
                 return Ok(Outcome::Settled {
                     task: t,
                     correction: false,
@@ -892,6 +896,12 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                     t.provider_run_id = Some(run);
                     t.revision += 1;
                     save(tx, &t)?;
+                    super::settled_waits::finish_agent_waits(
+                        tx,
+                        &t.room_id,
+                        &t.agent_id,
+                        &t.prompt_id,
+                    )?;
                     return Ok(Outcome::Settled {
                         task: t,
                         correction: false,
@@ -903,7 +913,7 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
                 } else if valid_wait {
                     t.state = ExecutionState::Waiting;
                     let turn = t.prompt_id.clone();
-                    super::settled_waits::finish(tx, &mut t, now, Some(&turn))?;
+                    super::settled_waits::finish_at_turn_end(tx, &mut t, &turn)?;
                 } else if !t.correction_used {
                     t.correction_used = true;
                     correction = true;
@@ -933,13 +943,16 @@ pub(super) fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, Daem
             t.provider_run_id = Some(run);
             t.revision += 1;
             save(tx, &t)?;
-            super::settled_waits::finish_agent_waits(
-                tx,
-                &t.room_id,
-                &t.agent_id,
-                now,
-                &t.prompt_id,
-            )?;
+            if correction {
+                super::settled_waits::handling_goes_on(tx, &t)?;
+            } else {
+                super::settled_waits::finish_agent_waits(
+                    tx,
+                    &t.room_id,
+                    &t.agent_id,
+                    &t.prompt_id,
+                )?;
+            }
             Ok(Outcome::Settled {
                 task: t,
                 correction,

@@ -998,7 +998,8 @@ turn ends; work the child left running is named in `background_work_still_runnin
 (absent when there is none), and its later end is the child's own event. Its
 `public_answer.excerpt` carries the child's answer or explains why there is no
 text answer and identifies the child agent and prompt to open in
-`chariox.history.turn`. A turn that waited on a question when the kernel
+`chariox.history.turn`. `other_tasks_unfinished` is true while the child still works or waits
+on another task. A turn that waited on a question when the kernel
 restarted ends as `interrupted_by_restart`. The kernel
 never deletes a finished sub-agent for its parent: it can still own running units,
 live wakes or results nobody collected. Acking the event with `handled: true` keeps

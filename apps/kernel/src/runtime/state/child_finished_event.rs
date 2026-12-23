@@ -159,6 +159,11 @@ impl KernelRuntimeState {
         let delivered_at_ms = crate::session::unix_epoch_ms();
         let finish_to_inbox_ms = delivered_at_ms.saturating_sub(finished_at_ms);
         let event_answer = child_finished_answer(task, &outcome, deadline_reached, public_answer);
+        // This task ended; the parent must not take the child for finished while another one is open.
+        let other_tasks_unfinished = self
+            .owned
+            .durable_state_store
+            .agent_has_other_unfinished_task(&task.room_id, &task.agent_id, &task.task_id)?;
         let mut event = ledger::occurrence(
             parent.session_id(),
             parent.id(),
@@ -178,6 +183,7 @@ impl KernelRuntimeState {
                 "delivered_at_ms": delivered_at_ms,
                 "finish_to_inbox_ms": finish_to_inbox_ms,
                 "deadline_reached": deadline_reached,
+                "other_tasks_unfinished": other_tasks_unfinished,
                 "resumes_at_ms": child.usage_limit_stop().and_then(|stop| match stop.state {
                     crate::agent::UsageLimitStopState::Armed { at_ms } => Some(at_ms),
                     _ => None,

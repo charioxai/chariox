@@ -1889,6 +1889,10 @@ impl KernelRuntimeState {
             && matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled)
             && (!resources_unsettled || left_work);
         let mut turn_ended = !correction && task.state != ExecutionState::Working;
+        if correction && task.goal.is_some() {
+            // The goal goes on in its next prompt. A wait this turn ended is told before that.
+            self.publish_other_finished_tasks(&task).await?;
+        }
         if correction {
             let mut text = self.owned.task_correction_text(&task)?;
             if let Some(goal) = self.owned.goal_continuation_context(&task)? {

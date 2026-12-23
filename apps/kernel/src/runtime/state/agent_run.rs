@@ -192,6 +192,13 @@ impl KernelRuntimeState {
         if end.deadline_reached {
             result["deadline_reached"] = true.into();
         }
+        if self
+            .owned
+            .durable_state_store
+            .agent_has_other_unfinished_task(&task.room_id, &task.agent_id, &task.task_id)?
+        {
+            result["other_tasks_unfinished"] = true.into();
+        }
         crate::secret_redaction::redact_json_secrets(&mut result);
         Ok(result)
     }
