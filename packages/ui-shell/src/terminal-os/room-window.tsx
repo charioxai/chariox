@@ -166,7 +166,7 @@ export const RoomWindow = memo(function RoomWindow({ favorite, prepared, navigat
   const steadyFavorite = useMemo(() => favoriteOn === undefined ? undefined : { on: favoriteOn, toggle: steady.toggleFavorite }, [favoriteOn, steady])
   // On the phone the window shows first and its Room, the largest single drawing there is, right after that picture: a tap is answered before the
   // Room is built. A wide screen builds it at once, so a Room moved to another window is not empty for a moment.
-  const windowShown = useFirstPicture(useCompact())
+  const windowShown = useFirstPicture(useCompact() && focused)
   if (!kernelId || !roomId || !windowShown) return null
   const active = prepared?.room ?? (creating ? waiting : session ?? waiting)
   return active ? <ConnectedRoom {...(steadyFavorite ? { favorite: steadyFavorite } : {})} preparedWorkflows={prepared?.workflows} onClose={steady.onClose} onRenamed={steady.onRenamed} navigator={navigator} session={active} kernelId={kernelId} roomId={roomId} live={creating === null} tab={tab} deskActive={deskActive} focused={focused} onTarget={steady.onTarget} roomBrowser={roomBrowser} files={files} views={steadyViews} storage={storage} principal={principal} rememberedPrincipal={rememberedPrincipal} /> : null

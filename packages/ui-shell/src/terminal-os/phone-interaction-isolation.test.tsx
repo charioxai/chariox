@@ -2318,7 +2318,7 @@ test("1394 Wave 37: phone Desktop tiles skip dock beginDrag and useDockDrag defe
   let dragStarts = 0
   const desk = { id: "d1", name: "Desk 1", focusedWindowId: null, windows: [], splits: [] } as unknown as Parameters<typeof Desktop>[0]["desk"]
   await act(async () => root.render(
-    <Desktop
+    <Desktop ahead={[]}
       favorites={{ projects: [], rooms: [], ordered: [] }}
       favoriteActions={{} as never}
       apps={[]}
@@ -10484,11 +10484,11 @@ test("1394 Wave 101: Desktop memoizes with stable beginSwap, tabDrag, and placem
   const favoriteActions = { openRoom: noop } as unknown as Parameters<typeof Desktop>[0]["favoriteActions"]
   const apps: Parameters<typeof Desktop>[0]["apps"] = []
   await act(async () => root.render(
-    <Desktop favorites={favorites} favoriteActions={favoriteActions} apps={apps} openApp={noop} builtins={builtins} desk={deskA} active={true} compact={true} actions={actions} renderTab={deskRenderTab as never} tabStatus={tabStatus} tabLabel={tabLabel} />,
+    <Desktop ahead={[]} favorites={favorites} favoriteActions={favoriteActions} apps={apps} openApp={noop} builtins={builtins} desk={deskA} active={true} compact={true} actions={actions} renderTab={deskRenderTab as never} tabStatus={tabStatus} tabLabel={tabLabel} />,
   ))
   const baseDeskCalls = desktopRenderTabCalls
   await act(async () => root.render(
-    <Desktop favorites={favorites} favoriteActions={favoriteActions} apps={apps} openApp={noop} builtins={builtins} desk={deskB} active={true} compact={true} actions={actions} renderTab={deskRenderTab as never} tabStatus={tabStatus} tabLabel={tabLabel} />,
+    <Desktop ahead={[]} favorites={favorites} favoriteActions={favoriteActions} apps={apps} openApp={noop} builtins={builtins} desk={deskB} active={true} compact={true} actions={actions} renderTab={deskRenderTab as never} tabStatus={tabStatus} tabLabel={tabLabel} />,
   ))
   assert.equal(desktopRenderTabCalls, baseDeskCalls, "Desktop must keep stable placed/tabDrag/beginSwap so unchanged visible WindowView skips re-render")
 })

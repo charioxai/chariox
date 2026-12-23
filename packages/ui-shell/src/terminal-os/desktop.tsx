@@ -23,6 +23,7 @@ import { useWindowSwap } from "./use-window-swap.js"
 import { useTabDrag, type TabDragActions } from "./use-tab-drag.js"
 import { windowIcon } from "./window-title.js"
 import { isPoppedOutFrame } from "./popout-queue.js"
+import { windowsAhead } from "./room-ahead.js"
 import { WindowView, type WindowActions } from "./window-view.js"
 
 export type DesktopActions = WindowActions & TabDragActions & {
@@ -179,7 +180,7 @@ const DesktopHomeGrid = memo(function DesktopHomeGrid({ visible, kept, badges, a
   )
 })
 
-export const Desktop = memo(function Desktop({ favorites, favoriteActions, apps, openApp, builtins, desk, active, compact, actions, renderTab, tabStatus, tabAudio, tabLabel }: { readonly favorites: FavoriteEntries; readonly favoriteActions: ShellOpeners; readonly apps: readonly MachineAppEntry[]; readonly openApp: (app: MachineAppEntry) => void; readonly builtins: DesktopBuiltins; readonly tabLabel: (tab: WindowTab) => string; readonly tabStatus: (tab: WindowTab) => "unread" | "waiting" | null; readonly tabAudio?: ((tab: WindowTab) => { readonly playing: boolean; readonly mute: () => void } | null) | undefined; readonly desk: Desk; readonly active: boolean; readonly compact: boolean; readonly actions: DesktopActions; readonly renderTab: (tab: WindowTab, windowId: string, focused: boolean, tabActive?: boolean) => ReactNode }) {
+export const Desktop = memo(function Desktop({ favorites, favoriteActions, apps, openApp, builtins, desk, ahead, active, compact, actions, renderTab, tabStatus, tabAudio, tabLabel }: { /** Rooms to build out of sight, each in the window it is open in or in the one it will open in. */ readonly ahead: readonly WindowTab[]; readonly favorites: FavoriteEntries; readonly favoriteActions: ShellOpeners; readonly apps: readonly MachineAppEntry[]; readonly openApp: (app: MachineAppEntry) => void; readonly builtins: DesktopBuiltins; readonly tabLabel: (tab: WindowTab) => string; readonly tabStatus: (tab: WindowTab) => "unread" | "waiting" | null; readonly tabAudio?: ((tab: WindowTab) => { readonly playing: boolean; readonly mute: () => void } | null) | undefined; readonly desk: Desk; readonly active: boolean; readonly compact: boolean; readonly actions: DesktopActions; readonly renderTab: (tab: WindowTab, windowId: string, focused: boolean, tabActive?: boolean) => ReactNode }) {
   const visible = useAppVisibility()
   const area = useRef<HTMLElement | null>(null)
   const tabDrag = useTabDrag(desk, actions, active)
@@ -209,7 +210,9 @@ export const Desktop = memo(function Desktop({ favorites, favoriteActions, apps,
     placementCache.current.set(frameId, next)
     return next
   }
-  const activeFrameIds = new Set(desk.windows.map(frame => frame.id))
+  const aheadIds = new Set(ahead.map(tab => tab.id))
+  const windows = [...desk.windows, ...windowsAhead(desk.windows, ahead)]
+  const activeFrameIds = new Set(windows.map(frame => frame.id))
   for (const id of placementCache.current.keys()) {
     if (!activeFrameIds.has(id)) placementCache.current.delete(id)
   }
@@ -242,14 +245,14 @@ export const Desktop = memo(function Desktop({ favorites, favoriteActions, apps,
         />
       </div>
       <div className="window-layer" data-machine-switch={switchPhase.current || undefined}>
-        {desk.windows.map(frame => {
+        {windows.map(frame => {
           const putAway = isFramePutAway(frame, desk.activeMachineId)
           const entry = putAway ? undefined : placement.get(frame.id)
           const focused = !putAway && frame.id === desk.focusedWindowId
           const hidden = putAway || (phone ? !focused || !!frame.minimized : !entry)
           const retain = phone || displaysApp(frame) || frameMachineOwner(frame) !== null
           if (!hidden && retain) visited.current.add(frame.id)
-          if (hidden && (!retain || !visited.current.has(frame.id) || isPoppedOutFrame(frame))) return null
+          if (hidden && (!retain || !visited.current.has(frame.id) && !aheadIds.has(frame.id) || isPoppedOutFrame(frame))) return null
           // Keep the frame at the same DOM position. Reparenting an iframe reloads even a verified App document,
           // and keeping put-away machine windows mounted preserves running terminals, browser pages, Files, and Vault.
           return <WindowView key={frame.id} phone={phone} hidden={hidden} putAway={putAway} activeMachineId={desk.activeMachineId ?? null} frame={frame} placed={stablePlaced(frame.id, entry)} deskActive={active && !putAway} focused={focused && !hidden} actions={actions} renderTab={renderTab} tabStatus={tabStatus} tabAudio={tabAudio} tabLabel={tabLabel} beginSwap={beginSwap} tabDrag={tabDragHandle} />
