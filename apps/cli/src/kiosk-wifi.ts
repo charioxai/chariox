@@ -37,7 +37,7 @@ interface Result {
   Device?: { result: { wifi: Wifi } }
   CredentialsListed?: { credentials: Entry[] }
   CredentialVaultUnlocked?: unknown
-  CredentialVaultStatus?: { status: { awaiting_passphrase?: boolean } }
+  CredentialVaultStatus?: { status: { unlocked: boolean; awaiting_passphrase?: boolean } }
 }
 
 function output(value: object) {
@@ -58,6 +58,17 @@ async function choices(client: LocalIpcClient, ssid: string) {
       && binding?.value_kind === "secret" && binding.target.kind === "wifi" && binding.target.ssid === ssid
       ? [{ id: entry.id, label: entry.description || "Saved password" }] : []
   })
+}
+
+/** The networks whose join will ask for a password, so that the panel opens the field at once. */
+async function networksAskingForPassword(client: LocalIpcClient, networks: readonly WifiNetwork[]) {
+  const candidates = networks.filter(network => network.security === "password" && !network.saved)
+  if (candidates.length === 0) return new Set<string>()
+  const vault = (await request(client, getCredentialVaultStatusRequest())).CredentialVaultStatus!.status
+  if (!vault.unlocked) return new Set<string>()
+  const { credentials } = (await request(client, { ListCredentials: null })).CredentialsListed!
+  const known = new Set(credentials.map(entry => entry.metadata?.use_binding?.target.ssid))
+  return new Set(candidates.map(network => network.ssid).filter(ssid => !known.has(ssid)))
 }
 
 async function failureState(code: string | null, status: () => Promise<Wifi>) {
@@ -148,9 +159,11 @@ async function run(client: LocalIpcClient, input: Request, read: () => Promise<u
     state = await wifi({ action: "set_enabled", enabled: input.action === "enable" })
   } else state = await wifi({ action: input.action === "scan" ? "scan" : "status" })
 
+  const asking = await networksAskingForPassword(client, state.networks)
   output({
     state: "networks", enabled: state.enabled, available: state.radio_available,
-    rows: wifiPanelRows("order" in input ? input.order ?? [] : [], state.networks, null),
+    rows: wifiPanelRows("order" in input ? input.order ?? [] : [], state.networks, null)
+      .map(row => ({ ...row, asks: asking.has(row.ssid) })),
   })
 }
 

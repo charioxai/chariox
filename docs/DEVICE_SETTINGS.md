@@ -63,7 +63,10 @@ The startup renderer and Settings share the Wi-Fi panel model in
 `packages/kernel-client/src/wifi-panel.ts`. On the phone, a downward swipe
 opens it immediately. Wi-Fi also appears beside Retry after the startup delay.
 The kiosk uses a private pipe to the installed terminal client, which accepts
-only one live local machine and sends the same Device requests. The password
+only one live local machine and sends the same Device requests. When a join
+will ask for a password (a new protected network and an open Vault that holds
+none for it, or Update password), the field opens at once and the join prepares
+behind it. The password
 travels only as an answer to that selection’s Vault card. The kiosk keeps
 no credentials and exposes no web listener. On a new phone, the owner can
 create the local Vault by confirming a passphrase. The usual HTTPS check continues
