@@ -47,11 +47,8 @@ fn advance_next_remote_prompt_if_idle(
     {
         return Ok(None);
     }
-    let next = app
-        .agent_runtime_projection_store()
-        .next_queued_prompt(session_id, agent_id)
-        .or(app.prompt_owner_peek_next_queued_prompt(session_id, agent_id)?);
-    let Some(next) = next.filter(|prompt| !prompt.remote_steer_reserved()) else {
+    // The queue itself, never its shown copy: that one may still name a message that left.
+    let Some(next) = app.prompt_owner_peek_next_queued_prompt(session_id, agent_id)? else {
         return Ok(None);
     };
     let agent = app.agents().get_agent(agent_id)?;
@@ -104,6 +101,7 @@ impl KernelRuntimeState {
             })
             .await;
         drop(reservation);
+        self.start_what_waits_after_hold(session_id, agent_id);
         match admitted {
             Ok(_) => {}
             Err(error) => crate::logging::warn_with_fields(
@@ -242,6 +240,10 @@ impl KernelRuntimeState {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&key);
+            state.start_what_waits_after_hold(&session_id, &agent_id);
+            state
+                .end_task_of_late_steer(&session_id, &agent_id, &queued_prompt_id)
+                .await;
         });
     }
 

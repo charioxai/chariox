@@ -290,6 +290,7 @@ impl KernelRuntimeState {
                         session_id,
                         agent_id,
                         prompt.source_attachment_id(),
+                        None,
                     )?;
                     return Ok(true);
                 }

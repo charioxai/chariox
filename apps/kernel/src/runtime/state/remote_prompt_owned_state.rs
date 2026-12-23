@@ -527,7 +527,13 @@ impl KernelRuntimeOwnedState {
             );
         }
         let session = self.session_store.get_session(session_id)?;
-        let started_next = if let Some(expected_next) = next_queued_prompt {
+        // The caller read the queue before the ending: a held message may have left it since, and
+        // the one behind it takes its place.
+        let next_queued_prompt = next_queued_prompt.and_then(|_| {
+            self.prompt_state_owner
+                .peek_next_queued_prompt(&session, agent_id)
+        });
+        let started_next = if let Some(expected_next) = next_queued_prompt.as_ref() {
             match self.begin_managed_activity_admission() {
                 Err(_) => None,
                 Ok(_admission) => {
@@ -700,6 +706,7 @@ impl KernelRuntimeOwnedState {
         Ok(settlement)
     }
 
+    #[cfg(test)]
     pub(super) fn begin_remote_prompt_cancellation(
         &self,
         session_id: &str,
@@ -843,14 +850,26 @@ impl KernelRuntimeOwnedState {
         }))
     }
 
+    /// Ends the running prompt, or only `expected` if it names one: another prompt that runs by
+    /// now is `NoActivePrompt`, and goes on.
     pub(super) fn finalize_remote_prompt_cancellation_after_worker_settled(
         &self,
         session_id: &str,
         target_agent_id: &str,
         attachment_id: &str,
+        expected: Option<&str>,
     ) -> Result<crate::app::KernelPromptCancellation, DaemonError> {
-        let started =
-            self.begin_remote_prompt_cancellation(session_id, target_agent_id, attachment_id)?;
+        let started = self
+            .begin_remote_prompt_cancellation_inner(
+                session_id,
+                target_agent_id,
+                attachment_id,
+                expected,
+                false,
+            )?
+            .ok_or_else(|| DaemonError::NoActivePrompt {
+                session_id: session_id.to_string(),
+            })?;
         self.cancel_settled_remote_prompt_task(
             session_id,
             target_agent_id,
@@ -3221,6 +3240,7 @@ mod tests {
                 &session_id,
                 &agent_id,
                 &attachment_id,
+                None,
             )
             .expect("settled worker cancellation should finalize at home");
 

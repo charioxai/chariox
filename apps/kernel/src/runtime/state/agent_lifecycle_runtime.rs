@@ -1747,7 +1747,7 @@ impl KernelRuntimeState {
     /// A prompt steered into a running turn has no turn of its own: its task settles with the
     /// task of the turn it was steered into, and its answer is that turn's reply after the steer.
     /// Left Working, the sweep would find it without an executor and block it as interrupted.
-    async fn settle_prompts_steered_into(
+    pub(super) async fn settle_prompts_steered_into(
         &self,
         task: &AgentTaskExecution,
     ) -> Result<(), DaemonError> {

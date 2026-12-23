@@ -136,11 +136,15 @@ impl KernelRuntimeState {
                 }
                 // Another path may have ended it since: its successor is not what was stopped.
                 if self.remote_prompt_receipt_prompt_is_current(&dispatch)? {
-                    self.finalize_remote_prompt_cancellation_and_advance(
+                    match self.finalize_expected_remote_prompt_cancellation_and_advance(
                         &dispatch.session_id,
                         &dispatch.agent_id,
                         prompt.source_attachment_id(),
-                    )?;
+                        Some(&dispatch.prompt_id),
+                    ) {
+                        Ok(_) | Err(DaemonError::NoActivePrompt { .. }) => {}
+                        Err(error) => return Err(error),
+                    }
                 }
                 return Ok(());
             }

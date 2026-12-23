@@ -680,6 +680,7 @@ impl KernelRuntimeState {
         session_id: &str,
         target_agent_id: &str,
         attachment_id: &str,
+        expected: Option<&str>,
     ) -> Result<crate::app::KernelPromptCancellation, DaemonError> {
         let settlement_guard = self
             .owned
@@ -705,6 +706,7 @@ impl KernelRuntimeState {
                 session_id,
                 target_agent_id,
                 attachment_id,
+                expected,
             )?;
         let prompt = &cancellation.cancellation.prompt;
         if let Some(task) =
@@ -723,10 +725,26 @@ impl KernelRuntimeState {
         target_agent_id: &str,
         attachment_id: &str,
     ) -> Result<crate::app::KernelPromptCancellation, DaemonError> {
+        self.finalize_expected_remote_prompt_cancellation_and_advance(
+            session_id,
+            target_agent_id,
+            attachment_id,
+            None,
+        )
+    }
+
+    pub(super) fn finalize_expected_remote_prompt_cancellation_and_advance(
+        &self,
+        session_id: &str,
+        target_agent_id: &str,
+        attachment_id: &str,
+        expected: Option<&str>,
+    ) -> Result<crate::app::KernelPromptCancellation, DaemonError> {
         let mut cancellation = self.finalize_remote_prompt_cancellation_at_home(
             session_id,
             target_agent_id,
             attachment_id,
+            expected,
         )?;
         // Local cancellation finalization cannot dispatch to the worker, so
         // advance the remote queue here and report the promoted prompt.

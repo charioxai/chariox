@@ -165,13 +165,14 @@ impl KernelRuntimeState {
             )
             .await;
             if !answered {
-                if let Err(error) = state
+                let mut pause = std::time::Duration::from_secs(1);
+                while let Err(error) = state
                     .end_unconfirmed_leased_inbox_steer(&room, &agent, &steer_id)
                     .await
                 {
                     crate::logging::warn_with_fields(
                         "daemon.agent_lifecycle",
-                        "an unanswered leased inbox steer could not be ended",
+                        "an unanswered leased inbox steer could not be ended yet; it is tried again",
                         serde_json::json!({
                             "session_id": room,
                             "agent_id": agent,
@@ -179,6 +180,13 @@ impl KernelRuntimeState {
                             "error": crate::secret_redaction::redact_secrets(&error.to_string()),
                         }),
                     );
+                    if state.owned.session_store.get_session(&room).is_err()
+                        || state.owned.agent_store.get_agent(&agent).is_err()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(std::time::Duration::from_secs(30));
                 }
             }
             state
@@ -254,9 +262,11 @@ impl KernelRuntimeState {
         }) else {
             crate::logging::warn_with_fields(
                 "daemon.agent_lifecycle",
-                "the lease that took an uncertain inbox steer is gone; the owner resolves the delivery",
+                "the lease that took an uncertain inbox steer is gone; nobody can say whether it arrived",
                 serde_json::json!({"session_id": room, "agent_id": agent, "steer_id": steer_id, "sequence": event.sequence}),
             );
+            self.end_unconfirmed_leased_inbox_steer(room, agent, steer_id)
+                .await?;
             return Ok(LeasedInboxSteerReconciliation::Settled);
         };
         let Some(receipt) =

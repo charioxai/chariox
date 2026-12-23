@@ -7705,6 +7705,7 @@ async fn a10_settled_remote_cancellation_cancels_only_its_durable_task() {
             &fixture.session_id,
             &fixture.agent_id,
             &fixture.dispatch.source_attachment_id,
+            None,
         )
         .unwrap();
     let tasks = fixture
@@ -9371,6 +9372,7 @@ mod agent_issued_remote_cancel {
                 &fixture.session_id,
                 &fixture.agent_id,
                 &fixture.dispatch.source_attachment_id,
+                None,
             )
             .unwrap();
         assert_agent_cancelled(&turn_task(&fixture));
@@ -9535,6 +9537,7 @@ mod agent_issued_remote_cancel {
                 &fixture.session_id,
                 &fixture.agent_id,
                 &fixture.dispatch.source_attachment_id,
+                None,
             )
             .unwrap();
         assert_agent_cancelled(&turn_task(&fixture));
@@ -9579,6 +9582,7 @@ mod agent_issued_remote_cancel {
                 &fixture.session_id,
                 &fixture.agent_id,
                 &fixture.dispatch.source_attachment_id,
+                None,
             )
             .unwrap();
         let task = turn_task(&fixture);
