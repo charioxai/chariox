@@ -6,8 +6,8 @@ use crate::app::RemoteLeaseRuntime;
 use std::time::Duration;
 
 /// What one drain of the home gets: the answer in it, and whether the turn is over.
-async fn drain(app: &Mutex<DaemonApp>, leased_agent_id: &str, run: &str) -> (String, bool) {
-    drain_locked(&mut *app.lock().await, leased_agent_id, run)
+async fn drain(app: Arc<Mutex<DaemonApp>>, leased_agent_id: String, run: String) -> (String, bool) {
+    drain_locked(&mut *app.lock().await, &leased_agent_id, &run)
 }
 
 fn drain_locked(app: &mut DaemonApp, leased_agent_id: &str, run: &str) -> (String, bool) {
@@ -68,6 +68,10 @@ fn answered_turn() -> (DaemonApp, crate::execution_lease::LeasedAgent, String) {
 async fn row_1850_a_turn_does_not_end_while_its_answer_is_being_stored() {
     let (app, leased, run) = answered_turn();
     let app = Arc::new(Mutex::new(app));
+    let _cleanup = InertPtyCleanup {
+        app: Arc::clone(&app),
+        provider_run_id: run.clone(),
+    };
     let runtime = owned_runtime_state(&app).await;
 
     // A busy disk: whatever is stored now waits.
@@ -113,36 +117,35 @@ async fn row_1850_a_turn_does_not_end_while_its_answer_is_being_stored() {
 
     // Longer than the silence that ends such a turn.
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(
-        drain(&app, &leased.id, &run).await,
-        (String::new(), false),
-        "the turn is not over before its answer is stored"
-    );
-
+    let ask = || tokio::spawn(drain(Arc::clone(&app), leased.id.clone(), run.clone()));
+    let mut asked = ask();
+    // An answer home gets now would come without the text. Ending the turn stores something too,
+    // so the disk must be free again before that answer is there.
+    let _ = tokio::time::timeout(Duration::from_millis(500), &mut asked).await;
     drop(busy);
     disk.join().unwrap();
-    tokio::time::timeout(Duration::from_secs(10), pump)
-        .await
-        .expect("the answer is stored")
-        .unwrap();
     let answer = tokio::time::timeout(Duration::from_secs(10), async {
         let mut answer = String::new();
         loop {
-            let (text, over) = drain(&app, &leased.id, &run).await;
+            let (text, over) = asked.await.unwrap();
             answer.push_str(&text);
             if over {
                 return answer;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
+            asked = ask();
         }
     })
     .await
     .expect("the turn ends");
     assert!(
         answer.contains("the answer"),
-        "the home has the answer before the end of its turn: {answer:?}"
+        "the turn is over, but home does not have its answer: {answer:?}"
     );
-    let _ = app.lock().await.pty_mut().remove_process_retrying(&run);
+    tokio::time::timeout(Duration::from_secs(10), pump)
+        .await
+        .expect("the answer is stored")
+        .unwrap();
 }
 
 /// The worker is held up right after it took the answer from its program, and the home asks
@@ -186,7 +189,7 @@ async fn an_answer_taken_before_the_silence_ends_its_turn_is_not_lost() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
                 continue;
             };
-            let (text, over) = drain(&app, &leased.id, &run).await;
+            let (text, over) = drain(Arc::clone(&app), leased.id.clone(), run.clone()).await;
             answer.push_str(&text);
             if over || over_meanwhile {
                 return answer;
