@@ -376,7 +376,7 @@ fn install_or_upgrade_signed_docs_app(
     (bytes, publisher)
 }
 
-fn seed_active_app_installation(
+pub(super) fn seed_active_app_installation(
     store: &crate::durable_state::DurableKernelStateStore,
     owner: &str,
     installation_id: &str,

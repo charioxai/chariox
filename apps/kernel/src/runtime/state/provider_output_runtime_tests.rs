@@ -301,6 +301,7 @@ fn native_client_codex_runs_keep_structured_output_authority() {
     assert!(!provider_run_allows_quiet_pty_settlement(&run));
 }
 
+mod app_card_places;
 mod file_pick_revocation;
 
 // MP-08/MP-10: capability continuations survive the requesting client's detach.
