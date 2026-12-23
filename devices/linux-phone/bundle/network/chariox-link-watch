@@ -13,6 +13,11 @@ service polls NetworkManager's own check of the internet and repairs the link in
   * prefer_5ghz while healthy on 2.4 GHz, nudge wpa_supplicant to roam to a strong 5 GHz BSSID of the same SSID
                 without pinning saved profiles (so 2.4 GHz fallback always stays available).
 
+An access point that keeps dropping the phone (a weak one the Wi-Fi program returns to again and again) is left out
+for half an hour after three lost connections, as long as another one of the same network is in range. Only the
+running Wi-Fi program is told; the saved network is never changed. The access point is allowed again when the time is
+over, when the other one is gone, and whenever the Wi-Fi is changed by hand, switched off or restarted.
+
 A direct Wi-Fi gateway/connectivity probe catches associated-but-no-traffic hangs in seconds without waiting for
 NetworkManager's background check timer or letting usb0 hide a dead wlan0. Each repair step polls adaptively every
 second so a normal reconnect finishes in < 30 s and a still-hung step escalates early. After a failed ladder the
@@ -28,6 +33,7 @@ import logging
 import os
 import re
 import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -61,6 +67,12 @@ ROAM_5GHZ_COOLDOWN_SECS = 300.0
 ROAM_5GHZ_STABLE_POLLS = 2
 MIN_5GHZ_SIGNAL = 45
 MAX_5GHZ_SIGNAL_DROP = 25
+LOSSES_TO_LEAVE_OUT = 3
+LOSS_WINDOW_SECS = 600.0
+LEAVE_OUT_SECS = float(os.environ.get("CHARIOX_LINK_LEAVE_OUT_SECS", "1800"))
+# Without any access point for this long, the one left out is allowed again. A normal move takes 3 to 6 s.
+ALONE_SECS = 8.0
+CLOSE_RETRIES = 2
 CONNECTIVITY_URI = os.environ.get("CHARIOX_LINK_PROBE_URI", "http://network-test.debian.org/nm")
 CONNECTIVITY_RESPONSE = "NetworkManager is online"
 PROBE_TIMEOUT_SECS = 5
@@ -123,9 +135,20 @@ class Observation:
         return None
 
 
+@dataclass(frozen=True)
+class AccessPoint:
+    path: str  # NetworkManager's D-Bus path
+    ssid: str
+    bssid: str
+    in_use: bool = False
+
+
 class System(Protocol):
     def observe(self) -> Observation: ...
     def step(self, name: str, observation: Observation) -> tuple[bool, str]: ...
+    def access_points(self) -> list[AccessPoint]: ...
+    def wifi_device_path(self, device: str) -> Optional[str]: ...
+    def leave_out(self, device: str, bssid: Optional[str]) -> bool: ...
     def sleep(self, seconds: float) -> None: ...
     def now(self) -> float: ...
 
@@ -235,6 +258,16 @@ def parse_wifi_scan(wifi_list: str) -> tuple[Optional[int], Optional[int], Optio
     return active_freq, active_signal, preferred
 
 
+def parse_access_points(text: str) -> list[AccessPoint]:
+    """Parse `nmcli -t -f IN-USE,SSID,BSSID,DBUS-PATH device wifi list --rescan no`."""
+    found = []
+    for line in text.splitlines():
+        fields = split_terse(line)
+        if len(fields) >= 4 and BSSID_RE.fullmatch(fields[2].strip()):
+            found.append(AccessPoint(fields[3].strip(), fields[1], fields[2].strip().upper(), fields[0].strip() == "*"))
+    return found
+
+
 def parse_radio(text: str) -> tuple[Optional[bool], Optional[bool]]:
     """Parse `nmcli -t -f WIFI,WWAN radio` -> (wifi_radio_on, wwan_radio_on)."""
     for line in text.splitlines():
@@ -300,9 +333,147 @@ def parse_observation(
     )
 
 
+DEVICE_PATH = r"^(/org/freedesktop/NetworkManager/Devices/\d+): "
+ACTIVE_AP_RE = re.compile(DEVICE_PATH + r".*'ActiveAccessPoint': <objectpath '([^']*)'>")
+DEVICE_STATE_RE = re.compile(DEVICE_PATH + r"\S+\.Device\.StateChanged \(\D*(?:32 )?(\d+),")
+DEVICE_ACTIVATED = 100
+
+
+class AccessPointGuard:
+    """Leaves an access point out for a while when it keeps dropping the phone and another one can take over.
+
+    It learns of each loss from NetworkManager's signals: the active access point becomes "none" while the network
+    stays activated. When a person (or a repair step) ends the connection, the network leaves that state first.
+    """
+
+    def __init__(self, system: System) -> None:
+        self.system = system
+        self.device: Optional[str] = None
+        self.device_path: Optional[str] = None
+        self.connection: Optional[str] = None
+        self.activated = False
+        self.active_path: Optional[str] = None
+        self.losses: dict[str, list[float]] = {}
+        self.left_out: Optional[str] = None
+        self.until = 0.0
+        self.alone_since: Optional[float] = None
+        self.clean = False  # the Wi-Fi program has confirmed that it leaves nothing out
+        self.unconfirmed: Optional[str] = None  # why it was to be allowed again, while that is not confirmed yet
+
+    def event(self, line: str) -> bool:
+        """Take one D-Bus signal; True means the link should be looked at now."""
+        state = DEVICE_STATE_RE.match(line)
+        if state:
+            if state.group(1) == self.device_path:
+                self.activated = int(state.group(2)) == DEVICE_ACTIVATED
+                if not self.activated and self.left_out:
+                    self._allow("the Wi-Fi was changed, switched off or restarted")
+            return False
+        active = ACTIVE_AP_RE.match(line)
+        if not active:
+            return False
+        self.device_path, path = active.groups()
+        if path != "/":
+            self.active_path = path
+            return False
+        lost, self.active_path = self.active_path, None
+        if not self.activated:
+            return False
+        if self.left_out:
+            return True
+        return bool(lost) and self._count_loss(lost)
+
+    def _count_loss(self, path: str) -> bool:
+        seen = self.system.access_points()
+        lost = next((ap for ap in seen if ap.path == path), None)
+        if lost is None or not lost.ssid:
+            return False
+        now = self.system.now()
+        times = [t for t in self.losses.get(lost.bssid, []) if now - t < LOSS_WINDOW_SECS] + [now]
+        self.losses[lost.bssid] = times
+        # Told while the phone is not on it, so this never ends a working connection.
+        if len(times) < LOSSES_TO_LEAVE_OUT or lost.in_use or not self.device:
+            return False
+        if not any(ap.ssid == lost.ssid and ap.bssid != lost.bssid for ap in seen):
+            return False
+        self.clean = False
+        if not self.system.leave_out(self.device, lost.bssid):
+            logging.warning("link-watch: an access point dropped the phone %d times but could not be left out", len(times))
+            return False
+        self.left_out, self.until, self.alone_since, self.unconfirmed = lost.bssid, now + LEAVE_OUT_SECS, now, None
+        logging.info(
+            "link-watch: access point left out for %.0f min after %d lost connections in %.0f s; another one of the network is used",
+            LEAVE_OUT_SECS / 60, len(times), now - times[0],
+        )
+        return True
+
+    def check(self, seen: Observation) -> None:
+        """Look at the current state on every poll: end the time out as soon as it no longer helps."""
+        if seen.wifi_device and seen.wifi_device != self.device:
+            self.device, self.clean = seen.wifi_device, False
+        if self.device and self.device_path is None:
+            self.device_path = self.system.wifi_device_path(self.device)
+            self.active_path = next((ap.path for ap in self.system.access_points() if ap.in_use), None)
+        self.activated = seen.wifi_associated  # newer than every signal taken so far, and right after a missed one
+        if self.left_out is None:
+            self.connection = seen.wifi_connection
+            if self.device and not self.clean:
+                # Also undoes what an earlier run of this service may have left behind.
+                self._lift()
+            return
+        now = self.system.now()
+        if now >= self.until:
+            self._allow("the time is over")
+        elif not seen.wifi_associated or seen.wifi_connection != self.connection:
+            self._allow("the Wi-Fi was changed, switched off or restarted")
+        else:
+            near = self.system.access_points()
+            if any(ap.in_use and ap.bssid != self.left_out for ap in near):
+                self.alone_since = None
+                return
+            if self.alone_since is None:
+                self.alone_since = now
+            if now - self.alone_since >= ALONE_SECS or not any(ap.bssid != self.left_out for ap in near):
+                self._allow("no other one can be used")
+
+    def wait_secs(self, wait: float) -> float:
+        if self.left_out is None:
+            return wait
+        return min(wait, POLL_SECS if self.alone_since is not None else max(1.0, self.until - self.system.now()))
+
+    def before_repair(self) -> None:
+        """A repair must be able to use every access point; the one left out may be the only one still there."""
+        if self.left_out:
+            self._allow("no other one can be used")
+
+    def close(self) -> None:
+        """Nobody looks again after this, so ask more than once. Also ends what a stop interrupted half-way."""
+        if self.left_out:
+            self._allow("the link watch ends")
+        for _ in range(CLOSE_RETRIES):
+            if self.clean or not self.device:
+                return
+            self.system.sleep(1)
+            self._lift()
+
+    def _allow(self, why: str) -> None:
+        self.left_out, self.alone_since, self.clean, self.unconfirmed = None, None, False, why
+        self.losses.clear()
+        self._lift()
+        if not self.clean:
+            logging.warning("link-watch: access point could not be allowed again yet, will be tried again (%s)", why)
+
+    def _lift(self) -> None:
+        self.clean = bool(self.device) and self.system.leave_out(self.device, None)
+        if self.clean and self.unconfirmed:
+            logging.info("link-watch: access point allowed again (%s)", self.unconfirmed)
+            self.unconfirmed = None
+
+
 class Watcher:
     def __init__(self, system: System) -> None:
         self.system = system
+        self.guard = AccessPointGuard(system)
         self.bad_polls = 0
         self.degraded_since: Optional[float] = None
         self.cooldown_until = 0.0
@@ -319,6 +490,7 @@ class Watcher:
 
     def tick(self) -> Observation:
         seen = self.system.observe()
+        self.guard.check(seen)
         bad = seen.wifi_hung or not seen.online
         if not bad:
             if self.degraded_since is not None:
@@ -354,6 +526,7 @@ class Watcher:
         if (
             seen.wifi_associated
             and seen.preferred_5ghz_bssid
+            and seen.preferred_5ghz_bssid.upper() != self.guard.left_out
             and not seen.call_active
             and self.system.now() >= self.roam_cooldown_until
         ):
@@ -438,6 +611,8 @@ class Watcher:
         mobile_started, wwan_kicked = self._start_mobile(seen)
         # Only an associated Wi-Fi that passes nothing is repaired; a phone with no Wi-Fi in range keeps its mobile data.
         repaired_wifi = seen.wifi_hung
+        if repaired_wifi:
+            self.guard.before_repair()
         for name in LADDER if repaired_wifi else ():
             if name == "driver" and self._driver_reloaded_recently():
                 logging.info("link-watch: step=driver skipped (reloaded less than %.0f min ago)", DRIVER_RELOAD_GAP_SECS / 60)
@@ -548,6 +723,9 @@ class Watcher:
         )
 
     def next_wait_secs(self, seen: Observation) -> float:
+        return self.guard.wait_secs(self._next_poll_secs(seen))
+
+    def _next_poll_secs(self, seen: Observation) -> float:
         """How long to wait for the next D-Bus signal before running a safety-net poll.
 
         Steady idle uses a long fallback interval (0 forks/s) because NetworkManager pushes
@@ -664,6 +842,7 @@ class NetworkEventMonitor:
         self._owns_fd = fd is None
         self._unavailable = False
         self._retry_at = 0.0
+        self.on_line: Callable[[str], bool] = lambda line: False
 
     @staticmethod
     def _default_spawn() -> Optional[subprocess.Popen]:
@@ -742,7 +921,8 @@ class NetworkEventMonitor:
             if not readable:
                 return False
             lines, eof = self._reader.read_lines()
-            if any(is_nm_link_event(line) for line in lines):
+            # Every line goes to on_line, in order.
+            if any([self.on_line(line) or is_nm_link_event(line) for line in lines]):
                 return True
             if eof:
                 self._reset_proc()
@@ -752,6 +932,11 @@ class NetworkEventMonitor:
 
     def close(self) -> None:
         self._reset_proc()
+
+
+def wpa_ok(done: subprocess.CompletedProcess) -> bool:
+    """wpa_cli also exits with 0 when the Wi-Fi program says FAIL."""
+    return done.returncode == 0 and any(line.strip() == "OK" for line in done.stdout.splitlines())
 
 
 class NmSystem:
@@ -879,6 +1064,29 @@ class NmSystem:
         calls = self.call_states() if needs_call_check else []
         return parse_observation(connectivity, devices, wifi_check, connections, calls, wifi_scan, radios)
 
+    def access_points(self) -> list[AccessPoint]:
+        return parse_access_points(self._run(
+            "nmcli", "-t", "-f", "IN-USE,SSID,BSSID,DBUS-PATH", "device", "wifi", "list", "--rescan", "no",
+            timeout=PROBE_TIMEOUT_SECS,
+        ).stdout)
+
+    def wifi_device_path(self, device: str) -> Optional[str]:
+        path = self._run("nmcli", "-g", "GENERAL.DBUS-PATH", "device", "show", device, timeout=PROBE_TIMEOUT_SECS).stdout
+        return path.strip() or None
+
+    def leave_out(self, device: str, bssid: Optional[str]) -> bool:
+        """Tell the running Wi-Fi program which access point to leave out; None allows all again."""
+        done = self._wpa_cli(device, "set", "disallow_aps", f"bssid {bssid}" if bssid else "")
+        # Without wpa_cli nothing can ever have been left out.
+        return wpa_ok(done) or (bssid is None and done.returncode == 127)
+
+    def _wpa_cli(self, device: str, *command: str) -> subprocess.CompletedProcess:
+        # The answer comes back through a socket of wpa_cli's own. This service has a private /tmp, where the Wi-Fi
+        # program cannot reach it, so it goes next to the health file.
+        directory = os.path.dirname(HEALTH_FILE)
+        own_socket = ("-s", directory) if os.path.isdir(directory) else ()
+        return self._run("wpa_cli", *own_socket, "-i", device, *command, timeout=PROBE_TIMEOUT_SECS)
+
     def _enable_modem(self) -> tuple[bool, str]:
         done = self._run("mmcli", "-m", "any", "-e")
         if done.returncode in (0, 127):
@@ -930,10 +1138,8 @@ class NmSystem:
             loaded = self._run("modprobe", WIFI_DRIVER_MODULES[0])
             done = self._run("nmcli", "radio", "wifi", "on") if loaded.returncode == 0 else loaded
         elif name == "prefer_5ghz" and device and observation.preferred_5ghz_bssid:
-            done = self._run(
-                "wpa_cli", "-i", device, "roam", observation.preferred_5ghz_bssid, timeout=PROBE_TIMEOUT_SECS
-            )
-            ok = done.returncode == 0 and any(line.strip() == "OK" for line in done.stdout.splitlines())
+            done = self._wpa_cli(device, "roam", observation.preferred_5ghz_bssid)
+            ok = wpa_ok(done)
             detail = "" if ok else (done.stderr.strip() or done.stdout.strip() or "roam failed").splitlines()[-1]
             return ok, detail
         else:
@@ -970,6 +1176,8 @@ def main(
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     watcher = Watcher(make_system())
     monitor = make_monitor()
+    monitor.on_line = watcher.guard.event
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     logging.info(
         "link-watch: event-driven D-Bus watch (idle fallback %.0f s, wifi %.0f s, degraded %.0f s)",
         IDLE_WAIT_SECS,
@@ -979,6 +1187,8 @@ def main(
     try:
         run_loop(watcher, monitor.wait)
     finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # a second one must not cut the clean-up short
+        watcher.guard.close()
         monitor.close()
     return 0
 

@@ -7,6 +7,8 @@ Wants=NetworkManager.service
 ExecStart=/usr/local/libexec/chariox/chariox-link-watch
 Restart=always
 RestartSec=10s
+# Only the watch itself is told to stop: it then still runs wpa_cli to allow a left-out access point again.
+KillMode=mixed
 RuntimeDirectory=chariox
 RuntimeDirectoryPreserve=yes
 NoNewPrivileges=yes

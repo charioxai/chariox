@@ -23,6 +23,18 @@ Obs = mod.Observation
 GOOD = Obs("full", "wlan0", "Home", True, "full", "Mobile data", True, False)
 HUNG = Obs("limited", "wlan0", "Home", True, "limited", "Mobile data", True, False)
 
+WIFI = "/org/freedesktop/NetworkManager/Devices/3"
+AP = "/org/freedesktop/NetworkManager/AccessPoint/"
+WEAK, BETTER = "02:00:00:00:00:05", "02:00:00:00:00:02"
+
+
+def active_line(path, device=WIFI):
+    return f"{device}: org.freedesktop.DBus.Properties.PropertiesChanged ('org.freedesktop.NetworkManager.Device.Wireless', {{'ActiveAccessPoint': <objectpath '{path}'>}}, @as [])"
+
+
+def state_line(new, old, reason, device=WIFI):
+    return f"{device}: org.freedesktop.NetworkManager.Device.StateChanged (uint32 {new}, uint32 {old}, uint32 {reason})"
+
 
 class FakeSystem:
     """Observations come from a script; a step may change what the next observation says."""
@@ -35,6 +47,9 @@ class FakeSystem:
         self.clock = 1000.0
         self.slept = 0.0
         self.fixed = False
+        self.near = []
+        self.told = []  # what the Wi-Fi program was told to leave out, None = nothing
+        self.obeys = True
 
     def observe(self):
         if self.fixed:
@@ -48,6 +63,16 @@ class FakeSystem:
         if name in self.fixes:
             self.fixed = True
         return True, ""
+
+    def access_points(self):
+        return list(self.near)
+
+    def wifi_device_path(self, device):
+        return WIFI
+
+    def leave_out(self, device, bssid):
+        self.told.append(bssid)
+        return self.obeys
 
     def sleep(self, seconds):
         self.clock += seconds
@@ -528,6 +553,261 @@ class LinkWatchTest(unittest.TestCase):
                 self.assertIn("internet reachable again", "\n".join(logs))
 
 
+class AccessPointGuardTest(unittest.TestCase):
+    """An access point that keeps dropping the phone is left out for a while (row 1920)."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        mod.HEALTH_FILE = os.path.join(self.dir.name, "link-health.json")
+        self.system = FakeSystem([GOOD])
+        self.near(WEAK)
+        self.watcher = mod.Watcher(self.system)
+        self.guard = self.watcher.guard
+        self.logs = []
+        handler = logging.Handler()
+        handler.emit = lambda record: self.logs.append(record.getMessage())
+        root = logging.getLogger()
+        old = root.level
+        root.addHandler(handler)
+        root.setLevel(logging.INFO)
+        self.addCleanup(lambda: (root.removeHandler(handler), root.setLevel(old)))
+        self.watcher.tick()
+        self.assertEqual(self.system.told, [None], "what an earlier run left behind is undone at the start")
+        self.system.told.clear()
+
+    def near(self, in_use, others=True):
+        self.system.near = [mod.AccessPoint(AP + "5", "Home", WEAK, in_use == WEAK)]
+        if others:
+            self.system.near.append(mod.AccessPoint(AP + "2", "Home", BETTER, in_use == BETTER))
+
+    def see(self, observation):
+        self.system.observations = [observation]
+        self.watcher.tick()
+
+    def lose(self, times=1, path=AP + "5", gap=40):
+        woke = False
+        for _ in range(times):
+            self.guard.event(active_line(path))
+            saved, self.system.near = self.system.near, [mod.AccessPoint(a.path, a.ssid, a.bssid) for a in self.system.near]
+            woke = self.guard.event(active_line("/"))
+            self.system.near = saved
+            self.system.clock += gap
+        return woke
+
+    def move_to_the_better_one(self):
+        self.guard.event(active_line(AP + "2"))
+        self.near(BETTER)
+
+    def leave_out(self):
+        self.see(GOOD)
+        self.system.told.clear()
+        self.near(WEAK)
+        self.assertTrue(self.lose(3))
+        self.assertEqual(self.system.told, [WEAK])
+        self.move_to_the_better_one()
+        self.see(GOOD)
+        self.assertEqual(self.guard.left_out, WEAK)
+        self.system.told.clear()
+
+    def assert_allowed(self, why):
+        self.assertIsNone(self.guard.left_out)
+        self.assertEqual(self.system.told[:1], [None])
+        self.assertIn(why, [line for line in self.logs if "access point" in line][-1])
+
+    def test_three_losses_leave_it_out_for_half_an_hour_and_say_so_once_without_names(self):
+        self.assertFalse(self.lose(2))
+        self.assertEqual(self.system.told, [])
+        self.assertTrue(self.lose())
+        self.assertEqual(self.system.told, [WEAK])
+        told = [line for line in self.logs if "access point" in line]
+        self.assertEqual(told, ["link-watch: access point left out for 30 min after 3 lost connections in 80 s; another one of the network is used"])
+        self.move_to_the_better_one()
+        self.system.told.clear()
+        self.system.clock = self.guard.until - 2
+        self.see(GOOD)
+        self.assertEqual(self.system.told, [])
+        self.system.clock += 2
+        self.see(GOOD)
+        self.assert_allowed("the time is over")
+        for name in ("Home", WEAK, BETTER):
+            self.assertNotIn(name, "\n".join(self.logs))
+
+    def test_losses_far_apart_do_not_add_up(self):
+        self.lose(6, gap=mod.LOSS_WINDOW_SECS / 2)
+        self.assertEqual(self.system.told, [])
+
+    def test_the_only_access_point_is_never_left_out(self):
+        self.near(WEAK, others=False)
+        self.lose(10)
+        self.system.near.append(mod.AccessPoint(AP + "9", "Neighbour", "02:00:00:00:00:09"))
+        self.lose(10)
+        self.assertEqual(self.system.told, [])
+
+    def test_a_move_from_one_access_point_to_another_is_not_a_loss(self):
+        for _ in range(10):
+            self.guard.event(active_line(AP + "5"))
+            self.guard.event(active_line(AP + "2"))
+        self.assertEqual(self.guard.losses, {})
+
+    def test_ending_the_connection_by_hand_is_not_a_loss(self):
+        for _ in range(10):
+            self.guard.event(state_line(100, 90, 0))
+            self.guard.event(active_line(AP + "5"))
+            self.guard.event(state_line(110, 100, 39))
+            self.guard.event(active_line("/"))
+        self.assertEqual(self.guard.losses, {})
+
+    def test_signals_of_other_devices_do_not_count(self):
+        self.leave_out()
+        self.guard.event(state_line(30, 100, 39, "/org/freedesktop/NetworkManager/Devices/7"))
+        self.assertEqual(self.guard.left_out, WEAK)
+
+    def test_it_is_allowed_again_when_the_other_one_is_gone(self):
+        self.leave_out()
+        self.assertTrue(self.guard.event(active_line("/")), "a loss during the time is looked at now")
+        self.near(None)
+        self.see(GOOD)
+        self.assertEqual(self.guard.left_out, WEAK, "a short gap changes nothing")
+        self.assertEqual(self.watcher.next_wait_secs(GOOD), mod.POLL_SECS)
+        self.system.clock += mod.ALONE_SECS
+        self.see(HUNG)
+        self.assert_allowed("no other one can be used")
+        self.assertEqual(self.system.steps, [], "before any repair step")
+
+    def test_a_repair_that_starts_sooner_can_use_it_again(self):
+        self.leave_out()
+        self.guard.event(active_line("/"))
+        self.near(None)
+        at_step = []
+        step = self.system.step
+        self.system.step = lambda name, seen: (at_step.append((name, self.guard.left_out)), step(name, seen))[1]
+        self.system.fixes = {"reconnect"}
+        for _ in range(mod.DEGRADED_POLLS):
+            self.see(HUNG)
+            self.system.clock += 1
+        self.assertEqual([left_out for name, left_out in at_step if name == "reconnect"], [None])
+        self.assertIn("link-watch: access point allowed again (no other one can be used)", self.logs)
+
+    def test_it_is_allowed_again_at_once_when_no_other_one_is_in_the_list(self):
+        self.leave_out()
+        self.near(None, others=False)
+        self.see(GOOD)
+        self.assert_allowed("no other one can be used")
+
+    def test_a_short_gap_on_the_other_one_changes_nothing(self):
+        self.leave_out()
+        self.near(None)
+        self.see(GOOD)
+        self.near(BETTER)
+        self.system.clock += 4
+        self.see(GOOD)
+        self.system.clock += 60
+        self.near(None)
+        self.see(GOOD)
+        self.assertEqual(self.guard.left_out, WEAK)
+
+    def test_changing_the_wifi_by_hand_wins(self):
+        self.leave_out()
+        self.guard.event(state_line(110, 100, 60))
+        self.assert_allowed("changed, switched off or restarted")
+        self.leave_out()
+        self.see(Obs("full", "wlan0", "Cafe", True, "full", "Mobile data", True, False))
+        self.assert_allowed("changed, switched off or restarted")
+
+    def test_airplane_mode_and_a_switched_off_wifi_end_it(self):
+        self.leave_out()
+        self.guard.event(state_line(20, 100, 2))
+        self.assert_allowed("changed, switched off or restarted")
+        self.leave_out()
+        self.see(Obs("none", "wlan0", None, False, None, "Mobile data", True, False, wifi_radio_on=False, wwan_radio_on=False))
+        self.assert_allowed("changed, switched off or restarted")
+
+    def test_when_the_wifi_program_does_not_answer_the_order_is_given_again(self):
+        self.leave_out()
+        self.system.obeys = False
+        self.guard.event(state_line(20, 100, 10))
+        self.assertIsNone(self.guard.left_out)
+        self.see(GOOD)
+        self.system.obeys = True
+        self.see(GOOD)
+        self.assertEqual(self.system.told, [None, None, None])
+        self.see(GOOD)
+        self.assertEqual(len(self.system.told), 3, "confirmed once is enough")
+
+    def test_a_failed_order_leaves_nothing_out(self):
+        self.system.obeys = False
+        self.assertFalse(self.lose(3))
+        self.assertIsNone(self.guard.left_out)
+        self.assertIn("could not be left out", self.logs[-1])
+
+    def test_the_access_point_in_use_again_is_not_taken_away(self):
+        for _ in range(4):
+            self.guard.event(active_line(AP + "5"))
+            self.guard.event(active_line("/"))
+        self.assertEqual(self.system.told, [], "the list says the phone is already back on it")
+
+    def test_the_5_ghz_nudge_does_not_go_to_the_one_left_out(self):
+        self.leave_out()
+        slow = Obs("full", "wlan0", "Home", True, "full", wifi_freq_mhz=2412, wifi_signal=50, preferred_5ghz_bssid=WEAK.lower())
+        for _ in range(4):
+            self.see(slow)
+        self.assertEqual(self.system.steps, [])
+
+    def test_ending_the_service_allows_everything_again(self):
+        self.leave_out()
+        self.guard.close()
+        self.assert_allowed("the link watch ends")
+
+    def test_ending_the_service_asks_again_when_the_wifi_program_does_not_answer(self):
+        self.leave_out()
+        answers = iter([False, False, True])
+        self.system.leave_out = lambda _device, bssid: self.system.told.append(bssid) or next(answers)
+        self.guard.close()
+        self.assertEqual(self.system.told, [None, None, None])
+        self.assertTrue(self.guard.clean)
+
+    def test_the_log_says_when_a_later_try_worked(self):
+        self.leave_out()
+        self.system.obeys = False
+        self.guard.before_repair()
+        lines = lambda: [line for line in self.logs if "allowed again" in line]
+        self.assertEqual(lines()[-1], "link-watch: access point could not be allowed again yet, will be tried again (no other one can be used)")
+        before = len(lines())
+        self.see(GOOD)
+        self.assertEqual(len(lines()), before)
+        self.system.obeys = True
+        self.see(GOOD)
+        self.see(GOOD)
+        self.assertEqual(lines()[before:], ["link-watch: access point allowed again (no other one can be used)"])
+
+    def test_a_stop_in_the_middle_of_allowing_is_finished(self):
+        self.leave_out()
+        obey = self.system.leave_out
+
+        def stopped(_device, _bssid):
+            raise SystemExit(0)
+
+        self.system.leave_out = stopped
+        with self.assertRaises(SystemExit):
+            self.guard.before_repair()
+        self.system.leave_out = obey
+        self.guard.close()
+        self.assertEqual(self.system.told, [None])
+        self.assertTrue(self.guard.clean)
+
+    def test_the_service_stop_reaches_only_the_watch_itself(self):
+        unit = pathlib.Path(__file__).parents[1] / "bundle/network/chariox-link-watch.service"
+        self.assertIn("\nKillMode=mixed\n", unit.read_text())
+
+    def test_the_time_is_kept_and_the_next_look_comes_in_time(self):
+        self.leave_out()
+        self.system.clock = self.guard.until - 10
+        self.assertEqual(self.watcher.next_wait_secs(GOOD), 10)
+        self.system.clock = self.guard.until - 1000
+        self.assertEqual(self.watcher.next_wait_secs(GOOD), mod.WIFI_IDLE_SECS)
+
+
 class ParseTest(unittest.TestCase):
     def test_connectivity_words(self):
         for text, word in [("full\n", "full"), ("4 (full)", "full"), ("limited", "limited"), ("", "unknown"), ("none", "none")]:
@@ -861,6 +1141,32 @@ esac
         ok, detail = mod.NmSystem().step("prefer_5ghz", obs)
         self.assertFalse(ok)
         self.assertEqual(detail, "FAIL")
+
+    def test_the_wifi_program_is_told_through_a_socket_it_can_reach(self):
+        with tempfile.TemporaryDirectory() as run:
+            saved, mod.HEALTH_FILE = mod.HEALTH_FILE, os.path.join(run, "link-health.json")
+            self.addCleanup(setattr, mod, "HEALTH_FILE", saved)
+            log = os.path.join(run, "log")
+            self._fake_bins({"wpa_cli": f'printf "[%s]" "$@" >> {log}; echo >> {log}; echo OK'})
+            self.assertTrue(mod.NmSystem().leave_out("wlan0", WEAK))
+            self.assertTrue(mod.NmSystem().leave_out("wlan0", None))
+            self.assertEqual(pathlib.Path(log).read_text().splitlines(), [
+                f"[-s][{run}][-i][wlan0][set][disallow_aps][bssid {WEAK}]",
+                f"[-s][{run}][-i][wlan0][set][disallow_aps][]",
+            ])
+            self._fake_bins({"wpa_cli": "echo FAIL"})
+            self.assertFalse(mod.NmSystem().leave_out("wlan0", WEAK))
+
+    def test_the_access_point_list_is_parsed(self):
+        text = (
+            "*:Ko\\:ti:02\\:00\\:00\\:00\\:00\\:05:/org/freedesktop/NetworkManager/AccessPoint/5\n"
+            " ::02\\:00\\:00\\:00\\:00\\:0a:/org/freedesktop/NetworkManager/AccessPoint/6\n"
+            "broken\n"
+        )
+        self.assertEqual(mod.parse_access_points(text), [
+            mod.AccessPoint(AP + "5", "Ko:ti", WEAK, True),
+            mod.AccessPoint(AP + "6", "", "02:00:00:00:00:0A", False),
+        ])
 
     def test_captive_portal_with_icmp_blocked_is_preserved(self):
         self._fake_bins({
