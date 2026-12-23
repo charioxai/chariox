@@ -208,12 +208,27 @@ function showGlobalBanner(text, { tone = 'warn', actionLabel = null, onAction = 
   }
 }
 
+// Without a network a call waits until there is one again. Whoever only wants to look is told after a while; what the
+// person does is left waiting, so it still happens.
+const LOOKING = new Set(['view_state', 'mail_preferences', 'mail_search', 'mail_read', 'mail_draft_get']);
+const LOOKING_ENDS_MS = 8000;
+const LOOKING_ENDS_OFFLINE_MS = 2000;
+
+function withinTime(call) {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new Error('There is no connection right now.'), { code: 'OFFLINE' })), state.offline ? LOOKING_ENDS_OFFLINE_MS : LOOKING_ENDS_MS);
+  });
+  return Promise.race([call, late]).finally(() => clearTimeout(timer));
+}
+
 async function callBackend(method, input = {}) {
   if (!window.chariox?.call) {
     throw new Error('Chariox host bridge unavailable');
   }
   try {
-    const res = await window.chariox.call(method, input);
+    const call = window.chariox.call(method, input);
+    const res = await (LOOKING.has(method) ? withinTime(call) : call);
     if (state.offline) {
       state.offline = false;
       updateHealthBanner();
@@ -1011,6 +1026,8 @@ async function applyAgentComposeDraft(draftId, draftVersion, { force = false } =
   if (opened) lastAppliedAgentComposeKey = key;
 }
 
+let openingTurn = 0;
+
 async function openConversation(msg) {
   imageLoader.reset();
   if (!msg) return;
@@ -1018,6 +1035,7 @@ async function openConversation(msg) {
     await openDraftById(msg.draftId);
     return;
   }
+  const turn = ++openingTurn;
   setStatus('Opening…');
   try {
     const isThread = state.uiPrefs.threadedView !== false && Boolean(msg.threadId);
@@ -1070,6 +1088,8 @@ async function openConversation(msg) {
       htmlChunksFetched += 1;
     }
 
+    // The person has pressed another mail since.
+    if (turn !== openingTurn) return;
     state.selectedThreadId = threadId;
     state.selectedThreadMessages = msgs;
     state.selectedMessage = selected;
@@ -1079,7 +1099,9 @@ async function openConversation(msg) {
     void refreshMessages();
     setStatus('');
   } catch (err) {
-    setStatus(err?.message || 'Read error');
+    if (turn !== openingTurn) return;
+    setStatus('');
+    showToast(`This mail was not opened. ${err?.message || ''}`.trim());
   }
 }
 
