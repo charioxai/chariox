@@ -5,6 +5,9 @@
 //! via an optional cloud voice service using the authenticated user's Vault key.
 //! Synthesized PCM lives only in bounded in-memory buffers until read, cancelled,
 //! or expired.
+// Only a phone has a locked screen that answers.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+pub(crate) mod answer_voice;
 pub mod catalog;
 pub mod conversation;
 pub mod download;
@@ -286,6 +289,9 @@ struct Inner {
     settings: Settings,
     utterances: UtteranceStore,
     cancel_generations: HashMap<String, u64>,
+    /// Why the locked phone spoke with its own voice, once the person was told.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    own_voice_told: Option<String>,
 }
 
 /// Kernel-owned text-to-speech service for local Piper and optional cloud voice providers.
@@ -342,6 +348,8 @@ impl VoiceService {
                 settings,
                 utterances: UtteranceStore::default(),
                 cancel_generations: HashMap::new(),
+                #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+                own_voice_told: None,
             }),
             synthesizing: tokio::sync::Semaphore::new(1),
             model_use: Arc::new(AtomicU64::new(0)),
@@ -692,13 +700,12 @@ impl VoiceService {
             .await
     }
 
-    /// Loads the local voice while the person still talks, so that the answer starts at once. A cloud voice has nothing to load.
+    /// Loads the local voice while the person still talks, so that the answer starts at once. Also with a cloud voice: the
+    /// local one speaks when that fails.
     pub fn prepare_to_speak(self: &Arc<Self>, owner: &str) {
         let voice = {
             let inner = self.lock();
-            if inner.settings.service != VoiceProvider::Local
-                || inner.settings.configured == Some(false)
-            {
+            if inner.settings.configured == Some(false) {
                 return;
             }
             let chosen = inner.settings.voice_for(owner, VoiceProvider::Local);
@@ -731,6 +738,20 @@ impl VoiceService {
         vault: Option<UserCredentialVaultConfig>,
         provider: VoiceProvider,
     ) -> Result<UtteranceReady, DaemonError> {
+        self.synthesize(owner, text, raw, vault, provider, false)
+            .await
+    }
+
+    /// `instead`: `provider` speaks in place of the active service.
+    async fn synthesize(
+        self: &Arc<Self>,
+        owner: &str,
+        text: &str,
+        raw: bool,
+        vault: Option<UserCredentialVaultConfig>,
+        provider: VoiceProvider,
+        instead: bool,
+    ) -> Result<UtteranceReady, DaemonError> {
         {
             let inner = self.lock();
             if inner.settings.configured == Some(false) {
@@ -740,7 +761,7 @@ impl VoiceService {
                     false,
                 ));
             }
-            if inner.settings.service != provider {
+            if !instead && inner.settings.service != provider {
                 return Err(refuse(
                     "voice_service_changed",
                     "The voice service changed while waiting for the Vault. Try speaking again.",
@@ -810,7 +831,9 @@ impl VoiceService {
                     false,
                 ));
             }
-            if inner.settings.service != provider || inner.settings.configured == Some(false) {
+            if (!instead && inner.settings.service != provider)
+                || inner.settings.configured == Some(false)
+            {
                 return Err(refuse(
                     "voice_service_changed",
                     "The voice service changed while speech synthesis was queued. Try speaking again.",

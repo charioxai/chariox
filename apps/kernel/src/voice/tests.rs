@@ -943,6 +943,127 @@ async fn cloud_voice_uses_vault_key_isolates_owners_and_refuses_relocked_vault()
     }
 }
 
+/// A chosen cloud voice at `url`, and a downloaded voice of the phone's own.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+async fn phone_with_a_cloud_voice(
+    tmp: &TestTempDir,
+    url: String,
+) -> (
+    Arc<VoiceService>,
+    Arc<ScriptedEngine>,
+    UserCredentialVaultConfig,
+) {
+    let files = [
+        build_valid_piper_tar_gz(),
+        b"model".to_vec(),
+        b"{}".to_vec(),
+    ];
+    let [runtime, model, config] = files
+        .each_ref()
+        .map(|file| serve_bytes(file.clone(), true, 1).0);
+    let engine = Arc::new(ScriptedEngine {
+        seen: Mutex::default(),
+        pcm: vec![1, 2, 3, 4],
+        fail: false,
+        released: AtomicUsize::new(0),
+    });
+    let service = VoiceService::with_parts(
+        tmp.path().to_path_buf(),
+        test_catalog(runtime, &files[0], model, &files[1], config, &files[2]),
+        engine.clone(),
+        CloudVoiceServices::for_test(url),
+    );
+    service.download_model(OWNER, None).unwrap();
+    assert_eq!(
+        settle_download(&service).await.model,
+        VoiceModelState::Ready
+    );
+    let vault = setup_vault(tmp.path(), "locked-phone");
+    store_key(
+        &vault,
+        OWNER,
+        VoiceProvider::Openai,
+        "synthetic-voice-api-key",
+    );
+    service
+        .set_service(OWNER, VoiceProvider::Openai, Some(&vault))
+        .unwrap();
+    (service, engine, vault)
+}
+
+/// Two sentences of an answer: the phone's own voice says both, soon, and the Room says why, once.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+async fn own_voice_speaks(url: String, locked: bool, reason: &str) {
+    use super::answer_voice::AnswerVoice;
+    let tmp = TestTempDir::new("voice-locked-phone");
+    let (service, engine, vault) = phone_with_a_cloud_voice(&tmp, url).await;
+    if locked {
+        crate::secret::lock_chariox_encrypted_vault(&vault.path).unwrap();
+    }
+    let started = Instant::now();
+    let mut voice = AnswerVoice::default();
+    for sentence in ["Milk is on your list.", "You have three things to do."] {
+        let ready = voice
+            .say(&service, OWNER, sentence, vault.clone())
+            .await
+            .unwrap();
+        assert_eq!(ready.sample_rate_hz, 22_050, "the phone's own voice");
+    }
+    assert!(started.elapsed() < Duration::from_millis(2_800));
+    assert_eq!(engine.seen.lock().unwrap().len(), 2);
+    let (title, body) = voice.notice(&service).unwrap();
+    assert_eq!(title, "The locked phone answered with its own voice");
+    assert!(body.contains(reason), "{body}");
+    assert_eq!(voice.notice(&service), None, "each reason is told once");
+    // The person's choice stays.
+    assert_eq!(service.selected_service(), VoiceProvider::Openai);
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_1409_the_locked_phone_speaks_with_its_own_voice_while_the_vault_is_locked() {
+    let nobody = "http://127.0.0.1:1/speech".to_owned();
+    own_voice_speaks(nobody, true, "The Vault is locked").await;
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_1409_the_locked_phone_speaks_with_its_own_voice_without_internet() {
+    let nobody = "http://127.0.0.1:1/speech".to_owned();
+    own_voice_speaks(nobody, false, "could not be reached").await;
+    // Connected, but nothing comes back.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/speech", silent.local_addr().unwrap());
+    own_voice_speaks(url, false, "could not be reached").await;
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_1409_the_locked_phone_speaks_with_its_own_voice_without_credit() {
+    let refusal = br#"{"error":{"code":"insufficient_quota"}}"#.to_vec();
+    let (url, _) = fake_cloud_server(429, String::new(), refusal);
+    own_voice_speaks(url, false, "has no credit left").await;
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_1409_a_cloud_voice_that_works_says_the_answer_on_the_locked_phone() {
+    use super::answer_voice::AnswerVoice;
+    let tmp = TestTempDir::new("voice-locked-phone-cloud");
+    let (base, _) = fake_cloud_server_multi(2, vec![1, 0, 2, 0]);
+    let (service, engine, vault) = phone_with_a_cloud_voice(&tmp, base).await;
+    let mut voice = AnswerVoice::default();
+    for sentence in ["Milk is on your list.", "You have three things to do."] {
+        let ready = voice
+            .say(&service, OWNER, sentence, vault.clone())
+            .await
+            .unwrap();
+        assert_eq!(ready.sample_rate_hz, CLOUD_TTS_SAMPLE_RATE_HZ);
+    }
+    assert!(engine.seen.lock().unwrap().is_empty());
+    assert_eq!(voice.notice(&service), None);
+}
+
 #[tokio::test]
 async fn cloud_voice_never_follows_redirects_and_scrubs_provider_errors() {
     // 1. Redirect refusal (`redirects(0)`): target server must never receive a request.

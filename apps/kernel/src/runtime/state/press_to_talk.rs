@@ -5,7 +5,10 @@ use super::KernelRuntimeState;
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 use crate::local::{LockTalk, LockTalkState};
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-use crate::voice::replies::{ReplyText, SentenceSplitter};
+use crate::voice::{
+    answer_voice::AnswerVoice,
+    replies::{ReplyText, SentenceSplitter},
+};
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 use tokio::sync::broadcast;
 
@@ -352,8 +355,9 @@ impl KernelRuntimeState {
             drop(sentences);
             answer
         };
-        let (answer, ()) = tokio::join!(write, self.say_sentences(owner, to_say, asked));
+        let (answer, voice) = tokio::join!(write, self.say_sentences(owner, to_say, asked));
         show(LockTalkState::Answered, &answer);
+        self.tell_own_voice(owner, agent, &voice);
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -383,19 +387,62 @@ impl KernelRuntimeState {
         self.submit_app_agent_prompt(session_id, prompt).await
     }
 
-    /// Says each sentence with the person's voice service. Without one, or when it fails, the answer is only shown.
+    /// The person reads in the agent's Room why their chosen voice did not speak.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    fn tell_own_voice(&self, owner: &str, agent: &TalkAgent, voice: &AnswerVoice) {
+        let Some((title, body)) = voice.notice(&self.owned.voice) else {
+            return;
+        };
+        let notice = crate::runtime::person_inbox::PersonNotice {
+            title: title.to_owned(),
+            body: Some(body),
+            link: None,
+            priority: Default::default(),
+        };
+        let told = self
+            .owned
+            .session_store
+            .get_session(&agent.session_id)
+            .and_then(|room| {
+                crate::runtime::person_inbox::notify_person(
+                    self,
+                    &room,
+                    &agent.agent_id,
+                    owner,
+                    notice,
+                )
+            });
+        if let Err(error) = told {
+            crate::logging::warn_with_fields(
+                "voice.press_to_talk",
+                "the notice about the voice was not stored",
+                serde_json::json!({ "error": error.to_string() }),
+            );
+        }
+    }
+
+    /// Says each sentence with the person's voice service, or with the phone's own voice when that fails. Without any,
+    /// the answer is only shown.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     async fn say_sentences(
         &self,
         owner: &str,
         mut sentences: tokio::sync::mpsc::UnboundedReceiver<String>,
         asked: std::time::Instant,
-    ) {
+    ) -> AnswerVoice {
         let mut speaker = None;
+        let mut voice = AnswerVoice::default();
         while let Some(sentence) = sentences.recv().await {
             let text_ready = asked.elapsed();
             if let Err(error) = self
-                .say_sentence(owner, &sentence, &mut speaker, asked, text_ready)
+                .say_sentence(
+                    owner,
+                    &sentence,
+                    &mut voice,
+                    &mut speaker,
+                    asked,
+                    text_ready,
+                )
                 .await
             {
                 // The failure only: never the words.
@@ -410,6 +457,7 @@ impl KernelRuntimeState {
         if let Some((speaker, _)) = speaker {
             speaker.finish().await;
         }
+        voice
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -417,6 +465,7 @@ impl KernelRuntimeState {
         &self,
         owner: &str,
         sentence: &str,
+        answer: &mut AnswerVoice,
         speaker: &mut Option<(crate::voice::press_to_talk::Speaker, u32)>,
         asked: std::time::Instant,
         text_ready: std::time::Duration,
@@ -432,7 +481,7 @@ impl KernelRuntimeState {
             .snapshot()
             .user_config
             .credential_vault;
-        let ready = voice.speak_text(owner, sentence, true, Some(vault)).await?;
+        let ready = answer.say(voice, owner, sentence, vault).await?;
         let rate = ready.sample_rate_hz;
         if speaker.as_ref().is_none_or(|(_, known)| *known != rate) {
             if let Some((before, _)) = speaker.take() {
