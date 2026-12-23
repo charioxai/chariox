@@ -1847,8 +1847,12 @@ export class KernelBrowserHost {
   // navigation that takes the document this page copy's input was aimed at, or undefined.
   leavingFrame(command) {
     if (command.input?.kind !== 'mirror' || typeof command.document_id !== 'string') return undefined;
-    const target = this.tabs.get(command.tab_id)?.target_id, frame = this.browser?.suspendedPageFrames?.get(target);
-    return frame?.frame?.loaderId === command.document_id && !this.browser.pageFramesByTarget.has(target) ? frame : undefined;
+    const browser = this.browser, target = this.tabs.get(command.tab_id)?.target_id, frame = browser?.suspendedPageFrames?.get(target);
+    if (frame?.frame?.loaderId !== command.document_id || browser.pageFramesByTarget.has(target)) return undefined;
+    // A closed connection, or another session of the tab, says nothing about the page: the input's own checks report it.
+    if (frame.connection !== browser.connection || frame.connection?.isOpen?.() !== true || frame.sessionId !== browser.sessionsByTarget.get(target)) return undefined;
+    // It answered since that navigation began: the load came to nothing. If the page is busy later, its input is parked as before.
+    return this.leavingProbes.get(frame)?.answered ? undefined : frame;
   }
   // One question per navigation, asked beside the inputs and never waited for longer than LEAVING_PROBE_MS: unanswered, the page
   // is being left. An answer means that the load came to nothing, and the page takes input again.
@@ -1863,7 +1867,7 @@ export class KernelBrowserHost {
     }
     const left = probe.until - performance.now();
     if (!probe.answered && left > 0) { let timer; await Promise.race([probe.done, new Promise(resolve => { timer = setTimeout(resolve, left); })]); clearTimeout(timer); }
-    return !probe.answered && this.leavingFrame(command) === frame;
+    return this.leavingFrame(command) === frame;
   }
   // The surface a person's input acts on: Chrome's own band (no page renderer behind its fences) or the page.
   inputLane(command) {

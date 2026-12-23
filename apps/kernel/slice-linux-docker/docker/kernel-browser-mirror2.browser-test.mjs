@@ -7607,3 +7607,20 @@ test("Row 1768: after a load that comes to nothing the page that stays takes the
   requested.length = 0; await evaluate("setTimeout(() => document.querySelector('#go').click(), 0)"); for (let i = 0; i < 200 && !requested.includes("/slow"); i++) await settle(10);
   assert.ok(await repeat("q") > 0); assert.equal(await evaluate("document.querySelector('#f').value"), "Zq");
 }, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 4000 } }));
+test("Row 1768: a page that stayed after a load that came to nothing and is busy for 8 s later keeps typing, each letter once", () => mirrored(leavingPage, async context => {
+  const { snapshot, field } = await beginLeaving(context), { input, evaluate, host } = context, type = text => timed(input(snapshot.sequence, { kind: "text", node_id: field, text }));
+  for (let i = 0; i < 40 && (await type("a")).outcome !== "taken"; i++) await settle(250);
+  assert.equal(await evaluate("document.querySelector('#f').value"), "a", "the page that stays takes typing again");
+  await evaluate("setTimeout(() => { for (const end = Date.now() + 8000; Date.now() < end;); }, 0)"); await settle(100);
+  const first = await type("b"), second = await type("c");
+  assert.deepEqual([first.outcome, second.outcome], ["taken", "taken"], "kept for the page, not refused again and again"); assert.ok(second.ms < 1500, `the letter behind it waited ${second.ms} ms`);
+  for (let i = 0; i < 200 && host.busyInputs.parked("adapter"); i++) await settle(50);
+  assert.equal(await evaluate("document.querySelector('#f').value"), "abc");
+}, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 2000 } }));
+test("Row 1768: a closed connection does not count as a page that is being left", () => mirrored(leavingPage, async context => {
+  await beginLeaving(context);
+  const { host, tab_id } = context, command = { tab_id, document_id: host.tabs.get(tab_id).document_id, input: { kind: "mirror", action: { kind: "text", text: "Z" } } };
+  assert.equal(await host.leaving(command), true);
+  const { connection } = host.browser; host.browser.connection = { isOpen: () => false };
+  try { assert.equal(await host.leaving(command), false); } finally { host.browser.connection = connection; }
+}, { "/slow": { type: "text/html", body: "<!doctype html><title>next</title>", delay_ms: 6000 } }));
