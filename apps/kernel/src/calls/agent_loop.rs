@@ -243,6 +243,11 @@ pub fn resample_pcm16_linear(pcm: &[u8], from_hz: u32, to_hz: u32) -> Vec<u8> {
     super::resampler::resample_pcm16(pcm, from_hz, to_hz)
 }
 
+/// The sentences a greeting is said in, as [`CallAgentSession`] asks its voice for them.
+pub(crate) fn greeting_sentences(greeting: &str) -> Vec<String> {
+    split_spoken_sentences(&prepare_spoken_text(greeting, DEFAULT_MAX_SPOKEN_CHARS).text)
+}
+
 /// Default spoken fallback when the agent's model cannot be reached (for example on a 2G call
 /// with packet data detached and Wi-Fi off).
 pub const DEFAULT_OFFLINE_FALLBACK_REPLY: &str =

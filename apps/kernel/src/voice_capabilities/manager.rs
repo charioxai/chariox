@@ -445,6 +445,12 @@ impl DuplexSessionManager {
         })
     }
 
+    /// Whether this service's sessions run against a stand-in (drills).
+    pub fn endpoint_overridden(&self, provider_id: &str) -> bool {
+        validate_duplex_provider(provider_id)
+            .is_ok_and(|front| self.endpoint_overrides.contains_key(&front))
+    }
+
     /// Starts a new owner-scoped duplex voice session after validating provider
     /// capabilities, capacity bounds, and the owner's uncached Vault API key.
     pub async fn start_session(

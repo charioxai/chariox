@@ -25,7 +25,7 @@ use super::agent_loop::{
 use super::alsa_bridge::CallAudioCapture;
 use super::bridge::BridgeHandle;
 use super::bridge::CallAudioBridge;
-use super::live_voice::{run_live_voice, LiveCall, LiveEnd};
+use super::live_voice::{run_live_voice, FallbackLine, LiveEnd, LiveStart};
 use super::turn_timing::TurnTimer;
 
 /// What the kernel says before any agent word, on every agent call (design 1029, section 6).
@@ -119,6 +119,11 @@ pub struct CallVoiceParts {
 /// Opens the voice of a call whose audio path the bridge holds.
 pub trait CallVoiceKit: Send + Sync {
     fn open(&self, handle: &BridgeHandle, owner: &str) -> Result<CallVoiceParts, DaemonError>;
+    /// Makes what the phone's own voice will say first, so the call does not wait for it. It may take seconds.
+    fn prepare(&self, text: &str) -> Result<(), DaemonError> {
+        let _ = text;
+        Ok(())
+    }
 }
 
 /// A machine without call audio: an agent cannot talk on its calls.
@@ -139,7 +144,7 @@ pub struct PhoneVoiceKit {
     bridge: Arc<dyn CallAudioBridge>,
     dictation: Arc<crate::dictation::DictationService>,
     voice_dir: PathBuf,
-    tts: Arc<super::PersistentPiperEngine>,
+    tts: Arc<super::opening::ReadySentences<super::PersistentPiperEngine>>,
 }
 
 impl PhoneVoiceKit {
@@ -153,7 +158,9 @@ impl PhoneVoiceKit {
             bridge,
             dictation,
             voice_dir: state_root.join("voice"),
-            tts: Arc::new(super::PersistentPiperEngine::new()),
+            tts: Arc::new(super::opening::ReadySentences::new(
+                super::PersistentPiperEngine::new(),
+            )),
         }
     }
 }
@@ -172,6 +179,14 @@ impl CallVoiceKit for PhoneVoiceKit {
             tts: self.tts.clone(),
             voice_dir: self.voice_dir.clone(),
         })
+    }
+
+    fn prepare(&self, text: &str) -> Result<(), DaemonError> {
+        let voice = crate::voice::catalog::VoiceSpec::default_en();
+        for sentence in super::agent_loop::greeting_sentences(text) {
+            self.tts.prepare(&self.voice_dir, &voice, &sentence)?;
+        }
+        Ok(())
     }
 }
 
@@ -1073,20 +1088,33 @@ impl CallAudioSink for AgentVoiceSink {
         sent
     }
 
+    fn warm_playback(&self) -> Result<(), DaemonError> {
+        if let Some(person) = &self.person {
+            let _ = person.warm_playback();
+        }
+        self.line.warm_playback()
+    }
+
+    fn finish_turn_playback(&self) -> Result<(), DaemonError> {
+        if let Some(person) = &self.person {
+            let _ = person.finish_turn_playback();
+        }
+        self.line.finish_turn_playback()
+    }
+
+    fn reset_finished_playback(&self) -> Result<(), DaemonError> {
+        if let Some(person) = &self.person {
+            let _ = person.reset_finished_playback();
+        }
+        self.line.reset_finished_playback()
+    }
+
     fn stop_playback(&self) -> Result<(), DaemonError> {
         let stopped = self.line.stop_playback();
         if let Some(person) = &self.person {
             let _ = person.stop_playback();
         }
         stopped
-    }
-
-    /// The person's player closes between two replies instead of running dry. The line's stays open, as before.
-    fn finish_turn_playback(&self) -> Result<(), DaemonError> {
-        if let Some(person) = &self.person {
-            let _ = person.finish_turn_playback();
-        }
-        Ok(())
     }
 
     fn silence_line(&self) -> Result<(), DaemonError> {
@@ -1107,7 +1135,7 @@ pub enum CallVoiceEngine {
     /// Speech to text, the agent, text to speech on this phone.
     Cascade,
     /// A live voice model talks with the caller; the agent supervises (row 1053).
-    Live(LiveCall),
+    Live(LiveStart),
 }
 
 impl CallVoiceEngine {
@@ -1168,7 +1196,7 @@ pub fn start_voice(
             });
             conversation.attach_sink(Some(Arc::clone(&sink)));
             let (capture, greeting) = match engine {
-                CallVoiceEngine::Cascade => (capture, greeting),
+                CallVoiceEngine::Cascade => (capture, Some(greeting)),
                 CallVoiceEngine::Live(live) => {
                     let started = tokio::time::Instant::now();
                     let deadline =
@@ -1190,7 +1218,7 @@ pub fn start_voice(
                         LiveEnd::Failed {
                             reason,
                             capture,
-                            spoke,
+                            say,
                         } => {
                             crate::logging::warn_with_fields(
                                 "calls.voice",
@@ -1204,8 +1232,15 @@ pub fn start_voice(
                             // The record first: whoever the agent's event wakes reads the voice the call has now.
                             on_fallback(note.clone());
                             conversation.live_voice_failed(&note, true);
-                            conversation.greeting_playing(config.direction);
-                            (capture, if spoke { VOICE_RESUMED.to_string() } else { greeting })
+                            let line = match say {
+                                FallbackLine::Greeting => Some(greeting),
+                                FallbackLine::Apology => Some(VOICE_RESUMED.to_string()),
+                                FallbackLine::Nothing => None,
+                            };
+                            if line.is_some() {
+                                conversation.greeting_playing(config.direction);
+                            }
+                            (capture, line)
                         }
                     }
                 }
@@ -1225,7 +1260,7 @@ pub fn start_voice(
                 capture,
                 conversation.cancel.clone(),
                 LoopHook(conversation.clone()),
-                Some(greeting),
+                greeting,
             ));
             if let Err(error) = result {
                 crate::logging::warn_with_fields(

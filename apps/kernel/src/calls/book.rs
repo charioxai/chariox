@@ -30,6 +30,10 @@ pub(super) struct TrackedCall {
     /// True while a Contacts lookup runs for this call and once one was answered, so unknown callers
     /// are not re-queried on every mute/speaker/state update.
     pub(super) contact_lookup_attempted: bool,
+    /// Who the other side is, from the Contacts lookup that began when the call came in, with the number it is for.
+    pub(super) context: Option<(String, super::CallContext)>,
+    /// The agent's first words were made ready for this call, or tried.
+    pub(super) hand_over_prepared: bool,
     /// The phone's own page has said that it drew the ringing screen; later reports of this call are repeats.
     pub(super) screen_drawn: bool,
 }
@@ -319,6 +323,8 @@ impl CallService {
                                 acting: false,
                                 routing: false,
                                 contact_lookup_attempted: false,
+                                context: None,
+                                hand_over_prepared: false,
                                 screen_drawn: false,
                             },
                         );
@@ -343,6 +349,8 @@ impl CallService {
                                 acting: false,
                                 routing: false,
                                 contact_lookup_attempted: false,
+                                context: None,
+                                hand_over_prepared: false,
                                 screen_drawn: false,
                             },
                         );
@@ -504,6 +512,8 @@ impl CallService {
                 acting: false,
                 routing: false,
                 contact_lookup_attempted: false,
+                context: None,
+                hand_over_prepared: false,
                 screen_drawn: false,
             },
         );
@@ -1117,6 +1127,8 @@ impl CallService {
                 acting: true,
                 routing: false,
                 contact_lookup_attempted,
+                context: None,
+                hand_over_prepared: false,
                 screen_drawn: false,
             },
         );

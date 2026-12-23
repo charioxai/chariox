@@ -95,7 +95,15 @@ impl PersonCallOutput {
         }
     }
 
-    /// The player ends here on purpose: the next words start a new one at once, that is no failure.
+    fn player(&self, state: &mut State) -> Arc<AlsaCallAudioSink> {
+        Arc::clone(
+            state
+                .sink
+                .get_or_insert_with(|| Arc::new(AlsaCallAudioSink::new(self.config.clone()))),
+        )
+    }
+
+    /// The player after words ended: the next words start a new one at once, and that is no failure.
     fn between_words(&self) -> Option<Arc<AlsaCallAudioSink>> {
         let mut state = self.lock();
         state.last_spawn = None;
@@ -127,11 +135,7 @@ impl CallAudioSink for PersonCallOutput {
         if !state.open || state.rest_until.is_some_and(|until| now < until) {
             return Ok(());
         }
-        let sink = Arc::clone(
-            state
-                .sink
-                .get_or_insert_with(|| Arc::new(AlsaCallAudioSink::new(self.config.clone()))),
-        );
+        let sink = self.player(&mut state);
         let spawns = sink.spawn_count();
         if spawns > state.spawns {
             let restarted = state
@@ -150,14 +154,30 @@ impl CallAudioSink for PersonCallOutput {
         Ok(())
     }
 
-    fn stop_playback(&self) -> Result<(), DaemonError> {
-        self.between_words()
-            .map_or(Ok(()), |sink| sink.stop_playback())
+    fn warm_playback(&self) -> Result<(), DaemonError> {
+        let sink = {
+            let mut state = self.lock();
+            if !state.open || state.rest_until.is_some_and(|until| Instant::now() < until) {
+                return Ok(());
+            }
+            self.player(&mut state)
+        };
+        sink.warm_playback()
     }
 
     fn finish_turn_playback(&self) -> Result<(), DaemonError> {
         self.between_words()
             .map_or(Ok(()), |sink| sink.finish_turn_playback())
+    }
+
+    fn reset_finished_playback(&self) -> Result<(), DaemonError> {
+        self.between_words()
+            .map_or(Ok(()), |sink| sink.reset_finished_playback())
+    }
+
+    fn stop_playback(&self) -> Result<(), DaemonError> {
+        self.between_words()
+            .map_or(Ok(()), |sink| sink.stop_playback())
     }
 }
 

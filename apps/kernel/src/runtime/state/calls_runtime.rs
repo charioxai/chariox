@@ -674,20 +674,18 @@ impl KernelRuntimeState {
                 // Before anything changes: the person keeps the microphone when the agent could not speak.
                 self.require_call_internet(false).await?;
                 step("internet_checked");
-                let context = self
-                    .resolve_call_context(peer.as_ref().and_then(|call| call.number.as_deref()))
-                    .await;
-                step("contact_known");
-                let binding = if instruction.trim().is_empty() {
-                    self.call_agent_binding(
-                        "The person just handed this active call to you mid-conversation. Briefly greet the caller, explain you are taking over, and help them or take a message.",
-                        Some("I'm taking over the call from here — how can I help?".to_string()),
-                        context,
-                    )
-                    .map_err(|reason| call_error("call_agent_unavailable", &reason))?
-                } else {
-                    self.person_call_agent_binding(&instruction, context)?
+                // Looked up when the call came in.
+                let context = match calls.known_context(&call_id) {
+                    Some(context) => context,
+                    None => {
+                        self.resolve_call_context(
+                            peer.as_ref().and_then(|call| call.number.as_deref()),
+                        )
+                        .await
+                    }
                 };
+                step("contact_known");
+                let binding = self.hand_over_binding(&instruction, context)?;
                 let (call, _) = calls
                     .hand_to_agent(&call_id, binding.clone(), actor)
                     .await?;
@@ -1156,6 +1154,36 @@ impl KernelRuntimeState {
                 state.name_ringing_card(&call_id);
                 calls.changes().record_change();
             }
+            let owner = state.owner_profile_display_name();
+            calls.remember_context(&call_id, context.with_owner_name_fallback(owner.as_deref()));
+        });
+    }
+
+    /// The person talks on this call: their agent's first words are made ready beside it, so a hand-over needs no wait.
+    fn prepare_hand_over(&self, call: &CallSnapshot) {
+        if !self.owned.calls.begin_hand_over_preparation(&call.call_id) {
+            return;
+        }
+        let (state, call) = (self.clone(), call.clone());
+        tokio::spawn(async move {
+            if state.require_call_internet(false).await.is_err() {
+                return;
+            }
+            let context = match state.owned.calls.known_context(&call.call_id) {
+                Some(context) => context,
+                None => state.resolve_call_context(call.number.as_deref()).await,
+            };
+            // With and without words of the person for the agent: the two begin differently.
+            let bindings: Vec<_> = ["", "Help the caller."]
+                .into_iter()
+                .filter_map(|words| state.hand_over_binding(words, context.clone()).ok())
+                .collect();
+            if !bindings.is_empty() {
+                state
+                    .owned
+                    .calls
+                    .prepare_hand_over(call.direction, bindings);
+            }
         });
     }
 
@@ -1235,6 +1263,23 @@ impl KernelRuntimeState {
                 }),
             ),
         }
+    }
+
+    /// The call agent for an open call the person hands over, with what they want from it, if they said so.
+    fn hand_over_binding(
+        &self,
+        instruction: &str,
+        context: crate::calls::CallContext,
+    ) -> Result<AgentBinding, DaemonError> {
+        if !instruction.trim().is_empty() {
+            return self.person_call_agent_binding(instruction, context);
+        }
+        self.call_agent_binding(
+            "The person just handed this active call to you mid-conversation. Briefly greet the caller, explain you are taking over, and help them or take a message.",
+            Some("I'm taking over the call from here — how can I help?".to_string()),
+            context,
+        )
+        .map_err(|reason| call_error("call_agent_unavailable", &reason))
     }
 
     /// The person's own Agent answers / Agent calls request: the phone's call agent with the person's instruction.
@@ -1654,6 +1699,7 @@ impl KernelRuntimeState {
             if call.contact_name.is_none() {
                 self.look_up_caller(&call.call_id);
             }
+            self.prepare_hand_over(&call);
             if matches!(call.state, CallState::Ended { .. }) {
                 call.audit.tools_used = self.owned.calls.agent_tools_used(&call.call_id);
                 call.audit.voice_timing = self.owned.calls.agent_voice_timing(&call.call_id);

@@ -394,6 +394,12 @@ microphone and speaker.
     agent keeps its `chariox.call.*` tools: `speak` returns what the caller said (`heard`) with what the voice
     answered (`voice`), its text becomes guidance the voice says next, `question` delivers the voice's
     `ask_chariox_agent` question and the agent's next words are the answer. Both sides are transcript lines.
+  - **Hand-over (row 1845)**: what the agent says first when the person hands it an open call is the same on every
+    call, so its sound is made once per voice and wording and kept (`calls/opening.rs`, `<calls>/openings`, 8 files at
+    most, owner only). It is made while the person talks on a call, in a session of its own that gets the words and
+    nothing about the call. At the hand-over the phone plays it at once and the call's voice connects behind it; what
+    the caller says meanwhile (10 s at most) goes to that voice first. Without a kept sound the call waits for the
+    voice's own opening line as before. The phone's own voice keeps its first sentences in memory the same way.
   - **Fallback**: a live voice that cannot connect at answer time starts the cascade (`audit.voice_fallback` says
     why); one that fails mid-call hands the same streams to the cascade, which says a short apology, and the agent
     gets `voice_changed` and talks itself from then on. The caller is never hung up on for a voice failure.

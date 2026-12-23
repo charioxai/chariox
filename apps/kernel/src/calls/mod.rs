@@ -16,6 +16,7 @@ pub mod generic_bridge;
 pub mod live_voice;
 pub mod mixer;
 pub mod modem;
+pub mod opening;
 pub mod person_output;
 pub mod piper_worker;
 pub mod playback_pacer;
@@ -216,6 +217,10 @@ pub struct CallService {
     voice_kit: Arc<dyn agent_call::CallVoiceKit>,
     /// The live voice models an agent call can talk through instead (row 1053).
     live_voice: live_voice::LiveVoiceKit,
+    /// The agent's first words on a call it takes over, ready before it does (row 1845).
+    openings: opening::KeptOpenings,
+    /// The first words being made now; a hand-over that comes first ends that and says them itself.
+    preparing: Mutex<Option<tokio::task::AbortHandle>>,
     /// This service, for work that outlives a request (an agent's voice that stops by itself).
     me: std::sync::Weak<CallService>,
     /// Calls the kernel ended by itself (an agent's voice stopped), for the next publish to store and show.
@@ -520,6 +525,7 @@ impl CallService {
             }
         };
         let call_agent = policy::load_call_agent_ref(&dir);
+        let openings = opening::KeptOpenings::new(&dir);
         let remote_audio_factory: Arc<dyn remote_audio::RemoteAudioFactory> =
             Arc::new(remote_audio::BridgeRemoteAudioFactory::new(bridge.clone()));
         Self {
@@ -546,6 +552,8 @@ impl CallService {
                 vault: None,
                 start_retry_backoffs: live_voice::default_start_retry_backoffs(),
             },
+            openings,
+            preparing: Mutex::new(None),
             agent_calls: Mutex::new(BTreeMap::new()),
             remote_audio_factory,
             remote_audio: Mutex::new(BTreeMap::new()),
@@ -682,6 +690,31 @@ impl CallService {
             tracked.snapshot.contact_name.is_none()
                 && tracked.snapshot.number.is_some()
                 && !std::mem::replace(&mut tracked.contact_lookup_attempted, true)
+        })
+    }
+
+    /// Keeps who the other side of an open call is, for an agent that takes the call later.
+    pub fn remember_context(&self, call_id: &str, context: CallContext) {
+        if let Some(tracked) = self.lock().calls.get_mut(call_id) {
+            if let Some(number) = tracked.snapshot.number.clone() {
+                tracked.context = Some((number, context));
+            }
+        }
+    }
+
+    pub fn known_context(&self, call_id: &str) -> Option<CallContext> {
+        let state = self.lock();
+        let tracked = state.calls.get(call_id)?;
+        let (number, context) = tracked.context.as_ref()?;
+        (tracked.snapshot.number.as_ref() == Some(number)).then(|| context.clone())
+    }
+
+    /// Whether the caller now makes the agent's first words ready for this call: once per call, while the person talks.
+    pub fn begin_hand_over_preparation(&self, call_id: &str) -> bool {
+        self.lock().calls.get_mut(call_id).is_some_and(|tracked| {
+            tracked.snapshot.state == crate::local::CallState::Active
+                && tracked.snapshot.handler == crate::local::CallHandler::Person
+                && !std::mem::replace(&mut tracked.hand_over_prepared, true)
         })
     }
 
