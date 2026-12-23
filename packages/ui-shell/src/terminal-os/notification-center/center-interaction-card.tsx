@@ -42,7 +42,136 @@ const kindHeading = (interaction: RoomInteraction) =>
           : "Question"
 
 const joined = (title: string, message: string) => `${title}${/[?.!]$/.test(title) ? " " : ": "}${message}`
-const requestedCommand = (message: string) => /(?:^|\n)Command:\s*\n+([^\n]+)/.exec(message)?.[1]?.trim()
+
+export interface ParsedCommandApproval {
+  readonly command: string
+  readonly folder: string | null
+  readonly reason: string | null
+  readonly extra: string | null
+}
+
+/**
+ * Extracts command, working folder, and reason from provider command-approval bodies
+ * (Codex `Approve command execution?\n\n<cmd>\n\ncwd: ...\n\nreason: ...`,
+ * OpenCode `command: ...\n\ncwd: ...\n\nreason: ...`, and generic `Command:\n<cmd>`).
+ */
+export function parseCommandApproval(message: string): ParsedCommandApproval | null {
+  const trimmed = message.trim()
+  if (!trimmed) return null
+
+  const blocks = trimmed.split(/\n{2,}/).map(block => block.trim()).filter(Boolean)
+  let command: string | null = null
+  let folder: string | null = null
+  let reason: string | null = null
+  const extra: string[] = []
+
+  const consumeFieldLines = (block: string): boolean => {
+    const lines = block.split("\n")
+    let matched = false
+    const leftover: string[] = []
+    for (const rawLine of lines) {
+      const line = rawLine.trim()
+      if (!line) continue
+      const cwdMatch = /^(?:cwd|working directory|folder|directory):\s*(.+)$/i.exec(line)
+      if (cwdMatch && folder === null) {
+        folder = cwdMatch[1]!.trim()
+        matched = true
+        continue
+      }
+      const reasonMatch = /^reason:\s*(.+)$/i.exec(line)
+      if (reasonMatch && reason === null) {
+        reason = reasonMatch[1]!.trim()
+        matched = true
+        continue
+      }
+      const cmdLineMatch = /^command:\s*(.+)$/i.exec(line)
+      if (cmdLineMatch && command === null) {
+        command = cmdLineMatch[1]!.trim()
+        matched = true
+        continue
+      }
+      leftover.push(rawLine)
+    }
+    if (matched) {
+      if (leftover.length > 0) extra.push(leftover.join("\n").trim())
+      return true
+    }
+    return false
+  }
+
+  const isCommandStopLine = (line: string) =>
+    /^(?:cwd|working directory|folder|directory|reason|patterns|parsed):/i.test(line.trim()) ||
+    /^allow for this session grants:/i.test(line.trim())
+  const isCommandStopBlock = (block: string) => isCommandStopLine(block.split("\n")[0] ?? "")
+
+  const consumeCommandText = (raw: string): { text: string; stopped: boolean } => {
+    const cmdLines: string[] = []
+    const trailingLines: string[] = []
+    let stopped = false
+    for (const line of raw.split("\n")) {
+      if (!stopped && isCommandStopLine(line)) stopped = true
+      if (stopped) trailingLines.push(line)
+      else cmdLines.push(line)
+    }
+    if (trailingLines.length > 0) {
+      const trailing = trailingLines.join("\n").trim()
+      if (trailing && !consumeFieldLines(trailing)) extra.push(trailing)
+    }
+    return { text: cmdLines.join("\n").trim(), stopped }
+  }
+
+  // Pattern 1: Codex "Approve command execution?\n\n<command>..."
+  if (/^approve command execution\??$/i.test(blocks[0] ?? "") && blocks.length >= 2) {
+    const first = consumeCommandText(blocks[1]!)
+    const cmdBlocks: string[] = first.text ? [first.text] : []
+    let i = 2
+    let stopped = first.stopped
+    while (!stopped && i < blocks.length && !isCommandStopBlock(blocks[i]!)) {
+      const part = consumeCommandText(blocks[i]!)
+      if (part.text) cmdBlocks.push(part.text)
+      stopped = part.stopped
+      i += 1
+    }
+    command = cmdBlocks.join("\n\n") || null
+    for (; i < blocks.length; i++) {
+      if (!consumeFieldLines(blocks[i]!)) extra.push(blocks[i]!)
+    }
+  } else {
+    // Pattern 2: OpenCode "command: <cmd>", watched-process "Command: ...", or "Command:\n<command>"
+    for (let i = 0; i < blocks.length; i++) {
+      const block = blocks[i]!
+      const cmdBlock = /^command:\s*([\s\S]*)$/i.exec(block)
+      if (cmdBlock && command === null) {
+        const cmdBlocks: string[] = []
+        const first = consumeCommandText(cmdBlock[1]!)
+        let stopped = first.stopped
+        if (first.text) cmdBlocks.push(first.text)
+        else if (!stopped && i + 1 < blocks.length && !isCommandStopBlock(blocks[i + 1]!)) {
+          const next = consumeCommandText(blocks[++i]!)
+          if (next.text) cmdBlocks.push(next.text)
+          stopped = next.stopped
+        }
+        while (!stopped && i + 1 < blocks.length && !isCommandStopBlock(blocks[i + 1]!)) {
+          const next = consumeCommandText(blocks[++i]!)
+          if (next.text) cmdBlocks.push(next.text)
+          stopped = next.stopped
+        }
+        command = cmdBlocks.join("\n\n") || null
+        continue
+      }
+      if (!consumeFieldLines(block)) extra.push(block)
+    }
+  }
+
+  if (!command) return null
+  return {
+    command,
+    folder,
+    reason,
+    extra: extra.length > 0 ? extra.join("\n\n") : null,
+  }
+}
+
 const leadingChoice = (interaction: RoomInteraction) =>
   (interaction.choices.find(choice => choice.style === "primary")
     ?? (interaction.kind === "permission" || interaction.payment ? interaction.choices.find(choice => choice.style !== "danger") : undefined))?.id
@@ -63,7 +192,7 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
   const trimmedTitle = (interaction.title ?? "").trim()
   const trimmedMessage = (interaction.message ?? "").trim()
   const label = confirming ? confirmTitle : interaction.payment ? `${asker} wants to pay` : sudo ? sudo.title : (trimmedTitle || kindHeading(interaction))
-  const command = !confirming && !interaction.payment && trimmedTitle ? requestedCommand(trimmedMessage) : undefined
+  const commandApproval = interaction.kind === "permission" && !confirming && !interaction.payment && !sudo ? parseCommandApproval(trimmedMessage) : null
   const cardHeading = confirming
     ? confirmTitle
     : interaction.payment
@@ -73,7 +202,7 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
     ? (inlineConfirm ? null : (trimmedMessage && trimmedMessage !== confirmTitle ? trimmedMessage : null))
     : interaction.payment
       ? `At ${interaction.payment.origin.replace(/^https:\/\//, "")}`
-      : command
+      : commandApproval
         ? null
         : trimmedTitle
           ? (trimmedMessage && trimmedMessage !== trimmedTitle ? trimmedMessage : null)
@@ -162,7 +291,7 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
   const hasChooseFiles = Boolean(interaction.filePick && actions.grantFiles)
   const hasFooter = hasInlineReply || hasChooseFiles || row.length > 0 || Boolean(footer)
   return (
-    <article key={interaction.id} className="center-card" data-interaction-id={interaction.id} data-interaction-level={interaction.level} data-vault-unlock-card={unlock ? true : undefined} data-vault-payment-card={interaction.payment ? true : undefined} data-app-confirmation-card={confirming ? true : undefined} aria-label={label} aria-busy={pending}>
+    <article key={interaction.id} className="center-card" data-interaction-id={interaction.id} data-interaction-level={interaction.level} data-vault-unlock-card={unlock ? true : undefined} data-vault-payment-card={interaction.payment ? true : undefined} data-app-confirmation-card={confirming ? true : undefined} data-command-approval-card={commandApproval ? true : undefined} aria-label={label} aria-busy={pending}>
       {summary ?? <>
         <div className="center-card-head">
           <div className="center-card-top">
@@ -192,13 +321,20 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
             ) : null}
           </ScrollableMessage>
         </> : <>
-          <ActionControl action="interaction.answer"><button type="button" className="center-card-body center-card-title" data-action="read-interaction" aria-label={`${cardMessage ? joined(cardHeading, cardMessage) : command ? joined(cardHeading, command) : cardHeading}. Read it`} onClick={ctx.onRead}>
+          <ActionControl action="interaction.answer"><button type="button" className="center-card-body center-card-title" data-action="read-interaction" aria-label={`${cardMessage ? joined(cardHeading, cardMessage) : commandApproval ? joined(cardHeading, commandApproval.command) : cardHeading}. Read it`} onClick={ctx.onRead}>
             <span>{cardHeading}</span>
           </button></ActionControl>
-          <ScrollableMessage contentKey={failed ?? (inlineConfirm ? interaction.id : (command ?? cardMessage))}>
+          <ScrollableMessage contentKey={failed ?? (inlineConfirm ? interaction.id : commandApproval ? `${commandApproval.command}|${commandApproval.folder ?? ""}|${commandApproval.reason ?? ""}|${commandApproval.extra ?? ""}` : cardMessage)}>
             {failed ? <span role="alert" className="center-card-note">{failed}</span>
               : inlineConfirm ? <AppConfirmationPreviewRows preview={confirming!.preview!} className="center-card-preview" />
-                : command ? <span className="center-card-note has-inline-code"><code className="inline">{command}</code></span>
+                : commandApproval ? (
+                  <div className="center-card-command-approval" data-command-approval="true">
+                    <pre className="center-card-command" data-approval-command>{commandApproval.command}</pre>
+                    {commandApproval.folder ? <div className="center-card-approval-meta" data-approval-folder><span className="center-card-approval-label">Folder</span><span className="center-card-approval-value">{commandApproval.folder}</span></div> : null}
+                    {commandApproval.reason ? <div className="center-card-approval-meta" data-approval-reason><span className="center-card-approval-label">Reason</span><span className="center-card-approval-value">{commandApproval.reason}</span></div> : null}
+                    {commandApproval.extra ? <span className="center-card-note">{commandApproval.extra}</span> : null}
+                  </div>
+                )
                   : cardMessage ? <span className="center-card-note">{cardMessage}</span>
                     : null}
           </ScrollableMessage>
