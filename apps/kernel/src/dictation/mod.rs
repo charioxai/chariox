@@ -366,12 +366,12 @@ impl DictationService {
             .begin(&self.dir, free)
             .map_err(|message| refuse("dictation_no_space", &message, true))?;
         if let Some(received) = begun {
-            let service = self.clone();
+            let (service, owner) = (self.clone(), owner.to_string());
             tokio::task::spawn_blocking(move || {
                 let Some(better) = &service.better else {
                     return;
                 };
-                better.fetch(&service.dir, &received, || service.let_better_work());
+                better.fetch(&service.dir, &received, || service.let_better_work(&owner));
             });
         }
         Ok(DictationResult::Status {
@@ -381,19 +381,10 @@ impl DictationService {
 
     /// Who asked for the better model wants to use it. A language it does not know may have been chosen meanwhile; then
     /// the small one goes on.
-    fn let_better_work(&self) {
+    fn let_better_work(&self, owner: &str) {
         let mut inner = self.lock();
-        // Without a choice it is the phone's language.
-        let chosen = inner.settings.recognition.values().map(Some);
-        let knows_all =
-            chosen
-                .chain([None])
-                .all(|choice| match languages::RecognitionLanguages::of(choice) {
-                    languages::RecognitionLanguages::Only(codes) => {
-                        parakeet::validate(&codes).is_ok()
-                    }
-                    languages::RecognitionLanguages::Auto => true,
-                });
+        let phone = languages::phone_language();
+        let knows_all = models::better_knows(&inner.settings.recognition, owner, &phone);
         if !knows_all {
             return;
         }

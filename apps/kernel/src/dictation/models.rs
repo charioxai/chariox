@@ -3,12 +3,14 @@
 //! The speech models of this machine: the small one, and on a phone a better one beside it. The better one is offered
 //! with everything it needs, is fetched only when the person asks for it, and is used once all of it is there. Until
 //! then, and whenever the person wants it back, the small one works.
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::catalog::ModelSpec;
 use super::engine::SpeechEngine;
+use super::languages::LanguageChoice;
 use super::{download, parakeet, Download};
 use crate::local::{DictationBetterModel, DictationModelState};
 
@@ -246,6 +248,22 @@ impl Download {
             Download::Idle => DictationModelState::NotDownloaded,
         }
     }
+}
+
+/// Whether the better model knows every language chosen on this machine. The phone's own language counts only for
+/// `owner`, and only if they chose none.
+pub(super) fn better_knows(
+    chosen: &HashMap<String, LanguageChoice>,
+    owner: &str,
+    phone_language: &str,
+) -> bool {
+    let of_phone = (!chosen.contains_key(owner)).then(|| vec![phone_language.to_owned()]);
+    chosen
+        .values()
+        .filter(|choice| !choice.auto_detect)
+        .map(|choice| &choice.languages)
+        .chain(&of_phone)
+        .all(|codes| parakeet::validate(codes).is_ok())
 }
 
 /// The library this machine's speech programs use: the one the phone came with, or the one that was fetched.

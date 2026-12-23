@@ -360,7 +360,7 @@ async fn row_1974_a_language_chosen_during_the_download_keeps_the_small_model() 
     };
     phone.ask(choose("ja")).await.unwrap();
     std::thread::scope(|threads| {
-        threads.spawn(|| offer.fetch(&phone.dir, &received, || service.let_better_work()));
+        threads.spawn(|| offer.fetch(&phone.dir, &received, || service.let_better_work(OWNER)));
     });
     let status = phone.ask(DictationCommand::Status).await.unwrap();
     assert_eq!(better(&status).model, DictationModelState::Ready);
@@ -381,4 +381,24 @@ async fn row_1974_a_choice_that_cannot_be_saved_leaves_no_download_behind() {
         .await;
     assert_eq!(refused.unwrap_err(), "dictation_settings_failed");
     assert!(!phone.service.better_model_is_downloading());
+}
+
+#[test]
+fn row_1974_the_phones_language_counts_only_for_who_asked_and_chose_none() {
+    let choice = |code: &str| LanguageChoice {
+        languages: vec![code.into()],
+        auto_detect: false,
+    };
+    let chosen = [(OWNER.to_string(), choice("en"))].into();
+    assert!(better_knows(&chosen, OWNER, "ja"));
+    assert!(!better_knows(&chosen, "bob", "ja"), "bob chose none");
+    assert!(better_knows(&chosen, "bob", "es"));
+    let another = [
+        (OWNER.to_string(), choice("en")),
+        ("bob".to_string(), choice("ja")),
+    ];
+    assert!(
+        !better_knows(&another.into(), OWNER, "en"),
+        "bob uses it too"
+    );
 }
