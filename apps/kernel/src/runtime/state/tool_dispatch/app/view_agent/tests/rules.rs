@@ -493,42 +493,72 @@ async fn an_agent_on_another_machine_cannot_loosen_a_switch() {
     assert!(theirs.get("AppAgentRules").is_some(), "{theirs}");
 }
 
+fn device(command: Value) -> LocalDaemonRequest {
+    LocalDaemonRequest::Device(serde_json::from_value(json!({"command": command})).unwrap())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_cameras_switch_holds_for_an_agent_on_another_machine() {
     let photo = action("camera_capture_photo");
     let app = fixture_of("com.chariox.camera", vec![photo]).await;
+    let take = || device(json!({"op": "camera", "action": "capture_photo"}));
+    let cards = || app.rig.runtime.list_owner_interactions("alice");
+
     app.set("add", AgentSwitch::Off).await;
-    let take = || {
-        LocalDaemonRequest::Device(crate::local::DeviceRequest {
-            command: crate::local::DeviceCommand::Camera(
-                serde_json::from_value(json!({"action": "capture_photo"})).unwrap(),
-            ),
-        })
-    };
     for grant in FORWARDED_FOR_AGENTS {
         let said = app.forwarded(grant, take()).await;
         assert_eq!(said.unwrap_err(), "TURNED_OFF", "{grant}");
     }
-    // The switch is about agents; the person's own request goes on to the camera.
-    let theirs = app.forwarded("owner:alice", take()).await;
-    assert_ne!(theirs.err().as_deref(), Some("TURNED_OFF"));
+    assert!(cards().is_empty());
+
+    app.set("add", AgentSwitch::Ask).await;
+    for grant in ["reach:run-1", "outside-grant"] {
+        let call = app.forwarded(grant, take());
+        tokio::pin!(call);
+        let card = loop {
+            tokio::select! {
+                said = &mut call => panic!("{grant} was not asked about: {said:?}"),
+                () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {
+                    if let Some(card) = cards().pop() { break card; }
+                }
+            }
+        };
+        app.rig
+            .runtime
+            .resolve_runtime_interaction(
+                crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE,
+                &card.interaction_id,
+                "deny",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(call.await.unwrap_err(), "camera_agent_denied", "{grant}");
+    }
+    // `/sudo` is the person's yes to what asks, and their own request asks nobody: both go on to
+    // the camera, which this machine may not have.
+    for grant in ["sudo:window-1", "owner:alice"] {
+        let call = app.forwarded(grant, take());
+        let said = tokio::time::timeout(std::time::Duration::from_secs(60), call).await;
+        let said = said.unwrap_or_else(|_| panic!("{grant} waits for a card: {:?}", cards()));
+        assert_ne!(
+            said.err().as_deref(),
+            Some("camera_agent_denied"),
+            "{grant}"
+        );
+    }
+    assert!(cards().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_agent_on_another_machine_cannot_let_agents_read_the_location() {
+async fn an_agent_on_another_machine_cannot_start_the_location() {
     let app = fixture().await;
-    let let_agents = || {
-        LocalDaemonRequest::Device(crate::local::DeviceRequest {
-            command: crate::local::DeviceCommand::Location(
-                crate::local::LocationCommand::SetAgents { allowed: true },
-            ),
-        })
-    };
+    let start = || device(json!({"op": "location", "action": "start", "interval_s": 60}));
     for grant in FORWARDED_FOR_AGENTS {
-        let said = app.forwarded(grant, let_agents()).await;
+        let said = app.forwarded(grant, start()).await;
         assert_eq!(said.unwrap_err(), "location_denied", "{grant}");
     }
-    let theirs = app.forwarded("owner:alice", let_agents()).await;
+    let theirs = app.forwarded("owner:alice", start()).await;
     assert_ne!(theirs.err().as_deref(), Some("location_denied"));
 }
 

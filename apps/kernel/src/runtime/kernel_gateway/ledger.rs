@@ -1248,6 +1248,27 @@ mod tests {
         assert_eq!(deadline_for(&switch), super::super::REQUEST_DEADLINE);
     }
 
+    // The person's yes on a camera card must still reach the agent that asked from another machine.
+    #[test]
+    fn a_camera_call_waits_for_the_persons_card_within_the_agents_tool_limit() {
+        let camera = |command: serde_json::Value| -> Duration {
+            let mut command = command;
+            command["op"] = "camera".into();
+            deadline_for(
+                &serde_json::from_value(serde_json::json!({"Device": {"command": command}}))
+                    .unwrap(),
+            )
+        };
+        let card = super::super::REQUEST_DEADLINE + crate::local::CAMERA_CARD_WAIT;
+        let photo = camera(serde_json::json!({"action": "capture_photo"}));
+        assert_eq!(photo, card + crate::local::CAMERA_CAPTURE_WAIT);
+        assert!(photo < Duration::from_secs(300));
+        let delete = camera(serde_json::json!({"action": "delete_media", "path": "a.jpg"}));
+        assert_eq!(delete, card);
+        let list = camera(serde_json::json!({"action": "list"}));
+        assert_eq!(list, super::super::REQUEST_DEADLINE);
+    }
+
     #[test]
     fn send_provider_login_vault_entry_deadline_exceeds_key_prompt_wait() {
         let fill = LocalDaemonRequest::SendProviderLoginVaultEntry(

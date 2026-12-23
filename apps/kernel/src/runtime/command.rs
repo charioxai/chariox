@@ -76,6 +76,12 @@ impl KernelCommand {
             .is_some_and(|id| id.starts_with("sudo:") && self.causation_id.as_deref() == Some(&id))
     }
 
+    /// A command another kernel of the owner forwarded for an agent under its live `/sudo` there.
+    pub(crate) fn is_forwarded_sudo(&self) -> bool {
+        self.caller.connection_class == Some(crate::local::KernelConnectionClass::ExternalAgent)
+            && self.caller.caller_id.starts_with("sudo:")
+    }
+
     pub(crate) fn durable_operation_id(&self, suffix: Option<&str>) -> String {
         match suffix {
             Some(suffix) => format!("{}:{suffix}", self.command_id),

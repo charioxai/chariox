@@ -1088,6 +1088,12 @@ async fn dispatch_on_behalf_of(
             || crate::runtime::state::is_decided_by_agent_switches(&request)))
     {
         caller.connection_class = Some(crate::local::KernelConnectionClass::ExternalAgent);
+        // The origin vouches for the live window; `is_forwarded_sudo` reads it.
+        if on_behalf_of.grant_id.starts_with("sudo:")
+            && crate::runtime::state::is_decided_by_agent_switches(&request)
+        {
+            caller.caller_id.clone_from(&on_behalf_of.grant_id);
+        }
     }
     if let Err(error) = router
         .runtime_state()

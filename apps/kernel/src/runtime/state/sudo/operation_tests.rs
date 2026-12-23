@@ -885,6 +885,17 @@ async fn sudo_operations_sms_send_skips_approval_while_live_and_restores_gate_af
     let list = LocalDaemonRequest::ListSessions(crate::local::ListSessionsRequest);
     assert_eq!(f.state.forwarding_grant_id(&reach, &text), turn.entry_id);
     assert_eq!(f.state.forwarding_grant_id(&reach, &list), reach);
+    let photo: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+        "Device": {"command": {"op": "camera", "action": "capture_photo"}}
+    }))
+    .unwrap();
+    assert_eq!(f.state.forwarding_grant_id(&reach, &photo), turn.entry_id);
+    // The same window is the person's yes to a camera call on this machine (row 1769).
+    let here = f.state.reach_caller_for_run(f.run.id()).unwrap();
+    let mut call =
+        crate::runtime::command::KernelCommand::from_local_request("photo", None, None, &photo);
+    f.state.act_as_owner_agent(&here, &mut call, &photo);
+    assert!(f.state.sudo_covers_call(&call, &here.agent_id).await);
 
     // Once /sudo ends, the sms_reply_approval gate returns immediately.
     f.state
@@ -907,6 +918,8 @@ async fn sudo_operations_sms_send_skips_approval_while_live_and_restores_gate_af
         "post-sudo send must not bypass approval"
     );
     assert_eq!(f.state.forwarding_grant_id(&reach, &text), reach);
+    assert_eq!(f.state.forwarding_grant_id(&reach, &photo), reach);
+    assert!(!f.state.sudo_covers_call(&call, &here.agent_id).await);
 }
 
 /// Row 1336: the other kernel keeps a text's receipt under the window it was sent under. The agent

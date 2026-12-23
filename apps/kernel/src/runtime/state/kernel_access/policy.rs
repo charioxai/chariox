@@ -210,12 +210,12 @@ impl KernelRuntimeState {
             .is_kernel_owner(&daemon_id, user_id)
     }
 
-    /// The identity a request leaves this kernel under. A text from an owner's agent inside a live
-    /// /sudo window carries that window, so the other kernel knows the person approved it
-    /// (row 1336). Everything else keeps the caller's own.
+    /// The identity a request leaves this kernel under. A text or a camera call from an owner's
+    /// agent inside a live /sudo window carries that window, so the other kernel knows the person
+    /// approved it (row 1336, row 1769). Everything else keeps the caller's own.
     pub(crate) fn forwarding_grant_id(&self, id: &str, request: &LocalDaemonRequest) -> String {
         id.strip_prefix(super::reach::REACH_PREFIX)
-            .filter(|_| is_sms_send(request))
+            .filter(|_| is_sms_send(request) || is_camera_request(request))
             .and_then(|run| self.sudo_for_run(run).ok())
             .map_or_else(|| id.to_owned(), |window| window.entry_id)
     }
@@ -520,13 +520,22 @@ pub(crate) fn is_agent_messages_write(request: &LocalDaemonRequest) -> bool {
 /// the Camera App's switches cover too, and Location with its own switch for agents. From an agent
 /// they never run as the person's own.
 pub(crate) fn is_decided_by_agent_switches(request: &LocalDaemonRequest) -> bool {
-    use crate::local::{DeviceCommand, DeviceRequest};
+    is_camera_request(request)
+        || matches!(
+            request,
+            LocalDaemonRequest::SetAppAgentRule(_)
+                | LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                    command: crate::local::DeviceCommand::Location(_),
+                })
+        )
+}
+
+fn is_camera_request(request: &LocalDaemonRequest) -> bool {
     matches!(
         request,
-        LocalDaemonRequest::SetAppAgentRule(_)
-            | LocalDaemonRequest::Device(DeviceRequest {
-                command: DeviceCommand::Camera(_) | DeviceCommand::Location(_),
-            })
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Camera(_),
+        })
     )
 }
 

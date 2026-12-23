@@ -19,7 +19,6 @@ use crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE;
 use crate::session::{RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionChoiceStyle};
 use std::sync::Arc;
 
-const CAMERA_APPROVAL_TIMEOUT_SECS: u64 = 120;
 pub(crate) const BLUETOOTH_PAIR_OPERATION: &str = "bluetooth-pair:";
 const BLUETOOTH_PAIR_CARD_PREFIX: &str = "bluetooth-pair-";
 const BLUETOOTH_PAIR_CHOICE: &str = "pair";
@@ -945,6 +944,20 @@ impl KernelRuntimeState {
             .unwrap_or_default()
     }
 
+    /// The owner's live `/sudo` for this work is their yes to what asks, never to what is off.
+    pub(super) async fn sudo_covers_call(&self, caller: &KernelCommand, agent_id: &str) -> bool {
+        if caller.is_sudo_command() || caller.is_forwarded_sudo() {
+            return true;
+        }
+        match self.owned.agent_store.get_agent(agent_id) {
+            Ok(agent) => {
+                self.sudo_task_authorizes_agent(agent.session_id(), agent_id)
+                    .await
+            }
+            Err(_) => false,
+        }
+    }
+
     async fn camera_request_for_caller(
         &self,
         services: &crate::device::DeviceServices,
@@ -970,8 +983,10 @@ impl KernelRuntimeState {
                     ));
                 }
                 (AgentSwitch::Ask, _) => {
-                    self.request_camera_agent_approval(&owner, &actor, &command)
-                        .await?;
+                    if !self.sudo_covers_call(caller, &agent_id).await {
+                        self.request_camera_agent_approval(&owner, &actor, &command)
+                            .await?;
+                    }
                 }
             }
         }
@@ -1017,7 +1032,7 @@ impl KernelRuntimeState {
                 ),
             ],
         )
-        .with_timeout_sec(CAMERA_APPROVAL_TIMEOUT_SECS);
+        .with_timeout_sec(crate::local::CAMERA_CARD_WAIT.as_secs());
         let receiver = self
             .create_kernel_operation_interaction(
                 InteractionSurface::named("card_action"),
@@ -1026,12 +1041,7 @@ impl KernelRuntimeState {
                 interaction,
             )
             .await?;
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(CAMERA_APPROVAL_TIMEOUT_SECS),
-            receiver,
-        )
-        .await
-        {
+        match tokio::time::timeout(crate::local::CAMERA_CARD_WAIT, receiver).await {
             Ok(Ok(resolution)) if resolution.explicit_choice() == Some("allow") => Ok(()),
             Ok(Ok(_)) => Err(refusal(
                 "camera_agent_denied",
