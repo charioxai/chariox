@@ -128,11 +128,11 @@ async function runOpenCodeStateCommand(
     clearTimeout(timeout)
   }
   if (timedOut) {
-    throw new Error(`OpenCode ${args[0]} timed out after ${timeoutMs} ms`)
+    throw new Error(`OpenCode session ${args[1]} timed out after ${timeoutMs} ms`)
   }
   if (status.code !== 0) {
     throw new Error(
-      `OpenCode ${args[0]} failed with ${status.signal ?? `exit ${status.code}`}; stderr bytes: ${stderrBytes}`,
+      `OpenCode session ${args[1]} failed with ${status.signal ?? `exit ${status.code}`}; stderr bytes: ${stderrBytes}`,
     )
   }
 }
@@ -156,7 +156,7 @@ async function transferOpenCodeThreadState({
     try {
       await runOpenCodeStateCommand(
         openCodeCommand,
-        ["export", providerSessionId],
+        ["session", "export", "--standalone", providerSessionId],
         sourceProviderEnv,
         exportFile.fd,
         openCodeCommandTimeoutMs,
@@ -170,7 +170,7 @@ async function transferOpenCodeThreadState({
     }
     await runOpenCodeStateCommand(
       openCodeCommand,
-      ["import", exportPath],
+      ["session", "import", "--standalone", ...(workingDirectory ? ["--directory", workingDirectory] : []), exportPath],
       destinationProviderEnv,
       "ignore",
       openCodeCommandTimeoutMs,

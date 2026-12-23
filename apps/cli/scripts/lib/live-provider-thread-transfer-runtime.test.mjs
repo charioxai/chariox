@@ -327,13 +327,16 @@ test("OpenCode thread transfer imports from the resumed workspace", async () => 
       "#!/usr/bin/env node",
       "import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs'",
       "import path from 'node:path'",
-      "const [operation, value] = process.argv.slice(2)",
-      "if (operation === 'export') process.stdout.write(JSON.stringify({ id: value }))",
+      "const [group, operation, standalone, ...rest] = process.argv.slice(2)",
+      "const value = rest.at(-1)",
+      "if (group !== 'session' || standalone !== '--standalone') process.exitCode = 2",
+      "else if (operation === 'export') process.stdout.write(JSON.stringify({ id: value }))",
       "else if (operation === 'import') {",
       "  const destination = path.join(process.env.XDG_DATA_HOME, 'opencode', 'imported.json')",
       "  mkdirSync(path.dirname(destination), { recursive: true })",
       "  copyFileSync(value, destination)",
       "  writeFileSync(path.join(process.env.XDG_DATA_HOME, 'opencode', 'import-cwd.txt'), process.cwd())",
+      "  writeFileSync(path.join(process.env.XDG_DATA_HOME, 'opencode', 'import-directory.txt'), rest[rest.indexOf('--directory') + 1])",
       "} else process.exitCode = 2",
       "",
     ].join("\n"))
@@ -364,6 +367,10 @@ test("OpenCode thread transfer imports from the resumed workspace", async () => 
       await readFile(path.join(destinationDataHome, "opencode", "import-cwd.txt"), "utf8"),
       await realpath(workingDirectory),
     )
+    assert.equal(
+      await readFile(path.join(destinationDataHome, "opencode", "import-directory.txt"), "utf8"),
+      workingDirectory,
+    )
   } finally {
     await rm(root, { recursive: true, force: true })
   }
@@ -389,7 +396,7 @@ test("OpenCode thread transfer bounds provider command execution", async () => {
         openCodeCommand: command,
         openCodeCommandTimeoutMs: 25,
       }),
-      /OpenCode export timed out/,
+      /OpenCode session export timed out/,
     )
   } finally {
     await rm(root, { recursive: true, force: true })
