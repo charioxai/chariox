@@ -2152,6 +2152,11 @@ impl KernelRuntimeState {
             // Accepted without a recovery operation is the only phase known to be safe for raw redispatch.
             return Ok(UncertainLocalRecoveryOutcome::TranscriptPending);
         };
+        let request_text = request_for_another_session(
+            &prompt,
+            prompt_provider_session_id.as_deref(),
+            &provider_session_id,
+        );
         if prompt.durable_delivery_provider_session_id() != Some(provider_session_id.as_str()) {
             let Some(provider_run_id) = prompt.durable_delivery_provider_run_id() else {
                 // The newer provider session may be authoritative, but without the
@@ -2200,15 +2205,11 @@ impl KernelRuntimeState {
             recovery_material.hidden_system_context,
             recovery_material.attachments,
             |operation_id| {
-                let mut continuation = provider_restart_continuation_prompt(operation_id);
-                if command_interrupted {
-                    continuation.push(' ');
-                    continuation.push_str(crate::app::FOREGROUND_COMMAND_RESTART_REASON);
-                    continuation.push_str(
-                        " Do not rerun it automatically. Report its interruption when you answer.",
-                    );
-                }
-                continuation
+                delivered_recovery_continuation_prompt(
+                    operation_id,
+                    command_interrupted,
+                    request_text.as_deref(),
+                )
             },
         )
         .await
@@ -2511,6 +2512,38 @@ fn provider_restart_continuation_prompt(operation_id: &str) -> String {
     )
 }
 
+/// The request a delivered turn's continuation repeats: the turn goes on in another native session
+/// than the one it was delivered to, for example after a switch away and back while it ran. A
+/// workflow turn's session is always its own.
+fn request_for_another_session(
+    prompt: &crate::session::PromptQueueItem,
+    delivered_session_id: Option<&str>,
+    resumed_session_id: &str,
+) -> Option<String> {
+    (prompt.workflow_run_id().is_none()
+        && delivered_session_id.is_some_and(|delivered| delivered != resumed_session_id))
+    .then(|| prompt.prompt().to_string())
+}
+
+fn delivered_recovery_continuation_prompt(
+    operation_id: &str,
+    command_interrupted: bool,
+    request: Option<&str>,
+) -> String {
+    let mut continuation = provider_restart_continuation_prompt(operation_id);
+    if command_interrupted {
+        continuation.push(' ');
+        continuation.push_str(crate::app::FOREGROUND_COMMAND_RESTART_REASON);
+        continuation
+            .push_str(" Do not rerun it automatically. Report its interruption when you answer.");
+    }
+    if let Some(request) = request {
+        continuation.push_str("\n\nThe request you are working on:\n");
+        continuation.push_str(request);
+    }
+    continuation
+}
+
 fn accepted_recovery_continuation_prompt(operation_id: &str, request: Option<&str>) -> String {
     match request {
         None => provider_restart_continuation_prompt(operation_id),
@@ -2782,6 +2815,36 @@ mod tests {
                 true,
             ),
             Some("observed-session".to_string())
+        );
+    }
+
+    #[test]
+    fn a_delivered_turn_that_goes_on_in_another_session_carries_its_request() {
+        let prompt = PromptQueueItem::new(
+            "p1",
+            "attachment",
+            "agent",
+            "fix the bug",
+            PromptStatus::Queued,
+        );
+        // Delivered to the second account's session, resumed in the first account's.
+        let request = request_for_another_session(&prompt, Some("second"), "first");
+        assert_eq!(request.as_deref(), Some("fix the bug"));
+        // The session the turn was delivered to holds the request already.
+        assert_eq!(
+            request_for_another_session(&prompt, Some("first"), "first"),
+            None
+        );
+        assert_eq!(request_for_another_session(&prompt, None, "first"), None);
+
+        let operation = "chariox-recovery:p1:1";
+        let carried = delivered_recovery_continuation_prompt(operation, true, request.as_deref());
+        assert!(carried.starts_with(&provider_restart_continuation_prompt(operation)));
+        assert!(carried.contains(crate::app::FOREGROUND_COMMAND_RESTART_REASON));
+        assert!(carried.ends_with("The request you are working on:\nfix the bug"));
+        assert_eq!(
+            delivered_recovery_continuation_prompt(operation, false, None),
+            provider_restart_continuation_prompt(operation)
         );
     }
 
