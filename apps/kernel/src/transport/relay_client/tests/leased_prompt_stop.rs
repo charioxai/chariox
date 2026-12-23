@@ -69,6 +69,8 @@ struct Worker {
     holds_receipt: bool,
     /// The home has asked for that receipt.
     receipt_asked: bool,
+    /// The first turn ended because its provider stopped answering.
+    provider_went_quiet: bool,
     /// The home's Room and agent.
     home: (String, String),
     /// A later prompt arrived while the first one's run still worked or its rest was not sent yet,
@@ -117,6 +119,7 @@ fn rest_of_first_turn(
     home: &(String, String),
     home_prompt_id: &str,
     rest: bool,
+    failure: Option<crate::provider::TurnOutcome>,
 ) -> RelayPeerResponse {
     RelayPeerResponse::LeasedRuntimeProjectionDrained {
         event: Some(
@@ -139,7 +142,7 @@ fn rest_of_first_turn(
                     .then(|| crate::transport::relay_peer::RelayProjectedCompletion {
                         model_usage: Vec::new(),
                         background_notifications: Vec::new(),
-                        failure: None,
+                        failure,
                         message_id: "late-completion".to_string(),
                         completed_at_ms: 1,
                         home_prompt_id: Some(home_prompt_id.to_string()),
@@ -414,6 +417,13 @@ impl Worker {
                         &self.home,
                         &self.submitted[0],
                         self.rest,
+                        self.provider_went_quiet.then(|| {
+                            crate::provider::TurnOutcome::new(
+                                crate::provider::TurnOutcomeKind::StreamEnded,
+                                true,
+                                "The provider stopped responding, so this request was stopped.",
+                            )
+                        }),
                     )));
                 }
                 Ok(RelayPeerResponse::LeasedRuntimeProjectionDrained {
@@ -589,6 +599,7 @@ impl StopWorld {
             receipt_stays_active: false,
             holds_receipt: false,
             receipt_asked: false,
+            provider_went_quiet: false,
             home: Default::default(),
             overlapped: false,
             one_run: None,
@@ -1266,6 +1277,71 @@ fn a_home_that_restarts_after_stop_ends_the_turn_without_its_window() {
                 worker.away = fails
             })
             .await;
+        world.end().await;
+    });
+}
+
+/// Row 1930: the provider of a turn at the worker stops answering, and the home restarts before it
+/// sends the request again: the repeat is neither lost nor sent twice.
+#[test]
+fn a_home_that_restarts_before_it_repeats_an_unanswered_turn_sends_it_once() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("repeat-home-restart", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Yes, Answer::Yes, Answer::Yes).await;
+        // Longer than this home lives.
+        world
+            .router
+            .runtime_state()
+            .delay_leased_turn_repeats_for_test(600_000);
+        let first = world.message("work whose provider goes quiet").await;
+        wait_for_home_remote_prompt_receipt(&world.app, &world.session_id, &world.agent_id, &first)
+            .await;
+        {
+            let mut worker = world.worker.lock().unwrap();
+            worker.provider_went_quiet = true;
+            worker.first_run_over = true;
+            worker.rest = true;
+        }
+        let repeat = format!("repeat:{first}");
+        let started = Instant::now();
+        loop {
+            let waits = world
+                .app
+                .lock()
+                .await
+                .prompt_owner_peek_next_queued_prompt(&world.session_id, &world.agent_id)
+                .expect("the home's queue should be readable");
+            if waits.is_some_and(|prompt| prompt.id() == repeat) {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the home plans no repeat"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            world.worker.lock().unwrap().submitted,
+            std::slice::from_ref(&first),
+            "the repeat waits for its delay"
+        );
+
+        let world = world.restart_home().await;
+        let state = world.router.runtime_state();
+        let _recovery = world
+            .home
+            .run(async move { state.spawn_durable_restart_recovery() })
+            .await;
+        world.waiting_message_runs(&repeat).await;
+        world.sweep().await;
+        {
+            let worker = world.worker.lock().unwrap();
+            assert_eq!(worker.submitted, [first.clone(), repeat.clone()]);
+            assert!(!worker.overlapped);
+        }
+        assert_eq!(world.active().await, Some(repeat));
         world.end().await;
     });
 }

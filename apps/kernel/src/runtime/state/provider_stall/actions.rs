@@ -273,28 +273,30 @@ impl KernelRuntimeState {
         self.spawn_agent(request).await
     }
 
-    pub(in crate::runtime::state) async fn retry_stalled_prompt(
+    /// `original` once more, as the prompt `id`, told to go on from what is already done.
+    pub(in crate::runtime::state) fn interrupted_request_again(
         &self,
         agent: &AgentInstance,
         original: &PromptQueueItem,
+        id: String,
         notes: Option<&str>,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<crate::app::KernelPreparedPromptSubmission, DaemonError> {
         let room = agent.session_id();
         let attachment = self.ensure_agent_message_attachment(room, agent)?;
-        let prompt = PromptQueueItem::new(
-            self.owned.session_store.reserve_prompt_id(),
-            attachment,
-            agent.id(),
-            original.prompt(),
-            PromptStatus::Queued,
-        )
-        .with_attachments(original.attachments().to_vec());
         let mut context = "Continue the interrupted request. Check the current state and pick up from the progress already made.".to_owned();
         if let Some(notes) = notes {
             context.push_str("\n\nNotes from the previous agent:\n");
             context.push_str(notes);
         }
-        let prompt = prompt.with_hidden_system_context(context);
+        let prompt = PromptQueueItem::new(
+            id,
+            attachment,
+            agent.id(),
+            original.prompt(),
+            PromptStatus::Queued,
+        )
+        .with_attachments(original.attachments().to_vec())
+        .with_hidden_system_context(context);
         let mut prepared = crate::app::KernelPreparedPromptSubmission {
             session_id: room.into(),
             prompt,
@@ -302,6 +304,21 @@ impl KernelRuntimeState {
             refresh_projection: true,
         };
         prepared.prepare_task_prompt_identity(|| self.owned.session_store.reserve_prompt_id())?;
+        Ok(prepared)
+    }
+
+    pub(in crate::runtime::state) async fn retry_stalled_prompt(
+        &self,
+        agent: &AgentInstance,
+        original: &PromptQueueItem,
+        notes: Option<&str>,
+    ) -> Result<(), DaemonError> {
+        let prepared = self.interrupted_request_again(
+            agent,
+            original,
+            self.owned.session_store.reserve_prompt_id(),
+            notes,
+        )?;
         let submission = self.submit_prepared_prompt(prepared).await?;
         if let Some(dispatch) = submission.dispatch {
             self.spawn_prompt_dispatch(dispatch, self.provider_runtime_lanes.clone());

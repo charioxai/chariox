@@ -400,8 +400,13 @@ impl KernelRuntimeState {
                 }
                 // Row 1477: when a provider stops responding (`StreamEnded`) on a non-goal turn,
                 // retry the same request with backoff before recording a `"stopped, send again"`
-                // failure notice.
+                // failure notice. Row 1930: a leased turn belongs to its home. Repeated here it
+                // would run under a prompt the home does not know, also after the home was told
+                // that the turn is over: the home repeats it.
                 if active_prompt.workflow_run_id().is_none()
+                    && !owned
+                        .provider_run_projection
+                        .is_leased_provider_run(provider_run_id)
                     && task.goal.is_none()
                     && failure.retryable
                     && failure.kind == crate::provider::TurnOutcomeKind::StreamEnded
