@@ -67,3 +67,9 @@ export function terminalTheme(style: CSSStyleDeclaration): ITheme {
     brightBlack: grey, brightRed: red, brightGreen: green, brightYellow: yellow, brightBlue: blue, brightMagenta: magenta, brightCyan: blue, brightWhite: ink,
   }
 }
+
+/** Really computed pixel size for the terminal screen; never parses raw custom-property text like `max(...)` or `rem`. */
+export function terminalFontSize(style: CSSStyleDeclaration): number {
+  const size = Number.parseFloat(style.fontSize)
+  return Number.isFinite(size) && size > 0 ? size : 14
+}

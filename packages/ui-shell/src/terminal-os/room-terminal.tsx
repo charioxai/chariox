@@ -342,7 +342,7 @@ const TerminalScreen = memo(function TerminalScreen({ terminal, roomId, clientRe
         made.applyTheme()
       })
       const shell = element.closest(".terminal-os") ?? document.documentElement
-      for (const target of new Set([shell, document.documentElement])) themed.observe(target, { attributes: true, attributeFilter: ["data-theme", "data-look", "class"] })
+      for (const target of new Set([shell, document.documentElement])) themed.observe(target, { attributes: true, attributeFilter: ["data-theme", "data-look", "class", "style"] })
       stopObserving = () => { unregisterKeyboard(); sized?.disconnect(); themed.disconnect(); element.ownerDocument.removeEventListener("visibilitychange", syncVisibility) }
       fit(latest.current.shown)
       if (latest.current.shown) stopClaiming.current = claimFocus(() => made.focus(), element)

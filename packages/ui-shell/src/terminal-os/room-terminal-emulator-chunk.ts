@@ -6,7 +6,7 @@ import { Unicode11Addon } from "@xterm/addon-unicode11"
 import { Terminal } from "@xterm/xterm"
 import xtermStyles from "@xterm/xterm/css/xterm.css"
 import type { CreateRoomTerminalEmulator } from "./room-terminal-emulator.js"
-import { terminalTheme } from "./room-terminal-theme.js"
+import { terminalFontSize, terminalTheme } from "./room-terminal-theme.js"
 
 function ensureStyles(): void {
   if (document.querySelector("style[data-chariox-xterm]")) return
@@ -22,7 +22,7 @@ export const createRoomTerminalEmulator: CreateRoomTerminalEmulator = (host, han
   const terminal = new Terminal({
     cursorBlink: true,
     fontFamily: styles.getPropertyValue("--font-mono").trim() || structure["font-mono"],
-    fontSize: parseFloat(styles.getPropertyValue("--ui-text")),
+    fontSize: terminalFontSize(styles),
     scrollback: 5000,
     allowProposedApi: true,
     theme: terminalTheme(styles),
@@ -41,6 +41,14 @@ export const createRoomTerminalEmulator: CreateRoomTerminalEmulator = (host, han
   terminal.onData(data => { if (!replaying) handlers.onInput(encoder.encode(data)) })
   terminal.onBinary(data => handlers.onInput(Uint8Array.from(data, character => character.charCodeAt(0))))
   terminal.onResize(({ cols, rows }) => handlers.onResize(cols, rows))
+  const syncTypography = (next: CSSStyleDeclaration = getComputedStyle(host)): boolean => {
+    const nextFontFamily = next.getPropertyValue("--font-mono").trim() || structure["font-mono"]
+    const nextFontSize = terminalFontSize(next)
+    const changed = terminal.options.fontFamily !== nextFontFamily || terminal.options.fontSize !== nextFontSize
+    if (terminal.options.fontFamily !== nextFontFamily) terminal.options.fontFamily = nextFontFamily
+    if (terminal.options.fontSize !== nextFontSize) terminal.options.fontSize = nextFontSize
+    return changed
+  }
   return {
     screen: {
       // Rebuilding draws many lines in a row: the surface stays unpainted (its box and size stay) until `ready`, then the finished screen appears at once. Not set to "visible": a tab hidden behind another keeps hiding it.
@@ -53,11 +61,17 @@ export const createRoomTerminalEmulator: CreateRoomTerminalEmulator = (host, han
     },
     fit: () => {
       if (host.clientWidth === 0 || host.clientHeight === 0) return null
+      // Crossing the phone/desktop media breakpoint (for example rotating 390x844 <-> 844x390) changes --ui-text without a DOM attribute mutation.
+      syncTypography()
       fitAddon.fit()
       return { cols: terminal.cols, rows: terminal.rows }
     },
     focus: () => terminal.focus(),
-    applyTheme: () => { terminal.options.theme = terminalTheme(getComputedStyle(host)) },
+    applyTheme: () => {
+      const next = getComputedStyle(host)
+      terminal.options.theme = terminalTheme(next)
+      if (syncTypography(next) && host.clientWidth > 0 && host.clientHeight > 0) fitAddon.fit()
+    },
     dispose: () => terminal.dispose(),
   }
 }
