@@ -201,6 +201,11 @@ impl Fixture {
 #[tokio::test]
 async fn row1854_a_settled_task_ends_and_its_parent_hears_that_another_one_is_open() {
     let f = child_fixture("watch-open-sibling").await;
+    // The end of a last wait is told by the kernel's publisher, which always runs.
+    let publisher = {
+        let runtime = f.runtime.clone();
+        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+    };
     let first = f.begin(&f.prompt_id);
     let first_wake = f.arm(&first, "wake-first").unwrap();
     f.wait_on(&first, &first_wake.registration_id);
@@ -281,6 +286,7 @@ async fn row1854_a_settled_task_ends_and_its_parent_hears_that_another_one_is_op
         .find(|event| event.payload["child_task_id"] == first.task_id.as_str())
         .unwrap();
     assert_eq!(last.payload["other_tasks_unfinished"], false);
+    publisher.abort();
 }
 
 /// The child's tasks a supervision pass would visit.
