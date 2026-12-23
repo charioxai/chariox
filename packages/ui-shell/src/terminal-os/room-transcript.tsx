@@ -253,11 +253,12 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
       target.focus({ preventScroll: true })
     }
   }
+  const promptUnconfirmed = prompt?.promptRole === "steering" && followedByUnconfirmedSteer(flow, -1, transcript, agentId, turn.turn_id)
   return <article ref={article} className={`terminal-os-turn ap-turn${latest ? " latest" : ""}${turn.lifecycle === "open" ? " live" : ""}`} data-turn-id={turn.turn_id} data-turn-outcome={outcome?.kind} aria-busy={turn.lifecycle === "open"} onKeyDown={event => { if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) { event.preventDefault(); event.stopPropagation(); navigate(event.key === "ArrowUp" ? -1 : 1) } }}>
-    {head && prompt && !hideSystemPrompt ? <UserPrompt turnStart system={turn.system_prompt === true} entry={{ ...prompt, attachments: prompt.attachments?.filter(attachment => attachment.kind !== "image") }} /> : null}
+    {head && prompt && !hideSystemPrompt ? <UserPrompt turnStart system={turn.system_prompt === true} unconfirmed={promptUnconfirmed} entry={{ ...prompt, attachments: prompt.attachments?.filter(attachment => attachment.kind !== "image") }} /> : null}
     {/* The person's pictures sit under their own prompt, each in its final box from the first frame: loading, then the picture. */}
     {head && !hideSystemPrompt && prompt?.attachments?.some(attachment => attachment.kind === "image") ? <div className="ap-prompt-images">{prompt.attachments.filter(attachment => attachment.kind === "image").map(attachment => <PaneImage key={attachment.id} src={attachment.previewUrl ?? undefined} caption={attachment.filename} showCaption={false} />)}</div> : null}
-    {head && !hideSystemPrompt ? <PaneTurnInfo turn={turn} steered={prompt?.promptRole === "steering"} onEdit={prompt && turn.system_prompt !== true && turn.lifecycle !== "open" ? () => recallPrompt({ kernelId: session.kernelId, sessionId: session.roomId, agentId }, prompt.text, prompt.attachments?.filter(attachment => attachment.kind === "image") ?? []) : undefined} /> : null}
+    {head && !hideSystemPrompt ? <PaneTurnInfo turn={turn} steered={prompt?.promptRole === "steering" && !promptUnconfirmed} onEdit={prompt && turn.system_prompt !== true && turn.lifecycle !== "open" ? () => recallPrompt({ kernelId: session.kernelId, sessionId: session.roomId, agentId }, prompt.text, prompt.attachments?.filter(attachment => attachment.kind === "image") ?? []) : undefined} /> : null}
     <PaneStreamingContext.Provider value={turn.lifecycle === "open"}>{drawnParts.map(part => {
       const first = partIndex(part)
       const final = part.kind === "single" && part.item.item.kind === "entry" && part.item.item.entry.key === finalKey
@@ -266,7 +267,8 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
       let body: ReactNode
       if (part.kind === "single") {
         const { item } = part.item
-        body = final && proposing && item.kind === "entry" && item.entry.role === "assistant" && !proposedPlan(item.entry.sourceText ?? item.entry.text) ? <div data-entry-key={item.entry.key} className="pane-transcript-reply"><PlanCard plan={(item.entry.sourceText ?? item.entry.text).trim()} /></div> : item.kind === "entry" ? <TranscriptEntry entry={item.entry} /> : item.kind === "rest" ? <RestOfMessage message={item.message} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly} /> : <HistoryBlob blob={item.blob} turnId={turn.turn_id} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly} />
+        const unconfirmed = item.kind === "entry" && item.entry.role === "user" && item.entry.promptRole === "steering" && followedByUnconfirmedSteer(flow, part.item.index, transcript, agentId, turn.turn_id)
+        body = final && proposing && item.kind === "entry" && item.entry.role === "assistant" && !proposedPlan(item.entry.sourceText ?? item.entry.text) ? <div data-entry-key={item.entry.key} className="pane-transcript-reply"><PlanCard plan={(item.entry.sourceText ?? item.entry.text).trim()} /></div> : item.kind === "entry" ? <TranscriptEntry entry={item.entry} unconfirmed={unconfirmed} /> : item.kind === "rest" ? <RestOfMessage message={item.message} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly} /> : <HistoryBlob blob={item.blob} turnId={turn.turn_id} agentId={agentId} transcript={transcript} session={session} readOnly={readOnly} />
       } else {
         // The open turn's last call keeps its spinner between calls. Consecutive calls and thoughts fold under one line that says what
         // they did; a plan or a picture is never folded and splits them.
@@ -526,10 +528,23 @@ const HistoryBlob = memo(function HistoryBlob({ blob, turnId, agentId, transcrip
   const { row, visible } = useVisibleOutput(readOnly)
   const loaded = transcript.blobs[blob.blob_id]
   useEffect(() => { if (!loaded && visible) void session.loadBlob(agentId, blob.blob_id) }, [session, agentId, blob.blob_id, Boolean(loaded), visible])
+  const entries = loaded ? historyEntries(loaded.entries ?? [], agentId, turnId) : null
   return <section ref={row} className="terminal-os-history-blob" data-blob-id={blob.blob_id}>
-    {loaded ? historyEntries(loaded.entries ?? [], agentId, turnId).map(entry => <TranscriptEntry key={entry.key} entry={entry} />) : <div className="ap-skeleton" role="status" aria-label="Loading output"><b /><b /></div>}
+    {entries ? entries.map((entry, index) => <TranscriptEntry key={entry.key} entry={entry} unconfirmed={entry.role === "user" && entry.promptRole === "steering" && entries[index + 1]?.noticeReason === "steer_unconfirmed"} />) : <div className="ap-skeleton" role="status" aria-label="Loading output"><b /><b /></div>}
   </section>
 })
+
+/** True when a steered message is immediately followed by an unconfirmed-delivery note, so its heading must not claim it was steered. */
+function followedByUnconfirmedSteer(items: readonly FlowItem[], index: number, transcript: Transcript, agentId: string, turnId: string): boolean {
+  for (let next = index + 1; next < items.length; next++) {
+    const item = items[next]!
+    if (item.kind === "rest") continue
+    if (item.kind === "entry") return item.entry.noticeReason === "steer_unconfirmed"
+    const loaded = transcript.blobs[item.blob.blob_id]
+    return loaded ? historyEntries(loaded.entries ?? [], agentId, turnId)[0]?.noticeReason === "steer_unconfirmed" : false
+  }
+  return false
+}
 
 const INLINE_KERNEL_WAKE = /^Inbox:\s+\d+\s+new\s+events?;\s+lines starting with > are quoted from (?:it|them)\./
 const KERNEL_POINTER_WAKE = /^Inbox:\s+at least \d+\s+new\s+events?\s*\(([^)]+)\)\.\s*Read\s+(?:it|them)\s+with\s+chariox\.events\.inbox\b/
@@ -554,11 +569,11 @@ function isHiddenKernelWakePrompt(turn: SessionHistoryOutlineTurn, rawText: stri
   return isEventWake && text.startsWith("{") && text.endsWith("}")
 }
 
-/** A person's prompt, the same bubble wherever it sits: a turn's first prompt, or one sent into the running turn, which only adds the "Steered" tag. */
-const UserPrompt = memo(function UserPrompt({ entry, system = false, turnStart = false }: { readonly entry: TerminalOutputEntry; readonly system?: boolean; readonly turnStart?: boolean }) {
+/** A person's prompt, the same bubble wherever it sits: a turn's first prompt, or one confirmed steered into the running turn (which adds the "Steered" tag). */
+const UserPrompt = memo(function UserPrompt({ entry, system = false, turnStart = false, unconfirmed = false }: { readonly entry: TerminalOutputEntry; readonly system?: boolean; readonly turnStart?: boolean; readonly unconfirmed?: boolean }) {
   const [expanded, setExpanded] = useState(false)
   const library = useMarkdownLibrary()
-  const steered = entry.promptRole === "steering"
+  const steered = entry.promptRole === "steering" && !unconfirmed
   const note = (entry.sourceText ?? entry.text).trim() === noteOnlyPrompt && entry.attachments?.some(attachment => attachment.kind === "note")
   const shown = note ? { ...entry, text: "", sourceText: "" } : entry
   const plain = !system && !entry.attachments?.length && promptHasCode(entry.text)
@@ -571,10 +586,10 @@ const UserPrompt = memo(function UserPrompt({ entry, system = false, turnStart =
 })
 
 
-const TranscriptEntry = memo(function TranscriptEntry({ entry, system = false }: { readonly entry: TerminalOutputEntry; readonly system?: boolean }) {
+const TranscriptEntry = memo(function TranscriptEntry({ entry, system = false, unconfirmed = false }: { readonly entry: TerminalOutputEntry; readonly system?: boolean; readonly unconfirmed?: boolean }) {
   const [expanded, setExpanded] = useState(false)
   const library = useMarkdownLibrary()
-  if (entry.role === "user") return <UserPrompt entry={entry} system={system} />
+  if (entry.role === "user") return <UserPrompt entry={entry} system={system} unconfirmed={unconfirmed} />
   if (entry.role === "assistant") {
     const text = entry.sourceText ?? entry.text, proposed = proposedPlan(text)
     // A plan the reply proposes is a card with what to do with it; the words around it read as the reply.
@@ -582,8 +597,8 @@ const TranscriptEntry = memo(function TranscriptEntry({ entry, system = false }:
   }
   if (entry.role === "tool") return <div data-entry-key={entry.key}><PaneTool text={entry.sourceText ?? entry.text} /></div>
   if (entry.role === "error") return null
-  // Said in full, right after the message it is about: what may have happened to it, and what to do.
-  if (entry.noticeReason === "steer_unconfirmed") return <div data-entry-key={entry.key} className="ap-queue-notice" role="status"><p>{entry.sourceText ?? entry.text}</p></div>
+  // Said in full, right under the person's message: what may have happened to it, and what to do.
+  if (entry.noticeReason === "steer_unconfirmed") return <div data-entry-key={entry.key} className="ap-queue-notice" role="status"><Icon name="warning" /><p>{entry.sourceText ?? entry.text}</p></div>
   if (entry.role === "reasoning") return <div data-entry-key={entry.key} className="ap-thought"><PaneMarkdown text={entry.sourceText ?? entry.text} /></div>
   if (entry.role === "compaction") return <CompactionRow entry={entry} />
   const html = renderFreeformTranscriptEntry(entry, { renderTranscriptHtml: typeof library === "string" ? markdownSourceHtml(library) : library.renderTranscriptHtml, expandedEntryKeys: expanded ? new Set([entry.key]) : new Set(), ...system ? { systemPrompt: true } : {} })

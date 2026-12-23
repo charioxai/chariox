@@ -4,12 +4,15 @@ import "./test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
+import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 import { readLiveness, type SessionHistoryOutlineTurn } from "@chariox/terminal-domain"
 import { mount } from "./shell-test-support.js"
 import { PaneTurnInfo, TurnClock } from "./pane-turn-info.js"
+import { paneStyles } from "./pane-styles.js"
 import { ActivityRow, PaneWaitContext } from "./pane-activity.js"
 import { RoomTranscript } from "./room-transcript.js"
+import { SettingRefusalNotice } from "./setting-refusal.js"
 
 const connected = { state: "ready", protocol: 1041 } as const
 
@@ -97,10 +100,10 @@ test("row 1477: steer prompt in an open turn shows Steered and never worked for 
   assert.doesNotMatch(infoHtml, /worked for 0s/)
 })
 
-test("a settled turn keeps the message nobody confirmed and says so in full right after it", () => {
+test("row 1783: an unconfirmed steered message omits the Steered heading and styles its note like prompt metadata with a warning icon", async () => {
   const now = Date.now()
   const note = "The turn ended before the agent confirmed this message. It may not have reached the agent. Send it again if you still need it."
-  const turnWith = (answer: boolean) => ({
+  const turnWith = (answer: boolean, promptText = "Also the second file") => ({
     turn_id: "turn-1",
     started_at_ms: now - 60_000,
     completed_at_ms: now,
@@ -108,22 +111,72 @@ test("a settled turn keeps the message nobody confirmed and says so in full righ
     user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Initial task" } },
     entries: [
       ...(answer ? [{ entry_index: 2, entry: { kind: "provider_output", text: "The answer", merge_key: "answer" } }] : []),
-      { entry_index: 3, entry: { kind: "user_prompt", text: "Also the second file", merge_key: "steering-prompt:steer-1" } },
+      { entry_index: 3, entry: { kind: "user_prompt", text: promptText, merge_key: "steering-prompt:steer-1" } },
       { entry_index: 4, entry: { kind: "notice", text: note } },
     ],
   }) as unknown as SessionHistoryOutlineTurn
-  for (const answer of [true, false]) {
+  for (const [answer, promptText] of [[true, "Also the second file"], [false, "Also check `foo.ts`"]] as const) {
     const html = renderToStaticMarkup(
       <RoomTranscript
         agentId="a1"
-        transcript={{ turns: [turnWith(answer)], blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null }}
+        transcript={{ turns: [turnWith(answer, promptText)], blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null }}
         session={{ kernelId: "k1" as never, roomId: "r1" } as never}
       />,
     )
-    const message = html.indexOf("Also the second file")
+    const message = html.indexOf("Also ")
     assert.ok(message > html.indexOf("Initial task"), "the message is still there")
     assert.ok(html.indexOf(note) > message, "the whole note stands after the message")
-    assert.ok(html.includes(`role="status"><p>${note}</p>`), "as a plain line, not folded behind a label")
+    assert.match(html, /class="ap-queue-notice" role="status"><svg class="icon icon-warning"[^>]*>.*<\/svg><p>The turn ended before the agent confirmed this message\. It may not have reached the agent\. Send it again if you still need it\.<\/p><\/div>/, "rendered in ap-queue-notice with warning icon and full text")
+    assert.doesNotMatch(html, />Steered</, "unconfirmed steered message must not claim Steered in its heading")
     if (answer) assert.match(html, /ap-final/, "the answer is still the answer")
   }
+
+  // Confirmed steered prompt (no unconfirmed notice after it) keeps its Steered heading; a second unconfirmed one does not.
+  const mixedTurn = {
+    turn_id: "turn-mixed",
+    started_at_ms: now - 60_000,
+    completed_at_ms: now,
+    lifecycle: "completed",
+    user_prompt: { entry_index: 1, entry: { kind: "user_prompt", text: "Initial task" } },
+    entries: [
+      { entry_index: 2, entry: { kind: "user_prompt", text: "Confirmed steer", merge_key: "steering-prompt:ok" } },
+      { entry_index: 3, entry: { kind: "provider_output", text: "Done.", merge_key: "answer" } },
+      { entry_index: 4, entry: { kind: "user_prompt", text: "Unconfirmed steer", merge_key: "steering-prompt:lost" } },
+      { entry_index: 5, entry: { kind: "notice", text: "Chariox stopped while this message was being sent. It may not have reached the agent. Send it again if the agent does not answer it." } },
+    ],
+  } as unknown as SessionHistoryOutlineTurn
+  const mixedHtml = renderToStaticMarkup(
+    <RoomTranscript
+      agentId="a1"
+      transcript={{ turns: [mixedTurn], blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null }}
+      session={{ kernelId: "k1" as never, roomId: "r1" } as never}
+    />,
+  )
+  assert.equal((mixedHtml.match(/>Steered</g) ?? []).length, 1, "only the confirmed steered message shows the Steered heading")
+  assert.ok(mixedHtml.indexOf(">Steered<") < mixedHtml.indexOf("Confirmed steer"), "Steered belongs to the confirmed steer")
+
+  // Deferred queue notice in SettingRefusalNotice gets the exact same warning-icon + ap-queue-notice metadata look.
+  const noopNav = { launch: { subscribe: () => () => {}, get: () => ({}) }, kernels: { subscribe: () => () => {}, get: () => ({ byId: {} }) }, prompts: { configurationSnapshot: () => null } } as never
+  const host = document.createElement("div")
+  document.body.appendChild(host)
+  const root = createRoot(host)
+  let deferredHtml = ""
+  try {
+    await act(async () => {
+      root.render(<SettingRefusalNotice navigator={noopNav} agent={{ kernelId: "k1" as never, sessionId: "r1", agentId: "a1" }} refusal={{ field: "queue", stays: "deferred" } as never} />)
+    })
+    deferredHtml = host.innerHTML
+  } finally {
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
+  assert.match(deferredHtml, /class="ap-info"><div class="ap-queue-notice" role="status" data-queue-deferred="true"><svg class="icon icon-warning"[^>]*>.*<\/svg><p>Queued; it will be delivered after the current step\.<\/p><\/div><\/div>/)
+
+  // Styling contract: right-aligned under the bubble with prompt width cap, --ap-meta size, --muted colour, wrapping in full.
+  const noticeRule = paneStyles.match(/\.ap-queue-notice\s*\{[^}]+\}/)?.[0] ?? ""
+  assert.match(noticeRule, /max-width:\s*min\(85%,\s*640px\)/, "same width limit as user prompt bubble")
+  assert.match(noticeRule, /margin:\s*0 0 6px auto/, "right-aligned under bubble")
+  assert.match(noticeRule, /font-size:\s*var\(--ap-meta\)/, "uses --ap-meta size")
+  assert.match(noticeRule, /color:\s*var\(--muted\)/, "uses --muted colour")
+  assert.doesNotMatch(noticeRule, /white-space:\s*nowrap/, "wraps in full without nowrap truncation")
 })

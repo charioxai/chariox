@@ -4,6 +4,7 @@
 // idle prefetch) and not with the first paint (agent-settings.tsx keeps the store read that decides it).
 import { memo, useSyncExternalStore } from "react"
 import { formatServiceTierLabel, launchOf, modelDisplayName, providerAccountProfilesForProvider, type AgentRef, type Navigator, type PendingSettingField } from "@chariox/terminal-domain"
+import { Icon } from "./icon.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 
 const refusedNames: Record<Exclude<PendingSettingField, "hidden" | "deleted" | "queue" | "move">, string> = { provider: "provider", accountProfile: "account", model: "model", effort: "variant", serviceTier: "speed", mode: "mode", permission: "permissions", worktree: "worktree", workspaceId: "workspace" }
@@ -21,7 +22,7 @@ export const SettingRefusalNotice = memo(function SettingRefusalNotice({ navigat
     () => (refusal.field === "move" ? navigator.kernels.get().byId[refusal.stays || agent.kernelId]?.name ?? "its machine" : null),
   )
   // A refused Unhide is said in the Room panel's Hidden row: this pane is not on screen.
-  if (refusal.field === "queue" && refusal.stays === "deferred") return <div className="ap-queue-notice" role="status" data-queue-deferred="true"><p>Queued; it will be delivered after the current step.</p></div>
+  if (refusal.field === "queue" && refusal.stays === "deferred") return <div className="ap-info"><div className="ap-queue-notice" role="status" data-queue-deferred="true"><Icon name="warning" /><p>Queued; it will be delivered after the current step.</p></div></div>
   if (refusal.field === "queue") return <div className="ap-error-final" role="alert" data-setting-refusal="queue"><p>{refusal.stays === "cancel" ? "Couldn’t remove this prompt from the queue; it stays queued." : refusal.stays === "steer" ? "Delivery is not confirmed. Check this prompt in the queue before sending it again." : "Couldn’t change this queued prompt; it stays as it was."}</p></div>
   if (refusal.field === "move") return <div className="ap-error-final" role="alert" data-setting-refusal="move"><p>{refusal.stays === "held" ? "Couldn’t cancel the move; it goes on." : `Couldn’t move this agent; it stays on ${moveMachineName ?? "its machine"}.`}</p></div>
   if (refusal.field === "deleted") return <div className="ap-error-final" role="alert" data-setting-refusal="deleted"><p>Couldn’t delete this agent; it stays in the Room.</p></div>
