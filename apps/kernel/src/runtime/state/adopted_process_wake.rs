@@ -608,16 +608,24 @@ impl AdoptedProcessDriver {
         self.watching.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Starts looking; false when no runtime is there to look from.
-    fn watch(&self, wake: &AgentWake, detail: AdoptedDetail) -> bool {
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return false;
-        };
+    /// Counts the wake among the ones being looked at; the flag ends the look.
+    fn list(&self, wake: &AgentWake) -> Arc<AtomicBool> {
         let stop = Arc::new(AtomicBool::new(false));
         self.lock().insert(wake.id.clone(), stop.clone());
+        stop
+    }
+
+    /// Looks at the command of a listed wake until it ends.
+    fn watch(
+        &self,
+        runtime: &tokio::runtime::Handle,
+        wake: &AgentWake,
+        detail: AdoptedDetail,
+        stop: Arc<AtomicBool>,
+    ) {
         let sink = self.sink.clone();
         let id = wake.id.clone();
-        handle.spawn(async move {
+        runtime.spawn(async move {
             let Some(exit_code) = ended(&detail, &stop).await else {
                 return;
             };
@@ -662,7 +670,6 @@ impl AdoptedProcessDriver {
                 tokio::time::sleep(COMMIT_RETRY_AFTER).await;
             }
         });
-        true
     }
 
     /// The person's cancel: stops looking, then asks the command and everything below it to
@@ -706,12 +713,19 @@ impl WakeDriver for AdoptedProcessDriver {
                 "the command ended before it was adopted",
             ));
         }
-        self.sink.verified(&wake.id)?;
-        if !self.watch(wake, detail) {
-            return Err(crate::durable_state::agent_lifecycle::error(
+        let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
+            crate::durable_state::agent_lifecycle::error(
                 "no runtime is there to look at the command",
-            ));
+            )
+        })?;
+        // Row 2019: the dead-man check may come right after the wake is confirmed, and takes a
+        // running wake that is not listed for a lost one.
+        let stop = self.list(wake);
+        if let Err(error) = self.sink.verified(&wake.id) {
+            self.lock().remove(&wake.id);
+            return Err(error);
         }
+        self.watch(&runtime, wake, detail, stop);
         Ok(())
     }
 
@@ -728,11 +742,13 @@ impl WakeDriver for AdoptedProcessDriver {
     fn recover(&self, wake: &AgentWake) -> Recovery {
         match Self::detail(wake) {
             Ok(detail) if identity::running(detail.pid, detail.start_ticks) => {
-                if self.watch(wake, detail) {
-                    Recovery::Reattached
-                } else {
-                    Recovery::Unsupervised("no runtime was there to look at the command".into())
-                }
+                let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                    return Recovery::Unsupervised(
+                        "no runtime was there to look at the command".into(),
+                    );
+                };
+                self.watch(&runtime, wake, detail, self.list(wake));
+                Recovery::Reattached
             }
             Ok(_) => Recovery::EndedUnwatched(
                 "the command ended while the kernel was not watching and its exit is unknown"
