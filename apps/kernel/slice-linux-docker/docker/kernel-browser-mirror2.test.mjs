@@ -732,7 +732,7 @@ test('MP-08/MP-10: a new document is held until its first contentful paint befor
       browser: { connection, appTabs: { async flushDrafts() { calls.push('draft-flush'); } }, documentIdsByTarget: new Map([['T', document]]), sessionsByTarget: new Map([['T', 'S']]) } };
     const mirror = new Mirror2({ host, require: () => stream, assertWebTab: () => {}, streams: new Map([['s', stream]]) });
     mirror.world = async () => world;
-    mirror.evaluate = async (_world, expression) => { calls.push(expression); if (expression.endsWith('customHosts()')) return false; return { ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, nodes: [], root: 'n1' }; };
+    mirror.evaluate = async (_world, expression) => { calls.push(expression); return { ops: [], changed: [], resources: [], sheets: [], scroll: [0, 0], focused: null, selection: null, fragment: null, opaque: false, pressed: 0, nodes: [], root: 'n1' }; };
     mirror.frames = { attach: async () => ({ records: [], ops: [], opaque: [] }), drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_, source) => source };
     await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: after }, 'scope').catch(() => {});
     return calls;
@@ -1357,6 +1357,21 @@ test('F-5 a page resize during an observation re-snapshots the stream without re
  assert(!/stale mirror protection policy/.test(refusal?.message??''),'the click or key made at that moment is not refused: nothing protected changed');
  const next=await credit('c2',first.sequence);
  assert.equal(next.reset,true,'the stream still re-snapshots at the new size');
+});
+
+test('a first copy does not wait for the answer who takes the wheel; the answer wakes the next credit', async () => {
+ const policy={targets:[],values:[]},tab={tab_id:'t',target_id:'T',document_id:'D1'};let answer;const listeners=new Promise(resolve=>{answer=()=>resolve({listeners:[{type:'wheel',passive:false}]});});
+ const connection={isOpen:()=>true,send:async method=>method==='DOMDebugger.getEventListeners'?listeners:{result:{objectId:'o'}}};
+ const world={connection,sessionId:'S',frame:{loaderId:'D1'},ref:'m'};
+ const stream={id:'s',wire:2,chain:Promise.resolve(),tab_id:'t',world,issued:0,document_id:null,policy:null,fallback:null,header:{},resources:new Map(),attrSequence:new Map(),ownScrolls:new Map(),frames:new Map(),frameSlots:new Map(),frameSlot:0,tileKeys:''};
+ const host={protection:policy,generation:1,pageSize,scales:new Map(),tabs:new Map([['t',tab]]),displayTarget:async()=>tab,mirrorTarget:async()=>tab,browser:{connection,documentIdsByTarget:new Map([['T','D1']]),sessionsByTarget:new Map([['T','S']])}};
+ const mirror=new Mirror2({host,streams:new Map([['s',stream]]),require:()=>stream}),asked=[];
+ mirror.evaluate=async(_,expression)=>{asked.push(expression);return expression==='m.snapshot()'?{root:'n1',nodes:[{id:'n1',parent:null,kind:'element',tag:'div',attrs:{}}],sheets:[],resources:[],scroll:[0,0],focused:null,selection:null,fragment:null,snapshot_complete:true}:{ops:[],changed:[],resources:[],sheets:[],scroll:[0,0],focused:null,selection:null};};
+ mirror.frames={attach:async()=>({records:[],ops:[],opaque:[]}),drain:async()=>({ops:[],resources:[],changed:[]}),project:(_,source)=>source,opaqueBoxes:async()=>[]};mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.tiles=async()=>[];
+ const credit=(command_id,after)=>mirror.next(stream,{subscription_id:'s',generation:1,command_id,after_sequence:after,wait_ms:0},'scope');
+ const first=await credit('c1',0);assert.equal(first.reset,true);assert.equal(first.page_wheel,false);
+ asked.length=0;answer();await new Promise(resolve=>setTimeout(resolve,10));
+ assert.deepEqual(asked,['m.wake()']);assert.equal((await credit('c2',first.sequence)).page_wheel,true);
 });
 
 test('Row 487 protocol 1015: a layout_delta stream follows a page resize by a delta that carries the new size, never a reset', async () => {
@@ -2503,31 +2518,25 @@ test('navigation_preview and reset omit oversized redirect URLs (>8192 chars) so
  assert.throws(() => validateMirror2Packet({ ...decodedReset, url: longUrl }, new Map()), /header/i);
 });
 
-test('discoverClosedHosts batches closedChecked and skips idOfNode when no closed shadow roots exist', async () => {
+// Chromium's deep serialization of the candidates: each host's backend node and its shadow root's mode.
+const hostsReply = (objectId, roots) => ({ result: { objectId, deepSerializedValue: { type: 'array', value: roots.map((mode, i) => ({ type: 'node', value: { backendNodeId: 100 + i, shadowRoot: mode ? { type: 'node', value: { backendNodeId: 200 + i, mode } } : null } })) } } });
+
+test('discoverClosedHosts asks a page without closed roots one question and waits for no other', async () => {
  const { discoverClosedHosts } = await import('./kernel-browser-mirror2-closed.mjs');
  const calls = [];
  const connection = {
-  async send(method, params) {
+  send(method, params) {
    calls.push(method);
-   if (method === 'Runtime.evaluate') return { result: { objectId: 'arr-1' } };
-   if (method === 'Runtime.getProperties') return { result: [{ name: '0', value: { objectId: 'h0' } }, { name: '1', value: { objectId: 'h1' } }] };
-   if (method === 'DOM.describeNode') return { node: { shadowRoots: [] } };
-   if (method === 'Runtime.callFunctionOn') {
-    assert.equal(params.objectId, 'arr-1');
-    assert.ok(params.functionDeclaration.includes('closedChecked'));
-    return { result: { value: true } };
-   }
-   return {};
+   if (method === 'Runtime.evaluate') return Promise.resolve(hostsReply('arr-1', [null, 'open']));
+   if (method === 'Runtime.callFunctionOn') assert.ok(params.objectId === 'arr-1' && params.functionDeclaration.includes('closedChecked'));
+   return new Promise(() => {}); // the page is busy with its own scripts again
   },
  };
- let customHostChecks = 0;
- const mirror = { evaluate: async () => { customHostChecks++; return 2; } };
- const published = await discoverClosedHosts(mirror, { connection, sessionId: 's', contextId: 1, ref: 'm' }, { nodes: [] });
- assert.equal(published, 0);
- assert.equal(customHostChecks, 1);
- assert.equal(calls.filter(c => c === 'Runtime.callFunctionOn').length, 1);
- assert.equal(calls.filter(c => c === 'Runtime.releaseObject').length, 0);
- assert.equal(calls.filter(c => c === 'Runtime.releaseObjectGroup').length, 1);
+ const world = { connection, sessionId: 's', contextId: 1, ref: 'm' };
+ assert.equal(await discoverClosedHosts({}, world, { nodes: [], closed_candidates: true }), 0);
+ assert.deepEqual(calls, ['Runtime.evaluate', 'Runtime.callFunctionOn', 'Runtime.releaseObjectGroup']);
+ assert.equal(await discoverClosedHosts({}, world, { nodes: [], closed_candidates: false }), 0);
+ assert.equal(calls.length, 3, 'a page read that found no candidate asks nothing');
 });
 
 test('Row 1449: discoverClosedHosts releases objectGroup on evaluate failure and bounds batch loops', async () => {
@@ -2541,7 +2550,7 @@ test('Row 1449: discoverClosedHosts releases objectGroup on evaluate failure and
   },
  };
  await assert.rejects(
-  discoverClosedHosts({ evaluate: async () => 1 }, { connection: failConn, sessionId: 's', contextId: 1, ref: 'm' }, { nodes: [] }),
+  discoverClosedHosts({}, { connection: failConn, sessionId: 's', contextId: 1, ref: 'm' }, { nodes: [], closed_candidates: true }),
   /closed-root candidates unavailable/,
  );
  assert.equal(released.length, 1);
@@ -2549,35 +2558,32 @@ test('Row 1449: discoverClosedHosts releases objectGroup on evaluate failure and
  const badPropsReleased = [];
  const badPropsConn = {
   async send(method, params) {
-   if (method === 'Runtime.evaluate') return { result: { objectId: 'arr-bad' } };
-   if (method === 'Runtime.getProperties') return { result: null };
+   if (method === 'Runtime.evaluate') return { result: { objectId: 'arr-bad', deepSerializedValue: { type: 'array' } } };
+   
    if (method === 'Runtime.releaseObjectGroup') badPropsReleased.push(params.objectGroup);
    return {};
   },
  };
  await assert.rejects(
-  discoverClosedHosts({ evaluate: async () => 1 }, { connection: badPropsConn, sessionId: 's', contextId: 1, ref: 'm' }, { nodes: [] }),
+  discoverClosedHosts({}, { connection: badPropsConn, sessionId: 's', contextId: 1, ref: 'm' }, { nodes: [], closed_candidates: true }),
   /closed-root candidates unavailable/,
  );
  assert.equal(badPropsReleased.length, 1);
 
  let evalBatches = 0;
- const fullBatch = Array.from({ length: 256 }, (_, i) => ({ name: String(i), value: { objectId: `h${i}` } }));
  const endlessConn = {
   async send(method) {
    if (method === 'Runtime.evaluate') {
     evalBatches++;
     if (evalBatches > 70) throw new Error('unbounded closed-host loop');
-    return { result: { objectId: `arr-${evalBatches}` } };
+    return hostsReply(`arr-${evalBatches}`, Array(256).fill(null));
    }
-   if (method === 'Runtime.getProperties') return { result: fullBatch };
-   if (method === 'DOM.describeNode') return { node: { shadowRoots: [] } };
    if (method === 'Runtime.callFunctionOn') return { result: { value: true } };
    return {};
   },
  };
  await assert.rejects(
-  discoverClosedHosts({ evaluate: async () => 256 }, { connection: endlessConn, sessionId: 's', contextId: 1, ref: 'm' }, { nodes: [] }),
+  discoverClosedHosts({}, { connection: endlessConn, sessionId: 's', contextId: 1, ref: 'm' }, { nodes: [], closed_candidates: true }),
   /closed-root candidate bounds/,
  );
  assert.equal(evalBatches, 64);
@@ -2587,21 +2593,19 @@ test('discoverClosedHosts skips scanning and cloning source.nodes and source.ops
  const { discoverClosedHosts } = await import('./kernel-browser-mirror2-closed.mjs');
  const connection = {
   async send(method) {
-   if (method === 'Runtime.evaluate') return { result: { objectId: 'arr-1' } };
-   if (method === 'Runtime.getProperties') return { result: [{ name: '0', value: { objectId: 'h0' } }] };
-   if (method === 'DOM.describeNode') return { node: { shadowRoots: [{ shadowRootType: 'open', backendNodeId: 11 }] } };
+   if (method === 'Runtime.evaluate') return hostsReply('arr-1', ['open']);
    if (method === 'Runtime.callFunctionOn') return { result: { value: true } };
    return {};
   },
  };
- const mirror = { evaluate: async () => 1 };
+ const mirror = {};
  let nodeIterated = 0;
  const nodes = [{ id: 'n1', tag: 'div' }, { id: 'n2', tag: 'x-open' }];
  Object.defineProperty(nodes, Symbol.iterator, {
   value() { nodeIterated++; return Array.prototype[Symbol.iterator].call(this); },
  });
  const ops = [{ op: 'children', id: 'n1', nodes: [{ id: 'n3' }], children: ['n3'] }];
- const source = { nodes, ops };
+ const source = { nodes, ops, closed_candidates: true };
  const published = await discoverClosedHosts(mirror, { connection, sessionId: 's', contextId: 1, ref: 'm' }, source);
  assert.equal(published, 0);
  assert.equal(nodeIterated, 0, 'source.nodes must not be iterated when no closed shadow roots exist');
@@ -2613,13 +2617,12 @@ test('discoverClosedHosts skips scanning and cloning source.nodes and source.ops
  let freshArg = null;
  const closedConnection = {
   async send(method, params) {
-   if (method === 'Runtime.evaluate') return { result: { objectId: 'arr-2' } };
-   if (method === 'Runtime.getProperties') return { result: [{ name: '0', value: { objectId: 'h0' } }] };
-   if (method === 'DOM.describeNode') return { node: { shadowRoots: [{ shadowRootType: 'closed', backendNodeId: 22 }] } };
-   if (method === 'DOM.resolveNode') return { object: { objectId: 'sr-22' } };
+   if (method === 'Runtime.evaluate') return hostsReply('arr-2', ['closed']);
+   if (method === 'DOM.resolveNode') return { object: { objectId: params.backendNodeId === 200 ? 'root' : 'host' } };
    if (method === 'Runtime.callFunctionOn') {
     if (params.functionDeclaration.includes('idOfNode')) return { result: { value: ['n2'] } };
     if (params.functionDeclaration.includes('markClosedHost')) {
+     assert.equal(params.objectId, 'host'); assert.equal(params.arguments[1].objectId, 'root');
      freshArg = params.arguments[0].value;
      return { result: { value: { record: { id: 'n2', tag: 'x-closed', opaque: true }, removed: ['n3'] } } };
     }
@@ -2629,6 +2632,7 @@ test('discoverClosedHosts skips scanning and cloning source.nodes and source.ops
   },
  };
  const closedSource = {
+  closed_candidates: true,
   nodes: [{ id: 'n1', tag: 'div' }, { id: 'n2', tag: 'x-closed' }, { id: 'n3', tag: 'span' }],
   ops: [{ op: 'children', id: 'n1', nodes: [{ id: 'n3', tag: 'span' }], children: ['n2', 'n3'] }],
  };
@@ -4354,7 +4358,7 @@ test('row 1106: mirror2 detects subtree non-passive wheel listeners, emits chari
   const stream = service.v2.stream({ id: 'm1', scope: 'owner', audience: 'owner', tab_id: 't1', expires: Date.now() + 60000, policy: { unknown: false, targets: [], values: [] }, releaseRender: async () => {}, initialDocument: 'D', density: 1 });
   const world = { connection, sessionId: 's1', contextId: 1, ref: 'obs', frame: { id: 'T', loaderId: 'D' } };
   try {
-    await service.v2.askWheel(stream, world, true);
+    await service.v2.askWheel(stream, world);
     assert.equal(sawDepthMinusOne, true, 'askWheel must inspect full document depth (-1) for subtree wheel listeners');
     assert.equal(stream.pageWheel, false, 'subtree wheel listener must not force full-page pageWheel');
     assert.deepEqual([...(stream.wheelNodes ?? [])], ['n5'], 'non-passive subtree wheel target resolved (passive ignored)');
@@ -4388,7 +4392,8 @@ test('row 1106: mirror2 detects subtree non-passive wheel listeners, emits chari
     // Non-passive listener on body/document/html sets pageWheel=true and clears subtree wheelNodes.
     resolvedByBackend.set(131, 'page');
     docListeners = [{ type: 'wheel', passive: false, backendNodeId: 131 }];
-    await service.v2.askWheel(stream, world, true);
+    stream.wheelAt = 0;
+    await service.v2.askWheel(stream, world);
     assert.equal(stream.pageWheel, true, 'body/document/html wheel listener sets pageWheel=true');
     assert.deepEqual([...(stream.wheelNodes ?? [])], [], 'pageWheel=true leaves subtree wheelNodes empty');
     assert.equal(service.v2.wheelNodeOpsDue(stream), true, 'previously sent subtree wheel attr must be cleared');
@@ -4437,7 +4442,7 @@ test('row 1449: pageWheelTargets short-circuits before document depth:-1 walk wh
   stream.world = world;
   try {
     // 1. Short-circuit: active wheel listener on globalThis must not evaluate document or run depth:-1 getEventListeners.
-    await service.v2.askWheel(stream, world, true);
+    await service.v2.askWheel(stream, world);
     assert.equal(stream.pageWheel, true);
     assert.equal(globalCalls, 1);
     assert.equal(docEvals, 0, 'must not evaluate document when globalThis already has an active wheel listener');
@@ -4448,7 +4453,8 @@ test('row 1449: pageWheelTargets short-circuits before document depth:-1 walk wh
     stream.wheelAt = Date.now() - 5000;
     stream.wheelDirty = true;
     stream.scrollInputAt = Date.now();
-    assert.equal(await service.v2.askWheel(stream, world, false), false, 'askWheel must defer during active scroll input');
+    await service.v2.askWheel(stream, world);
+    assert.equal(globalCalls, 0, 'askWheel must defer during active scroll input');
     service.v2.askWheelBackground(stream, world);
     assert.equal(globalCalls, 0, 'askWheelBackground must defer during active scroll input');
     assert.equal(stream.wheelDirty, true, 'deferred refresh must preserve wheelDirty');

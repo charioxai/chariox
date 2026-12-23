@@ -5,36 +5,34 @@ import { worldContext } from './browser-focus-world.mjs';
 
 const MAX_CLOSED_HOST_BATCHES = 64;
 
+// The page's answer names each host's backend node and its shadow root's mode, so one question finds the closed roots.
+const NAMES_AND_ROOTS = { serialization: 'deep', maxDepth: 1, additionalParameters: { maxNodeDepth: 0, includeShadowTree: 'none' } };
+
 export async function discoverClosedHosts(mirror, world, source) {
-  if (!await mirror.evaluate(world, `${world.ref}.customHosts()`)) return 0;
+  if (!source.closed_candidates) return 0;
+  const send = (method, params, options) => world.connection.send(method, params, world.sessionId, options);
   let fresh = null;
-  const freshIds = () => (fresh ??= new Set([...(source?.nodes ?? []), ...(source?.ops ?? []).flatMap(op => op.op === 'children' ? op.nodes : [])].map(r => r.id)));
+  const freshIds = () => (fresh ??= new Set([...(source.nodes ?? []), ...(source.ops ?? []).flatMap(op => op.op === 'children' ? op.nodes : [])].map(r => r.id)));
   const replacements = new Map(), removed = new Set(); let published = 0;
   for (let batch = 0; ; batch++) {
     if (batch >= MAX_CLOSED_HOST_BATCHES) throw new Error('MP-11: closed-root candidate bounds');
     const objectGroup = `chariox-mirror2-closed:${randomUUID()}`;
     let more = false;
     try {
-      const array = await world.connection.send('Runtime.evaluate', { expression: `${world.ref}.customCandidates()`, ...worldContext(world), objectGroup, returnByValue: false }, world.sessionId);
-      const objectId = array.result?.objectId;
-      if (!objectId || array.exceptionDetails) throw new Error('MP-11: closed-root candidates unavailable');
-      const { result } = await world.connection.send('Runtime.getProperties', { objectId, ownProperties: true }, world.sessionId);
-      if (!Array.isArray(result)) throw new Error('MP-11: closed-root candidates unavailable');
-      const hosts = result.filter(p => /^(0|[1-9][0-9]*)$/.test(p.name) && p.value?.objectId);
+      const array = await send('Runtime.evaluate', { expression: `${world.ref}.customCandidates()`, ...worldContext(world), objectGroup, serializationOptions: NAMES_AND_ROOTS });
+      const objectId = array.result?.objectId, hosts = array.result?.deepSerializedValue?.value;
+      if (!objectId || array.exceptionDetails || !Array.isArray(hosts) || hosts.some(host => !Number.isSafeInteger(host.value?.backendNodeId))) throw new Error('MP-11: closed-root candidates unavailable');
       if (hosts.length > 256) throw new Error('MP-11: closed-root candidate bounds');
       if (!hosts.length) break;
-      // Retain request ordering but let CDP coalesce the narrow descriptions.
-      const descriptions = await Promise.all(hosts.map(p => world.connection.send('DOM.describeNode', { objectId: p.value.objectId, depth: 0, pierce: true }, world.sessionId)));
-      const closedEntries = hosts.map((host, i) => ({ host, closed: descriptions[i].node?.shadowRoots?.find(root => root.shadowRootType === 'closed') })).filter(entry => entry.closed);
+      const closedEntries = hosts.map(({ value }, index) => ({ index, host: value.backendNodeId, root: value.shadowRoot?.value })).filter(entry => entry.root?.mode === 'closed');
       if (closedEntries.length) {
-        const ids = await world.connection.send('Runtime.callFunctionOn', { objectId, functionDeclaration: `function(){return this.map(node=>${world.ref}.idOfNode.call(node))}`, returnByValue: true }, world.sessionId, { timeoutMs: world.patience?.() });
+        const ids = await send('Runtime.callFunctionOn', { objectId, functionDeclaration: `function(){return this.map(node=>${world.ref}.idOfNode.call(node))}`, returnByValue: true }, { timeoutMs: world.patience?.() });
         if (ids.exceptionDetails || !Array.isArray(ids.result?.value) || ids.result.value.length !== hosts.length) throw new Error('MP-11: closed-root candidate identities unavailable');
-        const inspected = await Promise.allSettled(closedEntries.map(async ({ host, closed }) => {
-          const hostId = host.value.objectId;
-          // The root itself, in this world: the region's still covers what its content paints.
-          const root = await world.connection.send('DOM.resolveNode', { backendNodeId: closed.backendNodeId, executionContextId: world.contextId, objectGroup }, world.sessionId);
-          if (!root.object?.objectId) throw new Error('MP-11: closed root unavailable');
-          const value = await world.connection.send('Runtime.callFunctionOn', { objectId: hostId, functionDeclaration: `function(fresh,root){return ${world.ref}.markClosedHost.call(this,fresh,root)}`, arguments: [{ value: freshIds().has(ids.result.value[Number(host.name)]) }, { objectId: root.object.objectId }], returnByValue: true }, world.sessionId, { timeoutMs: world.patience?.() });
+        const inspected = await Promise.allSettled(closedEntries.map(async ({ index, host, root }) => {
+          // The host and the root itself, in this world: the region's still covers what the root's content paints.
+          const [hostNode, rootNode] = await Promise.all([host, root.backendNodeId].map(backendNodeId => send('DOM.resolveNode', { backendNodeId, executionContextId: world.contextId, objectGroup })));
+          if (!hostNode.object?.objectId || !rootNode.object?.objectId) throw new Error('MP-11: closed root unavailable');
+          const value = await send('Runtime.callFunctionOn', { objectId: hostNode.object.objectId, functionDeclaration: `function(fresh,root){return ${world.ref}.markClosedHost.call(this,fresh,root)}`, arguments: [{ value: freshIds().has(ids.result.value[index]) }, { objectId: rootNode.object.objectId }], returnByValue: true }, { timeoutMs: world.patience?.() });
           if (value.exceptionDetails || !value.result?.value) throw new Error('MP-11: closed-root marking unavailable');
           const patch = value.result.value;
           if (!patch.record) published++;
@@ -43,16 +41,19 @@ export async function discoverClosedHosts(mirror, world, source) {
         const failure = inspected.find(result => result.status === 'rejected');
         if (failure) throw failure.reason;
       }
-      const checked = await world.connection.send('Runtime.callFunctionOn', { objectId, functionDeclaration: `function(){for(const node of this)if(${world.ref}.closedChecked.call(node)!==true)return false;return true}`, returnByValue: true }, world.sessionId, { timeoutMs: world.patience?.() });
-      if (checked.exceptionDetails || checked.result?.value !== true) throw new Error('MP-11: closed-root inspection unavailable');
       more = hosts.length === 256;
-    } finally { await world.connection.send('Runtime.releaseObjectGroup', { objectGroup }, world.sessionId).catch(() => {}); }
-    if (!more || !await mirror.evaluate(world, `${world.ref}.customHosts()`)) break;
+      const checked = send('Runtime.callFunctionOn', { objectId, functionDeclaration: `function(){for(const node of this)if(${world.ref}.closedChecked.call(node)!==true)return false;return true}`, returnByValue: true }, { timeoutMs: world.patience?.() });
+      // The next batch needs the answer. Otherwise nothing waits for it: the page takes it before the next drain, and hosts
+      // it did not note are asked about again then.
+      if (!more) checked.catch(() => {});
+      else if ((reply => reply.exceptionDetails || reply.result?.value !== true)(await checked)) throw new Error('MP-11: closed-root inspection unavailable');
+    } finally { send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {}); }
+    if (!more) break;
   }
   if (replacements.size || removed.size) {
     const patch = rows => rows.filter(r => !removed.has(r.id)).map(r => replacements.get(r.id) ?? r);
-    if (source?.nodes) source.nodes = patch(source.nodes);
-    if (source?.ops) source.ops = source.ops.filter(op => !removed.has(op.id) && !replacements.has(op.id)).map(op => op.op === 'children' ? { ...op, nodes: patch(op.nodes), children: op.children.filter(id => !removed.has(id)) } : op);
+    if (source.nodes) source.nodes = patch(source.nodes);
+    if (source.ops) source.ops = source.ops.filter(op => !removed.has(op.id) && !replacements.has(op.id)).map(op => op.op === 'children' ? { ...op, nodes: patch(op.nodes), children: op.children.filter(id => !removed.has(id)) } : op);
     if (replacements.size) source.opaque = true;
   }
   return published;

@@ -1005,7 +1005,7 @@ export class Mirror2 {
     if (stream.document_id !== tab.document_id) {
       if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
       stream.acked = 0; stream.prunedAt = 0; stream.bulkSeq = 0; stream.resources.clear(); stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.tilesAt = 0; stream.tilesInputAt = 0; stream.tilesDirtyAt = 0; stream.loadedCount = -1; stream.inputAt = 0; stream.scrollInputAt = 0;
-      stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
+      stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false;
     }
@@ -1042,6 +1042,8 @@ export class Mirror2 {
         const snap = await this.snapshotOnce(world, policy, patience, stream.knownSheets ?? [], this.snapshotOptions(stream, world));
         this.host.timing?.('mirror2_snapshot', snapshotAt);
         if (snap.resync) return snap;
+        // Who takes the wheel is asked now and reaches the viewer with this copy or right after it: the copy does not wait for it.
+        this.askWheelBackground(stream, world, true);
         // The sheets and the closed roots with the child frames do not depend on each other: they overlap, as they cost the page's
         // main thread and the CDP round trips in turn (a page full of custom elements took 0.5 s to inspect before its sheets began).
         const sheetsAt = timestamp();
@@ -1175,7 +1177,7 @@ export class Mirror2 {
           await this.refreshFonts(stream, world);
           resources = this.bulkReady(stream) ? await this.materialize(world, stream, null, more.loaded) : [];
         }
-        if (this.empty(stream, source)) await this.askWheel(stream, world, false);
+        if (this.empty(stream, source)) await this.askWheel(stream, world);
       }
       // If a long-poll woke with a focus/selection-only change during an active click hold, finish the hold.
       if (!this.empty(stream, source)) await holdPressed();
@@ -1198,8 +1200,7 @@ export class Mirror2 {
     assertDocument();
     if (source?.ops?.length) stream.wheelDirty = true;
     if (!fallback) {
-      if (reset) { if (await this.askWheel(stream, world, true)) { mark('wheel'); assertDocument(); } }
-      else this.askWheelBackground(stream, world);
+      if (!reset) this.askWheelBackground(stream, world);
     }
     let sheets = [];
     try {
@@ -1406,32 +1407,29 @@ export class Mirror2 {
   // The viewer's own scroll position coming back is not news to that viewer.
   // Y3-C1a: whether the page takes the wheel is asked on a snapshot, after the page's script changed its DOM (a library sets
   // itself up) at most once a second, and otherwise every WHEEL_RECHECK_MS (a listener added or removed by a timer).
-  async askWheel(stream, world, reset) {
+  async askWheel(stream, world) {
     const since = Date.now() - (stream.wheelAt ?? 0);
-    if (!reset && (this.wheelRefreshDeferred(stream) || !(stream.wheelDirty && since >= WHEEL_REFRESH_MS) && since < WHEEL_RECHECK_MS)) return false;
+    if (this.wheelRefreshDeferred(stream) || !(stream.wheelDirty && since >= WHEEL_REFRESH_MS) && since < WHEEL_RECHECK_MS) return;
     stream.wheelAt = Date.now(); stream.wheelDirty = false;
-    // A busy renderer that does not answer keeps the last answer (a snapshot: the viewer scrolls).
-    const fallback = { page: !reset && stream.pageWheel === true, nodes: reset ? new Set() : (stream.wheelNodes ?? new Set()) };
-    const next = await pageWheelTargets(world).catch(() => fallback);
-    stream.pageWheel = next.page;
-    stream.wheelNodes = next.nodes;
-    return true;
+    // A busy renderer that does not answer keeps the last answer.
+    const next = await pageWheelTargets(world).catch(() => null);
+    if (next) { stream.pageWheel = next.page; stream.wheelNodes = next.nodes; }
   }
-  // On delta packets, refresh pageWheelTargets off the critical echo path so DOMDebugger.getEventListeners never stalls clicks/keys.
-  askWheelBackground(stream, world) {
-    if (stream.wheelPending || this.wheelRefreshDeferred(stream)) return;
+  // Off the critical path, so DOMDebugger.getEventListeners stalls neither clicks and keys nor a first copy.
+  // A new copy (`reset`) numbers its nodes again: the last answer's nodes no longer hold.
+  askWheelBackground(stream, world, reset = false) {
     const since = Date.now() - (stream.wheelAt ?? 0);
-    if (!(stream.wheelDirty && since >= WHEEL_REFRESH_MS) && since < WHEEL_RECHECK_MS) return;
+    if (reset) stream.wheelNodes = new Set();
+    else if (stream.wheelPending || this.wheelRefreshDeferred(stream) || !(stream.wheelDirty && since >= WHEEL_REFRESH_MS) && since < WHEEL_RECHECK_MS) return;
     stream.wheelAt = Date.now(); stream.wheelDirty = false;
-    stream.wheelPending = true;
     const prevPage = stream.pageWheel === true;
     const prevNodes = stream.wheelNodes ?? new Set();
-    void pageWheelTargets(world).then(next => {
-      if (stream.world !== world) return;
+    const asked = stream.wheelPending = pageWheelTargets(world).then(next => {
+      if (stream.world !== world || stream.wheelPending !== asked) return;
       stream.pageWheel = next.page;
       stream.wheelNodes = next.nodes;
       if (next.page !== prevPage || !sameIdSet(next.nodes, prevNodes)) this.evaluate(world, `${world.ref}.wake()`).catch(() => {});
-    }, () => {}).finally(() => { stream.wheelPending = false; });
+    }, () => {}).finally(() => { if (stream.wheelPending === asked) stream.wheelPending = null; });
   }
   wheelNodeOpsDue(stream) {
     const eligible = stream.wheelEligible ?? new Set();
