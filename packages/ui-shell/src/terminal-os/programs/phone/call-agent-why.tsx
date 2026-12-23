@@ -23,6 +23,10 @@ export const callAgentWhyStyles = `
 .terminal-os :is(.incoming-call-screen, .phone-incall) .call-agent-why, .terminal-os .phone-incall .phone-hand-over > input[data-hand-over-instruction][data-hand-over-instruction] { height: auto; min-height: calc(var(--px) * 58); }
 `
 
+export const CallAgentConnecting = memo(function CallAgentConnecting() {
+  return <p className="call-agent-why" role="status" data-call-agent-connecting>Connecting your agent. You are still talking.</p>
+})
+
 export const CallAgentWhy = memo(function CallAgentWhy({ unavailable, kernelId, onLeave }: {
   readonly unavailable: CallAgentUnavailable
   readonly kernelId: KernelId

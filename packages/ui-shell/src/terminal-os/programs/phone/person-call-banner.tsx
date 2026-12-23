@@ -19,7 +19,7 @@ import { useAction } from "../../data/use-action.js"
 import { useCallBannerActions, usePhoneData } from "../../data/use-phone-client.js"
 import { Icon } from "../../icon.js"
 import { displayParty, muteLabel } from "./caller-heading.js"
-import { CallAgentWhy } from "./call-agent-why.js"
+import { CallAgentConnecting, CallAgentWhy } from "./call-agent-why.js"
 import { handOverInstructionMaxLength } from "./phone-in-call.js"
 import { PhoneWindow } from "./phone-window.js"
 
@@ -133,7 +133,7 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
     setActionError(null)
   }, [activeCallId, syncCount])
 
-  const callAction = useAction("phone.banner-action", async (action: () => Promise<PhoneActionOutcome>) => {
+  const perform = async (action: () => Promise<PhoneActionOutcome>) => {
     setActionError(null)
     try {
       const outcome = await action()
@@ -148,7 +148,9 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
       setActionError(errorMessage(err))
       throw err
     }
-  })
+  }
+  const callAction = useAction("phone.banner-action", perform)
+  const handOverAction = useAction("phone.hand-over", perform)
 
   if (!activeCall) return null
 
@@ -163,9 +165,11 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
   const controlsDisabled = callAction.busy
   const personTalks = activeCall.state === "active" && activeCall.handler.kind === "person"
   const canHandOver = personTalks && handOverUnavailable === null
+  const lineIsText = personTalks && (Boolean(handOverUnavailable) || handOverAction.busy)
   const handOver = () => {
-    if (controlsDisabled) return
-    void callAction.run(() => bannerActions.handToAgent(activeCall.call_id, instruction.trim() || undefined)).then(done => { if (done) setInstruction("") })
+    if (controlsDisabled || handOverAction.busy) return
+    // The words stay for the next press when the agent could not start.
+    void handOverAction.run(() => bannerActions.handToAgent(activeCall.call_id, instruction.trim() || undefined)).then(done => { if (done) setInstruction("") })
   }
 
   if (expanded) {
@@ -220,8 +224,8 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
       data-call-banner-mode="compact"
       data-reconnecting={reconnecting ? "true" : undefined}
     >
-      <div className="person-call-banner-row" data-hand-over-blocked={personTalks && handOverUnavailable ? "" : undefined}>
-        <div className="person-call-banner-lead" data-hand-over-blocked={personTalks && handOverUnavailable ? "" : undefined}>
+      <div className="person-call-banner-row" data-hand-over-blocked={lineIsText ? "" : undefined}>
+        <div className="person-call-banner-lead" data-hand-over-blocked={lineIsText ? "" : undefined}>
           <button
             type="button"
             className="person-call-banner-head"
@@ -253,7 +257,7 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
             </span>
           </button>
 
-          {canHandOver ? (
+          {canHandOver && handOverAction.busy ? <CallAgentConnecting /> : canHandOver ? (
             <form className="person-call-banner-hand-over" onSubmit={event => { event.preventDefault(); handOver() }}>
               <input type="text" data-hand-over-instruction maxLength={handOverInstructionMaxLength} value={instruction}
                 placeholder="Tell your agent what to do (optional)" aria-label="Tell your agent what to do (optional)" enterKeyHint="go"
@@ -290,7 +294,7 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
               type="button"
               className="person-call-control"
               data-action="phone-hand-to-agent"
-              disabled={controlsDisabled || !canHandOver}
+              disabled={controlsDisabled || handOverAction.busy || !canHandOver}
               onClick={handOver}
             >
               <span>Let agent take over</span>

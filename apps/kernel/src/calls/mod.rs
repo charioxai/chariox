@@ -229,6 +229,10 @@ pub struct CallService {
     agent_calls: Mutex<BTreeMap<String, agent_book::AgentCall>>,
     /// Factory opening capture/playback streams for remote call audio (row 1052).
     remote_audio_factory: Arc<dyn remote_audio::RemoteAudioFactory>,
+    /// Calls whose agent is starting for a hand-over; the person still talks (row 1802).
+    handing_over: Mutex<std::collections::BTreeSet<String>>,
+    /// How long that start may take.
+    hand_over_limit: std::time::Duration,
     /// Exclusive active remote call audio sessions, keyed by kernel call id (row 1052).
     remote_audio: Mutex<BTreeMap<String, Arc<remote_audio::RemoteAudioSession>>>,
     /// Records whether a ringing/hand-over card answer came from a remote client (`!from_the_phone`).
@@ -556,6 +560,8 @@ impl CallService {
             preparing: Mutex::new(None),
             agent_calls: Mutex::new(BTreeMap::new()),
             remote_audio_factory,
+            handing_over: Mutex::default(),
+            hand_over_limit: agent_book::HAND_OVER_LIMIT,
             remote_audio: Mutex::new(BTreeMap::new()),
             pending_remote_card: Mutex::new(BTreeMap::new()),
             me: std::sync::Weak::new(),

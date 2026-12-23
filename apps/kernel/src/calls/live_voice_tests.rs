@@ -21,7 +21,9 @@ use super::voice_fixture::ScriptedVoiceKit;
 use super::{BufferCallAudioSink, CallService};
 use crate::config::UserCredentialVaultConfig;
 use crate::error::DaemonError;
-use crate::local::{CallActor, CallState, CallTranscriptSpeaker, CallVoiceMode, CallVoiceStage};
+use crate::local::{
+    CallActor, CallHandler, CallState, CallTranscriptSpeaker, CallVoiceMode, CallVoiceStage,
+};
 use crate::test_temp_dir::TestTempDir;
 use crate::voice_capabilities::duplex::OPENAI_REALTIME_SAMPLE_RATE_HZ;
 use crate::voice_capabilities::{
@@ -86,6 +88,8 @@ enum Service {
     TalksWithoutMarks,
     /// Talks like `Talks` until the caller's first speech, then closes the connection.
     DropsOnFirstSpeech,
+    /// Takes the connection and never says a word.
+    Silent,
     /// An OpenAI account without API credit: OpenAI's error on the first response, then the connection closes.
     NoCredit,
     /// The same error right after the session setup, before the call asks for anything (D4's second call).
@@ -174,7 +178,7 @@ impl LoopbackVoice {
                                     turn.extend(reply("Two it is."));
                                     turn
                                 }
-                                "response.create" => reply(opening.as_deref().unwrap_or("Okay.")),
+                                "response.create" if service != Service::Silent => reply(opening.as_deref().unwrap_or("Okay.")),
                                 _ => Vec::new(),
                             };
                             for reply in replies {
@@ -341,6 +345,197 @@ async fn heard(conversation: &AgentConversation) -> Heard {
         .await
         .expect("the agent hears something")
         .0
+}
+
+fn talking_person() -> CallActor {
+    CallActor::Person {
+        client: "phone".into(),
+    }
+}
+
+fn hand_over_binding(phone: &Phone) -> AgentBinding {
+    AgentBinding {
+        owner_id: OWNER.into(),
+        live_voice: phone.live_voice.clone(),
+        session_id: "phone-room".into(),
+        agent_id: "call-agent".into(),
+        instruction: "Agree on a time.".into(),
+        opening: None,
+        context: super::context::CallContext::default(),
+        system_prompt_additions: None,
+    }
+}
+
+/// Row 1802: an agent whose voice never comes leaves the person on the call. Until then the person can mute and hang
+/// up, and afterwards the button works again at once.
+#[tokio::test]
+async fn row_1802_an_agent_that_cannot_start_leaves_the_person_on_the_call() {
+    let voice = LoopbackVoice::start(Service::Silent).await;
+    let keys = Keys {
+        saved: vec!["openai"],
+        locked: false,
+    };
+    let phone = Phone::new(
+        "row1802-silent-voice",
+        keys,
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let incoming = phone
+        .modem
+        .simulate_incoming_call("0", "+491701234567")
+        .unwrap();
+    let call_id = phone
+        .service
+        .reconcile(12 * 60)
+        .await
+        .unwrap()
+        .remove(0)
+        .call_id;
+    phone
+        .service
+        .answer(&call_id, talking_person())
+        .await
+        .unwrap();
+    phone.service.audio_settled().await;
+    let (_, bridge) = phone.service.test_parts();
+
+    let started = Instant::now();
+    let handing = tokio::spawn({
+        let (service, call_id, binding) = (
+            Arc::clone(&phone.service),
+            call_id.clone(),
+            hand_over_binding(&phone),
+        );
+        async move {
+            service
+                .hand_to_agent(&call_id, binding, talking_person())
+                .await
+                .map(|(call, _)| call)
+        }
+    });
+    voice.until_received("response.create", |_| true).await;
+
+    // Still connecting: the person talks, and the call's other buttons work.
+    assert_eq!(
+        bridge.audio_use(&incoming.id),
+        Some(super::CallAudioUse::Person)
+    );
+    let muted = phone
+        .service
+        .set_audio_route(&call_id, true, false)
+        .await
+        .expect("mute works while the agent connects");
+    assert!(muted.audio.muted);
+    phone
+        .service
+        .set_audio_route(&call_id, false, false)
+        .await
+        .unwrap();
+
+    let refused = handing.await.unwrap().expect_err("the agent never talked");
+    assert!(
+        matches!(&refused, DaemonError::RelayTransport { code, message, .. }
+            if code == "call_agent_not_started"
+                && message == "Your agent could not start. You are still on the call."),
+        "{refused:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "it ends in time"
+    );
+    let call = phone.service.open_call(&call_id).unwrap();
+    assert_eq!(call.handler, CallHandler::Person);
+    assert!(!call.audit.disclosure_played);
+    assert_eq!(
+        bridge.audio_use(&incoming.id),
+        Some(super::CallAudioUse::Person),
+        "the microphone was never cut"
+    );
+
+    // The next press is a new try, and hanging up ends the call.
+    let again = phone
+        .service
+        .hand_to_agent(&call_id, hand_over_binding(&phone), talking_person())
+        .await
+        .map(|(call, _)| call);
+    assert!(
+        !matches!(&again, Err(DaemonError::RelayTransport { code, .. }) if code == "call_busy"),
+        "{again:?}"
+    );
+    phone
+        .service
+        .hangup(&call_id, talking_person())
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while phone.service.live_voice_sessions().active_session_count() > 0 {
+        assert!(Instant::now() < deadline, "the late voice is closed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Row 1802: hanging up while the agent connects ends the call, and the voice that comes later is closed.
+#[tokio::test]
+async fn row_1802_hanging_up_while_the_agent_connects_ends_the_call() {
+    let voice = LoopbackVoice::start(Service::Silent).await;
+    let keys = Keys {
+        saved: vec!["openai"],
+        locked: false,
+    };
+    let phone = Phone::new(
+        "row1802-hang-up",
+        keys,
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    phone
+        .modem
+        .simulate_incoming_call("0", "+491701234567")
+        .unwrap();
+    let call_id = phone
+        .service
+        .reconcile(12 * 60)
+        .await
+        .unwrap()
+        .remove(0)
+        .call_id;
+    phone
+        .service
+        .answer(&call_id, talking_person())
+        .await
+        .unwrap();
+    let handing = tokio::spawn({
+        let (service, call_id, binding) = (
+            Arc::clone(&phone.service),
+            call_id.clone(),
+            hand_over_binding(&phone),
+        );
+        async move {
+            service
+                .hand_to_agent(&call_id, binding, talking_person())
+                .await
+                .map(|(call, _)| call)
+        }
+    });
+    voice.until_received("response.create", |_| true).await;
+    phone
+        .service
+        .hangup(&call_id, talking_person())
+        .await
+        .expect("hanging up works while the agent connects");
+    // The voice comes just after: it finds no call.
+    for frame in reply("Too late.") {
+        voice.send.send(frame).unwrap();
+    }
+    handing.await.unwrap().expect_err("the call has ended");
+    assert!(phone.service.open_call(&call_id).is_none());
+    assert_eq!(
+        phone.service.live_voice_sessions().active_session_count(),
+        0
+    );
 }
 
 #[tokio::test]
@@ -1775,7 +1970,6 @@ async fn live_voice_does_not_retry_no_credit_account_refusal() {
 #[tokio::test]
 async fn take_over_during_live_voice_startup_closes_started_duplex_session() {
     use super::modem::ModemBackend as _;
-    use crate::local::CallHandler;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!(
@@ -2129,10 +2323,8 @@ impl Phone {
             .await
             .unwrap();
         self.service.audio_settled().await;
-        self.service.prepare_hand_over(
-            crate::local::CallDirection::Incoming,
-            vec![self.hand_over_binding()],
-        );
+        self.service
+            .prepare_hand_over(vec![self.hand_over_binding()]);
         let kept = self._dir.path().join("calls/openings");
         let deadline = Instant::now() + Duration::from_secs(10);
         while !std::fs::read_dir(&kept).is_ok_and(|files| {

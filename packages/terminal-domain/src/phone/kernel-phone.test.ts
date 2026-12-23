@@ -940,6 +940,17 @@ test("row 1425: callHandToAgentRequest and KernelPhoneClient.handToAgent encode 
   )
 })
 
+test("row 1802: a machine that never answers a hand-over does not keep the person waiting", { timeout: 5_000 }, async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const client = createKernelPhoneClient("k-silent" as KernelId, { send: () => new Promise<never>(() => {}) })
+  const handing = client.handToAgent("call-42")
+  const refused = assert.rejects(handing, (error: unknown) =>
+    error instanceof PhoneServiceError && error.message === "Your agent could not start. You are still on the call.")
+  await Promise.resolve()
+  t.mock.timers.tick(7_000)
+  await refused
+})
+
 test("Row 1364: phoneStatusOf preserves CallAudit.voice_fallback from wire and memory-store re-sanitization", () => {
   const reason = "Live voice was unavailable: Your OpenAI account has no API credit. The phone's voice was used."
   const wire = phoneStatusOf({

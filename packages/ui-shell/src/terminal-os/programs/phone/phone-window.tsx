@@ -15,6 +15,7 @@ import {
   type Navigator,
   type OutlineKernel,
   type PhoneActionOutcome,
+  type CallAgentUnavailable,
 } from "@chariox/terminal-domain"
 import {
   isCallMovedOn,
@@ -69,12 +70,15 @@ export interface PhoneWindowProps {
   readonly onOpenVoiceSettings?: ((kernelId: KernelId) => void) | undefined
   /** Makes a full-screen or expanded call small, so the settings page behind it can be used. */
   readonly onLeaveCall?: (() => void) | undefined
-  /** The phone's screen is locked: the call goes on, handing it over waits for the person. */
+  /** The phone's screen is locked: a call shows its buttons, nothing that was said or typed. */
   readonly locked?: boolean | undefined
   readonly now?: () => number
 }
 
-const handOverLocked = { reason: "Unlock the phone to let your agent take over." }
+/** No settings page opens over the lock screen, so only the sentence stays. */
+function withoutPage(unavailable: CallAgentUnavailable | null | undefined): CallAgentUnavailable | null | undefined {
+  return unavailable ? { reason: unavailable.reason } : unavailable
+}
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -257,7 +261,7 @@ export const PhoneWindow = memo(function PhoneWindow({
     }
   }
 
-  const callAction = useAction("phone.action", async (action: () => Promise<PhoneActionOutcome>) => {
+  const perform = async (action: () => Promise<PhoneActionOutcome>) => {
     setActionError(null)
     try {
       const outcome = await action()
@@ -276,7 +280,10 @@ export const PhoneWindow = memo(function PhoneWindow({
       setActionError(errorMessage(err))
       throw err
     }
-  })
+  }
+  const callAction = useAction("phone.action", perform)
+  // The agent takes seconds to start: meanwhile the person talks, mutes and hangs up as before.
+  const handOverAction = useAction("phone.hand-over", perform)
   const busy = callAction.busy
   const runAction = (action: () => Promise<PhoneActionOutcome>) => callAction.run(action)
   // A modem can accept the request and fail later. Only explain the attempt made from this window.
@@ -491,12 +498,14 @@ export const PhoneWindow = memo(function PhoneWindow({
             }}
             onTakeOver={() => runClaimedAction(activeCall.call_id, () => client.takeOver(activeCall.call_id))}
             kernelId={client.kernelId}
-            handOverUnavailable={locked ? handOverLocked : callHandOverUnavailable(status)}
+            handOverUnavailable={locked ? withoutPage(callHandOverUnavailable(status)) : callHandOverUnavailable(status)}
+            handingOver={handOverAction.busy}
+            locked={locked}
             onLeaveCall={onLeaveCall}
             onHandToAgent={instruction => {
               const callId = activeCall.call_id
               const kernelId = client.kernelId
-              return runAction(async () => {
+              return handOverAction.run(async () => {
                 const outcome = await client.handToAgent(callId, instruction || undefined)
                 if (outcome.detail.call.handler.kind === "agent") onReleaseRemoteCall?.(kernelId, callId)
                 return outcome

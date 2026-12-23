@@ -419,13 +419,26 @@ impl Rig {
 
     /// The person writes to the agent in its Room, as from the prompt bar.
     fn person_prompt(&self, text: &str) -> String {
+        let client = format!("prompt-bar-{}", rand::random::<u32>());
+        let level = crate::attachment::ClientCapabilityLevel::FullTerminal;
+        self.prompt_from(&client, level, &self.agent_id, text)
+    }
+
+    /// A prompt to `agent_id` from this client; the idle agent starts it.
+    fn prompt_from(
+        &self,
+        client_id: &str,
+        capability_level: crate::attachment::ClientCapabilityLevel,
+        agent_id: &str,
+        text: &str,
+    ) -> String {
         let LocalDaemonResponse::SessionAttached { attachment } = self
             .harness
             .dispatch(LocalDaemonRequest::AttachToSession(
                 crate::local::AttachToSessionRequest {
                     session_id: self.session_id.clone(),
-                    client_id: format!("prompt-bar-{}", rand::random::<u32>()),
-                    capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
+                    client_id: client_id.into(),
+                    capability_level,
                 },
             ))
             .unwrap()
@@ -438,7 +451,7 @@ impl Rig {
                 crate::local::SubmitPromptRequest {
                     session_id: self.session_id.clone(),
                     attachment_id: attachment.id().to_string(),
-                    target_agent_id: Some(self.agent_id.clone()),
+                    target_agent_id: Some(agent_id.to_string()),
                     prompt: text.into(),
                     attachments: Vec::new(),
                 },
@@ -451,7 +464,7 @@ impl Rig {
             panic!("the idle agent starts the prompt: {outcome:?}");
         };
         self.harness
-            .wait_for_prompt_delivery(&self.session_id, &self.agent_id, prompt.id());
+            .wait_for_prompt_delivery(&self.session_id, agent_id, prompt.id());
         prompt.id().to_string()
     }
 
@@ -460,6 +473,22 @@ impl Rig {
             app.prompt_owner_complete_active_prompt_only(&self.session_id, agent_id)
                 .expect("the agent's turn ends");
         });
+    }
+
+    /// A call the person answered and talks on.
+    fn person_talks(&self, number: &str) -> CallSnapshot {
+        let call_id = self.ring(number).call_id;
+        let CallResult::Call { call, .. } = self.call(CallCommand::Answer {
+            call_id,
+            handler: CallHandlerChoice::Person,
+        }) else {
+            panic!("expected Call reply");
+        };
+        assert_eq!(call.handler, CallHandler::Person);
+        // The next prompt is later than the answer, also on a clock that counts milliseconds.
+        self.harness
+            .block_on_test_task(async { tokio::time::sleep(Duration::from_millis(5)).await });
+        *call
     }
 
     fn notices(&self) -> Vec<(String, Option<String>)> {
@@ -746,6 +775,134 @@ fn row_1801_a_hand_over_without_internet_is_refused_and_the_person_keeps_the_cal
         panic!("expected Call reply");
     };
     assert!(matches!(call.handler, CallHandler::Agent { .. }));
+}
+
+const TAKE_OVER_TOOL: &str = "chariox.call.let_agent_take_over";
+const NOT_ASKED: &str = "only when the person asked you to during this call";
+
+#[test]
+fn row_1802_any_agent_lets_the_call_agent_take_over_only_on_the_persons_word_of_this_call() {
+    use crate::attachment::ClientCapabilityLevel::{AutomationOnly, FullTerminal};
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-1802-tool");
+    let (helper, token) = rig.second_agent("helper");
+    let state = rig.harness.runtime_state();
+    let listed = state.runtime_tool_specs_for_auth_token(&token);
+    assert!(listed.iter().any(|spec| spec.name == TAKE_OVER_TOOL));
+
+    // Asked before the call: not the person's word for this one.
+    rig.prompt_from("prompt-bar", FullTerminal, &helper, "Take over my call.");
+    let call_id = rig.person_talks("+12025550146").call_id;
+    let take_over = || {
+        rig.tool_as(
+            &token,
+            TAKE_OVER_TOOL,
+            serde_json::json!({"call_id": call_id, "instruction": "Ask when they can come."}),
+        )
+    };
+    let refused = take_over().unwrap_err();
+    assert!(refused.contains(NOT_ASKED), "{refused}");
+    rig.end_turn(&helper);
+    assert!(take_over().unwrap_err().contains(NOT_ASKED), "no turn");
+
+    // During the call, but from a schedule or a trigger, and from another agent's seat.
+    for (client, level) in [
+        ("agent-schedules:test", AutomationOnly),
+        ("agent:other", FullTerminal),
+    ] {
+        rig.prompt_from(client, level, &helper, "Take over the call.");
+        let refused = take_over().unwrap_err();
+        assert!(refused.contains(NOT_ASKED), "{client}: {refused}");
+        rig.end_turn(&helper);
+    }
+    assert_eq!(rig.open_calls().remove(0).handler, CallHandler::Person);
+    assert!(rig.spoken().is_empty(), "the caller hears nothing of it");
+
+    rig.prompt_from("prompt-bar", FullTerminal, &helper, "Take over my call.");
+    assert_eq!(take_over().unwrap()["event"], "agent_took_over");
+    let call = rig.open_calls().remove(0);
+    let CallHandler::Agent {
+        agent_id,
+        instruction,
+        ..
+    } = &call.handler
+    else {
+        panic!("the agent has the call: {call:?}");
+    };
+    assert_eq!(agent_id, &rig.agent_id, "the call agent of Phone settings");
+    assert_eq!(instruction, "Ask when they can come.");
+    rig.until("the sentence for the caller", || {
+        rig.spoken()
+            .first()
+            .is_some_and(|said| said.contains("automated assistant"))
+    });
+    // The person takes the call back as after the button.
+    let CallResult::Call { call, .. } = rig.call(CallCommand::TakeOver {
+        call_id: call_id.clone(),
+    }) else {
+        panic!("expected Call reply");
+    };
+    assert_eq!(call.handler, CallHandler::Person);
+}
+
+#[test]
+fn row_1802_the_call_agent_itself_takes_over_in_the_turn_it_has() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-1802-tool-self");
+    let call_id = rig.person_talks("+12025550146").call_id;
+    let prompt = rig.person_prompt("Take over my call and ask for a callback number.");
+    let taken = rig.tool(
+        TAKE_OVER_TOOL,
+        serde_json::json!({"call_id": call_id, "instruction": "Ask for a callback number."}),
+    );
+    assert_eq!(rig.finish(taken).unwrap()["event"], "agent_took_over");
+    assert!(matches!(
+        rig.open_calls().remove(0).handler,
+        CallHandler::Agent { ref agent_id, .. } if agent_id == &rig.agent_id
+    ));
+    let active = rig.harness.with_app(|app| {
+        let session = app.sessions().get_session(&rig.session_id).unwrap();
+        app.prompt_state_owner()
+            .active_prompt_for_agent(&session, &rig.agent_id)
+            .expect("the turn goes on")
+    });
+    assert_eq!(active.id(), prompt, "no second turn is started or queued");
+    let said = rig.tool(
+        "chariox.call.speak",
+        serde_json::json!({"text": "Which number can we call?", "wait": false}),
+    );
+    rig.finish(said).unwrap();
+}
+
+#[test]
+fn row_1802_an_emergency_call_never_goes_to_the_agent() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-1802-emergency");
+    let call_id = rig.person_talks("112").call_id;
+    let button = rig
+        .harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: CallCommand::HandToAgent {
+                call_id: call_id.clone(),
+                instruction: String::new(),
+            },
+        }))
+        .expect_err("an emergency call stays with the person")
+        .to_string();
+    rig.person_prompt("Take over my call.");
+    let tool = rig.tool(
+        TAKE_OVER_TOOL,
+        serde_json::json!({"call_id": call_id, "instruction": "Talk to them."}),
+    );
+    let tool = rig.finish(tool).unwrap_err();
+    for refused in [button, tool] {
+        assert!(
+            refused.contains("An emergency call stays with you."),
+            "{refused}"
+        );
+    }
+    assert_eq!(rig.open_calls().remove(0).handler, CallHandler::Person);
+    assert!(rig.spoken().is_empty(), "nobody else speaks on it");
 }
 
 #[test]
@@ -3363,6 +3520,41 @@ fn locked_device_screen_answers_incoming_call_by_agent_with_default_instruction_
         ),
         other => panic!("expected CallHandler::Agent, got {other:?}"),
     }
+
+    // Row 1802: the locked phone takes the call back and lets the agent take over again, with the button only.
+    let from_locked_phone = |command| {
+        rig.harness.dispatch_with_caller(
+            LocalDaemonRequest::Call(CallRequest { command }),
+            phone_screen.clone(),
+        )
+    };
+    from_locked_phone(CallCommand::TakeOver {
+        call_id: ringing.call_id.clone(),
+    })
+    .expect("Take over works on the locked phone");
+    rig.harness.with_app_mut(|app| {
+        app.prompt_owner_complete_active_prompt_only(&rig.session_id, &rig.agent_id)
+            .expect("complete the first call prompt");
+    });
+    from_locked_phone(CallCommand::HandToAgent {
+        call_id: ringing.call_id.clone(),
+        instruction: "Secret custom prompt".into(),
+    })
+    .expect_err("an instruction waits for the unlock");
+    let LocalDaemonResponse::Call {
+        result: CallResult::Call { call, lines, .. },
+    } = from_locked_phone(CallCommand::HandToAgent {
+        call_id: ringing.call_id.clone(),
+        instruction: String::new(),
+    })
+    .expect("Let agent take over works on the locked phone")
+    else {
+        panic!("expected CallResult::Call");
+    };
+    assert!(lines.is_empty());
+    assert!(
+        matches!(&call.handler, CallHandler::Agent { instruction, .. } if instruction.is_empty())
+    );
 
     // Unlocking restores the real default screening instruction on Call.Status.
     rig.harness

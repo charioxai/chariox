@@ -1408,6 +1408,7 @@ async fn direct_call_status_redacts_transcript_policy_and_call_agent_while_locke
         "SECRET_TRANSCRIPT_LINE_1156",
         "SECRET_POLICY_WARNING_1156",
         "PrivateCallAgent",
+        "gpt-5",
         "SECRET_CALL_INSTRUCTION_1156",
         "SECRET_AUDIT_INSTRUCTION_1156",
         "SECRET_SUMMARY_1156",
@@ -1420,7 +1421,11 @@ async fn direct_call_status_redacts_transcript_policy_and_call_agent_while_locke
     };
     assert_eq!(status.policy, crate::calls::CallPolicy::default());
     assert!(status.policy_warning.is_none());
-    assert!(status.call_agent.is_none());
+    assert_eq!(
+        status.call_agent.map(|agent| agent.state),
+        Some(crate::local::CallAgentState::Ready),
+        "the locked phone knows whether its button works"
+    );
     assert_eq!(status.open_calls.len(), 1);
     assert!(status.open_calls[0].lines.is_empty());
 
@@ -1464,7 +1469,9 @@ async fn direct_call_status_redacts_transcript_policy_and_call_agent_while_locke
         panic!("expected CallResult::Status");
     };
     assert_eq!(locked_st.policy, crate::calls::CallPolicy::default());
-    assert!(locked_st.call_agent.is_none());
+    assert!(locked_st
+        .call_agent
+        .is_none_or(|agent| agent.name.is_empty() && agent.provider == "hidden"));
     assert!(locked_st.policy_warning.is_none());
 
     harness

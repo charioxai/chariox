@@ -663,34 +663,8 @@ impl KernelRuntimeState {
                 call_id,
                 instruction,
             } => {
-                let peer = calls.open_call(&call_id);
-                // Never an id a client made up: only an open call is logged.
-                let step = |step| {
-                    if peer.is_some() {
-                        crate::calls::log_step(&call_id, step);
-                    }
-                };
-                step("pressed");
-                // Before anything changes: the person keeps the microphone when the agent could not speak.
-                self.require_call_internet(false).await?;
-                step("internet_checked");
-                // Looked up when the call came in.
-                let context = match calls.known_context(&call_id) {
-                    Some(context) => context,
-                    None => {
-                        self.resolve_call_context(
-                            peer.as_ref().and_then(|call| call.number.as_deref()),
-                        )
-                        .await
-                    }
-                };
-                step("contact_known");
-                let binding = self.hand_over_binding(&instruction, context)?;
-                let (call, _) = calls
-                    .hand_to_agent(&call_id, binding.clone(), actor)
-                    .await?;
-                self.submit_call_prompt(&binding, &call, None).await?;
-                call
+                self.hand_call_to_agent(&call_id, &instruction, actor, true)
+                    .await?
             }
             CallCommand::AttachAudio { call_id } => {
                 let (attached, call) = calls.attach_remote_audio(&call_id).await?;
@@ -879,6 +853,51 @@ impl KernelRuntimeState {
         refusal.map(Into::into)
     }
 
+    /// The call the person talks on goes to the phone's call agent: the button of every client and the agents' tool.
+    /// `start_turn` is false when the call agent itself asked and goes on in the turn it has.
+    pub(super) async fn hand_call_to_agent(
+        &self,
+        call_id: &str,
+        instruction: &str,
+        actor: CallActor,
+        start_turn: bool,
+    ) -> Result<CallSnapshot, DaemonError> {
+        let calls = &self.owned.calls;
+        let peer = calls.open_call(call_id);
+        // Never an id a client made up: only an open call is logged.
+        let step = |step| {
+            if peer.is_some() {
+                crate::calls::log_step(call_id, step);
+            }
+        };
+        step("pressed");
+        // Before anything changes: the person keeps the microphone when the agent could not speak.
+        self.require_call_internet(false).await?;
+        step("internet_checked");
+        // Looked up when the call came in.
+        let context = match calls.known_context(call_id) {
+            Some(context) => context,
+            None => {
+                self.resolve_call_context(peer.as_ref().and_then(|call| call.number.as_deref()))
+                    .await
+            }
+        };
+        step("contact_known");
+        let binding = self.hand_over_binding(instruction, context, start_turn)?;
+        let (call, _) = calls
+            .hand_to_agent(call_id, binding.clone(), actor.clone())
+            .await?;
+        if start_turn {
+            if let Err(error) = self.submit_call_prompt(&binding, &call, None).await {
+                // An agent that gets no task would leave the caller in silence.
+                let back = calls.take_over(call_id, actor).await?;
+                self.publish_calls(vec![back]).await;
+                return Err(error);
+            }
+        }
+        Ok(call)
+    }
+
     /// Refuses the call agent for a call that takes away the phone's internet, before anything on the call changes.
     async fn require_call_internet(&self, ringing: bool) -> Result<(), DaemonError> {
         if self.owned.device.mobile_data_cut().await {
@@ -946,7 +965,13 @@ impl KernelRuntimeState {
 
     /// The call agent now: its name, and why it cannot take a call (none: ready, `bound` is the agent).
     fn call_agent_now(&self) -> CallAgentNow {
-        let now = self.idle_call_agent();
+        self.call_agent_ready(true)
+    }
+
+    /// [`Self::call_agent_now`]; the call agent that asks for the call itself is not refused for the turn it asks in
+    /// (`must_be_idle` false).
+    fn call_agent_ready(&self, must_be_idle: bool) -> CallAgentNow {
+        let now = self.bound_and_free_call_agent(must_be_idle);
         if let Some(bound) = &now.bound {
             // An account at its limit is the reason to show, even while the failed run is restarting.
             if let Some((reason, remedy)) = self.call_agent_account_refusal(bound) {
@@ -1065,6 +1090,10 @@ impl KernelRuntimeState {
     }
 
     fn idle_call_agent(&self) -> CallAgentNow {
+        self.bound_and_free_call_agent(true)
+    }
+
+    fn bound_and_free_call_agent(&self, must_be_idle: bool) -> CallAgentNow {
         const SETTINGS: Option<CallAgentRemedy> = Some(CallAgentRemedy::CallAgent);
         if self.owned.calls.policy().call_agent.is_none() {
             return CallAgentNow::refused(CALL_AGENT_NAME.into(), NO_CALL_AGENT, SETTINGS);
@@ -1092,7 +1121,7 @@ impl KernelRuntimeState {
         };
         if self.owned.calls.agent_on_call() {
             CallAgentNow::refused(name, CALL_AGENT_ON_CALL, None)
-        } else if working() {
+        } else if must_be_idle && working() {
             CallAgentNow::refused(name, CALL_AGENT_WORKING, None)
         } else {
             CallAgentNow {
@@ -1173,16 +1202,13 @@ impl KernelRuntimeState {
                 Some(context) => context,
                 None => state.resolve_call_context(call.number.as_deref()).await,
             };
-            // With and without words of the person for the agent: the two begin differently.
+            // With and without words of the person for the agent: the two begin differently. A busy agent may be free by then.
             let bindings: Vec<_> = ["", "Help the caller."]
                 .into_iter()
-                .filter_map(|words| state.hand_over_binding(words, context.clone()).ok())
+                .filter_map(|words| state.hand_over_binding(words, context.clone(), false).ok())
                 .collect();
             if !bindings.is_empty() {
-                state
-                    .owned
-                    .calls
-                    .prepare_hand_over(call.direction, bindings);
+                state.owned.calls.prepare_hand_over(bindings);
             }
         });
     }
@@ -1230,7 +1256,16 @@ impl KernelRuntimeState {
         opening: Option<String>,
         context: crate::calls::CallContext,
     ) -> Result<AgentBinding, Cow<'static, str>> {
-        let now = self.call_agent_now();
+        self.binding_of(self.call_agent_now(), instruction, opening, context)
+    }
+
+    fn binding_of(
+        &self,
+        now: CallAgentNow,
+        instruction: &str,
+        opening: Option<String>,
+        context: crate::calls::CallContext,
+    ) -> Result<AgentBinding, Cow<'static, str>> {
         match (now.bound, now.refusal) {
             (Some(bound), None) => {
                 // The Phone Room is its owner's; a live voice and call recognition use that person's choices and key.
@@ -1270,13 +1305,20 @@ impl KernelRuntimeState {
         &self,
         instruction: &str,
         context: crate::calls::CallContext,
+        must_be_idle: bool,
     ) -> Result<AgentBinding, DaemonError> {
-        if !instruction.trim().is_empty() {
-            return self.person_call_agent_binding(instruction, context);
-        }
-        self.call_agent_binding(
-            "The person just handed this active call to you mid-conversation. Briefly greet the caller, explain you are taking over, and help them or take a message.",
-            Some("I'm taking over the call from here — how can I help?".to_string()),
+        let (instruction, opening) = if instruction.trim().is_empty() {
+            (
+                "The person was talking on this call and has just let you take over. The caller has heard that they are now talking with you, so do not greet again: ask how you can go on, and help them or take a message.",
+                Some("How can I help?".to_string()),
+            )
+        } else {
+            (instruction, None)
+        };
+        self.binding_of(
+            self.call_agent_ready(must_be_idle),
+            instruction,
+            opening,
             context,
         )
         .map_err(|reason| call_error("call_agent_unavailable", &reason))

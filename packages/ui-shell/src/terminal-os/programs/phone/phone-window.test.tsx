@@ -1339,8 +1339,7 @@ test("row 1801: the optional line goes to the agent with the hand-over, and the 
   assert.equal(client.log.at(-1), "hand_to_agent:live-1")
 })
 
-test("row 1801: over the lock screen the call says that handing it over waits for the unlock", async t => {
-  const client = new FakePhoneClient()
+async function lockedCall(t: test.TestContext, client: FakePhoneClient) {
   client.openCalls = [{ call_id: "live-1", direction: "inbound", number: "0305550199", state: "active", handler: { kind: "person" }, voice_mode: "none", muted: false, speaker: false, started_at_ms: 1_000, missed: false }]
   const host = document.createElement("div")
   document.body.appendChild(host)
@@ -1350,10 +1349,69 @@ test("row 1801: over the lock screen the call says that handing it over waits fo
   // A running call's page is fed by the shell; the resync stands in for that feed.
   await act(async () => { client.emit({ kind: "resync" }) })
   await settle()
-  // The locked screen gets no word about the agent from the machine; the page must not say that none is chosen.
-  assert.equal(host.querySelector("[data-call-agent-why]")?.textContent, "Unlock the phone to let your agent take over.")
+  return host
+}
+
+test("row 1802: the locked phone hands the call over with the button alone", async t => {
+  const client = new FakePhoneClient()
+  client.callAgent = { provider: "hidden", model: "hidden", account_id: null, availability: { state: "ready" } }
+  const host = await lockedCall(t, client)
+  assert.ok(!host.querySelector("[data-hand-over-instruction]"), "nothing to type on a locked phone")
+  assert.ok(!host.querySelector("[data-call-agent-why]"))
+  const button = host.querySelector<HTMLButtonElement>("[data-action='phone-hand-to-agent']")
+  assert.equal(button?.disabled, false)
+  await act(async () => { button!.click() })
+  await settle()
+  assert.deepEqual(client.log.filter(entry => entry.startsWith("hand_to_agent")), ["hand_to_agent:live-1"])
+})
+
+test("row 1802: the locked phone says why the agent cannot take over and opens no page", async t => {
+  const client = new FakePhoneClient()
+  const reason = "Your agent can’t take over: this call cuts the phone’s internet. On Wi-Fi it can."
+  client.callAgent = { provider: "hidden", model: "hidden", account_id: null, availability: { state: "unavailable", reason, remedy: "wifi" } }
+  const host = await lockedCall(t, client)
+  const why = host.querySelector("[data-call-agent-why]")
+  assert.equal(why?.textContent, reason)
+  assert.equal(why?.tagName, "P")
   assert.equal(host.querySelector<HTMLButtonElement>("[data-action='phone-hand-to-agent']")?.disabled, true)
-  assert.ok(host.querySelector("[data-action='phone-hangup']"))
+})
+
+test("row 1802: while the agent connects the person talks on, and a start that fails gives the button back with the words", async t => {
+  const client = new FakePhoneClient()
+  client.policy = { call_agent: { provider: "openai", model: "demo-model", account_id: null } }
+  const { host, click } = await mountPhone(t, client)
+  await click("[data-dial-key='5']")
+  await click("[data-action='phone-place-call']")
+  const line = host.querySelector<HTMLInputElement>("[data-hand-over-instruction]")!
+  const setValue = Object.getOwnPropertyDescriptor(line.ownerDocument.defaultView!.HTMLInputElement.prototype, "value")!.set!
+  await act(async () => {
+    setValue.call(line, "Agree on Tuesday")
+    line.dispatchEvent(new line.ownerDocument.defaultView!.Event("input", { bubbles: true }))
+  })
+  assert.deepEqual(
+    [...host.querySelectorAll<HTMLElement>("[data-phone-incall] :is([data-action='phone-mute'], [data-action='phone-speaker'], [data-hand-over-instruction], [data-action='phone-hand-to-agent'], [data-action='phone-hangup'])")].map(part => part.dataset.action ?? "line"),
+    ["phone-mute", "phone-speaker", "line", "phone-hand-to-agent", "phone-hangup"],
+    "the person's part has the buttons in the order of the agent's part",
+  )
+  let fail: (error: Error) => void = () => {}
+  const handToAgent = client.handToAgent.bind(client)
+  client.handToAgent = () => new Promise((_, reject) => { fail = reject })
+  await click("[data-action='phone-hand-to-agent']")
+  const button = () => host.querySelector<HTMLButtonElement>("[data-action='phone-hand-to-agent']")
+  assert.equal(host.querySelector("[data-call-agent-connecting]")?.textContent, "Connecting your agent. You are still talking.")
+  assert.equal(button()?.disabled, true)
+  for (const action of ["phone-hangup", "phone-mute", "phone-speaker"]) {
+    assert.equal(host.querySelector<HTMLButtonElement>(`[data-action='${action}']`)?.disabled, false, `${action} works meanwhile`)
+  }
+  await act(async () => { fail(new Error("Your agent could not start. You are still on the call.")) })
+  await settle()
+  assert.equal(host.querySelector("[data-phone-error] .phone-error-text")?.textContent, "Your agent could not start. You are still on the call.")
+  assert.ok(!host.querySelector("[data-call-agent-connecting]"))
+  assert.equal(button()?.disabled, false, "the button works again at once")
+  assert.equal(host.querySelector<HTMLInputElement>("[data-hand-over-instruction]")?.value, "Agree on Tuesday")
+  client.handToAgent = handToAgent
+  await click("[data-action='phone-hand-to-agent']")
+  assert.equal(client.log.at(-1), "hand_to_agent:live-1:Agree on Tuesday")
 })
 
 function statusLink(kernelId: KernelId, voiceCapable: boolean | "fails", asked: KernelId[], closed: KernelId[]): KernelLink {

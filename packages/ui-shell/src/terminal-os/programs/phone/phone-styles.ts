@@ -175,20 +175,6 @@ ${callAgentWhyStyles}
 .terminal-os .phone-incall { width: 100%; max-width: calc(var(--px) * 420); display: grid; grid-template-columns: minmax(0, 1fr); gap: calc(var(--density-gap) * 2); align-content: start; }
 .terminal-os .phone-incall-head { display: grid; min-width: 0; gap: var(--density-gap); text-align: center; padding-bottom: calc(var(--px) * 12); }
 .terminal-os .phone-incall-state { color: var(--muted); font-variant-numeric: tabular-nums; }
-.terminal-os .phone-incall-controls { display: grid; justify-items: center; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: calc(var(--px) * 10); }
-.terminal-os .phone-control-btn {
-  position: relative; display: grid; place-items: center;
-  width: min(100%, calc(var(--px) * 76)); aspect-ratio: 1; padding: 0; margin-bottom: calc(1.5em + var(--density-gap));
-  border: var(--rule); background: var(--panel); color: var(--ink); font: inherit; cursor: var(--cursor-pointer);
-}
-.terminal-os .shell .phone-incall .phone-incall-controls .phone-control-btn { border-radius: 50%; corner-shape: round; }
-.terminal-os .phone-control-btn > span {
-  position: absolute; top: calc(100% + var(--density-gap)); left: 50%; transform: translateX(-50%);
-  color: var(--ink); line-height: 1.5; white-space: nowrap;
-}
-.terminal-os .phone-control-btn:hover:not(:disabled, [aria-pressed="true"]) { background: var(--surface-hover); }
-.terminal-os .phone-control-btn[aria-pressed="true"] { border-color: var(--accent); background: var(--accent); color: var(--action-label); }
-.terminal-os .phone-control-btn:focus-visible { outline: calc(var(--px) * 2) solid var(--pane-focus-border); outline-offset: var(--px); }
 .terminal-os .phone-incall-primary { display: flex; justify-content: center; gap: calc(var(--px) * 10); }
 .terminal-os .phone-window .phone-incall-primary > button { flex: 1 1 0; min-width: 0; }
 .terminal-os .phone-dtmf-log { color: var(--muted); font-variant-numeric: tabular-nums; text-align: center; min-height: calc(var(--px) * 18); }
@@ -202,17 +188,20 @@ ${callAgentWhyStyles}
   .terminal-os .phone-body-contacts + .phone-bottom-dock,
   .terminal-os .phone-body[data-phone-view="recent-detail"] + .phone-bottom-dock { margin-bottom: calc(var(--px) * 12 + max(var(--phone-prompt-reserve, var(--prompt-h)), var(--prompt-h))); }
   .terminal-os .phone-row { min-height: calc(var(--px) * 56); content-visibility: auto; contain-intrinsic-size: auto calc(var(--px) * 56); }
-  .terminal-os .phone-control-btn .icon { width: calc(28 * var(--px)); height: calc(28 * var(--px)); }
   /* The visual viewport can shrink independently of the page when the keyboard
      opens or the user zooms. Measure the space left below any audio notice. */
-  .terminal-os .call-layer .phone-body[data-phone-view="incall"] { container: conversation / size; }
+  .terminal-os .call-layer .phone-body[data-phone-view="incall"] { container: conversation / size; padding-block: 0 calc(24 * var(--px) + env(safe-area-inset-bottom, 0px)); }
+  /* On the phone the buttons stand at the bottom, exactly where the agent's part of the call has them. */
+  .terminal-os .call-layer .phone-body[data-phone-view="incall"]::before, .terminal-os .call-layer .phone-body[data-phone-view="incall"]::after { content: none; }
+  .terminal-os .call-layer .phone-incall { flex: 1 0 auto; display: flex; flex-direction: column; }
+  .terminal-os .call-layer .phone-incall > .contacts-avatar { align-self: center; flex: none; margin-top: auto; }
+  .terminal-os .call-layer .phone-incall > .phone-incall-head { margin-bottom: auto; }
   .terminal-os .phone-incall[data-has-keypad="true"] { gap: var(--density-gap); }
   .terminal-os .phone-incall[data-has-keypad="true"] .contacts-avatar { width: calc(56 * var(--px)); height: calc(56 * var(--px)); }
 }
 @container conversation (max-height: 700px) {
   .terminal-os .phone-incall[data-has-keypad="true"] { gap: calc(4 * var(--px)); }
   .terminal-os .phone-incall-head { padding-bottom: 0; gap: calc(4 * var(--px)); }
-  .terminal-os .phone-control-btn { width: calc(56 * var(--px)); }
   .terminal-os [data-incall-keypad] .phone-keypad { gap: calc(4 * var(--px)); }
   .terminal-os [data-incall-keypad] .phone-key { min-height: calc(44 * var(--px)); }
 }

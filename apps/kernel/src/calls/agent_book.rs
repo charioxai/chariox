@@ -148,8 +148,78 @@ fn bind(snapshot: &mut CallSnapshot, binding: &AgentBinding) {
     );
 }
 
+/// How long the agent's voice may take to start when the person hands over a call (row 1802).
+pub(super) const HAND_OVER_LIMIT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 2 } else { 5 });
+
+/// One hand-over of a call at a time, from the press until the agent has the call or could not start.
+struct HandingOver<'a>(&'a CallService, String);
+
+impl<'a> HandingOver<'a> {
+    fn begin(service: &'a CallService, call_id: &str) -> Result<Self, DaemonError> {
+        let mut calls = service
+            .handing_over
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !calls.insert(call_id.to_owned()) {
+            return Err(refuse(
+                "call_busy",
+                "Your agent is already being connected.",
+                true,
+            ));
+        }
+        Ok(Self(service, call_id.to_owned()))
+    }
+}
+
+impl Drop for HandingOver<'_> {
+    fn drop(&mut self) {
+        self.0
+            .handing_over
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.1);
+    }
+}
+
+/// The agent takes over a connected call the person talks on.
+fn can_hand_over(call: &CallSnapshot) -> Result<(), DaemonError> {
+    if call
+        .number
+        .as_deref()
+        .is_some_and(|number| is_emergency_number(number, &[]))
+    {
+        return Err(refuse(
+            "call_emergency",
+            "An emergency call stays with you.",
+            false,
+        ));
+    }
+    match (&call.state, &call.handler) {
+        (CallState::Active, CallHandler::Person) => Ok(()),
+        (CallState::Active, CallHandler::Agent { .. } | CallHandler::AutoAnswer) => Err(refuse(
+            "call_already_agent",
+            "Your agent is already on this call.",
+            false,
+        )),
+        (CallState::Dialing | CallState::RingingOut, _) => Err(refuse(
+            "call_not_active",
+            "Wait until the call connects, then your agent can take over.",
+            false,
+        )),
+        _ => Err(refuse(
+            "call_not_active",
+            "Your agent can only take over a call that is connected.",
+            false,
+        )),
+    }
+}
+
 fn greeting(direction: CallDirection, opening: Option<&str>, context: &CallContext) -> String {
-    let disclosure = context.disclosure(direction);
+    with_opening(context.disclosure(direction), opening)
+}
+
+fn with_opening(disclosure: String, opening: Option<&str>) -> String {
     match opening {
         Some(line) if !line.trim().is_empty() => format!("{disclosure} {}", line.trim()),
         _ => disclosure,
@@ -356,7 +426,7 @@ impl CallService {
 
     /// The person talks on this call and may hand it over: the agent's first words are made now, unless they are
     /// ready. It stops by itself when the hand-over comes first. Nothing about the call leaves the phone.
-    pub fn prepare_hand_over(&self, direction: CallDirection, bindings: Vec<AgentBinding>) {
+    pub fn prepare_hand_over(&self, bindings: Vec<AgentBinding>) {
         let Some(service) = self.me.upgrade() else {
             return;
         };
@@ -369,7 +439,10 @@ impl CallService {
         }
         let task = tokio::spawn(async move {
             for binding in bindings {
-                let text = greeting(direction, binding.opening.as_deref(), &binding.context);
+                let text = with_opening(
+                    binding.context.hand_over_disclosure(),
+                    binding.opening.as_deref(),
+                );
                 if let Err(reason) = service.make_opening(&binding, text).await {
                     crate::logging::info_with_fields(
                         "calls.voice",
@@ -1110,98 +1183,72 @@ impl CallService {
             .ok_or_else(|| refuse("call_not_found", "The call ended.", false))
     }
 
-    /// The person hands an active person-handled call to the configured call agent mid-call:
-    /// the handset microphone is cut and the agent's live voice (or cascade fallback) takes over (row 1425).
+    /// The person lets the call agent take over an active call they are talking on (rows 1425, 1802). The agent's
+    /// voice starts first, within [`HAND_OVER_LIMIT`]; until it can talk the person keeps the microphone and may hang
+    /// up, mute or change the speaker. Only then the microphone is cut.
     pub async fn hand_to_agent(
         &self,
         call_id: &str,
         binding: AgentBinding,
         actor: CallActor,
     ) -> Result<(CallSnapshot, Arc<AgentConversation>), DaemonError> {
-        // Answer returns while the handset bridge starts; wait before reserving the action
-        // so the person can still hang up during startup and the bridge handle is settled.
+        let _starting = HandingOver::begin(self, call_id)?;
+        let talking = self
+            .open_call(call_id)
+            .ok_or_else(|| refuse("call_not_found", "The call ended.", false))?;
+        can_hand_over(&talking)?;
+        self.agent_busy()?;
+        // Answer returns while the handset bridge starts; the bridge handle is settled after it.
         self.audio_settled().await;
-        let tracked = self.begin_action(call_id, |call| match (&call.state, &call.handler) {
-            (CallState::Active, CallHandler::Person) => Ok(()),
-            (CallState::Active, CallHandler::Agent { .. } | CallHandler::AutoAnswer) => {
-                Err(refuse(
-                    "call_already_agent",
-                    "Your agent is already on this call.",
-                    false,
-                ))
-            }
-            (CallState::Dialing | CallState::RingingOut, _) => Err(refuse(
-                "call_not_active",
-                "Wait until the call connects, then your agent can take over.",
-                false,
-            )),
-            _ => Err(refuse(
-                "call_not_active",
-                "Your agent can only take over a call that is connected.",
-                false,
-            )),
-        })?;
-        if let Err(error) = self.agent_busy() {
-            self.finish_action(call_id, None);
-            return Err(error);
-        }
-        let has_bridge = self
-            .lock()
-            .active_calls
-            .get(&(tracked.modem_id.clone(), tracked.modem_call_id.clone()))
-            .and_then(|active| active.bridge.as_ref())
-            .is_some();
+        let has_bridge = {
+            let state = self.lock();
+            state
+                .calls
+                .get(call_id)
+                .and_then(|call| {
+                    state
+                        .active_calls
+                        .get(&(call.modem_id.clone(), call.modem_call_id.clone()))
+                })
+                .and_then(|active| active.bridge.as_ref())
+                .is_some()
+        };
         if !has_bridge {
-            self.finish_action(call_id, None);
             return Err(refuse(
                 "calls_voice_unavailable",
                 "The call has no call audio on this phone.",
                 false,
             ));
         }
-        let plan = match self
+        let plan = self
             .plan_call_voice(&binding.owner_id, &binding.live_voice)
-            .await
-        {
-            Ok(plan) => plan,
-            Err(error) => {
-                self.finish_action(call_id, None);
-                return Err(error);
-            }
-        };
-        // Detach any active remote client audio stream before the agent takes ownership of the line.
-        self.stop_remote_audio(call_id, "handed_to_agent");
+            .await?;
         let conversation = self.new_conversation(call_id, &binding, &plan);
         // Preserve transcript lines, monotonic sequence numbers, and recorded tools across repeated handoffs.
         if let Some(prior) = self.conversation(call_id) {
             conversation.carry_transcript_from(&prior);
         }
-        let greeting = greeting(
-            tracked.snapshot.direction,
+        let greeting = with_opening(
+            binding.context.hand_over_disclosure(),
             binding.opening.as_deref(),
-            &binding.context,
         );
-        // Connect the live voice before cutting the handset mic so the caller hears no dead air on setup.
         let (engine, voice_audit) = self
-            .start_engine(
-                call_id,
-                &conversation,
-                plan.clone(),
-                self.ready_opening(&binding, &plan, &greeting),
-                LiveVoiceBrief {
-                    greeting: &greeting,
-                    greeting_said: false,
-                    incoming: tracked.snapshot.direction == CallDirection::Incoming,
-                    instruction: &binding.instruction,
-                    context: &binding.context,
-                    system_prompt_additions: binding.system_prompt_additions.as_deref(),
-                },
-                &binding.owner_id,
-            )
-            .await;
+            .start_engine_in_time(&conversation, &plan, &greeting, talking.direction, &binding)
+            .await?;
+        log_step(call_id, "voice_ready");
+        // A mute or speaker change of the last moment ends first; the call itself may have ended meanwhile.
+        self.audio_settled().await;
+        let tracked = match self.begin_action(call_id, can_hand_over) {
+            Ok(tracked) => tracked,
+            Err(error) => {
+                engine.close().await;
+                return Err(error);
+            }
+        };
+        // Detach any active remote client audio stream before the agent takes ownership of the line.
+        self.stop_remote_audio(call_id, "handed_to_agent");
         let bridge = Arc::clone(&self.bridge);
         let modem_call_id = tracked.modem_call_id.clone();
-        log_step(call_id, "voice_ready");
         // The agent starts heard, whatever the person's own microphone was.
         let mut tracked = tracked;
         let person_muted = std::mem::take(&mut tracked.snapshot.audio.muted);
@@ -1285,6 +1332,69 @@ impl CallService {
         };
         self.record_contact_lookup(call_id, snapshot.contact_name.as_deref());
         Ok((snapshot, conversation))
+    }
+
+    /// Starts the agent's voice for a hand-over. A voice that is not ready in time is closed when it comes.
+    async fn start_engine_in_time(
+        &self,
+        conversation: &Arc<AgentConversation>,
+        plan: &LiveVoicePick,
+        greeting: &str,
+        direction: CallDirection,
+        binding: &AgentBinding,
+    ) -> Result<(CallVoiceEngine, VoiceAudit), DaemonError> {
+        let not_started = || {
+            refuse(
+                "call_agent_not_started",
+                "Your agent could not start. You are still on the call.",
+                true,
+            )
+        };
+        let service = self.me.upgrade().ok_or_else(not_started)?;
+        let ready = self.ready_opening(binding, plan, greeting);
+        let (talk, plan, words, binding) = (
+            Arc::clone(conversation),
+            plan.clone(),
+            greeting.to_owned(),
+            binding.clone(),
+        );
+        let mut starting = tokio::spawn(async move {
+            service
+                .start_engine(
+                    &talk.call_id,
+                    &talk,
+                    plan,
+                    ready,
+                    LiveVoiceBrief {
+                        greeting: &words,
+                        greeting_said: false,
+                        incoming: direction == CallDirection::Incoming,
+                        instruction: &binding.instruction,
+                        context: &binding.context,
+                        system_prompt_additions: binding.system_prompt_additions.as_deref(),
+                    },
+                    &binding.owner_id,
+                )
+                .await
+        });
+        match tokio::time::timeout(self.hand_over_limit, &mut starting).await {
+            Ok(Ok(started)) => Ok(started),
+            Ok(Err(_)) => Err(not_started()),
+            Err(_) => {
+                crate::logging::warn_with_fields(
+                    "calls.hand_over",
+                    "the agent's voice was not ready in time; the person stays on the call",
+                    serde_json::json!({ "call_id": conversation.call_id }),
+                );
+                conversation.end(ConversationEnd::PersonTookOver);
+                tokio::spawn(async move {
+                    if let Ok((engine, _)) = starting.await {
+                        engine.close().await;
+                    }
+                });
+                Err(not_started())
+            }
+        }
     }
 
     /// The person's guidance: to the agent talking on the call now, or kept for the agent that answers a ringing

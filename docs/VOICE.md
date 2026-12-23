@@ -346,6 +346,9 @@ microphone and speaker.
   the owner asks it with `request_call {number, goal, requester?}` (the tool `chariox.call.request` on this kernel,
   the Call request through the owner's gateway from another kernel; the only Call op open to agents); the call
   agent places the call and, when it hangs up, sends the asking agent one message with the outcome and the summary.
+  Any agent of the owner lets the call agent take over the call the person is talking on with
+  `chariox.call.let_agent_take_over {call_id, instruction}` (row 1802), only when the person asked it to during that
+  call (their own prompt; never a text message, a schedule, another agent or a guest) and never on an emergency call.
   No call agent: Agent answers and call requests are refused with "Choose a call agent in Phone settings."; the
   person's own calls work. `instruct` is the person's guidance from every client (typed or dictated): never said
   to the caller, kept on a ringing call for the agent that answers, and listed in the audit row (`guidance`) and the

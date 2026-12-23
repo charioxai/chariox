@@ -1217,7 +1217,21 @@ pub(crate) fn redact_call_result_for_lock(result: &mut crate::local::CallResult)
         crate::local::CallResult::Status { status } => {
             status.policy = crate::calls::CallPolicy::default();
             status.policy_warning = None;
-            status.call_agent = None;
+            if let Some(agent) = &mut status.call_agent {
+                // Only whether it can take the call: no account, model or name.
+                agent.provider = "hidden".into();
+                agent.model = "hidden".into();
+                agent.account_id = None;
+                agent.name.clear();
+                if let crate::local::CallAgentState::Unavailable { reason, remedy } =
+                    &mut agent.state
+                {
+                    if *remedy != Some(crate::local::CallAgentRemedy::Wifi) {
+                        *reason = "Unlock the phone to see why your agent can’t take over.".into();
+                    }
+                    *remedy = None;
+                }
+            }
             for open in &mut status.open_calls {
                 open.lines.clear();
                 scrub_snapshot(&mut open.call);

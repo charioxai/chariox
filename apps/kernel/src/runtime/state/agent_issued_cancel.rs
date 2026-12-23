@@ -6,7 +6,7 @@ use crate::durable_state::agent_lifecycle::{CancelInitiator, Operation};
 
 /// The seats the kernel opens for agents that cancel through the room commands and the peer
 /// protocol; an owner's client never uses them.
-fn is_agent_seat(client_id: &str) -> bool {
+pub(super) fn is_agent_seat(client_id: &str) -> bool {
     client_id.starts_with("agent:") || client_id.starts_with("metaagent:")
 }
 

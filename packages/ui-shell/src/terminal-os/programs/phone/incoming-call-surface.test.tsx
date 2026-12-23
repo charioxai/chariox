@@ -538,7 +538,12 @@ test("An agent call is a live panel with guidance and Hang up, with Take over on
   assert.doesNotMatch(phoneScreen.textContent ?? "", /Personal phone/)
   assert.deepEqual(
     [...phoneScreen.querySelectorAll<HTMLButtonElement>("[data-incoming-call-actions] button")].map(button => [button.dataset.choiceId, button.getAttribute("aria-label") ?? button.textContent?.trim()]),
-    [["hangup", "Hang up"], ["take_over", "Take over"]],
+    [["take_over", "Take over"], ["hangup", "Hang up"]],
+  )
+  assert.deepEqual(
+    [...phoneScreen.querySelectorAll<HTMLElement>("[data-action='phone-mute'], [data-action='phone-speaker'], .call-prompt-input, [data-choice-id]")].map(part => part.dataset.action ?? part.dataset.choiceId ?? "line"),
+    ["phone-mute", "phone-speaker", "line", "take_over", "phone-hangup"],
+    "the agent's part has the buttons in the order of the person's part (row 1802)",
   )
   assert.ok(phoneScreen.querySelector("[data-phone-call-prompt] [data-action='toggle-microphone']"), "phone agent-call screen includes prompt bar with mic")
   assert.ok(phoneScreen.querySelector(".contacts-avatar"))

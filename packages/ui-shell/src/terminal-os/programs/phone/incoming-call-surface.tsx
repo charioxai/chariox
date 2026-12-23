@@ -9,7 +9,7 @@
 //   - On every other device: a floating banner with the same choices and guidance.
 // - Agent-placed / agent-handled call (from the kernel's live `calls` feed):
 //   - Show the destination and who is calling, then the elapsed time once connected.
-//     - On the phone itself: full-screen with red Hang up / dark Take over + normal phone prompt area with dictation mic.
+//     - On the phone itself: full-screen with dark Take over / red Hang up + normal phone prompt area with dictation mic.
 //     - On every other device: floating banner with live guidance, Hang up and desktop audio takeover
 //       + one compact prompt line with dictation mic directly beneath.
 import { CallerAvatar, CallerHeading, HangUpButton, conversationMaterial, displayParty, muteLabel } from "./caller-heading.js"
@@ -119,16 +119,10 @@ export const incomingCallStyles = `
 .terminal-os .incoming-call-screen-badge > .icon { width: calc(var(--px) * 28); height: calc(var(--px) * 28); }
 .terminal-os .incoming-call-screen-head { display: grid; width: 100%; min-width: 0; gap: var(--density-gap); }
 .terminal-os .incoming-call-screen-kicker { color: var(--ink); font-weight: 500; }
+.terminal-os dialog.call-layer.incoming-call-screen[data-agent-call-fullscreen][open] { padding-inline: calc(var(--density-gap) * 2); padding-bottom: calc(24 * var(--px) + env(safe-area-inset-bottom, 0px)); }
 .terminal-os [data-agent-call-fullscreen][data-has-transcript="true"] .incoming-call-screen-top { flex-basis: 32%; }
 .terminal-os [data-agent-call-fullscreen] .phone-transcript { box-sizing: border-box; width: 100%; max-width: calc(var(--px) * 420); flex: 1 1 0; max-height: none; margin-block: calc(var(--density-gap) * 2); }
 .terminal-os .incoming-call-screen-bottom { flex-shrink: 0; width: 100%; max-width: calc(var(--px) * 360); display: flex; flex-direction: column; gap: calc(var(--density-gap) * 2); }
-.terminal-os .incoming-call-screen-audio { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: calc(var(--density-gap) * 1.5); }
-.terminal-os .incoming-call-audio-btn { display: inline-flex; align-items: center; justify-content: center; gap: var(--density-gap); width: 100%; min-height: calc(var(--px) * 48); padding: 0 calc(var(--density-pad-inline) * 1.25); border: var(--rule); border-radius: calc(var(--density-radius) * 1.5); background: var(--panel); color: var(--ink); font: inherit; font-weight: 600; cursor: var(--cursor-pointer); }
-.terminal-os .incoming-call-audio-btn > .icon { width: calc(var(--px) * 20); height: calc(var(--px) * 20); flex: 0 0 auto; }
-.terminal-os .incoming-call-audio-btn:hover:not(:disabled, [aria-pressed="true"]) { background: var(--surface-hover); }
-.terminal-os .incoming-call-audio-btn[aria-pressed="true"] { border-color: var(--accent); background: var(--accent); color: var(--action-label); }
-.terminal-os .incoming-call-audio-btn:disabled { opacity: 0.5; cursor: var(--cursor-default); }
-.terminal-os .incoming-call-audio-btn:focus-visible { outline: calc(var(--px) * 2) solid var(--pane-focus-border); outline-offset: var(--px); }
 .terminal-os .incoming-call-screen-actions { width: 100%; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: calc(var(--density-gap) * 1.5); }
 .terminal-os .incoming-call-screen-actions > button,
 .terminal-os .incoming-call-screen-actions > button.button-danger.button-danger,
@@ -465,8 +459,10 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
   onAgentCallAction,
   onGuideAgentCall,
   onMinimize,
+  locked,
 }: {
   readonly onMinimize: () => void
+  readonly locked: boolean
   readonly entry: ActiveAgentCallEntry
   readonly currentMs: number
   readonly pending: boolean
@@ -512,10 +508,10 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
       <CallTranscript lines={lines} />
       <div className="incoming-call-screen-bottom">
         {handover}
-        <div className="incoming-call-screen-audio" role="group" aria-label="In-call controls">
+        <div className="phone-incall-controls" role="group" aria-label="In-call controls">
           <button
             type="button"
-            className="incoming-call-audio-btn"
+            className="phone-control-btn"
             data-action="phone-mute"
             aria-pressed={entry.call.muted}
             disabled={audioDisabled}
@@ -526,7 +522,7 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
           </button>
           <button
             type="button"
-            className="incoming-call-audio-btn"
+            className="phone-control-btn"
             data-action="phone-speaker"
             aria-pressed={entry.call.speaker}
             disabled={audioDisabled}
@@ -546,19 +542,7 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
             {entry.audioError}
           </p>
         ) : null}
-        <div className="incoming-call-screen-actions phone-conversation-actions" data-incoming-call-actions>
-          <HangUpButton busy={pending} onHangup={() => onAgentCallAction?.(entry, "hangup", true)} />
-          {!entry.handover ? <button
-            type="button"
-            className="button-inverted"
-            data-choice-id="take_over"
-            disabled={pending}
-            onClick={() => onAgentCallAction?.(entry, "take_over", true)}
-          >
-            Take over
-          </button> : null}
-        </div>
-        <CallGuidanceComposer
+        {locked ? null : <CallGuidanceComposer
           variant="phone"
           targetKey={`agent-phone:${entry.key}`}
           placeholder="Guide your agent…"
@@ -568,7 +552,20 @@ const ActiveAgentCallScreen = memo(function ActiveAgentCallScreen({
           dictationRecorder={dictationRecorder}
           onOpenDictationSettings={onOpenDictationSettings}
           onSubmit={text => onGuideAgentCall?.(entry, text)}
-        />
+        />}
+        <div className="incoming-call-screen-actions phone-conversation-actions" data-incoming-call-actions>
+          {!entry.handover ? <button
+            type="button"
+            className="button-inverted"
+            data-choice-id="take_over"
+            disabled={pending}
+            onClick={() => onAgentCallAction?.(entry, "take_over", true)}
+          >
+            Take over
+          </button> : null}
+          {/* On the right in every state of a call: a second press in the same place never ends it. */}
+          <HangUpButton busy={pending} onHangup={() => onAgentCallAction?.(entry, "hangup", true)} />
+        </div>
       </div>
     </CallScreen>
   )
@@ -956,6 +953,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
         const audioDisabled = controlsDisabled || pendingAgentCallKeys.has(agentCallAudioPendingKey(activeFullAgent.key)) || !audioSupported
         return (
           <ActiveAgentCallScreen
+            locked={locked}
             key={activeFullAgent.key}
             entry={activeFullAgent}
             currentMs={currentMs}

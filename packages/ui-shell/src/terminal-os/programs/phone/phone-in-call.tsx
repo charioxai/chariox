@@ -7,7 +7,7 @@ import { formatCallDuration } from "@chariox/terminal-domain/phone"
 import { Icon } from "../../icon.js"
 import { useFastTouchTap } from "../../use-fast-touch-tap.js"
 import { CallerAvatar, CallerHeading, HangUpButton, displayParty, muteLabel } from "./caller-heading.js"
-import { CallAgentWhy } from "./call-agent-why.js"
+import { CallAgentConnecting, CallAgentWhy } from "./call-agent-why.js"
 import { CallVoiceFallbackBanner } from "./call-voice-fallback-banner.js"
 import { PhoneKeypad } from "./phone-keypad.js"
 
@@ -40,6 +40,8 @@ export const PhoneInCall = memo(function PhoneInCall({
   onHangup,
   onTakeOver,
   handOverUnavailable,
+  handingOver = false,
+  locked = false,
   kernelId,
   onLeaveCall,
   onHandToAgent,
@@ -60,6 +62,10 @@ export const PhoneInCall = memo(function PhoneInCall({
   readonly onTakeOver: () => void
   /** Why the call agent cannot take this call; null when it can, undefined while not known. */
   readonly handOverUnavailable?: CallAgentUnavailable | null | undefined
+  /** The agent is starting; the person still talks. */
+  readonly handingOver?: boolean | undefined
+  /** The phone is locked: the button alone, no line for the agent. */
+  readonly locked?: boolean | undefined
   readonly kernelId?: KernelId | undefined
   readonly onLeaveCall?: (() => void) | undefined
   readonly onHandToAgent?: ((instruction: string) => Promise<boolean>) | undefined
@@ -77,7 +83,7 @@ export const PhoneInCall = memo(function PhoneInCall({
   const personTalks = call.state === "active" && call.handler.kind === "person" && Boolean(onHandToAgent)
   const canHandOver = personTalks && handOverUnavailable === null
   // The words stay for the next press when the agent could not start.
-  const handOver = () => { void onHandToAgent?.(instruction.trim()).then(done => { if (done) setInstruction("") }) }
+  const handOver = () => { if (!busy && !handingOver) void onHandToAgent?.(instruction.trim()).then(done => { if (done) setInstruction("") }) }
 
   return (
     <div ref={containerRef} className="phone-incall" data-phone-incall={call.call_id} data-call-state={call.state} data-has-keypad={keypadOpen && !isRingingIn ? "true" : undefined}>
@@ -139,8 +145,9 @@ export const PhoneInCall = memo(function PhoneInCall({
       ) : null}
 
       {personTalks && handOverUnavailable && kernelId ? <CallAgentWhy unavailable={handOverUnavailable} kernelId={kernelId} onLeave={onLeaveCall} /> : null}
-      {canHandOver ? (
-        <form className="phone-hand-over" onSubmit={event => { event.preventDefault(); if (!busy) handOver() }}>
+      {canHandOver && handingOver ? <CallAgentConnecting /> : null}
+      {canHandOver && !handingOver && !locked ? (
+        <form className="phone-hand-over" onSubmit={event => { event.preventDefault(); handOver() }}>
           <input type="text" data-hand-over-instruction maxLength={handOverInstructionMaxLength} value={instruction}
             placeholder="Tell your agent what to do (optional)" aria-label="Tell your agent what to do (optional)" enterKeyHint="go"
             onChange={event => setInstruction(event.currentTarget.value)} />
@@ -187,9 +194,9 @@ export const PhoneInCall = memo(function PhoneInCall({
             ) : personTalks && handOverUnavailable !== undefined ? (
               <button
                 type="button"
-                className={canHandOver ? "button-inverted" : "button-secondary"}
+                className={canHandOver && !handingOver ? "button-inverted" : "button-secondary"}
                 data-action="phone-hand-to-agent"
-                disabled={busy || !canHandOver}
+                disabled={busy || handingOver || !canHandOver}
                 onClick={handOver}
               >
                 <span>Let agent take over</span>
