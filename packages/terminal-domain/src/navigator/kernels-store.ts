@@ -7,7 +7,7 @@ import type { KernelEntry, KernelPresence } from "../control-plane/control-plane
 import type { KernelId, KernelLinkStatus, RelayTokenIssuer } from "../platform/kernel-link.js"
 import { webMinimumKernelProtocol } from "@chariox/kernel-transport/kernel-protocol-minimum"
 import { connectionGraceMs, connectionOfflineAttempts, connectionOfflineMs, lastKnownKernelMs } from "../platform/kernel-health-policy.js"
-import { machineDisplayName, machineKernelMembership, machinePresence, onlineMachineIds, type ListedMachinePresence, type MachinesState } from "./machines-store.js"
+import { machineDisplayName, machineKernelMembership, machinePresence, machineTransitionedFrom, onlineMachineIds, type ListedMachinePresence, type MachinesState } from "./machines-store.js"
 export { connectionGraceMs, connectionOfflineAttempts, connectionOfflineMs, lastKnownKernelMs } from "../platform/kernel-health-policy.js"
 
 /**
@@ -222,7 +222,15 @@ export function applyMachineNames(state: KernelsState, machines: MachinesState):
     if (!item) continue
     const reported = machineDisplayName(machines, id, item.machineId)
     if (!reported) continue
-    if (item.renamed && (item.renamed.from.includes(reported) || item.renamed.fromMachine?.includes(reported))) continue
+    const transitionedFrom = machineTransitionedFrom(machines, id, item.machineId)
+    const freshTransition = transitionedFrom !== null
+      && transitionedFrom !== reported
+      && (transitionedFrom === item.name || transitionedFrom === item.machineName)
+    if (
+      !freshTransition
+      && item.renamed
+      && (item.renamed.from.includes(reported) || item.renamed.fromMachine?.includes(reported))
+    ) continue
     const priorNames = item.machineId ? machines.renamedFrom[item.machineId] ?? [] : []
     next = applyObservedMachineName(next, id, reported, priorNames)
   }

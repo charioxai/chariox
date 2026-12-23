@@ -48,8 +48,12 @@ export type MachinesState =
     readonly names: Readonly<Record<string, string>>
     /** Previous display names observed for a machine before it changed in a later list. */
     readonly renamedFrom: Readonly<Record<string, readonly string[]>>
+    /** The display name immediately before the latest inventory changed a machine's name. */
+    readonly transitionedFrom: Readonly<Record<string, string>>
     /** Each online kernel's machine display name from the latest remote-machine inventory. */
     readonly kernelNames: ReadonlyMap<KernelId, string>
+    /** The display name immediately before the latest inventory changed a kernel's machine name. */
+    readonly kernelTransitionedFrom: ReadonlyMap<KernelId, string>
     /**
      * The machines whose live kernels the list names: online, with their kernels. A reconnecting machine has none listed (the
      * kernel lost it a moment ago), so its list says nothing of which of its kernels run.
@@ -131,16 +135,24 @@ export function applyMachines(from: KernelId, payload: MachinesPayload, previous
     for (const kernel of machine.kernels ?? []) kernelNames.set(kernel.kernel_id as KernelId, label)
   }
   const previousNames = previous.phase === "known" ? previous.names : {}
+  const previousKernelNames = previous.phase === "known" ? previous.kernelNames : new Map<KernelId, string>()
   const previousRenamedFrom = previous.phase === "known" ? previous.renamedFrom : {}
   const renamedFrom: Record<string, readonly string[]> = { ...previousRenamedFrom }
+  const transitionedFrom: Record<string, string> = {}
   for (const [machineId, label] of Object.entries(names)) {
     const prior = previousNames[machineId]
     if (prior && prior !== label) {
+      transitionedFrom[machineId] = prior
       const seen = new Set<string>(renamedFrom[machineId] ?? [])
       seen.add(prior)
       seen.delete(label)
       renamedFrom[machineId] = [...seen]
     }
+  }
+  const kernelTransitionedFrom = new Map<KernelId, string>()
+  for (const [kernelId, label] of kernelNames.entries()) {
+    const prior = previousKernelNames.get(kernelId)
+    if (prior && prior !== label) kernelTransitionedFrom.set(kernelId, prior)
   }
   return {
     phase: "known",
@@ -155,7 +167,9 @@ export function applyMachines(from: KernelId, payload: MachinesPayload, previous
     protocols: new Map(payload.machines.flatMap(machine => machine.kernels ?? []).map(kernel => [kernel.kernel_id as KernelId, typeof kernel.local_protocol === "number" ? kernel.local_protocol : null])),
     names,
     renamedFrom,
+    transitionedFrom,
     kernelNames,
+    kernelTransitionedFrom,
     inventoried: new Set(payload.machines.filter(machine => machine.presence === "online" && machine.kernels?.length).map(machine => machine.machine_id)),
     renewing: payload.renewing === true,
   }
@@ -165,6 +179,12 @@ export function applyMachines(from: KernelId, payload: MachinesPayload, previous
 export function machineDisplayName(state: MachinesState, kernelId: KernelId, machineId?: string | null): string | null {
   if (state.phase !== "known") return null
   return state.kernelNames.get(kernelId) ?? (machineId ? state.names[machineId] ?? null : null)
+}
+
+/** The immediately prior display name when the latest inventory observed a name transition for this kernel/machine; null when unchanged. */
+export function machineTransitionedFrom(state: MachinesState, kernelId: KernelId, machineId?: string | null): string | null {
+  if (state.phase !== "known") return null
+  return state.kernelTransitionedFrom.get(kernelId) ?? (machineId ? state.transitionedFrom[machineId] ?? null : null)
 }
 
 /** The protocol of each live kernel the answering kernel lists; empty until one has answered. */
@@ -213,6 +233,7 @@ export function withoutMachine(state: MachinesState, machineId: string): Machine
     directories: others(state.directories),
     names: others(state.names),
     renamedFrom: others(state.renamedFrom),
+    transitionedFrom: others(state.transitionedFrom),
     carried: others(state.carried),
     offline: state.offline.filter(machine => machine.machineId !== machineId),
     carriedOffline: state.carriedOffline.filter(machine => machine.machineId !== machineId),
