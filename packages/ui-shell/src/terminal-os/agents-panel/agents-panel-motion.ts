@@ -8,10 +8,11 @@ export const STATUS_FLIP_MS = 220
 export const STATUS_FLIP_EASING = "cubic-bezier(0.2, 0, 0, 1)"
 
 interface ItemRect {
-  readonly kind: "header" | "row"
+  readonly kind: "header" | "row" | "match"
   readonly top: number
   readonly bottom: number
   readonly section: string
+  readonly agentKey?: string
 }
 
 interface Snapshot {
@@ -28,11 +29,16 @@ function headerKey(section: string): string {
   return `header:${section}`
 }
 
+function matchKey(agentKey: string): string {
+  return `match:${agentKey}`
+}
+
 /**
- * Animates agents-panel rows and headers when an agent moves between status groups without ever covering
- * another row or heading: staying rows slide into their new slots while rows that changed group (and newly
- * created group headers) fade in at their new place over 220 ms with the same easing. Skips all motion
- * under prefers-reduced-motion and resets its baseline on grouping, width, filter, search, or collapse changes.
+ * Animates agents-panel rows, search-match lines, and headers when an agent moves between status groups
+ * without ever covering another row, match line, or heading: staying rows (with their search-match lines)
+ * slide into their new slots while rows that changed group (with their match lines) and newly created
+ * group headers fade in at their new place over 220 ms with the same easing. Skips all motion under
+ * prefers-reduced-motion and resets its baseline on grouping, width, filter, search, or collapse changes.
  */
 export function useStatusRowFlip(
   listRef: RefObject<HTMLElement | null>,
@@ -44,6 +50,7 @@ export function useStatusRowFlip(
   signature: string,
   deferInitial = false,
   headerSelector = ".agents-section-header",
+  matchSelector = ".agents-row-match",
 ): void {
   const prevRef = useRef<Snapshot>({ resetKey: "", positions: new Map() })
   const mountedRef = useRef(false)
@@ -53,7 +60,7 @@ export function useStatusRowFlip(
     const list = listRef.current
     if (!list) return
     const view = list.ownerDocument.defaultView
-    const combinedSelector = headerSelector ? `${headerSelector}, ${rowSelector}` : rowSelector
+    const combinedSelector = [headerSelector, rowSelector, matchSelector].filter(Boolean).join(", ")
 
     // Cancel any in-flight FLIP timers, listeners, and inline motion styles so final layout measures cleanly.
     if (cleanupsRef.current.size > 0) {
@@ -81,17 +88,19 @@ export function useStatusRowFlip(
       const entries: MeasuredEntry[] = []
       for (const element of elements) {
         const isRow = element.matches(rowSelector)
+        const isMatch = !isRow && Boolean(matchSelector) && element.matches(matchSelector)
         const section = element.closest<HTMLElement>(`[${sectionAttr}]`)?.getAttribute(sectionAttr)
           ?? element.getAttribute(sectionAttr) ?? ""
-        const key = isRow ? rowKey(element) : (section ? headerKey(section) : null)
+        const agentKey = isMatch ? (element.dataset.agentMatch ?? "") : undefined
+        const key = isRow ? rowKey(element) : isMatch ? (agentKey ? matchKey(agentKey) : null) : (section ? headerKey(section) : null)
         if (!key) continue
         const rect = element.getBoundingClientRect()
         if (rect.height <= 0) continue
         const top = rect.top - listTop + scrollTop
         const bottom = rect.bottom - listTop + scrollTop
-        const kind: "header" | "row" = isRow ? "row" : "header"
-        nextPositions.set(key, { kind, top, bottom, section })
-        entries.push({ element, key, kind, top, bottom, section })
+        const kind: "header" | "row" | "match" = isRow ? "row" : isMatch ? "match" : "header"
+        nextPositions.set(key, { kind, top, bottom, section, agentKey })
+        entries.push({ element, key, kind, top, bottom, section, agentKey })
       }
       return { nextPositions, entries }
     }
@@ -168,6 +177,7 @@ export function useStatusRowFlip(
     const entering = new Array<boolean>(entries.length).fill(false)
     const sectionHeaderDy = new Map<string, number>()
     const currentHeaderTop = new Map<string, number>()
+    const rowMotion = new Map<string, { readonly dy: number; readonly entering: boolean }>()
 
     for (let i = 0; i < entries.length; i += 1) {
       const entry = entries[i]!
@@ -179,6 +189,18 @@ export function useStatusRowFlip(
           desired = before.top - entry.top
         } else {
           entering[i] = true
+        }
+      } else if (entry.kind === "match") {
+        // Move or fade each search-match line in lockstep with the agent row directly above it.
+        const parent = entry.agentKey ? rowMotion.get(entry.agentKey) : undefined
+        if (parent) {
+          desired = parent.dy
+          entering[i] = parent.entering
+        } else if (before && before.section === entry.section) {
+          desired = before.top - entry.top
+        } else {
+          entering[i] = true
+          desired = 0
         }
       } else if (!before || before.section !== entry.section) {
         // Row changed status groups (or appeared): fade in at its new place rather than crossing other rows.
@@ -210,6 +232,8 @@ export function useStatusRowFlip(
       dy[i] = Math.abs(desired) < 1 ? 0 : desired
       if (entry.kind === "header") {
         sectionHeaderDy.set(entry.section, dy[i]!)
+      } else if (entry.kind === "row") {
+        rowMotion.set(entry.key, { dy: dy[i]!, entering: entering[i]! })
       }
     }
 
@@ -265,7 +289,7 @@ export function useStatusRowFlip(
       const timer = setTimeout(finish, STATUS_FLIP_MS + 60)
       cleanupsRef.current.add(cleanup)
     }
-  }, [listRef, active, rowSelector, headerSelector, sectionAttr, resetKey, signature])
+  }, [listRef, active, rowSelector, headerSelector, matchSelector, sectionAttr, resetKey, signature])
 
   useLayoutEffect(() => () => {
     for (const cleanup of cleanupsRef.current) cleanup()

@@ -4,7 +4,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { JSDOM } from "jsdom"
 import { act } from "react"
-import { noAgentsPanelFilters, type AgentsPanelChoices, type DataStore, type KernelId, type Navigator, type PersonAgentRow, type PersonAgents, type PersonAgentStatus } from "@chariox/terminal-domain"
+import { agentsSearchParams, agentsSearchResource, noAgentsPanelFilters, type AgentSearchHit, type AgentsPanelChoices, type DataStore, type KernelId, type Navigator, type PersonAgentRow, type PersonAgents, type PersonAgentStatus } from "@chariox/terminal-domain"
 import { DataProvider } from "../data/data-context.js"
 import { AgentsPanel } from "./agents-panel.js"
 
@@ -62,6 +62,7 @@ function parseTranslateY(transform: string): number {
 
 interface CapturedItem {
   readonly element: HTMLElement
+  readonly kind: "header" | "row" | "match"
   readonly isHeader: boolean
   readonly label: string
   readonly top: number
@@ -94,7 +95,14 @@ function assertZeroOverlapEveryFrame(items: readonly CapturedItem[], context: st
 
 async function runScenario(
   t: test.TestContext,
-  opts: { readonly phone: boolean; readonly reducedMotion: boolean; readonly initial: PersonAgents; readonly next: PersonAgents },
+  opts: {
+    readonly phone: boolean
+    readonly reducedMotion: boolean
+    readonly initial: PersonAgents
+    readonly next: PersonAgents
+    readonly search?: string
+    readonly searchHits?: readonly AgentSearchHit[]
+  },
 ) {
   const dom = new JSDOM("<!doctype html><body></body>")
   const rafQueue: FrameRequestCallback[] = []
@@ -128,12 +136,12 @@ async function runScenario(
     host.remove()
   })
 
-  // Assign deterministic non-overlapping vertical layout rects to every section header and agent row.
+  // Assign deterministic non-overlapping vertical layout rects to every section header, agent row, and search-match line.
   const layoutRect = (el: HTMLElement): { top: number; bottom: number; height: number } => {
-    const nodes = [...host.querySelectorAll<HTMLElement>(".agents-section-header, .agents-item")]
+    const nodes = [...host.querySelectorAll<HTMLElement>(".agents-section-header, .agents-item, .agents-row-match")]
     let cursor = 0
     for (const node of nodes) {
-      const h = node.classList.contains("agents-section-header") ? 28 : 44
+      const h = node.classList.contains("agents-section-header") ? 28 : node.classList.contains("agents-row-match") ? 24 : 44
       if (node === el) return { top: cursor, bottom: cursor + h, height: h }
       cursor += h
     }
@@ -144,7 +152,7 @@ async function runScenario(
     if (this.classList?.contains("agents-list")) {
       return { top: 0, bottom: 600, left: 0, right: 260, width: 260, height: 600, x: 0, y: 0, toJSON() { return {} } }
     }
-    if (this.classList?.contains("agents-section-header") || this.classList?.contains("agents-item")) {
+    if (this.classList?.contains("agents-section-header") || this.classList?.contains("agents-item") || this.classList?.contains("agents-row-match")) {
       const { top, bottom, height } = layoutRect(this)
       return { top, bottom, left: 0, right: 240, width: 240, height, x: 0, y: top, toJSON() { return {} } }
     }
@@ -159,15 +167,17 @@ async function runScenario(
     configurable: true,
     get() {
       if ((this as HTMLElement).classList?.contains("agents-list")) {
-        capturedAtFlush = [...host.querySelectorAll<HTMLElement>(".agents-section-header, .agents-item")].map(el => {
+        capturedAtFlush = [...host.querySelectorAll<HTMLElement>(".agents-section-header, .agents-item, .agents-row-match")].map(el => {
           const { top, bottom } = layoutRect(el)
           const isHeader = el.classList.contains("agents-section-header")
+          const isMatch = el.classList.contains("agents-row-match")
           const section = el.closest<HTMLElement>("[data-section]")?.getAttribute("data-section") ?? ""
-          const agent = el.querySelector<HTMLElement>("[data-agent]")?.dataset.agent ?? ""
+          const agent = isMatch ? (el.dataset.agentMatch ?? "") : (el.querySelector<HTMLElement>("[data-agent]")?.dataset.agent ?? "")
           return {
             element: el,
+            kind: isHeader ? "header" : isMatch ? "match" : "row",
             isHeader,
-            label: isHeader ? `header:${section}` : `row:${agent}@${section}`,
+            label: isHeader ? `header:${section}` : isMatch ? `match:${agent}@${section}` : `row:${agent}@${section}`,
             top,
             bottom,
             dy: parseTranslateY(el.style.transform),
@@ -187,12 +197,22 @@ async function runScenario(
   const choices: AgentsPanelChoices = { group: "status", filters: noAgentsPanelFilters }
   const emptyDeletes: readonly never[] = []
   const emptyStore = { get: () => emptyDeletes, subscribe: () => () => {} }
+  const emptyKernels = { order: [] as KernelId[], byId: {} }
+  const emptyRooms = {}
+  const searchQuery = opts.search ?? ""
+  const searchHolders = searchQuery && opts.searchHits
+    ? [{ kernel: kernelId, params: agentsSearchParams.encode({ query: searchQuery }), data: opts.searchHits }]
+    : []
   const commonProps = {
-    navigator: { prompts: { pendingDeletes: emptyStore } } as unknown as Navigator,
+    navigator: {
+      prompts: { pendingDeletes: emptyStore },
+      kernels: { get: () => emptyKernels, subscribe: () => () => {} },
+      rooms: { get: () => emptyRooms, subscribe: () => () => {} },
+    } as unknown as Navigator,
     place: { width: "compact" as const, pinned: true, phone: opts.phone ? {} : undefined, setWidth() {}, setPinned() {}, close() {} },
     choices,
     change() {},
-    search: "",
+    search: searchQuery,
     onSearch() {},
     selected: null,
     takeFocus: false,
@@ -207,7 +227,12 @@ async function runScenario(
     pinnedProjects: [],
     toggleProjectPin() {},
   }
-  const fakeStore = { subscribe: () => () => {}, snapshot: () => undefined, peek: () => undefined } as unknown as DataStore
+  const fakeStore = {
+    subscribe: () => () => {},
+    snapshot: () => undefined,
+    peek: () => undefined,
+    holders: (resource: unknown) => (resource === agentsSearchResource ? searchHolders : []),
+  } as unknown as DataStore
 
   await act(async () => { root.render(<DataProvider store={fakeStore}><AgentsPanel {...commonProps} agents={opts.initial} /></DataProvider>) })
   // Flush deferred RAF baseline on phone Start panel.
@@ -219,7 +244,7 @@ async function runScenario(
   capturedAtFlush = []
   await act(async () => { root.render(<DataProvider store={fakeStore}><AgentsPanel {...commonProps} agents={opts.next} /></DataProvider>) })
 
-  const itemsAfter = [...host.querySelectorAll<HTMLElement>(".agents-section-header, .agents-item")]
+  const itemsAfter = [...host.querySelectorAll<HTMLElement>(".agents-section-header, .agents-item, .agents-row-match")]
   return { capturedAtFlush, itemsAfter }
 }
 
@@ -292,5 +317,43 @@ test("Row 1717: prefers-reduced-motion disables all status-group movement and fa
     assert.notEqual(el.dataset.entering, "true")
     assert.equal(el.style.transform, "")
     assert.equal(el.style.opacity, "")
+  }
+})
+
+test("Row 1717: with conversation search active, each agent moves or fades together with its match line without overlap", async t => {
+  const initial = makeAgents([
+    makeRow("a-idle-1", "agent-1", "idle"),
+    makeRow("a-w1", "Worker1", "idle"),
+    makeRow("a-w2", "Worker2", "idle"),
+  ])
+  const moved = makeAgents([
+    makeRow("a-idle-1", "agent-1", "idle"),
+    makeRow("a-w2", "Worker2", "idle"),
+    makeRow("a-w1", "Worker1", "blocked"),
+  ])
+  const searchHits: readonly AgentSearchHit[] = [
+    { room_id: "room-1", agent_id: "a-idle-1", sequence: 1, line: "quarterly report ready", timestamp_ms: 3000 },
+    { room_id: "room-1", agent_id: "a-w1", sequence: 2, line: "quarterly report pending", timestamp_ms: 2000 },
+    { room_id: "room-1", agent_id: "a-w2", sequence: 3, line: "quarterly report checked", timestamp_ms: 1000 },
+  ]
+
+  for (const [label, phone] of [["desktop-search", false], ["phone-search", true]] as const) {
+    const run = await runScenario(t, { phone, reducedMotion: false, initial, next: moved, search: "report", searchHits })
+    assert.ok(run.capturedAtFlush.length > 0, `${label}: FLIP flush must run with search active`)
+    const matches = run.capturedAtFlush.filter(i => i.kind === "match")
+    assert.equal(matches.length, 3, `${label}: all three search-result lines must be rendered and measured`)
+    assertZeroOverlapEveryFrame(run.capturedAtFlush, label)
+
+    const w2Row = run.capturedAtFlush.find(i => i.kind === "row" && i.label.includes("a-w2"))!
+    const w2Match = run.capturedAtFlush.find(i => i.kind === "match" && i.label.includes("a-w2"))!
+    assert.ok(w2Row.moving && w2Row.dy > 0, `${label}: staying row Worker2 must slide up`)
+    assert.equal(w2Match.dy, w2Row.dy, `${label}: Worker2 search-match line must slide by the exact same dy as Worker2`)
+    assert.equal(w2Match.moving, true, `${label}: Worker2 search-match line must carry data-moving="true"`)
+
+    const w1Row = run.capturedAtFlush.find(i => i.kind === "row" && i.label.includes("a-w1"))!
+    const w1Match = run.capturedAtFlush.find(i => i.kind === "match" && i.label.includes("a-w1"))!
+    assert.ok(w1Row.entering && w1Row.opacity === "0", `${label}: moved row Worker1 must fade in`)
+    assert.ok(w1Match.entering && w1Match.opacity === "0", `${label}: Worker1 search-match line must fade in with Worker1`)
+    assert.equal(w1Match.dy, w1Row.dy, `${label}: Worker1 search-match line must share Worker1's vertical offset`)
   }
 })
