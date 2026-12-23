@@ -2081,11 +2081,6 @@ async fn row1334_a_reply_made_in_a_pause_is_never_heard_when_the_caller_goes_on(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let opening = phone.voice.sink.pcm_bytes().len();
-    let setup = voice.received("session.update");
-    assert_eq!(
-        setup[0]["session"]["audio"]["input"]["turn_detection"]["type"],
-        "server_vad"
-    );
     let say = |frames: Vec<Value>| {
         for frame in frames {
             voice.send.send(frame).unwrap();
@@ -2113,17 +2108,17 @@ async fn row1334_a_reply_made_in_a_pause_is_never_heard_when_the_caller_goes_on(
         json!({"type": "response.done", "response": {"status": "cancelled", "usage": {
             "output_token_details": {"audio_tokens": 12}}}}),
     ]);
-    let removed = voice
-        .until_received("conversation.item.delete", |_| true)
-        .await;
-    assert_eq!(removed["item_id"], "item_early");
-    assert_eq!(voice.received("response.cancel").len(), 1);
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     assert_eq!(
         phone.voice.sink.pcm_bytes().len(),
         opening,
         "the reply made in the pause never reaches the line"
     );
+    let removed = voice
+        .until_received("conversation.item.delete", |_| true)
+        .await;
+    assert_eq!(removed["item_id"], "item_early");
+    assert_eq!(voice.received("response.cancel").len(), 1);
 
     say(vec![stopped(), words("Can he call me back?")]);
     say(reply("Of course."));
@@ -2202,5 +2197,10 @@ async fn row1334_a_reply_that_is_ready_early_waits_until_the_caller_has_finished
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let setup = voice.received("session.update");
+    assert_eq!(
+        setup[0]["session"]["audio"]["input"]["turn_detection"]["type"],
+        "server_vad"
+    );
     let _ = phone.service.agent_hang_up(&call_id, None, "Done.").await;
 }
