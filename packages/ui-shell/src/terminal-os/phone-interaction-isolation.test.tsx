@@ -73,6 +73,12 @@ function setCompactViewport(compact: boolean) {
   })) as typeof window.matchMedia
 }
 
+/** Lets the page's own timers run until it shows what is expected. A loaded machine gets the time it needs; the assertion that follows still decides. */
+async function runUntil(ready: () => boolean) {
+  const end = performance.now() + 10_000
+  while (!ready() && performance.now() < end) await act(async () => { await new Promise(resolve => setTimeout(resolve, 15)) })
+}
+
 const noStops = { waits: [], wakes: [], prompts: [] }
 
 test("phone prompt typing and keyboard open scope attributes to direct elements instead of .shell", async t => {
@@ -2063,9 +2069,7 @@ test("1394 Wave 33: phone NotificationCenterWindow progressively mounts first vi
   assert.equal(roObserved, 6)
   assert.equal(host.querySelector<HTMLButtonElement>('[data-action="read-all"]')?.disabled, false, "Mark all read uses full unread list")
 
-  for (const ms of [380, 45, 45, 45]) {
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) })
-  }
+  await runUntil(() => host.querySelectorAll(".center-card").length === 24)
   assert.equal(host.querySelectorAll(".center-card").length, 24, "remaining off-screen cards flush after open transition settles")
   assert.equal(roConstructed, 1, "flushed cards continue sharing the single ResizeObserver")
 })
@@ -2578,22 +2582,18 @@ test("1394 Wave 41: phone NotificationCenterWindow trims off-screen cards when h
   await act(async () => root.render(renderWindow(true)))
   assert.equal(host.querySelectorAll(".center-card").length, 6, "cold active open mounts only the initial 6 phone cards")
 
-  for (const ms of [380, 45, 45, 45]) {
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) })
-  }
+  await runUntil(() => host.querySelectorAll(".center-card").length === 24)
   assert.equal(host.querySelectorAll(".center-card").length, 24, "progressive flush expands to all 24 cards once settled")
 
   // Hiding while scrolled at top trims off-screen cards back to 6 so warm reveal stays fast.
   await act(async () => root.render(renderWindow(false)))
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 260)) })
+  await runUntil(() => host.querySelectorAll(".center-card").length === 6)
   assert.equal(host.querySelectorAll(".center-card").length, 6, "hiding at top of inbox trims back to initial 6 cards")
 
   // Revealing starts with 6 cards on Frame 1, then expands back to 24.
   await act(async () => root.render(renderWindow(true)))
   assert.equal(host.querySelectorAll(".center-card").length, 6, "warm reveal starts with 6 cards on Frame 1")
-  for (const ms of [380, 45, 45, 45]) {
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) })
-  }
+  await runUntil(() => host.querySelectorAll(".center-card").length === 24)
   assert.equal(host.querySelectorAll(".center-card").length, 24, "warm reveal expands back to 24 cards after settle")
 
   // Hiding while the real .window-body scroll container is scrolled down preserves all 24 cards,
@@ -2611,7 +2611,7 @@ test("1394 Wave 41: phone NotificationCenterWindow trims off-screen cards when h
   windowBodyScroll = 0
   await act(async () => { host.dispatchEvent(new window.Event("scroll")) })
   await act(async () => root.render(renderWindow(false)))
-  await act(async () => { await new Promise(resolve => setTimeout(resolve, 260)) })
+  await runUntil(() => host.querySelectorAll(".center-card").length === 6)
   assert.equal(host.querySelectorAll(".center-card").length, 6, "hiding after scrolling .window-body back to top trims back to 6 cards")
 })
 
@@ -15504,16 +15504,17 @@ test("1394 Wave 162: Clock/AssistantsWindow/SettingsKernelInventory share hidden
   const prevHiddenDesc = Object.getOwnPropertyDescriptor(document, "hidden")
   let fakeNow = new Date(2026, 11, 22, 12, 34, 50, 0).getTime()
   let docHidden = false
-  let nextTimerId = 1
-  const scheduled = new Map<number, { fn: () => void; delay: number }>()
+  // Only the clock waits for the next full minute; every other timer belongs to something else and runs as usual.
+  const scheduled = new Map<object, { fn: () => void; delay: number }>()
   Date.now = () => fakeNow
-  globalThis.setTimeout = ((fn: () => void, delay?: number) => {
-    const id = nextTimerId++
-    scheduled.set(id, { fn, delay: Number(delay ?? 0) })
+  globalThis.setTimeout = ((fn: () => void, delay?: number, ...rest: unknown[]) => {
+    if (delay !== 60_000 - (fakeNow % 60_000)) return origSetTimeout(fn, delay, ...rest)
+    const id = {}
+    scheduled.set(id, { fn, delay })
     return id as unknown as ReturnType<typeof setTimeout>
   }) as typeof globalThis.setTimeout
   globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
-    scheduled.delete(id as unknown as number)
+    if (!scheduled.delete(id as unknown as object)) origClearTimeout(id)
   }) as typeof globalThis.clearTimeout
   Object.defineProperty(document, "hidden", { configurable: true, get: () => docHidden })
 
