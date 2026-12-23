@@ -182,6 +182,10 @@ export const phoneFilesStyles = `
   .terminal-os .phone-files-navigation .files-switch { margin-block: var(--density-gap); }
   .terminal-os .phone-file-row [aria-pressed=true] { background: var(--surface-selected); }
   .terminal-os .files-window .files-viewer-pane { padding-bottom: var(--phone-prompt-reserve,4rem); box-sizing: border-box; }
+  .terminal-os .phone-files-preview-bar { display: flex; align-items: center; gap: var(--density-gap); flex: 0 0 auto; min-width: 0; padding-inline: var(--density-pad-block) var(--density-pad-inline); border-bottom: var(--rule); }
+  .terminal-os .phone-files-preview-back { display: inline-flex; align-items: center; gap: var(--density-pad-block); flex: 0 0 auto; min-height: var(--touch-target); padding: 0 var(--density-pad-block); background: transparent; color: var(--ink); border: 0; font: inherit; font-weight: 500; }
+  .terminal-os .phone-files-preview-back .icon { width: var(--nav-icon-size); height: var(--nav-icon-size); flex: none; }
+  .terminal-os .phone-files-preview-name { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; color: var(--ink); }
   .terminal-os .files-toolbar, .terminal-os .files-path { overflow-x: auto; flex-wrap: nowrap; flex-shrink: 0; }
   .terminal-os .files-toolbar { padding-inline: var(--density-pad-inline) 0; scroll-padding-inline-end: calc(var(--density-gap) * 2); }
   .terminal-os .files-toolbar::after { content: ""; flex: 0 0 calc(var(--density-gap) * 2); }

@@ -10,6 +10,7 @@ import { useFastTouchTap } from "../../use-fast-touch-tap.js"
 import { useServiceHistory } from "../use-service-history.js"
 import type { EntryContext } from "./files-entry.js"
 import { EntryGlyph } from "./files-entry.js"
+import { nameOf } from "./file-viewer-shared.js"
 import { folderLoading, type FolderRead } from "./use-folders.js"
 
 type Place = { folder: string; active: string | null }
@@ -71,6 +72,12 @@ export const PhoneFiles = memo(function PhoneFiles({ folder, active, read, conte
       {folderLoading(read) && <LoadingMark />}
       {!read.listing && read.refusal && <p role="alert">{read.refusal}</p>}
     </div>
-    {active && <div className="files-viewer-pane">{viewer}</div>}
+    {active && <div className="files-viewer-pane">
+      <div className="phone-files-preview-bar" data-phone-files-preview-bar>
+        <ActionControl action="files.navigate"><button type="button" className="phone-files-preview-back" data-phone-files-preview-back onClick={() => { if (back) back(); else restore({ folder, active: null }) }} aria-label="Back to files"><Icon name="arrow-left" /><span>Back</span></button></ActionControl>
+        <span className="phone-files-preview-name" data-phone-files-preview-name title={active}>{nameOf(active)}</span>
+      </div>
+      {viewer}
+    </div>}
   </div>
 })
