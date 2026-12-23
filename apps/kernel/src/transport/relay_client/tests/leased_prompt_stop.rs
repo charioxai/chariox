@@ -422,8 +422,48 @@ impl Worker {
     }
 }
 
+fn new_router(app: &Arc<Mutex<DaemonApp>>) -> crate::runtime::router::CommandRouter {
+    crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(app), 4)
+}
+
+/// What the home's program runs on. A program that ends takes its background work with it, and so
+/// does this.
+struct HomeProgram(Option<tokio::runtime::Runtime>);
+
+impl HomeProgram {
+    fn start() -> Self {
+        Self(Some(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(32 * 1024 * 1024)
+                .build()
+                .expect("the home's runtime should build"),
+        ))
+    }
+
+    /// Everything `work` starts belongs to the home.
+    async fn run<F: std::future::Future>(&self, work: F) -> F::Output {
+        let runtime = self.0.as_ref().expect("the home should be running");
+        let mut work = std::pin::pin!(work);
+        std::future::poll_fn(|context| {
+            let _home = runtime.enter();
+            work.as_mut().poll(context)
+        })
+        .await
+    }
+}
+
+impl Drop for HomeProgram {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
 /// A home kernel with one agent leased from a scripted worker, joined by a real relay.
 struct StopWorld {
+    home: HomeProgram,
     worker: Arc<std::sync::Mutex<Worker>>,
     app: Arc<Mutex<DaemonApp>>,
     router: crate::runtime::router::CommandRouter,
@@ -629,9 +669,11 @@ impl StopWorld {
         home_config.relay_request_timeout_ms = 2_000;
         // As in the product: the sweep that tells a worker what it is still owed runs.
         home_config.room_agent_tools = true;
-        let app = Arc::new(Mutex::new(
-            DaemonApp::bootstrap(home_config).expect("home should bootstrap"),
-        ));
+        let home = HomeProgram::start();
+        let app = home
+            .run(async { DaemonApp::bootstrap(home_config).expect("home should bootstrap") })
+            .await;
+        let app = Arc::new(Mutex::new(app));
         let (session_id, agent_id, attachment_id) = {
             let mut app = app.lock().await;
             let (session, agent) = crate::app::KernelSessionService::new(&mut app)
@@ -669,9 +711,9 @@ impl StopWorld {
             )
         };
         worker.lock().unwrap().home = (session_id.clone(), agent_id.clone());
-        let router =
-            crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+        let router = home.run(async { new_router(&app) }).await;
         Self {
+            home,
             worker,
             app,
             router,
@@ -696,7 +738,7 @@ impl StopWorld {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let command =
             KernelCommand::from_local_request(format!("stop-{number}"), None, None, &request);
-        self.router.dispatch(command, request).await
+        self.home.run(self.router.dispatch(command, request)).await
     }
 
     /// Sends one message and returns its prompt id.
@@ -819,9 +861,10 @@ impl StopWorld {
         let number = 1 + self
             .sweeps
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.router
-            .runtime_state()
-            .sweep_agent_lifecycle_at_for_test(crate::session::unix_epoch_ms() + number * 3_600_000)
+        let state = self.router.runtime_state();
+        let at = crate::session::unix_epoch_ms() + number * 3_600_000;
+        self.home
+            .run(state.sweep_agent_lifecycle_at_for_test(at))
             .await
             .expect("the sweep should run");
     }
@@ -829,6 +872,7 @@ impl StopWorld {
     /// The home's program ends and starts again on what it stored.
     async fn restart_home(self) -> Self {
         let Self {
+            home,
             worker,
             app,
             router,
@@ -847,11 +891,15 @@ impl StopWorld {
             (app.config().clone(), app.durable_state_store())
         };
         store.fence_writer().unwrap();
-        drop((app, router, store));
-        // Background work of the ended home still holds its state for a moment.
+        drop((home, app, router, store));
+        let home = HomeProgram::start();
+        // Work the ended home was in the middle of still holds its state for a moment.
         let start = Instant::now();
         let mut app = loop {
-            match DaemonApp::bootstrap(config.clone()) {
+            match home
+                .run(async { DaemonApp::bootstrap(config.clone()) })
+                .await
+            {
                 Ok(app) => break app,
                 Err(error) if error.to_string().contains("already owned") => {
                     assert!(
@@ -871,9 +919,9 @@ impl StopWorld {
             ))
             .expect("the person attaches again");
         let app = Arc::new(Mutex::new(app));
-        let router =
-            crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+        let router = home.run(async { new_router(&app) }).await;
         Self {
+            home,
             worker,
             app,
             router,
