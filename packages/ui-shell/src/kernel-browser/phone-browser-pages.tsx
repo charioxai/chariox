@@ -14,8 +14,9 @@ const TILE_SWIPE_RATIO = 1.5
 const TILE_SWIPE_DISMISS_PX = 64
 
 const browserControlsUrlCounts = new WeakMap<HTMLElement, number>()
+const browserControlsAddressCounts = new WeakMap<HTMLElement, number>()
 
-function acquireDatasetFlag(counts: WeakMap<HTMLElement, number>, element: HTMLElement, key: "phoneBrowserUrl"): () => void {
+function acquireDatasetFlag(counts: WeakMap<HTMLElement, number>, element: HTMLElement, key: "phoneBrowserUrl" | "phoneBrowserAddress"): () => void {
   const next = (counts.get(element) ?? 0) + 1
   counts.set(element, next)
   element.dataset[key] = "true"
@@ -71,7 +72,7 @@ export const phoneBrowserStyles = `
   .terminal-os .phone-browser-inline-header > .phone-browser-url-edit { inset: var(--density-radius) var(--density-gap); }
   .terminal-os :is(.phone-controls, .phone-browser-inline-header) > .phone-browser-url-edit.phone-browser-url-edit:not([data-editing]) { opacity: 0; pointer-events: none; }
   /* Under the open field the row is not drawn: its corners and shadows would show around the field's own. */
-  .terminal-os :is(.phone-controls, .phone-browser-inline-header):has(> .phone-browser-url-edit[data-editing]) > :not(.phone-browser-url-edit) { opacity: 0; }
+  .terminal-os :is(.phone-controls, .phone-browser-inline-header)[data-phone-browser-address] > :not(.phone-browser-url-edit) { opacity: 0; }
   .terminal-os .phone-browser-history { flex: none; display: flex; align-items: center; padding: 0; overflow: hidden; }
   .terminal-os .phone-browser-history button {
     display: grid; place-items: center; width: var(--touch-target); height: var(--touch-target); padding: 0;
@@ -302,6 +303,9 @@ export function PhoneBrowserPages({
     if (!target || !portal.active) return
     return acquireDatasetFlag(browserControlsUrlCounts, target, "phoneBrowserUrl")
   }, [portal.target, portal.active])
+  useLayoutEffect(() => {
+    if (portal.target && portal.active && editing) return acquireDatasetFlag(browserControlsAddressCounts, portal.target, "phoneBrowserAddress")
+  }, [portal.target, portal.active, editing])
 
   useLayoutEffect(() => {
     if (portal.target) return
@@ -605,7 +609,7 @@ export function PhoneBrowserPages({
   return <>
     {portal.target
       ? (portal.active ? createPortal(<>{historyButtons}{urlBlob}{tabsButton}{urlField}</>, portal.target) : null)
-      : <div className="phone-browser-inline-header">{tabsButton}{historyButtons}{urlBlob}{urlField}</div>}
+      : <div className="phone-browser-inline-header" data-phone-browser-address={editing || undefined}>{tabsButton}{historyButtons}{urlBlob}{urlField}</div>}
     {/* The shell's Window menu lists these actions; its back gesture and Escape use the history pair. */}
     <button type="button" hidden data-phone-service-menu data-phone-service-action aria-label={`Tabs (${tabBadge})`} onClick={() => setOpen(true)}>Tabs</button>
     <button type="button" hidden data-phone-service-action aria-label="Reload" disabled={!current} onClick={onReload}>Reload</button>

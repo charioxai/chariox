@@ -10361,7 +10361,8 @@ test("1394 Wave 100: materialSurfaces, phoneBrowserStyles, agentsPanelMoreStyles
   assert.deepEqual(parts(), atRest, "the row under the field stays as it is")
   assert.ok(controls.querySelector(".phone-browser-url-edit input") === field, "the field is not made anew")
   assert.equal(controls.querySelector<HTMLElement>(".phone-browser-url-edit")!.dataset.editing, "true")
-  assert.match(phoneBrowserStyles, /:has\(> \.phone-browser-url-edit\[data-editing\]\) > :not\(\.phone-browser-url-edit\) \{ opacity: 0; \}/, "the covered row does not show around the field")
+  assert.equal(controls.dataset.phoneBrowserAddress, "true")
+  assert.match(phoneBrowserStyles, /\[data-phone-browser-address\] > :not\(\.phone-browser-url-edit\) \{ opacity: 0; \}/, "the covered row does not show around the field")
   assert.doesNotMatch(phoneBrowserStyles, /phone-browser-editing/)
 
   await act(async () => root.render(
@@ -10370,6 +10371,7 @@ test("1394 Wave 100: materialSurfaces, phoneBrowserStyles, agentsPanelMoreStyles
     </div>,
   ))
   assert.equal(controls.dataset.phoneBrowserUrl, undefined)
+  assert.equal(controls.dataset.phoneBrowserAddress, undefined)
 })
 
 test("1394 Wave 101: Desktop memoizes with stable beginSwap, tabDrag, and placement references so unchanged WindowView skips re-renders", async t => {
