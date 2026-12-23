@@ -59,6 +59,10 @@ export const BrowserDialog = memo(function BrowserDialog({ dialog, controller, v
     setHost(theme)
     return () => { theme.remove(); style.remove() }
   }, [viewport])
+  // Around an offer the temporary host lets the page take the clicks.
+  useLayoutEffect(() => {
+    if (host?.hasAttribute("data-browser-dialog-theme")) host.setAttribute("data-browser-dialog-theme", savePassword ? "beside" : "")
+  }, [host, savePassword])
   useEffect(() => {
     if (!host || dialog.kind !== "prompt") return
     const input = promptRef.current

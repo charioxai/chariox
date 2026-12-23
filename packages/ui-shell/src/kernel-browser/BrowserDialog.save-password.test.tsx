@@ -100,8 +100,30 @@ test("save_password BrowserDialog waits beside the page without stealing focus o
 
   // CSS rules keep the offer compact in the bottom-right corner and transparent to pointer events while keeping the card interactive.
   assert.match(screenshotStyles, /\.terminal-os \.shell-overlay\.kernel-browser-offer-layer\s*\{[^}]*place-items:\s*end end[^}]*pointer-events:\s*none/)
-  assert.match(screenshotStyles, /\[data-browser-dialog-theme\]:has\(>\s*\.kernel-browser-offer-layer\)\s*\{[^}]*pointer-events:\s*none/)
+  assert.match(screenshotStyles, /\[data-browser-dialog-theme="beside"\]\s*\{[^}]*pointer-events:\s*none/)
   assert.match(screenshotStyles, /\.terminal-os \.kernel-browser-offer-layer\s*>\s*\.kernel-browser-dialog\s*\{[^}]*pointer-events:\s*auto/)
+})
+
+test("outside the shell only the host of an offer is marked to let the page take the clicks", async (t) => {
+  const viewport = document.createElement("div"), host = document.createElement("div")
+  document.body.append(viewport, host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    viewport.remove()
+    host.remove()
+  })
+  const controller = { answerDialog: async () => {} } as unknown as KernelBrowserController
+  const show = (kind: "save_password" | "confirm") => act(async () => {
+    const dialog: KernelBrowserDialog = { dialog_id: `dlg-${kind}`, tab_id: "tab-1", generation: 1, document_id: "doc-1", kind, message: "Question", origin: "http://a.test" }
+    root.render(<BrowserDialog dialog={dialog} controller={controller} viewport={viewport} />)
+  })
+  const mark = () => viewport.querySelector("[data-browser-dialog-theme]")?.getAttribute("data-browser-dialog-theme")
+
+  await show("save_password")
+  assert.equal(mark(), "beside")
+  await show("confirm")
+  assert.equal(mark(), "")
 })
 
 test("modal BrowserDialog (confirm) still takes focus and dismisses on backdrop press", async (t) => {
