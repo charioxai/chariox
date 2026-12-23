@@ -1547,7 +1547,7 @@ New `/goal` no longer invokes `planner-worker-reviewer`. Existing templates,
 `/loop` and workflow history remain available. Legacy records without trustworthy
 command provenance continue draining and require explicit owner adoption:
 `/goal adopt <run-id> <owner-confirmed objective>` on the authoritative ordinary
-entry agent. Adoption atomically fences the run ID, records its original
+entry agent, from the owner or an agent that acts for the owner. Adoption atomically fences the run ID, records its original
 invocation reference, and tracks the existing run/nodes as covered obligations.
 It never replays a template launch. Completed/cancelled runs stay terminal;
 restart retains the migration receipt, source cursors and finite check-in.

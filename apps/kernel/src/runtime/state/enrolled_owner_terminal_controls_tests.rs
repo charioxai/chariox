@@ -462,6 +462,28 @@ impl GoalRoom {
             .find_map(|prompt| Some(prompt.pending_goal()?.objective.clone()))
     }
 
+    /// Changes the one message that waits, as its sender can.
+    fn edit_waiting(&self, prompt: &str) -> Result<LocalDaemonResponse, DaemonError> {
+        let owned = &self.room.state.owned;
+        let session = owned
+            .session_store
+            .get_session(&self.room.session_id)
+            .unwrap();
+        let (_, queued) = owned
+            .prompt_state_owner
+            .state_parts(&session, &self.room.agent_id);
+        self.room.harness.dispatch_with_caller(
+            LocalDaemonRequest::UpdateQueuedPrompt(crate::local::UpdateQueuedPromptRequest {
+                session_id: self.room.session_id.clone(),
+                attachment_id: self.attachment_id.clone(),
+                target_agent_id: self.room.agent_id.clone(),
+                prompt_id: queued[0].id().into(),
+                prompt: prompt.into(),
+            }),
+            self.caller.clone(),
+        )
+    }
+
     fn goal_task(&self) -> crate::durable_state::agent_lifecycle::AgentTaskExecution {
         self.room
             .state
@@ -485,12 +507,23 @@ fn row_1455_an_agent_starts_edits_and_cancels_a_goal_with_its_own_attachment() {
         start.send("/goal finish the drill").unwrap();
         assert_eq!(start.waiting_goal().as_deref(), Some("finish the drill"));
 
+        let edit = GoalRoom::new(&format!("row-1455-edit-{name}"), class, "kernel-owner");
+        edit.keep_agent_busy();
+        edit.send("look at the drill").unwrap();
+        edit.edit_waiting("/goal finish the drill").unwrap();
+        assert_eq!(edit.waiting_goal().as_deref(), Some("finish the drill"));
+
         let control = GoalRoom::new(&format!("row-1455-control-{name}"), class, "kernel-owner");
         control.room.give_goal();
         control.send("/goal edit finish the drill twice").unwrap();
         assert_eq!(
             control.goal_task().goal.unwrap().objective,
             "finish the drill twice"
+        );
+        control.send("/goal pause").unwrap();
+        assert_eq!(
+            control.goal_task().state,
+            crate::durable_state::agent_lifecycle::ExecutionState::Blocked
         );
         control.send("/goal cancel").unwrap();
         assert_eq!(
@@ -555,4 +588,24 @@ fn row_1455_words_nobody_submitted_and_other_callers_start_no_goal() {
         refused(host.send(prompt).map(|_| String::new()), "the host");
     }
     assert_eq!(host.waiting_goal(), None);
+}
+
+/// Row 2006: the private connection of a request for raised rights names the owner as the room does.
+#[test]
+fn row_2006_raised_rights_reach_a_goal_of_a_room_made_before_enrollment() {
+    let goal = GoalRoom::new("row-2006", Class::ExternalAgent, "kernel-owner");
+    goal.give_goal();
+    let state = &goal.room.state;
+    let source = state
+        .attach_external_sudo_source(&goal.room.session_id, "kernel-owner")
+        .unwrap();
+    let request = crate::local::SubmitPromptRequest {
+        session_id: goal.room.session_id.clone(),
+        attachment_id: source.id().into(),
+        target_agent_id: Some(goal.room.agent_id.clone()),
+        prompt: "/goal edit finish the drill twice".into(),
+        attachments: vec![],
+    };
+    let control = state.prepare_goal_control(&request, "kernel-owner");
+    assert!(control.unwrap().is_some());
 }

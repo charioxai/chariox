@@ -47,7 +47,7 @@ impl KernelRuntimeState {
             || !super::agent_goal_runtime::may_control_goals(&attachment, &owner)
         {
             return Err(crate::durable_state::agent_lifecycle::error(
-                "only the room owner terminal can cancel an agent's wait or timer",
+                "only the room owner can cancel an agent's wait or timer",
             ));
         }
         Ok(owner)
