@@ -16,13 +16,13 @@ export const uninstallAppConfirmStyles = `
 @media (max-width: 700px) {
   .terminal-os .shell-overlay > .uninstall-app-popup[data-phone-sheet] {
     position: fixed;
-    inset: auto 0 0 !important;
-    width: 100% !important;
+    inset: auto calc(var(--px) * -1) 0 !important;
+    width: calc(100% + var(--px) * 2) !important;
     max-width: none;
     height: fit-content;
     margin: 0;
-    border: 0;
-    border-top: var(--rule);
+    border: var(--rule);
+    border-bottom-color: transparent !important;
     border-radius: calc(var(--density-gap) * 2) calc(var(--density-gap) * 2) 0 0;
     background: var(--panel);
     color: var(--ink);

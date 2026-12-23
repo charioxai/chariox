@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import "./test-dom.js"
 import assert from "node:assert/strict"
+import { readdirSync, readFileSync } from "node:fs"
 import test from "node:test"
 import { setBatteryMode } from "./battery-mode.js"
 import { leaveMoving, stopLeaving } from "./phone-leave.js"
@@ -126,4 +127,23 @@ test("row 1394: the line of a rounded phone sheet has the same width on every si
       assert.deepEqual(declared(phoneWorkSheetStyles, sheet, "width"), ["calc(100% + var(--px) * 2) !important"], "the side lines stand outside the screen")
     }
   } finally { page.remove() }
+})
+
+test("row 1394: every style file that places a rounded phone sheet itself keeps its side lines outside the screen", () => {
+  const source = new URL("../../src/", import.meta.url), placed: string[] = []
+  for (const file of readdirSync(source, { recursive: true, encoding: "utf8" })) {
+    if (!/\.tsx?$/.test(file) || /\.test\./.test(file)) continue
+    for (const [, selector, body] of readFileSync(new URL(file, source), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}`;]+)\{([^{}]*)\}/g)) {
+      // The rule of a surface inside a sheet, of a pseudo-element or of the square dialog places no rounded sheet.
+      if (!/\[data-phone-sheet\]\)?$/.test(selector!.trim()) || /dialog\.ds-modal/.test(selector!)) continue
+      const rule = `${file}: ${selector!.trim()}`
+      for (const [, property, value] of body!.matchAll(/(?:^|;)\s*([a-z-]+)\s*:\s*([^;]+)/g)) {
+        if (property === "inset") { placed.push(file); assert.equal(value!.replace(/var\([^()]*\)/g, "v").replace(/calc\([^()]*\)/g, side => side === "calc(v * -1)" ? "outside" : "v").split(/\s+/)[1], "outside", rule) }
+        if (property === "width") assert.equal(value!.trim(), "calc(100% + var(--px) * 2) !important", rule)
+        if (/^(left|right|inset-inline.*|margin-(left|right|inline.*)|border-(top|right|bottom|left|inline|block|width)(-width)?)$/.test(property!)) assert.fail(`${rule} sets ${property}`)
+        if (property === "border") assert.equal(value!.trim(), "var(--rule)", rule)
+      }
+    }
+  }
+  assert.deepEqual(placed.sort(), ["terminal-os/notification-center/notification-center-styles.ts", "terminal-os/phone-work-sheet-styles.ts", "terminal-os/programs/app-view-styles.ts", "terminal-os/uninstall-app-confirm-styles.ts"])
 })
