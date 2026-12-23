@@ -53,6 +53,27 @@ impl KernelRuntimeState {
         }
     }
 
+    /// Calls from before row 1967 left their words in the Room; after the first start there are none.
+    pub(super) async fn take_out_old_call_words(&self) {
+        let Some(bound) = self.owned.calls.call_agent_ref() else {
+            return;
+        };
+        let history = self.owned.operational_history_store.clone();
+        let cleaned =
+            tokio::task::spawn_blocking(move || history.take_out_old_call_turns(&bound.session_id))
+                .await;
+        let error = match cleaned {
+            Ok(Ok(_)) => return,
+            Ok(Err(error)) => error.to_string(),
+            Err(error) => error.to_string(),
+        };
+        crate::logging::warn_with_fields(
+            "calls.agent",
+            "the words of old calls could not be taken out of the call agent's Room",
+            serde_json::json!({ "error": error }),
+        );
+    }
+
     /// "The text of this call is in Recents", once for each call.
     pub(super) fn show_call_in_room(&self, session_id: &str, agent_id: &str, call: &CallSnapshot) {
         let key = format!("call-room:{}", call.call_id);
