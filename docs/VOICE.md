@@ -509,3 +509,25 @@ it back with Whisper (no human ears required):
 | `AP-11` | P4 | Call audio + VoLTE on O2 and Vodafone — `BLOCKED: device` (awaiting OnePlus 6). |
 | `AP-12` | P4 | On-device TTS speed on Snapdragon 845 — `BLOCKED: device` (awaiting OnePlus 6). |
 | `AP-13` | P4 | Kiosk mic under phoc + PipeWire — `BLOCKED: device` (awaiting OnePlus 6). |
+
+## The owner's voice on calls (row 1409)
+
+A phone number can be faked. When a call comes from the owner's number, the machine compares the caller's voice with the
+owner's and gives the call agent a hint if it is another voice. **The hint only makes the agent more careful. A voice that
+fits gives no right and changes no answer:** a recording or a copy of the owner's voice often fits too.
+
+- **Off until the owner records their voice** in Settings > Voice (20 s of speech). Only calls from the owner's number are
+  compared; other people's voices never are. It needs the phone's speech runtime (`CHARIOX_PHONE_STT_RUNTIME`).
+- **When:** after a pause, once the caller has said 5 s, on the last 5 to 10 s of speech. Two results in a row must say
+  "another voice". A voice that fits later in the call takes the hint back. A failed or unsure check changes nothing.
+- **What happens:** the agent treats the caller as unknown and takes a message, and never mentions the voice to them. The
+  call's transcript gets a note for the owner (`calls/caller_voice.rs`).
+- **The voice print is personal data.** It is one private file (`0600`) under `<private runtime state>/owner-voice/`,
+  outside the database. No answer, log, diagnostic file or copy to another machine contains it, and recordings are never
+  stored. Deleting it removes the file and, with the last one, the model. A backup program that reads the whole disk
+  would copy the file; Chariox cannot prevent that.
+- **Model:** 3D-Speaker CAM++ zh-en for sherpa-onnx (Apache-2.0), 28,281,165 bytes, checked against its SHA-256, fetched
+  with the first recording. It runs in its own process with low priority and leaves memory after five idle minutes.
+- **Measured on open recordings over a simulated phone line, 10 s of speech:** another voice was noticed in 83 of 100
+  tries; the owner was called another voice in 1 of 879. A 5 minute call used 13 s of processor time on an arm64 server.
+  Not measured: real calls, the phone's own speed, heat and battery, a voice with a cold, children, siblings.

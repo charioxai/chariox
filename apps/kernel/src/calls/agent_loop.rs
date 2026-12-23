@@ -1368,6 +1368,8 @@ pub trait DuplexConversation: Send {
     fn next_speech(&mut self, caller_speaking: bool) -> Option<String>;
     /// After each caller frame: what it led to, and whether the agent's voice is still playing.
     fn on_event(&mut self, event: &CallLoopEvent, agent_speaking: bool);
+    /// The caller's side of the line, 20 ms at a time, and whether it carried speech.
+    fn on_caller_sound(&mut self, _frame: &[u8], _voiced: bool) {}
     /// A step of a reply's response time, as the loop reaches it (row 1334).
     fn on_stage(&mut self, _stage: LoopStage) {}
     /// Optional wakeup signaled when new agent speech is queued so the cascade loop starts TTS

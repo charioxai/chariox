@@ -22,6 +22,8 @@ fn voice_dictation_partial_shapes_roundtrip() {
         serde_json::json!({"Voice": {"command": {"op": "speak_agent_answer", "session_id": "sess-1", "agent_id": "agent-1", "prompt_id": "prompt-1"}}}),
         serde_json::json!({"Voice": {"command": {"op": "read_audio_chunk", "utterance_id": "utt-1", "offset": 0}}}),
         serde_json::json!({"Voice": {"command": {"op": "cancel_speak", "utterance_id": "utt-1"}}}),
+        serde_json::json!({"Voice": {"command": {"op": "record_owner_voice", "upload_id": "rec-1"}}}),
+        serde_json::json!({"Voice": {"command": {"op": "delete_owner_voice"}}}),
         serde_json::json!({"Voice": {"command": {"op": "capabilities"}}}),
         serde_json::json!({"Voice": {"command": {"op": "bind_app_provider", "installation_id": "app-1", "provider_id": "openai"}}}),
         serde_json::json!({"Dictation": {"command": {"op": "transcribe_partial", "upload_id": "rec-1"}}}),
@@ -49,7 +51,8 @@ fn voice_dictation_partial_shapes_roundtrip() {
                         "voice": null,
                         "language": "en",
                         "local_supported": true,
-                        "live_voice": {"mode": "auto", "provider": "openai", "voice": "marin"}
+                        "live_voice": {"mode": "auto", "provider": "openai", "voice": "marin"},
+                        "owner_voice": {"recorded_at_ms": 1766440800000_u64}
                     }
                 }
             }

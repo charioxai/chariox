@@ -804,6 +804,8 @@ export class FakeKernel implements KernelLink {
   emitVoiceConversation(conversationId: string, data: Record<string, unknown>) {
     this.emit({ event: "kernel_resource_changed", resource: "voice_conversation", params: { conversation_id: conversationId }, revision: JSON.stringify(data), body: { snapshot: { data } } } as unknown as KernelEventRecord)
   }
+  /** The person's own voice on this machine; undefined on one that cannot check it. */
+  ownerVoice: { recorded_at_ms: number | null; failure?: string } | undefined
   private async answerVoice(command: Record<string, unknown>) {
     if (this.statusValue.state === "ready" && this.statusValue.protocol !== null && this.statusValue.protocol < 603) {
       throw new Error("unknown variant `Voice`")
@@ -828,11 +830,17 @@ export class FakeKernel implements KernelLink {
               : state.model === "failed"
                 ? { state: "failed", reason: state.reason }
                 : { state: state.model },
+            ...(this.ownerVoice ? { owner_voice: { recorded_at_ms: this.ownerVoice.recorded_at_ms } } : {}),
           },
         },
       },
     })
     switch (command.op) {
+      case "record_owner_voice":
+        if (this.ownerVoice?.failure) throw new Error(`refused (code=${this.ownerVoice.failure})`)
+        this.ownerVoice = { recorded_at_ms: Date.UTC(2026, 11, 22, 12) }
+        return status()
+      case "delete_owner_voice": this.ownerVoice = { recorded_at_ms: null }; return status()
       case "set_service": state.configured = true; state.service = command.service as typeof state.service; return status()
       case "clear_service": state.configured = false; state.service = "local"; return status()
       case "set_voice": state.voice = (command.voice as string | null) ?? null; return status()

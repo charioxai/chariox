@@ -109,6 +109,17 @@ pub struct VoiceStatus {
     pub local_supported: bool,
     /// The person's live voice choice for calls and conversations.
     pub live_voice: LiveVoiceSettings,
+    /// The person's own voice on calls from their number; `None` on a machine that cannot check it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_voice: Option<OwnerVoiceStatus>,
+}
+
+/// Whether this machine knows how the person sounds. The voice print itself is never sent anywhere.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerVoiceStatus {
+    /// `None` until the person records their voice: the check is off.
+    pub recorded_at_ms: Option<u64>,
 }
 
 /// Metadata returned once an utterance has been synthesized and buffered for chunked reading.
@@ -445,6 +456,7 @@ impl VoiceService {
                 .get(owner)
                 .cloned()
                 .unwrap_or_default(),
+            owner_voice: None,
         }
     }
 

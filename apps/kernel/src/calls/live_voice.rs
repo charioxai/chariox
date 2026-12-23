@@ -548,6 +548,7 @@ pub async fn run_live_voice(
                 let Some(frame) = frame else { break None };
                 let voiced = pcm16_rms_dbfs(&frame) > DEFAULT_SPEECH_THRESHOLD_DBFS;
                 conversation.time(|timer| timer.caller_frame(voiced, Instant::now()));
+                conversation.caller_sound(&frame, voiced);
                 if voiced {
                     caller_voiced_at = Some(Instant::now());
                     // The caller took the turn: held guidance shapes the voice's answer to it. A farewell is never
@@ -569,6 +570,13 @@ pub async fn run_live_voice(
             _ = tick.tick() => {
                 if tokio::time::Instant::now() >= deadline {
                     break None;
+                }
+                // It shapes the voice's next answer and is never a reason to speak.
+                if let Some(text) = conversation.take_quiet_guidance() {
+                    let guidance = DuplexGuidance::new(text);
+                    if let Err(error) = live.sessions.send_guidance(&live.owner_id, &live.session_id, guidance).await {
+                        break Some(error);
+                    }
                 }
                 if let Some(text) = conversation.take_speech() {
                     held = Some(match held.take() {

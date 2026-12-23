@@ -19,7 +19,7 @@ import { SETTINGS_COMMAND_EVENT, useSettingsCommands, type SettingsCommandEnvelo
 import { useCompact } from "./use-compact.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
-import { deviceLockResource, kernelRefusesDeviceLock, kernelSupportsDeviceLock, listedKernels, type ClientStorage, KernelToolLoading, KernelDictation, KernelId, type Navigator, OutlineKernel, type PendingKernelRemoval, type ProviderAccountsRegistry } from "@chariox/terminal-domain"
+import { deviceLockResource, kernelRefusesDeviceLock, kernelSupportsDeviceLock, listedKernels, type ClientStorage, KernelToolLoading, type DictationRecorder, KernelDictation, KernelId, type Navigator, OutlineKernel, type PendingKernelRemoval, type ProviderAccountsRegistry } from "@chariox/terminal-domain"
 import { kernelVoiceFor, type KernelVoice } from "@chariox/terminal-domain/voice"
 import { isDeviceSettingsSection, isSettingsSection, loadSettingsSection, lookKit, saveSettingsSection, settingsSections, type DeviceSettingsSection, type SettingsSection, type WorkspaceSettingsSection } from "@chariox/terminal-os-model"
 import { areaStatusOf, useDeviceSettingsHost } from "./data/use-device-settings.js"
@@ -81,6 +81,8 @@ export type SettingsServices = {
   readonly dictation: KernelDictation
   readonly voice?: KernelVoice
   readonly voiceNavigator?: Pick<Navigator, "openViewLink">
+  /** The device's microphone, where it has one: recording one's own voice for calls. */
+  readonly microphone?: DictationRecorder | undefined
   /** Present where the phone kernel's designated Call agent can be configured in Settings. */
   readonly callNavigator?: Pick<Navigator, "launch" | "watchKernelResource" | "requestKernel">
   /** Per-machine tool loading settings for Assistants and Room agents. */

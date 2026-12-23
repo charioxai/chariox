@@ -15,6 +15,7 @@ export const settingsWindowStyles = `
 .terminal-os .settings-window > .nav-row-primary .icon:last-child { margin-left: auto; }
 .terminal-os [data-menu-anchor] { display: inline-flex; align-items: center; color: var(--muted); }
 .terminal-os [data-dictation-settings] .nav-row-compact { min-height: var(--density-row); padding-inline: 0; border-radius: 0; border-bottom: var(--rule); }
+.terminal-os [data-owner-voice] .status-row { min-height: calc(var(--ui-text) * 3 + var(--density-pad-block) * 2); }
 .terminal-os [data-dictation-settings] .nav-row-compact > .nav-row-count, .terminal-os [data-empty-apps] { color: var(--muted); }
 .terminal-os [data-empty-apps] { text-align: left; }
 .terminal-os [data-dictation-settings] [role="status"].nav-row { border-bottom: 0; color: var(--muted); }

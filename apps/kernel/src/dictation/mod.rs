@@ -438,6 +438,17 @@ impl DictationService {
         let _ = inner.uploads.take(owner, upload_id);
     }
 
+    /// Hands over a finished recording for something other than transcription; it is not kept here.
+    pub(crate) fn take_recording(
+        &self,
+        owner: &str,
+        upload_id: &str,
+    ) -> Result<Vec<u8>, DaemonError> {
+        let mut inner = self.lock();
+        inner.partials.clear(owner, upload_id);
+        inner.uploads.take(owner, upload_id).map_err(audio_refusal)
+    }
+
     fn status(&self, owner: &str) -> DictationStatus {
         let inner = self.lock();
         let model = if self.model_ready() {
