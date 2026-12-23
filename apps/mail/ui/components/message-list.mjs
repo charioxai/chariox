@@ -254,6 +254,21 @@ export function createMessageListView({
     },
   });
 
+  // A refresh builds the rows anew. A press that began on a row before it and ends after it still belongs to that email.
+  let pressed = null;
+  // The browser itself sends no click then. A finger is looked up when it is lifted and needs no help.
+  listEl?.addEventListener('pointerdown', ({ target, button, pointerType, clientX, clientY }) => {
+    const row = button === 0 && pointerType !== 'touch' && target.closest?.('.msg-row');
+    pressed = row ? { row, clientX, clientY, control: ['input', '.star-btn'].find((name) => target.closest(name)) } : null;
+  });
+  listEl?.addEventListener('pointerup', ({ clientX, clientY }) => {
+    const press = pressed;
+    pressed = null;
+    if (!press || press.row.isConnected || Math.hypot(clientX - press.clientX, clientY - press.clientY) > 8) return;
+    const row = [...listEl.children].find((each) => each.dataset.messageId === press.row.dataset.messageId);
+    (press.control ? row?.querySelector(press.control) : row)?.click();
+  });
+
   bulkSelectAllEl?.addEventListener('change', () => {
     callbacks.onSelectAllToggle(Boolean(bulkSelectAllEl.checked));
   });
