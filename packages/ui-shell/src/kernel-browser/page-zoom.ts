@@ -4,6 +4,7 @@ import { phoneMediaQuery } from "@chariox/terminal-os-model"
 
 const MAX = 5, SLOP = 8, TAP_MS = 300, TAP_PX = 40, COLUMN_MARGIN = 8
 const INTERACTIVE = "a[href],button,input,textarea,select,label,summary,video,audio,canvas,[role=button],[role=link],[contenteditable]:not([contenteditable=false])"
+const LAYERS = ".kernel-browser-page-inputs, .kernel-browser-page-pointer"
 type Point = { readonly x: number; readonly y: number }
 type Rect = Point & { readonly width: number; readonly height: number }
 
@@ -14,7 +15,7 @@ const styleOf = (element: Element) => element.ownerDocument.defaultView!.getComp
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value))
 
 /** Pinch and double-tap zoom of a Browser page on the phone. The phone's own screens never zoom, so the page's layer is scaled inside
- * its surface (`--page-zoom`), and the surface keeps its size: the kernel's page is not laid out again. The mirrored page is a document of
+ * its surface, and the surface keeps its size: the kernel's page is not laid out again. The mirrored page is a document of
  * its own, nested frames too, so touches are read in each of them. Distances are read in screen px, which the zoom does not change. */
 export function bindPageZoom(root: HTMLElement) {
   const owner = root.ownerDocument.defaultView!
@@ -25,7 +26,13 @@ export function bindPageZoom(root: HTMLElement) {
   let press: { readonly id: number; readonly target: Element | null } | null = null, claimed = false
   const places = new Map<Window | HTMLElement, () => void>()
 
-  const paint = () => { frame = 0; if (scale === 1) root.style.removeProperty("--page-zoom"); else root.style.setProperty("--page-zoom", `translate(${x}px, ${y}px) scale(${scale})`) }
+  /** Written on the layers themselves: a value they inherit would make the browser style everything in the surface again for each picture. */
+  const paint = () => {
+    frame = 0
+    for (const layer of root.children) if (layer.matches(LAYERS)) (layer as HTMLElement).style.transform = scale === 1 ? "" : `translate3d(${x}px, ${y}px, 0) scale(${scale})`
+  }
+  // The agent's pointer can come while the page is zoomed.
+  const layers = new owner.MutationObserver(paint); layers.observe(root, { childList: true })
   /** Shows the page at `next`, never past its edges. Returns what the edges kept back. */
   const show = (next: number, left: number, top: number): Point => {
     scale = clamp(next, 1, MAX)
@@ -94,7 +101,7 @@ export function bindPageZoom(root: HTMLElement) {
   const startPinch = (event: TouchEvent) => {
     const two = pair(event.touches), at = inSurface(event.view as Window, two.client)
     pinch = { distance: two.distance, scale, at, page: { x: (at.x - x) / scale, y: (at.y - y) / scale }, screen: two.screen }
-    finger = null; tapped = null; claim()
+    finger = null; tapped = null; claim(); root.dataset.pageZoomHeld = ""
   }
   /** The browser tells a gesture to the document of its first finger. A second finger in another document gets no touchstart there: it first
    * shows in a move, and may be outside the page, on the address bar for one. */
@@ -144,7 +151,7 @@ export function bindPageZoom(root: HTMLElement) {
   }
   const end = (event: TouchEvent) => {
     const held = finger, now = event.timeStamp, touch = event.changedTouches[0]
-    if (pinch && event.touches.length < 2) { pinch = null; if (scale < 1.02) show(1, 0, 0) }
+    if (pinch && event.touches.length < 2) { pinch = null; delete root.dataset.pageZoomHeld; if (scale < 1.02) show(1, 0, 0) }
     if (event.touches.length > 0) return
     finger = null; tapped = null
     if (event.type === "touchend" && held && touch) {
@@ -193,7 +200,7 @@ export function bindPageZoom(root: HTMLElement) {
     for (const place of seen) if (!places.has(place)) wire(place)
     for (const [place, release] of places) if (!seen.has(place)) { release(); places.delete(place) }
   }
-  const reset = () => { stop(); pinch = null; finger = null; if (scale !== 1) { show(1, 0, 0); listen() } }
+  const reset = () => { stop(); pinch = null; delete root.dataset.pageZoomHeld; finger = null; if (scale !== 1) { show(1, 0, 0); listen() } }
   const sized = new ResizeObserver(() => { if (scale > 1) show(scale, x, y) }); sized.observe(root)
-  return { attach, reset, dispose() { reset(); if (frame) owner.cancelAnimationFrame(frame); paint(); sized.disconnect(); for (const release of places.values()) release(); places.clear() } }
+  return { attach, reset, dispose() { reset(); if (frame) owner.cancelAnimationFrame(frame); paint(); sized.disconnect(); layers.disconnect(); for (const release of places.values()) release(); places.clear() } }
 }
