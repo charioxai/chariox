@@ -1455,7 +1455,7 @@ test('the first copy built at registration is handed out when the page grew befo
    if(!reads++&&when==='read')resize();
    return {...state,root:'n1',nodes:[{id:'n1',parent:null,kind:'element',tag:'div',attrs:{}}]};
   };
-  mirror.frames={attach:async()=>({records:[],ops:[],opaque:[]}),drain:async()=>({ops:[],resources:[],changed:[]}),project:(_,source)=>source,opaqueBoxes:async()=>[]};mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.markClosedHosts=async()=>{};mirror.tiles=async()=>[];
+  mirror.frames={clear(){},attach:async()=>({records:[],ops:[],opaque:[]}),drain:async()=>({ops:[],resources:[],changed:[]}),project:(_,source)=>source,opaqueBoxes:async()=>[]};mirror.materialize=async()=>[];mirror.sheetOps=async()=>[];mirror.markClosedHosts=async()=>{};mirror.tiles=async()=>[];
   mirror.begin(stream,'scope',1);await stream.early;
   if(when==='wait')resize();
   const credit=after=>mirror.next(stream,{subscription_id:'s',generation:1,command_id:`c${after}`,after_sequence:after,wait_ms:0},'scope');
