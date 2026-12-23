@@ -29,7 +29,7 @@ ${shell} :is(.provider-menu,.session-flyout-panel)[data-has-list]:not([data-phon
 ${shell} :is(.provider-menu,.session-flyout-panel)[data-has-list]:not([data-phone-sheet])::before {
   content: "";
   position: absolute;
-  z-index: -1;
+  z-index: calc(var(--z-raised) * -1);
   inset: 0;
   border-radius: inherit;
   corner-shape: inherit;
