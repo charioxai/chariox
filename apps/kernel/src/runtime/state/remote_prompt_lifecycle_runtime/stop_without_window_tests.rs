@@ -518,7 +518,9 @@ async fn the_persons_stop_after_an_agents_stop_that_was_not_stored_is_the_person
             kind = crate::durable_prompt_state::DURABLE_PROMPT_STATE_EVENT_KIND,
         ))
         .expect("fault trigger should install");
-    stop_from(&lead_seat).expect_err("the agent hears that its stop was not stored");
+    stop_from(&lead_seat)
+        .map(drop)
+        .expect_err("the agent hears that its stop was not stored");
     database
         .execute_batch("DROP TRIGGER fail_the_stop;")
         .expect("fault trigger should go");
