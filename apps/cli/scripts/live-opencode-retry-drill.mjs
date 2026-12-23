@@ -113,7 +113,7 @@ try {
   for (const dir of Object.values(dirs)) await fs.mkdir(dir, { mode: 0o700 })
   endpoint.listen(0, '127.0.0.1')
   await once(endpoint, 'listening')
-  const config = { autoupdate: false, share: 'disabled', model: 'openai/gpt-4.1-mini',
+  const config = { autoupdate: false, share: 'disabled', model: 'openai/gpt-5.4-mini',
     permissions: [{ action: '*', resource: '*', effect: 'deny' }],
     providers: { openai: { settings: { apiKey: 'LOCAL-DRILL-NOT-A-REAL-KEY', baseURL: `http://127.0.0.1:${endpoint.address().port}/v1` } } } }
   await fs.mkdir(path.join(dirs.config, 'opencode'), { mode: 0o700 })
@@ -155,7 +155,7 @@ try {
   session = (await send(requests.createSessionRequest(dirs.workspace, dirs.workspace, 'opencode-retry', { provider: 'managed-dev-stub' }), 'SessionCreated')).session
   const attachment = (await send(requests.attachToSessionRequest(session.id, 'retry-drill'), 'SessionAttached')).attachment
   stage = 'agent-spawn'
-  const agent = (await send(requests.spawnAgentRequest(session.id, 'opencode', 'retry-provider', 'openai/gpt-4.1-mini', dirs.workspace,
+  const agent = (await send(requests.spawnAgentRequest(session.id, 'opencode', 'retry-provider', 'openai/gpt-5.4-mini', dirs.workspace,
     'low', 'build', 'required', undefined, undefined, undefined, 'default'), 'AgentSpawned')).agent
   client.onKernelEvent(event => {
     for (const text of terminalProviderOutputSnapshot([event], agent.id).statuses) {

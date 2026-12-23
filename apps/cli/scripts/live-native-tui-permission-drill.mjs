@@ -262,7 +262,7 @@ async function loadAgentHistoryEntries(client, sessionId, agentId) {
   const entries = []
   const agent = outline.agents?.find((entry) => entry.agent_id === agentId)
   for (const turn of agent?.turns ?? []) {
-    for (const row of turn.entries ?? []) {
+    for (const row of [...(turn.entries ?? []), ...(turn.summary ? [turn.summary] : [])]) {
       if (row?.entry) entries.push(row.entry)
     }
     for (const blob of turn.blobs ?? []) {

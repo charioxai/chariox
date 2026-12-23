@@ -5,6 +5,7 @@ import { mkdir, readFile, rm } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import { setTimeout as sleep } from "node:timers/promises"
+import { waitForScreenMatch } from "./lib/drill-runtime-helpers.mjs"
 import { historyOutlineRows } from "./lib/drill-history-outline.mjs"
 import { runOpenCodeMessage } from "./lib/native-tui-opencode-client.mjs"
 import { finalizeDrillArtifacts, prepareDrillArtifacts } from "./lib/drill-artifacts.mjs"
@@ -371,6 +372,19 @@ async function main() {
       "oc-a": { prompts: [markers.nativeA], outputs: [markers.nativeA] },
       "oc-b": { prompts: [markers.nativeB], outputs: [markers.nativeB] },
     })
+    // The Chariox window shows one agent at a time and only its latest lines, so each turn is looked at when it ends.
+    const waitUntilShown = async (expected) => {
+      for (const [alias, text] of Object.entries(expected)) {
+        await automationRequest(automationSocket, {
+          action: "workspace_shell_exec",
+          command: `agent focus ${agents.find((agent) => agent.alias === alias).id}`,
+        })
+        await automationRequest(automationSocket, { action: "switch_screen", screen: "agents" })
+        await waitForScreenMatch(screenCli, path.join(root, `chariox-${alias}.txt`), new RegExp(text), 20_000)
+        await waitForScreenMatch(alias === "oc-a" ? screenA : screenB, path.join(root, `native-${alias}.txt`), new RegExp(text), 20_000)
+      }
+    }
+    await waitUntilShown({ "oc-a": markers.nativeA, "oc-b": markers.nativeB })
     const badgeTransitions = {
       "oc-a": {
         before: await waitForAgentBadgeTone(automationSocket, "oc-a", "idle"),
@@ -404,25 +418,10 @@ async function main() {
       throw new Error("agent oc-b history was contaminated with oc-a markers")
     }
 
-    await automationRequest(automationSocket, { action: "switch_screen", screen: "agents" })
-    await sleep(1_000)
-    const cliLog = await readFile(logs.cli, "utf8").catch(() => "")
-    const expectedCliMarkers = Object.values(markers)
-    if (expectedCliMarkers.some((expected) => !cliLog.includes(expected))) {
-      throw new Error("observer Chariox CLI screen did not include all native and Chariox-submitted markers")
-    }
-    const tuiALog = await readFile(logs.a, "utf8").catch(() => "")
-    const tuiBLog = await readFile(logs.b, "utf8").catch(() => "")
-    for (const [label, log] of [["oc-a", tuiALog], ["oc-b", tuiBLog]]) {
-      const own = label === "oc-a" ? [markers.charioxA, markers.nativeA] : [markers.charioxB, markers.nativeB]
-      for (const expected of own) {
-        if (!log.includes(expected)) throw new Error(`${label} TUI log did not include ${expected}`)
-      }
-    }
-    const proxyALog = await readFile(logs.proxyA, "utf8").catch(() => "")
-    const proxyBLog = await readFile(logs.proxyB, "utf8").catch(() => "")
-    if (!proxyALog.includes(markers.nativeA) || !proxyBLog.includes(markers.nativeB)) {
-      throw new Error("native OpenCode prompts did not pass through both Chariox proxies")
+    await waitUntilShown({ "oc-a": markers.charioxA, "oc-b": markers.charioxB })
+    for (const [alias, proxyLog] of [["oc-a", logs.proxyA], ["oc-b", logs.proxyB]]) {
+      const prompts = (await readFile(proxyLog, "utf8")).match(/\] prompt: /g)?.length ?? 0
+      if (prompts !== 1) throw new Error(`${prompts} prompts passed through the proxy of ${alias}; expected its one native prompt`)
     }
 
     const stateResponse = await client.send(getSessionStateRequest(sessionId))
