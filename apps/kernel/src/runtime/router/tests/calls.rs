@@ -87,6 +87,32 @@ fn signal(harness: &LocalRouterTestHarness, signal: ModemSignal) {
     harness.block_on_test_task(async move { state.reconcile_calls(signal).await });
 }
 
+#[test]
+fn row_1876_a_modem_that_did_not_answer_in_time_is_looked_for_again() {
+    let harness = LocalRouterTestHarness::new();
+    let state = harness.runtime_state();
+    let changes = state.calls().changes();
+    let (modem, _) = state.calls().test_parts();
+    // A call rings while ModemManager is still too busy to list its modem, and no signal follows.
+    modem.simulate_incoming_call("0", "").unwrap();
+    modem.simulate_unanswered_lists(2);
+    let watcher = state.clone();
+    let _repeats = harness.block_on_test_task(async move {
+        tokio::spawn(async move { watcher.repeat_failed_modem_searches().await })
+    });
+    signal(&harness, ModemSignal::Modems);
+    assert_eq!(state.calls().modem_state(), CallModemState::NoModem);
+    let seen = changes.sequence();
+    wait_until(&harness, "the ringing card", || {
+        !ringing_cards(&harness, "phone").is_empty()
+    });
+    assert!(changes.sequence() > seen, "an open page hears of the modem");
+    assert!(matches!(
+        state.calls().modem_state(),
+        CallModemState::Watching { .. }
+    ));
+}
+
 fn audio_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();
     let mut pending = vec![root.to_path_buf()];

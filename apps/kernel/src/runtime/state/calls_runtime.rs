@@ -16,6 +16,14 @@ use std::borrow::Cow;
 
 /// A ringing call's card closes with the call; this only bounds a card whose call end was never seen.
 const RING_CARD_SECONDS: u64 = 180;
+/// How long a search for the voice modem that got no answer waits before each repeat.
+const MODEM_SEARCH_PAUSES: [std::time::Duration; 5] = [
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(4),
+    std::time::Duration::from_secs(8),
+    std::time::Duration::from_secs(16),
+];
 pub(crate) const CALL_CARD_TYPE: &str = "incoming_call";
 pub(crate) const CALL_OPERATION_PREFIX: &str = "call:";
 /// Why the call agent cannot take a call (refusals, the ringing call's `agent_unavailable` and the status).
@@ -1856,6 +1864,32 @@ impl KernelRuntimeState {
         }
     }
 
+    /// Looks for the voice modem again when a search got no answer: a modem service that is busy
+    /// starting may send no further signal. A machine whose service is away stops being asked.
+    pub(crate) async fn repeat_failed_modem_searches(&self) {
+        let mut searches = self.owned.calls.modem_searches();
+        let mut pauses = MODEM_SEARCH_PAUSES.iter();
+        loop {
+            let failed = *searches.borrow_and_update();
+            let pause = if failed { pauses.next() } else { None };
+            tokio::select! {
+                changed = searches.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    // A signal looked by itself.
+                    pauses = MODEM_SEARCH_PAUSES.iter();
+                }
+                () = async {
+                    match pause {
+                        Some(pause) => tokio::time::sleep(*pause).await,
+                        None => std::future::pending().await,
+                    }
+                } => self.reconcile_calls(ModemSignal::Modems).await,
+            }
+        }
+    }
+
     /// Follows ModemManager for the kernel's lifetime, on machines that have it.
     /// Device detection: a device pack that declares telephony says this machine has calls. Without any pack the
     /// old rule stands: ModemManager's tools being installed.
@@ -1877,6 +1911,7 @@ impl KernelRuntimeState {
                 }
                 tokio::select! {
                     () = follow_modem_manager("gdbus", |signal| self.reconcile_calls(signal)) => {},
+                    () = self.repeat_failed_modem_searches() => {},
                     () = self.keep_call_agent_ready() => {},
                 }
             }
@@ -1887,6 +1922,7 @@ impl KernelRuntimeState {
                         client,
                         |signal| self.reconcile_calls(signal),
                     ) => {},
+                    () = self.repeat_failed_modem_searches() => {},
                     () = self.keep_call_agent_ready() => {},
                 }
             }

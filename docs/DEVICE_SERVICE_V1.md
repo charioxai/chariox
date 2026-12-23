@@ -124,7 +124,7 @@ Ids of modems and calls are decimal digits. Methods not listed are `unsupported`
 | service | methods (params → result) | events | capabilities |
 |---|---|---|---|
 | `telephony` | `list_modems` → `[Modem]`; `list_calls {modem_id}` → `[Call]`; `dial {modem_id, number}` → `Call`; `accept {modem_id, call_id}` → `Call`; `hangup {modem_id, call_id}`; `send_dtmf {modem_id, call_id, tones}` | `modems`, `calls` (no data: the kernel lists again) | |
-| `sms` | `status` → `{sms_capable, modem_name, reason}`; `list_received` → `[Message]`; `send {number, text}` → `{handle}`; `delete {handle}` | `received` (a `Message`) | |
+| `sms` | `status` → `{sms_capable, modem_name, reason}`; `list_received` → `[Message]`; `send {number, text}` → `{handle}`; `delete {handle}` | `received` (a `Message`), `modem` (no data: the modem came, went or got ready; the kernel asks `status` and `list_received` again) | |
 | `audio` | `start_call_audio {call_id, audio_use}` → `Handle`; `stop_call_audio {call_id}`; `set_route {call_id, muted, speaker}`; `route {call_id}` → `{muted, speaker}` or `null`; `hand_to_person {call_id}`; `hand_to_kernel_voice {call_id}`; `feedback {event, urgency}` | | `audio.streams.alsa`, `audio.feedback` |
 | `camera` | `list_cameras` → `[Camera]`; `set_torch {enabled}`; `preview`, `photo`, `video {camera_id, width, height, zoom_tenths, flash, seconds?}` → `Capture` | | |
 | `sensors` | `proximity` → `{near}` | `proximity` | reserved: `sensors.ambient_light`, `sensors.orientation` |

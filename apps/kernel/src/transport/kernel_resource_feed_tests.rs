@@ -1518,7 +1518,10 @@ mod device {
     use super::*;
     use crate::device::test_bus::PrivateBus;
     use crate::device::test_services::{
-        properties_changed, UPowerWorld, DISCHARGING, DISPLAY_DEVICE, LEVEL_NONE, UPOWER_DEVICE,
+        modem, modem_gains, modem_leaves, properties_changed, ModemTexts, ObjectsWorld,
+        UPowerWorld, DISCHARGING, DISPLAY_DEVICE, LEVEL_NONE, LOCK_NONE, MESSAGING_INTERFACE,
+        MODEM_3GPP_INTERFACE, MODEM_MANAGER, MODEM_MANAGER_PATH, MODEM_PATH, REGISTERED_HOME,
+        UPOWER_DEVICE,
     };
     use crate::device::{DeviceEnvironment, DeviceServices};
     use std::sync::atomic::Ordering;
@@ -1694,6 +1697,210 @@ mod device {
         let power = &body["snapshot"]["data"]["result"]["power"];
         assert_eq!(power["battery_percent"], 41);
         assert_eq!(power["state"], "discharging");
+    }
+
+    fn sms_status(body: &Value) -> &Value {
+        &body["snapshot"]["data"]["result"]["status"]
+    }
+
+    /// A kernel whose texts go through the ModemManager of `bus`, followed as at a real start.
+    fn kernel_with_texts_on(bus: &PrivateBus) -> Kernel {
+        let kernel = Kernel::new();
+        let state = kernel.router.runtime_state();
+        state.set_messages_backend(Arc::new(
+            crate::messages::sms_backend::linux_dbus::ZbusModemSmsBackend::for_address(
+                bus.address.clone(),
+            ),
+        ));
+        tokio::spawn(async move { state.run_messages_watcher().await });
+        kernel
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_messages_resource_follows_a_modem_that_is_late_leaves_and_comes_back() {
+        let temp = crate::test_temp_dir::TestTempDir::new("late-sms-modem");
+        let bus = PrivateBus::start(temp.path(), "system");
+        let kernel = kernel_with_texts_on(&bus);
+        let (_inbox, mut events) = watching(&kernel, watch("messages", None)).await;
+        let (_, body) = next_change(&mut events).await;
+        assert_eq!(sms_status(&body)["sms_capable"], false);
+        let early = sms_status(&body)["threads_revision"].as_u64().unwrap();
+        let service = kernel.router.runtime_state().messages_service();
+
+        // ModemManager starts without its modem: still no texts, and nothing to send.
+        let modems = ObjectsWorld::default();
+        let manager = modems.serve(&bus, MODEM_MANAGER, MODEM_MANAGER_PATH).await;
+        no_change(&mut events, Duration::from_secs(1)).await;
+
+        // The modem is ready: a page that has been open all the time hears of it.
+        modem_gains(&modems, &manager, MESSAGING_INTERFACE).await;
+        let (_, body) = next_change(&mut events).await;
+        assert_eq!(sms_status(&body)["sms_capable"], true);
+        assert!(
+            sms_status(&body)["threads_revision"].as_u64().unwrap() > early,
+            "an open Messages window lists its threads again"
+        );
+        assert!(service.sms_capable_cached(), "agents get their tools");
+
+        modem_leaves(&modems, &manager).await;
+        let (_, body) = next_change(&mut events).await;
+        assert_eq!(sms_status(&body)["sms_capable"], false);
+        assert!(!service.sms_capable_cached());
+
+        // ModemManager itself stops and starts again, with the modem ready at once.
+        modem_gains(&modems, &manager, MESSAGING_INTERFACE).await;
+        assert_eq!(
+            sms_status(&next_change(&mut events).await.1)["sms_capable"],
+            true
+        );
+        manager.close().await.unwrap();
+        assert_eq!(
+            sms_status(&next_change(&mut events).await.1)["sms_capable"],
+            false
+        );
+        let _manager = modems.serve(&bus, MODEM_MANAGER, MODEM_MANAGER_PATH).await;
+        assert_eq!(
+            sms_status(&next_change(&mut events).await.1)["sms_capable"],
+            true
+        );
+    }
+
+    /// The texts of the one conversation, once there are `count`; later ones would show too.
+    async fn texts_read(kernel: &Kernel, count: usize) -> Vec<(String, u64)> {
+        let service = kernel.router.runtime_state().messages_service();
+        let owner = kernel.router.runtime_state().kernel_owner_user_id();
+        let read = || {
+            let (threads, _) = service.list_threads(&owner, None, None).unwrap();
+            let Some(thread) = threads.first() else {
+                return Vec::new();
+            };
+            let (_, texts) = service
+                .get_thread(&owner, &thread.thread_id, None, None)
+                .unwrap();
+            texts
+                .into_iter()
+                .map(|text| (text.body, text.timestamp_ms))
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..500 {
+            if read().len() >= count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        read()
+    }
+
+    /// When the stand-in's text of `minute` was sent: 2026-12-23 at 12 o'clock in UTC+1.
+    fn sent_at(minute: u64) -> u64 {
+        1_798_023_600_000 + minute * 60_000
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn after_a_late_start_waiting_and_new_texts_are_read_once_the_modem_is_enabled() {
+        let temp = crate::test_temp_dir::TestTempDir::new("sms-modem-late-start");
+        let bus = PrivateBus::start(temp.path(), "system");
+        let kernel = kernel_with_texts_on(&bus);
+        // The kernel listens long before ModemManager runs.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let modems = ObjectsWorld::default();
+        modems.set(MODEM_PATH, MESSAGING_INTERFACE, Vec::new());
+        let manager = modems.serve(&bus, MODEM_MANAGER, MODEM_MANAGER_PATH).await;
+        let texts = ModemTexts::default();
+        texts.serve(&manager).await;
+        texts
+            .stores(
+                &manager,
+                "/org/freedesktop/ModemManager1/SMS/0",
+                "waited",
+                1,
+            )
+            .await;
+        assert_eq!(texts_read(&kernel, 0).await, [], "not enabled yet");
+
+        texts.enable(&manager).await;
+        let waited = ("waited".to_owned(), sent_at(1));
+        assert_eq!(texts_read(&kernel, 1).await, [waited.clone()]);
+
+        texts
+            .receives(&manager, "/org/freedesktop/ModemManager1/SMS/1", "new", 2)
+            .await;
+        let new = ("new".to_owned(), sent_at(2));
+        assert_eq!(texts_read(&kernel, 2).await, [waited, new]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn after_a_restart_each_text_is_read_once_the_modem_is_enabled_again() {
+        let temp = crate::test_temp_dir::TestTempDir::new("sms-modem-restart");
+        let bus = PrivateBus::start(temp.path(), "system");
+        let modems = ObjectsWorld::default();
+        modems.set(MODEM_PATH, MESSAGING_INTERFACE, Vec::new());
+        let manager = modems.serve(&bus, MODEM_MANAGER, MODEM_MANAGER_PATH).await;
+        let before = ModemTexts::default();
+        before.serve(&manager).await;
+        before.enable(&manager).await;
+        let kernel = kernel_with_texts_on(&bus);
+        assert_eq!(texts_read(&kernel, 0).await, []);
+        // The modem crashes after the kernel read this text and before it was deleted.
+        before.keeps.store(true, Ordering::SeqCst);
+        before
+            .receives(&manager, "/org/freedesktop/ModemManager1/SMS/4", "kept", 1)
+            .await;
+        let kept = ("kept".to_owned(), sent_at(1));
+        assert_eq!(texts_read(&kernel, 1).await, [kept.clone()]);
+        manager.close().await.unwrap();
+
+        // It comes back with its texts numbered anew, and one that came in between.
+        let manager = modems.serve(&bus, MODEM_MANAGER, MODEM_MANAGER_PATH).await;
+        let after = ModemTexts::default();
+        after.serve(&manager).await;
+        after
+            .stores(&manager, "/org/freedesktop/ModemManager1/SMS/0", "kept", 1)
+            .await;
+        after
+            .stores(
+                &manager,
+                "/org/freedesktop/ModemManager1/SMS/1",
+                "between",
+                2,
+            )
+            .await;
+        after.enable(&manager).await;
+        let between = ("between".to_owned(), sent_at(2));
+        assert_eq!(
+            texts_read(&kernel, 2).await,
+            [kept.clone(), between.clone()]
+        );
+
+        after
+            .receives(&manager, "/org/freedesktop/ModemManager1/SMS/2", "later", 3)
+            .await;
+        let later = ("later".to_owned(), sent_at(3));
+        assert_eq!(texts_read(&kernel, 3).await, [kept, between, later]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_mobile_area_follows_a_modem_that_is_late() {
+        let mut bus = None;
+        let kernel = Kernel::with(|app, root| {
+            let system = PrivateBus::start(root, "system");
+            app.device = Arc::new(DeviceServices::new(system.environment(root)));
+            bus = Some(system);
+        });
+        let bus = bus.unwrap();
+        let modems = ObjectsWorld::default();
+        let manager = modems.serve(&bus, MODEM_MANAGER, MODEM_MANAGER_PATH).await;
+        let (_inbox, mut events) = watching(&kernel, area("modem", None)).await;
+        let (_, body) = next_change(&mut events).await;
+        let early = body["snapshot"]["data"]["result"]["mobile"].clone();
+        // The first reading may come from before the follower had its signals.
+        no_change(&mut events, Duration::from_secs(1)).await;
+
+        modem(&modems, LOCK_NONE, Some(REGISTERED_HOME));
+        modem_gains(&modems, &manager, MODEM_3GPP_INTERFACE).await;
+        let (_, body) = next_change(&mut events).await;
+        assert_ne!(body["snapshot"]["data"]["result"]["mobile"], early);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

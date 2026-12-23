@@ -8,8 +8,12 @@ use crate::local::{
 };
 #[cfg(test)]
 use crate::messages::sms_backend::SmsBackend;
+use crate::messages::sms_backend::{ModemSmsItem, SmsSignal};
 use crate::messages::{IncomingSmsEvent, MessagesService};
 use std::collections::BTreeMap;
+
+/// A modem that hung up or did not answer is asked again after this pause.
+const SMS_MODEM_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(super) const SMS_ASK_PROMPT_PREFIX: &str = "sms-ask-";
 pub(crate) const SMS_APPROVAL_CARD_TYPE: &str = "sms_reply_approval";
@@ -65,35 +69,99 @@ impl KernelRuntimeState {
         self.notify_messages_changed();
     }
 
-    /// Runs for as long as the kernel does on a cellular machine with ModemManager SMS support,
-    /// and returns immediately on machines without one (zero polling).
+    /// Follows this machine's modem for as long as the kernel runs, also one that is not there or
+    /// not ready yet. Returns at once on a machine without anything to follow (zero polling).
     pub(crate) async fn run_messages_watcher(&self) {
         let service = self.messages_service();
-        let Ok(maybe_rx) = service.subscribe_modem_incoming().await else {
-            return;
-        };
-        let owner = self.kernel_owner_user_id();
-        if let Ok(events) = service.sync_modem_once(&owner).await {
-            for event in events {
-                self.handle_incoming_sms_event(event).await;
+        let mut followed = false;
+        loop {
+            match service.subscribe_modem().await {
+                Ok(Some(signals)) => {
+                    followed = true;
+                    self.follow_sms_modem(&service, signals).await;
+                }
+                Ok(None) if !followed => return,
+                Ok(None) | Err(_) => {}
+            }
+            tokio::time::sleep(SMS_MODEM_RETRY).await;
+        }
+    }
+
+    /// Until the modem's signals end: takes in each text, and after every other signal asks the
+    /// modem what it can do and which texts it holds. A restart that is over before anybody could
+    /// ask is one of those signals too. A modem that did not answer is asked again after a pause.
+    async fn follow_sms_modem(
+        &self,
+        service: &MessagesService,
+        mut signals: tokio::sync::mpsc::Receiver<SmsSignal>,
+    ) {
+        let mut answers = service.modem_answers();
+        let mut ask = true;
+        loop {
+            let mut unanswered = false;
+            if std::mem::take(&mut ask) {
+                let modem = service.read_modem().await;
+                // Before the texts: reading those can take long.
+                if answers.has_changed().unwrap_or(false) {
+                    answers.mark_unchanged();
+                    self.notify_messages_changed();
+                }
+                unanswered = match modem {
+                    Ok(modem) if modem.sms_capable => !self.take_in_waiting_texts(service).await,
+                    Ok(_) => false,
+                    Err(_) => true,
+                };
+            }
+            tokio::select! {
+                signal = signals.recv() => match signal {
+                    Some(SmsSignal::Received(item)) => {
+                        self.take_in_text(service, item).await;
+                        ask = unanswered;
+                    }
+                    Some(SmsSignal::Modem) => ask = true,
+                    None => break,
+                },
+                // Another reader of the modem was the first to see it change.
+                Ok(()) = answers.changed() => {
+                    self.notify_messages_changed();
+                    ask = true;
+                }
+                () = tokio::time::sleep(SMS_MODEM_RETRY), if unanswered => ask = true,
             }
         }
-        let Some(mut rx) = maybe_rx else {
-            return;
-        };
-        while let Some(item) = rx.recv().await {
-            let owner = self.kernel_owner_user_id();
-            match service.ingest_modem_sms(&owner, item).await {
-                Ok(Some(event)) => self.handle_incoming_sms_event(event).await,
-                Ok(None) => {}
-                Err(error) => {
-                    let code = crate::transport::kernel_protocol::map_kernel_error(&error).code;
-                    crate::logging::warn_with_fields(
-                        "daemon.messages",
-                        "failed to ingest incoming SMS",
-                        serde_json::json!({ "error": code }),
-                    );
+        let _ = service.read_modem().await;
+        if answers.has_changed().unwrap_or(false) {
+            self.notify_messages_changed();
+        }
+    }
+
+    /// Whether the modem answered. One that is not enabled yet refuses, and says when it is.
+    async fn take_in_waiting_texts(&self, service: &MessagesService) -> bool {
+        let owner = self.kernel_owner_user_id();
+        match service.sync_modem_once(&owner).await {
+            Ok(events) => {
+                for event in events {
+                    self.handle_incoming_sms_event(event).await;
                 }
+                true
+            }
+            Err(DaemonError::RelayTransport { code, .. }) => code != "messages_modem_timeout",
+            Err(_) => true,
+        }
+    }
+
+    async fn take_in_text(&self, service: &MessagesService, item: ModemSmsItem) {
+        let owner = self.kernel_owner_user_id();
+        match service.ingest_modem_sms(&owner, item).await {
+            Ok(Some(event)) => self.handle_incoming_sms_event(event).await,
+            Ok(None) => {}
+            Err(error) => {
+                let code = crate::transport::kernel_protocol::map_kernel_error(&error).code;
+                crate::logging::warn_with_fields(
+                    "daemon.messages",
+                    "failed to ingest incoming SMS",
+                    serde_json::json!({ "error": code }),
+                );
             }
         }
     }

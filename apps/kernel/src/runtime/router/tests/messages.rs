@@ -500,7 +500,7 @@ fn check_messages_discovery(meta: bool) {
         harness
             .runtime_state()
             .messages_service()
-            .subscribe_modem_incoming()
+            .subscribe_modem()
             .await
             .unwrap()
             .expect("system bus subscription")

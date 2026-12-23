@@ -232,6 +232,8 @@ pub struct CallService {
     decline_retry_delays: &'static [std::time::Duration],
     /// Overall wall-clock budget for a Decline operation (including all modem subprocess/QMI awaits).
     decline_timeout: std::time::Duration,
+    /// Each search for the voice modem, and whether it got no list of modems.
+    modem_searches: tokio::sync::watch::Sender<bool>,
     /// One reconcile at a time: two could both take the same new call for theirs.
     reconciling: tokio::sync::Mutex<()>,
     /// One call audio start or stop at a time: a stop that comes while a start runs waits for it, so a call that
@@ -553,6 +555,7 @@ impl CallService {
             telephony: CallTelephony::None,
             decline_retry_delays: TEST_DECLINE_RETRY_DELAYS,
             decline_timeout: DEFAULT_DECLINE_TIMEOUT,
+            modem_searches: tokio::sync::watch::Sender::new(false),
             reconciling: tokio::sync::Mutex::new(()),
             audio_ops: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]

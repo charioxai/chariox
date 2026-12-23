@@ -119,7 +119,9 @@ fn modem_end_reason(previous: CallState, state_reason: Option<&str>) -> CallEndR
 impl CallService {
     /// Finds the first voice-capable modem and watches it. Called at start and whenever ModemManager changes.
     pub async fn watch_modem(&self) -> CallModemState {
-        let modem = match self.backend.list_modems().await {
+        let listed = self.backend.list_modems().await;
+        let failed = listed.is_err();
+        let modem = match listed {
             Ok(modems) => modems.into_iter().find(|modem| modem.voice_capable),
             Err(error) => {
                 crate::logging::warn_with_fields(
@@ -142,7 +144,14 @@ impl CallService {
         // ModemManager numbers its calls from 0 again when it restarts: a remembered id may be a new call now.
         service.modem_ended.clear();
         service.kernel_ended.clear();
+        drop(service);
+        self.modem_searches.send_replace(failed);
         state
+    }
+
+    /// Moves with each search for the voice modem: true when no list of modems came back.
+    pub(crate) fn modem_searches(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.modem_searches.subscribe()
     }
 
     pub fn modem_state(&self) -> CallModemState {
