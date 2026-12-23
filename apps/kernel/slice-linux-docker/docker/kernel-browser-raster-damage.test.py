@@ -129,5 +129,16 @@ class InputWakeTest(unittest.TestCase):
         self.assertEqual(module.capture_wait(10,True,10.001,10.1),0)
         self.assertAlmostEqual(module.capture_wait(10,True,10.001,0),.015)
 
+class DesktopMaskClipTest(unittest.TestCase):
+    def test_row_1517_clips_root_masks_to_even_desktop_capture(self):
+        self.assertEqual(
+            module.clip_desktop_masks([[10, 2640, 100, 7], [0, 2646, 50, 1], [5, 10, 20, 30]], 2560, 2646, 2560, 2647),
+            [[10, 2640, 100, 6], [5, 10, 20, 30]],
+        )
+        with self.assertRaises(ValueError):
+            module.clip_desktop_masks([[10, 2642, 100, 7]], 2560, 2646, 2560, 2647)
+        with self.assertRaises(ValueError):
+            module.clip_desktop_masks([[-1, 10, 20, 20]], 2560, 2646, 2560, 2647)
+
 if __name__ == '__main__':
     unittest.main()

@@ -219,11 +219,9 @@ try:
             # MP-08/MP-11: only currently plain Vault-filled fields are masked.
             if config.get('mask') or before!=after or not before.get('available') or not before.get('complete'):
                 continue
-            else:protected_regions=before.get('masks',before.get('uncovered',[]))
+            else:protected_regions=raster_damage.clip_desktop_masks(before.get('masks',before.get('uncovered',[])),width,height,ww,hh)
             protected=bytearray(raw)
             for rx,ry,rw,rh in protected_regions:
-                if any(type(v) is not int for v in [rx,ry,rw,rh]) or rx<0 or ry<0 or rw<1 or rh<1 or rx+rw>width or ry+rh>height:
-                    raise ValueError('fill geometry unavailable')
                 for row in range(ry,ry+rh):protected[(row*width+rx)*4:(row*width+rx+rw)*4]=bytes(rw*4)
             raw=bytes(protected)
         sig=fingerprint.update(raw);fingerprint_ms=time.time()*1000;dirty=False

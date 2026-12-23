@@ -146,6 +146,22 @@ def capture_geometry_allowed(width, height, desktop=False):
         return 2 <= width <= 2560 and 2 <= height <= 2816 and width % 2 == 0 and height % 2 == 0
     return (width, height) in ((1280,800),(2560,1600),(1920,1080))
 
+
+def clip_desktop_masks(raw_masks, width, height, root_width, root_height):
+    """Validate masks against root geometry and clip them to the even capture rectangle."""
+    clipped = []
+    for mask in raw_masks:
+        if not isinstance(mask, (list, tuple)) or len(mask) != 4:
+            raise ValueError('fill geometry unavailable')
+        rx, ry, rw, rh = mask
+        if any(type(v) is not int for v in (rx, ry, rw, rh)) or rx < 0 or ry < 0 or rw < 1 or rh < 1 or rx + rw > root_width or ry + rh > root_height:
+            raise ValueError('fill geometry unavailable')
+        x1 = min(rx + rw, width)
+        y1 = min(ry + rh, height)
+        if x1 > rx and y1 > ry:
+            clipped.append([rx, ry, x1 - rx, y1 - ry])
+    return clipped
+
 # MP-08/MP-10: an admitted input wake changes cadence only. No damage, no
 # readback; expiry prevents one key from disabling normal frame coalescing.
 def capture_due(last, dirty, now, urgent_until):

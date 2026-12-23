@@ -276,3 +276,31 @@ test('row 1517: 2560x2647 owned desktop subscribes at even 2560x2646, clips mask
   assert.equal(frame.width,2560);assert.equal(frame.height,2646);
  }finally{await display.close();}
 });
+
+test('row 1517: PortableEncoder hands off non-shared 2560x2646 NativeRaster frames when packet root is enabled',async()=>{
+ const {mkdtempSync,rmSync,statSync}=await import('node:fs');
+ const {tmpdir}=await import('node:os');
+ const path=await import('node:path');
+ const {PortableEncoder}=await import('./kernel-browser-display.mjs');
+ const root=mkdtempSync(path.join(tmpdir(),'chariox-r1517-packet-'));
+ const prev=process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT;
+ process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT=root;
+ const encoder=new PortableEncoder();
+ const sent=[];
+ encoder.start=async()=>{};
+ encoder.child={stdin:{write(chunk){sent.push(JSON.parse(String(chunk)));encoder.pending.resolve({ok:true});}},kill(){}};
+ try{
+  const pixels=Buffer.alloc(2560*2646*4);
+  const reply=await encoder.exchange({operation:'encode',raw:{width:2560,height:2646,length:pixels.length,pixels}});
+  assert.deepEqual(reply,{ok:true});
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].raw.shared.length,2560*2646*4);
+  assert.equal(statSync(sent[0].raw.shared.path).size,2560*2646*4);
+  const oversize=Buffer.alloc(2560*2816*4+4);
+  await assert.rejects(()=>encoder.exchange({operation:'encode',raw:{width:2560,height:2818,length:oversize.length,pixels:oversize}}),/encoder raster bound/);
+ }finally{
+  await encoder.close();
+  if(prev===undefined)delete process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT;else process.env.CHARIOX_BROWSER_DISPLAY_PACKET_ROOT=prev;
+  rmSync(root,{recursive:true,force:true});
+ }
+});

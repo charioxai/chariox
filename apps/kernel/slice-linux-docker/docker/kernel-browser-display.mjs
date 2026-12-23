@@ -195,7 +195,7 @@ export class PortableEncoder {
               // an unmasked capture lease. The helper closes its mmap before
               // replying; only then can the next exchange overwrite this file.
               const at=timestamp();
-              if(!Buffer.isBuffer(pixels)||pixels.length!==raw.length||pixels.length>2560*1600*4)throw Error('MP-11: encoder raster bound');
+              if(!Buffer.isBuffer(pixels)||pixels.length!==raw.length||pixels.length>2560*2816*4)throw Error('MP-11: encoder raster bound');
               if(!this.raster){
                 const directory=mkdtempSync(path.join(root,'encoder-')),file=path.join(directory,'raster');
                 this.raster={directory,file,fd:openSync(file,'wx',0o600)};
