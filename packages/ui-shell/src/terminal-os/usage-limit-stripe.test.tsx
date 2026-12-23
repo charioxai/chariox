@@ -49,7 +49,7 @@ test("the pane leaves out only the notice about the turn the usage limit stopped
 test("the limit's line is the one place for its stop: no receipt and no notice of that turn beside it", async t => {
   const shell = await mount(t)
   shell.kernel.usageLimitStop = { prompt_id: "p1", provider: "codex", account_profile: "work", account_label: "Work", stopped_at_ms: 1, state: { state: "armed", at_ms: Date.now() + 86_400_000 } }
-  const notice = (card_id: string, title: string, created_at_ms: number) => ({ card_id, session_id: "room-1", body: { notice: { agent_id: "agent-1", title, body: null, priority: "high", created_at_ms, read: false } } })
+  const notice = (card_id: string, title: string, created_at_ms: number) => ({ card_id, session_id: "room-1", snoozed_until_ms: null, body: { notice: { card_type: "notify_person_notice_origin_agent", agent_id: "agent-1", agent_name: "reviewer", title, body: null, link: null, priority: "high", origin: "kernel", created_at_ms, read: false, folded: 0 } } })
   shell.kernel.notices = [notice("other", "Look at the report", 10), notice("turn_failed_p1", "reviewer stopped", 20)]
   await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
   await shell.openRoom()
