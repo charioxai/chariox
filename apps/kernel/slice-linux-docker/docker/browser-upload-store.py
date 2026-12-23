@@ -21,7 +21,7 @@ BOUNDARY_FIELDS = {"version", "authority", "engineId", "containerId", "startedAt
 
 
 def lock_quota(stream):
-    deadline = time.monotonic() + 5  # below the caller's own limit, so that the caller reads why
+    deadline = time.monotonic() + 5  # below an upload's own limit, so that its caller reads why; a browser start or stop gives up sooner
     while True:
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)

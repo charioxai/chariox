@@ -223,12 +223,13 @@ export async function uploadBrowserFiles({
     metadataByFile.push({ ...metadata, size });
   }
 
-  const staged = await stageUploads({ files, metadata: metadataByFile,
-    browserIdentity: connection.browserInstanceId, signal, connection }).catch(error => {
+  const stagingFailed = error => {
     if (error?.code === "browser_action_cancelled") throw error;
     throw new BrowserFileTransferError("browser_upload_staging_unavailable",
       error?.code === "browser_upload_staging_unavailable" ? error.message : "upload staging could not prepare private files");
-  });
+  };
+  const staged = await stageUploads({ files, metadata: metadataByFile,
+    browserIdentity: connection.browserInstanceId, signal, connection }).catch(stagingFailed);
   let objectId;
   let chooserIntercepted = false;
   let chooserWait;
@@ -324,7 +325,7 @@ export async function uploadBrowserFiles({
     // Dispatch may have succeeded even if its reply is lost. Retain these
     // browser-owned File backing bytes across CDP/controller reconnects.
     await assertChooserContext();
-    await staged.markExposed();
+    try { await staged.markExposed(); } catch (error) { stagingFailed(error); }
     await assertChooserContext();
     await assertContext();
     await assertCurrentDocument(connection, sessionId, targetId, documentId);
