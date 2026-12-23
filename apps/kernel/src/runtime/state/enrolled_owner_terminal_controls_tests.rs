@@ -593,16 +593,16 @@ fn row_1455_words_nobody_submitted_and_other_callers_start_no_goal() {
 /// Row 2006: the private connection of a request for raised rights names the owner as the room does.
 #[test]
 fn row_2006_raised_rights_reach_a_goal_of_a_room_made_before_enrollment() {
-    let goal = GoalRoom::new("row-2006", Class::ExternalAgent, "kernel-owner");
-    goal.give_goal();
-    let state = &goal.room.state;
+    let room = enrolled_owner_room("row-2006");
+    room.give_goal();
+    let state = &room.state;
     let source = state
-        .attach_external_sudo_source(&goal.room.session_id, "kernel-owner")
+        .attach_external_sudo_source(&room.session_id, "kernel-owner")
         .unwrap();
     let request = crate::local::SubmitPromptRequest {
-        session_id: goal.room.session_id.clone(),
+        session_id: room.session_id.clone(),
         attachment_id: source.id().into(),
-        target_agent_id: Some(goal.room.agent_id.clone()),
+        target_agent_id: Some(room.agent_id.clone()),
         prompt: "/goal edit finish the drill twice".into(),
         attachments: vec![],
     };
