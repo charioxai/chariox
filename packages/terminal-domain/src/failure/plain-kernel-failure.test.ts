@@ -63,3 +63,21 @@ test("row 1038 a kernel service refusal relayed as `relay transport ... failed w
   assert.equal(plainKernelFailure(relayed), "Another action on this call is still running.")
   assert.equal(plainFailureText(new Error(relayed), "The phone request failed."), "Another action on this call is still running.")
 })
+
+test("row 1888 a folder of the machine's own data is refused in plain words, however the refusal arrives", () => {
+  const refused = "`/home/me/.chariox/state` is part of this kernel's own state or Vault, which Files never lists, reads or writes"
+  const words = "Files does not show this folder: Chariox keeps its own data and the Vault here."
+  for (const raw of [
+    refused,
+    `local transport \`list directory\` failed: ${refused} (code=file_state_protected retryable=false)`,
+    `${refused} (code=file_state_protected retryable=false)`,
+    `relay transport \`files\` failed with code \`file_state_protected\` (retryable=false): ${refused}`,
+  ]) {
+    assert.equal(plainKernelFailure(raw), words, raw)
+    assert.equal(plainFailureText(new Error(raw), "This folder could not be opened."), words, raw)
+  }
+  assert.equal(plainKernelFailure("`/home/me` holds this kernel's own state or Vault, which Files never replaces or deletes (code=file_state_protected retryable=false)"),
+    "Files does not replace or delete this folder: Chariox keeps its own data and the Vault in it.")
+  // Another refusal of Files keeps its own sentence.
+  assert.equal(plainKernelFailure("`/home/me/a` is not a folder (code=file_not_a_directory retryable=false)"), "`/home/me/a` is not a folder.")
+})

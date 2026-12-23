@@ -7,7 +7,7 @@ import { PhoneFiles } from "./phone-files.js"
 // layouts or the editor's tree and tabs. What is shown comes from the machine's model; what the person has open lives in
 // `state`, which belongs to the window, so switching view or machine does not lose it.
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type Dispatch, type KeyboardEvent, type ReactNode } from "react"
-import type { KernelId, Store } from "@chariox/terminal-domain"
+import { plainFailureText, type KernelId, type Store } from "@chariox/terminal-domain"
 import { detectFormat, FileMissing, filesFolderSyncsResource, finishedTransferStates, filesHomeResource, filesTransfersResource, type FileEntry, type FilesRegistryApi, type FolderSync } from "@chariox/terminal-domain/files"
 
 import { ActionControl } from "../../action-control.js"
@@ -124,7 +124,7 @@ export const FilesBrowser = memo(function FilesBrowser({ registry, kernel, picke
     if (!start && rememberedHome) { dispatch({ type: "start", kernel: kernel.id, folder: rememberedHome }); return }
     let live = true
     setStartRefusal(null)
-    void (start ? Promise.resolve(start) : files.home()).then(folder => { if (live) dispatch({ type: "start", kernel: kernel.id, folder }) }, error => { if (live) { reportUiError("files.home", error); setStartRefusal(error instanceof Error ? error.message : String(error)) } })
+    void (start ? Promise.resolve(start) : files.home()).then(folder => { if (live) dispatch({ type: "start", kernel: kernel.id, folder }) }, error => { if (live) { reportUiError("files.home", error); setStartRefusal(plainFailureText(error, "This folder could not be opened.")) } })
     return () => { live = false }
   }, [files, machine === undefined, start, rememberedHome])
   // The kernel keeps the jobs after a window closes: a window that opens lists them again. Uploads and downloads belong to the window that started them.

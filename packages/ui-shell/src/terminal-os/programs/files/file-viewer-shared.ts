@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // What the file viewer's parts share: the limits the kernel-facing reads keep to, the state a part reports, and the words for sizes.
 import { useEffect } from "react"
-import type { FileFormat, OpenedFile } from "@chariox/terminal-domain"
+import { plainKernelFailure, type FileFormat, type OpenedFile } from "@chariox/terminal-domain"
 import type { MediaFormat } from "./file-viewer-media.js"
 
 /** A text or Markdown file up to this size is read as one page; a larger one is paged and never read whole. */
@@ -19,7 +19,7 @@ export function useReportState(report: (state: ViewState) => void, state: ViewSt
   useEffect(() => report(state), [report, state])
 }
 
-export const messageOf = (error: unknown): string => error instanceof Error ? error.message : String(error)
+export const messageOf = (error: unknown): string => plainKernelFailure(error instanceof Error ? error.message : String(error))
 export const nameOf = (path: string): string => {
   const trimmed = path.replace(/\/+$/, "")
   return trimmed ? trimmed.slice(trimmed.lastIndexOf("/") + 1) : "/"

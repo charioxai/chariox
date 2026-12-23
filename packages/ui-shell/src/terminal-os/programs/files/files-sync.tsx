@@ -3,7 +3,7 @@
 // Generic plain-folder sync badge and panel for Files (desktop popover + phone sheet).
 // Targets peers strictly by machine name, never raw kernel IDs.
 import { memo, useState, type FormEvent } from "react"
-import type { CreateFolderSyncInput, FolderSync, FolderSyncState } from "@chariox/terminal-domain"
+import { plainKernelFailure, type CreateFolderSyncInput, type FolderSync, type FolderSyncState } from "@chariox/terminal-domain"
 
 import { nameOf } from "./files-paths.js"
 
@@ -114,7 +114,7 @@ export const FilesSyncPanel = memo(function FilesSyncPanel({
   const run = async (task: () => Promise<void>) => {
     setBusy(true)
     setError(null)
-    try { await task() } catch (err) { setError(err instanceof Error ? err.message : String(err)) } finally { setBusy(false) }
+    try { await task() } catch (err) { setError(plainKernelFailure(err instanceof Error ? err.message : String(err))) } finally { setBusy(false) }
   }
 
   const submitCreate = (event: FormEvent) => {

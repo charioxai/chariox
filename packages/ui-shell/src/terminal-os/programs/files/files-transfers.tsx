@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo } from "react"
-import type { KernelId } from "@chariox/terminal-domain"
+import { plainKernelFailure, type KernelId } from "@chariox/terminal-domain"
 import { finishedTransferStates, type FileTransfer, type FileTransferState } from "@chariox/terminal-domain/files"
 
 import { ActionControl } from "../../action-control.js"
@@ -29,7 +29,7 @@ const finishedStates: ReadonlySet<FileTransferState> = new Set(finishedTransferS
 
 /** The kernel's jobs and this device's uploads and downloads as one list, newest first. */
 export function transferRows(jobs: readonly FileTransfer[], device: readonly DeviceTransfer[], machineName: (id: KernelId) => string): readonly TransferRow[] {
-  const kernel = jobs.map((job): TransferRow => ({ id: job.jobId, kernelId: job.kernelId, name: nameOf(job.sourcePath), target: machineName(job.kernelId), state: job.state, done: job.bytesDone, total: job.bytesTotal, files: job.filesTotal > 1 ? { done: job.filesDone, total: job.filesTotal } : null, error: job.error, startedMs: job.startedMs }))
+  const kernel = jobs.map((job): TransferRow => ({ id: job.jobId, kernelId: job.kernelId, name: nameOf(job.sourcePath), target: machineName(job.kernelId), state: job.state, done: job.bytesDone, total: job.bytesTotal, files: job.filesTotal > 1 ? { done: job.filesDone, total: job.filesTotal } : null, error: job.error && plainKernelFailure(job.error), startedMs: job.startedMs }))
   const local = device.map((transfer): TransferRow => ({ id: transfer.id, kernelId: null, name: transfer.name, target: transfer.direction === "upload" ? machineName(transfer.kernelId) : "This device", state: transfer.state === "running" ? "copying" : transfer.state, done: transfer.done, total: transfer.total, files: null, error: transfer.error, startedMs: transfer.startedMs }))
   return [...kernel, ...local].sort((a, b) => b.startedMs - a.startedMs)
 }
