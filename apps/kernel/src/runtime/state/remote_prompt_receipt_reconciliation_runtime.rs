@@ -221,14 +221,54 @@ impl KernelRuntimeState {
         }
 
         if completed {
+            // Row 1925: Stop was pressed while the home knew no run, so no stop named one, and a
+            // turn that is over can have left a command running. The next message waits for this.
+            let stop_owed = binding_before.active_worker_provider_run_id.is_none()
+                && self.remote_prompt_is_being_stopped(dispatch);
+            if stop_owed {
+                if let Err(error) = self.open_worker_stop_obligation(
+                    &dispatch.session_id,
+                    &dispatch.agent_id,
+                    &binding_after,
+                    &dispatch.prompt_id,
+                    &worker_provider_run_id,
+                ) {
+                    return Err(self.hold_remote_prompt_receipt_reconciliation(
+                        dispatch,
+                        format!("could not store the stop of the verified worker run: {error}"),
+                    ));
+                }
+            }
             if let Err(detail) = self
                 .drain_completed_remote_prompt_receipt_projection(dispatch, &worker_provider_run_id)
                 .await
             {
                 return Err(self.hold_remote_prompt_receipt_reconciliation(dispatch, detail));
             }
+            if stop_owed {
+                self.schedule_agent_lifecycle_sweep();
+            }
         }
         Ok(worker_provider_run_id)
+    }
+
+    fn remote_prompt_is_being_stopped(
+        &self,
+        dispatch: &crate::app::KernelRemotePromptDispatch,
+    ) -> bool {
+        self.owned
+            .session_store
+            .get_session(&dispatch.session_id)
+            .ok()
+            .and_then(|session| {
+                self.owned
+                    .prompt_state_owner
+                    .active_prompt_for_agent(&session, &dispatch.agent_id)
+            })
+            .is_some_and(|prompt| {
+                prompt.id() == dispatch.prompt_id
+                    && prompt.status() == crate::session::PromptStatus::Cancelling
+            })
     }
 
     /// Reconciles the run the prompt's durable delivery names now, so a successor run a drain

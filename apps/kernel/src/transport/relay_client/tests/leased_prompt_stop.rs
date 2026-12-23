@@ -388,7 +388,7 @@ impl Worker {
                 }
                 if self.command_runs {
                     if self.cancelled.last()
-                        != Some(&(home_prompt_id.clone(), run_of(&home_prompt_id)))
+                        != Some(&(home_prompt_id.clone(), self.run_name(&home_prompt_id)))
                     {
                         return Some(Err(chariox_relay::protocol::RelayError {
                             code: "request_failed".to_string(),
@@ -1422,6 +1422,65 @@ fn a_stop_before_the_run_is_known_also_ends_a_command_the_turn_left_running() {
             let worker = world.worker.lock().unwrap();
             assert!(
                 worker.cancelled.contains(&(first.clone(), run_of(&first))),
+                "the worker is told to stop the run: {:?}",
+                worker.cancelled
+            );
+            assert!(!worker.command_runs, "the command has ended");
+            assert!(!worker.overlapped);
+            assert_eq!(worker.submitted, [first.clone(), waiting.clone()]);
+        }
+        assert_eq!(world.owed_stops(), 0);
+        world.end().await;
+    });
+}
+
+/// The same when that answer arrives before the home has ended the turn: the turn's own ending
+/// settles it, and the command it left is still stopped.
+#[test]
+fn a_receipt_that_arrives_during_stop_also_ends_a_command_the_turn_left_running() {
+    crate::test_support::isolated_env_test!();
+    run_async_with_large_test_stack("stop-command-left-early", || async {
+        let _relay_test_guard = relay_client_test_guard().await;
+        let _test_home = RelayTestHome::new();
+        let world = StopWorld::start(Answer::Refused, Answer::Yes, Answer::Yes).await;
+        {
+            let mut run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+                "the-one-run",
+                "worker-session".to_string(),
+                Some(LEASED_AGENT.to_string()),
+                "managed-dev-stub".to_string(),
+            );
+            run.mark_running();
+            let mut worker = world.worker.lock().unwrap();
+            worker.one_run = Some(run);
+            worker.holds_receipt = true;
+            worker.first_run_over = true;
+            worker.command_runs = true;
+        }
+        let first = world.message(STOPPED).await;
+        world
+            .until(
+                "the home asks what became of the first message",
+                Duration::from_secs(10),
+                |worker| worker.receipt_asked,
+            )
+            .await;
+        world.worker.lock().unwrap().end_first_turn_of_one_run();
+        let waiting = world.message(WAITING).await;
+
+        tokio::join!(world.stop_turn(&first), async {
+            while world.active_status().await != Some(crate::session::PromptStatus::Cancelling) {
+                sleep(Duration::from_millis(1)).await;
+            }
+            world.worker.lock().unwrap().holds_receipt = false;
+        });
+        world.waiting_message_runs(&waiting).await;
+        {
+            let worker = world.worker.lock().unwrap();
+            assert!(
+                worker
+                    .cancelled
+                    .contains(&(first.clone(), "the-one-run".to_string())),
                 "the worker is told to stop the run: {:?}",
                 worker.cancelled
             );
