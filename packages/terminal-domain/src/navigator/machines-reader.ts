@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Reads the machine list from one kernel and follows its changes. A read that fails is read again on a growing pause, for as long
 // as the link is up, until the kernel answers: a page that cannot tell which machines are offline must not guess.
-import { announcesMissedEvents, refusedByKernel, type KernelEventRecord, type KernelLink } from "../platform/kernel-link.js"
+import { announcesMissedEvents, refusedByKernel, withheldByDeviceLock, type KernelEventRecord, type KernelLink } from "../platform/kernel-link.js"
 import { variantPayload } from "../platform/kernel-response.js"
 import { boundedSend } from "./bounded-send.js"
 import { listMachinesRequest, readMachines, type MachinesPayload } from "./machines-store.js"
@@ -53,6 +53,8 @@ export function startMachinesReader(deps: MachinesReaderDeps): MachinesReader {
       reading = false
       if (!deps.live()) return
       if (outdated) { outdated = false; read(); return }
+      // The link announces the unlock of the device's screen, and the list is read again then.
+      if (withheldByDeviceLock(error)) return
       if (refusedByKernel(error)) { deps.refused(); return }
       const pause = deps.retryDelaysMs[Math.min(failures++, deps.retryDelaysMs.length - 1)] ?? 10_000
       cancelRetry = deps.schedule(() => { cancelRetry = null; read() }, pause)

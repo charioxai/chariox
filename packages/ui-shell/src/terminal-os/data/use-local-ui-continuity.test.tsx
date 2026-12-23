@@ -15,7 +15,9 @@ import {
   readPromptDraft,
   savePromptDraft,
   type ClientStorage,
+  type KernelEventRecord,
   type KernelId,
+  type KernelLink,
 } from "@chariox/terminal-domain"
 import {
   activeDesk,
@@ -33,6 +35,8 @@ import { useLocalUiContinuity } from "./use-local-ui-continuity.js"
 import { memoryStorage } from "../shell-test-support.js"
 
 test.afterEach(cleanup)
+
+const quietLink = () => ({ onEvent: () => () => {}, close: async () => {} }) as unknown as KernelLink
 
 class FakeKernelContinuityStore {
   revision = 0
@@ -106,7 +110,7 @@ test("Row 1439: Cloud origin Desk 2 + unsent draft transfer cleanly to fresh Mod
   const latestSession: { current: ReturnType<typeof useShellState> | null } = { current: null }
   function Harness({ principal, storage }: { readonly principal: string; readonly storage: ClientStorage }) {
     const identity = useMemo(() => makeIdentity(principal), [principal])
-    const navigator = useMemo(() => ({ requestKernel: kernel.requestKernel }), [])
+    const navigator = useMemo(() => ({ openViewLink: quietLink, requestKernel: kernel.requestKernel }), [])
     const session = useShellState(identity, storage, true)
     latestSession.current = session
     useLocalUiContinuity({
@@ -201,7 +205,7 @@ test("Row 1439: existing local draft and already-restored local Desks are never 
   const latestSession: { current: ReturnType<typeof useShellState> | null } = { current: null }
   function Harness() {
     const identity = useMemo(() => makeIdentity("local-ui:phone-a"), [])
-    const navigator = useMemo(() => ({ requestKernel: kernel.requestKernel }), [])
+    const navigator = useMemo(() => ({ openViewLink: quietLink, requestKernel: kernel.requestKernel }), [])
     const session = useShellState(identity, localOriginStorage, true)
     latestSession.current = session
     useLocalUiContinuity({
@@ -238,7 +242,7 @@ test("Row 1439: CAS conflict re-reads latest kernel revision and persists newest
   let latestSession: ReturnType<typeof useShellState> | null = null
   function Harness() {
     const identity = useMemo(() => makeIdentity("person-a"), [])
-    const navigator = useMemo(() => ({ requestKernel: kernel.requestKernel }), [])
+    const navigator = useMemo(() => ({ openViewLink: quietLink, requestKernel: kernel.requestKernel }), [])
     const session = useShellState(identity, storage, true)
     latestSession = session
     useLocalUiContinuity({
@@ -286,7 +290,7 @@ test("Row 1439: non-desk shell mutations (such as switchShellMachine on boot) do
   const latestSession: { current: ReturnType<typeof useShellState> | null } = { current: null }
   function Harness() {
     const identity = useMemo(() => makeIdentity("local-ui:phone-a"), [])
-    const navigator = useMemo(() => ({ requestKernel: gatedRequestKernel }), [])
+    const navigator = useMemo(() => ({ openViewLink: quietLink, requestKernel: gatedRequestKernel }), [])
     const session = useShellState(identity, freshStorage, true)
     latestSession.current = session
     useLocalUiContinuity({
@@ -358,7 +362,7 @@ test("Row 1439: clearing a draft before hydrate never resurrects the stale kerne
 
   function Harness() {
     const identity = useMemo(() => makeIdentity("local-ui:phone-a"), [])
-    const navigator = useMemo(() => ({ requestKernel: gatedRequestKernel }), [])
+    const navigator = useMemo(() => ({ openViewLink: quietLink, requestKernel: gatedRequestKernel }), [])
     const session = useShellState(identity, storage, true)
     useLocalUiContinuity({
       kernelId: kernel.kernelId,
@@ -413,7 +417,7 @@ test("Row 1439: emptying a draft flushes immediately without waiting for debounc
   const storage = memoryStorage()
   function Harness() {
     const identity = useMemo(() => makeIdentity("local-ui:phone-a"), [])
-    const navigator = useMemo(() => ({ requestKernel: kernel.requestKernel }), [])
+    const navigator = useMemo(() => ({ openViewLink: quietLink, requestKernel: kernel.requestKernel }), [])
     const session = useShellState(identity, storage, true)
     useLocalUiContinuity({
       kernelId: kernel.kernelId,
@@ -489,7 +493,7 @@ test("Row 1439: clearing a draft while kernel is offline persists across reconne
   const storage = memoryStorage()
   function Harness() {
     const identity = useMemo(() => makeIdentity("local-ui:phone-a"), [])
-    const navigator = useMemo(() => ({ requestKernel: kernel.requestKernel, kernels: kernelsStore as never }), [])
+    const navigator = useMemo(() => ({ openViewLink: quietLink, requestKernel: kernel.requestKernel, kernels: kernelsStore as never }), [])
     const session = useShellState(identity, storage, true)
     useLocalUiContinuity({
       kernelId: kernel.kernelId,
@@ -529,4 +533,63 @@ test("a draft edited before this part has loaded is told to it once, with what i
   stopSecond()
   stop()
   assert.deepEqual(heard, ["person-early early-draft first and more"])
+})
+
+test("Row 1881: saved Desks and drafts refused by a locked device are read again as soon as its link announces the unlock", async () => {
+  const kernel = new FakeKernelContinuityStore("phone-a")
+  const draftId = promptDraftId({
+    kind: "agent",
+    agent: { kernelId: "phone-a" as KernelId, sessionId: "room-1", agentId: "assistant-1" },
+    source: "explicit",
+  })
+  kernel.revision = 3
+  kernel.state = {
+    desks: [{ id: "desk-1" }, { id: "desk-2" }],
+    active_desk_id: "desk-2",
+    drafts: [{ draft_id: draftId, text: "written before the restart", attachments: [] }],
+  }
+  let locked = true
+  let reads = 0
+  const lockedKernel = async (kernelId: KernelId, request: Record<string, unknown>) => {
+    if ("ReadLocalUiState" in request) {
+      reads += 1
+      if (locked) throw Object.assign(new Error("This device is locked. Enter your PIN to unlock."), { code: "device_locked" })
+    }
+    return kernel.requestKernel(kernelId, request)
+  }
+  const handlers = new Set<(event: KernelEventRecord) => void>()
+  const openViewLink = () => ({
+    onEvent: (handler: (event: KernelEventRecord) => void) => { handlers.add(handler); return () => { handlers.delete(handler) } },
+    close: async () => {},
+  }) as unknown as KernelLink
+  const announce = async () => {
+    await act(async () => { for (const handler of [...handlers]) handler({ event: "transport_resumed", session_id: "__kernel_resources__", resumed_from_event_id: null } as KernelEventRecord) })
+    await flushAsync()
+  }
+  const storage = memoryStorage()
+  const latest: { current: ReturnType<typeof useShellState> | null } = { current: null }
+  function Harness() {
+    const identity = useMemo(() => makeIdentity("local-ui:phone-a"), [])
+    const navigator = useMemo(() => ({ openViewLink, requestKernel: lockedKernel }), [])
+    const session = useShellState(identity, storage, true)
+    latest.current = session
+    useLocalUiContinuity({ kernelId: kernel.kernelId, identity, navigator, storage, session, debounceMs: 0 })
+    return null
+  }
+  const view = render(<Harness />)
+  await flushAsync()
+  assert.equal(reads, 1, "a locked device is asked once")
+
+  locked = false
+  await announce()
+  assert.equal(reads, 2, "the unlock asks again")
+  const session = latest.current
+  if (session?.status !== "ready") throw new Error("expected ready")
+  assert.equal(deskName(session.state, activeDesk(session.state)), "Desk 2")
+  assert.equal(readPromptDraft(storage, "local-ui:phone-a", draftId).text, "written before the restart")
+
+  await announce()
+  assert.equal(reads, 2, "what was answered is not asked for again")
+  view.unmount()
+  assert.equal(handlers.size, 0)
 })

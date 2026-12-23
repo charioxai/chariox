@@ -4,6 +4,8 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import { kernelResourcesSentinel, type KernelEventRecord, type KernelLink, type KernelLinkStatus, type KernelResourceWatch } from "../platform/kernel-link.js"
+import type { KernelId } from "../platform/kernel-link.js"
+import { shareKernelLinks } from "../platform/shared-kernel-links.js"
 import { startKernelResourceFeed } from "./kernel-feed.js"
 import { vaultStatusResource } from "./vault-and-accounts-resources.js"
 
@@ -247,4 +249,199 @@ test("startKernelResourceFeed notifies matching watcher.refused when watchResour
   assert.deepEqual(refusals, [
     { code: "call_audio_watch_refused", message: "That remote call audio stream is not active." },
   ])
+})
+
+/** As the page holds it: the unlock is announced by the shared link, not by the feed. */
+const sharedLink = (link: KernelLink) => shareKernelLinks(() => link)("phone" as KernelId)
+
+const lockSnapshotEvent = (locked: boolean, revision: string, enforced = true) => ({
+  event: "kernel_resource_changed",
+  resource: "device_area",
+  params: { area: "lock" },
+  revision,
+  body: {
+    snapshot: {
+      data: {
+        result: {
+          op: "lock",
+          lock: {
+            pin_configured: true,
+            locked,
+            chariox_locked: locked,
+            shell_locked: false,
+            screen_blanked: false,
+            failed_attempts: 0,
+            enforced_for_client: enforced,
+          },
+        },
+      },
+    },
+  },
+})
+
+test("row 1881: restarting while locked refuses app_installations and other locked watches, then unlocking re-asks for all of them", async () => {
+  const events = new Set<(event: KernelEventRecord) => void>()
+  const statuses = new Set<(status: KernelLinkStatus) => void>()
+  const sent: (readonly KernelResourceWatch[])[] = []
+  let locked = true
+  const installedApps = {
+    installations: [
+      { installation_id: "inst-github", app_id: "com.chariox.github", display_name: "GitHub", active_release: { display_name: "GitHub" } },
+      { installation_id: "inst-mail", app_id: "com.chariox.mail", display_name: "Mail", active_release: { display_name: "Mail" } },
+      { installation_id: "inst-calendar", app_id: "com.chariox.calendar", display_name: "Calendar", active_release: { display_name: "Calendar" } },
+      { installation_id: "inst-docs", app_id: "com.chariox.documents", display_name: "Documents", active_release: { display_name: "Documents" } },
+      { installation_id: "inst-todo", app_id: "com.chariox.todo", display_name: "Todo", active_release: { display_name: "Todo" } },
+      { installation_id: "inst-camera", app_id: "com.chariox.camera", display_name: "Camera", active_release: { display_name: "Camera" } },
+      { installation_id: "inst-sheets", app_id: "com.chariox.sheets", display_name: "Sheets", active_release: { display_name: "Sheets" } },
+    ],
+  }
+  const emit = (event: object) => { for (const handler of [...events]) handler(event as KernelEventRecord) }
+  const link = {
+    watchResources: async (watches: readonly KernelResourceWatch[]) => {
+      sent.push(watches)
+      if (locked) {
+        const refused = watches
+          .filter(w => !(w.resource === "device_area" && (w.params as { area?: string }).area === "lock"))
+          .map(w => ({ resource: w.resource, params: w.params, code: "device_locked", message: "This device is locked. Enter your PIN to unlock." }))
+        queueMicrotask(() => emit(lockSnapshotEvent(true, "lock-1")))
+        return refused
+      }
+      queueMicrotask(() => {
+        for (const w of watches) {
+          if (w.resource === "app_installations") emit({ event: "kernel_resource_changed", resource: "app_installations", params: {}, revision: "apps-1", body: { snapshot: { data: installedApps } } })
+          if (w.resource === "vault_entries") emit({ event: "kernel_resource_changed", resource: "vault_entries", params: {}, revision: "vault-1", body: { snapshot: { data: { credentials: [] } } } })
+          if (w.resource === "device_area" && (w.params as { area?: string }).area === "contacts") emit({ event: "kernel_resource_changed", resource: "device_area", params: { area: "contacts" }, revision: "contacts-1", body: { snapshot: { data: { mark: 1 } } } })
+        }
+      })
+      return []
+    },
+    onEvent: (handler: (event: KernelEventRecord) => void) => { events.add(handler); return () => { events.delete(handler) } },
+    onStatus: (listener: (status: KernelLinkStatus) => void) => { statuses.add(listener); return () => { statuses.delete(listener) } },
+    status: () => ({ state: "ready" as const, protocol: 1051 }),
+  } as unknown as KernelLink
+
+  const feed = startKernelResourceFeed({ report: () => {} })
+  feed.attach(sharedLink(link))
+
+  const seenApps: unknown[] = []
+  const seenVault: unknown[] = []
+  const seenContacts: unknown[] = []
+  const refusals: string[] = []
+  feed.watch("device_area", { area: "lock" }, { snapshot: () => {} })
+  feed.watch("app_installations", {}, { snapshot: data => seenApps.push(data), refused: r => refusals.push(r.code) })
+  feed.watch("vault_entries", {}, { snapshot: data => seenVault.push(data) })
+  feed.watch("device_area", { area: "contacts" }, { snapshot: data => seenContacts.push(data) })
+  await settle()
+
+  // Simulate kernel restart while still locked.
+  emit({ event: "transport_resumed", session_id: kernelResourcesSentinel, resumed_from_event_id: null })
+  await settle()
+  const sendsWhileLocked = sent.length
+  assert.deepEqual(seenApps, [], "apps must not be delivered while locked")
+  assert.ok(refusals.includes("device_locked"))
+
+  // Unlocking pushes device_area { area: "lock" } with locked: false; the feed must re-ask automatically.
+  locked = false
+  emit(lockSnapshotEvent(false, "lock-2"))
+  await settle()
+  await settle()
+
+  assert.equal(sent.length, sendsWhileLocked + 1, "unlock must re-send WatchKernelResources once")
+  assert.deepEqual(seenApps, [installedApps], "all installed apps arrive immediately after unlock")
+  assert.deepEqual(seenVault, [{ credentials: [] }], "vault_entries arrives immediately after unlock")
+  assert.deepEqual(seenContacts, [{ mark: 1 }], "contacts mark arrives immediately after unlock")
+})
+
+test("row 1881: locking while connected evicts server watches, and unlocking re-sends the watch set", async () => {
+  const { link, sent, emit } = fakeLink()
+  const feed = startKernelResourceFeed({ report: () => {} })
+  feed.attach(sharedLink(link))
+  feed.watch("device_area", { area: "lock" }, { snapshot: () => {} })
+  feed.watch("app_installations", {}, { snapshot: () => {} })
+  await settle()
+  emit(lockSnapshotEvent(false, "lock-1"))
+  emit({ event: "kernel_resource_changed", resource: "app_installations", params: {}, revision: "apps-1", body: { snapshot: { data: { installations: [] } } } })
+  const beforeLock = sent.length
+
+  // Phone locks (kernel calls evict_locked_resources silently), then unlocks.
+  emit(lockSnapshotEvent(true, "lock-2"))
+  await settle()
+  assert.equal(sent.length, beforeLock, "locking must not resend")
+
+  emit(lockSnapshotEvent(false, "lock-3"))
+  await settle()
+  assert.equal(sent.length, beforeLock + 1, "unlocking after an enforced lock must re-register evicted watches")
+  assert.deepEqual(sent.at(-1), [
+    { resource: "device_area", params: { area: "lock" }, known_revision: "lock-3" },
+    { resource: "app_installations", params: {}, known_revision: "apps-1" },
+  ])
+})
+
+test("row 1881: an unlock arriving while a locked watchResources call is in flight still triggers one resend without looping", async () => {
+  const events = new Set<(event: KernelEventRecord) => void>()
+  const statuses = new Set<(status: KernelLinkStatus) => void>()
+  const sent: (readonly KernelResourceWatch[])[] = []
+  let releaseFirst!: () => void
+  let call = 0
+  const link = {
+    watchResources: async (watches: readonly KernelResourceWatch[]) => {
+      sent.push(watches)
+      call++
+      if (call === 1) {
+        await new Promise<void>(resolve => { releaseFirst = resolve })
+        return [{ resource: "app_installations", params: {}, code: "device_locked", message: "Locked" }]
+      }
+      return []
+    },
+    onEvent: (handler: (event: KernelEventRecord) => void) => { events.add(handler); return () => { events.delete(handler) } },
+    onStatus: (listener: (status: KernelLinkStatus) => void) => { statuses.add(listener); return () => { statuses.delete(listener) } },
+    status: () => ({ state: "ready" as const, protocol: 1051 }),
+  } as unknown as KernelLink
+  const emit = (event: object) => { for (const handler of [...events]) handler(event as KernelEventRecord) }
+
+  const feed = startKernelResourceFeed({ report: () => {} })
+  feed.attach(sharedLink(link))
+  feed.watch("device_area", { area: "lock" }, { snapshot: () => {} })
+  feed.watch("app_installations", {}, { snapshot: () => {} })
+  await settle()
+  assert.equal(sent.length, 1)
+
+  // Unlock arrives BEFORE watchResources #1 resolves with device_locked.
+  emit(lockSnapshotEvent(false, "lock-2"))
+  releaseFirst()
+  await settle()
+  await settle()
+
+  assert.equal(sent.length, 2, "must re-send once after the in-flight locked watch settles")
+})
+
+test("row 1881: non-lock refusals and remote-viewer lock changes (enforced_for_client=false) do not cause spurious resends", async () => {
+  const events = new Set<(event: KernelEventRecord) => void>()
+  const statuses = new Set<(status: KernelLinkStatus) => void>()
+  const sent: (readonly KernelResourceWatch[])[] = []
+  const link = {
+    watchResources: async (watches: readonly KernelResourceWatch[]) => {
+      sent.push(watches)
+      return watches
+        .filter(w => w.resource === "call_audio")
+        .map(w => ({ resource: w.resource, params: w.params, code: "call_audio_watch_refused", message: "ended" }))
+    },
+    onEvent: (handler: (event: KernelEventRecord) => void) => { events.add(handler); return () => { events.delete(handler) } },
+    onStatus: (listener: (status: KernelLinkStatus) => void) => { statuses.add(listener); return () => { statuses.delete(listener) } },
+    status: () => ({ state: "ready" as const, protocol: 1051 }),
+  } as unknown as KernelLink
+  const emit = (event: object) => { for (const handler of [...events]) handler(event as KernelEventRecord) }
+
+  const feed = startKernelResourceFeed({ report: () => {} })
+  feed.attach(sharedLink(link))
+  feed.watch("device_area", { area: "lock" }, { snapshot: () => {} })
+  feed.watch("call_audio", { call_id: "c1" }, { snapshot: () => {} })
+  await settle()
+  assert.equal(sent.length, 1)
+
+  // Remote viewer sees the phone lock and unlock (enforced_for_client: false): no resend.
+  emit(lockSnapshotEvent(true, "lock-1", false))
+  emit(lockSnapshotEvent(false, "lock-2", false))
+  await settle()
+  assert.equal(sent.length, 1, "remote viewer with only non-lock refusals must not resend on remote unlock")
 })

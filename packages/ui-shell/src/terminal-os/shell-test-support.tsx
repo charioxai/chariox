@@ -874,7 +874,7 @@ export class FakeKernel implements KernelLink {
   async watchRoomList() {}
   /** The kernel resource feed as the kernel serves it: each new watch is read with the request it replaces and pushed, and pushed again after a change. */
   resourceWatches: readonly KernelResourceWatch[] = []
-  async watchResources(watches: readonly KernelResourceWatch[]) {
+  async watchResources(watches: readonly KernelResourceWatch[]): ReturnType<KernelLink["watchResources"]> {
     const known = new Set(this.resourceWatches.map(watch => JSON.stringify([watch.resource, watch.params])))
     this.resourceWatches = watches
     const fresh = watches.filter(watch => !known.has(JSON.stringify([watch.resource, watch.params])))

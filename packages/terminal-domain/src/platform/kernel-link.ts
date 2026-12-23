@@ -108,6 +108,19 @@ export function announcesMissedEvents(event: KernelEventRecord): boolean {
   return !(resume.source === "carrier_switch" && resume.resumed_from_event_id !== null && resume.resumed_from_event_id !== undefined)
 }
 
+/** The state of a device's own screen lock that a `kernel_resource_changed` event carries; null for every other event. */
+export function deviceLockedIn(event: KernelEventRecord): boolean | null {
+  const change = event as { readonly resource?: unknown; readonly body?: { readonly snapshot?: { readonly data?: { readonly result?: { readonly op?: unknown; readonly lock?: { readonly locked?: unknown; readonly enforced_for_client?: unknown } } } } } }
+  if (event.event !== "kernel_resource_changed" || change.resource !== "device_area") return null
+  const result = change.body?.snapshot?.data?.result
+  // A viewer on another machine is told of the lock as well, but the kernel withholds nothing from it.
+  if (result?.op !== "lock" || result.lock?.enforced_for_client !== true || typeof result.lock.locked !== "boolean") return null
+  return result.lock.locked
+}
+
+/** Whether the kernel withheld the answer only because the device's screen is locked: the same question is answered after the unlock. */
+export const withheldByDeviceLock = (refusal: unknown): boolean => (refusal as { readonly code?: unknown } | null | undefined)?.code === "device_locked"
+
 /** What a link rejects with when the kernel itself answered a request with a refusal, so it certainly did not apply it. */
 export class KernelRefusal extends Error {
   readonly kernelRefused = true

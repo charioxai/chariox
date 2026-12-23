@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 export type { ClientStorage, ClientStorageKey, ClientStorageWrite } from "./platform/client-storage.js"
 export { clientStorageChoiceKey } from "./platform/client-storage.js"
-export { announcesMissedEvents, detachFromSession, isAttachmentGoneError, KernelRefusal, kernelResourcesSentinel, uiSurfaceSentinel, refusedByKernel, type KernelResourceRefusal, type KernelResourceWatch } from "./platform/kernel-link.js"
+export { announcesMissedEvents, detachFromSession, isAttachmentGoneError, KernelRefusal, kernelResourcesSentinel, uiSurfaceSentinel, refusedByKernel, withheldByDeviceLock, type KernelResourceRefusal, type KernelResourceWatch } from "./platform/kernel-link.js"
 export { KernelNeedsUpdate, requireWebKernelProtocol, webMinimumKernelProtocol } from "@chariox/kernel-transport/kernel-protocol-minimum"
 export { retryDelayAfter, kernelLinkRetryDelaysMs, withRetryJitter } from "@chariox/kernel-transport/retry-delays"
 export { DICTATION_MAX_AUDIO_BYTES, DICTATION_MAX_DURATION_SECONDS, dictationMessage, DictationRecorderError, type DictationPort, type DictationCapture, type DictationFailure, type DictationNotice, type DictationRecorder, type DictationRecording, type LiveDictationRecording } from "./platform/dictation.js"
