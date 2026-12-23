@@ -514,6 +514,7 @@ struct NoRoomWorker {
     worker: crate::config::DaemonConfig,
     session_id: String,
     agent_id: String,
+    attachment_id: String,
     submission: tokio::task::JoinHandle<Result<Option<String>, DaemonError>>,
     _events: Box<dyn std::any::Any + Send>,
 }
@@ -603,6 +604,7 @@ impl NoRoomWorker {
             worker,
             session_id: session.id().to_string(),
             agent_id: agent.id().to_string(),
+            attachment_id: attachment.id().to_string(),
             submission,
             _events: Box::new(events),
         }
@@ -690,6 +692,61 @@ async fn a_prompt_refused_for_lack_of_room_is_sent_again_and_arrives_once() {
     let run = world.submission.await.unwrap().unwrap();
     assert_eq!(run.as_deref(), Some("run-with-room"));
     assert!(world.requests.try_recv().is_err(), "sent once more");
+}
+
+/// Stop ends the turn at home while its prompt is still being sent again. The next message is
+/// the agent's turn by then, and neither the refusal nor the old submission may touch it.
+#[tokio::test]
+async fn stop_ends_a_prompt_refused_for_lack_of_room_and_leaves_the_next_one() {
+    let mut world = NoRoomWorker::new().await;
+    let (id, _) = world.request().await;
+    let stopped = world.active_prompt().unwrap();
+    world
+        .runtime
+        .owned
+        .submit_remote_prepared_prompt(&KernelPreparedPromptSubmission {
+            session_id: world.session_id.clone(),
+            prompt: PromptQueueItem::new(
+                "pending:next",
+                &world.attachment_id,
+                &world.agent_id,
+                "the next message",
+                PromptStatus::Queued,
+            ),
+            force_queue: false,
+            refresh_projection: true,
+        })
+        .unwrap()
+        .unwrap();
+    world
+        .runtime
+        .owned
+        .begin_remote_prompt_cancellation(&world.session_id, &world.agent_id, &world.attachment_id)
+        .unwrap();
+    world
+        .runtime
+        .end_stopped_remote_prompt(&world.session_id, &world.agent_id, stopped.id())
+        .unwrap()
+        .expect("Stop ends the turn at home");
+    world.refuse(id).await;
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), &mut world.submission)
+        .await
+        .expect("a stopped prompt must not wait for room")
+        .unwrap();
+    assert!(
+        matches!(ended, Err(DaemonError::NoActivePrompt { .. })),
+        "{ended:?}"
+    );
+    let next = world.active_prompt().expect("the next message's turn");
+    assert_eq!(next.prompt(), "the next message");
+    assert_ne!(next.status(), PromptStatus::Cancelling);
+    let watched = tokio::time::Instant::now() + std::time::Duration::from_millis(1_500);
+    while let Ok((_, request)) = tokio::time::timeout_at(watched, world.request()).await {
+        assert!(
+            !matches!(&request, RelayPeerRequest::SubmitLeasedPrompt { prompt, .. } if prompt.contains("say hello")),
+            "the stopped prompt was sent again"
+        );
+    }
 }
 
 /// Every other request, here the question for a prompt's receipt, waits for room by itself.
