@@ -440,12 +440,14 @@ function tintRasterCanvas(source: HTMLCanvasElement, color: string): string {
   return out.toDataURL("image/png")
 }
 
-function useMonochromeRasterSrc(src: string, enabled: boolean): { readonly imgRef: React.RefObject<HTMLImageElement | null>; readonly resolvedSrc: string } {
+function useMonochromeRasterSrc(src: string, enabled: boolean): { readonly imgRef: React.RefObject<HTMLImageElement | null>; readonly resolvedSrc: string; readonly isMonochromeRaster: boolean } {
   const imgRef = useRef<HTMLImageElement | null>(null)
   const [resolvedSrc, setResolvedSrc] = useState(src)
+  const [isMonochromeRaster, setIsMonochromeRaster] = useState(false)
 
   useEffect(() => {
     setResolvedSrc(src)
+    setIsMonochromeRaster(false)
     if (!enabled || typeof document === "undefined" || typeof Image === "undefined" || typeof MutationObserver === "undefined" || !/^data:image\/png\b/i.test(src)) return
 
     let cancelled = false
@@ -464,6 +466,7 @@ function useMonochromeRasterSrc(src: string, enabled: boolean): { readonly imgRe
         if (rasterTintCache.size >= MAX_CACHE_ENTRIES) rasterTintCache.clear()
         rasterTintCache.set(cacheKey, tinted)
       }
+      setIsMonochromeRaster(true)
       setResolvedSrc(tinted)
     }
 
@@ -497,7 +500,7 @@ function useMonochromeRasterSrc(src: string, enabled: boolean): { readonly imgRe
     }
   }, [src, enabled])
 
-  return { imgRef, resolvedSrc }
+  return { imgRef, resolvedSrc, isMonochromeRaster }
 }
 
 /**
@@ -514,7 +517,7 @@ export const AppIconArtwork = memo(function AppIconArtwork({
   readonly className?: string
 }) {
   const monochromeSvg = parseMonochromeSvg(src)
-  const { imgRef, resolvedSrc } = useMonochromeRasterSrc(src, monochromeSvg === null)
+  const { imgRef, resolvedSrc, isMonochromeRaster } = useMonochromeRasterSrc(src, monochromeSvg === null)
 
   if (monochromeSvg) {
     const classes = className ? `app-icon-monochrome ${className}` : "app-icon-monochrome"
@@ -531,5 +534,8 @@ export const AppIconArtwork = memo(function AppIconArtwork({
     )
   }
 
-  return <img ref={imgRef} className={className || undefined} src={resolvedSrc} alt="" draggable={false} />
+  const imgClass = isMonochromeRaster
+    ? (className ? `app-icon-monochrome-raster ${className}` : "app-icon-monochrome-raster")
+    : (className || undefined)
+  return <img ref={imgRef} className={imgClass} src={resolvedSrc} alt="" draggable={false} />
 })

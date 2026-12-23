@@ -20,8 +20,8 @@ export const appViewStyles = `
 .terminal-os .workspace-app-view .app-view-progress.is-indeterminate .app-view-progress-bar { width: 40%; animation: app-view-progress-slide calc(var(--desk-slide-duration) * 5) ease-in-out infinite; }
 @keyframes app-view-progress-slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(250%); } }
 @media (prefers-reduced-motion: reduce) { .terminal-os .workspace-app-view .app-view-progress.is-indeterminate .app-view-progress-bar { animation: none; width: 60%; margin-inline: auto; } }
-.terminal-os .workspace-app-view .app-view-placeholder-icon { position: relative; width: calc(var(--density-row) + var(--density-gap)); height: calc(var(--density-row) + var(--density-gap)); border: var(--rule); border-radius: calc(var(--density-radius) + var(--density-pad-block)); overflow: hidden; display: grid; place-items: center; background: color-mix(in srgb, var(--surface-selected) 45%, var(--panel)); }
-:root[data-theme="dark"] .terminal-os .workspace-app-view .app-view-placeholder-icon:not(:has(> .app-icon-monochrome)) { background: color-mix(in srgb, var(--ink) 88%, var(--panel)); }
+.terminal-os .workspace-app-view .app-view-placeholder-icon { position: relative; width: calc(var(--density-row) + var(--density-gap)); height: calc(var(--density-row) + var(--density-gap)); border: var(--rule); border-radius: calc(var(--density-radius) + var(--density-pad-block)); overflow: hidden; display: grid; place-items: center; background: color-mix(in srgb, var(--surface-selected) 45%, var(--panel)); color: var(--ink); }
+:root[data-theme="dark"] .terminal-os .workspace-app-view .app-view-placeholder-icon:not(:has(> :is(.app-icon-monochrome, .app-icon-monochrome-raster))) { background: color-mix(in srgb, var(--ink) 88%, var(--panel)); }
 .terminal-os .workspace-app-view .app-view-placeholder-icon > img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .terminal-os .workspace-app-view .app-view-placeholder-icon > .app-icon-monochrome { width: 68%; height: 68%; color: var(--ink); display: block; }
 .terminal-os .app-view-footer { justify-content: space-between; gap: var(--density-gap); }
