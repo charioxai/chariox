@@ -989,12 +989,13 @@ async fn direct_settled_cancel_dispatches_queued_successor_once() {
             }
             // "No active prompt" may also come from a worker that has not restored the turn yet,
             // so the home asks once more what became of it before it hands over the successor.
+            // When the grace ends the turn, its ending and the successor both ask: the question of
+            // the slower one may arrive after the submission.
             RelayPeerRequest::CancelLeasedPrompt {
                 home_prompt_id: request_prompt_id,
                 ..
             } => {
                 assert_eq!(request_prompt_id, home_prompt_id);
-                assert_eq!(submit_count, 0);
                 crate::transport::relay_client::resolve_pending_peer_error_for_test(
                     &relay_state,
                     request_id,
@@ -1012,7 +1013,6 @@ async fn direct_settled_cancel_dispatches_queued_successor_once() {
                 ..
             } => {
                 assert_eq!(request_prompt_id, home_prompt_id);
-                assert_eq!(submit_count, 0);
                 stopped_turn_confirmed = true;
                 acknowledge_peer_request(
                     &relay_state,
@@ -1235,6 +1235,14 @@ async fn direct_settled_cancel_dispatches_queued_successor_once() {
                         )
                         .await;
                     }
+                    RelayPeerRequest::CancelLeasedPrompt {
+                        home_prompt_id: request_prompt_id,
+                        ..
+                    }
+                    | RelayPeerRequest::ReconcileLeasedPromptReceipt {
+                        home_prompt_id: request_prompt_id,
+                        ..
+                    } => assert_eq!(request_prompt_id, home_prompt_id),
                     other => panic!(
                         "unexpected worker peer request during the 300 ms duplicate observation window: {other:?}"
                     ),
