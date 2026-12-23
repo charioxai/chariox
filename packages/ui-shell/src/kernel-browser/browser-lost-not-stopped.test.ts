@@ -55,3 +55,64 @@ for (const stopped of [
     assert.equal(controller.current, null, "the view retires")
   })
 }
+
+test("row 1862: cold openHome keeps startingHome true throughout startRestoring so the pane never flashes +", async () => {
+  let started = false
+  let releaseStart!: () => void
+  const startGate = new Promise<void>(resolve => { releaseStart = resolve })
+  const client: UserAppKernelClient = {
+    localDaemonProtocolVersion: 572,
+    async send<T>(request: any) {
+      const op = request.KernelBrowser.command.op
+      if (op === "state" || op === "state_wait") {
+        if (!started) {
+          throw new BrowserKernelRequestError({
+            code: "local_transport_error",
+            message: failure("browser_unavailable: MP-11: user browser is stopped or unavailable; explicitly start/open the browser"),
+          })
+        }
+        return { KernelBrowser: { result: { generation: 2, tabs: [] } } } as T
+      }
+      if (op === "start") {
+        await startGate
+        started = true
+        return { KernelBrowser: { result: { generation: 2, tabs: [] } } } as T
+      }
+      if (op === "open") {
+        return {
+          KernelBrowser: {
+            result: {
+              generation: 2,
+              tab_id: "tab-home",
+              tabs: [{ tab_id: "tab-home", document_id: "doc-home", url: "https://www.google.com/", title: "Google", can_go_back: false, can_go_forward: false }],
+            },
+          },
+        } as T
+      }
+      return { KernelBrowser: { result: { generation: 2, tabs: [] } } } as T
+    },
+  }
+  const controller = new KernelBrowserController({ client: () => client, bindingKey: () => "owner/kernel" })
+  await controller.refreshWindowAccess(true)
+
+  const seenStates: Array<{ waiting: boolean; current: boolean; startingHome: boolean; busy: boolean }> = []
+  const startingHomeOf = () => Boolean((controller as { startingHome?: boolean }).startingHome)
+  const unsubscribe = controller.subscribe(() => {
+    const waiting = !controller.current && !controller.error && (controller.busy || startingHomeOf() || !controller.stateLoaded || !controller.homeOpened)
+    seenStates.push({ waiting, current: !!controller.current, startingHome: startingHomeOf(), busy: controller.busy })
+  })
+
+  const opening = controller.openHome()
+  // While op:"start" is still in flight, startingHome must be true so waiting never drops to false ("+" flash).
+  assert.equal(startingHomeOf(), true, "startingHome must stay true while startRestoring awaits op:start")
+  releaseStart()
+  await opening
+  unsubscribe()
+
+  assert.equal(startingHomeOf(), false, "startingHome must clear once openHome settles")
+  assert.ok(controller.current, "home tab must be attached after openHome")
+  assert.ok(seenStates.length > 0)
+  for (const s of seenStates) {
+    assert.equal(s.waiting || s.current, true, `pane flashed empty '+' state during cold open: ${JSON.stringify(s)}`)
+  }
+})

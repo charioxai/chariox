@@ -341,7 +341,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   const layers = suspendSurfaces ? [] : [...front, ...background].sort((a, b) => (a.attachmentRevision ?? 0) - (b.attachmentRevision ?? 0))
   // A fresh browser's first open (cold Chrome on a new machine takes seconds) shows the home
   // Tab opening, never an empty strip over a blank page (BROWSER-UX-01).
-  const waiting = !current && !controller.error && (controller.busy || !controller.stateLoaded || !controller.homeOpened)
+  const waiting = !current && !controller.error && (controller.busy || controller.startingHome || !controller.stateLoaded || !controller.homeOpened)
   // A browser that cannot start would otherwise keep the pane "opening" for ever: the wait is bounded, then Try again.
   // The bound counts the time the pane is open; mounted closed, it neither runs nor keeps an expired state.
   const [gaveUp, setGaveUp] = useState(false), [attempt, setAttempt] = useState(0)

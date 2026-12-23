@@ -238,6 +238,9 @@ export class KernelBrowserController {
   stateLoaded = false
   /** The fresh-browser home Tab is opened at most once per kernel binding (no retry loop). */
   homeOpened = false // the initial open settled: opened, or skipped for a viewer that had Tabs
+  /** Row 1862: true while openHome() is starting a stopped browser and waiting for its post-start state read. */
+  startingHome = false
+  private startingHomeToken = 0
   private homeRetry = false // the initial open found nothing out about the browser's Tabs: the next read that does decides it
   /** This viewer listed Tabs before: an empty list on a new connection is a restarting kernel restoring them, not a fresh browser. */
   private tabsSeen = false
@@ -591,7 +594,7 @@ export class KernelBrowserController {
       this.actingAgents.clear(); this.tabOrder = []; this.activeTabId = null; this.nativeSelection = null; this.restoreFence = null; this.openFocusFence = null
       this.releaseUnusedSubscription(this.current)
       this.clearPageCaches()
-      ++this.revision; this.current = null; this.chromeWindow = null; this.tabs = []; this.dialogs = []; this.generation = 0; this.busy = false; this.error = null; this.actionError = null; this.restarting = false; this.restartReason = null; this.stoppedNotice = false; this.targetDisconnected = false; this.forgetKernelProcess(); this.binding = ""; this.stateLoaded = false; this.homeOpened = false; this.homeRetry = false; this.readFailures = 0; this.nextReadAt = 0; this.closing.clear(); this.publish()
+      ++this.revision; this.current = null; this.chromeWindow = null; this.tabs = []; this.dialogs = []; this.generation = 0; this.busy = false; this.error = null; this.actionError = null; this.restarting = false; this.restartReason = null; this.stoppedNotice = false; this.targetDisconnected = false; this.forgetKernelProcess(); this.binding = ""; this.stateLoaded = false; this.homeOpened = false; this.startingHome = false; ++this.startingHomeToken; this.homeRetry = false; this.readFailures = 0; this.nextReadAt = 0; this.closing.clear(); this.publish()
     }
     this.startRecovery()
   }
@@ -1047,7 +1050,7 @@ export class KernelBrowserController {
   /** A fresh, empty browser shows the home page once, like a new browser window. */
   /** The person asked again after the browser failed to open. */
   async retry(): Promise<void> {
-    this.readFailures = 0; this.nextReadAt = 0; this.error = null; this.homeOpened = false; this.homeRetry = false; this.publish()
+    this.readFailures = 0; this.nextReadAt = 0; this.error = null; this.homeOpened = false; this.startingHome = false; ++this.startingHomeToken; this.homeRetry = false; this.publish()
     await this.refreshWindowAccess()
     await this.openHome()
   }
@@ -1058,7 +1061,15 @@ export class KernelBrowserController {
     // A stopped browser reads as empty, but starting it restores the Tabs it had: the home page opens only once the
     // started browser is confirmed empty. When that could not be read, the next trigger tries again.
     if (this.browserStopped) {
-      const restored = await this.startRestoring()
+      const token = ++this.startingHomeToken
+      this.startingHome = true
+      this.publish()
+      let restored: "restored" | "empty" | "unsettled"
+      try {
+        restored = await this.startRestoring()
+      } finally {
+        if (this.startingHomeToken === token) this.startingHome = false
+      }
       if (restored === "empty") { await this.open(); return }
       if (restored === "unsettled" && this.binding === this.deps.bindingKey()) { this.homeOpened = false; this.homeRetry = true }
       this.publish(); return
