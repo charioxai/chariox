@@ -182,7 +182,7 @@ impl Machine {
         self.router
             .dispatch_authenticated_runtime_tool_call(
                 &self.agent,
-                "chariox_app_view_invoke",
+                "chariox.app_view_invoke",
                 json!({ "view": mail, "action": action, "input": input }),
             )
             .await
