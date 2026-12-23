@@ -83,16 +83,24 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
   const run = async (action: () => Promise<void>) => {
     try { await action(); setEditing(null) } catch (error) { reportUiError("room-work", error) }
   }
+  // On the phone the goal's sheet covers the shell notice, so a refusal is said on the sheet, below the buttons, which stay in place.
+  const [goalProblem, setGoalProblem] = useState<string | null>(null)
+  const goalSheetOpen = useRef(false)
   const goalAction = useAction("goal.control", async (verb: string, action: () => Promise<void>) => {
+    setGoalProblem(null)
     try {
       await action()
       setEditingGoal(null)
     } catch (error) {
       reportUiError("room-work", error)
-      notifyFailure?.(formatRollbackReason(`Couldn’t ${verb} goal`, error instanceof Error ? error.message : String(error)))
+      const problem = formatRollbackReason(`Couldn’t ${verb} goal`, error instanceof Error ? error.message : String(error))
+      if (goalSheetOpen.current) setGoalProblem(problem)
+      else notifyFailure?.(problem)
     }
   })
   const selected = deskActive ? current.find(banner => banner.id === inspecting && (phone || banner.goal !== undefined)) : undefined
+  goalSheetOpen.current = phone && selected?.goal !== undefined
+  useEffect(() => { setGoalProblem(null) }, [selected?.id, editingGoal?.id])
   useEffect(() => {
     if (!selected) { inspect(null); if (phone) { setEditing(null); setEditingGoal(null) } }
   }, [phone, selected])
@@ -181,10 +189,11 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
             : selected.need && selected.need !== selected.text ? <p>{selected.need}</p> : null}
           {selected.queuedPromptId && !readOnly && <ActionControl action="agent.queue"><button type="button" className="work-icon-action" data-action="edit-queued-prompt" onClick={() => setEditing(selected)}>Edit</button></ActionControl>}
           {workActions(selected)}
+          {goalProblem ? <p className="ap-error-final" role="alert" data-goal-problem>{goalProblem}</p> : null}
         </div>
       </Overlay>}
       {deskActive && editing?.queuedPromptId && (!phone || selected?.id === editing.id) ? <QueuedPromptEditor banner={editing} queuedId={editing.queuedPromptId} onSave={prompt => run(() => navigator.prompts.updateQueued(agent, editing.queuedPromptId!, prompt))} onDelete={() => run(() => navigator.prompts.cancelQueued(agent, editing.queuedPromptId!))} onClose={() => setEditing(null)} /> : null}
-      {deskActive && editingGoal?.goal && (!phone || selected?.id === editingGoal.id) ? <GoalObjectiveEditor banner={editingGoal} goalId={editingGoal.goal.id} busy={goalAction.busy} onSave={async objective => { await goalAction.run("edit", () => navigator.prompts.editGoal(agent, editingGoal.goal!, objective)) }} onClose={() => setEditingGoal(null)} /> : null}
+      {deskActive && editingGoal?.goal && (!phone || selected?.id === editingGoal.id) ? <GoalObjectiveEditor banner={editingGoal} goalId={editingGoal.goal.id} busy={goalAction.busy} problem={goalProblem} onSave={async objective => { await goalAction.run("edit", () => navigator.prompts.editGoal(agent, editingGoal.goal!, objective)) }} onClose={() => setEditingGoal(null)} /> : null}
     </>
   )
 })
@@ -228,7 +237,7 @@ function QueuedPromptEditor({ banner, queuedId, onSave, onDelete, onClose }: { r
   )
 }
 
-function GoalObjectiveEditor({ banner, goalId, busy, onSave, onClose }: { readonly banner: RoomBanner; readonly goalId: string; readonly busy: boolean; readonly onSave: (objective: string) => Promise<void>; readonly onClose: () => void }) {
+function GoalObjectiveEditor({ banner, goalId, busy, problem, onSave, onClose }: { readonly banner: RoomBanner; readonly goalId: string; readonly busy: boolean; readonly problem: string | null; readonly onSave: (objective: string) => Promise<void>; readonly onClose: () => void }) {
   const [objective, setObjective] = useState(banner.text)
   return (
     <Overlay label="Edit goal" className="app-popup work-editor-popup" layer="app-popup-layer" onClose={onClose}>
@@ -239,6 +248,7 @@ function GoalObjectiveEditor({ banner, goalId, busy, onSave, onClose }: { readon
             <button type="button" className="button-ghost" onClick={onClose}>Cancel</button>
             <button type="button" className="button-inverted" data-action="save-goal-edit" disabled={busy || !objective.trim()} onClick={() => { void onSave(objective) }}>Save</button>
           </footer>
+          {problem ? <p className="ap-error-final" role="alert" data-goal-problem>{problem}</p> : null}
         </div>
       </div>
     </Overlay>
