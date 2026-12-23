@@ -1629,7 +1629,7 @@ pub(super) mod tests {
     async fn the_mark_is_stored_before_the_first_text_goes_to_claude() {
         let waiting = with_a_waiting_message("send-now-mark", "slow-structured").await;
         let runtime = &waiting.runtime;
-        let _claude = install_claude_run(
+        let claude = install_claude_run(
             runtime,
             &waiting.session_id,
             &waiting.agent_id,
@@ -1637,25 +1637,63 @@ pub(super) mod tests {
             "",
         )
         .await;
-        // The very first write finds no terminal: nothing goes out.
-        runtime
-            .app
-            .lock()
-            .await
-            .pty_mut()
-            .remove_process_retrying(&waiting.run_id)
+        // Two steps of the sending wait for the Room's barrier: fetching Claude's output, then
+        // the attempt that types the text. The second lock queues up between them.
+        let barrier = runtime
+            .owned
+            .room_secret_observations
+            .barrier(&waiting.session_id)
             .unwrap();
-        runtime
-            .steer_queued_prompt_with_external_authority(
-                &waiting.session_id,
-                &waiting.agent_id,
-                &waiting.attachment_id,
-                &waiting.prompt_id,
-                None,
-            )
+        let before_the_output = barrier.clone().write_owned().await;
+        let waiters = Arc::strong_count(&barrier);
+        let one_more_waits = || async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while Arc::strong_count(&barrier) == waiters {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
             .await
-            .err()
-            .expect("nothing was written");
+            .expect("the sending must reach the barrier");
+        };
+        let sending = runtime.steer_queued_prompt_with_external_authority(
+            &waiting.session_id,
+            &waiting.agent_id,
+            &waiting.attachment_id,
+            &waiting.prompt_id,
+            None,
+        );
+        let terminal_goes_before_the_first_text = async {
+            one_more_waits().await;
+            let before_the_attempt = barrier.clone().write_owned();
+            tokio::pin!(before_the_attempt);
+            assert!(
+                futures_util::poll!(before_the_attempt.as_mut()).is_pending(),
+                "it queues up behind the output"
+            );
+            drop(before_the_output);
+            let before_the_attempt = before_the_attempt.await;
+            one_more_waits().await;
+            // The very first write finds no terminal: nothing goes out.
+            runtime
+                .app
+                .lock()
+                .await
+                .pty_mut()
+                .remove_process_retrying(&waiting.run_id)
+                .unwrap();
+            drop(before_the_attempt);
+        };
+        let (sent, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(sending, terminal_goes_before_the_first_text)
+        })
+        .await
+        .expect("the person gets an answer");
+        let refusal = sent.err().expect("nothing was written");
+        assert!(
+            matches!(&refusal, DaemonError::PtyProcessNotFound { .. }),
+            "the write itself fails: {refusal:?}"
+        );
+        assert_eq!(claude.marker(), "", "no text went out");
         let (queued, _) = queued_and_shown(runtime, &waiting.session_id, &waiting.agent_id);
         assert_eq!(queued, vec![waiting.prompt_id.clone()], "it still waits");
         let events = runtime
@@ -1678,6 +1716,11 @@ pub(super) mod tests {
         restarted.owned.reconcile_inactive_local_steers();
         let (queued, shown) = queued_and_shown(&restarted, &waiting.session_id, &waiting.agent_id);
         assert!(queued.is_empty(), "Claude may have it: no second one");
+        let copies = shown
+            .iter()
+            .filter(|text| text.contains("a person's waiting message"))
+            .count();
+        assert_eq!(copies, 1, "the person still finds the text: {shown:?}");
         assert!(
             shown
                 .iter()
