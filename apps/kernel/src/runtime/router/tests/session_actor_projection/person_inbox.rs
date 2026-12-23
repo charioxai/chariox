@@ -66,6 +66,48 @@ async fn inbox(router: &CommandRouter) -> Vec<PersonInboxCard> {
     }
 }
 
+/// After the update from v0.1.0 the Notification Center opens with what was in it.
+#[tokio::test]
+async fn row_1802_the_inbox_of_v0_1_0_opens_after_the_update() {
+    let config = DaemonConfig::for_tests();
+    let session = room(DEFAULT_LOCAL_USER_ID);
+    let path = config.durable_state_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let released = rusqlite::Connection::open(&path).unwrap();
+    // The table as v0.1.0 leaves it.
+    released
+        .execute_batch(
+            "CREATE TABLE person_inbox_notices (
+                card_id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL, title TEXT NOT NULL, body TEXT, link TEXT,
+                priority TEXT NOT NULL, created_at_ms INTEGER NOT NULL, read INTEGER NOT NULL,
+                folded INTEGER NOT NULL, dismissed INTEGER NOT NULL DEFAULT 0, seen_at_ms INTEGER
+            );",
+        )
+        .unwrap();
+    released
+        .execute(
+            "INSERT INTO person_inbox_notices VALUES
+             ('notice_1', ?1, ?2, 'agent-1', 'Call with Mia', 'She comes on Friday', NULL, 'normal', ?3, 0, 0, 0, NULL)",
+            rusqlite::params![
+                DEFAULT_LOCAL_USER_ID,
+                session.id(),
+                crate::session::unix_epoch_ms() as i64
+            ],
+        )
+        .unwrap();
+    drop(released);
+
+    let app = DaemonApp::bootstrap(config).unwrap();
+    let id = session.id().to_owned();
+    app.sessions_mut().restore_session(session);
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 1);
+    let cards = inbox(&router).await;
+    assert_eq!(card_ids(&cards), [(id.as_str(), "notice_1")]);
+    let shown = serde_json::to_string(&cards).unwrap();
+    assert!(shown.contains("She comes on Friday"), "{shown}");
+}
+
 fn card_ids(cards: &[PersonInboxCard]) -> Vec<(&str, &str)> {
     cards
         .iter()
