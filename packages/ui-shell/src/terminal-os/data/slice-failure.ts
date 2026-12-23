@@ -1,0 +1,21 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
+const gigabytes = (mebibytes: string) => `${(Number(mebibytes) / 1024).toLocaleString(undefined, { maximumFractionDigits: 1 })} GB`
+
+/**
+ * What a person reads when a slice cannot start or stop. The machine answers with the words of Docker and the operating system;
+ * null when it is none of the known causes and the general wording has to do.
+ */
+export function sliceFailureReason(raw: string, machineName?: string | null): string | null {
+  const machine = machineName?.trim() || "the machine"
+  if (/admission lock/i.test(raw)) return `Docker isn’t set up for slices on ${machine} yet. Its administrator has to finish the setup.`
+  if (/docker is required for local docker slices/i.test(raw)) return `Docker isn’t installed on ${machine}.`
+  if (/docker is not running|cannot connect to the docker daemon|docker (?:daemon is not ready|broker is unavailable)/i.test(raw)) return `Docker isn’t running on ${machine}.`
+  const memory = /slice needs (\d+) MiB but Docker has (\d+) MiB safely available/i.exec(raw)
+  if (memory) return `it needs ${gigabytes(memory[1]!)} of memory and ${machine} has ${gigabytes(memory[2]!)} free. Stop another slice first.`
+  if (/slice image `[^`]*` is missing/i.test(raw)) return `its image is missing on ${machine}.`
+  if (/slice docker provisioner not found/i.test(raw)) return `the Chariox installation on ${machine} is incomplete. Install Chariox there again.`
+  if (/no space left on device/i.test(raw)) return `the disk of ${machine} is full.`
+  return null
+}

@@ -4,6 +4,7 @@
 import type { KernelId, Navigator, SliceRecord } from "@chariox/terminal-domain"
 
 import { useSlices } from "../data/use-slices.js"
+import { sliceFailureReason } from "../data/slice-failure.js"
 import { Icon } from "../icon.js"
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
 import { PlaceholderView } from "./program-window.js"
@@ -34,6 +35,17 @@ function sliceMetaLine(slice: SliceRecord, roomId?: string): string {
 
 function isStoppable(status: SliceRecord["status"]): boolean {
   return status === "running" || status === "unhealthy"
+}
+
+/** The machine keeps the first 500 characters of a failure. */
+const KEPT_ERROR_CHARS = 500
+
+/** The last failure in plain words, and the machine's own text for the box below when the words are not that text. */
+function lastFailure(slice: SliceRecord, machineName: string | undefined): { readonly text: string; readonly raw: string | null } | null {
+  if (!slice.last_error) return null
+  const raw = slice.last_error.length >= KEPT_ERROR_CHARS ? `${slice.last_error}…` : slice.last_error
+  const reason = sliceFailureReason(slice.last_error, machineName)
+  return reason ? { text: reason[0]!.toUpperCase() + reason.slice(1), raw } : { text: raw, raw: null }
 }
 
 export function SlicesWindow({
@@ -74,6 +86,7 @@ export function SlicesWindow({
       })
     : slices
 
+  const failure = selected ? lastFailure(selected, navigator.kernels?.get().byId[kernelId]?.name) : null
   const isEmpty = loaded && ordered.length === 0
 
   return (
@@ -230,9 +243,7 @@ export function SlicesWindow({
             ) : null}
           </dl>
 
-          {selected.last_error ? (
-            <p className="slices-detail-error" data-slice-last-error>{selected.last_error}</p>
-          ) : null}
+          {failure ? <p className="slices-detail-error" data-slice-last-error>{failure.text}</p> : null}
 
           {selected.provider_auth && selected.provider_auth.length > 0 ? (
             <div className="slices-auth-list" data-slice-provider-auth>
@@ -245,6 +256,7 @@ export function SlicesWindow({
           ) : null}
 
           <pre className="slices-logs slices-sub" data-slice-logs>
+            {failure?.raw ? `[last error] ${failure.raw}\n` : null}
             {inspection?.sliceId === selected.id && inspection.loading
               ? "Loading logs…"
               : inspection?.sliceId === selected.id && inspection.logs.length > 0

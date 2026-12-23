@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import {
   getSliceLogsRequest,
   getSliceRequest,
+  isKernelAwayMessage,
   listSlicesRequest,
   slicesResource,
   startSliceRequest,
@@ -17,6 +18,7 @@ import {
 import { reportBackgroundReadError, reportUiError } from "../ui-error.js"
 import { useDataStore } from "./data-context.js"
 import { useAction, useKeyedAction } from "./use-action.js"
+import { sliceFailureReason } from "./slice-failure.js"
 import { useResource } from "./use-resource.js"
 
 const asRecord = (value: unknown): Record<string, unknown> | null =>
@@ -129,6 +131,19 @@ async function startKernelSlice(navigator: Navigator, kernelId: KernelId, sliceR
 
 async function stopKernelSlice(navigator: Navigator, kernelId: KernelId, sliceRef: string): Promise<SliceRecord> {
   return readSingleSlice(await navigator.requestKernel(kernelId, stopSliceRequest(sliceRef)), "SliceStopped")
+}
+
+/** How long a failure may wait for the slice's own state before the person reads about it. */
+const SETTLED_STATE_MS = 1_500
+
+/** The slice as it stands after a refusal; null when the machine is away or does not say it in time. */
+async function settledSlice(navigator: Navigator, kernelId: KernelId, sliceRef: string, error: unknown): Promise<SliceRecord | null> {
+  const message = error instanceof Error ? error.message : String(error)
+  if (isKernelAwayMessage(message) || /\b(?:timed out|timeout|offline|disconnected|not connected)\b/i.test(message)) return null
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), SETTLED_STATE_MS) })
+  try { return await Promise.race([readKernelSlice(navigator, kernelId, sliceRef).catch(() => null), late]) }
+  finally { clearTimeout(timer) }
 }
 
 export interface SliceInspection {
@@ -292,10 +307,13 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
           void loadInspection(sliceId)
         }
       } catch (error) {
-        if (priorEntry) {
+        // A refused start can leave the slice in another state than before, so the machine says which one it is.
+        const now = await settledSlice(navigator, targetKernel, sliceId, error)
+        const entry = now ?? priorEntry
+        if (entry) {
           const latest = store.view(slicesResource, targetKernel, undefined)
           const base = latest.state === "data" ? latest.data : before
-          store.put(slicesResource, targetKernel, undefined, replaceSlice(base, priorEntry))
+          store.put(slicesResource, targetKernel, undefined, replaceSlice(base, entry))
         }
         throw error
       } finally {
@@ -308,7 +326,7 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
         }
       }
     },
-    [kernelId, store, selectedId, loadInspection],
+    [navigator, kernelId, store, selectedId, loadInspection],
   )
 
   const currentSliceEntry = (sliceId: string): SliceRecord | undefined => {
@@ -318,9 +336,14 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
     return held.state === "data" ? held.data.find(entry => entry.id === sliceId) : undefined
   }
   const sliceLabel = (sliceId: string) => currentSliceEntry(sliceId)?.name ?? "this slice"
-  const sliceRevertedTo = (sliceId: string) => {
+  const sliceFailure = (sliceId: string) => {
     const entry = currentSliceEntry(sliceId)
-    return entry ? revertedStatusText[entry.status] : undefined
+    return {
+      machineName: kernelId ? navigator.kernels?.get().byId[kernelId]?.name : undefined,
+      reason: sliceFailureReason,
+      // An unhealthy slice is not back to anything: its row says so.
+      revertedTo: entry && entry.status !== "unhealthy" ? revertedStatusText[entry.status] : undefined,
+    }
   }
 
   const startAction = useKeyedAction(
@@ -332,7 +355,7 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
     },
     {
       failureMessage: sliceId => `Couldn’t start ${sliceLabel(sliceId)}`,
-      failureDetails: sliceId => ({ revertedTo: sliceRevertedTo(sliceId) }),
+      failureDetails: sliceFailure,
     },
   )
 
@@ -345,7 +368,7 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
     },
     {
       failureMessage: sliceId => `Couldn’t stop ${sliceLabel(sliceId)}`,
-      failureDetails: sliceId => ({ revertedTo: sliceRevertedTo(sliceId) }),
+      failureDetails: sliceFailure,
     },
   )
 
