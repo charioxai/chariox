@@ -27,7 +27,7 @@ async function viewer(t) {
   await page.evaluate(async () => {
     const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
     // The kernel's page takes no input while the next one loads; an input for a page that is gone is refused.
-    const kernel = window.kernel = { wait, document: 'one', url: 'https://a.example/form', loading: false, sequence: 0, reset: true, complete: true, credits: [], held: [], took: [], dropped: [] }
+    const kernel = window.kernel = { wait, document: 'one', url: 'https://a.example/form', loading: false, sequence: 0, reset: true, complete: true, credits: [], held: [], took: [], kept: [] }
     const deliver = () => {
       const credit = kernel.credits[0]
       if (!credit || !kernel.reset && performance.now() < credit.until) return
@@ -47,12 +47,12 @@ async function viewer(t) {
       resolve({})
     }
     const run = command => command.op === 'mirror_subscribe' ? Promise.resolve({ subscription_id: 's' })
-      : command.op === 'mirror_next' ? new Promise(resolve => kernel.credits.push({ resolve, until: performance.now() + (command.flush ? 0 : command.wait_ms) }))
+      : command.op === 'mirror_next' ? new Promise((resolve, reject) => kernel.credits.push({ resolve, reject, until: performance.now() + (command.flush ? 0 : command.wait_ms) }))
         : command.op === 'mirror_input' ? new Promise((resolve, reject) => { const input = { command, resolve, reject }; if (kernel.loading) kernel.held.push(input); else answer(input) })
           : Promise.resolve({})
     kernel.open = (document, url, complete = true) => { Object.assign(kernel, { document, url, complete, loading: false, reset: true }); deliver(); for (const input of kernel.held.splice(0)) answer(input) }
     const session = await Mirror.attachBrowserMirror2({ protocolVersion: 1051, request: async ({ KernelBrowser: { command } }) => ({ KernelBrowser: { result: await run(command) } }) },
-      document.querySelector('#pane'), { tab_id: 't', generation: 1, device_scale_factor: 1 }, { failure: error => { kernel.failure = String(error) } })
+      document.querySelector('#pane'), { tab_id: 't', generation: 1, device_scale_factor: 1 }, { failure: error => { kernel.failure = String(error) }, heldTyping: (action, document, pin) => kernel.kept.push([action.kind, document, typeof pin]) }, { preserveFrameOnFailure: true })
     kernel.session = session
     for (let i = 0; i < 200 && !session.renderer.painted; i++) await wait(10)
     session.renderer.setInteractive?.(true)
@@ -97,4 +97,30 @@ const typedBeforeItShows = (page, url) => page.evaluate(async url => {
 test('letters typed ahead on the old page follow to its own site only', async t => {
   assert.deepEqual(await typedBeforeItShows(await viewer(t), 'https://a.example/next'), { waited: true, took: ['two m', 'two a', 'two d', 'two e'], failure: undefined })
   assert.deepEqual(await typedBeforeItShows(await viewer(t), 'https://b.example/form'), { waited: true, took: [], failure: undefined })
+})
+
+test('letters typed on the kept copy of a page visited before go to that page when it opens again', async t => {
+  const page = await viewer(t)
+  assert.deepEqual(await page.evaluate(async () => {
+    kernel.open('two', 'https://b.example/form'); await kernel.wait(1200)
+    const { renderer } = kernel.session, kept = renderer.showHistoryPreview('https://a.example/form', 800, 800)
+    renderer.holdForHandover()
+    for (const key of 'made') { kernel.key(key); await kernel.wait(20) }
+    kernel.open('three', 'https://a.example/form'); await kernel.wait(400); renderer.handover(true); await kernel.wait(800)
+    return { kept, took: kernel.took, failure: kernel.failure }
+  }), { kept: true, took: ['three m', 'three a', 'three d', 'three e'], failure: undefined })
+})
+
+test('what still waits when the copy ends is handed over with its page and its place on it', async t => {
+  const page = await viewer(t)
+  assert.deepEqual(await page.evaluate(async () => {
+    const doc = kernel.session.renderer.frame.contentDocument, { MouseEvent, PointerEvent } = doc.defaultView
+    const press = () => { const at = { bubbles: true, cancelable: true, composed: true, button: 0, clientX: 50, clientY: 30 }; const button = doc.querySelector('button')
+      button.dispatchEvent(new PointerEvent('pointerdown', { ...at, buttons: 1 })); button.dispatchEvent(new PointerEvent('pointerup', at)); button.dispatchEvent(new MouseEvent('click', at)) }
+    kernel.loading = true
+    for (let i = 0; i < 4; i++) { press(); await kernel.wait(20) }
+    for (const credit of kernel.credits.splice(0)) credit.reject(Object.assign(Error('gone'), { code: 'user_domain_stale_reference' }))
+    await kernel.wait(200)
+    return { ended: kernel.failure, clicks: [...new Set(kernel.kept.filter(([kind]) => kind === 'click').map(String))] }
+  }), { ended: 'Error: gone', clicks: ['click,one,function'] })
 })

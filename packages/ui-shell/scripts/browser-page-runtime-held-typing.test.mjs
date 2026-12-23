@@ -13,7 +13,10 @@ const esbuild = require(process.env.ESBUILD_MODULE || path.join(root, "node_modu
 
 async function loadPageRuntime() {
   const built = await esbuild.build({
-    entryPoints: [path.join(root, "packages/ui-shell/src/kernel-browser/page-runtime.ts")],
+    stdin: {
+      contents: 'export * from "./kernel-browser/page-runtime.js"; export { notePageSite } from "./kernel/mirror-input-page.js"',
+      resolveDir: path.join(root, "packages/ui-shell/src"), loader: "ts",
+    },
     bundle: true,
     write: false,
     format: "esm",
@@ -85,7 +88,8 @@ function makeFakeDom() {
 
 test("Row 1449: navigation preview paint immediately flushes held canvas typing without 15s drop error", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] })
-  const { startBrowserPage } = await loadPageRuntime()
+  const { startBrowserPage, notePageSite } = await loadPageRuntime()
+  notePageSite("doc-1", "https://a.example/one"); notePageSite("doc-2", "https://a.example/two")
   const { container, canvas, frame } = makeFakeDom()
 
   const errors = []
@@ -157,6 +161,10 @@ test("Row 1449: navigation preview paint immediately flushes held canvas typing 
   try {
     await Promise.resolve()
     await Promise.resolve()
+    mirrorHooks.packet({
+      tab_id: "tab-1", generation: 1, document_id: "doc-1", subscription_id: "sub-1",
+      sequence: 1, css_width: 1280, css_height: 800, device_scale_factor: 1, reset: true,
+    })
     // Start a navigation transition; preview display attaches and waits for first frame.
     mirrorHooks.preparing({
       tab_id: "tab-1", generation: 1, document_id: "doc-2", subscription_id: "sub-1",

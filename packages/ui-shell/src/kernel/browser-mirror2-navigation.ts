@@ -435,10 +435,10 @@ export class Mirror2Navigation {
     this.filled = true; this.reveal()
     return true
   }
+  /** The frame the person sees: the kept copy of a page visited before or the previous page until the new one paints. */
+  get shownFrame(): HTMLIFrameElement { return this.held && (this.historyShown || !this.painted) ? this.held : this.frame }
   get holding(): boolean { return this.deferred }
   // The previous page is on screen, inert, while the next one has not painted.
-  /** The frame the person sees: the held previous page until the new one paints. */
-  get shownFrame(): HTMLIFrameElement { return !this.painted && this.held ? this.held : this.frame }
   get replacing(): boolean { return !this.painted && !!this.held }
   hold(): void { this.deferred = true }
   release(): void { this.deferred = false; if (this.readyToPresent) this.reveal() }
