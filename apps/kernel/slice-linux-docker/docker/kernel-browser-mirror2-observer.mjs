@@ -957,9 +957,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       return rules;
     };
     // `byState`: such a rule can decide the value now: it sets the property on the element, or on it or a parent something other
-    // values follow (a variable, the text colour or size). `value`: what a running transition ends at; until then the element
-    // still shows its old value.
-    const FOLLOWED = name => name === 'color' || name === 'font-size' || name.startsWith('--');
+    // values follow: a variable, the text size, or the text colour, which the value then holds. `value`: what a running
+    // transition ends at; until then the element still shows its old value.
+    const FOLLOWED = name => name === 'font-size' || name.startsWith('--');
     const shownStyles = (selector, root) => {
       const view = viewOf(root), styles = [];
       for (const { plain, pseudo } of members(selector)) {
@@ -968,24 +968,33 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           if (styles.length >= 8) return styles;
           const style = view.getComputedStyle(element, pseudo), ends = new Map();
           const states = rulesForState(root).filter(rule => element.closest(rule.plain));
-          const followed = states.some(({ names }) => names.some(FOLLOWED));
+          const followed = states.some(({ names }) => names.some(FOLLOWED)), inked = states.some(({ names }) => names.includes('color'));
           const own = new Set(states.filter(rule => rule.pseudo === pseudo && element.matches(rule.plain)).flatMap(({ names }) => names));
           for (const { transitionProperty: name, effect } of element.getAnimations({ subtree: Boolean(pseudo) })) {
             if (name && effect.target === element && (effect.pseudoElement ?? null) === pseudo) ends.set(name, effect.getKeyframes().at(-1)?.[name.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase())]);
           }
-          styles.push({ byState: name => followed || own.has(name), value: name => ends.get(name) || style.getPropertyValue(name) });
+          const value = name => ends.get(name) || style.getPropertyValue(name), inks = [style.color, ends.get('color')].filter(Boolean);
+          styles.push({ element, byState: name => followed || own.has(name) || inked && inks.some(ink => value(name).includes(ink)), value });
         }
       }
       return styles;
     };
-    const settledValues = new WeakMap(); // root -> selector and property -> the last value no such rule could decide
-    // While one element is in such a state the others may all follow a stronger rule: the last value stays until that is over.
+    // root -> selector and property -> the last value no such rule could decide, and the elements that showed it when last free of them
+    const settledValues = new WeakMap();
+    // While one element is in such a state, the others may all follow a stronger rule: only those that showed the rule's value
+    // tell a new one, once none of them shows the old one. Without any, the last value stays until the state is over.
     const shownValue = (styles, selector, name, root) => {
       if (!settledValues.has(root)) settledValues.set(root, new Map());
-      const settled = settledValues.get(root), at = `${selector}\n${name}`, free = styles.filter(({ byState }) => !byState(name));
-      if (free.length < styles.length) { shownHeld = true; if (settled.has(at)) return settled.get(at); }
-      const shown = mostCommon((free.length ? free : styles).map(({ value }) => value(name)));
-      if (free.length === styles.length) settled.set(at, shown);
+      const known = settledValues.get(root), at = `${selector}\n${name}`, free = styles.filter(({ byState }) => !byState(name)), held = free.length < styles.length;
+      if (held) shownHeld = true;
+      let settled = known.get(at), deciding = free.length ? free : styles;
+      if (held && !settled) return mostCommon(deciding.map(({ value }) => value(name)));
+      if (held) deciding = free.filter(({ element }) => settled.by.has(element));
+      const values = deciding.map(({ value }) => value(name));
+      const shown = held && (!values.length || values.includes(settled.value)) ? settled.value : mostCommon(values);
+      if (!settled) known.set(at, settled = { by: new WeakSet() });
+      settled.value = shown;
+      for (const { element, value } of free) if (value(name) === shown) settled.by.add(element); else settled.by.delete(element);
       return shown;
     };
     const mostCommon = values => { const count = new Map(); let best = ''; for (const value of values) { count.set(value, (count.get(value) ?? 0) + 1); if (count.get(value) > (count.get(best) ?? 0)) best = value; } return best; };
