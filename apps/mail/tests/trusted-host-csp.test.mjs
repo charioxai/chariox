@@ -163,6 +163,7 @@ const pendingChanges = [];
 let activeComposeDraft = null;
 let agentDraft = null;
 window.__savedDraftCalls = [];
+window.__flagCalls = [];
 window.__failNextDraftSave = false;
 window.__emitAgentCompose = (draft) => {
   agentDraft = draft;
@@ -216,6 +217,7 @@ const view = mountAppView(document.getElementById('mount'), {
     if (method === 'mail_preferences') return { prefs: { theme: 'light', density: 'comfortable', previewLines: 2 }, remoteImageAllowlist: [], identities: [], accountAppearance: {} };
     if (method === 'mail_search') return { messages: [msg], total: 1 };
     if (method === 'mail_read') return { threadId: msg.threadId, messages: [msg] };
+    if (method === 'mail_flag') window.__flagCalls.push(input);
     if (method === 'mail_activity_log') return { entries: [] };
     if (method === 'mail_rules_list') return { rules: [] };
     return { ok: true };
@@ -420,6 +422,8 @@ window.__viewReady = view.ready.then(() => 'mounted');
 
   const ui = checkResult.result.value;
   assert.equal(ui.readerSubject, 'Welcome to Chariox Mail');
+  const flagged = await browserCdp.send('Runtime.evaluate', { expression: 'window.__flagCalls', returnByValue: true }, pageSession);
+  assert.deepEqual(flagged.result.value, [{ messageIds: ['m-1'], read: true }], 'opening a message marks it read');
   assert.equal(ui.senderSelected, true, 'From picker selects the sending identity');
   assert.equal(ui.hasIframe, true, 'HTML email reader iframe must mount');
   assert.equal(ui.iframeHasDataStylesheet, true, 'HTML email iframe must load CSS via data: stylesheet');
