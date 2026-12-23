@@ -358,7 +358,7 @@ fn row1902_searchable_history_from_before_the_first_sign_in_is_still_found() {
     );
 }
 
-/// Stays visible today; the repair must keep it so.
+/// A notice keeps the owner its Room had when it was made; the Inbox drops it once the Room has a new one.
 #[test]
 fn row1902_notifications_from_before_the_first_sign_in_stay_visible() {
     crate::test_support::isolated_env_test!();
@@ -382,5 +382,9 @@ fn row1902_notifications_from_before_the_first_sign_in_stay_visible() {
 
     computer.sign_in();
     computer.assert_room_is_listed(room.id());
-    assert_eq!(computer.notice_titles(), ["Made before"]);
+    assert_eq!(
+        computer.notice_titles(),
+        ["Made before"],
+        "row 1902: a Room's notification from before the first sign-in is hidden after it"
+    );
 }
