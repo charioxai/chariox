@@ -5,8 +5,10 @@ use crate::app::DaemonApp;
 use std::cell::RefCell;
 use std::sync::Arc;
 
+type WorkerStep = Box<dyn FnOnce(&mut DaemonApp)>;
+
 thread_local! {
-    static MEANWHILE: RefCell<Option<Box<dyn FnOnce(&mut DaemonApp)>>> = const { RefCell::new(None) };
+    static MEANWHILE: RefCell<Option<WorkerStep>> = const { RefCell::new(None) };
 }
 
 /// What the worker does while this thread's next drain is between reading the turn's end and
