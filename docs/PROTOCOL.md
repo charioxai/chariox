@@ -3232,6 +3232,10 @@ Rules:
   Vault this kernel no longer has. `CallServiceStatus.texts_locked` is true while the closed Vault hides kept texts;
   a client that shows a call reads it again when it changes. A summary in the Inbox says instead of its words how
   to read them.
+  A text message is locked the same way once it was read (`mark_read`), or at once when it was sent. An unread one
+  stays readable, also while the Vault is closed. A locked `SmsMessageRecord` has an empty `body` and `text_locked`;
+  its `SmsThreadSummary` has an empty `last_message_preview` and `text_locked` when that text is the newest. A client
+  never sends an empty body again. `messages` changes when the Vault opens.
   A withheld number, missing contact name or unavailable machine name is `null`.
   The title gives the caller's name, number or “Unknown caller”. A viewer on
   another machine can add the phone's name once.

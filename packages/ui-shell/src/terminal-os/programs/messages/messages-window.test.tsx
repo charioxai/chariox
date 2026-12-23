@@ -94,3 +94,65 @@ test("Messages and Phone follow the selected machine's advertised services while
     cleanup()
   }
 })
+
+test("row 1968: a text locked with the Vault says so, and a text on the screen stays while it is read", async () => {
+  const { dom, root, rootEl, cleanup } = setupDom()
+  dom.window.matchMedia = (() => ({ matches: false, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} })) as never
+  const { MessagesWindow } = await import("./messages-window.js")
+  const { DataProvider } = await import("../../data/data-context.js")
+  const { createDataStore } = await import("@chariox/terminal-domain")
+  const record = { thread_id: "t1", peer: "+358401234567", timestamp_ms: 1_700_000_000_000, sent_by: "peer", state: "received", direction: "inbound" }
+  const locked = { body: "", text_locked: "vault" }
+  let read = false
+  const thread = () => ({
+    thread_id: "t1", peer: record.peer, contact_name: "Mia", can_reply: true, last_message_direction: "inbound",
+    last_message_at_ms: record.timestamp_ms, unread_count: read ? 0 : 1,
+    ...(read ? { last_message_preview: "", text_locked: "vault" } : { last_message_preview: "Come at six" }),
+  })
+  const opened: string[] = []
+  const sent: string[] = []
+  const client = {
+    kernelId: "phone-1",
+    status: async () => ({ sms_capable: true, unread_count: 1, threads_revision: 1, rules: { default_rule: { mode: "off", instruction: "" }, contact_rules: [] } }),
+    listThreads: async () => ({ threads: [thread()], unread_count: read ? 0 : 1 }),
+    getThread: async () => ({
+      thread: thread(),
+      messages: [
+        { ...record, seq: 1, message_id: "old", ...locked },
+        { ...record, seq: 2, message_id: "failed", direction: "outbound", sent_by: "person", state: "failed", ...locked },
+        { ...record, seq: 3, message_id: "new", ...(read ? locked : { body: "Come at six" }) },
+      ],
+    }),
+    listContacts: async () => [],
+    markRead: async () => { read = true; return { thread_id: "t1", unread_count: 0 } },
+    send: async (_to: string, body: string) => { sent.push(body); throw new Error("no") },
+  } as never
+  let push: (status: unknown) => void = () => {}
+  const navigator = { watchKernelResource: (_kernel: unknown, _resource: unknown, _params: unknown, _options: unknown, next: (status: unknown) => void) => { push = next; return () => {} } } as never
+  const render = (initialThreadId: string) => act(async () => root.render(
+    <DataProvider store={createDataStore({ principal: "person-1", persistence: null })}>
+      <MessagesWindow navigator={navigator} client={client} initial={"phone-1" as KernelId} initialThreadId={initialThreadId} kernels={[phoneKernel]} onOpenVault={kernelId => { opened.push(kernelId) }} />
+    </DataProvider>,
+  ))
+  const words = (id: string) => rootEl.querySelector(`[data-message-id="${id}"] .messages-bubble`)?.textContent
+  try {
+    await render("t1")
+    await act(async () => {})
+    assert.equal(read, true, "the open conversation is marked as read")
+    assert.equal(words("old"), "Locked text")
+    assert.equal(rootEl.querySelector('[data-action="messages-retry"]'), null, "a locked text cannot be sent again")
+    assert.equal(rootEl.querySelector("[data-messages-locked]")?.querySelector("span")?.textContent, "Unlock the Vault to read the locked texts.")
+    await act(async () => { rootEl.querySelector<HTMLButtonElement>('[data-action="messages-open-vault"]')!.click() })
+    assert.deepEqual(opened, ["phone-1"])
+
+    // The phone reports the read text as locked now; it stays while the conversation is open.
+    const status = { sms_capable: true, unread_count: 0, rules: { default_rule: { mode: "off", instruction: "" }, contact_rules: [] } }
+    await act(async () => push({ ...status, threads_revision: 2 }))
+    await act(async () => push({ ...status, threads_revision: 3 }))
+    assert.equal(words("new"), "Come at six")
+    assert.equal(rootEl.querySelector(".messages-thread-preview")?.textContent, "Locked text")
+    assert.deepEqual(sent, [])
+  } finally {
+    cleanup()
+  }
+})

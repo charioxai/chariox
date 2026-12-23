@@ -77,7 +77,7 @@ pub(crate) use messages::StoredSmsRecord;
 #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
 pub(crate) use person_inbox::DEVICE_NOTICE_PREFIX;
 pub(crate) use person_inbox::{
-    PersonInboxState, StoredNotice, APP_NOTICE_PREFIX, APP_NOTIFY_NOTICE_PREFIX,
+    sms_card_id, PersonInboxState, StoredNotice, APP_NOTICE_PREFIX, APP_NOTIFY_NOTICE_PREFIX,
     CALL_SUMMARY_NOTICE_PREFIX, CLOUD_MACHINE_NOTICE_PREFIX, KERNEL_PRESENCE_NOTICE_PREFIX,
     PHONE_NOTICE_PREFIX, RETENTION_MS, USAGE_ALERT_ACCOUNT_PREFIX, WORKFLOW_RELINK_ORIGIN,
     WORKFLOW_START_NOTICE_PREFIX,
@@ -110,6 +110,7 @@ use writer_fence::fenced_writer_error;
 pub(crate) mod acquired_machines;
 mod answer_turns;
 mod log_words;
+mod message_lock;
 mod text_lock;
 pub(crate) use text_lock::locked_words;
 pub(crate) mod messages;
@@ -2351,7 +2352,7 @@ fn run_durable_writer_with(
             DurableWriteOperation::Call(
                 calls::CallWrite::Delete { .. } | calls::CallWrite::Lock { .. },
             ) => true,
-            DurableWriteOperation::Event { kind, .. } => messages::deletes(kind),
+            DurableWriteOperation::Event { kind, .. } => messages::takes_words_away(kind),
             _ => false,
         });
         let rewrites = batch.iter().any(|request| {

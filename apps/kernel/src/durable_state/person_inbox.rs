@@ -45,6 +45,12 @@ pub(crate) const CALL_SUMMARY_NOTICE_PREFIX: &str = "call_notice_";
 pub(crate) const APP_NOTICE_PREFIX: &str = "app:";
 /// Origin prefix of the notices about an incoming text (row 1039).
 pub(super) const SMS_NOTICE_PREFIX: &str = "sms:";
+
+/// The one notice of a conversation.
+pub(crate) fn sms_card_id(owner_user_id: &str, thread_id: &str) -> String {
+    format!("{SMS_NOTICE_PREFIX}{owner_user_id}:{thread_id}")
+}
+
 const SMS_NOTICE_PATTERN: &str = "sms:*";
 const PHONE_NOTICE_PATTERN: &str = "phone:*";
 const APP_NOTICE_PATTERN: &str = "app:*";

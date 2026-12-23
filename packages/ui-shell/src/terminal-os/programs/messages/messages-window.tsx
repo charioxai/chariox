@@ -48,6 +48,7 @@ export interface MessagesWindowProps {
   readonly principal?: string | null | undefined
   readonly openDictationSettings?: ((kernelId: KernelId | null) => void) | undefined
   readonly notify?: ((message: string) => void) | undefined
+  readonly onOpenVault?: ((kernelId: KernelId) => void) | undefined
 }
 
 type ViewMode = "threads" | "compose" | "rules"
@@ -94,6 +95,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
   principal,
   openDictationSettings,
   notify,
+  onOpenVault,
 }: MessagesWindowProps) {
   const compact = useCompact()
   const windowRef = useRef<HTMLDivElement>(null)
@@ -437,6 +439,8 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
   const showDetail = !compact || viewMode !== "threads" || Boolean(selectedThreadId)
   const showTopHeader = !compact || (viewMode === "threads" && !selectedThreadId)
   const nowMs = now()
+  const textLocks = messages.map(message => message.text_locked)
+  const textLock = textLocks.find(lock => lock === "vault") ?? textLocks.find(Boolean)
 
   return (
     <div ref={windowRef} className="messages-window" data-messages-window data-compact={compact ? "true" : "false"}>
@@ -501,7 +505,7 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                 >
                   <div className="messages-thread-main">
                     <div className="messages-thread-name">{threadLabel(thread)}</div>
-                    <div className="messages-thread-preview">{thread.last_message_preview}</div>
+                    <div className="messages-thread-preview">{thread.text_locked ? "Locked text" : thread.last_message_preview}</div>
                   </div>
                   <div className="messages-thread-meta">
                     <span className="messages-time">{formatShortTime(thread.last_message_at_ms, nowMs)}</span>
@@ -651,6 +655,17 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                   remove={() => { void deleteThread(activeThread.thread_id) }} />
               </div>
 
+              {textLock ? (
+                <div className="messages-locked-bar" data-messages-locked={textLock}>
+                  <span>{textLock === "vault"
+                    ? "Unlock the Vault to read the locked texts."
+                    : "Some texts were locked with a Vault that is no longer here. They cannot be read."}</span>
+                  {textLock === "vault" && onOpenVault && client ? (
+                    <button type="button" className="messages-btn" data-action="messages-open-vault" onClick={() => onOpenVault(client.kernelId)}>Open Vault</button>
+                  ) : null}
+                </div>
+              ) : null}
+
               <div className="messages-scroll" data-messages-message-list>
                 {loadingMessages && messages.length === 0 ? (
                   <div className="messages-empty">Loading messages…</div>
@@ -667,22 +682,24 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                         data-state={msg.state}
                         data-sent-by={msg.sent_by}
                       >
-                        <div className="messages-bubble">{msg.body}</div>
+                        <div className="messages-bubble" data-text-locked={msg.text_locked}>{msg.text_locked ? "Locked text" : msg.body}</div>
                         {msg.sent_by === "agent" && (
                           <span className="messages-bubble-meta" data-agent-attribution>Sent by Agent</span>
                         )}
                         {msg.state === "failed" ? (
                           <div className="messages-failed-row" data-failed-message>
                             <span>{msg.error_message || "Not delivered."}</span>
-                            <button
-                              type="button"
-                              className="messages-btn"
-                              data-action="messages-retry"
-                              disabled={!client || sending}
-                              onClick={() => { void sendMessage(activeThread.thread_id, msg.body) }}
-                            >
-                              Retry
-                            </button>
+                            {msg.text_locked ? null : (
+                              <button
+                                type="button"
+                                className="messages-btn"
+                                data-action="messages-retry"
+                                disabled={!client || sending}
+                                onClick={() => { void sendMessage(activeThread.thread_id, msg.body) }}
+                              >
+                                Retry
+                              </button>
+                            )}
                           </div>
                         ) : null}
                       </div>

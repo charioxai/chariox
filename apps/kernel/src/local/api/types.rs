@@ -937,4 +937,6 @@ pub use workspace::*;
 /// `CallResult::Deleted` and `CallServiceStatus.deleted_calls`.
 /// Local 1081 (row 1802, relay peer unchanged): the words of a call are kept locked and read only while the person's
 /// Vault is open: optional `CallSnapshot.text_locked` (`CallTextLock`) and `CallServiceStatus.texts_locked`.
+/// Row 1968, in the same number: a text message is locked the same way once it was read or sent; optional
+/// `text_locked` on `SmsMessageRecord` and `SmsThreadSummary`, whose `body` and `last_message_preview` are then empty.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1081;

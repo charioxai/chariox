@@ -90,6 +90,11 @@ export interface CallSnapshot {
 
 export type CallTextLock = "vault" | "other_vault"
 
+/** A later machine may know another reason; the text is locked all the same. */
+export function callTextLockOf(value: unknown): CallTextLock | undefined {
+  return value == null ? undefined : value === "other_vault" ? "other_vault" : "vault"
+}
+
 export interface CallTranscriptLine {
   readonly seq: number
   readonly speaker: "caller" | "agent" | "person_instruction" | "note"
@@ -287,8 +292,7 @@ export const callSnapshotOf: Read<CallSnapshot> = value => {
     ...given("summary", audit.summary),
     ...given("system_prompt_version", audit.system_prompt_version),
     missed,
-    // A later phone may know another reason; the text is locked all the same.
-    ...given("text_locked", value.text_locked == null ? undefined : value.text_locked === "other_vault" ? "other_vault" as const : "vault" as const),
+    ...given("text_locked", callTextLockOf(value.text_locked)),
   }
 }
 

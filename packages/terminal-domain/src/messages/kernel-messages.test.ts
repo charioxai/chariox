@@ -3,7 +3,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { KernelId, KernelRequest } from "../platform/kernel-link.js"
-import { createKernelMessagesClient, isSmsCapableKernel } from "./messages-client.js"
+import { createKernelMessagesClient, isSmsCapableKernel, smsMessageOf, smsThreadOf } from "./messages-client.js"
 import {
   kernelSupportsMessages,
   messagesStatusOf,
@@ -146,4 +146,17 @@ test("Messages is available to connected personal kernels from local protocol 10
   assert.equal(kernelSupportsMessages({ connectivity }), true)
   assert.equal(kernelSupportsMessages({ connectivity, shared: true }), false)
   assert.equal(kernelSupportsMessages({ connectivity: { state: "offline" } }), false)
+})
+
+test("row 1968: a text says why its words are missing, also for a reason a later machine adds", () => {
+  const message = {
+    seq: 1, message_id: "m1", thread_id: "t1", peer: "+15550000100", direction: "inbound", state: "received", body: "", timestamp_ms: 1, sent_by: "peer",
+  }
+  const thread = {
+    thread_id: "t1", peer: "+15550000100", can_reply: true, last_message_preview: "", last_message_at_ms: 1, unread_count: 0, last_message_direction: "inbound",
+  }
+  for (const [sent, read] of [[undefined, undefined], [null, undefined], ["vault", "vault"], ["other_vault", "other_vault"], ["later", "vault"]] as const) {
+    assert.equal(smsMessageOf({ ...message, text_locked: sent })?.text_locked, read)
+    assert.equal(smsThreadOf({ ...thread, text_locked: sent })?.text_locked, read)
+  }
 })

@@ -45,6 +45,11 @@ impl SealedText {
         &self.key
     }
 
+    /// Whether it was made from a text as long as this one. Every reader of the file can see that much.
+    pub(crate) fn has_length_of(&self, text: &str) -> bool {
+        relay_crypto::plaintext_length(&self.sealed) == Some(text.len())
+    }
+
     /// `about` names what the text belongs to; it opens for nothing else.
     pub(crate) fn seal(public_key: &str, about: &str, text: &str) -> Result<Self, DaemonError> {
         let once = Zeroizing::new(relay_crypto::generate_private_key_base64());
@@ -156,6 +161,8 @@ mod tests {
         assert!(!stored.contains("Friday"));
         let sealed: SealedText = serde_json::from_str(&stored).unwrap();
         assert_eq!(sealed.key(), key_name(&public_key));
+        assert!(sealed.has_length_of("She comes on Monday."));
+        assert!(!sealed.has_length_of("She comes on Tuesday."));
         assert_eq!(
             sealed.open(&private_key, "call:1:lines").unwrap(),
             "She comes on Friday."

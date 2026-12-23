@@ -6,7 +6,7 @@ use std::sync::{Arc, RwLock};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
-use super::{person_inbox, DurableKernelStateStore, DurableWriteOperation};
+use super::{message_lock, person_inbox, DurableKernelStateStore, DurableWriteOperation};
 use crate::error::DaemonError;
 use crate::local::{CallHandler, CallSnapshot, CallTextLock, CallTranscriptLine};
 use crate::secret::private_text::{SealedText, TextKey};
@@ -33,17 +33,21 @@ pub(super) fn initialize(connection: &Connection) -> rusqlite::Result<TextLock> 
             rewrite INTEGER NOT NULL DEFAULT 0
         );",
     )?;
-    let public_key = connection
+    Ok(TextLock {
+        public_key: RwLock::new(public_key_in(connection)?),
+        keys: RwLock::default(),
+    })
+}
+
+/// The open half as the file has it, for a write that must see the same one as its own transaction.
+pub(super) fn public_key_in(connection: &Connection) -> rusqlite::Result<Option<String>> {
+    connection
         .query_row(
             "SELECT public_key FROM durable_text_key WHERE id = 1",
             [],
             |row| row.get(0),
         )
-        .optional()?;
-    Ok(TextLock {
-        public_key: RwLock::new(public_key),
-        keys: RwLock::default(),
-    })
+        .optional()
 }
 
 impl TextLock {
@@ -121,7 +125,7 @@ fn seal(
     SealedText::seal(public_key, &part(call_id, name), text)
 }
 
-fn encode<T: Serialize>(value: &T) -> Result<String, DaemonError> {
+pub(super) fn encode<T: Serialize>(value: &T) -> Result<String, DaemonError> {
     serde_json::to_string(value).map_err(|_| DaemonError::LocalTransport {
         operation: "calls.text_lock",
         message: "failed to encode the text of a call".into(),
@@ -277,11 +281,14 @@ impl DurableKernelStateStore {
         }
     }
 
-    pub(crate) fn holds_calls(&self) -> Result<bool, DaemonError> {
+    /// Whether there are calls or text messages.
+    pub(crate) fn holds_private_texts(&self) -> Result<bool, DaemonError> {
         self.lock_connection("calls.any")?
-            .query_row("SELECT EXISTS(SELECT 1 FROM durable_calls)", [], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM durable_calls) OR EXISTS(SELECT 1 FROM sms_messages)",
+                [],
+                |row| row.get(0),
+            )
             .map_err(|error| DaemonError::LocalTransport {
                 operation: "calls.any",
                 message: error.to_string(),
@@ -312,11 +319,12 @@ impl DurableKernelStateStore {
     }
 }
 
-fn failed(error: DaemonError) -> rusqlite::Error {
+pub(super) fn failed(error: DaemonError) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(error))
 }
 
-/// Locks every call and call notice that an older kernel, or this one before the Vault was open, left readable.
+/// Locks every call, call notice and read text message that an older kernel, or this one before the Vault was open,
+/// left readable.
 pub(super) fn lock_stored(tx: &Transaction<'_>, public_key: &str) -> rusqlite::Result<u64> {
     tx.execute(
         "INSERT INTO durable_text_key (id, public_key) VALUES (1, ?1)
@@ -356,6 +364,7 @@ pub(super) fn lock_stored(tx: &Transaction<'_>, public_key: &str) -> rusqlite::R
         person_inbox::keep_sealed_body(tx, &card_id, Some(&sealed))?;
         locked += 1;
     }
+    locked += message_lock::lock_read(tx, None)?;
     if locked > 0 {
         tx.execute("UPDATE durable_text_key SET rewrite = 1 WHERE id = 1", [])?;
     }
@@ -395,7 +404,7 @@ pub(super) fn rewrite_file(connection: &Connection) {
     if !matches!(result, Ok(None)) {
         crate::logging::info_with_fields(
             "calls.text_lock",
-            "locked the texts of earlier calls",
+            "locked the texts of earlier calls and messages",
             serde_json::json!({
                 "file_bytes": result.as_ref().ok().copied().flatten(),
                 "rewritten": result.as_ref().is_ok_and(|bytes| *bytes <= Some(REWRITE_UP_TO_BYTES)),

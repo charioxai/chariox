@@ -517,7 +517,7 @@ pub struct CallSnapshot {
     pub text_locked: Option<CallTextLock>,
 }
 
-/// Why the text of an ended call cannot be read now.
+/// Why the text of an ended call, or a text message that was read, cannot be read now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallTextLock {

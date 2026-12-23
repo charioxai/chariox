@@ -2,16 +2,13 @@
 //! (`incoming_sms_notice_origin_kernel`) carrying `PersonInboxNoticeAction::OpenMessages`,
 //! cleared once the thread has no unread texts left.
 use super::*;
+use crate::durable_state::sms_card_id;
 use crate::local::PersonInboxNoticeAction;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
 pub(super) const CARD_TYPE: &str = "incoming_sms_notice_origin_kernel";
 const ORIGIN: &str = "sms:";
 const TARGET: &str = "chariox://open-messages/";
-
-fn card_id(owner_user_id: &str, thread_id: &str) -> String {
-    format!("{ORIGIN}{owner_user_id}:{thread_id}")
-}
 
 pub(super) fn is_sms_notice(notice: &StoredNotice) -> bool {
     notice.session_id.is_empty() && notice.agent_id.starts_with(ORIGIN)
@@ -55,7 +52,7 @@ impl KernelRuntimeState {
             .map_err(|_| refused("Could not encode incoming SMS notification action."))?;
         let link = format!("{TARGET}{}", URL_SAFE_NO_PAD.encode(encoded));
         let now = unix_epoch_ms();
-        let id = card_id(owner_user_id, thread_id);
+        let id = sms_card_id(owner_user_id, thread_id);
         let service = self.messages_service();
         let _guard = service.lock_notices();
         let store = self.durable_state_store();
@@ -84,33 +81,15 @@ impl KernelRuntimeState {
         Ok(())
     }
 
-    /// After one message of a thread was deleted: its notice goes with the last unread one, and otherwise shows what
-    /// is still there, never the deleted words.
+    /// After one message of a thread was deleted: its notice goes with the last unread one. Otherwise the store already
+    /// put the newest unread text there, and the open windows must hear of it.
     pub(crate) fn forget_message_in_sms_notice(
         &self,
         owner_user_id: &str,
         thread_id: &str,
     ) -> Result<(), DaemonError> {
         self.clear_thread_sms_notice(owner_user_id, thread_id)?;
-        let id = card_id(owner_user_id, thread_id);
-        let service = self.messages_service();
-        let _guard = service.lock_notices();
-        let store = self.durable_state_store();
-        let Some(thread) = store.find_sms_thread(owner_user_id, thread_id)? else {
-            return Ok(());
-        };
-        let notice = store
-            .person_inbox_state(owner_user_id, unix_epoch_ms())?
-            .notices
-            .into_iter()
-            .find(|notice| notice.card_id == id);
-        if let Some(mut notice) = notice {
-            if notice.body.as_deref() != Some(thread.last_message_preview.as_str()) {
-                notice.body = Some(thread.last_message_preview);
-                store.replace_person_notice(notice)?;
-                self.record_person_inbox_change();
-            }
-        }
+        self.record_person_inbox_change();
         Ok(())
     }
 
@@ -119,7 +98,7 @@ impl KernelRuntimeState {
         owner_user_id: &str,
         thread_id: &str,
     ) -> Result<(), DaemonError> {
-        let id = card_id(owner_user_id, thread_id);
+        let id = sms_card_id(owner_user_id, thread_id);
         let service = self.messages_service();
         let _guard = service.lock_notices();
         let store = self.durable_state_store();

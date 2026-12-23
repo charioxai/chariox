@@ -1,4 +1,4 @@
-//! Row 1802: the kernel's side of the locked call texts. The store writes them, the Vault holds what opens them.
+//! Rows 1802 and 1968: the kernel's side of the locked texts of calls and messages. The store writes them, the Vault holds what opens them.
 use super::KernelRuntimeState;
 use crate::durable_state::DurableKernelStateStore;
 use crate::error::DaemonError;
@@ -27,12 +27,12 @@ impl KernelRuntimeState {
             )
     }
 
-    /// Makes the key for the call texts once the Vault is open, or takes a new one when this is another Vault, and
+    /// Makes the key for the texts once the Vault is open, or takes a new one when this is another Vault, and
     /// locks what is still readable. Only on a kernel with a phone: a Vault elsewhere is not written to.
     pub(super) fn prepare_call_texts(&self) -> Result<(), DaemonError> {
         let store = &self.owned.durable_state_store;
         let has_phone = self.owned.calls.modem_state() != crate::local::CallModemState::NoModem;
-        if !has_phone && !store.holds_calls()? {
+        if !has_phone && !store.holds_private_texts()? {
             return Ok(());
         }
         // Two unlocks at the same moment make one key.
@@ -72,12 +72,13 @@ impl KernelRuntimeState {
             }
             if state.owned.durable_state_store.text_public_key().is_some() {
                 state.owned.calls.changes().record_change();
+                state.notify_messages_changed();
                 state.record_person_inbox_change();
             }
         });
     }
 
-    /// Before a call is stored: a Vault that opens with the kernel tells nobody that it is open.
+    /// Before a call or a read text message is stored: a Vault that opens with the kernel tells nobody that it is open.
     pub(super) fn prepare_call_texts_logged(&self) {
         if let Err(error) = self.prepare_call_texts() {
             warn(&error);
