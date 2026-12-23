@@ -35,11 +35,7 @@ impl super::KernelRuntimeState {
         self.owned
             .prompt_state_owner
             .active_prompt_for_agent_snapshot(&session, agent_id)
-            .filter(|prompt| {
-                let device = self.device_services();
-                let spoken = device.spoken_turns();
-                spoken.has(prompt.id()) || spoken.has(agent_id)
-            })
+            .filter(|prompt| self.device_services().spoken_turns().has(prompt.id()))
             .map(|prompt| prompt.id().to_owned())
     }
 

@@ -1,4 +1,4 @@
-//! Row 1409: which turns were spoken on this device while it was locked, and which turns and agents they gave work to.
+//! Row 1409: which turns were spoken on this device while it was locked, and which later turns they gave work to.
 //! Work that such a turn sets up for later was spoken there too, so this is kept, also over a restart.
 use std::collections::HashSet;
 use std::io::Write as _;
@@ -42,7 +42,6 @@ impl SpokenTurns {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `id` is a turn or an agent.
     pub(crate) fn add(&self, id: &str) {
         let mut known = self.known();
         if !known.insert(id.to_owned()) {
