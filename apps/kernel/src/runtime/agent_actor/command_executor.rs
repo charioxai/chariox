@@ -36,8 +36,8 @@ impl AgentRuntimeCommandExecutor {
         }
     }
 
-    pub(super) fn sent_by_an_agent(mut self, from_an_agent: bool) -> Self {
-        self.prompt_commands = self.prompt_commands.sent_by_an_agent(from_an_agent);
+    pub(super) fn sent_by(mut self, from_an_agent: bool, from_a_guest: bool) -> Self {
+        self.prompt_commands = self.prompt_commands.sent_by(from_an_agent, from_a_guest);
         self
     }
 

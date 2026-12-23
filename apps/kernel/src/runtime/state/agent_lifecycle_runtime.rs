@@ -1282,6 +1282,9 @@ impl KernelRuntimeState {
                 "cross_room_child": session.id() != target_room && target.parent_agent_id() == Some(sender.id()),
                 "no_reply":!reply_requested,"attachments":attachments}),
         );
+        if self.sends_for_a_guest(session, sender) {
+            event.payload["for_a_guest"] = true.into();
+        }
         event.urgent = urgent;
         event.reply_requested = reply_requested;
         self.owned

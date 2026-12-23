@@ -66,6 +66,8 @@ pub(super) struct AgentCommandEnvelope {
     pub(super) telemetry: LaneCommandTrace,
     pub(super) external_grant_id: Option<String>,
     pub(super) from_an_agent: bool,
+    /// Who sent this by their login, whatever client the request names.
+    pub(super) from_a_guest: bool,
     /// MP-08/MP-11: keep the submitting turn, including a missing binding.
     pub(super) sudo_binding: Option<(String, String)>,
     pub(super) command: AgentCommand,
@@ -128,6 +130,9 @@ impl AgentRuntime {
             telemetry: telemetry.clone(),
             external_grant_id,
             from_an_agent: kernel_command.is_from_an_agent(),
+            from_a_guest: !self.store.state.acts_for_kernel_owner(
+                &crate::runtime::command::command_caller_user_id(kernel_command),
+            ),
             sudo_binding,
             command,
             start_gate,
@@ -305,7 +310,7 @@ async fn run_agent_command(
                         None => executor.clone(),
                     };
                     executor
-                        .sent_by_an_agent(envelope.from_an_agent)
+                        .sent_by(envelope.from_an_agent, envelope.from_a_guest)
                         .execute(envelope.command)
                         .await
                 }
