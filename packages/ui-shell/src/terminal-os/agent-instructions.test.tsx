@@ -13,12 +13,17 @@ import { AgentInstructionsEditor, AgentInstructionsOption } from "./agent-instru
 const target = { kernelId: "k1", sessionId: "room", agentId: "a1" } as unknown as AgentRef
 const byPlanner = { text: "Answer in French.\nBe brief.", changed_at_ms: Date.now(), changed_by: { kind: "agent", agent_id: "a2", name: "Planner" } }
 
-async function open(t: TestContext, { stored = byPlanner as unknown, protocol = 1061, refuse = "" } = {}) {
-  const state = { stored, saved: [] as string[], closed: 0, edits: 0, refuse }
+async function open(t: TestContext, { stored = byPlanner as unknown, protocol = 1061, refuse = "", connected = true, loads = true } = {}) {
+  const state = { stored, saved: [] as string[], closed: 0, edits: 0, refuse, connected, loads }
+  const listeners = new Set<() => void>()
   const navigator = {
-    kernels: { get: () => ({ order: ["k1"], byId: { k1: { connectivity: { state: "connected", protocol } } } }) },
+    kernels: {
+      get: () => ({ order: ["k1"], byId: { k1: { connectivity: state.connected ? { state: "connected", protocol } : { state: "offline" } } } }),
+      subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener) } },
+    },
     requestKernel: async (_kernel: string, request: Record<string, unknown>) => {
       const update = request.UpdateAgentConfig as { instructions: string } | undefined
+      if (!update && !state.loads) throw new Error("This agent was deleted.")
       if (!update) return { AgentSettings: { agent: { id: "a1", instructions: state.stored } } }
       if (state.refuse) throw new Error(state.refuse)
       state.saved.push(update.instructions)
@@ -37,6 +42,8 @@ async function open(t: TestContext, { stored = byPlanner as unknown, protocol = 
   const field = () => host.querySelector("textarea")!
   return {
     state, host, field,
+    retry: () => host.querySelector<HTMLButtonElement>("[data-agent-instructions-retry]"),
+    connect: async () => { await act(async () => { state.connected = true; for (const listener of listeners) listener() }) },
     row: () => host.querySelector<HTMLElement>("[data-agent-instructions]"),
     note: () => host.querySelector("[role=status]")!.textContent!,
     save: () => host.querySelector<HTMLButtonElement>("button[type=submit]")!,
@@ -91,4 +98,25 @@ test("row 1710: an empty text removes the instructions, and an older machine sho
   assert.deepEqual(view.state.saved, [""])
   assert.match(view.note(), /^Removed by you · /)
   assert.equal((await open(t, { protocol: 1060 })).row(), null)
+})
+
+test("row 1710: a load that fails says so and can be tried again", async t => {
+  const view = await open(t, { loads: false })
+  assert.match(view.note(), /^Not loaded: This agent was deleted\./)
+  assert.equal(view.field().placeholder, "")
+  assert.equal(view.row()!.querySelector("strong")!.textContent, "Not loaded")
+  view.state.loads = true
+  await act(async () => view.retry()!.click())
+  assert.equal(view.field().value, byPlanner.text)
+  assert.equal(view.field().readOnly, false)
+  assert.equal(view.retry(), null)
+})
+
+test("row 1710: the text loads by itself when the machine connects", async t => {
+  const view = await open(t, { connected: false })
+  assert.match(view.note(), /^This machine is not connected/)
+  assert.equal(view.retry(), null, "trying again would not help")
+  await view.connect()
+  assert.equal(view.field().value, byPlanner.text)
+  assert.equal(view.row()!.querySelector("strong")!.textContent, "Answer in French.")
 })

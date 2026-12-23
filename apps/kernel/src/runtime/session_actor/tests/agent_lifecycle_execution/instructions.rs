@@ -218,3 +218,93 @@ async fn row_1710_instructions_survive_a_restart_and_a_change_of_provider_and_go
         .unwrap();
     assert_eq!(store.agent_instructions(agent.id()).unwrap(), None);
 }
+
+/// What an outside agent does through an owner grant is not the person's change.
+#[tokio::test]
+async fn row_1710_an_outside_agent_is_named_when_it_starts_agents_with_instructions() {
+    let (worktree, app, _, session_id) =
+        runtime_for_new_room_with_config("row-1710-outside", DaemonConfig::for_tests()).await;
+    let state = owned_runtime_state(&app).await;
+    let grant = state.insert_access_grant_for_test(&session_id);
+    let terminal_stream = app.lock().await.terminal_stream_store();
+    let runtime = SessionRuntime::with_queue_limit_and_focus_projection(
+        state,
+        1,
+        FocusedAgentProjection::default(),
+        SessionStateProjectionStore::default(),
+        AgentRuntimeProjectionStore::default(),
+        terminal_stream,
+    );
+    let item = |alias: &str| {
+        serde_json::json!({
+            "alias": alias, "provider": "claude", "model": "default", "effort": null,
+            "instructions": "Say Kestrel.", "kernel_ref": null,
+            "worktree_id": worktree.path().display().to_string(),
+        })
+    };
+    let mut one = item("one");
+    one["session_id"] = session_id.clone().into();
+    let requests = [
+        serde_json::json!({ "SpawnAgent": one }),
+        serde_json::json!({"SpawnAgents": {"session_id": session_id, "agents": [item("two")]}}),
+    ];
+    for request in requests {
+        let request: LocalDaemonRequest = serde_json::from_value(request).expect("request parses");
+        let mut command = KernelCommand::from_local_request("row-1710", None, None, &request);
+        command.caller.connection_class = Some(crate::local::KernelConnectionClass::ExternalAgent);
+        command.caller.caller_id = grant.clone();
+        command.caller.user_id = Some(crate::session::DEFAULT_LOCAL_USER_ID.into());
+        let agent = match runtime.dispatch_session_command(command, request).await {
+            Ok(LocalDaemonResponse::AgentSpawned { agent, .. }) => agent,
+            Ok(LocalDaemonResponse::AgentsSpawned { mut agents, .. }) => agents.remove(0),
+            other => panic!("unexpected response {other:?}"),
+        };
+        assert_eq!(
+            stored(&app, agent.id()).await.unwrap().changed_by,
+            AgentInstructionsAuthor::ExternalAgent,
+            "{}",
+            agent.id()
+        );
+    }
+}
+
+#[tokio::test]
+async fn row_1710_a_request_with_instructions_and_another_setting_is_refused_whole() {
+    let (worktree, app, runtime, session_id) =
+        runtime_for_new_room_with_config("row-1710-mixed", DaemonConfig::for_tests()).await;
+    let agent = spawn(
+        &runtime,
+        &worktree,
+        &session_id,
+        "lane",
+        Some("Say Kestrel."),
+        None,
+    )
+    .await
+    .expect("agent should start");
+    let kept = stored(&app, agent.id()).await;
+    for other in [
+        serde_json::json!({"execution_mode": "plan"}),
+        serde_json::json!({"clear_max_context_tokens": true}),
+    ] {
+        let mut request = serde_json::json!({
+            "session_id": session_id, "agent_id": agent.id(), "instructions": "Say Heron.",
+        });
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(other.as_object().unwrap().clone());
+        let refused = dispatch(
+            &runtime,
+            serde_json::json!({ "UpdateAgentConfig": request }),
+            None,
+        )
+        .await
+        .expect_err("a mixed request is refused");
+        assert!(
+            refused.to_string().contains("nothing was changed"),
+            "{refused}"
+        );
+        assert_eq!(stored(&app, agent.id()).await, kept);
+    }
+}

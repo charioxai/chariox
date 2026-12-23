@@ -450,13 +450,19 @@ impl SessionRuntimeCommandExecutor {
                         request,
                         caller_user_id,
                         caller_metaagent_id,
+                        connection_class,
                         idempotency_key,
                     )
                     .await
             }),
             LocalDaemonRequest::SpawnAgents(request) => Box::pin(async move {
                 self.store
-                    .spawn_agents(request, caller_user_id, caller_metaagent_id)
+                    .spawn_agents(
+                        request,
+                        caller_user_id,
+                        caller_metaagent_id,
+                        connection_class,
+                    )
                     .await
             }),
             LocalDaemonRequest::UndoTurn(request) => {

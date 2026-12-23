@@ -69,6 +69,19 @@ async fn an_agent_reaches_itself_below_and_the_owners_peers_within_its_own_autho
     let peer_config = room_command(&world, "b", "agent settings set s --mode plan").await;
     assert!(peer_config.ok, "{peer_config:?}");
 
+    // Row 1710: two flags that contradict each other are refused, whichever stands last.
+    let both = room_command(
+        &world,
+        "b",
+        "agent settings set --instructions 'Be brief.' --clear-instructions",
+    )
+    .await;
+    assert!(!both.ok, "{both:?}");
+    assert!(
+        error_text(&both).contains("choose --instructions or --clear-instructions"),
+        "{both:?}"
+    );
+
     // A child still cannot reach the agent above it, and the refusal names who can.
     let refused = room_command(
         &world,

@@ -84,6 +84,19 @@ impl SessionRuntimeStore {
         Option<SessionProjectionAction>,
     ) {
         let session_id = request.session_id.clone();
+        let kinds = [
+            request.usage_limit.is_some(),
+            request.instructions.is_some(),
+            request.changes_config(),
+        ];
+        if kinds.into_iter().filter(|given| *given).count() > 1 {
+            return self
+                .with_session_projection_action_result(Err(DaemonError::LocalTransport {
+                    operation: "agent.config",
+                    message: "change the instructions, the usage-limit stop and the other settings each in a request of its own; nothing was changed".to_string(),
+                }))
+                .await;
+        }
         if let Some(action) = request.usage_limit.clone() {
             let result = match self
                 .state
@@ -318,6 +331,7 @@ impl SessionRuntimeStore {
         request: SpawnAgentRequest,
         caller_user_id: String,
         caller_metaagent_id: Option<String>,
+        connection_class: Option<KernelConnectionClass>,
         idempotency_key: Option<String>,
     ) -> (
         Result<LocalDaemonResponse, DaemonError>,
@@ -340,7 +354,7 @@ impl SessionRuntimeStore {
             Ok(instructions) => instructions,
             Err(error) => return self.with_session_projection_action_result(Err(error)).await,
         };
-        let spawned_by = settings_context(caller_metaagent_id.as_deref(), None, None);
+        let spawned_by = settings_context(caller_metaagent_id.as_deref(), connection_class, None);
         let peer_spawn = request.peer_spawn;
         if request.initial_task.as_deref().is_some_and(|task| {
             task.trim().is_empty() || (caller_metaagent_id.is_none() && peer_spawn.is_none())
@@ -723,6 +737,7 @@ impl SessionRuntimeStore {
         request: SpawnAgentsRequest,
         caller_user_id: String,
         caller_metaagent_id: Option<String>,
+        connection_class: Option<KernelConnectionClass>,
     ) -> (
         Result<LocalDaemonResponse, DaemonError>,
         Option<SessionProjectionAction>,
@@ -1017,7 +1032,7 @@ impl SessionRuntimeStore {
                 return (Err(error), projection);
             }
         };
-        let spawned_by = settings_context(caller_metaagent_id.as_deref(), None, None);
+        let spawned_by = settings_context(caller_metaagent_id.as_deref(), connection_class, None);
         for (agent, instructions) in agents.iter().zip(instructions_for_agents) {
             if let Err(error) =
                 self.state

@@ -34,6 +34,7 @@ pub(super) fn meta_agent_settings_request(
     ) = (false, false, None, None, None, None);
     let mut at_turn_end = false;
     let mut instructions = None;
+    let mut clear_instructions = false;
     let mut index = 0;
     while index < rest.len() {
         let arg = rest[index].as_str();
@@ -55,7 +56,7 @@ pub(super) fn meta_agent_settings_request(
             continue;
         }
         if arg == "--clear-instructions" {
-            instructions = Some(String::new());
+            clear_instructions = true;
             index += 1;
             continue;
         }
@@ -111,6 +112,12 @@ pub(super) fn meta_agent_settings_request(
         || clear_effort
         || service_tier.is_some()
         || clear_service_tier;
+    if clear_instructions && instructions.is_some() {
+        return Err(meta_command_error(
+            "choose --instructions or --clear-instructions",
+        ));
+    }
+    let instructions = instructions.or_else(|| clear_instructions.then(String::new));
     let config = mode.is_some() || permission.is_some() || directory.is_some();
     if instructions.is_some() && (profile || config || at_turn_end) {
         return Err(meta_command_error(
