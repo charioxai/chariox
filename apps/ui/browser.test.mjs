@@ -108,3 +108,119 @@ test("a menu's second list is placed on the screen, not inside the menu", { time
     assert.deepEqual(seen, { left: 990, top: 117, onTop: true, blurred: 1 }, menu)
   }
 })
+
+// Row 1645: Terminal reads the really computed pixel font size at phone and desktop widths, with larger user text sizes, and when text size changes live.
+test("the terminal screen uses the really computed pixel text size without overlapping lines", { timeout: 60_000 }, async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) return t.skip("No local browser installed")
+  assert.ok(executablePath)
+  const { readdir } = await import("node:fs/promises")
+  const assetsDir = join(import.meta.dirname, "dist/assets")
+  const emulatorFile = (await readdir(assetsDir)).find(name => name.startsWith("emulator.") && name.endsWith(".js"))
+  assert.ok(emulatorFile, "built emulator chunk must exist")
+  const { phoneTypeStyles } = await import("@chariox/ui-shell/terminal-os/phone-type-styles")
+  const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
+  t.after(() => browser.close())
+
+  const origin = "http://127.0.0.1:4174"
+  const cases = [
+    { name: "phone-default", width: 390, height: 844, initialText: null, expectedInitial: 16, updatedText: "22px", expectedUpdated: 22 },
+    { name: "desktop-default", width: 1440, height: 900, initialText: null, expectedInitial: 14, updatedText: "20px", expectedUpdated: 20 },
+  ]
+  for (const spec of cases) {
+    const page = await browser.newPage({ viewport: { width: spec.width, height: spec.height } })
+    await page.route("**/*", route => {
+      const url = new URL(route.request().url())
+      if (url.pathname === "/check") {
+        const userStyle = spec.initialText ? `--ui-text:${spec.initialText};--ui-text-user:${spec.initialText};` : ""
+        return route.fulfill({
+          contentType: "text/html",
+          body: `<!doctype html><html data-theme="light"><head><style>${terminalOsStyles}\n${phoneTypeStyles}</style></head>
+            <body style="margin:0;overflow:hidden"><div class="terminal-os" data-look="opal-light" style="${userStyle}width:100vw;height:100vh">
+              <div class="shell variant-a" style="display:block;width:100vw;height:100vh;padding:0;margin:0">
+                <div class="room-terminal-screens" style="width:100vw;height:100vh">
+                  <div class="agent-terminal terminal-screen" data-room-terminal-screen="t1">
+                    <div id="host" class="room-terminal-surface"></div>
+                  </div>
+                </div>
+              </div>
+            </div></body></html>`,
+        })
+      }
+      const path = join(assetsDir, url.pathname.replace(/^\/assets\//, ""))
+      if (url.pathname.startsWith("/assets/") && existsSync(path)) return route.fulfill({ path })
+      return route.abort()
+    })
+    await page.goto(`${origin}/check`)
+    const measure = async () => page.evaluate(async () => {
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+      const host = document.getElementById("host")
+      const screen = document.querySelector(".xterm-screen")
+      const rows = [...document.querySelectorAll(".xterm-rows > div")].slice(0, 6)
+      const boxes = rows.map(el => {
+        const r = el.getBoundingClientRect()
+        const cs = getComputedStyle(el)
+        return { top: r.top, bottom: r.bottom, height: r.height, fontSize: parseFloat(cs.fontSize) }
+      })
+      let minGap = Infinity
+      for (let i = 0; i + 1 < boxes.length; i++) minGap = Math.min(minGap, boxes[i + 1].top - boxes[i].bottom)
+      return {
+        rowFontSize: boxes[0]?.fontSize ?? 0,
+        rowHeight: boxes[0]?.height ?? 0,
+        minGap,
+        fitsWindow: screen ? screen.getBoundingClientRect().width <= host.getBoundingClientRect().width + 2 : false,
+        cols: window.__emu.fit()?.cols ?? 0,
+      }
+    })
+
+    await page.evaluate(async emuUrl => {
+      const { createRoomTerminalEmulator } = await import(emuUrl)
+      const host = document.getElementById("host")
+      const emu = createRoomTerminalEmulator(host, { onInput() {}, onResize() {} })
+      window.__emu = emu
+      new ResizeObserver(() => { emu.fit() }).observe(host)
+      emu.screen.ready()
+      emu.fit()
+      await emu.screen.write("user@host:/home/user$ echo CHARIOX_TERM_OK_1645\r\nCHARIOX_TERM_OK_1645\r\nline_three_with_underscores\r\nline_four_gjpqy_descenders\r\n")
+    }, `${origin}/assets/${emulatorFile}`)
+
+    const before = await measure()
+    assert.equal(Math.round(before.rowFontSize), spec.expectedInitial, `${spec.name} initial fontSize`)
+    assert.ok(before.rowHeight >= spec.expectedInitial, `${spec.name} rowHeight (${before.rowHeight}) must be >= fontSize (${spec.expectedInitial})`)
+    assert.ok(before.minGap >= -0.5, `${spec.name} consecutive rows must not overlap (minGap=${before.minGap})`)
+    assert.equal(before.fitsWindow, true, `${spec.name} columns must fit the window`)
+
+    if (spec.name === "phone-default") {
+      // Turn the phone from 390x844 to 844x390 landscape (crossing the 700 px breakpoint) and back to 390x844.
+      await page.setViewportSize({ width: 844, height: 390 })
+      const landscape = await measure()
+      assert.equal(Math.round(landscape.rowFontSize), 14, "landscape 844x390 fontSize")
+      assert.ok(landscape.rowHeight >= 14, `landscape rowHeight (${landscape.rowHeight}) must be >= 14`)
+      assert.ok(landscape.minGap >= -0.5, `landscape rows must not overlap (${landscape.minGap})`)
+      assert.equal(landscape.fitsWindow, true, "landscape columns must fit the window")
+      assert.ok(landscape.cols > before.cols, `landscape must widen columns (${before.cols} -> ${landscape.cols})`)
+
+      await page.setViewportSize({ width: 390, height: 844 })
+      const portraitAgain = await measure()
+      assert.equal(Math.round(portraitAgain.rowFontSize), 16, "portrait 390x844 fontSize after rotation back")
+      assert.ok(portraitAgain.rowHeight >= 16, `portrait rowHeight (${portraitAgain.rowHeight}) must be >= 16 after rotation back`)
+      assert.ok(portraitAgain.minGap >= -0.5, `portrait rows must not overlap after rotation back (${portraitAgain.minGap})`)
+      assert.equal(portraitAgain.fitsWindow, true, "portrait columns must fit the window after rotation back")
+      assert.equal(portraitAgain.cols, before.cols, "portrait columns restore cleanly after rotation back")
+    }
+
+    await page.evaluate(nextSize => {
+      const root = document.querySelector(".terminal-os")
+      root.style.setProperty("--ui-text", nextSize)
+      root.style.setProperty("--ui-text-user", nextSize)
+      window.__emu.applyTheme()
+    }, spec.updatedText)
+
+    const after = await measure()
+    assert.equal(Math.round(after.rowFontSize), spec.expectedUpdated, `${spec.name} updated fontSize`)
+    assert.ok(after.rowHeight >= spec.expectedUpdated, `${spec.name} updated rowHeight (${after.rowHeight}) must be >= fontSize (${spec.expectedUpdated})`)
+    assert.ok(after.minGap >= -0.5, `${spec.name} updated rows must not overlap (minGap=${after.minGap})`)
+    assert.equal(after.fitsWindow, true, `${spec.name} updated columns must fit the window`)
+    assert.ok(after.cols < before.cols, `${spec.name} larger font must refit to fewer columns (${before.cols} -> ${after.cols})`)
+    await page.close()
+  }
+})
