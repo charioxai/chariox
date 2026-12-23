@@ -256,7 +256,6 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
   readonly onFocusedCardHandled?: (() => void) | undefined
   readonly active?: boolean
 }) {
-  const rootRef = useRef<HTMLDivElement | null>(null)
   const phone = useCompact()
   useHeadStyle("notification-center", notificationCenterHeadStyles)
   const viewRef = useRef<HTMLDivElement | null>(null)
@@ -472,16 +471,20 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
       setMachineFilter("all")
       setOriginFilter("all")
     }
-    const root = rootRef.current
+    const root = viewRef.current
     if (!root) return
     const target = [...root.querySelectorAll<HTMLElement>("[data-card-id]")].find(el => el.getAttribute("data-card-id") === focusedCardId)
-    if (!target) return
+    if (!target) {
+      // A phone draws the first cards only until it is scrolled: the one asked for may be further down.
+      setPhoneRenderLimit(Number.POSITIVE_INFINITY)
+      return
+    }
     target.setAttribute("data-focused-card", "true")
     if (typeof target.scrollIntoView === "function") target.scrollIntoView({ block: "center" })
     if (!target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1")
     target.focus({ preventScroll: true })
     onFocusedCardHandled?.()
-  }, [focusedCardId, tab, machineFilter, originFilter, filtered, onFocusedCardHandled])
+  }, [focusedCardId, tab, machineFilter, originFilter, filtered, effectiveRenderLimit, onFocusedCardHandled])
 
   // Opening the Notification Center records `seen_at_ms` once on visible unseen non-App notices (starting 24h retention without dismissing).
   // On phone, defer past the slide-in transition so optimistic + reply Inbox updates never stall the opening animation (Row 1394).
