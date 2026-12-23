@@ -200,7 +200,7 @@ fn vcard_21_quoted_printable_and_blank_line_terminated_base64_photo_parse_cleanl
     assert_eq!(card.phones(), fields("", &["+44 7700 900123"]).phones);
     assert_eq!(card.note().as_deref(), Some("Line one\nLine two ✓"));
     assert_eq!(card.organization().as_deref(), Some("Café GmbH"));
-    assert_eq!(card.photo_on_card(), Some(photo_of(&jpeg_b64)));
+    assert_eq!(card.photo_on_card(), Some(photo_of(jpeg_b64)));
 }
 
 #[test]
@@ -261,7 +261,7 @@ fn apple_grouped_labels_and_vcard_40_uri_properties_parse_cleanly() {
             },
         ]
     );
-    assert_eq!(card.photo_on_card(), Some(photo_of(&png_b64)));
+    assert_eq!(card.photo_on_card(), Some(photo_of(png_b64)));
 }
 
 #[test]

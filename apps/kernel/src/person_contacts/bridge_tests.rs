@@ -456,7 +456,7 @@ fn the_way_back_restores_every_card_and_a_second_take_over_doubles_none() {
     assert_eq!(again, copy, "the same cards need no second copy");
     let files = std::fs::read_dir(dir.path()).unwrap();
     let files: Vec<_> = files.map(|file| file.unwrap().path()).collect();
-    assert_eq!(files, [copy.clone()]);
+    assert_eq!(files, std::slice::from_ref(&copy));
     assert!(
         book_copy::keep(dir.path(), "before", &[]).is_err(),
         "written over"

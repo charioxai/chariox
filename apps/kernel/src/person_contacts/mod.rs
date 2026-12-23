@@ -20,7 +20,9 @@ pub(crate) use bridge::{
     ManyCardsGone,
 };
 pub(crate) use details::{Details, Item};
-pub(crate) use joined::{people, People, Person};
+pub(crate) use joined::Person;
+#[cfg(test)]
+pub(crate) use joined::{people, People};
 pub(crate) use record::ContactRecord;
 pub(crate) use shown::ShownContacts;
 

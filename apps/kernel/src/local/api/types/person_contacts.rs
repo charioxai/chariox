@@ -17,6 +17,10 @@ pub struct PersonContactsRequest {
 /// Contact data is the person's: `Debug` tells the step, ids and counts only.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "One command lives per request; a box would only move the contact it carries."
+)]
 pub enum PersonContactsCommand {
     /// The contacts by name. `query` keeps those with it in a name, the organization, an address or a handle, and
     /// those with the number it is, however that is written.
