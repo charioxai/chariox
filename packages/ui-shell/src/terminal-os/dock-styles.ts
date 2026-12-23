@@ -28,8 +28,8 @@ export const dockStyles = `
 .terminal-os .dock-tile:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
 .terminal-os .dock .desktop-icon-bubble, .terminal-os .dock-drag-ghost .desktop-icon-bubble { width: 44px; height: 44px; border-radius: 12px; border-color: color-mix(in srgb, var(--line) 52%, transparent); transition: transform .14s ease-out; }
 :root[data-theme="dark"] .terminal-os .dock .dock-tile:not([data-open="true"]) .desktop-icon-bubble { border-color: var(--line); background: var(--panel); }
-.terminal-os .dock .desktop-icon-bubble > .icon, .terminal-os .dock-drag-ghost .desktop-icon-bubble > .icon, .terminal-os .dock-totals > .icon { width: 19px; height: 19px; color: color-mix(in srgb, var(--ink) 74%, var(--muted)); }
-.terminal-os .dock-tile:is(:hover, [data-open="true"]) .desktop-icon-bubble > .icon, .terminal-os .dock-start:is(.active, :hover, :focus-visible) .dock-totals > .icon { color: var(--ink); }
+.terminal-os .dock .desktop-icon-bubble > :is(.icon, .app-icon-monochrome, .app-icon-monochrome-raster), .terminal-os .dock-drag-ghost .desktop-icon-bubble > :is(.icon, .app-icon-monochrome, .app-icon-monochrome-raster), .terminal-os .dock-totals > .icon { width: 19px; height: 19px; color: color-mix(in srgb, var(--ink) 74%, var(--muted)); }
+.terminal-os .dock-tile:is(:hover, [data-open="true"]) .desktop-icon-bubble > :is(.icon, .app-icon-monochrome, .app-icon-monochrome-raster), .terminal-os .dock-start:is(.active, :hover, :focus-visible) .dock-totals > .icon { color: var(--ink); }
 .terminal-os .dock-tile[data-open="true"] .desktop-icon-bubble { border-color: color-mix(in srgb, var(--accent) 32%, var(--line)); background: var(--surface-selected); }
 .terminal-os .dock-tile:hover .desktop-icon-bubble { transform: translateY(-1px) scale(1.06); }
 .terminal-os .dock-tile:active .desktop-icon-bubble { transform: scale(.96); }

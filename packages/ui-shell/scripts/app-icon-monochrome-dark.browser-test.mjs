@@ -175,6 +175,10 @@ test('one-colour App icons adopt light and dark theme colours across shell place
                 h('div', { 'data-probe': 'dock-mail' }, h(InstalledAppIcon, { icon: icons.mailSvg })),
                 h('div', { 'data-probe': 'dock-mono-hex' }, h(InstalledAppIcon, { icon: icons.darkMonoSvg })),
                 h('div', { 'data-probe': 'dock-todo-color' }, h(InstalledAppIcon, { icon: icons.todoColorSvg })),
+                h('div', { 'data-probe': 'settings-calendar' }, h(InstalledAppIcon, { icon: icons.calendarSvg, compact: true })),
+                h('div', { className: 'dock', style: { position: 'static', display: 'inline-flex', padding: 0, border: 0, background: 'transparent' } },
+                  h('div', { 'data-probe': 'rail-dock-calendar' }, h(InstalledAppIcon, { icon: icons.calendarSvg })),
+                ),
               ),
               h('div', { style: { display: 'flex', gap: '14px', flexWrap: 'wrap', alignItems: 'center', padding: '12px', borderRadius: '10px', background: 'var(--panel)', border: 'var(--rule)' } },
                 h('span', { className: 'window-kind', 'data-probe': 'title-calendar' }, h(WindowIcon, { tab: calTab })),
@@ -217,7 +221,17 @@ test('one-colour App icons adopt light and dark theme colours across shell place
         const pngBox = document.querySelector('[data-probe="placeholder-mono-png"]')
         const pngImg = pngBox?.querySelector('img')
         const pngBg = pngBox ? getComputedStyle(pngBox).backgroundColor : null
-        return { filledFill, pngRasterClass: pngImg?.classList.contains('app-icon-monochrome-raster') ?? false, pngBg }
+        const desktopCal = document.querySelector('[data-probe="dock-calendar"] .app-icon-monochrome')?.getBoundingClientRect()
+        const settingsCal = document.querySelector('[data-probe="settings-calendar"] .app-icon-monochrome')?.getBoundingClientRect()
+        const railCal = document.querySelector('[data-probe="rail-dock-calendar"] .app-icon-monochrome')?.getBoundingClientRect()
+        return {
+          filledFill,
+          pngRasterClass: pngImg?.classList.contains('app-icon-monochrome-raster') ?? false,
+          pngBg,
+          desktopCalSize: desktopCal ? Math.round(desktopCal.width) : null,
+          settingsCalSize: settingsCal ? Math.round(settingsCal.width) : null,
+          railCalSize: railCal ? Math.round(railCal.width) : null,
+        }
       })
 
       // Verify every inline SVG passes dom-vector-paint capture policy.
@@ -239,6 +253,9 @@ test('one-colour App icons adopt light and dark theme colours across shell place
 
       if (typeof vectorCheck === 'string') {
         failures.push(`${mode} ${wLabel}px: dom-vector-paint rejected monochrome SVG: ${vectorCheck}`)
+      }
+      if (styleCheck.desktopCalSize !== 31 || styleCheck.settingsCalSize !== 18 || styleCheck.railCalSize !== 19) {
+        failures.push(`${mode} ${wLabel}px: monochrome app icon sizes should match neighbouring built-in icons (31/18/19), got ${styleCheck.desktopCalSize}/${styleCheck.settingsCalSize}/${styleCheck.railCalSize}`)
       }
       if (todoDock.blueCount < 40 || todoTitle.blueCount < 20) {
         failures.push(`${mode} ${wLabel}px: multi-colour Todo icon lost its blue colour (dock=${todoDock.blueCount}, title=${todoTitle.blueCount})`)
