@@ -2058,3 +2058,149 @@ async fn row1245_live_voice_prewarms_slow_sink_across_turns_and_preserves_barge_
 
     let _ = phone.service.agent_hang_up(&call_id, None, "Done.").await;
 }
+
+/// Row 1334: the service answers into a pause of the caller. The reply is made but never heard, its question never
+/// reaches the call agent, and the agent hears the caller's whole turn once.
+#[tokio::test]
+async fn row1334_a_reply_made_in_a_pause_is_never_heard_when_the_caller_goes_on() {
+    let voice = LoopbackVoice::start(Service::Talks).await;
+    let phone = Phone::new(
+        "row1334-pause",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while phone.voice.sink.pcm_bytes().len() < 6_400 || conversation.is_agent_speaking() {
+        assert!(Instant::now() < deadline, "the opening never finished");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let opening = phone.voice.sink.pcm_bytes().len();
+    let setup = voice.received("session.update");
+    assert_eq!(
+        setup[0]["session"]["audio"]["input"]["turn_detection"]["type"],
+        "server_vad"
+    );
+    let say = |frames: Vec<Value>| {
+        for frame in frames {
+            voice.send.send(frame).unwrap();
+        }
+    };
+    let started = || json!({"type": "input_audio_buffer.speech_started"});
+    let stopped = || json!({"type": "input_audio_buffer.speech_stopped"});
+    let words = |text: &str| json!({"type": "conversation.item.input_audio_transcription.completed", "transcript": text});
+
+    // The caller goes on 0.2 s after the service ended their turn, before the hold is over.
+    let audio = reply("I do not know that yet.")[1].clone();
+    say(vec![
+        started(),
+        stopped(),
+        words("Hi, this is Alex."),
+        json!({"type": "response.created"}),
+        json!({"type": "response.output_item.added", "item": {"id": "item_early"}}),
+        audio,
+        json!({"type": "response.function_call_arguments.done", "call_id": "early",
+               "name": "ask_chariox_agent", "arguments": "{\"prompt\": \"Who is Alex?\"}"}),
+    ]);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    say(vec![
+        started(),
+        json!({"type": "response.done", "response": {"status": "cancelled", "usage": {
+            "output_token_details": {"audio_tokens": 12}}}}),
+    ]);
+    let removed = voice
+        .until_received("conversation.item.delete", |_| true)
+        .await;
+    assert_eq!(removed["item_id"], "item_early");
+    assert_eq!(voice.received("response.cancel").len(), 1);
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert_eq!(
+        phone.voice.sink.pcm_bytes().len(),
+        opening,
+        "the reply made in the pause never reaches the line"
+    );
+
+    say(vec![stopped(), words("Can he call me back?")]);
+    say(reply("Of course."));
+    assert_eq!(
+        heard(&conversation).await,
+        Heard::Reply("Hi, this is Alex. Can he call me back?".into()),
+        "one turn, with nothing of the dropped reply's question before it"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while phone.voice.sink.pcm_bytes().len() < opening + 6_400 {
+        assert!(Instant::now() < deadline, "the real reply never played");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(phone.voice.sink.pcm_bytes().len(), opening + 6_400);
+    assert_eq!(
+        conversation.take_voice_lines().last().unwrap(),
+        "Of course."
+    );
+    let timing = conversation.voice_timing().unwrap();
+    assert_eq!(
+        (timing.interrupted, timing.unanswered),
+        (0, 0),
+        "a pause is no interruption and no unanswered turn: {timing:?}"
+    );
+    let _ = phone.service.agent_hang_up(&call_id, None, "Done.").await;
+}
+
+/// Row 1334: a reply that is ready early waits for one second of silence, and two when the words lead on to more.
+#[tokio::test]
+async fn row1334_a_reply_that_is_ready_early_waits_until_the_caller_has_finished() {
+    let voice = LoopbackVoice::start(Service::Talks).await;
+    let phone = Phone::new(
+        "row1334-hold",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while phone.voice.sink.pcm_bytes().len() < 6_400 || conversation.is_agent_speaking() {
+        assert!(Instant::now() < deadline, "the opening never finished");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The service has heard half a second of silence when it tells us.
+    for (text, at_least, at_most) in [
+        ("Can he call me back?", 480, 1_200),
+        ("Mi número es.", 1_480, 2_400),
+    ] {
+        let before = phone.voice.sink.pcm_bytes().len();
+        let mut frames = vec![
+            json!({"type": "input_audio_buffer.speech_started"}),
+            json!({"type": "input_audio_buffer.speech_stopped"}),
+            json!({"type": "conversation.item.input_audio_transcription.completed",
+                   "transcript": text}),
+        ];
+        frames.extend(reply("Okay."));
+        let sent = Instant::now();
+        for frame in frames {
+            voice.send.send(frame).unwrap();
+        }
+        while phone.voice.sink.pcm_bytes().len() == before {
+            assert!(sent.elapsed() < Duration::from_secs(5), "no reply: {text}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let waited = sent.elapsed().as_millis();
+        assert!(
+            (at_least..at_most).contains(&waited),
+            "{text}: the reply came after {waited} ms"
+        );
+        while conversation.is_agent_speaking() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = phone.service.agent_hang_up(&call_id, None, "Done.").await;
+}

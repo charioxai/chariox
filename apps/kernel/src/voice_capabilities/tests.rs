@@ -11,7 +11,8 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::duplex::{
     DuplexEvent, DuplexFrontTransport, DuplexGuidance, DuplexToolCall, OpenAiRealtimeCodec,
-    OpenAiRealtimeTransport, DUPLEX_AGENT_TOOL_NAME, OPENAI_REALTIME_SAMPLE_RATE_HZ,
+    OpenAiRealtimeTransport, ReplyUsage, TurnEnd, DUPLEX_AGENT_TOOL_NAME,
+    OPENAI_REALTIME_SAMPLE_RATE_HZ,
 };
 use super::gemini_live::{
     GeminiLiveCodec, GeminiTurnTracker, GEMINI_LIVE_DEFAULT_MODEL, GEMINI_LIVE_DEFAULT_VOICE,
@@ -126,7 +127,7 @@ fn setup_filters_to_only_providers_matching_declared_voice_capabilities() {
 #[test]
 fn openai_realtime_codec_builds_the_ga_session_update() {
     let update: serde_json::Value = serde_json::from_str(
-        &OpenAiRealtimeCodec::session_update_frame("marin", "Be concise."),
+        &OpenAiRealtimeCodec::session_update_frame("marin", "Be concise.", TurnEnd::Certain),
     )
     .unwrap();
     assert_eq!(update["type"], "session.update");
@@ -212,7 +213,7 @@ fn openai_realtime_codec_parses_ga_server_events() {
     );
     assert_eq!(
         parse(r#"{"type":"response.done"}"#),
-        Some(DuplexEvent::ResponseFinished)
+        Some(DuplexEvent::ResponseFinished(ReplyUsage::default()))
     );
     assert_eq!(
         parse(r#"{"type":"response.output_audio.delta","delta":"AQIDBA=="}"#),
@@ -547,7 +548,7 @@ fn row1053_gemini_live_codec_encodes_and_parses_audio_guidance_barge_in_and_tool
                 pcm: vec![1, 2, 3, 4],
                 sample_rate_hz: GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ,
             },
-            DuplexEvent::ResponseFinished,
+            DuplexEvent::ResponseFinished(ReplyUsage::default()),
         ]
     );
 
@@ -606,7 +607,7 @@ fn gemini_turn_tracker_opens_one_response_per_turn() {
             DuplexEvent::ResponseStarted,
             assistant("Monday "),
             assistant("is free."),
-            DuplexEvent::ResponseFinished,
+            DuplexEvent::ResponseFinished(ReplyUsage::default()),
             DuplexEvent::ResponseStarted,
             assistant("Anything "),
             DuplexEvent::BargeIn,
@@ -690,7 +691,7 @@ fn live_voice_choice_names_only_live_voice_providers() {
 #[test]
 fn row_1334_openai_realtime_session_update_uses_semantic_vad_without_blind_silence_cutoff() {
     let update: serde_json::Value = serde_json::from_str(
-        &OpenAiRealtimeCodec::session_update_frame("marin", "Be concise."),
+        &OpenAiRealtimeCodec::session_update_frame("marin", "Be concise.", TurnEnd::Certain),
     )
     .unwrap();
     let input = &update["session"]["audio"]["input"];
@@ -706,6 +707,73 @@ fn row_1334_openai_realtime_session_update_uses_semantic_vad_without_blind_silen
     assert_eq!(update["session"]["reasoning"]["effort"], "minimal");
     assert_eq!(input["noise_reduction"]["type"], "near_field");
     assert_eq!(input["transcription"]["model"], "gpt-4o-transcribe");
+}
+
+/// Row 1334: on a call the service ends the caller's turn after 0.3 s of silence, although a fixed silence cuts into a
+/// pause. That is on purpose: the reply is only made then, not heard. `calls/turn_end.rs` decides when the caller has
+/// finished, and drops the reply when they go on. Any session that does not hold its replies keeps the service's own
+/// judgement (the test above).
+#[test]
+fn row_1334_a_call_lets_the_service_start_its_reply_after_a_short_silence() {
+    let update: serde_json::Value = serde_json::from_str(
+        &OpenAiRealtimeCodec::session_update_frame("marin", "Be concise.", TurnEnd::Early),
+    )
+    .unwrap();
+    let vad = &update["session"]["audio"]["input"]["turn_detection"];
+    assert_eq!(
+        *vad,
+        serde_json::json!({
+            "type": "server_vad",
+            "silence_duration_ms": 300,
+            "create_response": true,
+            "interrupt_response": true,
+        })
+    );
+}
+
+/// Row 1334: taking an unheard reply back must never end the call, also when the service no longer has it.
+#[test]
+fn row_1334_an_unheard_reply_is_taken_back_and_a_refusal_of_that_is_harmless() {
+    let frames: Vec<serde_json::Value> =
+        OpenAiRealtimeCodec::drop_reply_frames(true, &["item_1".to_owned()])
+            .iter()
+            .map(|frame| serde_json::from_str(frame).unwrap())
+            .collect();
+    assert_eq!(frames[0]["type"], "response.cancel");
+    assert_eq!(frames[1]["type"], "conversation.item.delete");
+    assert_eq!(frames[1]["item_id"], "item_1");
+    let refusal = |event_id: &serde_json::Value| {
+        serde_json::json!({"type": "error", "error": {
+            "type": "invalid_request_error", "code": "item_not_found",
+            "message": "Item not found.", "event_id": event_id,
+        }})
+        .to_string()
+    };
+    assert!(matches!(
+        OpenAiRealtimeCodec::parse_server_frame(&refusal(&frames[1]["event_id"])),
+        Some(DuplexEvent::RecoverableError { .. })
+    ));
+    assert!(matches!(
+        OpenAiRealtimeCodec::parse_server_frame(&refusal(&serde_json::json!("other"))),
+        Some(DuplexEvent::SessionClosed { .. })
+    ));
+}
+
+#[test]
+fn row_1334_a_reply_reports_what_it_cost() {
+    let done = r#"{"type":"response.done","response":{"status":"cancelled","usage":{
+        "input_token_details":{"text_tokens":119,"audio_tokens":8,"cached_tokens":64},
+        "output_token_details":{"text_tokens":30,"audio_tokens":90}}}}"#;
+    assert_eq!(
+        OpenAiRealtimeCodec::parse_server_frame(done),
+        Some(DuplexEvent::ResponseFinished(ReplyUsage {
+            input_text: 119,
+            input_audio: 8,
+            input_cached: 64,
+            output_text: 30,
+            output_audio: 90,
+        }))
+    );
 }
 
 /// Row 1334: Gemini Live setup must disable internal thinking tokens (`thinkingBudget: 0`) and

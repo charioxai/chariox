@@ -15,7 +15,7 @@ use crate::error::DaemonError;
 use crate::local::CallVoiceStage;
 use crate::voice_capabilities::duplex::{AgentToolInvoker, BoxFuture, DuplexGuidance};
 use crate::voice_capabilities::{
-    DuplexAction, DuplexMark, DuplexSessionManager, StartDuplexSessionRequest,
+    DuplexAction, DuplexMark, DuplexSessionManager, ReplyUsage, StartDuplexSessionRequest, TurnEnd,
 };
 
 use super::agent_call::{AgentConversation, LIVE_VOICE_CALL_RULES};
@@ -25,6 +25,7 @@ use super::bridge::DEFAULT_CALL_SAMPLE_RATE_HZ;
 use super::context::CallContext;
 use super::playback_pacer::{call_audio_verbose_enabled, PlaybackPacer};
 use super::resampler::{Pcm16Resampler, TelephonyHighPass};
+use super::turn_end::{early_replies_enabled, CallerTurn, ENV_CALL_EARLY_REPLIES};
 
 const CAPTURE_CHANNEL_CAPACITY: usize = 128;
 const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
@@ -53,6 +54,13 @@ pub struct LiveVoiceKit {
     pub sessions: Arc<DuplexSessionManager>,
     pub vault: Option<UserCredentialVaultConfig>,
     pub start_retry_backoffs: Vec<std::time::Duration>,
+    /// Replies start before it is certain that the caller has finished, and wait unheard until it is (row 1334).
+    pub early_replies: bool,
+}
+
+/// [`LiveVoiceKit::early_replies`] as this kernel is set up.
+pub(crate) fn early_replies() -> bool {
+    early_replies_enabled(std::env::var(ENV_CALL_EARLY_REPLIES).ok().as_deref())
 }
 
 /// What the live voice of one call is told before it says anything.
@@ -297,6 +305,7 @@ pub struct LiveCall {
     pub provider_id: String,
     /// The session runs against a drill stand-in, not the provider's own service.
     pub stand_in: bool,
+    early_replies: bool,
     actions: broadcast::Receiver<DuplexAction>,
 }
 
@@ -320,6 +329,11 @@ impl LiveVoiceKit {
                 instructions: Some(live_voice_instructions(brief)),
                 vault: self.vault.clone(),
                 invoker: Arc::new(AskTheCallAgent(Arc::clone(conversation))),
+                turn_end: if self.early_replies {
+                    TurnEnd::Early
+                } else {
+                    TurnEnd::Certain
+                },
             })
             .await?;
         Ok(LiveCall {
@@ -329,6 +343,7 @@ impl LiveVoiceKit {
             input_rate_hz: started.summary.input_sample_rate_hz,
             provider_id: provider_id.to_owned(),
             stand_in: started.summary.endpoint_overridden,
+            early_replies: self.early_replies,
             actions: started.actions,
         })
     }
@@ -526,6 +541,10 @@ pub async fn run_live_voice(
     let mut caller_voiced_at: Option<Instant> = None;
     // The service's own view: the caller's turn is open from its speech start until it ends the turn or answers.
     let mut caller_turn_open = false;
+    // With early replies the service only guesses the end; until the call is certain nothing is heard or acted on.
+    let mut caller_turn = CallerTurn::default();
+    let mut dropped_replies = 0u32;
+    let mut dropped_usage = ReplyUsage::default();
     let mut line_quiet_since = Instant::now();
     let mut tick = tokio::time::interval(FRAME_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -576,8 +595,28 @@ pub async fn run_live_voice(
                         None => text,
                     });
                 }
-                let caller_speaking =
-                    caller_turn_open || caller_voiced_at.is_some_and(|at| at.elapsed() < CALLER_HANGOVER);
+                if let Some(turn) = caller_turn.finished(caller_voiced_at, Instant::now()) {
+                    let now = Instant::now();
+                    crate::logging::info_with_fields(
+                        "calls.voice.turn",
+                        "the caller has finished",
+                        serde_json::json!({
+                            "call_id": conversation.call_id,
+                            "silent_ms": caller_voiced_at.map(|at| millis(now.saturating_duration_since(at))),
+                            "service_ended_ms_ago": millis(turn.since_service),
+                            "words_known": turn.text.is_some(),
+                        }),
+                    );
+                    conversation.time(|timer| timer.endpoint(now));
+                    if let Some(text) = turn.text {
+                        conversation.caller_said_live(text);
+                    }
+                    // A session that is gone says so itself, with its reason.
+                    let _ = live.sessions.release_reply(&live.owner_id, &live.session_id).await;
+                }
+                let caller_speaking = caller_turn_open
+                    || caller_turn.waiting()
+                    || caller_voiced_at.is_some_and(|at| at.elapsed() < CALLER_HANGOVER);
                 let pause = if conversation.farewell_queued() { FAREWELL_SETTLE } else { GUIDANCE_PAUSE };
                 let muted = conversation.is_muted();
                 if muted {
@@ -704,7 +743,9 @@ pub async fn run_live_voice(
                 }
                 Ok(DuplexAction::Transcript { role, text }) => {
                     if role.eq_ignore_ascii_case("user") {
-                        conversation.caller_said_live(text);
+                        if let Some(text) = caller_turn.caller_said(text) {
+                            conversation.caller_said_live(text);
+                        }
                     } else {
                         conversation.voice_said(&text);
                     }
@@ -714,12 +755,17 @@ pub async fn run_live_voice(
                     match mark {
                         DuplexMark::CallerSpeechStarted => {
                             caller_turn_open = true;
+                            caller_turn.caller_started();
                             conversation.time(|timer| timer.caller_started());
                             conversation.set_speaking(response_active || !outbound.is_empty() || held.is_some(), Some(true));
                         }
                         DuplexMark::CallerSpeechStopped => {
                             caller_turn_open = false;
-                            conversation.time(|timer| timer.endpoint(now));
+                            if live.early_replies {
+                                caller_turn.service_stopped(now);
+                            } else {
+                                conversation.time(|timer| timer.endpoint(now));
+                            }
                             conversation.set_speaking(response_active || !outbound.is_empty() || held.is_some(), Some(false));
                         }
                         DuplexMark::ResponseStarted => {
@@ -743,6 +789,10 @@ pub async fn run_live_voice(
                         }
                     }
                 }
+                Ok(DuplexAction::ReplyDropped(usage)) => {
+                    dropped_replies += 1;
+                    dropped_usage += usage;
+                }
                 Ok(DuplexAction::GuidanceApplied { .. } | DuplexAction::AgentToolCompleted { .. }) => {}
                 Ok(DuplexAction::Closed { reason }) => {
                     break Some(closed(reason.unwrap_or_else(|| SESSION_CLOSED.to_owned())));
@@ -760,6 +810,20 @@ pub async fn run_live_voice(
     if let Some(task) = warm_task.take() {
         let _ = task.await;
     }
+    // The caller was still in the middle of a turn: their last words count too.
+    if let Some(text) = caller_turn.take_text() {
+        conversation.caller_said_live(text);
+    }
+    crate::logging::info_with_fields(
+        "calls.voice",
+        "replies started early",
+        serde_json::json!({
+            "call_id": conversation.call_id,
+            "enabled": live.early_replies,
+            "dropped_replies": dropped_replies,
+            "dropped_tokens": dropped_usage,
+        }),
+    );
     let interrupted = conversation
         .voice_timing()
         .map_or(0, |timing| timing.interrupted);
@@ -803,6 +867,10 @@ pub async fn run_live_voice(
         }
         (_, None) => LiveEnd::Ended,
     }
+}
+
+fn millis(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Pre-opens `aplay` on a blocking thread while the line is quiet or the caller is talking so

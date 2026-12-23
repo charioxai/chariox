@@ -18,7 +18,8 @@ use tokio_tungstenite::tungstenite::{
 use super::duplex::{
     duplex_error, format_supervisor_guidance, map_connect_error, run_writer_loop,
     validate_realtime_url, BoxFuture, DuplexEvent, DuplexFrontTransport, DuplexFrontUplink,
-    DuplexGuidance, DuplexToolCall, DuplexUplink, WriterCommand, DUPLEX_AGENT_TOOL_NAME,
+    DuplexGuidance, DuplexToolCall, DuplexUplink, ReplyUsage, WriterCommand,
+    DUPLEX_AGENT_TOOL_NAME,
 };
 use crate::error::DaemonError;
 use crate::outbound_dial::{connect_websocket, WebSocket};
@@ -279,7 +280,7 @@ impl GeminiLiveCodec {
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
             {
-                events.push(DuplexEvent::ResponseFinished);
+                events.push(DuplexEvent::ResponseFinished(ReplyUsage::default()));
             }
         }
 
@@ -301,7 +302,7 @@ impl GeminiTurnTracker {
     ) -> impl Iterator<Item = DuplexEvent> + '_ {
         events.into_iter().filter(move |event| match event {
             DuplexEvent::ResponseStarted => !std::mem::replace(&mut self.response_open, true),
-            DuplexEvent::ResponseFinished | DuplexEvent::BargeIn => {
+            DuplexEvent::ResponseFinished(_) | DuplexEvent::BargeIn => {
                 self.response_open = false;
                 true
             }

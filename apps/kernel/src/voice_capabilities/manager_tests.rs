@@ -13,7 +13,8 @@ use tokio_tungstenite::tungstenite::Message;
 use zeroize::Zeroizing;
 
 use super::duplex::{
-    AgentToolInvoker, BoxFuture, DuplexAction, DuplexMark, DUPLEX_AGENT_TOOL_NAME,
+    AgentToolInvoker, BoxFuture, DuplexAction, DuplexMark, ReplyUsage, TurnEnd,
+    DUPLEX_AGENT_TOOL_NAME,
 };
 use super::gemini_live::GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ;
 use super::manager::{
@@ -120,6 +121,7 @@ fn base_request(
         instructions: Some("Be concise and direct.".to_owned()),
         vault,
         invoker,
+        turn_end: TurnEnd::Certain,
     }
 }
 

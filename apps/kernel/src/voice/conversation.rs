@@ -21,7 +21,7 @@ use crate::local::{
     VOICE_CONVERSATION_INPUT_RATE_HZ, VOICE_CONVERSATION_MAX_FRAME_BYTES,
 };
 use crate::voice_capabilities::duplex::{AgentToolInvoker, DuplexAction};
-use crate::voice_capabilities::{DuplexSessionManager, StartDuplexSessionRequest};
+use crate::voice_capabilities::{DuplexSessionManager, StartDuplexSessionRequest, TurnEnd};
 
 const FEED_BUFFER: usize = 512;
 /// A conversation nobody watches ends after this long, so a closed tab never leaves a paid live session open.
@@ -296,6 +296,7 @@ impl VoiceConversations {
                     inner: new.invoker,
                     shared: Arc::clone(&shared),
                 }),
+                turn_end: TurnEnd::Certain,
             })
             .await?;
         if started.summary.endpoint_overridden {
