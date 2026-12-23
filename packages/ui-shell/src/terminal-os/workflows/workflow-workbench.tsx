@@ -61,7 +61,7 @@ import { NodeSettings } from "./node-settings.js"
 import { EdgeSettings } from "./edge-settings.js"
 import { EndpointSettings } from "./endpoint-settings.js"
 import { ExitSettings } from "./exit-settings.js"
-import { type WorkflowSession } from "./workflow-session.js"
+import { type WorkflowSession } from "../data/workflow-session.js"
 import type { WorkflowViewports } from "./workflow-viewports.js"
 
 import { workflowWorkbenchStyles as baseWorkflowWorkbenchStyles } from "./workflow-workbench-styles.js"

@@ -7,7 +7,7 @@ import { ActionControl } from "../action-control.js"
 import { NotificationSourceMenu } from "../notification-source-menu.js"
 import { reportUiError } from "../ui-error.js"
 import { Icon } from "../icon.js"
-import type { WorkflowSession } from "./workflow-session.js"
+import type { WorkflowSession } from "../data/workflow-session.js"
 
 export const EndpointNotifications = memo(function EndpointNotifications({ session, workflow, endpoint, queueRef, controller, run, sourceLocation }: { readonly session: RuntimeSessionSummary; readonly workflow: RuntimeWorkflowSummary; readonly endpoint: RuntimeWorkflowEndpointSummary; readonly sourceLocation?: (source: NotificationSource) => string; readonly queueRef: string | null; readonly controller: WorkflowSession; readonly run: (action: () => Promise<unknown>) => void }) {
   const [inventory, setInventory] = useState<NotificationInventory | null>(null)

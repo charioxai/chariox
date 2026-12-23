@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { MachineNode } from "./process-tree.js"
+import type { MachineNode } from "../data/process-tree.js"
 
 export type RowAction = "remove"
 export interface MachineRow {

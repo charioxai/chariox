@@ -34,7 +34,7 @@ import { useEdgeSwipe } from "./use-edge-swipe.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
 import { useTileLongPress } from "./use-tile-long-press.js"
 import { PhoneWindowSwitcher } from "./phone-window-switcher.js"
-import { RoomTerminalList } from "./room-terminal-list.js"
+import { RoomTerminalList } from "./data/room-terminal-list.js"
 import { phoneTypeStyles } from "./phone-type-styles.js"
 import { promptBarStyles } from "./prompt-bar-styles.js"
 import { terminalOsStyles } from "./styles.js"
@@ -53,7 +53,7 @@ import { notificationCenterStyles } from "./notification-center/notification-cen
 import { storeStyles } from "./programs/store-styles.js"
 import { vaultStyles } from "./programs/vault-styles.js"
 import { phoneProgramStyles } from "./programs/phone/phone-styles.js"
-import { useProcessSamples } from "./machines/use-process-samples.js"
+import { useProcessSamples } from "./data/use-process-samples.js"
 import type { Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import { CallDock } from "./programs/phone/call-layer.js"
 import { incomingCallStyles } from "./programs/phone/incoming-call-surface.js"
@@ -8928,7 +8928,7 @@ test("1394 Wave 87: useAgentsSearch skips kernels/rooms/DataStore subscriptions 
   const { Profiler } = await import("react")
   const { DataProvider } = await import("./data/data-context.js")
   const { useAgentsSearch } = await import("./data/use-agents-search.js")
-  const { useProcessSamples } = await import("./machines/use-process-samples.js")
+  const { useProcessSamples } = await import("./data/use-process-samples.js")
 
   const kernelListeners = new Set<() => void>()
   const roomListeners = new Set<() => void>()

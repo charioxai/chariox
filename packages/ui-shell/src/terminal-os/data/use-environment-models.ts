@@ -6,7 +6,7 @@ import { linkFinished, type EnvironmentOperationHandle, type KernelId, type Kern
 import { environmentKernels, ProjectEnvironmentModel, rememberedEnvironment } from "@chariox/terminal-domain/environment"
 import { tabsForFrame, type ShellState } from "@chariox/terminal-os-model"
 
-import { reportUiError } from "./ui-error.js"
+import { reportUiError } from "../ui-error.js"
 
 type Held = { readonly model: ProjectEnvironmentModel; link: KernelLink; readonly unsubscribe: () => void; active: boolean }
 type HeldProject = { readonly navigator: Navigator; readonly kernels: Map<KernelId, Held> }

@@ -5,7 +5,7 @@ import { clearWorkflowPromptQueueRequest, createWorkflowPromptQueueRequest, remo
 import type { RuntimeSessionSummary, RuntimeWorkflowPromptQueueDefinition } from "@chariox/kernel-transport/runtime-types"
 import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
-import type { WorkflowSession } from "./workflow-session.js"
+import type { WorkflowSession } from "../data/workflow-session.js"
 
 type Action = (action: () => Promise<unknown>) => void
 const priorityValue = (value: string) => value.trim() !== "" && Number.isInteger(Number(value)) && Number(value) >= -2147483648 && Number(value) <= 2147483647

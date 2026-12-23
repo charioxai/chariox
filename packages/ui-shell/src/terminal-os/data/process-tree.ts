@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { connectivityLabel, kernelRemovable, type KernelConnectivity, type KernelId, type KernelsState, type OutlineKernel } from "@chariox/terminal-domain"
 import type { ExecSummary } from "@chariox/kernel-client/run-command"
-import type { DiskUsageEntry, RoomDiskUsage } from "./disk-usage.js"
+import type { DiskUsageEntry, RoomDiskUsage } from "../machines/disk-usage.js"
 import { kernelLastSeenText } from "../../ui/kernel-removal-copy.js"
 import { processRowFreshMs, type HealthProcess } from "../health/process-feed.js"
-import { remoteProcessSections } from "./remote-process-tree.js"
+import { remoteProcessSections } from "../machines/remote-process-tree.js"
 
 export type RoomExecs = Readonly<Record<string, readonly ExecSummary[]>>
 export type RoomSamples = Readonly<Record<string, readonly HealthProcess[]>>

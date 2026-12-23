@@ -10,7 +10,7 @@ import { parseWorkflowSchemaJsonc } from "../../workflows/schema-jsonc.js"
 import { validateWorkflowPayloadDraft7, validateWorkflowSchemaDraft7 } from "../../workflows/workflow-schema-validation.js"
 import { workflowAlias } from "./workflow-alias.js"
 import { Icon } from "../icon.js"
-import type { WorkflowSession } from "./workflow-session.js"
+import type { WorkflowSession } from "../data/workflow-session.js"
 
 const schemaTemplate = `{
   "$schema": "http://json-schema.org/draft-07/schema#",

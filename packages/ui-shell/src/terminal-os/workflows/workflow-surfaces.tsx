@@ -8,7 +8,7 @@ import { ActionControl } from "../action-control.js"
 import type { RuntimeSessionSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
 import { formatWorkflowConsolePayload, rebuildWorkflowCodeSourceRequest, removeWorkflowScheduleRequest, setWorkflowScheduleEnabledRequest, updateWorkflowCodeSourceFromWorkflowRequest } from "@chariox/terminal-domain"
 import { PublicationCard } from "./publication-controls.js"
-import type { WorkflowSession } from "./workflow-session.js"
+import type { WorkflowSession } from "../data/workflow-session.js"
 
 const WORKFLOW_CODE_CPU_LIMIT_CODE = "workflow_code_cpu_limit_exceeded"
 const WORKFLOW_CODE_CPU_LIMIT_REASON = "the workflow script used up its CPU time"

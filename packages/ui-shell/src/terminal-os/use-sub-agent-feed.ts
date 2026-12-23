@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react"
 
 import type { KernelId, Navigator, RoomState } from "@chariox/terminal-domain"
 
-import { openSubAgentFeed, type SubAgentFeed } from "./sub-agent-feed.js"
+import { openSubAgentFeed, type SubAgentFeed } from "./data/sub-agent-feed.js"
 import { toolsOf } from "./use-room-audit.js"
 
 export function useSubAgentFeed(navigator: Navigator, kernelId: KernelId, roomId: string, state: Pick<RoomState, "phase" | "agents" | "transcripts">, live: boolean): void {

@@ -8,7 +8,7 @@ import { Overlay } from "../overlay.js"
 import { ActionControl } from "../action-control.js"
 import { useMenuKeys } from "../use-choice-menu.js"
 import { Icon } from "../icon.js"
-import type { WorkflowSession } from "./workflow-session.js"
+import type { WorkflowSession } from "../data/workflow-session.js"
 
 /** The prototype's member picker creates in the Room, then adds the acknowledged agent. */
 export const WorkflowMemberPicker = memo(function WorkflowMemberPicker({ session, workflow, controller, run, added, trigger }: { readonly session: RuntimeSessionSummary; readonly workflow: RuntimeWorkflowSummary; readonly controller: WorkflowSession; readonly run: (action: () => Promise<unknown>) => void; readonly trigger: HTMLElement; readonly added: () => void }) {

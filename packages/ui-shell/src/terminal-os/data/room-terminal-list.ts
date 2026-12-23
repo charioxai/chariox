@@ -11,7 +11,7 @@ import {
 } from "@chariox/kernel-client/room-terminal"
 import type { RoomTerminalDriver, RoomTerminalOutcome, RoomTerminalStatus, RoomTerminalSummary, TerminalActor } from "@chariox/kernel-client/room-terminal-types"
 import type { RoomTerminalKernelClient } from "./room-terminal-session.js"
-import { pollWhileVisible } from "./visible-poll.js"
+import { pollWhileVisible } from "../visible-poll.js"
 
 /** `refusal` is the kernel's own sentence for the last list or open it refused; it clears when one succeeds. A refused list is still an answer: the view is loaded and can open a terminal. */
 export type RoomTerminalListState = { readonly loaded: boolean; readonly terminals: readonly RoomTerminalSummary[]; readonly refusal: string | null; /** What the kernel said of machines it could not list (their terminals may exist); the rest of the list is as usual. */ readonly notices: readonly string[]; /** True while a view that has not loaded its terminals cannot get an answer: a read the kernel never answered, or no link to it for two reads. The view says so and offers to try again; any answer clears it. After the terminals loaded, a failed read stays silent. */ readonly loadFailed: boolean }

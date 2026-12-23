@@ -9,7 +9,7 @@ import { createDataStore, type KernelsState, type Navigator } from "@chariox/ter
 import { DataProvider } from "../data/data-context.js"
 import { MachineTree } from "./machine-tree.js"
 import type { MachineRow } from "./machine-rows.js"
-import type { MachineNode } from "./process-tree.js"
+import type { MachineNode } from "../data/process-tree.js"
 import { runMachinesTabCommand, sendMachineCommand, useMachineCommands, type MachineCommand, type MachinesTab } from "./machine-commands.js"
 
 const node = (id: string, kind: MachineNode["kind"], label: string, children: readonly MachineNode[] = []): MachineNode =>

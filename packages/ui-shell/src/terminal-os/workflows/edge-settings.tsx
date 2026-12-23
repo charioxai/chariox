@@ -9,7 +9,7 @@ import { invokeWorkflowEndpointRequest } from "@chariox/terminal-domain"
 import type { RuntimeSessionSummary, RuntimeWorkflowEdgeSummary, RuntimeWorkflowEndpointSummary, RuntimeWorkflowNodeSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
 import { Icon } from "../icon.js"
 import { SchemaControl } from "./schema-control.js"
-import type { WorkflowSession } from "./workflow-session.js"
+import type { WorkflowSession } from "../data/workflow-session.js"
 
 type Action = (action: () => Promise<unknown>) => void
 

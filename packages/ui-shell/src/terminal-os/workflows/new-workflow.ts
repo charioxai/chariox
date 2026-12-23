@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
 import type { WindowTab } from "@chariox/terminal-os-model"
-import type { WorkflowSession } from "./workflow-session.js"
+import type { WorkflowSession } from "../data/workflow-session.js"
 
 /** The Room a new workflow is created in: the focused Room's, or the one the person picked on the new workflow's canvas. */
 export type WorkflowRoom = { readonly kernelId: KernelId; readonly id: string }

@@ -3,7 +3,7 @@
 import { memo } from "react"
 import type { KernelId } from "@chariox/terminal-domain"
 import { ActionControl } from "../action-control.js"
-import type { JobDestination, MachineNode } from "./process-tree.js"
+import type { JobDestination, MachineNode } from "../data/process-tree.js"
 import { MachineRowMenu } from "./row-menu.js"
 
 const memory = (bytes: number) => `${(bytes / 1073741824).toFixed(1)} GiB`

@@ -4,7 +4,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import type { RoomTerminalSummary } from "@chariox/kernel-client/room-terminal-types"
-import { RoomTerminalSession, type RoomTerminalScreen } from "../terminal-os/room-terminal-session.js"
+import { RoomTerminalSession, type RoomTerminalScreen } from "../terminal-os/data/room-terminal-session.js"
 import { BrowserKernelRequestError } from "@chariox/kernel-transport/browser-kernel-errors"
 
 const summary: RoomTerminalSummary = {

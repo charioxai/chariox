@@ -6,7 +6,7 @@ import { Icon } from "../icon.js"
 import { ChunkLoadFailed } from "../chunk-load-failed.js"
 import type { WorkflowSummary } from "@chariox/terminal-domain"
 import type { WorkflowCommandEnvelope } from "./workflow-commands.js"
-import type { WorkflowSession } from "./workflow-session.js"
+import type { WorkflowSession } from "../data/workflow-session.js"
 
 const none = { get: () => null, subscribe: () => () => {} }
 

@@ -7,7 +7,7 @@ import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
 import { useOptimisticAction } from "../data/use-action.js"
 import { WorkflowResponsiblePicker, type ResponsiblePick } from "./workflow-responsible-picker.js"
-import type { WorkflowSession } from "./workflow-session.js"
+import type { WorkflowSession } from "../data/workflow-session.js"
 
 const emptyKernels: KernelsState = { byId: {}, order: [] }
 const emptyRooms: RoomsState = {}

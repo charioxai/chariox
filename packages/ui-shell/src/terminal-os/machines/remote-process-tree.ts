@@ -3,7 +3,7 @@
 // Remote job processes belong to the home kernel's Health view, while their memory and CPU belong to the remote machine.
 import type { OutlineKernel } from "@chariox/terminal-domain"
 import { processRowFreshMs, type HealthProcess } from "../health/process-feed.js"
-import type { MachineNode, RoomSamples, TreeOrder } from "./process-tree.js"
+import type { MachineNode, RoomSamples, TreeOrder } from "../data/process-tree.js"
 
 function stateOf(rows: readonly HealthProcess[]): string {
   let waitingCount = 0

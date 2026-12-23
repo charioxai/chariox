@@ -12,11 +12,11 @@
 // reads again.
 import { kernelRetryPolicy, refusedByKernel, type KernelId, type KernelLink, type Navigator } from "@chariox/terminal-domain"
 
-import { holdRoomAttachment, type RoomAttachment } from "./room-attachment.js"
-import { realTimers, type RoomAuditTimers } from "./room-audit-channel.js"
-import { reportBackgroundReadError } from "./ui-error.js"
-import { readAgentTree } from "./sub-agent-tree-reader.js"
-import { clearSubAgentTrees, markSubAgentTreesRead, publishSubAgentTree } from "./sub-agent-trees.js"
+import { holdRoomAttachment, type RoomAttachment } from "../room-attachment.js"
+import { realTimers, type RoomAuditTimers } from "../room-audit-channel.js"
+import { reportBackgroundReadError } from "../ui-error.js"
+import { readAgentTree } from "../sub-agent-tree-reader.js"
+import { clearSubAgentTrees, markSubAgentTreesRead, publishSubAgentTree } from "../sub-agent-trees.js"
 
 /** The first local protocol that answers `ListDescendants`. */
 export const subAgentTreeProtocol = 1000

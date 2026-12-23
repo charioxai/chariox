@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { createStore, heldViewLink, type KernelId, type Navigator, type RoomSession } from "@chariox/terminal-domain"
 import { rememberedWorkflows } from "../workflows/remembered-workflows.js"
-import type { WorkflowSession, WorkflowState } from "../workflows/workflow-session.js"
+import type { WorkflowSession, WorkflowState } from "./workflow-session.js"
 
 export function deferredWorkflowSession(
   navigator: Navigator,
   kernel: KernelId,
   roomId: string,
   room?: RoomSession,
-  loadModule: () => Promise<Pick<typeof import("../workflows/workflow-session.js"), "startWorkflowSession">> = () => import("../workflows/workflow-session.js"),
+  loadModule: () => Promise<Pick<typeof import("./workflow-session.js"), "startWorkflowSession">> = () => import("./workflow-session.js"),
 ): WorkflowSession {
   const remembered = rememberedWorkflows(navigator, kernel, roomId)
   const state = createStore<WorkflowState>({ session: remembered?.session?.id === roomId ? remembered.session : null, phase: "loading", error: null, kernelLogs: [], providerRuns: new Map() })

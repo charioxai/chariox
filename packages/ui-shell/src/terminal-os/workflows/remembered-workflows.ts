@@ -3,7 +3,7 @@
 import { roomWorkflowsResource, type KernelId, type Navigator, type RoomWorkflowsSnapshot } from "@chariox/terminal-domain"
 
 import type { RuntimeSessionSummary } from "@chariox/kernel-transport/runtime-types"
-import type { RememberedWorkflows } from "./workflow-session.js"
+import type { RememberedWorkflows } from "../data/workflow-session.js"
 
 /** The Room's workflows as the data layer remembers them for this person; none without a layer. */
 export function rememberedWorkflows(navigator: Navigator, kernel: KernelId, roomId: string): RememberedWorkflows | undefined {

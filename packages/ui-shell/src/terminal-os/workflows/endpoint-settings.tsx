@@ -12,7 +12,7 @@ import { workflowAlias } from "./workflow-alias.js"
 import { useWorkflowCommands } from "./workflow-commands.js"
 import { Icon } from "../icon.js"
 import { SchemaControl } from "./schema-control.js"
-import type { WorkflowSession } from "./workflow-session.js"
+import type { WorkflowSession } from "../data/workflow-session.js"
 
 type Action = (action: () => Promise<unknown>) => void
 

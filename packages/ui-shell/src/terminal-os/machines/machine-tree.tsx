@@ -22,7 +22,7 @@ import type { MachinesFocus } from "./machines-window.js"
 import { MachineRenameRow } from "../machine-rename-row.js"
 import { useAction } from "../data/use-action.js"
 import { renameMachineThrough } from "../data/rename-machine-through.js"
-import { findProcessPath, jobDestinations, queuedLaunches, type MachineNode } from "./process-tree.js"
+import { findProcessPath, jobDestinations, queuedLaunches, type MachineNode } from "../data/process-tree.js"
 import { ActionControl } from "../action-control.js"
 import { failMachineEnvelope, mergeMachineDetail, useMachineCommands } from "./machine-commands.js"
 

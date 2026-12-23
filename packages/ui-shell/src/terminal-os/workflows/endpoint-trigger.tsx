@@ -7,7 +7,7 @@ import { ActionControl } from "../action-control.js"
 import { EndpointMenu } from "./endpoint-menu.js"
 import { EndpointNotifications } from "./endpoint-notifications.js"
 import { PublicationCard } from "./publication-controls.js"
-import type { WorkflowSession } from "./workflow-session.js"
+import type { WorkflowSession } from "../data/workflow-session.js"
 
 let dateTimeFormatter: Intl.DateTimeFormat | null = null
 export function formatEndpointDateTime(ms: number): string {

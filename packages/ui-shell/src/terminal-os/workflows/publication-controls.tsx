@@ -5,7 +5,7 @@ import { ActionControl } from "../action-control.js"
 import { reportUiError } from "../ui-error.js"
 import { disableWorkflowPublicationRequest, publicationOpenUrl, publicationRuntimeError, publicationStatus } from "@chariox/terminal-domain"
 import type { RuntimeWorkflowPublicationSummary } from "@chariox/kernel-transport/runtime-types"
-import type { WorkflowSession } from "./workflow-session.js"
+import type { WorkflowSession } from "../data/workflow-session.js"
 
 type Props = { readonly publication: RuntimeWorkflowPublicationSummary; readonly roomId: string; readonly controller: WorkflowSession; readonly run: (action: () => Promise<unknown>) => void }
 

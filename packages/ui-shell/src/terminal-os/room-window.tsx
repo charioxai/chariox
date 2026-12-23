@@ -67,7 +67,7 @@ import { revealHitOf } from "./prepared-rooms.js"
 import { loadRoomTerminal, roomTerminalChunk } from "./room-terminal-chunk.js"
 import { RoomTaskHistoryChunk } from "./room-task-history-chunk.js"
 import { RoomCollaboratorsChunk } from "./room-collaborators-chunk.js"
-import type { WorkflowSession } from "./workflows/workflow-session.js"
+import type { WorkflowSession } from "./data/workflow-session.js"
 import type { WorkflowActions } from "./workflows/workflow-workbench.js"
 
 type RoomBrowserProps = ComponentProps<typeof import("./room-browser.js")["default"]>

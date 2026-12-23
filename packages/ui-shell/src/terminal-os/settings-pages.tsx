@@ -13,7 +13,7 @@ import { sortedSettingsSubsections, type SettingsSlotContext } from "./extension
 import { Icon } from "./icon.js"
 import { KernelRows } from "./kernel-choices.js"
 import { KernelRestartButton } from "./kernel-restart-button.js"
-import type { KernelSetup, SetupKernel } from "./kernel-setup.js"
+import type { KernelSetup, SetupKernel } from "./data/kernel-setup.js"
 import { ToolLoadingSettings } from "./tool-loading-settings.js"
 import { Overlay } from "./overlay.js"
 import { useSelectedMachine } from "./selected-machine.js"

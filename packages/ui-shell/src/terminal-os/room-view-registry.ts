@@ -3,7 +3,7 @@
 import type { KernelId, Navigator, RoomSession } from "@chariox/terminal-domain"
 import { deferredWorkflowSession } from "./data/deferred-workflow-session.js"
 import { prefetchRoomSurfaces } from "./lazy-surfaces.js"
-import type { WorkflowSession } from "./workflows/workflow-session.js"
+import type { WorkflowSession } from "./data/workflow-session.js"
 
 export interface RoomViews { readonly room: RoomSession; readonly workflows: WorkflowSession; readonly stop: () => void }
 

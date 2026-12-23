@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { RoomTerminalScreen } from "./room-terminal-session.js"
+import type { RoomTerminalScreen } from "./data/room-terminal-session.js"
 
 declare const __CHARIOX_TERMINAL_EMULATOR_URL__: string | undefined
 

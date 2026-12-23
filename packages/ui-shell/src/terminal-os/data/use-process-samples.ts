@@ -5,7 +5,7 @@ import { createKernelClock, kernelTimeFromHealth, machineRoomResources, type Ker
 import { expectRoomTerminalResult, listRoomTerminalsRequest } from "@chariox/kernel-client/room-terminal"
 import { expectRunCommandResult, runCommandMinimumProtocolVersion, runCommandRequest } from "@chariox/kernel-client/run-command"
 import { readProcesses, supportsHealthProcesses } from "../health/process-feed.js"
-import { readDiskUsage, type RoomDiskUsage } from "./disk-usage.js"
+import { readDiskUsage, type RoomDiskUsage } from "../machines/disk-usage.js"
 import { pollWhileVisible } from "../visible-poll.js"
 import { useScreenBlanked } from "../screen-lock-context.js"
 import { roomKey, type RoomSamples, type RoomExecs } from "./process-tree.js"

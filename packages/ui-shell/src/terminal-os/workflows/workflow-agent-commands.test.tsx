@@ -12,7 +12,7 @@ import { id, mount } from "../shell-test-support.js"
 import { sendWorkflowCommand } from "./workflow-commands.js"
 import WorkflowWorkbench from "./workflow-workbench.js"
 import { workflowViewports } from "./workflow-viewports.js"
-import type { WorkflowSession } from "./workflow-session.js"
+import type { WorkflowSession } from "../data/workflow-session.js"
 
 const session = {
   id: "r",

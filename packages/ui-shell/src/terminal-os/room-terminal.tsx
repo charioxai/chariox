@@ -31,8 +31,8 @@ import { roomAgentLine } from "./room-agent-line.js"
 import { RoomRoute, type RoomMachine } from "./room-machine.js"
 import { holdRoomBrowserLink } from "./room-browser-link.js"
 import { loadRoomTerminalEmulator, type RoomTerminalEmulator } from "./room-terminal-emulator.js"
-import { RoomTerminalList, refusalText } from "./room-terminal-list.js"
-import { RoomTerminalSession } from "./room-terminal-session.js"
+import { RoomTerminalList, refusalText } from "./data/room-terminal-list.js"
+import { RoomTerminalSession } from "./data/room-terminal-session.js"
 import { useMenuKeys } from "./use-choice-menu.js"
 
 /** The terminals a view shows: a Room's, or with no Room the kernel's own. */
