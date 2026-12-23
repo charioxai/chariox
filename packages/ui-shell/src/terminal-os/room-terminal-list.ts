@@ -104,8 +104,10 @@ export class RoomTerminalList {
   private readonly listeners = new Set<() => void>()
   private stopPolling: (() => void) | null = null
   private stopped = false
-  /** Terminals the person closed: never shown again unless the kernel refuses. */
-  private readonly closing = new Set<string>()
+  /** Terminals the person closed, each with those that stood before it: never shown again unless the kernel refuses. */
+  private readonly closing = new Map<string, ReadonlySet<string>>()
+  /** The order of the tabs with the closed ones still in it, so that several that come back keep their places. */
+  private order: string[] = []
   private notices: readonly string[] = []
   /** Streams that keep the list current now. */
   private streams = 0
@@ -201,19 +203,27 @@ export class RoomTerminalList {
   async close(terminalId: string, unlessBusy = false): Promise<"closed" | "busy"> {
     const client = this.deps.client()
     if (!client) throw new Error("No link to the machine.")
-    const at = this.current.terminals.findIndex(known => known.terminal_id === terminalId), closed = this.current.terminals[at]
+    const closed = this.current.terminals.find(known => known.terminal_id === terminalId)
     if (unlessBusy && closed && runsProgram(closed)) return "busy"
-    this.closing.add(terminalId)
+    const shown = this.current.terminals.map(known => known.terminal_id)
+    this.order = this.closing.size === 0 ? shown : [...this.order, ...shown.filter(id => !this.order.includes(id))]
+    this.closing.set(terminalId, new Set(this.order.slice(0, Math.max(0, this.order.indexOf(terminalId)))))
     this.put(this.current.terminals.filter(known => known.terminal_id !== terminalId))
     const back = (terminal = closed) => {
+      const before = this.closing.get(terminalId)
       this.closing.delete(terminalId)
-      if (terminal && !this.stopped) this.put([...this.current.terminals.slice(0, at), terminal, ...this.current.terminals.slice(at)])
+      if (!terminal || this.stopped) return
+      const at = this.current.terminals.reduce((after, known, index) => before?.has(known.terminal_id) ? index + 1 : after, 0)
+      this.put([...this.current.terminals.slice(0, at), terminal, ...this.current.terminals.slice(at)])
     }
     try {
       if (unlessBusy) {
         // The list is up to three seconds old; a program started since then still counts. A list that does not come leaves what was known.
-        const now = await client.send(listRoomTerminalsRequest(this.deps.target)).then(answer => expectRoomTerminalResult(answer, "listed").terminals.find(known => known.terminal_id === terminalId), () => undefined)
+        const listed = await client.send(listRoomTerminalsRequest(this.deps.target)).then(answer => expectRoomTerminalResult(answer, "listed"), () => null)
+        const now = listed?.terminals.find(known => known.terminal_id === terminalId)
         if (now && runsProgram(now)) { back(now); return "busy" }
+        // Every machine answered and none has it any more: somebody else closed it.
+        if (listed && !now && !listed.unavailable?.length) return "closed"
       }
       // The kernel routes by `host_agent`: a terminal on a worker is closed through that worker.
       const hostAgent = closed?.host_agent

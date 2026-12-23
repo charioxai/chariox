@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react"
 import { PhoneTerminalKeys } from "./phone-terminal-keys.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { phoneTerminalStyles } from "./phone-terminal-styles.js"
@@ -95,6 +95,13 @@ const RoomTerminal = memo(function RoomTerminal({ host, kernelId, roomId, agents
 
 export default RoomTerminal
 
+/** The close button of the terminal the question is about. A tab that comes back with the question is on the page only after this render. */
+function useCloseButton(strip: RefObject<HTMLElement | null>, asking: string | null, shown: number): HTMLElement | null {
+  const [button, setButton] = useState<HTMLElement | null>(null)
+  useLayoutEffect(() => { setButton(asking === null ? null : strip.current?.querySelector<HTMLElement>(`[data-terminal-close="${asking}"]`) ?? null) }, [strip, asking, shown])
+  return button
+}
+
 const TerminalTabs = memo(function TerminalTabs({ offlineLine, visible, list, clientRef, roomId, agents, selectedAgent, machineOf }: { readonly offlineLine: string | null; readonly visible: boolean; readonly list: RoomTerminalList; readonly clientRef: { readonly current: RoomBrowserClient | null }; readonly roomId: string | null; readonly agents: readonly RoomAgent[]; readonly selectedAgent: string | null; readonly machineOf: (agentId: string) => RoomMachine | null }) {
   const state = useSyncExternalStore(list.subscribe.bind(list), () => list.state)
   const [chosen, setChosen] = useState<string | null>(null)
@@ -129,7 +136,7 @@ const TerminalTabs = memo(function TerminalTabs({ offlineLine, visible, list, cl
     strip.querySelector(".window-tab.active")?.scrollIntoView({ block: "nearest", inline: "nearest" })
   }, [active?.terminal_id, terminals.length])
   const dismiss = useCallback(() => setAsking(null), [])
-  useMenuKeys(!phone && asking ? tabStrip.current?.querySelector<HTMLElement>(`[data-terminal-close="${asking}"]`) ?? null : null, confirmation, dismiss, false)
+  useMenuKeys(useCloseButton(tabStrip, phone ? null : asking, terminals.length), confirmation, dismiss, false)
   const closeTerminal = async (id: string, unlessBusy = true) => {
     try {
       if (await list.close(id, unlessBusy) === "busy") setAsking(id)
@@ -495,7 +502,7 @@ export const MachineTerminal = memo(function MachineTerminal({ navigator, host, 
   })
 
   const dismiss = useCallback(() => setAsking(null), [])
-  useMenuKeys(!phone && asking ? tabStrip.current?.querySelector<HTMLElement>(`[data-terminal-close="${asking}"]`) ?? null : null, confirmation, dismiss, false)
+  useMenuKeys(useCloseButton(tabStrip, phone ? null : asking, entries.length), confirmation, dismiss, false)
   const closeEntry = async (entry: (typeof entries)[number], unlessBusy = true) => {
     if (!entry.pool) return
     try {

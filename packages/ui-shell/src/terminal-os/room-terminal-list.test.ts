@@ -73,3 +73,31 @@ test("without a link the press is refused, not swallowed", async () => {
   await assert.rejects(list.close("one", true))
   assert.equal(list.state.terminals.length, 1)
 })
+
+test("a terminal another window closed meanwhile counts as closed, and nothing is asked of the machine", async () => {
+  const { list, answers, names } = room()
+  const closing = list.close("two", true)
+  // The kernel leaves `unavailable` out when every machine answered.
+  answers[0]!.yes({ result: "listed", terminals: [terminal("one"), terminal("three")] })
+  assert.equal(await closing, "closed")
+  assert.deepEqual(answers.map(one => one.operation), ["list"])
+  assert.deepEqual(names(), ["one", "three"])
+})
+
+test("a list without every machine does not say that a terminal is gone", async () => {
+  const { list, answers } = room()
+  const closing = list.close("two", true)
+  answers[0]!.yes({ ...listed(terminal("one"), terminal("three")), unavailable: [{ host_agent: "a-1", message: "The machine did not answer." }] })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(answers.map(one => one.operation), ["list", "close"])
+  answers[1]!.yes({ result: "closed", terminal_id: "two" })
+  assert.equal(await closing, "closed")
+})
+
+for (const first of [0, 1]) test(`two terminals that could not be closed stand in their old order, the ${first === 0 ? "first" : "second"} one back first`, async () => {
+  const { list, answers, names } = room()
+  const closings = [list.close("one"), list.close("two")]
+  assert.deepEqual(names(), ["three"])
+  for (const at of [first, 1 - first]) { const refused = assert.rejects(closings[at]!); answers[at]!.no("The link was lost."); await refused }
+  assert.deepEqual(names(), ["one", "two", "three"])
+})
