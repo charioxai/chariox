@@ -75,7 +75,7 @@ import { syncRoomBrowsers } from "./room-browser-chunk.js"
 import type { SettingsRequest, SettingsSection, SettingsServices } from "./settings-window.js"
 import { ChunkedWindow, loadSettingsWindow, SettingsChunkedWindow, useCloseShellRegistries, useIdleWindowsLoad, useShellFilesRegistry } from "./programs/program-windows-chunk.js"
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
-import { phoneBarChunk } from "./phone-bar-chunk.js"
+import { loadPhoneLook, phoneBarChunk } from "./phone-bar-chunk.js"
 import { roomTerminalChunk } from "./room-terminal-chunk.js"
 import { loadPhoneModelSheet } from "./phone-model-sheet-lazy.js"
 import { loadPhoneSheetControls } from "./phone-sheet.js"
@@ -221,9 +221,9 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
   // Attach at its final size so panes can measure before the existing startup surface is replaced.
   root.style.visibility = "hidden"
   app.append(root)
-  // The phone's own rules come with its bar. Without them the page shows once in the desktop's shape and then moves, so its first picture waits for them, but not for long.
+  // The phone's own rules come with its bar and its prompt. Without them the page shows once in the desktop's shape and then moves, so its first picture waits for them, but not for long.
   const phoneLook = document.defaultView?.matchMedia?.(compactScreen).matches && !windowPopoutTarget(document.URL)
-    ? Promise.race([phoneBarChunk.load().catch(() => {}), new Promise<void>(late => { setTimeout(late, phoneLookWaitMs) })])
+    ? Promise.race([loadPhoneLook(), new Promise<void>(late => { setTimeout(late, phoneLookWaitMs) })])
     : null
   let revealed = false
   const reveal = () => { if (disposed || revealed) return; revealed = true; app.replaceChildren(root); root.style.removeProperty("visibility"); app.inert = false; app.removeAttribute("aria-hidden"); document.documentElement.dataset.terminalBoot = "ready"; document.querySelector("[data-terminal-boot-placeholder]")?.remove(); document.querySelector("[data-terminal-loading-delay]")?.remove() }
