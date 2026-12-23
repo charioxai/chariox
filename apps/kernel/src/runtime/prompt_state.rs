@@ -1563,6 +1563,29 @@ impl PromptStateOwner {
         Some(active.clone())
     }
 
+    /// Takes back a stop that could not be stored: the turn, if it is still the agent's, has the
+    /// status it had `before`. Its sudo stays revoked.
+    pub(crate) fn take_back_cancellation(
+        &self,
+        session: &RuntimeSession,
+        agent_id: &str,
+        before: &PromptQueueItem,
+    ) {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(active) = owner
+            .ensure_agent_state(session, agent_id)
+            .active_prompt
+            .as_mut()
+            .filter(|active| {
+                active.id() == before.id() && active.status() == PromptStatus::Cancelling
+            })
+        {
+            active.set_status(before.status());
+        }
+    }
+
     /// Marks the agent's active turn as one whose question the kernel stopped under.
     pub(crate) fn mark_active_prompt_question_wait_stopped(
         &self,

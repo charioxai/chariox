@@ -1113,7 +1113,7 @@ impl KernelRuntimeOwnedState {
             initiator,
             true,
         );
-        self.mirror_prompt_owner_agent_state(session_id, target_agent_id)?;
+        self.store_begun_cancellation(session_id, target_agent_id, &active_prompt)?;
         self.note_prompt_settlement_requested(provider_run.id());
         let recipients = self.other_attachment_ids(session_id, attachment_id);
         self.record_notice(
@@ -1160,6 +1160,9 @@ impl KernelRuntimeState {
         // Fence the exact turn before settling it; an old dispatch
         // must not write it or a delayed Stop reach its successor.
         let session = owned.session_store.get_session(session_id)?;
+        let before = owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, target_agent_id);
         let prompt = owned
             .prompt_state_owner
             .begin_cancelling_prompt_if_matches(&session, target_agent_id, Some(prompt_id))
@@ -1168,7 +1171,11 @@ impl KernelRuntimeState {
             })?;
         // The Stop is written before its task is cancelled: a restart in between finds the turn
         // Cancelling by its person and finishes the stop, not a settled task to hand off.
-        owned.mirror_prompt_owner_agent_state(session_id, target_agent_id)?;
+        owned.store_begun_cancellation(
+            session_id,
+            target_agent_id,
+            before.as_ref().unwrap_or(&prompt),
+        )?;
         use crate::durable_state::agent_lifecycle::Outcome;
         let mut provider_run_id = prompt
             .durable_delivery_provider_run_id()

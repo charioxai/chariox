@@ -29,6 +29,10 @@ enum ControlledStop {
     Leased { prompt_id: String, window: String },
 }
 
+/// How often a led agent's turn may slip away while its stop is being marked. Each time means that
+/// it ended by itself just then.
+const CONTROLLED_STOP_ATTEMPTS: usize = 8;
+
 impl KernelRuntimeState {
     /// Keep rejected task mutations invisible to session readers and activity sampling.
     pub(super) fn mutate_metaagent_task_session(
@@ -838,7 +842,7 @@ impl KernelRuntimeState {
         let mut first_error = None;
         for agent in controlled_agents {
             self.authorize_current_external_command()?;
-            if let Err(error) = self.stop_controlled_agent(session_id, &agent).await {
+            if let Err(error) = self.stop_controlled_agent(session_id, agent.id()).await {
                 crate::logging::warn_with_fields(
                     "metaagent.task",
                     "failed to cancel controlled worker prompt",
@@ -862,41 +866,47 @@ impl KernelRuntimeState {
     async fn stop_controlled_agent(
         &self,
         session_id: &str,
-        agent: &crate::agent::AgentInstance,
+        agent_id: &str,
     ) -> Result<(), DaemonError> {
         let mut stopping = Vec::new();
-        let taken = loop {
-            let turn = match self.running_controlled_prompt(session_id, agent.id()) {
-                Ok(turn) => turn,
-                Err(error) => break Err(error),
-            };
-            if let Some(turn) = turn {
-                match self.begin_controlled_stop(session_id, agent, &turn) {
-                    Ok(stop) => stopping.extend(stop),
-                    Err(error) => break Err(error),
-                }
-            }
-            if let Err(error) = self
-                .owned
-                .remove_queued_prompts_for_agent(session_id, agent.id())
-            {
-                break Err(error);
-            }
-            // The turn may have ended by itself and started a waiting message just before.
-            match self.running_controlled_prompt(session_id, agent.id()) {
-                Ok(None) => break Ok(()),
-                Ok(Some(_)) => {}
-                Err(error) => break Err(error),
-            }
-        };
-        let mut result = taken;
+        let mut result = self.take_controlled_stops(session_id, agent_id, &mut stopping);
         for stop in stopping {
             let finished = self
-                .finish_controlled_stop(session_id, agent.id(), stop)
+                .finish_controlled_stop(session_id, agent_id, stop)
                 .await;
             result = result.and(finished);
         }
         result
+    }
+
+    /// Marks the agent's turn as stopping, then drops the waiting messages. The turn may end by
+    /// itself and start a waiting message at any time before: that one is stopped as well.
+    fn take_controlled_stops(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        stopping: &mut Vec<ControlledStop>,
+    ) -> Result<(), DaemonError> {
+        for _ in 0..CONTROLLED_STOP_ATTEMPTS {
+            if let Some(turn) = self.running_controlled_prompt(session_id, agent_id)? {
+                let Some(stop) = self.begin_controlled_stop(session_id, agent_id, &turn)? else {
+                    continue;
+                };
+                stopping.push(stop);
+            }
+            self.owned
+                .remove_queued_prompts_for_agent(session_id, agent_id)?;
+            if self
+                .running_controlled_prompt(session_id, agent_id)?
+                .is_none()
+            {
+                return Ok(());
+            }
+        }
+        Err(DaemonError::LocalTransport {
+            operation: "stop led agent",
+            message: "the agent's turn could not be stopped; try again".to_string(),
+        })
     }
 
     /// The agent's turn, unless it is being stopped already.
@@ -914,13 +924,16 @@ impl KernelRuntimeState {
     }
 
     /// Marks exactly this turn as stopping. The window that sent it may be gone. `None`: it has
-    /// ended by itself.
+    /// ended by itself, or someone else stops it.
     fn begin_controlled_stop(
         &self,
         session_id: &str,
-        agent: &crate::agent::AgentInstance,
+        agent_id: &str,
         turn: &crate::session::PromptQueueItem,
     ) -> Result<Option<ControlledStop>, DaemonError> {
+        // Read after the turn: an agent moves only between turns, so while this one goes on it
+        // runs where the agent is now.
+        let agent = self.owned.agent_store.get_agent(agent_id)?;
         let begun = if agent.remote_execution().is_some() {
             self.owned
                 .begin_remote_prompt_cancellation_if_matches(
@@ -959,7 +972,7 @@ impl KernelRuntimeState {
                         .prompt_state_owner
                         .begin_cancelling_prompt_if_matches(&session, agent.id(), Some(turn.id()));
                     self.owned
-                        .mirror_prompt_owner_agent_state(session_id, agent.id())?;
+                        .store_begun_cancellation(session_id, agent.id(), turn)?;
                     Ok(begun.map(|_| ControlledStop::WithoutProvider {
                         prompt_id: turn.id().to_string(),
                         window: turn.source_attachment_id().to_string(),

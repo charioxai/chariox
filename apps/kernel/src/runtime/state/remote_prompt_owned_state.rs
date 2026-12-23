@@ -817,7 +817,7 @@ impl KernelRuntimeOwnedState {
                 true,
             );
         }
-        self.mirror_prompt_owner_agent_state(session_id, target_agent_id)?;
+        self.store_begun_cancellation(session_id, target_agent_id, &active_prompt)?;
         let worker_kernel_id = target_agent
             .remote_execution()
             .map(|remote| remote.worker_kernel_id.clone())

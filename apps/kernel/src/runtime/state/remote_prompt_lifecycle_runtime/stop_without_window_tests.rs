@@ -26,8 +26,15 @@ impl Room {
     /// A lead and the agents it leads. Each of those works on another machine and has a message
     /// waiting behind its turn. The window that sent all of them is gone.
     async fn with_led_agents(count: usize) -> Self {
-        let mut app = crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
-            .expect("daemon should boot");
+        Self::with_led_agents_on(count, crate::config::DaemonConfig::for_tests(), WORKER_ID).await
+    }
+
+    async fn with_led_agents_on(
+        count: usize,
+        config: crate::config::DaemonConfig,
+        worker_id: &str,
+    ) -> Self {
+        let mut app = crate::app::DaemonApp::bootstrap(config).expect("daemon should boot");
         let (session, lead) = crate::app::KernelSessionService::new(&mut app)
             .create_session(crate::session::CreateSessionRequest::new(
                 "stop-without-window",
@@ -57,7 +64,7 @@ impl Room {
                 .bind_remote_execution(
                     agent.id(),
                     crate::agent::RemoteAgentBinding {
-                        worker_kernel_id: WORKER_ID.to_string(),
+                        worker_kernel_id: worker_id.to_string(),
                         worker_machine_id: "worker-machine-without-window".to_string(),
                         execution_lease_id: format!("worker-lease-{number}"),
                         leased_agent_id: format!("{LEASED_AGENT_ID}-{number}"),
@@ -136,6 +143,33 @@ impl Room {
             assert!(
                 started.elapsed() < TURN_ENDS_WITHIN,
                 "the turn of {agent_id} goes on"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The led agents in the order in which the lead stops them.
+    fn led_in_order(&self) -> Vec<String> {
+        self.runtime
+            .owned
+            .agent_store
+            .get_session_agents(&self.session_id)
+            .into_iter()
+            .map(|agent| agent.id().to_string())
+            .filter(|agent| self.led.contains(agent))
+            .collect()
+    }
+
+    async fn nothing_is_left(&self, agent_id: &str) {
+        let started = std::time::Instant::now();
+        loop {
+            let (active, queued) = self.prompts(agent_id);
+            if active.is_none() && queued.is_empty() {
+                return;
+            }
+            assert!(
+                started.elapsed() < TURN_ENDS_WITHIN,
+                "{agent_id} goes on: {active:?} {queued:?}"
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -397,17 +431,10 @@ async fn ending_a_leads_task_stops_every_led_agent_whose_window_is_gone() {
 async fn a_led_agent_whose_stop_fails_keeps_its_messages_and_the_others_are_stopped() {
     let room = Room::with_led_agents(3).await;
     // The first one the lead comes to: every change of its messages fails to be stored.
-    let failing = room
-        .runtime
-        .owned
-        .agent_store
-        .get_session_agents(&room.session_id)
-        .into_iter()
-        .map(|agent| agent.id().to_string())
-        .find(|agent| room.led.contains(agent))
-        .unwrap();
-    rusqlite::Connection::open(room.runtime.owned.durable_state_store.path())
-        .expect("durable store should open")
+    let failing = room.led_in_order().remove(0);
+    let database = rusqlite::Connection::open(room.runtime.owned.durable_state_store.path())
+        .expect("durable store should open");
+    database
         .execute_batch(&format!(
             "CREATE TRIGGER fail_the_stop BEFORE INSERT ON durable_state_events
              WHEN NEW.kind = '{kind}'
@@ -426,10 +453,90 @@ async fn a_led_agent_whose_stop_fails_keeps_its_messages_and_the_others_are_stop
         [waiting_of(&failing)],
         "no message is dropped before the stop has worked"
     );
+    assert_ne!(
+        room.prompts(&failing).0.map(|turn| turn.status()),
+        Some(PromptStatus::Cancelling),
+        "a stop that was not stored does not count as one"
+    );
     for agent in room.led.iter().filter(|agent| **agent != failing) {
         room.turn_ends(agent).await;
         let (active, queued) = room.prompts(agent);
         assert!(active.is_none(), "a waiting message started: {active:?}");
         assert!(queued.is_empty(), "{queued:?}");
     }
+
+    // The person tries again: now it is stopped as well.
+    database
+        .execute_batch("DROP TRIGGER fail_the_stop;")
+        .expect("fault trigger should go");
+    room.end_lead_task()
+        .await
+        .expect("the second try should be taken");
+    room.nothing_is_left(&failing).await;
+}
+
+/// The lead's stop still waits for the worker of its first agent. Meanwhile the last agent's turn
+/// ends, the agent moves (home, or from home to a worker) and its waiting message starts there.
+async fn an_agent_moves_during_the_stop(home: bool) {
+    use crate::runtime::state::kernel_access::test_support::worker_spy::WorkerSpy;
+    let worker = WorkerSpy::new(true);
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.relay_url = Some(worker.url.clone());
+    config.relay_token = Some("moved-agent-fixture".into());
+    let room = Room::with_led_agents_on(2, config, &worker.id).await;
+    let owned = &room.runtime.owned;
+    let moved = room.led_in_order().remove(1);
+    let on_worker = owned
+        .agent_store
+        .get_agent(&moved)
+        .unwrap()
+        .remote_execution()
+        .cloned()
+        .unwrap();
+    if !home {
+        owned.agent_store.clear_remote_execution(&moved).unwrap();
+    }
+    let end = room.end_lead_task();
+    let moves = async {
+        worker.discovery_started.notified().await;
+        let session = owned.session_store.get_session(&room.session_id).unwrap();
+        owned
+            .prompt_state_owner
+            .complete_active_prompt_only(&session, &moved)
+            .expect("its turn should end by itself");
+        if home {
+            owned.agent_store.clear_remote_execution(&moved).unwrap();
+        } else {
+            owned
+                .agent_store
+                .bind_remote_execution(&moved, on_worker)
+                .unwrap();
+        }
+        let started = owned
+            .prompt_state_owner
+            .activate_next_queued_prompt_for_dispatch(&session, &moved, None)
+            .unwrap()
+            .expect("its waiting message should start");
+        assert_eq!(started.id(), waiting_of(&moved));
+    };
+    let (ended, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        tokio::join!(end, moves)
+    })
+    .await
+    .expect("the lead's end should be answered");
+    ended.expect("the end should be taken without an error");
+
+    for agent in &room.led {
+        room.nothing_is_left(agent).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_led_agent_that_moves_home_during_the_stop_is_stopped_there() {
+    an_agent_moves_during_the_stop(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_led_agent_that_moves_to_a_worker_during_the_stop_is_stopped_there() {
+    an_agent_moves_during_the_stop(false).await;
 }

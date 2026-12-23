@@ -411,6 +411,27 @@ impl KernelRuntimeOwnedState {
         )
     }
 
+    /// Stores a stop that just marked the turn `before`. One that is not stored never happened: the
+    /// turn is as before, so the next Stop is a first one again and not taken for a repeated one.
+    pub(super) fn store_begun_cancellation(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        before: &crate::session::PromptQueueItem,
+    ) -> Result<(), DaemonError> {
+        let stored = self.mirror_prompt_owner_agent_state(session_id, agent_id);
+        if stored.is_err() {
+            let _writes = self.prompt_state_owner.lock_prompt_state_writes();
+            let session = self.session_store.get_session(session_id)?;
+            self.prompt_state_owner
+                .take_back_cancellation(&session, agent_id, before);
+            let (active, queued) = self.prompt_state_owner.state_parts(&session, agent_id);
+            self.session_store
+                .mirror_agent_prompt_state(session_id, agent_id, active, queued)?;
+        }
+        stored
+    }
+
     /// The durable commit of a mirror: under `prompt_state_writes` the owner's state is read, the
     /// Room takes it and one append stores it. Returns the mirrored Room and whether the agent's
     /// prompt work finished.
