@@ -915,7 +915,10 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     recovering.clear()
     for (const sendId of remaining) recovering.add(sendId)
     const recovered = readPromptDraft(storage, principal, key)
-    if (recovered.text || recovered.attachments.length) put(key, recovered, false)
+    if (recovered.text || recovered.attachments.length) {
+      put(key, recovered, false)
+      notifyPromptDraftChanged(principal, key, recovered)
+    }
   }
   useEffect(() => {
     if (!recovering.size) return
@@ -1202,7 +1205,17 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     try {
       await submitted
       if (submittedAssistant && shouldFocusSubmitted()) onAssistantPromptSubmitted?.(submittedAssistant)
-      if (clearedSaved) recoverDraft(key)
+      if (clearedSaved) {
+        recoverDraft(key)
+        // Clear (or immediately replace) the machine-local continuity draft only once the machine accepted this send
+        // and no newer unaccepted send for this target has already taken over the slot.
+        const latestSend = sends.current.get(key)
+        if (latestSend === undefined || latestSend === settled) {
+          if (pendingPersist.current?.key === key) flushPersist()
+          const currentDraft = drafts.current.get(key) ?? readPromptDraft(storage, principal, key)
+          notifyPromptDraftChanged(principal, key, currentDraft, true)
+        }
+      }
       const nextHistory = [sent.text, ...latestHistory.current.filter(value => value !== sent.text)].slice(0, 50)
       latestHistory.current = nextHistory
       setHistory(nextHistory)

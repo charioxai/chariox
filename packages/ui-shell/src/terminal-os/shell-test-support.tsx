@@ -177,6 +177,10 @@ export class FakeKernel implements KernelLink {
   attachRefusal: string | null = null
   /** The prompt the kernel starts for SubmitPrompt, and (once `openTurn` is set) the open turn its history shows. */
   startedPromptId: string | null = null
+  /** When set, SubmitPrompt returns a Queued outcome (as when the agent is already working). */
+  queuedPromptId: string | null = null
+  /** Shared machine-local UI continuity store (row 1439 / row 1786) for ReadLocalUiState / SaveLocalUiState. */
+  localUiState: { revision: number; state: Record<string, unknown> | null; saves: Record<string, unknown>[] } | null = null
   openTurn: { readonly id: string; readonly text: string } | null = null
   /** What the agent last answered, and the worktree the Room's agents work in. */
   answer = "Real answer with **markdown**"
@@ -618,7 +622,21 @@ export class FakeKernel implements KernelLink {
       // Unfenced with no turn running, the kernel ends the agent's parked tasks and what they hold.
       if (cancel.expected_prompt_id === undefined) { this.agentLiveness = null; return { AgentTaskUpdated: { session_id: cancel.session_id, task: { task_id: "task-1", agent_id: cancel.target_agent_id, state: "cancelled" } } } as T }
       return { PromptCancelled: { cancellation: { prompt: { id: "prompt-1", target_agent_id: (request.CancelActivePrompt as { target_agent_id: string }).target_agent_id, status: "Cancelling" }, started_next: this.stopStartsNext ? { id: "queued-1" } : null } } } as T }
+    if ("SubmitPrompt" in request && this.queuedPromptId) return { PromptSubmitted: { session_id: (request.SubmitPrompt as { session_id: string }).session_id, outcome: { Queued: { prompt: { id: this.queuedPromptId } } } } } as T
     if ("SubmitPrompt" in request && this.startedPromptId) return { PromptSubmitted: { session_id: (request.SubmitPrompt as { session_id: string }).session_id, outcome: { Started: { prompt: { id: this.startedPromptId } } } } } as T
+    if ("ReadLocalUiState" in request && this.localUiState) {
+      return { LocalUiStateSnapshot: { revision: this.localUiState.revision, state: this.localUiState.state ? structuredClone(this.localUiState.state) : null } } as T
+    }
+    if ("SaveLocalUiState" in request && this.localUiState) {
+      const body = request.SaveLocalUiState as { expected_revision: number; state: Record<string, unknown> }
+      if (body.expected_revision !== this.localUiState.revision) {
+        throw Object.assign(new Error("conflict"), { code: "local_ui_state_conflict" })
+      }
+      this.localUiState.revision += 1
+      this.localUiState.state = structuredClone(body.state)
+      this.localUiState.saves.push(structuredClone(body.state))
+      return { LocalUiStateSaved: { revision: this.localUiState.revision } } as T
+    }
     if ("ListKernelAccessGrants" in request) return { KernelAccessGrantsListed: { grants: this.accessGrants, sudo_turns: this.sudoWindows } } as T
     if ("ExtendKernelSudo" in request) { this.sudoWindows = this.sudoWindows.map(item => ({ ...(item as object), revision: 8, duration_minutes: 120 })); return { KernelSudoExtended: {} } as T }
     if ("RevokeKernelAccessGrant" in request) {

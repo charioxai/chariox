@@ -290,7 +290,7 @@ export function useLocalUiContinuity({
     }
     scheduleFlushRef.current = scheduleFlush
 
-    const onDraftChanged: DraftChangeListener = (changedPrincipal, draftId, draft) => {
+    const onDraftChanged: DraftChangeListener = (changedPrincipal, draftId, draft, immediate = false) => {
       if (!validSession() || changedPrincipal !== principal) return
       if (!draftIdBelongsToKernel(draftId, kernelId)) return
       const empty = isEmptyDraft(draft)
@@ -300,7 +300,7 @@ export function useLocalUiContinuity({
         clearedDraftIdsRef.current.delete(draftId)
         trackedDraftIdsRef.current.add(draftId)
       }
-      scheduleFlush(empty)
+      scheduleFlush(empty || immediate)
     }
     const stopDraftChanges = subscribePromptDraftChanges(onDraftChanged, draftId => readPromptDraft(storage, principal, draftId))
 
