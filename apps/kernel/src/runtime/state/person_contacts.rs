@@ -250,6 +250,14 @@ impl KernelRuntimeState {
         self.owned.person_contacts.changes.record_change();
     }
 
+    /// What the `person_contacts` resource says: that something moved, and nothing of a contact.
+    pub(crate) fn person_contacts_resource(&self) -> Result<serde_json::Value, DaemonError> {
+        Ok(serde_json::json!({
+            "sequence": self.person_contacts()?.sequence,
+            "book": self.address_book_state()?,
+        }))
+    }
+
     pub(crate) fn person_contacts_change_sequence(&self) -> u64 {
         self.owned.person_contacts.changes.sequence()
     }

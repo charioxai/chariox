@@ -731,11 +731,7 @@ impl Feed {
             FeedResource::PersonContacts => {
                 // The request makes the owner check; what it answers stays here.
                 self.read_request(first_contact_request()).await?;
-                let shown = self.router.runtime_state().person_contacts()?;
-                Ok(serde_json::json!({
-                    "sequence": shown.sequence,
-                    "book": self.router.runtime_state().address_book_state()?,
-                }))
+                self.router.runtime_state().person_contacts_resource()
             }
             FeedResource::Calls => {
                 let locked = self.is_locked_screen();

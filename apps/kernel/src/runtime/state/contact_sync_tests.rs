@@ -232,9 +232,18 @@ async fn a_photo_comes_after_its_contact_and_only_one_a_contact_names_is_given()
     assert!(other.read(&one).await.is_err());
     assert_eq!(other.names(), ["Person A"]);
     assert!(other.state().contact_photo(&sha256).is_none());
+    let told = other.state().person_contacts_resource().unwrap();
     one.answers.store(usize::MAX, Ordering::SeqCst);
     assert_eq!(other.read(&one).await.unwrap(), 0);
     assert_eq!(other.state().contact_photo(&sha256).unwrap(), PHOTO);
+    let now = other.state().person_contacts_resource().unwrap();
+    assert_ne!(
+        now, told,
+        "a window that shows the initials hears of the photo"
+    );
+    assert_eq!(other.read(&one).await.unwrap(), 0);
+    let again = other.state().person_contacts_resource().unwrap();
+    assert_eq!(again, now, "nothing came, so nothing is told");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
