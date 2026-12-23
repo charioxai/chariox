@@ -253,10 +253,6 @@ impl RunningPiper {
                 true,
             ));
         }
-        // Piper itself brings every sentence to full volume.
-        if self.library {
-            to_full_volume(&mut pcm);
-        }
         Ok(SynthesizedAudio {
             pcm,
             sample_rate_hz: if sample_rate_hz > 0 {
@@ -439,20 +435,6 @@ pub(crate) fn parse_wav_pcm16(bytes: &[u8]) -> Result<(u32, Vec<u8>), DaemonErro
     Ok((sample_rate_hz, pcm.to_vec()))
 }
 
-/// Brings speech to the volume Piper gives it. Near silence stays quiet.
-fn to_full_volume(pcm: &mut [u8]) {
-    let samples = pcm.as_chunks_mut::<2>().0;
-    let loudest = samples
-        .iter()
-        .map(|sample| i16::from_le_bytes(*sample).unsigned_abs())
-        .max()
-        .unwrap_or(0);
-    let by = f32::from(i16::MAX) / f32::from(loudest.max(327));
-    for sample in samples {
-        *sample = ((f32::from(i16::from_le_bytes(*sample)) * by) as i16).to_le_bytes();
-    }
-}
-
 fn prepend_library_path(command: &mut std::process::Command, lib_dir: &Path) {
     let var_name = if cfg!(target_os = "macos") {
         "DYLD_LIBRARY_PATH"
@@ -598,7 +580,7 @@ done
         let sounds = dir.path().join("runtime/piper/piper_phonemize");
         std::fs::write(
             &sounds,
-            "#!/usr/bin/python3\nimport json, sys\n\
+            "#!/usr/bin/python3\nimport json, sys\nassert '--allow_missing_phonemes' in sys.argv\n\
              while line := sys.stdin.readline(): print(json.dumps({'phonemes': list(line.strip())}), flush=True)\n",
         )
         .expect("sounds");
@@ -627,7 +609,8 @@ class OfflineTts:
     def generate(self, text, wanted):
         note("".join(map(chr, wanted.phoneme_codepoints[0])))
         if text == "Again.": self.cores()
-        return types.SimpleNamespace(samples=[0.25, -0.5])
+        loud = 0.5 if len(wanted.phoneme_codepoints[0]) > 3 else 0.1
+        return types.SimpleNamespace(samples=[loud / 2, -loud])
 def write_wave(name, samples, rate):
     data = b"".join(struct.pack("<h", int(sample * 32767)) for sample in samples)
     with open(name, "wb") as file:
@@ -653,9 +636,11 @@ def write_wave(name, samples, rate):
             .collect();
         // Each of the three sentences with a short pause after it, at full volume.
         assert_eq!((audio.sample_rate_hz, samples.len()), (100, 3 * (2 + 20)));
-        assert_eq!(samples[1], -i16::MAX);
-        assert!((16_380..=16_390).contains(&samples[0]), "{}", samples[0]);
-        assert_eq!(samples[2..22], [0; 20]);
+        for sentence in samples.chunks(2 + 20) {
+            assert_eq!(sentence[1], -i16::MAX);
+            assert!((16_380..=16_390).contains(&sentence[0]), "{}", sentence[0]);
+            assert_eq!(sentence[2..], [0; 20]);
+        }
         engine
             .synthesize(dir.path(), &voice, "Again.")
             .expect("sound");

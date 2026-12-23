@@ -124,7 +124,18 @@ Chariox separates **where intelligence and policy run** (always the kernel) from
 
 ## Phase 1: Speak
 
+### How long models stay loaded
+
+A model leaves memory five minutes after its last use. For a person who has turned on talking to the locked phone, the
+speech recognition model, the local voice and the voice check stay for 30 minutes, because loading takes longer than a
+question. They then go within seconds when less than an eighth of the memory is left, when the phone warns of a low
+battery, and above 75 °C, but not while somebody talks (`speech_rest.rs`).
+
 ### Local TTS engine
+
+On a phone with the speech library (see [dictation](DICTATION.md)), that library speaks the same Piper voices, and only the
+pronunciation comes from the small program in Piper's package, which stays a process of its own
+(`calls/piper_voice.py`). Everywhere else Piper's own program speaks.
 
 The kernel uses **Piper** (VITS ONNX) for local neural TTS—fast on both x86_64
 and ARM64 CPU (OnePlus 6 Snapdragon 845), self-contained with zero system
@@ -155,8 +166,8 @@ packages or C++ compile dependencies added to `chariox-kernel`:
   - `whisper-base-q5_1` (existing dictation model): **MIT** (`openai/whisper` /
     `ggerganov/whisper.cpp`).
 - **Lifecycle**: Runs via `bounded_process` with hard timeouts and output byte
-  caps; idle worker resources release after 5 minutes (matching Whisper's
-  `RELEASE_MODEL_AFTER = 300s`).
+  caps; idle worker resources release after 5 minutes, as with
+  the speech models. See [how long models stay](#how-long-models-stay-loaded).
 - **Optional cloud voices**: OpenAI (`POST https://api.openai.com/v1/audio/speech`,
   `gpt-4o-mini-tts`, `response_format: "pcm"`, 24 kHz) and ElevenLabs
   (`POST https://api.elevenlabs.io/v1/text-to-speech/<voice_id>?output_format=pcm_24000`,
@@ -527,7 +538,8 @@ fits gives no right and changes no answer:** a recording or a copy of the owner'
   stored. Deleting it removes the file and, with the last one, the model. A backup program that reads the whole disk
   would copy the file; Chariox cannot prevent that.
 - **Model:** 3D-Speaker CAM++ zh-en for sherpa-onnx (Apache-2.0), 28,281,165 bytes, checked against its SHA-256, fetched
-  with the first recording. It runs in its own process with low priority and leaves memory after five idle minutes.
+  with the first recording. It runs in its own process with low priority and leaves memory when it is
+  idle ([how long models stay](#how-long-models-stay-loaded)).
 - **Measured on open recordings over a simulated phone line, 10 s of speech:** another voice was noticed in 83 of 100
   tries; the owner was called another voice in 1 of 879. A 5 minute call used 13 s of processor time on an arm64 server.
   Not measured: real calls, the phone's own speed, heat and battery, a voice with a cold, children, siblings.

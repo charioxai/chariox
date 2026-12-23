@@ -16,8 +16,9 @@ of [NVIDIA Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b
 (CC BY 4.0, quantized to int8). The verified 488,251,891-byte archive expands to
 four files under `dictation/parakeet-tdt-0.6b-v3-int8`. Allow at least 1.2 GB free
 during installation. The same warm CPU worker handles dictation and phone conversations.
-It exchanges audio and text through private pipes and releases the model after five
-idle minutes. See [recognition quality](VOICE.md#recognition-quality-miguel-2026-12-16-row-1246) for languages and timing.
+It exchanges audio and text through private pipes and releases the model
+when it is idle ([how long models stay](VOICE.md#how-long-models-stay-loaded)). On a phone it works on the small
+cores, and for who talks to the locked phone it starts on the words at a breath, not in the middle of a sentence. See [recognition quality](VOICE.md#recognition-quality-miguel-2026-12-16-row-1246) for languages and timing.
 
 On other machines the kernel contains the whisper.cpp engine and downloads:
 
@@ -27,7 +28,8 @@ On other machines the kernel contains the whisper.cpp engine and downloads:
 - Chosen over `tiny-q5_1` (about 31 MiB, roughly half the time) because it is clearly better on
   Spanish ("dengue", "hipótesis") while English was identical on the same samples; about 0.9 s
   to transcribe 15 s of speech and about 200 MB of memory while loaded on a 4-thread CPU.
-  The loaded model is released after five idle minutes.
+  The loaded model is released when it is idle
+  ([how long models stay](VOICE.md#how-long-models-stay-loaded)).
 - The download resumes (`<model>.part`, HTTP `Range`), is verified against the pinned size and
   SHA-256 and is installed under its final name only when it matches; a mismatch removes the partial
   file and reports `failed`. State lives in `<private runtime state>/dictation/`

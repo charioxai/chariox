@@ -54,7 +54,14 @@ def main(runtime, piper, model, config, folder, threads):
     with open(config, encoding="utf-8") as file:
         config = json.load(file)
     sounds = subprocess.Popen(
-        [piper + "/piper_phonemize", "-l", config["espeak"]["voice"], "--espeak_data", piper + "/espeak-ng-data"],
+        [
+            piper + "/piper_phonemize",
+            "-l",
+            config["espeak"]["voice"],
+            "--espeak_data",
+            piper + "/espeak-ng-data",
+            "--allow_missing_phonemes",  # a rare sound the voice does not know is left out, as Piper does
+        ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -94,7 +101,10 @@ def main(runtime, piper, model, config, folder, threads):
         for sentence in sentences(json.loads(sounds.stdout.readline())["phonemes"]):
             wanted = sherpa_onnx.GenerationConfig()
             wanted.phoneme_codepoints = [sentence]
-            said += voice.generate(asked["text"], wanted).samples
+            sound = voice.generate(asked["text"], wanted).samples
+            # To full volume, as Piper does; near silence stays quiet.
+            loudest = max(0.01, max(map(abs, sound), default=0))
+            said += [sample / loudest for sample in sound]
             said += [0.0] * int(PAUSE_SECONDS * rate)
         sherpa_onnx.write_wave(asked["output_file"], said, rate)
         print(asked["output_file"], flush=True)
