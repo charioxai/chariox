@@ -10,7 +10,9 @@ import os
 import pathlib
 import sys
 import tempfile
+import types
 import unittest
+import unittest.mock
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "bundle" / "network" / "chariox-link-watch"
 loader = importlib.machinery.SourceFileLoader("chariox_link_watch", str(SCRIPT))
@@ -50,6 +52,10 @@ class FakeSystem:
         self.near = []
         self.told = []  # what the Wi-Fi program was told to leave out, None = nothing
         self.obeys = True
+        self.step_open = False
+
+    def finish_step(self, last=False):
+        pass
 
     def observe(self):
         if self.fixed:
@@ -737,9 +743,12 @@ class AccessPointGuardTest(unittest.TestCase):
 
     def test_a_failed_order_leaves_nothing_out(self):
         self.system.obeys = False
-        self.assertFalse(self.lose(3))
+        self.assertTrue(self.lose(3), "it may have been obeyed all the same (no answer in time), so look again now")
         self.assertIsNone(self.guard.left_out)
         self.assertIn("could not be left out", self.logs[-1])
+        self.system.obeys = True
+        self.see(GOOD)
+        self.assertEqual(self.system.told, [WEAK, None], "and undo it")
 
     def test_the_access_point_in_use_again_is_not_taken_away(self):
         for _ in range(4):
@@ -806,6 +815,250 @@ class AccessPointGuardTest(unittest.TestCase):
         self.assertEqual(self.watcher.next_wait_secs(GOOD), 10)
         self.system.clock = self.guard.until - 1000
         self.assertEqual(self.watcher.next_wait_secs(GOOD), mod.WIFI_IDLE_SECS)
+
+
+class WifiBackOnTest(unittest.TestCase):
+    """Row 1988: a watch that ends between "radio off" and "radio on" must not leave Wi-Fi off. nmcli and modprobe are stand-ins."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = pathlib.Path(tmp.name)
+        (self.dir / "bin").mkdir()
+        (self.dir / "state").mkdir()
+        (self.dir / "wifi").write_text("enabled")
+        (self.dir / "wwan").write_text("enabled")
+        (self.dir / "driver").write_text("loaded")
+        self.script("nmcli", """case "$*" in
+*"-f WIFI,WWAN radio") [ ! -e $D/mute ] || exit 1; echo "$(cat $D/wifi):$(cat $D/wwan)" ;;
+"radio wifi off") echo disabled > $D/wifi; echo off >> $D/log ;;
+"radio wifi on") [ ! -e $D/refuse ] || { echo refused >&2; exit 1; }; echo enabled > $D/wifi; echo on >> $D/log ;;
+esac""")
+        self.script("modprobe", """if [ "$1" = -r ]; then echo gone > $D/driver; elif [ -e $D/noload ]; then echo "no driver" >&2; exit 1; else echo loaded > $D/driver; fi""")
+        for target, name, value in (
+            (os.environ, "PATH", f"{self.dir}/bin:{os.environ['PATH']}"),
+            (mod, "HEALTH_FILE", str(self.dir / "run/link-health.json")),
+            (mod, "STEP_FILE", str(self.dir / "state/wifi-off.json")),
+            (mod, "BOOT_ID_FILE", str(self.dir / "boot")),
+        ):
+            patch = unittest.mock.patch.dict(target, {name: value}) if target is os.environ else unittest.mock.patch.object(target, name, value, create=True)
+            patch.start()
+            self.addCleanup(patch.stop)
+        (self.dir / "boot").write_text("boot-1")
+        self.pause = lambda: None
+        self.now = 5000.0
+        clock = unittest.mock.patch.object(mod, "time", types.SimpleNamespace(sleep=lambda _secs: self.pause(), monotonic=lambda: self.now))
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def script(self, name, body):
+        path = self.dir / "bin" / name
+        path.write_text(f"#!/bin/sh\nD={self.dir}\n{body}\n")
+        path.chmod(0o755)
+
+    def says(self, name):
+        return (self.dir / name).read_text().strip()
+
+    def put(self, **radios):
+        for name, value in radios.items():
+            (self.dir / name).write_text(value)
+
+    def run_watch(self, during=None, end=SystemExit(0), hung=True, ticks=1):
+        """One run of the service; `during` happens while the watch has Wi-Fi off, then the run ends with `end`."""
+        test = self
+
+        class Phone(mod.NmSystem):
+            def observe(self):
+                on = test.says("wifi") == "enabled"
+                return HUNG if hung and on else Obs("full", "wlan0", "Home", on, "full" if on else None, "Mobile data", True, True)
+
+            def leave_out(self, device, bssid):
+                return True
+
+            def wifi_device_path(self, device):
+                return WIFI
+
+            def access_points(self):
+                return []
+
+        def pause():
+            if during is not None and test.says("wifi") == "disabled":
+                during()
+                raise end
+
+        self.pause = pause
+        monitor = unittest.mock.Mock()
+        monitor.wait.side_effect = [None] * (ticks - 1) + [SystemExit(0)]
+        with unittest.mock.patch.object(mod.signal, "signal"), unittest.mock.patch.object(mod, "DEGRADED_POLLS", 1), \
+                unittest.mock.patch.object(mod, "LADDER", self.ladder), self.assertLogs(level=logging.INFO) as logs:
+            try:
+                mod.main([], Phone, lambda: monitor)
+            except (SystemExit, KeyboardInterrupt):
+                pass
+        self.waits = [call.args[0] for call in monitor.wait.call_args_list]
+        return "\n".join(line.split(":", 2)[-1] for line in logs.output)
+
+    ladder = ("radio",)
+
+    def crash(self, during=lambda: None):
+        """A killed service runs no clean-up at all."""
+        with unittest.mock.patch.object(mod.NmSystem, "finish_step", lambda self, last=False: None):
+            self.run_watch(during)
+        self.assertEqual(self.says("wifi"), "disabled")
+
+    def test_a_stop_in_the_middle_of_a_step_switches_wifi_on_again(self):
+        for step in ("radio", "driver"):
+            with self.subTest(step):
+                self.ladder = (step,)
+                logs = self.run_watch(lambda: None)
+                self.assertEqual((self.says("wifi"), self.says("driver")), ("enabled", "loaded"))
+                self.assertIn(f"Wi-Fi is switched on again (step={step} was interrupted)", logs)
+                self.assertFalse(os.path.exists(mod.STEP_FILE))
+
+    def test_the_next_start_after_a_crash_switches_it_on_again(self):
+        for step in ("radio", "driver"):
+            with self.subTest(step):
+                self.ladder = (step,)
+                self.crash()
+                self.now += 11
+                logs = self.run_watch(hung=False)
+                self.assertEqual((self.says("wifi"), self.says("driver")), ("enabled", "loaded"))
+                self.assertIn("switched on again", logs)
+                self.assertFalse(os.path.exists(mod.STEP_FILE))
+
+    def test_also_after_a_restart_of_the_phone_that_kept_it_off(self):
+        self.crash()
+        self.put(boot="boot-2")
+        self.now = 20.0
+        self.run_watch(hung=False)
+        self.assertEqual(self.says("wifi"), "enabled")
+
+    def test_a_wifi_a_person_switched_off_stays_off(self):
+        self.put(wifi="disabled")
+        self.run_watch(hung=False, ticks=3)
+        self.assertEqual(self.says("wifi"), "disabled")
+        self.assertFalse((self.dir / "log").exists(), "no radio order at all")
+
+    def test_switched_off_by_a_person_while_the_repair_runs(self):
+        # The watch still believes in the hung Wi-Fi it saw before.
+        for step in ("radio", "driver"):
+            self.put(wifi="disabled")
+            ok, why = mod.NmSystem().step(step, HUNG)
+            self.assertEqual((ok, why, self.says("wifi")), (False, mod.WIFI_IS_OFF, "disabled"))
+            self.assertFalse(os.path.exists(mod.STEP_FILE))
+
+    def test_airplane_mode_switched_on_in_the_pause_of_a_finished_step(self):
+        self.pause = lambda: self.put(wwan="disabled")
+        for step in ("radio", "driver"):
+            self.put(wifi="enabled", wwan="enabled")
+            self.assertEqual(mod.NmSystem().step(step, HUNG), (False, mod.WIFI_IS_OFF))
+            self.assertEqual((self.says("wifi"), self.says("driver")), ("disabled", "loaded"))
+
+    def test_the_driver_step_still_runs_when_the_radio_step_could_not_switch_it_on(self):
+        (self.dir / "refuse").touch()
+        system = mod.NmSystem()
+        self.assertEqual(system.step("radio", HUNG), (False, "refused"))
+        (self.dir / "refuse").unlink()
+        self.assertEqual(system.step("driver", HUNG), (True, ""))
+        self.assertEqual((self.says("wifi"), system.step_open), ("enabled", False))
+
+    def test_airplane_mode_that_cannot_be_read_is_not_overruled(self):
+        self.pause = lambda: (self.put(wwan="disabled"), (self.dir / "mute").touch())
+        system = mod.NmSystem()
+        self.assertFalse(system.step("radio", HUNG)[0])
+        self.assertEqual((self.says("wifi"), system.step_open), ("disabled", True))
+        (self.dir / "mute").unlink()
+        system.finish_step()
+        self.assertEqual((self.says("wifi"), system.step_open), ("disabled", False))
+
+    def test_a_ladder_ends_when_a_person_has_switched_wifi_off(self):
+        system = FakeSystem([HUNG])
+        system.step = lambda name, _seen: (system.steps.append(name), (True, "") if name == "reconnect" else (False, mod.WIFI_IS_OFF))[1]
+        watcher = mod.Watcher(system)
+        for _ in range(2):
+            watcher.tick()
+        self.assertEqual(system.steps, ["mobile_up", "reconnect", "radio"])
+        self.assertIsNone(watcher.last_driver_reload, "the driver was not reloaded")
+
+    def test_a_person_who_switched_it_on_and_off_long_after_a_crash_wins(self):
+        self.ladder = ("driver",)
+        self.crash()
+        self.now += 3600
+        logs = self.run_watch(hung=False, ticks=2)
+        self.assertEqual(self.says("driver"), "loaded", "or switching Wi-Fi on by hand would find no Wi-Fi")
+        self.assertEqual(self.says("wifi"), "disabled")
+        self.assertIn("left as it is", logs)
+        self.assertFalse(os.path.exists(mod.STEP_FILE))
+
+    def test_airplane_mode_switched_on_in_the_middle_of_a_step_wins(self):
+        plane = lambda: self.put(wwan="disabled")
+        for name, end in (("stop", lambda: self.run_watch(plane)), ("crash", lambda: self.crash(plane))):
+            with self.subTest(name):
+                self.put(wifi="enabled", wwan="enabled")
+                end()
+                self.assertEqual(self.says("wifi"), "disabled")
+                self.run_watch(hung=False, ticks=3)
+                self.assertEqual(self.says("wifi"), "disabled", "also at the next start")
+
+    def test_and_wifi_comes_back_when_airplane_mode_ends(self):
+        # The kernel noted Wi-Fi as "off before airplane mode", so nobody else switches it on.
+        self.run_watch(lambda: self.put(wwan="disabled"))
+        self.now += 3600
+        self.run_watch(hung=False)
+        self.assertEqual((self.says("wifi"), self.waits), ("disabled", [mod.IDLE_WAIT_SECS]), "no quick looks in airplane mode")
+        self.put(wwan="enabled")
+        system = mod.NmSystem()
+        system.finish_step()
+        self.assertEqual((self.says("wifi"), system.step_open), ("disabled", True), "the kernel checks its own switches first")
+        self.now += mod.POLL_SECS
+        system.finish_step()
+        self.assertEqual((self.says("wifi"), system.step_open), ("enabled", False))
+        self.assertFalse(os.path.exists(mod.STEP_FILE))
+
+    def test_wifi_used_in_airplane_mode_is_switched_on_again(self):
+        self.put(wwan="disabled")
+        self.run_watch(lambda: None)
+        self.assertEqual(self.says("wifi"), "enabled")
+
+    def test_wifi_is_switched_on_even_when_the_driver_does_not_load(self):
+        (self.dir / "noload").touch()
+        ok, why = mod.NmSystem().step("driver", HUNG)
+        self.assertEqual((ok, why, self.says("wifi")), (False, "no driver", "enabled"))
+
+    def test_a_refused_order_is_given_again_soon(self):
+        (self.dir / "refuse").touch()
+        system = mod.NmSystem()
+        self.assertEqual(system.step("radio", HUNG), (False, "refused"))
+        watcher = mod.Watcher(system)
+        system.observe = lambda: Obs("full", "wlan0", None, False, None, "Mobile data", True, True)
+        seen = watcher.tick()
+        self.assertLessEqual(watcher.next_wait_secs(seen), mod.POLL_SECS)
+        (self.dir / "refuse").unlink()
+        watcher.tick()
+        self.assertEqual(self.says("wifi"), "enabled")
+        self.assertEqual(watcher.next_wait_secs(seen), mod.IDLE_WAIT_SECS)
+
+    def test_a_normal_step_leaves_nothing_behind(self):
+        for step in ("radio", "driver"):
+            self.assertEqual(mod.NmSystem().step(step, HUNG), (True, ""))
+            self.assertEqual((self.says("wifi"), self.says("driver")), ("enabled", "loaded"))
+            self.assertFalse(os.path.exists(mod.STEP_FILE))
+
+    def test_a_note_that_cannot_be_written_or_read_does_not_stop_the_repair(self):
+        (self.dir / "state").rmdir()
+        (self.dir / "state").write_text("not a folder")
+        self.assertEqual(mod.NmSystem().step("radio", HUNG), (True, ""))
+        (self.dir / "state").unlink()
+        (self.dir / "state").mkdir()
+        for text in ("", "[]", "{}", '{"step": 1}'):
+            pathlib.Path(mod.STEP_FILE).write_text(text)
+            self.put(wifi="disabled")
+            self.run_watch(hung=False)
+            self.assertEqual(self.says("wifi"), "disabled")
+
+    def test_the_unit_keeps_the_note_over_a_restart(self):
+        unit = pathlib.Path(__file__).parents[1] / "bundle/network/chariox-link-watch.service"
+        self.assertIn("\nStateDirectory=chariox-link-watch\n", unit.read_text())
 
 
 class ParseTest(unittest.TestCase):
@@ -1156,6 +1409,24 @@ esac
             ])
             self._fake_bins({"wpa_cli": "echo FAIL"})
             self.assertFalse(mod.NmSystem().leave_out("wlan0", WEAK))
+
+    def test_no_address_and_no_network_name_in_the_log_when_a_command_hangs_or_fails(self):
+        seen = Obs("full", "wlan0", "Home", True, "full", preferred_5ghz_bssid=WEAK.lower())
+        self._fake_bins({"wpa_cli": "exec sleep 5", "nmcli": "exec sleep 5"})
+        for error in (None, PermissionError(13, "no")):
+            system = mod.NmSystem()
+            with unittest.mock.patch.object(mod, "PROBE_TIMEOUT_SECS", 0.05), unittest.mock.patch.object(mod, "COMMAND_TIMEOUT_SECS", 0.05), \
+                    unittest.mock.patch.object(mod.NmSystem._run, "__kwdefaults__", {"check": False, "timeout": 0.05}), \
+                    unittest.mock.patch.object(mod.subprocess, "run", side_effect=error, wraps=None if error else mod.subprocess.run), \
+                    self.assertLogs(level=logging.INFO) as logs:
+                system.leave_out("wlan0", WEAK)
+                for name in ("prefer_5ghz", "reconnect"):
+                    logging.info("%s", system.step(name, seen))
+            text = "\n".join(logs.output)
+            self.assertNotIn(WEAK.lower(), text.lower())
+            self.assertNotIn("Home", text)
+            self.assertIn("wpa_cli", text)
+            self.assertIn("connection up id", text)
 
     def test_the_access_point_list_is_parsed(self):
         text = (

@@ -11,6 +11,8 @@ RestartSec=10s
 KillMode=mixed
 RuntimeDirectory=chariox
 RuntimeDirectoryPreserve=yes
+# Holds the note that a repair step has Wi-Fi switched off; it has to outlast a crash and a restart of the phone.
+StateDirectory=chariox-link-watch
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes

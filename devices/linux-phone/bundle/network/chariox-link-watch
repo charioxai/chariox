@@ -23,8 +23,12 @@ NetworkManager's background check timer or letting usb0 hide a dead wlan0. Each 
 second so a normal reconnect finishes in < 30 s and a still-hung step escalates early. After a failed ladder the
 service waits before it starts another, and that wait doubles with each failure (a dead access point must not cause
 endless repairs); the driver is reloaded at most once in half an hour. While a call is in progress no Wi-Fi step or
-roam is taken, only mobile data is started. The state is written to /run/chariox/link-health.json for the phone's
-own screens.
+roam is taken; mobile data is started, and an access point that has just dropped the phone may still be left out. The
+state is written to /run/chariox/link-health.json for the phone's own screens.
+
+NetworkManager keeps "Wi-Fi off" over a restart of the phone, so the steps radio and driver write down that they switch
+it off. A watch that ends half-way switches it on again, at its end or at its next start. Wi-Fi that a person switched
+off, and airplane mode, stay off.
 """
 from __future__ import annotations
 
@@ -73,6 +77,12 @@ LEAVE_OUT_SECS = float(os.environ.get("CHARIOX_LINK_LEAVE_OUT_SECS", "1800"))
 # Without any access point for this long, the one left out is allowed again. A normal move takes 3 to 6 s.
 ALONE_SECS = 8.0
 CLOSE_RETRIES = 2
+# The note that a step has Wi-Fi switched off; systemd names the folder (StateDirectory=).
+STEP_FILE = os.path.join(os.environ.get("STATE_DIRECTORY", "/var/lib/chariox-link-watch"), "wifi-off.json")
+BOOT_ID_FILE = "/proc/sys/kernel/random/boot_id"
+# The service starts again 10 s after a crash. If a note of this boot is older than this, a person may have switched Wi-Fi since.
+STEP_NOTE_SECS = 180.0
+WIFI_IS_OFF = "Wi-Fi was switched off by hand or by airplane mode"
 CONNECTIVITY_URI = os.environ.get("CHARIOX_LINK_PROBE_URI", "http://network-test.debian.org/nm")
 CONNECTIVITY_RESPONSE = "NetworkManager is online"
 PROBE_TIMEOUT_SECS = 5
@@ -80,7 +90,7 @@ LADDER = ("reconnect", "radio", "driver")
 WIFI_DRIVER_MODULES = ("ath10k_snoc", "ath10k_core")
 HEALTH_FILE = os.environ.get("CHARIOX_LINK_HEALTH_FILE", "/run/chariox/link-health.json")
 COMMAND_TIMEOUT_SECS = 30
-BSSID_RE = re.compile(r"^[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}$")
+BSSID_RE = re.compile(r"[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}")
 MODEM_UNAVAILABLE_TOKENS = ("not available", "no suitable device", "wwan is disabled", "wwan", "disabled")
 
 
@@ -146,6 +156,9 @@ class AccessPoint:
 class System(Protocol):
     def observe(self) -> Observation: ...
     def step(self, name: str, observation: Observation) -> tuple[bool, str]: ...
+    @property
+    def step_open(self) -> bool: ...
+    def finish_step(self, last: bool = False) -> None: ...
     def access_points(self) -> list[AccessPoint]: ...
     def wifi_device_path(self, device: str) -> Optional[str]: ...
     def leave_out(self, device: str, bssid: Optional[str]) -> bool: ...
@@ -399,7 +412,7 @@ class AccessPointGuard:
         self.clean = False
         if not self.system.leave_out(self.device, lost.bssid):
             logging.warning("link-watch: an access point dropped the phone %d times but could not be left out", len(times))
-            return False
+            return True  # without an answer it may be left out all the same: the next look undoes it
         self.left_out, self.until, self.alone_since, self.unconfirmed = lost.bssid, now + LEAVE_OUT_SECS, now, None
         logging.info(
             "link-watch: access point left out for %.0f min after %d lost connections in %.0f s; another one of the network is used",
@@ -489,6 +502,7 @@ class Watcher:
         self.prefer_5ghz_polls = 0
 
     def tick(self) -> Observation:
+        self.system.finish_step()
         seen = self.system.observe()
         self.guard.check(seen)
         bad = seen.wifi_hung or not seen.online
@@ -617,9 +631,14 @@ class Watcher:
             if name == "driver" and self._driver_reloaded_recently():
                 logging.info("link-watch: step=driver skipped (reloaded less than %.0f min ago)", DRIVER_RELOAD_GAP_SECS / 60)
                 continue
+            started = self.system.now()
+            _, detail = self._run(name, seen)
+            if detail == WIFI_IS_OFF:
+                self.bad_polls, self.failed_ladders = 0, 0
+                self._health("degraded", self.system.observe())
+                return
             if name == "driver":
-                self.last_driver_reload = self.system.now()
-            self._run(name, seen)
+                self.last_driver_reload = started
             seen = self._wait_for_step(name, STEP_WAIT[name])
             if seen.wifi_recovered:
                 break
@@ -723,7 +742,8 @@ class Watcher:
         )
 
     def next_wait_secs(self, seen: Observation) -> float:
-        return self.guard.wait_secs(self._next_poll_secs(seen))
+        wait = self.guard.wait_secs(self._next_poll_secs(seen))
+        return min(wait, POLL_SECS) if self.system.step_open else wait
 
     def _next_poll_secs(self, seen: Observation) -> float:
         """How long to wait for the next D-Bus signal before running a safety-net poll.
@@ -934,9 +954,34 @@ class NetworkEventMonitor:
         self._reset_proc()
 
 
+def for_the_log(argv: Sequence[str]) -> str:
+    """A command without the names of networks and the addresses of access points."""
+    return " ".join("..." if before == "id" else BSSID_RE.sub("...", word) for before, word in zip(("", *argv), argv))
+
+
 def wpa_ok(done: subprocess.CompletedProcess) -> bool:
     """wpa_cli also exits with 0 when the Wi-Fi program says FAIL."""
     return done.returncode == 0 and any(line.strip() == "OK" for line in done.stdout.splitlines())
+
+
+def last_line(text: str) -> str:
+    return text.strip().splitlines()[-1] if text.strip() else ""
+
+
+def boot_id() -> str:
+    try:
+        with open(BOOT_ID_FILE, encoding="utf-8") as file:
+            return file.read().strip()
+    except OSError:
+        return ""
+
+
+def sync_directory(path: str) -> None:
+    directory = os.open(os.path.dirname(path), os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 class NmSystem:
@@ -947,6 +992,9 @@ class NmSystem:
         self.list_failing_since: Optional[float] = None
         self.grace_noted = False
         self._powersave_disabled_devices: set[str] = set()
+        self._note: Optional[dict] = None  # a step has Wi-Fi switched off
+        self._note_read = False
+        self._on_again_at = 0.0
 
     def _run(self, *argv: str, check: bool = False, timeout: int = COMMAND_TIMEOUT_SECS) -> subprocess.CompletedProcess:
         try:
@@ -955,11 +1003,11 @@ class NmSystem:
             )
         except FileNotFoundError as error:
             return subprocess.CompletedProcess(argv, 127, "", str(error))
-        except subprocess.TimeoutExpired as error:
-            logging.warning("link-watch: %s timed out", " ".join(argv))
-            return subprocess.CompletedProcess(argv, 124, "", str(error))
+        except subprocess.TimeoutExpired:
+            logging.warning("link-watch: %s timed out", for_the_log(argv))
+            return subprocess.CompletedProcess(argv, 124, "", f"no answer in {timeout} s")
         except (subprocess.SubprocessError, OSError) as error:
-            logging.warning("link-watch: %s failed: %s", " ".join(argv), error)
+            logging.warning("link-watch: %s failed: %s", for_the_log(argv), error)
             return subprocess.CompletedProcess(argv, 1, "", str(error))
 
     def call_states(self) -> list[str]:
@@ -1105,6 +1153,120 @@ class NmSystem:
             return False, wwan_detail
         return modem_ok, modem_detail
 
+    def _wifi_off_and_on(self, name: str) -> tuple[bool, str]:
+        wifi_on, wwan_on = self._radios()
+        if wifi_on is False and self._note is None:
+            return False, WIFI_IS_OFF  # switched off since the last look
+        if self._note is None:
+            self._note = {"wwan": wwan_on, "plane": False}
+        self._keep_note(step=name)
+        self._run("nmcli", "radio", "wifi", "off")
+        if name == "driver":
+            self._run("modprobe", "-r", *WIFI_DRIVER_MODULES)
+        time.sleep(1)
+        return self._wifi_on_again()
+
+    def _wifi_on_again(self, last: bool = False) -> tuple[bool, str]:
+        """The second half of the steps radio and driver, now or after the watch was interrupted."""
+        note = self._note
+        assert note is not None
+        loaded = self._run("modprobe", WIFI_DRIVER_MODULES[0]) if note["step"] == "driver" else None
+        wifi_on, wwan_on = self._radios()
+        if note["wwan"] and wwan_on is None:
+            return False, "NetworkManager does not say whether airplane mode is on"
+        if note["wwan"] and wwan_on is False and not wifi_on:
+            if not note["plane"]:
+                self._keep_note(plane=True)
+                logging.info("link-watch: airplane mode was switched on during step=%s; Wi-Fi stays off until it ends", note["step"])
+            return False, WIFI_IS_OFF
+        if note["plane"] and not wifi_on:
+            # Whoever ends airplane mode sets Wi-Fi to what it was then, off, and checks that. So not at the same moment.
+            self._keep_note(plane=False)
+            self._on_again_at = self.now() + POLL_SECS
+        if self.now() < self._on_again_at and not last:
+            return False, "waiting"
+        # At the end also when it still says "on": the order to switch it off may be on its way.
+        if last or not wifi_on:
+            done = self._run("nmcli", "radio", "wifi", "on")
+            if done.returncode:
+                if self.now() - note["at"] > STEP_NOTE_SECS / 3:
+                    self._keep_note()
+                return False, last_line(done.stderr)
+        self._drop_note()
+        return (False, last_line(loaded.stderr)) if loaded and loaded.returncode else (True, "")
+
+    @property
+    def step_open(self) -> bool:
+        """Wi-Fi is to be switched on again soon."""
+        return self._note is not None and not self._note["plane"]
+
+    def finish_step(self, last: bool = False) -> None:
+        """Switch Wi-Fi on again if a step of this watch, or of one that crashed, switched it off and did not get to its end."""
+        if not self._note_read:
+            self._read_note()
+        for left in range(CLOSE_RETRIES if last else 0, -1, -1):
+            if self._note is None:
+                return
+            step = self._note["step"]
+            _, detail = self._wifi_on_again(last)
+            if self._note is None:
+                logging.info("link-watch: Wi-Fi is switched on again (step=%s was interrupted)", step)
+            elif last and self.step_open:
+                if left:
+                    self.sleep(1)
+                else:
+                    logging.warning("link-watch: Wi-Fi could not be switched on again (%s); the next start tries it", detail)
+
+    def _radios(self) -> tuple[Optional[bool], Optional[bool]]:
+        return parse_radio(self._run("nmcli", "-t", "-f", "WIFI,WWAN", "radio", timeout=PROBE_TIMEOUT_SECS).stdout)
+
+    def _read_note(self) -> None:
+        self._note_read = True
+        if self._note is not None:
+            return
+        try:
+            with open(STEP_FILE, encoding="utf-8") as file:
+                note = json.load(file)
+            known = {"step": str(note["step"]), "wwan": note["wwan"], "plane": note["plane"] is True, "at": float(note["at"])}
+            same_boot = note["boot"] == boot_id()
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            logging.warning("link-watch: the note about an interrupted step cannot be read (%s)", type(error).__name__)
+            self._drop_note()
+            return
+        self._note = known
+        if same_boot and not known["plane"] and self.now() - known["at"] > STEP_NOTE_SECS:
+            if known["step"] == "driver":
+                self._run("modprobe", WIFI_DRIVER_MODULES[0])
+            if self._radios()[0] is False:
+                logging.info("link-watch: Wi-Fi has been off for a long time, it is left as it is")
+            self._drop_note()
+
+    def _keep_note(self, **changes: object) -> None:
+        """On the disk before Wi-Fi goes off: the phone itself may hang or restart in the middle of a step."""
+        assert self._note is not None
+        self._note.update(changes, at=self.now())
+        try:
+            with open(STEP_FILE + ".new", "w", encoding="utf-8") as out:
+                json.dump({**self._note, "boot": boot_id()}, out)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(STEP_FILE + ".new", STEP_FILE)
+            sync_directory(STEP_FILE)
+        except OSError as error:
+            logging.warning("link-watch: cannot write down that Wi-Fi is switched off for a moment: %s", error)
+
+    def _drop_note(self) -> None:
+        self._note = None
+        try:
+            os.unlink(STEP_FILE)
+            sync_directory(STEP_FILE)  # an old note must not come back after a power cut
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError as error:
+            logging.warning("link-watch: cannot remove %s: %s", STEP_FILE, error)
+
     def step(self, name: str, observation: Observation) -> tuple[bool, str]:
         device, connection = observation.wifi_device, observation.wifi_connection
         if name == "wwan_enable":
@@ -1127,16 +1289,8 @@ class NmSystem:
             done = self._run("nmcli", "--wait", "6", "connection", "up", "id", connection) if connection else self._run(
                 "nmcli", "--wait", "6", "device", "connect", device
             )
-        elif name == "radio":
-            self._run("nmcli", "radio", "wifi", "off")
-            time.sleep(1)
-            done = self._run("nmcli", "radio", "wifi", "on")
-        elif name == "driver":
-            self._run("nmcli", "radio", "wifi", "off")
-            self._run("modprobe", "-r", *WIFI_DRIVER_MODULES)
-            time.sleep(1)
-            loaded = self._run("modprobe", WIFI_DRIVER_MODULES[0])
-            done = self._run("nmcli", "radio", "wifi", "on") if loaded.returncode == 0 else loaded
+        elif name in ("radio", "driver"):
+            return self._wifi_off_and_on(name)
         elif name == "prefer_5ghz" and device and observation.preferred_5ghz_bssid:
             done = self._wpa_cli(device, "roam", observation.preferred_5ghz_bssid)
             ok = wpa_ok(done)
@@ -1144,7 +1298,7 @@ class NmSystem:
             return ok, detail
         else:
             return False, "no such step"
-        return done.returncode == 0, done.stderr.strip().splitlines()[-1] if done.returncode and done.stderr.strip() else ""
+        return done.returncode == 0, last_line(done.stderr) if done.returncode else ""
 
     def sleep(self, seconds: float) -> None:
         time.sleep(seconds)
@@ -1188,6 +1342,7 @@ def main(
         run_loop(watcher, monitor.wait)
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)  # a second one must not cut the clean-up short
+        watcher.system.finish_step(last=True)
         watcher.guard.close()
         monitor.close()
     return 0
